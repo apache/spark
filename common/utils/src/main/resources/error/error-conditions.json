@@ -10844,6 +10844,11 @@
           "`df.filter($\"_corrupt_record\".isNotNull).count()`."
         ]
       },
+      "READ_UNEXECUTED_CALL" : {
+        "message" : [
+          "Cannot run a command that reads the result of a CALL that is not executed, such as the command of SQL with references that reads a CALL reference during EXPLAIN. Execute the CALL first, then use the returned DataFrame."
+        ]
+      },
       "REMOVE_NAMESPACE_COMMENT" : {
         "message" : [
           "Remove a comment from the namespace <namespace>."

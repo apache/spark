@@ -229,21 +229,22 @@ private[connect] class SparkConnectAnalyzeHandler(
           // The relation is transformed and analyzed under `CallAnalysis.rejectingCalls`, so no
           // CALL runs: a relation transform that builds a DataFrame, the SQL of a relation with
           // references and a SQL script fail where they would stage a CALL, before anything after
-          // it runs, such as a later statement of the script or a command that reads it. A plan
-          // is also rejected if a CALL was staged and the failure did not reach here. The cache
-          // is built from this analyzed plan, so what is checked is what is cached, even if a
-          // session variable that holds the text of an EXECUTE IMMEDIATE changes later.
-          def unexecutedCall =
-            new AnalysisException("UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL", Map.empty)
+          // it runs, such as a later statement of the script or a command that reads it. That
+          // failure is not one that the exception handler of a SQL script catches; the request is
+          // rejected here, as a CALL was staged, also if a transform dropped the failure. The
+          // cache is built from this analyzed plan, so what is checked is what is cached, even if
+          // a session variable that holds the text of an EXECUTE IMMEDIATE changes later.
           val (dataFrame, stagedCall) = CallAnalysis.trackingStagedCalls {
-            CallAnalysis.rejectingCalls(unexecutedCall) {
+            CallAnalysis.rejectingCalls {
               val rel = CallAnalysis.stageCalls(transformRelation(relation))
               val dataFrame = getDataFrameWithoutExecuting(rel)
               dataFrame.queryExecution.assertAnalyzed()
               dataFrame
             }
           }
-          if (stagedCall) throw unexecutedCall
+          if (stagedCall) {
+            throw new AnalysisException("UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL", Map.empty)
+          }
           dataFrame.get
         }
         if (request.getPersist.hasStorageLevel) {

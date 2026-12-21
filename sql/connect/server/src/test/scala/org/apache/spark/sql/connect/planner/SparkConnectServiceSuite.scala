@@ -2092,6 +2092,123 @@ class SparkConnectServiceSuite
     }
   }
 
+  test("persist rejects a CALL that a SQL script would handle as an error") {
+    withCountingProcedure(spark) {
+      withTable("sink") {
+        spark.sql("CREATE TABLE sink (n BIGINT) USING parquet")
+        val handler = new SparkConnectAnalyzeHandler(null)
+        withSQLConf(SQLConf.SQL_SCRIPTING_CONTINUE_HANDLER_ENABLED.key -> "true") {
+          Seq("EXIT", "CONTINUE").foreach { handlerType =>
+            // The CALL is found only when the script runs EXECUTE IMMEDIATE.
+            val relation = sqlRelation(s"""BEGIN
+                 |  DECLARE $handlerType HANDLER FOR SQLEXCEPTION
+                 |  BEGIN
+                 |    INSERT INTO sink VALUES (1);
+                 |  END;
+                 |  EXECUTE IMMEDIATE '$countingCallSql';
+                 |END""".stripMargin)
+            checkError(
+              exception = intercept[AnalysisException] {
+                handler.process(persistRequest(relation), sparkSessionHolder)
+              },
+              condition = "UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL",
+              sqlState = "0A000",
+              parameters = Map.empty)
+            assert(spark.table("sink").count() == 0)
+          }
+        }
+        assert(CountingProcedure.invocations.get() == 0)
+      }
+    }
+  }
+
+  test("EXPLAIN does not run a command that reads a CALL reference") {
+    withCountingProcedure(spark) {
+      withTable("sink", "audit") {
+        spark.sql("CREATE TABLE sink (n BIGINT) USING parquet")
+        spark.sql("CREATE TABLE audit (n BIGINT) USING parquet")
+        val handler = new SparkConnectAnalyzeHandler(null)
+        val insert = "INSERT INTO sink SELECT count(*) FROM source"
+        Seq(
+          insert,
+          s"EXECUTE IMMEDIATE '$insert'",
+          // A SQL script does not handle the failure as an error of its own.
+          s"""BEGIN
+             |  DECLARE EXIT HANDLER FOR SQLEXCEPTION
+             |  BEGIN
+             |    INSERT INTO audit VALUES (1);
+             |  END;
+             |  $insert;
+             |END""".stripMargin).foreach { root =>
+          val relation = withSqlReference(sqlRelation(root), sqlRelation(countingCallSql))
+          checkError(
+            exception = withClue(root) {
+              intercept[AnalysisException] {
+                handler.process(explainRequest(relation), sparkSessionHolder)
+              }
+            },
+            condition = "UNSUPPORTED_FEATURE.READ_UNEXECUTED_CALL",
+            sqlState = "0A000",
+            parameters = Map.empty)
+          assert(CountingProcedure.invocations.get() == 0)
+          assert(spark.table("sink").count() == 0)
+          assert(spark.table("audit").count() == 0)
+        }
+        // Executing the relation runs the CALL and the INSERT reads its row.
+        val relation = withSqlReference(sqlRelation(insert), sqlRelation(countingCallSql))
+        val plan = new SparkConnectPlanner(sparkSessionHolder).transformRelation(relation)
+        Dataset.ofRows(spark, plan).collect()
+        assert(CountingProcedure.invocations.get() == 1)
+        assert(spark.table("sink").collect().toSeq == Seq(Row(1L)))
+      }
+    }
+  }
+
+  test(
+    "a CALL at the root of SQL with references under another relation fails with NESTED_CALL") {
+    withCountingProcedure(spark) {
+      val sqlWithReference =
+        withSqlReference(sqlRelation(countingCallSql), sqlRelation("SELECT 1"))
+      val drop = proto.Relation
+        .newBuilder()
+        .setDrop(proto.Drop.newBuilder().setInput(sqlWithReference).addColumnNames("arg"))
+        .build()
+      Seq(drop, limitOf(sqlWithReference)).foreach { relation =>
+        Seq(
+          () => analyzeSchema(relation),
+          () => {
+            val plan = new SparkConnectPlanner(sparkSessionHolder).transformRelation(relation)
+            Dataset.ofRows(spark, plan).collect()
+          }).foreach { run =>
+          val e = intercept[AnalysisException](run())
+          assert(e.getCondition == "UNSUPPORTED_FEATURE.NESTED_CALL", e.getMessage)
+        }
+      }
+      assert(CountingProcedure.invocations.get() == 0)
+      // As the root of the request, it runs the CALL.
+      val plan = new SparkConnectPlanner(sparkSessionHolder).transformRelation(sqlWithReference)
+      assert(Dataset.ofRows(spark, plan).collect().toSeq == Seq(Row(1, 7)))
+      assert(CountingProcedure.invocations.get() == 1)
+    }
+  }
+
+  test("a CALL statement of a SQL script under another relation runs") {
+    withCountingProcedure(spark) {
+      val script = sqlRelation(s"BEGIN $countingCallSql; SELECT 1 AS arg, 2 AS b; END")
+      Seq(
+        proto.Relation
+          .newBuilder()
+          .setDrop(proto.Drop.newBuilder().setInput(script).addColumnNames("arg"))
+          .build(),
+        limitOf(withSqlReference(script, sqlRelation("SELECT 1")))).zipWithIndex.foreach {
+        case (relation, i) =>
+          val plan = new SparkConnectPlanner(sparkSessionHolder).transformRelation(relation)
+          Dataset.ofRows(spark, plan).collect()
+          assert(CountingProcedure.invocations.get() == i + 1)
+      }
+    }
+  }
+
   test("Test explain mode in analyze response") {
     withTable("test") {
       spark.sql("""

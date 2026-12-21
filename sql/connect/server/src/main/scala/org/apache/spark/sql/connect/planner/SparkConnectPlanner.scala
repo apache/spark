@@ -166,6 +166,24 @@ class SparkConnectPlanner private (
    */
   @DeveloperApi
   def transformRelation(rel: proto.Relation, cachePlan: Boolean): LogicalPlan = {
+    relationDepth += 1
+    try transformRelationAtDepth(rel, cachePlan)
+    finally relationDepth -= 1
+  }
+
+  // How many relations are being transformed: 1 while the root relation of a request is, more
+  // while an input of a relation is.
+  private var relationDepth = 0
+
+  /** Transforms the relations of `f` as the root relations of their own requests. */
+  private def asRootRelations[T](f: => T): T = {
+    val outerDepth = relationDepth
+    relationDepth = 0
+    try f
+    finally relationDepth = outerDepth
+  }
+
+  private def transformRelationAtDepth(rel: proto.Relation, cachePlan: Boolean): LogicalPlan = {
     val transformUncached: proto.Relation => LogicalPlan = { rel =>
       val plan = rel.getRelTypeCase match {
         // DataFrame API
@@ -3467,12 +3485,18 @@ class SparkConnectPlanner private (
     val sql = query.getRoot.getSql
     this.synchronized {
       try {
-        query.getReferencesList.asScala.foreach { ref =>
-          Dataset
-            .ofRows(session, transformRelation(ref.getSubqueryAlias.getInput))
-            .createOrReplaceTempView(ref.getSubqueryAlias.getAlias)
+        // A reference is the root of the DataFrame of its temporary view, so a CALL there runs.
+        asRootRelations {
+          query.getReferencesList.asScala.foreach { ref =>
+            Dataset
+              .ofRows(session, transformRelation(ref.getSubqueryAlias.getInput))
+              .createOrReplaceTempView(ref.getSubqueryAlias.getAlias)
+          }
         }
-        executeSQL(sql, tracker)
+        // A CALL at the root of the SQL of a relation that is the input of another relation is
+        // nested under that relation, so it fails with NESTED_CALL instead of running here.
+        if (relationDepth > 1) CallAnalysis.asNestedInput(executeSQL(sql, tracker))
+        else executeSQL(sql, tracker)
       } finally {
         // drop all temporary views
         query.getReferencesList.asScala.foreach { ref =>

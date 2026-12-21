@@ -204,14 +204,18 @@ class QueryExecution(
   private val lazySqlScriptExecuted = LazyTry {
     logical match {
       case NameParameterizedQuery(compoundBody: CompoundBody, argNames, argValues) =>
-        SqlScriptingExecution.executeSqlScript(
-          session = sparkSession,
-          script = compoundBody,
-          args = argNames.zip(argValues).toMap)
+        CallAnalysis.asScriptStatements {
+          SqlScriptingExecution.executeSqlScript(
+            session = sparkSession,
+            script = compoundBody,
+            args = argNames.zip(argValues).toMap)
+        }
       case compoundBody: CompoundBody =>
-        SqlScriptingExecution.executeSqlScript(
-          session = sparkSession,
-          script = compoundBody)
+        CallAnalysis.asScriptStatements {
+          SqlScriptingExecution.executeSqlScript(
+            session = sparkSession,
+            script = compoundBody)
+        }
       case _ => logicalWithResolvedInsert
     }
   }
@@ -243,12 +247,17 @@ class QueryExecution(
     lazyAnalyzed.get
   }
 
+  // Whether the CALL at the root of the plan ran, and was replaced with its result.
+  @volatile private var callExecuted = false
+
   private val lazyCommandExecuted = LazyTry {
-    mode match {
+    val plan = mode match {
       case CommandExecutionMode.NON_ROOT => analyzed.mapChildren(eagerlyExecuteCommands)
       case CommandExecutionMode.ALL => eagerlyExecuteCommands(analyzed)
       case CommandExecutionMode.SKIP => analyzed
     }
+    callExecuted = plan.isInstanceOf[CallResult]
+    plan
   }
 
   def commandExecuted: LogicalPlan = withAbortTransactionOnFailure {
@@ -301,6 +310,7 @@ class QueryExecution(
           case WithCTE(c: Command, _) => (commandExecutionName(c), CommandExecutionMode.SKIP)
           case _ => ("multi-commands", CommandExecutionMode.SKIP) // Union / WithCTE(Union)
         }
+        CallAnalysis.checkNoStagedCallRead(node)
         eagerlyExecute(node, name, mode)
       // A runnable CALL runs at execution time like a command, but is handled outside
       // isEagerlyExecutedCommand on purpose: a Call's output is known only after it runs, so
@@ -612,12 +622,15 @@ class QueryExecution(
       sparkSession, logical, OutputMode.Append(), "<unknown>",
       UUID.randomUUID, UUID.randomUUID, 0, None, OffsetSeqMetadata(0, 0),
       WatermarkPropagator.noop(), false, mode = this.mode)
+  } else if (callExecuted) {
+    // A CALL that ran is rendered from the plan that ran it, with the arguments it got.
+    this
   } else {
     callForExplain
   }
 
-  // Built once: every explain string and SQL UI description of a runnable CALL renders this
-  // staged copy, which plans the CALL without running it.
+  // Built once: every explain string and SQL UI description of a runnable CALL that did not run
+  // renders this staged copy, which plans the CALL without running it.
   private lazy val callForExplain: QueryExecution = Try(analyzed).toOption match {
     case Some(call: Call) if call.execute =>
       new QueryExecution(

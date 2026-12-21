@@ -53,7 +53,7 @@ import org.apache.spark.sql.connector.expressions.{Expression, GeneralScalarExpr
 import org.apache.spark.sql.connector.read.{LocalScan, Scan}
 import org.apache.spark.sql.errors.DataTypeErrors.{toSQLType, toSQLValue}
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.execution.{CommandExecutionMode, CommandResultExec, HiveResult}
+import org.apache.spark.sql.execution.{CommandExecutionMode, CommandResultExec, ExtendedMode, HiveResult}
 import org.apache.spark.sql.execution.datasources.v2.CallExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.CASE_SENSITIVE
@@ -1274,6 +1274,25 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
     val executedPlan = sql("CALL cat.ns.sum(5, 5)").queryExecution.executedPlan
     assert(HiveResult.hiveResultString(executedPlan) === Seq("10"))
+  }
+
+  test("CALL results keep their rows with the legacy empty output of V2 write commands") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
+    withSQLConf(SQLConf.LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT.key -> "true") {
+      checkAnswer(sql("CALL cat.ns.sum(5, 5)"), Row(10) :: Nil)
+    }
+  }
+
+  test("collecting a CALL describes it with the arguments it ran with") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
+    val df = withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+      sql("CALL cat.ns.sum(size(map(1, 1, 1, 2)), 0)")
+    }
+    // Optimizing the arguments again would fail on the duplicated map key.
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      assert(df.collect().toSeq == Seq(Row(1)))
+      assert(df.queryExecution.explainString(ExtendedMode).contains("sum"))
+    }
   }
 
   test("caching a CALL before schema access reuses its result") {

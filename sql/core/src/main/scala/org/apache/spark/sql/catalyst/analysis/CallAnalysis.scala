@@ -19,18 +19,53 @@ package org.apache.spark.sql.catalyst.analysis
 
 import scala.util.Try
 
-import org.apache.spark.sql.catalyst.plans.logical.{Call, CompoundBody, CompoundPlanStatement, LogicalPlan, SimpleCaseStatement, SingleStatement, SubqueryAlias, UnresolvedWith}
+import org.apache.spark.sql.catalyst.plans.logical.{Call, CommandResult, CompoundBody, CompoundPlanStatement, ExecuteImmediateCommand, LogicalPlan, SimpleCaseStatement, SingleStatement, SubqueryAlias, UnresolvedWith}
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, TreePatternBits}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{CALL, PLAN_EXPRESSION, UNRESOLVED_WITH}
+import org.apache.spark.sql.errors.QueryCompilationErrors
+
+/**
+ * How CALLs are handled on a thread: whether they run, whether a CALL is rejected where it would
+ * be staged, whether a CALL at the root of a DataFrame is nested in another plan, and whether a
+ * CALL was staged. Each scope of [[CallAnalysis]] sets one of the first three for the code it
+ * runs and restores the outer context when it ends, keeping a CALL that it staged recorded.
+ *
+ * @param executionSuppressed Set by [[CallAnalysis.withoutExecution]]: no CALL runs, and command
+ *                            execution stages a CALL instead.
+ * @param rejectsCalls Set by [[CallAnalysis.rejectingCalls]]: staging a CALL fails.
+ * @param nestedInput Set by [[CallAnalysis.asNestedInput]]: a CALL at the root of a DataFrame
+ *                    fails with NESTED_CALL.
+ * @param stagedCall Whether a CALL was staged, as reported by
+ *                   [[CallAnalysis.trackingStagedCalls]].
+ */
+private[sql] case class CallAnalysisContext(
+    executionSuppressed: Boolean = false,
+    rejectsCalls: Boolean = false,
+    nestedInput: Boolean = false,
+    stagedCall: Boolean = false)
 
 object CallAnalysis {
-  private val suppressed: ThreadLocal[Boolean] = ThreadLocal.withInitial(() => false)
-  private val staged: ThreadLocal[Boolean] = ThreadLocal.withInitial(() => false)
-  private val rejection: ThreadLocal[Option[() => Throwable]] =
-    ThreadLocal.withInitial(() => None)
-  private val nestedInput: ThreadLocal[Boolean] = ThreadLocal.withInitial(() => false)
+  private val context: ThreadLocal[CallAnalysisContext] =
+    ThreadLocal.withInitial(() => CallAnalysisContext())
 
-  private[sql] def inNestedInput: Boolean = nestedInput.get()
+  // Runs `f` in the context that `update` makes of the current one. When `f` ends, the outer
+  // context is restored, and records a CALL that was staged in `f`.
+  private def withContext[T](update: CallAnalysisContext => CallAnalysisContext)(f: => T): T = {
+    val outer = context.get()
+    context.set(update(outer))
+    try f finally {
+      context.set(outer.copy(stagedCall = outer.stagedCall || context.get().stagedCall))
+    }
+  }
+
+  // Thrown where a CALL is rejected, or where a command would read the result of a staged CALL.
+  // Neither is a `SparkThrowable`, so the exception handler of a SQL script does not catch them
+  // and run its own statements. The caller of `rejectingCalls` reports a rejected CALL with its
+  // own error, and `withoutExecution` reports the read of a staged CALL.
+  private class RejectedCallSignal extends RuntimeException(null, null, false, false)
+  private class StagedCallReadSignal extends RuntimeException(null, null, false, false)
+
+  private[sql] def inNestedInput: Boolean = context.get().nestedInput
 
   /**
    * Run `f`, which builds a DataFrame of the plan of an input of another plan, to compute that
@@ -38,45 +73,73 @@ object CallAnalysis {
    * nested under the other plan, so it fails with NESTED_CALL instead, as a CALL under another
    * operator does.
    */
-  private[sql] def asNestedInput[T](f: => T): T = {
-    val previous = nestedInput.get()
-    nestedInput.set(true)
-    try f finally nestedInput.set(previous)
-  }
+  private[sql] def asNestedInput[T](f: => T): T = withContext(_.copy(nestedInput = true))(f)
 
-  private[sql] def executionSuppressed: Boolean = suppressed.get()
+  /**
+   * Run `f`, a SQL script, whose statements are not nested in the plan that runs the script: a
+   * script does not return the result of a CALL statement, so its CALLs run as roots.
+   */
+  private[sql] def asScriptStatements[T](f: => T): T = withContext(_.copy(nestedInput = false))(f)
+
+  private[sql] def executionSuppressed: Boolean = context.get().executionSuppressed
 
   /**
    * Run `f` with every CALL left unexecuted on this thread, including a CALL inside EXECUTE
    * IMMEDIATE and one that a SQL script or a DataFrame built during `f` would run: the analysis
    * does not run it, and command execution stages it instead. For callers that analyze or
-   * explain statements without running them.
+   * explain statements without running them. A command that would read the result of a staged
+   * CALL, as the command of SQL with references can, does not run either, as it would compute
+   * its result from no rows: `f` fails with UNSUPPORTED_FEATURE.READ_UNEXECUTED_CALL.
    */
   private[sql] def withoutExecution[T](f: => T): T = {
-    val previous = suppressed.get()
-    suppressed.set(true)
-    try f finally suppressed.set(previous)
+    val outermost = !executionSuppressed
+    try withContext(_.copy(executionSuppressed = true))(f) catch {
+      case _: StagedCallReadSignal if outermost =>
+        throw QueryCompilationErrors.readUnexecutedCallError()
+    }
   }
 
   /**
-   * Run `f` as [[withoutExecution]] does, but fail with `error` where a CALL would be staged. So
-   * nothing that would run after the CALL or read its result does: the statements that follow it
-   * in a SQL script, or the command of SQL with references that reads it. For callers that reject
-   * a plan with a CALL, such as Spark Connect PERSIST.
+   * Fails, under [[withoutExecution]], if `command`, which is about to run, reads the result of
+   * a staged CALL, so that it does not run.
    */
-  private[sql] def rejectingCalls[T](error: => Throwable)(f: => T): T = withoutExecution {
-    val previous = rejection.get()
-    rejection.set(Some(() => error))
-    try f finally rejection.set(previous)
+  private[sql] def checkNoStagedCallRead(command: LogicalPlan): Unit = {
+    if (executionSuppressed && readsStagedCall(command)) {
+      throw new StagedCallReadSignal
+    }
+  }
+
+  // A staged CALL that the command reads is the result of a DataFrame of the CALL, such as a
+  // temporary view of a reference of SQL with references. The command that an EXECUTE IMMEDIATE
+  // runs is not a child, so it is searched too.
+  private def readsStagedCall(plan: LogicalPlan): Boolean = {
+    var found = false
+    plan.foreachWithSubqueries {
+      case CommandResult(_, call: Call, _, _) if !call.execute => found = true
+      case ExecuteImmediateCommand(command) => found ||= readsStagedCall(command)
+      case _ =>
+    }
+    found
+  }
+
+  /**
+   * Run `f` as [[withoutExecution]] does, but fail where a CALL would be staged. So nothing that
+   * would run after the CALL or read its result does: the statements that follow it in a SQL
+   * script, or the command of SQL with references that reads it. The failure is not one that a
+   * SQL script can handle. The caller, such as Spark Connect PERSIST, runs this inside
+   * [[trackingStagedCalls]], which reports the CALL, and rejects the plan with its own error.
+   */
+  private[sql] def rejectingCalls[T](f: => T): T = withoutExecution {
+    withContext(_.copy(rejectsCalls = true))(f)
   }
 
   /**
    * Returns a copy of `call` that does not run, with its origin and tags, and records that a CALL
-   * was staged. Under [[rejectingCalls]], fails instead.
+   * was staged. Under [[rejectingCalls]], fails instead, after recording it.
    */
   private[sql] def stage(call: Call): Call = {
-    staged.set(true)
-    rejection.get().foreach(error => throw error())
+    context.set(context.get().copy(stagedCall = true))
+    if (context.get().rejectsCalls) throw new RejectedCallSignal
     val stagedCall = CurrentOrigin.withOrigin(call.origin)(call.copy(execute = false))
     stagedCall.copyTagsFrom(call)
     stagedCall
@@ -123,13 +186,12 @@ object CallAnalysis {
    * caller can then tell that `f` met a CALL even if `f` failed on the staged CALL or dropped it.
    */
   private[sql] def trackingStagedCalls[T](f: => T): (Try[T], Boolean) = {
-    val previous = staged.get()
-    staged.set(false)
-    try {
+    var stagedCall = false
+    val result = withContext(_.copy(stagedCall = false)) {
       val result = Try(f)
-      (result, staged.get())
-    } finally {
-      staged.set(previous || staged.get())
+      stagedCall = context.get().stagedCall
+      result
     }
+    (result, stagedCall)
   }
 }
