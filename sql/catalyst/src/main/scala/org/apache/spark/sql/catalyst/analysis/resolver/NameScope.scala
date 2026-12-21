@@ -1631,6 +1631,7 @@ class NameScopeStack(
                 parameters.restrictTempVariableResolutionToReferredNames,
               resolvingExecuteImmediate = parameters.resolvingExecuteImmediate,
               referredTempVariableNames = parameters.referredTempVariableNames,
+              referredLocalVariableNames = parameters.referredLocalVariableNames,
               optionalNamePartIndices = parameters.optionalNamePartIndices
             )
           )
@@ -1832,6 +1833,7 @@ class NameScopeStack(
       nameParts = multipartName,
       resolvingView = parameters.restrictTempVariableResolutionToReferredNames,
       referredTempVariableNames = parameters.referredTempVariableNames,
+      referredLocalVariableNames = parameters.referredLocalVariableNames,
       optionalNamePartIndices = parameters.optionalNamePartIndices
     ) match {
       case Some(variable) =>

@@ -29,10 +29,13 @@ import org.apache.spark.sql.catalyst.SQLConfHelper
  *   create a scope and therefore inherit this value.
  * @param referredTempVariableNames The temporary variables captured by the object. [[None]] is
  *   reserved for the root scope, where temporary variable resolution is unrestricted.
+ * @param referredLocalVariableNames The names among `referredTempVariableNames` that referred to
+ *   local variables of a SQL script when the object was created.
  */
 case class NestedObjectScope(
     defaultCollation: Option[String],
-    referredTempVariableNames: Option[Seq[Seq[String]]])
+    referredTempVariableNames: Option[Seq[Seq[String]]],
+    referredLocalVariableNames: Seq[Seq[String]] = Seq.empty)
 
 /**
  * Maintains the stack of state active while nested objects are resolved.
@@ -53,11 +56,13 @@ class NestedObjectRegistry extends SQLConfHelper {
   /** Pushes a new nested-object scope. */
   def pushScope(
       defaultCollation: Option[String],
-      referredTempVariableNames: Seq[Seq[String]]): Unit = {
+      referredTempVariableNames: Seq[Seq[String]],
+      referredLocalVariableNames: Seq[Seq[String]] = Seq.empty): Unit = {
     stack.push(
       NestedObjectScope(
         defaultCollation = defaultCollation,
-        referredTempVariableNames = Some(referredTempVariableNames)
+        referredTempVariableNames = Some(referredTempVariableNames),
+        referredLocalVariableNames = referredLocalVariableNames
       )
     )
   }

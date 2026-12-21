@@ -95,6 +95,9 @@ CREATE [ OR REPLACE ] [ [ GLOBAL ] TEMPORARY ] VIEW [ IF NOT EXISTS ] view_ident
 
   A persistent view cannot reference temporary views, temporary functions, or session variables.
 
+  A temporary view reads the session variables that it references, also in a
+  [SQL script](sql-ref-scripting.html) that declares a local variable of the same name.
+
   For a persistent view, the SQL Path in effect at `CREATE VIEW` time is captured into the view's
   metadata; the body resolves against that frozen path on every reference, not the invoker's
   current path. Use [DESCRIBE EXTENDED](sql-ref-syntax-aux-describe-table.html) to inspect the

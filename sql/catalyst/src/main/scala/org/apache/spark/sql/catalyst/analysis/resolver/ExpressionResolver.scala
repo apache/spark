@@ -1121,6 +1121,7 @@ class ExpressionResolver(
           restrictTempVariableResolutionToReferredNames,
         resolvingExecuteImmediate = false,
         referredTempVariableNames = referredTempVariableNames,
+        referredLocalVariableNames = nestedObjectRegistry.current.referredLocalVariableNames,
         extractValueExtractionKey = extractValueExtractionKey,
         optionalNamePartIndices = OptionalReferences.optionalNamePartIndices(unresolvedAttribute),
         resolvingSortOrder = traversals.current.parentOperator.isInstanceOf[Sort],
