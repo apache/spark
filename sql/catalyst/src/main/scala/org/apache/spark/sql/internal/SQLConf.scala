@@ -995,6 +995,15 @@ object SQLConf {
           s"${ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH} bytes.")
       .createWithDefault(ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH.toLong)
 
+  val OBJECT_TYPE_ENABLED =
+    buildConf("spark.sql.objectType.enabled")
+      .internal()
+      .doc("When true, enables creation of OBJECT values.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val EXTENDED_EXPLAIN_PROVIDERS = buildConf("spark.sql.extendedExplainProviders")
     .doc("A comma-separated list of classes that implement the" +
       " org.apache.spark.sql.ExtendedExplainGenerator trait. If provided, Spark will print" +
@@ -3483,6 +3492,19 @@ object SQLConf {
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
+
+  val DATAFRAME_CACHE_SHOW_PLAN_ONCE_ENABLED =
+    buildConf("spark.sql.dataframeCache.showPlanOnce.enabled")
+      .internal()
+      .doc("When true, a plan string, e.g. of explain or of the plan description in the SQL UI, " +
+        "shows a cached plan read more than once in full only at its first read, and each " +
+        "later read as a single line referring back to it. Otherwise the cached plan is shown " +
+        "in full at every read, which makes the plan string grow exponentially when caches " +
+        "nest and each one reads the previous one more than once.")
+      .version("4.0.7")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
 
   val DROP_TABLE_VIEW_ENABLED =
     buildConf("spark.sql.dropTableOnView.enabled")

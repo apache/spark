@@ -3123,12 +3123,15 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
             format,
             df.where(($"id" < 2 and $"s".contains("foo")) or
               ($"id" > 10 and $"s".contains("bar"))),
-            Array(sources.Or(sources.LessThan("id", 2), sources.GreaterThan("id", 10))))
+            Array(
+              sources.IsNotNull("id"),
+              sources.IsNotNull("s"),
+              sources.Or(sources.LessThan("id", 2), sources.GreaterThan("id", 10))))
           checkPushedFilters(
             format,
             df.where($"s".contains("foo") or
               ($"id" > 10 and $"s".contains("bar"))),
-            Array.empty)
+            Array(sources.IsNotNull("s")))
           checkPushedFilters(
             format,
             df.where($"id" < 2 and not($"id" > 10 and $"s".contains("bar"))),
