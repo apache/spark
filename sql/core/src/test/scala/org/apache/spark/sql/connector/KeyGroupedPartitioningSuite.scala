@@ -3195,6 +3195,34 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-50593: a scan by a transform of an unorderable result reports no partitioning") {
+    // `tag(id, 1)` returns a `VARIANT`, which Spark cannot sort, and a scan sorts its reported
+    // partition keys. The two splits report the distinct keys 1 and 2, so the sort compares them.
+    // `plain_tag(id)` is the same transform with no parameter, which master fails the same way.
+    withFunction(TagFunction, PlainTagFunction) {
+      Seq(
+        Expressions.apply("tag", Expressions.column("id"), Expressions.literal(1)),
+        Expressions.apply("plain_tag", Expressions.column("id"))).foreach { transform =>
+        catalog.clearTables()
+        createTable("tagged", Array(Column.create("id", IntegerType)), Array(transform))
+        sql("INSERT INTO testcat.ns.tagged VALUES (1), (2)")
+        Seq("false", "true").foreach { aqe =>
+          Seq("NO_CODEGEN", "CODEGEN_ONLY").foreach { codegen =>
+            withSQLConf(
+                SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+                SQLConf.CODEGEN_FACTORY_MODE.key -> codegen) {
+              val df = sql("SELECT id, count(*) OVER (PARTITION BY id) FROM testcat.ns.tagged")
+              checkAnswer(df, Seq(Row(1, 1L), Row(2, 1L)))
+              val scans = collect(df.queryExecution.executedPlan) { case s: BatchScanExec => s }
+              assert(scans.nonEmpty && scans.forall(!_.outputPartitioning.isInstanceOf[
+                KeyedPartitioning]), s"$transform, AQE $aqe, $codegen")
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-59688: an identity side and a compatible transform whose reported keys coincide") {
     withFunction(FlipLowBitFunction) {
       // `flip_low_bit` maps 0 to 1 and 1 to 0, so with ids 0 and 1 in both tables the two scans

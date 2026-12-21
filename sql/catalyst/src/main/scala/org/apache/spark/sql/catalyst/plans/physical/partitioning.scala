@@ -1407,7 +1407,10 @@ object KeyedPartitioning {
       case _ => false
     }
 
-    expressions.forall {
+    // The scan sorts the reported partition keys (`groupedKeyRowOrdering`), so each expression's
+    // result has to be orderable, whatever its parameters: a transform may return a type Spark
+    // cannot sort, e.g. `VARIANT`.
+    RowOrdering.isOrderable(expressions) && expressions.forall {
       case t: TransformExpression if isSupportedTransform(t) => true
       case e: Expression if isReference(e) => true
       case _ => false
