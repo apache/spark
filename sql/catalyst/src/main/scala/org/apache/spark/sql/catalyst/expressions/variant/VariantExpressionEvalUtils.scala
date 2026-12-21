@@ -101,10 +101,11 @@ object VariantExpressionEvalUtils {
       functionName: String,
       legacyPathBackslashAsLiteral: Boolean,
       allowRoot: Boolean = false): Array[VariantPathSegment] = {
-    val parsed = VariantPathParser.parse(pathValue, legacyPathBackslashAsLiteral).getOrElse {
+    val parsed = VariantPathParser.parse(
+      pathValue, legacyPathBackslashAsLiteral, allowWildcard = false).getOrElse {
       throw QueryExecutionErrors.invalidVariantPath(pathValue, functionName)
     }
-    if ((!allowRoot && parsed.isEmpty) || parsed.contains(ArrayWildcardExtraction)) {
+    if (!allowRoot && parsed.isEmpty) {
       throw QueryExecutionErrors.invalidVariantPath(pathValue, functionName)
     }
     parsed

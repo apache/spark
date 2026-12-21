@@ -973,28 +973,35 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
-  test("variant manipulation functions reject a path with [*]") {
-    val v = Literal(parseJson("""{"a":[{"b":[1]}]}"""))
-    val value = Literal(1)
-    val pathStr = "$.a[*].b"
-    val row = InternalRow(UTF8String.fromString(pathStr))
-    for (path <- Seq(Literal(pathStr), BoundReference(0, StringType, nullable = true))) {
-      Seq(
-        VariantDelete(Seq(v, path)) -> "variant_delete",
-        VariantPick(Seq(v, path)) -> "variant_pick",
-        VariantInsert(v, path, value, failOnError = true) -> "variant_insert",
-        VariantInsert(v, path, value, failOnError = false) -> "try_variant_insert",
-        VariantSet(v, path, value, Literal(true), failOnError = true) -> "variant_set",
-        VariantSet(v, path, value, Literal(true), failOnError = false) -> "try_variant_set",
-        VariantArrayAppend(v, path, value, failOnError = true) -> "variant_array_append",
-        VariantArrayAppend(v, path, value, failOnError = false) -> "try_variant_array_append"
-      ).foreach { case (expr, name) =>
-        checkErrorInExpression[SparkRuntimeException](
-          ResolveTimeZone.resolveTimeZones(expr),
-          row,
-          "INVALID_VARIANT_PATH",
-          Map("path" -> pathStr, "functionName" -> s"`$name`"))
+  gridTest("variant manipulation functions reject a path with [*]")(Seq(false, true)) { legacy =>
+    withSQLConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key -> legacy.toString) {
+      val v = Literal(parseJson("""{"a":[{"b":[1]}],"[*]":2}"""))
+      val value = Literal(1)
+      val pathStr = "$.a[*].b"
+      val row = InternalRow(UTF8String.fromString(pathStr))
+      for (path <- Seq(Literal(pathStr), BoundReference(0, StringType, nullable = true))) {
+        Seq(
+          VariantDelete(Seq(v, path)) -> "variant_delete",
+          VariantPick(Seq(v, path)) -> "variant_pick",
+          VariantInsert(v, path, value, failOnError = true) -> "variant_insert",
+          VariantInsert(v, path, value, failOnError = false) -> "try_variant_insert",
+          VariantSet(v, path, value, Literal(true), failOnError = true) -> "variant_set",
+          VariantSet(v, path, value, Literal(true), failOnError = false) -> "try_variant_set",
+          VariantArrayAppend(v, path, value, failOnError = true) -> "variant_array_append",
+          VariantArrayAppend(v, path, value, failOnError = false) -> "try_variant_array_append"
+        ).foreach { case (expr, name) =>
+          checkErrorInExpression[SparkRuntimeException](
+            ResolveTimeZone.resolveTimeZones(expr),
+            row,
+            "INVALID_VARIANT_PATH",
+            Map("path" -> pathStr, "functionName" -> s"`$name`"))
+        }
       }
+      // A quoted key named `[*]` is an object key.
+      checkEvaluation(
+        ResolveTimeZone.resolveTimeZones(
+          Cast(VariantDelete(Seq(v, Literal("$['[*]']"))), StringType)),
+        """{"a":[{"b":[1]}]}""")
     }
   }
 

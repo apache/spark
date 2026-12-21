@@ -456,10 +456,12 @@ object VariantPathParser extends RegexParsers {
   private val literalBackslashWildcardParser =
     phrase(root ~> rep(literalBackslashKey | index | wildcard))
 
+  // A path with a `[*]` segment does not parse if `allowWildcard` is false.
   def parse(
       str: String,
-      legacyPathBackslashAsLiteral: Boolean): Option[Array[VariantPathSegment]] = {
-    val hasWildcard = str.contains("[*]")
+      legacyPathBackslashAsLiteral: Boolean,
+      allowWildcard: Boolean = true): Option[Array[VariantPathSegment]] = {
+    val hasWildcard = allowWildcard && str.contains("[*]")
     val parser = if (legacyPathBackslashAsLiteral) {
       if (hasWildcard) literalBackslashWildcardParser else literalBackslashParser
     } else {
@@ -612,8 +614,9 @@ case class VariantGet(
     }
   }
 
-  // Whether `path` is a constant that contains `[*]`. A path that fails to evaluate is reported
-  // when the expression is evaluated.
+  // Whether `path` is a constant whose parsed segments include `[*]`; a quoted key named `[*]`, as
+  // in `$['[*]']`, does not count. Also false for a constant path that fails to evaluate: callers
+  // then treat it as a path without `[*]`, and whichever code evaluates it next raises its error.
   @transient lazy val hasWildcardPath: Boolean = path.foldable && {
     try {
       val p = path.eval()
