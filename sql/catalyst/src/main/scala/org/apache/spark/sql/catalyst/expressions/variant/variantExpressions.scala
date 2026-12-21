@@ -804,7 +804,7 @@ case object VariantGet {
     val variantType = v.getType
     if (variantType == Type.NULL) return null
     if (variantType == Type.UUID) {
-      // There's no UUID type in Spark. We only allow it to be cast to string.
+      // A VARIANT UUID can only be cast to the default STRING type.
       if (dataType == StringType) {
         return UTF8String.fromString(v.getUuid.toString)
       } else {
