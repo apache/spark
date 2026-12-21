@@ -2964,6 +2964,29 @@ class Analyzer(
     }
 
     /**
+     * Analyzes the resolved plan of the subquery expression `e` of `operator` once more, as
+     * `resolveSubQuery` analyzes an unresolved one. A plan that references a CTE of a query
+     * around it is analyzed on its own while that reference is unresolved. The query around it
+     * then resolves the reference in place, and a resolved plan is not analyzed again, so the
+     * rules that skip an unresolved operator, e.g. `HandleNullInputsForUDF`, may not have applied
+     * to the operators above the reference. A rule that evaluates such a plan apart from the
+     * query around it, see `EvalSubqueriesForTimeTravel`, finishes it with this method. The plans
+     * of the subquery expressions in `e.plan` are resolved too, so they are not analyzed.
+     */
+    def analyzeResolvedSubquery(
+        e: SubqueryExpression,
+        operator: LogicalPlan): SubqueryExpression = {
+      // The outer plan of a lateral subquery is a Project over the left child, see `apply`.
+      val outer = operator match {
+        case j: LateralJoin => Project(Nil, j.left)
+        case _ => operator
+      }
+      resolveSubQuery(e, outer) { (plan, outerAttrs) =>
+        e.withNewPlan(plan).withNewOuterAttrs(outerAttrs)
+      }
+    }
+
+    /**
      * Resolves the subquery. Apart of resolving the subquery and outer references (if any)
      * in the subquery plan, the children of subquery expression are updated to record the
      * outer references. This is needed to make sure
