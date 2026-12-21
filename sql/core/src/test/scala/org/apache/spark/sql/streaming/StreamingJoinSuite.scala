@@ -19,7 +19,6 @@ package org.apache.spark.sql.streaming
 
 import java.io.File
 import java.lang.{Integer => JInteger}
-import java.nio.file.Files
 import java.sql.Timestamp
 import java.time.{LocalDateTime, ZoneId}
 import java.util.{Locale, UUID}
@@ -48,7 +47,7 @@ import org.apache.spark.sql.execution.streaming.state._
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BooleanType, IntegerType, LongType, StructType}
-import org.apache.spark.tags.SlowSQLTest
+import org.apache.spark.tags.StreamingSQLTest
 import org.apache.spark.util.Utils
 
 abstract class StreamingJoinSuite
@@ -1576,6 +1575,81 @@ abstract class StreamingInnerJoinBase extends StreamingJoinSuite {
 /** Adds tests that are specific to state format V1-V3 (not compatible with V4). */
 abstract class StreamingInnerJoinSuite extends StreamingInnerJoinBase {
   import testImplicits._
+
+  test("SPARK-62676: an exact decimal equi-join restarts from a rounding join's checkpoint") {
+    // The rounding cast equality of earlier versions and the exact equality have the same
+    // join key, and the exact equality's bound checks apply to the rows stored before the
+    // restart, whether or not b is nullable.
+    Seq(false, true).foreach { notNullRight =>
+      withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+        withTempDir { checkpointDir =>
+          val leftInput = MemoryStream[(Int, String)]
+          val rightInput = MemoryStream[(Int, String)]
+          val left = leftInput.toDF()
+            .select($"_1".as("lid"), $"_2".cast("decimal(38,6)").as("a"))
+          val rightValue = $"_2".cast("decimal(38,3)")
+          val right = rightInput.toDF().select($"_1".as("rid"),
+            (if (notNullRight) coalesce(rightValue, lit(0).cast("decimal(38,3)")) else rightValue)
+              .as("b"))
+          def joined(condition: Column): DataFrame =
+            left.join(right, condition).select($"lid", $"rid")
+
+          testStream(joined(left("a").cast("decimal(38,3)") === right("b")))(
+            StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+            AddData(leftInput, (1, "1.0005")),
+            CheckAnswer(),
+            StopStream)
+          testStream(joined(left("a") === right("b")))(
+            StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+            // The rounding equality would join the stored 1.0005 with 1.001.
+            AddData(rightInput, (2, "1.001")),
+            CheckNewAnswer(),
+            AddData(leftInput, (3, "1.001")),
+            CheckNewAnswer((3, 2)),
+            StopStream)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62676: an exact decimal IN between join sides restarts from a rounding " +
+      "join's checkpoint") {
+    // The exact check of an IN whose value alone is rounded refers to the items of the other
+    // side, so it applies to the rows stored before the restart even for NOT NULL items. A
+    // one-item IN adds no equi-join key, so the state schema does not change.
+    Seq(true, false).foreach { twoItems =>
+      withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+        withTempDir { checkpointDir =>
+          val leftInput = MemoryStream[(Int, Int, String)]
+          val rightInput = MemoryStream[(Int, Int, String, String)]
+          val left = leftInput.toDF()
+            .select($"_1".as("lk"), $"_2".as("lid"), $"_3".cast("decimal(38,6)").as("a"))
+          def notNull(column: Column): Column =
+            coalesce(column.cast("decimal(38,3)"), lit(0).cast("decimal(38,3)"))
+          val right = rightInput.toDF().select($"_1".as("rk"), $"_2".as("rid"),
+            notNull($"_3").as("b"), notNull($"_4").as("c"))
+          val items = if (twoItems) Seq(right("b"), right("c")) else Seq(right("b"))
+          def joined(value: Column): DataFrame =
+            left.join(right, left("lk") === right("rk") && value.isin(items: _*))
+              .select($"lid", $"rid")
+
+          testStream(joined(left("a").cast("decimal(38,3)")))(
+            StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+            AddData(leftInput, (1, 1, "1.0005")),
+            CheckAnswer(),
+            StopStream)
+          testStream(joined(left("a")))(
+            StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+            // The rounding IN would join the stored 1.0005 with 1.001.
+            AddData(rightInput, (1, 2, "1.001", "2")),
+            CheckNewAnswer(),
+            AddData(leftInput, (1, 3, "1.001")),
+            CheckNewAnswer((3, 2)),
+            StopStream)
+        }
+      }
+    }
+  }
 
   testWithAppendAndUpdate("stream stream inner join on windows - with watermark") { outputMode =>
     val input1 = MemoryStream[Int]
@@ -3784,22 +3858,6 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
     (input1, input2, rightInput, joined)
   }
 
-  // Removes a conf set to true from every offset log entry of the checkpoint. The checksum
-  // files are deleted, as they no longer match the edited entries.
-  private def removeConfFromOffsetLog(checkpointDir: File, key: String): Unit = {
-    new File(checkpointDir, "offsets").listFiles().foreach { file =>
-      if (file.getName.endsWith(".crc")) {
-        assert(file.delete())
-      } else {
-        val content = Files.readString(file.toPath)
-        val updated = content.replace(s""""$key":"true",""", "")
-          .replace(s""","$key":"true"""", "")
-        assert(!updated.contains(key))
-        Files.writeString(file.toPath, updated)
-      }
-    }
-  }
-
   private def assertNumJoins(expected: Int): AssertOnQuery = AssertOnQuery { q =>
     val plan = q.lastExecution.executedPlan
     assert(plan.collect { case j: StreamingSymmetricHashJoinExec => j }.size == expected, plan)
@@ -3843,7 +3901,7 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
           StopStream)
 
         // Remove the conf from the offset log, as in a checkpoint written before it existed.
-        removeConfFromOffsetLog(checkpointDir, key)
+        removeConfFromOffsetLog(checkpointDir, key, "true")
 
         // The legacy value applies, so the plan keeps a single join and finds its state.
         testStream(joined)(
@@ -3887,7 +3945,7 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
           StopStream)
 
         // Remove the conf from the offset log, as in a checkpoint written before it existed.
-        removeConfFromOffsetLog(checkpointDir, key)
+        removeConfFromOffsetLog(checkpointDir, key, "true")
 
         // The legacy value applies, so the plan keeps both joins and the second one finds the
         // row of input2 in its state.
@@ -4033,42 +4091,42 @@ abstract class StreamingLeftSemiJoinSuite extends StreamingLeftSemiJoinBase {
 
 // Concrete single-mode suites for parallel CI execution and failure isolation.
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingInnerJoinWithVCFSuite extends StreamingInnerJoinSuite {
   override protected def testMode = Mode.WithVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingInnerJoinWithoutVCFSuite extends StreamingInnerJoinSuite {
   override protected def testMode = Mode.WithoutVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingOuterJoinWithVCFSuite extends StreamingOuterJoinSuite {
   override protected def testMode = Mode.WithVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingOuterJoinWithoutVCFSuite extends StreamingOuterJoinSuite {
   override protected def testMode = Mode.WithoutVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingFullOuterJoinWithVCFSuite extends StreamingFullOuterJoinSuite {
   override protected def testMode = Mode.WithVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingFullOuterJoinWithoutVCFSuite extends StreamingFullOuterJoinSuite {
   override protected def testMode = Mode.WithoutVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingLeftSemiJoinWithVCFSuite extends StreamingLeftSemiJoinSuite {
   override protected def testMode = Mode.WithVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingLeftSemiJoinWithoutVCFSuite extends StreamingLeftSemiJoinSuite {
   override protected def testMode = Mode.WithoutVCF
 }

@@ -21,11 +21,12 @@ import java.time.Duration
 
 import org.apache.spark.sql.catalyst.analysis.{JoinEvictionRules, JoinStateEviction, StreamingJoinHelper}
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSet, Cast, Expression, Literal, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSet, Cast, EvalMode, Expression, Literal, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.execution.LocalTableScanExec
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper
-import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.{JoinConditionSplitPredicates, JoinStateKeyWatermarkPredicate, JoinStateValueWatermarkPredicate}
+import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.{JoinConditionSplitPredicates, JoinStateKeyWatermarkPredicate, JoinStateValueWatermarkPredicate, JoinStateWatermarkPredicate, LeftSide}
+import org.apache.spark.sql.execution.streaming.state.StreamingJoinOperatorProperties
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.CalendarInterval
@@ -45,11 +46,12 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
   val right = new LocalTableScanExec(Seq(rightAttributeC, rightAttributeD), Seq(), None)
 
   private val defaultRules = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
-    inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, wholeInputFallback = false,
-    anySignCutoffs = false)
+    evictByOppositeKey = true, inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
+    wholeInputFallback = false, anySignCutoffs = false, evictWithoutOwnWatermark = true)
   // The rules that a checkpoint of an earlier version restores.
   private val restoredRules =
-    defaultRules.copy(evictByBoundedColumn = false, wholeInputFallback = true)
+    defaultRules.copy(evictByBoundedColumn = false, wholeInputFallback = true,
+      evictByOppositeKey = false)
   private def rules(legacyMode: Boolean): JoinEvictionRules =
     if (legacyMode) JoinEvictionRules.legacy else defaultRules
 
@@ -126,15 +128,19 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
         .left.map(_.asInstanceOf[JoinStateValueWatermarkPredicate])
     assert(predicate(rightTime <= expiry, defaultRules).get.conditionBoundsColumn)
     assert(!predicate(rightTime <= expiry, JoinEvictionRules.legacy).get.conditionBoundsColumn)
-    // The condition bounds only leftDate, so the input is not evicted. A restored checkpoint
-    // keeps the earlier eviction by its event time, with the scan start solved over the whole
-    // input.
+    // The condition bounds only leftDate cast to TIMESTAMP, which evicts the input. Late-input
+    // filtering does not bound the cast, so the scan starts from the beginning. A restored
+    // checkpoint keeps the earlier eviction by its event time, with the scan start solved over
+    // the whole input.
     val castBounded = Cast(leftDate, TimestampType, Some("UTC")) >= rightTime
-    assert(predicate(castBounded, defaultRules).isEmpty)
-    val p = predicate(castBounded, restoredRules).get
-    assert(p.expr.references === AttributeSet(leftTime))
-    assert(!p.conditionBoundsColumn)
-    assert(p.prevStateWatermark === Some(99999L))
+    val p = predicate(castBounded, defaultRules).get
+    assert(p.expr.references === AttributeSet(leftDate))
+    assert(p.conditionBoundsColumn)
+    assert(p.prevStateWatermark === None)
+    val restored = predicate(castBounded, restoredRules).get
+    assert(restored.expr.references === AttributeSet(leftTime))
+    assert(!restored.conditionBoundsColumn)
+    assert(restored.prevStateWatermark === Some(99999L))
   }
 
   test("a checkpoint that restores the earlier eviction evicts by the event time at the cutoff " +
@@ -179,6 +185,22 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
     // too, as earlier versions did.
     assert(stateWatermark(restoredRules) === Some(199999L))
     assert(stateWatermark(JoinEvictionRules.legacy) === Some(199999L))
+  }
+
+  test("a cast that can fail outside TRY mode gives no cutoff") {
+    val watermark = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 0L).build()
+    val leftTime = AttributeReference("leftTime", TimestampType, metadata = watermark)()
+    val leftEnd = AttributeReference("leftEnd", StringType)()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = watermark)()
+    def predicate(mode: EvalMode.Value): Option[JoinStateWatermarkPredicate] =
+      StreamingSymmetricHashJoinHelper.getStateWatermarkPredicates(
+        Seq(leftTime, leftEnd), Seq(rightTime), Nil, Nil,
+        Some(rightTime >= leftTime && rightTime <= Cast(leftEnd, TimestampType, Some("UTC"), mode)),
+        Some(200000L), Some(100000L), defaultRules).left
+    Seq(EvalMode.ANSI, EvalMode.LEGACY).foreach { mode =>
+      assert(predicate(mode) === None, mode)
+    }
+    assert(predicate(EvalMode.TRY).exists(_.expr.references === AttributeSet(leftEnd)))
   }
 
   // A constant-only or negative-sign conjunct gives the event time a cutoff only under the legacy
@@ -325,6 +347,88 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
     }
   }
 
+  test("SPARK-62842: the recorded state orders of state format version 4 read back") {
+    import StreamingSymmetricHashJoinHelper.JoinStateOrder._
+    val orders = Seq(ByKey(1)("lw"), ByEventTime(2)("lt1"), Unordered)
+    orders.foreach { order =>
+      assert(StreamingSymmetricHashJoinHelper.JoinStateOrder.fromJson(order.json) === order)
+    }
+    val properties = StreamingJoinOperatorProperties(
+      useVirtualColumnFamilies = true, Some(ByKey(1)("lw")), Some(ByEventTime(2)("rt")))
+    assert(StreamingJoinOperatorProperties.fromJson(properties.json) === properties)
+    // A record written before the orders were recorded has none.
+    assert(StreamingJoinOperatorProperties.fromJson("""{"useVirtualColumnFamilies":true}""") ===
+      StreamingJoinOperatorProperties(useVirtualColumnFamilies = true))
+    // An order that a later version records is not mistaken for a known one.
+    val later = StreamingJoinOperatorProperties.fromJson(
+      """{"useVirtualColumnFamilies":true,"leftStateOrder":{"by":"column","ordinal":2}}""")
+    assert(later.leftStateOrder.get.isInstanceOf[Unrecognized])
+    assert(!orders.contains(later.leftStateOrder.get))
+  }
+
+  test("SPARK-62842: the state order error has a sub-condition for each checkpoint order") {
+    import StreamingSymmetricHashJoinHelper.JoinStateOrder._
+    val query = ByEventTime(2)("`lt2`")
+    val later = fromJson(org.json4s.jackson.JsonMethods.parse("""{"by":"column","ordinal":2}"""))
+    Seq(
+      ByKey(1)("`lw`") -> ("JOIN_KEY",
+        Map("checkpointOrderBy" -> "`lw`", "checkpointOrderPosition" -> "2")),
+      ByEventTime(1)("`lt1`") -> ("EVENT_TIME",
+        Map("checkpointOrderBy" -> "`lt1`", "checkpointOrderPosition" -> "2")),
+      Unordered -> ("RANDOM_BUCKETS", Map.empty[String, String]),
+      later -> ("UNRECOGNIZED", Map("checkpointRecord" -> """{"by":"column","ordinal":2}"""))
+    ).foreach { case (stored, (subClass, storedParams)) =>
+      val e = changedError(LeftSide, stored, query)
+      checkError(
+        e,
+        condition = s"STREAM_STREAM_JOIN_STATE_ORDER_CHANGED.$subClass",
+        parameters = Map("side" -> "left", "queryOrderKind" -> "EVENT_TIME",
+          "queryOrderBy" -> "`lt2`", "queryOrderPosition" -> "3") ++ storedParams)
+      assert(!e.getMessage.contains("<"), e.getMessage)
+      if (subClass == "UNRECOGNIZED") {
+        assert(e.getMessage.contains("a later version of Spark wrote"), e.getMessage)
+        assert(e.getMessage.contains("Restart the query with the version of Spark that wrote"))
+        assert(!e.getMessage.contains("the watermark or the join keys changed the order"))
+        assert(!e.getMessage.contains("Revert the watermark change"))
+      } else {
+        assert(e.getMessage.contains("the watermark or the join keys changed the order"))
+        assert(e.getMessage.contains("read and evict the stored rows by the wrong timestamps"))
+        assert(e.getMessage.contains("Revert the watermark change or start the query from a new " +
+          "checkpoint"))
+      }
+    }
+  }
+
+  // The recorded orders are persisted in the operator metadata of a checkpoint, so their form is
+  // pinned: a rename of a field in both the writer and the reader would keep the round trips
+  // above green, but a checkpoint that this release wrote would lose its recorded order. The
+  // names are compared explicitly, since equality of the orders ignores them.
+  test("SPARK-62842: the persisted form of the recorded state orders is fixed") {
+    import StreamingSymmetricHashJoinHelper.JoinStateOrder._
+    val fixed = """{"useVirtualColumnFamilies":true,""" +
+      """"leftStateOrder":{"by":"key","keyOrdinal":1,"name":"lw"},""" +
+      """"rightStateOrder":{"by":"eventTime","ordinal":2,"name":"rt"}}"""
+    val properties = StreamingJoinOperatorProperties(
+      useVirtualColumnFamilies = true, Some(ByKey(1)("lw")), Some(ByEventTime(2)("rt")))
+    assert(properties.json == fixed)
+    assert(org.json4s.jackson.JsonMethods.compact(
+      org.json4s.jackson.JsonMethods.render(Unordered.json)) == """{"by":"none"}""")
+    val read = StreamingJoinOperatorProperties.fromJson(fixed)
+    (read.leftStateOrder, read.rightStateOrder) match {
+      case (Some(left @ ByKey(1)), Some(right @ ByEventTime(2))) =>
+        assert(left.name == "lw")
+        assert(right.name == "rt")
+      case other => fail(s"unexpected orders: $other")
+    }
+    val withNone = StreamingJoinOperatorProperties.fromJson(
+      fixed.replace(""""rightStateOrder":{"by":"eventTime","ordinal":2,"name":"rt"}""",
+        """"rightStateOrder":{"by":"none"}"""))
+    (withNone.leftStateOrder, withNone.rightStateOrder) match {
+      case (Some(left @ ByKey(1)), Some(Unordered)) => assert(left.name == "lw")
+      case other => fail(s"unexpected orders: $other")
+    }
+  }
+
   private val watermarked =
     new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 10000L).build()
   private val leftTime = AttributeReference("leftTime", TimestampType, metadata = watermarked)()
@@ -431,5 +535,21 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
       "watermark") {
     assert(stateWatermarks(leftTime, TimestampAddInterval(rightTime, seconds(1)),
       accountsForKeyShift = false) === ((Some(50000L), Some(50000L))))
+  }
+  // The left input of `la = ra AND la + INTERVAL 10 SECONDS = rb`, with watermarks on la and rb,
+  // is evicted by its key at the second position, so its state watermark accounts for that key's
+  // shift. A checkpoint that keeps the shared key evicts it by la and reports the watermark.
+  test("SPARK-61989: the state watermark of a left input evicted by a forward-shifted key") {
+    val watermark = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 0L).build()
+    val la = AttributeReference("la", TimestampType, metadata = watermark)()
+    val ra = AttributeReference("ra", TimestampType)()
+    val rb = AttributeReference("rb", TimestampType, metadata = watermark)()
+    val shifted = TimestampAddInterval(la, Literal(Duration.ofSeconds(10)), Some("UTC"))
+    def stateWatermarks(rules: JoinEvictionRules): (Option[Long], Option[Long]) =
+      StreamingSymmetricHashJoinHelper.getStateWatermark(Seq(la), Seq(ra, rb), Seq(la, shifted),
+        Seq(ra, rb), None, Some(50000L), rules, accountsForKeyShift = true)
+    assert(stateWatermarks(defaultRules) === ((Some(40000L), Some(50000L))))
+    assert(stateWatermarks(defaultRules.copy(evictByOppositeKey = false)) ===
+      ((Some(50000L), Some(50000L))))
   }
 }

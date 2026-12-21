@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
+import org.apache.spark.sql.catalyst.expressions.variant.ParseJson
 import org.apache.spark.sql.catalyst.plans.{Inner, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical.{CreateVariable, DefaultValueExpression, DeleteFromTable, ExternalLookupCacheOptions, ExternalLookupJoin, LocalRelation, LogicalPlan, MergeRows, Project}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
@@ -1055,5 +1056,19 @@ class RewriteWithExpressionSuite extends PlanTest {
       noCache, lookup.output)
     assert(RewriteWithExpression(join) ===
       join.copy(condition = Some(keysEqual && (department >= "A" && department <= "Z"))))
+  }
+
+  test("SPARK-60338: a With in a Variant canonicalization stays in a filtered aggregate") {
+    val relation = LocalRelation($"json".string, $"i".int, $"ok".boolean)
+    val Seq(json, i, ok) = relation.output
+    // The struct is not cheap and the canonicalization reads it once per field, so it is the
+    // definition of a With that is worth memoizing.
+    val struct = namedStruct(Literal("v"), ParseJson(json), Literal("i"), i)
+    val canonical = InsertVariantCanonicalization.canonicalizeVariantsRecursively(struct)
+    assert(canonical.exists(_.isInstanceOf[With]))
+    val plan = relation.groupBy()(collectSet(canonical, Some(ok)).as("col"))
+    // A projection below the aggregate would evaluate the struct for the rows that the filter
+    // excludes too, and fail the query on a row whose JSON is invalid.
+    assert(RewriteWithExpression(plan) === plan)
   }
 }
