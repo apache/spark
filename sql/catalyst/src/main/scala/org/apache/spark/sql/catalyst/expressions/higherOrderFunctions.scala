@@ -796,6 +796,9 @@ case class MapFilter(
           resultValues, valueType, valueArray, j, i, needNullCheck = valueContainsNull)
         val mapClass = classOf[ArrayBasedMapData].getName
 
+        // Two passes so the predicate is evaluated once per entry: the first records each
+        // entry's result in `entryTracker` and counts the kept entries; the second copies the
+        // kept keys and values into result arrays of that size.
         s"""
             |final ArrayData $keyArray = $arg.keyArray();
             |final ArrayData $valueArray = $arg.valueArray();

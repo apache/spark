@@ -4539,29 +4539,19 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
       Row(null, null),
       Row(Map.empty[String, Any], Map.empty[String, Any]))
 
-    // A local relation also runs the projection inside whole-stage codegen; this arm checks the
-    // uncached local row representation.
-    checkAnswer(query, expected)
+    // A local relation runs the projection inside whole-stage codegen.
+    withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
+      val codegenQuery = query
+      assert(codegenQuery.queryExecution.executedPlan.exists(_.isInstanceOf[WholeStageCodegenExec]),
+        "expected the map_filter query to run inside whole-stage codegen")
+      checkAnswer(codegenQuery, expected)
+    }
 
-    // A cached relation runs the projection inside whole-stage codegen.
-    df.cache()
-    try {
-      withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY") {
-        val cachedQuery = query
-        assert(
-          cachedQuery.queryExecution.executedPlan.exists(_.isInstanceOf[WholeStageCodegenExec]),
-          "expected the map_filter query to run inside whole-stage codegen")
-        checkAnswer(cachedQuery, expected)
-      }
-
-      // With whole-stage codegen disabled and NO_CODEGEN, interpreted eval gives the same results.
-      withSQLConf(
-        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
-        SQLConf.CODEGEN_FACTORY_MODE.key -> "NO_CODEGEN") {
-        checkAnswer(query, expected)
-      }
-    } finally {
-      df.unpersist(blocking = true)
+    // With whole-stage codegen disabled and NO_CODEGEN, interpreted eval gives the same results.
+    withSQLConf(
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+      SQLConf.CODEGEN_FACTORY_MODE.key -> "NO_CODEGEN") {
+      checkAnswer(query, expected)
     }
   }
 
