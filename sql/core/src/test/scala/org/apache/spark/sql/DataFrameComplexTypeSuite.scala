@@ -525,6 +525,15 @@ class DataFrameComplexTypeSuite extends SharedSparkSession {
         spark.range(1).selectExpr(s"TRY_CAST($input AS STRUCT<m: MAP<DOUBLE, INT>>)"),
         Row(Row(null)))
     }
+    // A nullable field around the NOT NULL one takes the NULL instead.
+    withEachCodegenMode {
+      withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+        val df = spark.range(1).selectExpr(s"TRY_CAST(named_struct('s', $input) " +
+          "AS STRUCT<s: STRUCT<m: MAP<DOUBLE, INT> NOT NULL>>) AS c")
+        assert(!df.schema.head.nullable)
+        checkAnswer(df, Row(Row(null)))
+      }
+    }
   }
 
   test("TRY_CAST of a NOT NULL struct holding a nullable map whose key cast merges keys") {

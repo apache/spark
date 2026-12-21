@@ -222,35 +222,49 @@ object Cast extends QueryErrorsBase {
   // If the target data type is a complex type which can't have Null values, we should guarantee
   // that the casting between the element types won't produce Null results.
   def canTryCast(from: DataType, to: DataType): Boolean =
-    !tryCastNullsNotNullSlot(from, to) && canTryCastInternal(from, to)
+    !tryCastPutsFileInNotNullSlot(from, to) && !tryCastMapFailureReachesResult(from, to) &&
+      canTryCastInternal(from, to)
 
-  // Whether a TRY_CAST holds one of the two casts below in an array element, map value or struct
-  // field that is not nullable, at any depth, where `forceNullable` does not say that the cast can
-  // return NULL, as the other modes fail instead; `canTryCast` rejects such a cast. Both fail with
-  // an error, which under TRY is caught only where the slot it fills can hold NULL, and otherwise
-  // reaches the nearest enclosing value that can, or the result, as the comment above `cast`
-  // says. This does not cover other nested casts that `forceNullable` does not flag and that TRY
-  // turns into NULL, such as BIGINT to INT on overflow, which LEGACY wraps, or an INTERVAL SECOND
-  // to INT overflow, which fails in every other mode. The two casts:
-  // - a struct cast to a FILE, which fails on a struct without a uri. A map key cannot be a FILE
-  //   in any mode, see `castsToFile`.
-  // - a map cast that can fail on a duplicate map key, see `mayFailOnDuplicateMapKey`. A map key
-  //   cannot hold a map.
-  private def tryCastNullsNotNullSlot(from: DataType, to: DataType): Boolean = {
-    def slotMayBeNull(from: DataType, to: DataType): Boolean =
-      (from.isInstanceOf[StructType] && to.isInstanceOf[FileType]) ||
-        mayFailOnDuplicateMapKey(from, to)
+  // Under TRY, a struct without a uri casts to a NULL FILE, so a FILE cast from a struct cannot
+  // fill a slot that is not nullable, at any depth. `forceNullable` does not say so, as the other
+  // modes fail on such a struct instead of returning NULL. A map key cannot be a FILE in any
+  // mode, see `castsToFile`.
+  private def tryCastPutsFileInNotNullSlot(from: DataType, to: DataType): Boolean = {
+    def structToFile(from: DataType, to: DataType): Boolean =
+      from.isInstanceOf[StructType] && to.isInstanceOf[FileType]
     (from, to) match {
       case (ArrayType(fromType, _), ArrayType(toType, toNull)) =>
-        (!toNull && slotMayBeNull(fromType, toType)) ||
-          tryCastNullsNotNullSlot(fromType, toType)
+        (!toNull && structToFile(fromType, toType)) ||
+          tryCastPutsFileInNotNullSlot(fromType, toType)
       case (MapType(_, fromValue, _), MapType(_, toValue, toNull)) =>
-        (!toNull && slotMayBeNull(fromValue, toValue)) ||
-          tryCastNullsNotNullSlot(fromValue, toValue)
+        (!toNull && structToFile(fromValue, toValue)) ||
+          tryCastPutsFileInNotNullSlot(fromValue, toValue)
       case (StructType(fromFields), StructType(toFields)) if fromFields.length == toFields.length =>
         fromFields.zip(toFields).exists { case (fromField, toField) =>
-          (!toField.nullable && slotMayBeNull(fromField.dataType, toField.dataType)) ||
-            tryCastNullsNotNullSlot(fromField.dataType, toField.dataType)
+          (!toField.nullable && structToFile(fromField.dataType, toField.dataType)) ||
+            tryCastPutsFileInNotNullSlot(fromField.dataType, toField.dataType)
+        }
+      case _ => false
+    }
+  }
+
+  // Whether a TRY_CAST holds, in an array element, map value or struct field, a map cast that can
+  // fail on a duplicate map key (see `mayFailOnDuplicateMapKey`) with every slot from it up to the
+  // result declared NOT NULL. Under TRY, the failure is caught only where the slot it fills can
+  // hold NULL, and otherwise reaches the nearest enclosing value that can, as the comment above
+  // `cast` says. So only such a chain makes the result NULL while `nullable`, which looks at the
+  // outermost map only, says it is not; `canTryCast` rejects it. A map key cannot hold a map.
+  private def tryCastMapFailureReachesResult(from: DataType, to: DataType): Boolean = {
+    def failureReachesSlot(from: DataType, to: DataType): Boolean =
+      mayFailOnDuplicateMapKey(from, to) || tryCastMapFailureReachesResult(from, to)
+    (from, to) match {
+      case (ArrayType(fromType, _), ArrayType(toType, false)) =>
+        failureReachesSlot(fromType, toType)
+      case (MapType(_, fromValue, _), MapType(_, toValue, false)) =>
+        failureReachesSlot(fromValue, toValue)
+      case (StructType(fromFields), StructType(toFields)) if fromFields.length == toFields.length =>
+        fromFields.zip(toFields).exists { case (fromField, toField) =>
+          !toField.nullable && failureReachesSlot(fromField.dataType, toField.dataType)
         }
       case _ => false
     }
@@ -934,11 +948,11 @@ object Cast extends QueryErrorsBase {
    * Returns whether a cast of `from` to `to` is itself a map cast that can fail on a duplicate map
    * key, as its keys need deduplication, see `mapKeyCastNeedsDeduplication`. TRY_CAST returns NULL
    * for such a failure, also when the cast is otherwise an up-cast, e.g. MAP<BIGINT, INT> to
-   * MAP<DOUBLE, INT>. A nested map that fails becomes NULL in its own array element, map value or
-   * struct field, as `canTryCast` rejects such a map cast in one that is not nullable, so this
-   * does not look inside `from`. This does not read the configs that make the cast keep duplicate
-   * keys or the last entry, as they are read when the cast runs, after nullability is fixed at
-   * analysis.
+   * MAP<DOUBLE, INT>. A nested map that fails makes NULL the nearest enclosing array element, map
+   * value or struct field that can hold NULL, as `canTryCast` rejects such a map cast when no slot
+   * up to the result can, so this does not look inside `from`. This does not read the configs
+   * that make the cast keep duplicate keys or the last entry, as they are read when the cast runs,
+   * after nullability is fixed at analysis.
    */
   private[sql] def mayFailOnDuplicateMapKey(from: DataType, to: DataType): Boolean =
     (from, to) match {
