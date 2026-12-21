@@ -32,7 +32,7 @@ import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.{Identifier, TableChange, TableSummary}
 import org.apache.spark.sql.connector.write.LogicalWriteInfoImpl
 import org.apache.spark.sql.errors.DataTypeErrors.{toSQLConf, toSQLStmt}
-import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
+import org.apache.spark.sql.execution.columnar.{InMemoryRelation, InMemoryTableScanExec}
 import org.apache.spark.sql.execution.datasources.jdbc.JDBCOptions
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation}
 import org.apache.spark.sql.internal.SQLConf
@@ -1057,6 +1057,25 @@ class JDBCTableCatalogSuite extends SharedSparkSession {
             assert(outcome(joined) === outcome("SELECT tc FROM spark_catalog.default.v"),
               s"planChangeValidation=$validation")
           }
+        }
+        // A CACHE TABLE entry made under the legacy flag serves the direct read and pins its
+        // table, whose column c is plain STRING, also in a session with the flag off.
+        withSQLConf(typing(standardSemantics = false, legacy = true): _*) {
+          sql(s"CACHE TABLE $table")
+        }
+        try {
+          for (legacy <- Seq(true, false); validation <- Seq(true, false)) {
+            val clue = s"cached under the legacy flag, legacy=$legacy, " +
+              s"planChangeValidation=$validation"
+            withSQLConf((typing(standardSemantics = false, legacy = legacy) :+
+                (SQLConf.PLAN_CHANGE_VALIDATION.key -> validation.toString)): _*) {
+              assert(sql(s"SELECT c FROM $table").queryExecution.withCachedData.exists(
+                _.isInstanceOf[InMemoryRelation]), clue)
+              assert(outcome(joined) === outcome("SELECT tc FROM spark_catalog.default.v"), clue)
+            }
+          }
+        } finally {
+          sql(s"UNCACHE TABLE IF EXISTS $table")
         }
       }
     }

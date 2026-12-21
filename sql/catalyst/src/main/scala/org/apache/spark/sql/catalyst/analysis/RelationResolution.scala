@@ -70,7 +70,7 @@ class RelationResolution(
   private def relationCache = AnalysisContext.get.relationCache
   private def tableCache = AnalysisContext.get.tableCache
   private def tableTypingCache = AnalysisContext.get.tableTypingCache
-  private def legacyStringTypedTables = AnalysisContext.get.legacyStringTypedTables
+  private def plainStringPins = AnalysisContext.get.plainStringPins
   private def v2ViewCache = AnalysisContext.get.v2ViewCache
   private def changelogCache = AnalysisContext.get.changelogCache
 
@@ -563,8 +563,7 @@ class RelationResolution(
               typedRelation.copyTagsFrom(cached)
               val nameParts = ident.toQualifiedNameParts(catalog)
               val aliasedRelation = SubqueryAlias(nameParts, typedRelation)
-              tableCache.update(tableKey, cached.table)
-              recordTableTyping(tableKey, t)
+              pinCachedTable(tableKey, cached.table, t)
               relationCache.update(relationKey, aliasedRelation)
               adaptCachedRelation(aliasedRelation, planId)
             }
@@ -866,8 +865,7 @@ class RelationResolution(
             }
             sharedCacheMatch match {
               case Some(cached) =>
-                tableCache.update(tableKey, cached.table)
-                recordTableTyping(tableKey, table)
+                pinCachedTable(tableKey, cached.table, table)
                 adaptCachedRelation(cached, ref)
               case None =>
                 pinTable(tableKey, table)
@@ -951,10 +949,23 @@ class RelationResolution(
     tableCache.update(tableKey, table)
     recordTableTyping(tableKey, table)
     if (conf.charVarcharAsString && !conf.charVarcharFirstClassTypes) {
-      legacyStringTypedTables += tableKey
+      plainStringPins += tableKey
     } else {
-      legacyStringTypedTables -= tableKey
+      plainStringPins -= tableKey
     }
+  }
+
+  /**
+   * Pins `cachedTable`, the table of a CACHE TABLE entry, for the references of this query, with
+   * `loaded`, a load under the configs of the current reference, as its load under the current
+   * CHAR/VARCHAR typing. The entry may have been made while spark.sql.legacy.charVarcharAsString
+   * typed CHAR/VARCHAR as STRING, which its columns cannot show, so the pin records that it may
+   * have been.
+   */
+  private def pinCachedTable(tableKey: TableCacheKey, cachedTable: Table, loaded: Table): Unit = {
+    tableCache.update(tableKey, cachedTable)
+    recordTableTyping(tableKey, loaded)
+    plainStringPins += tableKey
   }
 
   /** Records `table` as a load of the pinned table under the current CHAR/VARCHAR typing. */
@@ -1000,8 +1011,8 @@ class RelationResolution(
    * column with CHAR/VARCHAR metadata of a table pinned under STRING typing may be either a
    * CHAR/VARCHAR column typed by the session or a column that the catalog schema stores so, which
    * only a load under that typing tells apart, and a table pinned while
-   * spark.sql.legacy.charVarcharAsString was on may report a CHAR/VARCHAR column as plain STRING,
-   * so it is loaded again too.
+   * spark.sql.legacy.charVarcharAsString was on, or from a CACHE TABLE entry that may have been
+   * made so, may report a CHAR/VARCHAR column as plain STRING, so it is loaded again too.
    */
   private def typedPinnedTable(
       catalog: CatalogPlugin,
@@ -1020,7 +1031,7 @@ class RelationResolution(
           // A DSv2 relation types CHAR/VARCHAR columns as STRING under STRING typing.
           case other => other
         }
-      } else if (legacyStringTypedTables.contains(tableKey) || table.columns.asSchema.exists { f =>
+      } else if (plainStringPins.contains(tableKey) || table.columns.asSchema.exists { f =>
           CharVarcharUtils.getRawTypeString(f.metadata).isDefined &&
             !CharVarcharUtils.hasCharVarchar(f.dataType)
         }) {
