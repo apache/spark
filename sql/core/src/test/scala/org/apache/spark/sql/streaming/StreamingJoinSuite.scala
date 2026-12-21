@@ -37,6 +37,7 @@ import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression
 import org.apache.spark.sql.catalyst.plans.{LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
+import org.apache.spark.sql.catalyst.util.stringToFile
 import org.apache.spark.sql.execution.datasources.v2.state.StateSourceOptions
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.streaming.checkpointing.{CheckpointFileManager, OffsetMap, OffsetSeq, OffsetSeqLog}
@@ -4038,6 +4039,42 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
           MultiAddData(leftInput, (1, 5), (2, 10))(rightInput, (2, 10)),
           CheckNewAnswer((1, 5L, 2L)),
           assertJoinAboveAggregate(above = false))
+      }
+    }
+  }
+
+  test("SPARK-63142: left semi join over an aggregation with right micro-batches of any size") {
+    withTempDir { rightDir =>
+      val leftRows = Seq((1, 10), (2, 20), (3, 30))
+      // One file per micro-batch: small, large, then small again.
+      val rightFiles = Seq(Seq((1, 10)), (2 to 301).map(i => (i, i * 10)), Seq((302, 3020)))
+      def writeRightFile(i: Int): Unit = stringToFile(new File(rightDir, s"$i.json"),
+        rightFiles(i).map { case (k, t) => s"""{"rk":$k,"rs":$t}""" }.mkString("\n"))
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = spark.readStream.schema("rk INT, rs INT").json(rightDir.getCanonicalPath)
+      val joined = leftSemiJoinOverAggregate(leftInput.toDF(), rightInput)
+      val batchAnswer =
+        leftSemiJoinOverAggregate(leftRows.toDF(), rightFiles.flatten.toDF()).collect()
+      // The file and the left row of a micro-batch are added together, so that they land in it.
+      def microBatch(i: Int): StreamAction = StreamProgressLockedActions(Seq(
+        Execute { _ => writeRightFile(i) },
+        AddData(leftInput, leftRows(i))))
+      // The file source reports the size of its files, so a small micro-batch of the right input
+      // can be broadcast, and a large one cannot.
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "1000") {
+        testStream(joined)(
+          microBatch(0),
+          CheckNewAnswer(),
+          assertJoinAboveAggregate(above = true),
+          microBatch(1),
+          CheckNewAnswer((1, 10L, 1L)),
+          assertJoinAboveAggregate(above = true),
+          microBatch(2),
+          CheckNewAnswer((2, 20L, 1L)),
+          assertJoinAboveAggregate(above = true),
+          // The watermark has not passed the last group yet, so it is still in the state.
+          CheckAnswer(batchAnswer.filter(_.getInt(0) != 3).toSeq: _*))
       }
     }
   }
