@@ -8074,7 +8074,7 @@
   },
   "PROCEDURE_CREATION_PARAMETER_OUT_INOUT_WITH_DEFAULT" : {
     "message" : [
-      "The parameter <parameterName> is defined with parameter mode <parameterMode>. OUT and INOUT parameters cannot be omitted when invoking a routine and therefore do not support a DEFAULT expression. To proceed, remove the DEFAULT clause or change the parameter mode to IN."
+      "The parameter <parameterName> is defined with parameter mode <parameterMode>.  OUT and INOUT parameter cannot be omitted when invoking a routine and therefore do not support a DEFAULT expression. To proceed, remove the DEFAULT clause or change the parameter mode to IN."
     ],
     "sqlState" : "42601"
   },

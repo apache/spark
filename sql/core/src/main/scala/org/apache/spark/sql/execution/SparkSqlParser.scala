@@ -1112,14 +1112,12 @@ class SparkSqlAstBuilder extends AstBuilder {
 
   override def visitProcedureParam(ctx: ProcedureParamContext): StructField = withOrigin(ctx) {
     val name = getIdentifierText(ctx.paramName)
-    val modeCtx = Option(ctx.procedureParamMode())
-    // The keyword is stored as written; normalize it so that every reader sees IN, OUT or INOUT.
-    val mode = modeCtx.map(_.getText.toUpperCase(Locale.ROOT))
-    if (modeCtx.exists(m => m.OUT() != null || m.INOUT() != null) &&
+    val mode = Option(ctx.procedureParamMode())
+    if (mode.exists(m => m.OUT() != null || m.INOUT() != null) &&
         ctx.defaultExpression() != null) {
       throw new ParseException(
         errorClass = "PROCEDURE_CREATION_PARAMETER_OUT_INOUT_WITH_DEFAULT",
-        messageParameters = Map("parameterName" -> name, "parameterMode" -> mode.get),
+        messageParameters = Map("parameterName" -> name, "parameterMode" -> mode.get.getText),
         ctx)
     }
     val default = Option(ctx.defaultExpression()).map(visitDefaultExpression)
@@ -1133,14 +1131,15 @@ class SparkSqlAstBuilder extends AstBuilder {
         ctx)
     }
     val metadata = new MetadataBuilder
+    Option(ctx.commentSpec()).map(visitCommentSpec).foreach {
+      metadata.putString(StoredProcedureArg.COMMENT, _)
+    }
     default.map(_.originalSQL).foreach {
       metadata.putString(StoredProcedureArg.DEFAULT, _)
     }
-    mode.foreach(metadata.putString(StoredProcedureArg.MODE, _))
+    mode.map(_.getText).foreach(metadata.putString(StoredProcedureArg.MODE, _))
     blockBang(ctx.errorCapturingNot())
-    val field =
-      StructField(name, typedVisit[DataType](ctx.dataType()), ctx.NULL() == null, metadata.build())
-    Option(ctx.commentSpec()).map(visitCommentSpec).map(field.withComment).getOrElse(field)
+    StructField(name, typedVisit[DataType](ctx.dataType()), ctx.NULL() == null, metadata.build())
   }
 
   /** Create a logical plan for a SQL stored procedure. */

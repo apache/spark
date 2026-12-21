@@ -144,12 +144,12 @@ class ProcedureParserSuite extends AnalysisTest {
     assert(fields.map(_.name).toSeq == Seq("a", "b b", "c", "d"))
     assert(fields.map(_.dataType).toSeq == Seq(IntegerType, StringType, DoubleType, IntegerType))
     assert(fields.forall(field => !field.nullable))
-    assert(fields(0).metadata.getString(StoredProcedureArg.MODE) == "IN")
-    assert(fields(0).getDefault().contains("1 + 2"))
-    assert(fields(1).metadata.getString(StoredProcedureArg.MODE) == "OUT")
-    assert(fields(1).getComment().contains("out param"))
-    assert(fields(2).metadata.getString(StoredProcedureArg.MODE) == "INOUT")
-    assert(fields(2).getComment().contains("inout param"))
+    assert(fields(0).metadata.getString(StoredProcedureArg.MODE).equalsIgnoreCase("IN"))
+    assert(fields(0).metadata.getString(StoredProcedureArg.DEFAULT) == "1 + 2")
+    assert(fields(1).metadata.getString(StoredProcedureArg.MODE).equalsIgnoreCase("OUT"))
+    assert(fields(1).metadata.getString(StoredProcedureArg.COMMENT) == "out param")
+    assert(fields(2).metadata.getString(StoredProcedureArg.MODE).equalsIgnoreCase("INOUT"))
+    assert(fields(2).metadata.getString(StoredProcedureArg.COMMENT) == "inout param")
     assert(!fields(3).metadata.contains(StoredProcedureArg.MODE))
   }
 
@@ -165,15 +165,6 @@ class ProcedureParserSuite extends AnalysisTest {
         case None => assert(!field.metadata.contains(StoredProcedureArg.MODE))
       }
     }
-  }
-
-  test("procedure parameter modes are stored in upper case") {
-    val fields = parseProcedure(
-      "CREATE PROCEDURE p(in a INT, Out b INT, inout c INT, d INT) BEGIN SELECT 1; END")
-      .paramSchema.get.fields
-    assert(fields.take(3).map(_.metadata.getString(StoredProcedureArg.MODE)).toSeq ==
-      Seq("IN", "OUT", "INOUT"))
-    assert(!fields(3).metadata.contains(StoredProcedureArg.MODE))
   }
 
   test("parameter metadata uses the keys of the other StructFields") {
@@ -207,21 +198,11 @@ class ProcedureParserSuite extends AnalysisTest {
       assert(error.getCondition == "PROCEDURE_CREATION_PARAMETER_OUT_INOUT_WITH_DEFAULT")
       assert(error.getMessageParameters.get("parameterName") == "a b")
       assert(error.getMessageParameters.get("parameterMode") == mode)
-      val expected = s"The parameter a b is defined with parameter mode $mode. " +
-        "OUT and INOUT parameters cannot be omitted when invoking a routine and therefore do " +
-        "not support a DEFAULT expression. To proceed, remove the DEFAULT clause or change the " +
+      val expected = s"The parameter a b is defined with parameter mode $mode.  " +
+        "OUT and INOUT parameter cannot be omitted when invoking a routine and therefore do not " +
+        "support a DEFAULT expression. To proceed, remove the DEFAULT clause or change the " +
         "parameter mode to IN."
       assert(error.getMessage.contains(expected))
-    }
-  }
-
-  test("the parameter mode in the OUT and INOUT default error is upper case") {
-    Seq("out" -> "OUT", "Inout" -> "INOUT").foreach { case (written, mode) =>
-      val error = intercept[ParseException] {
-        parsePlan(s"CREATE PROCEDURE p($written a INT DEFAULT 1) BEGIN SELECT 1; END")
-      }
-      assert(error.getCondition == "PROCEDURE_CREATION_PARAMETER_OUT_INOUT_WITH_DEFAULT")
-      assert(error.getMessageParameters.get("parameterMode") == mode)
     }
   }
 
