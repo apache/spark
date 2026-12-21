@@ -269,7 +269,8 @@ class ProcedureParserSuite extends AnalysisTest {
     }
     assert(definer.getCondition == "INVALID_STATEMENT_OR_CLAUSE")
     assert(definer.getSqlState == "42601")
-    assert(definer.getMessage.contains("CREATE PROCEDURE ... SQL SECURITY DEFINER"))
+    assert(definer.getMessage.contains(
+      "CREATE PROCEDURE ... LANGUAGE SQL ... SQL SECURITY DEFINER"))
   }
 
   test("DEFAULT COLLATION characteristic") {

@@ -1239,7 +1239,7 @@ class SparkSqlAstBuilder extends AstBuilder {
     }
     ctx.rightsClause().asScala.headOption.foreach { c =>
       if (c.DEFINER() != null) {
-        invalidStatement("CREATE PROCEDURE ... SQL SECURITY DEFINER", c)
+        invalidStatement("CREATE PROCEDURE ... LANGUAGE SQL ... SQL SECURITY DEFINER", c)
       }
     }
     val deterministic = ctx.deterministic().asScala.headOption.map { c =>
