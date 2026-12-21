@@ -75,9 +75,14 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 
 - Since Spark 4.5, a `TRY_CAST` of a map whose key cast Spark does not know to keep distinct keys
   distinct, and whose keys can be compared, is nullable, as the cast returns `NULL` when two keys
-  become equal, for example from `MAP<BIGINT, INT>` to `MAP<DOUBLE, INT>`. A query can fail to
-  restart if its checkpoint records a previously non-nullable result of such a `TRY_CAST` in its
-  state, as can happen with checkpoints created before Spark 4.3. The query can report
+  become equal, for example from `MAP<BIGINT, INT>` to `MAP<DOUBLE, INT>`. So is a `TRY_CAST`
+  that holds such a map cast in an array element, map value or struct field declared `NOT NULL`
+  when every array element, map value and struct field around it up to the result is declared
+  `NOT NULL` too, for example from `STRUCT<m: MAP<BIGINT, INT> NOT NULL>` to
+  `STRUCT<m: MAP<DOUBLE, INT> NOT NULL>`, as the whole result then becomes `NULL` when the map
+  cast fails. A query can fail to restart if its checkpoint records a previously non-nullable
+  result of such a `TRY_CAST` in its state, as can happen with checkpoints created before
+  Spark 4.3. The query can report
   `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE` for a state key, such as a grouping key, or
   `STATE_STORE_VALUE_SCHEMA_NOT_COMPATIBLE` for a state value, such as an input column retained
   by a stream-stream join. `spark.sql.legacy.castMapAllowDuplicateKeys` does not restore the

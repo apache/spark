@@ -405,9 +405,10 @@ class DataFrameComplexTypeSuite extends SharedSparkSession {
   }
 
   // Map casts whose key cast turns two keys of the map into one, with the LAST_WIN result, and
-  // whether only an ANSI cast resolves: without ANSI, a map cast does not resolve when its key
-  // cast can return NULL for some input (e.g. 'a' or NaN to INT). The `id`
-  // terms keep the input from being constant-folded; the last cast is constant-folded.
+  // whether only an ANSI cast resolves: without ANSI, a map cast resolves only when
+  // `Cast.forceNullable` does not flag its key cast, and it flags STRING to INT, as 'a' becomes
+  // NULL, and every fractional to integral cast, such as DOUBLE to INT. The `id` terms keep the
+  // input from being constant-folded; the last cast is constant-folded.
   private val lossyMapKeyCasts = Seq(
     ("CAST(map(1.2D + id, 1, 1.7D, 2) AS MAP<INT, INT>)", Map(1 -> 2), true),
     ("CAST(map(timestamp_seconds(1704096000 + id), 1.5D, timestamp_seconds(1704139200), 2.5D) " +

@@ -310,6 +310,10 @@ class VariantInRelation(forDataSourceV2: Boolean = false) {
   // deferral covers only an invalid cast, so in the scan the error would also fail rows that the
   // query does not cast. The same check is applied in `collectRequestedFields` and `rewriteExpr`,
   // as the rewrite looks up the field that collection requested.
+  // TODO: An extraction into a map that deduplicates its keys is not offered to any DSv2 scan
+  // builder, including Spark's own Parquet scan builder, whose readers apply
+  // `spark.sql.mapKeyDedupPolicy` themselves, until a follow-up carries the dedup decision to
+  // scan builders as a documented `VariantExtraction` metadata key.
   private def isPushableTarget(dataType: DataType, failOnError: Boolean): Boolean =
     !dataType.existsRecursively(_.isInstanceOf[FileType]) &&
       !((forDataSourceV2 || (failOnError && deferCastErrorEnabled)) &&

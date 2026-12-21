@@ -601,8 +601,9 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     } else {
       Nil
     }) ++ (if (evalMode == EvalMode.ANSI) {
-      // Without ANSI, a map cast does not resolve when its key cast can return NULL for some
-      // input, as these can (e.g. 'a' or NaN to INT).
+      // Without ANSI, a map cast resolves only when `Cast.forceNullable` does not flag its key
+      // cast, and it flags STRING to INT, as 'a' becomes NULL, and every fractional to integral
+      // cast, such as DOUBLE to INT.
       Seq(
         (Literal.create(Map(1.2D -> 1, 1.7D -> 2), MapType(DoubleType, IntegerType)),
           MapType(IntegerType, IntegerType), "1", Map(1 -> 2)),
