@@ -369,10 +369,12 @@ case class ReplicateRows(children: Seq[Expression]) extends Generator with Codeg
  *
  * It raises two errors, both with the GAP FILL clause as their query context. It raises
  * GAP_FILL_TOO_MANY_ROWS when one input row would add more than [[GapFillBins.MAX_ADDED_ROWS]]
- * rows, before any added row is made. It raises DATETIME_OVERFLOW when the number or the start of
- * the bin of a time does not fit in a long, or when a bin start that it outputs is outside the
- * years 1 to 9999. With TIMESTAMP or TIMESTAMP_NTZ bins of a day or more, the search for the bin
- * of a time also computes the start of the next bin, so that start must fit in a long too.
+ * rows, before any added row is made. It raises DATETIME_OVERFLOW when the bin of a time cannot be
+ * computed in a long, as in TIME_BUCKET: when the time is further from ALIGN TO than a long can
+ * hold, or when the bin number times the width or the bin start does not fit in a long. It also
+ * raises it when a bin start that it outputs is outside the years 1 to 9999. With TIMESTAMP or
+ * TIMESTAMP_NTZ bins of a day or more, the search for the bin of a time also computes the start
+ * of the next bin, so that start must fit in a long too.
  * On an exact grid of such bins, that start is ALIGN TO plus the next bin number times the width.
  * Otherwise a next bin start too large for a long only ends the added rows, and so does a next
  * bin number too large for a long on a grid whose bins are not exact time apart. On an exact grid
@@ -631,8 +633,10 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
       if (generator.outputBinStart) row.setNullAt(binStartIndex)
     } else {
       row.update(TIME_FIELD, timeValue(time))
-      // The bin of every time is computed, so a time whose bin does not fit in a long raises
-      // DATETIME_OVERFLOW, also when no bin start is output. TIME_BUCKET fails on such a time too.
+      // The bin of every time is computed, so a time whose bin cannot be computed in a long, such
+      // as one further from ALIGN TO than a long can hold or one whose bin number times the width
+      // does not fit, raises DATETIME_OVERFLOW, also when no bin start is output. TIME_BUCKET
+      // fails on such a time too.
       val timeBin = bins.binAndNextOf(time)
       if (generator.outputBinStart) {
         row.update(binStartIndex, timeValue(bins.checkBinStartYear(timeBin._2)))

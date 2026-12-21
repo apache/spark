@@ -3985,12 +3985,13 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       summary = getSummary(context))
   }
 
-  def gapFillTooManyRowsError(numRows: Long, context: QueryContext): SparkRuntimeException = {
+  def gapFillTooManyRowsError(
+      numRows: Long,
+      limit: Long,
+      context: QueryContext): SparkRuntimeException = {
     new SparkRuntimeException(
       errorClass = "GAP_FILL_TOO_MANY_ROWS",
-      messageParameters = Map(
-        "numRows" -> numRows.toString,
-        "limit" -> ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH.toString),
+      messageParameters = Map("numRows" -> numRows.toString, "limit" -> limit.toString),
       context = getQueryContext(context),
       summary = getSummary(context))
   }

@@ -159,7 +159,7 @@ class GapFillBins(
     }
     val after = numBins(afterBins)
     if (leading + after > MAX_ADDED_ROWS) {
-      throw QueryExecutionErrors.gapFillTooManyRowsError(leading + after, context)
+      throw QueryExecutionErrors.gapFillTooManyRowsError(leading + after, MAX_ADDED_ROWS, context)
     }
     (leadingBins, afterBins)
   }
