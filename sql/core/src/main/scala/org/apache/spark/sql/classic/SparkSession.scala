@@ -454,12 +454,20 @@ class SparkSession private(
       catalystRows: RDD[InternalRow],
       schema: StructType,
       isStreaming: Boolean = false): DataFrame = {
+    internalCreateDataFrame(catalystRows, schema, isStreaming, None)
+  }
+
+  private def internalCreateDataFrame(
+      catalystRows: RDD[InternalRow],
+      schema: StructType,
+      isStreaming: Boolean,
+      originStats: Option[Statistics]): DataFrame = {
     // TODO: use MutableProjection when rowRDD is another DataFrame and the applied
     // schema differs from the existing schema on any field data type.
     val logicalPlan = LogicalRDD(
       toAttributes(schema),
       catalystRows,
-      isStreaming = isStreaming)(self)
+      isStreaming = isStreaming)(self, originStats = originStats)
     Dataset.ofRows(self, logicalPlan)
   }
 
@@ -925,7 +933,8 @@ class SparkSession private(
       }
     }
     val stats = sizeInBytes.map(bytes => Statistics(bytes, rowCount = Some(rowCount)))
-    applySchemaToPythonRDD(rdd, schema, stats)
+    internalCreateDataFrame(
+      pythonRDDToInternalRows(rdd, schema), schema, isStreaming = false, originStats = stats)
   }
 
   /**
@@ -936,21 +945,18 @@ class SparkSession private(
   private[sql] def applySchemaToPythonRDD(
       rdd: RDD[Array[Any]],
       schema: StructType): DataFrame = {
-    applySchemaToPythonRDD(rdd, schema, None)
+    internalCreateDataFrame(pythonRDDToInternalRows(rdd, schema), schema)
   }
 
-  private def applySchemaToPythonRDD(
+  private def pythonRDDToInternalRows(
       rdd: RDD[Array[Any]],
-      schema: StructType,
-      stats: Option[Statistics]): DataFrame = {
+      schema: StructType): RDD[InternalRow] = {
     // A FILE in Python local data needs the same flag as in a query.
     TypeUtils.failIfFileTypeDisabled(schema, sessionState.conf)
-    val rowRdd = rdd.mapPartitions { iter =>
+    rdd.mapPartitions { iter =>
       val fromJava = python.EvaluatePython.makeFromJava(schema)
       iter.map(r => fromJava(r).asInstanceOf[InternalRow])
     }
-    val logicalPlan = LogicalRDD(toAttributes(schema), rowRdd)(self, originStats = stats)
-    Dataset.ofRows(self, logicalPlan)
   }
 
   /**

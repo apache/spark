@@ -6584,6 +6584,7 @@ object SQLConf {
   val PYSPARK_LOCAL_DATAFRAME_STATS_ENABLED =
     buildConf("spark.sql.pyspark.localDataFrameStats.enabled")
       .internal()
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doc("When enabled before DataFrame creation, Classic PySpark reports the row count " +
         "and estimated bytes of measurable local inputs. Unmeasurable inputs keep their " +
         "existing source statistics.")
@@ -12035,6 +12036,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def pysparkToJSONReturnDataFrame: Boolean = getConf(PYSPARK_TOJSON_RETURN_DATAFRAME)
 
   def pysparkJVMStacktraceEnabled: Boolean = getConf(PYSPARK_JVM_STACKTRACE_ENABLED)
+
+  def pysparkLocalDataFrameStatsEnabled: Boolean = getConf(PYSPARK_LOCAL_DATAFRAME_STATS_ENABLED)
 
   def pythonUDFProfiler: Option[String] = getConf(PYTHON_UDF_PROFILER)
 

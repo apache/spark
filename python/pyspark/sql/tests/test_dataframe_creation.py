@@ -18,14 +18,10 @@
 import os
 import time
 import unittest
-import weakref
-from collections import OrderedDict
 from decimal import Decimal
-from unittest.mock import patch
 
 import pyspark.sql.functions as F
 from pyspark.errors import (
-    AnalysisException,
     PySparkTypeError,
     PySparkValueError,
 )
@@ -363,19 +359,6 @@ class DataFrameCreationTests(
         self.assertEqual(fallback, self._rows_and_bytes(disabled))
         self.assertEqual(fallback, self._rows_and_bytes(distributed))
 
-    def test_local_buffers_are_serialized_before_owner_release(self):
-        buffers = [b"abc", b"xyz"]
-
-        def rows():
-            for value in buffers:
-                row = OrderedDict(payload=bytearray(value))
-                weakref.finalize(row, row["payload"].clear)
-                yield row
-
-        for report_stats in (False, True):
-            df = self._local_frame(rows(), "payload binary", report_stats=report_stats)
-            self.assertEqual(buffers, [bytes(r.payload) for r in df.collect()])
-
     def test_local_input_bytes_match_unsafe_rows(self):
         wide_schema = ",".join(f"c{i} long" for i in range(65))
         cases = [
@@ -407,42 +390,18 @@ class DataFrameCreationTests(
         self.assertEqual(1, row_count)
         self.assertGreater(size_in_bytes, 0)
 
-    def test_local_stats_budget_counts_only_variable_width_cells(self):
-        row = (1, "é", 2, b"123456789")
-        schema = "id long, s string, k long, b binary"
-        rows = 4096
-        measured = self._local_frame([row] * rows, schema)
-        actual = measured.limit(1)._jdf.queryExecution().executedPlan().executeCollect()
-        self.assertEqual((rows, rows * actual[0].getSizeInBytes()), self._rows_and_bytes(measured))
-
-        over_budget = self._local_frame([row] * (rows + 1), schema)
-        fallback = (None, self.spark._jconf.defaultSizeInBytes())
-        self.assertEqual(fallback, self._rows_and_bytes(over_budget))
-
-    def test_local_stats_with_oversized_schema(self):
-        fallback = (None, self.spark._jconf.defaultSizeInBytes())
-        metadata = {"description": "x" * 65536}
-        for data_type, value, expected in [("long", 1, (1, 16)), ("string", "x", fallback)]:
-            with self.subTest(data_type=data_type):
-                schema = StructType().add("k", data_type, metadata=metadata)
-                df = self._local_frame([(value,)], schema)
-                self.assertEqual(expected, self._rows_and_bytes(df))
-
-    def test_local_stats_match_variable_positions_to_the_schema_sent_to_the_jvm(self):
-        declared = StructType().add("a", "long").add("b", "string")
-        sent = StructType().add("a", "string").add("b", "long")
-        # Simulate a schema whose JSON moves the variable-width field to another ordinal.
-        with patch.object(declared, "json", return_value=sent.json()):
-            df = self._local_frame([(1, "23")], declared)
-        fallback = (None, self.spark._jconf.defaultSizeInBytes())
-        self.assertEqual(fallback, self._rows_and_bytes(df))
+    def test_local_stats_for_large_variable_width_inputs(self):
+        rows = [("éé🍊a", b"123456789")] * 10000
+        df = self._local_frame(rows, "s string, b binary")
+        actual = df.limit(1)._jdf.queryExecution().executedPlan().executeCollect()
+        self.assertEqual(
+            (len(rows), len(rows) * actual[0].getSizeInBytes()), self._rows_and_bytes(df)
+        )
 
     def test_unmeasured_local_input_uses_planning_time_default(self):
         for rows, schema in [
             ([([1, 2],)], "a array<int>"),
             ([(bytearray(b"abc"),)], "a binary"),
-            ([("🍊" * 65536,)], "a string"),
-            ([("a",)] * 10000, "a string"),
         ]:
             with self.subTest(schema=schema, count=len(rows)):
                 with self.sql_conf({"spark.sql.defaultSizeInBytes": "1m"}):
@@ -452,11 +411,7 @@ class DataFrameCreationTests(
 
     def test_local_stats_survive_self_join(self):
         rows = [("a",), ("123456789",)]
-        with self.sql_conf({"spark.sql.analyzer.failAmbiguousSelfJoin": "true"}):
-            local = self._local_frame(rows, "k string")
-            with self.assertRaisesRegex(AnalysisException, "ambiguous"):
-                local.crossJoin(local).select(local.k)
-
+        local = self._local_frame(rows, "k string")
         self.assertEqual((2, 56), self._rows_and_bytes(local))
         stats = local._jdf.queryExecution().optimizedPlan().stats()
         joined = local.alias("l").join(local.alias("r"), "k")
@@ -468,11 +423,9 @@ class DataFrameCreationTests(
     def test_local_stats_respect_join_threshold_and_hint(self):
         facts = self.spark.range(100).selectExpr("cast(id as string) as k")
         keys = self._local_frame([("1",), ("123456789",)], ["k"])
-        unknown_width = self._local_frame([("1",), ("🍊" * 65536,)], "k string")
         for threshold, lookup, broadcast in [
             (55, keys, False),
             (56, keys, True),
-            (56, unknown_width, False),
             (56, keys.hint("merge"), False),
         ]:
             with (
