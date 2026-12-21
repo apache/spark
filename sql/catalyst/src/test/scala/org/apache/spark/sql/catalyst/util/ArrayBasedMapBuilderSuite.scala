@@ -179,7 +179,7 @@ class ArrayBasedMapBuilderSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
-  test("duplicate keys of hashed and ordered string keys") {
+  test("duplicate keys of hashed INT keys and ordered collated string keys") {
     // INT keys are hashed, and keys of a collation without binary equality are ordered.
     def utf8(s: String): UTF8String = UTF8String.fromString(s)
     Seq[(DataType, Seq[Any], Any)](

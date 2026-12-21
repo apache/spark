@@ -119,10 +119,9 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
   // more than `ArrayBasedMapBuilder.SmallMapMinLargestSize` keys and the map just built holds
   // less than a twentieth of them, this removes only that map's keys, which `keys` lists, from
   // the hash index instead of clearing it. Each removal looks its key up once more, in place of
-  // the lookup that `put` saves by inserting with `putIfAbsent`, and below a twentieth of the
-  // largest map the removals cost less than clearing a table sized for it. The index and the
-  // buffers keep the size they grew to, so a large map after a small one does not grow them
-  // again.
+  // the lookup that `put` saves by inserting with `putIfAbsent`, so such a map costs less than
+  // looking each key up twice and clearing the index. The index and the buffers keep the size
+  // they grew to, so a large map after a small one does not grow them again.
   private def reset(): Unit = {
     val mapSize = keys.size
     if (hashesKeys && largestSize > ArrayBasedMapBuilder.SmallMapMinLargestSize &&
