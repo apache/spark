@@ -756,6 +756,13 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   }
 
   /**
+   * Returns the byte at `byteIndex`. Callers must ensure `0 <= byteIndex < numBytes`.
+   */
+  private byte getByteWithoutCheck(int byteIndex) {
+    return Platform.getByte(base, offset + byteIndex);
+  }
+
+  /**
    * Returns the code point at (char) position `charIndex`. If char index is invalid, throws
    * exception. Note that this method is not efficient as it needs to traverse the UTF-8 string.
    * If `byteIndex` of the first byte in the code point is known, use `codePointFrom` instead.
@@ -1305,26 +1312,41 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
       return indexOfEmpty(start);
     }
 
-    // locate to the start position.
-    int i = 0; // position in byte
-    int c = 0; // position in character
-    while (i < numBytes && c < start) {
-      i += numBytesForFirstByte(getByte(i));
-      c += 1;
-    }
-
-    do {
-      if (i + v.numBytes > numBytes) {
+    // Locate the start position. If start is past the end, the raw search below returns -1.
+    int i = start > 0 ? charPosToByte(start) : 0;
+    int c = Math.max(start, 0);
+    int lastStart = numBytes - v.numBytes;
+    // The raw byte search checks every byte offset rather than only character starts, and a
+    // match past the start costs a second pass to count the characters before it. On dense
+    // multibyte text a short pattern can therefore be slower than checking each character
+    // start; this is accepted for the larger gains on ASCII, long patterns, and mixed text.
+    while (true) {
+      int p = ByteArrayMethods.indexOf(
+          base, offset, numBytes, v.base, v.offset, v.numBytes, i);
+      if (p < 0) {
         return -1;
       }
-      if (ByteArrayMethods.arrayEquals(base, offset + i, v.base, v.offset, v.numBytes)) {
+      if (p == i) {
         return c;
       }
-      i += numBytesForFirstByte(getByte(i));
-      c += 1;
-    } while (i < numBytes);
-
-    return -1;
+      // Count the characters before the raw match in one scan with the width-table steps. The
+      // count fails only when the raw match starts inside the bytes the width table gives one
+      // character.
+      int charsInRange = tryCountCharsInRange(i, p);
+      if (charsInRange >= 0) {
+        return c + charsInRange;
+      }
+      // The raw match starts inside the bytes the width table gives one character, so it is not
+      // at a character start: walk past it with the width table, then return -1 if the pattern
+      // no longer fits, or resume the raw search at the next character start.
+      while (i < p) {
+        i += numBytesForFirstByte(getByteWithoutCheck(i));
+        c += 1;
+      }
+      if (i > lastStart) {
+        return -1;
+      }
+    }
   }
 
   /**
@@ -1426,6 +1448,54 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
       }
     }
     return -1;
+  }
+
+  /**
+   * Tries to count the characters in the byte range {@code [fromByte, toByte)} using the same
+   * character widths as {@link #numBytesForFirstByte}, without walking every character through
+   * the width table.
+   *
+   * <p>Each character takes the width the table gives its first byte, whatever the bytes after
+   * that byte are, and runs of 8 ASCII bytes are counted with one 8-byte read where the platform
+   * allows unaligned reads. It returns -1 only when a character that starts before {@code toByte}
+   * would extend past it, which means {@code toByte} falls inside the bytes the table gives that
+   * character; callers then fall back to the width walk, which steps past {@code toByte}.
+   *
+   * @param fromByte inclusive start byte offset, reached by the width walk
+   * @param toByte exclusive end byte offset
+   * @return the number of characters in the byte range, or -1
+   */
+  private int tryCountCharsInRange(int fromByte, int toByte) {
+    int j = fromByte;
+    int chars = 0;
+    while (j < toByte) {
+      int u = getByteWithoutCheck(j) & 0xFF;
+      if (u < 0x80) {
+        // An 8-byte word with the high bit of every byte clear contains 8 ASCII characters.
+        if (unaligned() && j + 8 <= toByte &&
+            (Platform.getLong(base, offset + j) & 0x8080808080808080L) == 0) {
+          j += 8;
+          chars += 8;
+        } else {
+          j++;
+          chars++;
+        }
+        continue;
+      }
+      int width;
+      if (u < 0xC2 || u > 0xF4) {
+        // Continuation bytes and disallowed lead bytes have width 1 in the table.
+        width = 1;
+      } else {
+        width = u < 0xE0 ? 2 : (u < 0xF0 ? 3 : 4);
+        if (j + width > toByte) {
+          return -1;
+        }
+      }
+      j += width;
+      chars++;
+    }
+    return chars;
   }
 
   private int prevCharStart(int byteIdx) {
