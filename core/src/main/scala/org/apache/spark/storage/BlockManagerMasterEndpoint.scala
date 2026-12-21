@@ -154,20 +154,30 @@ class BlockManagerMasterEndpoint(
     case _updateBlockInfo @
         UpdateBlockInfo(blockManagerId, blockId, storageLevel, deserializedSize, size, checksum) =>
 
-      @inline def handleResult(success: Boolean): Unit = {
+      @inline def handleResult(updateBlockInfo: UpdateBlockInfo)(success: Boolean): Unit = {
         // SPARK-30594: we should not post `SparkListenerBlockUpdated` when updateBlockInfo
         // returns false since the block info would be updated again later.
         if (success) {
-          listenerBus.post(SparkListenerBlockUpdated(BlockUpdatedInfo(_updateBlockInfo)))
+          listenerBus.post(SparkListenerBlockUpdated(BlockUpdatedInfo(updateBlockInfo)))
         }
         context.reply(success)
       }
 
       if (blockId.isShuffle) {
-        updateShuffleBlockInfo(blockId, blockManagerId).foreach(handleResult)
+        updateShuffleBlockInfo(blockId, blockManagerId).foreach(handleResult(_updateBlockInfo))
       } else {
-        handleResult(
-          updateBlockInfo(blockManagerId, blockId, storageLevel, deserializedSize, size, checksum))
+        val originalStatus = getBlockStatus(blockManagerId, blockId)
+        val success =
+          updateBlockInfo(blockManagerId, blockId, storageLevel, deserializedSize, size, checksum)
+        val status = getBlockStatus(blockManagerId, blockId)
+
+        // The SparkListenerBlockUpdated expects memSize and diskSize to be positive deltas.
+        val memSizeDelta = Math.abs(
+          status.map(_.memSize).getOrElse(0L) - originalStatus.map(_.memSize).getOrElse(0L))
+        val diskSizeDelta = Math.abs(
+          status.map(_.diskSize).getOrElse(0L) - originalStatus.map(_.diskSize).getOrElse(0L))
+        val updateInfo = _updateBlockInfo.copy(memSize = memSizeDelta, diskSize = diskSizeDelta)
+        handleResult(updateInfo)(success)
       }
 
     case GetLocations(blockId) =>
@@ -798,32 +808,48 @@ class BlockManagerMasterEndpoint(
     updatedId
   }
 
- private def updateShuffleBlockInfo(blockId: BlockId, blockManagerId: BlockManagerId)
-    : Future[Boolean] = {
-   blockId match {
-     case ShuffleIndexBlockId(shuffleId, mapId, _) =>
-       // SPARK-36782: Invoke `MapOutputTracker.updateMapOutput` within the thread
-       // `dispatcher-BlockManagerMaster` could lead to the deadlock when
-       // `MapOutputTracker.serializeOutputStatuses` broadcasts the serialized map statuses under
-       // the acquired write lock. The broadcast block would report its status to
-       // `BlockManagerMasterEndpoint`, while the `BlockManagerMasterEndpoint` is occupied by
-       // `updateMapOutput` since it's waiting for the write lock. Thus, we use `Future` to call
-       // `updateMapOutput` in a separate thread to avoid the deadlock.
-       Future {
-         // We need to update this at index file because there exists the index-only block
-         logDebug(s"Received shuffle index block update for ${shuffleId} ${mapId}, updating.")
-         mapOutputTracker.updateMapOutput(shuffleId, mapId, blockManagerId)
-         true
-       }
-     case ShuffleDataBlockId(shuffleId: Int, mapId: Long, _: Int) =>
-       logDebug(s"Received shuffle data block update for ${shuffleId} ${mapId}, ignore.")
-       Future.successful(true)
-     case _ =>
-       logDebug(s"Unexpected shuffle block type ${blockId}" +
-         s"as ${blockId.getClass().getSimpleName()}")
-       Future.successful(false)
-   }
- }
+  private def updateShuffleBlockInfo(blockId: BlockId, blockManagerId: BlockManagerId)
+      : Future[Boolean] = {
+    blockId match {
+      case ShuffleIndexBlockId(shuffleId, mapId, _) =>
+        // SPARK-36782: Invoke `MapOutputTracker.updateMapOutput` within the thread
+        // `dispatcher-BlockManagerMaster` could lead to the deadlock when
+        // `MapOutputTracker.serializeOutputStatuses` broadcasts the serialized map statuses under
+        // the acquired write lock. The broadcast block would report its status to
+        // `BlockManagerMasterEndpoint`, while the `BlockManagerMasterEndpoint` is occupied by
+        // `updateMapOutput` since it's waiting for the write lock. Thus, we use `Future` to call
+        // `updateMapOutput` in a separate thread to avoid the deadlock.
+        Future {
+          // We need to update this at index file because there exists the index-only block
+          logDebug(s"Received shuffle index block update for ${shuffleId} ${mapId}, updating.")
+          mapOutputTracker.updateMapOutput(shuffleId, mapId, blockManagerId)
+          true
+        }
+      case ShuffleDataBlockId(shuffleId: Int, mapId: Long, _: Int) =>
+        logDebug(s"Received shuffle data block update for ${shuffleId} ${mapId}, ignore.")
+        Future.successful(true)
+      case _ =>
+        logDebug(s"Unexpected shuffle block type ${blockId}" +
+          s"as ${blockId.getClass().getSimpleName()}")
+        Future.successful(false)
+    }
+  }
+
+  private def getBlockStatus(
+      blockManagerId: BlockManagerId,
+      blockId: BlockId): Option[BlockStatus] = {
+    if (blockId == null) {
+      None
+    } else {
+      blockManagerInfo.get(blockManagerId).flatMap { bmi =>
+        if (bmi.blocks.containsKey(blockId)) {
+          Some(bmi.blocks.get(blockId))
+        } else {
+          None
+        }
+      }
+    }
+  }
 
   private def updateBlockInfo(
       blockManagerId: BlockManagerId,
@@ -1223,14 +1249,15 @@ private[spark] class BlockManagerInfo(
     }
 
     if (storageLevel.isValid) {
-      /* isValid means it is either stored in-memory or on-disk.
+      /* isValid means it is stored in-memory and/or on-disk.
        * The memSize here indicates the data size in or dropped from memory,
        * and the diskSize here indicates the data size in or dropped to disk.
        * They can be both larger than 0, when a block is dropped from memory to disk.
        * Therefore, a safe way to set BlockStatus is to set its info in accurate modes. */
       var blockStatus: BlockStatus = null
       if (storageLevel.useMemory) {
-        blockStatus = BlockStatus(storageLevel, memSize = memSize, diskSize = 0)
+        val currentDiskSize = if (storageLevel.useDisk) diskSize else 0
+        blockStatus = BlockStatus(storageLevel, memSize = memSize, currentDiskSize)
         _blocks.put(blockId, blockStatus)
         _remainingMem -= memSize
         if (blockExists) {
@@ -1247,7 +1274,8 @@ private[spark] class BlockManagerInfo(
         }
       }
       if (storageLevel.useDisk) {
-        blockStatus = BlockStatus(storageLevel, memSize = 0, diskSize = diskSize)
+        val currentMemSize = if (storageLevel.useMemory) memSize else 0
+        blockStatus = BlockStatus(storageLevel, currentMemSize, diskSize = diskSize)
         _blocks.put(blockId, blockStatus)
         if (blockExists) {
           logDebug(log"Updated ${MDC(BLOCK_ID, blockId)} on disk on " +

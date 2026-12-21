@@ -1659,6 +1659,13 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     assert(store.master.getBlockStatus("list4", askStorageEndpoints = true).size === 0)
     assert(store.master.getBlockStatus("list5", askStorageEndpoints = true).size === 1)
     assert(store.master.getBlockStatus("list6", askStorageEndpoints = true).size === 1)
+
+    // SPARK-29319: bring value into memory from disk and ensure block storage size is reported.
+    store.getLocalValues("list2").foreach(_.data.toArray)
+    val statuses = store.master.getBlockStatus("list2", askStorageEndpoints = false)
+    assert(statuses.size === 1)
+    assert(statuses.head._2.memSize > 0L)
+    assert(statuses.head._2.diskSize > 0L)
   }
 
   test("get matching blocks") {
