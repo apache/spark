@@ -214,10 +214,16 @@ object LogicalRDD extends Logging {
     val outputSet = AttributeSet(logicalPlan.output)
     def remap[E <: Expression](e: E): E =
       e.transform { case a: Attribute => toOutput.getOrElse(a, a) }.asInstanceOf[E]
+
+    // A broadcast join may have expanded the partitioning under different case sensitivity.
+    // Recheck children before their parents since `resolved` caches the earlier result.
+    def hasValidInputTypes(e: Expression): Boolean =
+      e.children.forall(hasValidInputTypes) && e.checkInputDataTypes().isSuccess
+
     val partitioning = firstLeafPartitioning(executedPlan.outputPartitioning) match {
       case p: Expression =>
         val remapped = remap(p)
-        if (remapped.references.subsetOf(outputSet)) {
+        if (remapped.references.subsetOf(outputSet) && hasValidInputTypes(remapped)) {
           remapped
         } else {
           UnknownPartitioning(p.numPartitions)

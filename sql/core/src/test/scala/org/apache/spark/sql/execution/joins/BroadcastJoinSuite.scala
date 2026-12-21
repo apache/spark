@@ -649,7 +649,7 @@ abstract class BroadcastJoinSuiteBase extends QueryTest
     }
   }
 
-  test("BroadcastHashJoinExec counts rejected output partitioning alternatives toward the limit") {
+  test("SPARK-63130: rejected broadcast partitioning alternatives count toward the limit") {
     val streamedType = new StructType().add("a", LongType)
     val buildType = new StructType().add("b", LongType)
     val streamedKeys = Seq("l1", "l2").map(AttributeReference(_, streamedType)())
