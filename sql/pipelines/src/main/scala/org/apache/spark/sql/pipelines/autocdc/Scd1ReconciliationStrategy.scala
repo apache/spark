@@ -388,18 +388,22 @@ private[pipelines] object Scd1LeafLevelReconciliation {
     }
 
     // `groupBy` drops the keys from its output when `spark.sql.retainGroupColumns` is false, so
-    // they are also aggregated under internal names, then restored under their own names.
-    val keyColumns = changeArgs.keys.map(key => F.col(key.quoted))
-    val aggregatedKeyColNames = changeArgs.keys.indices.map(aggregatedKeyColName)
+    // the key columns are also aggregated under internal names, then restored under their own
+    // names. They are taken from the schema rather than from the declared keys, so that declared
+    // keys resolving to the same column restore it only once.
+    val keyColNames = microbatchDf.schema.fieldNames.toImmutableArraySeq
+      .filter(name => changeArgs.keys.exists(key => resolver(key.name, name)))
+    val keyColumns = keyColNames.map(name => F.col(QuotingUtils.quoteIdentifier(name)))
+    val aggregatedKeyColNames = keyColNames.indices.map(aggregatedKeyColName)
     val aggregates = (aggregatedKeyColNames.zip(keyColumns) ++ aggregateColumnsByName).map {
       case (name, column) => column.as(name)
     }
     val aggregatedPerKeyDf = microbatchDf
-      .groupBy(keyColumns: _*)
+      .groupBy(changeArgs.keys.map(key => F.col(key.quoted)): _*)
       .agg(aggregates.head, aggregates.tail: _*)
       .select(
-        changeArgs.keys.zip(aggregatedKeyColNames).map { case (key, name) =>
-          F.col(name).as(key.name)
+        keyColNames.zip(aggregatedKeyColNames).map { case (keyColName, name) =>
+          F.col(name).as(keyColName)
         } ++ aggregateColumnsByName.map { case (name, _) => F.col(name) }: _*
       )
 
