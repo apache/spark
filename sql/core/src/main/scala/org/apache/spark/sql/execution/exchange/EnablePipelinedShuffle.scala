@@ -122,13 +122,8 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       return plan
     }
 
-    val ids = PipelinedExchangePlacementPolicy.localSuffix(
+    PipelinedExchangePlacementPolicy.applyLocal(
       plan, shuffles.map(_.id).toSet, isAdaptive = false)
-    if (ids.isEmpty || !PipelinedShuffleEligibility.fitsLocalCapacity(plan, ids)) {
-      return plan
-    }
-
-    PipelinedShuffleEligibility.markExchanges(plan)(s => ids(s.id))
   }
 
   /**

@@ -19,10 +19,11 @@ package org.apache.spark.sql
 import java.util.concurrent.ConcurrentLinkedQueue
 
 import org.apache.spark.sql.catalyst.plans.PlanTest
+import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, SinglePartition}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.execution.{ColumnarRule, SparkPlan}
-import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, ShuffleQueryStageExec}
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, AQEEnablePipelinedShuffle, ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.exchange._
 import org.apache.spark.sql.internal.SQLConf
 
@@ -81,6 +82,40 @@ class SparkSessionExtensionHooksSuite extends PlanTest with LocalSparkSession
       assert(!spark.extensions.hasOptimizerOrPlannerExtensions)
       assert(collect(joinPlan(spark)) { case s: ShuffleQueryStageExec => s }.size === 2)
       checkPlacement(spark, pipelined = true)
+    }
+  }
+
+  test("SPARK-63025: rejected suffix capacity leaves no barriers across evaluations or actions") {
+    withExtSession { ext =>
+      ext.injectPipelinedExchangePlacementPolicy(_ => new PipelinedExchangePlacementPolicy {
+        override def canPipelineExchange(
+            ex: ShuffleExchangeLike, p: SparkPlan, aqe: Boolean, c: SQLConf): Boolean =
+          ex.shuffleOrigin != REPARTITION_BY_NUM
+      })
+    } { spark =>
+      withSQLConf(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED.key -> "true") {
+        val leaf = spark.range(0, 4, 1, 1).queryExecution.sparkPlan
+        def chain(width: Int): SparkPlan = ShuffleExchangeExec(SinglePartition,
+          ShuffleExchangeExec(HashPartitioning(leaf.output, width), leaf, REPARTITION_BY_NUM))
+        def barriers(p: SparkPlan) = p.collect {
+          case s: ShuffleExchangeLike if s.containsTag(PipelinedExchangePlacementPolicy.barrier) =>
+            s.shuffleOrigin
+        }
+
+        // Four producers plus one final reader cannot fit local[4], even after the cut.
+        val wide = chain(4)
+        for (_ <- 1 to 2) {
+          assert(AQEEnablePipelinedShuffle(wide) eq wide)
+          assert(barriers(wide).isEmpty)
+          assert(wide.executeCollect().map(_.getLong(0)).sorted.toSeq === Seq(0L, 1L, 2L, 3L))
+          assert(barriers(wide).isEmpty)
+        }
+        val narrow = chain(2)
+        val accepted = AQEEnablePipelinedShuffle(narrow)
+        assert(accepted.collect { case s: ShuffleExchangeExec => s.pipelined } === Seq(true, false))
+        assert(barriers(accepted) === Seq(REPARTITION_BY_NUM))
+        assert(barriers(narrow).isEmpty)
+      }
     }
   }
 

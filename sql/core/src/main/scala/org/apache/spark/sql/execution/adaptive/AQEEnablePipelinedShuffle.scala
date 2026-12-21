@@ -94,8 +94,6 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
       case other => other.children.exists(hasRegularPrefix)
     }
     if (hasRegularPrefix(plan)) return plan
-    val ids = PipelinedExchangePlacementPolicy.localSuffix(plan, toFlip.toSet, isAdaptive = true)
-    if (ids.isEmpty || !PipelinedShuffleEligibility.fitsLocalCapacity(plan, ids)) return plan
 
     // transformDown, NOT transformUp: candidates can be nested (a SinglePartition candidate
     // above a hash candidate). transformUp rebuilds children first, so by the time it
@@ -104,7 +102,7 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
     // dropped -- leaving a regular exchange above a pipelined one, which the scheduler then
     // rejects. transformDown hands each candidate to the pattern before its subtree is
     // rebuilt, so both nested flips apply.
-    PipelinedShuffleEligibility.markExchanges(plan)(s => ids(s.id))
+    PipelinedExchangePlacementPolicy.applyLocal(plan, toFlip.toSet, isAdaptive = true)
   }
 
   private def isCandidate(s: ShuffleExchangeExec, shared: Set[SparkPlan]): Boolean =
