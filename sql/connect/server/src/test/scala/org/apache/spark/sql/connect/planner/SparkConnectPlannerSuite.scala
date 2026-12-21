@@ -1678,6 +1678,20 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     }
   }
 
+  test("SPARK-63158: checkpoint with an ID in use fails before transforming the relation") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    val cached = spark.range(1).toDF()
+    sessionHolder.cacheDataFrameById("id", cached)
+    // Transforming this relation fails with CONNECT_INVALID_PLAN.DATAFRAME_NOT_FOUND.
+    val relation = proto.Relation
+      .newBuilder()
+      .setCachedRemoteRelation(proto.CachedRemoteRelation.newBuilder().setRelationId("missing"))
+      .build()
+
+    checkDuplicateCheckpointId(sessionHolder, relation, "id", local = true)
+    assert(sessionHolder.getDataFrameOrThrow("id") eq cached)
+  }
+
   test("SPARK-63158: checkpoint does not replace a DataFrame cached while it runs") {
     val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
     val winner = spark.range(1).toDF()
