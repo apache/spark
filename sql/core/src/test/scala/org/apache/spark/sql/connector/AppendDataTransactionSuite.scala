@@ -161,11 +161,16 @@ class AppendDataTransactionSuite extends RowLevelOperationSuiteBase {
       input.queryExecution.assertAnalyzed()
 
       append(schema, """{ "pk": 2, "salary": 200, "dep": "software" }""")
-      val (txn, _) = executeTransaction {
+      val (txn, txnTables) = executeTransaction {
         input.writeTo(tableNameAsString).append()
       }
 
       assert(txn.currentState === Committed)
+      if (includeCurrentScan) {
+        assert(txnTables(tableNameAsString).scanEvents.size === 1)
+      } else {
+        assert(txnTables.isEmpty)
+      }
       val expected = Seq(Row(1, 100, "hr"), Row(2, 200, "software"), Row(11, 100, "hr")) ++
         (if (includeCurrentScan) Seq(Row(21, 100, "hr"), Row(22, 200, "software")) else Nil)
       checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), expected)
