@@ -5793,9 +5793,11 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
   }
 
   test("SPARK-62940: a v2 view without CHAR/VARCHAR columns is loaded once in a query that " +
-    "references it under two CHAR/VARCHAR typings") {
+    "references it under two CHAR/VARCHAR typings, each with its own plan of the view") {
     val catalogName = "view_typing_relcat"
     withSQLConf(s"spark.sql.catalog.$catalogName" -> classOf[V2InMemoryRelationCatalog].getName) {
+      val catalog = spark.sessionState.catalogManager.catalog(catalogName)
+        .asInstanceOf[V2InMemoryRelationCatalog]
       val view = s"$catalogName.ns.v"
       withView(view, "spark_catalog.default.pv") {
         withSQLConf(charAsString: _*) {
@@ -5808,13 +5810,37 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
         val saved = spark.sessionState.catalog
           .getTableMetadata(TableIdentifier("pv", Some("default"))).viewSQLConfigs
         assert(saved.get(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key).contains("true"), saved)
-        val catalog = spark.sessionState.catalogManager.catalog(catalogName)
-          .asInstanceOf[V2InMemoryRelationCatalog]
         withSQLConf(charAsString: _*) {
           catalog.resetLoadRelationCalls()
           val df = sql(s"SELECT a.x FROM $view a JOIN spark_catalog.default.pv b ON a.x = b.x")
           assert(catalog.loadRelationCalls === Seq(Identifier.of(Array("ns"), "v")))
           checkAnswer(df, Row(1))
+        }
+      }
+      // Under spark.sql.legacy.useCurrentConfigsForView, the text of a view is parsed under the
+      // configs of the referencing context, which type its CAST to CHAR. A temp view body is
+      // analyzed under its captured configs, here first-class typing.
+      val castView = s"$catalogName.ns.cast_v"
+      withView(castView) {
+        withTempView("tv") {
+          withSQLConf((charAsString :+
+              (SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "true")): _*) {
+            sql(s"CREATE VIEW $castView AS SELECT length(CAST('ab' AS CHAR(5))) AS n")
+            withSQLConf(preserveCharType: _*) {
+              sql(s"CREATE TEMP VIEW tv AS SELECT n FROM $castView")
+            }
+            checkAnswer(sql("SELECT n FROM tv"), Row(5))
+            checkAnswer(sql(s"SELECT n FROM $castView"), Row(2))
+            for ((query, expected) <- Seq(
+                s"SELECT v.n, t.n FROM $castView v CROSS JOIN tv t" -> Row(2, 5),
+                s"SELECT t.n, v.n FROM tv t CROSS JOIN $castView v" -> Row(5, 2))) {
+              catalog.resetLoadRelationCalls()
+              val df = sql(query)
+              assert(catalog.loadRelationCalls === Seq(Identifier.of(Array("ns"), "cast_v")),
+                query)
+              checkAnswer(df, expected)
+            }
+          }
         }
       }
     }

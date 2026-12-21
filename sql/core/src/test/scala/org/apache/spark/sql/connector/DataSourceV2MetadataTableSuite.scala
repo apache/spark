@@ -222,7 +222,7 @@ class DataSourceV2MetadataTableSuite extends SharedSparkSession {
   }
 
   test("SPARK-62940: table commands reach only the CACHE TABLE entries of the DelegatingTable " +
-    "they name, also of another one with the same last namespace segment and name") {
+    "they name, not those of another one with the same last namespace segment and name") {
     withTempPath { path =>
       val base = path.getCanonicalPath
       def name(ns: String): String = s"table_catalog.`$base`.$ns.b.test_ns_json"
