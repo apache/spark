@@ -92,6 +92,9 @@ import java.util.Deque;
    * list: not '<>' (OBJECT<> is never counted, so needs no decrement), '<=' or '<<'.
    */
   public void incComplexTypeLevelCounterIfTypeParameters() {
+    if (!object_type_enabled) {
+      return;
+    }
     int i = 1;
     while (true) {
       int c = _input.LA(i);
@@ -550,11 +553,7 @@ NULL: 'NULL';
 NULLS: 'NULLS';
 NUMERIC: 'NUMERIC';
 NORELY: 'NORELY';
-OBJECT: 'OBJECT' {
-  if (object_type_enabled) {
-    incComplexTypeLevelCounterIfTypeParameters();
-  }
-};
+OBJECT: 'OBJECT' {incComplexTypeLevelCounterIfTypeParameters();};
 OF: 'OF';
 OFFSET: 'OFFSET';
 OMIT: 'OMIT';
