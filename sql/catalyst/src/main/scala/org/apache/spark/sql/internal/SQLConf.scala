@@ -417,6 +417,7 @@ object SQLConf {
         "every ambiguous reference identifies exactly one column of the right side and none of " +
         "the left side, and rebinding removes every ambiguity and leaves a resolved join. " +
         "Otherwise the join still fails. Joins that do not fail are unchanged.")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(true)
 
