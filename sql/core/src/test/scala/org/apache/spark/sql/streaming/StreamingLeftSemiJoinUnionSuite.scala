@@ -665,6 +665,29 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     }
   }
 
+  test("a union input that is a streaming aggregation keeps one join in every micro-batch") {
+    // A split semi join would reach the Aggregate case of PushDownLeftSemiAntiJoin, which pushes
+    // a join below an aggregate when the right input's plan can be broadcast. That holds in a
+    // micro-batch in which r has no data, as its plan is then an empty relation, so the stateful
+    // operators would differ from one micro-batch to the next, and the query would fail to load
+    // its state (CANNOT_LOAD_STATE_STORE). One join over the union runs, as before.
+    val query = (in: Inputs) => in("a").groupBy($"k", $"t1").agg(count(lit(1)).as("n"))
+      .union(in("b").groupBy($"k", $"t2").agg(count(lit(1)).as("n")))
+      .join(in("r"), expr("k = rk AND t1 = rt"), "left_semi")
+      .select($"k", $"t1".cast("long"), $"n")
+    val batches = Seq(
+      Batch(a = Seq((8, 200L, 200L)), b = Seq((9, 0L, 200L)), r = Seq((7, 200L, 0L))),
+      // r has no data.
+      Batch(a = Seq((6, 210L, 210L)), b = Seq((2, 0L, 210L))),
+      Batch(a = Seq((3, 220L, 220L)), b = Seq((4, 0L, 220L)), r = Seq((3, 220L, 0L))),
+      Batch(a = Seq((5, 230L, 230L)), b = Seq((1, 0L, 230L)))) ++ flush
+    val result = newQuery(query, batches)
+    // Two aggregations and one join in every micro-batch.
+    assert(result.joinsPerBatch.forall(_ == 1), result.joinsPerBatch)
+    assert(result.statefulPerBatch.forall(_ == 3), result.statefulPerBatch)
+    assert(visible(result.rows).toSet.subsetOf(batchAnswer(query, batches).toSet), result.rows)
+  }
+
   test("keeps one join across a restart") {
     val query = (in: Inputs) => in("a").union(in("b"))
       .join(in("r").filter(rand() > -1.0), expr("k = rk AND rt < t2"), "left_semi")
@@ -809,21 +832,6 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     result
   }
 
-  // Removes a conf from every offset log entry of the checkpoint. The checksum files are deleted,
-  // as they no longer match the edited entries.
-  private def removeConfFromOffsetLog(checkpoint: File, key: String): Unit = {
-    new File(checkpoint, "offsets").listFiles().foreach { file =>
-      if (file.getName.endsWith(".crc")) {
-        assert(file.delete())
-      } else {
-        val updated = Files.readString(file.toPath).replace(s""""$key":"false",""", "")
-          .replace(s""","$key":"false"""", "")
-        assert(!updated.contains(key))
-        Files.writeString(file.toPath, updated)
-      }
-    }
-  }
-
   test("restarts from a Spark 4.3.0 checkpoint with one join per union input") {
     // Its offset log has neither pin, so it reads canPushStatefulJoinThroughStreamingUnion as true
     // and keeps the two joins, which find b's row by its own watermark.
@@ -845,7 +853,7 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
           Some(checkpoint.getCanonicalPath))
         assert(written.joinsPerBatch.forall(_ == 1), written.joinsPerBatch)
       }
-      removeConfFromOffsetLog(checkpoint, key)
+      removeConfFromOffsetLog(checkpoint, key, "false")
       withBaseConfs() {
         val result = run(semi("k = rk AND rt < t2"), streams, Seq(lateByT1) ++ flush,
           Some(checkpoint.getCanonicalPath))

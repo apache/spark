@@ -440,6 +440,17 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     assert(!PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(withInput(
       left2.join(testRelation1.select($"d".as("z")), Inner, Some($"x" === $"z"))
         .select($"x".as("x")))))
+    // A Union input that holds a streaming aggregation, also below a projection: a split semi join
+    // would move below it in a micro-batch in which the right input has no data. A batch
+    // aggregation of a static relation is not a streaming one.
+    val streamingAgg = LocalRelation(Seq($"x".int, $"y".int), isStreaming = true)
+      .groupBy($"x")($"x".as("x"), count($"y").as("n"))
+    assert(PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(withInput(
+      streamingAgg.select($"x".as("x")))))
+    assert(PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(withInput(streamingAgg
+      .select($"x".as("x"), $"n").where($"n" > 0).select($"x".as("x")))))
+    assert(!PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(withInput(
+      testRelation1.groupBy($"d")($"d".as("x"), count($"d").as("n")).select($"x".as("x")))))
   }
 
   test("Unary: LeftSemi join pushdown") {

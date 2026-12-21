@@ -178,18 +178,26 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
   }
 
   /**
-   * Whether a stream-stream left semi join in `plan` has a Union input that holds a stream-stream
-   * join of a type that [[PushLeftSemiLeftAntiThroughJoin]] pushes a semi join through. Splitting
-   * the semi join per Union input would push it below that join, where the join's output has no
-   * cutoff on the event time that the semi join's condition reads, and the query fails to start
-   * (`STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF`), as one join over the Union does not.
+   * Whether a stream-stream left semi join in `plan` has a Union input that holds an operator
+   * that a split semi join would be pushed through, with a result that one join over the Union
+   * does not have:
+   *  - a stream-stream join of a type that [[PushLeftSemiLeftAntiThroughJoin]] pushes a semi join
+   *    through. Below that join, the join's output has no cutoff on the event time that the semi
+   *    join's condition reads, and the query fails to start
+   *    (`STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF`).
+   *  - a streaming aggregation. The Aggregate case of this rule pushes a join below an aggregate
+   *    when the join can be planned as a broadcast hash join, which holds in a micro-batch in
+   *    which the right input has no data, as its batch plan is then an empty relation. The
+   *    stateful operators of the query would then differ from one micro-batch to the next, and the
+   *    query fails to load its state (`CANNOT_LOAD_STATE_STORE`).
    */
-  private def hasUnionInputWithStatefulJoin(plan: LogicalPlan): Boolean = plan.exists {
+  private def hasUnionInputThatCannotBeSplit(plan: LogicalPlan): Boolean = plan.exists {
     case u: Union => u.children.exists(_.exists {
       case j: Join => j.isStateful && (j.joinType match {
         case Inner | LeftOuter | RightOuter => true
         case _ => false
       })
+      case a: Aggregate => a.isStreaming && a.groupingExpressions.nonEmpty
       case _ => false
     })
     case _ => false
@@ -198,14 +206,15 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
   /**
    * Whether `plan` has a stream-stream left semi join that a new query keeps as one join over a
    * streaming Union, because a split would not be safe: its right input fails
-   * [[canCopyRightInput]], or a Union input of its left side holds a stream-stream join that the
-   * split semi join would be pushed through (see [[hasUnionInputWithStatefulJoin]]). `plan` is
-   * the analyzed plan of a new streaming query, with its CTEs inlined. Such a query keeps every
-   * stream-stream left semi join above a streaming Union.
+   * [[canCopyRightInput]], or a Union input of its left side holds a stream-stream join or a
+   * streaming aggregation that the split semi join would be pushed through (see
+   * [[hasUnionInputThatCannotBeSplit]]). `plan` is the analyzed plan of a new streaming query,
+   * with its CTEs inlined. Such a query keeps every stream-stream left semi join above a
+   * streaming Union.
    */
   def hasStatefulLeftSemiJoinThatCannotBeSplit(plan: LogicalPlan): Boolean = plan.exists {
     case j: Join => j.joinType == LeftSemi && j.isStateful &&
-      (!canCopyRightInput(j.right) || hasUnionInputWithStatefulJoin(j.left))
+      (!canCopyRightInput(j.right) || hasUnionInputThatCannotBeSplit(j.left))
     case _ => false
   }
 
