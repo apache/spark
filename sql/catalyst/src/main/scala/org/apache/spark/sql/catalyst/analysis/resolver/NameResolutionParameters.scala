@@ -46,6 +46,12 @@ import org.apache.spark.sql.catalyst.expressions.Expression
  * @param optionalNamePartIndices Indices of the name parts of the multipart name that are optional
  *  references (followed by `?`). Empty for a name without optional references.
  * @param resolvingSortOrder Whether the name is in the ordering of a [[Sort]].
+ * @param inAggregateInputOwningClause Returns whether the name is in HAVING, in a [[Filter]] over
+ *  the query block's [[Aggregate]], or in the ordering of a [[Sort]] over it, where an input column
+ *  of the [[Aggregate]] that is neither grouped nor aggregated, or that is ambiguous among these
+ *  input columns, owns the name (see [[NameScope.isUnresolvableAggregateInputReference]]). It is
+ *  a function, so that it is evaluated only for a name that the current scope cannot resolve,
+ *  because for a [[Sort]] it walks the [[Sort]]'s child.
  * @param planIdTaggedAttribute The DataFrame plan-id-tagged [[UnresolvedAttribute]] to resolve
  *  against the scope's [[PlanIdTargetRegistry]] before normal name resolution. Set when the
  *  attribute carries the DataFrame plan-id tag; None otherwise.
@@ -63,4 +69,5 @@ case class NameResolutionParameters(
     extractValueExtractionKey: Option[Expression] = None,
     optionalNamePartIndices: Set[Int] = Set.empty,
     resolvingSortOrder: Boolean = false,
+    inAggregateInputOwningClause: () => Boolean = () => false,
     planIdTaggedAttribute: Option[UnresolvedAttribute] = None)

@@ -128,6 +128,101 @@ SELECT col2 FROM hav_outer GROUP BY col2 HAVING (SELECT col1);
 
 DROP VIEW hav_outer;
 
+-- An ungrouped or ambiguous HAVING / ORDER BY column of the aggregate's input does not resolve to a
+-- same-named outer column, SQL function parameter or session variable.
+CREATE OR REPLACE TEMPORARY VIEW hav_stores AS SELECT *, named_struct('status', status) AS info
+FROM VALUES (1, 'open'), (2, 'closed'), (3, 'open') AS t(store_id, status);
+CREATE OR REPLACE TEMPORARY VIEW hav_orders AS SELECT *, named_struct('status', status) AS info
+FROM VALUES (10, 1, 'shipped'), (11, 1, 'open'), (12, 2, 'open'), (13, 3, 'shipped')
+AS t(order_id, store_id, status);
+CREATE OR REPLACE TEMPORARY VIEW hav_shipments AS SELECT * FROM VALUES
+(10, 'done'), (11, 'done'), (12, 'done'), (13, 'done') AS t(order_id, status);
+-- `status` in the function body is rejected when the function is created.
+CREATE TEMPORARY FUNCTION hav_open_sum(status STRING) RETURNS BIGINT
+RETURN (SELECT sum(store_id) FROM hav_orders HAVING status = 'open');
+CREATE OR REPLACE TEMPORARY FUNCTION hav_open_sum_qualified(status STRING) RETURNS BIGINT
+RETURN (SELECT sum(store_id) FROM hav_orders HAVING hav_open_sum_qualified.status = 'open');
+
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open');
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM hav_orders GROUP BY store_id HAVING info.status = 'open');
+SELECT s.store_id FROM hav_stores s WHERE EXISTS (SELECT o.order_id FROM hav_orders o WHERE o.store_id = s.store_id GROUP BY o.order_id HAVING status = 'open');
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id HAVING status = 'open');
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id, o.status, sh.status HAVING status = 'open');
+-- Valid: a table- or function-qualified outer name, a grouped column, an aggregate argument.
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM hav_orders GROUP BY store_id HAVING s.status = 'open');
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM hav_orders GROUP BY store_id, status HAVING status = 'open');
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM hav_orders GROUP BY store_id HAVING max(status) = 'open');
+SELECT hav_open_sum_qualified('open'), hav_open_sum_qualified('closed');
+
+DECLARE OR REPLACE VARIABLE status STRING DEFAULT 'open';
+DECLARE OR REPLACE VARIABLE colname STRING DEFAULT 'status';
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open';
+SELECT store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
+-- An ambiguous name, in HAVING and in ORDER BY.
+SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id HAVING status = 'open';
+SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id ORDER BY status, o.store_id;
+-- ORDER BY and SORT BY over the operators that the query block adds above its aggregation.
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 ORDER BY status, store_id;
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 SORT BY status, store_id;
+SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
+SELECT store_id, rank() OVER (ORDER BY store_id) AS r FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
+SELECT store_id, rank() OVER (ORDER BY store_id) AS r FROM hav_orders GROUP BY store_id QUALIFY r > 0 ORDER BY status, store_id;
+SELECT store_id, explode(array(1)) AS e FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
+SELECT DISTINCT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id ORDER BY status, o.store_id;
+SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id HAVING count(*) > 0 ORDER BY status, o.store_id;
+-- A correlated subquery in such an ORDER BY, whose `status` is not a column of the subquery. The
+-- single-pass resolver still resolves such a name to the variable, so these test the fixed-point
+-- analyzer.
+SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false;
+SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY (SELECT max(u.v) FROM VALUES (1) AS u(v) WHERE status = 'open'), store_id;
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 ORDER BY (SELECT max(u.v) FROM VALUES (1) AS u(v) WHERE status = 'open'), store_id;
+RESET spark.sql.analyzer.singlePassResolver.enabledTentatively;
+-- A lateral column alias or a SQL function call puts a Project over the aggregation.
+SELECT store_id AS s, s + 1 AS t FROM hav_orders GROUP BY store_id ORDER BY status, 1;
+SELECT store_id AS s, s + 1 AS t, rank() OVER (ORDER BY store_id) AS r FROM hav_orders GROUP BY store_id ORDER BY status, r;
+CREATE OR REPLACE TEMPORARY FUNCTION hav_plus_one(x INT) RETURNS INT RETURN x + 1;
+SELECT store_id, hav_plus_one(store_id) AS p FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
+-- An ORDER BY name that an IDENTIFIER clause builds from a variable.
+SELECT store_id AS s FROM hav_orders GROUP BY store_id HAVING count(*) > 0 ORDER BY store_id, IDENTIFIER(colname);
+-- A partitioning hint in the SELECT clause puts a repartition over the query block.
+SELECT /*+ REPARTITION(2) */ store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
+SELECT /*+ COALESCE(1) */ store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 SORT BY status, store_id;
+(SELECT /*+ REPARTITION_BY_RANGE(2, store_id) */ store_id FROM hav_orders GROUP BY store_id) ORDER BY status, store_id;
+-- Valid: a qualified variable, a selected column under SELECT DISTINCT, and DISTRIBUTE BY, also
+-- at the end of a parenthesized query before an ORDER BY, and a pipe ORDER BY, which resolve the
+-- name to the variable.
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING session.status = 'open' ORDER BY store_id;
+SELECT store_id FROM hav_orders GROUP BY store_id ORDER BY system.session.status, store_id;
+SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY store_id;
+SELECT store_id FROM hav_orders GROUP BY store_id DISTRIBUTE BY status;
+(SELECT store_id FROM hav_orders GROUP BY store_id DISTRIBUTE BY store_id) ORDER BY status, store_id;
+SELECT store_id FROM hav_orders GROUP BY store_id |> ORDER BY status, store_id;
+
+-- The legacy behavior resolves these names to the outer column, function parameter or variable.
+SET spark.sql.legacy.resolveUngroupedColumnAsOuterReferenceOrVariable=true;
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open');
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open';
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 ORDER BY status, store_id;
+SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
+SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY (SELECT max(u.v) FROM VALUES (1) AS u(v) WHERE status = 'open'), store_id;
+SELECT /*+ REPARTITION(2) */ store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
+SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id HAVING status = 'open';
+SELECT DISTINCT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id ORDER BY status, o.store_id;
+SELECT store_id AS s, s + 1 AS t FROM hav_orders GROUP BY store_id ORDER BY status, 1;
+CREATE OR REPLACE TEMPORARY FUNCTION hav_open_sum(status STRING) RETURNS BIGINT
+RETURN (SELECT sum(store_id) FROM hav_orders HAVING status = 'open');
+SELECT hav_open_sum('open'), hav_open_sum('closed');
+RESET spark.sql.legacy.resolveUngroupedColumnAsOuterReferenceOrVariable;
+
+DROP TEMPORARY VARIABLE status;
+DROP TEMPORARY VARIABLE colname;
+DROP TEMPORARY FUNCTION hav_open_sum;
+DROP TEMPORARY FUNCTION hav_open_sum_qualified;
+DROP TEMPORARY FUNCTION hav_plus_one;
+DROP VIEW hav_stores;
+DROP VIEW hav_orders;
+DROP VIEW hav_shipments;
+
 -- The following cases test the fixed-point analyzer
 SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false;
 
@@ -166,7 +261,9 @@ GROUP BY ROLLUP(k) HAVING m[0] = 4;
 SELECT k + 10 AS k, max(x) AS x FROM hav_struct GROUP BY ROLLUP(k) HAVING k = 1 AND x = 30;
 SELECT max(x) AS x FROM hav_struct GROUP BY ROLLUP(k) HAVING k > 0 AND x = 30;
 -- Without grouping sets: a DATE column shadowed by a TIMESTAMP alias, an outer column, a session
--- variable in HAVING, in ORDER BY and in ORDER BY above HAVING, and a scalar and an IN subquery
+-- variable in HAVING, in ORDER BY and in ORDER BY above HAVING, and a scalar and an IN subquery.
+-- The outer-column and session-variable cases now fail with UNRESOLVED_COLUMN unless
+-- spark.sql.legacy.resolveUngroupedColumnAsOuterReferenceOrVariable is set (see below)
 SELECT k, max(ts) AS d
 FROM VALUES (1, DATE'2024-01-01', TIMESTAMP'2024-01-01 10:00:00'),
             (2, DATE'2024-01-01', TIMESTAMP'2024-01-01 08:00:00') AS t(k, d, ts)
@@ -197,7 +294,9 @@ GROUP BY k HAVING v >= 0.5 AND v < (SELECT max(a) FROM VALUES (10) AS s(a));
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING (v & 1L) = 0;
 
 -- The same, when a grouping expression references the column. The single-pass analyzer resolves
--- the name to the column there and rejects these queries.
+-- the name to the column there and rejects these queries. The outer-column and session-variable
+-- cases now fail with UNRESOLVED_COLUMN unless
+-- spark.sql.legacy.resolveUngroupedColumnAsOuterReferenceOrVariable is set (see below).
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
 GROUP BY k, v > 0 HAVING v >= 2.5;
 SELECT * FROM VALUES (2.5D) AS o(hav_thr) WHERE NOT EXISTS (
@@ -219,4 +318,40 @@ SELECT k, map(0, avg(v)) AS m FROM VALUES (1, 2, array(5)), (1, 3, array(5)), (2
 GROUP BY ROLLUP(k) HAVING m[0] = 4;
 SET spark.sql.legacy.keepInputColumnCoercionOnReResolution=false;
 DROP VIEW hav_struct;
+RESET spark.sql.analyzer.singlePassResolver.enabledTentatively;
+
+-- With the legacy resolution of an ungrouped input column, a name that is also an outer column or a
+-- session variable is re-resolved to it, and the type coercion is redone for its type
+SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false;
+SET spark.sql.legacy.resolveUngroupedColumnAsOuterReferenceOrVariable=true;
+SELECT * FROM VALUES (2.5D) AS o(hav_thr) WHERE NOT EXISTS (
+  SELECT k FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr) GROUP BY k HAVING count(*) >= hav_thr
+);
+SELECT * FROM VALUES (2.5D) AS o(hav_thr) WHERE NOT EXISTS (
+  SELECT k FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr)
+  GROUP BY k, hav_thr > 0 HAVING count(*) >= hav_thr
+);
+DECLARE VARIABLE hav_thr DOUBLE DEFAULT 1.5;
+SELECT k, count(*) FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k HAVING count(*) >= hav_thr;
+SELECT k, count(*) FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k, hav_thr > 0 HAVING count(*) >= hav_thr;
+SET VARIABLE hav_thr = 0.5;
+SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k ORDER BY count(*) * hav_thr DESC, k;
+SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k ORDER BY ifnull(count(*) * hav_thr, 0) DESC, k;
+SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k HAVING count(*) > 0 ORDER BY count(*) * hav_thr DESC, k;
+DROP TEMPORARY VARIABLE hav_thr;
+RESET spark.sql.legacy.resolveUngroupedColumnAsOuterReferenceOrVariable;
+-- A WHERE or an ORDER BY directly on an unaliased PIVOT keeps resolving a pivot input column to a
+-- same-named session variable, with the type coercion redone for the variable's type
+DECLARE VARIABLE region DOUBLE DEFAULT 2020.5;
+SELECT * FROM VALUES (2020, 1, 'a'), (2021, 1, 'b') AS t(year, region, name)
+PIVOT (max(name) FOR region IN (1 AS r1)) WHERE CAST(year AS BIGINT) >= region;
+SET VARIABLE region = 2020.6;
+FROM VALUES (2020, 1, 'a'), (2021, 1, 'b') AS t(year, region, name)
+PIVOT (max(name) FOR region IN (1 AS r1)) ORDER BY abs(CAST(year AS BIGINT) - region);
+DROP TEMPORARY VARIABLE region;
 RESET spark.sql.analyzer.singlePassResolver.enabledTentatively;

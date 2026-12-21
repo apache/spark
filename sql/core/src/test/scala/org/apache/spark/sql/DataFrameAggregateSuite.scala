@@ -6523,7 +6523,11 @@ class DataFrameAggregateSuite extends SharedSparkSession
   }
 
   test("SPARK-62941: a filter after groupBy coerces a name re-resolved to a session variable") {
-    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+    // `hav_thr` is also an ungrouped input column, so it resolves to the variable only with the
+    // legacy resolution (SPARK-62934).
+    withSQLConf(
+        SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE.key -> "true",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
       sql("DECLARE VARIABLE hav_thr DOUBLE DEFAULT 0.5")
       try {
         val df = sql("SELECT * FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)")
@@ -6553,8 +6557,11 @@ class DataFrameAggregateSuite extends SharedSparkSession
   test("SPARK-62941: ORDER BY over an aggregate re-resolved to a variable on both sides of a " +
       "self-join") {
     // The sort key references the alias `cnt` as an attribute, which `DeduplicateRelations` renews
-    // on one side after the expression before type coercion is recorded.
+    // on one side after the expression before type coercion is recorded. `hav_thr` is also an
+    // ungrouped input column, so it resolves to the variable only with the legacy resolution
+    // (SPARK-62934).
     withSQLConf(
+        SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE.key -> "true",
         SQLConf.LEGACY_CTE_PRECEDENCE_POLICY.key -> "LEGACY",
         SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
       sql("DECLARE VARIABLE hav_thr DOUBLE DEFAULT 0.5")

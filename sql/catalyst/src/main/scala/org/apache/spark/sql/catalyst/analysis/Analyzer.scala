@@ -1281,7 +1281,10 @@ class Analyzer(
       case h @ UnresolvedHaving(_, agg @ Aggregate(
         GroupingAnalytics(selectedGroupByExprs, groupByExprs), aggExprs, _, _))
         if agg.childrenResolved && aggExprs.forall(_.resolved) =>
-        tryResolveHavingCondition(h, agg, selectedGroupByExprs, groupByExprs)
+        // As in `ResolveAggregateFunctions`, a Sort reaches the expanded Aggregate through the
+        // Project that the resolution builds over the HAVING.
+        ColumnResolutionHelper.markAggregateFilterProject(
+          h, tryResolveHavingCondition(h, agg, selectedGroupByExprs, groupByExprs))
 
       // Make sure all of the children are resolved.
       // We can't put this at the beginning, because `Aggregate` with GROUPING SETS is unresolved
@@ -1333,13 +1336,13 @@ class Analyzer(
       case p: Pivot if !p.childrenResolved || !p.aggregates.forall(_.resolved)
         || (p.groupByExprsOpt.isDefined && !p.groupByExprsOpt.get.forall(_.resolved))
         || !p.pivotColumn.resolved || !p.pivotValues.forall(_.resolved) => p
-      case Pivot(groupByExprsOpt, pivotColumn, pivotValues, aggregates, child) =>
+      case p @ Pivot(groupByExprsOpt, pivotColumn, pivotValues, aggregates, child) =>
         if (!RowOrdering.isOrderable(pivotColumn.dataType)) {
           throw QueryCompilationErrors.unorderablePivotColError(pivotColumn)
         }
         // Check all aggregate expressions.
         aggregates.foreach(checkValidAggregateExpression)
-        PivotTransformer(
+        val pivoted = PivotTransformer(
           child = child,
           pivotValues = pivotValues,
           pivotColumn = pivotColumn,
@@ -1349,6 +1352,17 @@ class Analyzer(
           newAlias = (child, name) =>
             Alias(child, name.get)()
         )
+        pivoted match {
+          // A Project over two Aggregates, which a filter or sort on the pivot treats as one
+          // aggregation (see `ColumnResolutionHelper.DATAFRAME_PIVOT`). `resolveOperators` copies
+          // the tags of `p`, such as a plan id, only to a result that has no tags, so they are
+          // copied before the mark.
+          case project: Project if !ColumnResolutionHelper.isPivotRelation(p) =>
+            project.copyTagsFrom(p)
+            project.setTagValue(ColumnResolutionHelper.DATAFRAME_PIVOT, ())
+          case _ =>
+        }
+        pivoted
     }
 
     // Support any aggregate expression that can appear in an Aggregate plan except Pandas UDF.
@@ -2175,8 +2189,17 @@ class Analyzer(
         val resolvedWithAgg = resolveColWithAgg(resolvedBasic, child)
         val (newCond, newChild) = resolveExprsAndAddMissingAttrs(Seq(resolvedWithAgg), child)
         // Missing columns should be resolved right after basic column resolution.
-        // See the doc of `ResolveReferences`.
-        val resolvedFinal = resolveColsLastResort(newCond.head)
+        // See the doc of `ResolveReferences`. A WHERE directly on the Aggregate of a PIVOT
+        // relation is not a HAVING, because that Aggregate is not the query block's. A filter
+        // directly on a DataFrame pivot that is a Project over two Aggregates is on the
+        // aggregation of the pivot, as one on a DataFrame pivot that is one Aggregate is, and so
+        // is a filter that reaches an aggregation through other filters, such as a DataFrame
+        // `filter` after another `filter` on it (see `ColumnResolutionHelper.aggregateOfFilter`).
+        val resolvedFinal = if (ColumnResolutionHelper.isPivotRelation(child)) {
+          resolveColsLastResortOverPivotRelation(newCond.head)
+        } else {
+          resolveColsLastResort(markUnreferenceableFilterInputColumns(newCond.head, child))
+        }
         if (child.output == newChild.output) {
           f.copy(condition = resolvedFinal)
         } else {
@@ -3251,7 +3274,8 @@ class Analyzer(
         // resolved by ResolveAggregateFunctions or ResolveGroupingAnalytics, because rewriting SQL
         // functions in aggregate can add an additional project on top of the aggregate
         // which breaks the pattern matching in those rules.
-        f.copy(child = a.copy(child = rewrite(a.child)))
+        f.copy(child =
+          ColumnResolutionHelper.keepAggregationMarks(a, a.copy(child = rewrite(a.child))))
 
       case h @ UnresolvedHaving(_, a: Aggregate) =>
         // Similarly UnresolvedHaving should be resolved by ResolveAggregateFunctions first
@@ -3298,17 +3322,34 @@ class Analyzer(
         } else {
           bottomProject
         }
-        if (topProjectList.nonEmpty) Project(topProjectList, newAgg) else newAgg
+        val result = if (topProjectList.nonEmpty) {
+          val project = Project(topProjectList, newAgg)
+          // The Project computes the output of the aggregation, so a filter or sort on it is one
+          // on the Aggregate (see `ColumnResolutionHelper.SQL_FUNCTION_AGGREGATE_PROJECT`).
+          if (newAgg.isInstanceOf[Aggregate]) {
+            project.setTagValue(ColumnResolutionHelper.SQL_FUNCTION_AGGREGATE_PROJECT, ())
+          }
+          project
+        } else {
+          newAgg
+        }
+        ColumnResolutionHelper.keepAggregationMarks(a, result)
 
       case p: Project if p.resolved && hasSQLFunctionExpression(p.expressions) =>
         val newChild = rewrite(p.child)
         val projectList = ArrayBuffer.empty[NamedExpression]
         val newPList = p.projectList.map(rewriteSQLFunctions(_, projectList))
         if (newPList != newChild.output) {
-          p.copy(newPList, Project(newChild.output ++ projectList, newChild))
+          val inputProject = Project(newChild.output ++ projectList, newChild)
+          // The Project of the inputs of the SQL function calls of an aggregation's output is
+          // part of that aggregation too.
+          if (ColumnResolutionHelper.isSQLFunctionAggregateProject(p)) {
+            inputProject.setTagValue(ColumnResolutionHelper.SQL_FUNCTION_AGGREGATE_PROJECT, ())
+          }
+          ColumnResolutionHelper.keepAggregationMarks(p, p.copy(newPList, inputProject))
         } else {
           assert(projectList.isEmpty)
-          p.copy(child = newChild)
+          ColumnResolutionHelper.keepAggregationMarks(p, p.copy(child = newChild))
         }
 
       case f: Filter if f.resolved && hasSQLFunctionExpression(f.expressions) =>
@@ -3510,8 +3551,11 @@ class Analyzer(
 
     def doApply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsUpWithPruning(
       _.containsPattern(AGGREGATE), ruleId) {
-      case UnresolvedHaving(cond, agg: Aggregate) if agg.resolved && cond.resolved =>
-        resolveOperatorWithAggregate(Seq(cond), agg, (newExprs, newChild) => {
+      // A Sort over the Project that `resolveOperatorWithAggregate` builds over a HAVING or a
+      // Filter reaches the Aggregate through that Project (see
+      // `ColumnResolutionHelper.AGGREGATE_FILTER_PROJECT`).
+      case h @ UnresolvedHaving(cond, agg: Aggregate) if agg.resolved && cond.resolved =>
+        val resolved = resolveOperatorWithAggregate(Seq(cond), agg, (newExprs, newChild) => {
           val newCond = newExprs.head
           if (newCond.resolved) {
             Filter(newCond, newChild)
@@ -3524,11 +3568,13 @@ class Analyzer(
             UnresolvedHaving(newCond, newChild)
           }
         })
+        ColumnResolutionHelper.markAggregateFilterProject(h, resolved)
 
-      case Filter(cond, agg: Aggregate) if agg.resolved && cond.resolved =>
-        resolveOperatorWithAggregate(Seq(cond), agg, (newExprs, newChild) => {
+      case f @ Filter(cond, agg: Aggregate) if agg.resolved && cond.resolved =>
+        val resolved = resolveOperatorWithAggregate(Seq(cond), agg, (newExprs, newChild) => {
           Filter(newExprs.head, newChild)
         })
+        ColumnResolutionHelper.markAggregateFilterProject(f, resolved)
 
       case s @ Sort(_, _, agg: Aggregate, _) if agg.resolved && s.order.forall(_.resolved) =>
         resolveOperatorWithAggregate(s.order.map(_.child), agg, (newExprs, newChild) => {
@@ -3670,8 +3716,9 @@ class Analyzer(
       } else if (extraAggExprs.isEmpty) {
         buildOperator(resolvedExprs, agg)
       } else {
-        Project(agg.output, buildOperator(resolvedExprs, agg.copy(
-          aggregateExpressions = agg.aggregateExpressions ++ extraAggExprs)))
+        val newAgg = ColumnResolutionHelper.keepAggregationMarks(
+          agg, agg.copy(aggregateExpressions = agg.aggregateExpressions ++ extraAggExprs))
+        Project(agg.output, buildOperator(resolvedExprs, newAgg))
       }
     }
 
@@ -3865,10 +3912,22 @@ class Analyzer(
 
     // Whether `ResolveReferences` can re-resolve the tried column `t`, e.g. to a SELECT alias, an
     // outer reference or a session variable, also to an expression of `t`'s own data type, see
-    // `markTriedBeforeTypeCoercion`.
+    // `markTriedBeforeTypeCoercion`. It re-resolves a name on the Aggregate of a PIVOT relation
+    // with `resolveColsLastResortOverPivotRelation`, so this does too.
     def canReResolve(t: TempResolvedColumn, agg: Aggregate): Boolean = {
-      !resolveExpressionByPlanOutput(markTried(t), agg, includeLastResort = true)
-        .containsPattern(TEMP_RESOLVED_COLUMN)
+      val resolved = resolveExpressionByPlanOutput(markTried(t), agg)
+      try {
+        val reResolved = if (ColumnResolutionHelper.isPivotRelation(agg)) {
+          resolveColsLastResortOverPivotRelation(resolved)
+        } else {
+          resolveColsLastResort(resolved)
+        }
+        !reResolved.containsPattern(TEMP_RESOLVED_COLUMN)
+      } catch {
+        case ae: AnalysisException =>
+          logDebug(ae.getMessage)
+          false
+      }
     }
   }
 
@@ -4870,7 +4929,8 @@ class Analyzer(
                 "objectName" -> a.sql,
                 "proposal" -> candidateAttrs.map(_.sql).mkString(", ")))
         }
-        val newAgg = agg.copy(aggregateExpressions = agg.aggregateExpressions ++ extraAggExprs)
+        val newAgg = ColumnResolutionHelper.keepAggregationMarks(
+          agg, agg.copy(aggregateExpressions = agg.aggregateExpressions ++ extraAggExprs))
         (newCond, newAgg)
 
       case p: Project =>
@@ -4882,7 +4942,8 @@ class Analyzer(
         val (newCond, newChild) = resolveQualifyCondition(
           subqueryResolved, candidateAttrs, p.child)
         val missingAttrs = (newCond.references -- p.outputSet).intersect(newChild.outputSet)
-        val newProject = p.copy(projectList = p.projectList ++ missingAttrs, child = newChild)
+        val newProject = ColumnResolutionHelper.keepAggregationMarks(
+          p, p.copy(projectList = p.projectList ++ missingAttrs, child = newChild))
         (newCond, newProject)
 
       case w: Window =>

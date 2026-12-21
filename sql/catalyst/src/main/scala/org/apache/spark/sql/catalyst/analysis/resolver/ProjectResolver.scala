@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.catalyst.analysis.resolver
 
+import org.apache.spark.sql.catalyst.analysis.ColumnResolutionHelper
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, NamedExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project}
 import org.apache.spark.sql.internal.SQLConf
@@ -58,6 +59,14 @@ class ProjectResolver(operatorResolver: Resolver, expressionResolver: Expression
    * After the subtree and project-list expressions are resolved in the child scope we overwrite
    * current scope with resolved operators output to expose new names to the parent operators.
    *
+   * A [[Project]] that the analysis of a HAVING or a filter with an aggregate function missing
+   * from the [[Aggregate]] built ([[ColumnResolutionHelper.AGGREGATE_FILTER_PROJECT]]), which is
+   * resolved again when a DataFrame call is made on the result, clears the query block's
+   * [[Aggregate]] like any other [[Project]], but the new scope keeps the scope of that
+   * [[Aggregate]] ([[NameScope.getHiddenAggregateScope]]), so that a [[Sort]] or [[Filter]] above
+   * it still keeps an ungrouped input column of the [[Aggregate]] from resolving to an outer
+   * column or a variable, as in the fixed-point Analyzer.
+   *
    * We need to clear [[NameScope.availableAliases]]. Those are only relevant for the immediate
    * project list for output prioritization to work correctly in
    * [[NameScope.tryResolveMultipartNameByOutput]].
@@ -65,6 +74,7 @@ class ProjectResolver(operatorResolver: Resolver, expressionResolver: Expression
   override def resolve(unresolvedProject: Project): LogicalPlan = {
     scopes.pushScope()
 
+    var hiddenAggregateScope: Option[(NameScope, Aggregate)] = None
     val (resolvedOperator, resolvedProjectList) = try {
       val resolvedChild = operatorResolver.resolve(unresolvedProject.child)
       val childHasRecursiveSelfReference = cteRegistry.currentScope.hasRecursiveSelfReference
@@ -113,6 +123,10 @@ class ProjectResolver(operatorResolver: Resolver, expressionResolver: Expression
       } else {
         // A [[Project]] that does not become an [[Aggregate]] hides the [[Aggregate]] below it from
         // a [[Sort]] above, like in the fixed-point Analyzer.
+        if (ColumnResolutionHelper.isAggregateFilterProject(unresolvedProject)) {
+          hiddenAggregateScope =
+            queryBlockScopes.current.getBaseAggregate.map(aggregate => (scopes.current, aggregate))
+        }
         queryBlockScopes.current.clearAggregateState()
         val resolvedProject =
           Project(resolvedProjectList.expressions, resolvedChildWithMetadataColumns)
@@ -126,6 +140,9 @@ class ProjectResolver(operatorResolver: Resolver, expressionResolver: Expression
     scopes.overwriteOutputAndExtendHiddenOutput(
       output = resolvedProjectList.expressions.map(namedExpression => namedExpression.toAttribute)
     )
+    hiddenAggregateScope.foreach { case (scope, aggregate) =>
+      scopes.current.setHiddenAggregateScope(scope, aggregate)
+    }
 
     resolvedOperator
   }

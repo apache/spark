@@ -17,7 +17,7 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
-import org.apache.spark.sql.catalyst.expressions.SortOrder
+import org.apache.spark.sql.catalyst.expressions.{Expression, SortOrder}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPlan, Project, Sort}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.internal.SQLConf
@@ -49,7 +49,9 @@ import org.apache.spark.sql.internal.SQLConf
  *    `SELECT col1, col2 FROM t ORDER BY ALL`. This should also support specifying asc/desc, and
  *    nulls first/last.
  * 7. Resolves the column to outer references with the outer plan if we are resolving subquery
- *    expressions.
+ *    expressions. A column of the input of the query block's Aggregate that is neither grouped
+ *    nor aggregated, or that is ambiguous among these input columns, is not resolved this way
+ *    (see `markUnreferenceableAggregateInputColumns`).
  *
  * Note, 4 and 5 are actually orthogonal. If the child plan is Aggregate, 5 can only resolve columns
  * as the grouping columns, which is completely covered by 4.
@@ -76,21 +78,37 @@ class ResolveReferencesInSort(val catalogManager: CatalogManager)
 
   private def resolveReferencesInSort(sort: Sort): LogicalPlan = {
     val resolvedBasic = sort.order.map(resolveExpressionByPlanOutput(_, sort.child))
-    val resolvedWithAgg = sort.child match {
-      case Filter(_, agg: Aggregate) => resolvedBasic.map(resolveColWithAgg(_, agg))
-      case _ => resolvedBasic.map(resolveColWithAgg(_, sort.child))
+    val aggregateCandidate = sort.child match {
+      case Filter(_, agg: Aggregate) => agg
+      case _ => sort.child
     }
+    val resolvedWithAgg = resolvedBasic.map(resolveColWithAgg(_, aggregateCandidate))
     val (missingAttrResolved, newChild) =
       resolveExprsAndAddMissingAttrs(resolvedWithAgg, sort.child)
     val orderByAllResolved = resolveOrderByAll(
       sort.global, newChild, missingAttrResolved.map(_.asInstanceOf[SortOrder]))
-    val resolvedFinal = orderByAllResolved
-      .map(e => resolveColsLastResort(e).asInstanceOf[SortOrder])
+    // As for a WHERE, an ordering directly on the Aggregate of a PIVOT relation, such as an
+    // ORDER BY after a FROM clause with no SELECT, is not on the Aggregate of the query block.
+    val resolveLastResort: Expression => Expression =
+      if (ColumnResolutionHelper.isPivotRelation(aggregateCandidate)) {
+        resolveColsLastResortOverPivotRelation
+      } else {
+        resolveColsLastResort
+      }
+    val resolvedFinal = markUnreferenceableAggregateInputColumns(orderByAllResolved, sort)
+      .map(e => resolveLastResort(e).asInstanceOf[SortOrder])
     if (sort.child.output == newChild.output) {
       sort.copy(order = resolvedFinal)
     } else {
       // Add missing attributes and then project them away.
       val newSort = sort.copy(order = resolvedFinal, child = newChild)
+      // The rule copies the tags of `sort` to the Project only. Keep the query-block tags on the
+      // inner Sort as well, but not others, such as a Spark Connect plan id, which would then
+      // mark two operators.
+      Seq(
+        ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY,
+        ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY_OVER_HINTS
+      ).foreach(tag => sort.getTagValue(tag).foreach(newSort.setTagValue(tag, _)))
       Project(sort.child.output, newSort)
     }
   }

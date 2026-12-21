@@ -26,6 +26,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis.{
   withPosition,
   CollationTypeCoercion,
+  ColumnResolutionHelper,
   ExpressionWithUnresolvedIdentifier,
   FunctionResolution,
   GetViewColumnByNameAndOrdinal,
@@ -50,6 +51,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
+  Distinct,
   Filter,
   LogicalPlan,
   Pivot,
@@ -1124,6 +1126,7 @@ class ExpressionResolver(
         extractValueExtractionKey = extractValueExtractionKey,
         optionalNamePartIndices = OptionalReferences.optionalNamePartIndices(unresolvedAttribute),
         resolvingSortOrder = traversals.current.parentOperator.isInstanceOf[Sort],
+        inAggregateInputOwningClause = () => isAggregateInputOwningClause,
         planIdTaggedAttribute = planIdTaggedAttributeFor(unresolvedAttribute)
       )
     )
@@ -1230,6 +1233,61 @@ class ExpressionResolver(
   private def isSortOnTopOfAggregate(parentOperator: LogicalPlan): Boolean = {
     parentOperator match {
       case _: Sort if queryBlockScopes.current.getBaseAggregate.isDefined => true
+      case _ => false
+    }
+  }
+
+  /**
+   * Whether the expressions being resolved are in HAVING, in a [[Filter]] over the query block's
+   * [[Aggregate]] or in the ordering of a [[Sort]] over it, including a [[Sort]] directly above a
+   * SELECT DISTINCT over it. These are the clauses in which the fixed-point Analyzer keeps an
+   * ungrouped or ambiguous input column of the [[Aggregate]] from resolving to an outer column or
+   * a variable, and a [[Sort]] or a [[Filter]] reaches the [[Aggregate]] through the same
+   * operators as there (see [[ColumnResolutionHelper.aggregateOfQueryBlock]]): a [[Filter]]
+   * through other [[Filter]]s, as for a DataFrame `filter` after another `filter` on an
+   * aggregation, and a [[Sort]] also through [[Project]]s. Those [[Project]]s are the query
+   * block's own, because a [[Project]] that does not become an [[Aggregate]], such as a DataFrame
+   * `select`, clears the query block's [[Aggregate]]. SELECT DISTINCT clears it too, and so does
+   * the [[Project]] of a HAVING or a filter with an aggregate function missing from the
+   * [[Aggregate]] when it is resolved again, as for a DataFrame `orderBy` on the result of such a
+   * SQL HAVING. Above such an operator, the scope of the [[Aggregate]] below it, which the current
+   * scope keeps until an operator such as another [[Project]] replaces it
+   * ([[NameScope.getHiddenAggregateScope]]), stands in for it, as for a [[Sort]] over a [[Filter]]
+   * over SELECT DISTINCT. A [[Sort]] that the parser marks with
+   * [[ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY_OVER_HINTS]] first passes the repartitions that
+   * the hints of the SELECT clause build. Other clauses, such as DISTRIBUTE BY, a [[Filter]] over
+   * SELECT DISTINCT, and a [[Sort]] over a DISTRIBUTE BY, any other repartition or a pipe
+   * operator, keep that fallback.
+   *
+   * A [[Filter]] directly on the [[Aggregate]] of a SQL PIVOT relation
+   * ([[ColumnResolutionHelper.PIVOT_RELATION]]) is not on the query block's aggregation, so it
+   * keeps that fallback, as in the fixed-point Analyzer.
+   *
+   * TODO: A name in a subquery of an ORDER BY that reaches the aggregation through other
+   * operators, such as SELECT DISTINCT or the [[Project]] of a HAVING with an aggregate function
+   * missing from the SELECT list, or of a [[Filter]] on an aggregation that is not a HAVING, such
+   * as a DataFrame `filter`, still resolves to a same-named variable here, because this check
+   * applies to the clauses of the query block itself, not to those of a subquery in them, while
+   * the fixed-point Analyzer keeps it unresolved (see
+   * [[ColumnResolutionHelper.outerReferenceSources]]).
+   */
+  private def isAggregateInputOwningClause: Boolean = {
+    def hasAggregate = queryBlockScopes.current.getBaseAggregate.isDefined ||
+      scopes.current.getHiddenAggregateScope.isDefined
+    traversals.current.parentOperator match {
+      case _ if isHavingContext() => queryBlockScopes.current.getBaseAggregate.isDefined
+      case Filter(_, aggregate: Aggregate) => !ColumnResolutionHelper.isPivotRelation(aggregate)
+      case filter: Filter =>
+        hasAggregate && ColumnResolutionHelper.aggregateOfFilter(filter.child).isDefined
+      case Sort(_, _, _: Distinct, _) => true
+      case sort: Sort =>
+        hasAggregate &&
+          ColumnResolutionHelper.aggregateOfQueryBlock(
+            sort.child,
+            throughSelectListOperators = true,
+            throughHintRepartitions = sort
+              .getTagValue(ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY_OVER_HINTS)
+              .isDefined).isDefined
       case _ => false
     }
   }

@@ -40,6 +40,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
   AttributeSeq,
+  AttributeSet,
   Expression,
   ExprId,
   ExtractValue,
@@ -824,6 +825,57 @@ class NameScope(
     }
     Seq(getMainOutputCandidates(attributes), getMetadataOutputCandidates(attributes),
       hiddenAttributes)
+  }
+
+  /**
+   * The scope of the [[Aggregate]] of the query block that the operator whose output this scope
+   * is hides, if any: a SELECT DISTINCT over the [[Aggregate]], or the [[Project]] that the
+   * analysis of a HAVING or a filter with an aggregate function missing from the [[Aggregate]]
+   * builds over it (`ColumnResolutionHelper.AGGREGATE_FILTER_PROJECT`). Such an operator hides
+   * the input columns of the [[Aggregate]], but a [[Sort]] or a [[Filter]] above it on the same
+   * aggregation must still keep an ungrouped or ambiguous input column from resolving to an outer
+   * column or a variable (see [[isUnresolvableAggregateInputReference]]). It is kept with the
+   * input columns of the [[Aggregate]] (see [[getHiddenAggregateInput]]). [[overwrite]] does not
+   * carry them over.
+   */
+  private var hiddenAggregateScope: Option[NameScope] = None
+
+  /** The output of the child of the [[Aggregate]] of [[getHiddenAggregateScope]]. */
+  private var hiddenAggregateInput: Option[AttributeSet] = None
+
+  def getHiddenAggregateScope: Option[NameScope] = hiddenAggregateScope
+
+  def getHiddenAggregateInput: Option[AttributeSet] = hiddenAggregateInput
+
+  def setHiddenAggregateScope(scope: NameScope, aggregate: Aggregate): Unit = {
+    hiddenAggregateScope = Some(scope)
+    hiddenAggregateInput = Some(aggregate.child.outputSet)
+  }
+
+  /**
+   * Whether [[multipartName]], which [[resolveMultipartName]] could not resolve, names an input
+   * column of the [[Aggregate]] of this scope that HAVING or ORDER BY cannot reference: one that is
+   * neither grouped nor under an aggregate function, or one that is ambiguous among these input
+   * columns. Such a name must stay unresolved rather than resolve to an outer column or a variable.
+   * The caller checks that the name is in a clause where this applies
+   * ([[NameResolutionParameters.inAggregateInputOwningClause]]). `aggregateInput` is the output of
+   * the child of that [[Aggregate]], if it is known: the hidden output can also hold columns that
+   * a [[Project]] below the [[Aggregate]], such as a DataFrame `select`, dropped, which are not
+   * input columns of the [[Aggregate]], as in the fixed-point Analyzer.
+   */
+  def isUnresolvableAggregateInputReference(
+      multipartName: Seq[String],
+      parameters: NameResolutionParameters,
+      aggregateInput: Option[AttributeSet]): Boolean = {
+    val hiddenCandidates =
+      getCandidatesForResolution(multipartName, canReferenceAggregatedAccessOnlyAttributes = true)
+        ._1
+        .filter(attribute => !outputById.containsKey(attribute.exprId))
+        .filter(attribute => aggregateInput.forall(_.contains(attribute)))
+    val isUngrouped = !parameters.canReferenceAggregatedAccessOnlyAttributes &&
+      hiddenCandidates.exists(_.aggregatedAccessOnly)
+    val isAmbiguous = hiddenCandidates.map(_.exprId).distinct.size > 1
+    isUngrouped || isAmbiguous
   }
 
   /**
@@ -1612,38 +1664,75 @@ class NameScopeStack(
       if (nameTargetFromCurrentScope.candidates.nonEmpty) {
         nameTargetFromCurrentScope
       } else {
-        val nameTargetFromOuterScope = resolveMultipartNameFromOuterScope(
-          multipartName = multipartName,
-          parameters = NameResolutionParameters(
-            canResolveNameByHiddenOutput = parameters.canResolveNameByHiddenOutputInSubquery,
-            canReferenceAggregatedAccessOnlyAttributes =
-              parameters.canReferenceAggregatedAccessOnlyAttributes
-          )
-        )
-
-        if (nameTargetFromOuterScope.candidates.nonEmpty) {
-          nameTargetFromOuterScope
+        // The ownership check comes first, because resolving the name from the outer scope or as
+        // a variable can fail, e.g. on a field of a variable that is not a struct. A name that
+        // the check finds is not missing either, so an optional reference to it does not resolve
+        // to NULL.
+        if (isUnresolvableAggregateInputReference(multipartName, parameters)) {
+          nameTargetFromCurrentScope
         } else {
-          val nameTargetFromVariableResolution = resolveMultipartNameAsVariable(
-            multipartName = multipartName,
-            parameters = NameResolutionParameters(
-              restrictTempVariableResolutionToReferredNames =
-                parameters.restrictTempVariableResolutionToReferredNames,
-              resolvingExecuteImmediate = parameters.resolvingExecuteImmediate,
-              referredTempVariableNames = parameters.referredTempVariableNames,
-              optionalNamePartIndices = parameters.optionalNamePartIndices
-            )
-          )
-
-          if (nameTargetFromVariableResolution.candidates.nonEmpty) {
-            nameTargetFromVariableResolution
-          } else {
+          resolveMultipartNameFromOuterScopeOrAsVariable(multipartName, parameters).getOrElse {
             tryResolveOptionalReferenceAsNull(multipartName, parameters)
               .getOrElse(nameTargetFromCurrentScope)
           }
         }
       }
     }
+  }
+
+  /**
+   * Resolves `multipartName`, which the current scope could not resolve, from the outer scope or
+   * else as a variable. See [[resolveMultipartName]] for more details.
+   */
+  private def resolveMultipartNameFromOuterScopeOrAsVariable(
+      multipartName: Seq[String],
+      parameters: NameResolutionParameters): Option[NameTarget] = {
+    val nameTargetFromOuterScope = resolveMultipartNameFromOuterScope(
+      multipartName = multipartName,
+      parameters = NameResolutionParameters(
+        canResolveNameByHiddenOutput = parameters.canResolveNameByHiddenOutputInSubquery,
+        canReferenceAggregatedAccessOnlyAttributes =
+          parameters.canReferenceAggregatedAccessOnlyAttributes
+      )
+    )
+
+    if (nameTargetFromOuterScope.candidates.nonEmpty) {
+      Some(nameTargetFromOuterScope)
+    } else {
+      val nameTargetFromVariableResolution = resolveMultipartNameAsVariable(
+        multipartName = multipartName,
+        parameters = NameResolutionParameters(
+          restrictTempVariableResolutionToReferredNames =
+            parameters.restrictTempVariableResolutionToReferredNames,
+          resolvingExecuteImmediate = parameters.resolvingExecuteImmediate,
+          referredTempVariableNames = parameters.referredTempVariableNames,
+          optionalNamePartIndices = parameters.optionalNamePartIndices
+        )
+      )
+
+      Some(nameTargetFromVariableResolution).filter(_.candidates.nonEmpty)
+    }
+  }
+
+  /**
+   * Whether `multipartName` must stay unresolved instead of resolving from an outer scope or as a
+   * variable (see [[NameScope.isUnresolvableAggregateInputReference]]). Above a SELECT DISTINCT or
+   * the [[Project]] of a HAVING with an aggregate function missing from the [[Aggregate]], the
+   * input columns of the [[Aggregate]] are in the scope below that operator
+   * ([[NameScope.getHiddenAggregateScope]]).
+   */
+  private def isUnresolvableAggregateInputReference(
+      multipartName: Seq[String],
+      parameters: NameResolutionParameters): Boolean = {
+    !conf.getConf(SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE) &&
+      parameters.inAggregateInputOwningClause() && {
+        val (scope, aggregateInput) = current.getHiddenAggregateScope match {
+          case Some(hiddenScope) => (hiddenScope, current.getHiddenAggregateInput)
+          case None =>
+            (current, current.queryBlockScope.getBaseAggregate.map(_.child.outputSet))
+        }
+        scope.isUnresolvableAggregateInputReference(multipartName, parameters, aggregateInput)
+      }
   }
 
   /**
