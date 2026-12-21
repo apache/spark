@@ -405,6 +405,54 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+SELECT id FROM row_values r WHERE (r.* AS x, 0) > (1, 2) ORDER BY id
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INVALID_USAGE_OF_STAR_OR_REGEX",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "elem" : "'*'",
+    "prettyName" : "expression `alias`"
+  }
+}
+
+
+-- !query
+SELECT id FROM row_values r WHERE (r.* AS x, 0) = (1, 2) ORDER BY id
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INVALID_USAGE_OF_STAR_OR_REGEX",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "elem" : "'*'",
+    "prettyName" : "expression `alias`"
+  }
+}
+
+
+-- !query
+SELECT id FROM row_values r WHERE (r.* AS x, 0) IS NULL ORDER BY id
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INVALID_USAGE_OF_STAR_OR_REGEX",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "elem" : "'*'",
+    "prettyName" : "expression `alias`"
+  }
+}
+
+
+-- !query
 CREATE TABLE row_value_one (a INT) USING parquet
 -- !query schema
 struct<>

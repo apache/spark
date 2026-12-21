@@ -5774,82 +5774,84 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
   }
 
   test("SPARK-62678: row value ordering comparisons keep fields lazy and read each once") {
-    // A field stays under the AND or OR operand that guards it.
-    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
-      withTable("row_value_t") {
-        sql("CREATE TABLE row_value_t USING parquet AS SELECT * FROM VALUES (0), (1) AS t(x)")
-        Seq("10 / x", "10 / x + rand()").foreach { field =>
-          checkAnswer(
-            sql(s"SELECT x = 0 OR ($field, 1) < (100, 2) FROM row_value_t"),
-            Seq(Row(true), Row(true)))
-          checkAnswer(
-            sql(s"SELECT x FROM row_value_t WHERE x <> 0 AND ($field, 1) >= (10, 1)"),
-            Seq(Row(1)))
+    withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
+      // A field stays under the AND or OR operand that guards it.
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        withTable("row_value_t") {
+          sql("CREATE TABLE row_value_t USING parquet AS SELECT * FROM VALUES (0), (1) AS t(x)")
+          Seq("10 / x", "10 / x + rand()").foreach { field =>
+            checkAnswer(
+              sql(s"SELECT x = 0 OR ($field, 1) < (100, 2) FROM row_value_t"),
+              Seq(Row(true), Row(true)))
+            checkAnswer(
+              sql(s"SELECT x FROM row_value_t WHERE x <> 0 AND ($field, 1) >= (10, 1)"),
+              Seq(Row(1)))
+          }
         }
       }
-    }
 
-    // A nondeterministic leading field is read once per row, also in a lambda. next_call()
-    // returns how many times the task called it before, so one read per row gives each row its
-    // id and each element its value, and the comparison holds for all of them; a second read
-    // would return a larger value and make it false.
-    assert(sql("SELECT (rand(), id) < (0.5D, 3L) FROM range(1)").queryExecution.optimizedPlan
-      .flatMap(_.expressions.flatMap(_.collect { case r: Rand => r })).length == 1)
-    withUserDefinedFunction("next_call" -> true) {
-      val calls = new AtomicLong()
-      spark.udf.register("next_call", udf(() => calls.getAndIncrement()).asNondeterministic())
-      Seq(
-        "SELECT count(*) FROM range(0, 1000, 1, 1) WHERE (next_call(), 0) < (id, 1)",
-        "SELECT size(filter(sequence(0L, 999L), x -> (next_call(), 0) < (x, 1))) " +
-          "FROM range(0, 1, 1, 1)").foreach { query =>
-        val df = sql(query)
-        // The plan holds one next_call(), so the comparison reads it through one definition.
-        assert(df.queryExecution.optimizedPlan.flatMap(
-          _.expressions.flatMap(_.collect { case u: ScalaUDF => u })).length == 1, query)
-        checkAnswer(df, Row(1000))
+      // A nondeterministic leading field is read once per row, also in a lambda. next_call()
+      // returns how many times the task called it before, so one read per row gives each row its
+      // id and each element its value, and the comparison holds for all of them; a second read
+      // would return a larger value and make it false.
+      assert(sql("SELECT (rand(), id) < (0.5D, 3L) FROM range(1)").queryExecution.optimizedPlan
+        .flatMap(_.expressions.flatMap(_.collect { case r: Rand => r })).length == 1)
+      withUserDefinedFunction("next_call" -> true) {
+        val calls = new AtomicLong()
+        spark.udf.register("next_call", udf(() => calls.getAndIncrement()).asNondeterministic())
+        Seq(
+          "SELECT count(*) FROM range(0, 1000, 1, 1) WHERE (next_call(), 0) < (id, 1)",
+          "SELECT size(filter(sequence(0L, 999L), x -> (next_call(), 0) < (x, 1))) " +
+            "FROM range(0, 1, 1, 1)").foreach { query =>
+          val df = sql(query)
+          // The plan holds one next_call(), so the comparison reads it through one definition.
+          assert(df.queryExecution.optimizedPlan.flatMap(
+            _.expressions.flatMap(_.collect { case u: ScalaUDF => u })).length == 1, query)
+          checkAnswer(df, Row(1000))
+        }
+        // Also in the right row, and at a leading position after the first.
+        Seq(
+          "SELECT count(*) FROM range(0, 1000, 1, 1) WHERE (id, 1) > (next_call(), 0)",
+          "SELECT count(*) FROM range(0, 1000, 1, 1) WHERE (0, next_call(), 0) < (0, id, 1)"
+        ).foreach { query =>
+          checkAnswer(sql(query), Row(1000))
+        }
       }
-      // Also in the right row, and at a leading position after the first.
-      Seq(
-        "SELECT count(*) FROM range(0, 1000, 1, 1) WHERE (id, 1) > (next_call(), 0)",
-        "SELECT count(*) FROM range(0, 1000, 1, 1) WHERE (0, next_call(), 0) < (0, id, 1)"
-      ).foreach { query =>
-        checkAnswer(sql(query), Row(1000))
+      // A nondeterministic last field: (0, v) <= (0, true) holds for any boolean v.
+      checkAnswer(
+        sql("SELECT count(*) FROM range(1000) WHERE (0, rand() > 0.5) <= (0, true)"),
+        Row(1000))
+      // The comparison is generated with its operator, so the filter stays in whole-stage codegen.
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
+        val plan = sql("SELECT id FROM range(10) WHERE (rand(0), id) < (0.5D, 3L)")
+          .queryExecution.executedPlan
+        assert(plan.exists(_.isInstanceOf[FilterExec]), plan)
+        assert(plan.exists {
+          case stage: WholeStageCodegenExec => stage.child.exists(_.isInstanceOf[FilterExec])
+          case _ => false
+        }, plan)
       }
-    }
-    // A nondeterministic last field: (0, v) <= (0, true) holds for any boolean v.
-    checkAnswer(
-      sql("SELECT count(*) FROM range(1000) WHERE (0, rand() > 0.5) <= (0, true)"),
-      Row(1000))
-    // The comparison is generated with its operator, so the filter stays in whole-stage codegen.
-    withSQLConf(
-        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
-      val plan = sql("SELECT id FROM range(10) WHERE (rand(0), id) < (0.5D, 3L)")
-        .queryExecution.executedPlan
-      assert(plan.exists(_.isInstanceOf[FilterExec]), plan)
-      assert(plan.exists {
-        case stage: WholeStageCodegenExec => stage.child.exists(_.isInstanceOf[FilterExec])
-        case _ => false
-      }, plan)
-    }
-    // It is still compared field by field: the equal first fields leave a NULL field to decide.
-    checkAnswer(
-      sql("SELECT (rand() * 0, 1) < (0, CAST(NULL AS INT)), (rand() * 0, 1) < (1, NULL)"),
-      Row(null, true))
-    // Coercion may fold a comparison of its fields, here INT < DECIMAL(21, 0) into true.
-    checkAnswer(
-      sql("SELECT (rand(), 1) < (1D, 100000000000000000000), " +
-        "(rand() * 0, 1) >= (0D, 100000000000000000000)"),
-      Row(true, false))
+      // It is still compared field by field: the equal first fields leave a NULL field to decide.
+      checkAnswer(
+        sql("SELECT (rand() * 0, 1) < (0, CAST(NULL AS INT)), (rand() * 0, 1) < (1, NULL)"),
+        Row(null, true))
+      // Coercion may fold a comparison of its fields, here INT < DECIMAL(21, 0) into true.
+      checkAnswer(
+        sql("SELECT (rand(), 1) < (1D, 100000000000000000000), " +
+          "(rand() * 0, 1) >= (0D, 100000000000000000000)"),
+        Row(true, false))
 
-    // Aggregates, window functions and scalar subqueries as leading fields.
-    checkAnswer(
-      sql("SELECT (max(id), 1) < (2, 1), (rank() OVER (ORDER BY max(id)), 0) >= (1, 0) " +
-        "FROM range(3) GROUP BY id % 2"),
-      Seq(Row(false, true), Row(true, true)))
-    checkAnswer(
-      sql("SELECT id FROM range(5) WHERE ((SELECT 1), id) <= (1, 2)"),
-      Seq(Row(0), Row(1), Row(2)))
+      // Aggregates, window functions and scalar subqueries as leading fields.
+      checkAnswer(
+        sql("SELECT (max(id), 1) < (2, 1), (rank() OVER (ORDER BY max(id)), 0) >= (1, 0) " +
+          "FROM range(3) GROUP BY id % 2"),
+        Seq(Row(false, true), Row(true, true)))
+      checkAnswer(
+        sql("SELECT id FROM range(5) WHERE ((SELECT 1), id) <= (1, 2)"),
+        Seq(Row(0), Row(1), Row(2)))
+    }
   }
 
   test("SPARK-62678: row value comparisons of mixed types resolve in both analyzers") {
@@ -5857,7 +5859,8 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
       // With the tentative mode off, the `false` leg resolves with the fixed-point Analyzer.
       withSQLConf(
           SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
-          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
         // The single-pass analyzer cannot analyze the plan that `checkToRDD` deserializes.
         QueryTest.checkAnswer(
           sql("SELECT (1, 2) < (1L, 3L), (1, 2) >= (1L, 3L), " +
@@ -5924,7 +5927,8 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     withSQLConf(
         SQLConf.ANSI_ENABLED.key -> "true",
         SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
-        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
       val having = "SELECT max(id) FROM range(3) GROUP BY id HAVING"
       Seq(
         ("SELECT (rand(), 1) < (DATE'2024-01-01', 2)", "(rand() < DATE '2024-01-01')", "DOUBLE"),
@@ -5960,7 +5964,8 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     // 'a  ' equals 'a', as in a scalar comparison, so the NULL field after it decides.
     withSQLConf(
         SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
-        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false") {
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
       withTable("row_value_char") {
         sql("CREATE TABLE row_value_char (c CHAR(3), b INT) USING parquet")
         sql("INSERT INTO row_value_char VALUES ('a', NULL)")
@@ -5975,7 +5980,9 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
   test("SPARK-62678: a special datetime string beside a nondeterministic leading field") {
     // 'today' means the current date, as in a scalar comparison, with ANSI off and on.
     Seq("false", "true").foreach { ansi =>
-      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> ansi,
+          SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
         checkAnswer(
           rowValuesReadOnce("SELECT (rand(0) * 0, current_date()) <= (0D, 'today'), " +
             "(rand(0) * 0, current_date()) > (0D, 'today')", comparisons = 2),
@@ -5985,7 +5992,9 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
   }
 
   test("SPARK-62678: an ASOF JOIN match condition keeps struct semantics for row values") {
-    withSQLConf(SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true") {
+    withSQLConf(
+        SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
+        SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
       // (NULL, NULL) IS NULL is false as a struct, so the left row keeps k = 0 and has no
       // match; the ON clause still tests every field, so (NULL, NULL) IS NULL there is true.
       val query = "SELECT l.id, r.id FROM " +

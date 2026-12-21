@@ -3898,7 +3898,11 @@ class AstBuilder extends DataTypeAstBuilder
     }
   }
 
-  private def hasStar(row: CreateNamedStruct): Boolean = row.valExprs.exists(_.isInstanceOf[Star])
+  // A star written with an alias, as in `(t.* AS x, c)`, is a star field too, so the row takes
+  // the star path, where the star stays inside the row's struct, rather than being counted as
+  // one field and expanded among the arguments of the per-field functions.
+  private def hasStar(row: CreateNamedStruct): Boolean =
+    RowValueComparison.fields(row).exists(_.isInstanceOf[Star])
 
   private def comparisonSymbol(operator: Int): String = operator match {
     case SqlBaseParser.EQ => "="
