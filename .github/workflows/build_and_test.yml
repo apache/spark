@@ -115,7 +115,9 @@ jobs:
           pandas=`./dev/is-changed.py -m $pyspark_pandas_modules`
           pyspark_periodic=`./dev/is-changed.py -m pyspark-periodic`
           pyspark_connect_old_client="$pyspark"
+          lint_agent_docs=`./dev/is-changed.py -m lint-agent-docs`
           lint_python=true
+          lint_workflows=`./dev/is-changed.py -m lint-workflows`
           if [[ "${{ github.repository }}" != 'apache/spark' ]]; then
             yarn=`./dev/is-changed.py -m yarn`
             kubernetes=`./dev/is-changed.py -m kubernetes`
@@ -184,7 +186,7 @@ jobs:
             docs=false
             java25=false
           fi
-          build=`./dev/is-changed.py -m "core,unsafe,kvstore,avro,utils,utils-java,config,network-common,network-shuffle,repl,launcher,examples,sketch,variant,api,catalyst,hive-thriftserver,mllib-local,mllib,graphx,graph,streaming,sql-kafka-0-10,streaming-kafka-0-10,streaming-kinesis-asl,credential-aws,kubernetes,hadoop-cloud,spark-ganglia-lgpl,profiler,protobuf,yarn,connect,sql,hive,pipelines"`
+          build=`./dev/is-changed.py -m "core,unsafe,kvstore,avro,utils,utils-java,config,network-common,network-shuffle,repl,launcher,examples,sketch,variant,api,catalyst,hive-thriftserver,mllib-local,mllib,graphx,graph,streaming,sql-kafka-0-10,streaming-kafka-0-10,streaming-kinesis-asl,credential-aws,kubernetes,hadoop-cloud,spark-ganglia-lgpl,profiler,protobuf,yarn,connect,sql,hive,pipelines,udf-worker"`
           build_core_utils=`./dev/is-changed.py -m "core,unsafe,kvstore,utils,utils-java,config,network-common,network-shuffle,sketch,variant,launcher"`
           precondition="
             {
@@ -197,7 +199,9 @@ jobs:
               \"tpcds-1g\": \"$tpcds\",
               \"docker-integration-tests\": \"$docker\",
               \"lint\" : \"true\",
+              \"lint-agent-docs\" : \"$lint_agent_docs\",
               \"lint-python\" : \"$lint_python\",
+              \"lint-workflows\" : \"$lint_workflows\",
               \"java25\" : \"$java25\",
               \"docs\" : \"$docs\",
               \"yarn\" : \"$yarn\",
@@ -299,7 +303,7 @@ jobs:
             core, unsafe, kvstore, utils, utils-java, config,
             network-common, network-shuffle, sketch, variant, launcher
           - >-
-            api, catalyst, hive-thriftserver
+            api, catalyst, hive-thriftserver, udf-worker
           - >-
             mllib-local, mllib, graphx, graph, profiler, pipelines, repl, examples
           - >-
@@ -347,7 +351,13 @@ jobs:
             java: ${{ inputs.java }}
             hadoop: ${{ inputs.hadoop }}
             hive: hive2.3
-            excluded-tags: org.apache.spark.tags.ExtendedSQLTest,org.apache.spark.tags.SlowSQLTest,org.apache.spark.tags.DataSourceV2Test
+            included-tags: org.apache.spark.tags.StreamingSQLTest
+            comment: "- streaming tests"
+          - modules: sql
+            java: ${{ inputs.java }}
+            hadoop: ${{ inputs.hadoop }}
+            hive: hive2.3
+            excluded-tags: org.apache.spark.tags.ExtendedSQLTest,org.apache.spark.tags.SlowSQLTest,org.apache.spark.tags.DataSourceV2Test,org.apache.spark.tags.StreamingSQLTest
             comment: "- other tests"
         exclude:
           - modules: ${{ fromJson(needs.precondition.outputs.required).yarn != 'true' && 'yarn' }}
@@ -813,9 +823,13 @@ jobs:
       with:
         java-version: ${{ inputs.java }}
         free-disk-space: container
+    # The callers that pass `jobs` without `lint-agent-docs`, e.g. scheduled builds, run this step.
     - name: Agent instruction files check
-      if: hashFiles('dev/agent_docs_lint.py') != ''
-      run: python3.12 ./dev/agent_docs_lint.py --strict
+      if: fromJson(needs.precondition.outputs.required).lint-agent-docs != 'false'
+      env:
+        SKIP_SCALA_BUILD: true
+        SKIP_MIMA: true
+      run: ./dev/run-tests --modules lint-agent-docs
     - name: License test
       run: ./dev/check-license
     - name: Dependencies test
@@ -856,6 +870,11 @@ jobs:
       shell: 'script -q -e -c "bash {0}"'
       run: |
         python3.12 ./dev/structured_logging_style.py
+    # GitHub only runs scheduled workflows from the default branch, so the image only describes
+    # the real schedule on master. Branches cut from master set their own `branch` default.
+    - name: Scheduled CI image check
+      if: inputs.branch == 'master'
+      run: python3.12 ./dev/visualize_ci_schedule.py --check
     - name: Java linter
       env:
         SKIP_SCALA_BUILD: true
@@ -881,6 +900,12 @@ jobs:
         SKIP_SCALA_BUILD: true
         SKIP_MIMA: true
       run: ./dev/run-tests --modules lint-js
+    - name: Workflow linter
+      if: fromJson(needs.precondition.outputs.required).lint-workflows != 'false'
+      env:
+        SKIP_SCALA_BUILD: true
+        SKIP_MIMA: true
+      run: ./dev/run-tests --modules lint-workflows
 
   java25:
     needs: [precondition]

@@ -170,6 +170,11 @@ class IncrementalExecution(
         sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled) {
       UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection(optimized)
     }
+    // The join output watermark check always runs here, after the watermark direction check,
+    // once the confs of the checkpoint are restored, on the plan that eviction derives from.
+    if (isFirstBatch && sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled) {
+      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(optimized)
+    }
     WidenStatefulOperatorAttributeNullability(optimized)
   }
 
@@ -303,8 +308,29 @@ class IncrementalExecution(
             } else {
               None
             }
+            // The schema validation above reads the record at this batch, which an earlier attempt
+            // of the batch may have left, and a record that replaces it must list the schema
+            // files from there, or a later restart could find none that it can read. In real-time
+            // mode the validation reads the record before the batch, as oldMetadata does.
+            val metadataOfSchemas = if (isFirstBatch && currentBatchId != 0 && !isRealTimeMode &&
+                ssw.replacesUncommittedOperatorMetadata) {
+              try {
+                OperatorStateMetadataReader.createReader(
+                  new Path(checkpointLocation, ssw.getStateInfo.operatorId.toString),
+                  hadoopConf, ssw.operatorStateMetadataVersion, currentBatchId).read()
+              } catch {
+                // Not expected: the validation above reads this same record and fails the batch
+                // when it cannot. The record before the batch is what the list came from before.
+                case e: Exception =>
+                  logDebug(log"Cannot read the metadata of this batch for a stateful operator: " +
+                    log"${MDC(ERROR, e.getMessage)}")
+                  oldMetadata
+              }
+            } else {
+              oldMetadata
+            }
             val stateSchemaList = ssw.stateSchemaList(schemaValidationResult,
-              oldMetadata)
+              metadataOfSchemas)
             val metadata = ssw.operatorStateMetadata(stateSchemaList)
             oldMetadata match {
               case Some(oldMetadata) =>
@@ -344,6 +370,14 @@ class IncrementalExecution(
     }
   }
 
+  /**
+   * Writes the operator metadata of the first micro-batch of a run. A record that already exists
+   * for this batch comes from an earlier attempt of it that never committed, and is kept, as
+   * records are written once, unless the operator replaces it (see
+   * [[StateStoreWriter.replacesUncommittedOperatorMetadata]]). If the driver stops between
+   * removing the record and writing the new one, the batch has no record; that is safe only
+   * because the batch has not committed, so the next run writes it again.
+   */
   private def writeStateMetadata(
       stateStoreWriter: StateStoreWriter,
       metadata: OperatorStateMetadata): Unit = {
@@ -351,7 +385,8 @@ class IncrementalExecution(
       new Path(checkpointLocation, stateStoreWriter.getStateInfo.operatorId.toString),
       hadoopConf,
       metadata.version,
-      Some(currentBatchId))
+      Some(currentBatchId),
+      stateStoreWriter.replacesUncommittedOperatorMetadata)
     metadataWriter.write(metadata)
   }
 
@@ -629,11 +664,7 @@ class IncrementalExecution(
           stateWatermarkPredicates =
             StreamingSymmetricHashJoinHelper.getStateWatermarkPredicates(
               j.left.output, j.right.output, j.leftKeys, j.rightKeys, j.condition.full,
-              iwEviction, prevBatchLateEventsWm, !allowMultipleStatefulOperators,
-              sparkSession.sessionState.conf.getConf(
-                SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT),
-              !sparkSession.sessionState.conf.getConf(
-                SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS))
+              iwEviction, prevBatchLateEventsWm, j.evictionRules)
         )
     }
   }
@@ -740,6 +771,14 @@ class IncrementalExecution(
 
     override def apply(plan: SparkPlan): SparkPlan = {
       val planWithStateOpId = plan transform composedRule
+      // Like the join output watermark check, this runs once the confs of the checkpoint are
+      // restored, on the joins with the eviction rules of this run.
+      if (isFirstBatch && sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled) {
+        planWithStateOpId.foreach {
+          case j: StreamingSymmetricHashJoinExec => j.checkStateEviction()
+          case _ =>
+        }
+      }
       // Need to check before write to metadata because we need to detect add operator
       // Only check when streaming is restarting and is first batch
       if (isFirstBatch && currentBatchId != 0) {
@@ -858,9 +897,7 @@ class IncrementalExecution(
           case s: ShuffleExchangeExec if onStreamingPath && !s.pipelined =>
             // A bare case-class copy does not carry the node's tags, which is where the logical
             // link lives, so copy them over the way the tree transforms do.
-            val marked = s.copy(pipelined = true)
-            marked.copyTagsFrom(s)
-            (marked, true)
+            (s.withPipelinedShuffle, true)
           case other => (other, onStreamingPath)
         }
     }

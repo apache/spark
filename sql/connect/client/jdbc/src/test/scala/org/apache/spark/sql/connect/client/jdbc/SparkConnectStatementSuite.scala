@@ -21,8 +21,14 @@ import java.sql.{Array => _, _}
 
 import scala.util.Using
 
+import io.grpc.{CallOptions, Channel, ClientCall, ClientInterceptor, ForwardingClientCall, ForwardingClientCallListener, Metadata, MethodDescriptor}
+
+import org.apache.spark.connect.proto
+import org.apache.spark.sql.connect.SparkSession
+import org.apache.spark.sql.connect.client.SparkConnectClient
 import org.apache.spark.sql.connect.client.jdbc.test.JdbcHelper
 import org.apache.spark.sql.connect.test.{ConnectFunSuite, RemoteSparkSession, SQLHelper}
+import org.apache.spark.sql.types.StructType
 
 class SparkConnectStatementSuite extends ConnectFunSuite with RemoteSparkSession
   with JdbcHelper with SQLHelper {
@@ -75,6 +81,192 @@ class SparkConnectStatementSuite extends ConnectFunSuite with RemoteSparkSession
         }
         assert(se.getMessage === "The query produces a ResultSet.")
       }
+    }
+  }
+
+  test("executeUpdate returns the affected row count of DSv2 writes") {
+    withConnection { conn =>
+      val spark = conn.asInstanceOf[SparkConnectConnection].spark
+      // the catalyst test jar is not on this classpath, but the testing connect server has it
+      spark.conf.set(
+        "spark.sql.catalog.testcat",
+        "org.apache.spark.sql.connector.catalog.InMemoryRowLevelOperationTableCatalog")
+      Using.resource(conn.createStatement()) { stmt =>
+        assert(stmt.executeUpdate(
+          "CREATE TABLE testcat.t (pk INT NOT NULL, dep STRING) PARTITIONED BY (dep)") === 0)
+
+        assert(!stmt.execute("INSERT INTO testcat.t VALUES (1, 'hr'), (2, 'hr'), (3, 'it')"))
+        assert(stmt.getUpdateCount === 3)
+        assert(stmt.getLargeUpdateCount === 3L)
+        assert(stmt.getResultSet === null)
+
+        assert(stmt.executeLargeUpdate("INSERT INTO testcat.t VALUES (20, 'hr')") === 1L)
+        assert(!stmt.getMoreResults)
+        assert(stmt.getLargeUpdateCount === -1L)
+        val largeUpdateError = intercept[SQLException] {
+          stmt.executeLargeUpdate("SELECT * FROM testcat.t")
+        }
+        assert(largeUpdateError.getMessage === "The query produces a ResultSet.")
+
+        val se = intercept[SQLException] {
+          stmt.executeQuery("INSERT INTO testcat.t VALUES (4, 'it')")
+        }
+        assert(se.getMessage === "The query does not produce a ResultSet.")
+
+        // a max rows limit does not change the update count of a DSv2 INSERT
+        Using.resource(conn.createStatement()) { limitedStmt =>
+          limitedStmt.setMaxRows(5)
+          assert(limitedStmt.executeUpdate(
+            "INSERT INTO testcat.t VALUES (10, 'hr'), (11, 'hr'), (12, 'it')") === 3)
+          assert(limitedStmt.getUpdateCount === 3)
+          assert(limitedStmt.getResultSet === null)
+        }
+
+        assert(stmt.executeUpdate("UPDATE testcat.t SET dep = 'it' WHERE pk <= 2") === 2)
+        assert(stmt.getUpdateCount === 2)
+
+        // a range condition makes this a row-level DELETE, which reports its count
+        assert(stmt.executeUpdate("DELETE FROM testcat.t WHERE pk < 2") === 1)
+        assert(stmt.getUpdateCount === 1)
+
+        // pk 2 is updated and pk 5 is inserted
+        assert(stmt.executeUpdate(
+          """MERGE INTO testcat.t AS target
+            |USING (SELECT * FROM VALUES (2, 'hr'), (5, 'hr') AS s(pk, dep)) AS source
+            |ON target.pk = source.pk
+            |WHEN MATCHED THEN UPDATE SET *
+            |WHEN NOT MATCHED THEN INSERT *""".stripMargin) === 2)
+        assert(stmt.getUpdateCount === 2)
+
+        assert(stmt.executeUpdate("INSERT OVERWRITE testcat.t VALUES (6, 'hr')") === 1)
+        assert(stmt.executeUpdate("CREATE TABLE testcat.t2 AS SELECT * FROM testcat.t") === 1)
+
+        // a DELETE without a condition is a metadata-only delete, which returns -1, reported as 0
+        assert(spark.sql("DELETE FROM testcat.t2").collect().map(_.getLong(0)).toSeq === Seq(-1L))
+        assert(stmt.executeUpdate("DELETE FROM testcat.t") === 0)
+        assert(stmt.getUpdateCount === 0)
+      }
+    }
+  }
+
+  test("queries return result sets even if their columns are named like command counts") {
+    withStatement { stmt =>
+      Seq(
+        "SELECT 3L AS num_affected_rows",
+        "SELECT 3L AS num_affected_rows, 1L AS num_inserted_rows",
+        "SELECT 3L AS num_affected_rows, 1L AS num_updated_rows, 1L AS num_deleted_rows, " +
+          "1L AS num_inserted_rows",
+        "SELECT 3 AS num_affected_rows",
+        "SELECT 3L AS num_affected_rows, 1L AS other").foreach { query =>
+        assert(stmt.execute(query), query)
+        assert(stmt.getUpdateCount === -1, query)
+        Using.resource(stmt.getResultSet) { rs =>
+          assert(rs.next(), query)
+          assert(rs.getString(1) === "3", query)
+        }
+        Using.resource(stmt.executeQuery(query)) { rs =>
+          assert(rs.next(), query)
+        }
+      }
+    }
+  }
+
+  test("SQL scripts returning count-like columns are result sets") {
+    withStatement { stmt =>
+      Seq(
+        "BEGIN SELECT 3L AS num_affected_rows; END",
+        "BEGIN SELECT 3L AS num_affected_rows, 1L AS num_inserted_rows; END").foreach { script =>
+        assert(stmt.execute(script), script)
+        assert(stmt.getUpdateCount === -1, script)
+        Using.resource(stmt.getResultSet) { rs =>
+          assert(rs.next(), script)
+          assert(rs.getString(1) === "3", script)
+        }
+        Using.resource(stmt.executeQuery(script)) { rs =>
+          assert(rs.next(), script)
+        }
+      }
+    }
+  }
+
+  test("a result is not a command result if the server doesn't set the flag") {
+    // Clears the flag from the server's responses, as an older server leaves it unset.
+    val clearCommandFlag = new ClientInterceptor {
+      override def interceptCall[ReqT, RespT](
+          method: MethodDescriptor[ReqT, RespT],
+          options: CallOptions,
+          next: Channel): ClientCall[ReqT, RespT] = {
+        new ForwardingClientCall.SimpleForwardingClientCall[ReqT, RespT](
+            next.newCall(method, options)) {
+          override def start(listener: ClientCall.Listener[RespT], headers: Metadata): Unit = {
+            super.start(
+              new ForwardingClientCallListener.SimpleForwardingClientCallListener[RespT](
+                  listener) {
+                override def onMessage(message: RespT): Unit = message match {
+                  case response: proto.ExecutePlanResponse if response.hasSqlCommandResult =>
+                    val result = response.getSqlCommandResult.toBuilder.clearIsCommand()
+                    val cleared = response.toBuilder.setSqlCommandResult(result).build()
+                    super.onMessage(cleared.asInstanceOf[RespT])
+                  case _ => super.onMessage(message)
+                }
+              },
+              headers)
+          }
+        }
+      }
+    }
+    assert(spark.sqlWithCommandFlag("SHOW TABLES")._2)
+    val session = SparkSession.builder()
+      .client(SparkConnectClient.builder().port(serverPort).interceptor(clearCommandFlag).build())
+      .create()
+    try {
+      assert(!session.sqlWithCommandFlag("SHOW TABLES")._2)
+    } finally {
+      session.close()
+    }
+  }
+
+  test("commands that return rows are not update counts") {
+    withStatement { stmt =>
+      assert(!stmt.execute("CREATE TEMP VIEW v_jdbc_cmds AS SELECT 1 AS id"))
+
+      // SET returns a (key, value) row
+      assert(stmt.execute("SET spark.sql.shuffle.partitions = 4"))
+      assert(stmt.getUpdateCount === -1)
+      Using.resource(stmt.getResultSet) { rs =>
+        assert(rs.next())
+        assert(rs.getString(1) === "spark.sql.shuffle.partitions")
+        assert(rs.getString(2) === "4")
+      }
+
+      // SHOW TABLES lists the temp view
+      assert(stmt.execute("SHOW TABLES"))
+      assert(stmt.getUpdateCount === -1)
+      Using.resource(stmt.getResultSet) { rs =>
+        val tableNames = Iterator
+          .continually(rs.next())
+          .takeWhile(identity)
+          .map(_ => rs.getString(2))
+          .toSeq
+        assert(tableNames.contains("v_jdbc_cmds"), tableNames)
+      }
+
+      assert(!stmt.execute("DROP VIEW v_jdbc_cmds"))
+
+      Seq(
+        "num_affected_rows BIGINT",
+        "num_affected_rows BIGINT, num_inserted_rows BIGINT",
+        "num_affected_rows BIGINT, num_updated_rows BIGINT, num_deleted_rows BIGINT, " +
+          "num_inserted_rows BIGINT",
+        "num_affected_rows BIGINT, num_deleted_rows BIGINT, num_inserted_rows BIGINT",
+        "num_affected_rows BIGINT, message STRING",
+        "num_affected_rows BIGINT, other BIGINT").foreach { schema =>
+        assert(SparkConnectStatement.isUpdateCountSchema(StructType.fromDDL(schema)), schema)
+      }
+      assert(!SparkConnectStatement.isUpdateCountSchema(
+        StructType.fromDDL("num_affected_rows INT")))
+      assert(!SparkConnectStatement.isUpdateCountSchema(
+        StructType.fromDDL("num_inserted_rows BIGINT")))
     }
   }
 

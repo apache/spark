@@ -196,9 +196,16 @@ public class UnsafeExternalSorterSuite {
     insertNumber(sorter, 5);
     insertNumber(sorter, 1);
     insertNumber(sorter, 3);
+    assertEquals(0, taskContext.taskMetrics().diskSpillWriteTime());
     sorter.spill();
+    long firstWriteTime = taskContext.taskMetrics().diskSpillWriteTime();
+    // Each spill writes through a DiskBlockObjectWriter whose close flushes at least once to
+    // the time tracking stream, so a non-empty spill always records a positive write time.
+    assertTrue(taskContext.taskMetrics().diskBytesSpilled() > 0);
+    assertTrue(firstWriteTime > 0);
     insertNumber(sorter, 4);
     sorter.spill();
+    assertTrue(taskContext.taskMetrics().diskSpillWriteTime() > firstWriteTime);
     insertNumber(sorter, 2);
 
     UnsafeSorterIterator iter = sorter.getSortedIterator();
@@ -515,11 +522,17 @@ public class UnsafeExternalSorterSuite {
     // integer division of pageSizeBytes and recordSize.
     assertTrue(sorter.getNumberOfAllocatedPages() >= 2);
     assertEquals(0, taskContext.taskMetrics().diskBytesSpilled());
+    assertEquals(0, taskContext.taskMetrics().diskSpillWriteTime());
     UnsafeExternalSorter.SpillableIterator iter =
             (UnsafeExternalSorter.SpillableIterator) sorter.getSortedIterator();
     assertTrue(iter.spill() > 0);
     assertTrue(taskContext.taskMetrics().diskBytesSpilled() > 0);
+    long spillWriteTime = taskContext.taskMetrics().diskSpillWriteTime();
+    // This spill still has records to write, and the writer flushes on close, so the write
+    // time is positive.
+    assertTrue(spillWriteTime > 0);
     assertEquals(0, iter.spill());
+    assertEquals(spillWriteTime, taskContext.taskMetrics().diskSpillWriteTime());
     // Even if we did not spill second time, the disk spilled bytes should still be non-zero
     assertTrue(taskContext.taskMetrics().diskBytesSpilled() > 0);
     sorter.cleanupResources();
