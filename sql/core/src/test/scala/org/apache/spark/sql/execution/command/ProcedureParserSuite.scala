@@ -249,7 +249,7 @@ class ProcedureParserSuite extends AnalysisTest {
         val error = intercept[SqlScriptingException] {
           parser.parsePlan(statement)
         }
-        assert(error.getCondition == "UNSUPPORTED_FEATURE.SQL_STORED_PROCEDURE", statement)
+        assert(error.getCondition == "PROCEDURE_NOT_SUPPORTED", statement)
         assert(error.getSqlState == "0A000", statement)
         assert(error.getMessageParameters.isEmpty, statement)
         // The message does not advertise the internal configuration.

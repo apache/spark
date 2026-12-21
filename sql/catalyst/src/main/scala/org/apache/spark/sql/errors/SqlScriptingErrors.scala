@@ -96,7 +96,7 @@ private[sql] object SqlScriptingErrors {
   def sqlStoredProcedureNotSupported(origin: Origin): Throwable = {
     new SqlScriptingException(
       origin = origin,
-      errorClass = "UNSUPPORTED_FEATURE.SQL_STORED_PROCEDURE",
+      errorClass = "PROCEDURE_NOT_SUPPORTED",
       cause = null,
       messageParameters = Map.empty)
   }

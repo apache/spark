@@ -8078,6 +8078,12 @@
     ],
     "sqlState" : "42601"
   },
+  "PROCEDURE_NOT_SUPPORTED" : {
+    "message" : [
+      "SQL stored procedures are not supported."
+    ],
+    "sqlState" : "0A000"
+  },
   "PROTOBUF_DEPENDENCY_NOT_FOUND" : {
     "message" : [
       "Could not find dependency: <dependencyName>."
@@ -10929,11 +10935,6 @@
       "SQL_SCRIPTING_WITH_POSITIONAL_PARAMETERS" : {
         "message" : [
           "Positional parameters are not supported with SQL Scripting."
-        ]
-      },
-      "SQL_STORED_PROCEDURE" : {
-        "message" : [
-          "SQL stored procedures are not supported."
         ]
       },
       "STATE_STORE_MULTIPLE_COLUMN_FAMILIES" : {
