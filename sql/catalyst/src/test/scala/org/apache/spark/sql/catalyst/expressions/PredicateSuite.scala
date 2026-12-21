@@ -823,4 +823,20 @@ class PredicateSuite extends SparkFunSuite with ExpressionEvalHelper {
         s"Expression $expr should not be context independent foldable")
     }
   }
+
+  test("SPARK-62676: buildBalancedPredicate builds the same tree from a List") {
+    object Builder extends PredicateHelper {
+      def build(expressions: Seq[Expression], op: (Expression, Expression) => Expression)
+          : Expression = buildBalancedPredicate(expressions, op)
+    }
+    Seq(1, 2, 3, 6, 100).foreach { n =>
+      val expressions = (1 to n).map(i => EqualTo(Literal(i), Literal(i)))
+      Seq[(Expression, Expression) => Expression](And(_, _), Or(_, _)).foreach { op =>
+        assert(Builder.build(expressions.toList, op) == Builder.build(expressions.toVector, op))
+      }
+    }
+    val (a, b, c, d) = (Literal(1), Literal(2), Literal(3), Literal(4))
+    assert(Builder.build(List(a, b, c), Or(_, _)) == Or(Or(a, b), c))
+    assert(Builder.build(List(a, b, c, d), And(_, _)) == And(And(a, b), And(c, d)))
+  }
 }
