@@ -589,6 +589,38 @@ class Scd1LeafLevelReconciliationSuite extends QueryTest with SharedSparkSession
     )
   }
 
+  test("collapseMicrobatchRowsPerKey does not read quoted column names as regexes") {
+    withSQLConf(SQLConf.SUPPORT_QUOTED_REGEX_COLUMN_NAME.key -> "true") {
+      val schema = new StructType()
+        .add("id", IntegerType)
+        .add("profile.city", StringType)
+        .add("profile_city", StringType)
+        .add(metadataColName, metadataSchema)
+      val dottedCity = encodedPath("profile.city")
+      val underscoredCity = encodedPath("profile_city")
+      val input = dataFrameOf(schema)(
+        Row(1, "dotted-1", "underscored-1",
+          Row(null, 1L, Map(dottedCity -> 1L, underscoredCity -> 1L))),
+        Row(1, null, "underscored-2",
+          Row(null, 2L, Map[String, Any](dottedCity -> null, underscoredCity -> 2L))),
+        Row(2, "dotted-1", "underscored-1",
+          Row(null, 1L, Map(dottedCity -> 1L, underscoredCity -> 1L))),
+        Row(2, "dotted-delete", "underscored-delete", Row(2L, null, null))
+      )
+
+      val result = collapseMicrobatchRowsPerKey(input)
+
+      checkAnswer(
+        result,
+        Seq(
+          Row(1, "dotted-1", "underscored-2",
+            Row(null, 2L, Map(dottedCity -> 1L, underscoredCity -> 2L))),
+          Row(2, "dotted-delete", "underscored-delete", Row(2L, null, null))
+        )
+      )
+    }
+  }
+
   test("collapseMicrobatchRowsPerKey orders composite sequencing values") {
     val sequencingType = new StructType()
       .add("timestamp", LongType, nullable = false)
@@ -643,6 +675,35 @@ class Scd1LeafLevelReconciliationSuite extends QueryTest with SharedSparkSession
         collapseMicrobatchRowsPerKey(input, keys = Seq(UnqualifiedColumnName("ID")))
 
       checkAnswer(result, Row(1, "second", Row(null, 2L, Map(lowerCaseId -> 2L))))
+    }
+  }
+
+  test("collapseMicrobatchRowsPerKey keeps key columns when grouping columns are not retained") {
+    withSQLConf(SQLConf.DATAFRAME_RETAIN_GROUP_COLUMNS.key -> "false") {
+      val schema = new StructType()
+        .add("id", IntegerType)
+        .add("region.code", StringType)
+        .add("value", StringType)
+        .add(metadataColName, metadataSchema)
+      val value = encodedPath("value")
+      val input = dataFrameOf(schema)(
+        Row(1, "us", "first", Row(null, 1L, Map(value -> 1L))),
+        Row(1, "us", "second", Row(null, 2L, Map(value -> 2L))),
+        Row(1, "eu", "other", Row(null, 1L, Map(value -> 1L)))
+      )
+
+      val result = collapseMicrobatchRowsPerKey(
+        input,
+        keys = Seq(UnqualifiedColumnName(Seq("id")), UnqualifiedColumnName(Seq("region.code"))))
+
+      assert(result.schema.fieldNames.sameElements(schema.fieldNames))
+      checkAnswer(
+        result,
+        Seq(
+          Row(1, "eu", "other", Row(null, 1L, Map(value -> 1L))),
+          Row(1, "us", "second", Row(null, 2L, Map(value -> 2L)))
+        )
+      )
     }
   }
 

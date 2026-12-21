@@ -19,6 +19,7 @@ package org.apache.spark.sql.pipelines.autocdc
 
 import org.apache.spark.sql.{functions => F}
 import org.apache.spark.sql.Column
+import org.apache.spark.sql.catalyst.analysis.Resolver
 import org.apache.spark.sql.catalyst.util.QuotingUtils
 import org.apache.spark.sql.classic.DataFrame
 import org.apache.spark.sql.types.{DataType, StructType}
@@ -213,20 +214,22 @@ private[pipelines] object Scd1RowLevelReconciliation extends Scd1ReconciliationS
  * Leaf-level SCD1 reconciliation.
  *
  * Each key's user-data fields are reconciled independently. Each field passes through the
- * following states in order, and each state is derived only from the one before it:
+ * following states in order:
  *
  *  1. Field to reconcile: a leaf of a column selected for ignore-null, or a whole column outside
  *     the selection. The set of fields depends only on the schema and the ignore-null selection.
  *  2. Authorship candidates: each of the key's microbatch events either authors the field, with a
  *     value and the event's sequence, or leaves it unauthored. A delete authors null. An upsert
- *     authors a whole column unless the microbatch omits all of its leaves, and a selected leaf
- *     only when it carries a non-null value for the leaf.
+ *     authors a selected leaf if its version map records the leaf as authored, and a whole column
+ *     if it records any of the column's leaves as authored or the column has no leaves. An upsert
+ *     without a version map authors every field.
  *  3. Latest microbatch authorship: the candidate with the greatest sequence, or none if no event
  *     authored the field. An upsert wins a tie with a delete. This is the field's reconciled
  *     value.
- *  4. Output: the reconciled fields are reassembled into the key's columns, rebuilding each
- *     selected struct from the leaves beneath it. Each field also records its authoring sequence
- *     for every leaf it covers in the key's version map.
+ *  4. Output: a net upsert reassembles the reconciled fields into the key's columns, rebuilding
+ *     each selected struct from the leaves beneath it, and records each field's authoring sequence
+ *     for every leaf it covers in its version map. A net delete instead carries the columns of the
+ *     key's latest delete event, and no version map.
  */
 private[pipelines] object Scd1LeafLevelReconciliation {
 
@@ -240,6 +243,23 @@ private[pipelines] object Scd1LeafLevelReconciliation {
     s"${AutoCdcReservedNames.prefix}latest_delete_user_data"
   private def latestAuthorshipColName(index: Int): String =
     s"${AutoCdcReservedNames.prefix}aggregated_field_$index"
+  private def aggregatedKeyColName(index: Int): String =
+    s"${AutoCdcReservedNames.prefix}aggregated_key_$index"
+
+  /**
+   * The user-data columns of `schema`: every column other than the keys and CDC metadata. Only
+   * these columns are reconciled, and only their leaves receive version-map entries.
+   */
+  private def userDataSchemaOf(
+      changeArgs: ChangeArgs,
+      schema: StructType,
+      resolver: Resolver): StructType =
+    AutoCdcSchemaUtils.excludeColumns(
+      schema = schema,
+      columnNamesToExclude =
+        changeArgs.keys.map(_.name) :+ AutoCdcReservedNames.cdcMetadataColName,
+      resolver = resolver
+    )
 
   /**
    * Aligns microbatch rows with the persisted target schema without adding target rows.
@@ -290,14 +310,7 @@ private[pipelines] object Scd1LeafLevelReconciliation {
         val resolver = alignedDf.sparkSession.sessionState.conf.resolver
         val cdcMetadataCol = F.col(AutoCdcReservedNames.cdcMetadataColName)
         val upsertSequence = Scd1BatchProcessor.upsertSequenceOf(cdcMetadataCol)
-        // Keys and CDC metadata columns are not eligible for optional authorship. Drop them
-        // from the user schema that the version map will be constructed from.
-        val userDataSchema = AutoCdcSchemaUtils.excludeColumns(
-          schema = alignedDf.schema,
-          columnNamesToExclude =
-            changeArgs.keys.map(_.name) :+ AutoCdcReservedNames.cdcMetadataColName,
-          resolver = resolver
-        )
+        val userDataSchema = userDataSchemaOf(changeArgs, alignedDf.schema, resolver)
         val versionMap = F.when(
           upsertSequence.isNotNull,
           Scd1VersionMap.buildVersionMap(
@@ -325,9 +338,10 @@ private[pipelines] object Scd1LeafLevelReconciliation {
    * Columns selected for ignore-null are reconciled leaf by leaf: upsert events refer to their
    * version map to determine which leaves they author, and a null version map means every leaf is
    * authored by the upsert. Every other column is reconciled as a whole value, which an upsert
-   * authors if its version map records any of the column's leaves as authored. Delete events
-   * always author null values for every leaf. An upsert wins a sequencing tie with a delete, while
-   * selection between upserts, or between deletes, with equal sequencing values is undefined.
+   * authors if its version map records any of the column's leaves as authored, or if the column
+   * has no leaves. Delete events always author null values for every leaf. An upsert wins a
+   * sequencing tie with a delete, while selection between upserts, or between deletes, with equal
+   * sequencing values is undefined.
    *
    * @param changeArgs The CDC configuration providing the key columns and the ignore-null
    *                   selection.
@@ -346,13 +360,8 @@ private[pipelines] object Scd1LeafLevelReconciliation {
       resolvedSequencingType: DataType,
       microbatchDf: DataFrame): DataFrame = {
     val resolver = microbatchDf.sparkSession.sessionState.conf.resolver
-    val userDataSchema = AutoCdcSchemaUtils.excludeColumns(
-      schema = microbatchDf.schema,
-      columnNamesToExclude =
-        changeArgs.keys.map(_.name) :+ AutoCdcReservedNames.cdcMetadataColName,
-      resolver = resolver
-    )
-    val cdcMetadata = microbatchDf.col(AutoCdcReservedNames.cdcMetadataColName)
+    val userDataSchema = userDataSchemaOf(changeArgs, microbatchDf.schema, resolver)
+    val cdcMetadata = F.col(AutoCdcReservedNames.cdcMetadataColName)
     val deleteSequence = Scd1BatchProcessor.deleteSequenceOf(cdcMetadata)
     val upsertSequence = Scd1BatchProcessor.upsertSequenceOf(cdcMetadata)
 
@@ -367,30 +376,38 @@ private[pipelines] object Scd1LeafLevelReconciliation {
     // the latest delete event. Additionally, per reconciled field per key, track the last sequence
     // to author that specific field within this microbatch along with the value it authored.
     val userData = F.struct(userDataSchema.fieldNames.toImmutableArraySeq.map { name =>
-      microbatchDf.col(QuotingUtils.quoteIdentifier(name))
+      F.col(QuotingUtils.quoteIdentifier(name))
     }: _*)
-    val aggregateColumns = Seq(
-      F.max(deleteSequence).as(aggregatedDeleteSequenceColName),
-      F.max(upsertSequence).as(aggregatedUpsertSequenceColName),
-      F.max_by(userData, deleteSequence).as(latestDeleteUserDataColName)
+    val aggregateColumnsByName = Seq(
+      aggregatedDeleteSequenceColName -> F.max(deleteSequence),
+      aggregatedUpsertSequenceColName -> F.max(upsertSequence),
+      latestDeleteUserDataColName -> F.max_by(userData, deleteSequence)
     ) ++ fieldsToReconcile.zip(latestAuthorshipColNames).map {
       case (fieldToReconcile, authorshipColName) =>
-        latestMicrobatchAuthorship(fieldToReconcile, microbatchDf).as(authorshipColName)
+        authorshipColName -> latestMicrobatchAuthorship(fieldToReconcile)
     }
 
-    // One row per key with the maximum row-wide sequences and a
-    // {latest authored value, authoring sequence} struct pair for every reconciled field.
+    // `groupBy` drops the keys from its output when `spark.sql.retainGroupColumns` is false, so
+    // they are also aggregated under internal names, then restored under their own names.
+    val keyColumns = changeArgs.keys.map(key => F.col(key.quoted))
+    val aggregatedKeyColNames = changeArgs.keys.indices.map(aggregatedKeyColName)
+    val aggregates = (aggregatedKeyColNames.zip(keyColumns) ++ aggregateColumnsByName).map {
+      case (name, column) => column.as(name)
+    }
     val aggregatedPerKeyDf = microbatchDf
-      .groupBy(changeArgs.keys.map(key => F.col(key.quoted)): _*)
-      .agg(aggregateColumns.head, aggregateColumns.tail: _*)
+      .groupBy(keyColumns: _*)
+      .agg(aggregates.head, aggregates.tail: _*)
+      .select(
+        changeArgs.keys.zip(aggregatedKeyColNames).map { case (key, name) =>
+          F.col(name).as(key.name)
+        } ++ aggregateColumnsByName.map { case (name, _) => F.col(name) }: _*
+      )
 
-    // Per field, read the latest microbatch authorship from the key's aggregated row.
     val collapsedFields = fieldsToReconcile.zip(latestAuthorshipColNames).map {
       case (fieldToReconcile, authorshipColName) =>
         reconcileCollapsedField(
           fieldToReconcile = fieldToReconcile,
-          microbatchAuthorship =
-            aggregatedPerKeyDf.col(QuotingUtils.quoteIdentifier(authorshipColName))
+          microbatchAuthorship = F.col(authorshipColName)
         )
     }
     val collapsedFieldsByTopLevelName = collapsedFields.groupBy(_.fieldToReconcile.path.head)
@@ -437,10 +454,6 @@ private[pipelines] object Scd1LeafLevelReconciliation {
         } else if (isKeyField) {
           F.col(QuotingUtils.quoteIdentifier(field.name)).as(field.name, field.metadata)
         } else {
-          // Every other column is a top-level user data column; construct the last-authored value
-          // per column per key. A column outside the ignore-null selection takes its value whole,
-          // while a column selected for ignore-null is rebuilt from the last-authored value per
-          // leaf.
           val upsertValue = collapsedFieldsByTopLevelName.getOrElse(field.name, Seq.empty) match {
             case Seq(column) if !column.isIgnoreNullLeaf => column.reconciledValue
             case leaves =>
@@ -467,21 +480,18 @@ private[pipelines] object Scd1LeafLevelReconciliation {
    * Builds the aggregate expression for a field's latest authorship among a key's microbatch
    * events.
    *
-   * `microbatchDf` must contain the column at `fieldToReconcile.path`, canonical CDC metadata
-   * with upsert/delete sequences, and version maps for leaf-level upserts.
+   * The expression must be aggregated over microbatch rows that contain the column at
+   * `fieldToReconcile.path`, canonical CDC metadata with upsert/delete sequences, and version maps
+   * for leaf-level upserts.
    *
    * @param fieldToReconcile The field whose authorship to aggregate.
-   * @param microbatchDf The DataFrame against which the aggregate expression is resolved.
    * @return An unaliased aggregate expression producing a struct with fields `value` (the latest
    *         authored value, typed to match the field) and `sequence` (the sequence it was
    *         authored at). The struct is null when no event authored the field.
    */
-  private def latestMicrobatchAuthorship(
-      fieldToReconcile: Scd1FieldToReconcile,
-      microbatchDf: DataFrame): Column = {
-    val currentValue = microbatchDf.col(QuotingUtils.quoteNameParts(fieldToReconcile.path))
-    val cdcMetadata =
-      microbatchDf.col(AutoCdcReservedNames.cdcMetadataColName)
+  private def latestMicrobatchAuthorship(fieldToReconcile: Scd1FieldToReconcile): Column = {
+    val currentValue = F.col(QuotingUtils.quoteNameParts(fieldToReconcile.path))
+    val cdcMetadata = F.col(AutoCdcReservedNames.cdcMetadataColName)
     val deleteSequence = Scd1BatchProcessor.deleteSequenceOf(cdcMetadata)
 
     // Column expression for the sequence that a row authors this field, across both delete and
@@ -490,7 +500,6 @@ private[pipelines] object Scd1LeafLevelReconciliation {
     val effectiveAuthorshipSequence =
       Scd1BatchProcessor.lastAuthoredIn(cdcMetadata, fieldToReconcile.leafPaths)
 
-    // The effective value this field would author, if it is indeed authoring the field.
     val effectiveAuthoredValue = F.when(deleteSequence.isNull, currentValue)
 
     // An upsert wins a sequencing tie with a delete, as it does when the collapsed row is
