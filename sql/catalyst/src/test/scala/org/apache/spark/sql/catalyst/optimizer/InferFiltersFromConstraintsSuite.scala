@@ -22,12 +22,23 @@ import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types._
+
+/** An expression that cannot fail but is expensive, so that it stays above a projection. */
+private case class ExpensiveNoThrow(child: Expression)
+  extends UnaryExpression with NoThrow with CodegenFallback {
+  override def dataType: DataType = child.dataType
+  override def expensive: Boolean = true
+  override protected def nullSafeEval(input: Any): Any = input
+  override protected def withNewChildInternal(newChild: Expression): ExpensiveNoThrow =
+    copy(child = newChild)
+}
 
 class InferFiltersFromConstraintsSuite extends PlanTest {
 
@@ -766,7 +777,8 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         // Nor if a conjunct before the first one on `i` stays above the projection, as it is
         // expensive or can fail: without whole-stage codegen, the projection would compute `i`
         // for the rows that conjunct removes.
-        Seq(udf($"k".cast(StringType)) > 0, Divide(Literal(10), k) > 0).foreach { c =>
+        Seq(udf($"k".cast(StringType)) > 0, Divide(Literal(10), k) > 0,
+            ExpensiveNoThrow(k) > 0).foreach { c =>
           assert(!conjuncts(c && i > 1, inOrder).contains(IsNotNull(i).canonicalized), c)
         }
         // Nor over partition columns only: in-lined below the projection, the filter prunes
