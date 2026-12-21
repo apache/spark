@@ -2406,7 +2406,7 @@ private[spark] object Utils
   def setLogLevel(l: Level): Unit = {
     val ctx = LogManager.getContext(false).asInstanceOf[LoggerContext]
     val loggerConfig = ctx.getConfiguration().getLoggerConfig(LogManager.ROOT_LOGGER_NAME)
-    if (l != loggerConfig.getLevel) {
+    if (l != loggerConfig.getLevel || l != LogManager.getRootLogger.getLevel) {
       loggerConfig.setLevel(l)
       ctx.updateLoggers()
     }
