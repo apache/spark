@@ -45,9 +45,11 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   upstream operator. A `dropDuplicates` whose columns do not include the event time column does not
   count as such a downstream operator. The only exception to the failure is a session that turns off
   all streaming unsupported-operation checks with `spark.sql.streaming.unsupportedOperationCheck`.
-  Earlier versions let such a query run, with only a warning, when the config was set to `false`.
+  Earlier versions let such a query run, with only a warning, when
+  `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` was set to `false`.
   Some of those queries returned correct results, because their downstream operator dropped or
-  re-counted no rows; they fail now too. Setting the config to `false` now fails with an error, also
+  re-counted no rows; they fail now too. Setting
+  `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` to `false` now fails with an error, also
   when it is set in the Spark configuration of an application, as for other removed configs; remove
   the setting. Setting it to `true`, the old default, is accepted and has no effect. Such a query
   also fails when it restarts from an existing checkpoint. The error names the upstream operator and
