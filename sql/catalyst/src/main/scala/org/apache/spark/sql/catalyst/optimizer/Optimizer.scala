@@ -1047,10 +1047,18 @@ object LimitPushDown extends Rule[LogicalPlan] {
   // Pushes `LocalLimit(1)` below a group-only Aggregate under `LIMIT 1` and replaces the Aggregate
   // with a Project of its child. If that Project would read float/double keys that the Aggregate
   // normalizes, the Aggregate is kept, with the limit still pushed below it.
+  // If the Aggregate outputs the session window, the limit must stay above it because merging
+  // overlapping windows can change both session boundaries.
   private def pushLimitOneThroughGroupOnlyAggregate(
       limitExpr: Expression,
       agg: Aggregate): LogicalPlan = {
-    if (!NormalizeFloatingNumbers.readsNormalizedKeys(agg, agg.aggregateExpressions)) {
+    val outputsSessionWindow =
+      SessionWindow.findSessionWindow(agg.groupingExpressions).exists { key =>
+        agg.aggregateExpressions.exists(_.references.contains(key.toAttribute))
+      }
+    if (outputsSessionWindow) {
+      agg
+    } else if (!NormalizeFloatingNumbers.readsNormalizedKeys(agg, agg.aggregateExpressions)) {
       val newAgg = EliminateSorts(agg.copy(child = LocalLimit(limitExpr, agg.child)))
         .asInstanceOf[Aggregate]
       Project(newAgg.aggregateExpressions, newAgg.child)
@@ -3227,13 +3235,6 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
     case _ => false
   }
 
-  // AggUtils merges only the first grouping key marked as a session window.
-  private[optimizer] def sessionWindowKey(aggregate: Aggregate): Option[Attribute] = {
-    aggregate.groupingExpressions.collectFirst {
-      case key: NamedExpression if key.metadata.contains(SessionWindow.marker) => key.toAttribute
-    }
-  }
-
   // Splits `conds`, the conjuncts of a filter on top of `aggregate`, into the ones to push below
   // it, rewritten in terms of the aggregate's child, and the ones that stay above it. A conjunct
   // can be pushed if it is deterministic and, after alias expansion, only reads the aggregate's
@@ -3255,7 +3256,8 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
       conds: Seq[Expression],
       aggregate: Aggregate): (Seq[Expression], Seq[Expression]) = {
     val aliasMap = getAliasMap(aggregate)
-    val sessionWindow = sessionWindowKey(aggregate)
+    val sessionWindow = SessionWindow.findSessionWindow(aggregate.groupingExpressions)
+      .map(_.toAttribute)
     val keys = if (aggregate.isStreaming) {
       Nil
     } else {

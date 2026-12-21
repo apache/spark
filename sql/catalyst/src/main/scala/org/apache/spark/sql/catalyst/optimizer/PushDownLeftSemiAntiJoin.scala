@@ -68,7 +68,8 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
           canPushThroughCondition(agg.children, joinCond, rightOp) &&
           canPlanAsBroadcastHashJoin(join, conf) =>
       val aliasMap = getAliasMap(agg)
-      val sessionWindow = PushPredicateThroughNonJoin.sessionWindowKey(agg)
+      val sessionWindow = SessionWindow.findSessionWindow(agg.groupingExpressions)
+        .map(_.toAttribute)
       val canPushDownPredicate = (predicate: Expression) => {
         val replaced = replaceAlias(predicate, aliasMap)
         predicate.references.nonEmpty &&

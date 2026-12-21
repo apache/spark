@@ -19,12 +19,13 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Expression, Literal, PythonUDAF}
+import org.apache.spark.sql.catalyst.expressions.{Expression, Literal, PythonUDAF, SessionWindow}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftSemi, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical.{Distinct, LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
-import org.apache.spark.sql.types.{IntegerType, StringType}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{IntegerType, MetadataBuilder, StringType}
 
 class RemoveRedundantAggregatesSuite extends PlanTest {
 
@@ -37,6 +38,8 @@ class RemoveRedundantAggregatesSuite extends PlanTest {
   private val relation = LocalRelation($"a".int, $"b".int)
   private val x = relation.subquery("x")
   private val y = relation.subquery("y")
+  private val session = $"session".struct($"start".timestamp, $"end".timestamp)
+    .withMetadata(new MetadataBuilder().putBoolean(SessionWindow.marker, true).build())
 
   private def aggregates(e: Expression): Seq[Expression] = {
     Seq(
@@ -317,6 +320,49 @@ class RemoveRedundantAggregatesSuite extends PlanTest {
     comparePlans(Optimize.execute(originalQuery), originalQuery)
     // Removed when the float key is not output.
     comparePlans(Optimize.execute(lower.groupBy(d, cnt)(cnt).analyze), lower.select(cnt).analyze)
+  }
+
+  test("SPARK-63091: Keep the upper grouping order when both aggregates merge the same session") {
+    val a = $"a".int
+    for (isStreaming <- Seq(false, true)) {
+      val events = LocalRelation(Seq(a, session), isStreaming = isStreaming)
+      val query = events
+        .groupBy(a, session)(a.as("k"), session.as("w"), count(a).as("cnt"))
+        .groupBy($"w", $"k")($"w", $"k")
+        .analyze
+      val expected = events
+        .select(a.as("k"), session.as("w"))
+        .groupBy($"w", $"k")($"w", $"k")
+        .analyze
+      comparePlans(Optimize.execute(query), expected)
+    }
+  }
+
+  test("SPARK-63091: Remove a repeated session grouping when the lower count is used") {
+    withSQLConf(SQLConf.PROPAGATE_DISTINCT_KEYS_ENABLED.key -> "true") {
+      val a = $"a".int
+      val lower = LocalRelation(a, session).groupBy(a, session)(a, session, count(a).as("cnt"))
+      val cnt = lower.analyze.output(2)
+      comparePlans(
+        Optimize.execute(lower.groupBy(a, session, cnt)(a, session, cnt).analyze),
+        lower.analyze)
+
+      val filtered = lower.where(cnt > 1L).select(a, session.as("w"))
+      comparePlans(
+        Optimize.execute(filtered.groupBy(a, $"w")(a, $"w").analyze),
+        filtered.analyze)
+    }
+  }
+
+  test("SPARK-63091: Keep both aggregates when they merge different session windows") {
+    withSQLConf(SQLConf.PROPAGATE_DISTINCT_KEYS_ENABLED.key -> "true") {
+      val other = session.newInstance().withName("other")
+      val query = LocalRelation(session, other)
+        .groupBy(session, other)(session, other)
+        .groupBy(other, session)(other, session)
+        .analyze
+      comparePlans(Optimize.execute(query), query)
+    }
   }
 
   test("SPARK-36194: Child distinct keys are subsets and aggregateExpressions are foldable") {

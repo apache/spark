@@ -354,6 +354,23 @@ class DataFrameSessionWindowingSuite extends SharedSparkSession {
       Row(1, "2024-01-01 10:00:00"))
   }
 
+  test("SPARK-63091: LIMIT 1 returns the merged session window") {
+    val sessions = spark.sql(
+      """
+        |SELECT a, session_window
+        |FROM VALUES
+        |  (1, TIMESTAMP '2024-01-01 10:00:00'),
+        |  (1, TIMESTAMP '2024-01-01 10:03:00') AS events(a, ts)
+        |GROUP BY a, session_window(ts, '5 minutes')
+        |LIMIT 1
+        |""".stripMargin)
+
+    checkAnswer(
+      sessions.select($"a", $"session_window.start".cast("string"),
+        $"session_window.end".cast("string")),
+      Row(1, "2024-01-01 10:00:00", "2024-01-01 10:08:00"))
+  }
+
   test("SPARK-63091: left semi and anti joins on the session start") {
     val sessions = spark.sql(
       """

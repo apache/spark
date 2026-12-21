@@ -103,4 +103,11 @@ case class SessionWindow(timeColumn: Expression, gapDuration: Expression) extend
 
 object SessionWindow {
   val marker = "spark.sessionWindow"
+
+  // Only the first grouping key marked as a session window is merged by the aggregate.
+  def findSessionWindow(groupingExpressions: Seq[Expression]): Option[NamedExpression] = {
+    groupingExpressions.collectFirst {
+      case key: NamedExpression if key.metadata.contains(marker) => key
+    }
+  }
 }
