@@ -43,7 +43,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalLimit, LogicalP
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.execution.{CommandResultExec, FilterExec, OneRowRelationExec, SortExec, UnionExec, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.{CommandResultExec, FileSourceScanExec, FilterExec, OneRowRelationExec, SortExec, UnionExec, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.aggregate._
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
@@ -6412,6 +6412,19 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           case _ => false
         }, plan)
       }
+      // In = only the pair of a nondeterministic field is read through a definition, so the
+      // equalities of the other pairs still prune partitions and are pushed to the scan.
+      withTable("row_value_parts") {
+        sql("CREATE TABLE row_value_parts (a INT, p INT) USING parquet PARTITIONED BY (p)")
+        sql("INSERT INTO row_value_parts VALUES (1, 1), (2, 1), (1, 2)")
+        val df = sql("SELECT a FROM row_value_parts WHERE (p, a, rand(0) < 2) = (1, 1, true)")
+        checkAnswer(df, Row(1))
+        val scans = collect(df.queryExecution.executedPlan) { case s: FileSourceScanExec => s }
+        assert(scans.nonEmpty && scans.forall { scan =>
+          scan.partitionFilters.exists(_.references.exists(_.name == "p")) &&
+            scan.dataFilters.exists(_.references.exists(_.name == "a"))
+        }, df.queryExecution.executedPlan)
+      }
       // It is still compared field by field: the equal first fields leave a NULL field to decide.
       checkAnswer(
         sql("SELECT (rand() * 0, 1) < (0, CAST(NULL AS INT)), (rand() * 0, 1) < (1, NULL)"),
@@ -6695,6 +6708,15 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
             sql("SELECT (a, b) IS NULL, count(*) " +
               "FROM row_value_groups GROUP BY GROUPING SETS (((a, b)))"),
             Seq(Row(false, 1), Row(false, 1)))
+          // A row of constants needs no read from the grouping, also beside a nondeterministic
+          // field.
+          checkAnswer(
+            sql("SELECT (rand(0), 1) < (1, 2), count(*) FROM row_value_groups GROUP BY (1, 2)"),
+            Row(true, 2))
+          checkAnswer(
+            sql("SELECT count(*) FROM row_value_groups GROUP BY (1, 2) " +
+              "HAVING (rand(0), 1) < (1, 2)"),
+            Row(2))
           // A column of the row on its own, and another row of its columns, are not grouped.
           Seq(
             "SELECT a, count(*) FROM row_value_groups GROUP BY (a, b)",

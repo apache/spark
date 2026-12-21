@@ -46,14 +46,15 @@ import org.apache.spark.sql.types.{BooleanType, DataType, IntegralType, StringTy
  * logarithm of the degree.
  *
  * An ordering can read every field but the last more than once, and two reads of a
- * nondeterministic field can disagree. So when a field is nondeterministic, `comparison` reads
- * every nondeterministic field through a [[With]], in `=` and `<>` as in every pair of an ordering,
- * and the replacement is that `With` in a [[RowValueReadInPlace]], which `RewriteWithExpression`
- * recognizes by its type and leaves where it is. It is evaluated in place, so each of those
- * fields is read at most once, and only when the comparison reaches it, also under a lambda or a
- * short-circuiting parent. Every comparison of such a field reads the same reference of the
- * `With`, which coercion treats as deterministic, so a decimal pair is coerced alike in `=` and in
- * every position of an ordering (see `DecimalPrecisionTypeCoercion`), and the comparisons agree.
+ * nondeterministic field can disagree. So an ordering with a nondeterministic field reads every
+ * nondeterministic field through a [[With]], and the replacement is that `With` in a
+ * [[RowValueReadInPlace]], which `RewriteWithExpression` recognizes by its type and leaves where
+ * it is. `=` and `<>` read such a field through a `With`, in a `RowValueReadInPlace`, around the
+ * equality of its pair. Each `With` is evaluated in place, so each of those fields is read at most
+ * once, and only when the comparison reaches it, also under a lambda or a short-circuiting parent.
+ * Every comparison of such a field reads a reference of a `With`, which coercion treats as
+ * deterministic, so a decimal pair is coerced alike in `=` and in every position of an ordering
+ * (see `DecimalPrecisionTypeCoercion`), and the comparisons agree.
  *
  * The parser builds this expression through the internal function registry, so that it is created
  * over resolved fields, after any star field is expanded. When an aggregate groups by one of the
@@ -253,36 +254,40 @@ object RowValueComparison {
         s"Row value comparison needs two rows of one degree, got $left and $right.")
     }
     val fields = left ++ right
-    val degree = left.length
-    val readOnce = fields.indices.filterNot(i => fields(i).deterministic)
-    val comparison = if (readOnce.nonEmpty) {
-      // Only the nondeterministic fields are read through the `With`, in every position, so that
-      // each comparison of such a field reads the same reference. Every other field is left in
-      // place, where reading it again is harmless and the rules that need to see the field do:
-      // the padding of a CHAR column, the exact comparison of an integral field with a decimal
-      // literal (see `DecimalPrecisionTypeCoercion`), and the rewrite of a special datetime
-      // string such as 'today'.
-      With(readOnce.map(fields): _*) { refs =>
-        val refOf = readOnce.zip(refs).toMap
-        val (leftFields, rightFields) =
-          fields.indices.map(i => refOf.getOrElse(i, fields(i))).splitAt(degree)
-        compare(symbol, leftFields, rightFields)
-      }
-    } else {
-      compare(symbol, left, right)
+    val comparison = symbol match {
+      case "=" | "<>" =>
+        // `=` and `<>` read each field in one equality only, so the `With` that reads a
+        // nondeterministic field holds the equality of its pair alone, and the equalities of the
+        // other pairs stay conjuncts, which filter pushdown and partition pruning see as they see
+        // the equalities of the fields written out.
+        val equal = balancedAnd(left.zip(right).map {
+          case (l, r) if l.deterministic && r.deterministic => fieldEquality(l, r)
+          case (l, r) =>
+            RowValueReadInPlace(readOnce(Seq(l, r))(pair => fieldEquality(pair.head, pair(1))))
+        })
+        if (symbol == "=") equal else Not(equal)
+      case _ if fields.exists(!_.deterministic) =>
+        readOnce(fields) { read =>
+          lexicographic(symbol, read.take(left.length), read.drop(left.length))
+        }
+      case _ => lexicographic(symbol, left, right)
     }
     new RowValueComparison(symbol, left, right, comparison)
   }
 
-  private def compare(
-      symbol: String,
-      left: Seq[Expression],
-      right: Seq[Expression]): Expression = {
-    def equal: Expression = balancedAnd(left.zip(right).map { case (l, r) => fieldEquality(l, r) })
-    symbol match {
-      case "=" => equal
-      case "<>" => Not(equal)
-      case _ => lexicographic(symbol, left, right)
+  /**
+   * `fields` compared by `compare`, which reads each nondeterministic field through a reference
+   * of the returned `With`, so that each comparison of such a field reads the same reference. Every
+   * other field is left in place, where reading it again is harmless and the rules that need to
+   * see the field do: the padding of a CHAR column, the exact comparison of an integral field with
+   * a decimal literal (see `DecimalPrecisionTypeCoercion`), and the rewrite of a special datetime
+   * string such as 'today'.
+   */
+  private def readOnce(fields: Seq[Expression])(compare: Seq[Expression] => Expression): With = {
+    val nondeterministic = fields.indices.filterNot(i => fields(i).deterministic)
+    With(nondeterministic.map(fields): _*) { refs =>
+      val refOf = nondeterministic.zip(refs).toMap
+      compare(fields.indices.map(i => refOf.getOrElse(i, fields(i))))
     }
   }
 
@@ -452,7 +457,7 @@ object RowValueComparison {
 
   /**
    * `rows` with the fields of each row that is one of `groupedRows` read from it, or None when
-   * none is. A constant field is left as it is.
+   * none is. A constant field is left as it is, and a row of constant fields has nothing to read.
    */
   private def readFields(
       rows: Seq[Seq[Expression]],
@@ -460,7 +465,7 @@ object RowValueComparison {
     val read = rows.map { row =>
       groupedRows.find { grouped =>
         val groupedFields = fields(grouped)
-        groupedFields.length == row.length &&
+        groupedFields.length == row.length && row.exists(!_.foldable) &&
           groupedFields.zip(row).forall { case (g, f) => g.semanticEquals(f) }
       }.map { grouped =>
         row.zipWithIndex.map {
