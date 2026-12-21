@@ -172,6 +172,37 @@ class AppendDataTransactionSuite extends RowLevelOperationSuiteBase {
     }
   }
 
+  test("transactional append preserves time travel through a DataFrame temp view") {
+    val schema = "pk INT NOT NULL, salary INT, dep STRING"
+    val viewName = "mixed_snapshot_view"
+    val historicalRow = Row(11, 100, "hr")
+    val currentRows = Seq(Row(21, 100, "hr"), Row(22, 200, "software"))
+
+    createAndInitTable(schema, """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+    catalog.pinTable(ident, "pinned")
+    withTempView(viewName) {
+      val historical = sql(
+        s"SELECT pk + 10 AS pk, salary, dep FROM $tableNameAsString VERSION AS OF 'pinned'")
+      val current = sql(s"SELECT pk + 20 AS pk, salary, dep FROM $tableNameAsString")
+      historical.union(current).createOrReplaceTempView(viewName)
+
+      append(schema, """{ "pk": 2, "salary": 200, "dep": "software" }""")
+      val viewRows = historicalRow +: currentRows
+      checkAnswer(spark.table(viewName), viewRows)
+
+      val input = spark.table(viewName)
+      input.queryExecution.assertAnalyzed()
+      val (txn, txnTables) = executeTransaction {
+        input.writeTo(tableNameAsString).append()
+      }
+
+      assert(txn.currentState === Committed)
+      assert(txnTables(tableNameAsString).scanEvents.size === 1)
+      checkAnswer(spark.table(tableNameAsString),
+        Seq(Row(1, 100, "hr"), Row(2, 200, "software")) ++ viewRows)
+    }
+  }
+
   test("SQL INSERT INTO with transactional checks") {
     // create table with initial data
     createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
