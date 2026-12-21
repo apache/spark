@@ -1274,11 +1274,24 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
       assert(fresh.analyzed)
       assert(fresh.sameResult(checked))
     }
-    // A connector rule can copy the relation with its output reordered or pruned.
+    // A connector rule can copy the relation with its output reordered, pruned or extended.
     val reordered = checked.copy(output = checked.output.reverse)
     assert(reordered.failableOutputAttributes === AttributeSet(Seq(checked.output.last)))
     val pruned = checked.copy(output = checked.output.init)
     assert(pruned.failableOutputAttributes.isEmpty && pruned.charVarcharReadMode.isEmpty)
+    val added = sources.last.copy(output = sources.last.output :+ checked.output.last)
+    assert(added.charVarcharReadMode.contains(CharVarcharReadMode.Check))
+    assert(added.failableOutputAttributes === AttributeSet(Seq(checked.output.last)))
+    // Canonicalization keeps the declaration at each normalized ordinal.
+    val char2Md = new MetadataBuilder()
+      .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, "char(2)").build()
+    val varchar2Md = new MetadataBuilder()
+      .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, "varchar(2)").build()
+    val char2 = sources.last.copy(
+      output = sources.last.output :+ AttributeReference("c", StringType, metadata = char2Md)())
+    val varchar2 = sources.last.copy(
+      output = sources.last.output :+ AttributeReference("c", StringType, metadata = varchar2Md)())
+    assert(!char2.sameResult(varchar2))
   }
 
   test("SPARK-62533: a streaming relation keeps the nested NOT NULL handling of its analysis") {
