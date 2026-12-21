@@ -18,9 +18,9 @@ package org.apache.spark.sql.execution.datasources
 
 import org.apache.spark.sql.catalyst.analysis.{MultiInstanceRelation, NormalizeableRelation}
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
-import org.apache.spark.sql.catalyst.expressions.{AttributeMap, AttributeReference}
+import org.apache.spark.sql.catalyst.expressions.{AttributeMap, AttributeReference, AttributeSet}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
-import org.apache.spark.sql.catalyst.plans.logical.{ExposesMetadataColumns, LeafNode, LogicalPlan, Statistics, StreamSourceAwareLogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{ExposesMetadataColumns, ExposesPartitionColumns, LeafNode, LogicalPlan, Statistics, StreamSourceAwareLogicalPlan}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.{truncatedString, CharVarcharReadMode, CharVarcharUtils}
@@ -51,7 +51,14 @@ case class LogicalRelation(
   with StreamSourceAwareLogicalPlan
   with MultiInstanceRelation
   with ExposesMetadataColumns
+  with ExposesPartitionColumns
   with NormalizeableRelation {
+
+  override def partitionAttributes: AttributeSet = relation match {
+    case fs: HadoopFsRelation =>
+      AttributeSet(output.filter(a => fs.partitionSchema.names.contains(a.name)))
+    case _ => AttributeSet.empty
+  }
 
   // Only care about relation when canonicalizing.
   override def doCanonicalize(): LogicalPlan = copy(

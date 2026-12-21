@@ -2562,17 +2562,42 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
         .toSeq.filter(canAdd).partition(c => !c.references.exists(failable.contains))
       // The columns of `child` that make `PushPredicateThroughNonJoin` keep a conjunct that reads
       // them, and so an `isnotnull` over them, above `child`.
-      lazy val expensiveAliases = child match {
+      // PROTOTYPE (C): only where keeping the filter above `child` gives back nothing that
+      // in-lining it gains: (G1) the other columns `child` computes are cheap and cannot fail,
+      // (G3) no other column is nested, and (G2) the conjuncts before the first one on the
+      // column go below `child`.
+      lazy val (expensiveAliases, passThrough) = child match {
         case Project(projectList, _) if conf.avoidDoubleFilterEval =>
-          AttributeSet(projectList.collect {
-            case a: Alias if PushPredicateThroughNonJoin.isExpensive(a.child) => a.toAttribute
-          })
-        case _ => AttributeSet.empty
+          val (expensive, others) = projectList.partition {
+            case a: Alias => PushPredicateThroughNonJoin.isExpensive(a.child)
+            case _ => false
+          }
+          val othersSafe = others.forall {
+            case a: Alias => ExprUtils.canEvaluateUnconditionally(a.child)
+            case _ => true
+          } && !others.exists(_.dataType.existsRecursively(_.isInstanceOf[StructType]))
+          val attrs = AttributeSet(others.collect { case a: Attribute => a })
+          // (G4) Not over partition columns only: in-lined, the filter prunes partitions.
+          val partitionAttrs = child.collectLeaves().collect {
+            case r: ExposesPartitionColumns => r.partitionAttributes
+          }.foldLeft(AttributeSet.empty)(_ ++ _)
+          val overData = expensive.forall { e =>
+            !e.references.subsetOf(partitionAttrs) || e.references.isEmpty
+          }
+          (if (expensive.length == 1 && othersSafe && overData) {
+            AttributeSet(expensive.map(_.toAttribute))
+          } else {
+            AttributeSet.empty
+          }, attrs)
+        case _ => (AttributeSet.empty, AttributeSet.empty)
       }
+      def pushedBelow(c: Expression): Boolean = ExprUtils.canEvaluateUnconditionally(c) &&
+        !PushPredicateThroughNonJoin.isExpensive(c) && c.references.subsetOf(passThrough)
       val inOrder = overFailable.filter {
         case IsNotNull(e) => e.references.forall { a =>
-          expensiveAliases.contains(a) &&
-            conjuncts.find(_.references.contains(a)).exists(evaluatesOnEveryRow(_, a))
+          val reader = conjuncts.indexWhere(_.references.contains(a))
+          expensiveAliases.contains(a) && reader >= 0 &&
+            evaluatesOnEveryRow(conjuncts(reader), a) && conjuncts.take(reader).forall(pushedBelow)
         }
         case _ => false
       }
