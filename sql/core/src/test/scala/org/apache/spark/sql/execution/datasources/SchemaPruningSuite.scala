@@ -486,8 +486,8 @@ abstract class SchemaPruningSuite
       val query = spark.table("contacts")
         .select(explode(col("friends")).as("friend"))
         .select(col("friend.first"), col("friend.last"))
-      checkGeneratorScan(query,
-        "struct<friends:array<struct<first:string,middle:string,last:string>>>")
+      // the whole array on every format, so not through `checkGeneratorScan`, which pins the flag
+      checkScan(query, "struct<friends:array<struct<first:string,middle:string,last:string>>>")
       checkAnswer(query, Row("Susan", "Smith") :: Nil)
     }
   }
