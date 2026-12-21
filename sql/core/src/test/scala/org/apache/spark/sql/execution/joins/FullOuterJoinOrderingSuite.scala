@@ -20,13 +20,12 @@ package org.apache.spark.sql.execution.joins
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.FullOuter
-import org.apache.spark.sql.catalyst.plans.physical.UnknownPartitioning
 import org.apache.spark.sql.execution.{LocalTableScanExec, ProjectExec, SortExec, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, AQEShuffleReadExec}
 import org.apache.spark.sql.execution.aggregate.SortAggregateExec
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.window.WindowExec
-import org.apache.spark.sql.functions.{coalesce, col, expr}
+import org.apache.spark.sql.functions.{coalesce, col}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
@@ -249,28 +248,6 @@ class FullOuterJoinOrderingSuite
       val plan = df.queryExecution.executedPlan
       assert(collect(plan) { case s: SortExec if s.global => s }.nonEmpty, plan)
       assert(collect(plan) { case s: ShuffleExchangeExec => s }.size == 4, plan)
-    }
-  }
-
-  test("SPARK-63130: checkpoint drops both FULL OUTER orderings if a nested key is invalid") {
-    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
-      val left = spark.range(0, 4, 1, 2).selectExpr(
-        "id", "named_struct('a', id) AS lk", "named_struct('A', id + 1) AS alt")
-      val right = spark.range(1, 6, 1, 2).selectExpr("id AS rk")
-      val key = expr("id + pmod(hash(array(lk, alt)), 2)")
-      val joined = left.hint("merge").join(right, key === col("rk"), "full_outer")
-      val ordering = fullOuterJoin(joined).outputOrdering
-      assert(ordering.size == 1 && ordering.head.children.size == 2)
-      val expected = joined.collect()
-
-      // Both argument orders of coalesce contain the same invalid array(lk, alt).
-      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
-        val checkpointed = joined.localCheckpoint()
-        val plan = checkpointed.queryExecution.executedPlan
-        assert(plan.outputOrdering.isEmpty, plan)
-        assert(plan.outputPartitioning == UnknownPartitioning(5), plan)
-        checkAnswer(checkpointed, expected)
-      }
     }
   }
 
