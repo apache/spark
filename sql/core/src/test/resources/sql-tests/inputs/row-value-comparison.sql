@@ -63,6 +63,15 @@ SELECT (a, b), (a, b) = (1, 2), (a, b) IS NULL, count(*)
 FROM row_value_groups GROUP BY (a, b) WITH ROLLUP ORDER BY 1;
 SELECT (a, b), (a, b) = (1, 2), (a, b) IS NULL, count(*)
 FROM row_value_groups GROUP BY GROUPING SETS (((a, b))) ORDER BY 1;
+-- HAVING under ROLLUP, CUBE and GROUPING SETS reads the grouped row too: every field of the
+-- super-aggregate row, a constant one included, is NULL there. A column of the row that HAVING
+-- also names on its own is not grouped, so it resolves to the SELECT alias of that name.
+SELECT count(*) FROM row_value_groups GROUP BY (a, b) WITH ROLLUP HAVING (a, b) IS NULL;
+SELECT count(*) FROM row_value_groups GROUP BY (a, b) WITH ROLLUP HAVING (a, b) = (1, 2);
+SELECT count(*) FROM row_value_groups GROUP BY CUBE(((1, a))) HAVING (1, a) IS NULL;
+SELECT count(*) FROM row_value_groups GROUP BY GROUPING SETS (((a, b))) HAVING (a, b) < (1, 3);
+SELECT max(b) AS a, count(*) FROM row_value_groups GROUP BY (a, b) WITH ROLLUP
+HAVING (a, b) IS NULL OR a > 1;
 SELECT a, count(*) FROM row_value_groups GROUP BY (a, b);
 SELECT (a, b) = (b, a), count(*) FROM row_value_groups GROUP BY (a, b);
 
@@ -184,6 +193,8 @@ SELECT id, (r.*, 0) IS NOT NULL FROM row_values r ORDER BY id;
 SELECT id FROM row_values r WHERE (r.*, 0) = (1, 1, CAST(NULL AS INT), 0) ORDER BY id;
 SELECT (a, b), (a, b) = (1, 2), (a, b) IS NULL, count(*)
 FROM row_value_groups GROUP BY (a, b) ORDER BY 1;
+SELECT max(b) AS a, count(*) FROM row_value_groups GROUP BY (a, b) WITH ROLLUP
+HAVING (a, b) IS NULL OR a > 1;
 SELECT a FROM row_value_one t WHERE (t.* EXCEPT (a), a) = (t.* EXCEPT (a), a) ORDER BY a;
 SELECT id, s = named_struct('w', 1, 'b', 2), s <> named_struct('w', 1, 'b', 2),
   s < named_struct('w', 1, 'b', 3), s >= named_struct('w', 1, 'b', 3),

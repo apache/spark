@@ -62,7 +62,6 @@ object ApplyCharTypePaddingHelper {
   private object GroupedRowFieldOperand {
     def unapply(e: Expression): Option[Expression] = e match {
       case GroupedRowField(a: Attribute, _) => Some(a)
-      case GroupedRowField(TempResolvedColumn(a: Attribute, _, _), _) => Some(a)
       case GroupedRowField(constant, _) if constant.foldable => Some(constant)
       case _ => None
     }

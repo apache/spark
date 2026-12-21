@@ -19,7 +19,9 @@ package org.apache.spark.sql.catalyst.expressions
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
+import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern.{ROW_VALUE_PREDICATE, RUNTIME_REPLACEABLE, TreePattern}
+import org.apache.spark.sql.catalyst.util.trimTempResolvedColumn
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BooleanType, DataType, IntegralType, StringType, TimestampLTZNanosType, TimestampType}
@@ -453,16 +455,21 @@ object RowValueComparison {
     }.collect {
       case row: CreateNamedStruct if row.valExprs.nonEmpty && row.deterministic => row
     }
+    // Each comparison and null test is built again under its own origin, not that of the operator
+    // the calling rule resolves, so that an error on one of its pairs, such as a type mismatch or
+    // an ANSI cast failure, points at the comparison as written, as it does outside an aggregate.
     def read(e: Expression): Expression = e match {
       case _: AggregateExpression => e
       case _ if !e.containsPattern(ROW_VALUE_PREDICATE) => e
       case _ => e.mapChildren(read) match {
-        case p: RowValuePredicate =>
+        case p: RowValuePredicate => CurrentOrigin.withOrigin(p.origin) {
           readFields(p.rows, groupedRows, groupingSets).map(fieldsPredicate(p.symbol, _))
             .getOrElse(p)
-        case c: RowValueComparison =>
+        }
+        case c: RowValueComparison => CurrentOrigin.withOrigin(c.origin) {
           readFields(Seq(c.left, c.right), groupedRows, groupingSets)
             .map(rows => RowValueComparison(c.symbol, rows.head, rows(1))).getOrElse(c)
+        }
         case other => other
       }
     }
@@ -473,7 +480,10 @@ object RowValueComparison {
    * `rows` with the fields of each row that is one of `groupedRows` read from it, or None when
    * none is. A constant field is read only with `groupingSets` (see [[readGroupedRows]]), so
    * without it a row of constant fields has nothing to read and is left as it is. A field that is
-   * read no longer matches a grouping expression, so the row is read once.
+   * read no longer matches a grouping expression, so the row is read once. The field that a
+   * [[GroupedRowField]] keeps to show has no `TempResolvedColumn`, which HAVING and ORDER BY
+   * resolve their columns through: it is not a child, so `RemoveTempResolvedColumn` cannot reach
+   * it.
    */
   private def readFields(
       rows: Seq[Seq[Expression]],
@@ -487,7 +497,8 @@ object RowValueComparison {
           groupedFields.zip(row).forall { case (g, f) => g.semanticEquals(f) }
       }.map { grouped =>
         row.zipWithIndex.map {
-          case (field, i) if reads(field) => GroupedRowField(field, GetStructField(grouped, i))
+          case (field, i) if reads(field) =>
+            GroupedRowField(trimTempResolvedColumn(field), GetStructField(grouped, i))
           case (field, _) => field
         }
       }

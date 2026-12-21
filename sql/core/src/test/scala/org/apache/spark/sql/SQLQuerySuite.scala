@@ -6575,6 +6575,63 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     }
   }
 
+  test("SPARK-62678: an error on a pair of a grouped row reports the comparison as written") {
+    // A comparison of a row that the aggregate groups by is built again over the grouping, in the
+    // SELECT list, HAVING and ORDER BY. An error on one of its pairs still names the field as
+    // written and points at the comparison, as it does outside an aggregate.
+    withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
+      withTempView("row_value_groups") {
+        sql("CREATE TEMPORARY VIEW row_value_groups AS " +
+          "SELECT * FROM VALUES (1, 2), (1, CAST(NULL AS INT)) AS t(a, b)")
+        def context(query: String, fragment: String): ExpectedContext = {
+          val start = query.indexOf(fragment)
+          assert(start >= 0, query)
+          ExpectedContext(fragment, start, start + fragment.length - 1)
+        }
+        val lt = "(a, b) < (1, DATE'2024-01-01')"
+        val eq = "(a, b) = (1, DATE'2024-01-01')"
+        val from = "FROM row_value_groups GROUP BY"
+        Seq(
+          (s"SELECT $lt, count(*) $from (a, b)", lt, "<"),
+          (s"SELECT count(*) $from (a, b) HAVING $lt", lt, "<"),
+          (s"SELECT count(*) $from (a, b) ORDER BY $lt", lt, "<"),
+          (s"SELECT $eq, count(*) $from (a, b)", eq, "="),
+          (s"SELECT count(*) $from (a, b) HAVING $eq", eq, "="),
+          (s"SELECT count(*) $from (a, b) ORDER BY $eq", eq, "="),
+          (s"SELECT $lt, count(*) $from (a, b) WITH ROLLUP", lt, "<"),
+          (s"SELECT count(*) $from (a, b) WITH ROLLUP HAVING $lt", lt, "<"),
+          (s"SELECT $eq, count(*) $from (a, b) WITH CUBE", eq, "="),
+          (s"SELECT $lt, count(*) $from GROUPING SETS (((a, b)))", lt, "<")
+        ).foreach { case (query, comparison, symbol) =>
+          checkError(
+            exception = intercept[AnalysisException](sql(query)),
+            condition = "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+            parameters = Map(
+              "sqlExpr" -> s""""(b $symbol DATE '2024-01-01')"""",
+              "left" -> "\"INT\"",
+              "right" -> "\"DATE\""),
+            context = context(query, comparison))
+        }
+        // A runtime error of a pair, here the cast of 'x' to the type both fields compare as.
+        val castFailure = "(a, b) < (1, 'x')"
+        val query = s"SELECT $castFailure, count(*) $from (a, b)"
+        checkError(
+          exception = intercept[SparkNumberFormatException](sql(query).collect()),
+          condition = "CAST_INVALID_INPUT",
+          parameters = Map(
+            "expression" -> "'x'",
+            "sourceType" -> "\"STRING\"",
+            "targetType" -> "\"BIGINT\"",
+            "ansiConfig" -> "\"spark.sql.ansi.enabled\""),
+          context = context(query, castFailure))
+      }
+    }
+  }
+
   /**
    * `query`, after checking that each of its `comparisons` row value comparisons reads its rand()
    * through one definition, so that it takes the read-once path.
@@ -6620,6 +6677,15 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           sql("SELECT ('a', 1) = (c, 1), count(*) FROM row_value_char " +
             "GROUP BY GROUPING SETS ((('a', 1), c))"),
           Row(true, 1))
+        // And when HAVING or ORDER BY reads the field, which they resolve through the grouping.
+        checkAnswer(
+          sql("SELECT count(*) FROM row_value_char GROUP BY (c, 1) HAVING (c, 1) = ('a', 1)"),
+          Row(1))
+        sql("INSERT INTO row_value_char VALUES ('a', 1), ('b', 1)")
+        checkAnswer(
+          sql("SELECT count(*) FROM row_value_char GROUP BY (c, 1) " +
+            "ORDER BY (c, 1) = ('a', 1) DESC, count(*) ASC"),
+          Seq(Row(2), Row(1)))
       }
     }
   }
