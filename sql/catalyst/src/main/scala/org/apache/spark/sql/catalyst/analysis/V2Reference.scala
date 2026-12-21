@@ -99,7 +99,7 @@ private[sql] case class V2TableReference private[analysis](
     context: Context,
     charVarcharReadMode: Option[CharVarcharReadMode] = None,
     readPolicy: CharVarcharReadPolicy = CharVarcharReadPolicy.fromConf(SQLConf.get),
-    override val timeTravelSpec: Option[TimeTravelSpec] = None)
+    override val timeTravelSpec: Option[TimeTravelSpec])
     extends V2Reference {
 
   override def newInstance(): V2TableReference = {

@@ -19,6 +19,7 @@ package org.apache.spark.sql.connector
 
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.analysis.AsOfVersion
 import org.apache.spark.sql.connector.catalog.{
   Aborted,
   Committed,
@@ -27,6 +28,7 @@ import org.apache.spark.sql.connector.catalog.{
   TimeTravel,
   Txn,
   TxnTableCatalog}
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.PartitionOverwriteMode
@@ -151,8 +153,11 @@ class AppendDataTransactionSuite extends RowLevelOperationSuiteBase {
       createAndInitTable(schema, """{ "pk": 1, "salary": 100, "dep": "hr" }""")
       catalog.pinTable(ident, "pinned")
 
+      val stateOptions =
+        if (includeCurrentScan) "" else " WITH (`load-option` = 'historical-state')"
       val historical = sql(
-        s"SELECT pk + 10 AS pk, salary, dep FROM $tableNameAsString VERSION AS OF 'pinned'")
+        s"SELECT pk + 10 AS pk, salary, dep FROM $tableNameAsString " +
+          s"VERSION AS OF 'pinned'$stateOptions")
       val input = if (includeCurrentScan) {
         historical.union(sql(s"SELECT pk + 20 AS pk, salary, dep FROM $tableNameAsString"))
       } else {
@@ -170,11 +175,46 @@ class AppendDataTransactionSuite extends RowLevelOperationSuiteBase {
         assert(txnTables(tableNameAsString).scanEvents.size === 1)
       } else {
         assert(txnTables.isEmpty)
+        val expectedSelector = java.util.Optional.of[TimeTravel](
+          new TimeTravel.AsOfVersion("pinned"))
+        val expectedOptions = java.util.Map.of("load-option", "historical-state")
+        assert(txn.catalog.loadTableCalls.exists { case (context, options) =>
+          context.timeTravel() == expectedSelector && context.writePrivileges().isEmpty &&
+            options.asCaseSensitiveMap() == expectedOptions
+        }, s"expected a pinned read with $expectedOptions: ${txn.catalog.loadTableCalls}")
       }
       val expected = Seq(Row(1, 100, "hr"), Row(2, 200, "software"), Row(11, 100, "hr")) ++
         (if (includeCurrentScan) Seq(Row(21, 100, "hr"), Row(22, 200, "software")) else Nil)
       checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), expected)
     }
+  }
+
+  test("transactional append preserves time travel for two explicit versions") {
+    val schema = "pk INT NOT NULL, salary INT, dep STRING"
+    createAndInitTable(schema, """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+    catalog.pinTable(ident, "earlier")
+    append(schema, """{ "pk": 2, "salary": 200, "dep": "software" }""")
+    catalog.pinTable(ident, "later")
+
+    val earlier = sql(
+      s"SELECT pk + 10 AS pk, salary, dep FROM $tableNameAsString VERSION AS OF 'earlier'")
+    val later = sql(
+      s"SELECT pk + 20 AS pk, salary, dep FROM $tableNameAsString VERSION AS OF 'later'")
+    val input = earlier.union(later)
+    val selectors = input.queryExecution.analyzed.collect {
+      case relation: DataSourceV2Relation => relation.timeTravelSpec
+    }
+    assert(selectors === Seq(Some(AsOfVersion("earlier")), Some(AsOfVersion("later"))))
+
+    val (txn, txnTables) = executeTransaction {
+      input.writeTo(tableNameAsString).append()
+    }
+
+    assert(txn.currentState === Committed)
+    assert(txnTables.isEmpty)
+    checkAnswer(spark.table(tableNameAsString), Seq(
+      Row(1, 100, "hr"), Row(2, 200, "software"),
+      Row(11, 100, "hr"), Row(21, 100, "hr"), Row(22, 200, "software")))
   }
 
   test("transactional append preserves time travel through a DataFrame temp view") {

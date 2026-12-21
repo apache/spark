@@ -100,6 +100,18 @@ class V2ReferenceSuite extends PlanTest {
     comparePlans(ref.toRelation(original.table), original)
   }
 
+  test("transaction table reference round-trips its time travel spec") {
+    val snapshot = Some(AsOfVersion("pinned"))
+    val historicalTable = table(isChangelog = false)
+    val original = DataSourceV2Relation.create(
+      historicalTable, Some(catalog), Some(identifier), options, snapshot)
+    val reference = V2Reference.createForTransaction(original)
+
+    val rebuilt = reference.toRelation(historicalTable)
+    assert(rebuilt.timeTravelSpec == snapshot)
+    assert(rebuilt.output == original.output)
+  }
+
   gridTest("both reference types validate captured schemas for temporary views")(
       Seq(false, true)) { isChangelog =>
     val original = relation(table(isChangelog))
