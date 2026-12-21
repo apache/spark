@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.{AttributeReference, BitwiseAnd
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.BROADCAST
-import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, PartitioningCollection}
+import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, PartitioningCollection, UnknownPartitioning}
 import org.apache.spark.sql.classic.{Dataset, SparkSession}
 import org.apache.spark.sql.execution.{DummySparkPlan, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, DisableAdaptiveExecutionSuite, EnableAdaptiveExecutionSuite}
@@ -613,6 +613,28 @@ abstract class BroadcastJoinSuiteBase extends QueryTest
       HashPartitioning(Seq(r1, l2), 1),
       HashPartitioning(Seq(r2, l2), 1)))
     assert(bhj.outputPartitioning === expected)
+  }
+
+  test("SPARK-63130: broadcast partitioning skips substitutions that invalidate coalesce") {
+    withSQLConf(SQLConf.BROADCAST_HASH_JOIN_OUTPUT_PARTITIONING_EXPAND_LIMIT.key -> "2") {
+      val data = spark.range(0, 4, 1, 2).selectExpr(
+        "if(id % 2 = 0, null, named_struct('a', id)) AS k",
+        "named_struct('a', id + 1) AS alt")
+      val dim = spark.range(4).selectExpr("named_struct('b', id) AS dk")
+      val df = data.repartition(5, coalesce($"k", $"alt"))
+        .join(broadcast(dim), $"k" === $"dk")
+        .select("dk", "alt")
+
+      val plan = stripAQEPlan(df.queryExecution.executedPlan)
+      val joins = collect(plan) { case j: BroadcastHashJoinExec => j }
+      assert(joins.size == 1, plan)
+      val join = joins.head
+      assert(join.left.outputPartitioning.isInstanceOf[HashPartitioning], plan)
+      assert(join.outputPartitioning == join.left.outputPartitioning, plan)
+      // Only coalesce(dk, alt) would survive the projection, but its field names differ.
+      assert(plan.outputPartitioning == UnknownPartitioning(5), plan)
+      checkAnswer(df.localCheckpoint(), Seq(Row(Row(1L), Row(2L)), Row(Row(3L), Row(4L))))
+    }
   }
 
   test("BroadcastHashJoinExec output partitioning size should be limited with a config") {
