@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.QueryPlanningTracker
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
@@ -221,5 +222,18 @@ class RewriteSubquerySuite extends PlanTest {
           relation.where(belowJoin).join(relInSubquery, LeftSemi, Some($"a" === $"x"))
         comparePlans(Optimize.execute(relation.where(condition).analyze), correctAnswer.analyze)
     }
+  }
+
+  test("reject un-decorrelated outer references in RewritePredicateSubquery") {
+    val outerRel = LocalRelation($"a".int)
+    val innerRel = LocalRelation($"x".int)
+    val query = outerRel.where(Exists(innerRel.where($"x" === $"a"))).analyze
+
+    val ex = intercept[SparkException] {
+      Optimize.execute(query)
+    }
+    assert(ex.getCondition == "INTERNAL_ERROR")
+    assert(ex.getMessage.contains(
+      "Subquery plan still contains correlated outer references before join rewrite"))
   }
 }

@@ -32,7 +32,7 @@ import org.apache.spark.sql.catalyst.planning.PhysicalAggregation
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
-import org.apache.spark.sql.catalyst.trees.TreePattern.{EXISTS_SUBQUERY, IN_SUBQUERY, LATERAL_JOIN, LIST_SUBQUERY, PLAN_EXPRESSION, SCALAR_SUBQUERY}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{EXISTS_SUBQUERY, IN_SUBQUERY, LATERAL_JOIN, LIST_SUBQUERY, OUTER_REFERENCE, PLAN_EXPRESSION, SCALAR_SUBQUERY}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.{DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION, OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION,
@@ -72,6 +72,10 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
       outerPlan: LogicalPlan,
       sub: LogicalPlan,
       joinCond: Option[Expression]): LogicalPlan = {
+    if (sub.containsPattern(OUTER_REFERENCE) && hasOuterReferences(sub)) {
+      throw SparkException.internalError(
+        s"Subquery plan still contains correlated outer references before join rewrite:\n$sub")
+    }
     if (SQLConf.get.decorrelateInnerQueryEnabledForExistsIn && joinCond.isDefined) {
       DecorrelateInnerQuery.rewriteDomainJoins(outerPlan,
         sub, splitConjunctivePredicates(joinCond.get))
@@ -143,7 +147,9 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
 
 
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
-    _.containsAnyPattern(EXISTS_SUBQUERY, LIST_SUBQUERY)) {
+    _.containsAnyPattern(EXISTS_SUBQUERY, LIST_SUBQUERY))(applyLocally)
+
+  private[sql] val applyLocally: PartialFunction[LogicalPlan, LogicalPlan] = {
     case Filter(condition, child)
       if SubqueryExpression.hasInOrCorrelatedExistsSubquery(condition) =>
       val conjuncts = splitConjunctivePredicates(condition)

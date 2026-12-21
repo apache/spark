@@ -381,4 +381,38 @@ class DeltaBasedMergeIntoTableSuite extends DeltaBasedMergeIntoTableSuiteBase {
         insertWriteLogEntry(data = Row(6, 0, "new")))
     }
   }
+
+  test("merge runtime group filtering with correlated subquery in source") {
+    withSQLConf(SQLConf.RUNTIME_ROW_LEVEL_OPERATION_GROUP_FILTER_ENABLED.key -> "true") {
+      withTempView("excluded") {
+        createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+          """{ "pk": 1, "salary": 100, "dep": "hr" }
+            |{ "pk": 2, "salary": 200, "dep": "software" }
+            |""".stripMargin)
+
+        sql(s"CREATE TABLE $sourceNameAsString (pk INT, salary INT)")
+        sql(s"INSERT INTO $sourceNameAsString VALUES (1, 150), (2, 250)")
+        Seq(2).toDF("pk").createOrReplaceTempView("excluded")
+
+        executeAndCheckScans(
+          s"""MERGE INTO $tableNameAsString t
+             |USING (
+             |  SELECT s.pk, s.salary FROM $sourceNameAsString s
+             |  WHERE NOT EXISTS (SELECT 1 FROM excluded e WHERE e.pk = s.pk)
+             |) src
+             |ON t.pk = src.pk
+             |WHEN MATCHED THEN UPDATE SET t.salary = src.salary
+             |""".stripMargin,
+          primaryScanSchema = "pk INT, dep STRING, _partition STRING",
+          groupFilterScanSchema = Some("pk INT, dep STRING"))
+
+        checkAnswer(
+          sql(s"SELECT * FROM $tableNameAsString"),
+          Seq(Row(1, 150, "hr"), Row(2, 200, "software")))
+
+        checkLastWriteLog(
+          updateWriteLogEntry(id = 1, metadata = Row("hr", null), data = Row(1, 150, "hr")))
+      }
+    }
+  }
 }

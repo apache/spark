@@ -385,4 +385,54 @@ class GroupBasedMergeIntoTableSuite extends MergeIntoTableSuiteBase {
       }
     }
   }
+
+  test("merge runtime group filtering with correlated subqueries in source") {
+    withSQLConf(SQLConf.RUNTIME_ROW_LEVEL_OPERATION_GROUP_FILTER_ENABLED.key -> "true") {
+      withTempView("excluded", "periods") {
+        createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+          """{ "pk": 1, "salary": 100, "dep": "hr" }
+            |{ "pk": 2, "salary": 200, "dep": "software" }
+            |{ "pk": 3, "salary": 300, "dep": "hr" }
+            |""".stripMargin)
+
+        sql(s"CREATE TABLE $sourceNameAsString (pk INT, salary INT, ts INT)")
+        sql(s"INSERT INTO $sourceNameAsString VALUES (1, 150, 10), (2, 250, 20), (4, 400, 15)")
+        Seq((2, "seed")).toDF("pk", "actor").createOrReplaceTempView("excluded")
+        Seq((1, 5, 20), (2, 5, 30), (4, 10, 20)).toDF("pk", "start_ts", "end_ts")
+          .createOrReplaceTempView("periods")
+
+        val (_, groupFilterCond) = executeAndKeepConditions {
+          sql(
+            s"""MERGE INTO $tableNameAsString t
+               |USING (
+               |  SELECT s.pk, s.salary
+               |  FROM $sourceNameAsString s
+               |  WHERE NOT EXISTS (
+               |    SELECT 1 FROM excluded e WHERE e.pk = s.pk AND e.actor = 'seed'
+               |  ) AND EXISTS (
+               |    SELECT 1 FROM periods p
+               |    WHERE p.pk = s.pk AND s.ts >= p.start_ts AND s.ts < p.end_ts
+               |  )
+               |) src
+               |ON t.pk = src.pk
+               |WHEN MATCHED THEN
+               |  UPDATE SET t.salary = src.salary
+               |WHEN NOT MATCHED THEN
+               |  INSERT (pk, salary, dep) VALUES (src.pk, src.salary, 'hr')
+               |""".stripMargin)
+        }
+
+        groupFilterCond match {
+          case Some(p: Exists) => assertNoScanPlanning(p.plan)
+          case _ => fail(s"unexpected group filter: $groupFilterCond")
+        }
+
+        checkAnswer(
+          sql(s"SELECT * FROM $tableNameAsString"),
+          Seq(Row(1, 150, "hr"), Row(2, 200, "software"), Row(3, 300, "hr"), Row(4, 400, "hr")))
+
+        checkReplacedPartitions(Seq("hr"))
+      }
+    }
+  }
 }
