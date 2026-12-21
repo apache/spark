@@ -531,6 +531,24 @@ class ParquetFilters(
     case l => l.asInstanceOf[JLong]
   }
 
+  // Spark SQL treats -0.0 and 0.0 as equal, while Parquet can tell them apart: its bloom filters
+  // hash them differently, and with the IEEE 754 total order of a column, its statistics, column
+  // indexes and dictionaries order -0.0 before 0.0. So for a FLOAT or DOUBLE zero, whichever its
+  // sign, `=` and `!=` are pushed down with both zeros, `<` and `>=` with -0.0, and `<=` and `>`
+  // with 0.0. Each of these holds for both zeros or for neither, also when Parquet negates it for
+  // a pushed down `NOT`.
+  private def isZero(v: Any): Boolean = v match {
+    case f: JFloat => f.floatValue == 0.0f
+    case d: JDouble => d.doubleValue == 0.0
+    case _ => false
+  }
+
+  private def toFloatValue(v: Any, zero: Float): JFloat =
+    if (isZero(v)) JFloat.valueOf(zero) else v.asInstanceOf[JFloat]
+
+  private def toDoubleValue(v: Any, zero: Double): JDouble =
+    if (isZero(v)) JDouble.valueOf(zero) else v.asInstanceOf[JDouble]
+
   private val makeEq:
     PartialFunction[ParquetSchemaType, (Array[String], Any) => FilterPredicate] = {
     case ParquetBooleanType =>
@@ -540,9 +558,19 @@ class ParquetFilters(
     case ParquetLongType =>
       (n: Array[String], v: Any) => FilterApi.eq(longColumn(n), toLongValue(v))
     case ParquetFloatType =>
-      (n: Array[String], v: Any) => FilterApi.eq(floatColumn(n), v.asInstanceOf[JFloat])
+      (n: Array[String], v: Any) => if (isZero(v)) {
+        FilterApi.or(FilterApi.eq(floatColumn(n), toFloatValue(v, -0.0f)),
+          FilterApi.eq(floatColumn(n), toFloatValue(v, 0.0f)))
+      } else {
+        FilterApi.eq(floatColumn(n), v.asInstanceOf[JFloat])
+      }
     case ParquetDoubleType =>
-      (n: Array[String], v: Any) => FilterApi.eq(doubleColumn(n), v.asInstanceOf[JDouble])
+      (n: Array[String], v: Any) => if (isZero(v)) {
+        FilterApi.or(FilterApi.eq(doubleColumn(n), toDoubleValue(v, -0.0d)),
+          FilterApi.eq(doubleColumn(n), toDoubleValue(v, 0.0d)))
+      } else {
+        FilterApi.eq(doubleColumn(n), v.asInstanceOf[JDouble])
+      }
 
     // Binary.fromString and Binary.fromByteArray don't accept null values
     case ParquetStringType =>
@@ -592,9 +620,19 @@ class ParquetFilters(
     case ParquetLongType =>
       (n: Array[String], v: Any) => FilterApi.notEq(longColumn(n), toLongValue(v))
     case ParquetFloatType =>
-      (n: Array[String], v: Any) => FilterApi.notEq(floatColumn(n), v.asInstanceOf[JFloat])
+      (n: Array[String], v: Any) => if (isZero(v)) {
+        FilterApi.and(FilterApi.notEq(floatColumn(n), toFloatValue(v, -0.0f)),
+          FilterApi.notEq(floatColumn(n), toFloatValue(v, 0.0f)))
+      } else {
+        FilterApi.notEq(floatColumn(n), v.asInstanceOf[JFloat])
+      }
     case ParquetDoubleType =>
-      (n: Array[String], v: Any) => FilterApi.notEq(doubleColumn(n), v.asInstanceOf[JDouble])
+      (n: Array[String], v: Any) => if (isZero(v)) {
+        FilterApi.and(FilterApi.notEq(doubleColumn(n), toDoubleValue(v, -0.0d)),
+          FilterApi.notEq(doubleColumn(n), toDoubleValue(v, 0.0d)))
+      } else {
+        FilterApi.notEq(doubleColumn(n), v.asInstanceOf[JDouble])
+      }
 
     case ParquetStringType =>
       (n: Array[String], v: Any) => FilterApi.notEq(
@@ -641,9 +679,9 @@ class ParquetFilters(
     case ParquetLongType =>
       (n: Array[String], v: Any) => FilterApi.lt(longColumn(n), toLongValue(v))
     case ParquetFloatType =>
-      (n: Array[String], v: Any) => FilterApi.lt(floatColumn(n), v.asInstanceOf[JFloat])
+      (n: Array[String], v: Any) => FilterApi.lt(floatColumn(n), toFloatValue(v, -0.0f))
     case ParquetDoubleType =>
-      (n: Array[String], v: Any) => FilterApi.lt(doubleColumn(n), v.asInstanceOf[JDouble])
+      (n: Array[String], v: Any) => FilterApi.lt(doubleColumn(n), toDoubleValue(v, -0.0d))
 
     case ParquetStringType =>
       (n: Array[String], v: Any) =>
@@ -680,9 +718,9 @@ class ParquetFilters(
     case ParquetLongType =>
       (n: Array[String], v: Any) => FilterApi.ltEq(longColumn(n), toLongValue(v))
     case ParquetFloatType =>
-      (n: Array[String], v: Any) => FilterApi.ltEq(floatColumn(n), v.asInstanceOf[JFloat])
+      (n: Array[String], v: Any) => FilterApi.ltEq(floatColumn(n), toFloatValue(v, 0.0f))
     case ParquetDoubleType =>
-      (n: Array[String], v: Any) => FilterApi.ltEq(doubleColumn(n), v.asInstanceOf[JDouble])
+      (n: Array[String], v: Any) => FilterApi.ltEq(doubleColumn(n), toDoubleValue(v, 0.0d))
 
     case ParquetStringType =>
       (n: Array[String], v: Any) =>
@@ -719,9 +757,9 @@ class ParquetFilters(
     case ParquetLongType =>
       (n: Array[String], v: Any) => FilterApi.gt(longColumn(n), toLongValue(v))
     case ParquetFloatType =>
-      (n: Array[String], v: Any) => FilterApi.gt(floatColumn(n), v.asInstanceOf[JFloat])
+      (n: Array[String], v: Any) => FilterApi.gt(floatColumn(n), toFloatValue(v, 0.0f))
     case ParquetDoubleType =>
-      (n: Array[String], v: Any) => FilterApi.gt(doubleColumn(n), v.asInstanceOf[JDouble])
+      (n: Array[String], v: Any) => FilterApi.gt(doubleColumn(n), toDoubleValue(v, 0.0d))
 
     case ParquetStringType =>
       (n: Array[String], v: Any) =>
@@ -758,9 +796,9 @@ class ParquetFilters(
     case ParquetLongType =>
       (n: Array[String], v: Any) => FilterApi.gtEq(longColumn(n), toLongValue(v))
     case ParquetFloatType =>
-      (n: Array[String], v: Any) => FilterApi.gtEq(floatColumn(n), v.asInstanceOf[JFloat])
+      (n: Array[String], v: Any) => FilterApi.gtEq(floatColumn(n), toFloatValue(v, -0.0f))
     case ParquetDoubleType =>
-      (n: Array[String], v: Any) => FilterApi.gtEq(doubleColumn(n), v.asInstanceOf[JDouble])
+      (n: Array[String], v: Any) => FilterApi.gtEq(doubleColumn(n), toDoubleValue(v, -0.0d))
 
     case ParquetStringType =>
       (n: Array[String], v: Any) =>
@@ -823,7 +861,8 @@ class ParquetFilters(
       (n: Array[String], values: Array[Any]) =>
         val set = new HashSet[JFloat]()
         for (value <- values) {
-          set.add(value.asInstanceOf[JFloat])
+          set.add(toFloatValue(value, -0.0f))
+          set.add(toFloatValue(value, 0.0f))
         }
         FilterApi.in(floatColumn(n), set)
 
@@ -831,7 +870,8 @@ class ParquetFilters(
       (n: Array[String], values: Array[Any]) =>
         val set = new HashSet[JDouble]()
         for (value <- values) {
-          set.add(value.asInstanceOf[JDouble])
+          set.add(toDoubleValue(value, -0.0d))
+          set.add(toDoubleValue(value, 0.0d))
         }
         FilterApi.in(doubleColumn(n), set)
 

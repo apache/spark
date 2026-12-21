@@ -22,6 +22,8 @@ import java.nio.charset.StandardCharsets
 import java.sql.Timestamp
 import java.time.{LocalDateTime, ZoneOffset}
 
+import scala.collection.mutable
+
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.hadoop.mapreduce.{JobID, TaskAttemptID, TaskID, TaskType}
@@ -1188,6 +1190,68 @@ abstract class OrcQuerySuite extends OrcQueryTest with SharedSparkSession {
         }
       }
     }
+  }
+
+  test("SPARK-63139: ORC predicate pushdown keeps -0.0 and 0.0 together") {
+    // Spark SQL treats -0.0 and 0.0 as equal, while ORC orders -0.0 before 0.0 when it compares a
+    // pushed down value with its statistics, and hashes them apart in its bloom filters.
+    val mismatches = mutable.ArrayBuffer.empty[String]
+    def counts(rows: Seq[String]): String = rows.distinct.map(r => s"$r x ${rows.count(_ == r)}")
+      .mkString(" ")
+    Seq("FLOAT", "DOUBLE").foreach { tpe =>
+      def lit(v: String): String = s"CAST($v AS $tpe)"
+      def write(path: String, values: Seq[String], options: Map[String, String]): Unit = {
+        sql(s"SELECT ${lit("x")} AS x FROM VALUES ${values.mkString("(", "), (", ")")} AS t(x)")
+          .coalesce(1)
+          .write.mode("append").options(options).orc(path)
+      }
+      val layouts: Seq[(String, String => Unit)] = Seq(
+        "files" -> { path =>
+          Seq("-0.0D", "0.0D", "5.0D", "-5.0D", "NULL").foreach(v => write(path, Seq(v), Map.empty))
+        },
+        "row groups" -> { path =>
+          write(path, Seq("-0.0D", "0.0D", "5.0D").flatMap(Seq.fill(1000)(_)),
+            Map(OrcConf.ROW_INDEX_STRIDE.getAttribute -> "1000"))
+        },
+        "bloom filters" -> { path =>
+          val bloomFilter = Map(OrcConf.BLOOM_FILTER_COLUMNS.getAttribute -> "x")
+          write(path, Seq("-0.0D", "5.0D"), bloomFilter)
+          write(path, Seq("0.0D", "5.0D"), bloomFilter)
+        })
+      val predicates = Seq("-0.0D", "0.0D").map(lit).flatMap { z =>
+        Seq(s"x = $z", s"x <=> $z", s"x != $z", s"NOT (x <=> $z)", s"x < $z", s"x <= $z",
+          s"x > $z", s"x >= $z", s"x IN ($z, ${lit("5.0D")})", s"x NOT IN ($z, ${lit("5.0D")})")
+      }
+      layouts.foreach { case (layout, writeLayout) =>
+        withTempPath { dir =>
+          val path = dir.getCanonicalPath
+          writeLayout(path)
+          // ORC may read a batch of only zeros, with no null, with the sign of its first zero for
+          // all of them, so the rows are compared with 0.0 for both zeros.
+          def rows(predicate: String): Seq[String] =
+            spark.read.orc(path).where(predicate).collect().map { row =>
+              Option(row.get(0)).map(_.asInstanceOf[Number].doubleValue + 0.0d).toString
+            }.sorted.toSeq
+          predicates.foreach { predicate =>
+            val expected = withSQLConf(SQLConf.ORC_FILTER_PUSHDOWN_ENABLED.key -> "false") {
+              rows(predicate)
+            }
+            Seq(true, false).foreach { vectorized =>
+              withSQLConf(
+                  SQLConf.ORC_FILTER_PUSHDOWN_ENABLED.key -> "true",
+                  SQLConf.ORC_VECTORIZED_READER_ENABLED.key -> vectorized.toString) {
+                val actual = rows(predicate)
+                if (actual != expected) {
+                  mismatches += s"layout: $layout, vectorized: $vectorized, filter: $predicate, " +
+                    s"expected: ${counts(expected)}, actual: ${counts(actual)}"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    assert(mismatches.isEmpty, mismatches.mkString("\n", "\n", ""))
   }
 
   test("SPARK-57455: ORC round-trips nanos timestamps in nested/complex types") {

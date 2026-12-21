@@ -25,6 +25,7 @@ import java.sql.{Date, Timestamp}
 import java.time.{Duration, Instant, LocalDate, LocalDateTime, LocalTime, Period, ZoneId}
 import java.util.HashSet
 
+import scala.collection.mutable
 import scala.reflect.ClassTag
 import scala.reflect.runtime.universe.TypeTag
 
@@ -2213,6 +2214,77 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
         }
       }
     }
+  }
+
+  test("SPARK-63139: filter pushdown keeps -0.0 and 0.0 together") {
+    // Spark SQL treats -0.0 and 0.0 as equal, while Parquet hashes them apart in its bloom filters,
+    // and with the IEEE 754 total order of a column, orders -0.0 before 0.0 in its statistics,
+    // column indexes and dictionaries.
+    val mismatches = mutable.ArrayBuffer.empty[String]
+    def counts(rows: Seq[String]): String = rows.distinct.map(r => s"$r x ${rows.count(_ == r)}")
+      .mkString(" ")
+    Seq("FLOAT", "DOUBLE").foreach { tpe =>
+      def lit(v: String): String = s"CAST($v AS $tpe)"
+      def write(path: String, values: Seq[String], options: Map[String, String]): Unit = {
+        spark.sql(s"SELECT ${lit("x")} AS x FROM VALUES ${values.mkString("(", "), (", ")")} " +
+            "AS t(x)")
+          .coalesce(1)
+          .write.mode("append").options(options).parquet(path)
+      }
+      def repeat(values: String*): Seq[String] = values.flatMap(Seq.fill(1000)(_))
+      val noDictionary = Map(ParquetOutputFormat.ENABLE_DICTIONARY -> "false")
+      val layouts: Seq[(String, String => Unit)] = Seq(
+        "files" -> { path =>
+          Seq("-0.0D", "0.0D", "5.0D", "-5.0D", "NULL").foreach(v => write(path, Seq(v), Map.empty))
+        },
+        "row groups" -> { path =>
+          write(path, repeat("-0.0D", "0.0D", "5.0D"), noDictionary ++ Map(
+            ParquetOutputFormat.PAGE_SIZE -> "500", ParquetOutputFormat.BLOCK_SIZE -> "2000"))
+        },
+        "pages" -> { path =>
+          write(path, repeat("-0.0D", "0.0D", "5.0D"),
+            noDictionary ++ Map(ParquetOutputFormat.PAGE_SIZE -> "500"))
+        },
+        "dictionaries" -> { path =>
+          write(path, Seq("-0.0D", "5.0D"), Map.empty)
+          write(path, Seq("0.0D", "5.0D"), Map.empty)
+        },
+        "bloom filters" -> { path =>
+          val bloomFilter =
+            noDictionary + (ParquetOutputFormat.BLOOM_FILTER_ENABLED + "#x" -> "true")
+          write(path, Seq("-0.0D", "5.0D"), bloomFilter)
+          write(path, Seq("0.0D", "5.0D"), bloomFilter)
+        })
+      val predicates = Seq("-0.0D", "0.0D").map(lit).flatMap { z =>
+        Seq(s"x = $z", s"x <=> $z", s"x != $z", s"NOT (x <=> $z)", s"x < $z", s"x <= $z",
+          s"x > $z", s"x >= $z", s"x IN ($z, ${lit("5.0D")})", s"x NOT IN ($z, ${lit("5.0D")})")
+      }
+      layouts.foreach { case (layout, writeLayout) =>
+        withTempPath { dir =>
+          val path = dir.getCanonicalPath
+          writeLayout(path)
+          def rows(predicate: String): Seq[String] =
+            spark.read.parquet(path).where(predicate).collect().map(_.toString).sorted.toSeq
+          predicates.foreach { predicate =>
+            val expected = withSQLConf(SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false") {
+              rows(predicate)
+            }
+            Seq(true, false).foreach { vectorized =>
+              withSQLConf(
+                  SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "true",
+                  SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized.toString) {
+                val actual = rows(predicate)
+                if (actual != expected) {
+                  mismatches += s"layout: $layout, vectorized: $vectorized, filter: $predicate, " +
+                    s"expected: ${counts(expected)}, actual: ${counts(actual)}"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    assert(mismatches.isEmpty, mismatches.mkString("\n", "\n", ""))
   }
 
   test("SPARK-36866: filter pushdown - year-month interval") {

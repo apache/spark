@@ -283,6 +283,25 @@ private[sql] object OrcFilters extends OrcFiltersBase {
       case other => (other, other)
     }
 
+    // Spark SQL treats -0.0 and 0.0 as equal, while ORC tells them apart: it orders -0.0 before
+    // 0.0 when it compares a pushed down value with its statistics, and its bloom filters hash
+    // them differently. So for a FLOAT or DOUBLE zero, whichever its sign, `=`, `<=>` and `IN` are
+    // pushed down with both zeros, `<` and `>=` with -0.0, and `<=` and `>` with 0.0. Each of these
+    // holds for both zeros or for neither, also under a pushed down `NOT`.
+    def isZero(attribute: String, value: Any): Boolean =
+      canPushValue(attribute) && (dataTypeMap(attribute).fieldType match {
+        case FloatType | DoubleType => value != null && value.asInstanceOf[Number].doubleValue == 0
+        case _ => false
+      })
+
+    // Returns the casted `value`, or `zero` if `value` is a FLOAT or DOUBLE zero.
+    def castValue(attribute: String, value: Any, zero: Double): Any =
+      if (isZero(attribute, value)) {
+        zero
+      } else {
+        castLiteralValue(value, dataTypeMap(attribute).fieldType)
+      }
+
     import org.apache.spark.sql.sources._
 
     // NOTE: For all case branches dealing with leaf predicates below, the additional `startAnd()`
@@ -318,6 +337,16 @@ private[sql] object OrcFilters extends OrcFiltersBase {
           b.between(dataTypeMap(name).fieldName, getType(name), lower, upper)
         }.end())
 
+      case EqualTo(name, value) if isZero(name, value) =>
+        Some(builder.startOr()
+          .equals(dataTypeMap(name).fieldName, getType(name), -0.0d)
+          .equals(dataTypeMap(name).fieldName, getType(name), 0.0d).end())
+
+      case EqualNullSafe(name, value) if isZero(name, value) =>
+        Some(builder.startOr()
+          .nullSafeEquals(dataTypeMap(name).fieldName, getType(name), -0.0d)
+          .nullSafeEquals(dataTypeMap(name).fieldName, getType(name), 0.0d).end())
+
       case EqualTo(name, value) if canPushValue(name) =>
         val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
         Some(builder.startAnd()
@@ -329,22 +358,22 @@ private[sql] object OrcFilters extends OrcFiltersBase {
           .nullSafeEquals(dataTypeMap(name).fieldName, getType(name), castedValue).end())
 
       case LessThan(name, value) if canPushValue(name) =>
-        val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
+        val castedValue = castValue(name, value, -0.0d)
         Some(builder.startAnd()
           .lessThan(dataTypeMap(name).fieldName, getType(name), castedValue).end())
 
       case LessThanOrEqual(name, value) if canPushValue(name) =>
-        val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
+        val castedValue = castValue(name, value, 0.0d)
         Some(builder.startAnd()
           .lessThanEquals(dataTypeMap(name).fieldName, getType(name), castedValue).end())
 
       case GreaterThan(name, value) if canPushValue(name) =>
-        val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
+        val castedValue = castValue(name, value, 0.0d)
         Some(builder.startNot()
           .lessThanEquals(dataTypeMap(name).fieldName, getType(name), castedValue).end())
 
       case GreaterThanOrEqual(name, value) if canPushValue(name) =>
-        val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
+        val castedValue = castValue(name, value, -0.0d)
         Some(builder.startNot()
           .lessThan(dataTypeMap(name).fieldName, getType(name), castedValue).end())
 
@@ -357,7 +386,13 @@ private[sql] object OrcFilters extends OrcFiltersBase {
           .isNull(dataTypeMap(name).fieldName, getType(name)).end())
 
       case In(name, values) if canPushValue(name) =>
-        val castedValues = values.map(v => castLiteralValue(v, dataTypeMap(name).fieldType))
+        val castedValues = values.flatMap { v =>
+          if (isZero(name, v)) {
+            Seq(-0.0d, 0.0d)
+          } else {
+            Seq(castLiteralValue(v, dataTypeMap(name).fieldType))
+          }
+        }
         Some(builder.startAnd().in(dataTypeMap(name).fieldName, getType(name),
           castedValues.map(_.asInstanceOf[AnyRef]): _*).end())
 
