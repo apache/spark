@@ -228,6 +228,28 @@ public class UTF8StringSuite {
     assertTrue(fromString("大千世界").contains(fromString("千世界")));
     assertFalse(fromString("大千世界").contains(fromString("世千")));
     assertFalse(fromString("大千世界").contains(fromString("大千世界好")));
+
+    UTF8String mixed = fromString("你好Spark世界");
+    assertTrue(mixed.contains(fromString("好Spark")));
+    assertTrue(mixed.contains(fromString("Spark世界")));
+    assertTrue(mixed.contains(fromString("好Spark世")));
+    assertFalse(mixed.contains(fromString("好spark世")));
+    assertFalse(mixed.contains(fromString("Spark世间")));
+
+    assertTrue(fromString("abc").contains(EMPTY_UTF8));
+    assertFalse(EMPTY_UTF8.contains(fromString("a")));
+    assertTrue(fromString("aaaaab").contains(fromString("aaab")));
+    assertFalse(fromString("aaaaaa").contains(fromString("aaab")));
+  }
+
+  @Test
+  public void containsRawBytes() {
+    // Unlike indexOf, contains can match inside a UTF-8 character.
+    UTF8String source = fromString("\u20ac");
+    assertTrue(source.contains(fromBytes(new byte[] {(byte) 0x82, (byte) 0xac})));
+    assertFalse(source.contains(fromBytes(new byte[] {(byte) 0x82, (byte) 0xad})));
+    assertTrue(fromBytes(new byte[] {1, 0, (byte) 0xff}).contains(
+        fromBytes(new byte[] {0, (byte) 0xff})));
   }
 
   @Test
