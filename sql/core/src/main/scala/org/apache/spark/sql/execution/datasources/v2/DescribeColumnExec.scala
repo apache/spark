@@ -44,7 +44,8 @@ case class DescribeColumnExec(
 
     rows += toCatalystRow("col_name", column.name)
     rows += toCatalystRow("data_type",
-      CharVarcharUtils.getRawType(column.metadata).getOrElse(column.dataType).catalogString)
+      CharVarcharUtils.getRawType(column.dataType, column.metadata)
+        .getOrElse(column.dataType).catalogString)
     rows += toCatalystRow("comment", comment)
 
     if (isExtended) {
