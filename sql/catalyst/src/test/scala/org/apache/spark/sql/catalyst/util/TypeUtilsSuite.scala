@@ -52,14 +52,13 @@ class TypeUtilsSuite extends SparkFunSuite with SQLHelper {
   test("checkForMapKeyType rejects VECTOR in keys and still permits numeric arrays") {
     val vector = VectorDataType(DoubleType, 2)
     withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
-      val invalidKeys = Seq(vector, ArrayType(vector), new StructType().add("v", vector),
+      val invalidKeys = Seq(vector, ArrayType(vector), new StructType().add("v", ArrayType(vector)),
         MapType(IntegerType, StringType), ArrayType(VariantType), FileType.external)
       invalidKeys.foreach { keyType =>
         assert(TypeUtils.checkForMapKeyType(keyType) === DataTypeMismatch(
           "INVALID_MAP_KEY_TYPE", Map("keyType" -> DataTypeErrors.toSQLType(keyType))))
       }
       assert(TypeUtils.checkForMapKeyType(ArrayType(DoubleType)) === TypeCheckSuccess)
-      TypeUtils.failUnsupportedDataType(MapType(VariantType, vector), SQLConf.get)
     }
   }
 

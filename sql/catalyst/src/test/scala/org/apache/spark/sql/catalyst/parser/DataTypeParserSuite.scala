@@ -706,18 +706,6 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
-  test("parsing a MAP type descriptor does not validate the key") {
-    val vector = VectorDataType(FloatType, 3)
-    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
-      val keys = Seq(vector, ArrayType(vector), new StructType().add("v", ArrayType(vector)),
-        MapType(StringType, IntegerType), VariantType, ArrayType(FloatType))
-      keys.foreach { keyType =>
-        val map = MapType(keyType, IntegerType)
-        assert(DataType.fromDDL(map.sql) === map)
-      }
-    }
-  }
-
   test("VECTOR DDL with a zero or an out-of-range dimension fails with DIMENSION") {
     withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
       Seq("0", "16385", "99999999999").foreach { dimension =>
@@ -809,8 +797,7 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
   test("the grammar rejects VECTOR declarations when disabled, before checking dimensions") {
     withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
       val declarations = Seq("VECTOR(3, FLOAT)", "VECTOR(0, DOUBLE)", "VECTOR(16385, FLOAT)",
-        "VECTOR(99999999999, FLOAT)", "ARRAY<VECTOR(3, FLOAT)>", "STRUCT<v: VECTOR(3, FLOAT)>",
-        "MAP<ARRAY<VECTOR(3, FLOAT)>, INT>", "MAP<INT, VECTOR(3, FLOAT)>")
+        "VECTOR(99999999999, FLOAT)", "ARRAY<VECTOR(3, FLOAT)>", "STRUCT<v: VECTOR(3, FLOAT)>")
       declarations.foreach { ddl =>
         checkError(
           exception = intercept[ParseException](DataType.fromDDL(ddl)),

@@ -170,21 +170,6 @@ object TypeUtils extends QueryErrorsBase {
     }
   }
 
-  private[sql] def checkVectorMapKeysIfEnabled(schema: StructType, conf: SQLConf): Unit = {
-    if (conf.isVectorTypeEnabled) {
-      checkVectorMapKeys(schema)
-    }
-  }
-
-  private def checkVectorMapKeys(dataType: DataType): Unit = dataType match {
-    case map: MapType =>
-      VectorDataType.checkMapKey(map.keyType, toSQLType(map))
-      checkVectorMapKeys(map.valueType)
-    case array: ArrayType => checkVectorMapKeys(array.elementType)
-    case struct: StructType => struct.fields.foreach(field => checkVectorMapKeys(field.dataType))
-    case _ =>
-  }
-
   def failUnsupportedDataType(dataType: DataType, conf: SQLConf): Unit = {
     if (!conf.isTimeTypeEnabled && dataType.existsRecursively(_.isInstanceOf[TimeType])) {
       throw QueryCompilationErrors.unsupportedTimeTypeError()
@@ -193,19 +178,19 @@ object TypeUtils extends QueryErrorsBase {
       throw DataTypeErrors.timestampNanosTypesNotEnabledError()
     }
     val fileTypeDisabled = !conf.isFileTypeEnabled
-    def isVectorOrDisabledFile(dt: DataType): Boolean = dt match {
+    // When FILE is disabled, use its traversal to check VECTOR without reading the VECTOR
+    // setting for schemas that don't contain it.
+    def isDisabledFileOrVector(t: DataType): Boolean = t match {
       case _: FileType => fileTypeDisabled
-      case _: VectorDataType => true
+      case _: VectorDataType => !conf.isVectorTypeEnabled
       case _ => false
     }
-    if (dataType.existsRecursively(isVectorOrDisabledFile)) {
+    if ((fileTypeDisabled || !conf.isVectorTypeEnabled) &&
+        dataType.existsRecursively(isDisabledFileOrVector)) {
       if (fileTypeDisabled && dataType.existsRecursively(_.isInstanceOf[FileType])) {
         throw QueryCompilationErrors.unsupportedFileTypeError()
       }
-      if (!conf.isVectorTypeEnabled) {
-        throw DataTypeErrors.vectorTypeNotEnabledError()
-      }
-      checkVectorMapKeys(dataType)
+      throw DataTypeErrors.vectorTypeNotEnabledError()
     }
     if (!conf.geospatialEnabled && dataType.existsRecursively(isGeoSpatialType)) {
       throw new org.apache.spark.sql.AnalysisException(
