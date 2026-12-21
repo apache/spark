@@ -14847,7 +14847,7 @@ class KeyGroupedPartitioningSuite
             s"(${keys(0)}), (${keys(1)}), (${keys(2)}), (${keys(2)})")
           sql(s"INSERT INTO testcat.ns.fo2 VALUES " +
             s"(${keys(2)}), (${keys(3)}), (${keys(4)})")
-          sql(s"INSERT INTO testcat.ns.fo3 VALUES (${keys(1)}), (${keys(5)})")
+          sql(s"INSERT INTO testcat.ns.fo3 VALUES (${keys(1)}), (${keys(3)}), (${keys(5)})")
           val join = "FROM testcat.ns.fo1 l FULL OUTER JOIN testcat.ns.fo2 r ON l.k = r.k"
           Seq("coalesce(l.k, r.k)", "coalesce(r.k, l.k)").foreach { merged =>
             val joined = s"SELECT $merged AS k $join"
