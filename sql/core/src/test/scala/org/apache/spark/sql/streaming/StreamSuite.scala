@@ -1196,8 +1196,36 @@ class StreamSuite extends StreamTest {
     }
   }
 
+  test("SPARK-63143: streaming limit below an aggregation in Complete mode") {
+    // In Complete mode, a limit below a streaming aggregation keeps state too.
+    for (excludedRules <- Seq(ConvertToLocalRelation.ruleName, "")) {
+      val input1 = MemoryStream[Int]
+      val input2 = MemoryStream[Int]
+      val query = input1.toDF().limit(2).union(input2.toDF()).groupBy().count()
+      val batchAnswer =
+        Seq(1, 2, 3).toDF().limit(2).union(Seq(10, 11, 12).toDF()).groupBy().count().collect()
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+          SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> excludedRules) {
+        testStream(query, OutputMode.Complete())(
+          MultiAddData(input1, 1)(input2, 10),
+          CheckLastBatch(2L),
+          assertNumStreamingLimits(1),
+          // input1 has no data.
+          AddData(input2, 11),
+          CheckLastBatch(3L),
+          assertNumStreamingLimits(1),
+          MultiAddData(input1, 2)(input2, 12),
+          CheckLastBatch(5L),
+          assertNumStreamingLimits(1),
+          // The limit is reached, so the next row of input1 is dropped.
+          AddData(input1, 3),
+          CheckLastBatch(batchAnswer.toSeq: _*))
+      }
+    }
+  }
+
   test("SPARK-63143: a checkpoint without the conf keeps removing the streaming limit") {
-    val key = SQLConf.CAN_REMOVE_STREAMING_LIMIT_BY_MAX_ROWS.key
+    val key = SQLConf.CAN_REMOVE_STREAMING_LIMIT.key
     withTempDir { checkpointDir =>
       val input1 = MemoryStream[Int]
       val input2 = MemoryStream[Int]

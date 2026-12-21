@@ -85,7 +85,7 @@ class ConvertToLocalRelationSuite extends PlanTest {
     comparePlans(Optimize.execute(limit()), limit())
     comparePlans(Optimize.execute(localLimit()), localLimit())
 
-    withSQLConf(SQLConf.CAN_REMOVE_STREAMING_LIMIT_BY_MAX_ROWS.key -> "true") {
+    withSQLConf(SQLConf.CAN_REMOVE_STREAMING_LIMIT.key -> "true") {
       val firstRow = streamingRelation.copy(data = InternalRow(1) :: Nil)
       comparePlans(Optimize.execute(limit()), firstRow)
       comparePlans(Optimize.execute(localLimit()), firstRow)

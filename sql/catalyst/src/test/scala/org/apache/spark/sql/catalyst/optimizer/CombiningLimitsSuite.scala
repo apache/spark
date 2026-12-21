@@ -263,7 +263,7 @@ class CombiningLimitsSuite extends PlanTest {
       Optimize.execute(streamingRelation.limit(5).limit(10).analyze),
       streamingRelation.limit(5).analyze)
 
-    withSQLConf(SQLConf.CAN_REMOVE_STREAMING_LIMIT_BY_MAX_ROWS.key -> "true") {
+    withSQLConf(SQLConf.CAN_REMOVE_STREAMING_LIMIT.key -> "true") {
       comparePlans(Optimize.execute(query()), streamingRelation)
       comparePlans(Optimize.execute(globalLimit()), streamingRelation)
     }

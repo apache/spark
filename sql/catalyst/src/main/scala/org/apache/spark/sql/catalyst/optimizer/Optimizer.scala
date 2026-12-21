@@ -3758,7 +3758,7 @@ object EliminateLimits extends Rule[LogicalPlan] {
   // removing the limit by it would change the stateful operators between micro-batches.
   private def canEliminate(limitExpr: Expression, child: LogicalPlan): Boolean = {
     limitExpr.foldable && child.maxRows.exists { _ <= limitExpr.eval().asInstanceOf[Int] } &&
-      (!child.isStreaming || conf.getConf(SQLConf.CAN_REMOVE_STREAMING_LIMIT_BY_MAX_ROWS))
+      (!child.isStreaming || conf.getConf(SQLConf.CAN_REMOVE_STREAMING_LIMIT))
   }
 
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDownWithPruning(
@@ -3991,7 +3991,7 @@ object ConvertToLocalRelation extends Rule[LogicalPlan] {
   }
 
   private def canEvaluateLimit(isStreaming: Boolean): Boolean =
-    !isStreaming || conf.getConf(SQLConf.CAN_REMOVE_STREAMING_LIMIT_BY_MAX_ROWS)
+    !isStreaming || conf.getConf(SQLConf.CAN_REMOVE_STREAMING_LIMIT)
 }
 
 /**

@@ -7981,15 +7981,16 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
-  val CAN_REMOVE_STREAMING_LIMIT_BY_MAX_ROWS =
-    buildConf("spark.sql.optimizer.canRemoveStreamingLimitByMaxRows")
+  val CAN_REMOVE_STREAMING_LIMIT =
+    buildConf("spark.sql.optimizer.canRemoveStreamingLimit")
       .internal()
-      .doc("Allow EliminateLimits and ConvertToLocalRelation to remove a limit over a streaming " +
-        "plan when the plan of a micro-batch has at most as many rows as the limit, such as " +
-        "the empty relation of a source without data. The limit is a stateful operator, so " +
-        "the stateful operators of the query can then change from one micro-batch to the " +
-        "next. This flag restores the prior behavior: a streaming query restarted from a " +
-        "checkpoint written before this flag existed reads it as true.")
+      .doc("Allow EliminateLimits to remove a limit over a streaming plan whose maximum number " +
+        "of rows in a micro-batch is at most the limit, and ConvertToLocalRelation to evaluate " +
+        "a limit over a streaming LocalRelation, such as the empty relation of a source " +
+        "without data. The limit is a stateful operator, so the stateful operators of the " +
+        "query can then change from one micro-batch to the next. This flag restores the prior " +
+        "behavior: a streaming query restarted from a checkpoint written before this flag " +
+        "existed reads it as true.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
