@@ -1040,6 +1040,29 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
         primitiveFloor) { (agg, buffer) =>
       updateRows(agg.asInstanceOf[CollectList], buffer, longRows)
     }
+    // Each order key has its own setting, and with RESPECT NULLS a NULL value keeps a row of its
+    // order values. Every other value is NULL.
+    val binaryKey = BoundReference(2, BinaryType, nullable = true)
+    val keyedRows = {
+      val toUnsafe = UnsafeProjection.create(StructType(Seq(StructField("v", LongType),
+        StructField("k", LongType), StructField("b", BinaryType))))
+      (0 until 10000).map { i =>
+        val value = if (i % 2 == 0) null else i * 1000000L
+        toUnsafe(InternalRow(value, i * 1000000L, Array.fill[Byte](1024)(i.toByte))).copy()
+      }
+    }
+    check("longs ordered by one cached decimal and a binary column",
+        CollectList(longColumn, orderExpressions = Seq(
+          SortOrder(sharedKeys(1)._2, Ascending), SortOrder(binaryKey, Ascending))),
+        stringFloor) { (agg, buffer) =>
+      updateRows(agg.asInstanceOf[CollectList], buffer, keyedRows)
+    }
+    check("longs with NULLs ordered by a binary column, RESPECT NULLS",
+        CollectList(longColumn, ignoreNulls = false,
+          orderExpressions = Seq(SortOrder(binaryKey, Ascending))),
+        stringFloor) { (agg, buffer) =>
+      updateRows(agg.asInstanceOf[CollectList], buffer, keyedRows)
+    }
 
     // Ordered by its own value, the buffer keeps the values alone and counts as without one.
     assert(!ordered(longColumn, longColumn).needSaveOrderValue)
