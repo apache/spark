@@ -976,6 +976,13 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkMetadata(CreateNamedStruct(Seq("a", a, "b", b)))
   }
 
+  test("SPARK-61579: a field known not to be NULL keeps the metadata of the field it reads") {
+    val metadata = new MetadataBuilder().putString("comment", "zip").build()
+    val s = AttributeReference("s", new StructType().add("z", StringType, false, metadata))()
+    val struct = CreateNamedStruct(Seq(Literal("z"), KnownNotNull(GetStructField(s, 0))))
+    assert(struct.dataType === new StructType().add("z", StringType, false, metadata))
+  }
+
   test("StringToMap") {
     val expectedDataType = MapType(StringType, StringType, valueContainsNull = true)
     assert(new StringToMap("").dataType === expectedDataType)

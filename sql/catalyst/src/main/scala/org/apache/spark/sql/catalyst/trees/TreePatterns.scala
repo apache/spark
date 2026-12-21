@@ -53,6 +53,7 @@ object TreePattern extends Enumeration  {
   val EXTERNAL_UDF: Value = Value
   val EXTRACT_VALUE: Value = Value
   val FUNCTION_TABLE_RELATION_ARGUMENT_EXPRESSION: Value = Value
+  val GAP_FILL_ROWS: Value = Value
   val GENERATOR: Value = Value
   val GROUPING_ANALYTICS: Value = Value
   val GET_JSON_OBJECT: Value = Value
@@ -60,6 +61,7 @@ object TreePattern extends Enumeration  {
   val IF: Value = Value
   val IN: Value = Value
   val IN_SUBQUERY: Value = Value
+  val INFERRED_FILTER: Value = Value
   val INSET: Value = Value
   val INVOKE: Value = Value
   val JSON_TO_STRUCT: Value = Value
@@ -71,6 +73,7 @@ object TreePattern extends Enumeration  {
   val LIKE_FAMLIY: Value = Value
   val LIST_SUBQUERY: Value = Value
   val LITERAL: Value = Value
+  val LOAD_FILE_CONTENT: Value = Value
   val MAP_FROM_ARRAYS: Value = Value
   val MAP_FROM_ENTRIES: Value = Value
   val MAP_OBJECTS: Value = Value
@@ -154,6 +157,7 @@ object TreePattern extends Enumeration  {
   val COMMAND: Value = Value
   val CTE: Value = Value
   val CTE_REUSE: Value = Value
+  val DATA_SOURCE_V2_NORMALIZED_READ: Value = Value
   val DATA_SOURCE_V2_RELATION: Value = Value
   val DATA_SOURCE_V2_SCAN_RELATION: Value = Value
   val DELETE_FROM_TABLE: Value = Value

@@ -17,11 +17,15 @@
 
 package org.apache.spark.sql.hive
 
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.{AnalysisException, QueryTest, Row, SaveMode}
 import org.apache.spark.sql.catalyst.{AliasIdentifier, TableIdentifier}
 import org.apache.spark.sql.catalyst.catalog.CatalogTableType
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.SubqueryAlias
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelationWithTable}
+import org.apache.spark.sql.execution.datasources.orc.OrcFileFormat
+import org.apache.spark.sql.hive.orc.{OrcFileFormat => HiveOrcFileFormat}
 import org.apache.spark.sql.hive.test.TestHiveSingleton
 import org.apache.spark.sql.internal.{HiveSerDe, SQLConf}
 import org.apache.spark.sql.test.ExamplePointUDT
@@ -370,6 +374,112 @@ class DataSourceWithHiveMetastoreCatalogSuite
   }
 
   Seq(
+    "single-pass" -> Seq(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true"),
+    "tentative" -> Seq(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true"),
+    "dual run" -> Seq(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_RELATION_BRIDGING_ENABLED.key -> "true")
+  ).foreach { case (mode, analyzerConfs) =>
+    test(s"SPARK-62872: Reading a Hive table whose conversion fails should fail in $mode mode") {
+      withTempPath { dir =>
+        val baseDir = s"${dir.getCanonicalFile.toURI.toString}/t"
+        spark.range(3).selectExpr("id").write.parquet(s"$baseDir/dt=20191113")
+        withTable("t") {
+          sql(s"CREATE TABLE t (id BIGINT) STORED AS PARQUET LOCATION '$baseDir'")
+          withSQLConf(analyzerConfs :+ (HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true"): _*) {
+            checkError(
+              exception = intercept[AnalysisException](spark.table("t")),
+              condition = "_LEGACY_ERROR_TEMP_3096",
+              parameters = Map(
+                "resLen" -> "2",
+                "relLen" -> "1",
+                "key" -> "spark.sql.hive.convertMetastoreParquet",
+                "ident" -> "`spark_catalog`.`default`.`t`"))
+          }
+        }
+      }
+    }
+
+    test(s"SPARK-62872: A query failing name resolution should not convert its Hive tables " +
+        s"in $mode mode") {
+      withTable("t1", "t2") {
+        sql("CREATE TABLE t1 (id INT) STORED AS PARQUET")
+        sql("CREATE TABLE t2 (id INT) STORED AS PARQUET")
+        withSQLConf(analyzerConfs :+ (HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true"): _*) {
+          checkError(
+            exception = intercept[AnalysisException](sql("SELECT id FROM t1 JOIN t2")),
+            condition = "AMBIGUOUS_REFERENCE",
+            parameters = Map(
+              "name" -> "`id`",
+              "referenceNames" -> ("[`spark_catalog`.`default`.`t1`.`id`, " +
+                "`spark_catalog`.`default`.`t2`.`id`]")),
+            context = ExpectedContext(fragment = "id", start = 7, stop = 8))
+          val metastoreCatalog =
+            spark.sessionState.catalog.asInstanceOf[HiveSessionCatalog].metastoreCatalog
+          assert(metastoreCatalog.getCachedDataSourceTable(TableIdentifier("t1")) === null)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62872: Reading a partitioned Hive table without stats in single-pass mode") {
+    withTable("t") {
+      sql("CREATE TABLE t (id BIGINT) PARTITIONED BY (p INT) STORED AS PARQUET")
+      sql("INSERT INTO t PARTITION (p = 1) SELECT 1")
+      withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true",
+        HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true") {
+        QueryTest.checkAnswer(spark.table("t"), Row(1, 1) :: Nil, checkToRDD = false)
+      }
+    }
+  }
+
+  test("SPARK-62872: Names should resolve against a Hive table before its conversion " +
+      "in single-pass mode") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT) STORED AS PARQUET")
+      sql("INSERT INTO t SELECT 1")
+      withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true",
+        SQLConf.LATERAL_COLUMN_ALIAS_IMPLICIT_ENABLED.key -> "true",
+        HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true") {
+        QueryTest.checkAnswer(
+          sql("SELECT 1 AS _metadata, _metadata FROM t"), Row(1, 1) :: Nil, checkToRDD = false)
+      }
+    }
+  }
+
+  test("SPARK-62872: A view should read a Hive ORC table with its captured ORC " +
+      "implementation in single-pass mode") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT) PARTITIONED BY (p INT) STORED AS ORC")
+      sql("INSERT INTO t PARTITION (p = 1) SELECT 1")
+      withView("v") {
+        withSQLConf(SQLConf.ORC_IMPLEMENTATION.key -> "hive") {
+          sql("CREATE VIEW v AS SELECT * FROM t")
+        }
+        withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true",
+          SQLConf.ORC_IMPLEMENTATION.key -> "native",
+          HiveUtils.CONVERT_METASTORE_ORC.key -> "true") {
+          val fileFormats = sql("SELECT * FROM t UNION ALL SELECT * FROM v")
+            .queryExecution.analyzed.collect {
+              case LogicalRelationWithTable(relation: HadoopFsRelation, _) =>
+                relation.fileFormat.getClass
+            }
+          assert(fileFormats === Seq(classOf[OrcFileFormat], classOf[HiveOrcFileFormat]))
+        }
+      }
+    }
+  }
+
+  Seq(
     "parquet" -> (
       "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe",
       HiveUtils.CONVERT_METASTORE_PARQUET.key),
@@ -413,6 +523,71 @@ class DataSourceWithHiveMetastoreCatalogSuite
           }
         }
       })
+    }
+  }
+
+  Seq(
+    "parquet" -> HiveUtils.CONVERT_METASTORE_PARQUET.key,
+    "orc" -> HiveUtils.CONVERT_METASTORE_ORC.key
+  ).foreach { case (format, formatConvertConf) =>
+    test("SPARK-62859: Enabling convertMetastoreAsNullable should not reuse the cached " +
+      s"relation of Hive tables using $format file format") {
+      withTable("d") {
+        // Single-pass does not yet apply Hive metastore conversion; pin to the fixed-point
+        // analyzer.
+        withSQLConf(
+          formatConvertConf -> "true",
+          HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "false",
+          HiveUtils.CONVERT_INSERTING_PARTITIONED_TABLE.key -> "false",
+          "hive.exec.dynamic.partition.mode" -> "nonstrict",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+          sql(s"CREATE TABLE d (a INT NOT NULL, p INT) PARTITIONED BY (p) STORED AS $format")
+          sql("INSERT INTO d PARTITION (p) VALUES (NULL, 1)")
+          assert(!spark.table("d").schema("a").nullable)
+          withSQLConf(HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "true") {
+            checkAnswer(spark.table("d"), Row(null, 1))
+          }
+        }
+      }
+    }
+
+    test("SPARK-62859: Disabling convertMetastoreAsNullable should not reuse the cached " +
+      s"relation of Hive tables using $format file format") {
+      withTable("e") {
+        withSQLConf(
+          formatConvertConf -> "true",
+          HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "true",
+          HiveUtils.CONVERT_INSERTING_PARTITIONED_TABLE.key -> "true") {
+          sql(s"CREATE TABLE e (a INT NOT NULL, p INT) PARTITIONED BY (p) STORED AS $format")
+          assert(spark.table("e").schema("a").nullable)
+          withSQLConf(HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "false") {
+            val e = intercept[SparkRuntimeException] {
+              sql("INSERT INTO e PARTITION (p) VALUES (NULL, 1)")
+            }
+            assert(e.getCondition === "NOT_NULL_ASSERT_VIOLATION")
+          }
+        }
+      }
+    }
+
+    test("SPARK-62859: Disabling convertMetastoreAsNullable should not reuse the cached " +
+      s"relation of non-partitioned Hive tables using $format file format") {
+      withTable("n") {
+        withSQLConf(
+          formatConvertConf -> "true",
+          SQLConf.FILE_SOURCE_INSERT_ENFORCE_NOT_NULL.key -> "true",
+          HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "true",
+          HiveUtils.CONVERT_INSERTING_UNPARTITIONED_TABLE.key -> "true") {
+          sql(s"CREATE TABLE n (a INT NOT NULL) STORED AS $format")
+          checkAnswer(spark.table("n"), Nil)
+          withSQLConf(HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "false") {
+            val e = intercept[SparkRuntimeException] {
+              sql("INSERT INTO n VALUES (NULL)")
+            }
+            assert(e.getCondition === "NOT_NULL_ASSERT_VIOLATION")
+          }
+        }
+      }
     }
   }
 
@@ -533,11 +708,14 @@ class DataSourceWithHiveMetastoreCatalogSuite
     test("SPARK-62790: convertMetastoreAsNullable should make partition columns nullable " +
       s"for Hive tables using $format file format") {
       withTable("t") {
+        // Single-pass does not yet apply Hive metastore conversion; pin to the fixed-point
+        // analyzer.
         withSQLConf(
           formatConvertConf -> "true",
           HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "false",
           HiveUtils.CONVERT_INSERTING_PARTITIONED_TABLE.key -> "false",
-          "hive.exec.dynamic.partition.mode" -> "nonstrict") {
+          "hive.exec.dynamic.partition.mode" -> "nonstrict",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
           sql(s"CREATE TABLE t (a INT, p INT NOT NULL) PARTITIONED BY (p) STORED AS $format")
           sql("INSERT INTO t PARTITION (p) VALUES (1, NULL), (2, 2)")
           assert(!spark.table("t").schema("p").nullable)
@@ -549,6 +727,52 @@ class DataSourceWithHiveMetastoreCatalogSuite
             }
             checkAnswer(sql("SELECT count(*) FROM t WHERE p IS NULL"), Row(2))
           }
+        }
+      }
+    }
+  }
+
+  Seq(
+    ("parquet", HiveUtils.CONVERT_METASTORE_PARQUET, SQLConf.PARQUET_VECTORIZED_READER_ENABLED),
+    ("orc", HiveUtils.CONVERT_METASTORE_ORC, SQLConf.ORC_VECTORIZED_READER_ENABLED)
+  ).foreach { case (format, convertConf, vectorizedReaderConf) =>
+    test("SPARK-62913: Read and write partitioned Hive tables with nested NOT NULL fields " +
+      s"using $format file format") {
+      withTempDir { dir =>
+        withTable("t") {
+          withSQLConf(
+            convertConf.key -> "true",
+            vectorizedReaderConf.key -> "false",
+            HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "false",
+            HiveUtils.CONVERT_INSERTING_PARTITIONED_TABLE.key -> "true") {
+            sql("CREATE TABLE t (s STRUCT<x: INT NOT NULL>, p INT) PARTITIONED BY (p) " +
+              s"STORED AS $format LOCATION '${dir.getCanonicalPath}'")
+            sql("INSERT INTO t PARTITION (p = 1) SELECT named_struct('x', 1)")
+            sql("SELECT named_struct('x', CAST(NULL AS INT)) AS s")
+              .write.format(format).save(s"${dir.getCanonicalPath}/p=2")
+            sql("ALTER TABLE t ADD PARTITION (p = 2)")
+            checkAnswer(spark.table("t"), Seq(Row(Row(1), 1), Row(Row(null), 2)))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62913: The conversion error of Hive ORC tables should name convertMetastoreOrc") {
+    withTempPath { dir =>
+      val baseDir = s"${dir.getCanonicalFile.toURI.toString}/t"
+      spark.range(3).selectExpr("id").write.orc(s"$baseDir/dt=20191113")
+      withTable("t") {
+        withSQLConf(HiveUtils.CONVERT_METASTORE_ORC.key -> "true") {
+          sql(s"CREATE TABLE t (id BIGINT) STORED AS ORC LOCATION '$baseDir'")
+          checkError(
+            exception = intercept[AnalysisException](spark.table("t")),
+            condition = "_LEGACY_ERROR_TEMP_3096",
+            parameters = Map(
+              "resLen" -> "2",
+              "relLen" -> "1",
+              "key" -> "spark.sql.hive.convertMetastoreOrc",
+              "ident" -> "`spark_catalog`.`default`.`t`"))
         }
       }
     }

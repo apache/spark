@@ -468,6 +468,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
     val hasReadMode = existsWithSubqueries(plan) {
       case r: LogicalRelation => r.charVarcharReadMode.isDefined
       case r: HiveTableRelation => r.charVarcharReadMode.isDefined
+      case r: DataSourceV2Relation => r.charVarcharReadMode.isDefined
       case _ => false
     }
     Option.when(hasReadMode) {
@@ -476,6 +477,8 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
           ApplyCharTypePadding.withReadModeAsProjection(r)
         case r: HiveTableRelation if r.charVarcharReadMode.isDefined =>
           ApplyCharTypePadding.withReadModeAsProjection(r)
+        case r: DataSourceV2Relation if r.charVarcharReadMode.isDefined =>
+          r.withReadModeAsProjection
       }
     }
   }
@@ -537,12 +540,27 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
    */
   private def tryRefreshPlan(spark: SparkSession, plan: LogicalPlan): Option[LogicalPlan] = {
     try {
-      stripRootSubqueryAliases(plan) match {
+      val root = stripRootSubqueryAliases(plan)
+      val unwrapped = ApplyCharTypePadding.stripV2TablePadding(root)
+      // Only a scan-mode read or refresh needs the captured policy. With the switch off for
+      // both, keep the original distinction between a cached table and a cached projection.
+      val useReadPolicy = unwrapped match {
+        case r: DataSourceV2Relation =>
+          r.readPolicy.inScan || spark.sessionState.conf.getConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED)
+        case _ => false
+      }
+      val candidate = if (useReadPolicy) unwrapped else root
+      candidate match {
         case r @ ExtractV2CatalogAndIdentifier(catalog, ident)
             if r.timeTravelSpec.isEmpty && !r.table.isInstanceOf[ChangelogTable] =>
           val table = CatalogV2Util.getTable(catalog, ident, options = r.options)
           if (r.table.id == table.id) {
-            Some(DataSourceV2Relation.create(table, Some(catalog), Some(ident), r.options))
+            Some(if (useReadPolicy) {
+              ApplyCharTypePadding.refreshedTableRead(r, table)
+            } else {
+              DataSourceV2Relation.create(table, Some(catalog), Some(ident), r.options)
+            })
           } else {
             None
           }

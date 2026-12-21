@@ -92,16 +92,6 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
       }
   }
 
-  test("the correctness check conf does not turn the rejection into a warning") {
-    val (leftInput, _, joined) = joinWithoutRightWatermark()
-    withSQLConf(SQLConf.STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED.key -> "false") {
-      testStream(joined)(
-        AddData(leftInput, (1, 5)),
-        StartStream(),
-        expectRejection(leftStateUnbounded))
-    }
-  }
-
   private val legacyConf = SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key
 
   // The test runs it as a query restarted from a checkpoint of an earlier version, which only
@@ -127,17 +117,6 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
       event.getLevel == Level.WARN && event.getMessage.getFormattedMessage.contains(
         "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE")
     }
-
-  // Rewrites every entry of the offset log of `checkpoint`.
-  private def rewriteOffsetLog(checkpoint: File)(rewrite: String => String): Unit = {
-    new File(checkpoint, "offsets").listFiles().foreach { file =>
-      if (file.getName.endsWith(".crc")) {
-        assert(file.delete())
-      } else {
-        Files.writeString(file.toPath, rewrite(Files.readString(file.toPath)))
-      }
-    }
-  }
 
   // The checkpoint's value counts at a restart, whatever the session sets.
   test("a checkpoint that records the watermark direction check fails at restart") {
@@ -200,13 +179,7 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
           StopStream)
       }
       // Remove the conf from the offset log, as in a checkpoint written before it existed.
-      val key = legacyConf
-      rewriteOffsetLog(checkpoint) { content =>
-        val updated = content.replace(s""""$key":"true",""", "")
-          .replace(s""","$key":"true"""", "")
-        assert(!updated.contains(key))
-        updated
-      }
+      removeConfFromOffsetLog(checkpoint, legacyConf, "true")
       val (restartedInput, _, restarted) = joinWithoutRightWatermark()
       val logAppender = new LogAppender("watermark direction warning at restart")
       withLogAppender(logAppender, level = Some(Level.WARN)) {
@@ -238,8 +211,10 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
   }
 
   test("a no-op cast does not move the key that the check reads") {
-    // The optimizer removes the cast, so eviction uses the key that shifts rt backward, not
-    // `lb = rt`, whichever way the condition spells it.
+    // The optimizer removes the cast, so whichever way the condition spells it, the right input's
+    // first watermarked key is `rt` of `lb = rt`, which evicts the left input. A checkpoint that
+    // keeps evicting both inputs by the first watermarked left key uses the key that shifts rt
+    // backward instead, and fails.
     Seq("CAST(lt AS TIMESTAMP) = rt - INTERVAL 10 SECONDS", "lt = rt - INTERVAL 10 SECONDS")
         .foreach { key =>
       val (leftInput, _, left, right) = watermarkedInputs()
@@ -247,7 +222,15 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
       testStream(joined)(
         AddData(leftInput, (1, 5, 5)),
         StartStream(),
-        expectRejection(leftStateUnbounded, "by the equality \"(lt = "))
+        CheckNewAnswer())
+      withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_EVICT_BOTH_INPUTS_BY_SHARED_KEY.key -> "true") {
+        val (leftInput, _, left, right) = watermarkedInputs()
+        val joined = left.join(right, expr(s"lk = rk AND $key AND lb = rt"), "left_outer")
+        testStream(joined)(
+          AddData(leftInput, (1, 5, 5)),
+          StartStream(),
+          expectRejection(leftStateUnbounded, "by the equality \"(lt = "))
+      }
     }
   }
 
@@ -541,12 +524,7 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
           StopStream)
       }
       // Remove the conf from the offset log, as in a checkpoint written before it existed.
-      rewriteOffsetLog(checkpoint) { content =>
-        val updated = content.replace(s""""$legacyConf":"true",""", "")
-          .replace(s""","$legacyConf":"true"""", "")
-        assert(!updated.contains(legacyConf))
-        updated
-      }
+      removeConfFromOffsetLog(checkpoint, legacyConf, "true")
       val (restartedInput, restarted) = backwardJoin()
       val logAppender = new LogAppender("watermark direction warning at an inner join restart")
       withLogAppender(logAppender, level = Some(Level.WARN)) {

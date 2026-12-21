@@ -17,19 +17,44 @@
 
 package org.apache.spark.sql.streaming
 
+import java.io.File
+import java.sql.Timestamp
+
 import org.apache.spark.SparkException
 import org.apache.spark.sql.{AnalysisException, DataFrame, Dataset, SaveMode}
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes.Append
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorsUtils, StreamingDeduplicateWithinWatermarkExec}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
-import org.apache.spark.sql.functions.{timestamp_seconds, window}
+import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
+import org.apache.spark.sql.functions.{expr, lit, struct, timestamp_seconds, when, window}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.util.StreamManualClock
 import org.apache.spark.sql.types.{LongType, StringType, StructType}
 import org.apache.spark.tags.SlowSQLTest
+import org.apache.spark.util.Utils
 
 object StreamingDeduplicationWithinWatermarkSuite {
   @volatile var failBeforeCommit = false
+}
+
+// A struct without a field named end, which transformWithState can set as the event time column.
+case class EventTimeStructWithoutEnd(start: Timestamp, other: Timestamp)
+case class EventTimeStructWithoutEndRow(id: String, w: EventTimeStructWithoutEnd)
+
+// Emits w = (eventTime, eventTime + 10 seconds), or with a NULL second field if otherIsNull.
+class EventTimeStructWithoutEndProcessor
+  extends StatefulProcessor[String, (Timestamp, String, Boolean), EventTimeStructWithoutEndRow] {
+  override def init(outputMode: OutputMode, timeMode: TimeMode): Unit = {}
+
+  override def handleInputRows(
+      key: String,
+      inputRows: Iterator[(Timestamp, String, Boolean)],
+      timerValues: TimerValues): Iterator[EventTimeStructWithoutEndRow] = {
+    inputRows.map { case (eventTime, id, otherIsNull) =>
+      val other = if (otherIsNull) null else new Timestamp(eventTime.getTime + 10000)
+      EventTimeStructWithoutEndRow(id, EventTimeStructWithoutEnd(eventTime, other))
+    }
+  }
 }
 
 @SlowSQLTest
@@ -598,34 +623,189 @@ class StreamingDeduplicationWithinWatermarkSuite extends StateStoreMetricsTest
     }
   }
 
-  test("SPARK-62479: dropDuplicatesWithinWatermark on a window column after a restart") {
+  test("SPARK-62947: dropDuplicatesWithinWatermark keeps the readWindowEnd of its checkpoint") {
+    val key = SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key
+    def query(input: MemoryStream[(String, Int)]): Dataset[(String, Long)] = input.toDS()
+      .select($"_1".as("id"), window(timestamp_seconds($"_2"), "10 seconds").as("w"))
+      .withWatermark("w", "10 seconds")
+      .dropDuplicatesWithinWatermark("id")
+      .select($"id".as[String], $"w.end".cast("long").as[Long])
+    val t = 1700000000
+
     withTempDir { dir =>
       val input = MemoryStream[(String, Int)]
+      // Run with the old read: the key gets an expiry near 1970.
+      testStream(query(input), Append)(
+        StartStream(checkpointLocation = dir.getCanonicalPath,
+          additionalConfs = Map(key -> "false")),
+        AddData(input, "a" -> (t + 1)),
+        CheckNewAnswer(("a", t + 10L)),
+        StopStream)
+      // The offset log records false, so the watermark stays near 1970 after the restart: the
+      // key kept before the restart does not expire, and its duplicates are dropped.
+      testStream(query(input), Append)(
+        StartStream(checkpointLocation = dir.getCanonicalPath,
+          additionalConfs = Map(key -> "true")),
+        AddData(input, "a" -> (t + 3)),
+        CheckNewAnswer(),
+        AddData(input, "a" -> (t + 4)),
+        CheckNewAnswer(),
+        AddData(input, "a" -> (t + 5)),
+        CheckNewAnswer())
+    }
+
+    withTempDir { dir =>
+      val input = MemoryStream[(String, Int)]
+      testStream(query(input), Append)(
+        StartStream(checkpointLocation = dir.getCanonicalPath,
+          additionalConfs = Map(key -> "true")),
+        AddData(input, "a" -> (t + 1)),
+        CheckNewAnswer(("a", t + 10L)),
+        // The watermark moves to t + 20 - 10 seconds.
+        AddData(input, "b" -> (t + 15)),
+        CheckNewAnswer(("b", t + 20L)),
+        StopStream)
+      // The offset log records true, so a key stored after the restart still expires at the
+      // end of its window plus the delay, and its duplicates are dropped.
+      testStream(query(input), Append)(
+        StartStream(checkpointLocation = dir.getCanonicalPath,
+          additionalConfs = Map(key -> "false")),
+        AddData(input, "c" -> (t + 16)),
+        CheckNewAnswer(("c", t + 20L)),
+        AddData(input, "c" -> (t + 17)),
+        CheckNewAnswer(),
+        AddData(input, "c" -> (t + 18)),
+        CheckNewAnswer())
+    }
+  }
+
+  // Spark 4.3.0 wrote this checkpoint with default configs and 1 shuffle partition, in two
+  // micro-batches: a at t + 1 and b at t + 2, then c at t + 25 and a at t + 3, where
+  // t = 1700000000. It stored expiries near 1970, and its watermark stayed near 1970. Its offset
+  // log has no readWindowEnd, so the restart reads false and gives the 4.3.0 answer: the
+  // duplicates of c are dropped. Reading the window end instead would move the watermark to
+  // t + 30 and remove c, whose expiry is near 1970, so a duplicate of c would come out although
+  // the end of its window plus the delay keeps c until t + 40.
+  test("SPARK-62947: dropDuplicatesWithinWatermark on a window column restarts from a " +
+      "Spark 4.3.0 checkpoint as Spark 4.3.0 does") {
+    val t = 1700000000
+    withTempDir { checkpoint =>
+      val resource = getClass.getResource(
+        "/structured-streaming/checkpoint-version-4.3.0-window-watermark-dedup/").toURI
+      Utils.copyDirectory(new File(resource), checkpoint)
+      val input = MemoryStream[(String, Int)]
+      input.addData("a" -> (t + 1), "b" -> (t + 2))
+      input.addData("c" -> (t + 25), "a" -> (t + 3))
       val result = input.toDS()
         .select($"_1".as("id"), window(timestamp_seconds($"_2"), "10 seconds").as("w"))
         .withWatermark("w", "10 seconds")
         .dropDuplicatesWithinWatermark("id")
-        .select($"id", $"w.end".cast("long").as[Long])
-      val t = 1700000000
-      // Run as earlier versions do: the key gets an expiry near 1970.
+        .select($"id".as[String], $"w.end".cast("long").as[Long])
       testStream(result, Append)(
-        StartStream(checkpointLocation = dir.getCanonicalPath,
-          additionalConfs = Map(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "false")),
-        AddData(input, "a" -> (t + 1)),
-        CheckNewAnswer(("a", t + 10L)),
-        StopStream)
-      testStream(result, Append)(
-        StartStream(checkpointLocation = dir.getCanonicalPath,
-          additionalConfs = Map(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true")),
-        // The first batch after the restart still uses the restored watermark.
-        AddData(input, "a" -> (t + 3)),
+        StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+        AddData(input, "x" -> (t + 35), "c" -> (t + 26)),
+        CheckNewAnswer(("x", t + 40L)),
+        AddData(input, "c" -> (t + 33)),
         CheckNewAnswer(),
-        // The key kept before the restart expired when the watermark moved to t.
-        AddData(input, "a" -> (t + 4)),
-        CheckNewAnswer(("a", t + 10L)),
-        // The key is stored again, now with the expiry t + 20.
-        AddData(input, "a" -> (t + 5)),
+        AddData(input, "c" -> (t + 36), "y" -> (t + 62)),
+        CheckNewAnswer(("y", t + 70L)),
+        AddData(input, "z" -> (t + 63)),
+        CheckNewAnswer(("z", t + 70L)),
+        Execute { q =>
+          val metadata = q.offsetLog.getLatest().get._2.metadataOpt.get
+          assert(metadata.conf.get(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key)
+            .contains("false"))
+        })
+    }
+  }
+
+  test("SPARK-62479: dropDuplicatesWithinWatermark keeps a key whose window end is NULL") {
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
+      val input = MemoryStream[(String, Int, Boolean)]
+      val start = timestamp_seconds($"_2")
+      val windowCol = struct(start.as("start"),
+        when($"_3", lit(null).cast("timestamp"))
+          .otherwise(start + expr("INTERVAL 10 SECONDS")).as("end"))
+      val result = input.toDF()
+        .select($"_1".as("id"), windowCol.as("w"))
+        .withWatermark("w", "10 seconds")
+        .dropDuplicatesWithinWatermark("id")
+        .select($"id".as[String], $"w.end".cast("long").as[Option[Long]])
+      val t = 1700000000
+      testStream(result, Append)(
+        AddData(input, ("a", t + 100, false)),
+        CheckNewAnswer(("a", Option(t + 110L))),
+        // The watermark is t + 100. No watermark passes a NULL end, so the key of "n" never
+        // expires, and its duplicates are dropped.
+        AddData(input, ("n", t + 100, true)),
+        CheckNewAnswer(("n", Option.empty[Long])),
+        AddData(input, ("n", t + 101, true)),
+        CheckNewAnswer(),
+        // The watermark moves to t + 1000.
+        AddData(input, ("b", t + 1000, false)),
+        CheckNewAnswer(("b", Option(t + 1010L))),
+        AddData(input, ("n", t + 1001, true)),
         CheckNewAnswer())
+    }
+  }
+
+  test("SPARK-62479: dropDuplicatesWithinWatermark reads a NULL window as time 0") {
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
+      val input = MemoryStream[(String, Int, Boolean)]
+      val start = timestamp_seconds($"_2")
+      val windowCol = when($"_3", lit(null)).otherwise(
+        struct(start.as("start"), (start + expr("INTERVAL 10 SECONDS")).as("end")))
+      val result = input.toDF()
+        .select($"_1".as("id"), windowCol.as("w"))
+        .withWatermark("w", "10 seconds")
+        .dropDuplicatesWithinWatermark("id")
+        .select($"id".as[String])
+      val t = 1700000000
+      testStream(result, Append)(
+        AddData(input, ("a", t + 100, false)),
+        CheckNewAnswer("a"),
+        // As for a NULL timestamp, the key of a NULL window expires once the watermark passes the
+        // delay, which the watermark t + 100 already has, so each later duplicate comes out.
+        AddData(input, ("n", t + 100, true)),
+        CheckNewAnswer("n"),
+        AddData(input, ("n", t + 101, true)),
+        CheckNewAnswer("n"))
+    }
+  }
+
+  // transformWithState can set a struct without a TIMESTAMP field named end as the event time
+  // column. Then the second field is read, and a NULL one reads as time 0, as a NULL timestamp
+  // does: the key expires once the watermark passes the delay, as it did before a NULL end of a
+  // window was kept. The test sets the RocksDB state store, as transformWithState needs it.
+  test("SPARK-62479: dropDuplicatesWithinWatermark reads a NULL second field of a struct " +
+      "without an end as time 0") {
+    withSQLConf(
+        SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true",
+        SQLConf.STATE_STORE_PROVIDER_CLASS.key -> classOf[RocksDBStateStoreProvider].getName) {
+      val input = MemoryStream[(Timestamp, String, Boolean)]
+      val result = input.toDF()
+        .select($"_1".as("eventTime"), $"_2".as("id"), $"_3".as("otherIsNull"))
+        .withWatermark("eventTime", "10 seconds")
+        .as[(Timestamp, String, Boolean)]
+        .groupByKey(_._2)
+        .transformWithState[EventTimeStructWithoutEndRow](
+          new EventTimeStructWithoutEndProcessor, "w", OutputMode.Append())
+        .dropDuplicatesWithinWatermark("id")
+        .select($"id".as[String])
+      def at(seconds: Long): Timestamp = new Timestamp(seconds * 1000)
+      val t = 1700000000L
+      testStream(result, Append)(
+        AddData(input, (at(t + 100), "a", false)),
+        CheckNewAnswer("a"),
+        // The watermark is t + 90, past the delay of 10 seconds, so the key of a NULL second
+        // field is removed at the end of the micro-batch that stores it, and each later
+        // duplicate comes out.
+        AddData(input, (at(t + 100), "n", true)),
+        CheckNewAnswer("n"),
+        AddData(input, (at(t + 101), "n", true)),
+        CheckNewAnswer("n"),
+        AddData(input, (at(t + 102), "n", true)),
+        CheckNewAnswer("n"))
     }
   }
 

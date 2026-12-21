@@ -86,16 +86,26 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
 
     catalogProxy.getCachedTable(tableIdentifier) match {
       case null => None // Cache miss
-      case logical @ LogicalRelationWithTable(relation: HadoopFsRelation, _) =>
+      case logical @ LogicalRelationWithTable(relation: HadoopFsRelation, catalogTable) =>
         val cachedRelationFileFormatClass = relation.fileFormat.getClass
 
         expectedFileFormat match {
           case `cachedRelationFileFormatClass` =>
+            val expectedSchema =
+              if (sparkSession.sessionState.conf.getConf(CONVERT_METASTORE_AS_NULLABLE)) {
+                schemaInMetastore.asNullable
+              } else {
+                schemaInMetastore
+              }
             // If we have the same paths, same schema, and same partition spec,
             // we will use the cached relation.
             val useCached =
               relation.location.rootPaths.toSet == pathsInMetastore.toSet &&
                 DataTypeUtils.sameType(logical.schema, schemaInMetastore) &&
+                // `sameType` ignores nullability. Compare it in the catalog table, to which
+                // `inferIfNeeded` applied `spark.sql.hive.convertMetastoreAsNullable`, so that a
+                // relation cached with the other value of the configuration is not reused.
+                catalogTable.exists(t => DataType.equalsStructurally(t.schema, expectedSchema)) &&
                 // We don't support hive bucketed tables. This function `getCached` is only used for
                 // converting supported Hive tables to data source tables.
                 relation.bucketSpec.isEmpty &&
@@ -275,7 +285,10 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
           val fsRelation = HadoopFsRelation(
             location = fileIndex,
             partitionSchema = partitionSchema,
-            dataSchema = updatedTable.dataSchema,
+            // The nested fields are nullable, as in the Hive relation and in the conversion of a
+            // table without partitions. The top-level fields follow convertMetastoreAsNullable.
+            dataSchema = StructType(updatedTable.dataSchema.map(f =>
+              f.copy(dataType = f.dataType.asNullable))),
             bucketSpec = hiveBucketSpec,
             fileFormat = fileFormat,
             options = enableDynamicPartition)(sparkSession = sparkSession)
@@ -317,6 +330,11 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
         logicalRelation
       })
     }
+    val convertConfKey = if (fileType == "parquet") {
+      HiveUtils.CONVERT_METASTORE_PARQUET.key
+    } else {
+      HiveUtils.CONVERT_METASTORE_ORC.key
+    }
     // The inferred schema may have different field names as the table schema, we should respect
     // it, but also respect the exprId in table relation output.
     if (result.output.length != relation.output.length) {
@@ -325,7 +343,7 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
         messageParameters = Map(
           "resLen" ->  result.output.length.toString,
           "relLen" -> relation.output.length.toString,
-          "key" -> HiveUtils.CONVERT_METASTORE_PARQUET.key,
+          "key" -> convertConfKey,
           "ident" -> relation.tableMeta.identifier.toString))
     }
     if (!result.output.zip(relation.output).forall {
@@ -333,7 +351,7 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
       throw new AnalysisException(
         errorClass = "_LEGACY_ERROR_TEMP_3097",
         messageParameters = Map(
-          "key" -> HiveUtils.CONVERT_METASTORE_PARQUET.key,
+          "key" -> convertConfKey,
           "ident" -> relation.tableMeta.identifier.toString))
     }
     val newOutput = result.output.zip(relation.output).map {
