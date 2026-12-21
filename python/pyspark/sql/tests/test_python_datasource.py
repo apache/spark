@@ -690,34 +690,38 @@ class PythonDataSourceLookupPlanningTests(PySparkErrorTestUtils, unittest.TestCa
         )
 
         method = "DataSourceLookupReader.selectLookupPredicates()"
+
+        def result_error(tpe):
+            return (
+                "INVALID_RESULT_TYPE",
+                {"method": method, "type": tpe, "expected": "Sequence[int]"},
+            )
+
+        def element_error(tpe, element_type):
+            return (
+                "INVALID_RESULT_ELEMENT_TYPE",
+                {
+                    "method": method,
+                    "type": tpe,
+                    "elementType": element_type,
+                    "expected": "Sequence[int]",
+                },
+            )
+
         for selection, expected in [
             (None, ("NULL_RESULT", {"method": method})),
-            (iter([]), "list_iterator"),
-            ({0}, "set"),
-            (0, "int"),
+            (iter([]), result_error("list_iterator")),
+            ({0}, result_error("set")),
+            (0, result_error("int")),
             # A string is a sequence, of strings.
-            ("0", ("str", "str")),
+            ("0", element_error("str", "str")),
             # A bool is an int in Python, but not a position.
-            ([True], ("list", "bool")),
-            ([0, None], ("list", "NoneType")),
-            ((0.0,), ("tuple", "float")),
-            ([EqualTo(("id",), 1)], ("list", "EqualTo")),
+            ([True], element_error("list", "bool")),
+            # Only the first element of a wrong type is reported.
+            ([0, None, 1.0], element_error("list", "NoneType")),
+            ((0.0,), element_error("tuple", "float")),
+            ([EqualTo(("id",), 1)], element_error("list", "EqualTo")),
         ]:
-            if isinstance(expected, str):
-                expected = (
-                    "INVALID_RESULT_TYPE",
-                    {"method": method, "type": expected, "expected": "Sequence[int]"},
-                )
-            elif not isinstance(expected[1], dict):
-                expected = (
-                    "INVALID_RESULT_ELEMENT_TYPE",
-                    {
-                        "method": method,
-                        "type": expected[0],
-                        "elementType": expected[1],
-                        "expected": "Sequence[int]",
-                    },
-                )
             with self.subTest(selection=selection):
                 self.assertEqual(
                     self._contract_violation(

@@ -97,7 +97,8 @@ class LookupContractViolation(Exception):
     ) -> "LookupContractViolation":
         """
         The violation of a method that returned a collection with an element of the wrong type.
-        `expected` is the name of the type that the method must return.
+        `element` is the first such element, the only one that is reported. `expected` is the name
+        of the type that the method must return.
         """
         return LookupContractViolation(
             "INVALID_RESULT_ELEMENT_TYPE",

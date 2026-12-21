@@ -1478,7 +1478,8 @@ class DataSourceLookupReader(ABC):
         Spark fails the query with `DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.NULL_RESULT` for a
         result of `None`, `INVALID_RESULT_TYPE` for a result that is not a sequence,
         `INVALID_RESULT_ELEMENT_TYPE` for a sequence with an element that is not an `int`, such as
-        a candidate or a `bool`, `INVALID_SELECTED_PREDICATE_POSITION` for a position out of
+        a candidate or a `bool` (the error names the type of the first such element),
+        `INVALID_SELECTED_PREDICATE_POSITION` for a position out of
         range, `DUPLICATE_SELECTED_PREDICATE` for a position that repeats, and
         `MODIFIED_CANDIDATES` for a changed list of candidates. It fails with
         `EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NO_LOOKUP_PREDICATE` for an empty result. A streaming
