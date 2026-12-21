@@ -116,8 +116,7 @@ SELECT id, (id, 0) < (100000000000000000000, 0), (0, id) > (0, -1000000000000000
 FROM range(1) GROUP BY ROLLUP(id) ORDER BY id;
 
 -- An integral field is never equal to a decimal literal with a fractional part, as the orderings
--- find, although a scalar = rounds the literal here. The comparison stays exact when a leading
--- field is nondeterministic.
+-- and a scalar = find. The comparison stays exact when a leading field is nondeterministic.
 SELECT id, (id, 0) = (1E-30BD, 0), (id, 0) <> (1E-30BD, 0), (id, 0) < (1E-30BD, 0),
   (0, id) = (0, -1E-30BD), (id, 0) = (1.000000000000000000000000000000BD, 0), id = 1E-30BD
 FROM range(2) ORDER BY id;

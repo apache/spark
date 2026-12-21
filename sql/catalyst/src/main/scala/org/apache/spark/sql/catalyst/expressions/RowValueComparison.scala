@@ -114,9 +114,8 @@ object RowValueComparison {
    * `(CAST('2024-01-02' AS TIMESTAMP_LTZ), 0)`. Here that pair is compared as strings.
    *
    * Likewise, an integral field and a decimal literal with a fractional part are never equal,
-   * as the orderings find: they compare the field with the literal rounded to an integer, while
-   * `=` can coerce both to a decimal whose scale rounds the literal, so
-   * `CAST(0 AS BIGINT) = 1E-30BD` is true.
+   * as the orderings find. A scalar `=` can still round the literal to the common decimal type,
+   * such as for a nondeterministic operand (see `DecimalPrecisionTypeCoercion`).
    */
   def fieldEquality(l: Expression, r: Expression): Expression = {
     val conf = SQLConf.get

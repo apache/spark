@@ -573,7 +573,7 @@ FROM range(2) ORDER BY id
 -- !query schema
 struct<id:bigint,((IF((id IS NULL), NULL, false)) AND (0 = 0)):boolean,(NOT ((IF((id IS NULL), NULL, false)) AND (0 = 0))):boolean,((id, 0) < (1E-30, 0)):boolean,((0 = 0) AND (IF((id IS NULL), NULL, false))):boolean,((id = 1.000000000000000000000000000000) AND (0 = 0)):boolean,(id = 1E-30):boolean>
 -- !query output
-0	false	true	true	false	false	true
+0	false	true	true	false	false	false
 1	false	true	false	false	true	false
 
 
