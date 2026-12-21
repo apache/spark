@@ -2044,9 +2044,9 @@ ui_test = Module(
     source_file_regexes=[
         r"ui-test/",
         r"core/src/main/resources/org/apache/spark/ui/static/",
-        # csp-compliance.test.js scans every CSS and Scala file in the repo.
+        # csp-compliance.test.js scans every CSS file and every Scala file outside `src/test/`.
         r".*\.css$",
-        r".*\.scala$",
+        r"(?!(.*/)?src/test/).*\.scala$",
     ],
     shell_script_test_goals=[ShellScriptTestGoal("ui-test/run-tests")],
 )

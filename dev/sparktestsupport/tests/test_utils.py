@@ -141,14 +141,29 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             },
             "project/SparkBuild.scala": {modules.build, modules.ui_test},
             "docs/css/custom.css": {modules.docs, modules.ui_test},
+            # csp-compliance.test.js scans every Scala file outside `src/test/`.
+            "core/src/main/scala/org/apache/spark/ui/UIUtils.scala": {
+                modules.core,
+                modules.ui_test,
+            },
+            "sql/core/src/main/scala/org/apache/spark/sql/execution/ui/ExecutionPage.scala": {
+                modules.sql,
+                modules.ui_test,
+            },
+            "mysrc/test/A.scala": {modules.ui_test},
+            "src/testing/A.scala": {modules.ui_test},
         }
         for filename, expected in cases.items():
             with self.subTest(filename=filename):
                 self.assertEqual(determine_modules_for_files([filename]), expected)
-        self.assertNotIn(
-            modules.ui_test,
-            determine_modules_for_files(["python/pyspark/sql/dataframe.py"]),
-        )
+        for filename in (
+            "python/pyspark/sql/dataframe.py",
+            # csp-compliance.test.js does not scan Scala files under `src/test/`.
+            "sql/core/src/test/scala/org/apache/spark/sql/SQLQuerySuite.scala",
+            "src/test/A.scala",
+        ):
+            with self.subTest(filename=filename):
+                self.assertNotIn(modules.ui_test, determine_modules_for_files([filename]))
 
     def test_build_module_selection(self):
         for filename in (
