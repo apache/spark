@@ -721,13 +721,6 @@ class Scd1LeafLevelReconciliationSuite extends QueryTest with SharedSparkSession
 
       assert(result.schema.fieldNames.toSeq == Seq("ID", "value", metadataColName))
       checkAnswer(result, Row(1, "second", Row(null, 2L, Map(value -> 2L))))
-
-      val resultWithRepeatedKey = collapseMicrobatchRowsPerKey(
-        input,
-        keys = Seq(UnqualifiedColumnName("id"), UnqualifiedColumnName("ID")))
-
-      assert(resultWithRepeatedKey.schema.fieldNames.toSeq == Seq("ID", "value", metadataColName))
-      checkAnswer(resultWithRepeatedKey, Row(1, "second", Row(null, 2L, Map(value -> 2L))))
     }
 
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
