@@ -23,6 +23,16 @@ import org.apache.spark.annotation.Evolving;
  * A physical representation of a data source scan for batch queries. This interface is used to
  * provide physical information, like how many partitions the scanned data has, and how to read
  * records from the partitions.
+ * <p>
+ * Spark compares batches with {@code equals} to find the parts of a query that read the same
+ * data, see {@link Scan}. Two batches may therefore compare equal only when they return the same
+ * rows. This includes the effect of the filters and of the other operations that were pushed to
+ * the {@link ScanBuilder} of each batch's scan. {@code hashCode} must agree with {@code equals}.
+ * An implementation that keeps the identity comparison of {@link Object} follows the rule.
+ * <p>
+ * The rule does not cover runtime filters, which Spark compares itself. A batch does not have to
+ * change what it is equal to when Spark pushes runtime filters to its {@link Scan} after the scan
+ * returned the batch, see {@link SupportsRuntimeV2Filtering}.
  *
  * @since 3.0.0
  */
