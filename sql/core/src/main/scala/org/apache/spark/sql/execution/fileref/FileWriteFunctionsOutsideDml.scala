@@ -50,7 +50,8 @@ object FileWriteFunctionsOutsideDml extends QueryErrorsBase {
    */
   def check(queryExecution: QueryExecution): Unit = {
     val conf = queryExecution.sparkSession.sessionState.conf
-    if (conf.getConf(SQLConf.FILE_TYPE_RESTRICT_WRITE_FUNCTIONS_TO_DML)) {
+    // The functions exist only with the FILE type on, so other queries skip the walk of the plan.
+    if (conf.isFileTypeEnabled && conf.getConf(SQLConf.FILE_TYPE_RESTRICT_WRITE_FUNCTIONS_TO_DML)) {
       findWriter(queryExecution.analyzed).foreach { writer =>
         if (!admits(queryExecution)) {
           throw QueryExecutionErrors.fileCreatingExpressionNotAllowedError(
