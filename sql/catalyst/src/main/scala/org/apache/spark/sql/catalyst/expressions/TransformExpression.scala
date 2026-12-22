@@ -328,12 +328,11 @@ case class TransformExpression(
    * against, e.g. for an arity-flexible function. Column arguments are not checked, since they are
    * not passed to the connector; where Spark evaluates a transform, [[evaluableFunction]] checks
    * every argument. A transform with no literal parameter has nothing to check, so the connector's
-   * `inputTypes()` is not called for it, as master never called it on this path.
+   * `inputTypes()` is not called for it.
    */
   lazy val literalParamsMatchInputTypes: Boolean = literalChildren.isEmpty || {
-    // Connector code, which master never called here: if it throws or returns null, the
-    // literals cannot be checked, so the generalized reducer is not asked, as when a literal's
-    // type differs.
+    // Connector code: if it throws or returns null, the literals cannot be checked, so the
+    // generalized reducer is not asked, as when a literal's type differs.
     val declaredTypes = TransformExpression.orElse(function.inputTypes(), null)
     declaredTypes != null && children.zipWithIndex.forall {
       case (l: Literal, i) => i >= declaredTypes.length || l.dataType == declaredTypes(i)
@@ -456,8 +455,8 @@ case class TransformExpression(
         // A parameterless pair falls back to the parameterless overload.
         case Unimplemented if thisParams.isEmpty && otherParams.isEmpty =>
           probe(thisFunction.reducer(otherFunction))
-        // The deprecated overload is documented for bucket against bucket, and master offered it
-        // a pair resolved from two V2 `bucket` transforms, see `fromBucketTransform`. If that finds
+        // The deprecated overload is documented for bucket against bucket, and is offered a pair
+        // resolved from two V2 `bucket` transforms, see `fromBucketTransform`. If that finds
         // nothing either, the outcome stays why the generalized one was not asked.
         case skipped @ (Unimplemented | LiteralTypesDiffer)
             if numBucketsOpt.isDefined && other.numBucketsOpt.isDefined =>

@@ -137,8 +137,8 @@ class V2ExpressionUtilsSuite extends SparkFunSuite {
 
   test("SPARK-50593: a transform argument may be any NamedReference") {
     // A connector can report its own NamedReference rather than Spark's FieldReference. Bucket
-    // columns now resolve through toCatalystOpt, so it resolves any of them, as the removed bucket
-    // arm did; resolving reads only fieldNames.
+    // columns resolve through toCatalystOpt, so it resolves any of them; resolving reads only
+    // fieldNames.
     val a = AttributeReference("a", StringType)()
     val custom = new NamedReference {
       override def fieldNames(): Array[String] = Array("a")

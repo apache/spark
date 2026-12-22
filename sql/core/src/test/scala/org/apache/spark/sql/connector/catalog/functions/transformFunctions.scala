@@ -749,7 +749,7 @@ object UnboundTruncateFunction extends UnboundFunction {
   override def bind(inputType: StructType): BoundFunction = {
     if (inputType.size == 2) {
       inputType.head.dataType match {
-        case StringType => TruncateFunction
+        case _: StringType => TruncateFunction
         case IntegerType => IntegerTruncateFunction
         case _ =>
           throw new UnsupportedOperationException(

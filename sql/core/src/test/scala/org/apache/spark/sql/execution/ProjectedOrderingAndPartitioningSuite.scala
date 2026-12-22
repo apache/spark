@@ -1054,7 +1054,7 @@ class ProjectedOrderingAndPartitioningSuite
 
   test("SPARK-50593: alias projection maps a literal that is not a transform parameter") {
     // Only a transform's own literal parameters stay literals. Any other literal maps to the alias
-    // that holds it, as on master: a parent above a cache, where FoldablePropagation cannot inline
+    // that holds it: a parent above a cache, where FoldablePropagation cannot inline
     // the alias, asks for `(a, z)`.
     val a = AttributeReference("a", IntegerType)()
     val child = DummyLeafExecWithPartitioning(Seq(a), HashPartitioning(Seq(a, Literal(0)), 5))

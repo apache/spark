@@ -30,8 +30,8 @@ import org.apache.spark.sql.catalyst.plans.physical.KeyedPartitioning
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeUtils, GenericArrayData, IntervalUtils}
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, Reducer, ReducibleFunction, ScalarFunction}
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, DataTypeTestUtils, DateType, DayTimeIntervalType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, ShortType, StringType, StructField, StructType, TimestampFamily, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, UserDefinedType, VarcharType, YearMonthIntervalType}
-import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, CalendarIntervalType, DataType, DataTypeTestUtils, DateType, DayTimeIntervalType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, ShortType, StringType, StructField, StructType, TimestampFamily, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, UserDefinedType, VarcharType, VariantType, YearMonthIntervalType}
+import org.apache.spark.unsafe.types.{CalendarInterval, TimestampNanosVal, UTF8String}
 
 class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
 
@@ -61,6 +61,68 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
 
   private def bucket(function: BoundFunction, child: Expression, numBuckets: Int = 4) =
     TransformExpression(function, Seq(Literal(numBuckets), child))
+
+  test("SPARK-50593: a scan reports a layout over keys the key ordering can compare") {
+    // The scan sorts the reported keys with `groupedKeyRowOrdering`, which compares a map entry by
+    // entry, a `CALENDAR INTERVAL` in generated code, and an array, struct or UDT by what it holds,
+    // but not a `VARIANT`. So a key over a type that holds a map, or an interval, is reported, one
+    // that holds a `VARIANT` anywhere is not, and the ordering can compare two values of each type
+    // that is.
+    val mapType = MapType(IntegerType, IntegerType)
+    val mapUdt = new UserDefinedType[Map[Int, Int]] {
+      override def sqlType: DataType = mapType
+      override def serialize(m: Map[Int, Int]): Any = ArrayBasedMapData(m)
+      override def deserialize(datum: Any): Map[Int, Int] = Map.empty
+      override def userClass: Class[Map[Int, Int]] = classOf[Map[Int, Int]]
+    }
+    def map(k: Int, v: Int): Any = ArrayBasedMapData(Map(k -> v))
+    Seq[(DataType, Any, Any)](
+      (mapType, map(1, 10), map(1, 20)),
+      (ArrayType(mapType), new GenericArrayData(Array(map(1, 10))),
+        new GenericArrayData(Array(map(2, 10)))),
+      (StructType(Seq(StructField("x", mapType))), InternalRow(map(1, 10)),
+        InternalRow(map(1, 11))),
+      (mapUdt, map(1, 10), map(3, 10)),
+      (CalendarIntervalType, new CalendarInterval(0, 1, 0),
+        new CalendarInterval(0, 2, 0))).foreach { case (dataType, lo, hi) =>
+      val key = AttributeReference("k", dataType)()
+      assert(KeyedPartitioning.supportsExpressions(Seq(key)), dataType)
+      val ordering = KeyedPartitioning.groupedKeyRowOrdering(Seq(dataType))
+      assert(ordering.compare(InternalRow(lo), InternalRow(hi)) < 0, dataType)
+    }
+    Seq[DataType](VariantType, MapType(IntegerType, VariantType), ArrayType(VariantType),
+        StructType(Seq(StructField("x", MapType(IntegerType, VariantType))))).foreach { dataType =>
+      assert(!KeyedPartitioning.supportsExpressions(Seq(AttributeReference("k", dataType)())),
+        dataType)
+    }
+  }
+
+  test("SPARK-50593: only a new parameterized transform needs a column stored alike") {
+    // A transform with literal parameters over a `UTF8_LCASE` string or a column that is or holds a
+    // `FLOAT` or `DOUBLE` may split equal values, so it is not reported. A `bucket` and a transform
+    // without parameters over the same columns are not refused here; SPARK-62150 is to refuse
+    // them through the clustering inference.
+    val lcase = AttributeReference("s", StringType("UTF8_LCASE"))()
+    val double = AttributeReference("d", DoubleType)()
+    val float = AttributeReference("f", FloatType)()
+    val nested = AttributeReference("n", StructType(Seq(StructField("x", DoubleType))))()
+    val doubles = AttributeReference("ds", ArrayType(DoubleType))()
+    val doubleValues = AttributeReference("dm", MapType(IntegerType, DoubleType))()
+    val nestedLcase =
+      AttributeReference("ns", StructType(Seq(StructField("x", StringType("UTF8_LCASE")))))()
+    val lcases = AttributeReference("as", ArrayType(StringType("UTF8_LCASE")))()
+    val columns = Seq(lcase, double, float, nested, doubles, doubleValues, nestedLcase, lcases)
+    columns.foreach { column =>
+      val withParameter = TransformExpression(new NamedFunction("test.param"), Seq(column,
+        Literal(1)))
+      val bucketed = TransformExpression(new NamedFunction("bucket"), Seq(Literal(4), column),
+        fromBucketTransform = true)
+      val parameterless = TransformExpression(new NamedFunction("test.plain"), Seq(column))
+      assert(!KeyedPartitioning.supportsExpressions(Seq(withParameter)), withParameter)
+      assert(KeyedPartitioning.supportsExpressions(Seq(bucketed)), bucketed)
+      assert(KeyedPartitioning.supportsExpressions(Seq(parameterless)), parameterless)
+    }
+  }
 
   test("SPARK-58769: expression equality follows the function's own equals") {
     // Spark does not derive transform identity itself -- it defers to the connector, because only
@@ -145,7 +207,8 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(TransformExpression(fn, Seq(a, udtParam)).functionId.isEmpty)
     // A scan asks the same of its transform without the identity, which calls the connector's
     // canonicalName(), so both refuse each of these. A floating point column is not a
-    // parameter, so a transform over one still reports its partitioning.
+    // parameter, but a transform with parameters over one is not reported either, since it may
+    // put `0.0` and `-0.0`, which are equal, under two keys.
     val mapParam = Literal.create(Map(1 -> 0.0), MapType(IntegerType, DoubleType))
     val mapKeyParam = Literal.create(Map(0.0 -> 1), MapType(DoubleType, IntegerType))
     val structParam = Literal.create(InternalRow(0.0),
@@ -166,7 +229,7 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
     val d = AttributeReference("d", DoubleType)()
     val overDouble = TransformExpression(fn, Seq(d, Literal(2)))
-    assert(KeyedPartitioning.supportsExpressions(Seq(overDouble)), overDouble)
+    assert(!KeyedPartitioning.supportsExpressions(Seq(overDouble)), overDouble)
     // An exact fractional type is a parameter like any other.
     val decimal = t(Decimal(BigDecimal("1.50"), 10, 2), DecimalType(10, 2))
     assert(decimal.functionId.isDefined && KeyedPartitioning.supportsExpressions(Seq(decimal)))

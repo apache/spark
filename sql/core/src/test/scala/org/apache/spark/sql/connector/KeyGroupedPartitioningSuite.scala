@@ -2021,7 +2021,7 @@ class KeyGroupedPartitioningSuite
     val distribution = physical.ClusteredDistribution(
       Seq(TransformExpression(TruncateFunction, Seq(attr("data"), Literal(2)))))
 
-    // With truncate transform support, KeyedPartitioning should now work
+    // With truncate transform support, KeyedPartitioning works
     val partitionKeys = Seq("aa", "bb", "cc").map(v =>
       InternalRow(UTF8String.fromString(v)))
     checkQueryPlan(df, distribution,
@@ -3026,7 +3026,7 @@ class KeyGroupedPartitioningSuite
         checkAnswer(reversed, Seq(Row(1, "aa", 42.0), Row(1, "ab", 42.0), Row(2, "bb", null)))
         assert(shuffles(reversed) == 1, "purchases is shuffled onto the bucket layout")
         // A key that reads no column without being a literal, a scalar subquery, is a column
-        // argument, so `purchases` is shuffled onto `bucket(8, <subquery>)`, as on master.
+        // argument, so `purchases` is shuffled onto `bucket(8, <subquery>)`.
         val subquery = asOf(s"i.id = (SELECT min(item_id) FROM testcat.ns.$purchases)")
         checkAnswer(subquery, Seq(Row(1, "aa", 42.0), Row(1, "ab", 19.5), Row(2, "bb", null)))
         assert(shuffles(subquery) == 1, "purchases is shuffled onto the bucket layout")
@@ -3036,7 +3036,7 @@ class KeyGroupedPartitioningSuite
 
   test("SPARK-50593: a scalar subquery as-of key shuffles a side onto a transform layout") {
     // The subquery reads no column, but it is not a literal, so it is the column argument of the
-    // transform rebuilt over it, and only `rr` is shuffled, onto `ll`'s layout, as on master.
+    // transform rebuilt over it, and only `rr` is shuffled, onto `ll`'s layout.
     // `flip_low_bit(id)` takes no literal parameter, so its rebuilt form has none at all.
     withFunction(FlipLowBitFunction) {
       val cols = Array(Column.create("id", LongType), Column.create("ts", TimestampType))
@@ -3064,6 +3064,42 @@ class KeyGroupedPartitioningSuite
           }
           assert(shuffles.size == 1, s"AQE $aqe: rr is shuffled onto ll's layout:\n" +
             df.queryExecution.executedPlan)
+          // A key that reads a column is preferred where the position has one, whatever its
+          // order, so `rr` is not laid out on the subquery's constant.
+          val both = sql(
+            """SELECT l.id, r.id FROM testcat.ns.ll l
+              |LEFT ASOF JOIN testcat.ns.rr r
+              |  MATCH_CONDITION (l.ts >= r.ts)
+              |  ON l.id = (SELECT min(id) FROM testcat.ns.rr) AND l.id = r.id""".stripMargin)
+          checkAnswer(both, Seq(Row(0L, 0L), Row(1L, null)))
+          val keyed = collect(stripAQEPlan(both.queryExecution.executedPlan)) {
+            case s: ShuffleExchangeLike => s.outputPartitioning
+          }.collect { case k: KeyedPartitioning => k }
+          assert(keyed.size == 1 && keyed.head.expressions.forall(_.references.nonEmpty),
+            s"AQE $aqe:\n${both.queryExecution.executedPlan}")
+        }
+      }
+      // A foldable key that is not a `Literal`, here with constant folding off, is a column
+      // argument too, so `rr` is shuffled onto `ll`'s layout.
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(
+            SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+            SQLConf.OPTIMIZER_EXCLUDED_RULES.key ->
+              "org.apache.spark.sql.catalyst.optimizer.ConstantFolding") {
+          val folded = sql(
+            """SELECT l.id, r.id FROM testcat.ns.ll l
+              |LEFT ASOF JOIN testcat.ns.rr r
+              |  MATCH_CONDITION (l.ts >= r.ts)
+              |  ON l.id = 1 + 0""".stripMargin)
+          checkAnswer(folded, Seq(Row(0L, null), Row(1L, 0L)))
+          val shuffles = collect(stripAQEPlan(folded.queryExecution.executedPlan)) {
+            case s: ShuffleExchangeLike => s
+          }
+          assert(shuffles.size == 1, s"AQE $aqe: rr is shuffled onto ll's layout:\n" +
+            folded.queryExecution.executedPlan)
         }
       }
     }
@@ -3072,7 +3108,7 @@ class KeyGroupedPartitioningSuite
   test("SPARK-50593: a literal as-of join key does not lay a side out on a constant") {
     // An identity position takes the key that reads a column where it has one, whichever order
     // the keys come in, so `purchases` is not laid out on the literal and sent to one task.
-    // Where the literal is the only key, the side is laid out on it, as on master; a reducing join
+    // Where the literal is the only key, the side is laid out on it; a reducing join
     // above it then leaves that member out of the reduced layout, where rebuilding the reduced
     // transform over the literal would fail planning.
     createTable(items, itemsColumns, Array(identity("id")))
@@ -3122,7 +3158,7 @@ class KeyGroupedPartitioningSuite
                |    MATCH_CONDITION (i.arrive_time >= p.time) ON i.id = 1) x
                |JOIN testcat.ns.b4 b ON x.id = b.id""".stripMargin)
           checkAnswer(reduced, Seq(Row(1, "aa", 42.0, "x"), Row(1, "ab", 19.5, "x")))
-          // The as-of side is laid out on the literal, as on master, so one shuffle remains.
+          // The as-of side is laid out on the literal, so one shuffle remains.
           assert(collect(stripAQEPlan(reduced.queryExecution.executedPlan)) {
             case s: ShuffleExchangeLike => s
           }.size == 1, reduced.queryExecution.executedPlan)
@@ -3234,7 +3270,7 @@ class KeyGroupedPartitioningSuite
   test("SPARK-50593: a scan by a transform of an unorderable result reports no partitioning") {
     // `tag(id, 1)` returns a `VARIANT`, which Spark cannot sort, and a scan sorts its reported
     // partition keys. The two splits report the distinct keys 1 and 2, so the sort compares them.
-    // `plain_tag(id)` is the same transform with no parameter, which master fails the same way.
+    // `plain_tag(id)` is the same transform with no parameter (SPARK-63144).
     withFunction(TagFunction, PlainTagFunction) {
       Seq(
         Expressions.apply("tag", Expressions.column("id"), Expressions.literal(1)),
@@ -3242,18 +3278,133 @@ class KeyGroupedPartitioningSuite
         catalog.clearTables()
         createTable("tagged", Array(Column.create("id", IntegerType)), Array(transform))
         sql("INSERT INTO testcat.ns.tagged VALUES (1), (2)")
+        // Under the production default codegen mode. Without the check, the query fails with an
+        // error that depends on the mode, and the key ordering is cached per type list, so one
+        // mode is checked.
         Seq("false", "true").foreach { aqe =>
-          Seq("NO_CODEGEN", "CODEGEN_ONLY").foreach { codegen =>
-            withSQLConf(
-                SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
-                SQLConf.CODEGEN_FACTORY_MODE.key -> codegen) {
-              val df = sql("SELECT id, count(*) OVER (PARTITION BY id) FROM testcat.ns.tagged")
-              checkAnswer(df, Seq(Row(1, 1L), Row(2, 1L)))
-              val scans = collect(df.queryExecution.executedPlan) { case s: BatchScanExec => s }
-              assert(scans.nonEmpty && scans.forall(!_.outputPartitioning.isInstanceOf[
-                KeyedPartitioning]), s"$transform, AQE $aqe, $codegen")
-            }
+          withSQLConf(
+              SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+              SQLConf.CODEGEN_FACTORY_MODE.key -> "FALLBACK") {
+            val df = sql("SELECT id, count(*) OVER (PARTITION BY id) FROM testcat.ns.tagged")
+            checkAnswer(df, Seq(Row(1, 1L), Row(2, 1L)))
+            val scans = collect(df.queryExecution.executedPlan) { case s: BatchScanExec => s }
+            assert(scans.nonEmpty && scans.forall(!_.outputPartitioning.isInstanceOf[
+              KeyedPartitioning]), s"$transform, AQE $aqe")
           }
+        }
+      }
+    }
+  }
+
+  test("SPARK-50593: a scan partitioned by a map column keeps its partitioning") {
+    // `ORDER BY` cannot sort a map, but the sort of the reported partition keys compares one entry
+    // by entry, so the scan still reports its partitioning and an aggregate on `id` does not
+    // shuffle.
+    val cols = Array(
+      Column.create("id", IntegerType), Column.create("m", MapType(IntegerType, IntegerType)))
+    createTable("mapped", cols, Array(identity("id"), identity("m")))
+    sql("INSERT INTO testcat.ns.mapped VALUES (1, map(1, 10)), (2, map(2, 20))")
+    Seq("false", "true").foreach { aqe =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+        val df = sql("SELECT id, count(*) FROM testcat.ns.mapped GROUP BY id")
+        checkAnswer(df, Seq(Row(1, 1L), Row(2, 1L)))
+        assert(collectAllShuffles(df.queryExecution.executedPlan).isEmpty,
+          s"AQE $aqe:\n${df.queryExecution.executedPlan}")
+      }
+    }
+  }
+
+  test("SPARK-50593: a single-split scan over a VARIANT key reports no partitioning") {
+    // The check reads types only, so one split, whose one key the key sort would neither compare
+    // nor hash, is refused too, and the aggregate shuffles.
+    val cols = Array(Column.create("id", IntegerType), Column.create("v", VariantType))
+    createTable("one_variant", cols, Array(identity("id"), identity("v")))
+    sql("INSERT INTO testcat.ns.one_variant VALUES (1, parse_json('1'))")
+    Seq("false", "true").foreach { aqe =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+          SQLConf.CODEGEN_FACTORY_MODE.key -> "FALLBACK") {
+        val df = sql("SELECT id, count(*) FROM testcat.ns.one_variant GROUP BY id")
+        checkAnswer(df, Seq(Row(1, 1L)))
+        assert(collectAllShuffles(df.queryExecution.executedPlan).size == 1, s"AQE $aqe")
+      }
+    }
+  }
+
+  test("SPARK-50593: a scan partitioned by a calendar interval column keeps its partitioning") {
+    // `ORDER BY` cannot sort a `CALENDAR INTERVAL`, but the sort and the hash of the reported
+    // partition keys handle one, so the scan still reports its partitioning and an aggregate on
+    // `id` does not shuffle. Spark's DDL and writes refuse an interval column, so the table is
+    // filled through the catalog.
+    val cols = Array(Column.create("id", IntegerType), Column.create("i", CalendarIntervalType))
+    createTable("intervals", cols, Array(identity("id"), identity("i")))
+    val schema = StructType(Seq(
+      StructField("id", IntegerType), StructField("i", CalendarIntervalType)))
+    catalog.loadTable(Identifier.of(Array("ns"), "intervals")).asInstanceOf[InMemoryBaseTable]
+      .withData(Seq(1, 2).map { n =>
+        new BufferedRows(Seq.empty, schema).withRow(InternalRow(n, new CalendarInterval(0, n, 0)))
+      }.toArray)
+    Seq("false", "true").foreach { aqe =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+        val df = sql("SELECT id, count(*) FROM testcat.ns.intervals GROUP BY id")
+        checkAnswer(df, Seq(Row(1, 1L), Row(2, 1L)))
+        assert(collectAllShuffles(df.queryExecution.executedPlan).isEmpty,
+          s"AQE $aqe:\n${df.queryExecution.executedPlan}")
+      }
+    }
+  }
+
+  test("SPARK-50593: a scan partitioned by a column of an unorderable type reports nothing") {
+    // An identity partition column of a type the key sort cannot compare, a `VARIANT`, is refused
+    // as a transform returning one is: the scan reports no partitioning, and the query runs.
+    val cols = Array(Column.create("id", IntegerType), Column.create("v", VariantType))
+    createTable("varianted", cols, Array(identity("id"), identity("v")))
+    sql("INSERT INTO testcat.ns.varianted VALUES (1, parse_json('1')), (2, parse_json('2'))")
+    Seq("false", "true").foreach { aqe =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+        val df = sql("SELECT id, count(*) FROM testcat.ns.varianted GROUP BY id")
+        checkAnswer(df, Seq(Row(1, 1L), Row(2, 1L)))
+        val scans = collect(df.queryExecution.executedPlan) { case s: BatchScanExec => s }
+        assert(scans.nonEmpty && scans.forall(!_.outputPartitioning.isInstanceOf[
+          KeyedPartitioning]), s"AQE $aqe")
+      }
+    }
+  }
+
+  test("SPARK-50593: a truncate over a collated column reports no partitioning") {
+    // Under `UTF8_LCASE`, 'A' and 'a' are equal, but `truncate(s, 1)` puts them under two keys.
+    // Reported, the layout would let an aggregate over `s` see them in two partitions, so the scan
+    // reports nothing, and the aggregate shuffles.
+    val cols = Array(Column.create("s", StringType("UTF8_LCASE")))
+    createTable("lcased", cols, Array(Expressions.apply("truncate", Expressions.column("s"),
+      Expressions.literal(1))))
+    sql("INSERT INTO testcat.ns.lcased VALUES ('A'), ('a'), ('B'), ('b')")
+    Seq("false", "true").foreach { aqe =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+        val df = sql("SELECT count(*) FROM testcat.ns.lcased GROUP BY s")
+        checkAnswer(df, Seq(Row(2L), Row(2L)))
+        val scans = collect(df.queryExecution.executedPlan) { case s: BatchScanExec => s }
+        assert(scans.nonEmpty && scans.forall(!_.outputPartitioning.isInstanceOf[
+          KeyedPartitioning]), s"AQE $aqe")
+      }
+    }
+  }
+
+  test("SPARK-50593: a parameterized transform over a floating point column reports nothing") {
+    // `double_bits(d, 1)` puts `0.0` and `-0.0`, which Spark finds equal, under two keys. Reported,
+    // the layout would let an aggregate over `d` see them in two partitions, so the scan reports
+    // nothing, and the aggregate shuffles.
+    withFunction(DoubleBitsFunction) {
+      createTable("doubles", Array(Column.create("d", DoubleType)),
+        Array(Expressions.apply("double_bits", Expressions.column("d"), Expressions.literal(1))))
+      sql("INSERT INTO testcat.ns.doubles VALUES (0.0D), (-0.0D)")
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+          val grouped = sql("SELECT d, count(*) FROM testcat.ns.doubles GROUP BY d")
+          checkAnswer(grouped, Seq(Row(0.0, 2L)))
+          checkAnswer(sql("SELECT DISTINCT d FROM testcat.ns.doubles"), Seq(Row(0.0)))
+          val scans = collect(grouped.queryExecution.executedPlan) { case s: BatchScanExec => s }
+          assert(scans.nonEmpty && scans.forall(!_.outputPartitioning.isInstanceOf[
+            KeyedPartitioning]), s"AQE $aqe")
         }
       }
     }
@@ -11180,9 +11331,9 @@ class KeyGroupedPartitioningSuite
   }
 
   test("SPARK-50593: existing bucket SPJ still works with Literal[] API") {
-    // Exercises the new Literal[]-based reducer path end-to-end: bucket(4) and
+    // Exercises the Literal[]-based reducer path end-to-end: bucket(4) and
     // bucket(2) differ, so SPJ can only avoid the shuffle if BucketFunction's reducer
-    // (now implemented via Literal[] params) correctly returns a GCD-based Reducer.
+    // (implemented via Literal[] params) correctly returns a GCD-based Reducer.
     // BucketFunction overrides only the new API, which the dispatch tries first, so no fallback to
     // the deprecated overload is involved.
     val table1 = "bucket_compat1"
@@ -11431,7 +11582,7 @@ class KeyGroupedPartitioningSuite
   }
 
   test("SPARK-50593: the deprecated int reducer is offered two different bucket functions") {
-    // As on master, any two transforms resolved from a V2 bucket are offered the deprecated
+    // Any two transforms resolved from a V2 bucket are offered the deprecated
     // overload, e.g. a connector binding one bucket function per input type, as Iceberg does, whose
     // implementations accept each other. Whether the other function is compatible is for the
     // connector to say.
@@ -11510,7 +11661,7 @@ class KeyGroupedPartitioningSuite
   test("SPARK-50593: the deprecated int reducer does not depend on the declared count type") {
     // The literal-type check guards only the generalized overload, which reads literals by type.
     // The deprecated one gets the count as an int, so a bucket declaring BIGINT for it, or only
-    // the column, still reduces, as on master.
+    // the column, still reduces.
     val id = attr("id")
     Seq(Array[DataType](LongType, LongType), Array[DataType](LongType)).foreach { declared =>
       val fn = new LegacyBucketDeclaring(declared)
@@ -11708,7 +11859,7 @@ class KeyGroupedPartitioningSuite
 
   test("SPARK-50593: reporting a scan's partitioning does not ask for the canonical name") {
     // Only comparing two transforms needs their identity. An aggregate over one scan compares
-    // nothing, so a function whose canonicalName() fails does not fail it, as on master.
+    // nothing, so a function whose canonicalName() fails does not fail it.
     withFunction(UnboundThrowingNameBucketFunction) {
       createTable("cn", columns, Array(bucket(4, "id")))
       sql("INSERT INTO testcat.ns.cn VALUES (1, 'a', CAST('2022-01-01' AS timestamp)), " +
@@ -11724,8 +11875,9 @@ class KeyGroupedPartitioningSuite
   }
 
   test("SPARK-50593: a reducing join does not need the connector's input types") {
-    // Master never read `inputTypes()` for a bucket pair. A function whose `inputTypes()` cannot
-    // be read is not asked the generalized overload, and its deprecated one still reduces.
+    // A bucket pair can reduce through the deprecated overload alone. A function whose
+    // `inputTypes()` cannot be read is not asked the generalized overload, and its deprecated one
+    // still reduces.
     withFunction(UnboundThrowingInputTypesBucketFunction) {
       val ids = (0 until 12).map(i => s"($i, 'v$i', CAST('2022-01-01' AS timestamp))")
       createTable("it4", columns, Array(bucket(4, "id")))
@@ -11748,7 +11900,7 @@ class KeyGroupedPartitioningSuite
   test("SPARK-50593: a reducer that throws in one direction fails the query") {
     // DirectionalBucketFunction reduces bucket(16) onto bucket(12) by gcd 4 from the finer side and
     // throws when asked from the coarser one. An exception other than
-    // UnsupportedOperationException fails the query, as it did before the generalized reducer.
+    // UnsupportedOperationException fails the query.
     // Read as "this direction is not reducible", it would leave a one-side reduce: the 16 side
     // reduced by % 4 against the 12 side's raw keys, 16 of 48 rows.
     val id = attr("id")
@@ -11907,8 +12059,8 @@ class KeyGroupedPartitioningSuite
   test("SPARK-50593: a transform with no literal parameter does not ask the connector for its " +
       "input types") {
     // The literal-type check has nothing to compare for `days`-like transforms, so it does not call
-    // inputTypes(), which master never called here: a connector whose inputTypes() fails would
-    // otherwise be read as declaring other types, and lose the reduce master gave it.
+    // inputTypes(): a connector whose inputTypes() fails would otherwise be read as declaring
+    // other types, and not reduce.
     val noInputTypes = new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
       override def inputTypes(): Array[DataType] = throw new IllegalStateException("inputTypes")
       override def resultType(): DataType = IntegerType

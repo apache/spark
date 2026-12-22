@@ -33,7 +33,7 @@ import org.apache.spark.sql.catalyst.plans.physical.RangePartitioning
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.PER_PARTITION_RUNTIME_FILTER_SUBQUERY
 import org.apache.spark.sql.connector.catalog.{Column, Identifier, InMemoryRowLevelOperationTableCatalog, SupportsRowLevelOperations, Table}
-import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, BucketFunction, LongDaysFunction, ScalarFunction, UnboundBucketFunction, UnboundFunction, UnboundIntBucketFunction, UnboundPhysicalDaysFunction, UnboundTruncateFunction}
+import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, BucketFunction, LongDaysFunction, ScalarFunction, TagFunction, UnboundBucketFunction, UnboundFunction, UnboundIntBucketFunction, UnboundPhysicalDaysFunction, UnboundTruncateFunction}
 import org.apache.spark.sql.connector.distributions.Distributions
 import org.apache.spark.sql.connector.expressions.{Expressions, FieldReference, NamedReference, NullOrdering, SortDirection, SortOrder, Transform}
 import org.apache.spark.sql.connector.expressions.Expressions.{bucket, days, identity, sort}
@@ -1193,6 +1193,20 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
           assert(reads.map(_._3).sum == 4, s"the readers keep only the matching ids: $reads")
         }
       }
+    }
+  }
+
+  test("no placeholder for a transform the scan does not report") {
+    // `tag(id, 1)` returns a `VARIANT`, which the key ordering cannot compare, so the scans report
+    // no partitioning, and the join gets no per-partition bloom filter to plan and drop.
+    catalog.createFunction(Identifier.of(Array.empty, "tag"), TagFunction)
+    val tag = Array[Transform](
+      Expressions.apply("tag", Expressions.column("id"), Expressions.literal(1)))
+    createTables(idType = IntegerType, factPartitioning = tag, dimPartitioning = tag)
+    withoutGlobalBloomFilter("dim") {
+      val df = join()
+      assert(perPartitionFilters(df).isEmpty, df.queryExecution.optimizedPlan)
+      checkAnswer(df, expectedRows)
     }
   }
 
