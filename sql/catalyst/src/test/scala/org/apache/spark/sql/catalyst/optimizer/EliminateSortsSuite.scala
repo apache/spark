@@ -462,6 +462,8 @@ class EliminateSortsSuite extends AnalysisTest {
 
   private val range = Range(0, 12, 1, 3)
   private val rangeByA = RepartitionByExpression(Seq($"a".asc), testRelation, None)
+  private val rangeByAB = RepartitionByExpression(Seq($"a".asc, $"b".asc), testRelation, None)
+  private val explodeBC = Explode(CreateArray(Seq($"b", $"c")))
 
   // Inputs whose ordering holds across partitions, with the ordering of a sort above an offset of
   // them that this ordering satisfies.
@@ -474,8 +476,10 @@ class EliminateSortsSuite extends AnalysisTest {
     testRelation.orderBy($"a".asc).sortBy($"a".asc) -> Seq($"a".asc),
     testRelation.orderBy($"a".asc, $"b".asc).sortBy($"a".asc) -> Seq($"a".asc),
     // A local sort whose keys extend those of a global sort, before and after RemoveRedundantSorts
-    // turns the global sort into a range repartition, and of a range.
+    // turns the global sort into a range repartition, also when the global sort reads rows range
+    // partitioned by longer keys, and of a range.
     testRelation.orderBy($"a".asc).sortBy($"a".asc, $"b".asc) -> Seq($"a".asc, $"b".asc),
+    rangeByAB.orderBy($"a".asc).sortBy($"a".asc, $"c".asc) -> Seq($"a".asc, $"c".asc),
     rangeByA.sortBy($"a".asc, $"b".asc) -> Seq($"a".asc, $"b".asc),
     range.select($"id", ($"id" % 3).as("b")).sortBy($"id".asc, $"b".asc) ->
       Seq($"id".asc, $"b".asc),
@@ -493,23 +497,30 @@ class EliminateSortsSuite extends AnalysisTest {
       Seq($"a".asc, $"b".asc),
     rangeByA.select($"a", $"a".as("x"), $"b").sortBy($"x".asc, $"b".asc) ->
       Seq($"x".asc, $"b".asc),
-    testRelation.orderBy($"a".asc).select($"a", $"a".as("x"), $"b")
-      .sortBy($"a".asc, $"b".asc) -> Seq($"a".asc, $"b".asc),
-    testRelation.orderBy($"a".asc).select($"a", $"a".as("x"), $"b")
-      .sortBy($"x".asc, $"b".asc) -> Seq($"x".asc, $"b".asc),
+    // A local sort by the keys of a global sort, behind a Project or a generator.
+    testRelation.orderBy($"a".asc).select($"a", $"a".as("x"), $"b").sortBy($"x".asc) ->
+      Seq($"x".asc),
+    testRelation.orderBy($"a".asc).generate(explodeBC, outputNames = Seq("e"))
+      .sortBy($"a".asc) -> Seq($"a".asc),
     // Through order-preserving operators, a Project with an alias and an offset.
     testRelation.orderBy($"a".asc).where($"b" > 0) -> Seq($"a".asc),
     testRelation.orderBy($"a".asc).localLimit(5) -> Seq($"a".asc),
     testRelation.orderBy($"a".asc).subquery("t") -> Seq($"a".asc),
     testRelation.orderBy($"a".asc).select($"a".as("x"), $"b") -> Seq($"x".asc),
     testRelation.orderBy($"a".asc).offset(2) -> Seq($"a".asc),
-    // Samples, also with replacement, and metric collections keep the rows in their partitions.
-    testRelation.orderBy($"a".asc).sample(0.0, 0.5, withReplacement = false, 1L)
-      .sortBy($"a".asc, $"b".asc) -> Seq($"a".asc, $"b".asc),
-    testRelation.orderBy($"a".asc).sample(0.0, 2.0, withReplacement = true, 1L)
-      .sortBy($"a".asc, $"b".asc) -> Seq($"a".asc, $"b".asc),
-    CollectMetrics("m", Seq(count(Literal(1)).as("cnt")), testRelation.orderBy($"a".asc), 0L)
-      .sortBy($"a".asc, $"b".asc) -> Seq($"a".asc, $"b".asc))
+    // A local sort of one partition, also through operators that keep the rows in it.
+    testRelation.coalesce(1).sortBy($"b".asc) -> Seq($"b".asc),
+    testRelation.repartition(1).sortBy($"b".asc) -> Seq($"b".asc),
+    testRelation.distribute($"a")(1).sortBy($"b".asc) -> Seq($"b".asc),
+    RepartitionByExpression(Seq($"a".asc), testRelation, Some(1)).sortBy($"b".asc) ->
+      Seq($"b".asc),
+    testRelation.coalesce(1).select($"b", $"c").where($"c" > 0)
+      .sample(0.0, 0.5, withReplacement = false, 1L).sortBy($"b".asc) -> Seq($"b".asc),
+    testRelation.coalesce(1).generate(explodeBC, outputNames = Seq("e"))
+      .sortBy($"e".asc) -> Seq($"e".asc),
+    Range(0, 12, 1, 1).select(($"id" % 3).as("p")).sortBy($"p".asc) -> Seq($"p".asc),
+    // An offset returns one partition.
+    testRelation.offset(2).sortBy($"b".asc) -> Seq($"b".asc))
 
   // Inputs whose ordering holds only within each partition, with the ordering of a sort above an
   // offset of them that this ordering satisfies.
@@ -528,18 +539,100 @@ class EliminateSortsSuite extends AnalysisTest {
     rangeByA.sortBy($"a".desc) -> Seq($"a".desc),
     testRelation.orderBy($"a".asc).sortBy($"b".asc) -> Seq($"b".asc),
     // Extends range keys of which a Project does not output the last one.
-    RepartitionByExpression(Seq($"a".asc, $"b".asc), testRelation, None)
-      .select($"a", $"c").sortBy($"a".asc, $"c".asc) -> Seq($"a".asc, $"c".asc),
+    rangeByAB.select($"a", $"c").sortBy($"a".asc, $"c".asc) -> Seq($"a".asc, $"c".asc),
+    // Extends the keys of a global sort that is not directly under the local sort. The global
+    // sort can keep rows range partitioned by longer keys, so the rows that are equal by its keys
+    // can be in several partitions.
+    testRelation.orderBy($"a".asc).select($"a", $"a".as("x"), $"b")
+      .sortBy($"a".asc, $"b".asc) -> Seq($"a".asc, $"b".asc),
+    testRelation.orderBy($"a".asc).select($"a", $"a".as("x"), $"b")
+      .sortBy($"x".asc, $"b".asc) -> Seq($"x".asc, $"b".asc),
+    rangeByAB.orderBy($"a".asc).select($"a", $"c").sortBy($"a".asc, $"c".asc) ->
+      Seq($"a".asc, $"c".asc),
+    testRelation.orderBy($"a".asc).sample(0.0, 0.5, withReplacement = false, 1L)
+      .sortBy($"a".asc, $"b".asc) -> Seq($"a".asc, $"b".asc),
+    testRelation.orderBy($"a".asc).sample(0.0, 2.0, withReplacement = true, 1L)
+      .sortBy($"a".asc, $"b".asc) -> Seq($"a".asc, $"b".asc),
+    CollectMetrics("m", Seq(count(Literal(1)).as("cnt")), testRelation.orderBy($"a".asc), 0L)
+      .sortBy($"a".asc, $"b".asc) -> Seq($"a".asc, $"b".asc),
+    CollectMetrics("m", Seq(count(Literal(1)).as("cnt")), rangeByAB.orderBy($"a".asc), 0L)
+      .sortBy($"a".asc, $"c".asc) -> Seq($"a".asc, $"c".asc),
+    testRelation.orderBy($"a".asc).generate(explodeBC, outputNames = Seq("e"))
+      .sortBy($"a".asc, $"e".asc) -> Seq($"a".asc, $"e".asc),
+    // A limit returns one partition, but AQE can remove it at run time, when it keeps every row.
+    testRelation.limit(5).sortBy($"a".asc) -> Seq($"a".asc),
     testRelation.sortBy($"a".asc).offset(2) -> Seq($"a".asc))
 
   // LocalLimit is an OrderPreservingUnaryNode, as Offset was, so it reports what Offset did.
   private def inheritedOrdering(child: LogicalPlan): Seq[SortOrder] =
     child.localLimit(1).outputOrdering
 
+  test("Offset.layout tells how the rows of a plan are laid out across partitions") {
+    import Offset.{OnePartition, RangeKeys}
+    val Seq(a, b, _) = testRelation.output
+    // The expressions of the ascending range keys of `plan`, and whether they are exact.
+    def keysOf(plan: LogicalPlan): Option[(Seq[Expression], Boolean)] =
+      Offset.layout(plan.analyze) match {
+        case Some(RangeKeys(keys, exact)) if keys.forall(_.direction == Ascending) =>
+          Some((keys.map(_.child), exact))
+        case other => fail(s"Expected ascending range keys, got $other for\n$plan")
+      }
+    def layoutOf(plan: LogicalPlan): Option[Offset.PartitionLayout] = Offset.layout(plan.analyze)
+
+    // Each slice of a range holds the next consecutive values; a single slice is one partition.
+    assert(range.partitionLayout.contains(RangeKeys(range.outputOrdering, exact = true)))
+    assert(Range(0, 12, 1, 1).partitionLayout.contains(OnePartition))
+    assert(testRelation.partitionLayout.isEmpty && layoutOf(testRelation).isEmpty)
+
+    // A global sort can keep rows range partitioned by longer keys, unless it is directly under
+    // a local sort that it does not satisfy, which turns it into a range repartition.
+    assert(keysOf(testRelation.orderBy($"a".asc)).contains((Seq(a), false)))
+    assert(keysOf(testRelation.orderBy($"a".asc).sortBy($"a".asc, $"b".asc))
+      .contains((Seq(a), true)))
+    assert(keysOf(testRelation.orderBy($"a".asc, $"b".asc).sortBy($"a".asc))
+      .contains((Seq(a, b), false)))
+    assert(keysOf(testRelation.orderBy($"a".asc).select($"a", $"b").sortBy($"a".asc, $"b".asc))
+      .contains((Seq(a), false)))
+    assert(keysOf(rangeByAB).contains((Seq(a, b), true)))
+    // Projections and generators keep the keys up to the first one they do not output.
+    assert(keysOf(rangeByAB.select($"a", $"b", $"c")).contains((Seq(a, b), true)))
+    assert(keysOf(rangeByAB.select($"a", $"c")).contains((Seq(a), false)))
+    assert(layoutOf(rangeByAB.select($"b", $"c")).isEmpty)
+    assert(keysOf(rangeByAB.generate(explodeBC, outputNames = Seq("e")))
+      .contains((Seq(a, b), true)))
+    assert(keysOf(rangeByAB.generate(explodeBC, unrequiredChildIndex = Seq(1),
+      outputNames = Seq("e"))).contains((Seq(a), false)))
+    assert(layoutOf(rangeByAB.generate(explodeBC, unrequiredChildIndex = Seq(0),
+      outputNames = Seq("e"))).isEmpty)
+
+    // One partition, also through the operators that keep the rows in it.
+    Seq(
+      testRelation.coalesce(1),
+      testRelation.repartition(1),
+      testRelation.distribute($"a")(1),
+      RepartitionByExpression(Seq($"a".asc), testRelation, Some(1)),
+      testRelation.offset(2),
+      testRelation.coalesce(1).select($"b").where($"b" > 0).sortBy($"b".asc),
+      testRelation.coalesce(1).generate(explodeBC, outputNames = Seq("e")),
+      CollectMetrics("m", Seq(count(Literal(1)).as("cnt")), testRelation.coalesce(1), 0L)
+    ).foreach { plan =>
+      assert(layoutOf(plan).contains(OnePartition), plan)
+    }
+
+    // Unknown: several partitions, a limit, which adaptive execution can remove at run time, and
+    // operators that move rows between partitions.
+    Seq(
+      testRelation.repartition(4),
+      testRelation.distribute($"a")(4),
+      testRelation.limit(5),
+      testRelation.groupBy($"a")(count(Literal(1)).as("cnt")),
+      rangeByAB.union(rangeByAB)
+    ).foreach { plan =>
+      assert(layoutOf(plan).isEmpty, plan)
+    }
+  }
+
   test("Offset reports the ordering of its child when it holds across partitions") {
-    // Each slice of a range holds the next consecutive values.
-    assert(range.outputOrderingHoldsAcrossPartitions)
-    assert(!testRelation.outputOrderingHoldsAcrossPartitions)
     orderedAcrossPartitions.foreach { case (child, order) =>
       val analyzed = child.analyze
       assert(inheritedOrdering(analyzed).nonEmpty &&
@@ -567,8 +660,10 @@ class EliminateSortsSuite extends AnalysisTest {
     withSQLConf(LEGACY_OFFSET_INHERITS_LOCAL_ORDERING.key -> "true") {
       (orderedAcrossPartitions ++ orderedWithinPartitions).foreach { case (child, order) =>
         val analyzed = child.analyze
+        // That is the output ordering of the child as it is.
         assert(inheritedOrdering(analyzed).nonEmpty &&
-          analyzed.offset(1).outputOrdering == inheritedOrdering(analyzed), analyzed)
+          analyzed.offset(1).outputOrdering == inheritedOrdering(analyzed) &&
+          analyzed.offset(1).outputOrdering == analyzed.outputOrdering, analyzed)
         comparePlans(
           Optimize.execute(child.offset(1).sortBy(order: _*).analyze),
           Optimize.execute(child.offset(1).analyze))

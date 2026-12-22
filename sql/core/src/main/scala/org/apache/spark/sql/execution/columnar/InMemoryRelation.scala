@@ -616,7 +616,7 @@ object InMemoryRelation extends PredicateHelper {
     val cacheBuilder = newCacheBuilder(
       serializer, storageLevel, child, tableName, qe.logical, qe.analyzed, optimizedPlan)
     val relation = new InMemoryRelation(child.output, cacheBuilder, optimizedPlan.outputOrdering,
-      logical.Offset.orderingHoldsAcrossPartitions(optimizedPlan))
+      logical.Offset.layout(optimizedPlan))
     relation.statsOfPlanToCache = optimizedPlan.stats
     relation
   }
@@ -633,7 +633,7 @@ object InMemoryRelation extends PredicateHelper {
     val cacheBuilder = newCacheBuilder(
       serializer, storageLevel, child, tableName, optimizedPlan, optimizedPlan, optimizedPlan)
     val relation = new InMemoryRelation(child.output, cacheBuilder, optimizedPlan.outputOrdering,
-      logical.Offset.orderingHoldsAcrossPartitions(optimizedPlan))
+      logical.Offset.layout(optimizedPlan))
     relation.statsOfPlanToCache = optimizedPlan.stats
     relation
   }
@@ -656,7 +656,7 @@ object InMemoryRelation extends PredicateHelper {
       optimizedPlan)
     val relation = new InMemoryRelation(
       newBuilder.cachedPlan.output, newBuilder, optimizedPlan.outputOrdering,
-      logical.Offset.orderingHoldsAcrossPartitions(optimizedPlan))
+      logical.Offset.layout(optimizedPlan))
     relation.statsOfPlanToCache = optimizedPlan.stats
     relation
   }
@@ -666,9 +666,8 @@ object InMemoryRelation extends PredicateHelper {
       cacheBuilder: CachedRDDBuilder,
       outputOrdering: Seq[SortOrder],
       statsOfPlanToCache: Statistics,
-      outputOrderingHoldsAcrossPartitions: Boolean): InMemoryRelation = {
-    val relation =
-      InMemoryRelation(output, cacheBuilder, outputOrdering, outputOrderingHoldsAcrossPartitions)
+      partitionLayout: Option[logical.Offset.PartitionLayout]): InMemoryRelation = {
+    val relation = InMemoryRelation(output, cacheBuilder, outputOrdering, partitionLayout)
     relation.statsOfPlanToCache = statsOfPlanToCache
     relation
   }
@@ -678,9 +677,10 @@ case class InMemoryRelation(
     output: Seq[Attribute],
     @transient cacheBuilder: CachedRDDBuilder,
     override val outputOrdering: Seq[SortOrder],
-    // Like `outputOrdering`, taken from the optimized plan: with AQE the root of the cached
-    // physical plan is an AdaptiveSparkPlanExec, which does not report its partitioning.
-    override val outputOrderingHoldsAcrossPartitions: Boolean = false)
+    // Like `outputOrdering`, taken from the optimized plan, whose partitions the cache keeps: with
+    // AQE the root of the cached physical plan is an AdaptiveSparkPlanExec, which does not report
+    // its partitioning.
+    override private[sql] val partitionLayout: Option[logical.Offset.PartitionLayout] = None)
   extends logical.MaterializedLeafNode with MultiInstanceRelation {
 
   @volatile var statsOfPlanToCache: Statistics = null
@@ -733,6 +733,9 @@ case class InMemoryRelation(
     val newOutputOrdering = outputOrdering
       .map(_.transform { case a: Attribute => map(a) })
       .asInstanceOf[Seq[SortOrder]]
+    // The range keys of the layout refer to `output` as well.
+    val newPartitionLayout = partitionLayout.map(_.mapKeys(
+      _.transform { case a: Attribute => map.getOrElse(a, a) }.asInstanceOf[SortOrder]))
     // `attributeStats` is keyed by attribute, so it has to be re-keyed onto `newOutput` as well,
     // otherwise every column stat lookup misses for the new relation and the estimates silently
     // fall back to the un-filtered defaults. `statsOfPlanToCache` is a `var` that starts as null.
@@ -742,7 +745,7 @@ case class InMemoryRelation(
       LogicalRDD.rewriteStatistics(statsOfPlanToCache, map)
     }
     InMemoryRelation(newOutput, cacheBuilder, newOutputOrdering, newStatsOfPlanToCache,
-      outputOrderingHoldsAcrossPartitions)
+      newPartitionLayout)
   }
 
   // Goes through `withOutput` so that `outputOrdering` is re-mapped onto the fresh exprIds.

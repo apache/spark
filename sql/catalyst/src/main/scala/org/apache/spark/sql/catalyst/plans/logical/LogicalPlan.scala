@@ -262,13 +262,15 @@ trait LeafNode extends LogicalPlan with LeafLike[LogicalPlan] {
     throw new SparkUnsupportedOperationException("_LEGACY_ERROR_TEMP_3114")
 
   /**
-   * Whether [[outputOrdering]] holds across partitions: reading the partitions one after another
-   * returns the rows sorted by it, as when the rows are range partitioned by it. [[Offset]] reports
-   * the output ordering of such a leaf, and treats the leaf as range partitioned by its whole
-   * output ordering. A leaf whose output ordering holds across partitions should override this,
-   * as Offset otherwise reports no ordering for it.
+   * How the rows of this leaf are laid out across its partitions, read one partition after another
+   * as the scan of the leaf reads them, if that is known: all in one partition, or range
+   * partitioned by keys, with whether the rows that are equal by the keys share a partition. It is
+   * reported independently of [[outputOrdering]], which holds within each partition, and must not
+   * claim more than the partitions of the leaf guarantee. [[Offset]] uses it to tell whether an
+   * ordering that holds within each partition also holds across the partitions. None, the
+   * default, when it is not known, for which Offset reports no ordering of the leaf.
    */
-  def outputOrderingHoldsAcrossPartitions: Boolean = false
+  private[sql] def partitionLayout: Option[Offset.PartitionLayout] = None
 }
 
 /**

@@ -21,8 +21,10 @@ import java.util.concurrent.atomic.AtomicInteger
 
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeSet, SortOrder}
+import org.apache.spark.sql.catalyst.plans.logical.Offset
 import org.apache.spark.sql.execution.{LeafExecNode, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.functions.expr
@@ -57,49 +59,76 @@ class InMemoryRelationSuite extends SparkFunSuite
     assert(r1.sameResult(r2))
   }
 
-  test("outputOrderingHoldsAcrossPartitions of a cached globally sorted plan") {
+  test("partitionLayout of a cached plan") {
     val input = spark.range(0, 20, 1, 4).selectExpr("id % 5 AS a", "id AS b")
+    // Whether the ordering of `r` holds across its partitions.
+    def holdsAcross(r: InMemoryRelation): Boolean =
+      Offset.holdsAcross(r.outputOrdering, r.partitionLayout)
+    // The names of the columns of each range key of `r`, a key can have several spellings, with
+    // whether the keys are exact.
+    def rangeKeys(r: InMemoryRelation): Option[(Seq[Set[String]], Boolean)] =
+      r.partitionLayout.collect {
+        case Offset.RangeKeys(keys, exact) =>
+          (keys.map(_.children.flatMap(_.references.map(_.name)).toSet), exact)
+      }
+    def relation(df: DataFrame): InMemoryRelation =
+      InMemoryRelation(StorageLevel.MEMORY_ONLY, df.queryExecution, None)
     Seq(true, false).foreach { aqe =>
       withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
         // Taken from the optimized plan: with AQE the root of the cached physical plan is an
-        // AdaptiveSparkPlanExec, which does not report its partitioning.
-        val sorted =
-          InMemoryRelation(StorageLevel.MEMORY_ONLY, input.orderBy("a").queryExecution, None)
-        assert(sorted.outputOrdering.nonEmpty && sorted.outputOrderingHoldsAcrossPartitions)
+        // AdaptiveSparkPlanExec, which does not report its partitioning. A global sort can keep
+        // the partitions of rows range partitioned by longer keys, so its keys are not exact.
+        val sorted = relation(input.orderBy("a"))
+        assert(rangeKeys(sorted).contains((Seq(Set("a")), false)) && holdsAcross(sorted))
         Seq(
           sorted.newInstance(),
           sorted.withOutput(sorted.output.map(_.newInstance())),
           sorted.clone(),
           sorted.canonicalized,
           sorted.makeCopy(sorted.productIterator.map(_.asInstanceOf[AnyRef]).toArray)
-        ).foreach { copy =>
-          assert(copy.asInstanceOf[InMemoryRelation].outputOrderingHoldsAcrossPartitions, copy)
+        ).map(_.asInstanceOf[InMemoryRelation]).foreach { copy =>
+          // The range keys refer to the output of the copy, as its ordering does.
+          assert(copy.partitionLayout.contains(Offset.RangeKeys(copy.outputOrdering, false)) &&
+            holdsAcross(copy), copy)
         }
+        assert(sorted.sameResult(sorted.newInstance()))
 
-        // Sorted within each partition only.
-        val local = InMemoryRelation(
-          StorageLevel.MEMORY_ONLY, input.sortWithinPartitions("a").queryExecution, None)
-        assert(local.outputOrdering.nonEmpty && !local.outputOrderingHoldsAcrossPartitions)
+        // Sorted within each partition only, by a column that is not the range key.
+        val local = relation(input.sortWithinPartitions("a"))
+        assert(local.outputOrdering.nonEmpty &&
+          rangeKeys(local).contains((Seq(Set("b")), true)) && !holdsAcross(local))
 
         // A local sort that extends the key of a range, which a Project outputs both as it is and
         // under an alias.
-        val extended = spark.range(0, 20, 1, 4).selectExpr("id", "id AS x", "id % 3 AS p")
-          .sortWithinPartitions("id", "p")
-        val extendedRelation =
-          InMemoryRelation(StorageLevel.MEMORY_ONLY, extended.queryExecution, None)
-        assert(extendedRelation.outputOrdering.nonEmpty &&
-          extendedRelation.outputOrderingHoldsAcrossPartitions, extendedRelation)
+        val extended = relation(spark.range(0, 20, 1, 4)
+          .selectExpr("id", "id AS x", "id % 3 AS p").sortWithinPartitions("id", "p"))
+        assert(rangeKeys(extended).contains((Seq(Set("id", "x")), true)) &&
+          holdsAcross(extended), extended)
+
+        // A Project that drops the later range key keeps the earlier one, which is not exact.
+        val dropped = relation(spark.range(0, 20, 1, 4).selectExpr("id % 2 AS a", "id AS b",
+          "-id AS c").repartitionByRange(4, expr("a"), expr("b")).sortWithinPartitions("a", "b")
+          .select("a", "c"))
+        assert(rangeKeys(dropped).contains((Seq(Set("a")), false)) && holdsAcross(dropped))
+        assert(!Offset.holdsAcross(dropped.outputOrdering :+ SortOrder(dropped.output(1),
+          Ascending), dropped.partitionLayout))
+
+        // A range repartition records no ordering, and one partition has any ordering.
+        val unordered = relation(input.repartitionByRange(4, expr("a")))
+        assert(unordered.outputOrdering.isEmpty &&
+          rangeKeys(unordered).contains((Seq(Set("a")), true)))
+        assert(relation(input.coalesce(1)).partitionLayout.contains(Offset.OnePartition))
 
         // Dataset.cache plans the cached query in a session with some configs off.
         Seq(input.orderBy("a") -> true, input.sortWithinPartitions("a") -> false).foreach {
-          case (df, holdsAcross) =>
+          case (df, holds) =>
             val cached = df.cache()
             try {
               val relation = cached.queryExecution.withCachedData.collectFirst {
                 case r: InMemoryRelation => r
               }.get
-              assert(relation.outputOrdering.nonEmpty &&
-                relation.outputOrderingHoldsAcrossPartitions == holdsAcross, relation)
+              assert(relation.outputOrdering.nonEmpty && relation.partitionLayout.nonEmpty &&
+                holdsAcross(relation) == holds, relation)
             } finally {
               cached.unpersist(blocking = true)
             }

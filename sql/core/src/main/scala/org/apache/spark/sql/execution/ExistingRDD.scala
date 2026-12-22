@@ -25,11 +25,12 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.MultiInstanceRelation
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, PartitioningCollection, RangePartitioning, SinglePartition, UnknownPartitioning}
+import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, PartitioningCollection, RangePartitioning, UnknownPartitioning}
 import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.classic.{Dataset, SparkSession}
 import org.apache.spark.sql.connector.read.streaming.SparkDataStream
 import org.apache.spark.sql.execution.metric.SQLMetrics
+import org.apache.spark.sql.internal.SQLConf
 
 object ExternalRDD {
 
@@ -149,16 +150,17 @@ case class LogicalRDD(
 
   override protected def stringArgs: Iterator[Any] = Iterator(output, isStreaming)
 
-  // Each partition is sorted by `outputOrdering`, so the ordering holds across the partitions
-  // when there is one, or when they are range partitioned by keys that agree with it, as for a
-  // checkpoint of a global sort.
-  override def outputOrderingHoldsAcrossPartitions: Boolean = outputOrdering.nonEmpty && (
-    outputPartitioning match {
-      case SinglePartition => true
-      case RangePartitioning(keys, _) => keys.nonEmpty &&
-        (Offset.isOrderPrefix(keys, outputOrdering) || Offset.isOrderPrefix(outputOrdering, keys))
-      case _ => false
-    })
+  // The scan of the RDD reports `outputPartitioning`, which describes its partitions: one
+  // partition, or a range partitioning by keys that place the rows, so that the rows that are
+  // equal by them share a partition. Of several range partitioning leaves, take the one that
+  // agrees with the ordering.
+  override private[sql] def partitionLayout: Option[Offset.PartitionLayout] =
+    if (outputPartitioning.numPartitions == 1) {
+      Some(Offset.OnePartition)
+    } else {
+      rangeLeaf(PartitioningCollection.flatten(outputPartitioning), outputOrdering)
+        .map(range => Offset.RangeKeys(range.ordering, exact = true))
+    }
 
   override def computeStats(): Statistics = {
     originStats.getOrElse {
@@ -231,16 +233,22 @@ object LogicalRDD extends Logging {
         }
       case p => p
     }
-    // Takes one leaf partitioning whenever we see a `PartitioningCollection`. Otherwise the size of
-    // `PartitioningCollection` may grow exponentially for queries involving deep inner joins.
-    // Every leaf describes the same partitioning of the rows, so take a range partitioning that
-    // agrees with the ordering if there is one, as it shows that the ordering holds across the
-    // partitions, and else the first leaf.
-    val leaves = PartitioningCollection.flatten(executedPlan.outputPartitioning)
-    val partitioning = leaves.iterator.map(onOutput).collectFirst {
-      case p @ RangePartitioning(keys, _) if ordering.nonEmpty && keys.nonEmpty &&
-          (Offset.isOrderPrefix(keys, ordering) || Offset.isOrderPrefix(ordering, keys)) => p
-    }.getOrElse(onOutput(leaves.head))
+    // Takes at most two leaf partitionings whenever we see a `PartitioningCollection`. Otherwise
+    // the size of `PartitioningCollection` may grow exponentially for queries involving deep
+    // inner joins. Every leaf describes the same partitioning of the rows. The first leaf is kept,
+    // and so is a range partitioning leaf, the one that agrees with the ordering or else the first
+    // one, which tells how the rows are laid out across the partitions, see `partitionLayout`. The
+    // scan of the RDD reports both. With the legacy flag, only the first leaf is kept.
+    val leaves = PartitioningCollection.flatten(executedPlan.outputPartitioning).map(onOutput)
+    val legacy = originDataset.sparkSession.sessionState.conf.getConf(
+      SQLConf.LEGACY_OFFSET_INHERITS_LOCAL_ORDERING)
+    val partitioning = (leaves.head, if (legacy) None else rangeLeaf(leaves, ordering)) match {
+      case (first, Some(range)) if range != first => first match {
+        case _: UnknownPartitioning => range
+        case _ => PartitioningCollection(Seq(first, range))
+      }
+      case (first, _) => first
+    }
 
     LogicalRDD(
       originDataset.logicalPlan.output,
@@ -250,6 +258,20 @@ object LogicalRDD extends Logging {
       isStreaming,
       None
     )(originDataset.sparkSession, stats, constraints, fromCheckpoint)
+  }
+
+  /**
+   * The range partitioning among `leaves` whose keys agree with `ordering`, as the keys of a global
+   * sort agree with its ordering or with a prefix of it, or else the first range partitioning.
+   */
+  private def rangeLeaf(
+      leaves: Seq[Partitioning],
+      ordering: Seq[SortOrder]): Option[RangePartitioning] = {
+    val ranges = leaves.collect { case r: RangePartitioning if r.ordering.nonEmpty => r }
+    ranges.find { r =>
+      ordering.nonEmpty &&
+        (Offset.isOrderPrefix(r.ordering, ordering) || Offset.isOrderPrefix(ordering, r.ordering))
+    }.orElse(ranges.headOption)
   }
 
   private[sql] def buildOutputAssocForRewrite(
