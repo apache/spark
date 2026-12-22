@@ -206,6 +206,7 @@ object DataType {
       DateType,
       TimestampType,
       BinaryType,
+      UuidType,
       IntegerType,
       BooleanType,
       LongType,
