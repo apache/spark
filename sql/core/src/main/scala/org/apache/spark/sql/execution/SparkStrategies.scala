@@ -1265,8 +1265,8 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
             case (alias: Alias, attr)
                 if alias.references.contains(attr) &&
                   CharVarcharUtils.getRawTypeString(alias.metadata).isDefined =>
-              // For nested CHAR, rebuild the read-side expression using the original type
-              // retained on the alias. A view can also transform a column and keep its name.
+              // A view can transform a column while preserving its name and metadata.
+              // Rebuild the expected read-side expression to recognize nested CHAR padding.
               val expected = CharVarcharUtils.addPaddingForScan(attr.withMetadata(alias.metadata))
               alias.child.semanticEquals(expected)
             case _ => false

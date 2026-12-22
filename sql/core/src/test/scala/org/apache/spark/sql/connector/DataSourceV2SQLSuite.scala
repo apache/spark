@@ -48,6 +48,7 @@ import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelationWithTable}
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2ScanRelation}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
+import org.apache.spark.sql.functions.expr
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.internal.SQLConf.{PARTITION_OVERWRITE_MODE, PartitionOverwriteMode, V2_SESSION_CATALOG_IMPLEMENTATION}
 import org.apache.spark.sql.sources.SimpleScanSource
@@ -3222,7 +3223,10 @@ class DataSourceV2SQLSuiteV1Filter
             "tableName" -> "`spark_catalog`.`default`.`tbl`",
             "operation" -> "MERGE INTO TABLE"))
         withTempView("v") {
-          sql("CREATE TEMP VIEW v AS SELECT id, s, transform(a, x -> upper(x)) AS a, m FROM tbl")
+          val table = spark.table("tbl")
+          val transformed = expr("transform(a, x -> upper(x))").as("a", table.schema("a").metadata)
+          table.select(table("id"), table("s"), transformed, table("m"))
+            .createOrReplaceTempView("v")
           checkError(
             exception = intercept[SparkUnsupportedOperationException] {
               sql("UPDATE v SET id = 1")
