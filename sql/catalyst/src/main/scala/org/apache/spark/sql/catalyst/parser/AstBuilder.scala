@@ -5199,11 +5199,8 @@ class AstBuilder extends DataTypeAstBuilder
         } else {
           Literal(interval, CalendarIntervalType)
         }
-      case UUID =>
-        if (!conf.isUuidTypeEnabled) {
-          throw QueryParsingErrors.unsupportedUuidTypeError(ctx)
-        }
-        toLiteral(input => Option(UuidUtils.parse(input)), UuidType)
+      case UUID if conf.isUuidTypeEnabled =>
+        toLiteral(UuidUtils.parseOptional, UuidType)
       case BINARY_HEX =>
         try {
           Literal(Hex.unhex(value), BinaryType)

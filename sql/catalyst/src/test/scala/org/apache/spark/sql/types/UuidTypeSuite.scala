@@ -109,13 +109,16 @@ class UuidTypeSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
-  test("SPARK-62609: disabled UUID is rejected before parsing the literal body") {
+  test("SPARK-62609: UUID remains an unsupported typed literal when the preview is off") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
       Seq("UUID '00112233445566778899aabbccddeeff'", "UUID 'bad'").foreach { sql =>
         checkError(
           exception = intercept[ParseException](CatalystSqlParser.parseExpression(sql)),
-          condition = "UNSUPPORTED_UUID_TYPE",
-          parameters = Map.empty,
+          condition = "UNSUPPORTED_TYPED_LITERAL",
+          parameters = Map(
+            "unsupportedType" -> "\"UUID\"",
+            "supportedTypes" ->
+              """"DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP", "INTERVAL", "X", "TIME""""),
           context = ExpectedContext(fragment = sql, start = 0, stop = sql.length - 1))
       }
     }

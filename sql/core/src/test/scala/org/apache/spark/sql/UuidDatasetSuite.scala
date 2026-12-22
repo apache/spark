@@ -64,8 +64,12 @@ class UuidDatasetSuite extends StreamTest {
     }
   }
 
-  test("UUID literal filters a UUID column in batch and streaming queries") {
-    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+  testWithWholeStageCodegenOnAndOff(
+      "UUID literal filters a UUID column in batch and streaming queries") { codegen =>
+    val mode = if (codegen.toBoolean) "CODEGEN_ONLY" else "NO_CODEGEN"
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.CODEGEN_FACTORY_MODE.key -> mode) {
       val predicate = "id = UUID '00112233445566778899AABBCCDDEEFF'"
       val other = UUID.fromString("00112233-4455-6677-8899-aabbccddeefe")
       // Use an RDD so the optimizer cannot evaluate the filter on a LocalRelation.

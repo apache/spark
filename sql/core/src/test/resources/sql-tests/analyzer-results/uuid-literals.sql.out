@@ -16,8 +16,12 @@ SELECT UUID '00112233-4455-6677-8899-aabbccddeeff'
 -- !query analysis
 org.apache.spark.sql.catalyst.parser.ParseException
 {
-  "errorClass" : "UNSUPPORTED_UUID_TYPE",
+  "errorClass" : "UNSUPPORTED_TYPED_LITERAL",
   "sqlState" : "0A000",
+  "messageParameters" : {
+    "supportedTypes" : "\"DATE\", \"TIMESTAMP_NTZ\", \"TIMESTAMP_LTZ\", \"TIMESTAMP\", \"INTERVAL\", \"X\", \"TIME\"",
+    "unsupportedType" : "\"UUID\""
+  },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
