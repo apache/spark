@@ -1746,12 +1746,13 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
           sql(s"SELECT id FROM h2.test.decimal_arith WHERE $filter")
         // Spark rounds each result to the scale of its type: DECIMAL(14, 6) for `total / 3`,
         // DECIMAL(38, 6) for `p * q` and DECIMAL(38, 17) for `r - ...` and `r + ...`. H2 computes
-        // them with its own scale, so it matches fewer rows.
+        // them with its own scale, so it matches fewer rows. Each is compared with a value whose
+        // common type with it fits in 38 digits, so the filter is a single comparison.
         val rounded = Seq(
           "total / 3 = 0.833333" -> Seq(Row(1)),
-          "p * q = r" -> Seq(Row(1), Row(2)),
-          "r - 0.000000000000000004 = r" -> Seq(Row(1), Row(2)),
-          "r + 0.000000000000000004 = r" -> Seq(Row(1), Row(2)))
+          "p * q = 1" -> Seq(Row(1)),
+          "r - 0.000000000000000004 = 1" -> Seq(Row(1)),
+          "r + 0.000000000000000004 = 1" -> Seq(Row(1)))
         rounded.foreach { case (filter, rows) =>
           withClue(filter) {
             val df = read(filter)
@@ -1781,11 +1782,14 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
 
         withSQLConf(
             SQLConf.LEGACY_PUSH_DOWN_DECIMAL_ARITHMETIC_IGNORING_RESULT_SCALE.key -> "true") {
+          // H2 compares its own unrounded results, so the legacy push-down matches no row.
           rounded.foreach { case (filter, _) =>
-            withClue(filter) { checkFiltersRemoved(read(filter)) }
+            withClue(filter) {
+              val df = read(filter)
+              checkFiltersRemoved(df)
+              checkAnswer(df, Nil)
+            }
           }
-          // H2 compares its own quotient, so the legacy push-down matches no row.
-          checkAnswer(read("total / 3 = 0.833333"), Nil)
           checkAggregateRemoved(sql("SELECT SUM(total / 3) FROM h2.test.decimal_arith"))
         }
       }
