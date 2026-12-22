@@ -298,6 +298,83 @@ class RocksDBCheckpointFailureInjectionSuite extends StreamTest {
 
   /**
    * This test is to simulate the case where
+   * 1. A snapshot reuses an SST file which another instance's maintenance has deleted
+   * 2. The upload of this snapshot, including the replacement of the SST file, fails
+   * 3. A later snapshot which reuses the same SST file is uploaded
+   * The later snapshot must not reference the replacement file that was never uploaded.
+   */
+  Seq(false, true).foreach { ifEnableStateStoreCheckpointIds =>
+    test(
+      "SPARK-63174: Failed upload of the replacement of a stale reused file " +
+      s"ifEnableStateStoreCheckpointIds = $ifEnableStateStoreCheckpointIds") {
+      val hadoopConf = new Configuration()
+      hadoopConf.set(STREAMING_CHECKPOINT_FILE_MANAGER_CLASS.parent.key, fileManagerClassName)
+      withTempDirAllowFailureInjection { (remoteDir, injectionState) =>
+        withSQLConf(
+          RocksDBConf.ROCKSDB_SQL_CONF_NAME_PREFIX + ".changelogCheckpointing.enabled" -> "true") {
+          val conf = RocksDBConf(StateStoreConf(SQLConf.get)).copy(
+            minVersionsToRetain = 1,
+            minDeltasForSnapshot = 0,
+            minVersionsToDelete = 0,
+            compactOnCommit = false)
+
+          def withTestDB(version: Int, checkpointId: Option[String])(f: RocksDB => Unit): Unit = {
+            withDB(
+              remoteDir.getAbsolutePath,
+              version = version,
+              conf = conf,
+              hadoopConf = hadoopConf,
+              enableStateStoreCheckpointIds = ifEnableStateStoreCheckpointIds,
+              checkpointId = checkpointId)(f)
+          }
+
+          def listSstFiles(): Set[String] = {
+            new File(remoteDir, "SSTs").listFiles().map(_.getName).filter(_.endsWith(".sst")).toSet
+          }
+
+          var checkpointId5: Option[String] = None
+          withTestDB(0, None) { db1 =>
+            // The first commit always uploads its snapshot, since it creates a column family.
+            // Leave it empty, so that no SST file is shared through it.
+            val checkpointId1 = commitAndGetCheckpointId(db1)
+            db1.load(1, checkpointId1)
+            db1.put("key1", "value1")
+            val checkpointId2 = commitAndGetCheckpointId(db1)
+            withTestDB(2, checkpointId2) { db2 =>
+              db2.put("key2", "value2")
+              val checkpointId3 = commitAndGetCheckpointId(db2)
+              db1.doMaintenance() // uploads 2.zip
+              val sstFilesInVersion2 = listSstFiles()
+              assert(sstFilesInVersion2.nonEmpty)
+              withTestDB(3, checkpointId3) { db3 => // loads 2.zip and 3.changelog
+                db2.doMaintenance() // uploads 3.zip, and deletes 2.zip and its SST file
+                assert(listSstFiles().intersect(sstFilesInVersion2).isEmpty)
+                val checkpointId4 = commitAndGetCheckpointId(db3)
+
+                injectionState.failPreCopyFromLocalFileNameRegex = Seq(".*sst")
+                intercept[IOException] {
+                  db3.doMaintenance()
+                }
+                injectionState.failPreCopyFromLocalFileNameRegex = Seq.empty
+
+                db3.load(4, checkpointId4)
+                checkpointId5 = commitAndGetCheckpointId(db3)
+                db3.doMaintenance() // uploads 5.zip
+              }
+            }
+          }
+
+          withTestDB(5, checkpointId5) { db =>
+            assert(new String(db.get("key1"), "UTF-8") == "value1")
+            assert(new String(db.get("key2"), "UTF-8") == "value2")
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * This test is to simulate the case where
    * 1. There is a snapshot checkpoint scheduled
    * 2. The batch eventually failed
    * 3. Query is retried and moved forward
