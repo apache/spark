@@ -168,9 +168,13 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
           raw.copyTagsFrom(r)
           raw
         }
+        // Like the padding of other relations, it keeps the type of the column, which the plan
+        // above it was resolved against: under first-class CHAR/VARCHAR typing, a column that the
+        // relation keeps as STRING with CHAR/VARCHAR metadata is padded as STRING.
         val (read, mapping) = ApplyCharTypePaddingHelper.readSidePadding(r, cleanedRelation,
           attr => CharVarcharUtils.getRawType(attr.dataType, attr.metadata).map { raw =>
-            CharVarcharUtils.addPaddingForScan(attr, raw, mode, r.readPolicy.firstClassTypes,
+            lazy val firstClassTypes = CharVarcharUtils.hasCharVarchar(attr.dataType)
+            CharVarcharUtils.addPaddingForScan(attr, raw, mode, firstClassTypes,
               r.readPolicy.trustNestedNotNull)
           }.getOrElse(attr))
         read match {
