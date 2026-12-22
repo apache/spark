@@ -481,6 +481,32 @@ class DataFramePivotSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62803: the DISTINCT PIVOT guard keeps the rows of a CHAR pivot column") {
+    withTable("t") {
+      sql("CREATE TABLE t (k CHAR(3), v STRING) USING parquet")
+      sql("INSERT INTO t VALUES ('a', 'x'), ('b', 'y')")
+      def pivoted(aggregate: String, values: String = "'a', 'b'"): DataFrame =
+        sql(s"SELECT * FROM t PIVOT ($aggregate FOR k IN ($values))")
+      val keepNulls = SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES.key -> "false"
+      Seq(
+        Seq(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true"),
+        Seq(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false"),
+        Seq(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true")).foreach { charConfs =>
+        withSQLConf(charConfs :+ keepNulls: _*) {
+          checkAnswer(pivoted("listagg(DISTINCT v, ',')"), Row("x", "y"))
+          checkAnswer(pivoted("array_agg(DISTINCT v ORDER BY v)"), Row(Seq("x"), Seq("y")))
+          checkAnswer(pivoted("listagg(DISTINCT v, ',')", "'a', NULL"), Row("x", null))
+          // The copies' padded guards stay equal, so one distinct group.
+          val collected = pivoted("collect_list(DISTINCT v) RESPECT NULLS")
+          checkAnswer(collected, Row(Seq("x"), Seq("y")))
+          assert(collected.queryExecution.optimizedPlan.collect {
+            case e: Expand => e.projections.size
+          } == Seq(1), charConfs)
+        }
+      }
+    }
+  }
+
   test("SPARK-62803: a declarative aggregate with a constant argument keeps the IF") {
     // A FILTER would make the DISTINCT aggregate of a single pivot value plan an Expand.
     val df = Seq((1, 10, "x"), (1, 10, "y"), (1, 20, "z")).toDF("k", "a", "b")
@@ -987,7 +1013,7 @@ class DataFramePivotSuite extends SharedSparkSession {
   }
 }
 
-/** Counts every input, NULLs included, and returns the count as a string. */
+/** Counts its input pairs and returns the count as a string. */
 private object CountPairsAggregator extends Aggregator[(Int, Int), Long, String] {
   override def zero: Long = 0L
   override def reduce(count: Long, input: (Int, Int)): Long = count + 1
@@ -997,6 +1023,7 @@ private object CountPairsAggregator extends Aggregator[(Int, Int), Long, String]
   override def outputEncoder: Encoder[String] = Encoders.STRING
 }
 
+/** Counts every input, NULLs included, and returns the count as a string. */
 private object CountInputsAggregator extends Aggregator[String, Long, String] {
   override def zero: Long = 0L
   override def reduce(count: Long, input: String): Long = count + 1

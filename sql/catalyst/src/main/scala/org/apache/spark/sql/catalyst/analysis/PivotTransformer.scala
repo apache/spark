@@ -174,7 +174,8 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
       // The FILTERs would evaluate a non-deterministic pivot column once per pivot value.
       def restrictsByFilter(function: AggregateFunction): Boolean =
         pivotColumn.deterministic && isRestrictedByFilter(function)
-      // Shared by the DISTINCT copies, see guardArguments. An InSet keeps the plan linear.
+      // Shared by the DISTINCT copies, see guardArguments. An InSet keeps the plan linear, and
+      // ApplyCharTypePadding pads it as it pads the FILTERs.
       lazy val listedCondition: Expression = {
         val (nullValues, values) = evalPivotValues.partition(_ == null)
         val listed = Option.when(values.nonEmpty)(InSet(pivotColumn, HashSet() ++ values))
