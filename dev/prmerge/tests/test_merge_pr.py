@@ -44,6 +44,7 @@ class MergePrPushTests(unittest.TestCase):
                 return "1\n"
             return "abc\n"
 
+        # A Mock, so the failed-push test can check that the failed push still cleans up.
         clean_up = Mock()
         out = io.StringIO()
         exit_code = None
@@ -52,10 +53,13 @@ class MergePrPushTests(unittest.TestCase):
             patch.object(merge_spark_pr.git, "push", side_effect=push),
             patch.multiple(
                 merge_spark_pr,
+                # Confirms the "Push to <remote>?" prompt, which the empty input below would
+                # decline, exiting through fail("Okay, exiting") before the push.
                 continue_maybe=Mock(),
                 clean_up=clean_up,
                 get_json_pages=Mock(return_value=[]),  # the PR has no labels
             ),
+            # Answers the primary-author prompt with an empty line, so the PR author is used.
             patch("builtins.input", return_value=""),
             redirect_stdout(out),
         ):
