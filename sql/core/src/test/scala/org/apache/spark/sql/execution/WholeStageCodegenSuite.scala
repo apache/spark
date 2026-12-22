@@ -4668,9 +4668,13 @@ class WholeStageCodegenSuite extends SharedSparkSession
       withUserDefinedFunction("g" -> true) {
         spark.udf.register("g", (s: String) => { calls.add(1); s.toInt })
         Seq(true, false).foreach { codegen =>
+          // The call counts below hold only with subexpression elimination on, in the filter of
+          // whole-stage codegen too: without it `g(s)` runs at every occurrence.
           withSQLConf(
               SQLConf.ANSI_ENABLED.key -> "true",
               SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false",
+              SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true",
+              SQLConf.SUBEXPRESSION_ELIMINATION_FILTER_EXEC_ENABLED.key -> "true",
               SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
             withClue(s"wholeStage=$codegen: ") {
               // The CASE WHEN has `g(s)` in every branch, so it always evaluates it, and the

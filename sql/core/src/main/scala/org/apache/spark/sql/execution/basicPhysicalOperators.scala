@@ -393,7 +393,7 @@ trait GeneratePredicateHelper extends PredicateHelper {
    * caller must have generated them with the code of the input columns hidden (see
    * `subExprStatesToEliminate`), so no state carries a column's code; this code then loads each
    * column itself, before the first check or conjunct that reads it, and a state after the loads
-   * of the conjunct that first references it (4).
+   * of the first conjunct that always evaluates it (4).
    *
    * The conjuncts are generated one by one, loading a column only when it is needed, so that a
    * FALSE conjunct skips the rest. This is very perf sensitive. The invariants:
@@ -466,7 +466,7 @@ trait GeneratePredicateHelper extends PredicateHelper {
     /**
      * Generates code for `c`, given as `bound` after binding against the attributes whose
      * nullability it is generated with, after `subExprsCode`, the code of the states it is the
-     * first to reference. A NULL value sets `flag`, or drops the row if None.
+     * first to always evaluate. A NULL value sets `flag`, or drops the row if None.
      */
     def genPredicate(
         c: Expression,
@@ -852,8 +852,8 @@ case class FilterExec(condition: Expression, child: SparkPlan)
 
     // Eliminate the common subexpressions of `otherPreds` only when one of them is not cheap,
     // per `CollapseProject.isCheap`. Kept inline, a state computes the repeated expression once,
-    // before the first conjunct that references it, instead of at each occurrence, so it adds no
-    // local variable, but when the code of the states together exceeds `methodSplitThreshold`
+    // before the first conjunct that always evaluates it, instead of at each occurrence, so it adds
+    // no local variable, but when the code of the states together exceeds `methodSplitThreshold`
     // and the parameters of each fit in a Java method, each common subexpression becomes a
     // method with up to two mutable fields, which is known only once the states are generated,
     // after this gate. Sharing a cheap subexpression, such as the struct field of
@@ -862,7 +862,7 @@ case class FilterExec(condition: Expression, child: SparkPlan)
     // skips leaf expressions. `subexpressionElimination.filterExec.enabled` turns this off
     // independently of subexpression elimination elsewhere.
     // Only the common subexpressions that `conjunctSubexpressionsToEliminate` keeps are eliminated
-    // and count here: one that no conjunct always evaluates is evaluated where it occurs
+    // and count here: e.g., one that no conjunct always evaluates is evaluated where it occurs
     // (SPARK-60774).
     lazy val commonExprs = ctx.conjunctSubexpressionsToEliminate(
       boundOtherPreds, otherPredsEquivalentExpressions.getCommonSubexpressions)
