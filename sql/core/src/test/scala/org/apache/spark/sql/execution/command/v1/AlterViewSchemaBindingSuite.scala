@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.command.v1
 
-import org.apache.spark.sql.Row
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.SchemaEvolution
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
@@ -33,8 +33,14 @@ class AlterViewSchemaBindingSuite
   private def viewMeta(viewName: String): CatalogTable =
     spark.sessionState.catalog.getTableMetadata(TableIdentifier(viewName, Some(namespace)))
 
+  override protected def storedViewProperties(name: String): Map[String, String] =
+    viewMeta(name).properties
+
+  override protected def storedQueryColumnNames(name: String): Seq[String] =
+    viewMeta(name).viewQueryColumnNames
+
   // Overwrites the view's stored query column names and keeps its schema.
-  private def setStoredQueryColumnNames(viewName: String, names: Seq[String]): Unit = {
+  override protected def setStoredQueryColumnNames(viewName: String, names: Seq[String]): Unit = {
     val meta = viewMeta(viewName)
     val nameProps = names.zipWithIndex.map { case (name, i) =>
       s"$VIEW_QUERY_OUTPUT_COLUMN_NAME_PREFIX$i" -> name
@@ -42,6 +48,48 @@ class AlterViewSchemaBindingSuite
     val props = meta.properties.filterNot(_._1.startsWith(VIEW_QUERY_OUTPUT_PREFIX)) ++
       nameProps + (VIEW_QUERY_OUTPUT_NUM_COLUMNS -> names.length.toString)
     spark.sessionState.catalog.alterTable(meta.copy(properties = props))
+  }
+
+  override protected def setStoredSchemaModeWithoutQueryColumnNames(
+      viewName: String,
+      mode: String): Unit = {
+    val meta = viewMeta(viewName)
+    val props = meta.properties.filterNot(_._1.startsWith(VIEW_QUERY_OUTPUT_PREFIX)) +
+      (VIEW_SCHEMA_MODE -> mode)
+    spark.sessionState.catalog.alterTable(meta.copy(properties = props))
+  }
+
+  // A view whose column list repeats its body's names, switched to EVOLUTION, and a body that then
+  // stops returning a listed column.
+  private def withColumnListViewAfterSourceDropsColumn(legacy: Boolean)(f: String => Unit): Unit = {
+    val src = s"$catalog.$namespace.v_evo_src_drops_column"
+    val view = s"$catalog.$namespace.v_evo_column_list_src_drops_column"
+    withView(view, src) {
+      sql(s"CREATE VIEW $src AS SELECT 1 AS a, 2 AS b")
+      sql(s"CREATE VIEW $view (a, b) AS SELECT * FROM $src")
+      withSQLConf(SQLConf.VIEW_SCHEMA_EVOLUTION_DROPS_COLUMN_LIST.key -> legacy.toString) {
+        sql(s"ALTER VIEW $view WITH SCHEMA EVOLUTION")
+      }
+      sql(s"CREATE OR REPLACE VIEW $src AS SELECT 1 AS a")
+      f(view)
+    }
+  }
+
+  test("a column-list view altered to EVOLUTION fails once its body loses a listed column") {
+    withColumnListViewAfterSourceDropsColumn(legacy = false) { view =>
+      assert(schemaModeOf(view) == "TYPE EVOLUTION")
+      val e = intercept[AnalysisException](sql(s"SELECT * FROM $view").collect())
+      assert(e.getCondition == "INCOMPATIBLE_VIEW_SCHEMA_CHANGE")
+    }
+  }
+
+  test("with the legacy config a column-list view altered to EVOLUTION follows its body") {
+    withColumnListViewAfterSourceDropsColumn(legacy = true) { view =>
+      assert(schemaModeOf(view) == "EVOLUTION")
+      val df = sql(s"SELECT * FROM $view")
+      assert(df.columns.toSeq == Seq("a"))
+      checkAnswer(df, Row(1))
+    }
   }
 
   Seq("COMPENSATION", "BINDING", "TYPE EVOLUTION").foreach { mode =>

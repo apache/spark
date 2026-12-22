@@ -26,7 +26,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.{CapturesConfig, SQLConfHelper, TableIdentifier}
-import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, GlobalTempView, LocalTempView, ResolvedIdentifier, ResolvedPersistentView, SchemaEvolution, SchemaUnsupported, ViewSchemaMode, ViewType}
+import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, GlobalTempView, LocalTempView, ResolvedIdentifier, ResolvedPersistentView, SchemaEvolution, SchemaTypeEvolution, SchemaUnsupported, ViewSchemaMode, ViewType}
 import org.apache.spark.sql.catalyst.analysis.V2Reference
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType, TemporaryViewRelation}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, SubqueryExpression, VariableReference}
@@ -332,12 +332,15 @@ case class AlterViewAsCommand(
     logDebug(s"Try to uncache ${viewIdent.quotedString} before replacing.")
     CommandUtils.uncacheTableOrView(session, viewIdent)
 
-    val newProperties = generateViewProperties(
-      viewMeta.properties,
-      session,
-      analyzedPlan.schema.fieldNames, // The query output column names
-      analyzedPlan.schema.fieldNames, // Will match the view schema names
-      viewMeta.viewSchemaMode)
+    val newProperties = withColumnListMarker(
+      generateViewProperties(
+        viewMeta.properties,
+        session,
+        analyzedPlan.schema.fieldNames, // The query output column names
+        analyzedPlan.schema.fieldNames, // Will match the view schema names
+        viewMeta.viewSchemaMode),
+      // The new view text replaces the column list too.
+      hasColumnList = false)
 
     val newSchema = CharVarcharUtils.getRawSchema(analyzedPlan.schema)
     val updatedViewMeta = viewMeta.copy(
@@ -399,12 +402,19 @@ case class AlterViewSchemaBindingCommand(name: TableIdentifier, viewSchemaMode: 
         storedColumnNames.toArray
       }
 
+    val newSchemaMode = schemaModeForAlterView(
+      viewSchemaMode,
+      viewMeta.viewSchemaMode,
+      viewMeta.properties,
+      storedColumnNames,
+      schemaFieldNames.toImmutableArraySeq)
+
     val newProperties = generateViewProperties(
       viewMeta.properties,
       session,
       queryColumnNames,
       schemaFieldNames,
-      viewSchemaMode,
+      newSchemaMode,
       captureNewPath = false)
 
     val updatedViewMeta = viewMeta.copy(properties = newProperties)
@@ -535,6 +545,61 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
     }
   }
 
+
+  /**
+   * Returns `properties` with [[CatalogTable.VIEW_HAS_COLUMN_LIST]] set if `hasColumnList`, and
+   * without it otherwise.
+   */
+  def withColumnListMarker(
+      properties: Map[String, String],
+      hasColumnList: Boolean): Map[String, String] = {
+    if (hasColumnList) {
+      properties + (CatalogTable.VIEW_HAS_COLUMN_LIST -> "true")
+    } else {
+      properties - CatalogTable.VIEW_HAS_COLUMN_LIST
+    }
+  }
+
+  /**
+   * The schema mode that ALTER VIEW ... WITH SCHEMA stores. As in CREATE VIEW, EVOLUTION on a view
+   * with a column list means TYPE EVOLUTION: an EVOLUTION view is read without its column list, so
+   * its columns would take the names of the query's output columns instead.
+   *
+   * A view has a column list only if it is not an EVOLUTION view and stores as many query output
+   * column names as it has columns: EVOLUTION views may keep stale query output column names
+   * written by older versions, and a column list stores one name per column, so names of a
+   * different count are stale and never mean a column list. Such a view has a column list if it
+   * has [[CatalogTable.VIEW_HAS_COLUMN_LIST]], which older versions keep when their ALTER VIEW
+   * ... WITH SCHEMA EVOLUTION drops the column list, or, for views created before that property
+   * existed, if its query output column names differ from its column names. The latter misses a
+   * column list that repeats the query's column names.
+   *
+   * It also matches a non-EVOLUTION view whose stale query output column names an earlier ALTER
+   * VIEW ... WITH SCHEMA copied, when there are as many of them as the view has columns, so ALTER
+   * VIEW ... WITH SCHEMA EVOLUTION stores TYPE EVOLUTION and keeps them; CREATE OR REPLACE VIEW or
+   * ALTER VIEW ... AS repairs such a view (see the TODO in ViewSyncSchemaToMetaStore).
+   *
+   * With [[SQLConf.VIEW_SCHEMA_EVOLUTION_DROPS_COLUMN_LIST]] set, EVOLUTION is stored on every
+   * view, as in Spark 4.3 and earlier, so a view with a column list is read without it.
+   */
+  def schemaModeForAlterView(
+      newSchemaMode: ViewSchemaMode,
+      currentSchemaMode: ViewSchemaMode,
+      properties: Map[String, String],
+      queryColumnNames: Seq[String],
+      viewColumnNames: Seq[String]): ViewSchemaMode = {
+    def hasColumnList: Boolean =
+      currentSchemaMode != SchemaEvolution && queryColumnNames.nonEmpty &&
+        queryColumnNames.length == viewColumnNames.length &&
+        (properties.get(CatalogTable.VIEW_HAS_COLUMN_LIST).contains("true") ||
+          queryColumnNames != viewColumnNames)
+    if (newSchemaMode == SchemaEvolution &&
+        !conf.getConf(SQLConf.VIEW_SCHEMA_EVOLUTION_DROPS_COLUMN_LIST) && hasColumnList) {
+      SchemaTypeEvolution
+    } else {
+      newSchemaMode
+    }
+  }
 
   /**
    * Generate the view properties in CatalogTable, including:
@@ -922,8 +987,13 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
     val aliasedSchema = CharVarcharUtils.getRawSchema(
       aliasPlan(session, analyzedPlan, userSpecifiedColumns, retainMetadata = isMetricView).schema,
       session.sessionState.conf)
-    val newProperties = generateViewProperties(
+    val viewProperties = generateViewProperties(
       properties, session, analyzedPlan.schema.fieldNames, aliasedSchema.fieldNames, viewSchemaMode)
+    val newProperties = if (isMetricView) {
+      viewProperties
+    } else {
+      withColumnListMarker(viewProperties, hasColumnList = userSpecifiedColumns.nonEmpty)
+    }
 
     val tableType = if (isMetricView) CatalogTableType.METRIC_VIEW else CatalogTableType.VIEW
 
