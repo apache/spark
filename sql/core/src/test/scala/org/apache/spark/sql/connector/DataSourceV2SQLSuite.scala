@@ -28,6 +28,7 @@ import scala.util.matching.Regex
 
 import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException, SparkUnsupportedOperationException}
 import org.apache.spark.sql._
+import org.apache.spark.sql.IntegratedUDFTestUtils.{registerTestUDF, shouldTestPythonUDFs, TestPythonUDF}
 import org.apache.spark.sql.catalyst.{InternalRow, QualifiedTableName, TableIdentifier}
 import org.apache.spark.sql.catalyst.CurrentUserContext.CURRENT_USER
 import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableException, NoSuchNamespaceException, RelationTimeTravel, TableAlreadyExistsException, UnresolvedRelation, UnresolvedStar}
@@ -3068,6 +3069,29 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("SPARK-62918: UPDATE and MERGE INTO TABLE: cached v1 table") {
+    withTable("tbl") {
+      sql("CREATE TABLE tbl (id bigint) USING parquet")
+      sql("CACHE TABLE tbl")
+      checkError(
+        exception = intercept[SparkUnsupportedOperationException] {
+          sql("UPDATE tbl SET id = 1")
+        },
+        condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`tbl`",
+          "operation" -> "UPDATE TABLE"))
+      checkError(
+        exception = intercept[SparkUnsupportedOperationException] {
+          sql("MERGE INTO tbl USING source ON tbl.id = source.id WHEN MATCHED THEN DELETE")
+        },
+        condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`tbl`",
+          "operation" -> "MERGE INTO TABLE"))
+    }
+  }
+
   test("MERGE INTO TABLE") {
     val target = "testcat.ns1.ns2.target"
     val source = "testcat.ns1.ns2.source"
@@ -3243,6 +3267,50 @@ class DataSourceV2SQLSuiteV1Filter
           parameters = Map(
             "tableName" -> "`relcat`.`ns1`.`ns2`.`tbl`",
             "operation" -> "UPDATE TABLE"))
+      }
+    }
+  }
+
+  test("SPARK-62914: UPDATE TABLE with a Python UDF") {
+    assume(shouldTestPythonUDFs)
+    val t = "testcat.ns1.ns2.tbl"
+    withTable(t) {
+      withUserDefinedFunction("pyudf" -> true) {
+        registerTestUDF(TestPythonUDF(name = "pyudf"), spark)
+        sql(s"CREATE TABLE $t (id bigint, p int) USING foo")
+        checkError(
+          exception = intercept[SparkUnsupportedOperationException] {
+            sql(s"UPDATE $t SET p = 1 WHERE pyudf(id) = 2")
+          },
+          condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          parameters = Map(
+            "tableName" -> "`testcat`.`ns1`.`ns2`.`tbl`",
+            "operation" -> "UPDATE TABLE"))
+      }
+    }
+  }
+
+  test("SPARK-62914: MERGE INTO TABLE with a Python UDF that reads both tables") {
+    assume(shouldTestPythonUDFs)
+    val target = "testcat.ns1.ns2.target"
+    val source = "testcat.ns1.ns2.source"
+    withTable(target, source) {
+      withUserDefinedFunction("pyudf" -> true) {
+        registerTestUDF(TestPythonUDF(name = "pyudf"), spark)
+        sql(s"CREATE TABLE $target (id bigint, p int) USING foo")
+        sql(s"CREATE TABLE $source (id bigint, p int) USING foo")
+        checkError(
+          exception = intercept[SparkUnsupportedOperationException] {
+            sql(
+              s"""MERGE INTO $target AS target
+                 |USING $source AS source
+                 |ON pyudf(target.id + source.id) = 2
+                 |WHEN MATCHED THEN DELETE""".stripMargin)
+          },
+          condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          parameters = Map(
+            "tableName" -> "`testcat`.`ns1`.`ns2`.`target`",
+            "operation" -> "MERGE INTO TABLE"))
       }
     }
   }

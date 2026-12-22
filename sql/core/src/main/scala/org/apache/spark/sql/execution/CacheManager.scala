@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.analysis.{ExternalLookupJoinEligibility,
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SubqueryExpression}
 import org.apache.spark.sql.catalyst.optimizer.EliminateResolvedHint
-import org.apache.spark.sql.catalyst.plans.logical.{Command, LogicalPlan, ResolvedHint, SubqueryAlias, View}
+import org.apache.spark.sql.catalyst.plans.logical.{Command, LogicalPlan, MergeIntoTable, ResolvedHint, SubqueryAlias, UpdateTable, View}
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
 import org.apache.spark.sql.catalyst.util.sideBySide
 import org.apache.spark.sql.classic.{Dataset, SparkSession}
@@ -755,7 +755,11 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
     //   that a lookup side reads keep using cached data. Today the whole definition is skipped.
     val lookupSidePlans =
       if (entries.isEmpty) Nil else ExternalLookupJoinEligibility.lookupSidePlans(plan)
-    val newPlan = plan.transformDownWithPruning(node => !lookupSidePlans.exists(_ eq node)) {
+    // An UPDATE or a MERGE that was not rewritten as a row-level operation does not run, so
+    // nothing under it needs cached data. The planner only rejects it, and it needs the relation
+    // of the target to name the table.
+    val newPlan = plan.transformDownWithPruning(node => !node.isInstanceOf[UpdateTable] &&
+        !node.isInstanceOf[MergeIntoTable] && !lookupSidePlans.exists(_ eq node)) {
       case command: Command => command
 
       case currentFragment =>
