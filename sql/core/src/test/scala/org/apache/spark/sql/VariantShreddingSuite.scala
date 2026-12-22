@@ -195,6 +195,7 @@ class VariantShreddingSuite extends SharedSparkSession with ParquetTest {
       Row(metadata(Nil), null, Array(Row(null, null))))
     checkException(path, "v", "MALFORMED_VARIANT")
     checkException(path, "variant_get(v, '$[0]')", "MALFORMED_VARIANT")
+    checkException(path, "variant_get(v, '$[*]')", "MALFORMED_VARIANT")
 
     // Shredded field must not be null.
     // Construct the schema manually, because SparkShreddingUtils.variantShreddingSchema will make
@@ -344,6 +345,123 @@ class VariantShreddingSuite extends SharedSparkSession with ParquetTest {
       """[null,{"a":null},{"a":"null"},{}]""")
     checkExpr(path, "cast(v as string)", strings: _*)
     checkExpr(path, "v", strings.map(parseJson): _*)
+  }
+
+  testWithTempPath("extract with [*] from a shredded array") { path =>
+    val keys = Seq("a", "b")
+    writeRows(path, "v struct<metadata binary, value binary, typed_value array<" +
+      "struct<value binary, typed_value struct<a struct<value binary, typed_value string>>>>>",
+      // [{"a":"2000-01-01"},{"a":"1000-01-01","b":[7]}], b is in the left over value.
+      Row(metadata(keys), null, Array(
+        Row(null, Row(Row(null, "2000-01-01"))),
+        Row(shreddedValue("""{"b": [7]}""", keys), Row(Row(null, "1000-01-01"))))),
+      // [null,{"a":null},{"a":"null"},{},[8]]
+      Row(metadata(keys), null, Array(
+        Row(value("null"), null),
+        Row(null, Row(Row(value("null"), null))),
+        Row(null, Row(Row(null, "null"))),
+        Row(null, Row(Row(null, null))),
+        Row(value("[8]"), null))),
+      // []
+      Row(metadata(keys), null, Array()),
+      // {"a":"x"}, which is not an array, is put into `value` as a whole.
+      Row(metadata(keys), shreddedValue("""{"a": "x"}""", keys), null))
+
+    def checkJson(expr: String, expected: String*): Unit =
+      checkExpr(path, s"to_json($expr)", expected: _*)
+
+    checkJson("variant_get(v, '$[*]')",
+      """[{"a":"2000-01-01"},{"a":"1000-01-01","b":[7]}]""",
+      """[null,{"a":null},{"a":"null"},{},[8]]""", "[]", null)
+    // An element with no `a` is skipped, and a variant null is a match.
+    checkJson("variant_get(v, '$[*].a')",
+      """["2000-01-01","1000-01-01"]""", """[null,"null"]""", "[]", null)
+    // `b` is not in `typed_value`.
+    checkJson("variant_get(v, '$[*].b')", "[[7]]", "[]", "[]", null)
+    checkJson("variant_get(v, '$[*].b[*]')", "[7]", "[]", "[]", null)
+    checkJson("variant_get(v, '$[*].a.x')", "[]", "[]", "[]", null)
+    checkJson("variant_get(v, '$[*][0]')", "[]", "[8]", "[]", null)
+    checkJson("variant_get(v, '$[*][*]')", "[]", "[8]", "[]", null)
+    // No array at the first `[*]`.
+    checkJson("variant_get(v, '$[1][*]')", null, null, null, null)
+    checkJson("variant_get(v, '$[4][*]')", null, "[8]", null, null)
+    checkJson("variant_get(v, '$.a[*]')", null, null, null, null)
+
+    // The type applies to the whole array.
+    checkExpr(path, "variant_get(v, '$[*].a', 'string')",
+      """["2000-01-01","1000-01-01"]""", """[null,"null"]""", "[]", null)
+    checkExpr(path, "variant_get(v, '$[*].a', 'array<string>')",
+      Seq("2000-01-01", "1000-01-01"), Seq(null, "null"), Seq(), null)
+    checkExpr(path, "try_variant_get(v, '$[*].a', 'array<date>')",
+      Seq(Date.valueOf("2000-01-01"), Date.valueOf("1000-01-01")), Seq(null, null), Seq(), null)
+    checkExpr(path, "variant_get(v, '$[*].b[*]', 'array<int>')", Seq(7), Seq(), Seq(), null)
+    checkExpr(path, "try_variant_get(v, '$[*].a', 'int')", null, null, null, null)
+    // The string "null" cannot be cast into date, and an array cannot be cast into int.
+    checkException(path, "variant_get(v, '$[*].a', 'array<date>')", "INVALID_VARIANT_CAST")
+    checkException(path, "variant_get(v, '$[*].a', 'int')", "INVALID_VARIANT_CAST")
+
+    // The array is in `value`, as `typed_value` is not an array.
+    writeRows(path, writeSchema(IntegerType),
+      Row(metadata(Nil), value("[1, [2, 3]]"), null), Row(metadata(Nil), null, 4))
+    checkJson("variant_get(v, '$[*]')", "[1,[2,3]]", null)
+    checkJson("variant_get(v, '$[*][*]')", "[2,3]", null)
+    checkExpr(path, "variant_get(v, '$[*][1]', 'array<int>')", Seq(3), null)
+  }
+
+  testWithTempPath("extract with [*] from shredded arrays in a shredded object") { path =>
+    val keys = Seq("a", "b", "c", "u", "x")
+    val b = "struct<value binary, typed_value array<struct<value binary, typed_value int>>>"
+    writeRows(path, "v struct<metadata binary, value binary, typed_value struct<" +
+      "a struct<value binary, typed_value array<" +
+      s"struct<value binary, typed_value struct<b $b>>>>>>",
+      // {"a":[{"b":[1,2]},{"b":[3]},{"c":4},{"b":[]}],"u":[{"x":5},{"x":6}]}, c and u are in the
+      // left over values.
+      Row(metadata(keys), shreddedValue("""{"u": [{"x": 5}, {"x": 6}]}""", keys), Row(Row(null,
+        Array(
+          Row(null, Row(Row(null, Array(Row(null, 1), Row(null, 2))))),
+          Row(null, Row(Row(null, Array(Row(null, 3))))),
+          Row(shreddedValue("""{"c": 4}""", keys), Row(Row(null, null))),
+          Row(null, Row(Row(null, Array()))))))),
+      // {"a":[{"b":7},{"b":["s",8]},9]}
+      Row(metadata(keys), null, Row(Row(null,
+        Array(
+          Row(null, Row(Row(value("7"), null))),
+          Row(null, Row(Row(null, Array(Row(value("\"s\""), null), Row(null, 8))))),
+          Row(value("9"), null))))),
+      // {"a":5}
+      Row(metadata(keys), null, Row(Row(value("5"), null))),
+      // {"a":null}
+      Row(metadata(keys), null, Row(Row(value("null"), null))),
+      // {}
+      Row(metadata(keys), null, Row(Row(null, null))))
+
+    def checkJson(expr: String, expected: String*): Unit =
+      checkExpr(path, s"to_json($expr)", expected: _*)
+
+    checkJson("variant_get(v, '$.a[*]')",
+      """[{"b":[1,2]},{"b":[3]},{"c":4},{"b":[]}]""", """[{"b":7},{"b":["s",8]},9]""",
+      null, null, null)
+    checkJson("variant_get(v, '$.a[*].b')", "[[1,2],[3],[]]", """[7,["s",8]]""", null, null, null)
+    // Several `[*]` give one flat array, and a `b` that is not an array is skipped.
+    checkJson("variant_get(v, '$.a[*].b[*]')", "[1,2,3]", """["s",8]""", null, null, null)
+    checkJson("variant_get(v, '$.a[*].b[0]')", "[1,3]", """["s"]""", null, null, null)
+    checkJson("variant_get(v, '$.a[*].b[1]')", "[2]", "[8]", null, null, null)
+    checkJson("variant_get(v, '$.a[0].b[*]')", "[1,2]", null, null, null, null)
+    checkJson("variant_get(v, '$.a[1].b[*]')", "[3]", """["s",8]""", null, null, null)
+    checkJson("variant_get(v, '$.a[9].b[*]')", null, null, null, null, null)
+    // Fields that are not in `typed_value`.
+    checkJson("variant_get(v, '$.a[*].c')", "[4]", "[]", null, null, null)
+    checkJson("variant_get(v, '$.u[*].x')", "[5,6]", null, null, null, null)
+    checkJson("variant_get(v, '$.u[*]')", """[{"x":5},{"x":6}]""", null, null, null, null)
+
+    checkExpr(path, "try_variant_get(v, '$.a[*].b[*]', 'array<int>')",
+      Seq(1, 2, 3), Seq(null, 8), null, null, null)
+    checkExpr(path, "variant_get(v, '$.a[*].b[1]', 'array<long>')",
+      Seq(2L), Seq(8L), null, null, null)
+    checkExpr(path, "variant_get(v, '$.a[*].b[*]', 'string')",
+      "[1,2,3]", """["s",8]""", null, null, null)
+    checkExpr(path, "variant_get(v, '$.u[*].x', 'array<int>')", Seq(5, 6), null, null, null, null)
+    checkException(path, "variant_get(v, '$.a[*].b[*]', 'array<int>')", "INVALID_VARIANT_CAST")
   }
 
   testWithTempPath("missing fields") { path =>

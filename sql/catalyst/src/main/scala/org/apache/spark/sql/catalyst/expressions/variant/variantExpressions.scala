@@ -614,18 +614,33 @@ case class VariantGet(
     }
   }
 
-  // Whether `path` is a constant whose parsed segments include `[*]`; a quoted key named `[*]`, as
-  // in `$['[*]']`, does not count. Also false for a constant path that fails to evaluate: callers
-  // then treat it as a path without `[*]`, and whichever code evaluates it next raises its error.
-  @transient lazy val hasWildcardPath: Boolean = path.foldable && {
+  // The number of `[*]` segments in the parsed `path`, if it is a constant; a quoted key named
+  // `[*]`, as in `$['[*]']`, does not count. Also 0 for a constant path that fails to evaluate:
+  // callers then treat it as a path without `[*]`, and whichever code evaluates it next raises its
+  // error.
+  @transient private lazy val wildcardCount: Int = if (path.foldable) {
     try {
       val p = path.eval()
-      p != null && p.toString.contains("[*]") && VariantPathParser
-        .parse(p.toString, legacyPathBackslashAsLiteral).exists(_.contains(ArrayWildcardExtraction))
+      if (p != null && p.toString.contains("[*]")) {
+        VariantPathParser.parse(p.toString, legacyPathBackslashAsLiteral)
+          .map(_.count(_ == ArrayWildcardExtraction)).getOrElse(0)
+      } else {
+        0
+      }
     } catch {
-      case NonFatal(_) => false
+      case NonFatal(_) => 0
     }
+  } else {
+    0
   }
+
+  def hasWildcardPath: Boolean = wildcardCount > 0
+
+  // Whether `path` has several `[*]`. Their matches are flattened into one array, which can be
+  // larger than the variant that they come from, so that collecting them can fail with
+  // VARIANT_SIZE_LIMIT. The matches of one `[*]` are values of one array, and their array is not
+  // larger than that array.
+  def hasSeveralWildcards: Boolean = wildcardCount > 1
 
   final override def nodePatternsInternal(): Seq[TreePattern] = Seq(VARIANT_GET)
 
@@ -772,21 +787,24 @@ case object VariantGet {
       input: VariantVal,
       parsedPath: Array[VariantPathSegment],
       dataType: DataType,
+      castArgs: VariantCastArgs): Any =
+    variantGet(new Variant(input.getValue, input.getMetadata), parsedPath, 0, dataType, castArgs)
+
+  /** Extracts from `input` the part of `parsedPath` that starts at the index `start`. */
+  def variantGet(
+      input: Variant,
+      parsedPath: Array[VariantPathSegment],
+      start: Int,
+      dataType: DataType,
       castArgs: VariantCastArgs): Any = {
-    var v = new Variant(input.getValue, input.getMetadata)
-    var i = 0
+    var v = input
+    var i = start
     while (i < parsedPath.length) {
       v = parsedPath(i) match {
         case ObjectExtraction(key) if v.getType == Type.OBJECT => v.getFieldByKey(key)
         case ArrayExtraction(index) if v.getType == Type.ARRAY => v.getElementAtIndex(index)
         case ArrayWildcardExtraction if v.getType == Type.ARRAY =>
-          val matches = wildcardMatches(v, parsedPath, i, castArgs.failOnError)
-          // The array is already built with only the metadata it needs.
-          return if (dataType == VariantType) {
-            new VariantVal(matches.getValue, matches.getMetadata)
-          } else {
-            VariantGet.cast(matches, dataType, castArgs)
-          }
+          return wildcardMatches(v, parsedPath, i, dataType, castArgs)
         case _ => null
       }
       if (v == null) return null
@@ -795,44 +813,75 @@ case object VariantGet {
     VariantGet.cast(v, dataType, castArgs)
   }
 
-  /**
-   * Returns a variant array of every value in `v` that `parsedPath` matches from `start`, the
-   * index of its first `[*]`. Values with no match are skipped.
-   */
+  // A separate method, so that the closure does not capture the loop variables of `variantGet`.
   private def wildcardMatches(
       v: Variant,
       parsedPath: Array[VariantPathSegment],
       start: Int,
-      failOnError: Boolean): Variant = {
+      dataType: DataType,
+      castArgs: VariantCastArgs): Any =
+    wildcardResult(dataType, castArgs)(_.collect(v, parsedPath, start))
+
+  /**
+   * Collects the values that a path with `[*]` matches into a variant array. A caller that reads
+   * a match from another source calls `startMatch` and then appends the match to `builder`.
+   */
+  final class WildcardMatches private[VariantGet] () {
     val builder = new VariantBuilder(false)
-    val arrayStart = builder.getWritePos
-    val offsets = new java.util.ArrayList[Integer]()
-    def collect(v: Variant, i: Int): Unit = {
+    private[this] val arrayStart = builder.getWritePos
+    private[this] val offsets = new java.util.ArrayList[Integer]()
+
+    def startMatch(): Unit = offsets.add(builder.getWritePos - arrayStart)
+
+    /**
+     * Adds every value in `v` that `parsedPath` matches from the index `i`. Values with no match
+     * are skipped.
+     */
+    def collect(v: Variant, parsedPath: Array[VariantPathSegment], i: Int): Unit = {
       if (i == parsedPath.length) {
-        offsets.add(builder.getWritePos - arrayStart)
+        startMatch()
         builder.appendVariant(v)
       } else {
         parsedPath(i) match {
           case ObjectExtraction(key) if v.getType == Type.OBJECT =>
             val field = v.getFieldByKey(key)
-            if (field != null) collect(field, i + 1)
+            if (field != null) collect(field, parsedPath, i + 1)
           case ArrayExtraction(index) if v.getType == Type.ARRAY =>
             val element = v.getElementAtIndex(index)
-            if (element != null) collect(element, i + 1)
+            if (element != null) collect(element, parsedPath, i + 1)
           case ArrayWildcardExtraction if v.getType == Type.ARRAY =>
-            for (j <- 0 until v.arraySize()) collect(v.getElementAtIndex(j), i + 1)
+            for (j <- 0 until v.arraySize()) collect(v.getElementAtIndex(j), parsedPath, i + 1)
           case _ =>
         }
       }
     }
-    try {
-      collect(v, start)
+
+    private[VariantGet] def result(): Variant = {
       builder.finishWritingArray(arrayStart, offsets)
       builder.result()
+    }
+  }
+
+  /**
+   * Returns the result of a path with `[*]`, the variant array of the values that `collect` adds,
+   * as `dataType`.
+   */
+  def wildcardResult(dataType: DataType, castArgs: VariantCastArgs)(
+      collect: WildcardMatches => Unit): Any = {
+    val matches = try {
+      val matches = new WildcardMatches
+      collect(matches)
+      matches.result()
     } catch {
       case _: VariantSizeLimitException =>
         throw QueryExecutionErrors.variantSizeLimitError(
-          VariantUtil.SIZE_LIMIT, if (failOnError) "variant_get" else "try_variant_get")
+          VariantUtil.SIZE_LIMIT, if (castArgs.failOnError) "variant_get" else "try_variant_get")
+    }
+    // The array is already built with only the metadata it needs.
+    if (dataType == VariantType) {
+      new VariantVal(matches.getValue, matches.getMetadata)
+    } else {
+      VariantGet.cast(matches, dataType, castArgs)
     }
   }
 

@@ -73,16 +73,19 @@ case class SchemaPathSegment(
     // requested field doesn't exist, both `extractionIdx/typedIdx` are set to negative.
     // For array extraction, it is the array index. The information is already stored in `rawPath`,
     // but accessing a raw int should be more efficient than `rawPath`, which is an `Either`.
+    // It is negative for `[*]`.
     extractionIdx: Int)
 
 // A single output slot of a variant struct (see `VariantMetadata`):
-//   - Data field: `path` and `reader` are set. `castErrorOrdinal >= 0` means an
+//   - Data field: `path`, `rawPath` and `reader` are set. `castErrorOrdinal >= 0` means an
 //     INVALID_VARIANT_CAST during extraction is written into the companion slot at that ordinal
-//     instead of propagating; -1 means no companion.
+//     instead of propagating; -1 means no companion. For a path with `[*]`, `reader` only holds
+//     the target type and the cast arguments.
 //   - Companion placeholder (`isCastError`): no extraction; written by the paired
 //     data field on failure, left null on success.
 case class FieldToExtract(
     path: Array[SchemaPathSegment],
+    rawPath: Array[VariantPathSegment],
     reader: ParquetVariantReader,
     castErrorOrdinal: Int = -1,
     isCastError: Boolean = false)
@@ -787,7 +790,7 @@ case object SparkShreddingUtils {
         s.fields.map { f =>
           val metadata = VariantMetadata.fromMetadata(f.metadata)
           if (metadata.castErrorFor.isDefined) {
-            FieldToExtract(path = null, reader = null, isCastError = true)
+            FieldToExtract(path = null, rawPath = null, reader = null, isCastError = true)
           } else {
             val rawPath = metadata.parsedPath()
             val schemaPath = new Array[SchemaPathSegment](rawPath.length)
@@ -813,11 +816,16 @@ case object SparkShreddingUtils {
                   typedIdx = schema.typedIdx
                   extractionIdx = index
                   schema = schema.arraySchema
+                case ArrayWildcardExtraction if schema != null && schema.arraySchema != null =>
+                  typedIdx = schema.typedIdx
+                  schema = schema.arraySchema
                 case _ =>
                   schema = null
               }
               schemaPath(i) = SchemaPathSegment(rawPath(i), isObject, typedIdx, extractionIdx)
             }
+            // The matches of a path with `[*]` are not read with a reader, see `extractField`.
+            if (rawPath.contains(ArrayWildcardExtraction)) schema = null
             val reader = ParquetVariantReader(schema, f.dataType, VariantCastArgs(
               metadata.failOnError,
               Some(metadata.timeZoneId),
@@ -829,7 +837,7 @@ case object SparkShreddingUtils {
               assert(metadata.failOnError,
                 "cast-error-deferred variant field must have failOnError=true")
             }
-            FieldToExtract(schemaPath, reader, castErrorOrdinal = castErrorOrdinal)
+            FieldToExtract(schemaPath, rawPath, reader, castErrorOrdinal = castErrorOrdinal)
           }
         }
       case _ =>
@@ -842,8 +850,9 @@ case object SparkShreddingUtils {
       inputRow: InternalRow,
       topLevelMetadata: Array[Byte],
       inputSchema: VariantSchema,
-      pathList: Array[SchemaPathSegment],
-      reader: ParquetVariantReader): Any = {
+      field: FieldToExtract): Any = {
+    val pathList = field.path
+    val reader = field.reader
     var pathIdx = 0
     val pathLen = pathList.length
     var row = inputRow
@@ -856,17 +865,8 @@ case object SparkShreddingUtils {
         // path in `value`.
         val variantIdx = schema.variantIdx
         if (variantIdx < 0 || row.isNullAt(variantIdx)) return null
-        var v = new Variant(row.getBinary(variantIdx), topLevelMetadata)
-        while (pathIdx < pathLen) {
-          v = pathList(pathIdx).rawPath match {
-            case ObjectExtraction(key) if v.getType == Type.OBJECT => v.getFieldByKey(key)
-            case ArrayExtraction(index) if v.getType == Type.ARRAY => v.getElementAtIndex(index)
-            case _ => null
-          }
-          if (v == null) return null
-          pathIdx += 1
-        }
-        return VariantGet.cast(v, reader.targetType, reader.castArgs)
+        val v = new Variant(row.getBinary(variantIdx), topLevelMetadata)
+        return VariantGet.variantGet(v, field.rawPath, pathIdx, reader.targetType, reader.castArgs)
       }
 
       if (row.isNullAt(path.typedIdx)) return null
@@ -881,6 +881,8 @@ case object SparkShreddingUtils {
           (schema.variantIdx < 0 || row.isNullAt(schema.variantIdx))) {
           return null
         }
+      } else if (path.rawPath == ArrayWildcardExtraction) {
+        return extractWildcardMatches(row, topLevelMetadata, schema, field, pathIdx)
       } else {
         val arr = row.getArray(path.typedIdx)
         // Return null if the extraction index is out of bound.
@@ -893,6 +895,72 @@ case object SparkShreddingUtils {
       pathIdx += 1
     }
     reader.read(row, topLevelMetadata)
+  }
+
+  // Extract a variant struct field whose path reaches its first `[*]` at `pathIdx`, where `row`
+  // holds an array `typed_value`: an array of every value that the rest of the path matches, as
+  // the target type. It is a separate method, so that the closure does not capture the loop
+  // variables of `extractField`.
+  private def extractWildcardMatches(
+      row: InternalRow,
+      topLevelMetadata: Array[Byte],
+      schema: VariantSchema,
+      field: FieldToExtract,
+      pathIdx: Int): Any =
+    VariantGet.wildcardResult(field.reader.targetType, field.reader.castArgs) { matches =>
+      collectMatches(row, topLevelMetadata, schema, field, pathIdx, matches)
+    }
+
+  // Add to `matches` every value in `row` that the path of `field` matches from `pathIdx`. It
+  // steps into `row` as `extractField` does, except that a value with no match is skipped, and
+  // that `[*]` steps into every element of an array.
+  private def collectMatches(
+      row: InternalRow,
+      topLevelMetadata: Array[Byte],
+      schema: VariantSchema,
+      field: FieldToExtract,
+      pathIdx: Int,
+      matches: VariantGet.WildcardMatches): Unit = {
+    if (pathIdx == field.path.length) {
+      matches.startMatch()
+      ShreddingUtils.rebuild(SparkShreddedRow(row), topLevelMetadata, schema, matches.builder)
+      return
+    }
+    val path = field.path(pathIdx)
+    if (path.typedIdx < 0) {
+      val variantIdx = schema.variantIdx
+      if (variantIdx >= 0 && !row.isNullAt(variantIdx)) {
+        val v = new Variant(row.getBinary(variantIdx), topLevelMetadata)
+        matches.collect(v, field.rawPath, pathIdx)
+      }
+    } else if (!row.isNullAt(path.typedIdx)) {
+      if (path.isObject) {
+        val obj = row.getStruct(path.typedIdx, schema.objectSchema.length)
+        // Object field must not be null.
+        if (obj.isNullAt(path.extractionIdx)) throw QueryExecutionErrors.malformedVariant()
+        val fieldSchema = schema.objectSchema(path.extractionIdx).schema
+        val fieldRow = obj.getStruct(path.extractionIdx, fieldSchema.numFields)
+        // Skip the field if it is missing.
+        if ((fieldSchema.typedIdx >= 0 && !fieldRow.isNullAt(fieldSchema.typedIdx)) ||
+          (fieldSchema.variantIdx >= 0 && !fieldRow.isNullAt(fieldSchema.variantIdx))) {
+          collectMatches(fieldRow, topLevelMetadata, fieldSchema, field, pathIdx + 1, matches)
+        }
+      } else {
+        val arr = row.getArray(path.typedIdx)
+        val elementSchema = schema.arraySchema
+        val isWildcard = path.rawPath == ArrayWildcardExtraction
+        // An array index steps into one element, if it is within bounds.
+        var i = if (isWildcard) 0 else path.extractionIdx
+        val end = if (isWildcard) arr.numElements() else math.min(i + 1, arr.numElements())
+        while (i < end) {
+          // Array element must not be null.
+          if (arr.isNullAt(i)) throw QueryExecutionErrors.malformedVariant()
+          val element = arr.getStruct(i, elementSchema.numFields)
+          collectMatches(element, topLevelMetadata, elementSchema, field, pathIdx + 1, matches)
+          i += 1
+        }
+      }
+    }
   }
 
   // Assemble a variant (binary format) from a Parquet variant value.
@@ -923,7 +991,7 @@ case object SparkShreddingUtils {
         // Filled by the paired data field on failure; left null otherwise.
       } else if (field.castErrorOrdinal >= 0) {
         try {
-          val value = extractField(inputRow, topLevelMetadata, schema, field.path, field.reader)
+          val value = extractField(inputRow, topLevelMetadata, schema, field)
           resultRow.update(fieldIdx, value)
         } catch {
           case e: SparkRuntimeException if e.getCondition == "INVALID_VARIANT_CAST" =>
@@ -935,8 +1003,7 @@ case object SparkShreddingUtils {
               UTF8String.fromString(offendingValue))
         }
       } else {
-        resultRow.update(fieldIdx, extractField(inputRow, topLevelMetadata, schema, field.path,
-          field.reader))
+        resultRow.update(fieldIdx, extractField(inputRow, topLevelMetadata, schema, field))
       }
       fieldIdx += 1
     }

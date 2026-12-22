@@ -19,7 +19,6 @@ package org.apache.spark.sql.execution.datasources
 
 import scala.collection.mutable.HashMap
 
-import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.variant._
@@ -38,8 +37,7 @@ import org.apache.spark.sql.types._
 // It indicates that the struct should produce all requested fields of a variant type, and should be
 // treated specially by the scan.
 case class VariantMetadata(
-    // The `path` parameter of VariantGet. It has the same format as a JSON path, except that
-    // `[*]` is not supported.
+    // The `path` parameter of VariantGet.
     path: String,
     failOnError: Boolean,
     timeZoneId: String,
@@ -74,15 +72,10 @@ case class VariantMetadata(
   }
 
   def parsedPath(): Array[VariantPathSegment] = {
-    val parsed = VariantPathParser.parse(path, legacyPathBackslashAsLiteral).getOrElse {
+    VariantPathParser.parse(path, legacyPathBackslashAsLiteral).getOrElse {
       val name = if (failOnError) "variant_get" else "try_variant_get"
       throw QueryExecutionErrors.invalidVariantGetPath(path, name)
     }
-    if (parsed.contains(ArrayWildcardExtraction)) {
-      throw SparkException.internalError(
-        s"A requested variant field path cannot have a `[*]` segment: $path")
-    }
-    parsed
   }
 }
 
@@ -328,9 +321,13 @@ class VariantInRelation(forDataSourceV2: Boolean = false) {
           case _ => false
         })
 
-  // The Parquet variant readers cannot evaluate a path with `[*]` either.
+  // An extraction with several `[*]` in its path stays above the scan when cast errors are
+  // deferred. Collecting its matches can fail with VARIANT_SIZE_LIMIT, see
+  // `VariantGet.hasSeveralWildcards`, which the deferral does not cover, so in the scan the error
+  // would also fail rows that the query does not extract from.
   private def isPushable(v: VariantGet): Boolean =
-    v.path.foldable && !v.hasWildcardPath && isPushableTarget(v.dataType, v.failOnError)
+    v.path.foldable && !(v.hasSeveralWildcards && deferCastErrorEnabled) &&
+      isPushableTarget(v.dataType, v.failOnError)
 
   // Update `mapping` with any access to a variant. Add the requested fields of each variant and
   // potentially remove non-eligible variants.
