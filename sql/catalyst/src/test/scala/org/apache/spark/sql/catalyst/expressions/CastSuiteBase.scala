@@ -2340,13 +2340,17 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       Period.ofMonths(12))
 
     // The exact products fit, while the 34-digit ones were ...807.5 microseconds and
-    // 2147483647.5 months, which rounded past the limit and raised CAST_OVERFLOW.
+    // 2147483647.5 and -2147483648.5 months, which rounded past the limits and raised
+    // CAST_OVERFLOW.
     checkEvaluation(
       cast(dec("9223372036854.7758074999999999999999999"), DayTimeIntervalType(SECOND)),
       micros(Long.MaxValue))
     checkEvaluation(
       cast(dec("178956970.62499999999999999999999999999"), YearMonthIntervalType(YEAR)),
       Period.ofMonths(Int.MaxValue))
+    checkEvaluation(
+      cast(dec("-178956970.7083333333333333333333333"), YearMonthIntervalType(YEAR)),
+      Period.ofMonths(Int.MinValue))
 
     val justUnderOneSecond = "0." + "9" * 38
     checkEvaluation(cast(dec(justUnderOneSecond), TimestampType), 999999L)
