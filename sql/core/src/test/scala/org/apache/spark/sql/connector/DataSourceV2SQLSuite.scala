@@ -27,6 +27,7 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.{SparkException, SparkRuntimeException, SparkUnsupportedOperationException}
 import org.apache.spark.sql._
+import org.apache.spark.sql.IntegratedUDFTestUtils.{registerTestUDF, shouldTestPythonUDFs, TestPythonUDF}
 import org.apache.spark.sql.catalyst.{InternalRow, QualifiedTableName, TableIdentifier}
 import org.apache.spark.sql.catalyst.CurrentUserContext.CURRENT_USER
 import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableException, NoSuchNamespaceException, TableAlreadyExistsException}
@@ -2374,6 +2375,46 @@ class DataSourceV2SQLSuiteV1Filter
         },
         condition = "_LEGACY_ERROR_TEMP_2096",
         parameters = Map("ddl" -> "MERGE INTO TABLE"))
+    }
+  }
+
+  test("SPARK-62914: UPDATE TABLE with a Python UDF") {
+    assume(shouldTestPythonUDFs)
+    val t = "testcat.ns1.ns2.tbl"
+    withTable(t) {
+      withUserDefinedFunction("pyudf" -> true) {
+        registerTestUDF(TestPythonUDF(name = "pyudf"), spark)
+        sql(s"CREATE TABLE $t (id bigint, p int) USING foo")
+        checkError(
+          exception = intercept[SparkUnsupportedOperationException] {
+            sql(s"UPDATE $t SET p = 1 WHERE pyudf(id) = 2")
+          },
+          condition = "_LEGACY_ERROR_TEMP_2096",
+          parameters = Map("ddl" -> "UPDATE TABLE"))
+      }
+    }
+  }
+
+  test("SPARK-62914: MERGE INTO TABLE with a Python UDF that reads both tables") {
+    assume(shouldTestPythonUDFs)
+    val target = "testcat.ns1.ns2.target"
+    val source = "testcat.ns1.ns2.source"
+    withTable(target, source) {
+      withUserDefinedFunction("pyudf" -> true) {
+        registerTestUDF(TestPythonUDF(name = "pyudf"), spark)
+        sql(s"CREATE TABLE $target (id bigint, p int) USING foo")
+        sql(s"CREATE TABLE $source (id bigint, p int) USING foo")
+        checkError(
+          exception = intercept[SparkUnsupportedOperationException] {
+            sql(
+              s"""MERGE INTO $target AS target
+                 |USING $source AS source
+                 |ON pyudf(target.id + source.id) = 2
+                 |WHEN MATCHED THEN DELETE""".stripMargin)
+          },
+          condition = "_LEGACY_ERROR_TEMP_2096",
+          parameters = Map("ddl" -> "MERGE INTO TABLE"))
+      }
     }
   }
 
