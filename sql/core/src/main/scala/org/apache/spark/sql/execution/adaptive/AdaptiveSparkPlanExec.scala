@@ -479,7 +479,7 @@ case class AdaptiveSparkPlanExec(
             // Start materialization of all new stages and fail fast if any stages failed eagerly
             reorderedNewStages.foreach { stage =>
               try {
-                stage.materialize().onComplete { res =>
+                context.materializeStage(stage).onComplete { res =>
                   if (res.isSuccess) {
                     // record shuffle IDs for successful stages for cleanup
                     stage.plan.collect {
@@ -1152,8 +1152,7 @@ case class AdaptiveSparkPlanExec(
       }
 
     case i: InMemoryTableScanLike =>
-      // There is no reuse for `InMemoryTableScanLike`, which is different from `Exchange`.
-      // If we hit it the first time, we should always create a new query stage.
+      // Each scan needs its own output and predicates even when it shares the cache build.
       val newStage = newQueryStage(i)
       CreateStageResult(
         newPlan = newStage,
@@ -1528,6 +1527,19 @@ case class AdaptiveExecutionContext(session: SparkSession, qe: QueryExecution) {
    */
   val stageCache: TrieMap[SparkPlan, ExchangeQueryStageExec] =
     new TrieMap[SparkPlan, ExchangeQueryStageExec]()
+
+  // A cache build reads the entire base RDD, independent of scan projections and predicates.
+  // Share a single cache build per RDD within the query, even if the cache
+  // cannot be fully populated (e.g. MEMORY_ONLY under memory pressure).
+  // Missing partitions are recomputed on demand by the underlying RDD.
+  // A rebuilt cache gets a new RDD id and therefore a new build job.
+  private val cacheBuilds = new ConcurrentHashMap[Int, Future[Any]]()
+
+  private[adaptive] def materializeStage(stage: QueryStageExec): Future[Any] = stage match {
+    case s: TableCacheQueryStageExec if !s.inMemoryTableScan.isMaterialized =>
+      cacheBuilds.computeIfAbsent(s.cacheRDD.id, _ => s.materialize())
+    case _ => stage.materialize()
+  }
 
   /**
    * Registry of the shared inner [[AdaptiveSparkPlanExec]] for each reused CTE, keyed by `cteId`.

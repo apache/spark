@@ -292,15 +292,17 @@ case class TableCacheQueryStageExec(
   }
 
   @transient
+  private[adaptive] lazy val cacheRDD: RDD[CachedBatch] = inMemoryTableScan.baseCacheRDD()
+
+  @transient
   private lazy val future: Future[Unit] = {
     if (inMemoryTableScan.isMaterialized) {
       Future.successful(())
     } else {
-      val rdd = inMemoryTableScan.baseCacheRDD()
       sparkContext.submitJob(
-        rdd,
+        cacheRDD,
         (_: Iterator[CachedBatch]) => (),
-        (0 until rdd.getNumPartitions),
+        0 until cacheRDD.getNumPartitions,
         (_: Int, _: Unit) => (),
         ()
       )

@@ -1648,13 +1648,13 @@ class AdaptiveQueryExecSuite
     }
   }
 
-  test("SPARK-62957: Exchange reuse across lazy table cache query stages") {
+  test("SPARK-63168: Share the cache build across lazy table cache query stages") {
     withSQLConf(
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
         SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
         SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
-      withTempView("cached") {
-        sql("CACHE LAZY TABLE cached AS SELECT id % 3 AS k FROM range(0, 6, 1, 2)")
+      def checkQuery(query: String, expectReuse: Boolean): Unit = withTempView("cached") {
+        sql("CACHE LAZY TABLE cached AS SELECT id % 3 AS k, id % 2 AS v FROM range(0, 6, 1, 2)")
         val cacheBuilder = spark.sharedState.cacheManager.lookupCachedData(spark.table("cached"))
           .get.cachedRepresentation.cacheBuilder
         assert(!cacheBuilder.isCachedColumnBuffersLoaded)
@@ -1674,18 +1674,20 @@ class AdaptiveQueryExecSuite
         }
         spark.sparkContext.addSparkListener(listener)
         try {
-          val (_, plan) = runAdaptiveAndVerifyResult(
-            "SELECT l.k, r.k FROM cached l JOIN cached r ON l.k = r.k")
-
-          // TODO(SPARK-45443): Both cache stages should share a single cache-build job.
-          assert(cacheBuildJobs.get() == 2)
+          val (_, plan) = runAdaptiveAndVerifyResult(query)
+          assert(cacheBuildJobs.get() == 1)
           assert(cacheBuilder.isCachedColumnBuffersLoaded)
-          assert(collect(plan) { case s: TableCacheQueryStageExec => s }.size == 1, plan)
-          assert(findReusedExchange(plan).size == 1, plan)
+          val cacheStages = collect(plan) { case s: TableCacheQueryStageExec => s }
+          assert(cacheStages.size == (if (expectReuse) 1 else 2), plan)
+          assert(findReusedExchange(plan).size == (if (expectReuse) 1 else 0), plan)
         } finally {
           spark.sparkContext.removeSparkListener(listener)
         }
       }
+
+      // SPARK-62957: Only identical scans can also share the exchange.
+      checkQuery("SELECT l.k, r.k FROM cached l JOIN cached r ON l.k = r.k", expectReuse = true)
+      checkQuery("SELECT l.k, r.v FROM cached l JOIN cached r ON l.k = r.v", expectReuse = false)
     }
   }
 
