@@ -19,8 +19,13 @@ package org.apache.spark.io
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, IOException, OutputStream}
 import java.util.Locale
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, ExecutorService, ThreadPoolExecutor, TimeUnit}
 
 import scala.collection.mutable.ArrayBuffer
+
+import com.ning.compress.lzf.LZFChunk
+import org.scalatest.concurrent.Eventually.{eventually, timeout}
+import org.scalatest.time.SpanSugar._
 
 import org.apache.spark.{SparkConf, SparkFunSuite, SparkIllegalArgumentException}
 import org.apache.spark.internal.config.{IO_COMPRESSION_CODEC, IO_COMPRESSION_LZF_PARALLEL, IO_COMPRESSION_ZSTD_BUFFERPOOL_ENABLED, IO_COMPRESSION_ZSTD_BUFFERSIZE}
@@ -223,6 +228,105 @@ class CompressionCodecSuite extends SparkFunSuite {
     out.close()
     assert(closeCalls === 1)
     assert(sinkCloseCalls === 1)
+  }
+
+  test("SPARK-62048: a failed parallel lzf close waits for the write in flight before closing") {
+    val failure = new RuntimeException(new InterruptedException("interrupted"))
+    val inner = new OutputStream {
+      override def write(b: Int): Unit = throw failure
+    }
+    val events = new ConcurrentLinkedQueue[String]()
+    val entered = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    // Stands in for the sink behind the gate, whose write is blocked while the writer thread
+    // holds the gate.
+    val sink = new OutputStream {
+      override def write(b: Int): Unit = {
+        entered.countDown()
+        assert(release.await(30, TimeUnit.SECONDS))
+        events.add("write returned")
+      }
+      override def close(): Unit = events.add("sink closed")
+    }
+    val gate = new PLZFSinkGate(sink)
+    val out = new FailureGuardedLZFOutputStream(inner, gate)
+    intercept[RuntimeException](out.write(1))
+
+    val writer = new Thread(() => gate.write(1))
+    val closer = new Thread(() => {
+      out.close()
+      events.add("close returned")
+    })
+    writer.setDaemon(true)
+    closer.setDaemon(true)
+    try {
+      writer.start()
+      assert(entered.await(10, TimeUnit.SECONDS))
+      closer.start()
+      eventually(timeout(10.seconds)) {
+        assert(closer.getState === Thread.State.BLOCKED)
+      }
+      assert(!events.contains("sink closed"))
+    } finally {
+      release.countDown()
+      writer.join(10000)
+      closer.join(10000)
+    }
+    assert(!writer.isAlive && !closer.isAlive)
+    assert(events.toArray.toSeq === Seq("write returned", "sink closed", "close returned"))
+    // A write that reaches the gate after the close fails without touching the sink.
+    intercept[IOException](gate.write(2))
+    assert(events.size === 3)
+  }
+
+  test("SPARK-62048: compress-lzf throws the exception the guard matches on an interrupted wait") {
+    var sinkCloseCalls = 0
+    val sink = new ByteArrayOutputStream() {
+      override def close(): Unit = sinkCloseCalls += 1
+    }
+    val codec = new LZFCompressionCodec(conf.clone.set(IO_COMPRESSION_LZF_PARALLEL, true))
+    val guarded = codec.compressedOutputStream(sink).asInstanceOf[FailureGuardedLZFOutputStream]
+    // The stream the guard wraps is the PLZFOutputStream, whose executors are private.
+    val plzf = privateField[AnyRef](guarded, "out")
+    val compressExecutor = privateField[ThreadPoolExecutor](plzf, "compressExecutor")
+    val writeExecutor = privateField[ExecutorService](plzf, "writeExecutor")
+    val nThreads = compressExecutor.getCorePoolSize
+
+    // Occupy every compress thread, so that no buffer is released back to the pool.
+    val started = new CountDownLatch(nThreads)
+    val release = new CountDownLatch(1)
+    val blocker: Runnable = () => {
+      started.countDown()
+      release.await()
+    }
+    try {
+      (1 to nThreads).foreach(_ => compressExecutor.submit(blocker))
+      assert(started.await(10, TimeUnit.SECONDS))
+
+      // The pool holds 2 * nThreads buffers, and the stream holds one of them as its current
+      // buffer. Each full block submitted takes one more buffer from the pool.
+      val block = new Array[Byte](LZFChunk.MAX_CHUNK_LEN)
+      (1 to 2 * nThreads - 1).foreach(_ => guarded.write(block))
+      Thread.currentThread().interrupt()
+      val thrown = intercept[RuntimeException](guarded.write(block))
+      assert(thrown.getClass === classOf[RuntimeException])
+      assert(thrown.getCause.isInstanceOf[InterruptedException])
+      assert(!Thread.currentThread().isInterrupted)
+      intercept[IOException](guarded.write(block))
+      guarded.close()
+      assert(sinkCloseCalls === 1)
+    } finally {
+      release.countDown()
+      Thread.interrupted()
+      compressExecutor.shutdownNow()
+      writeExecutor.shutdownNow()
+    }
+  }
+
+  private def privateField[T](obj: AnyRef, name: String): T = {
+    val field = obj.getClass.getDeclaredField(name)
+    field.setAccessible(true)
+    field.get(obj).asInstanceOf[T]
   }
 
   test("snappy compression codec") {

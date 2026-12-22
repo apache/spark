@@ -46,7 +46,7 @@ import org.mockito.Mockito.when
 import org.scalatest.time.SpanSugar._
 import org.scalatestplus.mockito.MockitoSugar.mock
 
-import org.apache.spark.{SparkConf, SparkException, SparkFunSuite, TaskContext}
+import org.apache.spark.{SparkConf, SparkEnv, SparkException, SparkFunSuite, TaskContext}
 import org.apache.spark.executor.Executor
 import org.apache.spark.internal.config._
 import org.apache.spark.internal.config.Tests.IS_TESTING
@@ -1532,6 +1532,34 @@ class UtilsSuite extends SparkFunSuite with ResetSystemProperties {
     assert(thrownWrapped eq wrappedFatal)
     assert(thrownWrapped.getSuppressed.toSeq === Seq(blockFailure))
     assert(Executor.isFatalError(thrownWrapped, 5))
+  }
+
+  test("SPARK-62048: tryWithSafeFailureCallback reads the configured fatal error depth") {
+    val previous = SparkEnv.get
+    val env = mock[SparkEnv]
+    when(env.conf).thenReturn(new SparkConf(false).set(KILL_ON_FATAL_ERROR_DEPTH, 0))
+    SparkEnv.set(env)
+    try {
+      // A configured depth of 0 is floored to 1, so the callback's own error is still checked.
+      val original = new InterruptedException("task interrupted")
+      val cleanup = new OutOfMemoryError("cleanup failed")
+      val thrown = intercept[OutOfMemoryError] {
+        Utils.tryWithSafeFailureCallback(throw original)(throw cleanup)
+      }
+      assert(thrown eq cleanup)
+      assert(thrown.getSuppressed.toSeq === Seq(original))
+
+      // At depth 1 the cause of the callback's error is not checked, unlike the default depth of 5.
+      val blockFailure = new IllegalStateException("block failed")
+      val wrappedFatal = new RuntimeException("cleanup failed", new OutOfMemoryError("fatal"))
+      val thrownWrapped = intercept[IllegalStateException] {
+        Utils.tryWithSafeFailureCallback(throw blockFailure)(throw wrappedFatal)
+      }
+      assert(thrownWrapped eq blockFailure)
+      assert(thrownWrapped.getSuppressed.toSeq === Seq(wrappedFatal))
+    } finally {
+      SparkEnv.set(previous)
+    }
   }
 
   test("tryWithSafeFailureCallback preserves the original error if logging fails") {

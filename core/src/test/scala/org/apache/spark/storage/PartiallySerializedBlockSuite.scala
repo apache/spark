@@ -101,20 +101,37 @@ class PartiallySerializedBlockSuite
       classTag = implicitly[ClassTag[T]])
   }
 
-  test("SPARK-62048: redirect waits for an in-flight write") {
+  // Runs the redirect check once for each write overload that a codec thread can call. Each run
+  // has its own paused sink and latches.
+  private def testRedirectWaitsForInFlightWrite(
+      writeName: String)(write: RedirectableOutputStream => Unit): Unit = {
+    test(s"SPARK-62048: redirect waits for an in-flight $writeName") {
+      redirectWaitsForInFlightWrite(write)
+    }
+  }
+
+  testRedirectWaitsForInFlightWrite("write(int)")(_.write(1))
+  testRedirectWaitsForInFlightWrite("write(byte[])")(_.write(Array[Byte](1)))
+  testRedirectWaitsForInFlightWrite("write(byte[], int, int)")(_.write(Array[Byte](1), 0, 1))
+
+  private def redirectWaitsForInFlightWrite(
+      write: RedirectableOutputStream => Unit): Unit = {
     val entered = new CountDownLatch(1)
     val release = new CountDownLatch(1)
     val detached = new CountDownLatch(1)
     val error = new AtomicReference[Throwable]()
     val stream = new RedirectableOutputStream
+    // Pauses every overload, so that the check fails if the redirect does not wait for any of them.
     stream.setOutputStream(new OutputStream {
-      override def write(b: Int): Unit = {
+      private def pause(): Unit = {
         entered.countDown()
         assert(release.await(30, TimeUnit.SECONDS))
       }
+      override def write(b: Int): Unit = pause()
+      override def write(b: Array[Byte], off: Int, len: Int): Unit = pause()
     })
     val writer = new Thread(() => {
-      try stream.write(1) catch { case t: Throwable => error.set(t) }
+      try write(stream) catch { case t: Throwable => error.set(t) }
     })
     val redirect = new Thread(() => {
       try {
@@ -201,6 +218,23 @@ class PartiallySerializedBlockSuite
       Mockito.verify(lastBbos).dispose()
       Mockito.verify(lastBbos, Mockito.never()).toChunkedByteBuffer
       Mockito.verifyNoMoreInteractions(memoryStore)
+    } finally {
+      TaskContext.unset()
+    }
+  }
+
+  test("SPARK-62048: the TaskCompletionListener disposes the unrolled buffer of a block that " +
+    "was not drained") {
+    try {
+      TaskContext.setTaskContext(TaskContext.empty())
+      val partiallySerializedBlock = partiallyUnroll((1 to 10).iterator, 2)
+      // valuesIterator() creates the unrolled buffer, but the iterator is never read.
+      partiallySerializedBlock.valuesIterator
+      val unrolled = partiallySerializedBlock.getUnrolledChunkedByteBuffer
+      TaskContext.get().asInstanceOf[TaskContextImpl].markTaskCompleted(None)
+      // The listener must free the buffer that was created, not the output stream's chunks.
+      Mockito.verify(unrolled).dispose()
+      Mockito.verify(lastBbos, Mockito.never()).dispose()
     } finally {
       TaskContext.unset()
     }

@@ -177,7 +177,8 @@ class LZFCompressionCodec(conf: SparkConf) extends CompressionCodec {
 
   override def compressedOutputStream(s: OutputStream): OutputStream = {
     if (parallelCompression) {
-      new FailureGuardedLZFOutputStream(new PLZFOutputStream(s), s)
+      val gate = new PLZFSinkGate(s)
+      new FailureGuardedLZFOutputStream(new PLZFOutputStream(gate), gate)
     } else {
       new LZFOutputStream(s).setFinishBlockOnFlush(true)
     }
@@ -190,9 +191,16 @@ class LZFCompressionCodec(conf: SparkConf) extends CompressionCodec {
  * Stops using a parallel LZF stream if a buffer-pool operation is interrupted or a fatal error
  * occurs. If a write is interrupted while waiting for a free buffer, compress-lzf 1.2.1 keeps the
  * buffer it has already submitted as its current buffer, so a later write() or close() can submit
- * it again and block forever. After such a failure, write() and flush() throw, and close() closes
- * only `sink`, the stream that `out` writes to, leaving the failed codec to the garbage collector.
- * Other failures still allow close() to release the codec's resources.
+ * it again and block forever. After such a failure, write() and flush() throw, and the codec is
+ * left to the garbage collector. Other failures still allow close() to release the codec's
+ * resources.
+ *
+ * Only a close() made after the failure closes `sink`, the stream that `out` writes to, and it
+ * closes it once. An interrupt that lands inside close(), or a serializer close() whose initial
+ * flush now throws, leaves `sink` open. Closing `sink` earlier would be wrong: for the HDFS state
+ * store, the sink wraps a CancellableFSDataOutputStream, and closing it commits a partial delta
+ * file. When `sink` is a [[PLZFSinkGate]], the failed close() waits for a write that is in flight
+ * before it closes the stream behind the gate.
  */
 private[io] class FailureGuardedLZFOutputStream(out: OutputStream, sink: OutputStream)
   extends OutputStream {
@@ -223,6 +231,48 @@ private[io] class FailureGuardedLZFOutputStream(out: OutputStream, sink: OutputS
       guard(out.close())
     } else if (!sinkClosed) {
       sinkClosed = true
+      sink.close()
+    }
+  }
+}
+
+/**
+ * The output of a parallel LZF stream, which the codec's writer thread writes to. Each write and
+ * close holds the same lock, so a close made after a failure waits for the write in flight. Writes
+ * after close() throw an IOException instead of reaching the stream behind the gate.
+ */
+private[io] class PLZFSinkGate(sink: OutputStream) extends OutputStream {
+  private var closed = false
+
+  private def checkNotClosed(): Unit = {
+    if (closed) {
+      throw new IOException("Cannot write to the parallel LZF output after it is closed")
+    }
+  }
+
+  override def write(b: Int): Unit = synchronized {
+    checkNotClosed()
+    sink.write(b)
+  }
+
+  override def write(b: Array[Byte]): Unit = synchronized {
+    checkNotClosed()
+    sink.write(b)
+  }
+
+  override def write(b: Array[Byte], off: Int, len: Int): Unit = synchronized {
+    checkNotClosed()
+    sink.write(b, off, len)
+  }
+
+  override def flush(): Unit = synchronized {
+    checkNotClosed()
+    sink.flush()
+  }
+
+  override def close(): Unit = synchronized {
+    if (!closed) {
+      closed = true
       sink.close()
     }
   }
