@@ -52,6 +52,12 @@ class LiteralExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(floatNaN.hashCode() == Literal(Float.NaN).hashCode())
     assert(doubleNaN == Literal(Double.NaN))
     assert(doubleNaN.hashCode() == Literal(Double.NaN).hashCode())
+
+    val floats = Seq(Literal(0.0f), Literal(-0.0f), Literal(Float.NaN), floatNaN)
+    val doubles = Seq(Literal(0.0d), Literal(-0.0d), Literal(Double.NaN), doubleNaN)
+    for (values <- Seq(floats, doubles); a <- values; b <- values) {
+      assert(a != b || a.hashCode() == b.hashCode(), s"$a and $b")
+    }
   }
 
   test("null") {
