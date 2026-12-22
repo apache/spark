@@ -40,8 +40,7 @@ import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOper
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.StateStoreAwareZipPartitionsHelper
 import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.{TransformWithStateExecBase, TransformWithStateVariableInfo}
 import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.statefulprocessor.{DriverStatefulProcessorHandleImpl, StatefulProcessorHandleImpl}
-import org.apache.spark.sql.execution.streaming.state.{NoPrefixKeyStateEncoderSpec, PrefixKeyScanStateEncoderSpec, RangeKeyScanStateEncoderSpec, RocksDBStateStoreProvider, StateSchemaValidationResult, StateStore, StateStoreColFamilySchema, StateStoreConf, StateStoreId, StateStoreOps, StateStoreProvider, StateStoreProviderId, TimestampAsPostfixKeyStateEncoderSpec, TimestampAsPrefixKeyStateEncoderSpec}
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.execution.streaming.state.{NoPrefixKeyStateEncoderSpec, PrefixKeyScanStateEncoderSpec, RangeKeyScanStateEncoderSpec, StateSchemaValidationResult, StateStore, StateStoreColFamilySchema, StateStoreConf, StateStoreId, StateStoreOps, StateStoreProviderId, TimestampAsPostfixKeyStateEncoderSpec, TimestampAsPrefixKeyStateEncoderSpec}
 import org.apache.spark.sql.streaming.{OutputMode, TimeMode}
 import org.apache.spark.sql.types.{BinaryType, StructField, StructType}
 import org.apache.spark.util.{CompletionIterator, SerializableConfiguration, Utils}
@@ -61,7 +60,8 @@ import org.apache.spark.util.{CompletionIterator, SerializableConfiguration, Uti
  * @param eventTimeWatermarkForEviction event time watermark for state eviction
  * @param userFacingDataType the user facing data type of the function (both param and return type)
  * @param child the physical plan for the underlying data
- * @param isStreaming defines whether the query is streaming or batch
+ * @param isStreaming whether this operator is planned as a streaming stateful operator, with its
+ *                    state in the checkpoint, rather than as in a batch query
  * @param hasInitialState defines whether the query has initial state
  * @param initialState the physical plan for the input initial state
  * @param initialStateGroupingAttrs grouping attributes for initial state
@@ -229,18 +229,23 @@ case class TransformWithStateInPySparkExec(
       } else {
         // If the query is running in batch mode, we need to create a new StateStore and instantiate
         // a temp directory on the executors in mapPartitionsWithIndex.
+        val storeConf = batchStateStoreConf()
         val hadoopConfBroadcast =
           SerializableConfiguration.broadcast(sparkContext, session.sessionState.newHadoopConf())
         child.execute().mapPartitionsWithIndex[InternalRow](
           (partitionId: Int, dataIterator: Iterator[InternalRow]) => {
-            initNewStateStoreAndProcessData(partitionId, hadoopConfBroadcast) { store =>
+            initNewStateStoreAndProcessData(partitionId, storeConf, hadoopConfBroadcast) { store =>
               processDataWithPartition(store, dataIterator)
             }
           }
         )
       }
     } else {
-      val storeConf = new StateStoreConf(session.sqlContext.sessionState.conf)
+      val storeConf = if (isStreaming) {
+        new StateStoreConf(session.sqlContext.sessionState.conf)
+      } else {
+        batchStateStoreConf()
+      }
       val hadoopConfBroadcast =
         SerializableConfiguration.broadcast(sparkContext, session.sessionState.newHadoopConf())
 
@@ -270,7 +275,7 @@ case class TransformWithStateInPySparkExec(
             )
             processDataWithPartition(store, childDataIterator, initStateIterator)
           } else {
-            initNewStateStoreAndProcessData(partitionId, hadoopConfBroadcast) { store =>
+            initNewStateStoreAndProcessData(partitionId, storeConf, hadoopConfBroadcast) { store =>
               processDataWithPartition(store, childDataIterator, initStateIterator)
             }
           }
@@ -284,32 +289,11 @@ case class TransformWithStateInPySparkExec(
    */
   private def initNewStateStoreAndProcessData(
       partitionId: Int,
+      storeConf: StateStoreConf,
       hadoopConfBroadcast: Broadcast[SerializableConfiguration])
       (f: StateStore => Iterator[InternalRow]): Iterator[InternalRow] = {
-
-    val providerId = {
-      val tempDirPath = Utils.createTempDir().getAbsolutePath
-      new StateStoreProviderId(
-        StateStoreId(tempDirPath, 0, partitionId), getStateInfo.queryRunId)
-    }
-
-    val sqlConf = new SQLConf()
-    sqlConf.setConfString(SQLConf.STATE_STORE_PROVIDER_CLASS.key,
-      classOf[RocksDBStateStoreProvider].getName)
-    val storeConf = new StateStoreConf(sqlConf)
-
-    // Create StateStoreProvider for this partition
-    val stateStoreProvider = StateStoreProvider.createAndInit(
-      providerId,
-      schemaForKeyRow,
-      schemaForValueRow,
-      NoPrefixKeyStateEncoderSpec(schemaForKeyRow),
-      useColumnFamilies = true,
-      storeConf = storeConf,
-      hadoopConf = hadoopConfBroadcast.value.value,
-      useMultipleValuesPerKey = true,
-      stateSchemaProvider = getStateInfo.stateSchemaMetadata)
-
+    val stateStoreProvider = createBatchStateStoreProvider(
+      partitionId, schemaForKeyRow, schemaForValueRow, storeConf, hadoopConfBroadcast.value.value)
     val store = stateStoreProvider.getStore(0, None)
     val outputIterator = f(store)
     CompletionIterator[InternalRow, Iterator[InternalRow]](outputIterator.iterator, {

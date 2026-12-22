@@ -103,7 +103,9 @@ class QueryInfoImpl(
  * @param store - instance of state store
  * @param runId - unique id for the current run
  * @param keyEncoder - encoder for the key
- * @param isStreaming - defines whether the query is streaming or batch
+ * @param isStreaming - whether the operator is planned as a streaming stateful operator. If not,
+ *                      the query info reports batch 0, so a static input of a streaming
+ *                      query applies its initial state in every micro-batch
  * @param batchTimestampMs - timestamp for the current batch if available
  * @param metrics - metrics to be updated as part of stateful processing
  * @param currentTimestampMs - optional function for obtaining the current processing time. Real-

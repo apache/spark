@@ -16,7 +16,9 @@
  */
 package org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate
 
-import org.apache.spark.SparkThrowable
+import org.apache.hadoop.conf.Configuration
+
+import org.apache.spark.{SparkThrowable, TaskContext}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, SortOrder}
 import org.apache.spark.sql.catalyst.plans.logical.{EventTime, ProcessingTime}
@@ -25,11 +27,11 @@ import org.apache.spark.sql.execution.{BinaryExecNode, SparkPlan}
 import org.apache.spark.sql.execution.datasources.v2.LowLatencyClock
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorCustomMetric, StatefulOperatorCustomSumMetric, StatefulOperatorPartitioning, StateStoreWriter, WatermarkSupport}
 import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.statefulprocessor.ImplicitGroupingKeyTracker
-import org.apache.spark.sql.execution.streaming.state.{OperatorStateMetadata, RocksDBStateStoreProvider, StateStoreErrors, TransformWithStateUserFunctionException}
+import org.apache.spark.sql.execution.streaming.state.{NoPrefixKeyStateEncoderSpec, OperatorStateMetadata, RocksDBStateStoreProvider, StateStoreConf, StateStoreErrors, StateStoreId, StateStoreProvider, StateStoreProviderId, TransformWithStateUserFunctionException}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.{OutputMode, TimeMode}
 import org.apache.spark.sql.types.{BinaryType, StructType}
-import org.apache.spark.util.NextIterator
+import org.apache.spark.util.{NextIterator, Utils}
 
 /**
  * This is the base class for physical node that execute `TransformWithState`.
@@ -55,6 +57,14 @@ abstract class TransformWithStateExecBase(
   with TransformWithStateMetadataUtils {
 
   override def operatorStateMetadataVersion: Int = 2
+
+  /**
+   * Whether this operator is planned as a streaming stateful operator, with its state in the
+   * checkpoint, rather than as in a batch query.
+   */
+  def isStreaming: Boolean
+
+  override def holdsStreamingState: Boolean = isStreaming
 
   // Supported state store providers for TransformWithState.
   // TransformWithState currently supports only RocksDBStateStoreProvider.
@@ -256,6 +266,53 @@ abstract class TransformWithStateExecBase(
     if (isStreaming && !SUPPORTED_STATE_STORE_PROVIDERS.contains(providerName)) {
       throw StateStoreErrors.storeBackendNotSupportedForTWS(providerName)
     }
+  }
+
+  /**
+   * The conf of the throwaway state stores of a batch plan: the session's, so that settings such
+   * as the RocksDB memory bounds apply, with the RocksDB provider and the UnsafeRow encoding. The
+   * Avro encoding needs the state schema files that only a streaming plan writes. Built on the
+   * driver.
+   */
+  protected def batchStateStoreConf(): StateStoreConf = {
+    val sqlConf = session.sessionState.conf.clone()
+    sqlConf.setConfString(SQLConf.STATE_STORE_PROVIDER_CLASS.key,
+      classOf[RocksDBStateStoreProvider].getName)
+    sqlConf.setConf(SQLConf.STREAMING_STATE_STORE_ENCODING_FORMAT, "unsaferow")
+    new StateStoreConf(sqlConf)
+  }
+
+  /**
+   * Creates the throwaway state store provider of a batch partition in a new temp directory.
+   * The provider is closed and the directory deleted when the task completes, also when the task
+   * stops before consuming all the output. A static input of a streaming query runs this in every
+   * micro-batch, so the directories would otherwise pile up until the JVM exits.
+   */
+  protected def createBatchStateStoreProvider(
+      partitionId: Int,
+      keySchema: StructType,
+      valueSchema: StructType,
+      storeConf: StateStoreConf,
+      hadoopConf: Configuration): StateStoreProvider = {
+    val tempDir = Utils.createTempDir()
+    val provider = StateStoreProvider.createAndInit(
+      StateStoreProviderId(
+        StateStoreId(tempDir.getAbsolutePath, 0, partitionId), getStateInfo.queryRunId),
+      keySchema,
+      valueSchema,
+      NoPrefixKeyStateEncoderSpec(keySchema),
+      useColumnFamilies = true,
+      storeConf = storeConf,
+      hadoopConf = hadoopConf,
+      useMultipleValuesPerKey = true,
+      stateSchemaProvider = getStateInfo.stateSchemaMetadata)
+    // Registered before the store's own listener in getStore. Listeners run in reverse order, so
+    // that one releases the store first; otherwise close() waits for it until a timeout.
+    Option(TaskContext.get()).foreach(_.addTaskCompletionListener[Unit] { _ =>
+      Utils.tryLogNonFatalError(provider.close())
+      Utils.tryLogNonFatalError(Utils.deleteRecursively(tempDir))
+    })
+    provider
   }
 
   /**

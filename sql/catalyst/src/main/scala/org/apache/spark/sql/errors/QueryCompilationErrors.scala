@@ -5675,6 +5675,14 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map.empty)
   }
 
+  def transformWithStateTimeModeOnStaticInputError(timeMode: String): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.TRANSFORM_WITH_STATE_TIME_MODE_ON_STATIC_INPUT",
+      messageParameters = Map(
+        "timeMode" -> timeMode,
+        "config" -> toSQLConf(SQLConf.STATEFUL_OPERATOR_LEGACY_PLAN_STATIC_INPUT_AS_STREAMING.key)))
+  }
+
   def unresolvableCheckConstraintError(
       constraintName: String,
       condition: String,
