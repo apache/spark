@@ -4013,9 +4013,9 @@ abstract class JsonSuite
   }
 
   test("filters push down with a malformed field after a repeated key") {
-    // Once a key that a pushed down predicate refers to repeats, the parser reads the rest of
-    // the record as it does with the filter pushdown disabled, so the parse mode handles
-    // a malformed later field in the same way.
+    // Once the parser sets a key that a pushed down predicate refers to for the second time in
+    // a record, it reads the rest of the record as it does with the filter pushdown disabled, so
+    // the parse mode handles a malformed later field in the same way.
     checkFilterPushdownWithMalformedRecord(
       """{"a": 1, "a": 1, "x": "bad", "b": 2}""",
       "a INT, x INT, b INT",
@@ -4029,6 +4029,16 @@ abstract class JsonSuite
       $"a" === 5 || $"b" === 2,
       expected = Seq.empty,
       badRecord = "[1,null,3]")
+    // A later value of a key that cannot be converted is not set in the row, so it does not count
+    // as a repeat: the pushed down predicate is applied once `b` is set and skips the record, and
+    // the FAILFAST read does not fail, unlike the read with the filter pushdown disabled.
+    checkFilterPushdownWithMalformedRecord(
+      """{"a": 1, "a": "bad", "b": 3}""",
+      "a INT, b INT",
+      $"a" === 5 || $"b" === 2,
+      expected = Seq.empty,
+      badRecord = "[1,3]",
+      skippedWithPushdown = true)
   }
 
   test("apply filters to malformed rows") {
