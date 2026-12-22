@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.catalyst.util.ArrayData
 import org.apache.spark.sql.connector.catalog.functions.ScalarFunction
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, DataType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, DecimalType, DoubleType, ExampleBaseTypeUDT, ExampleDoubleUDT, FloatType, IntegerType, LongType, MapType, StringType, StructField, StructType, TestUDT}
 import org.apache.spark.unsafe.types.UTF8String
 
 class DistributionSuite extends SparkFunSuite with SQLHelper {
@@ -735,6 +735,30 @@ class DistributionSuite extends SparkFunSuite with SQLHelper {
     withSQLConf(SQLConf.LEGACY_V2_BUCKETING_TRANSFORM_CLUSTERS_UNSTABLE_COLUMNS.key -> "true") {
       checkSatisfied(transformedBy(field), ClusteredDistribution(Seq(field)), true)
     }
+
+    // A sort-merge join compares a user-defined type as its `sqlType`, so one stored as a DOUBLE,
+    // or holding one, splits under a transform as a DOUBLE does, as a reference and as the
+    // transform's argument. One stored as integers does not. The legacy conf takes them all.
+    val doubleUDT = new ExampleDoubleUDT
+    Seq(
+      doubleUDT -> false,
+      new TestUDT.MyDenseVectorUDT -> false,
+      StructType(Seq(StructField("u", doubleUDT))) -> false,
+      ArrayType(doubleUDT) -> false,
+      new ExampleBaseTypeUDT -> true
+    ).foreach { case (dataType, covers) =>
+      val col = AttributeReference("u", dataType)()
+      withClue(s"${dataType.catalogString}: ") {
+        checkSatisfied(transformedBy(col), ClusteredDistribution(Seq(col)), covers)
+        withSQLConf(
+            SQLConf.LEGACY_V2_BUCKETING_TRANSFORM_CLUSTERS_UNSTABLE_COLUMNS.key -> "true") {
+          checkSatisfied(transformedBy(col), ClusteredDistribution(Seq(col)), true)
+        }
+      }
+    }
+    val wu = AttributeReference("wu", StructType(Seq(StructField("u", doubleUDT))))()
+    val udtField = GetStructField(wu, 0)
+    checkSatisfied(transformedBy(udtField), ClusteredDistribution(Seq(udtField)), false)
 
     // `spark.sql.legacy.v2.bucketing.transformClustersUnstableColumns.enabled` restores the rule
     // from before: a reference that is a cluster key covers it, whatever its type.

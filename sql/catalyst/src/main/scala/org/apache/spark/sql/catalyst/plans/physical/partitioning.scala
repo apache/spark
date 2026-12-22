@@ -33,7 +33,7 @@ import org.apache.spark.sql.catalyst.util.{truncatedString, InternalRowComparabl
 import org.apache.spark.sql.connector.catalog.functions.Reducer
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, DataType, DecimalType, DoubleType, FloatType, IntegerType, IntegralType, LongType}
+import org.apache.spark.sql.types.{ArrayType, DataType, DecimalType, DoubleType, FloatType, IntegerType, IntegralType, LongType, UserDefinedType}
 import org.apache.spark.util.TransientBestEffortLazyVal
 
 /**
@@ -1439,7 +1439,8 @@ object KeyedPartitioning {
    * connector's transform, computes from the value as stored. The two differ for a string of a
    * non-binary collation, whose equal values 'A' and 'a' under `UTF8_LCASE` have different bytes
    * (`UnsafeRowUtils.isBinaryStable`), and for a `FLOAT` or `DOUBLE`, whose equal values `0.0` and
-   * `-0.0`, or two NaNs, have different bits (`NormalizeFloatingNumbers.needNormalize`). An
+   * `-0.0`, or two NaNs, have different bits (`NormalizeFloatingNumbers.needNormalize`), also as
+   * the stored form of a user-defined type, which a sort-merge join compares as that form. An
    * aggregate normalizes a floating point key, but under the column's own exprId, so its
    * clustering still names the column. A `bucket` over the bytes, or a transform of the bits,
    * then splits equal values, so such a reference covers no cluster key, whoever built the
@@ -1509,9 +1510,25 @@ object KeyedPartitioning {
    * not, while the collation check does: a map is never compared as a cluster key, since an
    * aggregate groups it under a new exprId (`InsertMapSortInAggregate`), and a join or a window
    * cannot key on it.
+   *
+   * Both checks are asked of the stored form, with every user-defined type replaced by its
+   * `sqlType` (`withoutUserDefinedTypes`), since neither looks inside one. A sort-merge join
+   * compares a user-defined type as its `sqlType`, so it matches `0.0` and `-0.0` stored as one,
+   * while a transform of the bits splits them.
    */
-  private def equalValuesStoredAlike(dataType: DataType): Boolean =
-    UnsafeRowUtils.isBinaryStable(dataType) && !NormalizeFloatingNumbers.needNormalize(dataType)
+  private def equalValuesStoredAlike(dataType: DataType): Boolean = {
+    val stored = withoutUserDefinedTypes(dataType)
+    UnsafeRowUtils.isBinaryStable(stored) && !NormalizeFloatingNumbers.needNormalize(stored)
+  }
+
+  /**
+   * `dataType` with every user-defined type in it replaced by its `sqlType`, also inside a struct,
+   * an array or a map, and inside another user-defined type's `sqlType`.
+   */
+  private def withoutUserDefinedTypes(dataType: DataType): DataType =
+    dataType.transformRecursively {
+      case udt: UserDefinedType[_] => withoutUserDefinedTypes(udt.sqlType)
+    }
 
   /** A column, or a field of one, as `supportsExpressions` admits a partition key's argument. */
   @tailrec

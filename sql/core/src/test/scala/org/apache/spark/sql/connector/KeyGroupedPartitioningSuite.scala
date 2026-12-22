@@ -3732,6 +3732,76 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  /**
+   * Writes `rows` of `(s, v)` into `table`, `v` stored by [[ExampleDoubleUDT]]. A SQL literal
+   * cannot hold a user-defined type, so the rows go through a DataFrame.
+   */
+  private def appendWithDoubleUDT(table: String, rows: (String, Double)*): Unit = {
+    val schema = StructType(Seq(StructField("s", StringType("UTF8_LCASE")),
+      StructField("v", new ExampleDoubleUDT)))
+    spark.createDataFrame(
+      spark.sparkContext.parallelize(rows.map { case (s, v) => Row(s, new ExampleDouble(v)) }),
+      schema).writeTo(s"testcat.ns.$table").append()
+  }
+
+  test("SPARK-62150: a one-side shuffle is not laid out on a transform of a user-defined type " +
+      "stored as a DOUBLE") {
+    // A sort-merge join compares `v` as its stored DOUBLE, so it matches 0.0 and -0.0, while
+    // `sign_bit(v)` keys them apart. With a layout over each side, the side with more partitions
+    // is the one laid out on, here `l`'s `raw_length(s)`. That one cannot be laid out on, since it
+    // can split values of the collated `s` that are equal. If `r`'s `sign_bit(v)` could, `l`
+    // would be shuffled onto it instead, and the two 'a' rows, which match, would land in
+    // different partitions.
+    withFunction(RawLengthFunction, SignBitFunction) {
+      val cols = Array(Column.create("s", StringType("UTF8_LCASE")),
+        Column.create("v", new ExampleDoubleUDT))
+      createTable("l", cols, Array(Expressions.apply("raw_length", Expressions.column("s"))))
+      createTable("r", cols, Array(Expressions.apply("sign_bit", Expressions.column("v"))))
+      appendWithDoubleUDT("l", "a" -> 0.0, "bb" -> 2.0, "ccc" -> 3.0)
+      appendWithDoubleUDT("r", "a" -> -0.0, "x" -> 1.0)
+      val query = "SELECT /*+ MERGE(l, r) */ count(*) FROM testcat.ns.l l, testcat.ns.r r " +
+        "WHERE l.s = r.s AND l.v = r.v"
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+            SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
+            SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+          val expected = withSQLConf(SQLConf.V2_BUCKETING_ENABLED.key -> "false") {
+            sql(query).collect().toSeq
+          }
+          assert(expected == Seq(Row(1L)), s"aqe=$aqe")
+          checkAnswer(sql(query), expected)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62150: a join does not pair transforms of a user-defined type stored as a DOUBLE") {
+    // Both sides are keyed by the sign bit of `v`, which puts 0.0 and -0.0 in different
+    // partitions, while the sort-merge join matches them.
+    withFunction(SignBitFunction) {
+      val cols = Array(Column.create("s", StringType("UTF8_LCASE")),
+        Column.create("v", new ExampleDoubleUDT))
+      Seq("t1", "t2").foreach { t =>
+        createTable(t, cols, Array(Expressions.apply("sign_bit", Expressions.column("v"))))
+      }
+      appendWithDoubleUDT("t1", "a" -> 0.0, "b" -> 1.0)
+      appendWithDoubleUDT("t2", "a" -> -0.0, "b" -> 1.0)
+      val query = "SELECT /*+ MERGE(t1, t2) */ count(*) FROM testcat.ns.t1 t1 " +
+        "JOIN testcat.ns.t2 t2 ON t1.v = t2.v"
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+          val expected = withSQLConf(SQLConf.V2_BUCKETING_ENABLED.key -> "false") {
+            sql(query).collect().toSeq
+          }
+          assert(expected == Seq(Row(2L)), s"aqe=$aqe")
+          checkAnswer(sql(query), expected)
+        }
+      }
+    }
+  }
+
   test("SPARK-62150: a semi-join on a collated column does not pair a bucket of it") {
     // A semi-join from an IN or EXISTS subquery is built after `RewriteCollationJoin`, so it
     // compares the collated `s` itself rather than its collation key, and asks each side to be
