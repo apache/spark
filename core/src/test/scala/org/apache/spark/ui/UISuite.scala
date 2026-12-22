@@ -662,15 +662,16 @@ class UISuite extends SparkFunSuite {
   test("SPARK-63036: ServerInfo.stop stops HTTPS redirect handler") {
     val (conf, _, sslOptions) = sslEnabledConf()
     val serverInfo = JettyUtils.startJettyServer("0.0.0.0", 0, sslOptions, conf)
-    val handlers = serverInfo.server.getHandler
-      .asInstanceOf[ContextHandlerCollection].getHandlers.asScala
-    try {
+    val redirector = try {
+      val handlers = serverInfo.server.getHandler
+        .asInstanceOf[ContextHandlerCollection].getHandlers.asScala
       assert(handlers.size === 1)
       assert(handlers.head.isStarted)
+      handlers.head
     } finally {
       stopServer(serverInfo)
     }
-    assert(handlers.head.isStopped)
+    assert(redirector.isStopped)
   }
 }
 
