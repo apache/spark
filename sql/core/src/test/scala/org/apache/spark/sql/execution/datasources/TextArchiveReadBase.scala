@@ -20,8 +20,9 @@ package org.apache.spark.sql.execution.datasources
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.util.regex.Pattern
 
-import org.apache.spark.{SparkConf, SparkException}
+import org.apache.spark.{SparkConf, SparkException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -32,11 +33,12 @@ import org.apache.spark.util.Utils
  * Entries are streamed (never unpacked to disk), and the central contract verified throughout is
  * parity with reading the same files from a directory.
  *
- * Unlike CSV/JSON this does not extend [[ArchiveReadSuiteBase]]: the text data source has a single
- * fixed `value` column (one row per line, or per entry with `wholetext`) and no schema inference,
- * so the structured, two-column tests there do not apply. The container-writing hooks below are
- * supplied by a container trait the concrete suite mixes in ([[TarArchiveTestUtils]] /
- * [[ZipArchiveTestUtils]]); `corruptArchiveExtension` is supplied by the concrete suite.
+ * Unlike the CSV, JSON, XML, Avro, Parquet and ORC bases, this does not extend
+ * [[ArchiveReadSuiteBase]]: the text data source has a single fixed `value` column (one row per
+ * line, or per entry with `wholetext`) and no schema inference, so the structured, two-column tests
+ * there do not apply. The container-writing hooks below are supplied by a container trait the
+ * concrete suite mixes in ([[TarArchiveTestUtils]], [[ZipArchiveTestUtils]] or
+ * [[SevenZArchiveTestUtils]]); `corruptArchiveExtension` is supplied by the concrete suite.
  */
 trait TextArchiveReadBase extends QueryTest with SharedSparkSession {
 
@@ -89,6 +91,29 @@ trait TextArchiveReadBase extends QueryTest with SharedSparkSession {
       withTempDir { dir =>
         entries.foreach { case (n, b) => Files.write(new File(dir, n).toPath, b) }
         checkAnswer(fromArchive, read(dir.getCanonicalPath).collect().toSeq)
+      }
+    }
+  }
+
+  Seq(true, false).foreach { ignoreCorrupt =>
+    test(s"decompression is rejected for an archive (ignoreCorruptFiles=$ignoreCorrupt)") {
+      archiveExtensions.foreach { ext =>
+        withArchiveFile(ext) { archive =>
+          writeArchive(archive, Seq("a.txt" -> textBytes("line1\n")))
+          // Raised while planning the scan, so `ignoreCorruptFiles` cannot skip the archive.
+          withSQLConf(SQLConf.IGNORE_CORRUPT_FILES.key -> ignoreCorrupt.toString) {
+            checkError(
+              exception = intercept[SparkUnsupportedOperationException] {
+                read(archive.getCanonicalPath, Map("decompression" -> "gzip")).collect()
+              },
+              condition = "UNSUPPORTED_FEATURE.DECOMPRESSION_CODEC_FOR_ARCHIVE",
+              sqlState = Some("0A000"),
+              parameters = Map(
+                "option" -> "\"decompression\"",
+                "path" -> s".*${Pattern.quote(archive.getName)}"),
+              matchPVals = true)
+          }
+        }
       }
     }
   }
@@ -195,6 +220,41 @@ trait TextArchiveReadBase extends QueryTest with SharedSparkSession {
             intercept[SparkException](read(archive.getCanonicalPath).collect())
           }
         }
+      }
+    }
+  }
+
+  test("SPARK-62907: the DSv2 text source rejects an archive whether the schema is given or not") {
+    // The text source never reads a file for its schema, so its DSv2 scan would return the raw
+    // archive bytes as lines unless the read fails.
+    withArchiveFile() { archive =>
+      writeArchive(archive, Seq("a.txt" -> textBytes("line1\nline2\n")))
+      withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
+        Seq(spark.read, spark.read.schema("value STRING")).foreach { reader =>
+          checkError(
+            exception = intercept[SparkUnsupportedOperationException] {
+              reader.text(archive.getCanonicalPath).collect()
+            },
+            condition = "UNSUPPORTED_FEATURE.ARCHIVE_WITH_DATA_SOURCE_V2",
+            sqlState = Some("0A000"),
+            parameters = Map(
+              "path" -> s".*${Pattern.quote(archive.getName)}",
+              "format" -> "text",
+              "config" -> "\"spark.sql.sources.useV1SourceList\""),
+            matchPVals = true)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62907: the DSv2 text source reads an archive as a text file when the archive " +
+      "reader is disabled") {
+    withArchiveFile() { archive =>
+      writeArchive(archive, Seq("a.txt" -> textBytes("line1\nline2\n")))
+      withSQLConf(
+          SQLConf.USE_V1_SOURCE_LIST.key -> "",
+          SQLConf.ARCHIVE_FORMAT_READER_ENABLED.key -> "false") {
+        assert(spark.read.text(archive.getCanonicalPath).collect().nonEmpty)
       }
     }
   }

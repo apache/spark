@@ -27,6 +27,7 @@ import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 import scala.jdk.CollectionConverters._
 import scala.util.Random
 
+import org.apache.logging.log4j.Level
 import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchers._
 import org.mockito.Mockito._
@@ -42,18 +43,22 @@ import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.ShowCreateTable
 import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, CharVarcharUtils, DateTimeTestUtils, DateTimeUtils}
 import org.apache.spark.sql.connector.catalog.Identifier
-import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression => V2Expression, FieldReference, GeneralScalarExpression, LiteralValue}
+import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression => V2Expression, FieldReference, GeneralScalarExpression, LiteralValue, NullOrdering, SortDirection, SortValue}
+import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, Sum}
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, Predicate}
-import org.apache.spark.sql.execution.{DataSourceScanExec, ExtendedMode, ProjectExec}
+import org.apache.spark.sql.execution.{DataSourceScanExec, ExtendedMode, FilterExec, ProjectExec}
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.command.{ExplainCommand, ShowCreateTableCommand}
 import org.apache.spark.sql.execution.datasources.{LogicalRelation, LogicalRelationWithTable}
-import org.apache.spark.sql.execution.datasources.jdbc.{JDBCOptions, JDBCPartition, JDBCRelation, JdbcUtils}
+import org.apache.spark.sql.execution.datasources.jdbc.{JDBCOptions, JDBCPartition, JDBCRDD, JDBCRelation, JdbcUtils}
+import org.apache.spark.sql.execution.datasources.v2.jdbc.JDBCScanBuilder
 import org.apache.spark.sql.execution.metric.InputOutputMetricsHelper
 import org.apache.spark.sql.functions.{lit, percentile_approx}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources._
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.Utils
 
 class JDBCSuite extends SharedSparkSession {
@@ -1393,6 +1398,260 @@ class JDBCSuite extends SharedSparkSession {
     assert(msSqlServer.compileExpression(bareIsNull).get === "\"a\" IS NULL")
   }
 
+  test("SPARK-62136: MsSqlServer pushes down CAST to STRING only from types it renders as Spark") {
+    val msSqlServer = JdbcDialects.get("jdbc:sqlserver://127.0.0.1/db")
+    def compileCast(dialect: JdbcDialect, from: DataType, to: DataType): Option[String] =
+      dialect.compileExpression(new V2Cast(FieldReference("c"), from, to))
+    val stringTargets = Seq(StringType, CharType(5), VarcharType(5))
+    val refusedSources = Seq(FloatType, DoubleType, BooleanType, TimestampType, TimestampNTZType,
+      BinaryType, DecimalType(20, 10), DecimalType(10, 7))
+    refusedSources.foreach { from =>
+      stringTargets.foreach { to =>
+        assert(compileCast(msSqlServer, from, to).isEmpty, s"$from -> $to")
+      }
+    }
+    Seq(ByteType, ShortType, IntegerType, LongType, DateType, StringType).foreach { from =>
+      assert(compileCast(msSqlServer, from, StringType) ===
+        Some("CAST(\"c\" AS NVARCHAR(MAX))"), from)
+    }
+    // Decimal columns with a scale up to 6 are cast to Spark's DECIMAL(p, s) first.
+    Seq(DecimalType(38, 0), DecimalType(10, 4), DecimalType(20, 6)).foreach { d =>
+      assert(compileCast(msSqlServer, d, StringType) === Some(
+        s"""CAST(CAST("c" AS DECIMAL(${d.precision},${d.scale})) AS NVARCHAR(MAX))"""), d)
+    }
+    // A computed decimal is not cast to a string remotely.
+    val decimalSum = new GeneralScalarExpression(
+      "+", Array[V2Expression](FieldReference("a"), FieldReference("b")))
+    stringTargets.foreach { to =>
+      assert(msSqlServer.compileExpression(
+        new V2Cast(decimalSum, DecimalType(38, 6), to)).isEmpty, to)
+    }
+    assert(JdbcDialects.get("jdbc:").compileExpression(
+      new V2Cast(decimalSum, DecimalType(38, 6), StringType)).isDefined)
+    // Only casts to STRING are refused, also for a computed decimal.
+    assert(msSqlServer.compileExpression(
+      new V2Cast(decimalSum, DecimalType(38, 6), IntegerType)).isDefined)
+    Seq(FloatType, DoubleType, BooleanType).foreach { from =>
+      Seq(IntegerType, DecimalType(10, 2)).foreach { to =>
+        assert(compileCast(msSqlServer, from, to).isDefined, s"$from -> $to")
+      }
+    }
+    // Other dialects keep pushing these casts.
+    refusedSources.foreach { from =>
+      assert(compileCast(JdbcDialects.get("jdbc:"), from, StringType).isDefined, from)
+    }
+  }
+
+  test("SPARK-58372: fractional to integral cast pushdown is wrapped in the dialect truncating " +
+    "function when needed") {
+    val cast = new V2Cast(FieldReference("a"), DoubleType, IntegerType)
+    val decimalCast = new V2Cast(FieldReference("a"), DecimalType(10, 2), LongType)
+
+    // A dialect that doesn't say how to truncate keeps the cast in Spark.
+    assert(JdbcDialects.get("jdbc:").compileExpression(cast).isEmpty)
+    // These databases' casts already truncate.
+    Seq("jdbc:db2://127.0.0.1/db", "jdbc:derby:memory:db", "jdbc:teradata://127.0.0.1/db")
+      .foreach { url =>
+        assert(JdbcDialects.get(url).compileExpression(cast).get === """CAST("a" AS INTEGER)""")
+      }
+    assert(JdbcDialects.get("jdbc:databricks://127.0.0.1/db").compileExpression(cast).get ===
+      "CAST(`a` AS INTEGER)")
+
+    assert(JdbcDialects.get("jdbc:postgresql://127.0.0.1/db").compileExpression(cast).get ===
+      """CAST(TRUNC("a") AS INTEGER)""")
+    assert(JdbcDialects.get("jdbc:oracle://127.0.0.1/db").compileExpression(cast).get ===
+      """CAST(TRUNC("a") AS NUMBER(10))""")
+    assert(JdbcDialects.get("jdbc:snowflake://127.0.0.1/db").compileExpression(cast).get ===
+      """CAST(TRUNC("a") AS INTEGER)""")
+    assert(JdbcDialects.get("jdbc:mysql://127.0.0.1/db").compileExpression(decimalCast).get ===
+      "CAST(TRUNCATE(`a`, 0) AS SIGNED)")
+    // SQL Server rounds only MONEY and SMALLMONEY, which Spark reads as DECIMAL.
+    assert(JdbcDialects.get("jdbc:sqlserver://127.0.0.1/db").compileExpression(cast).get ===
+      """CAST("a" AS INTEGER)""")
+    assert(JdbcDialects.get("jdbc:sqlserver://127.0.0.1/db").compileExpression(decimalCast).get ===
+      """CAST(ROUND("a", 0, 1) AS BIGINT)""")
+
+    // The legacy conf restores the previous pushed SQL, including Spark's type names.
+    withSQLConf(SQLConf.LEGACY_JDBC_ROUND_INTEGRAL_CAST_PUSHDOWN.key -> "true") {
+      assert(JdbcDialects.get("jdbc:postgresql://127.0.0.1/db").compileExpression(cast).get ===
+        """CAST("a" AS integer)""")
+      assert(JdbcDialects.get("jdbc:oracle://127.0.0.1/db").compileExpression(cast).get ===
+        """CAST("a" AS NUMBER(10))""")
+      assert(JdbcDialects.get("jdbc:snowflake://127.0.0.1/db").compileExpression(cast).get ===
+        """CAST("a" AS INTEGER)""")
+      assert(JdbcDialects.get("jdbc:mysql://127.0.0.1/db").compileExpression(cast).get ===
+        "CAST(`a` AS INTEGER)")
+      assert(JdbcDialects.get("jdbc:mysql://127.0.0.1/db").compileExpression(decimalCast).get ===
+        "CAST(`a` AS BIGINT)")
+      assert(JdbcDialects.get("jdbc:sqlserver://127.0.0.1/db").compileExpression(cast).get ===
+        """CAST("a" AS integer)""")
+      val fromTimestamp = new V2Cast(FieldReference("a"), TimestampType, LongType)
+      assert(JdbcDialects.get("jdbc:sqlserver://127.0.0.1/db").compileExpression(fromTimestamp)
+        .get === """CAST("a" AS long)""")
+    }
+  }
+
+  test("SPARK-58372: fractional to integral casts truncate through AggregatedDialect") {
+    val custom = new JdbcDialect {
+      override def canHandle(url: String): Boolean = url.startsWith("jdbc:postgresql")
+    }
+    val cast = new V2Cast(FieldReference("a"), DoubleType, IntegerType)
+    Seq(
+      new AggregatedDialect(List(custom, PostgresDialect())),
+      new AggregatedDialect(List(PostgresDialect(), custom))
+    ).foreach { d =>
+      assert(d.compileExpression(cast).get === """CAST(TRUNC("a") AS INTEGER)""", s"dialect=$d")
+    }
+    assert(new AggregatedDialect(List(custom, NoopDialect)).compileExpression(cast).isEmpty)
+    assert(new AggregatedDialect(List(custom, DB2Dialect())).compileExpression(cast).get ===
+      """CAST("a" AS INTEGER)""")
+
+    val fromTimestamp = new V2Cast(FieldReference("a"), TimestampType, LongType)
+    Seq(
+      new AggregatedDialect(List(custom, DatabricksDialect())),
+      new AggregatedDialect(List(DatabricksDialect(), custom))
+    ).foreach { d =>
+      assert(d.castsDatetimeToNumericLikeSpark, s"dialect=$d")
+      assert(d.compileExpression(fromTimestamp).isDefined, s"dialect=$d")
+    }
+    Seq(
+      new AggregatedDialect(List(custom, PostgresDialect())),
+      new AggregatedDialect(List(custom, NoopDialect))
+    ).foreach { d =>
+      assert(!d.castsDatetimeToNumericLikeSpark, s"dialect=$d")
+      assert(d.compileExpression(fromTimestamp).isEmpty, s"dialect=$d")
+    }
+  }
+
+  test("SPARK-58372: numeric casts of datetime sources are pushed down only to Databricks") {
+    val casts = for (from <- Seq(TimestampType, TimestampNTZType, DateType, TimeType());
+         to <- Seq(ByteType, ShortType, IntegerType, LongType, FloatType, DecimalType(20, 6)))
+      yield new V2Cast(FieldReference("a"), from, to)
+    Seq("jdbc:", "jdbc:postgresql://127.0.0.1/db", "jdbc:sqlserver://127.0.0.1/db",
+      "jdbc:db2://127.0.0.1/db", "jdbc:oracle://127.0.0.1/db", "jdbc:h2:mem:testdb0",
+      "jdbc:mysql://127.0.0.1/db", "jdbc:snowflake://127.0.0.1/db", "jdbc:derby:memory:db",
+      "jdbc:teradata://127.0.0.1/db"
+    ).foreach { url =>
+      casts.foreach { cast =>
+        assert(JdbcDialects.get(url).compileExpression(cast).isEmpty, s"$url: $cast")
+      }
+    }
+    val databricks = JdbcDialects.get("jdbc:databricks://127.0.0.1/db")
+    casts.foreach(cast => assert(databricks.compileExpression(cast).isDefined, s"$cast"))
+    assert(databricks.compileExpression(new V2Cast(FieldReference("a"), TimestampType, LongType))
+      .get === "CAST(`a` AS long)")
+  }
+
+  test("SPARK-58372: H2 truncates fractional to integral casts") {
+    val h2 = JdbcDialects.get("jdbc:h2:mem:testdb0")
+    Seq(DoubleType, DecimalType(10, 2)).foreach { from =>
+      val cast = new V2Cast(FieldReference("a"), from, IntegerType)
+      assert(h2.compileExpression(cast).get === """CAST(TRUNC("a") AS INTEGER)""")
+      withSQLConf(SQLConf.LEGACY_JDBC_ROUND_INTEGRAL_CAST_PUSHDOWN.key -> "true") {
+        assert(h2.compileExpression(cast).get === """CAST("a" AS INTEGER)""")
+      }
+    }
+  }
+
+  test("SPARK-58372: only casts that drop a fraction are truncated") {
+    val postgres = JdbcDialects.get("jdbc:postgresql://127.0.0.1/db")
+    val oracle = JdbcDialects.get("jdbc:oracle://127.0.0.1/db")
+    def cast(from: DataType, to: DataType): V2Cast = new V2Cast(FieldReference("a"), from, to)
+
+    // A DECIMAL without a scale has no fraction to drop.
+    assert(postgres.compileExpression(cast(DecimalType(10, 0), IntegerType)).get ===
+      """CAST("a" AS INTEGER)""")
+    assert(oracle.compileExpression(cast(DecimalType(19, 0), LongType)).get ===
+      """CAST("a" AS NUMBER(19))""")
+    // A cast to a non-integral type keeps its fraction.
+    assert(postgres.compileExpression(cast(DoubleType, DecimalType(10, 2))).get ===
+      """CAST("a" AS NUMERIC(10,2))""")
+    assert(postgres.compileExpression(cast(DoubleType, StringType)).get ===
+      """CAST("a" AS TEXT)""")
+    assert(postgres.compileExpression(cast(DecimalType(10, 2), IntegerType)).get ===
+      """CAST(TRUNC("a") AS INTEGER)""")
+  }
+
+  test("SPARK-58372: casts between arrays follow the rules for their elements") {
+    val postgres = JdbcDialects.get("jdbc:postgresql://127.0.0.1/db")
+    def cast(from: DataType, to: DataType): V2Cast = new V2Cast(FieldReference("a"), from, to)
+    val doublesToInts = cast(ArrayType(DoubleType), ArrayType(IntegerType))
+
+    Seq(doublesToInts, cast(ArrayType(DecimalType(10, 2)), ArrayType(LongType)),
+      cast(ArrayType(ArrayType(DoubleType)), ArrayType(ArrayType(IntegerType))),
+      cast(ArrayType(TimestampType), ArrayType(LongType))
+    ).foreach(c => assert(postgres.compileExpression(c).isEmpty, s"$c"))
+    assert(postgres.compileExpression(cast(ArrayType(DecimalType(10, 0)), ArrayType(IntegerType)))
+      .get === """CAST("a" AS INTEGER[])""")
+    assert(postgres.compileExpression(cast(ArrayType(DoubleType), ArrayType(DecimalType(10, 2))))
+      .get === """CAST("a" AS NUMERIC(10,2)[])""")
+    withSQLConf(SQLConf.LEGACY_JDBC_ROUND_INTEGRAL_CAST_PUSHDOWN.key -> "true") {
+      assert(postgres.compileExpression(doublesToInts).get === """CAST("a" AS INTEGER[])""")
+    }
+
+    val castAlreadyTruncates = new JdbcDialect {
+      override def canHandle(url: String): Boolean = false
+      override def getJDBCType(dt: DataType): Option[JdbcType] =
+        Some(JdbcType("INTEGER[]", java.sql.Types.ARRAY))
+      override def truncateFractionalValue(expr: String, from: NumericType): Option[String] =
+        Some(expr)
+    }
+    assert(castAlreadyTruncates.compileExpression(doublesToInts).get ===
+      """CAST("a" AS INTEGER[])""")
+  }
+
+  test("SPARK-58372: fractional casts to unmapped SMALLINT and BIGINT targets use SQL type names") {
+    val decimal = DecimalType(10, 0)
+    val toBigint = new V2Cast(FieldReference("a"), decimal, LongType)
+    Seq("jdbc:", "jdbc:postgresql://127.0.0.1/db", "jdbc:sqlserver://127.0.0.1/db",
+      "jdbc:db2://127.0.0.1/db", "jdbc:derby:memory:db", "jdbc:teradata://127.0.0.1/db"
+    ).foreach { url =>
+      assert(JdbcDialects.get(url).compileExpression(toBigint).get === """CAST("a" AS BIGINT)""")
+    }
+    val toSmallint = new V2Cast(FieldReference("a"), decimal, ShortType)
+    Seq("jdbc:", "jdbc:teradata://127.0.0.1/db").foreach { url =>
+      assert(
+        JdbcDialects.get(url).compileExpression(toSmallint).get === """CAST("a" AS SMALLINT)""")
+    }
+    // Casts from other types keep the previous SQL.
+    Seq(IntegerType, StringType).foreach { from =>
+      val cast = new V2Cast(FieldReference("a"), from, LongType)
+      assert(JdbcDialects.get("jdbc:").compileExpression(cast).get === """CAST("a" AS long)""")
+    }
+  }
+
+  test("SPARK-58372: MySQL pushes fractional casts only from DECIMALs that fit the target") {
+    val mysql = JdbcDialects.get("jdbc:mysql://127.0.0.1/db")
+    def compile(from: DataType, to: DataType): Option[String] =
+      mysql.compileExpression(new V2Cast(FieldReference("a"), from, to))
+
+    // (source, target, whether every source value fits the target). BIGINT UNSIGNED is
+    // DECIMAL(20, 0).
+    Seq(
+      (DecimalType(4, 2), ByteType, true), (DecimalType(3, 0), ByteType, false),
+      (DecimalType(6, 2), ShortType, true), (DecimalType(5, 0), ShortType, false),
+      (DecimalType(11, 2), IntegerType, true), (DecimalType(10, 0), IntegerType, false),
+      (DecimalType(18, 0), LongType, true), (DecimalType(20, 2), LongType, true),
+      (DecimalType(19, 0), LongType, false), (DecimalType(20, 0), LongType, false),
+      (DecimalType(38, 10), LongType, false)
+    ).foreach { case (from, to, fits) =>
+      val value = if (from.scale == 0) "`a`" else "TRUNCATE(`a`, 0)"
+      val expected = if (fits) Some(s"CAST($value AS SIGNED)") else None
+      assert(compile(from, to) === expected, s"$from -> $to")
+    }
+    // MariaDB clamps FLOAT and DOUBLE values beyond 64 bits where Spark raises an overflow error.
+    for (from <- Seq(FloatType, DoubleType);
+         to <- Seq(ByteType, ShortType, IntegerType, LongType)) {
+      assert(compile(from, to).isEmpty)
+    }
+    Seq(IntegerType, LongType).foreach(to => assert(compile(TimestampType, to).isEmpty))
+    // Casts from other types keep the previous SQL.
+    Seq(StringType, IntegerType, BooleanType).foreach { from =>
+      assert(compile(from, IntegerType).get === "CAST(`a` AS INTEGER)")
+      assert(compile(from, LongType).get === "CAST(`a` AS BIGINT)")
+    }
+  }
+
   test("SPARK-57988: IS [NOT] NULL parenthesizes IN and other non-comparison predicate operands") {
     val dialect = JdbcDialects.get("jdbc:")
     val h2 = JdbcDialects.get("jdbc:h2:mem:testdb0")
@@ -1432,7 +1691,6 @@ class JDBCSuite extends SharedSparkSession {
 
     // LIKE-family operators render with a trailing ESCAPE clause and must be delimited too.
     // LiteralValue for StringType must use UTF8String (Spark's internal string type).
-    import org.apache.spark.unsafe.types.UTF8String
     for ((op, pattern) <- Seq(
         "STARTS_WITH" -> "abc%", "ENDS_WITH" -> "%abc", "CONTAINS" -> "%abc%")) {
       val like = new Predicate(op,
@@ -1469,24 +1727,22 @@ class JDBCSuite extends SharedSparkSession {
     // "c" LIKE '%a\\b%' ESCAPE '\'
     assert(defaultSQL(StringContains("c", "a\\b")) === """"c" LIKE '%a\\b%' ESCAPE '\'""")
 
-    // MySQL treats backslash as an escape character inside string literals, so every backslash is
-    // doubled again: the ESCAPE clause uses `\\` and a literal backslash in the value becomes four
-    // backslashes (escapeSpecialCharsForLikePattern doubles it, then
-    // escapeStringLiteralForLikePattern doubles each of those). The wildcard escaping for
-    // `%`/`_` is unchanged from the default.
     val mySQLDialect = JdbcDialects.get("jdbc:mysql://127.0.0.1/db")
     def mySQLSQL(f: Filter): String = mySQLDialect.compileExpression(f.toV2).getOrElse("")
-    // `c` LIKE 'ab\\\\%' ESCAPE '\\'
-    assert(mySQLSQL(StringStartsWith("c", "ab\\")) === """`c` LIKE 'ab\\\\%' ESCAPE '\\'""")
-    // `c` LIKE '%\\\\ab' ESCAPE '\\'
-    assert(mySQLSQL(StringEndsWith("c", "\\ab")) === """`c` LIKE '%\\\\ab' ESCAPE '\\'""")
-    // `c` LIKE '%a\\\\b%' ESCAPE '\\'
-    assert(mySQLSQL(StringContains("c", "a\\b")) === """`c` LIKE '%a\\\\b%' ESCAPE '\\'""")
-    // Wildcards stay escaped: the `\` that escapeSpecialCharsForLikePattern puts before `%`/`_` is
-    // itself doubled for MySQL's string-literal layer, so it parses back to `\%`/`\_` (literal
-    // wildcards) before the LIKE engine, matching the default dialect's semantics.
-    // `c` LIKE 'a\\%b\\_%' ESCAPE '\\'
-    assert(mySQLSQL(StringStartsWith("c", "a%b_")) === """`c` LIKE 'a\\%b\\_%' ESCAPE '\\'""")
+    assert(mySQLSQL(StringStartsWith("c", "ab\\")) ===
+      """`c` LIKE REPLACE('ab\\%', '\\', LEFT('\\', 1)) ESCAPE '!'""")
+    assert(mySQLSQL(StringEndsWith("c", "\\ab")) ===
+      """`c` LIKE REPLACE('%\\ab', '\\', LEFT('\\', 1)) ESCAPE '!'""")
+    assert(mySQLSQL(StringContains("c", "a\\b")) ===
+      """`c` LIKE REPLACE('%a\\b%', '\\', LEFT('\\', 1)) ESCAPE '!'""")
+    assert(mySQLSQL(StringStartsWith("c", "a%b_!")) ===
+      "`c` LIKE 'a!%b!_!!%' ESCAPE '!'")
+  }
+
+  test("SPARK-57500: push down MySQL string literals containing a backslash") {
+    val mySQLDialect = JdbcDialects.get("jdbc:mysql://127.0.0.1/db")
+    assert(mySQLDialect.compileExpression(EqualTo("c", "a'\\b").toV2) ===
+      Some("""`c` = REPLACE('a''\\b', '\\', LEFT('\\', 1))"""))
   }
 
   test("SPARK-57446: escape single quotes in JDBC comment queries") {
@@ -1656,6 +1912,10 @@ class JDBCSuite extends SharedSparkSession {
       Some(ArrayType(DecimalType.SYSTEM_DEFAULT)))
     assert(Postgres.getCatalystType(java.sql.Types.ARRAY, "_bpchar", 64, md) ==
       Some(ArrayType(CharType(64))))
+    assert(Postgres.getCatalystType(java.sql.Types.CHAR, "char", 1, md) === Some(StringType))
+    assert(Postgres.getCatalystType(java.sql.Types.CHAR, "bpchar", 5, md) === None)
+    assert(Postgres.getCatalystType(java.sql.Types.ARRAY, "_char", 1, md) ==
+      Some(ArrayType(StringType)))
     assert(Postgres.getJDBCType(FloatType).map(_.databaseTypeDefinition).get == "FLOAT4")
     assert(Postgres.getJDBCType(DoubleType).map(_.databaseTypeDefinition).get == "FLOAT8")
     assert(Postgres.getJDBCType(ByteType).map(_.databaseTypeDefinition).get == "SMALLINT")
@@ -1695,6 +1955,69 @@ class JDBCSuite extends SharedSparkSession {
     val syntaxError = new SQLException("ORA-00900: invalid SQL statement", "42000", 900)
     assert(!dialect.isNotSelectableObjectException(syntaxError))
     assert(dialect.isSyntaxErrorBestEffort(syntaxError))
+  }
+
+  private def resolveTableWithError(
+      jdbcUrl: String,
+      error: SQLException,
+      ident: Option[Identifier]): SparkException = {
+    val conn = mock(classOf[Connection])
+    when(conn.prepareStatement(anyString())).thenThrow(error)
+    val options = new JDBCOptions(Map("url" -> jdbcUrl, "dbtable" -> "restricted.t"))
+    intercept[SparkException] {
+      JDBCRDD.resolveTable(options, conn, ident, Some("pg"))
+    }
+  }
+
+  test("SPARK-61982: Postgres permission denied during schema resolution") {
+    val error = new SQLException("ERROR: permission denied for table t.", "42501")
+    Seq(None, Some(Identifier.of(Array("restricted"), "t"))).foreach { ident =>
+      val e = resolveTableWithError("jdbc:postgresql://localhost/db", error, ident)
+      checkError(
+        exception = e,
+        condition = "JDBC_EXTERNAL_ENGINE_PERMISSION_ERROR.DURING_OUTPUT_SCHEMA_RESOLUTION",
+        sqlState = "42501",
+        parameters = Map(
+          "jdbcQuery" -> "SELECT * FROM restricted.t WHERE 1=0",
+          "externalEngineSqlState" -> "42501",
+          "externalEngineError" -> "ERROR: permission denied for table t"))
+      assert(e.getCause eq error)
+    }
+  }
+
+  test("SPARK-61982: permission error through an aggregated Postgres dialect") {
+    // AggregatedDialect inherits the base isObjectNotFoundException, which matches any 42xxx.
+    val customDialect = new JdbcDialect {
+      override def canHandle(url: String): Boolean = url.startsWith("jdbc:postgresql")
+    }
+    JdbcDialects.registerDialect(customDialect)
+    try {
+      val error = new SQLException("ERROR: permission denied for table t", "42501")
+      val e = resolveTableWithError(
+        "jdbc:postgresql://localhost/db", error, Some(Identifier.of(Array("restricted"), "t")))
+      checkError(
+        exception = e,
+        condition = "JDBC_EXTERNAL_ENGINE_PERMISSION_ERROR.DURING_OUTPUT_SCHEMA_RESOLUTION",
+        sqlState = "42501",
+        parameters = Map(
+          "jdbcQuery" -> "SELECT * FROM restricted.t WHERE 1=0",
+          "externalEngineSqlState" -> "42501",
+          "externalEngineError" -> "ERROR: permission denied for table t"))
+    } finally {
+      JdbcDialects.unregisterDialect(customDialect)
+    }
+  }
+
+  test("SPARK-61982: H2 keeps its syntax-error classification for SQLSTATE 42501") {
+    val error = new SQLException("Not enough rights for object", "42501")
+    checkError(
+      exception = resolveTableWithError(url, error, None),
+      condition = "JDBC_EXTERNAL_ENGINE_SYNTAX_ERROR.DURING_OUTPUT_SCHEMA_RESOLUTION",
+      sqlState = "42000",
+      parameters = Map(
+        "jdbcQuery" -> "SELECT * FROM restricted.t WHERE 1=0",
+        "externalEngineSqlState" -> "42501",
+        "externalEngineError" -> "Not enough rights for object"))
   }
 
   test("OracleDialect jdbc type mapping") {
@@ -1755,7 +2078,7 @@ class JDBCSuite extends SharedSparkSession {
     val ex = intercept[SparkArithmeticException] {
       Decimal(largeInt, p, newScale)
     }
-    assert(ex.getCondition == "NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION")
+    assert(ex.getCondition == "NUMERIC_VALUE_OUT_OF_RANGE.WITH_ROUND_ATTEMPT")
 
     // Legacy config restores 28 integer digits via type mapping
     withSQLConf(SQLConf.LEGACY_ORACLE_NUMBER_MAPPING_ENABLED.key -> "true") {
@@ -1783,12 +2106,11 @@ class JDBCSuite extends SharedSparkSession {
     }
     // Dialects that don't opt in keep the java.sql.Timestamp conversion.
     assert(!NoopDialect.timestampNTZAsWallClock)
+    assert(!new AggregatedDialect(List(custom, NoopDialect)).timestampNTZAsWallClock)
   }
 
-  test("SPARK-58876: Oracle NTZ mapping and the preferTimestampNTZ read option") {
-    // preferTimestampNTZ reaches the dialect only through the options passed to getSchema, so
-    // resolve a mocked Oracle TIMESTAMP column via getSchema under each (prefer, flag) combination.
-    def resolve(preferTimestampNTZ: Boolean): StructField = {
+  test("SPARK-58876: Oracle NTZ mapping, preferTimestampNTZ and zonelessTimestampAsNTZ") {
+    def resolve(preferTimestampNTZ: Boolean, zoneless: Option[Boolean]): StructField = {
       val rsmd = mock(classOf[java.sql.ResultSetMetaData])
       when(rsmd.getColumnCount).thenReturn(1)
       when(rsmd.getColumnLabel(anyInt())).thenReturn("T")
@@ -1801,20 +2123,23 @@ class JDBCSuite extends SharedSparkSession {
       val rs = mock(classOf[ResultSet])
       when(rs.getMetaData).thenReturn(rsmd)
       val options = new JDBCOptions("jdbc:oracle:thin:@//host:1521/db", "t",
-        Map("preferTimestampNTZ" -> preferTimestampNTZ.toString))
+        Map("preferTimestampNTZ" -> preferTimestampNTZ.toString) ++
+          zoneless.map("zonelessTimestampAsNTZ" -> _.toString))
       JdbcUtils.getSchema(mock(classOf[Connection]), rs, OracleDialect(), options).fields.head
     }
 
-    // Non-legacy always maps to NTZ regardless of preferTimestampNTZ; the legacy flag defers to the
-    // shared mapping, which honors preferTimestampNTZ.
+    // zonelessTimestampAsNTZ, defaulting to !legacy, maps to NTZ regardless of preferTimestampNTZ;
+    // otherwise the shared mapping honors preferTimestampNTZ.
     for {
       legacy <- Seq(true, false)
       prefer <- Seq(true, false)
+      zoneless <- Seq(None, Some(true), Some(false))
     } {
       withSQLConf(SQLConf.LEGACY_ORACLE_TIMESTAMP_NTZ_MAPPING_ENABLED.key -> legacy.toString) {
-        val field = resolve(prefer)
-        val expectedType = if (legacy && !prefer) TimestampType else TimestampNTZType
-        val hint = s"legacy=$legacy prefer=$prefer"
+        val field = resolve(prefer, zoneless)
+        val expectedType =
+          if (zoneless.getOrElse(!legacy) || prefer) TimestampNTZType else TimestampType
+        val hint = s"legacy=$legacy prefer=$prefer zoneless=$zoneless"
         assert(field.dataType === expectedType, hint)
       }
     }
@@ -1841,10 +2166,14 @@ class JDBCSuite extends SharedSparkSession {
   test("SPARK-58876: Oracle NTZ writes pick the setter from the snapshotted options") {
     val ldt = LocalDateTime.of(1991, 11, 9, 0, 0, 0)
     val schema = new StructType().add("t", TimestampNTZType, nullable = true)
-    for (legacy <- Seq(true, false)) {
+    for {
+      legacy <- Seq(true, false)
+      wallClock <- Seq(None, Some(true), Some(false))
+    } {
       val options = withSQLConf(
           SQLConf.LEGACY_ORACLE_TIMESTAMP_NTZ_MAPPING_ENABLED.key -> legacy.toString) {
-        new JDBCOptions("jdbc:oracle:thin:@//host:1521/db", "t", Map.empty[String, String])
+        new JDBCOptions("jdbc:oracle:thin:@//host:1521/db", "t",
+          wallClock.map("timestampNTZAsWallClock" -> _.toString).toMap)
       }
       val stmt = mock(classOf[java.sql.PreparedStatement])
       val conn = mock(classOf[Connection])
@@ -1860,12 +2189,12 @@ class JDBCSuite extends SharedSparkSession {
       } finally {
         TaskContext.unset()
       }
-      if (legacy) {
-        verify(stmt).setTimestamp(1, dialect.convertTimestampNTZToJavaTimestamp(ldt))
-        verify(stmt, never()).setObject(anyInt(), any())
-      } else {
+      if (wallClock.getOrElse(!legacy)) {
         verify(stmt).setObject(1, ldt)
         verify(stmt, never()).setTimestamp(anyInt(), any())
+      } else {
+        verify(stmt).setTimestamp(1, dialect.convertTimestampNTZToJavaTimestamp(ldt))
+        verify(stmt, never()).setObject(anyInt(), any())
       }
     }
   }
@@ -2187,6 +2516,68 @@ class JDBCSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-61543: compileValue formats an Instant in the JVM time zone") {
+    val instant = Instant.parse("2026-06-26T05:00:00Z")
+    // The suite's JVM zone is America/Los_Angeles; the session zone must differ from it.
+    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Chicago") {
+      // No trailing ".0": Teradata TIMESTAMP(0) columns reject it.
+      Seq("jdbc:", "jdbc:postgresql:", "jdbc:mysql:", "jdbc:db2:", "jdbc:h2:", "jdbc:derby:",
+          "jdbc:teradata:").foreach { url =>
+        assert(JdbcDialects.get(url).compileValue(instant) === "'2026-06-25 22:00:00'", url)
+      }
+      assert(JdbcDialects.get("jdbc:oracle:").compileValue(instant) ===
+        "{ts '2026-06-25 22:00:00'}")
+      val nanosInstant = Instant.parse("2026-06-26T05:00:00.123456789Z")
+      assert(JdbcDialects.get("jdbc:").compileValue(nanosInstant) ===
+        "'2026-06-25 22:00:00.123456789'")
+      assert(JdbcDialects.get("jdbc:oracle:").compileValue(nanosInstant) ===
+        "{ts '2026-06-25 22:00:00.123456789'}")
+      // SQL Server keeps the session zone: datetimeoffset reads zoneless text as UTC.
+      assert(JdbcDialects.get("jdbc:sqlserver:").compileValue(instant) ===
+        "'2026-06-26 00:00:00'")
+      withSQLConf(SQLConf.LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL.key -> "true") {
+        assert(JdbcDialects.get("jdbc:").compileValue(instant) === "'2026-06-26 00:00:00'")
+        assert(JdbcDialects.get("jdbc:oracle:").compileValue(instant) === instant)
+      }
+    }
+  }
+
+  test("SPARK-61543: pushed timestamp filters match Spark's own evaluation") {
+    val conn = java.sql.DriverManager.getConnection(urlWithUserAndPass)
+    try {
+      conn.createStatement().execute(
+        "CREATE TABLE TEST.TS_FILTER (ID INT, TS TIMESTAMP, TSTZ TIMESTAMP WITH TIME ZONE)")
+      Seq("2026-06-25 20:00:00", "2026-06-26 02:00:00", "2026-06-26 05:00:00",
+          "2026-06-26 12:00:00", "2026-06-26 20:00:00", "2026-06-26 23:00:00",
+          "2026-06-27 03:00:00", "2026-06-27 05:00:00").zipWithIndex.foreach { case (ts, id) =>
+        conn.createStatement().execute(s"INSERT INTO TEST.TS_FILTER VALUES " +
+          s"($id, TIMESTAMP '$ts', TIMESTAMP WITH TIME ZONE '$ts+00:00')")
+      }
+      // H2 keeps the JVM zone it saw first (America/Los_Angeles), so only the session zone varies.
+      for (sessionTz <- Seq("UTC", "America/Chicago"); java8Api <- Seq(true, false);
+           col <- Seq("TS", "TSTZ")) {
+        withSQLConf(
+            SQLConf.SESSION_LOCAL_TIMEZONE.key -> sessionTz,
+            SQLConf.DATETIME_JAVA8API_ENABLED.key -> java8Api.toString) {
+          val filter = s"$col >= DATE '2026-06-26' AND $col < DATE '2026-06-27'"
+          def read(pushDown: Boolean): DataFrame =
+            spark.read.option("pushDownPredicate", pushDown.toString)
+              .jdbc(urlWithUserAndPass, "TEST.TS_FILTER", new Properties())
+              .where(filter).select("ID")
+          val pushed = checkPushdown(read(pushDown = true))
+          val expected = read(pushDown = false)
+          assert(expected.queryExecution.executedPlan.exists(_.isInstanceOf[FilterExec]))
+          withClue(s"session=$sessionTz java8API=$java8Api col=$col") {
+            checkAnswer(pushed, expected)
+          }
+        }
+      }
+    } finally {
+      conn.createStatement().execute("DROP TABLE IF EXISTS TEST.TS_FILTER")
+      conn.close()
+    }
+  }
+
   test("test credentials in the properties are not in plan output") {
     val df = sql("SELECT * FROM parts")
     val explain = ExplainCommand(df.queryExecution.logical, ExtendedMode)
@@ -2350,13 +2741,91 @@ class JDBCSuite extends SharedSparkSession {
     assert(getJdbcType(oracleDialect, TimestampNTZType) == "TIMESTAMP")
   }
 
+  test("SPARK-60479: dialects compile CHAR_READ_SIDE_PADDING") {
+    val pad = new GeneralScalarExpression(CharVarcharUtils.V2_CHAR_READ_SIDE_PADDING,
+      Array[V2Expression](
+        FieldReference("flag"),
+        LiteralValue(5, IntegerType),
+        LiteralValue(UTF8String.fromString(" "), StringType)))
+    val eq = new Predicate("=",
+      Array[V2Expression](pad, LiteralValue(UTF8String.fromString("Y    "), StringType)))
+    val rpad = new GeneralScalarExpression("RPAD",
+      Array[V2Expression](
+        FieldReference("flag"),
+        LiteralValue(5, IntegerType),
+        LiteralValue(UTF8String.fromString(" "), StringType)))
+    val rpadEq = new Predicate("=",
+      Array[V2Expression](rpad, LiteralValue(UTF8String.fromString("Y    "), StringType)))
+
+    Seq(
+      "jdbc:h2:mem:testdb0",
+      "jdbc:postgresql://127.0.0.1/db",
+      "jdbc:sqlserver://127.0.0.1/db",
+      "jdbc:oracle://127.0.0.1/db").foreach { url =>
+      assert(
+        JdbcDialects.get(url).compileExpression(eq).get === """("flag") = 'Y    '""", url)
+    }
+    Seq(
+      "jdbc:mysql://127.0.0.1/db",
+      "jdbc:db2://127.0.0.1/db",
+      "jdbc:derby:memory:db").foreach { url =>
+      assert(JdbcDialects.get(url).compileExpression(eq).isEmpty, url)
+    }
+
+    val h2 = JdbcDialects.get("jdbc:h2:mem:testdb0")
+    assert(h2.compileExpression(rpadEq).get === """(RPAD("flag", 5, ' ')) = 'Y    '""")
+
+    val oracle = JdbcDialects.get("jdbc:oracle://127.0.0.1/db")
+    assert(oracle.compileExpression(rpadEq).isEmpty)
+
+    val y = LiteralValue(UTF8String.fromString("Y    "), StringType)
+    val n = LiteralValue(UTF8String.fromString("N    "), StringType)
+    val inSmall = new Predicate("IN", Array[V2Expression](pad, y, n))
+    assert(oracle.compileExpression(inSmall).get === """"flag" IN ('Y    ', 'N    ')""")
+    val notIn = new Predicate("NOT", Array[V2Expression](inSmall))
+    assert(oracle.compileExpression(notIn).get === """NOT ("flag" IN ('Y    ', 'N    '))""")
+
+    val many = (1 to 1001).map { i =>
+      LiteralValue(UTF8String.fromString(f"$i%05d"), StringType)
+    }
+    val inLarge = new Predicate("IN", (pad +: many).toArray[V2Expression])
+    val largeSql = oracle.compileExpression(inLarge).get
+    assert(largeSql.startsWith("(") && largeSql.endsWith(")"))
+    assert(largeSql.contains(" OR "))
+    assert(" IN \\(".r.findAllMatchIn(largeSql).length === 2)
+    many.foreach { lit =>
+      assert(largeSql.contains(lit.value.toString))
+    }
+
+    val leftoverEq = new Predicate("=",
+      Array[V2Expression](pad, LiteralValue(UTF8String.fromString("Y    "), StringType)))
+    val isNull = new Predicate("IS_NULL", Array[V2Expression](FieldReference("flag")))
+    val caseWhen = new GeneralScalarExpression("CASE_WHEN",
+      Array[V2Expression](leftoverEq, LiteralValue(1, IntegerType)))
+    val agg = new Aggregation(Array(new Sum(caseWhen, false)), Array.empty)
+    val sort = SortValue(leftoverEq, SortDirection.ASCENDING, NullOrdering.NULLS_LAST)
+    val options = new JDBCOptions("jdbc:derby:memory:db", "t", Map.empty[String, String])
+    val builder = JDBCScanBuilder(spark, new StructType().add("flag", StringType), options)
+    val logAppender = new LogAppender("compile V2")
+    withLogAppender(logAppender, level = Some(Level.WARN)) {
+      val leftover = builder.pushPredicates(Array(leftoverEq, isNull))
+      assert(leftover.exists(_.name() == "="))
+      assert(!leftover.exists(_.name() == "IS_NULL"))
+      assert(builder.pushedPredicates().exists(_.name() == "IS_NULL"))
+      assert(!builder.pushAggregation(agg))
+      assert(!builder.pushTopN(Array(sort), 1))
+    }
+    assert(!logAppender.loggingEvents.exists { ev =>
+      ev.getMessage.getFormattedMessage.contains("Error occurs while compiling V2 expression")
+    })
+  }
+
   test("Oracle TRUNC pushdown should map Spark format strings to Oracle format") {
     val oracleDialect = JdbcDialects.get("jdbc:oracle://127.0.0.1/db")
     val dateRef = FieldReference("d")
 
     // LiteralValue for StringType must use UTF8String (Spark's internal string type)
     // to match what V2ExpressionBuilder produces in the real pushdown path.
-    import org.apache.spark.unsafe.types.UTF8String
     def truncExpr(fmt: String): GeneralScalarExpression = new GeneralScalarExpression("TRUNC",
       Array[V2Expression](dateRef, LiteralValue(UTF8String.fromString(fmt), StringType)))
 
@@ -2472,15 +2941,21 @@ class JDBCSuite extends SharedSparkSession {
         defaultMetadata(IntegerType, JdbcClientTypes.INTEGER))
     ))
     val parts = Array[String]("THEID < 2", "THEID >= 2")
-    val e1 = intercept[AnalysisException] {
-      spark.read.schema(schema).jdbc(urlWithUserAndPass, "TEST.PEOPLE", parts, new Properties())
-    }.getMessage
-    assert(e1.contains("User specified schema not supported with `jdbc`"))
+    checkError(
+      exception = intercept[AnalysisException] {
+        spark.read.schema(schema).jdbc(urlWithUserAndPass, "TEST.PEOPLE", parts, new Properties())
+      },
+      condition = "USER_SPECIFIED_SCHEMA_NOT_SUPPORTED",
+      sqlState = "0A000",
+      parameters = Map("operation" -> "jdbc"))
 
-    val e2 = intercept[AnalysisException] {
-      spark.read.schema(schema).jdbc(urlWithUserAndPass, "TEST.PEOPLE", new Properties())
-    }.getMessage
-    assert(e2.contains("User specified schema not supported with `jdbc`"))
+    checkError(
+      exception = intercept[AnalysisException] {
+        spark.read.schema(schema).jdbc(urlWithUserAndPass, "TEST.PEOPLE", new Properties())
+      },
+      condition = "USER_SPECIFIED_SCHEMA_NOT_SUPPORTED",
+      sqlState = "0A000",
+      parameters = Map("operation" -> "jdbc"))
   }
 
   test("jdbc API support custom schema") {
@@ -2800,6 +3275,13 @@ class JDBCSuite extends SharedSparkSession {
         .load()
     }.getMessage
     assert(e4.contains("Option `query` can not be empty."))
+
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        spark.read.format("jdbc").option("Url", urlWithUserAndPass).load()
+      },
+      condition = "_LEGACY_ERROR_TEMP_2079",
+      parameters = Map("jdbcTableName" -> "dbtable", "jdbcQueryString" -> "query"))
 
     // Option query and partitioncolumn are not allowed together.
     val expectedErrorMsg =
@@ -3369,6 +3851,78 @@ class JDBCSuite extends SharedSparkSession {
         },
         condition = "HINT_UNSUPPORTED_FOR_JDBC_DIALECT",
         parameters = Map("jdbcDialect" -> dialect.getClass.getSimpleName))
+    }
+  }
+
+  private def withCharRetypeTable(f: => Unit): Unit = {
+    conn.prepareStatement("CREATE TABLE TEST.CHAR_RETYPE (ID INTEGER, C CHAR(5))").executeUpdate()
+    conn.prepareStatement("INSERT INTO TEST.CHAR_RETYPE VALUES (1, 'ab'), (2, 'abcde')")
+      .executeUpdate()
+    conn.commit()
+    try {
+      withTable("jc")(f)
+    } finally {
+      conn.prepareStatement("DROP TABLE TEST.CHAR_RETYPE").executeUpdate()
+      conn.commit()
+    }
+  }
+
+  private def createCharRetypeTable(): Unit = {
+    sql(
+      s"""
+        |CREATE TABLE jc
+        |USING org.apache.spark.sql.jdbc
+        |OPTIONS (url '$urlWithUserAndPass', dbtable 'TEST.CHAR_RETYPE')
+       """.stripMargin.replaceAll("\n", " "))
+  }
+
+  private val charVarcharAsString = Seq(
+    SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+    SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false")
+
+  private def readsCachedData(query: String): Boolean =
+    sql(query).queryExecution.withCachedData.exists(_.isInstanceOf[InMemoryRelation])
+
+  test("SPARK-62940: a V1 JDBC table stored with CHAR as STRING is read after a CHAR/VARCHAR " +
+    "typing change in a session that read it") {
+    withCharRetypeTable {
+      val rows = Seq(Row(1, "ab   "), Row(2, "abcde"))
+      withSQLConf(charVarcharAsString: _*) {
+        createCharRetypeTable()
+        val field =
+          spark.sessionState.catalog.getTableRawMetadata(TableIdentifier("jc")).schema("C")
+        assert(field.dataType === StringType)
+        assert(CharVarcharUtils.getRawType(field.metadata) === Some(CharType(5)))
+        sql("CACHE TABLE jc")
+        checkAnswer(sql("SELECT * FROM jc"), rows)
+      }
+      withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+        checkAnswer(sql("SELECT * FROM jc"), rows)
+        sql("REFRESH TABLE jc")
+      }
+    }
+  }
+
+  test("SPARK-62940: a cached V1 JDBC table uses its CACHE TABLE entry again after a " +
+    "CHAR/VARCHAR typing change and back") {
+    withCharRetypeTable {
+      val rows = Seq(Row(1, "ab   "), Row(2, "abcde"))
+      withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+        createCharRetypeTable()
+      }
+      withSQLConf(charVarcharAsString: _*) {
+        sql("CACHE TABLE jc")
+        assert(readsCachedData("SELECT * FROM jc"))
+      }
+      withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+        val df = sql("SELECT * FROM jc")
+        assert(df.schema("C").dataType === CharType(5))
+        checkAnswer(df, rows)
+      }
+      withSQLConf(charVarcharAsString: _*) {
+        assert(readsCachedData("SELECT * FROM jc"))
+        checkAnswer(sql("SELECT * FROM jc"), rows)
+      }
     }
   }
 

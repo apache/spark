@@ -20,6 +20,7 @@ import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.expressions.{AliasHelper, CommonExpressionDef, EvalHelper, Expression, Generator, LeafExpression, Literal, OuterReference, ScalarSubquery, SubqueryExpression, Unevaluable, WindowExpression, WindowFunction}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction}
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.optimizer.EvalInlineTables
 import org.apache.spark.sql.catalyst.plans.logical.{Expand, LogicalPlan, OneRowRelation}
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
@@ -52,6 +53,8 @@ object EvaluateUnresolvedInlineTable extends SQLConfHelper
       ignoreCollation: Boolean = false): LogicalPlan = {
     validateInputDimension(table)
     validateInputEvaluable(table)
+    // Rows may be evaluated here, before the analyzed plan is checked.
+    table.rows.flatten.foreach(NanosTimestampSubtractionCheck.checkExpression)
     val resolvedTable = findCommonTypesAndCast(table, ignoreCollation)
     if (canEvalAllDuringAnalysis(table)) {
       earlyEvalIfPossible(resolvedTable)
@@ -81,7 +84,13 @@ object EvaluateUnresolvedInlineTable extends SQLConfHelper
       case e if isConstant(e) => Literal(EvalInlineTables.evalExpression(table, e), e.dataType)
       case e => e
     })
-    Expand(projections, table.output, OneRowRelation())
+    // The output takes the nullability of the values before they are cast to the common type, so
+    // make it nullable when a cast is nullable, e.g., from DATE to TIMESTAMP_NTZ. Otherwise,
+    // UpdateAttributeNullability makes it nullable only after the NOT NULL checks of writes.
+    val output = table.output.zip(projections.transpose).map { case (attr, column) =>
+      attr.withNullability(attr.nullable || column.exists(_.nullable))
+    }
+    Expand(projections, output, OneRowRelation())
   }
 
   private def runtimeEvaluationEnabled: Boolean =
@@ -94,16 +103,18 @@ object EvaluateUnresolvedInlineTable extends SQLConfHelper
   /**
    * Returns whether the expression can be evaluated during the analysis phase: it must be
    * foldable, or contain CURRENT_LIKE expressions, which are replaced by literals at the end of
-   * the analysis phase, but no subqueries, which can only be evaluated when the query runs.
+   * the analysis phase, but no subqueries, which can only be evaluated when the query runs, and
+   * no read of a file, which the tasks do.
    * Inline tables with only such expressions are evaluated during analysis. If
    * [[SQLConf.INLINE_TABLE_NON_FOLDABLE_EXPRESSIONS_ENABLED]] is true, the expressions with
    * CURRENT_LIKE expressions must also be deterministic, because a [[ResolvedInlineTable]] cannot
    * contain nondeterministic expressions.
    */
   private def canEvalDuringAnalysis(e: Expression): Boolean =
-    (e.containsPattern(CURRENT_LIKE) && !SubqueryExpression.hasSubquery(e) &&
-      (e.deterministic || !runtimeEvaluationEnabled)) ||
-      (e.resolved && trimAliases(prepareForEval(e)).foldable)
+    !LoadFileContent.readsFile(e) &&
+      ((e.containsPattern(CURRENT_LIKE) && !SubqueryExpression.hasSubquery(e) &&
+        (e.deterministic || !runtimeEvaluationEnabled)) ||
+        (e.resolved && trimAliases(prepareForEval(e)).foldable))
 
   /**
    * Returns whether the expression is a constant, which is evaluated during the analysis phase

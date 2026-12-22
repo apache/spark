@@ -71,6 +71,7 @@ import org.apache.spark.sql.types.{
   AbstractDataType,
   AnyDataType,
   AnyTimestampNanoType,
+  AnyTimestampNanoTypeExpression,
   AnyTimestampTypeExpression,
   ArrayType,
   BinaryType,
@@ -429,7 +430,9 @@ abstract class TypeCoercionHelper {
    * microsecond grid (a DayTimeIntervalType in the default mode, a CalendarIntervalType when
    * spark.sql.legacy.interval.enabled is set), so widening the precision never changes the numeric
    * result -- it only keeps the two operands the same concrete type. For a pure-micro cross-family
-   * pair this returns TimestampNTZType, identical to the pre-nanos behavior.
+   * pair this returns TimestampNTZType, identical to the pre-nanos behavior. A nanos operand only
+   * survives analysis in the as-of join distance; [[NanosTimestampSubtractionCheck]] rejects it
+   * anywhere else.
    */
   private def subtractTimestampsCommonType(dt1: DataType, dt2: DataType): DataType = {
     val p = math.max(
@@ -448,6 +451,10 @@ abstract class TypeCoercionHelper {
    */
   object InTypeCoercion {
     def apply(expression: Expression): Expression = expression match {
+      // Compare decimals exactly when their common type would round one of them.
+      case DecimalPrecisionTypeCoercion.ExactInSubquery(exact) => exact
+      case DecimalPrecisionTypeCoercion.ExactIn(exact) => exact
+
       // Handle type casting required between value expression and subquery output
       // in IN subquery.
       case i @ InSubquery(lhs, l: ListQuery) if !i.resolved && lhs.length == l.plan.output.length =>
@@ -730,7 +737,10 @@ abstract class TypeCoercionHelper {
    * input types to expected types.
    */
   object ImplicitTypeCoercion {
-    def apply(expression: Expression): Expression = expression match {
+    def apply(expression: Expression): Expression =
+      TryModeCasts(expression, implicitlyCast(expression))
+
+    private def implicitlyCast(expression: Expression): Expression = expression match {
       case b: BinaryOperator if canHandleTypeCoercion(b.left.dataType, b.right.dataType) =>
         findTightestCommonType(b.left.dataType, b.right.dataType) match {
           case Some(commonType) if b.inputType.acceptsType(commonType) =>
@@ -896,21 +906,26 @@ abstract class TypeCoercionHelper {
    * children to expected types.
    */
   object DateTimeOperationsTypeCoercion {
-    def apply(expression: Expression): Expression = expression match {
-      case d @ DateAdd(AnyTimestampTypeExpression(), _) =>
-        d.copy(startDate = Cast(d.startDate, DateType))
-      case d @ DateAdd(StringTypeExpression(), _) => d.copy(startDate = Cast(d.startDate, DateType))
-      case d @ DateSub(AnyTimestampTypeExpression(), _) =>
-        d.copy(startDate = Cast(d.startDate, DateType))
-      case d @ DateSub(StringTypeExpression(), _) => d.copy(startDate = Cast(d.startDate, DateType))
+    def apply(expression: Expression): Expression =
+      TryModeCasts(expression, coerceDateTimeOperands(expression))
 
-      case s @ SubtractTimestamps(DateTypeExpression(), r, _, _)
+    private def coerceDateTimeOperands(expression: Expression): Expression = expression match {
+      case d @ DateAdd(AnyTimestampTypeExpression() | AnyTimestampNanoTypeExpression(), _, _) =>
+        d.copy(startDate = Cast(d.startDate, DateType))
+      case d @ DateAdd(StringTypeExpression(), _, _) =>
+        d.copy(startDate = Cast(d.startDate, DateType))
+      case d @ DateSub(AnyTimestampTypeExpression() | AnyTimestampNanoTypeExpression(), _, _) =>
+        d.copy(startDate = Cast(d.startDate, DateType))
+      case d @ DateSub(StringTypeExpression(), _, _) =>
+        d.copy(startDate = Cast(d.startDate, DateType))
+
+      case s @ SubtractTimestamps(DateTypeExpression(), r, _, _, _)
           if isTimestampFamily(r.dataType) =>
         s.copy(left = Cast(s.left, s.right.dataType))
-      case s @ SubtractTimestamps(l, DateTypeExpression(), _, _)
+      case s @ SubtractTimestamps(l, DateTypeExpression(), _, _, _)
           if isTimestampFamily(l.dataType) =>
         s.copy(right = Cast(s.right, s.left.dataType))
-      case s @ SubtractTimestamps(l, r, _, _)
+      case s @ SubtractTimestamps(l, r, _, _, _)
           if isTimestampFamily(l.dataType) && isTimestampFamily(r.dataType) &&
             l.dataType != r.dataType =>
         val commonType = subtractTimestampsCommonType(l.dataType, r.dataType)
@@ -918,7 +933,7 @@ abstract class TypeCoercionHelper {
         val newRight = castIfNotSameType(s.right, commonType)
         s.copy(left = newLeft, right = newRight)
 
-      case t @ TimestampAddInterval(StringTypeExpression(), _, _) =>
+      case t @ TimestampAddInterval(StringTypeExpression(), _, _, _) =>
         t.copy(start = Cast(t.start, TimestampType))
 
       case other => other
@@ -930,19 +945,22 @@ abstract class TypeCoercionHelper {
    * children to expected types.
    */
   object AnsiDateTimeOperationsTypeCoercion {
-    def apply(expression: Expression): Expression = expression match {
-      case d @ DateAdd(AnyTimestampTypeExpression(), _) =>
+    def apply(expression: Expression): Expression =
+      TryModeCasts(expression, coerceDateTimeOperands(expression))
+
+    private def coerceDateTimeOperands(expression: Expression): Expression = expression match {
+      case d @ DateAdd(AnyTimestampTypeExpression() | AnyTimestampNanoTypeExpression(), _, _) =>
         d.copy(startDate = Cast(d.startDate, DateType))
-      case d @ DateSub(AnyTimestampTypeExpression(), _) =>
+      case d @ DateSub(AnyTimestampTypeExpression() | AnyTimestampNanoTypeExpression(), _, _) =>
         d.copy(startDate = Cast(d.startDate, DateType))
 
-      case s @ SubtractTimestamps(DateTypeExpression(), r, _, _)
+      case s @ SubtractTimestamps(DateTypeExpression(), r, _, _, _)
           if isTimestampFamily(r.dataType) =>
         s.copy(left = Cast(s.left, s.right.dataType))
-      case s @ SubtractTimestamps(l, DateTypeExpression(), _, _)
+      case s @ SubtractTimestamps(l, DateTypeExpression(), _, _, _)
           if isTimestampFamily(l.dataType) =>
         s.copy(right = Cast(s.right, s.left.dataType))
-      case s @ SubtractTimestamps(l, r, _, _)
+      case s @ SubtractTimestamps(l, r, _, _, _)
           if isTimestampFamily(l.dataType) && isTimestampFamily(r.dataType) &&
             l.dataType != r.dataType =>
         val commonType = subtractTimestampsCommonType(l.dataType, r.dataType)

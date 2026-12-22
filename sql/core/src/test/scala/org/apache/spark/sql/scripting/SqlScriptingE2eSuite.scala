@@ -111,6 +111,16 @@ class SqlScriptingE2eSuite extends SharedSparkSession {
     }
   }
 
+  test("INVALID_BOOLEAN_STATEMENT names the condition as written for a parameterized script") {
+    // The condition is the marker as the user wrote it, not the substituted value `1`.
+    checkError(
+      exception = intercept[SqlScriptingException] {
+        spark.sql("BEGIN IF :p THEN SELECT 1; END IF; END", Map("p" -> 1)).collect()
+      },
+      condition = "INVALID_BOOLEAN_STATEMENT",
+      parameters = Map("invalidStatement" -> ":P"))
+  }
+
   test("Scripting with exit exception handlers") {
     val sqlScript =
       """

@@ -41,6 +41,7 @@ import org.apache.spark.sql.catalyst.catalog.CatalogTable.VIEW_STORING_ANALYZED_
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, AttributeReference, Cast, ExprId, Literal}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
+import org.apache.spark.sql.catalyst.trees.TreePattern.{HIVE_SCAN_WITH_READ_MODE, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.connector.catalog.CatalogManager
@@ -812,6 +813,22 @@ object CatalogTable {
 
   val VIEW_SCHEMA_MODE = VIEW_PREFIX + "schemaMode"
 
+  /**
+   * Set by CREATE VIEW on a view with a column list (`CREATE VIEW v (c1, ...) AS ...`) and removed
+   * by ALTER VIEW ... AS and by CREATE OR REPLACE VIEW without a column list. For such views, ALTER
+   * VIEW ... WITH SCHEMA EVOLUTION means TYPE EVOLUTION, as in CREATE VIEW. The property counts
+   * only for a view that is not EVOLUTION and stores one query column name per column, because
+   * Spark versions that predate it also keep it when their ALTER VIEW ... WITH SCHEMA EVOLUTION
+   * drops the column list.
+   *
+   * Spark versions that predate this property keep it when their ALTER VIEW ... AS redefines the
+   * view. A later ALTER VIEW ... WITH SCHEMA EVOLUTION then stores TYPE EVOLUTION for a view that
+   * no longer has a column list, until ALTER VIEW ... UNSET TBLPROPERTIES ('view.hasColumnList')
+   * removes the property, CREATE OR REPLACE VIEW in any version replaces the view, or ALTER VIEW
+   * ... AS in a version that knows the property redefines it.
+   */
+  val VIEW_HAS_COLUMN_LIST = VIEW_PREFIX + "hasColumnList"
+
   /** Frozen expanded PATH at view creation (PATH feature); not a SQL config property. */
   val VIEW_RESOLUTION_PATH = VIEW_PREFIX + "resolutionPath"
 
@@ -1184,7 +1201,9 @@ case class HiveTableRelation(
     dataCols: Seq[AttributeReference],
     partitionCols: Seq[AttributeReference],
     tableStats: Option[Statistics] = None,
-    @transient prunedPartitions: Option[Seq[CatalogTablePartition]] = None)
+    @transient prunedPartitions: Option[Seq[CatalogTablePartition]] = None,
+    // Part of the plan identity: the same table can be read with different CHAR/VARCHAR modes.
+    charVarcharReadMode: Option[CharVarcharReadMode] = None)
   extends LeafNode with MultiInstanceRelation with NormalizeableRelation {
   assert(tableMeta.identifier.database.isDefined,
     "Table identifier " + tableMeta.identifier.quotedString + " is missing database name. " +
@@ -1196,6 +1215,12 @@ case class HiveTableRelation(
   override def output: Seq[AttributeReference] = dataCols ++ partitionCols
 
   def isPartitioned: Boolean = partitionCols.nonEmpty
+
+  override val nodePatterns: Seq[TreePattern] =
+    if (charVarcharReadMode.isDefined) Seq(HIVE_SCAN_WITH_READ_MODE) else Nil
+
+  @transient private[sql] lazy val readNormalization: Option[CharVarcharReadNormalization] =
+    CharVarcharReadNormalization.ofRelation(charVarcharReadMode, output)
 
   override def doCanonicalize(): HiveTableRelation = copy(
     tableMeta = CatalogTable.normalize(tableMeta),
@@ -1209,11 +1234,11 @@ case class HiveTableRelation(
   )
 
   override def computeStats(): Statistics = {
-    tableMeta.stats.map(_.toPlanStats(output, conf.cboEnabled || conf.planStatsEnabled))
+    val stats = tableMeta.stats
+      .map(_.toPlanStats(output, conf.cboEnabled || conf.planStatsEnabled))
       .orElse(tableStats)
-      .getOrElse {
-      throw SparkException.internalError("Table stats must be specified.")
-    }
+      .getOrElse(throw SparkException.internalError("Table stats must be specified."))
+    if (charVarcharReadMode.isEmpty) stats else EstimationUtils.padCharColumnStats(stats, output)
   }
 
   override def newInstance(): HiveTableRelation = copy(
@@ -1250,7 +1275,7 @@ case class HiveTableRelation(
       case (key, value) if key == "CatalogTable" => value
       case (key, value) =>
         key + ": " + Utils.abbreviate(value, SQLConf.get.maxMetadataStringLength)
-    }
+    } ++ charVarcharReadMode.map(mode => s"Read Mode: $mode")
 
     val metadataStr = truncatedString(metadataEntries, "[", ", ", "]", maxFields)
     s"$nodeName $metadataStr"

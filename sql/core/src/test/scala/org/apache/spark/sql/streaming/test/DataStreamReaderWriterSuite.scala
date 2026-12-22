@@ -543,22 +543,27 @@ class DataStreamReaderWriterSuite extends StreamTest with BeforeAndAfter {
       override def close(errorOrNull: Throwable): Unit = {}
     }
     val w = df.writeStream.partitionBy("value")
-    val e = intercept[AnalysisException](w.foreach(foreachWriter).start())
-    Seq("foreach", "partitioning").foreach { s =>
-      assert(e.getMessage.toLowerCase(Locale.ROOT).contains(s.toLowerCase(Locale.ROOT)))
-    }
+    checkError(
+      exception = intercept[AnalysisException](w.foreach(foreachWriter).start()),
+      condition = "PARTITIONING_NOT_SUPPORTED",
+      sqlState = "42000",
+      parameters = Map("operation" -> "foreach"))
   }
 
   test("prevent all column partitioning") {
     withTempDir { dir =>
       val path = dir.getCanonicalPath
-      intercept[AnalysisException] {
-        spark.range(10).writeStream
-          .outputMode("append")
-          .partitionBy("id")
-          .format("parquet")
-          .start(path)
-      }
+      checkError(
+        exception = intercept[AnalysisException] {
+          MemoryStream[Long].toDS().toDF("id").writeStream
+            .option("checkpointLocation", newMetadataDir)
+            .outputMode("append")
+            .partitionBy("id")
+            .format("parquet")
+            .start(path)
+        },
+        condition = "ALL_PARTITION_COLUMNS_NOT_ALLOWED",
+        parameters = Map.empty)
     }
   }
 
@@ -836,9 +841,13 @@ class DataStreamReaderWriterSuite extends StreamTest with BeforeAndAfter {
 
   test("SPARK-32516: 'path' cannot coexist with load()'s path parameter") {
     def verifyLoadFails(f: => DataFrame): Unit = {
-      val e = intercept[AnalysisException](f)
-      assert(e.getMessage.contains(
-        "Either remove the path option, or call load() without the parameter"))
+      checkError(
+        exception = intercept[AnalysisException](f),
+        condition = "CONFLICTING_PATH_OPTION",
+        sqlState = "42613",
+        parameters = Map(
+          "method" -> "load",
+          "config" -> "\"spark.sql.legacy.pathOptionBehavior.enabled\""))
     }
 
     verifyLoadFails(spark.readStream.option("path", "tmp1").parquet("tmp2"))
@@ -864,9 +873,13 @@ class DataStreamReaderWriterSuite extends StreamTest with BeforeAndAfter {
       .load("tmp1")
 
     def verifyStartFails(f: => StreamingQuery): Unit = {
-      val e = intercept[AnalysisException](f)
-      assert(e.getMessage.contains(
-        "Either remove the path option, or call start() without the parameter"))
+      checkError(
+        exception = intercept[AnalysisException](f),
+        condition = "CONFLICTING_PATH_OPTION",
+        sqlState = "42613",
+        parameters = Map(
+          "method" -> "start",
+          "config" -> "\"spark.sql.legacy.pathOptionBehavior.enabled\""))
     }
 
     verifyStartFails(
