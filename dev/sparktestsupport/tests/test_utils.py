@@ -40,7 +40,7 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             ".github/actions/setup-build-env/action.yml": {modules.build, modules.lint_workflows},
             "dev/lint-workflows": {modules.lint_workflows},
             ".github/labeler.yml": set(),
-            ".github/workflows/images/workflow-enable-button.png": set(),
+            ".github/workflows/images/scheduled-ci.svg": set(),
         }
         with mock.patch.dict(os.environ, {}, clear=True):
             for filename, expected in cases.items():
