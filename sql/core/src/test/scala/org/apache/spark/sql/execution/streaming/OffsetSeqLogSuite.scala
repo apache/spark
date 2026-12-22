@@ -266,6 +266,48 @@ class OffsetSeqLogSuite extends SharedSparkSession {
     assert(metadata.conf.get(SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key).contains("2"))
   }
 
+  test("SPARK-60844: old checkpoints keep RLIKE simplification disabled") {
+    val entry = SQLConf.RLIKE_SIMPLIFICATION_ENABLED
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    assert(!metadata.conf.contains(entry.key))
+    assert(OffsetSeqMetadata.readValue(metadata, entry) === "false")
+
+    val restored = new SQLConf
+    val startup = new SQLConf
+    Seq(restored, startup).foreach(_.setConf(entry, true))
+    OffsetSeqMetadata.setSessionConf(metadata, restored)
+    OffsetSeqMetadata.setConfWithoutLogging(metadata, startup)
+    assert(!restored.getConf(entry))
+    assert(!startup.getConf(entry))
+  }
+
+  test("SPARK-60844: new checkpoints pin RLIKE simplification across restarts") {
+    val entry = SQLConf.RLIKE_SIMPLIFICATION_ENABLED
+    assert(OffsetSeqMetadata(0, 0, spark.conf).conf.get(entry.key).contains("false"))
+
+    Seq(false, true).foreach { enabled =>
+      withSQLConf(
+          entry.key -> enabled.toString,
+          SQLConf.STATEFUL_SHUFFLE_PARTITIONS_INTERNAL.key -> "3") {
+        val metadatas = Seq(
+          OffsetSeqMetadata(0, 0, spark.conf),
+          OffsetSeqMetadataV2(0, 0, spark.conf))
+        metadatas.foreach { metadata =>
+          assert(metadata.conf.get(entry.key).contains(enabled.toString))
+
+          val restored = new SQLConf
+          val startup = new SQLConf
+          Seq(restored, startup).foreach(_.setConf(entry, !enabled))
+          OffsetSeqMetadata.setSessionConf(metadata, restored)
+          OffsetSeqMetadata.setConfWithoutLogging(metadata, startup)
+          assert(restored.getConf(entry) == enabled)
+          assert(startup.getConf(entry) == enabled)
+        }
+      }
+    }
+  }
+
   test("SPARK-60885: avoidDoubleFilterEval defaults to false for checkpoints written " +
       "before Spark 4.2") {
     val key = SQLConf.AVOID_DOUBLE_FILTER_EVAL

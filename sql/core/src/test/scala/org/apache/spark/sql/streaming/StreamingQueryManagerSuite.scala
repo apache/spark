@@ -263,6 +263,43 @@ class StreamingQueryManagerSuite extends StreamTest {
     }
   }
 
+  test("SPARK-60844: checkpoint keeps RLIKE simplification disabled when restart enables it") {
+    withTempDir { checkpointDir =>
+      val left = MemoryStream[(Int, String)]
+      val right = MemoryStream[(Int, String)]
+      val alwaysTrue = udf(() => true).asNondeterministic()
+      // The nondeterministic conjunct keeps RLIKE above the join, so a nonmatching row enters
+      // state. Enabling the rewrite on restart must not push Contains below the join and emit it.
+      val df = left.toDF().toDF("key", "leftText")
+        .join(right.toDF().toDF("key", "rightText"), "key")
+        .where(alwaysTrue() && $"leftText".rlike("foo"))
+        .select($"key", $"leftText", $"rightText")
+      val checkpoint = checkpointDir.getCanonicalPath
+
+      testStream(df)(
+        StartStream(
+          checkpointLocation = checkpoint,
+          additionalConfs = Map(
+            SQLConf.RLIKE_SIMPLIFICATION_ENABLED.key -> "false",
+            SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "2",
+            SQLConf.SHUFFLE_PARTITIONS.key -> "1")),
+        MultiAddData(left, (1, "baz"))(right, (1, "r1")),
+        ProcessAllAvailable(),
+        CheckNewAnswer(),
+        StopStream,
+        StartStream(
+          checkpointLocation = checkpoint,
+          additionalConfs = Map(
+            SQLConf.RLIKE_SIMPLIFICATION_ENABLED.key -> "true",
+            SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "2",
+            SQLConf.SHUFFLE_PARTITIONS.key -> "1")),
+        AddData(right, (1, "r2")),
+        ProcessAllAvailable(),
+        CheckNewAnswer(),
+        StopStream)
+    }
+  }
+
   test("SPARK-60844: RLIKE rewrite preserves checkpoint nullability inference across restarts") {
     withSQLConf(
         SQLConf.RLIKE_SIMPLIFICATION_ENABLED.key -> "true",

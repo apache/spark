@@ -541,7 +541,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * `spark.sql.optimizer.excludedRules` does not exclude, and does not fold if that excludes
    * [[ConstantFolding]].
    */
-  private def simplify(e: Expression): Option[(Expression, Boolean)] = {
+  private[optimizer] def simplify(e: Expression): Option[(Expression, Boolean)] = {
     val excluded = excludedRules
     if (excluded(ConstantFolding.ruleName)) return Some((e, false))
     def included(rules: Seq[Rule[LogicalPlan]]) = rules.filterNot(r => excluded(r.ruleName))
@@ -1794,8 +1794,8 @@ object LikeSimplification extends Rule[LogicalPlan] with PredicateHelper {
  * with over 64 alternatives stay RLIKE to bound expression and generated-code growth. A leading
  * or trailing `.*`, including on one alternative, and a plain
  * outer group are removed. Anchors, escapes, empty alternatives, an internal `.*`, and all
- * other regex constructs are left unchanged. Null patterns stay unchanged so their inputs are
- * still evaluated. Multiple alternatives require a deterministic input that is cheap to
+ * other regex constructs are left unchanged. Null patterns are not rewritten by this rule.
+ * Multiple alternatives require a deterministic input that is cheap to
  * duplicate, such as an attribute or lambda variable, because the replacement reads it once per
  * alternative.
  */

@@ -176,6 +176,7 @@ class RLikeSimplificationSuite extends PlanTest with ExpressionEvalHelper {
         val original = testRelation.where(rlike).analyze
         val optimized = Optimize.execute(original)
         val rewritten = optimized.asInstanceOf[Filter].condition
+        assert(rewritten.isInstanceOf[RLike])
         val expected = BindReferences.bindReference(rlike, testRelation.output).eval(row)
         val actual = BindReferences.bindReference(rewritten, testRelation.output).eval(row)
 

@@ -727,16 +727,16 @@ object SQLConf {
       "parentheses, are removed, and | separates literal alternatives. " +
       "Escapes, anchors, empty alternatives, and other constructs stay " +
       "regular expressions, as does a non-null pattern on any other " +
-      "collation. Null patterns stay RLIKE so their inputs are still " +
-      "evaluated. Patterns over 4096 UTF-16 code units or with more than " +
+      "collation. Null patterns are not converted to containment checks. " +
+      "Patterns over 4096 UTF-16 code units or with more than " +
       "64 alternatives stay regular expressions to bound expression and " +
       "generated-code growth. Several alternatives read " +
       "the value again, so only deterministic inputs that are cheap to " +
       "duplicate are rewritten. The rewrite also " +
       "requires spark.sql.optimizer.regexPatternCostEstimateVersion to be at " +
       "least 2, so a streaming query restarted from a checkpoint with an " +
-      "earlier version keeps RLIKE. When false (default), Spark evaluates " +
-      "every RLIKE pattern as a regular expression.")
+      "earlier version keeps RLIKE. When false (default), RLIKE literal " +
+      "simplification is disabled.")
     .version("4.5.0")
     .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
     .booleanConf

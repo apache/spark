@@ -1036,11 +1036,8 @@ class ConstantPropagationSuite extends PlanTest {
       SQLConf.RLIKE_SIMPLIFICATION_ENABLED.key -> "true",
       SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "2") {
       val input = AttributeReference("t", StringType)()
-      // Invoke the private helper directly to isolate the simulated rule sequence.
-      val simplify = ConstantPropagation.getClass.getDeclaredMethod("simplify", classOf[Expression])
-      simplify.setAccessible(true)
-      val result = simplify.invoke(ConstantPropagation, RLike(input, Literal("a|b")))
-        .asInstanceOf[Option[(Expression, Boolean)]]
+      // Invoke the helper directly to isolate the simulated rule sequence.
+      val result = ConstantPropagation.simplify(RLike(input, Literal("a|b")))
       val expected = Or(Contains(input, Literal("a")), Contains(input, Literal("b")))
       assert(result.exists(_._1.fastEquals(expected)))
     }
