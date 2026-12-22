@@ -1025,7 +1025,7 @@
   "CANNOT_UPDATE_PARTITION_COLUMNS" : {
     "message" : [
       "Declared partitioning <requestedPartitionColumns> conflicts with existing table partitioning <existingPartitionColumns>.",
-      "Please delete the table or change the declared partitioning to match its partitions."
+      "Please drop the table and full refresh it, or change the declared partitioning to match its partitions."
     ],
     "sqlState" : "42000"
   },
