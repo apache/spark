@@ -259,7 +259,10 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
       throw QueryCompilationErrors.cannotResolveDataFrameColumn(a)
     }
     val missingCol = a.sql
+    // A column that `ExtractWindowExpressions` generated for the window functions above a HAVING
+    // is left out, as no name in the HAVING condition can resolve to it.
     val candidates = operator.inputSet.toSeq
+      .filterNot(Analyzer.isWindowInputBelowHaving)
       .map(attr => attr.qualifier :+ attr.name)
     val orderedCandidates =
       StringUtils.orderSuggestedIdentifiersBySimilarity(missingCol, candidates)

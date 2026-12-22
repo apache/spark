@@ -728,7 +728,22 @@ FROM regionSales
 GROUP BY region
 HAVING rnk <= 2;
 
--- The same when the condition needs an implicit cast or also has an aggregate function
+-- The error proposes a SELECT alias named `_w0`, but not the column with that name generated to
+-- compute the window functions, ...
+SELECT region, SUM(amount) AS _w0,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING rnk <= 2;
+
+-- ... and proposes no column if HAVING can see only generated columns
+SELECT SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY region
+HAVING nosuch > 1;
+
+-- The alias of a window function fails the same way when the condition needs an implicit cast or
+-- also has an aggregate function
 SELECT region, SUM(amount) AS revenue,
        RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
 FROM regionSales
@@ -871,6 +886,193 @@ GROUP BY region
 HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.amount > _w0)
 ORDER BY region;
 
+-- The same for a name that an IDENTIFIER clause builds, possibly only after the window functions
+-- are extracted: from a literal, ...
+SELECT region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY region
+HAVING IDENTIFIER('_w0') > 100
+ORDER BY region;
+
+SELECT region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING IDENTIFIER('_w0') > 100
+ORDER BY region;
+
+-- ... from a session variable or a function of one, ...
+DECLARE OR REPLACE VARIABLE colName STRING DEFAULT '_w0';
+
+DECLARE OR REPLACE VARIABLE colPrefix STRING DEFAULT '_w';
+
+SELECT region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY region
+HAVING IDENTIFIER(colName) > 100
+ORDER BY region;
+
+SELECT region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING IDENTIFIER(colName) > 100
+ORDER BY region;
+
+SELECT region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY region
+HAVING IDENTIFIER(concat(colPrefix, '0')) > 100
+ORDER BY region;
+
+SELECT region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING IDENTIFIER(concat(colPrefix, '0')) > 100
+ORDER BY region;
+
+DROP TEMPORARY VARIABLE colName;
+
+DROP TEMPORARY VARIABLE colPrefix;
+
+-- ... from a parameter marker, ...
+EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY region HAVING IDENTIFIER(:c) > 100 ORDER BY region' USING '_w0' AS c;
+
+EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY ROLLUP(region) HAVING IDENTIFIER(:c) > 100 ORDER BY region' USING '_w0' AS c;
+
+-- ... also when the analyzer binds the parameter marker ...
+SET spark.sql.legacy.parameterSubstitution.constantsOnly=true;
+
+EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY region HAVING IDENTIFIER(:c) > 100 ORDER BY region' USING '_w0' AS c;
+
+EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY ROLLUP(region) HAVING IDENTIFIER(:c) > 100 ORDER BY region' USING '_w0' AS c;
+
+-- ... in a subquery of the HAVING condition, also in the arguments of a table function there
+-- whose name the parameter marker gives ...
+EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY region HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.amount < IDENTIFIER(:c))
+  ORDER BY region' USING '_w0' AS c;
+
+EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY region HAVING EXISTS (SELECT 1 FROM IDENTIFIER(:f)(array(_w0)) AS t(v) WHERE v > 100)
+  ORDER BY region' USING 'explode' AS f;
+
+-- ... while a parameter marker without a value fails as without window functions ...
+SELECT region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY region
+HAVING IDENTIFIER(:c) > 100;
+
+SELECT region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING IDENTIFIER(:c) > 100;
+
+SELECT * FROM VALUES (1) AS o(x)
+WHERE EXISTS (SELECT region, SUM(SUM(amount)) OVER () AS total
+              FROM regionSales
+              GROUP BY region
+              HAVING IDENTIFIER(:c) > 100);
+
+SELECT region, SUM(amount) AS total
+FROM regionSales
+GROUP BY region
+HAVING IDENTIFIER(:c) > 100;
+
+RESET spark.sql.legacy.parameterSubstitution.constantsOnly;
+
+-- ... and in a subquery of the HAVING condition
+SELECT region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY region
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.amount < IDENTIFIER('_w0'))
+ORDER BY region;
+
+SELECT region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.amount < IDENTIFIER('_w0'))
+ORDER BY region;
+
+-- The same for a name in the arguments of a table function in a subquery whose name is an
+-- IDENTIFIER clause, which hides them until the clause is evaluated, while a grouping column still
+-- resolves there
+SELECT region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY region
+HAVING EXISTS (SELECT 1 FROM IDENTIFIER('explode')(array(_w0)) AS t(v) WHERE v > 100)
+ORDER BY region;
+
+SELECT region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY region
+HAVING EXISTS (SELECT 1 FROM IDENTIFIER('explode')(array(region)) AS t(v) WHERE v = 'east')
+ORDER BY region;
+
+-- An IDENTIFIER clause still resolves to a SELECT alias or a grouping column of its name, also to
+-- a SELECT alias named `_w0`
+SELECT region, SUM(amount) AS revenue, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY region
+HAVING IDENTIFIER('revenue') > 100
+ORDER BY region;
+
+SELECT region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING IDENTIFIER('region') IS NOT NULL
+ORDER BY region;
+
+SELECT region, SUM(amount) AS _w0, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING IDENTIFIER('_w0') > 100
+ORDER BY region;
+
+-- A name in a lambda function, which possibly becomes a column only after the window functions are
+-- extracted, cannot resolve to a generated column either
+SELECT region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY region
+HAVING exists(array(100), x -> x < _w0)
+ORDER BY region;
+
+SELECT region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING exists(array(100), x -> x < _w0)
+ORDER BY region;
+
+-- Nor can a name that is resolved again together with a column that HAVING can only use as a
+-- SELECT alias, here `amount`: a SELECT alias named `_w0` resolves to that alias, and a session
+-- variable named `_w0` to its value
+SELECT region, SUM(amount) AS _w0, MAX(amount) AS amount,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING _w0 > 100L AND amount > 50
+ORDER BY region;
+
+SELECT region, SUM(amount) AS _w0, MAX(amount) AS amount,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING _w0 > 100 AND amount > 50
+ORDER BY region;
+
+DECLARE OR REPLACE VARIABLE _w0 INT DEFAULT 1;
+
+SELECT region, SUM(amount) AS revenue, MAX(amount) AS amount,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING _w0 = 1 AND amount > 50
+ORDER BY region;
+
+DROP TEMPORARY VARIABLE _w0;
+
 -- As with a plain GROUP BY, a name in HAVING that is the alias of a window function can still
 -- resolve to a session variable
 DECLARE OR REPLACE VARIABLE rnk INT DEFAULT 1;
@@ -957,6 +1159,15 @@ FROM regionSales
 GROUP BY region
 HAVING region IS NOT NULL
 ORDER BY rnk;
+
+-- ... also when the window functions are partitioned by the column that HAVING filters on, for
+-- which the legacy behavior returns the same rows as evaluating HAVING first
+SELECT region, SUM(amount) AS revenue, revenue * 2 AS doubled,
+       RANK() OVER (PARTITION BY region ORDER BY SUM(amount)) AS r
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING region IS NOT NULL
+ORDER BY region;
 
 -- grouping() and grouping_id() with arguments in HAVING, also when the condition needs an implicit
 -- cast
@@ -1405,6 +1616,68 @@ SELECT region, SUM(amount) AS _w0,
 FROM regionSales
 GROUP BY region
 HAVING _w0 > 100
+ORDER BY region;
+
+-- ... also a name that an IDENTIFIER clause builds or that is in a lambda function, and a name
+-- that is resolved again together with a column that HAVING can only use as a SELECT alias: a
+-- SELECT alias named `_w0` is then ambiguous, and a session variable named `_w0` is not read
+SELECT region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY region
+HAVING IDENTIFIER('_w0') > 100
+ORDER BY region;
+
+SELECT region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY region
+HAVING exists(array(100), x -> x < _w0)
+ORDER BY region;
+
+SELECT region, SUM(amount) AS _w0, MAX(amount) AS amount,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING _w0 > 100L AND amount > 50
+ORDER BY region;
+
+SELECT region, SUM(amount) AS _w0, MAX(amount) AS amount,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING _w0 > 100 AND amount > 50
+ORDER BY region;
+
+DECLARE OR REPLACE VARIABLE _w0 INT DEFAULT 1;
+
+SELECT region, SUM(amount) AS revenue, MAX(amount) AS amount,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING _w0 = 1 AND amount > 50
+ORDER BY region;
+
+DROP TEMPORARY VARIABLE _w0;
+
+-- With the legacy behavior, the error for a name that cannot be resolved proposes the columns
+-- generated to compute the window functions, also if HAVING can see only generated columns
+SELECT region, SUM(amount) AS revenue,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales
+GROUP BY region
+HAVING rnkk <= 2;
+
+SELECT SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY region
+HAVING nosuch > 1;
+
+-- With the legacy behavior, a lateral column alias can be used together with window functions
+-- and HAVING, here with the window functions partitioned by the column that HAVING filters on
+SELECT region, SUM(amount) AS revenue, revenue * 2 AS doubled,
+       RANK() OVER (PARTITION BY region ORDER BY SUM(amount)) AS r
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING region IS NOT NULL
 ORDER BY region;
 
 -- With the legacy behavior, a correlated subquery in HAVING also refers to the grouping column

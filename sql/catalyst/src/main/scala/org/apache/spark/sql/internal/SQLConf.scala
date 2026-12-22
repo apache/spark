@@ -442,14 +442,17 @@ object SQLConf {
   val HAVING_BEFORE_WINDOW_FUNCTIONS =
     buildConf("spark.sql.analyzer.havingBeforeWindowFunctions.enabled")
       .internal()
-      .version("5.0.0")
+      .version("4.5.0")
       .doc(
         "When true, the HAVING condition of a query with GROUPING SETS, ROLLUP or CUBE and " +
         "window functions in the SELECT list is evaluated before the window functions, as in " +
         "the SQL standard, so it cannot reference their results. A name in the condition that " +
         "matches only the alias of a window function resolves to a session variable or, in a " +
         "subquery, to a column of the outer query if one has that name, which can change the " +
-        "result without an error. Otherwise the query fails with UNRESOLVED_COLUMN. Also, a " +
+        "result without an error. Otherwise the query fails with UNRESOLVED_COLUMN. Such a " +
+        "query also fails with " +
+        "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_AGGREGATE_WITH_WINDOW_AND_HAVING if its " +
+        "SELECT list references a lateral column alias, as with a plain GROUP BY. Also, a " +
         "name in the HAVING condition of a query with window functions never resolves to a " +
         "column that the analyzer generates to compute the window functions. When false, " +
         "falls back to the legacy behavior, in which such a HAVING condition can reference the " +
