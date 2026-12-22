@@ -648,7 +648,7 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         // anyway, e.g. `i = i`, which a later rule would fold to `true` with the check, so that
         // the filter would read `i` once and be in-lined.
         Seq(EqualNullSafe(i, k) && k > 0 && i > 1, i === i, i >= i, Not(i > i),
-            i > 0 && i < 10).foreach { c =>
+            i > 0 && i < 10, Abs(i) === Abs(i), i + i > 0).foreach { c =>
           assert(!conjuncts(c, inOrder).contains(IsNotNull(i).canonicalized), c)
         }
         // Nor if the conjunct on `i` may not evaluate it (see `evaluatesOnEveryRow` below): the
@@ -739,9 +739,9 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         Seq(i > 1 && Divide(Literal(10), k) > 0, throws && i > 1).foreach { c =>
           assert(conjuncts(c, inOrder).contains(IsNotNull(i).canonicalized), c)
         }
-        // But not if one after it can throw: it stays above the projection,
-        // while the in-lined filter would take it into a scan below, where it could prune
-        // partitions. Nor with a subquery, with which that rule may push none of them.
+        // But not if one after it can throw: it stays above the projection, while the in-lined
+        // filter would take it into a scan below, where it could prune partitions. Nor with a
+        // subquery, with which that rule may push none of them.
         assert(!conjuncts(i > 1 && throws, inOrder).contains(IsNotNull(i).canonicalized))
         // Nor with the legacy flag, with which a filter inferred above, e.g. from a join, may
         // throw and be combined with this one.
@@ -793,11 +793,14 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         i - k > 1, i * k > 1, BitwiseAnd(i, k) > 1, BitwiseOr(i, k) > 1, BitwiseXor(i, k) > 1,
         i + CaseWhen(Seq((k > 5, k))) > 0, EqualNullSafe(i, k), IsNull(i) === (k > 0),
         IsNotNull(i) === (k > 0), IntegralDivide(Cast(k, LongType), Cast(i, LongType)) > 1L,
-        Pmod(k, i) > 0).foreach(c => assert(evaluates(c, i), c))
+        Remainder(k, i) > 0, Pmod(k, i) > 0).foreach(c => assert(evaluates(c, i), c))
     // And the listed string functions, and the string of `substring`.
     Seq(Upper(t) === "A", Lower(t) === "a", Length(t) > 1, StartsWith(t, "a"),
         EndsWith(t, "a"), Contains(t, "a"), Like(t, "a%", '\\'), RLike(t, "^a"),
         Substring(t, 1, 1) === "a").foreach(c => assert(evaluates(c, t), c))
+    // A filter on a string function of a string UDF column gets the check too.
+    assert(splitConjunctivePredicates(InferFiltersFromConstraints(strings.where(Upper(t) === "A")
+      .analyze).asInstanceOf[Filter].condition).contains(IsNotNull(t)))
     // Not the right side after a nullable left one, `coalesce`, `OR`, the left side of modulo,
     // which skips it when the right one is NULL, any other expression, e.g. `array_repeat`, the
     // position of `substring`, nor a pattern that is a NULL constant, which the generated code

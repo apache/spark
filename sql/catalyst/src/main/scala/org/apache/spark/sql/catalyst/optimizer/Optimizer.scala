@@ -2548,12 +2548,12 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     // for every row that reaches that conjunct (without whole-stage codegen, the `Project`
     // computes all its columns on every row it gets), while a filter in-lined below it computes
     // the column only where that conjunct evaluates it. So the `isnotnull` is added only where
-    // keeping the filter above the `Project` gives up nothing that in-lining it gains, and only
-    // where the filter reads the column once, as one that reads it more often is kept above the
-    // `Project` anyway (and a later rule could simplify a conjunct that reads it more than once
-    // once the column is known not to be NULL, e.g. `u = u` to `true`, so that the filter would
-    // read it once and be in-lined after all): that conjunct evaluates the column on every row it
-    // is evaluated on (see `evaluatesOnEveryRow`);
+    // keeping the filter above the `Project` gives up nothing that in-lining it gains: the filter
+    // reads the column once (for one that reads it more often, the check would not change whether
+    // it is in-lined, except that a later rule could simplify, e.g., `u = u` to `true` once the
+    // column is known not to be NULL, so that the filter would read it once and be in-lined
+    // with the check); that conjunct evaluates the column on every row it is evaluated on (see
+    // `evaluatesOnEveryRow`);
     // the column is the only expensive one of the `Project`, and its other columns cannot fail and
     // are not nested, so that the `Project` cannot fail on, or spend much on, the rows the filter
     // removes, and nested schema pruning still applies; the column does not read only partition
@@ -2562,9 +2562,9 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     // non-deterministic `Project` is not in-lined either), which pushes the ones before the
     // conjunct on an expensive column (it runs before this rule, so those are already below unless
     // it is excluded) and the ones after it that are not `throwable` (ANSI arithmetic errors do not
-    // count), so that the in-lined filter would not
-    // take them into a scan where they prune partitions or are pushed to the source. No conjunct
-    // may hold a subquery, which can stop that rule from pushing any of them. Nor is any added with
+    // count), so that the in-lined filter would not take them into a scan where they prune
+    // partitions or are pushed to the source. No conjunct may hold a subquery, which can stop that
+    // rule from pushing any of them. Nor is any added with
     // `spark.sql.legacy.inferFailableFiltersFromConstraints`, with which a filter that this rule
     // infers above, e.g. from a join, can be `throwable` and be combined with this one later.
     case filter @ Filter(condition, child) =>

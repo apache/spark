@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql
 
+import java.io.File
 import java.math.BigDecimal
 import java.sql.Timestamp
 import java.time.{Instant, LocalDate, LocalTime}
@@ -1370,11 +1371,11 @@ class UDFSuite extends SharedSparkSession {
         calls.add(1)
         i - 1
       }
-      withTempPath { dir =>
-        val path = dir.getCanonicalPath
+      withTempDir { dir =>
+        val path = new File(dir, "t").getCanonicalPath
         spark.range(0, 10, 1, 1).write.parquet(path)
         def scan: DataFrame = spark.read.parquet(path)
-        val kPath = path + "_k"
+        val kPath = new File(dir, "k").getCanonicalPath
         spark.range(0, 10, 1, 1).select($"id", when($"id" =!= 3, $"id" + 1).as("k"))
           .write.parquet(kPath)
         def withK: DataFrame = spark.read.parquet(kPath)
@@ -1411,8 +1412,12 @@ class UDFSuite extends SharedSparkSession {
               check(scan.select($"id", g($"id").as("u")).where(when($"id" > 5, $"id") + $"u" > 0),
                 4, 8)
               // Nor does the division on the row where `k`, read from the file, is NULL, as it
-              // evaluates `k` first: 9 calls in the filter and 7 in the projection.
+              // evaluates `k` first. In-lined, the filter calls `g` on the 9 rows where `k` is not
+              // NULL and the projection on the 7 it keeps; kept above, it would be 9 calls.
               check(withK.select($"id", $"k", g($"id").as("u")).where($"u" / $"k" > 0), 7, 16)
+              // So does a field of a struct that the projection builds over the UDF.
+              check(scan.select(struct(f($"id").as("x"), $"id".as("y")).as("st"))
+                .where($"st.x" > 1), 7, 10)
               // A string function of the result evaluates it too.
               val h = udf { (i: Long) =>
                 calls.add(1)
@@ -1443,7 +1448,8 @@ class UDFSuite extends SharedSparkSession {
         def scan: DataFrame = spark.read.parquet(path)
         // `q` fails on id 3. A check over it would be pushed below the projection alone. No check
         // is inferred over `u` or `v` either, as the projection computes two UDF columns and one
-        // that can fail.
+        // that can fail. With `u` in place of `v`, the query fails on `master` too without
+        // whole-stage codegen.
         def projected: DataFrame = scan.select($"id", f($"id").as("u"), f($"id").as("v"),
           (lit(10L) / ($"id" - 3)).as("q"))
         withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
