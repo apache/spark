@@ -11174,6 +11174,12 @@
     ],
     "sqlState" : "0A000"
   },
+  "UNSUPPORTED_JSON_MAP_KEY_TYPE" : {
+    "message" : [
+      "Cannot write a map whose key type is <keyType> to JSON: a key of this type cannot be written as a JSON object name yet. Cast the map keys to STRING first."
+    ],
+    "sqlState" : "0A000"
+  },
   "UNSUPPORTED_MERGE_ACTION_VALUE" : {
     "message" : [
       "MERGE operation contains an unsupported <actionName> value."
