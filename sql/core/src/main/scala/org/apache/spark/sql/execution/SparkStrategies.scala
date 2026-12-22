@@ -486,9 +486,7 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
             messageParameters = Map.empty)
         }
 
-        val sessionWindowOption = namedGroupingExpressions.find { p =>
-          p.metadata.contains(SessionWindow.marker)
-        }
+        val sessionWindowOption = SessionWindow.findSessionWindow(namedGroupingExpressions)
 
         // Ideally this should be done in `NormalizeFloatingNumbers`, but we do it here because
         // `groupingExpressions` is not extracted during logical phase.

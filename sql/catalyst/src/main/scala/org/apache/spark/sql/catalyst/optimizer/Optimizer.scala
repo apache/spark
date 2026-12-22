@@ -1047,10 +1047,18 @@ object LimitPushDown extends Rule[LogicalPlan] {
   // Pushes `LocalLimit(1)` below a group-only Aggregate under `LIMIT 1` and replaces the Aggregate
   // with a Project of its child. If that Project would read float/double keys that the Aggregate
   // normalizes, the Aggregate is kept, with the limit still pushed below it.
+  // If the Aggregate outputs the session window, the limit must stay above it because merging
+  // overlapping windows can change both session boundaries.
   private def pushLimitOneThroughGroupOnlyAggregate(
       limitExpr: Expression,
       agg: Aggregate): LogicalPlan = {
-    if (!NormalizeFloatingNumbers.readsNormalizedKeys(agg, agg.aggregateExpressions)) {
+    val outputsSessionWindow =
+      SessionWindow.findSessionWindow(agg.groupingExpressions).exists { key =>
+        agg.aggregateExpressions.exists(_.references.contains(key.toAttribute))
+      }
+    if (outputsSessionWindow) {
+      agg
+    } else if (!NormalizeFloatingNumbers.readsNormalizedKeys(agg, agg.aggregateExpressions)) {
       val newAgg = EliminateSorts(agg.copy(child = LocalLimit(limitExpr, agg.child)))
         .asInstanceOf[Aggregate]
       Project(newAgg.aggregateExpressions, newAgg.child)
@@ -3108,7 +3116,9 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
     // We can push down deterministic predicate through Aggregate, including throwable predicate.
     // If we can push down a filter through Aggregate, it means the filter only references the
     // grouping keys or constants. The Aggregate operator can't reduce distinct values of grouping
-    // keys so the filter won't see any new data after push down. Float/double grouping keys are
+    // keys so the filter won't see any new data after push down. The session window key that the
+    // Aggregate merges is an exception. Merging overlapping windows can change its start and end,
+    // so a predicate that reads it stays above the Aggregate. Float/double grouping keys are
     // normalized by the Aggregate, so the pushed filter reads them normalized wherever that could
     // change its result (see `pushBelowAggregate`). A throwable predicate written after one that
     // stays up is not pushed, though (see `splitPushable`). This includes a predicate over a
@@ -3235,21 +3245,26 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
   // Splits `conds`, the conjuncts of a filter on top of `aggregate`, into the ones to push below
   // it, rewritten in terms of the aggregate's child, and the ones that stay above it. A conjunct
   // can be pushed if it is deterministic and, after alias expansion, only reads the aggregate's
-  // child (that is, grouping keys and constants), unless it is throwable and a conjunct written
+  // child (excluding the merged session window), unless it is throwable and a conjunct written
   // before it stays above (see `splitPushable`). Expressions above the aggregate see its
   // float/double grouping keys normalized (see NormalizeFloatingNumbers: -0.0 becomes 0.0 and every
   // NaN becomes one canonical NaN), so a pushed conjunct reads them normalized too, wherever the
   // raw value could change its result. If the form of the keys the aggregate outputs may still
   // change (with grouped-agg pandas UDFs, see NormalizeFloatingNumbers.mayChangeKeyForm), a
   // conjunct that normalizing would change stays above it instead, where it reads whatever the
-  // final plan outputs. Streaming aggregates keep the previous behavior, with conjuncts pushed
-  // below them unnormalized: rules can still replace them with a Project of the raw keys (see
-  // NormalizeFloatingNumbers.readsNormalizedKeys), and keeping a conjunct above one could separate
-  // two aggregates that RemoveRedundantAggregates would merge, adding a stateful operator.
+  // final plan outputs. For float/double and Variant grouping keys, streaming aggregates keep
+  // the previous behavior, with conjuncts pushed below them unnormalized. Rules can still replace
+  // a streaming aggregate with a Project of the raw keys (see
+  // NormalizeFloatingNumbers.readsNormalizedKeys). Keeping a conjunct above it could separate two
+  // aggregates that RemoveRedundantAggregates would merge, adding a stateful operator.
+  // A conjunct that reads the merged session window stays above the aggregate in both batch
+  // and streaming queries because pushing it down can change which events belong to a session.
   private[optimizer] def pushBelowAggregate(
       conds: Seq[Expression],
       aggregate: Aggregate): (Seq[Expression], Seq[Expression]) = {
     val aliasMap = getAliasMap(aggregate)
+    val sessionWindow = SessionWindow.findSessionWindow(aggregate.groupingExpressions)
+      .map(_.toAttribute)
     val keys = if (aggregate.isStreaming) {
       Nil
     } else {
@@ -3275,7 +3290,8 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
     val candidates = conds.map { cond =>
       val replaced = replaceAlias(cond, aliasMap)
       val pushable = cond.deterministic && cond.references.nonEmpty &&
-        replaced.references.subsetOf(aggregate.child.outputSet)
+        replaced.references.subsetOf(aggregate.child.outputSet) &&
+        !sessionWindow.exists(replaced.references.contains)
       val normalized = if (pushable && keys.nonEmpty) {
         normalizeGroupingExpressions(replaced, keys)
       } else {

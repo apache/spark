@@ -380,6 +380,23 @@ class StreamingSessionWindowSuite extends StreamTest
     )
   }
 
+  testWithAllOptions("SPARK-63091: filter on the session start after merging across batches",
+      SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "true") {
+    val inputData = MemoryStream[(String, Long)]
+    val sessionUpdates = sessionWindowQuery(inputData)
+      .toDF("sessionId", "start", "end", "durationMs", "numEvents")
+      .where($"start" > 12L)
+
+    testStream(sessionUpdates, OutputMode.Append())(
+      AddData(inputData, ("a", 10L)),
+      CheckNewAnswer(),
+      AddData(inputData, ("a", 15L), ("b", 20L), ("b", 25L)),
+      CheckNewAnswer(),
+      AddData(inputData, ("c", 100L)),
+      CheckNewAnswer(("b", 20, 35, 15, 2))
+    )
+  }
+
   testWithAllOptions("SPARK-36465: dynamic gap duration") {
     val inputData = MemoryStream[(String, Long)]
 

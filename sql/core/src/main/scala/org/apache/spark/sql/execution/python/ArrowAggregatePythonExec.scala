@@ -67,9 +67,7 @@ case class ArrowAggregatePythonExec(
 
   override def producedAttributes: AttributeSet = AttributeSet(output)
 
-  val sessionWindowOption = groupingExpressions.find { p =>
-    p.metadata.contains(SessionWindow.marker)
-  }
+  val sessionWindowOption = SessionWindow.findSessionWindow(groupingExpressions)
 
   val groupingWithoutSessionExpressions = sessionWindowOption match {
     case Some(sessionExpression) =>

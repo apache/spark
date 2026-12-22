@@ -17,8 +17,9 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
-import org.apache.spark.sql.catalyst.expressions.{AliasHelper, Attribute, AttributeSet, Expression, ExpressionSet}
+import org.apache.spark.sql.catalyst.expressions.{AliasHelper, Attribute, AttributeSet, Expression, ExpressionSet, SessionWindow}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
+import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.AGGREGATE
@@ -26,6 +27,8 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.AGGREGATE
 /**
  * Remove redundant aggregates from a query plan. A redundant aggregate is an aggregate whose
  * only goal is to keep distinct values, while its parent aggregate would ignore duplicate values.
+ * An aggregate that groups by a session window also merges overlapping windows, which can
+ * change the grouping key even when the input windows are distinct.
  */
 object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformUpWithPruning(
@@ -35,8 +38,30 @@ object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
       upper.copy(child = Project(projectList, lower.child))
     case agg @ Aggregate(groupingExps, _, child, _)
         if agg.groupOnly && child.distinctKeys.exists(_.subsetOf(ExpressionSet(groupingExps))) &&
+          canSkipSessionMerge(agg) &&
           !NormalizeFloatingNumbers.readsNormalizedKeys(agg, agg.aggregateExpressions) =>
       Project(agg.aggregateExpressions, child)
+  }
+
+  // Distinct windows can overlap. The lower aggregate must have merged the same session key
+  // and the upper grouping must keep all the keys that separated those sessions.
+  private def canSkipSessionMerge(agg: Aggregate): Boolean = {
+    SessionWindow.findSessionWindow(agg.groupingExpressions).forall { session =>
+      agg.child match {
+        case PhysicalOperation(projects, _, lower: Aggregate) =>
+          val projectAliases = getAliasMap(projects)
+          val aggregateAliases = getAliasMap(lower)
+          def expand(e: Expression): Expression =
+            replaceAlias(replaceAlias(e, projectAliases), aggregateAliases)
+
+          SessionWindow.findSessionWindow(lower.groupingExpressions).exists { lowerSession =>
+            lowerSession.semanticEquals(expand(session)) &&
+              ExpressionSet(lower.groupingExpressions).subsetOf(
+                ExpressionSet(agg.groupingExpressions.map(expand)))
+          }
+        case _ => false
+      }
+    }
   }
 
   private def isLowerRedundant(upper: Aggregate, lower: Aggregate): Boolean = {
@@ -61,6 +86,21 @@ object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
     // relation, while a global aggregation will return a single row.
     lazy val lowerIsGlobalAgg = lower.groupingExpressions.isEmpty
 
+    // If both aggregates perform the same session merge, keep the upper one as before.
+    // Keeping the lower one instead can change the order of the keys in streaming state.
+    lazy val canRemoveLowerSession =
+      SessionWindow.findSessionWindow(lower.groupingExpressions).forall { lowerSession =>
+        val upperSession = SessionWindow.findSessionWindow(upper.groupingExpressions)
+        upper.groupOnly && upperSession.exists { key =>
+          val aliases = getAliasMap(lower)
+          // Only the first alias of a session window is merged. A second alias groups the
+          // events by their original windows, so compare the other keys separately.
+          lowerSession.semanticEquals(replaceAlias(key, aliases)) &&
+            ExpressionSet(lower.groupingExpressions.diff(Seq(lowerSession))) ==
+              ExpressionSet(upper.groupingExpressions.diff(Seq(key)).map(replaceAlias(_, aliases)))
+        }
+      }
+
     // The lower aggregation outputs its float/double grouping keys normalized, so it is not
     // redundant if the upper aggregation would read them raw without it: through an output computed
     // from a key, or inside an aggregate function or a computed grouping expression. A key the
@@ -83,7 +123,7 @@ object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
     }
 
     upperHasNoDuplicateSensitiveAgg && upperRefsOnlyDeterministicNonAgg && !lowerIsGlobalAgg &&
-      !upperReadsNormalizedKeys
+      canRemoveLowerSession && !upperReadsNormalizedKeys
   }
 
   private def isDuplicateSensitive(ae: AggregateExpression): Boolean = {
