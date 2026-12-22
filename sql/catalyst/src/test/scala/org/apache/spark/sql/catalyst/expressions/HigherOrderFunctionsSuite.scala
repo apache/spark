@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodegenFallback}
-import org.apache.spark.sql.catalyst.util.{GenericArrayData, MapData}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData, MapData}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
@@ -1227,6 +1227,33 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
       checkEvaluation(expr, expected)
       val code = expr.genCode(new CodegenContext).code.toString
       assert(!code.contains("lambdaName"))
+    }
+  }
+
+  test("SPARK-59598: transform_values and map_zip_with on a null map key") {
+    val mapType = MapType(IntegerType, IntegerType, valueContainsNull = false)
+    val m = Literal.create(
+      new ArrayBasedMapData(
+        new GenericArrayData(Array[Any](null, 1)), new GenericArrayData(Array(10, 20))),
+      mapType)
+    def zip(f: (Expression, Expression, Expression) => Expression): Expression =
+      MapZipWith(m, m, createLambda(IntegerType, false, IntegerType, true, IntegerType, true, f))
+        .bind(validateBinding)
+
+    // The lambda does not read the key, or is declared nullable.
+    Seq(
+      MapValues(transformValues(m, (_, v) => v + 1)) -> Seq(11, 21),
+      MapValues(transformValues(m, (k, v) => If(v > 15, k, Literal(null, IntegerType)))) ->
+        Seq(null, 1),
+      MapValues(zip((_, v1, v2) => v1 + v2)) -> Seq(20, 40)).foreach { case (e, expected) =>
+      checkEvaluation(e, expected)
+    }
+
+    // The lambda is declared non-nullable, but returns NULL for the null key.
+    Seq(
+      transformValues(m, (k, _) => k.cast(StringType)),
+      zip((k, _, _) => k.cast(StringType))).foreach { e =>
+      checkErrorInExpression[SparkRuntimeException](e, "NULL_MAP_KEY")
     }
   }
 }

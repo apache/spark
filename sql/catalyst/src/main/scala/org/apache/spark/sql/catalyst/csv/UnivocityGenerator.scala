@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{SpecializedGetters, ToStringBase}
 import org.apache.spark.sql.catalyst.util.{DateFormatter, DateTimeUtils, IntervalStringStyles, IntervalUtils, TimeFormatter, TimestampFormatter}
 import org.apache.spark.sql.catalyst.util.LegacyDateFormats.FAST_DATE_FORMAT
+import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.util.ArrayImplicits._
@@ -140,7 +141,14 @@ class UnivocityGenerator(
         builder.toString()
 
     case MapType(kt, vt, _) =>
-      val keyConverter = makeConverter(kt)
+      val nonNullKeyConverter = makeConverter(kt)
+      // A map read from a file can hold a null key, which the converters do not accept.
+      val keyConverter: ValueConverter = (getter, ordinal) => {
+        if (getter.isNullAt(ordinal)) {
+          throw QueryExecutionErrors.nullAsMapKeyNotAllowedError()
+        }
+        nonNullKeyConverter(getter, ordinal)
+      }
       val valueConverter = makeConverter(vt)
       (getter, ordinal) =>
         val map = getter.getMap(ordinal)

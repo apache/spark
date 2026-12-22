@@ -997,10 +997,10 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
     }
   }
 
-  test("SPARK-59598: vectorized reader: map lookup skips a null key") {
+  test("SPARK-59598: map lookup skips a null key") {
     Seq(true, false).foreach { dictionaryEnabled =>
       // The Parquet spec requires the key field of a map, but files that make it optional
-      // exist, and the vectorized reader reads a null key from them as a null slot.
+      // exist, and Spark reads a null key from them.
       val schema = MessageTypeParser.parseMessageType(
         """message spark_schema {
           |  required int64 id;
@@ -1039,19 +1039,36 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
 
         // With a batch size of 1 every row is a new batch over reused vectors, so the slot of
         // the null key in row 3 still holds the key 7 of row 2: the lookup must test the null
-        // bit rather than read the slot.
-        Seq(4096, 1).foreach { batchSize =>
-          withSQLConf(
-              SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
-              SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key -> batchSize.toString) {
-            checkAnswer(
-              spark.read.parquet(path.toString)
-                .selectExpr("id", "m[0]", "m[1]", "m[7]", "element_at(m, 0)"),
-              Seq(
-                Row(0L, null, 20, null, null),
-                Row(1L, 99, null, null, 99),
-                Row(2L, null, null, 70, null),
-                Row(3L, null, null, null, null)))
+        // bit rather than read the slot. The row-based reader, a scan outside whole-stage codegen
+        // and an exchange all copy the map before the lookup, and must keep the null bit.
+        for {
+          (vectorized, batchSize) <- Seq((true, 4096), (true, 1), (false, 4096))
+          wholeStage <- Seq(true, false)
+          factoryMode <- Seq("CODEGEN_ONLY", "NO_CODEGEN")
+          exchange <- Seq(true, false)
+        } {
+          withClue(s"vectorized=$vectorized, batchSize=$batchSize, wholeStage=$wholeStage, " +
+              s"factoryMode=$factoryMode, exchange=$exchange: ") {
+            withSQLConf(
+                SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized.toString,
+                SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key -> batchSize.toString,
+                SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage.toString,
+                SQLConf.CODEGEN_FACTORY_MODE.key -> factoryMode) {
+              val read = spark.read.parquet(path.toString)
+              val df = if (exchange) read.repartition(2) else read
+              checkAnswer(
+                df.selectExpr("id", "m[0]", "m[1]", "m[7]", "element_at(m, 0)"),
+                Seq(
+                  Row(0L, null, 20, null, null),
+                  Row(1L, 99, null, null, 99),
+                  Row(2L, null, null, 70, null),
+                  Row(3L, null, null, null, null)))
+              checkError(
+                exception = intercept[SparkRuntimeException] {
+                  df.selectExpr("to_json(m)").collect()
+                },
+                condition = "NULL_MAP_KEY")
+            }
           }
         }
       }

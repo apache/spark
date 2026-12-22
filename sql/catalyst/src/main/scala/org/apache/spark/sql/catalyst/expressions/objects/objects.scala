@@ -1393,6 +1393,10 @@ case class CatalystToExternalMap private(
 
   private lazy val inputMapType = inputData.dataType.asInstanceOf[MapType]
 
+  // A map read from a file can hold a null key. For a primitive key type it reads as the type's
+  // default value; for the other types `keyLambdaFunction` would dereference the null.
+  private lazy val isKeyPrimitive = CodeGenerator.isPrimitiveType(inputMapType.keyType)
+
   private lazy val (newMapBuilderMethod, moduleField) = {
     val clazz = Utils.classForName(collClass.getCanonicalName + "$")
     (clazz.getMethod("newBuilder"), clazz.getField("MODULE$").get(null))
@@ -1412,6 +1416,9 @@ case class CatalystToExternalMap private(
       val row = new GenericInternalRow(1)
       var i = 0
       while (i < result.numElements()) {
+        if (!isKeyPrimitive && keyArray.isNullAt(i)) {
+          throw QueryExecutionErrors.nullAsMapKeyNotAllowedError()
+        }
         row.update(0, keyArray.get(i, inputMapType.keyType))
         val key = keyLambdaFunction.eval(row)
         row.update(0, valueArray.get(i, inputMapType.valueType))
@@ -1468,6 +1475,16 @@ case class CatalystToExternalMap private(
       ""
     }
 
+    val keyLoopNullCheck = if (isKeyPrimitive) {
+      ""
+    } else {
+      s"""
+        if ($keyArray.isNullAt($loopIndex)) {
+          throw QueryExecutionErrors.nullAsMapKeyNotAllowedError();
+        }
+      """
+    }
+
     val builderClass = classOf[Builder[_, _]].getName
     val constructBuilder = s"""
       $builderClass $builderValue = ${collClass.getName}$$.MODULE$$.newBuilder();
@@ -1499,6 +1516,7 @@ case class CatalystToExternalMap private(
 
         int $loopIndex = 0;
         while ($loopIndex < $dataLength) {
+          $keyLoopNullCheck
           ${keyCode.value} = ($keyElementJavaType) ($getKeyLoopVar);
           ${valueCode.value} = ($valueElementJavaType) ($getValueLoopVar);
           $valueLoopNullCheck

@@ -1225,9 +1225,13 @@ abstract class OrcSourceSuite extends OrcSuite with SharedSparkSession {
       withSQLConf(
           SQLConf.ORC_VECTORIZED_READER_ENABLED.key -> "true",
           SQLConf.ORC_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "true") {
-        checkAnswer(
-          spark.read.orc(dir.getCanonicalPath).selectExpr("id", "m[0]", "m[1]"),
-          Seq(Row(0L, null, 20), Row(1L, 99, null)))
+        val read = spark.read.orc(dir.getCanonicalPath)
+        // An exchange copies the map before the lookup.
+        Seq(read, read.repartition(2)).foreach { df =>
+          checkAnswer(
+            df.selectExpr("id", "m[0]", "m[1]"),
+            Seq(Row(0L, null, 20), Row(1L, 99, null)))
+        }
       }
     }
   }
