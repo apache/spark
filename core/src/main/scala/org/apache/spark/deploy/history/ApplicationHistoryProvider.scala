@@ -29,10 +29,11 @@ import org.apache.spark.ui.SparkUI
 /**
  * A loaded UI for a Spark application.
  *
- * Loaded UIs are valid once created, and can be invalidated once the history provider detects
- * changes in the underlying app data (e.g. an updated event log). Invalidating a UI does not
- * unload it; it just signals the [[ApplicationCache]] that the UI should not be used to serve
- * new requests.
+ * Loaded UIs are usually valid once created, and can be invalidated once the history provider
+ * detects changes in the underlying app data (e.g. an updated event log). A UI can already be
+ * invalid when it is returned by the provider, if the app completed during the load. Invalidating
+ * a UI does not unload it; it just signals the [[ApplicationCache]] that the UI should not be used
+ * to serve new requests.
  *
  * Reloading of the UI with new data requires collaboration between the cache and the provider;
  * the provider invalidates the UI when it detects updated information, and the cache invalidates
@@ -55,12 +56,18 @@ private[history] case class LoadedAppUI(ui: SparkUI) {
 
   def valid: Boolean = _valid
 
-  /** Marks the UI as invalid, without waiting for the requests that are using it. */
-  def markInvalid(): Unit = {
-    _valid = false
-  }
+  /**
+   * Whether the provider should delete the disk store of this UI when it releases it. Unlike
+   * `valid`, this can change while requests are using the UI. It is guarded by the lock of the
+   * provider.
+   */
+  var storeOutdated: Boolean = false
 
-  /** Marks the UI as invalid and waits for the requests that are using it. */
+  /**
+   * Waits for the requests that are using the UI, and then marks it as invalid. `valid` must not
+   * change while a request holds the read lock: the request may use the UI again, and would then
+   * detach an invalid UI, which waits for the read lock that the request itself holds.
+   */
   def invalidate(): Unit = {
     lock.writeLock().lock()
     try {
