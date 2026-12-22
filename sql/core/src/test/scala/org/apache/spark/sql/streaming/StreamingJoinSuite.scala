@@ -1571,6 +1571,36 @@ abstract class StreamingInnerJoinBase extends StreamingJoinSuite {
     }
   }
 
+  test("SPARK-63077: an end-first window in a join key is kept until its end passes the " +
+      "watermark") {
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      // The end comes first, so the old read takes the start as the event time.
+      val endFirst = struct(
+        (timestamp_seconds($"t") + expr("INTERVAL 10 SECONDS")).as("end"),
+        timestamp_seconds($"t").as("start"))
+      val left = leftInput.toDF().toDF("lk", "t")
+        .select($"lk", endFirst.as("lw"))
+        .withWatermark("lw", "15 seconds")
+      val right = rightInput.toDF().toDF("rk", "t")
+        .select($"rk", endFirst.as("rw"))
+        .withWatermark("rw", "15 seconds")
+      val joined = left.join(right, expr("lk = rk AND lw = rw")).select($"lk", $"rk")
+
+      testStream(joined)(
+        AddData(leftInput, (1, 100001)),
+        CheckNewAnswer(),
+        AddData(rightInput, (9, 100012)),
+        CheckNewAnswer(),
+        AddData(leftInput, (8, 100012)),
+        CheckNewAnswer(),
+        // The watermark is 100007, before the end of window [100001, 100011), so the state key
+        // predicate keeps the left row, and the right row is not late.
+        AddData(rightInput, (1, 100001)),
+        CheckNewAnswer((1, 1)))
+    }
+  }
 }
 
 /** Adds tests that are specific to state format V1-V3 (not compatible with V4). */
@@ -3292,6 +3322,42 @@ abstract class StreamingFullOuterJoinSuite extends StreamingFullOuterJoinBase
 abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
 
   import testImplicits._
+
+  test("SPARK-63077: left semi join in foreachBatch that runs a batch in a job of another " +
+      "session keeps the readWindowEnd value of the query") {
+    val key = SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key
+    // One input for both sides, so that the rows of a batch arrive together.
+    val input = MemoryStream[(String, Int, Int)]
+    // The end comes first, so the old read takes the start as the event time. The fields are
+    // nullable, as the join key that the join makes of the window column is, so that the join
+    // finds the left input's window column among its keys and has a cutoff on the right key.
+    val time = timestamp_seconds($"t")
+    val endFirst = struct(
+      when($"t" >= 0, time + expr("INTERVAL 10 SECONDS")).as("end"),
+      when($"t" >= 0, time).as("start"))
+    def side(name: String, k: String, w: String): DataFrame =
+      input.toDF().toDF("side", "k", "t").where($"side" === name)
+        .select($"k".as(k), endFirst.as(w))
+        .withWatermark(w, "15 seconds")
+    val joined = side("L", "lk", "lw")
+      .join(side("R", "rk", "rw"), expr("lk = rk AND lw = rw"), "left_semi")
+      .select($"lk")
+    // A new query records true in its checkpoint, and the tasks of each batch get false.
+    val noDataBatches = SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key
+    val output = outputOfForeachBatchInAnotherSession(joined, key, queryValue = "true",
+        sessionValue = "false", otherQueryConfs = Seq(noDataBatches -> "false")) { query =>
+      Seq(Seq(("L", 8, 100012), ("R", 9, 100012)), Seq(("L", 7, 100020), ("R", 6, 100020)),
+          Seq(("R", 1, 100001), ("L", 1, 100001))).foreach { rows =>
+        input.addData(rows: _*)
+        query.processAllAvailable()
+      }
+    }.map(row => row.getInt(0))
+    // In the third batch, the late-events watermark is 100007 and the eviction watermark is
+    // 100015. The right row of window [100001, 100011) is evicted in this batch, but its end is
+    // after the late-events watermark, so the left row of this batch can still match it, and
+    // the join keeps it for that row.
+    assert(output === Seq(1))
+  }
 
   for (leftWatermark <- Seq(false, true); joinOnTime <- Seq(false, true)) {
     test(s"left semi output watermark follows output event time: " +
