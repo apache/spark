@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
+import org.apache.spark.sql.internal.SQLConf
 
 class CombiningLimitsSuite extends PlanTest {
 
@@ -247,6 +248,25 @@ class CombiningLimitsSuite extends PlanTest {
     val query = GlobalLimit(100, testRelation)
     val optimized = Optimize.execute(query.analyze)
     comparePlans(optimized, testRelation)
+  }
+
+  test("SPARK-63143: a streaming limit is not removed by the max rows of its child") {
+    // The plan of a streaming source without data in a micro-batch.
+    val streamingRelation = LocalRelation(Seq($"a".int), isStreaming = true)
+    // A new plan for each run, as the optimizer skips a rule on a plan it did not change before.
+    def query(): LogicalPlan = streamingRelation.limit(10).analyze
+    def globalLimit(): LogicalPlan = GlobalLimit(10, streamingRelation).analyze
+    comparePlans(Optimize.execute(query()), query())
+    comparePlans(Optimize.execute(globalLimit()), globalLimit())
+    // Two limits are still combined into one.
+    comparePlans(
+      Optimize.execute(streamingRelation.limit(5).limit(10).analyze),
+      streamingRelation.limit(5).analyze)
+
+    withSQLConf(SQLConf.CAN_REMOVE_STREAMING_LIMIT.key -> "true") {
+      comparePlans(Optimize.execute(query()), streamingRelation)
+      comparePlans(Optimize.execute(globalLimit()), streamingRelation)
+    }
   }
 
   test("SPARK-37064: Fix outer join return the wrong max rows if other side is empty") {
