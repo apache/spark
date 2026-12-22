@@ -3037,6 +3037,44 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("SPARK-63183: DeleteFrom: view") {
+    val t = "testcat.ns1.ns2.tbl"
+    def checkDeleteError(query: String, view: String = "v"): Unit = checkError(
+      exception = analysisException(query),
+      condition = "EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE",
+      parameters = Map("viewName" -> s"`$view`", "operation" -> "DELETE"),
+      context = ExpectedContext(query.substring(query.indexOf("DELETE"))))
+
+    withTable(t) {
+      withTempView("v", "all_rows", "old_version") {
+        sql(s"CREATE TABLE $t (id bigint, p int) USING foo PARTITIONED BY (p)")
+        sql(s"INSERT INTO $t VALUES (1, 1), (2, 2), (3, 3)")
+        sql(s"CREATE TEMPORARY VIEW v AS SELECT * FROM $t WHERE p IN (1, 2)")
+        sql("CREATE TEMPORARY VIEW all_rows AS WITH unused AS (TABLE v) " +
+          s"SELECT /*+ BROADCAST(tbl), EXTERNAL_LOOKUP(tbl) */ * FROM $t |> LIMIT ALL")
+        sql(s"CREATE TEMPORARY VIEW old_version AS SELECT * FROM $t VERSION AS OF ''")
+        withSQLConf(SQLConf.LEGACY_ALLOW_DELETE_FROM_VIEW.key -> "false") {
+          checkDeleteError("DELETE FROM v")
+          checkDeleteError("DELETE FROM all_rows", "all_rows")
+        }
+        withSQLConf(SQLConf.LEGACY_ALLOW_DELETE_FROM_VIEW.key -> "true") {
+          checkDeleteError("DELETE FROM v")
+          checkDeleteError("DELETE FROM old_version", "old_version")
+          sql("DELETE FROM all_rows WHERE p = 3")
+        }
+        withSQLConf(SQLConf.LEGACY_CTE_SUBSTITUTE_DML_TARGET.key -> "true") {
+          checkDeleteError("WITH o AS (SELECT * FROM v) DELETE FROM o")
+          spark.table(t).createOrReplaceTempView("v")
+          sql("WITH o AS (SELECT * FROM v) DELETE FROM o WHERE p = 2")
+        }
+        checkAnswer(spark.table(t), Row(1, 1))
+
+        spark.read.format(v2Source).option("versionAsOf", "1").load().createOrReplaceTempView("v")
+        checkDeleteError("DELETE FROM v")
+      }
+    }
+  }
+
   test("UPDATE TABLE") {
     val t = "testcat.ns1.ns2.tbl"
     withTable(t) {

@@ -8684,6 +8684,23 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_ALLOW_DELETE_FROM_VIEW =
+    buildConf("spark.sql.legacy.allowDeleteFromView")
+      .internal()
+      .doc("When true, the target of a DELETE statement can also be a view that shows columns of " +
+        "a table unchanged, such as `SELECT * FROM t`, as in Spark 4.3. A view that filters rows " +
+        "of the table or reads an old version of it with time travel is still rejected, and a " +
+        "view that renames, reorders or computes columns is not supported. When false, the " +
+        "target must be a table, or a temporary view created directly from a table, such as by " +
+        "`spark.table(\"t\").createOrReplaceTempView(\"v\")`. In both cases, DELETE can also " +
+        "delete rows that are hidden by other read options of the view, such as an incremental " +
+        "read of a connector, and it fails if Spark pads or checks CHAR or VARCHAR values when " +
+        "it reads the table, as it does by default for CHAR.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_TIME_PARSER_POLICY = buildConf(SqlApiConfHelper.LEGACY_TIME_PARSER_POLICY_KEY)
     .internal()
     .doc("When LEGACY, java.text.SimpleDateFormat is used for formatting and parsing " +
