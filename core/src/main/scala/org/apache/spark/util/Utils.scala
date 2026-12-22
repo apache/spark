@@ -1368,19 +1368,26 @@ private[spark] object Utils
             // the configured depth is zero, so a fatal cleanup error can take precedence.
             val fatalDepth = Option(SparkEnv.get)
               .map(_.conf.get(KILL_ON_FATAL_ERROR_DEPTH)).getOrElse(5).max(1)
-            if (Executor.isFatalError(callbackError, fatalDepth) &&
-                !Executor.isFatalError(t, fatalDepth)) {
-              callbackError.addSuppressed(t)
-              throw callbackError
+            // A fatal secondary error takes precedence over a non-fatal original throwable, which
+            // is suppressed on it. Otherwise the secondary error is suppressed on the original.
+            def suppressOrThrow(secondary: Throwable): Unit = {
+              if (Executor.isFatalError(secondary, fatalDepth) &&
+                  !Executor.isFatalError(t, fatalDepth)) {
+                secondary.addSuppressed(t)
+                throw secondary
+              }
+              t.addSuppressed(secondary)
             }
-            t.addSuppressed(callbackError)
+            suppressOrThrow(callbackError)
             // Log it, since callers such as the task-kill path do not log the suppressed errors.
             try {
               logWarning(log"Suppressing exception in failure callback: " +
                 log"${MDC(ERROR, callbackError.getMessage)}", callbackError)
             } catch {
-              case NonFatal(loggingError) if loggingError ne t => t.addSuppressed(loggingError)
-              case NonFatal(_) =>
+              case loggingError: Throwable
+                  if (loggingError ne t) && (loggingError ne callbackError) =>
+                suppressOrThrow(loggingError)
+              case _: Throwable =>
             }
         }
         throw t

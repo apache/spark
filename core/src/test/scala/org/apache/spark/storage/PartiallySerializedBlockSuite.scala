@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 import scala.reflect.ClassTag
 
+import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito
 import org.mockito.Mockito.atLeastOnce
 import org.mockito.invocation.InvocationOnMock
@@ -211,11 +212,16 @@ class PartiallySerializedBlockSuite
   test("buffers are deallocated in a TaskCompletionListener") {
     try {
       TaskContext.setTaskContext(TaskContext.empty())
-      partiallyUnroll((1 to 10).iterator, 2)
+      val partiallySerializedBlock = partiallyUnroll((1 to 10).iterator, 2)
+      val redirectableOutputStream =
+        partiallySerializedBlock.invokePrivate(getRedirectableOutputStream())
+      Mockito.clearInvocations(redirectableOutputStream)
       TaskContext.get().asInstanceOf[TaskContextImpl].markTaskCompleted(None)
       // A block that was never consumed frees its chunks without building the trimmed buffer,
-      // which allocates.
-      Mockito.verify(lastBbos).dispose()
+      // which allocates. The sink is detached first, so a codec thread cannot write to them.
+      val inOrder = Mockito.inOrder(redirectableOutputStream, lastBbos)
+      inOrder.verify(redirectableOutputStream).setOutputStream(any(classOf[OutputStream]))
+      inOrder.verify(lastBbos).dispose()
       Mockito.verify(lastBbos, Mockito.never()).toChunkedByteBuffer
       Mockito.verifyNoMoreInteractions(memoryStore)
     } finally {
@@ -231,9 +237,15 @@ class PartiallySerializedBlockSuite
       // valuesIterator() creates the unrolled buffer, but the iterator is never read.
       partiallySerializedBlock.valuesIterator
       val unrolled = partiallySerializedBlock.getUnrolledChunkedByteBuffer
+      val redirectableOutputStream =
+        partiallySerializedBlock.invokePrivate(getRedirectableOutputStream())
+      Mockito.clearInvocations(redirectableOutputStream)
       TaskContext.get().asInstanceOf[TaskContextImpl].markTaskCompleted(None)
-      // The listener must free the buffer that was created, not the output stream's chunks.
-      Mockito.verify(unrolled).dispose()
+      // The listener must detach the sink and then free the buffer that was created, not the
+      // output stream's chunks.
+      val inOrder = Mockito.inOrder(redirectableOutputStream, unrolled)
+      inOrder.verify(redirectableOutputStream).setOutputStream(any(classOf[OutputStream]))
+      inOrder.verify(unrolled).dispose()
       Mockito.verify(lastBbos, Mockito.never()).dispose()
     } finally {
       TaskContext.unset()
@@ -251,9 +263,14 @@ class PartiallySerializedBlockSuite
       intercept[OutOfMemoryError] {
         partiallySerializedBlock.getUnrolledChunkedByteBuffer
       }
+      val redirectableOutputStream =
+        partiallySerializedBlock.invokePrivate(getRedirectableOutputStream())
+      Mockito.clearInvocations(redirectableOutputStream)
       // The listener must not evaluate the buffer again, which would throw again.
       TaskContext.get().asInstanceOf[TaskContextImpl].markTaskCompleted(None)
-      Mockito.verify(lastBbos).dispose()
+      val inOrder = Mockito.inOrder(redirectableOutputStream, lastBbos)
+      inOrder.verify(redirectableOutputStream).setOutputStream(any(classOf[OutputStream]))
+      inOrder.verify(lastBbos).dispose()
       Mockito.verify(lastBbos, Mockito.times(1)).toChunkedByteBuffer
     } finally {
       TaskContext.unset()

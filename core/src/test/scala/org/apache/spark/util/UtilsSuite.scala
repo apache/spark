@@ -1562,25 +1562,44 @@ class UtilsSuite extends SparkFunSuite with ResetSystemProperties {
     }
   }
 
-  test("tryWithSafeFailureCallback preserves the original error if logging fails") {
-    val original = new IllegalStateException("block failed")
-    val cleanup = new IllegalStateException("cleanup failed")
-    val logging = new IllegalStateException("logging failed")
-    val appender = new AbstractAppender("failingAppender", null, null, false,
-      Property.EMPTY_ARRAY) {
+  // An appender that fails to log the callback error that tryWithSafeFailureCallback suppresses.
+  private def failingCallbackLogAppender(logging: Throwable): AbstractAppender = {
+    new AbstractAppender("failingAppender", null, null, false, Property.EMPTY_ARRAY) {
       override def append(event: LogEvent): Unit = {
         if (event.getMessage.getFormattedMessage.contains("Suppressing exception in failure")) {
           throw logging
         }
       }
     }
-    withLogAppender(appender, level = Some(Level.WARN)) {
+  }
+
+  test("tryWithSafeFailureCallback preserves the original error if logging fails") {
+    val original = new IllegalStateException("block failed")
+    val cleanup = new IllegalStateException("cleanup failed")
+    val logging = new IllegalStateException("logging failed")
+    withLogAppender(failingCallbackLogAppender(logging), level = Some(Level.WARN)) {
       val thrown = intercept[IllegalStateException] {
         Utils.tryWithSafeFailureCallback(throw original)(throw cleanup)
       }
       assert(thrown eq original)
       assert(thrown.getSuppressed.contains(cleanup))
       assert(thrown.getSuppressed.exists(e => (e eq logging) || e.getCause == logging))
+    }
+  }
+
+  test("SPARK-62048: tryWithSafeFailureCallback preserves a fatal logging error") {
+    val original = new IllegalStateException("block failed")
+    val cleanup = new IllegalStateException("cleanup failed")
+    val logging = new OutOfMemoryError("logging failed")
+    withLogAppender(failingCallbackLogAppender(logging), level = Some(Level.WARN)) {
+      val thrown = intercept[Throwable] {
+        Utils.tryWithSafeFailureCallback(throw original)(throw cleanup)
+      }
+      // Log4j may wrap the appender's error, so check it as the executor does.
+      assert((thrown eq logging) || (thrown.getCause eq logging))
+      assert(Executor.isFatalError(thrown, 5))
+      assert(thrown.getSuppressed.toSeq === Seq(original))
+      assert(original.getSuppressed.toSeq === Seq(cleanup))
     }
   }
 

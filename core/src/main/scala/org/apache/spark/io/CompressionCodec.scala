@@ -196,11 +196,11 @@ class LZFCompressionCodec(conf: SparkConf) extends CompressionCodec {
  * resources.
  *
  * Only a close() made after the failure closes `sink`, the stream that `out` writes to, and it
- * closes it once. An interrupt that lands inside close(), or a serializer close() whose initial
- * flush now throws, leaves `sink` open. Closing `sink` earlier would be wrong: for the HDFS state
- * store, the sink wraps a CancellableFSDataOutputStream, and closing it commits a partial delta
- * file. When `sink` is a [[PLZFSinkGate]], the failed close() waits for a write that is in flight
- * before it closes the stream behind the gate.
+ * closes it once. A buffer-pool interrupt that lands inside close(), or a serializer close() whose
+ * initial flush now throws, leaves `sink` open. Closing `sink` earlier would be wrong: for the HDFS
+ * state store, the sink wraps a CancellableFSDataOutputStream, and closing it commits a partial
+ * delta file. When `sink` is a [[PLZFSinkGate]], the failed close() waits for a write that is in
+ * flight before it closes the stream behind the gate.
  */
 private[io] class FailureGuardedLZFOutputStream(out: OutputStream, sink: OutputStream)
   extends OutputStream {
