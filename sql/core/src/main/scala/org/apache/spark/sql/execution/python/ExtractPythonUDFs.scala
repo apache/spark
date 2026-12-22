@@ -56,6 +56,9 @@ object ExtractPythonUDFFromAggregate extends Rule[LogicalPlan] {
   private def extract(agg: Aggregate): LogicalPlan = {
     val projList = new ArrayBuffer[NamedExpression]()
     val aggExpr = new ArrayBuffer[NamedExpression]()
+    // Equal deterministic expressions share an alias, so that equal calls over them stay equal
+    // and are evaluated once.
+    val aliases = mutable.HashMap[Expression, NamedExpression]()
     agg.aggregateExpressions.foreach { expr =>
       if (hasPythonUdfOverAggregate(expr, agg)) {
         // Python UDF can only be evaluated after aggregate
@@ -63,9 +66,13 @@ object ExtractPythonUDFFromAggregate extends Rule[LogicalPlan] {
           case e: Expression if belongAggregate(e, agg) =>
             val alias = e match {
               case a: NamedExpression => a
+              case o if o.deterministic =>
+                aliases.getOrElseUpdate(o.canonicalized, Alias(o, "agg")())
               case o => Alias(e, "agg")()
             }
-            aggExpr += alias
+            if (!aggExpr.exists(_.exprId == alias.exprId)) {
+              aggExpr += alias
+            }
             alias.toAttribute
         }
         projList += newE.asInstanceOf[NamedExpression]
@@ -202,10 +209,7 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
       pythonUDFArrowFallbackOnUDT: Boolean): Boolean = {
     e.children match {
       case Seq(child: PythonUDF) =>
-        // The in-process evaluator accepts JVM expressions as inputs. Extract nested calls
-        // into separate operators instead of serializing a chain for a Python worker.
-        PythonUDF.chainsInWorker(e) &&
-          correctEvalType(e, pythonUDFArrowFallbackOnUDT) ==
+        correctEvalType(e, pythonUDFArrowFallbackOnUDT) ==
           correctEvalType(child, pythonUDFArrowFallbackOnUDT) &&
           e.elementwiseNestingDepth == child.elementwiseNestingDepth &&
           shouldExtractUDFExpressionTree(child, pythonUDFArrowFallbackOnUDT)
@@ -292,6 +296,19 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
       case p: BatchEvalPython => p
       case p: ArrowEvalPython => p
 
+      // An UPDATE or a MERGE that is not rewritten as a row-level operation does not run. The
+      // planner rejects it, and it names the table only when the table is the command's child.
+      case u: UpdateTable => u
+      case m: MergeIntoTable => m
+
+      // A DELETE that is not rewritten as a row-level operation does not read its table: the
+      // planner expects the table as its child, and translates the condition into filters for the
+      // data source or rejects the DELETE. A Python UDF left in the condition cannot be translated.
+      case d: DeleteFromTable => d
+      // A row-level write never evaluates its condition. The planner plans only its query, which
+      // evaluates the condition itself.
+      case w: RowLevelWrite => w
+
       case plan: LogicalPlan => extract(plan)
     }
   }
@@ -302,18 +319,35 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
   private def extract(plan: LogicalPlan): LogicalPlan = {
     val pythonUDFArrowFallbackOnUDT = conf.pythonUDFArrowFallbackOnUDT
 
-    val udfs = ExpressionSet(
+    // An `ExpressionSet` keeps every nondeterministic expression, so a nondeterministic call
+    // that the operator holds twice, as when a `Column` is selected twice, is in it twice. It is
+    // one call, with one `resultId`, and is evaluated once.
+    val udfs0 = ExpressionSet(
       collectEvaluableUDFsFromExpressions(plan.expressions, pythonUDFArrowFallbackOnUDT))
       // ignore the PythonUDF that come from second/third aggregate, which is not used
       .filter(udf => udf.references.subsetOf(plan.inputSet))
-      .toSeq.asInstanceOf[Seq[PythonUDF]]
+      .toSeq.asInstanceOf[Seq[PythonUDF]].distinct
+    // Evaluate together only the UDFs that need the same condition (see `EvalOnlyWhen`), and
+    // the others in later calls of `extract`.
+    val conditions = EvalOnlyWhen.udfConditions(
+      plan.expressions,
+      isScalarPythonUDF,
+      e => canonicalizeDeterministic(e.asInstanceOf[PythonUDF]))
+    def conditionOf(udf: PythonUDF): Option[Expression] =
+      conditions.getOrElse(canonicalizeDeterministic(udf), None)
+    def sameCondition(a: Option[Expression], b: Option[Expression]): Boolean =
+      a.isDefined == b.isDefined && a.forall(x => b.exists(_.semanticEquals(x)))
+    // The condition of the group is the first UDF's; the eval node below reuses this value.
+    val groupCondition = udfs0.headOption.flatMap(conditionOf)
+    val udfs = udfs0.filter(udf => sameCondition(conditionOf(udf), groupCondition))
     if (udfs.isEmpty) {
       // If there aren't any, we are done.
       plan
     } else {
-      val attributeMap = mutable.HashMap[PythonUDF, Expression]()
+      // The results of the UDFs under each child, because a UDF with no input is under each.
+      val childAttributeMaps = plan.children.map(_ => mutable.HashMap[PythonUDF, Expression]())
       // Rewrite the child that has the input required for the UDF
-      val newChildren = plan.children.map { child =>
+      val newChildren = plan.children.zipWithIndex.map { case (child, childIndex) =>
         // Pick the UDF we are going to evaluate
         val validUdfs = udfs.filter { udf =>
           // Check to make sure that the UDF can be evaluated with only the input of this child.
@@ -335,6 +369,7 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
               evalTypes.mkString(","))
           }
           val evalType = evalTypes.head
+          val evalCondition = groupCondition.filter(_.references.subsetOf(child.outputSet))
           val evaluation = evalType match {
             case PythonEvalType.SQL_BATCHED_UDF =>
               if (validUdfs.exists(_.evalType != PythonEvalType.SQL_BATCHED_UDF)) {
@@ -343,29 +378,32 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
                   log"${MDC(REASON, "UDT input or return type")}. " +
                   log"Falling back to non-Arrow-optimized UDF execution.")
               }
-              BatchEvalPython(validUdfs, child.output, resultAttrs, child)
+              BatchEvalPython(validUdfs, child.output, resultAttrs, child, evalCondition)
             case PythonEvalType.SQL_SCALAR_PANDAS_UDF
                  | PythonEvalType.SQL_SCALAR_PANDAS_ITER_UDF
                  | PythonEvalType.SQL_ARROW_BATCHED_UDF
                  | PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF
+                 | PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF
                  | PythonEvalType.SQL_SCALAR_PANDAS_ELEMENTWISE_UDF
                  | PythonEvalType.SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF
                  | PythonEvalType.SQL_SCALAR_ARROW_ELEMENTWISE_UDF
                  | PythonEvalType.SQL_SCALAR_ARROW_ITER_ELEMENTWISE_UDF
                  | PythonEvalType.SQL_SCALAR_ARROW_UDF
-                 | PythonEvalType.SQL_SCALAR_ARROW_INPROCESS_UDF
                  | PythonEvalType.SQL_SCALAR_ARROW_ITER_UDF =>
-              ArrowEvalPython(validUdfs, child.output, resultAttrs, child, evalType)
+              ArrowEvalPython(validUdfs, child.output, resultAttrs, child, evalType, evalCondition)
             case _ =>
               throw SparkException.internalError("Unexpected UDF evalType")
           }
 
-          attributeMap ++= validUdfs.map(canonicalizeDeterministic).zip(resultAttrs)
+          val results = validUdfs.map(canonicalizeDeterministic).zip(resultAttrs)
+          childAttributeMaps(childIndex) ++= results
           evaluation
         } else {
           child
         }
       }
+      // The result of each UDF under the last child that evaluates it.
+      val attributeMap = childAttributeMaps.flatten.toMap
       // Other cases are disallowed as they are ambiguous or would require a cartesian
       // product.
       udfs.map(canonicalizeDeterministic).filterNot(attributeMap.contains).foreach { udf =>
@@ -373,9 +411,24 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
           s"Invalid PythonUDF $udf, requires attributes from more than one child.")
       }
 
-      val rewritten = plan.withNewChildren(newChildren).transformExpressions {
-        case p: PythonUDF => attributeMap.getOrElse(canonicalizeDeterministic(p), p)
+      // The outermost reader of results of this pass is evaluated later, under the last child that
+      // has its input. It and the UDFs in it read the results there; others read the last child's.
+      def rewrite(e: Expression, readerChild: Int): Expression = e match {
+        case p: PythonUDF =>
+          val key = canonicalizeDeterministic(p)
+          attributeMap.get(key) match {
+            case Some(result) =>
+              childAttributeMaps.lift(readerChild).flatMap(_.get(key)).getOrElse(result)
+            case None =>
+              val child =
+                if (readerChild >= 0) readerChild
+                else plan.children.lastIndexWhere(c => p.references.subsetOf(c.outputSet))
+              p.mapChildren(rewrite(_, child))
+          }
+        case _ => e.mapChildren(rewrite(_, readerChild))
       }
+      val rewritten =
+        plan.withNewChildren(newChildren).mapExpressions(rewrite(_, readerChild = -1))
 
       // extract remaining python UDFs recursively
       val newPlan = extract(rewritten)

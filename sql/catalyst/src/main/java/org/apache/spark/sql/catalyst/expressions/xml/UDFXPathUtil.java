@@ -99,6 +99,7 @@ public class UDFXPathUtil {
   private void initializeDocumentBuilderFactory() throws ParserConfigurationException {
     dbf.setFeature(SAX_FEATURE_PREFIX + EXTERNAL_GENERAL_ENTITIES_FEATURE, false);
     dbf.setFeature(SAX_FEATURE_PREFIX + EXTERNAL_PARAMETER_ENTITIES_FEATURE, false);
+    dbf.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
   }
 
   public Boolean evalBoolean(String xml, String path) throws XPathExpressionException {

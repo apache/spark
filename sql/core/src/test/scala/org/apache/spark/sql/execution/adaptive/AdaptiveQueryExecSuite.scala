@@ -34,10 +34,11 @@ import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListe
 import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.sql.{DataFrame, Dataset, Row, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeReference, EqualTo, IsNull, Literal, Or, SortOrder}
-import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, EliminateLimits}
-import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, Inner, LeftAnti, LeftSemi, LeftSingle}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, EmptyRelation, GlobalLimit, Join, JoinHint, LeafNode, LocalRelation, LogicalPlan, Statistics}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeReference, BindReferences, EqualTo, Expression, IsNull, LessThan, Literal, Or, SortOrder}
+import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, EliminateLimits, PropagateEmptyRelation}
+import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, FullOuter, Inner, LeftAnti, LeftOuter,
+  LeftSemi, LeftSingle}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, EmptyRelation, GlobalLimit, Join, JoinHint, LeafNode, LocalRelation, LogicalPlan, Statistics, Union}
 import org.apache.spark.sql.catalyst.plans.physical.{CoalescedNullAwareHashPartitioning, SinglePartition}
 import org.apache.spark.sql.classic.Strategy
 import org.apache.spark.sql.execution._
@@ -47,7 +48,7 @@ import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources.noop.NoopDataSource
 import org.apache.spark.sql.execution.datasources.v2.V2TableWriteExec
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS, EnsureRequirements, Exchange, REPARTITION_BY_COL, REPARTITION_BY_NUM, ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike, ShuffleOrigin, ValidateRequirements}
-import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, HashedRelationBroadcastMode, ShuffledHashJoinExec, ShuffledJoin, SortMergeJoinExec}
+import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, BroadcastRangeJoinExec, HashedRelationBroadcastMode, IntervalIndexKind, PointIndexKind, RangeRelationBroadcastMode, ShuffledHashJoinExec, ShuffledJoin, SortMergeJoinExec}
 import org.apache.spark.sql.execution.metric.SQLShuffleReadMetricsReporter
 import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StreamingQueryWrapper}
 import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
@@ -1621,6 +1622,73 @@ class AdaptiveQueryExecSuite
     }
   }
 
+  test("SPARK-62957: Exchange reuse across table cache query stages") {
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      withTempView("cached") {
+        sql("CACHE TABLE cached AS SELECT id % 3 AS k, id % 2 AS v FROM range(0, 6, 1, 2)")
+        val (_, plan) = runAdaptiveAndVerifyResult(
+          "SELECT l.k, r.k FROM cached l JOIN cached r ON l.k = r.k")
+        assert(findReusedExchange(plan).size == 1, plan)
+        assert(collect(plan) { case s: TableCacheQueryStageExec => s }.size == 1)
+
+        // Scans of different columns of the same type must not share a shuffle.
+        val (_, differentScans) = runAdaptiveAndVerifyResult(
+          "SELECT l.k, r.v FROM cached l JOIN cached r ON l.k = r.v")
+        assert(findReusedExchange(differentScans).isEmpty, differentScans)
+
+        // Scans of the same columns with different predicates must not share a shuffle.
+        val (_, differentFilters) = runAdaptiveAndVerifyResult(
+          "SELECT l.k, l.v, r.k, r.v FROM cached l JOIN cached r ON l.k = r.k " +
+            "WHERE l.v = 0 AND r.v = 1")
+        assert(findReusedExchange(differentFilters).isEmpty, differentFilters)
+      }
+    }
+  }
+
+  test("SPARK-62957: Exchange reuse across lazy table cache query stages") {
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      withTempView("cached") {
+        sql("CACHE LAZY TABLE cached AS SELECT id % 3 AS k FROM range(0, 6, 1, 2)")
+        val cacheBuilder = spark.sharedState.cacheManager.lookupCachedData(spark.table("cached"))
+          .get.cachedRepresentation.cacheBuilder
+        assert(!cacheBuilder.isCachedColumnBuffersLoaded)
+
+        val cacheRDDId = cacheBuilder.cachedColumnBuffers.id
+        val cacheBuildJobs = new AtomicInteger()
+        val listener = new SparkListener {
+          override def onJobStart(jobStart: SparkListenerJobStart): Unit = {
+            // Only count jobs whose result stage targets the cache RDD itself.
+            val buildsCache = jobStart.stageInfos.exists { stage =>
+              stage.shuffleDepId.isEmpty && stage.rddInfos.headOption.exists(_.id == cacheRDDId)
+            }
+            if (buildsCache) {
+              cacheBuildJobs.incrementAndGet()
+            }
+          }
+        }
+        spark.sparkContext.addSparkListener(listener)
+        try {
+          val (_, plan) = runAdaptiveAndVerifyResult(
+            "SELECT l.k, r.k FROM cached l JOIN cached r ON l.k = r.k")
+
+          // TODO(SPARK-45443): Both cache stages should share a single cache-build job.
+          assert(cacheBuildJobs.get() == 2)
+          assert(cacheBuilder.isCachedColumnBuffersLoaded)
+          assert(collect(plan) { case s: TableCacheQueryStageExec => s }.size == 1, plan)
+          assert(findReusedExchange(plan).size == 1, plan)
+        } finally {
+          spark.sparkContext.removeSparkListener(listener)
+        }
+      }
+    }
+  }
+
   test("Exchange reuse with subqueries") {
     withSQLConf(
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
@@ -3025,6 +3093,168 @@ class AdaptiveQueryExecSuite
     val nullAwareAntiJoinWithRegularStage = nullAwareAntiJoin.copy(
       right = broadcastStage(right, isNullAware = false))
     assert(LogicalQueryStageStrategy(nullAwareAntiJoinWithRegularStage).isEmpty)
+  }
+
+  test("LogicalQueryStageStrategy reuses a range broadcast only for the same keys") {
+    val leftAttr = AttributeReference("a", IntegerType)()
+    val lo = AttributeReference("lo", IntegerType)()
+    val hi = AttributeReference("hi", IntegerType)()
+    val left = LocalRelation(leftAttr)
+    val right = LocalRelation(lo, hi)
+    val cond = LessThan(leftAttr, lo)
+
+    def stage(mode: RangeRelationBroadcastMode): LogicalQueryStage = {
+      val scan = LocalTableScanExec(right.output, Nil, None)
+      val exchange = BroadcastExchangeExec(mode, scan)
+      LogicalQueryStage(right, BroadcastQueryStageExec(0, exchange, exchange))
+    }
+
+    def modeFor(buildKey: AttributeReference): RangeRelationBroadcastMode = {
+      val bound: Expression = BindReferences.bindReference(buildKey, right.output)
+      RangeRelationBroadcastMode(Seq(bound), PointIndexKind)
+    }
+
+    withSQLConf(SQLConf.BROADCAST_RANGE_JOIN_ENABLED.key -> "true") {
+      val join = Join(left, stage(modeFor(lo)), Inner, Some(cond), JoinHint.NONE)
+      val planned = LogicalQueryStageStrategy(join).head.asInstanceOf[BroadcastRangeJoinExec]
+      assert(planned.rightKeys.head.semanticEquals(lo))
+      assert(planned.buildSide == BuildRight)
+
+      val mismatched = join.copy(right = stage(modeFor(hi)))
+      assert(LogicalQueryStageStrategy(mismatched).isEmpty)
+
+      val boundLo: Expression = BindReferences.bindReference(lo, right.output)
+      val wrongKindMode = RangeRelationBroadcastMode(Seq(boundLo), IntervalIndexKind)
+      val mismatchedKind = join.copy(right = stage(wrongKindMode))
+      assert(LogicalQueryStageStrategy(mismatchedKind).isEmpty)
+    }
+  }
+
+  test("LogicalQueryStageStrategy reuses a left-side range broadcast only for the same keys") {
+    // Mirror of the right-stage test above: BuildLeft reuse (inner with a left stage,
+    // or right outer) must keep matching against the left keys and refuse a mismatched
+    // mode or an unsupported join type over that stage.
+    val leftLo = AttributeReference("lo", IntegerType)()
+    val leftHi = AttributeReference("hi", IntegerType)()
+    val rightAttr = AttributeReference("a", IntegerType)()
+    val left = LocalRelation(leftLo, leftHi)
+    val right = LocalRelation(rightAttr)
+    val cond = LessThan(rightAttr, leftLo)
+
+    def stage(mode: RangeRelationBroadcastMode): LogicalQueryStage = {
+      val scan = LocalTableScanExec(left.output, Nil, None)
+      val exchange = BroadcastExchangeExec(mode, scan)
+      LogicalQueryStage(left, BroadcastQueryStageExec(0, exchange, exchange))
+    }
+
+    def modeFor(buildKey: AttributeReference): RangeRelationBroadcastMode = {
+      val bound: Expression = BindReferences.bindReference(buildKey, left.output)
+      RangeRelationBroadcastMode(Seq(bound), PointIndexKind)
+    }
+
+    withSQLConf(SQLConf.BROADCAST_RANGE_JOIN_ENABLED.key -> "true") {
+      val join = Join(stage(modeFor(leftLo)), right, Inner, Some(cond), JoinHint.NONE)
+      val planned = LogicalQueryStageStrategy(join).head.asInstanceOf[BroadcastRangeJoinExec]
+      assert(planned.leftKeys.head.semanticEquals(leftLo))
+      assert(planned.buildSide == BuildLeft)
+
+      val mismatched = join.copy(left = stage(modeFor(leftHi)))
+      assert(LogicalQueryStageStrategy(mismatched).isEmpty)
+
+      val boundLo: Expression = BindReferences.bindReference(leftLo, left.output)
+      val wrongKindMode = RangeRelationBroadcastMode(Seq(boundLo), IntervalIndexKind)
+      val mismatchedKind = join.copy(left = stage(wrongKindMode))
+      assert(LogicalQueryStageStrategy(mismatchedKind).isEmpty)
+
+      // Left outer never builds the left side, so a left stage must not be reused.
+      val leftOuter = Join(stage(modeFor(leftLo)), right, LeftOuter, Some(cond), JoinHint.NONE)
+      assert(LogicalQueryStageStrategy(leftOuter).isEmpty)
+    }
+  }
+
+  test("LogicalQueryStageStrategy binds range broadcast keys to the physical stage output, " +
+      "not the logical query stage output") {
+    // The mode's bound key is an ordinal against the exchange input, which puts
+    // `hi` before `lo` here (ordinal 1). The `LogicalQueryStage` wraps the original
+    // `right` fragment, whose output puts `lo` first (ordinal 0): the stage and the
+    // logical fragment it replaces can disagree on column order after AQE re-plans.
+    // Binding buildKeys against that logical order would fail to reproduce the mode
+    // and lose the range join, so the check binds against `bqs.output`, keeping the
+    // ordinals on the order the broadcast was actually keyed on.
+    val leftAttr = AttributeReference("a", IntegerType)()
+    val lo = AttributeReference("lo", IntegerType)()
+    val hi = AttributeReference("hi", IntegerType)()
+    val left = LocalRelation(leftAttr)
+    val right = LocalRelation(lo, hi)
+    val cond = LessThan(leftAttr, lo)
+
+    val physicalOutput = Seq(hi, lo)
+    val bound: Expression = BindReferences.bindReference(lo, physicalOutput)
+    val mode = RangeRelationBroadcastMode(Seq(bound), PointIndexKind)
+    val scan = LocalTableScanExec(physicalOutput, Nil, None)
+    val exchange = BroadcastExchangeExec(mode, scan)
+    val bqs = BroadcastQueryStageExec(0, exchange, exchange)
+    assert(bqs.output == physicalOutput)
+
+    val join = Join(left, LogicalQueryStage(right, bqs), Inner, Some(cond), JoinHint.NONE)
+    withSQLConf(SQLConf.BROADCAST_RANGE_JOIN_ENABLED.key -> "true") {
+      val planned = LogicalQueryStageStrategy(join).head.asInstanceOf[BroadcastRangeJoinExec]
+      assert(planned.rightKeys.head.semanticEquals(lo))
+    }
+  }
+
+  test("range broadcast satisfies its distribution after AQE changes nullability") {
+    // The exchange was built when lo was non-nullable. AQE rewrites the stage
+    // output to nullable. Reuse must still satisfy BroadcastDistribution: the
+    // strategy and EnsureRequirements have to agree on key identity.
+    val leftAttr = AttributeReference("a", IntegerType)()
+    val lo = AttributeReference("lo", IntegerType, nullable = false)()
+    val loNullable = lo.withNullability(true)
+    val left = LocalRelation(leftAttr)
+    val right = LocalRelation(loNullable)
+    val cond = LessThan(leftAttr, loNullable)
+    val built: Expression = BindReferences.bindReference(lo, Seq(lo))
+    val mode = RangeRelationBroadcastMode(Seq(built), PointIndexKind)
+    val scan = LocalTableScanExec(right.output, Nil, None)
+    val exchange = BroadcastExchangeExec(mode, scan)
+    val stage = BroadcastQueryStageExec(0, exchange, exchange)
+    val planned = withSQLConf(SQLConf.BROADCAST_RANGE_JOIN_ENABLED.key -> "true") {
+      LogicalQueryStageStrategy(
+        Join(left, LogicalQueryStage(right, stage), Inner, Some(cond), JoinHint.NONE))
+        .head.asInstanceOf[BroadcastRangeJoinExec]
+        .copy(right = stage)
+    }
+
+    assert(planned.buildSide == BuildRight)
+    assert(stage.outputPartitioning.satisfies(planned.requiredChildDistribution(1)))
+  }
+
+  test("ValidateSparkPlan accepts a range-join broadcast stage only on the build side") {
+    val leftAttr = AttributeReference("a", IntegerType)()
+    val lo = AttributeReference("lo", IntegerType)()
+    val left = LocalRelation(leftAttr)
+    val right = LocalRelation(lo)
+    val cond = LessThan(leftAttr, lo)
+    val bound: Expression = BindReferences.bindReference(lo, right.output)
+    val mode = RangeRelationBroadcastMode(Seq(bound), PointIndexKind)
+    val scan = LocalTableScanExec(right.output, Nil, None)
+    val exchange = BroadcastExchangeExec(mode, scan)
+    val stage = BroadcastQueryStageExec(0, exchange, exchange)
+    // planLater leaves a placeholder. Put the real broadcast stage on the build side,
+    // which is what AQE replanning produces.
+    val planned = withSQLConf(SQLConf.BROADCAST_RANGE_JOIN_ENABLED.key -> "true") {
+      LogicalQueryStageStrategy(
+        Join(left, LogicalQueryStage(right, stage), Inner, Some(cond), JoinHint.NONE))
+        .head.asInstanceOf[BroadcastRangeJoinExec]
+        .copy(right = stage)
+    }
+
+    ValidateSparkPlan(planned)
+
+    // The same stage on the probe side is not a legal broadcast join.
+    intercept[InvalidAQEPlanException[_]] {
+      ValidateSparkPlan(planned.copy(buildSide = BuildLeft))
+    }
   }
 
   test("SPARK-32717: AQEOptimizer should respect excludedRules configuration") {
@@ -5030,6 +5260,56 @@ class AdaptiveQueryExecSuite
     }
   }
 
+  test("SPARK-53618: AQEPropagateEmptyRelation keeps a false full outer join over a " +
+    "broadcast stage") {
+    // Exclude the regular rule so that the join is still there when AQE re-optimizes.
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+      SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> PropagateEmptyRelation.ruleName) {
+      Seq("t1" -> BuildLeft, "t2" -> BuildRight).foreach { case (broadcastSide, buildSide) =>
+        val df = sql(
+          s"""
+             |SELECT /*+ BROADCAST($broadcastSide) */ * FROM testData2 t1
+             |FULL OUTER JOIN testData3 t2 ON false
+           """.stripMargin)
+        val logicalJoin = df.queryExecution.optimizedPlan.collectFirst {
+          case join: Join => join
+        }.getOrElse(fail("expected the full outer join to survive the regular optimizer"))
+        assert(logicalJoin.joinType == FullOuter)
+        assert(logicalJoin.condition.contains(Literal.FalseLiteral))
+
+        checkAnswer(df,
+          testData2.collect().map(r => Row(r(0), r(1), null, null)).toSeq ++
+            testData3.collect().map(r => Row(null, null, r(0), r(1))))
+
+        val adaptivePlan = stripAQEPlan(df.queryExecution.executedPlan)
+        val joins = findTopLevelBroadcastNestedLoopJoin(adaptivePlan)
+        assert(joins.size == 1)
+        val join = joins.head.asInstanceOf[BroadcastNestedLoopJoinExec]
+        assert(join.buildSide == buildSide)
+        val broadcastStage = (if (buildSide == BuildLeft) join.left else join.right) match {
+          case stage: BroadcastQueryStageExec => stage
+          case other => fail(s"expected a broadcast query stage but got $other")
+        }
+
+        // A broadcast stage can't be executed without the join, on whichever side it is. The
+        // rule is called directly as AQE silently falls back to the previous plan when
+        // re-optimization produces an invalid one.
+        val stagedJoin = if (buildSide == BuildLeft) {
+          logicalJoin.copy(left = LogicalQueryStage(logicalJoin.left, broadcastStage))
+        } else {
+          logicalJoin.copy(right = LogicalQueryStage(logicalJoin.right, broadcastStage))
+        }
+        assert(AQEPropagateEmptyRelation(stagedJoin).fastEquals(stagedJoin))
+
+        // Without a broadcast stage the same join is still rewritten.
+        val rewritten = AQEPropagateEmptyRelation(logicalJoin)
+        assert(rewritten.isInstanceOf[Union], rewritten)
+        assert(rewritten.output == logicalJoin.output)
+      }
+    }
+  }
+
   test("SPARK-39915: Dataset.repartition(N) may not create N partitions") {
     withSQLConf(SQLConf.SHUFFLE_PARTITIONS.key -> "6") {
       // partitioning:  HashPartitioning
@@ -5256,6 +5536,56 @@ class AdaptiveQueryExecSuite
           case read: AQEShuffleReadExec if read.isCoalescedRead => read
         }
         assert(coalescedReads.nonEmpty == expectCoalesce)
+      }
+    }
+  }
+
+  test("coalesce shuffle partitions under a broadcast range join") {
+    // Same shape as the BNLJ coalesce test: a shuffled aggregate probes a tiny build side.
+    // The join multiplies rows, so the target size is the minimum partition size.
+    Seq(true, false).foreach { expectCoalesce =>
+      val minPartitionSize = if (expectCoalesce) "64MB" else "1B"
+      withSQLConf(
+        SQLConf.BROADCAST_RANGE_JOIN_ENABLED.key -> "true",
+        SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES.key -> "64MB",
+        SQLConf.COALESCE_PARTITIONS_MIN_PARTITION_SIZE.key -> minPartitionSize) {
+        val (_, adaptivePlan) = runAdaptiveAndVerifyResult(
+          "SELECT * FROM (SELECT value v, max(key) k FROM testData GROUP BY value) t " +
+            "JOIN (SELECT id AS a FROM range(1)) u ON t.k > u.a")
+        assert(collect(adaptivePlan) {
+          case j: BroadcastRangeJoinExec => j
+        }.size == 1, adaptivePlan)
+        val coalescedReads = collect(adaptivePlan) {
+          case read: AQEShuffleReadExec if read.isCoalescedRead => read
+        }
+        assert(coalescedReads.nonEmpty == expectCoalesce, adaptivePlan)
+      }
+    }
+  }
+
+  test("coalesce shuffle partitions under a broadcast range join over a union") {
+    // A range join does not need compatible child partitioning, so its streamed side's
+    // shuffle stages are still coalesced when the streamed side is a union of a shuffled
+    // aggregate and a branch that is not a query stage. Without the range join's case in
+    // childrenNeedCompatiblePartitioning, the whole subtree would fall to `case _ =>
+    // Seq.empty` and no shuffle would be coalesced.
+    Seq(true, false).foreach { expectCoalesce =>
+      val minPartitionSize = if (expectCoalesce) "64MB" else "1B"
+      withSQLConf(
+        SQLConf.BROADCAST_RANGE_JOIN_ENABLED.key -> "true",
+        SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES.key -> "64MB",
+        SQLConf.COALESCE_PARTITIONS_MIN_PARTITION_SIZE.key -> minPartitionSize) {
+        val (_, adaptivePlan) = runAdaptiveAndVerifyResult(
+          "SELECT * FROM ((SELECT value v, max(key) k FROM testData GROUP BY value) " +
+            "UNION ALL (SELECT 'x' v, id k FROM range(10))) t " +
+            "JOIN (SELECT id AS a FROM range(1)) u ON t.k > u.a")
+        assert(collect(adaptivePlan) {
+          case j: BroadcastRangeJoinExec => j
+        }.size == 1, adaptivePlan)
+        val coalescedReads = collect(adaptivePlan) {
+          case read: AQEShuffleReadExec if read.isCoalescedRead => read
+        }
+        assert(coalescedReads.nonEmpty == expectCoalesce, adaptivePlan)
       }
     }
   }

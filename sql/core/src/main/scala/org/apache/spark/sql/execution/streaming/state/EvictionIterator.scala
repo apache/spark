@@ -49,17 +49,21 @@ object EvictionIterator {
    *
    * Note `evictionTimestamp` is not necessarily the current watermark: a caller doing incremental
    * cleanup may pass an earlier timestamp, before which no further input can arrive.
+   *
+   * `readWindowEnd` is the value of the window end setting for the query, as in
+   * [[WatermarkSupport.windowEndOrdinal]].
    */
   def apply(
       store: StateStore,
       storeIterator: Iterator[UnsafeRowPair],
       keyExpressions: Seq[Attribute],
       allowMultipleEventTimeColumns: Boolean,
-      evictionTimestamp: Option[Long]): EvictionIterator = {
+      evictionTimestamp: Option[Long],
+      readWindowEnd: Boolean): EvictionIterator = {
 
     val evictionPredicate = WatermarkSupport.watermarkExpression(
       WatermarkSupport.findEventTimeColumn(keyExpressions, allowMultipleEventTimeColumns),
-      evictionTimestamp).map { expr =>
+      evictionTimestamp, readWindowEnd).map { expr =>
       Predicate.create(expr, keyExpressions)
     }
 
