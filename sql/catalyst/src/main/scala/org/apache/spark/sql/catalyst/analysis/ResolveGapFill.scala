@@ -102,9 +102,7 @@ object ResolveGapFill extends Rule[LogicalPlan] {
     // The window function reads the values of the FFILL, BFILL and LINEAR columns around each
     // row, in one pass over each series ordered by the time.
     val neighborColumns = valueColumns.zip(methods).filter {
-      case (_, GapFillMethod.ForwardFill | GapFillMethod.BackwardFill | GapFillMethod.Linear) =>
-        true
-      case _ => false
+      case (_, method) => GapFillNeighbors.hasValueFields(method)
     }
     val order = Seq(SortOrder(timeColumn, Ascending))
     val function = GapFillNeighbors(

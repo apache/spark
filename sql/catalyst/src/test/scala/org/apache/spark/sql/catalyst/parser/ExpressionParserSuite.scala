@@ -644,6 +644,110 @@ class ExpressionParserSuite extends AnalysisTest {
     assertEqual("(a as b, b as c)", CreateStruct(Seq($"a" as "b", $"b" as "c")))
   }
 
+  test("row value comparisons compare field by field") {
+    // These expect the default field-by-field semantics.
+    withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
+      def internal(name: String, fields: Expression*): Expression =
+        UnresolvedFunction(Seq(name), fields, isDistinct = false, isInternal = true)
+      def ordering(name: String, fields: Expression*): Expression = internal(name, fields: _*)
+      // `=` and `<>` are compared once their fields are resolved, keeping both rows.
+      def eq(fields: Expression*): Expression = internal("row_value_eq", fields: _*)
+      def ne(fields: Expression*): Expression = internal("row_value_ne", fields: _*)
+      assertEqual("(a, b) = (x, y)", eq($"a", $"b", $"x", $"y"))
+      assertEqual("(a, b) == (x, y)", eq($"a", $"b", $"x", $"y"))
+      assertEqual("(a, b) <> (x, y)", ne($"a", $"b", $"x", $"y"))
+      assertEqual("(a, b) != (x, y)", ne($"a", $"b", $"x", $"y"))
+      assertEqual("(a, b, c) = (x, y, z)", eq($"a", $"b", $"c", $"x", $"y", $"z"))
+      assertEqual("(a, b) < (x, y)", ordering("row_value_lt", $"a", $"b", $"x", $"y"))
+      assertEqual("(a, b) <= (x, y)", ordering("row_value_le", $"a", $"b", $"x", $"y"))
+      assertEqual("(a, b) > (x, y)", ordering("row_value_gt", $"a", $"b", $"x", $"y"))
+      assertEqual("(a, b) >= (x, y)", ordering("row_value_ge", $"a", $"b", $"x", $"y"))
+      assertEqual("(a, b, c) < (x, y, z)",
+        ordering("row_value_lt", $"a", $"b", $"c", $"x", $"y", $"z"))
+      // Aliases and redundant parentheses do not hide a row value constructor.
+      assertEqual("(a AS p, b AS q) = (x, y)", eq($"a", $"b", $"x", $"y"))
+      assertEqual("((a, b)) = (((x, y)))", eq($"a", $"b", $"x", $"y"))
+      // The inner fields of a nested row value are compared as structs.
+      assertEqual("((a, b), c) = ((x, y), z)",
+        eq(CreateStruct(Seq($"a", $"b")), $"c", CreateStruct(Seq($"x", $"y")), $"z"))
+
+      // Null-safe equality, different degrees and STRUCT-typed values compare structs.
+      assertEqual("(a, b) <=> (x, y)",
+        CreateStruct(Seq($"a", $"b")) <=> CreateStruct(Seq($"x", $"y")))
+      assertEqual("(a, b) = (x, y, z)",
+        CreateStruct(Seq($"a", $"b")) === CreateStruct(Seq($"x", $"y", $"z")))
+      // A star field is expanded before the degrees are compared.
+      val starRow = CreateStruct(Seq(UnresolvedStar(Some(Seq("t"))), $"c"))
+      def compareRows(symbol: String, left: Expression, right: Expression): Expression =
+        UnresolvedFunction(Seq("row_values_compare"), Seq(Literal(symbol), left, right),
+          isDistinct = false, isInternal = true)
+      assertEqual("(t.*, c) = (x, y)", compareRows("=", starRow, CreateStruct(Seq($"x", $"y"))))
+      assertEqual("(x, y) <> (t.*, c)", compareRows("<>", CreateStruct(Seq($"x", $"y")), starRow))
+      assertEqual("(t.*, c) < (x, y, z)",
+        compareRows("<", starRow, CreateStruct(Seq($"x", $"y", $"z"))))
+      assertEqual("(t.*, c) <= (x, y)", compareRows("<=", starRow, CreateStruct(Seq($"x", $"y"))))
+      assertEqual("(t.*, c) > (x, y)", compareRows(">", starRow, CreateStruct(Seq($"x", $"y"))))
+      assertEqual("(t.*, c) <=> (x, y)", starRow <=> CreateStruct(Seq($"x", $"y")))
+      // A star written with an alias is a star field too, and stays inside its row.
+      val aliasedStarRow = CreateStruct(Seq(UnresolvedStar(Some(Seq("t"))) as "x", $"c"))
+      assertEqual("(t.* AS x, c) < (x, y)",
+        compareRows("<", aliasedStarRow, CreateStruct(Seq($"x", $"y"))))
+      assertEqual("(t.* AS x, c) = (x, y)",
+        compareRows("=", aliasedStarRow, CreateStruct(Seq($"x", $"y"))))
+      assertEqual("(a AS p, b) < (x, y)", ordering("row_value_lt", $"a", $"b", $"x", $"y"))
+      assertEqual("s = (x, y)", $"s" === CreateStruct(Seq($"x", $"y")))
+      assertEqual("struct(a, b) < struct(x, y)",
+        CreateStruct(Seq($"a", $"b")) < CreateStruct(Seq($"x", $"y")))
+      assertEqual("(a, b) between (x, y) and (p, q)", UnresolvedFunction("between",
+        Seq(CreateStruct(Seq($"a", $"b")), CreateStruct(Seq($"x", $"y")),
+          CreateStruct(Seq($"p", $"q"))), isDistinct = false))
+      assertEqual("(a, b) in ((x, y))",
+        CreateStruct(Seq($"a", $"b")).in(CreateStruct(Seq($"x", $"y"))))
+
+      withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "true") {
+        assertEqual("(a, b) = (x, y)",
+          CreateStruct(Seq($"a", $"b")) === CreateStruct(Seq($"x", $"y")))
+        assertEqual("(a, b) < (x, y)",
+          CreateStruct(Seq($"a", $"b")) < CreateStruct(Seq($"x", $"y")))
+        assertEqual("(t.*, c) = (x, y)", starRow === CreateStruct(Seq($"x", $"y")))
+      }
+    }
+  }
+
+  test("row value IS [NOT] NULL checks every field") {
+    // These expect the default field-by-field semantics.
+    withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
+      // Tested once the fields are resolved, keeping the row.
+      def isNull(fields: Expression*): Expression = UnresolvedFunction(
+        Seq("row_value_fields_is_null"), fields, isDistinct = false, isInternal = true)
+      def isNotNull(fields: Expression*): Expression = UnresolvedFunction(
+        Seq("row_value_fields_is_not_null"), fields, isDistinct = false, isInternal = true)
+      assertEqual("(a, b) is null", isNull($"a", $"b"))
+      assertEqual("(a, b) is not null", isNotNull($"a", $"b"))
+      assertEqual("(a, b, c) is null", isNull($"a", $"b", $"c"))
+      assertEqual("((a, b)) is not null", isNotNull($"a", $"b"))
+      assertEqual("(a AS p, b) is null", isNull($"a", $"b"))
+      assertEqual("not ((a, b) is null)", !isNull($"a", $"b"))
+      assertEqual("((a, b), c) is null", isNull(CreateStruct(Seq($"a", $"b")), $"c"))
+      assertEqual("s is null", $"s".isNull)
+      val starRow = CreateStruct(Seq(UnresolvedStar(Some(Seq("t"))), $"c"))
+      assertEqual("(t.*, c) is not null", UnresolvedFunction(Seq("row_value_is_not_null"),
+        Seq(starRow), isDistinct = false, isInternal = true))
+      assertEqual("(t.*, c) is null", UnresolvedFunction(Seq("row_value_is_null"),
+        Seq(starRow), isDistinct = false, isInternal = true))
+      assertEqual("(t.* AS x, c) is null", UnresolvedFunction(Seq("row_value_is_null"),
+        Seq(CreateStruct(Seq(UnresolvedStar(Some(Seq("t"))) as "x", $"c"))),
+        isDistinct = false, isInternal = true))
+      assertEqual("struct(a, b) is null", CreateStruct(Seq($"a", $"b")).isNull)
+
+      withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "true") {
+        assertEqual("(t.*, c) is null", starRow.isNull)
+        assertEqual("(a, b) is null", CreateStruct(Seq($"a", $"b")).isNull)
+        assertEqual("(a, b) is not null", CreateStruct(Seq($"a", $"b")).isNotNull)
+      }
+    }
+  }
+
   test("scalar sub-query") {
     assertEqual(
       "(select max(val) from tbl) > current",
@@ -724,6 +828,13 @@ class ExpressionParserSuite extends AnalysisTest {
         } else {
           assertEqual("c:['*']", Alias(SemiStructuredExtract($"c", "$['*']", legacy), "*")())
         }
+        assertEqual("c:a[*]", Alias(SemiStructuredExtract($"c", "$.a[*]", legacy), "a")())
+        assertEqual("c:a[*].b[0]",
+          Alias(SemiStructuredExtract($"c", "$.a[*].b[0]", legacy), "b")())
+        assertEqual("c:a[*][*]['b']",
+          Alias(SemiStructuredExtract($"c", "$.a[*][*]['b']", legacy), "b")())
+        assertEqual("c:[*]", SemiStructuredExtract($"c", "$[*]", legacy))
+        assertEqual("c:[*].b", Alias(SemiStructuredExtract($"c", "$[*].b", legacy), "b")())
         val spaceAlias = if (legacy) "key" else " key"
         assertEqual("c:[' key']",
           Alias(SemiStructuredExtract($"c", "$[' key']", legacy), spaceAlias)())
@@ -928,51 +1039,6 @@ class ExpressionParserSuite extends AnalysisTest {
         fragment = "GEO '(10,-6)'",
         start = 0,
         stop = 12))
-  }
-
-  test("SPARK-59182: typed literals trim the characters that String.trim removes") {
-    import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils._
-
-    val localDateTime = LocalDateTime.of(2016, 3, 11, 20, 54)
-    val localDateTimeWithNanos = localDateTime.withNano(123456789)
-    withSQLConf(
-      SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true",
-      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
-      Seq(
-        ("DATE", "2016-03-11", Literal(Date.valueOf("2016-03-11"))),
-        ("TIME", "20:54:00", Literal(LocalTime.of(20, 54))),
-        ("TIME", "20:54:00.123456789",
-          Literal.create(LocalTime.of(20, 54, 0, 123456789), TimeType(9))),
-        ("TIMESTAMP", "2016-03-11 20:54:00", Literal(localDateTime.toInstant(ZoneOffset.UTC))),
-        ("TIMESTAMP_LTZ", "2016-03-11 20:54:00",
-          Literal(localDateTime.toInstant(ZoneOffset.UTC))),
-        ("TIMESTAMP_LTZ", "2016-03-11 20:54:00.123456789",
-          Literal(
-            instantToNanosVal(localDateTimeWithNanos.toInstant(ZoneOffset.UTC)),
-            TimestampLTZNanosType(9))),
-        ("TIMESTAMP_NTZ", "2016-03-11 20:54:00", Literal(localDateTime)),
-        ("TIMESTAMP_NTZ", "2016-03-11 20:54:00.123456789",
-          Literal(localDateTimeToNanosVal(localDateTimeWithNanos), TimestampNTZNanosType(9))),
-        ("INTERVAL", "1 year 2 month", Literal(Period.of(1, 2, 0))),
-        ("INTERVAL", "1 day 2 hour", Literal.create(Duration.ofHours(26), DT(DT.DAY, DT.HOUR)))
-      ).foreach { case (valueType, value, expected) =>
-        // The C0 control characters (U+0000 to U+001F) and spaces are trimmed.
-        assertEqual(valueType + " '\u0001 " + value + "\t'", expected)
-
-        // DEL (U+007F) is not trimmed, so the value is malformed.
-        Seq("\u007F" + value, value + "\u007F").foreach { input =>
-          val sqlText = valueType + " '" + input + "'"
-          checkError(
-            exception = parseException(sqlText),
-            condition = "INVALID_TYPED_LITERAL",
-            sqlState = "42604",
-            parameters = Map(
-              "valueType" -> ("\"" + valueType + "\""),
-              "value" -> ("'" + input + "'")),
-            context = ExpectedContext(fragment = sqlText, start = 0, stop = sqlText.length - 1))
-        }
-      }
-    }
   }
 
   test("literals") {

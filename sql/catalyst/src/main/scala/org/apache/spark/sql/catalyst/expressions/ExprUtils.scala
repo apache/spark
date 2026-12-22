@@ -33,7 +33,8 @@ import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, CharVarcharUtils}
 import org.apache.spark.sql.errors.{DataTypeErrors, QueryCompilationErrors, QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.types.{AbstractMapType, StringTypeWithCollation}
-import org.apache.spark.sql.types.{DataType, FileType, MapType, SqlObjectType, StringType, StructType, VariantType}
+import org.apache.spark.sql.types.{DataType, FileType, MapType, SqlObjectType, StringType,
+  StructType, UuidType, VariantType}
 import org.apache.spark.unsafe.types.UTF8String
 
 object ExprUtils extends EvalHelper with QueryErrorsBase {
@@ -46,8 +47,8 @@ object ExprUtils extends EvalHelper with QueryErrorsBase {
             s.toString,
             DataType.fromDDL,
             DataType.fromJson)
-          // The DDL parser rejects FILE when the type is disabled, but `fromJson` does not, as
-          // it also restores persisted schemas. Reject FILE in a JSON schema argument here.
+          // The DDL parser rejects FILE and UUID when the type is disabled, but `fromJson` does
+          // not, as it also restores persisted schemas. Reject them in a JSON schema argument here.
           if (!SQLConf.get.isFileTypeEnabled &&
             dataType.existsRecursively(_.isInstanceOf[FileType])) {
             throw QueryCompilationErrors.unsupportedFileTypeError()
@@ -56,6 +57,10 @@ object ExprUtils extends EvalHelper with QueryErrorsBase {
           if (!SQLConf.get.objectTypeEnabled &&
             dataType.existsRecursively(_.isInstanceOf[SqlObjectType])) {
             throw DataTypeErrors.objectTypeNotEnabledError()
+          }
+          if (!SQLConf.get.isUuidTypeEnabled &&
+            dataType.existsRecursively(_.isInstanceOf[UuidType])) {
+            throw QueryCompilationErrors.unsupportedUuidTypeError()
           }
           CharVarcharUtils.failIfHasCharVarchar(dataType)
         case _ => throw QueryCompilationErrors.unexpectedSchemaTypeError(exp)
