@@ -34,7 +34,7 @@ import org.apache.spark.sql.catalyst.statsEstimation.StatsTestPlan
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.util.InternalRowComparableWrapper
 import org.apache.spark.sql.connector.catalog.functions._
-import org.apache.spark.sql.execution.{BinaryExecNode, DummySparkPlan, LeafExecNode, SafeForKWayMerge, SortExec, UnaryExecNode}
+import org.apache.spark.sql.execution.{BinaryExecNode, CoGroupExec, DummySparkPlan, LeafExecNode, SafeForKWayMerge, SortExec, UnaryExecNode}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, GroupPartitionsExec}
@@ -43,8 +43,8 @@ import org.apache.spark.sql.execution.python.FlatMapCoGroupsInPandasExec
 import org.apache.spark.sql.execution.window.WindowExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{ArrayType, DataType, DateType, DayTimeIntervalType, Decimal, DecimalType, IntegerType, LongType, StringType, StructField, StructType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, YearMonthIntervalType}
-import org.apache.spark.unsafe.types.TimestampNanosVal
+import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, DataType, DateType, DayTimeIntervalType, Decimal, DecimalType, IntegerType, LongType, NullType, ObjectType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, UserDefinedType, YearMonthIntervalType}
+import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String}
 
 class EnsureRequirementsSuite extends SharedSparkSession {
   private val exprA = AttributeReference("a", IntegerType)()
@@ -1936,7 +1936,508 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-60027: a cogroup shuffled from a key Spark cannot place fails while planning") {
+  test("SPARK-61812: a cogroup places a decimal key of more precision, keyed on either side") {
+    // A key of more precision than the layout's `DECIMAL(10,2)` column, also as a user-defined type
+    // over it, is placed by the digits the keyed side's are (`TransformExpression.storedKey`),
+    // whichever side of the cogroup is keyed. The function reads its argument from the row, since
+    // a magic `invoke` cannot take a user-defined type (see SPARK-60027's test for that).
+    class DecimalUDT extends UserDefinedType[Decimal] {
+      override def sqlType: DataType = DecimalType(12, 2)
+      override def serialize(obj: Decimal): Any = obj
+      override def deserialize(datum: Any): Decimal = datum.asInstanceOf[Decimal]
+      override def userClass: Class[Decimal] = classOf[Decimal]
+    }
+    val decimalBucket = DecimalBucketFunction(DecimalType(10, 2))
+    val pythonUdf = PythonUDF("pyUDF", null,
+      StructType(Seq(StructField("value", IntegerType))),
+      Seq.empty,
+      PythonEvalType.SQL_COGROUPED_MAP_PANDAS_UDF,
+      true)
+    for (keyType <- Seq(DecimalType(12, 2), new DecimalUDT); keyedLeft <- Seq(true, false)) {
+      val side = if (keyedLeft) "left" else "right"
+      val name = s"a ${keyType.simpleString} key, keyed on the $side"
+      val column = AttributeReference("column", DecimalType(10, 2))()
+      val key = AttributeReference("key", keyType)()
+      val keyedPlan = DummySparkPlan(outputPartitioning = KeyedPartitioning(
+        Seq(TransformExpression(decimalBucket, Seq(column), Some(4))),
+        (0 until 4).map(InternalRow(_))))
+      val plainPlan = DummySparkPlan(outputPartitioning = UnknownPartitioning(0))
+      val output = AttributeReference("value", IntegerType)() :: Nil
+      val cogroup = if (keyedLeft) {
+        FlatMapCoGroupsInPandasExec(Seq(column), Seq(key), pythonUdf, output, keyedPlan, plainPlan)
+      } else {
+        FlatMapCoGroupsInPandasExec(Seq(key), Seq(column), pythonUdf, output, plainPlan, keyedPlan)
+      }
+      withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+        val keyed = EnsureRequirements.apply(cogroup).collect {
+          case s: ShuffleExchangeExec => s.outputPartitioning
+        }.collect { case k: KeyedPartitioning => k }
+        assert(keyed.size == 1, s"$name: the other side is shuffled onto the bucket layout")
+        val placed = BindReferences.bindReference(keyed.head.expressions.head, Seq(key))
+        Seq("123.45", "0.07", "-9.99").foreach { v =>
+          val stored = TransformExpression(decimalBucket,
+            Seq(Literal(Decimal(BigDecimal(v), 10, 2), DecimalType(10, 2))), Some(4))
+          assert(placed.eval(InternalRow(Decimal(BigDecimal(v), 12, 2))) ==
+            stored.eval(InternalRow.empty), s"$name: $v")
+        }
+      }
+    }
+  }
+
+  test("SPARK-61812: a join shuffles both sides, not onto a layout declaring a narrower decimal") {
+    // A function declaring a narrower decimal than its column would get values the write path's
+    // cast turns into `NULL` or a failure, so Spark does not evaluate it: both sides shuffle, with
+    // the layout on either side. One declaring the column's own or a wider decimal keeps the
+    // layout. Two sides on the same layout evaluate nothing, so they keep it whatever it declares.
+    val l = AttributeReference("l", DecimalType(12, 2))()
+    val r = AttributeReference("r", DecimalType(12, 2))()
+    def keyed(declared: DecimalType, key: Attribute): SparkPlan =
+      new DummySparkPlanWithBatchScanChild(outputPartitioning = KeyedPartitioning(
+        Seq(TransformExpression(DecimalBucketFunction(declared), Seq(key), Some(4))),
+        (0 until 4).map(InternalRow(_))))
+    def shuffles(left: SparkPlan, right: SparkPlan): Seq[Partitioning] =
+      EnsureRequirements.apply(SortMergeJoinExec(l :: Nil, r :: Nil, Inner, None, left, right))
+        .collect { case s: ShuffleExchangeExec => s.outputPartitioning }
+    withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+      val declarations =
+        Seq(DecimalType(10, 2) -> false, DecimalType(12, 2) -> true, DecimalType(20, 2) -> true)
+      for ((declared, keepsLayout) <- declarations; keyedLeft <- Seq(true, false)) {
+        val name = s"$declared, keyed on the ${if (keyedLeft) "left" else "right"}"
+        val other = DummySparkPlan(outputPartitioning = SinglePartition)
+        val planned = if (keyedLeft) {
+          shuffles(keyed(declared, l), other)
+        } else {
+          shuffles(other, keyed(declared, r))
+        }
+        if (keepsLayout) {
+          assert(planned.size == 1 && planned.head.isInstanceOf[KeyedPartitioning],
+            s"$name: $planned")
+        } else {
+          assert(planned.size == 2 && planned.forall(_.isInstanceOf[HashPartitioning]),
+            s"$name: $planned")
+        }
+      }
+      val sameLayout = shuffles(keyed(DecimalType(10, 2), l), keyed(DecimalType(10, 2), r))
+      assert(sameLayout.isEmpty, s"two sides on one layout: $sameLayout")
+    }
+  }
+
+  test("SPARK-61812: a cogroup checks its keys against a layout Spark cannot evaluate too") {
+    // Spark does not shuffle a cogroup side onto a layout it cannot evaluate, e.g. one whose
+    // function declares a narrower decimal than its column, or a decimal of another scale. The
+    // sides take the hash shuffle, where a key stored as the column is pairs. A key stored
+    // otherwise, e.g. a `DECIMAL(20,2)` or a `BIGINT` against a `DECIMAL(12,2)` column, would
+    // pair its groups wrongly there, as onto the layout, so it fails while planning, with the
+    // layout on either side. With `spark.sql.sources.v2.bucketing.shuffle.enabled` off no layout
+    // is in the decision, and such a cogroup is SPARK-60782's.
+    val pythonUdf = PythonUDF("pyUDF", null,
+      StructType(Seq(StructField("value", IntegerType))),
+      Seq.empty,
+      PythonEvalType.SQL_COGROUPED_MAP_PANDAS_UDF,
+      true)
+    // A typed cogroup's keys can be of other types too, e.g. over Spark Connect (SPARK-60782).
+    def typedCoGroup(leftKey: Attribute, rightKey: Attribute, left: SparkPlan,
+        right: SparkPlan): SparkPlan = CoGroupExec(
+      (_: Any, _: Iterator[Any], _: Iterator[Any]) => Iterator.empty, Literal(0), Literal(0),
+      Literal(0), Seq(leftKey), Seq(rightKey), left.output, right.output, Nil, Nil,
+      AttributeReference("obj", ObjectType(classOf[Object]))(), left, right)
+    def plan(declared: DecimalType, keyType: DataType, keyedLeft: Boolean,
+        typed: Boolean = false): SparkPlan = {
+      val column = AttributeReference("column", DecimalType(12, 2))()
+      val key = AttributeReference("key", keyType)()
+      val keyed = DummySparkPlan(outputPartitioning = KeyedPartitioning(
+        Seq(TransformExpression(DecimalBucketFunction(declared), Seq(column), Some(4))),
+        (0 until 4).map(InternalRow(_))))
+      val plain = DummySparkPlan(outputPartitioning = UnknownPartitioning(0))
+      val output = AttributeReference("value", IntegerType)() :: Nil
+      EnsureRequirements.apply((typed, keyedLeft) match {
+        case (true, true) => typedCoGroup(column, key, keyed, plain)
+        case (true, false) => typedCoGroup(key, column, plain, keyed)
+        case (false, true) =>
+          FlatMapCoGroupsInPandasExec(Seq(column), Seq(key), pythonUdf, output, keyed, plain)
+        case (false, false) =>
+          FlatMapCoGroupsInPandasExec(Seq(key), Seq(column), pythonUdf, output, plain, keyed)
+      })
+    }
+    for (declared <- Seq(DecimalType(10, 2), DecimalType(12, 3)); keyedLeft <- Seq(true, false)) {
+      val side = s"declaring $declared, keyed on the ${if (keyedLeft) "left" else "right"}"
+      withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+        Seq(DecimalType(12, 2), DecimalType(15, 2)).foreach { keyType =>
+          val shuffles = plan(declared, keyType, keyedLeft).collect {
+            case s: ShuffleExchangeExec => s.outputPartitioning
+          }
+          assert(shuffles.size == 2 && shuffles.forall(_.isInstanceOf[HashPartitioning]),
+            s"a $keyType key, $side: $shuffles")
+        }
+        for (keyType <- Seq(DecimalType(20, 2), LongType); typed <- Seq(false, true)) {
+          val e = intercept[SparkException](plan(declared, keyType, keyedLeft, typed))
+          assert(e.getCondition == "STORAGE_PARTITION_JOIN_KEY_TYPE_MISMATCH",
+            s"a $keyType key, $side${if (typed) ", typed" else ""}: $e")
+        }
+      }
+    }
+  }
+
+  test("SPARK-61812: a key of one user-defined type class with the column's is placed") {
+    // Two instances of one user-defined type are equal whatever their `sqlType`. A key of one over
+    // a `DECIMAL(12,2)`, onto a column of one over a `DECIMAL(10,2)`, is of another stored type, so
+    // the transform rebuilt over it is marked, and takes it by its digits, as for a plain
+    // `DECIMAL(12,2)` key, for a cogroup and a join alike. Such keys stored otherwise, e.g. over a
+    // `DECIMAL(20,2)`, compare as equal types in the key check, as in a join's condition, and are
+    // left to SPARK-60782.
+    class DecimalUDT(underlying: DecimalType) extends UserDefinedType[Decimal] {
+      override def sqlType: DataType = underlying
+      override def serialize(obj: Decimal): Any = obj
+      override def deserialize(datum: Any): Decimal = datum.asInstanceOf[Decimal]
+      override def userClass: Class[Decimal] = classOf[Decimal]
+    }
+    val pythonUdf = PythonUDF("pyUDF", null,
+      StructType(Seq(StructField("value", IntegerType))),
+      Seq.empty,
+      PythonEvalType.SQL_COGROUPED_MAP_PANDAS_UDF,
+      true)
+    val column = AttributeReference("column", new DecimalUDT(DecimalType(10, 2)))()
+    val key = AttributeReference("key", new DecimalUDT(DecimalType(12, 2)))()
+    val keyed = DummySparkPlan(outputPartitioning = KeyedPartitioning(
+      Seq(TransformExpression(DecimalBucketFunction(DecimalType(10, 2)), Seq(column), Some(4))),
+      (0 until 4).map(InternalRow(_))))
+    val plain = DummySparkPlan(outputPartitioning = UnknownPartitioning(0))
+    val output = AttributeReference("value", IntegerType)() :: Nil
+    withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+      Seq(
+        "a cogroup" -> EnsureRequirements.apply(
+          FlatMapCoGroupsInPandasExec(Seq(column), Seq(key), pythonUdf, output, keyed, plain)),
+        "a join" -> EnsureRequirements.apply(
+          SortMergeJoinExec(Seq(column), Seq(key), Inner, None, keyed, plain))
+      ).foreach { case (name, planned) =>
+        val keyedShuffles = planned.collect { case s: ShuffleExchangeExec => s.outputPartitioning }
+          .collect { case k: KeyedPartitioning => k }
+        assert(keyedShuffles.size == 1, s"$name: $planned")
+        val placed = keyedShuffles.head.expressions.head.asInstanceOf[TransformExpression]
+        assert(placed.storedKey, s"$name: $placed")
+      }
+      // A join or a cogroup stacked on a join whose shuffled side was marked: the marked
+      // transform is the template, and a key stored as its column is stays marked.
+      val k = AttributeReference("k", new DecimalUDT(DecimalType(12, 2)))()
+      val m = AttributeReference("m", new DecimalUDT(DecimalType(12, 2)))()
+      val inner = SortMergeJoinExec(Seq(column), Seq(k), Inner, None, keyed, plain)
+      Seq(
+        SortMergeJoinExec(Seq(k), Seq(m), Inner, None, inner, plain),
+        FlatMapCoGroupsInPandasExec(Seq(k), Seq(m), pythonUdf, output, inner, plain)
+      ).foreach { stacked =>
+        val placed = EnsureRequirements.apply(stacked).collect {
+          case s: ShuffleExchangeExec => s.outputPartitioning
+        }.collect {
+          case p: KeyedPartitioning => p.expressions.head.asInstanceOf[TransformExpression]
+        }
+        assert(placed.size == 2 && placed.forall(_.storedKey), stacked)
+      }
+      // A join's keys compare as equal types, so the key check takes one over a `DECIMAL(20,2)`.
+      val wider = AttributeReference("wider", new DecimalUDT(DecimalType(20, 2)))()
+      EnsureRequirements.apply(
+        SortMergeJoinExec(Seq(column), Seq(wider), Inner, None, keyed, plain))
+    }
+  }
+
+  test("SPARK-61812: a cogroup takes a key stored as a sibling layout's column by its bytes") {
+    // A `BINARY` key against a string column, a nanosecond timestamp with a time zone against one
+    // without, or a `VOID` key, all null, against a column whose null is its null bit alone, is
+    // stored, hashed and ordered alike in a key row, so the hash shuffle pairs its groups, and the
+    // key check against a sibling layout takes it: where the layout is outranked by a hash layout,
+    // where Spark cannot evaluate it, and where it would be picked, which places no such key, since
+    // the function is handed no value whose physical type differs from the declared one's other
+    // than by a decimal's precision. A string of a collation without binary equality is stored
+    // otherwise, and so is a `VOID` against a `DECIMAL(20,2)`, whose null keeps a payload, so
+    // their key rows are other bytes, which `CoGroupedIterator` asserts never order as equal: they
+    // fail while planning.
+    val pythonUdf = PythonUDF("pyUDF", null,
+      StructType(Seq(StructField("value", IntegerType))),
+      Seq.empty,
+      PythonEvalType.SQL_COGROUPED_MAP_PANDAS_UDF,
+      true)
+    def bucket(declared: DataType): ScalarFunction[Int] = new ScalarFunction[Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, declared)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "bucket"
+      override def canonicalName(): String = "bucket"
+      override def produceResult(input: InternalRow): Int = 0
+    }
+    def plan(columnType: DataType, keyType: DataType, declared: DataType,
+        outranked: Boolean): SparkPlan = {
+      val column = AttributeReference("column", columnType)()
+      val key = AttributeReference("key", keyType)()
+      val keyed = DummySparkPlan(outputPartitioning = KeyedPartitioning(
+        Seq(TransformExpression(bucket(declared), Seq(column), Some(16))),
+        (0 until 16).map(InternalRow(_))))
+      val other = DummySparkPlan(outputPartitioning =
+        if (outranked) HashPartitioning(Seq(key), 200) else UnknownPartitioning(0))
+      EnsureRequirements.apply(FlatMapCoGroupsInPandasExec(Seq(column), Seq(key), pythonUdf,
+        AttributeReference("value", IntegerType)() :: Nil, keyed, other))
+    }
+    withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+      Seq[(DataType, DataType)](
+        (StringType, BinaryType),
+        (TimestampNTZNanosType(9), TimestampLTZNanosType(9)),
+        (IntegerType, NullType),
+        (StringType, NullType)
+      ).foreach { case (columnType, keyType) =>
+        // (the layout, the type its function declares, whether a hash layout outranks it)
+        Seq(
+          ("outranked", columnType, true),
+          ("unevaluable", BooleanType, false),
+          ("unevaluable and outranked", BooleanType, true),
+          ("picked", columnType, false)
+        ).foreach { case (layout, declared, outranked) =>
+          val name = s"a $keyType key against a $columnType column, $layout"
+          val shuffles = plan(columnType, keyType, declared, outranked).collect {
+            case s: ShuffleExchangeExec => s.outputPartitioning
+          }
+          assert(shuffles.nonEmpty && shuffles.forall(_.isInstanceOf[HashPartitioning]),
+            s"$name: $shuffles")
+        }
+      }
+      Seq(
+        StringType -> StringType("UTF8_LCASE"),
+        DecimalType(20, 2) -> NullType
+      ).foreach { case (columnType, keyType) =>
+        val e = intercept[SparkException](
+          plan(columnType, keyType, columnType, outranked = true))
+        assert(e.getCondition == "STORAGE_PARTITION_JOIN_KEY_TYPE_MISMATCH", s"$keyType: $e")
+      }
+    }
+  }
+
+  test("SPARK-61812: a cogroup key of a user-defined type over the column's type is not placed") {
+    // A key of a user-defined type over an `INT` against an `INT` column is stored as the column
+    // is, so the transform rebuilt over it is not marked. A magic `invoke(int, int)` cannot take
+    // the type's `Object`, so the layout is not picked for it, and both sides take the hash
+    // shuffle, where the key pairs, rather than failing while planning onto the layout.
+    class IntUDT extends UserDefinedType[Integer] {
+      override def sqlType: DataType = IntegerType
+      override def serialize(obj: Integer): Any = obj
+      override def deserialize(datum: Any): Integer = datum.asInstanceOf[Integer]
+      override def userClass: Class[Integer] = classOf[Integer]
+    }
+    val pythonUdf = PythonUDF("pyUDF", null,
+      StructType(Seq(StructField("value", IntegerType))),
+      Seq.empty,
+      PythonEvalType.SQL_COGROUPED_MAP_PANDAS_UDF,
+      true)
+    val column = AttributeReference("column", IntegerType)()
+    val key = AttributeReference("key", new IntUDT)()
+    val keyed = DummySparkPlan(outputPartitioning = KeyedPartitioning(
+      Seq(TransformExpression(IntBucketFunction, Seq(column), Some(4))),
+      (0 until 4).map(InternalRow(_))))
+    val plain = DummySparkPlan(outputPartitioning = UnknownPartitioning(0))
+    withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+      val shuffles = EnsureRequirements.apply(FlatMapCoGroupsInPandasExec(Seq(column), Seq(key),
+        pythonUdf, AttributeReference("value", IntegerType)() :: Nil, keyed, plain)).collect {
+        case s: ShuffleExchangeExec => s.outputPartitioning
+      }
+      assert(shuffles.size == 2 && shuffles.forall(_.isInstanceOf[HashPartitioning]), shuffles)
+    }
+  }
+
+  test("SPARK-61812: a cogroup checks its keys against an identity layout too") {
+    // A child shuffled onto an identity layout is placed by looking its key up among the layout's
+    // partition keys, compared at the key's own type, so a key stored otherwise than the column,
+    // e.g. a `BIGINT` against `DECIMAL(12,2)` partition keys, would fail a task, or a
+    // `DECIMAL(20,2)` pair its groups wrongly. Such a key fails while planning, naming the
+    // transform `identity`, as at a transform position. A key stored as the column is, e.g. a
+    // `DECIMAL(15,2)`, is shuffled onto the layout. One stored as the column is only by its
+    // bytes, a `BINARY` against a string or a `VOID`, is not read as the column's values, so the
+    // layout is not picked for it, and both sides take the hash shuffle, where it pairs.
+    val pythonUdf = PythonUDF("pyUDF", null,
+      StructType(Seq(StructField("value", IntegerType))),
+      Seq.empty,
+      PythonEvalType.SQL_COGROUPED_MAP_PANDAS_UDF,
+      true)
+    val column = AttributeReference("column", DecimalType(12, 2))()
+    val keyed = DummySparkPlan(outputPartitioning = KeyedPartitioning(Seq(column),
+      (1 to 4).map(i => InternalRow(Decimal(BigDecimal(i), 12, 2)))))
+    def plan(keyType: DataType): SparkPlan = {
+      val key = AttributeReference("key", keyType)()
+      EnsureRequirements.apply(FlatMapCoGroupsInPandasExec(Seq(column), Seq(key), pythonUdf,
+        AttributeReference("value", IntegerType)() :: Nil, keyed,
+        DummySparkPlan(outputPartitioning = UnknownPartitioning(0))))
+    }
+    withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+      Seq(LongType -> "\"BIGINT\"", DecimalType(20, 2) -> "\"DECIMAL(20,2)\"").foreach {
+        case (keyType, typeName) =>
+          checkError(
+            exception = intercept[SparkException](plan(keyType)),
+            condition = "STORAGE_PARTITION_JOIN_KEY_TYPE_MISMATCH",
+            parameters = Map(
+              "transform" -> "identity",
+              "columnType" -> "\"DECIMAL(12,2)\"",
+              "inputTypes" -> "(\"DECIMAL(12,2)\")",
+              "key" -> "\"key\"",
+              "keyType" -> typeName))
+      }
+      val shuffles = plan(DecimalType(15, 2)).collect {
+        case s: ShuffleExchangeExec => s.outputPartitioning
+      }
+      assert(shuffles.size == 1 && shuffles.head.isInstanceOf[KeyedPartitioning], shuffles)
+      Seq[(DataType, InternalRow, DataType)](
+        (StringType, InternalRow(UTF8String.fromString("a")), BinaryType),
+        (IntegerType, InternalRow(1), NullType)
+      ).foreach { case (columnType, partitionKey, keyType) =>
+        val c = AttributeReference("c", columnType)()
+        val k = AttributeReference("k", keyType)()
+        val planned = EnsureRequirements.apply(FlatMapCoGroupsInPandasExec(Seq(c), Seq(k),
+          pythonUdf, AttributeReference("value", IntegerType)() :: Nil,
+          DummySparkPlan(outputPartitioning = KeyedPartitioning(Seq(c), Seq(partitionKey))),
+          DummySparkPlan(outputPartitioning = UnknownPartitioning(0))))
+        val bytesAlike = planned.collect { case s: ShuffleExchangeExec => s.outputPartitioning }
+        assert(bytesAlike.size == 2 && bytesAlike.forall(_.isInstanceOf[HashPartitioning]),
+          s"a $keyType key against a $columnType column: $bytesAlike")
+      }
+      // Two datetime types of one physical type are read alike, so a `TIME` key is shuffled onto
+      // a `TIMESTAMP` identity layout, as it is placed by its storage at a transform position.
+      val ts = AttributeReference("ts", TimestampType)()
+      val time = AttributeReference("time", TimeType(6))()
+      val kept = EnsureRequirements.apply(FlatMapCoGroupsInPandasExec(Seq(ts), Seq(time),
+        pythonUdf, AttributeReference("value", IntegerType)() :: Nil,
+        DummySparkPlan(outputPartitioning = KeyedPartitioning(Seq(ts), Seq(InternalRow(1L)))),
+        DummySparkPlan(outputPartitioning = UnknownPartitioning(0)))).collect {
+        case s: ShuffleExchangeExec => s.outputPartitioning
+      }
+      assert(kept.size == 1 && kept.head.isInstanceOf[KeyedPartitioning], kept)
+    }
+  }
+
+  test("SPARK-61812: a repeated cogroup key is checked at every identity position") {
+    // A column at two cluster positions: the child is placed by the key at the first, which is
+    // stored as the column is, but the cogroup compares the whole key rows, so the key at the
+    // second, a `BIGINT` against `DECIMAL(12,2)` partition keys, fails while planning too.
+    val pythonUdf = PythonUDF("pyUDF", null,
+      StructType(Seq(StructField("value", IntegerType))),
+      Seq.empty,
+      PythonEvalType.SQL_COGROUPED_MAP_PANDAS_UDF,
+      true)
+    val column = AttributeReference("column", DecimalType(12, 2))()
+    val keyed = DummySparkPlan(outputPartitioning = KeyedPartitioning(Seq(column),
+      (1 to 4).map(i => InternalRow(Decimal(BigDecimal(i), 12, 2)))))
+    val k1 = AttributeReference("k1", DecimalType(15, 2))()
+    val k2 = AttributeReference("k2", LongType)()
+    withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+      val e = intercept[SparkException](EnsureRequirements.apply(FlatMapCoGroupsInPandasExec(
+        Seq(column, column), Seq(k1, k2), pythonUdf,
+        AttributeReference("value", IntegerType)() :: Nil, keyed,
+        DummySparkPlan(outputPartitioning = UnknownPartitioning(0)))))
+      assert(e.getCondition == "STORAGE_PARTITION_JOIN_KEY_TYPE_MISMATCH", e)
+      assert(e.getMessageParameters.get("keyType") == "\"BIGINT\"", e.getMessageParameters)
+    }
+  }
+
+  test("SPARK-61812: the target choice resolves no call again over a key of the column's type") {
+    // Choosing the layout to shuffle the children onto asks whether Spark can evaluate it over
+    // each shuffled child's keys. Over a key of the column's type, that is the reported
+    // transform's own answer, which it keeps, so a planning pass after the first resolves the
+    // connector's function no more, which `inputTypes()` is asked at.
+    val resolutions = new java.util.concurrent.atomic.AtomicInteger()
+    val function = new ScalarFunction[Int] {
+      override def inputTypes(): Array[DataType] = {
+        resolutions.incrementAndGet()
+        Array(IntegerType, IntegerType)
+      }
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "bucket"
+      override def canonicalName(): String = "bucket"
+      override def produceResult(input: InternalRow): Int = 0
+    }
+    val pythonUdf = PythonUDF("pyUDF", null,
+      StructType(Seq(StructField("value", IntegerType))),
+      Seq.empty,
+      PythonEvalType.SQL_COGROUPED_MAP_PANDAS_UDF,
+      true)
+    def keyed(column: Attribute): SparkPlan = DummySparkPlan(outputPartitioning =
+      KeyedPartitioning(Seq(TransformExpression(function, Seq(column), Some(4))),
+        (0 until 4).map(InternalRow(_))))
+    val a = AttributeReference("a", IntegerType)()
+    val b = AttributeReference("b", IntegerType)()
+    val output = AttributeReference("value", IntegerType)() :: Nil
+    val left = keyed(a)
+    Seq(
+      "a cogroup on one layout" -> FlatMapCoGroupsInPandasExec(Seq(a), Seq(b), pythonUdf,
+        output, left, keyed(b)),
+      "a cogroup whose layout is outranked" -> FlatMapCoGroupsInPandasExec(Seq(a), Seq(b),
+        pythonUdf, output, left,
+        DummySparkPlan(outputPartitioning = HashPartitioning(Seq(b), 200))),
+      "a join whose layout is outranked" -> SortMergeJoinExec(Seq(a), Seq(b), Inner, None, left,
+        DummySparkPlan(outputPartitioning = HashPartitioning(Seq(b), 200)))
+    ).foreach { case (name, plan) =>
+      withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+        EnsureRequirements.apply(plan)
+        val before = resolutions.get()
+        (1 to 5).foreach(_ => EnsureRequirements.apply(plan))
+        assert(resolutions.get() == before, s"$name: ${resolutions.get() - before}")
+      }
+    }
+  }
+
+  test("SPARK-61812: a join shuffles both sides where a key's nested decimal has more digits") {
+    // Two keys an equi-join pairs can differ in a nested decimal's precision: one user-defined
+    // type class over two structs, or two structs over one user-defined type class over two
+    // decimals. The bucket layout's function would be handed the key's nested decimal, of more
+    // digits than it declares, which it cannot take even by storage, so that layout cannot serve,
+    // and both sides take the hash shuffle, as for any layout Spark cannot evaluate.
+    class StructUDT(underlying: StructType) extends UserDefinedType[Any] {
+      override def sqlType: DataType = underlying
+      override def serialize(obj: Any): Any = obj
+      override def deserialize(datum: Any): Any = datum
+      override def userClass: Class[Any] = classOf[Any]
+    }
+    class DecimalUDT(underlying: DecimalType) extends UserDefinedType[Decimal] {
+      override def sqlType: DataType = underlying
+      override def serialize(obj: Decimal): Any = obj
+      override def deserialize(datum: Any): Decimal = datum.asInstanceOf[Decimal]
+      override def userClass: Class[Decimal] = classOf[Decimal]
+    }
+    def struct(dataType: DataType): StructType = new StructType().add("d", dataType)
+    def bucket(declared: DataType): ScalarFunction[Int] = new ScalarFunction[Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, declared)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "bucket"
+      override def canonicalName(): String = "bucket"
+      override def produceResult(input: InternalRow): Int = 0
+    }
+    withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+      Seq[(DataType, DataType)](
+        (new StructUDT(struct(DecimalType(10, 2))), new StructUDT(struct(DecimalType(12, 2)))),
+        (struct(new DecimalUDT(DecimalType(10, 2))), struct(new DecimalUDT(DecimalType(12, 2))))
+      ).foreach { case (columnType, keyType) =>
+        val column = AttributeReference("column", columnType)()
+        val key = AttributeReference("key", keyType)()
+        val keyed = new DummySparkPlanWithBatchScanChild(outputPartitioning = KeyedPartitioning(
+          Seq(TransformExpression(bucket(columnType), Seq(column), Some(4))),
+          (0 until 4).map(InternalRow(_))))
+        val plain = DummySparkPlan(outputPartitioning = UnknownPartitioning(0))
+        Seq(
+          SortMergeJoinExec(Seq(column), Seq(key), Inner, None, keyed, plain),
+          SortMergeJoinExec(Seq(key), Seq(column), Inner, None, plain, keyed)
+        ).foreach { join =>
+          val shuffles = EnsureRequirements.apply(join).collect {
+            case s: ShuffleExchangeExec => s.outputPartitioning
+          }
+          assert(shuffles.size == 2 && shuffles.forall(_.isInstanceOf[HashPartitioning]),
+            s"a $keyType key against a $columnType column: $shuffles")
+        }
+      }
+    }
+  }
+
+  test("SPARK-60027: a cogroup key Spark cannot place fails while planning, or is hash-shuffled") {
     // A cogroup that does not coerce its keys, e.g. a Pandas or Arrow cogroup (SPARK-60782), can
     // have another key stored otherwise than the layout's column: a `BIGINT` against a function
     // declaring `INT`, or a string of another collation, which master paired wrongly, an `INT`
@@ -1946,7 +2447,10 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     // wrongly too, so it fails, while planning, with an error that names the key and its type. The
     // storage check needs no call, and the call over a key it takes is asked quietly, so nothing is
     // logged about the transform first. A key stored as the column is but that the function cannot
-    // take even by storage fails too: a nested decimal of more precision than declared.
+    // take even by storage, a nested decimal of more precision than declared, leaves the layout
+    // unpicked, so both sides take the hash shuffle, where such a key pairs or fails, as over any
+    // layout Spark cannot evaluate, and nothing is logged either. A key stored otherwise fails over
+    // a layout Spark cannot evaluate too, see SPARK-61812's test.
     def bucket(valueType: DataType): ScalarFunction[Int] = new ScalarFunction[Int] {
       override def inputTypes(): Array[DataType] = Array(IntegerType, valueType)
       override def resultType(): DataType = IntegerType
@@ -1959,40 +2463,51 @@ class EnsureRequirementsSuite extends SharedSparkSession {
       Seq.empty,
       PythonEvalType.SQL_COGROUPED_MAP_PANDAS_UDF,
       true)
-    // (the column's type, the key's, as the error names them)
-    Seq(
-      (IntegerType, LongType, "\"INT\"", "\"BIGINT\""),
-      (StringType, StringType("UTF8_LCASE"), "\"STRING\"", "\"STRING COLLATE UTF8_LCASE\""),
-      (LongType, IntegerType, "\"BIGINT\"", "\"INT\""),
-      (DecimalType(10, 2), DecimalType(20, 2), "\"DECIMAL(10,2)\"", "\"DECIMAL(20,2)\""),
-      (ArrayType(DecimalType(10, 2)), ArrayType(DecimalType(12, 2)),
-        "\"ARRAY<DECIMAL(10,2)>\"", "\"ARRAY<DECIMAL(12,2)>\"")
-    ).foreach { case (columnType, keyType, declared, key) =>
+    def plan(columnType: DataType, keyType: DataType): SparkPlan = {
       val cL = AttributeReference("cL", columnType)()
       val cR = AttributeReference("cR", keyType)()
       val left = DummySparkPlan(outputPartitioning = KeyedPartitioning(
         Seq(TransformExpression(bucket(columnType), Seq(cL), Some(4))),
         (0 until 4).map(InternalRow(_))))
       val right = DummySparkPlan(outputPartitioning = UnknownPartitioning(0))
-      val cogroup = FlatMapCoGroupsInPandasExec(Seq(cL), Seq(cR), pythonUdf,
+      FlatMapCoGroupsInPandasExec(Seq(cL), Seq(cR), pythonUdf,
         AttributeReference("value", IntegerType)() :: Nil, left, right)
+    }
+    def withNothingLogged(body: => Unit): Unit = {
       val appender = new LogAppender("a cogroup key the layout cannot place")
       withLogAppender(appender, loggerNames = Seq(classOf[TransformExpression].getName),
           level = Some(Level.INFO)) {
-        withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
-          checkError(
-            exception = intercept[SparkException](EnsureRequirements.apply(cogroup)),
-            condition = "STORAGE_PARTITION_JOIN_KEY_TYPE_MISMATCH",
-            parameters = Map(
-              "transform" -> "bucket(4)",
-              "columnType" -> declared,
-              "inputTypes" -> ("(\"INT\", " + declared + ")"),
-              "key" -> "\"cR\"",
-              "keyType" -> key))
-        }
+        withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true")(body)
       }
       assert(appender.loggingEvents.isEmpty,
         appender.loggingEvents.map(_.getMessage.getFormattedMessage))
+    }
+    // (the column's type, the key's, as the error names them)
+    Seq(
+      (IntegerType, LongType, "\"INT\"", "\"BIGINT\""),
+      (StringType, StringType("UTF8_LCASE"), "\"STRING\"", "\"STRING COLLATE UTF8_LCASE\""),
+      (LongType, IntegerType, "\"BIGINT\"", "\"INT\""),
+      (DecimalType(10, 2), DecimalType(20, 2), "\"DECIMAL(10,2)\"", "\"DECIMAL(20,2)\"")
+    ).foreach { case (columnType, keyType, declared, key) =>
+      val cogroup = plan(columnType, keyType)
+      withNothingLogged {
+        checkError(
+          exception = intercept[SparkException](EnsureRequirements.apply(cogroup)),
+          condition = "STORAGE_PARTITION_JOIN_KEY_TYPE_MISMATCH",
+          parameters = Map(
+            "transform" -> "bucket(4)",
+            "columnType" -> declared,
+            "inputTypes" -> ("(\"INT\", " + declared + ")"),
+            "key" -> "\"cR\"",
+            "keyType" -> key))
+      }
+    }
+    val nested = plan(ArrayType(DecimalType(10, 2)), ArrayType(DecimalType(12, 2)))
+    withNothingLogged {
+      val shuffles = EnsureRequirements.apply(nested).collect {
+        case s: ShuffleExchangeExec => s.outputPartitioning
+      }
+      assert(shuffles.size == 2 && shuffles.forall(_.isInstanceOf[HashPartitioning]), shuffles)
     }
   }
 
@@ -2020,8 +2535,9 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     val cogroup = FlatMapCoGroupsInPandasExec(Seq(c, c), Seq(x, y), pythonUdf,
       AttributeReference("value", IntegerType)() :: Nil, left, right)
     withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
+      val e = intercept[SparkException](EnsureRequirements.apply(cogroup))
       checkError(
-        exception = intercept[SparkException](EnsureRequirements.apply(cogroup)),
+        exception = e,
         condition = "STORAGE_PARTITION_JOIN_KEY_TYPE_MISMATCH",
         parameters = Map(
           "transform" -> "bucket(4)",
@@ -2029,6 +2545,13 @@ class EnsureRequirementsSuite extends SharedSparkSession {
           "inputTypes" -> "(\"INT\", \"INT\")",
           "key" -> "\"y\"",
           "keyType" -> "\"BIGINT\""))
+      // The message says what is wrong whichever layout is picked, as the check asks it of every
+      // sibling layout, not only of one a child is shuffled onto.
+      assert(e.getMessage.contains("The key \"y\" of type \"BIGINT\" of a co-partitioned " +
+        "child does not match the column of type \"INT\" of another child's storage " +
+        "partitioning, partitioned by the transform bucket(4), which declares the input types " +
+        "(\"INT\", \"INT\"), so their groups can pair wrongly however the children are " +
+        "shuffled."), e.getMessage)
     }
   }
 

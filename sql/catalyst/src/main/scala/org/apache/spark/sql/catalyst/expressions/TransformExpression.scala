@@ -28,11 +28,11 @@ import org.apache.spark.internal.{Logging, MessageWithContext}
 import org.apache.spark.internal.LogKeys.{ARGS, CLASS_NAME, ERROR, FUNCTION_NAME, FUNCTION_PARAM, LEFT_EXPR, RIGHT_EXPR}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodegenFallback, ExprCode}
-import org.apache.spark.sql.catalyst.types.{PhysicalDataType, UninitializedPhysicalType}
-import org.apache.spark.sql.catalyst.util.InternalRowComparableWrapper
+import org.apache.spark.sql.catalyst.types.{PhysicalBinaryType, PhysicalBooleanType, PhysicalByteType, PhysicalDataType, PhysicalFloatType, PhysicalIntegerType, PhysicalShortType, PhysicalStringType, PhysicalTimestampLTZNanosType, PhysicalTimestampNTZNanosType, UninitializedPhysicalType}
+import org.apache.spark.sql.catalyst.util.{CollationFactory, InternalRowComparableWrapper}
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, Reducer, ReducibleFunction, ScalarFunction}
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.types.{AnsiIntervalType, ArrayType, DataType, DatetimeType, DayTimeIntervalType, DecimalType, MapType, StructType, TimestampFamily, TimeType, UpCastRule, UserDefinedType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{AnsiIntervalType, ArrayType, DataType, DatetimeType, DayTimeIntervalType, DecimalType, MapType, NullType, StructType, TimestampFamily, TimeType, UpCastRule, UserDefinedType, YearMonthIntervalType}
 
 /**
  * The identity of a partition transform function. It holds the two values
@@ -59,13 +59,18 @@ case class TransformFunctionId(canonicalName: String, numBucketsOpt: Option[Int]
  *                    exactly that, and names the other half of the pairing that produced the space,
  *                    which is the only thing that tells two such key spaces apart. See
  *                    `KeyedShuffleSpec.reducersBothWays`, which is the only producer.
- * @param storedKey whether this transform was rebuilt over a cogroup's key of another type than
- *                  the layout's column, stored as it is (`TransformExpression.keysStoredAlike`), by
- *                  `KeyedShuffleSpec.createPartitioning`. The cogroup pairs its groups by those
- *                  bytes, so such a key goes to the function by storage, as the keyed side's
- *                  column of the same bytes does, even where a datetime value of its type would
- *                  be read differently (`datetimeCastKeepsValue`). Kept on the expression so that
- *                  an executor resolves the call as the driver did.
+ * @param storedKey whether this transform was rebuilt, by `KeyedShuffleSpec.createPartitioning`,
+ *                  over a key of another stored type than the layout's column, user-defined types
+ *                  going by their `sqlType` (`TransformExpression.storedType`), that is stored as
+ *                  the column is (`TransformExpression.keysStoredAlike`): a cogroup's key, or a
+ *                  join's of one user-defined type class with the column's. The cogroup pairs its
+ *                  groups by those bytes, so such a key goes to the function by storage, as the
+ *                  keyed side's column of the same bytes does, even where a datetime value of its
+ *                  type would be read differently (`datetimeCastKeepsValue`), or a decimal has more
+ *                  precision than declared, unless the function cannot take it even so, see
+ *                  `atDeclaredType`. A key stored as a marked transform's column is marked
+ *                  too, and a side reduced onto a marked layout reports the mark. Kept on the
+ *                  expression so that an executor resolves the call as the driver did.
  */
 case class TransformExpression(
     function: BoundFunction,
@@ -295,7 +300,10 @@ case class TransformExpression(
    * Whether [[evaluableFunction]] is defined, without logging why not, or what resolving its call
    * threw. For `KeyedShuffleSpec.createPartitioning`, which fails on a transform it cannot
    * evaluate rather than shuffle otherwise, so that no line claims a join does not evaluate it,
-   * and which makes what was thrown the cause of its error.
+   * and which makes what was thrown the cause of its error; for
+   * `KeyedShuffleSpec.canEvaluatePartitioningOver`, over a key of another type than the column,
+   * which drops what was thrown and leaves the layout unpicked; and for the union push-down
+   * (`PushDownShuffleExchangeThroughUnion.rebuildUnion`), which plans no storage-partitioned join.
    */
   private[sql] def isEvaluableQuietly: Try[Boolean] =
     try Success(resolveEvaluableFunction(quiet = true).isDefined) catch {
@@ -562,31 +570,42 @@ object TransformExpression extends Logging {
    * `argument` at `declaredType`, or `None` when the function could not take it. See
    * [[TransformExpression.evaluableFunction]].
    *
-   * An argument goes as it is when it is stored the way the declared type is (`storedAlike`),
-   * which is how a function read it before this check, apart from two datetime or interval types,
-   * which go as they are only as `datetimeCastKeepsValue` says, or by their physical type alone
-   * with `datetimeByStorage`, for a transform rebuilt over a cogroup's key (`storedKey`). A
-   * numeric argument narrower than declared (`UpCastRule.legalNumericPrecedence`), e.g. a
-   * `SMALLINT` against an `INT` or an `INT` against a `DOUBLE`, is held as another JVM type, so it
-   * is cast. That gives the value a magic `invoke` got from Java's widening before this check,
-   * which can lose digits for a `BIGINT` against a `DOUBLE` as it did there, and needs no time
-   * zone. Anything else is refused, a `DATE` against a `TIMESTAMP` in particular, whose cast takes
-   * the session time zone. A call whose arguments all suit is still refused when the method it
-   * invokes cannot take them, see `methodLookupFailure`.
+   * An argument goes as it is when it is stored the way the declared type is (`storedAlike`), which
+   * is how a function read it before this check, apart from two datetime or interval types, which
+   * go as they are only as `datetimeCastKeepsValue` says, and a decimal, which needs no more
+   * precision than declared. A transform rebuilt over a key of another stored type (`storedKey`), a
+   * cogroup's, or a join's of one user-defined type class with the column's, takes such a key by
+   * its storage: two datetime or interval types by their physical type alone, and a decimal of the
+   * declared scale whatever its precision, a user-defined type by its `sqlType`, since the keyed
+   * side's column holds no value of more digits than declared, so a key that has more pairs with
+   * nothing wherever it lands, or, for a marked template, was placed by its digits too (see
+   * `KeyedShuffleSpec.createPartitioning`): a shuffled side, whose rows Spark placed with this
+   * call. A side reduced onto a marked layout reports the mark too, though its rows were placed by
+   * its connector, so a row shuffled onto that layout later lands with them only if the connector
+   * placed rows of more digits than its function declares by their raw digits, as the call does.
+   * The function gets such a key's `Decimal` as it is, as before SPARK-61812, so one that checks
+   * its declared precision fails on it. A numeric argument narrower than declared
+   * (`UpCastRule.legalNumericPrecedence`), e.g. a `SMALLINT` against an `INT` or an `INT` against a
+   * `DOUBLE`, is held as another JVM type, so it is cast. That gives the value a magic `invoke` got
+   * from Java's widening before this check, which can lose digits for a `BIGINT` against a
+   * `DOUBLE` as it did there, and needs no time zone. Anything else is refused, a `DATE` against a
+   * `TIMESTAMP` in particular, whose cast takes the session time zone.
+   * A call whose arguments all suit is still refused when the method it invokes cannot take them,
+   * see `methodLookupFailure`.
    */
   private def atDeclaredType(
       argument: Expression,
       declaredType: DataType,
-      datetimeByStorage: Boolean): Option[Expression] =
-    (argument.dataType, declaredType) match {
-      case (argumentType, _) if storedAlike(argumentType, declaredType, nested = false,
-          datetimeByStorage = datetimeByStorage) =>
-        Some(argument)
-      case (argumentType, _) if UpCastRule.legalNumericPrecedence(argumentType, declaredType) =>
-        Some(Cast(argument, declaredType))
-      case _ =>
-        None
+      storedKey: Boolean): Option[Expression] = {
+    if (storedAlike(storedType(argument.dataType), storedType(declaredType), nested = false,
+        datetimeByStorage = storedKey, anyTopLevelPrecision = storedKey)) {
+      Some(argument)
+    } else if (UpCastRule.legalNumericPrecedence(argument.dataType, declaredType)) {
+      Some(Cast(argument, declaredType))
+    } else {
+      None
     }
+  }
 
   /**
    * Why the method `call` invokes does not take its arguments, or `None` when it does. `Invoke`
@@ -611,74 +630,181 @@ object TransformExpression extends Logging {
    * Whether a key of type `from` and one of type `to` holding one value are stored as the same
    * bytes in an unsafe row, and order alike read as either type. A cogroup pairs the groups of its
    * two sides by comparing their key rows, ordered by its left side's key types, so keys of other
-   * types pair their groups wrongly, or fail, see `KeyedShuffleSpec.createPartitioning`. As
+   * types can pair their groups wrongly, or fail, see `KeyedShuffleSpec.requireKeysStoredAlike`. As
    * `storedAlike` for a nested value, apart from decimals and from two datetime or interval types.
-   * Two decimals of one scale are stored
-   * alike, whatever their precision, when both are stored as a `long`, up to
-   * `Decimal.MAX_LONG_DIGITS` digits, or both as bytes. A row, the key itself or a struct field,
-   * reads a `long` at a smaller precision than its value has as it is. An array element, or a
-   * map's key or value, is read with a check that fails for a value of more digits than that
-   * precision, as one stored as bytes is anywhere. So a cogroup over such keys can fail, but never
-   * pairs its groups wrongly. Two datetime or interval types are compared by their physical type,
-   * e.g. a `TIME` key and a `TIMESTAMP` column, which the hash shuffle hashes alike. Nanosecond
-   * timestamps with and without a time zone, though stored and hashed alike, have physical types
-   * of their own, so they are not taken for each other. A key taken here goes to the layout's
-   * function by storage too, see `TransformExpression.storedKey`, unless the function cannot take
-   * it even so, e.g. a nested decimal of more precision than declared.
+   * Two decimals of one scale are stored alike, whatever their precision, when both are stored as
+   * a `long`, up to `Decimal.MAX_LONG_DIGITS` digits, or both as bytes. A row, the key itself or a
+   * struct field, reads a `long` at a smaller precision than its value has as it is. An array
+   * element, or a map's key or value, is read with a check that fails for a value of more digits
+   * than that precision, as one stored as bytes is anywhere. So a cogroup over such keys can
+   * fail, but never pairs its groups wrongly. Two datetime or interval types are compared by their
+   * physical type, e.g. a `TIME` key and a `TIMESTAMP` column, which the hash shuffle hashes
+   * alike. Two types of other physical types are stored alike too where their values are the same
+   * bytes, hashed and ordered alike, see `keyStorage`: a `BINARY` and a string whose collation
+   * `supportsBinaryEquality`, and nanosecond timestamps with and without a time zone. So is a
+   * `VOID` with a type whose null a row holds as its null bit alone (`nullIsItsBit`): a `VOID`
+   * holds only nulls, which the hash shuffle hashes as its seed and a key row orders before
+   * reading any value. Not with another type, whose null keeps a payload, so that two null keys
+   * are other bytes, which `CoGroupedIterator` asserts never order as equal. As an array's element
+   * or a map's key or value, which keeps no payload when null, a `VOID` takes an 8-byte slot, so
+   * it is taken against an element of any type but a narrower one (`narrowElement`). A
+   * key taken here goes to the layout's function by storage too, see
+   * `TransformExpression.storedKey`, unless the function cannot take it even so: a nested decimal
+   * of more precision than declared, or a key taken only here, whose physical type is not the
+   * declared one's, e.g. a `BINARY` key against a function declaring a string, which reads another
+   * Java class. Then the layout is not picked for it, see `canEvaluatePartitioningOver`. Two
+   * instances of one user-defined type compare as equal types here, as in an equi-join's
+   * condition, whatever their `sqlType`, so a join's keys always pass: those of another storage
+   * are left to SPARK-60782 with a cogroup's.
    */
   private[sql] def keysStoredAlike(from: DataType, to: DataType): Boolean =
+    storedAlike(from, to, nested = true, anyNestedPrecision = true, datetimeByStorage = true,
+      byKeyStorage = true)
+
+  /**
+   * `keysStoredAlike` apart from the keys it takes by their bytes alone (`keyStorage`) and a
+   * `VOID`: whether a key of type `from` is read as a value of type `to` is, which a lookup of the
+   * key among values of `to`, compared at `from`, needs for a `BINARY` key, e.g. a shuffle onto an
+   * identity layout (`KeyedShuffleSpec.canEvaluatePartitioningOver`): it is read as a `byte[]`
+   * where a string column holds a `UTF8String`. A `VOID` or a nanosecond timestamp of the other
+   * time zone kind, which such a lookup would place, is refused too, so that one rule covers every
+   * key stored alike only by its bytes.
+   */
+  private[sql] def keysReadAlike(from: DataType, to: DataType): Boolean =
     storedAlike(from, to, nested = true, anyNestedPrecision = true, datetimeByStorage = true)
+
+  /**
+   * How `keysStoredAlike` compares a value of the physical type `physical`: by the bytes an unsafe
+   * row holds for it, which the hash shuffle hashes and a key row orders, rather than by the Java
+   * class it is read as. A string of a collation with binary equality is hashed by its bytes
+   * (`HashExpression.genHashString`) and ordered by them unsigned (`UTF8String.binaryCompare`), as
+   * a `BINARY` is, so both `supportsBinaryEquality` and `supportsBinaryOrdering` are asked, which
+   * `CollationFactory` derives from one condition today. Nanosecond timestamps with and without a
+   * time zone are stored, hashed and ordered alike (`TimestampNanosVal`), and have physical types
+   * of their own only so that the time zone distinction reaches the consumers that need it.
+   * Anything else is its physical type.
+   */
+  private def keyStorage(physical: PhysicalDataType): PhysicalDataType = physical match {
+    case s: PhysicalStringType if comparesAsBytes(s.collationId) => PhysicalBinaryType
+    case PhysicalTimestampLTZNanosType => PhysicalTimestampNTZNanosType
+    case other => other
+  }
+
+  /**
+   * Whether an unsafe row holds a null of `dataType` as its null bit alone, as it holds a `VOID`,
+   * with a zeroed fixed-width slot. A type that is mutable in place but not of fixed length, i.e. a
+   * decimal stored as bytes, a nanosecond timestamp or a calendar interval, keeps the payload
+   * space a value would take for its null too (`GenerateUnsafeProjection`), so that its key row is
+   * other bytes than a `VOID`'s.
+   */
+  private def nullIsItsBit(dataType: DataType): Boolean =
+    UnsafeRow.isFixedLength(dataType) || !UnsafeRow.isMutable(dataType)
+
+  /**
+   * Whether an unsafe array holds an element of `dataType` in a slot narrower than the 8 bytes a
+   * `VOID` element takes: a primitive of fewer bytes (`GenerateUnsafeProjection`), by its physical
+   * type, so e.g. a `DATE` too. An array keeps no payload for a null element of any type, so a
+   * `VOID` element is stored as a null of any type that does not take a narrower slot.
+   */
+  private def narrowElement(dataType: DataType): Boolean =
+    PhysicalDataType(storedType(dataType)) match {
+      case PhysicalBooleanType | PhysicalByteType | PhysicalShortType | PhysicalIntegerType |
+           PhysicalFloatType => true
+      case _ => false
+    }
+
+  /** Whether `dataType` is a `VOID`, a user-defined type by its `sqlType`. */
+  private def isVoid(dataType: DataType): Boolean = storedType(dataType) == NullType
+
+  /** Whether strings of the collation `collationId` are equal and ordered as their bytes are. */
+  private def comparesAsBytes(collationId: Int): Boolean = {
+    val collation = CollationFactory.fetchCollation(collationId)
+    collation.supportsBinaryEquality && collation.supportsBinaryOrdering
+  }
+
+  /**
+   * `dataType` with every user-defined type in it replaced by its `sqlType`, which is how a value
+   * of it is stored. Two instances of one user-defined type are equal whatever their `sqlType`.
+   */
+  private[sql] def storedType(dataType: DataType): DataType = dataType.transformRecursively {
+    case udt: UserDefinedType[_] => storedType(udt.sqlType)
+  }
 
   /**
    * Whether a value of type `from` is stored the way one of type `to` is, so that a function
    * declaring `to` reads it as it is:
    *  - two types with one physical type, e.g. a `VARCHAR` and a string of the same collation, a
    *    `DATE` and an `INT`, or a `TIMESTAMP` and a `BIGINT`. A user-defined type is stored as its
-   *    `sqlType`. A function reads one datetime or interval type as another only as
-   *    `datetimeCastKeepsValue` says;
+   *    `sqlType`. Two instances of one user-defined type are equal whatever their `sqlType`, so
+   *    `atDeclaredType` compares their `storedType`s. A function reads one datetime or interval
+   *    type as another only as `datetimeCastKeepsValue` says;
    *  - two structs, arrays or maps whose fields, elements, keys and values are stored alike, by
    *    position. Field names and nullability do not change how a value is stored. A function
    *    declaring a non-nullable field gets the values a nullable one holds;
-   *  - two decimals of one scale, so that the unscaled digits a function reads are the same. At the
-   *    top level the function gets the `Decimal` itself, whatever precision it declares, e.g. a
-   *    `DECIMAL(12,2)` key of a cogroup that does not coerce its keys against a function declaring
-   *    `DECIMAL(10,2)`, see `KeyedShuffleSpec.createPartitioning`. Nested in an unsafe row, a
-   *    decimal is read at the declared precision: it is stored as a `long` up to
-   *    `Decimal.MAX_LONG_DIGITS` digits and as bytes above, so there `to` needs no less precision,
-   *    and both on one side of that.
+   *  - two decimals of one scale, so that the unscaled digits a function reads are the same, and
+   *    `to` of no less precision, so that Spark's cast to `to` keeps every value, as the write path
+   *    casts it. A value of more digits than declared would reach the function as it is here, and
+   *    as `NULL` or a failure there (SPARK-61812). At the top level the function gets the `Decimal`
+   *    itself, so either storage goes. Nested in an unsafe row, a decimal is read at the declared
+   *    precision: it is stored as a `long` up to `Decimal.MAX_LONG_DIGITS` digits and as bytes
+   *    above, so there both have to be on one side of that.
    * With `anyNestedPrecision`, a nested decimal of any precision on one side of that. With
-   * `datetimeByStorage`, two datetime or interval types by their physical type alone, whatever
-   * they hold, e.g. a `TIME` and a `TIMESTAMP`. `keysStoredAlike` asks both; a transform rebuilt
-   * over a cogroup's key stored alike (`storedKey`) asks only the latter, so that a nested decimal
-   * of more precision than declared still fails while planning.
+   * `anyTopLevelPrecision`, a top-level decimal of any precision. With `datetimeByStorage`, two
+   * datetime or interval types by their physical type alone, whatever they hold, e.g. a `TIME` and
+   * a `TIMESTAMP`. With `byKeyStorage`, two types whose physical types are stored alike as keys,
+   * see `keyStorage`, and a `VOID` with a type whose null is its null bit alone, or as an array's
+   * element or a map's key or value with one of no narrower slot (see `keysStoredAlike`).
+   * `keysStoredAlike` asks `anyNestedPrecision`, `datetimeByStorage` and `byKeyStorage`; a
+   * transform rebuilt over a key of another stored type, stored alike (`storedKey`), asks
+   * `anyTopLevelPrecision` and `datetimeByStorage`, so that a function is never handed a nested
+   * decimal of more precision than declared, nor a value whose physical type differs from the
+   * declared one's other than by a decimal's precision, e.g. a `BINARY` for a string. A nanosecond
+   * timestamp with a time zone is read as the same `TimestampNanosVal` as one without, but is
+   * refused too, by its physical type.
    */
   private def storedAlike(
       from: DataType,
       to: DataType,
       nested: Boolean,
       anyNestedPrecision: Boolean = false,
-      datetimeByStorage: Boolean = false): Boolean = {
-    def alike(f: DataType, t: DataType, nested: Boolean): Boolean =
-      storedAlike(f, t, nested, anyNestedPrecision, datetimeByStorage)
+      anyTopLevelPrecision: Boolean = false,
+      datetimeByStorage: Boolean = false,
+      byKeyStorage: Boolean = false): Boolean = {
+    def alike(f: DataType, t: DataType, nested: Boolean): Boolean = storedAlike(
+      f, t, nested, anyNestedPrecision, anyTopLevelPrecision, datetimeByStorage, byKeyStorage)
+    // An array keeps no payload for a null element, and holds a `VOID` one in an 8-byte slot, so
+    // a `VOID` element is stored as a null of any type that does not take a narrower slot.
+    def element(f: DataType, t: DataType): Boolean = (isVoid(f), isVoid(t)) match {
+      case (true, false) if byKeyStorage => !narrowElement(t)
+      case (false, true) if byKeyStorage => !narrowElement(f)
+      case _ => alike(f, t, nested = true)
+    }
     (from, to) match {
       case _ if from == to => true
       case (udt: UserDefinedType[_], _) => alike(udt.sqlType, to, nested)
       case (_, udt: UserDefinedType[_]) => alike(from, udt.sqlType, nested)
+      case (NullType, other) if byKeyStorage => nullIsItsBit(other)
+      case (other, NullType) if byKeyStorage => nullIsItsBit(other)
       case (f: StructType, t: StructType) =>
         f.length == t.length && f.fields.zip(t.fields).forall { case (ff, tf) =>
           alike(ff.dataType, tf.dataType, nested = true)
         }
-      case (f: ArrayType, t: ArrayType) => alike(f.elementType, t.elementType, nested = true)
+      case (f: ArrayType, t: ArrayType) => element(f.elementType, t.elementType)
       case (f: MapType, t: MapType) =>
-        alike(f.keyType, t.keyType, nested = true) && alike(f.valueType, t.valueType, nested = true)
+        element(f.keyType, t.keyType) && element(f.valueType, t.valueType)
       case (f: DecimalType, t: DecimalType) =>
-        f.scale == t.scale && (!nested || ((anyNestedPrecision || f.precision <= t.precision) &&
-          DecimalType.isByteArrayDecimalType(f) == DecimalType.isByteArrayDecimalType(t)))
+        f.scale == t.scale && (if (nested) {
+          (anyNestedPrecision || f.precision <= t.precision) &&
+            DecimalType.isByteArrayDecimalType(f) == DecimalType.isByteArrayDecimalType(t)
+        } else {
+          anyTopLevelPrecision || f.precision <= t.precision
+        })
       case (_: DatetimeType | _: AnsiIntervalType, _: DatetimeType | _: AnsiIntervalType)
           if !datetimeByStorage && !datetimeCastKeepsValue(from, to) => false
       case _ =>
         val physical = PhysicalDataType(from)
-        physical != UninitializedPhysicalType && physical == PhysicalDataType(to)
+        physical != UninitializedPhysicalType && (physical == PhysicalDataType(to) ||
+          byKeyStorage && keyStorage(physical) == keyStorage(PhysicalDataType(to)))
     }
   }
 

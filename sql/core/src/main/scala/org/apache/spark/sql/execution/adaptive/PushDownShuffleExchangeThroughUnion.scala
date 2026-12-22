@@ -21,7 +21,7 @@ import scala.annotation.tailrec
 import scala.collection.mutable
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, Expression, SessionWindow, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, Expression, SessionWindow, SortOrder, TransformExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Partial => PartialAggregate}
 import org.apache.spark.sql.catalyst.optimizer.BuildLeft
 import org.apache.spark.sql.catalyst.plans.physical.{
@@ -804,10 +804,12 @@ case class PushDownShuffleExchangeThroughUnion(
    * A keyed target also has to be a template `EnsureRequirements` would admit and one Spark can
    * evaluate, which is `KeyedShuffleSpec(keyed, required).canCreatePartitioning` and
    * `canEvaluatePartitioning`. The rebuilt union's layout is a result and cannot answer for the
-   * template, so the question is settled here. It compares the target, in the union's attributes,
-   * with `required`, in the consumer's; a project between the exchange and the union can rename
-   * the attribute the requirement names, and the target is then declined. That shape is
-   * unreachable: the logical optimizer pushes a deterministic project into the union's children.
+   * template, so the question is asked here, of the target over the union's attributes, and
+   * `rebuildUnion` asks again whether Spark can evaluate it rebound over each moved child's. It
+   * compares the target, in the union's attributes, with `required`, in the consumer's; a project
+   * between the exchange and the union can rename the attribute the requirement names, and the
+   * target is then declined. That shape is unreachable: the logical optimizer pushes a
+   * deterministic project into the union's children.
    */
   private def candidateTargets(
       layouts: Seq[Seq[Partitioning with Expression]],
@@ -913,7 +915,9 @@ case class PushDownShuffleExchangeThroughUnion(
   /**
    * `union` rebuilt on `target`: the children `offeredBy` names are kept, unshared movable
    * exchanges are retargeted, and other children get an exchange. `None` if the union does not
-   * report `target`, which is stricter than satisfying the consumer's distribution. Retargeting is
+   * report `target`, which is stricter than satisfying the consumer's distribution, if a keyed
+   * `target` rebound over a moved child's attribute is one Spark cannot evaluate, or if the rebuilt
+   * union could not be grouped to satisfy the consumer's distribution. Retargeting is
    * limited to direct, unshared requirement exchanges; a column repartition is retargeted only when
    * it is a hash layout naming the same keys, which a keyed target never is. Column repartitions
    * retain their keys in order; a key change or recorded-layout violation keeps the exchange and
@@ -937,6 +941,22 @@ case class PushDownShuffleExchangeThroughUnion(
       val exchange = ShuffleExchangeExec(partitioning, child, ENSURE_REQUIREMENTS)
       PushDownShuffleExchangeThroughUnion.mark(exchange, PushedShuffle)
       exchange
+    }
+    // A moved child holds the union's attribute at its own type, which can be another stored type
+    // than the union's, e.g. two instances of one user-defined type over other decimals, so a keyed
+    // target rebound over it can be one Spark cannot evaluate. Then this target is declined, and
+    // the next one is tried. Asked quietly: no storage-partitioned join is planned here.
+    if (target.isInstanceOf[KeyedPartitioning] && union.children.indices.exists { index =>
+      !offeredBy.contains(index) && (rebind(target, union, union.children(index)) match {
+        case keyed: KeyedPartitioning => !keyed.expressions.forall {
+          case t: TransformExpression => t.isEvaluableQuietly.getOrElse(false)
+          case _ => true
+        }
+        // `rebind` keeps a keyed target keyed; this is only for the type.
+        case _ => false
+      })
+    }) {
+      return None
     }
     val newChildren = union.children.zipWithIndex.map { case (child, index) =>
       if (offeredBy.contains(index)) {

@@ -288,10 +288,39 @@ case class EnsureRequirements(
     val specs = children.zip(coPartitioned).map { case (child, required) =>
       required.map(child.outputPartitioning.createShuffleSpec)
     }
-    val target = pickCoPartitionTarget(children, specs)
+    val target = pickCoPartitionTarget(children, coPartitioned, specs)
     // Nothing pairs when no child can serve as the layout, and then each of them is shuffled below
     // on its own required distribution.
     val pairedMembers = target.map(_.pairedMembers).getOrElse(Seq.fill(children.length)(None))
+
+    // Where co-partitioned children are shuffled, each has its keys stored as the column of every
+    // sibling layout that can create a partitioning, picked or not, see
+    // `KeyedShuffleSpec.requireKeysStoredAlike`. An operator that pairs its children's groups by
+    // key rows, e.g. a cogroup that does not coerce its keys, can pair them wrongly otherwise,
+    // whichever child is shuffled and onto whatever layout, e.g. where a layout Spark cannot
+    // evaluate (SPARK-61812) leaves the children to the hash shuffle. A join's keys always pass,
+    // see `TransformExpression.keysStoredAlike`. Children that pair as they stand are shuffled
+    // nowhere, and their keys are left to SPARK-60782, as are those of children shuffled where
+    // no sibling layout can create a partitioning, e.g. with
+    // `spark.sql.sources.v2.bucketing.shuffle.enabled` off. No test pins either guard: a key
+    // pair the check refuses can pair its groups wrongly as it stands, or by the hash shuffle,
+    // too, so such a test would pin a plan that can pair wrongly.
+    val shuffled = coPartitioned.zip(pairedMembers).exists {
+      case (required, pairedMember) => required.isDefined && pairedMember.isEmpty
+    }
+    if (shuffled) coPartitioned.zipWithIndex.foreach {
+      case (Some(required), i) =>
+        specs.zipWithIndex.foreach {
+          case (Some(spec), j) if j != i =>
+            spec.flatten.foreach {
+              case keyed: KeyedShuffleSpec if keyed.canCreatePartitioning =>
+                keyed.requireKeysStoredAlike(required.clustering)
+              case _ =>
+            }
+          case _ =>
+        }
+      case _ =>
+    }
 
     children.lazyZip(coPartitioned).lazyZip(pairedMembers).map {
       case (child, None, _) =>
@@ -358,12 +387,14 @@ case class EnsureRequirements(
    */
   private def pickCoPartitionTarget(
       children: Seq[SparkPlan],
+      coPartitioned: Seq[Option[ClusteredDistribution]],
       specs: Seq[Option[ShuffleSpec]]): Option[CoPartitionTarget] = {
-    // A member of a child serves as the layout when it can create a partitioning, and either Spark
-    // can evaluate that partitioning or no child has to be shuffled onto it: every other
-    // co-partitioned child pairs with it as it stands, which evaluates nothing. One that cannot
-    // serve does not keep its child from being re-shuffled, so it counts towards neither the
-    // parallelism guard nor the ranking below.
+    // A member of a child serves as the layout when it can create a partitioning, and each other
+    // co-partitioned child either pairs with it as it stands, which evaluates nothing, or is
+    // shuffled onto it by a partitioning Spark can evaluate: the one `createPartitioning` builds
+    // over that child's cluster keys, which can be of other types than the member's columns, see
+    // `canEvaluatePartitioningOver`. One that cannot serve does not keep its child from being
+    // re-shuffled, so it counts towards neither the parallelism guard nor the ranking below.
     //
     // A `ShuffleSpecCollection` answers `isCompatibleWith` if *any* of its members does, so the
     // winner alone does not say which member the sides agreed on. The projection pushed into a
@@ -378,12 +409,14 @@ case class EnsureRequirements(
     final class Pairing(val member: LeafShuffleSpec, index: Int) {
       lazy val paired: Seq[Option[LeafShuffleSpec]] =
         childMembers.map(_.find(member.isCompatibleWith))
-      // `canEvaluatePartitioning` first: it is kept by the spec, while the pairing compares keys.
+      // Whether Spark can evaluate first: the spec keeps its answer for a key of its column's
+      // type, while the pairing compares keys.
       lazy val canServe: Boolean =
-        member.canCreatePartitioning && (member.canEvaluatePartitioning ||
-          paired.zip(specs).zipWithIndex.forall { case ((pairedMember, spec), j) =>
-            j == index || spec.isEmpty || pairedMember.isDefined
-          })
+        member.canCreatePartitioning && coPartitioned.zipWithIndex.forall {
+          case (Some(required), j) if j != index =>
+            member.canEvaluatePartitioningOver(required.clustering) || paired(j).isDefined
+          case _ => true
+        }
     }
     val pairings: Seq[Seq[Pairing]] = childMembers.zipWithIndex.map { case (members, index) =>
       members.map(new Pairing(_, index))
