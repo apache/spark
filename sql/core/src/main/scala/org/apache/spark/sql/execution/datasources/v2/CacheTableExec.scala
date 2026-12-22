@@ -63,7 +63,7 @@ trait BaseCacheTableExec extends LeafV2CommandExec {
         case NonFatal(e) =>
           // If the query fails, we should remove the cached table.
           Utils.tryLogNonFatalError {
-            session.sharedState.cacheManager.uncacheQuery(session, planToCache, cascade = false)
+            session.sharedState.cacheManager.uncacheFailedQuery(session, planToCache)
           }
           throw e
       }

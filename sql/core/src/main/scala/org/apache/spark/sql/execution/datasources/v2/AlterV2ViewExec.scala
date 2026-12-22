@@ -201,7 +201,7 @@ case class RenameV2ViewExec(
     // cached via `CACHE TABLE <view>`.
     val oldQualified = (catalog.name() +: oldIdent.asMultipartIdentifier).quoted
     val optStorageLevel = session.sharedState.cacheManager
-      .lookupCachedData(session.table(oldQualified))
+      .lookupCachedDataAcrossReadModes(session.table(oldQualified))
       .map(_.cachedRepresentation.cacheBuilder.storageLevel)
 
     CommandUtils.uncacheTableOrView(session, ResolvedIdentifier(catalog, oldIdent))

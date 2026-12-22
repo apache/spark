@@ -29,7 +29,7 @@ import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.analysis.{ExternalLookupJoinEligibility,
   RelationCacheIneligible, Resolver}
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, SubqueryExpression}
 import org.apache.spark.sql.catalyst.optimizer.EliminateResolvedHint
 import org.apache.spark.sql.catalyst.plans.logical.{Command, LogicalPlan, MergeIntoTable, ResolvedHint, SubqueryAlias, UpdateTable, View}
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
@@ -238,16 +238,21 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
     val matches = matchesAcrossReadModes(plan)
     uncacheByEntryCondition(
       spark,
-      shouldRemove = matches { (entryPlan, target) =>
-        if (cascade) {
-          existsWithSubqueries(entryPlan)(_.sameResult(target))
-        } else {
-          entryPlan.sameResult(target)
-        }
+      shouldRemove = matches { (entryPlan, isTarget) =>
+        if (cascade) existsWithSubqueries(entryPlan)(isTarget) else isTarget(entryPlan)
       },
-      refersToRemoved = matches((entryPlan, target) => entryPlan.exists(_.sameResult(target))),
+      refersToRemoved = matches((entryPlan, isTarget) => entryPlan.exists(isTarget)),
       cascade,
       blocking)
+  }
+
+  /**
+   * Un-caches the entry of `plan`, whose build failed. Unlike [[uncacheQuery]], this does not
+   * reach the entries that [[matchesAcrossReadModes]] finds, as their builds did not fail.
+   */
+  private[sql] def uncacheFailedQuery(spark: SparkSession, plan: LogicalPlan): Unit = {
+    val normalized = QueryExecution.normalize(spark, plan)
+    uncacheByCondition(spark, _.sameResult(normalized), cascade = false, blocking = false)
   }
 
   def uncacheTableOrView(
@@ -385,9 +390,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
    */
   def recacheByPlan(spark: SparkSession, plan: LogicalPlan): Unit = {
     val normalized = QueryExecution.normalize(spark, plan)
-    val matches = matchesAcrossReadModes(normalized) { (entryPlan, target) =>
-      existsWithSubqueries(entryPlan)(_.sameResult(target))
-    }
+    val matches = matchesAcrossReadModes(normalized)(existsWithSubqueries(_)(_))
     recacheByCondition(spark, cd => matches(cd.plan))
   }
 
@@ -445,9 +448,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
       spark: SparkSession,
       relation: LogicalPlan): LogicalPlan => Boolean = {
     val normalized = QueryExecution.normalize(spark, relation)
-    val matches = matchesAcrossReadModes(normalized) { (entryPlan, target) =>
-      existsWithSubqueries(entryPlan)(_.sameResult(target))
-    }
+    val matches = matchesAcrossReadModes(normalized)(existsWithSubqueries(_)(_))
     val readsTable = readsCatalogTable(relation)
     plan => matches(plan) || existsWithSubqueries(plan)(readsTable)
   }
@@ -468,15 +469,12 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
   }
 
   /**
-   * Like [[recacheByPlan]], but only re-caches the entries that refer to the given plan outside
-   * subquery expressions.
+   * Like [[recacheByPlan]], but only re-caches the entries that refer to the given plan as it is
+   * and outside subquery expressions.
    */
   private[sql] def recacheByPlanOutsideSubqueries(spark: SparkSession, plan: LogicalPlan): Unit = {
     val normalized = QueryExecution.normalize(spark, plan)
-    val matches = matchesAcrossReadModes(normalized) { (entryPlan, target) =>
-      entryPlan.exists(_.sameResult(target))
-    }
-    recacheByCondition(spark, cd => matches(cd.plan))
+    recacheByCondition(spark, _.plan.exists(_.sameResult(normalized)))
   }
 
   /**
@@ -508,57 +506,76 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
     if (plan.containsPattern(PLAN_EXPRESSION)) plan.subqueriesAll else Nil
 
   /**
-   * Returns whether `entryMatches` holds for the plan of a cache entry and `target`, the plan that
-   * invalidation by plan looks for. A relation that records a CHAR/VARCHAR read mode reads the
-   * same data as the padding projection that analysis builds without the read mode, see
-   * spark.sql.charVarchar.readSideInScan.enabled. So when either plan has such a relation, the
-   * plans are compared again with each such relation replaced by that projection, which reaches
-   * an entry built under either value of the setting. Cache lookup compares the plans as they are,
-   * so a scan that normalizes and a projection never share an entry.
-   *
+   * Returns whether `entryMatches` holds for the plan of a cache entry and a predicate that finds
+   * `target`, the plan that invalidation by plan looks for, among the nodes of a plan. A relation
+   * that records a CHAR/VARCHAR read mode reads the same data as the padding projection that
+   * analysis builds without the read mode, see spark.sql.charVarchar.readSideInScan.enabled.
    * Likewise, a file source relation reads the partition columns that its table declares NOT NULL
-   * as nullable under spark.sql.fileSource.read.partitionColumnsAsNullable. So when either plan
-   * has such a relation, the plans are compared again with the partition columns of each file
-   * source relation, and each attribute reference, read as nullable. Cache lookup keeps the two
-   * apart, as an entry that reads them as NOT NULL can hold a wrong value for a NULL one.
+   * as nullable under spark.sql.fileSource.read.partitionColumnsAsNullable. So when an entry reads
+   * what `target` reads in another form, the plans are compared again without these read modes,
+   * which reaches an entry built under either value of the settings. Cache lookup compares the
+   * plans as they are, so a scan that normalizes and a projection never share an entry, and
+   * neither do reads with other nullabilities, as an entry that reads a partition column as NOT
+   * NULL can hold a wrong value for a NULL one.
+   *
+   * A view is also found by its name, as its plan can differ in more than the relations: for
+   * example, a higher-order function keeps the nullability of the values that it is applied to.
    *
    * The checks returned for one `target` share the plans without their read modes: the target's
    * and each entry plan's are derived at most once, so one invalidation can apply several checks
    * to the same entries. The checks are not thread-safe.
    */
   private def matchesAcrossReadModes(target: LogicalPlan)
-      : ((LogicalPlan, LogicalPlan) => Boolean) => LogicalPlan => Boolean = {
-    lazy val targetHasReadMode = hasReadMode(target)
+      : ((LogicalPlan, LogicalPlan => Boolean) => Boolean) => LogicalPlan => Boolean = {
+    val isSameView = isViewOf(target)
+    lazy val targetRelations = (target +: subqueryPlans(target)).flatMap(_.collect {
+      case r if sourceOf.isDefinedAt(r) => r
+    })
     lazy val targetWithoutReadModes = withoutReadModes(target)
     // Keyed by identity: the checks see the plan objects of the entries, and hashing a plan by
     // value would walk it.
     val entriesWithoutReadModes = new IdentityHashMap[LogicalPlan, Option[LogicalPlan]]()
-    entryMatches => entryPlan => entryMatches(entryPlan, target) || {
-      val entryWithoutReadModes = entriesWithoutReadModes.computeIfAbsent(entryPlan,
-        (p: LogicalPlan) => Option.when(targetHasReadMode || hasReadMode(p))(withoutReadModes(p)))
-      entryWithoutReadModes.exists(entryMatches(_, targetWithoutReadModes))
-    }
+    entryMatches => entryPlan =>
+      entryMatches(entryPlan, node => node.sameResult(target) || isSameView(node)) || {
+        val entryWithoutReadModes = entriesWithoutReadModes.computeIfAbsent(entryPlan,
+          (p: LogicalPlan) => Option.when(
+            existsWithSubqueries(p)(readsInAnotherForm(_, targetRelations)))(withoutReadModes(p)))
+        entryWithoutReadModes.exists(entryMatches(_, _.sameResult(targetWithoutReadModes)))
+      }
   }
 
-  /**
-   * Whether a relation of `plan` records a CHAR/VARCHAR read mode or reads the partition columns
-   * that its table declares NOT NULL as nullable.
-   */
-  private def hasReadMode(plan: LogicalPlan): Boolean = existsWithSubqueries(plan) {
-    case r @ LogicalRelationWithTable(fsRelation: HadoopFsRelation, Some(table))
-        if table.schema.exists(f => !f.nullable && table.partitionColumnNames.contains(f.name)) =>
-      r.charVarcharReadMode.isDefined || fsRelation.partitionSchema.forall(_.nullable)
-    case r: LogicalRelation => r.charVarcharReadMode.isDefined
-    case r: HiveTableRelation => r.charVarcharReadMode.isDefined
-    case r: DataSourceV2Relation => r.charVarcharReadMode.isDefined
-    case _ => false
+  // Whether a plan node is the view that `target` is, if it is one. Views of a catalog are
+  // compared by name, and temporary views, which another session can have under the same name, by
+  // their definition.
+  private def isViewOf(target: LogicalPlan): LogicalPlan => Boolean =
+    stripRootSubqueryAliases(target) match {
+      case View(desc, isTempView, _, options) =>
+        node => stripRootSubqueryAliases(node) match {
+          case v: View if v.isTempView == isTempView && v.options == options =>
+            if (isTempView) v.desc == desc else v.desc.fullIdent == desc.fullIdent
+          case _ => false
+        }
+      case _ => _ => false
+    }
+
+  // What a relation reads, whatever its read modes are.
+  private val sourceOf: PartialFunction[LogicalPlan, Any] = {
+    case LogicalRelationWithTable(fsRelation: HadoopFsRelation, _) => fsRelation.location
+    case r: LogicalRelation => r.relation
+    case r: HiveTableRelation => r.tableMeta.identifier
+    case r: DataSourceV2Relation => r.table.name
   }
+
+  // Whether a plan node reads what one of `relations` reads, but is not the same result.
+  private def readsInAnotherForm(node: LogicalPlan, relations: Seq[LogicalPlan]): Boolean =
+    sourceOf.lift(node).exists { source =>
+      relations.exists(r => sourceOf(r) == source && !r.sameResult(node))
+    }
 
   /**
    * `plan` with each relation that records a CHAR/VARCHAR read mode replaced by the padding
-   * projection of that mode, the partition columns of each file source relation read as
-   * nullable, and each attribute reference read as nullable, nested types included, so that a
-   * type derived from a partition column, such as that of `array(p)`, does not tell plans apart.
+   * projection of that mode, and the partition columns of each file source relation read as
+   * nullable.
    */
   private def withoutReadModes(plan: LogicalPlan): LogicalPlan =
     plan.transformUpWithSubqueries {
@@ -568,8 +585,6 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
         ApplyCharTypePadding.withReadModeAsProjection(r)
       case r: DataSourceV2Relation if r.charVarcharReadMode.isDefined =>
         r.withReadModeAsProjection
-    }.transformAllExpressionsWithSubqueries {
-      case a: AttributeReference => a.withNullability(true).withDataType(a.dataType.asNullable)
     }
 
   /**
@@ -719,9 +734,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
   private[sql] def lookupCachedDataAcrossReadModes(query: Dataset[_]): Option[CachedData] = {
     val plan = query.queryExecution.normalized
     lookupCachedDataInternal(plan).orElse {
-      val matches = matchesAcrossReadModes(plan) { (entryPlan, target) =>
-        entryPlan.sameResult(target)
-      }
+      val matches = matchesAcrossReadModes(plan)((entryPlan, isTarget) => isTarget(entryPlan))
       cachedData.find(cd => matches(cd.plan))
     }
   }

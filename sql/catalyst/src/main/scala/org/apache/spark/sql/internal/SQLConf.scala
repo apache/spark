@@ -7623,8 +7623,10 @@ object SQLConf {
         "value is read as NULL. Such values can exist, for example, after an INSERT with " +
         s"`${STORE_ASSIGNMENT_POLICY.key}=LEGACY` or a `MSCK REPAIR TABLE` that registers a " +
         "`__HIVE_DEFAULT_PARTITION__` directory. INSERT still treats the columns as NOT NULL. " +
-        "A view that puts such a column in an array, a map or a struct fails to resolve while " +
-        "this configuration is enabled, unless the view was created with it enabled. " +
+        "While this configuration is enabled, a view or a SQL function that puts such a column " +
+        "in an array, a map or a struct can fail to resolve, unless it was created with the " +
+        "configuration enabled, and a streaming query that keeps such a column in its state can " +
+        "fail to restart from a checkpoint of Spark 4.2 or earlier. " +
         "For Hive tables that Spark reads with the data source APIs, use " +
         "`spark.sql.hive.convertMetastoreAsNullable` instead.")
       .version("4.3.1")
