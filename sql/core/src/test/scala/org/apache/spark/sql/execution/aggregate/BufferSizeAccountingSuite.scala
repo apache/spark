@@ -748,6 +748,8 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
       "CharType" -> Sized(Seq(CharType(80)), stringFloor),
       "VarcharType" -> Sized(Seq(VarcharType(80)), stringFloor),
       "BinaryType" -> Sized(Seq(BinaryType), stringFloor),
+      // UUID is schema-only until Spark can pass UUID values to aggregates.
+      "UuidType" -> NotAnInput,
       "VariantType" -> Sized(Seq(VariantType), stringFloor),
       "GeometryType" -> Sized(Seq(GeometryType(4326)), stringFloor),
       "GeographyType" -> Sized(Seq(GeographyType(4326)), stringFloor),
@@ -760,8 +762,13 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
         primitiveFloor),
       // A struct of its fields.
       "FileType" -> Sized(Seq(FileType()), stringFloor),
+      // VECTOR currently has a schema descriptor but no runtime value representation.
+      "VectorDataType" -> NotAnInput,
       // Internal types that no column or expression gives an aggregate.
-      "ObjectType" -> NotAnInput)
+      "ObjectType" -> NotAnInput,
+      // collect_list and collect_set fail when they serialize a buffer of OBJECT values.
+      // Revisit this decision once OBJECT values can be aggregated.
+      "SqlObjectType" -> NotAnInput)
     val discovered = concreteDataTypeClasses()
     assert(discovered.contains("UserDefinedType") && discovered.contains("StringType") &&
       discovered.contains("DecimalType"), discovered)
