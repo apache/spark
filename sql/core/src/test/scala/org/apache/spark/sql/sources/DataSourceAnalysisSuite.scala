@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.sources
 
+import org.apache.spark.SparkException
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.dsl.expressions._
@@ -83,7 +84,7 @@ class DataSourceAnalysisSuite extends SparkFunSuite with SQLHelper {
 
     testRule("Missing columns", caseSensitive) {
       // Missing columns.
-      intercept[AnalysisException] {
+      intercept[SparkException] {
         rule.convertStaticPartitions(
           sourceAttributes = Seq($"e".int),
           providedPartitions = Map("b" -> Some("1"), "c" -> None),
@@ -94,7 +95,7 @@ class DataSourceAnalysisSuite extends SparkFunSuite with SQLHelper {
 
     testRule("Missing partitioning columns", caseSensitive) {
       // Missing partitioning columns.
-      intercept[AnalysisException] {
+      intercept[SparkException] {
         rule.convertStaticPartitions(
           sourceAttributes = Seq($"e".int, $"f".int),
           providedPartitions = Map("b" -> Some("1")),
@@ -103,7 +104,7 @@ class DataSourceAnalysisSuite extends SparkFunSuite with SQLHelper {
       }
 
       // Missing partitioning columns.
-      intercept[AnalysisException] {
+      intercept[SparkException] {
         rule.convertStaticPartitions(
           sourceAttributes = Seq($"e".int, $"f".int, $"g".int),
           providedPartitions = Map("b" -> Some("1")),
@@ -112,7 +113,7 @@ class DataSourceAnalysisSuite extends SparkFunSuite with SQLHelper {
       }
 
       // Wrong partitioning columns.
-      intercept[AnalysisException] {
+      intercept[SparkException] {
         rule.convertStaticPartitions(
           sourceAttributes = Seq($"e".int, $"f".int),
           providedPartitions = Map("b" -> Some("1"), "d" -> None),
@@ -123,7 +124,7 @@ class DataSourceAnalysisSuite extends SparkFunSuite with SQLHelper {
 
     testRule("Wrong partitioning columns", caseSensitive) {
       // Wrong partitioning columns.
-      intercept[AnalysisException] {
+      intercept[SparkException] {
         rule.convertStaticPartitions(
           sourceAttributes = Seq($"e".int, $"f".int),
           providedPartitions = Map("b" -> Some("1"), "d" -> Some("2")),
@@ -132,7 +133,7 @@ class DataSourceAnalysisSuite extends SparkFunSuite with SQLHelper {
       }
 
       // Wrong partitioning columns.
-      intercept[AnalysisException] {
+      intercept[SparkException] {
         rule.convertStaticPartitions(
           sourceAttributes = Seq($"e".int),
           providedPartitions = Map("b" -> Some("1"), "c" -> Some("3"), "d" -> Some("2")),
@@ -142,7 +143,7 @@ class DataSourceAnalysisSuite extends SparkFunSuite with SQLHelper {
 
       if (caseSensitive) {
         // Wrong partitioning columns.
-        intercept[AnalysisException] {
+        intercept[SparkException] {
           rule.convertStaticPartitions(
             sourceAttributes = Seq($"e".int, $"f".int),
             providedPartitions = Map("b" -> Some("1"), "C" -> Some("3")),
@@ -156,7 +157,7 @@ class DataSourceAnalysisSuite extends SparkFunSuite with SQLHelper {
       // Static partitions need to appear before dynamic partitions.
       intercept[AnalysisException] {
         rule.convertStaticPartitions(
-          sourceAttributes = Seq($"e".int, $"f".int),
+          sourceAttributes = Seq($"e".int, $"f".int, $"g".int),
           providedPartitions = Map("b" -> None, "c" -> Some("3")),
           targetAttributes = targetAttributes,
           targetPartitionSchema = targetPartitionSchema)

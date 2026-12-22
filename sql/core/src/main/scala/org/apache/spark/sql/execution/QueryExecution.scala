@@ -37,6 +37,7 @@ import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{AppendData, Command, CommandResult, CompoundBody, CreateTableAsSelect, LogicalPlan, OverwriteByExpression, OverwritePartitionsDynamic, ReplaceTableAsSelect, ReturnAnswer, Union, UnresolvedInsert, UnresolvedWith, WithCTE}
 import org.apache.spark.sql.catalyst.rules.{PlanChangeLogger, Rule, RuleExecutor}
 import org.apache.spark.sql.catalyst.transactions.TransactionUtils
+import org.apache.spark.sql.catalyst.trees.TreePattern.CTE_REUSE
 import org.apache.spark.sql.catalyst.util.StringUtils.PlanStringConcat
 import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.classic.SparkSession
@@ -45,12 +46,12 @@ import org.apache.spark.sql.connector.catalog.transactions.Transaction
 import org.apache.spark.sql.execution.SQLExecution.EXECUTION_ROOT_ID_KEY
 import org.apache.spark.sql.execution.adaptive.{AdaptiveExecutionContext, AdaptiveSparkPlanExec, InsertAdaptiveSparkPlan, QueryStageExec}
 import org.apache.spark.sql.execution.bucketing.{CoalesceBucketsInJoin, DisableUnnecessaryBucketedScan}
-import org.apache.spark.sql.execution.datasources.v2.{TransactionalExec, V2TableRefreshUtil}
+import org.apache.spark.sql.execution.datasources.v2.{PackV2ScanPartitions, SizePerPartitionStorageFilters, TransactionalExec, V2TableRefreshUtil}
 import org.apache.spark.sql.execution.dynamicpruning.PlanDynamicPruningFilters
-import org.apache.spark.sql.execution.exchange.{EnablePipelinedShuffle, EnsureRequirements, PipelinedShuffleEligibility, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.exchange.{DistributedPipelinedShuffle, EnablePipelinedShuffle, EnsureRequirements, PipelinedShuffleEligibility, ShuffleExchangeExec, UnwrapCTEReuseExchange, VerifyCTEReuse}
 import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
 import org.apache.spark.sql.execution.streaming.checkpointing.OffsetSeqMetadata
-import org.apache.spark.sql.execution.streaming.runtime.{IncrementalExecution, WatermarkPropagator}
+import org.apache.spark.sql.execution.streaming.runtime.{IncrementalExecution, InsertShuffleBeforeStatefulCartesianProduct, WatermarkPropagator}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.scripting.SqlScriptingExecution
 import org.apache.spark.sql.streaming.OutputMode
@@ -382,6 +383,8 @@ class QueryExecution(
 
   def assertSparkPlanPrepared(): Unit = sparkPlan
 
+  @volatile private var executedPlanPrepared = false
+
   private val lazyExecutedPlan = LazyTry {
     // We need to materialize the optimizedPlan here, before tracking the planning phase, to ensure
     // that the optimization time is not counted as part of the planning phase.
@@ -396,6 +399,7 @@ class QueryExecution(
     // Note: For eagerly executed command it might have already been called in
     // `eagerlyExecutedCommand` and is a noop here.
     tracker.setReadyForExecution()
+    executedPlanPrepared = true
     plan
   }
 
@@ -414,26 +418,34 @@ class QueryExecution(
    * Closing that session here would stop the shared SparkContext.
    */
   private val lazyRegularShuffle = LazyTry {
-    def hasShuffle(plan: SparkPlan): Boolean = plan match {
-      case _: ShuffleExchangeExec => true
-      case a: AdaptiveSparkPlanExec => hasShuffle(a.executedPlan)
-      case q: QueryStageExec => hasShuffle(q.plan)
-      case other => other.children.exists(hasShuffle)
+    val plan = executedPlan
+    val mayPipeline =
+      PipelinedShuffleEligibility.enabled(plan, sparkSession.sessionState.conf)
+    def needsRegularShuffle(plan: SparkPlan): Boolean = plan match {
+      case s: ShuffleExchangeExec =>
+        s.pipelined || mayPipeline || needsRegularShuffle(s.child)
+      case a: AdaptiveSparkPlanExec => needsRegularShuffle(a.executedPlan)
+      case q: QueryStageExec => needsRegularShuffle(q.plan)
+      case other => other.children.exists(needsRegularShuffle)
     }
-    if (!sparkSession.sessionState.conf.localPipelinedShuffleEnabled ||
-        !PipelinedShuffleEligibility.enabled(executedPlan, sparkSession.sessionState.conf) ||
-        !hasShuffle(executedPlan)) {
+    if (!needsRegularShuffle(plan)) {
       this
     } else {
-      val session = SparkSession.getOrCloneSessionWithConfigsOff(
-        sparkSession, Seq(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED))
+      val session = sparkSession.cloneSession()
+      session.sessionState.conf.setConf(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED, false)
       new QueryExecution(session, commandExecuted, mode = mode,
         shuffleCleanupModeOpt = shuffleCleanupModeOpt,
         refreshPhaseEnabled = refreshPhaseEnabled, analyzerOpt = Some(analyzer))
     }
   }
 
-  private[sql] def withRegularShuffle: QueryExecution = lazyRegularShuffle.get
+  private[sql] def withRegularShuffle: QueryExecution = {
+    if (!sparkSession.sessionState.conf.localPipelinedShuffleEnabled && !executedPlanPrepared) {
+      this
+    } else {
+      lazyRegularShuffle.get
+    }
+  }
 
   val lazyToRdd = LazyTry {
     new SQLExecutionRDD(
@@ -466,8 +478,19 @@ class QueryExecution(
 
   protected def preparations: Seq[Rule[SparkPlan]] = {
     QueryExecution.preparations(sparkSession,
-      Option(InsertAdaptiveSparkPlan(AdaptiveExecutionContext(sparkSession, this))), false)
+      Option(InsertAdaptiveSparkPlan(AdaptiveExecutionContext(sparkSession, this))), false,
+      verifyCTEReuse = hasCTEReuse,
+      inTransaction = transactionOpt.isDefined)
   }
+
+  /**
+   * Whether the optimized plan, subqueries included, seals a CTE for guaranteed reuse. Only such a
+   * plan can hold a `LOCAL_SHUFFLE_FOR_CTE` shuffle, so only its preparation needs
+   * [[VerifyCTEReuse]]; every other query, including each streaming micro-batch and every query
+   * with the reuse flag off, skips that traversal. Subquery expressions propagate the pattern of
+   * their plans.
+   */
+  private def hasCTEReuse: Boolean = optimizedPlan.containsPattern(CTE_REUSE)
 
   protected def executePhase[T](phase: String)(block: => T): T = sparkSession.withActive {
     QueryExecution.withInternalError(s"The Spark SQL phase $phase failed with an internal error.") {
@@ -829,15 +852,32 @@ object QueryExecution {
   private[execution] def preparations(
       sparkSession: SparkSession,
       adaptiveExecutionRule: Option[InsertAdaptiveSparkPlan] = None,
-      subquery: Boolean): Seq[Rule[SparkPlan]] = {
+      subquery: Boolean,
+      verifyCTEReuse: Boolean = false,
+      inTransaction: Boolean = false): Seq[Rule[SparkPlan]] = {
     // Read once here so that both union barriers below, and the codegen gate they stamp for, answer
     // from the same values however long preparation takes.
     val unionConf = UnionConfSnapshot(sparkSession.sessionState.conf)
+    val ensureRequirements = EnsureRequirements()
     // `AdaptiveSparkPlanExec` is a leaf node. If inserted, all the following rules will be no-op
     // as the original plan is hidden behind `AdaptiveSparkPlanExec`.
     adaptiveExecutionRule.toSeq ++
     Seq(
+      // Unwrap CTEReuseExchange nodes first (AQE off): a sealed CTE body is a data field of the
+      // leaf until then, so every preparation rule that must see a CTE body has to run after this
+      // one. `CoalesceBucketsInJoin` then coalesces the joins inside a body, a
+      // `DynamicPruningSubquery` inside a body is planned by `PlanDynamicPruningFilters` (otherwise
+      // it is left unplanned and fails at execution), and `SizePerPartitionStorageFilters` sees
+      // the scans with per-partition bloom filters inside a body. Runs in both main and subquery
+      // passes so CTE references inside subqueries are also unwrapped.
+      UnwrapCTEReuseExchange,
       CoalesceBucketsInJoin,
+      // Must run before `EnsureRequirements`, which can put a node between the partial and the
+      // final aggregate of a per-partition bloom filter. This rule sizes both. It must also run
+      // before `PlanDynamicPruningFilters`, which reuses a broadcast for a DPP filter only when it
+      // matches the filter's build plan. That plan has no per-partition bloom filters. So a scan
+      // this rule plans without its bloom filters lets the broadcast above it match.
+      SizePerPartitionStorageFilters(ensureRequirements, unionConf),
       PlanDynamicPruningFilters(sparkSession),
       PlanSubqueries(sparkSession),
       RemoveRedundantProjects,
@@ -845,10 +885,13 @@ object QueryExecution {
       // records the conf that answer depends on, so the following `StampUnionDecisions` freezes the
       // decision under the same value the exchanges were planned against.
       new SnapshotUnionPreparationConf(unionConf),
-      EnsureRequirements(),
+      ensureRequirements,
       // Must run after `EnsureRequirements`: it fixes each `UnionExec`'s partitioning decision, and
       // the answer to fix is the one the exchanges around it were planned against.
       new StampUnionDecisions(unionConf),
+      // After EnsureRequirements, whose exchanges it must see. Not gated on streaming, since a
+      // batch plan can embed an already-planned stateful subtree.
+      InsertShuffleBeforeStatefulCartesianProduct,
       // This rule must be run after `EnsureRequirements`.
       InsertSortForLimitAndOffset,
       // `PushDownLocalSort` pushes a wider local sort down onto a narrower one below it, so a
@@ -872,6 +915,10 @@ object QueryExecution {
       // to satisfy and then silently lose that ordering. (This also matches the AQE rule order,
       // see `AdaptiveSparkPlanExec.queryStagePreparationRules`.)
       RemoveRedundantSorts,
+      // Must run after `ReplaceHashWithSortAgg` and `RemoveRedundantSorts`, which decide which
+      // operators rely on a scan's ordering, and before columnar transitions and codegen. A packed
+      // shuffle's input width is unknown, so `EnablePipelinedShuffle` keeps such a plan regular.
+      PackV2ScanPartitions,
       ApplyColumnarRulesAndInsertTransitions(
         SnapshotUnionPreparationConf.after(unionConf, sparkSession.sessionState.columnarRules),
         outputsColumnar = false),
@@ -883,7 +930,16 @@ object QueryExecution {
       (if (subquery) {
         Nil
       } else {
-        Seq(ReuseExchangeAndSubquery)
+        // VerifyCTEReuse runs only on the main query (not per-subquery) after
+        // ReuseExchangeAndSubquery, to verify guaranteed CTE shuffle reuse held (AQE off), and only
+        // when the caller found a sealed CTE in the optimized plan.
+        Seq(ReuseExchangeAndSubquery) ++
+          (if (verifyCTEReuse) {
+            Seq(VerifyCTEReuse(failOnReuseFailure =
+              sparkSession.sessionState.conf.getConf(SQLConf.FAIL_ON_CTE_REUSE_WITHOUT_AQE)))
+          } else {
+            Nil
+          }) :+ DistributedPipelinedShuffle(inTransaction = inTransaction)
       }) ++
       // Opt-in (SPARK-57399): runs last so it observes the final reuse decision (a reused
       // exchange means fan-out, which it refuses to make pipelined).
@@ -946,14 +1002,16 @@ object QueryExecution {
 
   /**
    * Prepare the [[SparkPlan]] for execution using exists adaptive execution context.
-   * This method is only called by [[PlanAdaptiveDynamicPruningFilters]].
+   * This method is only called by [[PlanAdaptiveDynamicPruningFilters]], for the build plans of
+   * dynamic pruning filters, so the adaptive plan it inserts is a subquery plan.
    */
   def prepareExecutedPlan(
       plan: LogicalPlan,
       context: AdaptiveExecutionContext): SparkPlan = {
     val sparkPlan = createSparkPlan(context.session.sessionState.planner, plan.clone())
+    val adaptiveExecutionRule = InsertAdaptiveSparkPlan(context, isSubquery = true)
     val preparationRules =
-      preparations(context.session, Option(InsertAdaptiveSparkPlan(context)), true)
+      preparations(context.session, Option(adaptiveExecutionRule), true)
     prepareForExecution(preparationRules, sparkPlan.clone())
   }
 

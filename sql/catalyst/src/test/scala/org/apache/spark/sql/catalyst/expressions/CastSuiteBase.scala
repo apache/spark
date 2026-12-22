@@ -18,16 +18,17 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import java.sql.{Date, Timestamp}
-import java.time.{Duration, LocalDate, LocalDateTime, LocalTime, Period}
+import java.time.{Duration, Instant, LocalDate, LocalDateTime, LocalTime, Period}
 import java.time.temporal.ChronoUnit
 import java.util.{Calendar, Locale, TimeZone}
 
-import org.apache.spark.{SparkException, SparkFunSuite, SparkIllegalArgumentException}
+import org.apache.spark.{SparkException, SparkFunSuite, SparkIllegalArgumentException, SparkRuntimeException}
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenContext
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, ArrayData, GenericArrayData, MapData}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -35,13 +36,13 @@ import org.apache.spark.sql.catalyst.util.DateTimeUtils._
 import org.apache.spark.sql.catalyst.util.IntervalUtils
 import org.apache.spark.sql.catalyst.util.IntervalUtils.microsToDuration
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils._
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.types.DataTypeTestUtils.{dayTimeIntervalTypes, yearMonthIntervalTypes}
 import org.apache.spark.sql.types.DayTimeIntervalType.{DAY, HOUR, MINUTE, SECOND}
 import org.apache.spark.sql.types.UpCastRule.numericPrecedence
 import org.apache.spark.sql.types.YearMonthIntervalType.{MONTH, YEAR}
-import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String}
+import org.apache.spark.unsafe.types.{CalendarInterval, TimestampNanosVal, UTF8String}
 import org.apache.spark.util.ThreadUtils
 
 /**
@@ -330,6 +331,70 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     assert(cast("abcdef", FloatType).nullable)
   }
 
+  test("SPARK-59182: cast from string trims the characters that String.trim removes") {
+    import org.apache.spark.unsafe.types.CalendarInterval
+
+    Seq(
+      ("1", ByteType, 1.toByte),
+      ("1", ShortType, 1.toShort),
+      ("1", IntegerType, 1),
+      ("1", LongType, 1L),
+      ("1.5", FloatType, 1.5f),
+      ("1.5", DoubleType, 1.5),
+      ("1.5", DecimalType(2, 1), Decimal(1.5)),
+      ("true", BooleanType, true),
+      ("2024-01-02", DateType, LocalDate.of(2024, 1, 2)),
+      ("2024-01-02 03:04:05", TimestampType, Instant.parse("2024-01-02T03:04:05Z")),
+      ("2024-01-02 03:04:05", TimestampNTZType, LocalDateTime.of(2024, 1, 2, 3, 4, 5)),
+      ("2024-01-02 03:04:05.123456789", TimestampLTZNanosType(9),
+        instantToNanosVal(Instant.parse("2024-01-02T03:04:05.123456789Z"))),
+      ("2024-01-02 03:04:05.123456789", TimestampNTZNanosType(9),
+        localDateTimeToNanosVal(LocalDateTime.of(2024, 1, 2, 3, 4, 5, 123456789))),
+      ("03:04:05", TimeType(), localTime(3, 4, 5)),
+      ("1-2", YearMonthIntervalType(), 14),
+      ("1 02:03:04", DayTimeIntervalType(), 93784000000L),
+      ("1 day", CalendarIntervalType, new CalendarInterval(0, 1, 0L))
+    ).foreach { case (value, to, expected) =>
+      // The C0 control characters (U+0000 to U+001F) and spaces are trimmed.
+      checkEvaluation(cast("\u0000\u001F \t" + value + "\n \u0001", to, UTC_OPT), expected)
+
+      // DEL (U+007F) is not trimmed, so the input is malformed.
+      Seq(value + "\u007F", "\u007F" + value).foreach { input =>
+        to match {
+          case _: YearMonthIntervalType =>
+            checkErrorInExpression[SparkIllegalArgumentException](
+              cast(input, to),
+              "INVALID_INTERVAL_FORMAT.UNMATCHED_FORMAT_STRING",
+              Map(
+                "typeName" -> "interval year to month",
+                "intervalStr" -> "year-month",
+                "supportedFormat" -> "`[+|-]y-m`, `INTERVAL [+|-]'[+|-]y-m' YEAR TO MONTH`",
+                "input" -> input))
+          case _: DayTimeIntervalType =>
+            checkErrorInExpression[SparkIllegalArgumentException](
+              cast(input, to),
+              "INVALID_INTERVAL_FORMAT.UNMATCHED_FORMAT_STRING_WITH_NOTICE",
+              Map(
+                "typeName" -> "interval day to second",
+                "intervalStr" -> "day-time",
+                "supportedFormat" ->
+                  "`[+|-]d h:m:s.n`, `INTERVAL [+|-]'[+|-]d h:m:s.n' DAY TO SECOND`",
+                "input" -> input))
+          case CalendarIntervalType =>
+            // A cast to CalendarIntervalType returns NULL for a malformed string in every mode.
+            checkEvaluation(cast(input, to), null)
+          case _ if evalMode == EvalMode.LEGACY =>
+            checkEvaluation(cast(input, to, UTC_OPT), null)
+          case _ =>
+            checkExceptionInExpression[RuntimeException](
+              cast(input, to, UTC_OPT),
+              s"The value ${toSQLValue(input, StringType)} of the type ${toSQLType(StringType)} " +
+                s"cannot be cast to ${toSQLType(to)} because it is malformed.")
+        }
+      }
+    }
+  }
+
   test("SPARK-60118: cast string of zero with a large exponent to decimal") {
     Seq("0e38", "0e39", "-0E+100", "0e2147483647").foreach { s =>
       checkEvaluation(cast(s, DecimalType(10, 2)), Decimal("0.00"))
@@ -492,6 +557,186 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     {
       val ret = cast(map, IntegerType)
       assert(ret.resolved === false)
+    }
+  }
+
+  test("cast from map whose key cast merges distinct keys") {
+    // TIMESTAMP to DATE turns two times of a day into that day, DOUBLE to FLOAT rounds
+    // 1.00000001 and 1.00000002 to 1.0, and BIGINT to DOUBLE rounds 2^53 + 1 to 2^53.
+    val day = LocalDate.of(2024, 1, 1)
+    def timestamps: Literal = Literal.create(
+      Map(Instant.parse("2024-01-01T08:00:00Z") -> 1.5D,
+        Instant.parse("2024-01-01T20:00:00Z") -> 2.5D),
+      MapType(TimestampType, DoubleType))
+    val dateMap = MapType(DateType, DoubleType)
+    val lossyCasts = Seq(
+      (timestamps, dateMap, localDateToDays(day).toString, Map(day -> 2.5D)),
+      (Literal.create(Map(1.00000001D -> 1, 1.00000002D -> 2), MapType(DoubleType, IntegerType)),
+        MapType(FloatType, IntegerType), "1.0", Map(1.0F -> 2)),
+      (Literal.create(Map((1L << 53) -> 1, ((1L << 53) + 1) -> 2), MapType(LongType, IntegerType)),
+        MapType(DoubleType, IntegerType), (1L << 53).toDouble.toString,
+        Map((1L << 53).toDouble -> 2)),
+      // Keys the builder orders rather than hashes: a case-insensitive collation and structs.
+      // LAST_WIN keeps the first key with the last value.
+      (Literal.create(Map("a" -> 1, "A" -> 2), MapType(StringType, IntegerType)),
+        MapType(StringType("UTF8_LCASE"), IntegerType), "A", Map("a" -> 2)),
+      (Literal.create(
+        Map(Row(Instant.parse("2024-01-01T08:00:00Z")) -> 1.5D,
+          Row(Instant.parse("2024-01-01T20:00:00Z")) -> 2.5D),
+        MapType(new StructType().add("t", TimestampType), DoubleType)),
+        MapType(new StructType().add("t", DateType), DoubleType),
+        s"[${localDateToDays(day)}]", Map(Row(day) -> 2.5D)),
+      // CHAR(2) pads 'a' to 'a '.
+      (Literal.create(Map("a" -> 1, "a " -> 2), MapType(StringType, IntegerType)),
+        MapType(CharType(2), IntegerType), "a ", Map("a " -> 2))
+    ) ++ (if (evalMode != EvalMode.TRY) {
+      // TRY_CAST returns NULL for the failing array element or struct field only, see
+      // TryCastSuite.
+      Seq(
+        (Literal(new GenericArrayData(Array(timestamps.value)), ArrayType(timestamps.dataType)),
+          ArrayType(dateMap), localDateToDays(day).toString, Seq(Map(day -> 2.5D))),
+        (Literal(InternalRow(timestamps.value), new StructType().add("m", timestamps.dataType)),
+          new StructType().add("m", dateMap), localDateToDays(day).toString,
+          Row(Map(day -> 2.5D))))
+    } else {
+      Nil
+    }) ++ (if (evalMode == EvalMode.ANSI) {
+      // Without ANSI, a map cast resolves only when `Cast.forceNullable` does not flag its key
+      // cast, and it flags STRING to INT, as 'a' becomes NULL, and every fractional to integral
+      // cast, such as DOUBLE to INT.
+      Seq(
+        (Literal.create(Map(1.2D -> 1, 1.7D -> 2), MapType(DoubleType, IntegerType)),
+          MapType(IntegerType, IntegerType), "1", Map(1 -> 2)),
+        (Literal.create(Map("01" -> 1, "1" -> 2), MapType(StringType, IntegerType)),
+          MapType(IntegerType, IntegerType), "1", Map(1 -> 2)))
+    } else {
+      Nil
+    })
+    lossyCasts.foreach { case (input, to, duplicateKey, lastWin) =>
+      withClue(s"${input.dataType.sql} to ${to.sql}: ") {
+        withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+          checkErrorInExpression[SparkRuntimeException](
+            cast(input, to, UTC_OPT),
+            condition = "DUPLICATED_MAP_KEY",
+            parameters = Map(
+              "key" -> duplicateKey,
+              "mapKeyDedupPolicy" -> "\"spark.sql.mapKeyDedupPolicy\""))
+        }
+        withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+          checkEvaluation(cast(input, to, UTC_OPT), lastWin)
+        }
+        withSQLConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "true") {
+          val legacyMap = cast(input, to, UTC_OPT).eval() match {
+            case m: MapData => m
+            case a: ArrayData => a.getMap(0)
+            case r: InternalRow => r.getMap(0)
+          }
+          assert(legacyMap.numElements() == 2)
+        }
+      }
+    }
+
+    // A decimal with a negative scale, which the legacy config allows, can exceed the DOUBLE
+    // range, so 1E400 and 2E400 both become Infinity.
+    withSQLConf(
+        SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true",
+        SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      val decimalKeys = Literal(
+        ArrayBasedMapData(
+          Array(Decimal(BigDecimal("1E400"), 1, -400), Decimal(BigDecimal("2E400"), 1, -400)),
+          Array(1, 2)),
+        MapType(DecimalType(1, -400), IntegerType, valueContainsNull = false))
+      checkErrorInExpression[SparkRuntimeException](
+        cast(decimalKeys, MapType(DoubleType, IntegerType), UTC_OPT),
+        condition = "DUPLICATED_MAP_KEY",
+        parameters = Map(
+          "key" -> "Infinity",
+          "mapKeyDedupPolicy" -> "\"spark.sql.mapKeyDedupPolicy\""))
+    }
+
+    // A lossy key cast whose keys stay distinct keeps every entry.
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      checkEvaluation(
+        cast(Literal.create(Map(1.5D -> 1, 2.5D -> 2)), MapType(FloatType, IntegerType)),
+        Map(1.5F -> 1, 2.5F -> 2))
+    }
+  }
+
+  test("cast from map whose keys are not orderable") {
+    // ArrayBasedMapBuilder can not compare a struct with an interval, so the cast keeps the keys
+    // as they are, as before.
+    val fromKey = new StructType().add("x", DoubleType).add("i", CalendarIntervalType)
+    val toKey = new StructType().add("x", FloatType).add("i", CalendarIntervalType)
+    assert(mapKeyCastMayMergeKeys(fromKey, toKey) && !mapKeyCastNeedsDeduplication(fromKey, toKey))
+    val interval = new CalendarInterval(0, 1, 0)
+    val input = Literal.create(Map(Row(1.5D, interval) -> 1), MapType(fromKey, IntegerType))
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      checkEvaluation(cast(input, MapType(toKey, IntegerType)), Map(Row(1.5F, interval) -> 1))
+      checkEvaluation(
+        cast(Literal(new GenericArrayData(Array(input.value)), ArrayType(input.dataType)),
+          ArrayType(MapType(toKey, IntegerType))),
+        Seq(Map(Row(1.5F, interval) -> 1)))
+    }
+  }
+
+  test("map key casts that can merge distinct keys") {
+    val oneToOne = Seq(
+      IntegerType -> LongType,
+      ByteType -> ShortType,
+      ShortType -> FloatType,
+      IntegerType -> DoubleType,
+      FloatType -> DoubleType,
+      LongType -> DecimalType(20, 0),
+      DecimalType(10, 2) -> DecimalType(12, 3),
+      IntegerType -> StringType,
+      BooleanType -> StringType,
+      StringType("UTF8_LCASE") -> StringType,
+      ArrayType(IntegerType) -> ArrayType(LongType),
+      new StructType().add("a", IntegerType) -> new StructType().add("b", LongType),
+      // Only an empty map has NULL keys.
+      NullType -> IntegerType,
+      BooleanType -> IntegerType,
+      BooleanType -> DoubleType,
+      DecimalType(10, 2) -> DoubleType,
+      DecimalType(15, 0) -> DoubleType,
+      BinaryType -> StringType,
+      DayTimeIntervalType(HOUR, SECOND) -> DayTimeIntervalType(DAY, SECOND),
+      DayTimeIntervalType(DAY, SECOND) -> DayTimeIntervalType(SECOND),
+      YearMonthIntervalType(YEAR) -> YearMonthIntervalType(YEAR, MONTH),
+      YearMonthIntervalType(YEAR, MONTH) -> YearMonthIntervalType(MONTH))
+    oneToOne.foreach { case (from, to) =>
+      assert(!mapKeyCastMayMergeKeys(from, to), s"${from.sql} to ${to.sql}")
+    }
+    // A negative scale can exceed the DOUBLE range, where distinct decimals become Infinity.
+    withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
+      assert(mapKeyCastMayMergeKeys(DecimalType(1, -400), DoubleType))
+    }
+    // The predicate is conservative: e.g. INT to UTF8_LCASE strings can not merge keys, but the
+    // collation alone makes it return true.
+    val mayMerge = Seq(
+      DoubleType -> IntegerType,
+      LongType -> IntegerType,
+      LongType -> DoubleType,
+      IntegerType -> FloatType,
+      DecimalType(10, 2) -> DecimalType(10, 1),
+      StringType -> IntegerType,
+      StringType -> StringType("UTF8_LCASE"),
+      StringType -> CharType(2),
+      DecimalType(16, 0) -> DoubleType,
+      IntegerType -> StringType("UTF8_LCASE"),
+      TimestampType -> DateType,
+      DateType -> TimestampType,
+      // DATE to TIMESTAMP_NTZ overflows for dates far from 1970, which TRY_CAST turns into NULL
+      // in a struct field or array element of a key.
+      DateType -> TimestampNTZType,
+      TimestampType -> TimestampNTZType,
+      DayTimeIntervalType(DAY, SECOND) -> DayTimeIntervalType(DAY),
+      YearMonthIntervalType(YEAR, MONTH) -> YearMonthIntervalType(YEAR),
+      ArrayType(DoubleType) -> ArrayType(IntegerType),
+      new StructType().add("a", IntegerType).add("b", DoubleType) ->
+        new StructType().add("a", LongType).add("b", IntegerType))
+    mayMerge.foreach { case (from, to) =>
+      assert(mapKeyCastMayMergeKeys(from, to), s"${from.sql} to ${to.sql}")
     }
   }
 
@@ -933,19 +1178,136 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("SPARK-57303: try-cast nullability follows up-cast admissibility for the timestamp family") {
-    // `Cast.nullable`'s try-cast branch keys on `Cast.canUpCast`: an up-cast (lossless widening
-    // within the timestamp family, or DATE -> ts) never fails, so a non-null child stays non-null;
-    // a lossy narrowing is not an up-cast, so the try-cast is conservatively nullable.
+    // `Cast.nullable`'s try-cast branch keys on `Cast.canUpCast`: a lossless widening within the
+    // TIMESTAMP or the TIMESTAMP_NTZ family never fails, so a non-null child stays non-null; a
+    // lossy narrowing is not an up-cast, so the try-cast is conservatively nullable. DATE -> ts and
+    // the up-casts between the two families can overflow (a date far from the epoch, a time zone
+    // shift near an end of the range), so they are nullable too. In a nested type, such an
+    // overflow in an element, value or field declared NOT NULL, or in a map key, makes the
+    // enclosing value NULL, so the try-cast is nullable when that value is NOT NULL up to the top.
     def tryCast(from: DataType, to: DataType): Cast =
       Cast(AttributeReference("c", from, nullable = false)(), to, evalMode = EvalMode.TRY)
     foreachNanosPrecision { p =>
-      // Lossless widening micros -> nanos(p) and DATE -> nanos(p): non-null child stays non-null.
+      // Lossless widening micros -> nanos(p): non-null child stays non-null.
       assert(!tryCast(TimestampNTZType, TimestampNTZNanosType(p)).nullable)
       assert(!tryCast(TimestampType, TimestampLTZNanosType(p)).nullable)
-      assert(!tryCast(DateType, TimestampNTZNanosType(p)).nullable)
+      assert(tryCast(DateType, TimestampNTZNanosType(p)).nullable)
       // Lossy narrowing nanos(p) -> micros is not an up-cast, so the try-cast is nullable.
       assert(tryCast(TimestampNTZNanosType(p), TimestampNTZType).nullable)
       assert(tryCast(TimestampLTZNanosType(p), TimestampType).nullable)
+      // Between the TIMESTAMP and TIMESTAMP_NTZ families: shifted by the time zone, can overflow.
+      assert(tryCast(TimestampType, TimestampNTZNanosType(p)).nullable)
+      assert(tryCast(TimestampNTZType, TimestampLTZNanosType(p)).nullable)
+      assert(tryCast(TimestampLTZNanosType(p), TimestampNTZNanosType(p)).nullable)
+      assert(tryCast(TimestampNTZNanosType(p), TimestampLTZNanosType(p)).nullable)
+    }
+    assert(tryCast(TimestampType, TimestampNTZType).nullable)
+    assert(tryCast(TimestampNTZType, TimestampType).nullable)
+  }
+
+  test("SPARK-62950: try-cast between TIMESTAMP and TIMESTAMP_NTZ that overflows gives NULL") {
+    // Tokyo is ahead of UTC: the largest instant overflows when shifted to local time, and the
+    // smallest local time overflows when shifted back to an instant.
+    val tokyo = Some("Asia/Tokyo")
+    Seq(
+      Cast(Literal.create(Long.MaxValue, TimestampType), TimestampNTZType, tokyo, EvalMode.TRY),
+      Cast(Literal.create(Long.MinValue, TimestampNTZType), TimestampType, tokyo, EvalMode.TRY)
+    ).foreach { cast =>
+      assert(cast.nullable)
+      checkEvaluation(cast, null)
+    }
+  }
+
+  test("SPARK-62950: try-cast of a date far from the epoch to a timestamp gives NULL") {
+    val farDate = Literal.create(Int.MaxValue, DateType)
+    val targets = Seq(TimestampType, TimestampNTZType) ++
+      Seq(TimestampNTZNanosType(9), TimestampLTZNanosType(9))
+    targets.foreach { to =>
+      val cast = Cast(farDate, to, evalMode = EvalMode.TRY)
+      assert(cast.nullable, to)
+      checkEvaluation(cast, null)
+    }
+  }
+
+  test("SPARK-62950: try-cast that fails in a NOT NULL nested slot gives NULL for the nearest " +
+      "enclosing value that can be NULL") {
+    val farDate = Literal.create(Int.MaxValue, DateType)
+    val nearDate = Literal.create(19000, DateType)
+    val nearMicros = 19000L * MICROS_PER_DAY
+    def tryCast(child: Expression, to: DataType): Cast = Cast(child, to, UTC_OPT, EvalMode.TRY)
+    def struct(value: Expression): Expression = CreateNamedStruct(Seq(Literal("a"), value))
+    val notNullField = StructType(Seq(StructField("a", TimestampType, nullable = false)))
+
+    // A NOT NULL struct field: the struct becomes NULL, and so does the field taken from it.
+    val farStruct = tryCast(struct(farDate), notNullField)
+    assert(farStruct.nullable)
+    checkEvaluation(farStruct, null)
+    checkEvaluation(GetStructField(farStruct, 0), null)
+    checkEvaluation(GetStructField(tryCast(struct(nearDate), notNullField), 0), nearMicros)
+    // Any map key.
+    val farKey = tryCast(CreateMap(Seq(farDate, Literal(1))),
+      MapType(TimestampType, IntegerType, valueContainsNull = true))
+    assert(farKey.nullable)
+    checkEvaluation(farKey, null)
+    checkEvaluation(MapKeys(farKey), null)
+    // A NOT NULL array element or map value.
+    Seq(
+      tryCast(CreateArray(Seq(nearDate, farDate)), ArrayType(TimestampType, containsNull = false)),
+      tryCast(CreateMap(Seq(Literal(1), farDate)),
+        MapType(IntegerType, TimestampType, valueContainsNull = false))
+    ).foreach { cast =>
+      assert(cast.nullable, cast.dataType)
+      checkEvaluation(cast, null)
+    }
+    // Between the TIMESTAMP and TIMESTAMP_NTZ families, as in the top-level test above.
+    val ntzStruct = Cast(struct(Literal.create(Long.MaxValue, TimestampType)),
+      StructType(Seq(StructField("a", TimestampNTZType, nullable = false))), Some("Asia/Tokyo"),
+      EvalMode.TRY)
+    assert(ntzStruct.nullable)
+    checkEvaluation(ntzStruct, null)
+    // The failure reaches the nearest enclosing value that can be NULL, through every NOT NULL one.
+    checkEvaluation(
+      tryCast(struct(struct(farDate)),
+        StructType(Seq(StructField("a", notNullField, nullable = true)))),
+      Row(null))
+    val notNullInner = tryCast(struct(struct(farDate)),
+      StructType(Seq(StructField("a", notNullField, nullable = false))))
+    assert(notNullInner.nullable)
+    checkEvaluation(notNullInner, null)
+    val structs = tryCast(CreateArray(Seq(struct(farDate), struct(nearDate))),
+      ArrayType(notNullField, containsNull = true))
+    assert(!structs.nullable)
+    checkEvaluation(structs, Seq(null, Row(nearMicros)))
+    // Other conversions that fail into a NOT NULL slot, such as an INT that overflows a TINYINT.
+    val ints = CreateArray(Seq(Literal(1000), Literal(1)))
+    checkEvaluation(tryCast(ints, ArrayType(ByteType, containsNull = false)), null)
+    checkEvaluation(tryCast(ints, ArrayType(ByteType, containsNull = true)), Seq(null, 1.toByte))
+    checkEvaluation(
+      tryCast(struct(Literal(1000)), StructType(Seq(StructField("a", ByteType, nullable = false)))),
+      null)
+
+    // A slot that can be NULL keeps the NULL, and the cast of a non-nullable child stays
+    // non-nullable.
+    val nullableElements =
+      tryCast(CreateArray(Seq(farDate, nearDate)), ArrayType(TimestampType, containsNull = true))
+    assert(!nullableElements.nullable)
+    checkEvaluation(nullableElements, Seq(null, nearMicros))
+    // A widening within the TIMESTAMP_NTZ family never fails, also in a NOT NULL slot.
+    val ntzToNanos = Cast(
+      AttributeReference("s", StructType(Seq(StructField("a", TimestampNTZType, nullable = false))),
+        nullable = false)(),
+      StructType(Seq(StructField("a", TimestampNTZNanosType(9), nullable = false))),
+      evalMode = EvalMode.TRY)
+    assert(!ntzToNanos.nullable)
+    // Outside TRY, the same casts keep their nullability and results.
+    Seq(EvalMode.LEGACY, EvalMode.ANSI).foreach { mode =>
+      val nearStruct = Cast(struct(nearDate), notNullField, UTC_OPT, mode)
+      assert(!nearStruct.nullable, mode)
+      checkEvaluation(nearStruct, Row(nearMicros))
+      val nearKey = Cast(CreateMap(Seq(nearDate, Literal(1))),
+        MapType(TimestampType, IntegerType, valueContainsNull = true), UTC_OPT, mode)
+      assert(!nearKey.nullable, mode)
+      checkEvaluation(MapKeys(nearKey), Seq(nearMicros))
     }
   }
 
@@ -2580,6 +2942,32 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("SPARK-60451: a cast of a special datetime value is not context independent foldable") {
+    // `SpecialDatetimeValues` replaces these casts, and evaluating them does not give the value.
+    Seq(
+      cast(Literal("today"), DateType),
+      cast(Literal(" Epoch "), DateType),
+      cast(Concat(Seq(Literal("tomor"), Literal("row"))), DateType),
+      cast(Literal("now"), TimestampNTZType),
+      cast(Literal("yesterday"), TimestampNTZType),
+      cast(Literal("today"), TimestampNTZNanosType(9)),
+      cast(Literal("epoch"), TimestampNTZNanosType(7))
+    ).foreach { expr =>
+      assert(expr.foldable, s"Expression $expr should be foldable")
+      assert(!expr.contextIndependentFoldable,
+        s"Expression $expr should not be context independent foldable")
+    }
+    // Other strings are cast as they are evaluated.
+    Seq(
+      cast(Literal("abc"), DateType),
+      cast(Literal("2023-01-01 00:00:00"), TimestampNTZType),
+      cast(Literal("2023-01-01 00:00:00"), TimestampNTZNanosType(9))
+    ).foreach { expr =>
+      assert(expr.contextIndependentFoldable,
+        s"Expression $expr should be context independent foldable")
+    }
+  }
+
   test("SPARK-51562: cast alias - time function") {
     import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
     import org.apache.spark.sql.catalyst.FunctionIdentifier
@@ -2719,7 +3107,7 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("SPARK-60179: needsTimeZone covers complex types collapsing to a string") {
-    // An LTZ leaf is rendered in the session time zone at any nesting depth.
+    // An LTZ or VARIANT leaf is rendered in the session time zone at any nesting depth.
     Seq(
       ArrayType(TimestampType),
       MapType(IntegerType, TimestampType),
@@ -2728,29 +3116,29 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       new StructType().add("i", IntegerType).add("t", TimestampLTZNanosType(9)),
       ArrayType(ArrayType(TimestampType)),
       ArrayType(new StructType().add("t", TimestampType)),
-      new PythonUserDefinedType(ArrayType(TimestampType), "pyClass", "serializedClass"))
+      new PythonUserDefinedType(ArrayType(TimestampType), "pyClass", "serializedClass"),
+      ArrayType(VariantType),
+      MapType(IntegerType, VariantType),
+      new StructType().add("v", VariantType))
       .foreach { from =>
       assert(Cast.needsTimeZone(from, StringType), s"$from -> STRING")
       // One level further out, the ARRAY/ARRAY case recurses into the pair above.
       assert(Cast.needsTimeZone(ArrayType(from), ArrayType(StringType)),
         s"ARRAY<$from> -> ARRAY<STRING>")
     }
-    // TIMESTAMP_NTZ, DATE and TIME render on a fixed grid, and a nested VARIANT renders at UTC.
+    // TIMESTAMP_NTZ, DATE and TIME render on a fixed grid.
     Seq(
       ArrayType(TimestampNTZType),
       MapType(IntegerType, DateType),
       new StructType().add("t", TimestampNTZNanosType(9)).add("d", DateType),
       ArrayType(ArrayType(TimeType(TimeType.MAX_PRECISION))),
-      ArrayType(VariantType),
-      MapType(IntegerType, VariantType),
-      new StructType().add("v", VariantType),
       new PythonUserDefinedType(ArrayType(TimestampNTZType), "pyClass", "serializedClass"))
       .foreach { from =>
       assert(!Cast.needsTimeZone(from, StringType), s"$from -> STRING")
       assert(!Cast.needsTimeZone(ArrayType(from), ArrayType(StringType)),
         s"ARRAY<$from> -> ARRAY<STRING>")
     }
-    // A top-level VARIANT still reads the zone, element-wise casts included.
+    // A top-level VARIANT reads the zone, element-wise casts included.
     assert(Cast.needsTimeZone(VariantType, StringType))
     assert(Cast.needsTimeZone(ArrayType(VariantType), ArrayType(StringType)))
   }
@@ -2766,6 +3154,16 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(Cast(arrayOfTimestamp, StringType, UTC_OPT), "[1970-01-01 00:00:00]")
     checkEvaluation(
       Cast(arrayOfTimestamp, StringType, Option(LA.getId)), "[1969-12-31 16:00:00]")
+    // A nested VARIANT renders its TIMESTAMP values in the zone too.
+    val arrayOfVariant = CreateArray(Seq(Cast(Literal.create(0L, TimestampType), VariantType)))
+    assert(!Cast(arrayOfVariant, StringType).resolved)
+    assert(Cast(arrayOfVariant, StringType, UTC_OPT).resolved)
+    assert(!Cast(arrayOfVariant, StringType, UTC_OPT)
+      .semanticEquals(Cast(arrayOfVariant, StringType, Option(LA.getId))))
+    checkEvaluation(
+      Cast(arrayOfVariant, StringType, UTC_OPT), "[\"1970-01-01 00:00:00+00:00\"]")
+    checkEvaluation(
+      Cast(arrayOfVariant, StringType, Option(LA.getId)), "[\"1969-12-31 16:00:00-08:00\"]")
     // The NTZ control renders on a fixed grid and stays resolvable without a zone.
     val arrayOfTimestampNTZ = Literal.create(Seq(0L), ArrayType(TimestampNTZType))
     assert(Cast(arrayOfTimestampNTZ, StringType).resolved)
@@ -3069,5 +3467,390 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     val maxNanos = Literal.create(LocalTime.of(23, 59, 59, 999999999), TimeType(9))
     checkEvaluation(cast(maxNanos, IntegerType), 86399)
     checkEvaluation(cast(maxNanos, LongType), 86399L)
+  }
+
+  // ----------------------------- Cast to FileType -----------------------------
+
+  private val fileUri = "s3://bucket/dir/file.bin"
+
+  private def fileRow(
+      uri: String = fileUri,
+      offset: java.lang.Long = null,
+      size: java.lang.Long = 5L,
+      contentType: String = "text/plain",
+      checksum: String = "v1"): InternalRow = {
+    new GenericInternalRow(Array[Any](
+      UTF8String.fromString(uri),
+      offset,
+      size,
+      UTF8String.fromString(contentType),
+      UTF8String.fromString(checksum),
+      null))
+  }
+
+  private def publicFileLiteral(
+      uri: String = fileUri,
+      offset: java.lang.Long = null,
+      size: java.lang.Long = 5L,
+      contentType: String = "text/plain",
+      checksum: String = "v1"): Literal = {
+    Literal.create(
+      InternalRow(UTF8String.fromString(uri), offset, size,
+        UTF8String.fromString(contentType), UTF8String.fromString(checksum)),
+      StructType(FileType.PUBLIC_FIELDS))
+  }
+
+  private def parseVariant(json: String): Literal =
+    Literal(variant.VariantExpressionEvalUtils.parseJson(UTF8String.fromString(json)))
+
+  test("cast to FILE: rejects sources other than a struct, a variant or a FILE") {
+    Seq(Literal("foo"), Literal(42), Literal(Array[Byte](1, 2))).foreach { source =>
+      assert(cast(source, FileType()).checkInputDataTypes().isFailure)
+    }
+  }
+
+  test("cast struct and variant to FILE: allowed to FILE but not to FILE EXTERNAL") {
+    Seq(publicFileLiteral(), parseVariant(s"""{"uri":"$fileUri"}""")).foreach { source =>
+      assert(cast(source, FileType()).checkInputDataTypes().isSuccess)
+      assert(cast(source, FileType.external).checkInputDataTypes().isFailure)
+    }
+  }
+
+  test("cast struct to FILE: rejects a struct with wrong field order, extra or missing fields") {
+    val wrongOrder = StructType(Seq(
+      StructField("size", LongType),
+      StructField("offset", LongType),
+      StructField("uri", StringType),
+      StructField("content_type", StringType),
+      StructField("checksum", StringType)))
+    val withInline = FileType.asStruct
+    val tooMany = StructType(FileType.PUBLIC_FIELDS :+ StructField("extra", StringType))
+    val tooFew = StructType(FileType.PUBLIC_FIELDS.dropRight(1))
+    val noUri = StructType(StructField("path", StringType) +: FileType.PUBLIC_FIELDS.drop(1))
+    val wrongFieldType = StructType(
+      FileType.PUBLIC_FIELDS.updated(FileType.SIZE_INDEX, StructField("size", BinaryType)))
+    Seq(wrongOrder, withInline, tooMany, tooFew, noUri, wrongFieldType).foreach { t =>
+      assert(cast(Literal.default(t), FileType()).checkInputDataTypes().isFailure, t)
+    }
+  }
+
+  test("cast struct to FILE: returns the FILE value with a null inline field") {
+    checkEvaluation(cast(publicFileLiteral(), FileType()), fileRow())
+  }
+
+  test("cast struct to FILE: field names are matched with the session resolver") {
+    val srcType = StructType(Seq(
+      StructField("URI", StringType),
+      StructField("Offset", LongType),
+      StructField("Size", LongType),
+      StructField("CONTENT_TYPE", StringType),
+      StructField("Checksum", StringType)))
+    val src = publicFileLiteral().copy(dataType = srcType)
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      checkEvaluation(cast(src, FileType()), fileRow())
+    }
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      assert(cast(src, FileType()).checkInputDataTypes().isFailure)
+      checkEvaluation(cast(publicFileLiteral(), FileType()), fileRow())
+    }
+  }
+
+  test("cast struct to FILE: a field casts to its FILE field by the rules of the mode") {
+    // A DATE casts to a BIGINT only without ANSI, and so does a DATE offset to a FILE.
+    val srcType = StructType(
+      FileType.PUBLIC_FIELDS.updated(FileType.OFFSET_INDEX, StructField("offset", DateType)))
+    val result = cast(Literal.create(null, srcType), FileType()).checkInputDataTypes()
+    assert(result.isSuccess == (evalMode == EvalMode.LEGACY), result)
+  }
+
+  test("cast nested structs to FILE: a struct without a uri in a collection") {
+    val struct = StructType(FileType.PUBLIC_FIELDS)
+    val noUri = publicFileLiteral(uri = null).value
+    val array = cast(Literal.create(
+      new GenericArrayData(Array[Any](publicFileLiteral().value, noUri)), ArrayType(struct)),
+      ArrayType(FileType()))
+    val map = cast(Literal.create(
+      ArrayBasedMapData(Array[Any](UTF8String.fromString("a"), UTF8String.fromString("b")),
+        Array[Any](publicFileLiteral().value, noUri)), MapType(StringType, struct)),
+      MapType(StringType, FileType()))
+    val outer = cast(Literal.create(InternalRow(noUri, 1),
+      new StructType().add("f", struct).add("i", IntegerType)),
+      new StructType().add("f", FileType()).add("i", IntegerType))
+    if (evalMode == EvalMode.TRY) {
+      // Under TRY, only the struct without a uri becomes NULL.
+      checkEvaluation(array, Seq(fileRow(), null))
+      checkEvaluation(map, Map("a" -> fileRow(), "b" -> null))
+      checkEvaluation(outer, InternalRow(null, 1))
+    } else {
+      Seq(array, map, outer).foreach { c =>
+        checkErrorInExpression[SparkRuntimeException](c, "CAST_TO_FILE_TYPE.NULL_URI",
+          Map("sourceType" -> toSQLType(struct)))
+      }
+    }
+  }
+
+  test("cast struct to FILE: field values are cast to the types of the FILE fields") {
+    val srcType = StructType(Seq(
+      StructField("uri", StringType),
+      StructField("offset", IntegerType),
+      StructField("size", IntegerType),
+      StructField("content_type", StringType),
+      StructField("checksum", StringType)))
+    val src = Literal.create(InternalRow(UTF8String.fromString(fileUri), 2, 5,
+      UTF8String.fromString("text/plain"), UTF8String.fromString("v1")), srcType)
+    checkEvaluation(cast(src, FileType()), fileRow(offset = 2L))
+  }
+
+  test("cast struct to FILE: null optional fields stay null") {
+    val src = publicFileLiteral(offset = null, size = null, contentType = null, checksum = null)
+    checkEvaluation(
+      cast(src, FileType()), fileRow(size = null, contentType = null, checksum = null))
+  }
+
+  test("cast struct to FILE: a null struct is a null FILE") {
+    checkEvaluation(cast(Literal.create(null, StructType(FileType.PUBLIC_FIELDS)), FileType()),
+      null)
+  }
+
+  test("cast struct to FILE: an empty uri is kept") {
+    checkEvaluation(cast(publicFileLiteral(uri = ""), FileType()), fileRow(uri = ""))
+  }
+
+  test("cast struct to FILE: null uri fails with CAST_TO_FILE_TYPE.NULL_URI") {
+    val c = cast(publicFileLiteral(uri = null), FileType())
+    val parameters = Map("sourceType" -> toSQLType(StructType(FileType.PUBLIC_FIELDS)))
+    checkErrorInExpression[SparkRuntimeException](c, "CAST_TO_FILE_TYPE.NULL_URI", parameters)
+    if (evalMode != EvalMode.TRY) {
+      checkError(
+        exception = intercept[SparkRuntimeException](c.eval(InternalRow.empty)),
+        condition = "CAST_TO_FILE_TYPE.NULL_URI",
+        sqlState = "22023",
+        parameters = parameters)
+    }
+  }
+
+  test("cast nested structs to FILE") {
+    val struct = StructType(FileType.PUBLIC_FIELDS)
+    val array = Literal.create(
+      new GenericArrayData(Array[Any](publicFileLiteral().value, null)), ArrayType(struct))
+    checkEvaluation(cast(array, ArrayType(FileType())), Seq(fileRow(), null))
+    val map = Literal.create(
+      ArrayBasedMapData(Array[Any](UTF8String.fromString("k")),
+        Array[Any](publicFileLiteral().value)),
+      MapType(StringType, struct))
+    checkEvaluation(cast(map, MapType(StringType, FileType())), Map("k" -> fileRow()))
+    val outer = Literal.create(
+      InternalRow(publicFileLiteral().value, 1),
+      new StructType().add("f", struct).add("i", IntegerType))
+    checkEvaluation(cast(outer, new StructType().add("f", FileType()).add("i", IntegerType)),
+      InternalRow(fileRow(), 1))
+  }
+
+  test("cast struct to FILE: needs the time zone when a field cast does") {
+    def fileStruct(uriType: DataType): StructType =
+      StructType(StructField("uri", uriType) +: FileType.PUBLIC_FIELDS.drop(1))
+    Seq(TimestampType, ArrayType(TimestampType), VariantType).foreach { t =>
+      assert(Cast.needsTimeZone(fileStruct(t), FileType()), t)
+      assert(Cast.needsTimeZone(ArrayType(fileStruct(t)), ArrayType(FileType())), t)
+      assert(Cast.needsTimeZone(
+        new StructType().add("f", fileStruct(t)), new StructType().add("f", FileType())), t)
+    }
+    Seq(StringType, TimestampNTZType).foreach { t =>
+      assert(!Cast.needsTimeZone(fileStruct(t), FileType()), t)
+    }
+    val ts = Literal.create(InternalRow(0L, null, 5L, null, null), fileStruct(TimestampType))
+    val utc = cast(ts, FileType(), Some("UTC"))
+    val la = cast(ts, FileType(), Some("America/Los_Angeles"))
+    assert(!utc.semanticEquals(la))
+    assert(utc.canonicalized != la.canonicalized)
+  }
+
+  test("cast struct to FILE: TRY does not put a FILE into a slot that is not nullable") {
+    val struct = StructType(FileType.PUBLIC_FIELDS)
+    val pairs = Seq(
+      new StructType().add("f", struct, nullable = false) ->
+        new StructType().add("f", FileType(), nullable = false),
+      ArrayType(struct, containsNull = false) -> ArrayType(FileType(), containsNull = false),
+      MapType(StringType, struct, valueContainsNull = false) ->
+        MapType(StringType, FileType(), valueContainsNull = false),
+      ArrayType(ArrayType(struct, containsNull = false)) ->
+        ArrayType(ArrayType(FileType(), containsNull = false)))
+    pairs.foreach { case (from, to) =>
+      val result = cast(Literal.create(null, from), to).checkInputDataTypes()
+      // Under TRY a struct without a uri becomes NULL, which the slot cannot hold; the other
+      // modes fail on such a value instead.
+      assert(result.isFailure == (evalMode == EvalMode.TRY), s"$from -> $to: $result")
+      assert(cast(Literal.create(null, from), to.asNullable).checkInputDataTypes().isSuccess,
+        s"$from -> ${to.asNullable}")
+    }
+  }
+
+  test("cast struct to FILE: a FLOAT or DOUBLE field makes the cast not total") {
+    def fileStruct(uriType: DataType): StructType =
+      StructType(StructField("uri", uriType) +: FileType.PUBLIC_FIELDS.drop(1))
+    // The uri renders -0.0 and 0.0, which are equal, as different strings.
+    Seq(FloatType, DoubleType).foreach { t =>
+      Seq(
+        fileStruct(t) -> FileType(),
+        ArrayType(fileStruct(t)) -> ArrayType(FileType()),
+        MapType(StringType, fileStruct(t)) -> MapType(StringType, FileType()),
+        new StructType().add("f", fileStruct(t)) -> new StructType().add("f", FileType())
+      ).foreach { case (from, to) =>
+        assert(!Cast.isTotalCast(from, to, evalMode), s"$from -> $to")
+      }
+    }
+    // A struct of STRING and BIGINT fields casts to a FILE without failing only under TRY.
+    assert(Cast.isTotalCast(StructType(FileType.PUBLIC_FIELDS), FileType(), evalMode) ==
+      (evalMode == EvalMode.TRY))
+  }
+
+  test("cast variant to FILE: a FILE in a slot that is not nullable is rejected") {
+    // A missing key, or under TRY an invalid FILE object, gives a NULL FILE, which the slot
+    // cannot hold.
+    val rejected = Seq(
+      new StructType().add("f", FileType(), nullable = false),
+      ArrayType(FileType(), containsNull = false),
+      MapType(StringType, FileType(), valueContainsNull = false),
+      new StructType().add("s", new StructType().add("f", FileType(), nullable = false)),
+      ArrayType(new StructType().add("f", FileType(), nullable = false)))
+    rejected.foreach { to =>
+      val result = cast(Literal.create(null, VariantType), to).checkInputDataTypes()
+      assert(result.isFailure, s"VARIANT -> $to: $result")
+    }
+    val accepted = Seq(
+      new StructType().add("f", FileType()),
+      ArrayType(FileType()),
+      MapType(StringType, FileType()))
+    accepted.foreach { to =>
+      val result = cast(Literal.create(null, VariantType), to).checkInputDataTypes()
+      assert(result.isSuccess, s"VARIANT -> $to: $result")
+    }
+    // Any non-nullable slot is rejected by default for the same reason (SPARK-61831), so check
+    // with the legacy conf that allows the others that this rule still rejects a FILE slot, and
+    // only a FILE slot.
+    withSQLConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key -> "true") {
+      rejected.foreach { to =>
+        val result = cast(Literal.create(null, VariantType), to).checkInputDataTypes()
+        assert(result.isFailure, s"VARIANT -> $to: $result")
+      }
+      val to = new StructType().add("s", new StructType().add("a", IntegerType), nullable = false)
+      val result = cast(Literal.create(null, VariantType), to).checkInputDataTypes()
+      assert(result.isSuccess, s"VARIANT -> $to: $result")
+    }
+    checkEvaluation(
+      cast(parseVariant("""{"g": 1}"""), new StructType().add("f", FileType())),
+      InternalRow(null))
+  }
+
+  test("cast map to FILE keys: a FILE map key is rejected in every mode") {
+    // A map key cannot be a FILE, so a cast does not build one either.
+    val struct = StructType(FileType.PUBLIC_FIELDS)
+    Seq(true, false).foreach { valueContainsNull =>
+      Seq(
+        MapType(struct, IntegerType, valueContainsNull) ->
+          MapType(FileType(), IntegerType, valueContainsNull),
+        MapType(ArrayType(struct), IntegerType, valueContainsNull) ->
+          MapType(ArrayType(FileType()), IntegerType, valueContainsNull),
+        ArrayType(MapType(struct, IntegerType, valueContainsNull)) ->
+          ArrayType(MapType(FileType(), IntegerType, valueContainsNull))
+      ).foreach { case (from, to) =>
+        val result = cast(Literal.create(null, from), to).checkInputDataTypes()
+        assert(result.isFailure, s"$from -> $to: $result")
+      }
+    }
+    // A map that already has FILE keys still casts, as do FILE map values.
+    Seq(
+      MapType(FileType.external, IntegerType) -> MapType(FileType(), IntegerType),
+      MapType(StringType, struct) -> MapType(StringType, FileType())
+    ).foreach { case (from, to) =>
+      val result = cast(Literal.create(null, from), to).checkInputDataTypes()
+      assert(result.isSuccess, s"$from -> $to: $result")
+    }
+  }
+
+  test("cast variant to FILE: returns the FILE value") {
+    val variant = parseVariant(
+      s"""{"uri":"$fileUri","offset":null,"size":5,""" +
+        """"content_type":"text/plain","checksum":"v1"}""")
+    checkEvaluation(cast(variant, FileType()), fileRow())
+  }
+
+  test("cast variant to FILE: case-insensitive field names") {
+    val variant = parseVariant(
+      s"""{"URI":"$fileUri","Size":5,"Content_Type":"text/plain","CHECKSUM":"v1"}""")
+    // Keys match the FILE fields case-insensitively, whatever spark.sql.caseSensitive says.
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        checkEvaluation(cast(variant, FileType()), fileRow())
+      }
+    }
+  }
+
+  test("cast variant to FILE: other keys and inline are ignored") {
+    val variant = parseVariant(
+      s"""{"uri":"$fileUri","size":5,"content_type":"text/plain","checksum":"v1",""" +
+        """"inline":"SU5MSU5F","extra":"z"}""")
+    checkEvaluation(cast(variant, FileType()), fileRow())
+  }
+
+  test("cast variant to FILE: missing optional fields stay null") {
+    checkEvaluation(cast(parseVariant(s"""{"uri":"$fileUri"}"""), FileType()),
+      fileRow(size = null, contentType = null, checksum = null))
+  }
+
+  test("cast variant to FILE: null or missing uri fails with CAST_TO_FILE_TYPE.NULL_URI") {
+    Seq("""{"uri":null,"size":5}""", """{"size":5,"content_type":"text/plain"}""").foreach {
+      json =>
+        checkErrorInExpression[SparkRuntimeException](
+          cast(parseVariant(json), FileType()),
+          "CAST_TO_FILE_TYPE.NULL_URI",
+          Map("sourceType" -> toSQLType(VariantType)))
+    }
+  }
+
+  test("cast variant to FILE: a field given twice fails with CAST_TO_FILE_TYPE.DUPLICATE_FIELD") {
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        checkErrorInExpression[SparkRuntimeException](
+          cast(parseVariant("""{"uri":"a","URI":"b","size":5}"""), FileType()),
+          "CAST_TO_FILE_TYPE.DUPLICATE_FIELD",
+          Map("sourceType" -> toSQLType(VariantType), "fieldName" -> "`uri`"))
+        // The error names the FILE field, not the key as the variant spells it.
+        checkErrorInExpression[SparkRuntimeException](
+          cast(parseVariant("""{"uri":"a","SIZE":1,"Size":2}"""), FileType()),
+          "CAST_TO_FILE_TYPE.DUPLICATE_FIELD",
+          Map("sourceType" -> toSQLType(VariantType), "fieldName" -> "`size`"))
+      }
+    }
+  }
+
+  test("cast variant to nested FILE") {
+    val array = parseVariant(s"""[{"uri":"$fileUri","size":5,"content_type":"text/plain",""" +
+      """"checksum":"v1"},null]""")
+    checkEvaluation(cast(array, ArrayType(FileType())), Seq(fileRow(), null))
+    assert(cast(array, ArrayType(FileType.external)).checkInputDataTypes().isFailure)
+  }
+
+  test("SPARK-62378: cast date to string formats out-of-range years, policy-dependent") {
+    // Pins the formatting invariants UnwrapCastInBinaryComparison relies on: under default
+    // policies years > 9999 print with '+', years < 0 with '-', and 0..9999 as 4 unsigned digits.
+    val cases = Seq(
+      (LocalDate.of(-1, 1, 1), "-0001-01-01", "0002-01-01"),
+      (LocalDate.of(0, 1, 1), "0000-01-01", "0001-01-01"),
+      (LocalDate.of(1, 1, 1), "0001-01-01", "0001-01-01"),
+      (LocalDate.of(999, 1, 1), "0999-01-01", "0999-01-01"),
+      (LocalDate.of(2021, 1, 1), "2021-01-01", "2021-01-01"),
+      (LocalDate.of(9999, 12, 31), "9999-12-31", "9999-12-31"),
+      (LocalDate.of(10000, 1, 1), "+10000-01-01", "10000-01-01"))
+
+    LegacyBehaviorPolicy.values.foreach { policy =>
+      withSQLConf(SQLConf.LEGACY_TIME_PARSER_POLICY.key -> policy.toString) {
+        cases.foreach { case (date, expected, legacyExpected) =>
+          val dateLiteral = Literal.create(localDateToDays(date), DateType)
+          val expectedStr = if (policy == LegacyBehaviorPolicy.LEGACY) legacyExpected else expected
+          checkEvaluation(cast(dateLiteral, StringType), expectedStr)
+        }
+      }
+    }
   }
 }

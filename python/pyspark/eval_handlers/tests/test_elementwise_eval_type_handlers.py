@@ -23,6 +23,8 @@ aligned with ``a``. The scalar and scalar iterator tests are written once agains
 and run for both the Arrow and the pandas handler.
 """
 
+import datetime
+import decimal
 import os
 import unittest
 from unittest.mock import patch
@@ -31,7 +33,27 @@ from pyspark.errors import PySparkRuntimeError, PySparkTypeError, PySparkValueEr
 from pyspark.eval_handlers._base import get_eval_type_handler
 from pyspark.eval_handlers._typing import UDF
 from pyspark.sql.pandas.serializers import ArrowStreamSerializer
-from pyspark.sql.types import ArrayType, LongType, StringType, StructField, StructType
+from pyspark.sql.types import (
+    ArrayType,
+    BinaryType,
+    BooleanType,
+    ByteType,
+    DateType,
+    DecimalType,
+    DoubleType,
+    FloatType,
+    IntegerType,
+    LongType,
+    MapType,
+    Row,
+    ShortType,
+    StringType,
+    StructField,
+    StructType,
+    TimestampNTZType,
+    TimestampType,
+    TimeType,
+)
 from pyspark.testing.utils import (
     PySparkBaseTestCase,
     have_pandas,
@@ -50,11 +72,14 @@ if have_pandas and have_pyarrow:
     import pyarrow.compute as pc
 
     from pyspark.eval_handlers._elementwise import (
+        ArrowElementwiseLegacyPandasUDFHandler,
         ArrowElementwiseUDFHandler,
         ArrowScalarElementwiseUDFHandler,
         ArrowScalarIterElementwiseUDFHandler,
+        BatchedElementwiseUDFHandler,
         PandasScalarElementwiseUDFHandler,
         PandasScalarIterElementwiseUDFHandler,
+        _pickled_result_coercer,
         _ScalarElementwiseUDFHandler,
         _ScalarIterElementwiseUDFHandler,
     )
@@ -78,6 +103,12 @@ class ElementwiseEvalTypeHandlerTestCase(PySparkBaseTestCase):
     _A_PLUS_ONE = [[2, 3], [], None, [4]]
     _B_PLUS_ONE = [[[2], [3, 4]], None, [[], None], [[5]]]
     _A_TIMES_C = [[10, 40], [], None, [90]]
+
+    # A runner conf with spark.sql.execution.pandas.convertToArrowArraySafely off.
+    _UNSAFE_PANDAS_CONF = {
+        "spark.sql.session.timeZone": "UTC",
+        "spark.sql.execution.pandas.convertToArrowArraySafely": "false",
+    }
 
     @classmethod
     def _batch(cls, a=None, b=None, c=None, large_list=False):
@@ -127,6 +158,7 @@ class ElementwiseEvalTypeHandlerRegistrationTests(PySparkBaseTestCase):
     def test_elementwise_eval_types_are_registered(self):
         for eval_type, handler_cls in (
             (PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF, ArrowElementwiseUDFHandler),
+            (PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF, BatchedElementwiseUDFHandler),
             (PythonEvalType.SQL_SCALAR_PANDAS_ELEMENTWISE_UDF, PandasScalarElementwiseUDFHandler),
             (
                 PythonEvalType.SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF,
@@ -141,6 +173,13 @@ class ElementwiseEvalTypeHandlerRegistrationTests(PySparkBaseTestCase):
             with self.subTest(eval_type=eval_type):
                 self.assertIs(get_eval_type_handler(eval_type, RunnerConf({})), handler_cls)
 
+    def test_arrow_optimized_variant_follows_the_legacy_pandas_conversion_conf(self):
+        conf = {"spark.sql.legacy.execution.pythonUDF.pandas.conversion.enabled": "true"}
+        self.assertIs(
+            get_eval_type_handler(PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF, RunnerConf(conf)),
+            ArrowElementwiseLegacyPandasUDFHandler,
+        )
+
     def test_shared_bases_are_abstract(self):
         for base in (_ScalarElementwiseUDFHandler, _ScalarIterElementwiseUDFHandler):
             with self.subTest(base=base.__name__):
@@ -152,26 +191,28 @@ class ElementwiseEvalTypeHandlerRegistrationTests(PySparkBaseTestCase):
     not (have_pandas and have_pyarrow), pandas_requirement_message or pyarrow_requirement_message
 )
 class ArrowElementwiseUDFHandlerTests(ElementwiseEvalTypeHandlerTestCase):
+    handler_cls = ArrowElementwiseUDFHandler if have_pyarrow else None
+
     def test_serializer(self):
-        handler = self._handler(ArrowElementwiseUDFHandler, (lambda x: x, [0], {}, LongType()))
+        handler = self._handler(self.handler_cls, (lambda x: x, [0], {}, LongType()))
         self.assertIsInstance(handler.serializer, ArrowStreamSerializer)
 
     def test_invokes_udf_per_element(self):
-        handler = self._handler(ArrowElementwiseUDFHandler, (lambda x: x + 1, [0], {}, LongType()))
+        handler = self._handler(self.handler_cls, (lambda x: x + 1, [0], {}, LongType()))
         out = list(handler.run(0, iter([self._batch()])))
         self.assertEqual(out[0].schema.names, ["_0"])
         self.assertEqual(self._column(out), self._A_PLUS_ONE)
 
     def test_nesting_greater_than_one(self):
         handler = self._handler(
-            ArrowElementwiseUDFHandler, (lambda x: x + 1, [1], {}, LongType()), nesting=[2]
+            self.handler_cls, (lambda x: x + 1, [1], {}, LongType()), nesting=[2]
         )
         out = list(handler.run(0, iter([self._batch()])))
         self.assertEqual(self._column(out), self._B_PLUS_ONE)
 
     def test_fused_udfs_renest_by_own_shape(self):
         handler = self._handler(
-            ArrowElementwiseUDFHandler,
+            self.handler_cls,
             (lambda x: x + 1, [0], {}, LongType()),
             (lambda x: x + 1, [1], {}, LongType()),
             (lambda x, y: x * y, [0, 2], {}, LongType()),
@@ -184,22 +225,20 @@ class ArrowElementwiseUDFHandlerTests(ElementwiseEvalTypeHandlerTestCase):
         self.assertEqual(self._column(out, 2), self._A_TIMES_C * 2)
 
     def test_passes_arg_by_keyword_offset(self):
-        handler = self._handler(
-            ArrowElementwiseUDFHandler, (lambda x, y: y - x, [0], {"y": 2}, LongType())
-        )
+        handler = self._handler(self.handler_cls, (lambda x, y: y - x, [0], {"y": 2}, LongType()))
         out = list(handler.run(0, iter([self._batch()])))
         self.assertEqual(self._column(out), [[9, 18], [], None, [27]])
 
     def test_preserves_large_list(self):
         handler = self._handler(
-            ArrowElementwiseUDFHandler, (lambda x: x + 1, [1], {}, LongType()), nesting=[2]
+            self.handler_cls, (lambda x: x + 1, [1], {}, LongType()), nesting=[2]
         )
         out = list(handler.run(0, iter([self._batch(large_list=True)])))
         self.assertEqual(out[0].schema.field(0).type, pa.large_list(pa.large_list(pa.int64())))
         self.assertEqual(self._column(out), self._B_PLUS_ONE)
 
     def test_casts_result_to_return_type(self):
-        handler = self._handler(ArrowElementwiseUDFHandler, (lambda x: x, [0], {}, StringType()))
+        handler = self._handler(self.handler_cls, (lambda x: x, [0], {}, StringType()))
         out = list(handler.run(0, iter([self._batch()])))
         self.assertEqual(out[0].schema.field(0).type, pa.list_(pa.string()))
         self.assertEqual(self._column(out), [["1", "2"], [], None, ["3"]])
@@ -207,7 +246,7 @@ class ArrowElementwiseUDFHandlerTests(ElementwiseEvalTypeHandlerTestCase):
     def test_concurrency_level(self):
         conf = {"spark.sql.execution.pythonUDF.arrow.concurrency.level": "4"}
         handler = self._handler(
-            ArrowElementwiseUDFHandler, (lambda x: x + 1, [0], {}, LongType()), runner_conf=conf
+            self.handler_cls, (lambda x: x + 1, [0], {}, LongType()), runner_conf=conf
         )
         out = list(handler.run(0, iter([self._batch()])))
         self.assertEqual(self._column(out), self._A_PLUS_ONE)
@@ -220,11 +259,222 @@ class ArrowElementwiseUDFHandlerTests(ElementwiseEvalTypeHandlerTestCase):
             with self.subTest(concurrency_level=level):
                 conf = {"spark.sql.execution.pythonUDF.arrow.concurrency.level": level}
                 handler = self._handler(
-                    ArrowElementwiseUDFHandler, (stop, [0], {}, LongType()), runner_conf=conf
+                    self.handler_cls, (stop, [0], {}, LongType()), runner_conf=conf
                 )
                 with self.assertRaises(PySparkRuntimeError) as ctx:
                     list(handler.run(0, iter([self._batch()])))
                 self.assertEqual(ctx.exception.getCondition(), "STOP_ITERATION_OCCURRED")
+
+
+@unittest.skipIf(
+    not (have_pandas and have_pyarrow), pandas_requirement_message or pyarrow_requirement_message
+)
+class ArrowElementwiseLegacyPandasUDFHandlerTests(ArrowElementwiseUDFHandlerTests):
+    handler_cls = ArrowElementwiseLegacyPandasUDFHandler if have_pyarrow else None
+
+    _TIMESTAMP_INPUT_TYPE = StructType([StructField("t", ArrayType(TimestampType()))])
+
+    def _timestamp_batch(self, tz):
+        # The JVM types the timestamps of a batch with the session time zone.
+        ts = [
+            datetime.datetime(2024, 1, 15, 23, 0, tzinfo=datetime.timezone.utc),
+            datetime.datetime(2024, 7, 15, 8, 0, tzinfo=datetime.timezone.utc),
+        ]
+        return pa.RecordBatch.from_arrays(
+            [pa.array([ts, None], type=pa.list_(pa.timestamp("us", tz=tz)))], ["t"]
+        )
+
+    def test_timestamps_are_in_the_session_time_zone(self):
+        # The legacy pandas conversion hands the UDF session-time-zone wall clock, whatever the
+        # worker's own zone is. The UDF here returns the hour it sees.
+        for tz, hours in (
+            ("America/Los_Angeles", [15, 1]),
+            ("UTC", [23, 8]),
+            ("Asia/Tokyo", [8, 17]),
+        ):
+            with self.subTest(timezone=tz):
+                handler = self._handler(
+                    self.handler_cls,
+                    (lambda t: t.hour, [0], {}, IntegerType()),
+                    input_type=self._TIMESTAMP_INPUT_TYPE,
+                    runner_conf={"spark.sql.session.timeZone": tz},
+                )
+                out = list(handler.run(0, iter([self._timestamp_batch(tz)])))
+                self.assertEqual(self._column(out), [hours, None])
+
+    def test_result_goes_through_pandas(self):
+        # A float result for an int column fails the safe cast, as it does outside a lambda.
+        conf = {
+            "spark.sql.session.timeZone": "UTC",
+            "spark.sql.execution.pandas.convertToArrowArraySafely": "true",
+        }
+        handler = self._handler(
+            self.handler_cls, (lambda x: x + 0.5, [0], {}, IntegerType()), runner_conf=conf
+        )
+        with self.assertRaises(Exception):
+            list(handler.run(0, iter([self._batch()])))
+
+
+@unittest.skipIf(
+    not (have_pandas and have_pyarrow), pandas_requirement_message or pyarrow_requirement_message
+)
+class BatchedElementwiseUDFHandlerTests(ArrowElementwiseUDFHandlerTests):
+    handler_cls = BatchedElementwiseUDFHandler if have_pyarrow else None
+
+    def test_mismatched_results_are_null_whatever_the_safecheck(self):
+        # A pickled UDF gives NULL for a result of the wrong type; it never fails or truncates.
+        for safecheck in ("true", "false"):
+            conf = {
+                "spark.sql.session.timeZone": "UTC",
+                "spark.sql.execution.pandas.convertToArrowArraySafely": safecheck,
+            }
+            for func, return_type, expected in (
+                (lambda x: x + 0.5, IntegerType(), [[None, None], [], None, [None]]),
+                (lambda x: str(x), IntegerType(), [[None, None], [], None, [None]]),
+                (
+                    lambda x: x + 2**31,
+                    IntegerType(),
+                    [[-(2**31) + 1, -(2**31) + 2], [], None, [-(2**31) + 3]],
+                ),
+                (lambda x: x + 2**70, LongType(), [[None, None], [], None, [None]]),
+                (lambda x: x > 1, IntegerType(), [[None, None], [], None, [None]]),
+                (lambda x: x, DoubleType(), [[None, None], [], None, [None]]),
+                (lambda x: x, StringType(), [["1", "2"], [], None, ["3"]]),
+                (lambda x: x > 1, StringType(), [["false", "true"], [], None, ["true"]]),
+            ):
+                with self.subTest(safecheck=safecheck, return_type=return_type, expected=expected):
+                    handler = self._handler(
+                        self.handler_cls, (func, [0], {}, return_type), runner_conf=conf
+                    )
+                    out = list(handler.run(0, iter([self._batch()])))
+                    self.assertEqual(self._column(out), expected)
+
+
+@unittest.skipIf(
+    not (have_pandas and have_pyarrow), pandas_requirement_message or pyarrow_requirement_message
+)
+class PickledResultCoercerTests(PySparkBaseTestCase):
+    """``_pickled_result_coercer`` maps a Python result to what the JVM makes of it when it
+    unpickles it for the declared type (``EvaluatePython.makeFromJava``)."""
+
+    def _check(self, data_type, cases):
+        coerce = _pickled_result_coercer(data_type)
+        for value, expected in cases:
+            with self.subTest(data_type=data_type, value=value):
+                result = coerce(value)
+                self.assertEqual(result, expected)
+                self.assertIs(type(result), type(expected))
+
+    def test_integral_types_wrap(self):
+        self._check(
+            IntegerType(),
+            [(1, 1), (2**31, -(2**31)), (2**32 + 5, 5), (-(2**31) - 1, 2**31 - 1), (2**63 - 1, -1)]
+            + [(2**63, None), (-(2**63) - 1, None), (1.0, None), ("1", None), (True, None)],
+        )
+        self._check(ByteType(), [(127, 127), (128, -128), (300, 44), (-129, 127)])
+        self._check(ShortType(), [(32768, -32768), (70000, 4464)])
+        self._check(LongType(), [(2**63 - 1, 2**63 - 1), (-(2**63), -(2**63)), (2**63, None)])
+
+    def test_fractional_types_take_only_floats(self):
+        for data_type in (FloatType(), DoubleType()):
+            self._check(data_type, [(1.5, 1.5), (1, None), (True, None), ("1.5", None)])
+
+    def test_boolean_takes_only_bools(self):
+        self._check(BooleanType(), [(True, True), (False, False), (1, None), (1.0, None)])
+
+    def test_string_takes_anything_as_the_jvm_prints_it(self):
+        self._check(
+            StringType(),
+            [
+                ("a", "a"),
+                (12, "12"),
+                (2**70, str(2**70)),
+                (True, "true"),
+                (1.5, "1.5"),
+                (1e7, "1.0E7"),
+                (1234567.0, "1234567.0"),
+                (1e-4, "1.0E-4"),
+                (0.001, "0.001"),
+                (-0.0, "-0.0"),
+                (float("nan"), "NaN"),
+                (float("-inf"), "-Infinity"),
+                (decimal.Decimal("1.50"), "1.50"),
+            ],
+        )
+
+    def test_binary_takes_bytes_and_strings(self):
+        self._check(
+            BinaryType(),
+            [(b"ab", b"ab"), (bytearray(b"ab"), bytearray(b"ab")), ("é", b"\xc3\xa9"), (1, None)],
+        )
+
+    def test_decimal_takes_only_decimals_and_rounds_half_up(self):
+        self._check(
+            DecimalType(10, 2),
+            [
+                (decimal.Decimal("1.005"), decimal.Decimal("1.01")),
+                (decimal.Decimal("-1.005"), decimal.Decimal("-1.01")),
+                (decimal.Decimal("2.5"), decimal.Decimal("2.50")),
+                (1, None),
+                (1.5, None),
+                ("1.5", None),
+            ],
+        )
+
+    def test_datetime_types_convert_their_value_as_the_pickled_path_does(self):
+        day = datetime.date(2024, 1, 15)
+        now = datetime.datetime(2024, 1, 15, 8, 30)
+        self._check(DateType(), [(day, day), (None, None)])
+        self._check(TimestampType(), [(now, now)])
+        self._check(TimestampNTZType(), [(now, now)])
+        clock = datetime.time(8, 30, 15, 123456)
+        self._check(TimeType(), [(clock, clock), (None, None)])
+        # A value of the wrong Python type fails when it is converted, as it does outside a lambda.
+        with self.assertRaises(AttributeError):
+            _pickled_result_coercer(TimestampType())(1)
+
+    def test_nested_types_coerce_their_elements(self):
+        self._check(
+            ArrayType(IntegerType()),
+            [
+                ([1, 1.5, "x", None, 2**31], [1, None, None, None, -(2**31)]),
+                ((1, 2), [1, 2]),
+                ("abc", None),
+                (1, None),
+            ],
+        )
+        self._check(
+            MapType(StringType(), IntegerType()),
+            [
+                ({"a": 1, "b": "z"}, {"a": 1, "b": None}),
+                ({1: 2}, {"1": 2}),
+                ([1], None),
+                ("a", None),
+            ],
+        )
+        struct = StructType([StructField("a", IntegerType()), StructField("b", StringType())])
+        self._check(
+            struct,
+            [
+                ((1.5, 2), (None, "2")),
+                ([1, "x"], (1, "x")),
+                ({"a": 1, "b": 2.5}, (1, "2.5")),
+                (Row(a=1, b="x"), (1, "x")),
+                (None, None),
+            ],
+        )
+        with self.assertRaises(PySparkValueError):
+            _pickled_result_coercer(struct)((1, 2, 3))
+        with self.assertRaises(PySparkValueError):
+            _pickled_result_coercer(struct)(5)
+        self._check(
+            ArrayType(StructType([StructField("a", ArrayType(IntegerType()))])),
+            [([([1, 1.5],)], [([1, None],)])],
+        )
+
+    def test_none_stays_none(self):
+        for data_type in (IntegerType(), StringType(), BinaryType(), ArrayType(IntegerType())):
+            self.assertIsNone(_pickled_result_coercer(data_type)(None))
 
 
 class ScalarElementwiseUDFHandlerTestsMixin:
@@ -340,6 +590,17 @@ class ArrowScalarElementwiseUDFHandlerTests(
         out = list(handler.run(0, iter([self._batch()])))
         self.assertEqual(out[0].schema.field(0).type, pa.list_(pa.int64()))
         self.assertEqual(self._column(out), self._A)
+
+    def test_result_cast_is_safe(self):
+        # The result is cast to the declared type safely, as in the base SQL_SCALAR_ARROW_UDF
+        # path, even with spark.sql.execution.pandas.convertToArrowArraySafely off.
+        handler = self._handler(
+            self.handler_cls,
+            (lambda x: pc.add(x, 2**31 - 1), [0], {}, IntegerType()),
+            runner_conf=self._UNSAFE_PANDAS_CONF,
+        )
+        with self.assertRaisesRegex(PySparkRuntimeError, "RESULT_COLUMN_TYPES_MISMATCH"):
+            list(handler.run(0, iter([self._batch()])))
 
 
 @unittest.skipIf(
@@ -538,6 +799,21 @@ class ArrowScalarIterElementwiseUDFHandlerTests(
         out = list(self._iter_handler(udf).run(0, iter([self._batch()])))
         self.assertEqual(out[0].schema.field(0).type, pa.list_(pa.int64()))
         self.assertEqual(self._column(out), self._A)
+
+    def test_result_cast_is_safe(self):
+        # The result is cast to the declared type safely, as in the base SQL_SCALAR_ARROW_ITER_UDF
+        # path, even with spark.sql.execution.pandas.convertToArrowArraySafely off.
+        def udf(batches):
+            for x in batches:
+                yield pc.add(x, 2**31 - 1)
+
+        handler = self._handler(
+            self.handler_cls,
+            (udf, [0], {}, IntegerType()),
+            runner_conf=self._UNSAFE_PANDAS_CONF,
+        )
+        with self.assertRaisesRegex(PySparkRuntimeError, "RESULT_COLUMN_TYPES_MISMATCH"):
+            list(handler.run(0, iter([self._batch()])))
 
 
 @unittest.skipIf(

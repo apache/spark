@@ -59,6 +59,7 @@ import org.apache.spark.sql.connector.catalog.functions.UnboundFunction
 import org.apache.spark.sql.errors.{DataTypeErrorsBase, QueryCompilationErrors}
 import org.apache.spark.sql.internal.connector.V1Function
 import org.apache.spark.sql.types._
+import org.apache.spark.util.ArrayImplicits._
 
 class FunctionResolution(
     override val catalogManager: CatalogManager,
@@ -266,12 +267,8 @@ class FunctionResolution(
     } else {
       val CatalogAndIdentifier(catalog, ident) = relationResolution.expandIdentifier(nameParts)
       try {
-        if (CatalogV2Util.isSessionCatalog(catalog)) {
-          Some(v1SessionCatalog.resolvePersistentTableFunction(
-            ident.asFunctionIdentifier, arguments))
-        } else {
-          throw QueryCompilationErrors.missingCatalogTableValuedFunctionsAbilityError(catalog)
-        }
+        val function = persistentTableFunctionIdentifier(catalog, ident)
+        Some(v1SessionCatalog.resolvePersistentTableFunction(function, arguments))
       } catch {
         case _: NoSuchFunctionException | _: NoSuchNamespaceException |
              _: CatalogNotFoundException =>
@@ -283,6 +280,15 @@ class FunctionResolution(
           throw e
       }
     }
+  }
+
+  private def persistentTableFunctionIdentifier(
+      catalog: CatalogPlugin,
+      ident: Identifier): FunctionIdentifier = {
+    if (!CatalogV2Util.isSessionCatalog(catalog)) {
+      throw QueryCompilationErrors.missingCatalogTableValuedFunctionsAbilityError(catalog)
+    }
+    ident.asFunctionIdentifier
   }
 
   /**
@@ -372,6 +378,28 @@ class FunctionResolution(
   def hasLambdaAndResolvedArguments(expressions: Seq[Expression]): Boolean = {
     val (lambdas, others) = expressions.partition(_.isInstanceOf[LambdaFunction])
     lambdas.nonEmpty && others.forall(_.resolved)
+  }
+
+  /**
+   * Resolves function metadata for commands such as `DESCRIBE FUNCTION`, using the caller's
+   * catalog extractor when supplied.
+   */
+  private[sql] def resolveFunctionName(
+      unresolvedFunctionName: UnresolvedFunctionName,
+      lookupCatalog: LookupCatalog = this): LogicalPlan = {
+    val nameParts = unresolvedFunctionName.multipartIdentifier
+    lookupBuiltinOrTempFunction(nameParts, None)
+      .orElse(lookupBuiltinOrTempTableFunction(nameParts)).map { info =>
+      ResolvedNonPersistentFunc(nameParts.head, V1Function.metadataOnly(info))
+    }.getOrElse {
+      val lookupCatalog.CatalogAndIdentifier(catalog, ident) =
+        relationResolution.expandIdentifier(nameParts)
+      val fullName = catalog.name +: ident.namespace :+ ident.name
+      CatalogV2Util.loadFunction(catalog, ident).map { func =>
+        ResolvedPersistentFunc(catalog.asFunctionCatalog, ident, func)
+      }.getOrElse(unresolvedFunctionName.copy(
+        possibleQualifiedName = Some(fullName.toImmutableArraySeq)))
+    }
   }
 
   def lookupBuiltinOrTempFunction(
@@ -540,7 +568,7 @@ class FunctionResolution(
         } else {
           RoutedSqlJsonStarOwner.NoBinding
         }
-      } else if (candidateOwnsFunction(candidate)) {
+      } else if (functionCandidateIdentity(candidate, tableFunction = false).isDefined) {
         return RoutedSqlJsonStarOwner.BindShadowOwner(candidate)
       }
     }
@@ -558,32 +586,57 @@ class FunctionResolution(
     isSystemCatalogQualified(candidate) &&
       candidate(1).equalsIgnoreCase(CatalogManager.BUILTIN_NAMESPACE)
 
-  /** Whether `candidate` owns a function, branching as [[resolveFunctionCandidate]] does. */
-  private def candidateOwnsFunction(candidate: Seq[String]): Boolean =
-    if (isSystemCatalogQualified(candidate)) {
-      lookupBuiltinOrTempFunction(candidate, None).isDefined ||
-        lookupBuiltinOrTempTableFunction(candidate).isDefined
-    } else {
-      persistentFunctionExists(candidate)
-    }
+  /**
+   * Find the owner of a scalar or table-valued reference without binding its arguments.
+   * A wrong-kind match owns the name too: resolution fails there instead of trying later entries.
+   */
+  private[analysis] def lookupFunctionIdentity(
+      nameParts: Seq[String],
+      tableFunction: Boolean): Option[Seq[String]] =
+    resolutionCandidates(nameParts).iterator.flatMap(functionCandidateIdentity(_, tableFunction))
+      .nextOption()
 
-  private def persistentFunctionExists(nameParts: Seq[String]): Boolean = {
-    try {
-      // Expand through the view's frozen catalog/namespace exactly as `resolveFunctionCandidate`
-      // does, so the shadow probe queries the same catalog the real resolver would inside a view.
-      relationResolution.expandIdentifier(nameParts) match {
-        case CatalogAndIdentifier(catalog, ident) =>
-          catalog.asFunctionCatalog.functionExists(ident)
-        case _ =>
-          false
+  private def functionCandidateIdentity(
+      candidate: Seq[String],
+      tableFunction: Boolean): Option[Seq[String]] = {
+    if (isSystemCatalogQualified(candidate)) {
+      v1SessionCatalog.identifierFromSystemNameParts(candidate).filter { ident =>
+        v1SessionCatalog.lookupFunctionInfoByIdentifier(ident, tableFunction).isDefined ||
+          v1SessionCatalog.lookupFunctionInfoByIdentifier(ident, !tableFunction).isDefined
+      }.map(_.nameParts)
+    } else {
+      persistentFunctionOwner(candidate, tableFunction).map { case (catalog, ident) =>
+        if (CatalogV2Util.isSessionCatalog(catalog) && ident.namespace().length == 1) {
+          val qualified = v1SessionCatalog.qualifyIdentifier(ident.asFunctionIdentifier)
+          catalog.name() +: qualified.asMultipart
+        } else {
+          ident.toQualifiedNameParts(catalog)
+        }
       }
+    }
+  }
+
+  private def persistentFunctionExists(nameParts: Seq[String]): Boolean =
+    persistentFunctionOwner(nameParts, tableFunction = false).isDefined
+
+  private def persistentFunctionOwner(
+      nameParts: Seq[String],
+      tableFunction: Boolean): Option[(CatalogPlugin, Identifier)] = {
+    try {
+      val CatalogAndIdentifier(catalog, ident) = relationResolution.expandIdentifier(nameParts)
+      val exists = if (tableFunction) {
+        v1SessionCatalog.isPersistentFunction(persistentTableFunctionIdentifier(catalog, ident))
+      } else {
+        catalog.asFunctionCatalog.functionExists(ident)
+      }
+      Option.when(exists)((catalog, ident))
     } catch {
       case _: NoSuchFunctionException
          | _: NoSuchNamespaceException
          | _: CatalogNotFoundException =>
-        false
+        None
       case e: AnalysisException if e.getCondition == "FORBIDDEN_OPERATION" =>
-        false
+        None
     }
   }
 
@@ -719,6 +772,11 @@ class FunctionResolution(
         if (agg.isInstanceOf[PythonUDAF] || agg.isInstanceOf[PythonAggregate]) {
           checkUnsupportedAggregateClause(agg.prettyName, unresolvedFunc)
         }
+        // `ResolveMetricView` replaces `measure()` with the measure's own aggregate expression,
+        // which would silently drop DISTINCT and FILTER, so reject them.
+        if (agg.isInstanceOf[Measure]) {
+          checkUnsupportedAggregateClause(agg.prettyName, unresolvedFunc)
+        }
         // After parse, the functions not set the ordering within group yet.
         val newAgg = agg match {
           case owg: SupportsOrderingWithinGroup
@@ -747,6 +805,12 @@ class FunctionResolution(
         }
         val aggFunc = resolveIgnoreNulls(newAgg, unresolvedFunc.ignoreNulls)
         aggFunc.toAggregateExpression(unresolvedFunc.isDistinct, unresolvedFunc.filter)
+      // An INTERPOLATE function always skips NULL values, so RESPECT NULLS is not allowed either.
+      case f: InterpolateFunction if unresolvedFunc.ignoreNulls.contains(false) =>
+        throw QueryCompilationErrors.functionWithUnsupportedSyntaxError(
+          f.prettyName,
+          "RESPECT NULLS"
+        )
       // This function is not an aggregate function, just return the resolved one.
       case other =>
         checkUnsupportedAggregateClause(other.prettyName, unresolvedFunc)

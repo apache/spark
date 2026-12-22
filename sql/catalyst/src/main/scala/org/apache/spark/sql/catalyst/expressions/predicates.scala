@@ -27,12 +27,14 @@ import org.apache.spark.sql.catalyst.analysis.{TypeCheckResult, UnresolvedPlanId
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.BindReferences.bindReference
 import org.apache.spark.sql.catalyst.expressions.Cast._
+import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LeafNode, LogicalPlan, Project, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, Join, LeafNode, LocalLimit, LogicalPlan, Offset, Project, Sample, Sort, Union}
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.util.{CollationFactory, TypeUtils}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.ArrayImplicits._
@@ -99,6 +101,25 @@ object Predicate extends CodeGeneratorWithInterpretedFallback[Expression, BasePr
   def create(e: Expression): BasePredicate = {
     createObject(e)
   }
+}
+
+/**
+ * Builds a predicate whose AND, OR and IF still skip the parts they do not need. The generated
+ * predicate skips subexpression elimination, which would run a repeated part first. The
+ * interpreted fallback, used when code generation is off or fails, keeps subexpression
+ * elimination, but runs a shared part only when an operand reaches it.
+ */
+private[sql] object ShortCircuitPredicate
+    extends CodeGeneratorWithInterpretedFallback[Expression, BasePredicate] {
+
+  def create(e: Expression, inputSchema: Seq[Attribute]): BasePredicate =
+    createObject(bindReference(e, inputSchema))
+
+  override protected def createCodeGeneratedObject(in: Expression): BasePredicate =
+    GeneratePredicate.generate(in, useSubexprElimination = false)
+
+  override protected def createInterpretedObject(in: Expression): BasePredicate =
+    InterpretedPredicate(in)
 }
 
 trait PredicateHelper extends AliasHelper with Logging {
@@ -174,7 +195,8 @@ trait PredicateHelper extends AliasHelper with Logging {
   protected def buildBalancedPredicate(
       expressions: Seq[Expression], op: (Expression, Expression) => Expression): Expression = {
     assert(expressions.nonEmpty)
-    var currentResult = expressions
+    // Indexing a linear sequence, such as a List, would make each pass quadratic.
+    var currentResult: IndexedSeq[Expression] = expressions.toIndexedSeq
     while (currentResult.size != 1) {
       var i = 0
       val nextResult = new Array[Expression](currentResult.size / 2 + currentResult.size % 2)
@@ -229,6 +251,102 @@ trait PredicateHelper extends AliasHelper with Logging {
     case e: Unevaluable => false
     case e => e.children.forall(canEvaluateWithinJoin)
   }
+
+  /**
+   * The output columns of `plan` that can fail to compute. Under whole-stage codegen, a
+   * projection or an aggregation computes a deterministic column for a row only when a condition
+   * above first reads it, and `PushPredicateThroughNonJoin` pushes a condition below a projection
+   * with the expression substituted. So a condition over such a column can fail as its expression
+   * does. The columns are:
+   *  - A deterministic column of a [[Project]] whose expression
+   *    [[ExprUtils.canEvaluateUnconditionally]] rejects or reads such a column of its child.
+   *  - A result column of an [[Aggregate]] whose expression, with each aggregate function taken
+   *    as its value, is deterministic and rejected by it. Only an aggregation with grouping keys
+   *    under whole-stage codegen computes it lazily, so this is conservative for the others,
+   *    e.g. a global aggregation or an `ObjectHashAggregateExec`.
+   *
+   * These operators pass such columns of their children through:
+   *  - [[Filter]] and [[Sample]].
+   *  - [[LocalLimit]], [[GlobalLimit]] and [[Offset]]. A global limit or an offset passes them
+   *    through only when its input has a single partition; otherwise the exchange below it
+   *    computes every column, and this is conservative.
+   *  - [[Sort]]. It passes them through only when the physical plan removes it as redundant, as
+   *    when its child is already sorted; otherwise it computes every column, and this is
+   *    conservative.
+   *  - [[Join]], from both sides. Only the streamed side of a broadcast hash join passes them
+   *    through; a build side, a shuffled hash join or a sort-merge join computes every column, so
+   *    this is conservative for them.
+   *
+   * Other columns and operators do not count:
+   *  - A non-deterministic column, computed for every row the operator outputs, and the grouping
+   *    keys and aggregate functions of an aggregation, computed on every row it gets.
+   *  - The columns through any other operator, e.g. a `Union`, `Generate`, `Deduplicate`,
+   *    `Window` or `Repartition`, whose input rows get every column computed.
+   *    `FinishAnalysis` removes `SubqueryAlias` and `ResolvedHint` before the rules that call
+   *    this run, and a `Tail` is only at the top of a plan.
+   */
+  protected def failableOutput(plan: LogicalPlan): AttributeSet = plan match {
+    case Project(projectList, child) =>
+      val below = failableOutput(child)
+      AttributeSet(projectList.collect {
+        case a: Alias if a.child.deterministic &&
+            (!ExprUtils.canEvaluateUnconditionally(a.child) ||
+              a.child.references.exists(below.contains)) => a.toAttribute
+        case a: Attribute if below.contains(a) => a
+      })
+    case agg: Aggregate =>
+      AttributeSet(agg.aggregateExpressions.flatMap {
+        case a: Alias =>
+          val result = a.child.transform { case e: AggregateExpression => e.resultAttribute }
+          if (result.deterministic && !ExprUtils.canEvaluateUnconditionally(result)) {
+            Some(a.toAttribute)
+          } else {
+            None
+          }
+        case _ => None
+      })
+    case j: Join => failableOutput(j.left) ++ failableOutput(j.right)
+    case _: Filter | _: Sample | _: LocalLimit | _: GlobalLimit | _: Offset | _: Sort =>
+      failableOutput(plan.children.head)
+    case _ => AttributeSet.empty
+  }
+
+  /**
+   * Splits conjuncts, in their written order, into the ones that may be evaluated ahead of the
+   * others, by pushing them below a join, moving them into the condition of a join or combining
+   * them into the filter below, and the ones that may not. A non-deterministic or throwable
+   * conjunct may not, and nor may a conjunct written after it that can fail: one that
+   * [[ExprUtils.canEvaluateUnconditionally]] rejects or that reads a column of `plans`, the
+   * inputs of the joins or of the filter below, that can fail (see
+   * `failableOutput`). It would be evaluated on rows that the conjunct before it may have
+   * dropped. The conjuncts that may not move are returned in their written order.
+   *
+   * If `afterBarrier` is true, the conjuncts are treated as written after a conjunct outside
+   * `conditions` that keeps the ones that can fail in place, such as a throwable one in the
+   * condition of the join below them, so only the ones that can not fail may move.
+   */
+  protected def splitMovable(
+      conditions: Seq[Expression],
+      plans: Seq[LogicalPlan],
+      afterBarrier: Boolean = false): (Seq[Expression], Seq[Expression]) = {
+    val (leading, following) = if (afterBarrier) {
+      (Nil, conditions)
+    } else {
+      conditions.span(cond => cond.deterministic && !cond.throwable)
+    }
+    lazy val failable = AttributeSet.fromAttributeSets(plans.map(failableOutput))
+    val (cannotFail, stayUp) = following.partition { cond =>
+      ExprUtils.canEvaluateUnconditionally(cond) && !cond.references.exists(failable.contains)
+    }
+    (leading ++ cannotFail, stayUp)
+  }
+
+  /**
+   * Returns true if `condition`, the condition of a join or a filter whose inputs are `plans`, has
+   * a conjunct that may not move (see [[splitMovable]]).
+   */
+  protected def hasImmovableConjunct(condition: Expression, plans: Seq[LogicalPlan]): Boolean =
+    splitMovable(splitConjunctivePredicates(condition), plans)._2.nonEmpty
 
   /**
    * Returns a filter that its reference is a subset of `outputSet` and it contains the maximum
@@ -297,6 +415,7 @@ trait PredicateHelper extends AliasHelper with Logging {
    * Returns whether an expression is likely to be selective
    */
   def isLikelySelective(e: Expression): Boolean = e match {
+    case InferredFilter(child, _) => isLikelySelective(child)
     case Not(expr) => isLikelySelective(expr)
     case And(l, r) => isLikelySelective(l) || isLikelySelective(r)
     case Or(l, r) => isLikelySelective(l) && isLikelySelective(r)
@@ -329,7 +448,7 @@ trait PredicateHelper extends AliasHelper with Logging {
   since = "1.0.0",
   group = "predicate_funcs")
 case class Not(child: Expression)
-  extends UnaryExpression with Predicate with ImplicitCastInputTypes {
+  extends UnaryExpression with Predicate with ImplicitCastInputTypes with NoThrow {
   override def nullIntolerant: Boolean = true
 
   override def contextIndependentFoldable: Boolean = child.contextIndependentFoldable
@@ -466,7 +585,7 @@ case class UnresolvedInSubqueryPlanId(values: Seq[Expression], planId: Long)
   since = "1.0.0",
   group = "predicate_funcs")
 // scalastyle:on line.size.limit
-case class In(value: Expression, list: Seq[Expression]) extends Predicate {
+case class In(value: Expression, list: Seq[Expression]) extends Predicate with NoThrow {
 
   require(list != null, "list should not be null")
 
@@ -631,7 +750,8 @@ case class In(value: Expression, list: Seq[Expression]) extends Predicate {
  * Optimized version of In clause, when all filter values of In clause are
  * static.
  */
-case class InSet(child: Expression, hset: Set[Any]) extends UnaryExpression with Predicate {
+case class InSet(child: Expression, hset: Set[Any])
+  extends UnaryExpression with Predicate with NoThrow {
 
   require(hset != null, "hset could not be null")
 
@@ -858,7 +978,7 @@ object InSet {
   since = "1.0.0",
   group = "predicate_funcs")
 case class And(left: Expression, right: Expression) extends BinaryOperator with Predicate
-  with CommutativeExpression {
+  with CommutativeExpression with NoThrow {
 
   override def inputType: AbstractDataType = BooleanType
 
@@ -961,7 +1081,7 @@ case class And(left: Expression, right: Expression) extends BinaryOperator with 
   since = "1.0.0",
   group = "predicate_funcs")
 case class Or(left: Expression, right: Expression) extends BinaryOperator with Predicate
-  with CommutativeExpression {
+  with CommutativeExpression with NoThrow {
 
   override def inputType: AbstractDataType = BooleanType
 
@@ -1107,6 +1227,25 @@ object Equality {
   }
 }
 
+/** Matches a `<`/`<=`/`>`/`>=` comparison; see `unapply` for the exact normalization. */
+object RangePredicate {
+  /**
+   * Normalizes `<`, `<=`, `>`, `>=` to `(low.dataType, low, high, strict)`, with
+   * `>` and `>=` reordered so the lower bound leads. Inclusivity stays on the
+   * original predicate, which execution evaluates as-is; a strict predicate
+   * also selects the exclusive point-index bound.
+   */
+  def unapply(expression: Expression): Option[(DataType, Expression, Expression, Boolean)] = {
+    expression match {
+      case LessThan(low, high) => Some((low.dataType, low, high, true))
+      case LessThanOrEqual(low, high) => Some((low.dataType, low, high, false))
+      case GreaterThan(high, low) => Some((low.dataType, low, high, true))
+      case GreaterThanOrEqual(high, low) => Some((low.dataType, low, high, false))
+      case _ => None
+    }
+  }
+}
+
 // TODO: although map type is not orderable, technically map type should be able to be used
 // in equality comparison
 @ExpressionDescription(
@@ -1132,7 +1271,7 @@ object Equality {
   since = "1.0.0",
   group = "predicate_funcs")
 case class EqualTo(left: Expression, right: Expression)
-    extends BinaryComparison {
+    extends BinaryComparison with NoThrow {
   override def nullIntolerant: Boolean = true
   override def symbol: String = "="
 
@@ -1180,7 +1319,8 @@ case class EqualTo(left: Expression, right: Expression)
   """,
   since = "1.1.0",
   group = "predicate_funcs")
-case class EqualNullSafe(left: Expression, right: Expression) extends BinaryComparison {
+case class EqualNullSafe(left: Expression, right: Expression)
+    extends BinaryComparison with NoThrow {
 
   override def symbol: String = "<=>"
 
@@ -1258,6 +1398,36 @@ case class EqualNull(left: Expression, right: Expression, replacement: Expressio
     this.copy(replacement = newChild)
 }
 
+/**
+ * A comparison, IN, IN subquery or map_contains_key of decimals that type coercion rewrote to
+ * compare exactly, because their common type would round an operand (see
+ * `DecimalPrecisionTypeCoercion`). It keeps the `original` expression for its SQL form, so that
+ * the rewrite does not change the name of an unaliased column, and shows the rewrite in plans.
+ */
+case class ExactDecimalComparison(original: Expression, replacement: Expression)
+    extends RuntimeReplaceable with InheritAnalysisRules {
+
+  override def parameters: Seq[Expression] = original.children
+
+  // A comparison of constants stays a constant, as analysis checks such as LIMIT require one.
+  override def foldable: Boolean = replacement.foldable
+
+  override def makeSQLString(childrenSQL: Seq[String]): String = original match {
+    // As `InSubquery.sql`, which cannot take the query's SQL in place of the query.
+    case _: InSubquery => s"(${childrenSQL.head} IN (${childrenSQL.last}))"
+    case _ =>
+      val prettyChildren = original.children.zip(childrenSQL).map {
+        case (child, sql) => PrettyAttribute(sql, child.dataType)
+      }
+      original.withNewChildren(prettyChildren).sql
+  }
+
+  override def toString: String = replacement.toString
+
+  override protected def withNewChildInternal(newChild: Expression): ExactDecimalComparison =
+    copy(replacement = newChild)
+}
+
 @ExpressionDescription(
   usage = "expr1 _FUNC_ expr2 - Returns true if `expr1` is less than `expr2`.",
   arguments = """
@@ -1284,7 +1454,7 @@ case class EqualNull(left: Expression, right: Expression, replacement: Expressio
   since = "1.0.0",
   group = "predicate_funcs")
 case class LessThan(left: Expression, right: Expression)
-    extends BinaryComparison {
+    extends BinaryComparison with NoThrow {
   override def nullIntolerant: Boolean = true
   override def symbol: String = "<"
 
@@ -1320,7 +1490,7 @@ case class LessThan(left: Expression, right: Expression)
   since = "1.0.0",
   group = "predicate_funcs")
 case class LessThanOrEqual(left: Expression, right: Expression)
-    extends BinaryComparison {
+    extends BinaryComparison with NoThrow {
   override def nullIntolerant: Boolean = true
   override def symbol: String = "<="
 
@@ -1356,7 +1526,7 @@ case class LessThanOrEqual(left: Expression, right: Expression)
   since = "1.0.0",
   group = "predicate_funcs")
 case class GreaterThan(left: Expression, right: Expression)
-    extends BinaryComparison {
+    extends BinaryComparison with NoThrow {
   override def nullIntolerant: Boolean = true
 
   override def symbol: String = ">"
@@ -1393,7 +1563,7 @@ case class GreaterThan(left: Expression, right: Expression)
   since = "1.0.0",
   group = "predicate_funcs")
 case class GreaterThanOrEqual(left: Expression, right: Expression)
-    extends BinaryComparison {
+    extends BinaryComparison with NoThrow {
   override def nullIntolerant: Boolean = true
 
   override def symbol: String = ">="

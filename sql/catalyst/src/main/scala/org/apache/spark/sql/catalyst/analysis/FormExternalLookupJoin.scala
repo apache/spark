@@ -20,21 +20,23 @@ package org.apache.spark.sql.catalyst.analysis
 import scala.annotation.tailrec
 import scala.collection.mutable
 
+import org.apache.spark.internal.LogKeys.CONFIG
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.optimizer.{EliminateResolvedHint, InlineCTE}
-import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.{Cross, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{AsOfJoin, CTERelationDef, CTERelationRef,
-  ExternalLookupHint, ExternalLookupJoin, ExternalLookupJoinShapes, Filter, Join, JoinStrategyHint,
-  LateralJoin, LogicalPlan, NearestByJoin, Project, ResolvedHint, SetOperation, SubqueryAlias,
-  UnaryNode, Union, View, WithCTE}
+  ExternalLookupCacheOptions, ExternalLookupHint, ExternalLookupHintCacheOptions,
+  ExternalLookupJoin, ExternalLookupJoinShapes, Filter, Join, JoinStrategyHint, LateralJoin,
+  LogicalPlan, NearestByJoin, Project, ResolvedHint, SetOperation, SubqueryAlias, UnaryNode, Union,
+  View, WithCTE}
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.streaming.WriteToStream
 import org.apache.spark.sql.catalyst.trees.TreePattern.{AS_OF_JOIN, CTE, EXTERNAL_LOOKUP_HINT, JOIN,
   LATERAL_JOIN, LOOKUP_ONLY_RELATION, NEAREST_BY_JOIN, TreePattern}
 import org.apache.spark.sql.catalyst.util.MetadataColumnHelper
 import org.apache.spark.sql.connector.catalog.{Table, TableCapability}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.execution.datasources.v2.ExternalLookupRelations
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Classifies a join for external lookup. [[CheckExternalLookupJoin]] and [[FormExternalLookupJoin]]
@@ -91,8 +93,12 @@ object ExternalLookupJoinEligibility extends QueryErrorsBase {
   }
 
   def apply(join: Join): Eligibility = {
-    // Every other outcome needs the hint or a lookup-only relation on an input of the join.
-    if (!join.containsAnyPattern(EXTERNAL_LOOKUP_HINT, LOOKUP_ONLY_RELATION)) return NotLookupJoin
+    // Every other outcome needs the hint or a lookup-only relation on an input of the join, and
+    // external lookup joins enabled.
+    if (!join.containsAnyPattern(EXTERNAL_LOOKUP_HINT, LOOKUP_ONLY_RELATION) ||
+        !ExternalLookupRelations.lookupJoinsEnabled) {
+      return NotLookupJoin
+    }
     if (lookupHints(join.left).nonEmpty) {
       return Ineligible(QueryCompilationErrors.invalidExternalLookupHintError("NOT_ON_LOOKUP_SIDE"))
     }
@@ -134,8 +140,8 @@ object ExternalLookupJoinEligibility extends QueryErrorsBase {
           Map("strategy" -> toSQLStmt(strategy.displayName)))
       // No physical join was asked for: the join runs as an external lookup join unless a check
       // below fails.
-      // Checked before the condition, so that a cross join fails while it is analyzed.
-      case None if !SUPPORTED_JOIN_TYPES.contains(join.joinType) =>
+      // Checked before the condition, so that a join of another type fails while it is analyzed.
+      case None if !SUPPORTED_JOIN_TYPES.contains(lookupJoinType(join)) =>
         ineligible("JOIN_TYPE", relation, Map(
           "joinType" -> toSQLStmt(join.joinType.sql),
           "supportedJoinTypes" -> SUPPORTED_JOIN_TYPES.map(t => toSQLStmt(t.sql)).mkString(", ")))
@@ -183,22 +189,35 @@ object ExternalLookupJoinEligibility extends QueryErrorsBase {
   /**
    * Whether the analysis check of `plan` has anything to check: a join that can be one over a
    * lookup-only table, or the hint with an operator that it can annotate as a join. The pattern
-   * bits tell this without a walk, as for [[mayHaveLookupJoin]].
+   * bits tell this without a walk, as for [[mayHaveLookupJoin]]. With external lookup joins
+   * disabled, there is nothing to check.
    */
   def mayHaveHintOrLookupJoin(plan: LogicalPlan): Boolean =
     mayHaveLookupJoin(plan) || plan.containsPattern(EXTERNAL_LOOKUP_HINT) &&
-      plan.containsAnyPattern(HintableJoin.patterns: _*)
+      plan.containsAnyPattern(HintableJoin.patterns: _*) &&
+      ExternalLookupRelations.lookupJoinsEnabled
+
+  /**
+   * The join type that a lookup join runs `join` with. A cross join is an inner join, as for an
+   * ordinary join, so that predicate pushdown can move a key into it from a filter above.
+   */
+  def lookupJoinType(join: Join): JoinType = join.joinType match {
+    case Cross => Inner
+    case other => other
+  }
 
   /**
    * Whether `plan` can have a join that must run as an external lookup join: one over a lookup-only
    * table, whose relation carries LOOKUP_ONLY_RELATION, or under the hint. Classifying the joins of
    * a plan inlines its CTE references, so a plan without either is left alone. The pattern bits of
    * a plan include those of its CTE definitions and subquery plans, so they tell this without a
-   * walk, and an ordinary query does not pay for lookup joins.
+   * walk, and an ordinary query does not pay for lookup joins. With external lookup joins
+   * disabled, no join is one, even in a plan analyzed while they were enabled.
    */
   def mayHaveLookupJoin(plan: LogicalPlan): Boolean =
     plan.containsPattern(JOIN) &&
-      plan.containsAnyPattern(EXTERNAL_LOOKUP_HINT, LOOKUP_ONLY_RELATION)
+      plan.containsAnyPattern(EXTERNAL_LOOKUP_HINT, LOOKUP_ONLY_RELATION) &&
+      ExternalLookupRelations.lookupJoinsEnabled
 
   /**
    * Classifies `join`, a join of a plan whose CTE definitions are `cteDefs`, and returns the
@@ -316,6 +335,16 @@ object ExternalLookupJoinEligibility extends QueryErrorsBase {
       case marker: ExternalLookupHint => marker.child
     }
 
+  /**
+   * The cache options of an eligible join, with its CTEs inlined by [[inlineCTEs]]. As with join
+   * strategy hints, an outer hint's option wins over an inner one's, and an option that no hint
+   * sets follows its configuration.
+   */
+  def cacheOptions(join: Join): ExternalLookupCacheOptions =
+    lookupHints(join.right).map(_.cacheOptions)
+      .foldLeft(ExternalLookupHintCacheOptions())(_ orElse _)
+      .withDefaults(SQLConf.get)
+
   private def ineligible(
       subClass: String,
       relation: String,
@@ -396,9 +425,9 @@ object ExternalLookupJoinEligibility extends QueryErrorsBase {
  * resolved, for example one whose condition is not boolean, is left to the analyzer's own join
  * checks.
  *
- * A missing join condition is reported only for the query of a streaming write, which is analyzed
- * in full when the query starts, so that `start()` throws it. Other plans can still get their
- * condition: the classic Dataset API analyzes a USING join first as a join without a condition.
+ * A missing join condition is not reported here: as for an ordinary join, predicate pushdown can
+ * move a key from a later filter into the condition. Lookup planning reports a join that still
+ * has no key, and the planning of a streaming query when it starts stops the query with it.
  *
  * The hint on an input of an ASOF, NEAREST BY or lateral join fails here too, because none of
  * them can run as an external lookup join: see [[ExternalLookupJoinEligibility.HintableJoin]].
@@ -408,16 +437,12 @@ object CheckExternalLookupJoin extends (LogicalPlan => Unit) {
 
   override def apply(plan: LogicalPlan): Unit = {
     if (ExternalLookupJoinEligibility.mayHaveHintOrLookupJoin(plan)) {
-      val complete = plan.isInstanceOf[WriteToStream]
       // CheckAnalysis inlines every CTE but those that InlineCTE keeps even then.
       val cteDefs = ExternalLookupJoinEligibility.cteDefinitions(plan)
       plan.foreachUp {
         case join: Join if join.resolved =>
           ExternalLookupJoinEligibility.classify(join, cteDefs)._2 match {
             case ExternalLookupJoinEligibility.Ineligible(error) => throw error
-            case ExternalLookupJoinEligibility.MissingCondition if complete =>
-              throw QueryCompilationErrors.unsupportedExternalLookupJoinError(
-                "MISSING_JOIN_CONDITION")
             case _ =>
           }
         case join @ HintableJoin() if join.resolved =>
@@ -494,19 +519,17 @@ object FormExternalLookupJoin extends Rule[LogicalPlan] {
       case join: Join =>
         val (inlined, eligibility) = classify(join, cteDefs)
         eligibility match {
-          case Eligible =>
+          // As for an ordinary join, predicate pushdown can still move a key from a later filter
+          // into a join without a condition.
+          case Eligible | MissingCondition =>
             val lookupPlan = lookupSide(inlined)
             ExternalLookupJoin(
               join.left,
               lookupPlan,
-              join.joinType,
+              lookupJoinType(join),
               join.condition,
+              cacheOptions(inlined),
               lookupPlan.output)
-          // Operator optimization could push a filter's predicate into the join later, but the
-          // condition must be written in the join.
-          case MissingCondition =>
-            throw QueryCompilationErrors.unsupportedExternalLookupJoinError(
-              "MISSING_JOIN_CONDITION")
           case Ineligible(error) => throw error
           case NotLookupJoin => join
         }
@@ -515,11 +538,20 @@ object FormExternalLookupJoin extends Rule[LogicalPlan] {
   }
 
   // A join with the hint on its lookup side has been converted or has failed, so a hint that is
-  // left is not on the lookup side of any join.
-  private def stripHints(plan: LogicalPlan): LogicalPlan =
+  // left is not on the lookup side of any join. With external lookup joins disabled, no join was
+  // converted, and a hint is left only in a plan analyzed while they were enabled. The optimizer
+  // runs this for every micro-batch of a stream, so that case is logged at debug level only.
+  private def stripHints(plan: LogicalPlan): LogicalPlan = {
+    lazy val enabled = ExternalLookupRelations.lookupJoinsEnabled
     plan.transformUpWithPruning(_.containsPattern(EXTERNAL_LOOKUP_HINT)) {
       case hint: ExternalLookupHint =>
-        logWarning("An EXTERNAL_LOOKUP hint is not on the lookup side of a join and is ignored.")
+        if (enabled) {
+          logWarning("An EXTERNAL_LOOKUP hint is not on the lookup side of a join and is ignored.")
+        } else {
+          logDebug(log"An EXTERNAL_LOOKUP hint is ignored because " +
+            log"${MDC(CONFIG, SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key)} is false.")
+        }
         hint.child
     }
+  }
 }

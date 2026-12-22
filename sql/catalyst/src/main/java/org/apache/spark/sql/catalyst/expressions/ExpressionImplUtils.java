@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.expressions;
 
+import com.google.common.hash.HashFunction;
+import com.google.common.hash.Hashing;
 import com.ibm.icu.text.Normalizer2;
 
 import java.nio.ByteBuffer;
@@ -54,6 +56,7 @@ public class ExpressionImplUtils {
   private static final int GCM_IV_LEN = 12;
   private static final int GCM_TAG_LEN = 128;
   private static final int CBC_IV_LEN = 16;
+  private static final HashFunction FARM_FINGERPRINT_64 = Hashing.farmHashFingerprint64();
 
   enum CipherMode {
     ECB("ECB", 0, 0, "AES/ECB/PKCS5Padding", false, false),
@@ -204,6 +207,22 @@ public class ExpressionImplUtils {
             null,
             aad
     );
+  }
+
+  /**
+   * As {@link #aesDecrypt}, but returns null where the decryption cannot be performed, for
+   * `try_aes_decrypt`. The arguments are evaluated before, so their errors still surface.
+   */
+  public static byte[] tryAesDecrypt(byte[] input,
+                                     byte[] key,
+                                     UTF8String mode,
+                                     UTF8String padding,
+                                     byte[] aad) {
+    try {
+      return aesDecrypt(input, key, mode, padding, aad);
+    } catch (Exception e) {
+      return null;
+    }
   }
 
   /**
@@ -494,6 +513,14 @@ public class ExpressionImplUtils {
     CRC32 checksum = new CRC32();
     checksum.update(bytes, 0, bytes.length);
     return checksum.getValue();
+  }
+
+  /**
+   * Computes the FarmHash Fingerprint64 of {@code bytes} for the {@code farm_fingerprint}
+   * expression. Shared by the eval and codegen paths.
+   */
+  public static long farmFingerprint(byte[] bytes) {
+    return FARM_FINGERPRINT_64.hashBytes(bytes).asLong();
   }
 
   /**

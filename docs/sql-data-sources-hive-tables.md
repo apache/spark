@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Hive Tables
-displayTitle: Hive Tables
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -56,14 +55,6 @@ You may need to grant write privilege to the user who starts the Spark applicati
 {% include_example spark_hive java/org/apache/spark/examples/sql/hive/JavaSparkHiveExample.java %}
 </div>
 
-<div data-lang="r"  markdown="1">
-
-When working with Hive one must instantiate `SparkSession` with Hive support. This
-adds support for finding tables in the MetaStore and writing queries using HiveQL.
-
-{% include_example spark_hive r/RSparkSQLExample.R %}
-
-</div>
 </div>
 
 ### Specifying storage format for Hive tables

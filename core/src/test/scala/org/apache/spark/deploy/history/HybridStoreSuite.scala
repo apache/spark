@@ -154,6 +154,19 @@ abstract class HybridStoreSuite extends SparkFunSuite with BeforeAndAfter with T
     assert(store.klassMap.size === 2)
   }
 
+  test("SPARK-62906: switch to the disk store after all objects of a class are deleted") {
+    val store = createHybridStore()
+    val t1 = createCustomType1(1)
+    val t2 = new CustomType2("key2")
+    store.write(t1)
+    store.write(t2)
+    store.delete(t2.getClass(), t2.key)
+
+    switchHybridStore(store)
+    assert(store.read(t1.getClass(), t1.key) === t1)
+    assert(store.count(t2.getClass()) === 0L)
+  }
+
   private def createHybridStore(): HybridStore = {
     val store = new HybridStore()
     store.setDiskStore(db)

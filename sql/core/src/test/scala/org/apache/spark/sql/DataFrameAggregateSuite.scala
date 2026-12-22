@@ -32,8 +32,9 @@ import org.scalatest.matchers.must.Matchers.the
 import org.scalatestplus.scalacheck.ScalaCheckDrivenPropertyChecks
 
 import org.apache.spark.{SparkArithmeticException, SparkRuntimeException}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Final, Partial}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, Expression, OuterReference, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Final, KllSketchTestUtils, Partial}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Sort}
 import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
 import org.apache.spark.sql.errors.DataTypeErrors.toSQLId
 import org.apache.spark.sql.execution.{FileSourceScanExec, WholeStageCodegenExec}
@@ -201,6 +202,20 @@ class DataFrameAggregateSuite extends SharedSparkSession
         Row(null, null, 113000.0, 3) :: Nil)
   }
 
+  test("SPARK-62094: grouping sets of a struct made nullable by an outer join") {
+    val left = Seq((1, 10), (2, 20)).toDF("a", "x")
+    val right = Seq(2).toDF("b")
+    // The field of `struct(right("b"))` is resolved as non-nullable, and becomes nullable after
+    // resolution
+    checkAnswer(
+      left.join(right, left("a") === right("b"), "left_outer")
+        .groupingSets(Seq(Seq(struct(right("b")))), struct(right("b")))
+        .count()
+        .toDF("s", "count")
+        .select($"s.b", $"count"),
+      Row(null, 1) :: Row(2, 1) :: Nil)
+  }
+
   test("grouping and grouping_id") {
     checkAnswer(
       courseSales.cube("course", "year")
@@ -288,6 +303,44 @@ class DataFrameAggregateSuite extends SharedSparkSession
         :: Row(1, null, 3) :: Row(2, null, 3) :: Row(3, null, 3)
         :: Row(null, null, 9) :: Nil
     )
+  }
+
+  test("GROUPING SETS, CUBE and ROLLUP reject non-deterministic expressions") {
+    Seq(
+      ("CUBE(rand())", "rand()", "\"rand()\""),
+      ("ROLLUP(a, rand())", "rand()", "\"rand()\""),
+      ("GROUPING SETS ((a + rand()), (b))", "a + rand()", "\"(a + rand())\"")
+    ).foreach { case (groupBy, fragment, sqlExprs) =>
+      val query = s"SELECT count(*) FROM VALUES (1, 2) AS t(a, b) GROUP BY $groupBy"
+      val start = query.indexOf(fragment)
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(query).collect()
+        },
+        condition = "INVALID_NON_DETERMINISTIC_EXPRESSIONS",
+        sqlState = Some("42K0E"),
+        parameters = Map("sqlExprs" -> sqlExprs),
+        queryContext = Array(ExpectedContext(fragment, start, start + fragment.length - 1)))
+    }
+  }
+
+  test("approx_count_distinct requires a DOUBLE literal as relativeSD") {
+    Seq("1" -> "\"1\"", "b" -> "\"b\"", "'0.05'" -> "\"0.05\"").foreach {
+      case (relativeSD, invalidValue) =>
+        val query = s"SELECT approx_count_distinct(a, $relativeSD) FROM VALUES (1, 2) AS t(a, b)"
+        val fragment = s"approx_count_distinct(a, $relativeSD)"
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql(query).collect()
+          },
+          condition = "INVALID_PARAMETER_VALUE.DOUBLE",
+          sqlState = Some("22023"),
+          parameters = Map(
+            "parameter" -> "`relativeSD`",
+            "functionName" -> "`approx_count_distinct`",
+            "invalidValue" -> invalidValue),
+          queryContext = Array(ExpectedContext(fragment, 7, 6 + fragment.length)))
+    }
   }
 
   test("cube overlapping columns") {
@@ -2022,6 +2075,22 @@ class DataFrameAggregateSuite extends SharedSparkSession
       ),
       Row("Java", 2012, 2012) :: Row("dotNET", 2012, 2012) :: Nil
     )
+  }
+
+  test("SPARK-61530: approximate percentiles with NaN across partitions") {
+    val finite = Seq(1.0, 2.0, 3.0, 4.0)
+    val partitions = Seq(finite, Seq(Double.NaN))
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      for (parts <- Seq(partitions, partitions.reverse, Seq(finite :+ Double.NaN))) {
+        val df = spark.sparkContext.parallelize(parts, parts.size).flatMap(_.iterator).toDF("value")
+        val expected = Seq(1.0, 3.0, Double.NaN)
+        checkAnswer(
+          df.selectExpr(
+            "percentile_approx(value, array(0D, 0.5D, 1D), 1000000)",
+            "approx_percentile(value, array(0D, 0.5D, 1D), 1000000)"),
+          Row(expected, expected))
+      }
+    }
   }
 
   test("approx_percentile") {
@@ -4375,6 +4444,168 @@ class DataFrameAggregateSuite extends SharedSparkSession
     assert(rank.asInstanceOf[Double] >= 0.0 && rank.asInstanceOf[Double] <= 1.0)
   }
 
+  Seq("bigint", "float", "double").foreach { valueType =>
+    test(s"kll_sketch_merge_$valueType result has the k of left and the smallest min K") {
+      def agg(n: Int, k: Int, name: String): DataFrame = spark.range(n).selectExpr(
+        s"kll_sketch_agg_$valueType(CAST(id AS $valueType), $k) AS $name")
+      // small is compacted, so merging it into big lowers the min K.
+      val df = agg(10, 1000, "big").crossJoin(agg(100000, 100, "small"))
+      def kAndMinK(l: String, r: String): Seq[String] = {
+        val summary = df.selectExpr(
+          s"kll_sketch_to_string_$valueType(kll_sketch_merge_$valueType($l, $r))")
+          .head().getString(0)
+        Seq("K", "Dynamic min K").map { name =>
+          s"(?m)^ *$name +: ([0-9]+)".r.findFirstMatchIn(summary).get.group(1)
+        }
+      }
+      assert(kAndMinK("big", "small") == Seq("1000", "100"))
+      assert(kAndMinK("small", "big") == Seq("100", "100"))
+    }
+  }
+
+  Seq("bigint", "float", "double").foreach { valueType =>
+    test(s"kll_sketch $valueType getters with NULL requests") {
+      val sketchDf = spark.range(-10, 20, 10).agg(
+        expr(s"kll_sketch_agg_$valueType(CAST(id AS $valueType))").as("sketch"))
+      Seq(
+        ("quantile", "double", "0.5D", Seq(-10, 0, -10)),
+        ("rank", valueType, s"CAST(10 AS $valueType)", Seq(2.0 / 3.0, 1.0, 2.0 / 3.0))
+      ).foreach { case (getter, requestType, request, expected) =>
+        val function = s"kll_sketch_get_${getter}_$valueType"
+        val nullScalar = s"CAST(NULL AS $requestType)"
+        val nullArray = s"CAST(NULL AS ARRAY<$requestType>)"
+        checkAnswer(
+          sketchDf.selectExpr(
+            s"$function(sketch, array(NULL, $request, NULL))",
+            s"$function(sketch, array($nullScalar, $nullScalar))",
+            s"$function(sketch, $nullScalar)",
+            s"$function(sketch, $nullArray)",
+            s"$function(CAST(NULL AS BINARY), CAST(0 AS $requestType))",
+            s"$function(CAST(NULL AS BINARY), array(CAST(0 AS $requestType)))"),
+          Row(expected, Seq(expected.head, expected.head), null, null, null, null))
+      }
+    }
+
+    test(s"kll_sketch $valueType getters reject NULL arrays requiring implicit casts") {
+      Seq(false, true).foreach { ansiEnabled =>
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled.toString) {
+          val sketchDf = spark.range(-10, 20, 10).agg(
+            expr(s"kll_sketch_agg_$valueType(CAST(id AS $valueType))").as("sketch"))
+          val (rank, nextRank, rankInputType) = if (valueType == "bigint") {
+            ("3", "4", "INT")
+          } else {
+            ("3.0", "4.0", "DECIMAL(2,1)")
+          }
+          Seq(
+            ("quantile", "DOUBLE", "0.5", "0.25", "DECIMAL(1,1)", Seq(0, -10)),
+            ("rank", valueType.toUpperCase(Locale.ROOT), rank, nextRank, rankInputType,
+              Seq(2.0 / 3.0, 2.0 / 3.0))
+          ).foreach { case (getter, requestType, request, nextRequest, inputType, expected) =>
+            val function = s"kll_sketch_get_${getter}_$valueType"
+            val query = s"$function(sketch, array($request, NULL))"
+            checkError(
+              exception = intercept[AnalysisException] {
+                sketchDf.selectExpr(query)
+              },
+              condition = "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+              parameters = Map(
+                "sqlExpr" -> s""""$query"""",
+                "paramIndex" -> "second",
+                "inputSql" -> s""""array($request, NULL)"""",
+                "inputType" -> s""""ARRAY<$inputType>"""",
+                "requiredType" -> s"""("$requestType" or "ARRAY<$requestType>")"""),
+              context = ExpectedContext(fragment = query, start = 0, stop = query.length - 1))
+            checkAnswer(
+              sketchDf.selectExpr(s"$function(sketch, array($request, $nextRequest))"),
+              Row(expected))
+          }
+        }
+      }
+    }
+
+    test(s"kll_sketch_get_quantile_$valueType returns NULL for an empty sketch") {
+      withSQLConf(SQLConf.LEGACY_KLL_SKETCH_GET_QUANTILE_FAIL_ON_EMPTY_SKETCH.key -> "false") {
+        val function = s"kll_sketch_get_quantile_$valueType"
+        val sketchAgg = s"kll_sketch_agg_$valueType(CAST(v AS $valueType))"
+        // kll_sketch_agg_* returns a valid empty sketch for a group whose values are all NULL.
+        val grouped = Seq(("a", Some(-10L)), ("a", Some(0L)), ("a", Some(10L)), ("b", None))
+          .toDF("k", "v").groupBy("k").agg(expr(sketchAgg).as("sketch"))
+        val quantiles = grouped.selectExpr("k", s"kll_sketch_get_n_$valueType(sketch)",
+          s"$function(sketch, 0.5D)", s"$function(sketch, array(0.0D, 1.0D))",
+          s"$function(sketch, CAST(array() AS ARRAY<DOUBLE>))")
+        checkAnswer(quantiles, Seq(
+          Row("a", 3L, 0, Seq(-10, 10), Seq.empty), Row("b", 0L, null, null, null)))
+        assert(quantiles.schema.drop(2).forall(_.nullable))
+        Seq("1.5D", "array(0.5D, -0.5D)").foreach { rank =>
+          checkError(
+            exception = intercept[SparkRuntimeException] {
+              grouped.where($"k" === "b").selectExpr(s"$function(sketch, $rank)").collect()
+            },
+            condition = "KLL_SKETCH_INVALID_QUANTILE_RANGE",
+            parameters = Map("functionName" -> toSQLId(function)))
+        }
+      }
+    }
+
+    test(s"kll_sketch_get_quantile_$valueType fails on an empty sketch in legacy mode") {
+      withSQLConf(SQLConf.LEGACY_KLL_SKETCH_GET_QUANTILE_FAIL_ON_EMPTY_SKETCH.key -> "true") {
+        val function = s"kll_sketch_get_quantile_$valueType"
+        val sketchAgg = s"kll_sketch_agg_$valueType(CAST(v AS $valueType))"
+        val grouped = Seq(("a", Some(7L)), ("b", None)).toDF("k", "v")
+          .groupBy("k").agg(expr(sketchAgg).as("sketch"))
+        val emptyRankArray = "CAST(array() AS ARRAY<DOUBLE>)"
+        val quantiles = grouped.where($"k" === "a").selectExpr(
+          s"$function(sketch, 0.5D)",
+          s"$function(sketch, array(0.0D, 1.0D))",
+          s"$function(sketch, $emptyRankArray)",
+          s"$function(CAST(NULL AS BINARY), 0.5D)",
+          s"$function(sketch, CAST(NULL AS DOUBLE))")
+        assert(quantiles.schema.map(_.nullable) == Seq(false, false, false, true, true))
+        checkAnswer(quantiles, Row(7L, Seq(7L, 7L), Seq.empty, null, null))
+
+        // The legacy DataSketches path checks emptiness before it checks any rank.
+        val emptySketch = grouped.where($"k" === "b")
+        Seq("0.5D", "array(0.5D)", emptyRankArray, "1.5D", "array(0.5D, -0.5D)").foreach { rank =>
+          checkError(
+            exception = intercept[SparkRuntimeException] {
+              emptySketch.selectExpr(s"$function(sketch, $rank)").collect()
+            },
+            condition = "KLL_INVALID_INPUT_SKETCH_BUFFER",
+            parameters = Map("function" -> toSQLId(function)))
+        }
+      }
+    }
+  }
+
+  test("kll_sketch_get_quantile count excludes empty sketches") {
+    withSQLConf(SQLConf.LEGACY_KLL_SKETCH_GET_QUANTILE_FAIL_ON_EMPTY_SKETCH.key -> "false") {
+      val grouped = Seq(("a", Some(1L)), ("b", None)).toDF("k", "v")
+        .groupBy("k").agg(kll_sketch_agg_bigint($"v").as("sketch"))
+      // Without nullable metadata, the optimizer replaces these with count(1), returning 2.
+      checkAnswer(grouped.selectExpr(
+        "count(kll_sketch_get_quantile_bigint(sketch, 0.5D))",
+        "count(kll_sketch_get_quantile_bigint(sketch, array(0.5D)))"), Row(1L, 1L))
+    }
+  }
+
+  test("kll_sketch_get_quantile validates inputs for an empty sketch") {
+    withSQLConf(SQLConf.LEGACY_KLL_SKETCH_GET_QUANTILE_FAIL_ON_EMPTY_SKETCH.key -> "false") {
+      val function = "kll_sketch_get_quantile_bigint"
+      val noRows = spark.range(0).agg(kll_sketch_agg_bigint($"id").as("sketch"))
+      checkAnswer(noRows.selectExpr(
+        s"$function(sketch, 0.5D)", s"$function(sketch, array(0.5D, NULL))",
+        s"$function(CAST(NULL AS BINARY), 1.5D)"), Row(null, null, null))
+      Seq("X''", "substr(sketch, 1, 4)").foreach { buffer =>
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            noRows.selectExpr(s"$function($buffer, 1.5D)").collect()
+          },
+          condition = "KLL_INVALID_INPUT_SKETCH_BUFFER",
+          parameters = Map("function" -> toSQLId(function)))
+      }
+    }
+  }
+
   test("kll_sketch with null values") {
     val df = Seq(Some(1), None, Some(3), Some(4), None).toDF("value")
     val sketchDf = df.agg(kll_sketch_agg_bigint($"value").alias("sketch"))
@@ -4458,19 +4689,22 @@ class DataFrameAggregateSuite extends SharedSparkSession
   }
 
   test("kll_merge_agg with different k values") {
-    // Create sketches with different k values
-    val df1 = Seq(1, 2, 3).toDF("value")
-    val df2 = Seq(4, 5, 6).toDF("value")
+    withSQLConf(SQLConf.LEGACY_KLL_MERGE_AGG_FIRST_INPUT_K.key -> "false") {
+      // Create sketches with different k values
+      val df1 = Seq(1, 2, 3).toDF("value")
+      val df2 = Seq(4, 5, 6).toDF("value")
 
-    val sketch1 = df1.agg(kll_sketch_agg_bigint($"value", 200).alias("sketch"))
-    val sketch2 = df2.agg(kll_sketch_agg_bigint($"value", 400).alias("sketch"))
+      val sketch1 = df1.agg(kll_sketch_agg_bigint($"value", 200).alias("sketch"))
+      val sketch2 = df2.agg(kll_sketch_agg_bigint($"value", 400).alias("sketch"))
 
-    // Merge sketches with different k values (should adopt from first sketch)
-    val merged = sketch1.union(sketch2)
-      .agg(kll_merge_agg_bigint($"sketch").alias("merged_sketch"))
+      // The k = 400 sketch comes first, so a first-input rule would give k = 400.
+      val merged = sketch2.union(sketch1)
+        .agg(kll_merge_agg_bigint($"sketch").alias("merged_sketch"))
 
-    val n = merged.select(kll_sketch_get_n_bigint($"merged_sketch")).collect()(0)(0)
-    assert(n == 6L)
+      val bytes = merged.select($"merged_sketch").collect()(0).getAs[Array[Byte]](0)
+      val s = KllSketchTestUtils.heapify("bigint", bytes)
+      assert((s.getK, s.getN) == ((200, 6L)))
+    }
   }
 
   test("kll_merge_agg with null values") {
@@ -5762,6 +5996,327 @@ class DataFrameAggregateSuite extends SharedSparkSession
       s"expected DecimalType(24, 6) from un-rewritten AVG, got $outType")
   }
 
+  private def objectHashAggs(df: DataFrame): Seq[ObjectHashAggregateExec] =
+    collect(df.queryExecution.executedPlan) { case agg: ObjectHashAggregateExec => agg }
+
+  private def sizeFallbacks(aggs: Seq[ObjectHashAggregateExec]): Long =
+    aggs.map(_.metrics("numTasksFallBackedOnSize").value).sum
+
+  // The largest, over `aggs`, of an aggregate's accounted hash map sizes, added up over its tasks
+  // (0 when no task set it).
+  private def peakAccountedSize(aggs: Seq[ObjectHashAggregateExec]): Long =
+    aggs.map(_.metrics("peakAccountedHashMapSize").value).max
+
+  private def withSizeFallbackConf(f: => Unit): Unit = {
+    withSQLConf(
+        SQLConf.USE_OBJECT_HASH_AGG.key -> "true",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+        SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD.key -> "128",
+        // One input partition needs no shuffle, so its Partial and Final aggregates combine into
+        // one Complete aggregate.
+        SQLConf.COMBINE_ADJACENT_AGGREGATION_ENABLED.key -> "true") {
+      f
+    }
+  }
+
+  // 20000 values of about 55 bytes in 4 groups: collect_list accounts about 2.5 MB for them.
+  private def narrowValues(numPartitions: Int): DataFrame =
+    spark.range(0, 20000, 1, numPartitions)
+      .select(($"id" % 4).as("key"), concat(lit("v" * 50), $"id".cast("string")).as("value"))
+
+  test("SPARK-62487: ObjectHashAggregate falls back to sort-based aggregation on the accounted " +
+      "hash map size (Complete)") {
+    def aggDf: DataFrame =
+      narrowValues(1).groupBy($"key").agg(array_sort(collect_list($"value")).as("values"))
+    withSizeFallbackConf {
+      val expected = Seq("-1", "0").map { disabled =>
+        withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> disabled) {
+          val control = aggDf
+          val rows = control.collect().toSeq
+          val aggs = objectHashAggs(control)
+          assert(aggs.flatMap(_.aggregateExpressions.map(_.mode)).toSet == Set(Complete))
+          assert(aggs.map(_.metrics("numTasksFallBacked").value).sum == 0)
+          assert(sizeFallbacks(aggs) == 0 && peakAccountedSize(aggs) == 0)
+          rows
+        }
+      }.head
+      assert(expected.length == 4)
+
+      withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> "1g") {
+        val tracked = aggDf
+        checkAnswer(tracked, expected)
+        val aggs = objectHashAggs(tracked)
+        assert(aggs.map(_.metrics("numTasksFallBacked").value).sum == 0)
+        // At least the 20000 values' bytes, at most the whole accounted map.
+        assert(peakAccountedSize(aggs) > 20000L * 55 && peakAccountedSize(aggs) < 4L * 1000000)
+      }
+
+      withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> "64k") {
+        val treatment = aggDf
+        checkAnswer(treatment, expected)
+        val aggs = objectHashAggs(treatment)
+        assert(sizeFallbacks(aggs) == 1)
+        assert(aggs.map(_.metrics("numTasksFallBacked").value).sum == 1)
+        // Measured when the fallback happened: the first row at or above the threshold.
+        assert(peakAccountedSize(aggs) >= 64 * 1024 && peakAccountedSize(aggs) < 64 * 1024 + 1024)
+      }
+    }
+  }
+
+  test("SPARK-62487: the size fallback in Partial and Final aggregates of collect_list and " +
+      "collect_set") {
+    // 4 input partitions, so a Partial aggregate per partition (about 0.6 MB each) and a Final
+    // one that merges all of them (about 2.3 MB for collect_list, 2.7 MB for collect_set):
+    // only the Final aggregate reaches 1 MB.
+    withSizeFallbackConf {
+      for (collectFn <- Seq[Column => Column](collect_list, collect_set)) {
+        def aggDf: DataFrame =
+          narrowValues(4).groupBy($"key").agg(array_sort(collectFn($"value")).as("values"))
+        val expected = withSQLConf(
+            SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> "-1") {
+          aggDf.collect().toSeq
+        }
+        withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> "1m") {
+          val df = aggDf
+          checkAnswer(df, expected)
+          val aggs = objectHashAggs(df)
+          val (partial, others) = aggs.partition(_.aggregateExpressions.forall(_.mode == Partial))
+          val (finalAgg, _) = others.partition(_.aggregateExpressions.forall(_.mode == Final))
+          assert(partial.length == 1 && finalAgg.length == 1, df.queryExecution.executedPlan)
+          assert(sizeFallbacks(partial) == 0)
+          // The 4 Partial tasks' sizes, each under 1 MB, added up.
+          assert(peakAccountedSize(partial) > 0 && peakAccountedSize(partial) < 4 * 1024 * 1024)
+          assert(sizeFallbacks(finalAgg) == 1)
+          assert(peakAccountedSize(finalAgg) >= 1024 * 1024)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62487: a few large values in one group trigger the size fallback") {
+    // 20000 narrow values (about 2.5 MB) in 4 groups, then 20 values of 512 KB in group 0.
+    withSizeFallbackConf {
+      withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> "4m") {
+        val df = spark.range(0, 20020, 1, 1)
+          .select(
+            when($"id" >= 20000, lit(0L)).otherwise($"id" % 4).as("key"),
+            when($"id" >= 20000, repeat(lit("x"), 512 * 1024))
+              .otherwise(concat(lit("v" * 40), $"id".cast("string"))).as("value"))
+          .groupBy($"key")
+          .agg(sum(length($"value")).as("total"), size(collect_list($"value")).as("n"))
+        checkAnswer(df, (0 until 4).map { key =>
+          val ids = (key until 20000 by 4).map(_.toLong)
+          val large = if (key == 0) 20 else 0
+          Row(key.toLong, ids.map(40L + _.toString.length).sum + large * 512L * 1024,
+            ids.length + large)
+        })
+        assert(sizeFallbacks(objectHashAggs(df)) == 1)
+      }
+    }
+  }
+
+  test("SPARK-62487: collect_list of structs built by an expression is accounted") {
+    // struct(...) evaluates to a GenericInternalRow, which collect_list deep-copies.
+    withSizeFallbackConf {
+      def aggDf: DataFrame = narrowValues(1).groupBy($"key")
+        .agg(size(collect_list(struct($"key", $"value"))).as("n"))
+      withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> "1g") {
+        val df = aggDf
+        checkAnswer(df, (0 until 4).map(key => Row(key.toLong, 5000)))
+        // Each struct: its row, value array and string (the key's box is cached and counts 0),
+        // over 100 bytes.
+        assert(peakAccountedSize(objectHashAggs(df)) > 20000L * 100)
+      }
+      withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> "64k") {
+        val df = aggDf
+        checkAnswer(df, (0 until 4).map(key => Row(key.toLong, 5000)))
+        assert(sizeFallbacks(objectHashAggs(df)) == 1)
+      }
+    }
+  }
+
+  test("SPARK-62487: a hash map with a single group does not fall back on size") {
+    withSizeFallbackConf {
+      withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> "1k") {
+        val df = spark.range(0, 20000, 1, 1)
+          .groupBy(($"id" % 1).as("key"))
+          .agg(size(collect_list($"id")).as("n"))
+        checkAnswer(df, Row(0L, 20000))
+        val aggs = objectHashAggs(df)
+        assert(aggs.map(_.metrics("numTasksFallBacked").value).sum == 0)
+        // The ids read from the input column count: the boxes of all but the 128 the JVM caches,
+        // at least 16 bytes each, several times what the list's slots alone reach.
+        assert(peakAccountedSize(aggs) >= (20000 - 128) * 16L)
+      }
+    }
+  }
+
+  test("SPARK-62487: a hash map with exactly two groups falls back on size") {
+    // Two groups from the first rows on: the map reaches 64 KB with two entries and input left.
+    withSizeFallbackConf {
+      withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> "64k") {
+        val df = spark.range(0, 20000, 1, 1)
+          .select(($"id" % 2).as("key"), concat(lit("v" * 50), $"id".cast("string")).as("value"))
+          .groupBy($"key")
+          .agg(size(collect_list($"value")).as("n"))
+        checkAnswer(df, Seq(Row(0L, 10000), Row(1L, 10000)))
+        val aggs = objectHashAggs(df)
+        assert(sizeFallbacks(aggs) == 1)
+        assert(aggs.map(_.metrics("numTasksFallBacked").value).sum == 1)
+      }
+    }
+  }
+
+  test("SPARK-62487: a group past the size threshold alone falls back on a second group's row") {
+    // Group 0's 2000 values (over 110 KB) pass 64 KB while the map holds that group alone, which
+    // can't fall back. Group 1 has 2 rows: only on its first does the map hold two groups with
+    // input left, so the fallback happens there, after all of group 0 was counted.
+    withSizeFallbackConf {
+      withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> "64k") {
+        val df = spark.range(0, 2002, 1, 1)
+          .select(when($"id" < 2000, lit(0L)).otherwise(lit(1L)).as("key"),
+            concat(lit("v" * 50), $"id".cast("string")).as("value"))
+          .groupBy($"key")
+          .agg(size(collect_list($"value")).as("n"))
+        checkAnswer(df, Seq(Row(0L, 2000), Row(1L, 2)))
+        val aggs = objectHashAggs(df)
+        assert(sizeFallbacks(aggs) == 1)
+        assert(peakAccountedSize(aggs) > 2000L * 55)
+      }
+    }
+  }
+
+  test("SPARK-62487: the size fallback needs input left after the row that reaches it") {
+    // As above, but group 1 has only the last row: the map holds two groups past 64 KB only once
+    // no input is left, when falling back would sort the whole map and free nothing.
+    withSizeFallbackConf {
+      withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> "64k") {
+        val df = spark.range(0, 2001, 1, 1)
+          .select(when($"id" < 2000, lit(0L)).otherwise(lit(1L)).as("key"),
+            concat(lit("v" * 50), $"id".cast("string")).as("value"))
+          .groupBy($"key")
+          .agg(size(collect_list($"value")).as("n"))
+        checkAnswer(df, Seq(Row(0L, 2000), Row(1L, 1)))
+        val aggs = objectHashAggs(df)
+        assert(sizeFallbacks(aggs) == 0)
+        assert(aggs.map(_.metrics("numTasksFallBacked").value).sum == 0)
+        assert(peakAccountedSize(aggs) > 2000L * 55)
+      }
+    }
+  }
+
+  test("SPARK-62487: collect_set of collated strings gives the same rows with the size " +
+      "threshold set") {
+    // 3 partitions of 100 values, each in lower and upper case: the Final aggregate merges three
+    // partial buffers of 28-30 byte strings, whose collation keys fill the key projection's
+    // buffer, and the values that differ only in case collapse under UTF8_LCASE.
+    withSizeFallbackConf {
+      def aggDf: DataFrame = spark.range(0, 600, 1, 3)
+        .select(concat(lit("p"), ($"id" / 2).cast("long").cast("string"), lit("-"),
+          repeat(lit("x"), 25)).as("base"), ($"id" % 2 === 0).as("lower"))
+        .select(lit(0L).as("key"),
+          collate(when($"lower", $"base").otherwise(upper($"base")), "UTF8_LCASE").as("value"))
+        .groupBy($"key")
+        .agg(size(collect_set($"value")).as("n"))
+      for (threshold <- Seq("-1", "1g")) {
+        withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> threshold) {
+          val df = aggDf
+          checkAnswer(df, Row(0L, 300))
+          assert(objectHashAggs(df).flatMap(_.aggregateExpressions.map(_.mode)).toSet ==
+            Set(Partial, Final))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62487: the size threshold needs grouping keys and an accounted aggregate") {
+    withSizeFallbackConf {
+      withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> "1") {
+        val noGrouping = spark.range(0, 20000, 1, 1).agg(size(collect_list($"id")))
+        // percentile_approx buffers are not accounted, so only the entry-count threshold applies.
+        val notAccounted = spark.range(0, 20000, 1, 1).groupBy(($"id" % 4).as("key"))
+          .agg(percentile_approx($"id", lit(0.5), lit(100)).as("p"))
+        for ((df, numRows) <- Seq((noGrouping, 1), (notAccounted, 4))) {
+          assert(df.collect().length == numRows)
+          val aggs = objectHashAggs(df)
+          assert(aggs.nonEmpty)
+          assert(aggs.map(_.metrics("numTasksFallBacked").value).sum == 0)
+          assert(sizeFallbacks(aggs) == 0 && peakAccountedSize(aggs) == 0)
+        }
+        checkAnswer(noGrouping, Row(20000))
+      }
+    }
+  }
+
+  test("SPARK-62487: an entry-count fallback in the accounted hash phase is not a size fallback") {
+    // 4 groups, an entry-count threshold of 2 and a size threshold far above the map.
+    withSizeFallbackConf {
+      withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD.key -> "2",
+          SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> "1g") {
+        val df = narrowValues(1).groupBy($"key").agg(size(collect_list($"value")).as("n"))
+        checkAnswer(df, (0 until 4).map(key => Row(key.toLong, 5000)))
+        val aggs = objectHashAggs(df)
+        assert(aggs.map(_.metrics("numTasksFallBacked").value).sum == 1)
+        assert(sizeFallbacks(aggs) == 0)
+        // Recorded when the entry-count fallback ended the hash phase.
+        assert(peakAccountedSize(aggs) > 0 && peakAccountedSize(aggs) < 1024 * 1024)
+      }
+    }
+  }
+
+  test("SPARK-62487: the grouping keys' bytes count toward the size fallback") {
+    // 100 groups with keys of about 20 KB, whose values (cached boxes, 0 to 99) count only their
+    // slots, about 80 KB in all: the keys alone reach the threshold.
+    withSizeFallbackConf {
+      def aggDf: DataFrame = spark.range(0, 20000, 1, 1)
+        .select(concat(repeat(lit("k"), 20000), ($"id" % 100).cast("string")).as("key"),
+          ($"id" % 100).as("value"))
+        .groupBy($"key").agg(size(collect_list($"value")).as("n"))
+      def expected: Seq[Row] = (0 until 100).map(i => Row("k" * 20000 + i, 200))
+      withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> "1g") {
+        val df = aggDf
+        checkAnswer(df, expected)
+        val peak = peakAccountedSize(objectHashAggs(df))
+        assert(peak >= 100L * 20000 && peak < 100L * 20000 + 512 * 1024, peak)
+      }
+      withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> "1m") {
+        val df = aggDf
+        checkAnswer(df, expected)
+        val aggs = objectHashAggs(df)
+        assert(sizeFallbacks(aggs) == 1)
+        // About 52 keys reach 1 MB, far below the entry-count threshold of 128.
+        assert(peakAccountedSize(aggs) >= 1024 * 1024 && peakAccountedSize(aggs) < 1100 * 1024)
+      }
+    }
+  }
+
+  test("SPARK-62487: the size fallback sums every accounted aggregate of the operator") {
+    // collect_list and collect_set each account about 2.5-3 MB for the values, under 4 MB alone;
+    // together they reach it.
+    withSizeFallbackConf {
+      val grouped = narrowValues(1).groupBy($"key")
+      val single = Seq(
+        grouped.agg(size(collect_list($"value")).as("n")),
+        grouped.agg(size(collect_set($"value")).as("n")))
+      val both = grouped.agg(size(collect_list($"value")).as("n"),
+        size(collect_set($"value")).as("m"))
+      withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> "4m") {
+        for (df <- single) {
+          checkAnswer(df, (0 until 4).map(key => Row(key.toLong, 5000)))
+          val aggs = objectHashAggs(df)
+          assert(aggs.map(_.metrics("numTasksFallBacked").value).sum == 0)
+          assert(peakAccountedSize(aggs) > 2L * 1024 * 1024)
+          assert(peakAccountedSize(aggs) < 4L * 1024 * 1024)
+        }
+        checkAnswer(both, (0 until 4).map(key => Row(key.toLong, 5000, 5000)))
+        val aggs = objectHashAggs(both)
+        assert(aggs.length == 1 && aggs.head.aggregateExpressions.length == 2)
+        assert(sizeFallbacks(aggs) == 1)
+        assert(peakAccountedSize(aggs) >= 4L * 1024 * 1024)
+      }
+    }
+  }
+
   test("SPARK-60124: listagg(DISTINCT ...) with FILTER") {
     val df = Seq(
       ("b", 1), ("a", 1), ("a", 1), (null.asInstanceOf[String], 1), ("c", 0)
@@ -5965,6 +6520,297 @@ class DataFrameAggregateSuite extends SharedSparkSession
       nonEmptyDf.selectExpr("listagg(DISTINCT ',', ',') WITHIN GROUP (ORDER BY ',')", "sum(v)"),
       Seq(Row(",", 6))
     )
+  }
+
+  test("SPARK-62941: a filter after groupBy coerces a name re-resolved to a session variable") {
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      sql("DECLARE VARIABLE hav_thr DOUBLE DEFAULT 0.5")
+      try {
+        val df = sql("SELECT * FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)")
+        checkAnswer(df.groupBy("k").count().filter("count * hav_thr >= 1"), Row(2, 2))
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS hav_thr")
+      }
+    }
+  }
+
+  test("SPARK-62941: HAVING re-resolved to an alias with parameter markers bound by the analyzer") {
+    // The analyzer keeps the type coercion for the column while a parameter marker is not bound,
+    // so its plan differs from the single-pass analyzer's.
+    withSQLConf(
+        SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "true",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      withTempView("tv") {
+        sql("SELECT * FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)").createOrReplaceTempView("tv")
+        val query = "SELECT k, CAST(k AS DOUBLE) AS v FROM tv GROUP BY k HAVING v >= "
+        checkAnswer(spark.sql(query + ":thr", Map("thr" -> 1.5)), Row(2, 2.0))
+        checkAnswer(spark.sql(query + "?", Array(1.5)), Row(2, 2.0))
+      }
+    }
+  }
+
+  test("SPARK-62941: ORDER BY over an aggregate re-resolved to a variable on both sides of a " +
+      "self-join") {
+    // The sort key references the alias `cnt` as an attribute, which `DeduplicateRelations` renews
+    // on one side after the expression before type coercion is recorded.
+    withSQLConf(
+        SQLConf.LEGACY_CTE_PRECEDENCE_POLICY.key -> "LEGACY",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      sql("DECLARE VARIABLE hav_thr DOUBLE DEFAULT 0.5")
+      try {
+        val df = sql(
+          """
+            |WITH c AS (
+            |  SELECT k, CAST(k AS BIGINT) AS cnt
+            |  FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
+            |  GROUP BY k ORDER BY cnt * hav_thr)
+            |SELECT a.k, b.cnt FROM c a JOIN c b ON a.k = b.k""".stripMargin)
+        checkAnswer(df, Seq(Row(1, 1), Row(2, 2)))
+        val sortKeys = df.queryExecution.analyzed.collect { case s: Sort => s.order.head.child }
+        assert(sortKeys.length == 2, df.queryExecution.analyzed)
+        sortKeys.foreach { key =>
+          assert(key.dataType == DoubleType, key)
+          assert(!key.exists {
+            case Cast(_, LongType, _, _) => true
+            case _ => false
+          }, key)
+        }
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS hav_thr")
+      }
+    }
+  }
+
+  test("SPARK-62941: HAVING re-resolved to an alias on both sides of a self-join") {
+    withSQLConf(
+        SQLConf.LEGACY_CTE_PRECEDENCE_POLICY.key -> "LEGACY",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      val df = sql(
+        """
+          |WITH c AS (
+          |  SELECT k, w, CAST(k AS DOUBLE) AS v
+          |  FROM (SELECT k, v, k + 1 AS w FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)) s
+          |  GROUP BY k, w HAVING v >= 1.5 AND max(w) > 0)
+          |SELECT a.k, b.v FROM c a JOIN c b ON a.k = b.k""".stripMargin)
+      checkAnswer(df, Row(2, 2.0))
+      val conditions = df.queryExecution.analyzed.collect {
+        case Filter(condition, _: Aggregate) => condition
+      }
+      assert(conditions.length == 2, df.queryExecution.analyzed)
+      conditions.foreach { condition =>
+        assert(condition.references.exists(a => a.name == "v" && a.dataType == DoubleType),
+          condition)
+        assert(!condition.exists {
+          case Cast(a: AttributeReference, _, _, _) => a.name == "v"
+          case _ => false
+        }, condition)
+      }
+    }
+  }
+
+  test("SPARK-62941: HAVING re-resolved to an alias with a correlated subquery on both sides of " +
+      "a self-join") {
+    // `DeduplicateRelations` renews the attribute that the subquery correlates on, on one side,
+    // after the expression before type coercion is recorded, so going back also brings the outer
+    // references inside the plan of the recorded subquery current.
+    withSQLConf(
+        SQLConf.LEGACY_CTE_PRECEDENCE_POLICY.key -> "LEGACY",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      val df = sql(
+        """
+          |WITH c AS (
+          |  SELECT k, w, CAST(k AS DOUBLE) AS v
+          |  FROM (SELECT k, v, k + 1 AS w FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)) s
+          |  GROUP BY k, w
+          |  HAVING v >= 1.5 AND EXISTS (SELECT 1 FROM VALUES (2), (3) AS x(b) WHERE x.b = w))
+          |SELECT a.k, b.v FROM c a JOIN c b ON a.k = b.k""".stripMargin)
+      val subqueries = df.queryExecution.analyzed.collect {
+        case Filter(condition, _: Aggregate) =>
+          assert(condition.references.exists(a => a.name == "v" && a.dataType == DoubleType),
+            condition)
+          assert(!condition.exists {
+            case Cast(a: AttributeReference, _, _, _) => a.name == "v"
+            case _ => false
+          }, condition)
+          val subquery = condition.collect { case s: SubqueryExpression => s }
+          assert(subquery.length == 1, condition)
+          subquery.head
+      }
+      assert(subqueries.length == 2, df.queryExecution.analyzed)
+      // The two sides correlate on different attributes, as `DeduplicateRelations` renewed one.
+      val outerAttrs = subqueries.map(_.getOuterAttrs.flatMap(_.references).map(_.exprId).toSet)
+      assert(outerAttrs.distinct.length == 2, subqueries)
+      checkAnswer(df, Row(2, 2.0))
+      subqueries.zip(outerAttrs).foreach { case (subquery, attrs) =>
+        val outerRefs = subquery.plan.collectWithSubqueries { case p => p.expressions }.flatten
+          .flatMap(_.collect { case OuterReference(a) => a.exprId }).toSet
+        assert(outerRefs == attrs, subquery)
+      }
+    }
+  }
+
+  test("SPARK-62941: HAVING re-resolved to an alias with a subquery correlated to an enclosing " +
+      "subquery") {
+    // The outer reference of the nested subquery names an attribute of the plan of the enclosing
+    // subquery, not of the input of the aggregation.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      val query = "SELECT k, CAST(k AS DOUBLE) / 2 AS v FROM VALUES (1, 2), (3, 3) AS t(k, v) " +
+        "GROUP BY k HAVING v >= 1.2 AND EXISTS (SELECT 1 FROM VALUES (2), (3) AS x(b) " +
+        "WHERE EXISTS (SELECT 1 FROM VALUES (3) AS y(c) WHERE y.c = x.b))"
+      val castToLong = (dt: DataType) => dt == LongType
+      withSQLConf(SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION.key -> "true") {
+        val df = sql(query)
+        assert(hasCast(havingCondition(df))(castToLong), df.queryExecution.analyzed)
+        checkAnswer(df, Seq.empty)
+      }
+      val df = sql(query)
+      val condition = havingCondition(df)
+      assert(subqueryOuterReferenceNames(condition) == Seq("b"), condition)
+      checkAnswer(df, Row(3, 1.5))
+      assert(!hasCast(condition)(castToLong), df.queryExecution.analyzed)
+    }
+  }
+
+  test("SPARK-62941: HAVING re-resolved to an alias with a subquery correlated to an enclosing " +
+      "subquery on both sides of a self-join") {
+    // `DeduplicateRelations` renews the alias that the nested subquery correlates on, on one side,
+    // after the enclosing subquery is resolved, while the recorded subquery keeps its own alias.
+    withSQLConf(
+        SQLConf.LEGACY_CTE_PRECEDENCE_POLICY.key -> "LEGACY",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      val df = sql(
+        """
+          |WITH c AS (
+          |  SELECT k, CAST(k AS DOUBLE) / 2 AS v FROM VALUES (1, 2), (3, 3) AS t(k, v)
+          |  GROUP BY k
+          |  HAVING v >= 1.2 AND EXISTS (
+          |    SELECT 1 FROM (SELECT b + 0 AS b2 FROM VALUES (2), (3) AS x(b)) x2
+          |    WHERE EXISTS (SELECT 1 FROM VALUES (3) AS y(c) WHERE y.c = x2.b2)))
+          |SELECT a.k, b.v FROM c a JOIN c b ON a.k = b.k""".stripMargin)
+      val conditions = df.queryExecution.analyzed.collect {
+        case Filter(condition, _: Aggregate) => condition
+      }
+      assert(conditions.length == 2, df.queryExecution.analyzed)
+      conditions.foreach { condition =>
+        assert(subqueryOuterReferenceNames(condition) == Seq("b2"), condition)
+      }
+      checkAnswer(df, Row(3, 1.5))
+      conditions.foreach { condition =>
+        assert(!hasCast(condition)(_ == LongType), condition)
+      }
+    }
+  }
+
+  // The distinct names of the outer references in the plans of the subqueries of `e`, at every
+  // nesting level.
+  private def subqueryOuterReferenceNames(e: Expression): Seq[String] =
+    e.collect { case s: SubqueryExpression => s.plan }
+      .flatMap(_.collectWithSubqueries { case p => p.expressions }).flatten
+      .flatMap(_.collect { case OuterReference(a) => a.name }).distinct
+
+  private def havingCondition(df: DataFrame): Expression = {
+    val conditions = df.queryExecution.analyzed.collect {
+      case Filter(condition, _: Aggregate) => condition
+    }
+    assert(conditions.length == 1, df.queryExecution.analyzed)
+    conditions.head
+  }
+
+  private def hasCast(e: Expression)(isTarget: DataType => Boolean): Boolean = e.exists {
+    case c: Cast => isTarget(c.dataType)
+    case _ => false
+  }
+
+  test("SPARK-62941: HAVING coerces a name re-resolved from a collated input column for the " +
+      "collation of the alias") {
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      withTable("t") {
+        sql("CREATE TABLE t (k INT, c STRING COLLATE UTF8_LCASE, str_col STRING COLLATE UNICODE) " +
+          "USING parquet")
+        sql("INSERT INTO t VALUES (1, 'x', 'ab'), (2, 'y', 'AB')")
+        val query = "SELECT k, str_col AS c FROM t GROUP BY k, str_col HAVING c = 'AB'"
+        val castToInputCollation = (dt: DataType) => dt == StringType("UTF8_LCASE")
+        withSQLConf(SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION.key -> "true") {
+          val df = sql(query)
+          assert(hasCast(havingCondition(df))(castToInputCollation), df.queryExecution.analyzed)
+          checkAnswer(df, Seq(Row(1, "ab"), Row(2, "AB")))
+        }
+        val df = sql(query)
+        checkAnswer(df, Row(2, "AB"))
+        assert(!hasCast(havingCondition(df))(castToInputCollation), df.queryExecution.analyzed)
+      }
+    }
+  }
+
+  Seq("a literal" -> "c = 'ab '", "an IN subquery" -> "c IN (SELECT s FROM s_t)").foreach {
+    case (operand, having) =>
+      test("SPARK-62941: HAVING coerces a name re-resolved from a collated CHAR input column " +
+          s"for the type of the alias, compared with $operand") {
+        withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+          withTable("t", "s_t") {
+            sql("CREATE TABLE t (k INT, c CHAR(5) COLLATE UTF8_LCASE, " +
+              "str_col STRING COLLATE UTF8_LCASE) USING parquet")
+            sql("INSERT INTO t VALUES (1, 'x', 'ab '), (2, 'y', 'ab')")
+            sql("CREATE TABLE s_t (s CHAR(3) COLLATE UTF8_LCASE) USING parquet")
+            sql("INSERT INTO s_t VALUES ('ab')")
+            val query = s"SELECT k, str_col AS c FROM t GROUP BY k, str_col HAVING $having"
+            val castToChar = (dt: DataType) => dt.isInstanceOf[CharType]
+            withSQLConf(
+                SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION.key -> "true") {
+              val df = sql(query)
+              assert(hasCast(havingCondition(df))(castToChar), df.queryExecution.analyzed)
+              checkAnswer(df, Seq(Row(1, "ab "), Row(2, "ab")))
+            }
+            val df = sql(query)
+            checkAnswer(df, Row(1, "ab "))
+            assert(!hasCast(havingCondition(df))(castToChar), df.queryExecution.analyzed)
+          }
+        }
+      }
+  }
+
+  test("SPARK-62941: HAVING coerces a name re-resolved from a collated CHAR input column for the " +
+      "type of the alias in an IN subquery of a view with a default collation") {
+    // When the collation casts don't run before alias assignment, `ApplyDefaultCollation` casts
+    // the resolved subquery for the column's type before `ResolveAggregateFunctions` goes back.
+    withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+        SQLConf.RUN_COLLATION_TYPE_CASTS_BEFORE_ALIAS_ASSIGNMENT.key -> "false") {
+      withTable("t", "s_t") {
+        sql("CREATE TABLE t (k INT, c CHAR(5) COLLATE UTF8_LCASE, " +
+          "str_col STRING COLLATE UTF8_LCASE) USING parquet")
+        sql("INSERT INTO t VALUES (1, 'x', 'ab '), (2, 'y', 'ab')")
+        sql("CREATE TABLE s_t (s CHAR(3) COLLATE UTF8_LCASE) USING parquet")
+        sql("INSERT INTO s_t VALUES ('ab')")
+        withTempView("tv", "v") {
+          spark.table("t").createOrReplaceTempView("tv")
+          // The literal gets the default collation, so `ApplyDefaultCollation` changes the plan.
+          val createView = "CREATE OR REPLACE TEMPORARY VIEW v DEFAULT COLLATION UTF8_LCASE AS " +
+            "SELECT k, str_col AS c, 'lit' AS z FROM tv GROUP BY k, str_col " +
+            "HAVING c IN (SELECT s FROM s_t)"
+          def subqueryCastsToChar(df: DataFrame): Boolean =
+            havingCondition(df).exists {
+              case s: SubqueryExpression =>
+                s.plan.exists(_.expressions.exists(hasCast(_)(_.isInstanceOf[CharType])))
+              case _ => false
+            }
+          withSQLConf(SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION.key -> "true") {
+            sql(createView)
+            val df = spark.table("v")
+            assert(subqueryCastsToChar(df), df.queryExecution.analyzed)
+            checkAnswer(df, Seq(Row(1, "ab ", "lit"), Row(2, "ab", "lit")))
+          }
+          sql(createView)
+          val df = spark.table("v")
+          checkAnswer(df, Row(1, "ab ", "lit"))
+          assert(!subqueryCastsToChar(df), df.queryExecution.analyzed)
+        }
+      }
+    }
   }
 }
 

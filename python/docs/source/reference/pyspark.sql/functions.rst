@@ -113,9 +113,11 @@ Mathematical Functions
     expm1
     factorial
     floor
+    gcd
     greatest
     hex
     hypot
+    lcm
     least
     ln
     log
@@ -144,10 +146,12 @@ Mathematical Functions
     tan
     tanh
     truncate
+    try_abs
     try_add
     try_divide
     try_mod
     try_multiply
+    try_negative
     try_subtract
     unhex
     uniform
@@ -348,6 +352,7 @@ Hash Functions
     :toctree: api/
 
     crc32
+    farm_fingerprint
     hash
     md5
     sha
@@ -790,18 +795,6 @@ UDF, UDTF and UDT
     udtf
     unwrap_udt
     wrap_udt
-
-
-In-process Python UDFs require an executor plugin and native dependencies and are
-available only in Spark Classic. See the
-`setup guide <https://spark.apache.org/docs/latest/sql-pyspark-inprocess-udf.html>`_.
-
-.. currentmodule:: pyspark.inprocess
-
-.. autosummary::
-    :toctree: api/
-
-    inprocess_udf
 
 
 Table-Valued Functions

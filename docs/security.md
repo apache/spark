@@ -1,6 +1,5 @@
 ---
 layout: global
-displayTitle: Spark Security
 title: Security
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
@@ -499,7 +498,7 @@ To enable authorization in the SHS, a few extra options are used:
   <td>
     Specifies whether ACLs should be checked to authorize users viewing the applications in
     the history server. If enabled, access control checks are performed regardless of what the
-    individual applications had set for <code>spark.ui.acls.enable</code>. The application owner
+    individual applications had set for <code>spark.acls.enable</code>. The application owner
     will always have authorization to view their own application and any users specified via
     <code>spark.ui.view.acls</code> and groups specified via <code>spark.ui.view.acls.groups</code>
     when the application was run will also have authorization to view that application.
@@ -690,8 +689,8 @@ replaced with one of the above namespaces.
     <td>false</td>
     <td>
       Whether to use OpenSSL for cryptographic operations instead of the JDK SSL provider.
-      This setting requires the `certChain` and `privateKey` settings to be set.
-      This takes precedence over the `keyStore` and `trustStore` settings if both are specified.
+      This setting requires the <code>certChain</code> and <code>privateKey</code> settings to be set.
+      This takes precedence over the <code>keyStore</code> and <code>trustStore</code> settings if both are specified.
       If the OpenSSL library is not available at runtime, we will fall back to the JDK provider.
     </td>
     <td>rpc</td>
