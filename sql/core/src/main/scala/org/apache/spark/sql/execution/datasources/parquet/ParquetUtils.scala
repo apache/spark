@@ -175,8 +175,8 @@ object ParquetUtils extends Logging {
   def hasFieldIds(schema: StructType): Boolean = {
     def recursiveCheck(schema: DataType): Boolean = {
       schema match {
-        case st: StructType =>
-          st.exists(field => hasFieldId(field) || recursiveCheck(field.dataType))
+        case StructLike(fields) =>
+          fields.exists(field => hasFieldId(field) || recursiveCheck(field.dataType))
 
         case at: ArrayType => recursiveCheck(at.elementType)
 

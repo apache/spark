@@ -440,7 +440,10 @@ class ParquetToSparkSchemaConverter(
               converted.copy(sparkType = SqlObjectType(convertedFields))
             case _ => converted
           }
-        case _ => convertInternal(groupColumn)
+        case None => convertInternal(groupColumn)
+        case Some(other) =>
+          // Keep rejecting a non-struct read type for a group, as the cast did before.
+          convertInternal(groupColumn, Some(other.asInstanceOf[StructType]))
       }
     } {
       case v: VariantLogicalTypeAnnotation if v.getSpecVersion == 1 =>

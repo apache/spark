@@ -349,7 +349,8 @@ object OrcUtils extends Logging {
           throw QueryExecutionErrors.cannotConvertOrcTimestampNTZToTimestampLTZError()
         case (o, d) if isOrcTimestamp(o) && isOrcTimestamp(d) && !timestampReadCompatible(o, d) =>
           throw QueryExecutionErrors.cannotCastOrcTimestampError(o, d)
-        case (o: StructType, d: StructType) => checkTimestampCompatibility(o, d)
+        case (StructLike(o), StructLike(d)) =>
+          checkTimestampCompatibility(StructType(o), StructType(d))
         case (ArrayType(o, _), ArrayType(d, _)) => checkTypeCompatibility(o, d)
         case (MapType(ok, ov, _), MapType(dk, dv, _)) =>
           checkTypeCompatibility(ok, dk)

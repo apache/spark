@@ -369,8 +369,9 @@ private[sql] class AvroDeserializer(
         // We can always return `false` from `applyFilters` for nested records.
         val writeRecord = getRecordWriter(
           avroType, catalystType, avroPath, catalystPath, applyFilters = _ => false, Array.empty)
+        val rowSchema = StructType(fields)
         (updater, ordinal, value) =>
-          val row = new SpecificInternalRow(fields.map(_.dataType).toSeq)
+          val row = new SpecificInternalRow(rowSchema)
           writeRecord(new RowUpdater(row), value.asInstanceOf[GenericRecord])
           updater.set(ordinal, row)
 

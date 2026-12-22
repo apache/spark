@@ -2208,6 +2208,8 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
         (StructField("v", IntegerType, nullable = false), null, "\nv\n"),
         (StructField("v", new StructType().add("x", IntegerType, nullable = false)),
           InternalRow(null), "\nv\nx\n"),
+        (StructField("v", SqlObjectType(Array(StructField("x", IntegerType, nullable = false)))),
+          InternalRow(null), "\nv\nx\n"),
         (StructField("v", ArrayType(IntegerType, containsNull = false)),
           new GenericArrayData(Array[Any](null)), "\nv\nelement\n"),
         (StructField("v", MapType(IntegerType, IntegerType, valueContainsNull = false)),

@@ -163,7 +163,7 @@ class OrcDeserializer(
         updater.set(ordinal, v)
 
       case StructLike(fields) =>
-        val result = new SpecificInternalRow(fields.map(_.dataType).toSeq)
+        val result = new SpecificInternalRow(StructType(fields))
         val fieldUpdater = new RowUpdater(result)
         val fieldConverters = fields.map(_.dataType).map { dt =>
           newWriter(dt, fieldUpdater)
