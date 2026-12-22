@@ -75,8 +75,10 @@ object ApplyCharTypePaddingHelper {
   }
 
   /**
-   * Returns whether string comparisons with CHAR columns pad the CHAR columns too, not only the
-   * string literals, or `None` if they are not padded at all.
+   * Returns whether string comparisons with CHAR columns also pad a CHAR column to its own length
+   * when the CHAR column or string literal it is compared with is not longer, or `None` if they
+   * are not padded at all. A CHAR column compared with a longer CHAR column or string literal is
+   * padded to that length either way.
    */
   private[sql] def stringComparisonPadCharCol(conf: SQLConf): Option[Boolean] = {
     if (conf.charVarcharAsString && !conf.charVarcharStandardSemantics) {
@@ -141,7 +143,7 @@ object ApplyCharTypePaddingHelper {
       // INs whose elements are each padded the same way, so that the value is padded for the
       // elements of each IN on its own. `InWithMixedPadding` describes how the list is split, and
       // the TODO in `inElementPadding` lists the elements that are not padded yet. The legacy
-      // config keeps such an IN unpadded, as before the split.
+      // config skips the split and leaves such an IN to the cases below, as before the split.
       case i @ InWithMixedPadding(groups)
           if !SQLConf.get.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST) =>
         val unpaddedIns = groups.map { case (_, group) => i.copy(list = group) }
