@@ -29,7 +29,7 @@ import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.analysis.{ExternalLookupJoinEligibility,
   RelationCacheIneligible, Resolver}
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, AttributeReference, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, SubqueryExpression}
 import org.apache.spark.sql.catalyst.optimizer.EliminateResolvedHint
 import org.apache.spark.sql.catalyst.plans.logical.{Command, LogicalPlan, MergeIntoTable, ResolvedHint, SubqueryAlias, UpdateTable, View}
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
@@ -519,8 +519,8 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
    * Likewise, a file source relation reads the partition columns that its table declares NOT NULL
    * as nullable under spark.sql.fileSource.read.partitionColumnsAsNullable. So when either plan
    * has such a relation, the plans are compared again with the partition columns of each file
-   * source relation read as nullable. Cache lookup keeps the two apart, as an entry that reads
-   * them as NOT NULL can hold a wrong value for a NULL one.
+   * source relation, and each attribute reference, read as nullable. Cache lookup keeps the two
+   * apart, as an entry that reads them as NOT NULL can hold a wrong value for a NULL one.
    *
    * The checks returned for one `target` share the plans without their read modes: the target's
    * and each entry plan's are derived at most once, so one invalidation can apply several checks
@@ -556,10 +556,9 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
 
   /**
    * `plan` with each relation that records a CHAR/VARCHAR read mode replaced by the padding
-   * projection of that mode and the partition columns of each file source relation read as
-   * nullable. Each attribute reference above takes the nullability and the data type of the
-   * child output that it refers to, so a type derived from a partition column, such as that of
-   * `array(p)`, follows it.
+   * projection of that mode, the partition columns of each file source relation read as
+   * nullable, and each attribute reference read as nullable, nested types included, so that a
+   * type derived from a partition column, such as that of `array(p)`, does not tell plans apart.
    */
   private def withoutReadModes(plan: LogicalPlan): LogicalPlan =
     plan.transformUpWithSubqueries {
@@ -569,15 +568,8 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
         ApplyCharTypePadding.withReadModeAsProjection(r)
       case r: DataSourceV2Relation if r.charVarcharReadMode.isDefined =>
         r.withReadModeAsProjection
-      case p if p.children.nonEmpty =>
-        val childOutput = AttributeMap(p.children.flatMap(_.output).map(a => a -> a))
-        p.transformExpressions {
-          case a: AttributeReference => childOutput.get(a) match {
-            case Some(c) if c.nullable != a.nullable || c.dataType != a.dataType =>
-              a.withNullability(c.nullable).withDataType(c.dataType)
-            case _ => a
-          }
-        }
+    }.transformAllExpressionsWithSubqueries {
+      case a: AttributeReference => a.withNullability(true).withDataType(a.dataType.asNullable)
     }
 
   /**
@@ -727,8 +719,8 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
   private[sql] def lookupCachedDataAcrossReadModes(query: Dataset[_]): Option[CachedData] = {
     val plan = query.queryExecution.normalized
     lookupCachedDataInternal(plan).orElse {
-      val matches = matchesAcrossReadModes(plan) {
-        (entryPlan, target) => entryPlan.sameResult(target)
+      val matches = matchesAcrossReadModes(plan) { (entryPlan, target) =>
+        entryPlan.sameResult(target)
       }
       cachedData.find(cd => matches(cd.plan))
     }

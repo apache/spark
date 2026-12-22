@@ -3404,20 +3404,16 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
             }
           }
           withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
-            checkError(
-              exception = intercept[SparkRuntimeException] {
-                sql("INSERT INTO t VALUES (2, NULL)")
-              },
-              condition = "NOT_NULL_ASSERT_VIOLATION",
-              parameters = Map("walkedTypePath" -> "\np\n"))
             withTempView("v") {
               spark.table("t").createOrReplaceTempView("v")
-              checkError(
-                exception = intercept[SparkRuntimeException] {
-                  sql("INSERT INTO v VALUES (2, NULL)")
-                },
-                condition = "NOT_NULL_ASSERT_VIOLATION",
-                parameters = Map("walkedTypePath" -> "\np\n"))
+              Seq("t", "v").foreach { name =>
+                checkError(
+                  exception = intercept[SparkRuntimeException] {
+                    sql(s"INSERT INTO $name VALUES (2, NULL)")
+                  },
+                  condition = "NOT_NULL_ASSERT_VIOLATION",
+                  parameters = Map("walkedTypePath" -> "\np\n"))
+              }
             }
           }
         }

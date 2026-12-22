@@ -114,11 +114,12 @@ case class LogicalRelation(
   def withNullablePartitionColumns: LogicalRelation = relation match {
     case fsRelation: HadoopFsRelation if fsRelation.partitionSchema.exists(!_.nullable) =>
       val partitionSchema = fsRelation.partitionSchema
+      val resolver = conf.resolver
       copy(
         relation = fsRelation.copy(partitionSchema = partitionSchema.asNullable)(
           fsRelation.sparkSession),
         output = output.map { a =>
-          if (partitionSchema.exists(f => conf.resolver(f.name, a.name))) {
+          if (partitionSchema.exists(f => resolver(f.name, a.name))) {
             a.withNullability(true)
           } else {
             a
