@@ -3040,6 +3040,15 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
         "dataType" -> toSQLType(dataType)))
   }
 
+  // A map key whose type contains UUID cannot be written as a JSON object name yet: its value
+  // is a byte array, whose `toString` is the array's JVM identity, so the message names only the
+  // key type and never renders the key.
+  def unsupportedJsonMapKeyTypeError(keyType: DataType): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "UNSUPPORTED_JSON_MAP_KEY_TYPE",
+      messageParameters = Map("keyType" -> toSQLType(keyType)))
+  }
+
   /**
    * Restricting CHAR/VARCHAR XML map keys is a parser limitation (SQLSTATE 0A000),
    * but this is a SparkRuntimeException so XML parse modes can handle it: PERMISSIVE

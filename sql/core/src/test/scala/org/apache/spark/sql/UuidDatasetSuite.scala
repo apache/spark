@@ -159,10 +159,11 @@ class UuidDatasetSuite extends QueryTest with SharedSparkSession {
       val e = intercept[SparkRuntimeException] {
         df.select(functions.map($"id", functions.lit(1)).as("m")).toJSON.collect()
       }
-      // The same conversion error the JSON writer raises for a UUID value. Its `value` parameter
-      // is the byte array's identity, so only the condition and the type are checked.
-      assert(e.getCondition == "_LEGACY_ERROR_TEMP_2026", e)
-      assert(e.getMessageParameters.get("dataType") == UuidType.toString, e)
+      checkError(
+        exception = e,
+        condition = "UNSUPPORTED_JSON_MAP_KEY_TYPE",
+        parameters = Map("keyType" -> "\"UUID\""))
+      assert(!e.getMessage.contains("[B@"), e)
       // BINARY keys and UUIDs cast to STRING keep their names.
       assert(df.select(functions.map($"id".cast("string"), functions.lit(1)).as("m"))
         .toJSON.collect().toSeq == Seq(s"""{"m":{"$value":1}}"""))
