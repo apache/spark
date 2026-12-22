@@ -2816,6 +2816,31 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("SPARK-62919: DeleteFrom: cached table") {
+    val t = "testcat.ns1.ns2.tbl"
+    withTable(t) {
+      sql(s"CREATE TABLE $t (id bigint, data string, p int) USING foo PARTITIONED BY (id, p)")
+      sql(s"INSERT INTO $t VALUES (2L, 'a', 2), (2L, 'b', 3), (3L, 'c', 3)")
+      sql(s"CACHE TABLE $t")
+      sql(s"DELETE FROM $t WHERE id = 2")
+      checkAnswer(spark.table(t), Row(3, "c", 3))
+    }
+  }
+
+  test("SPARK-62919: DeleteFrom: cached v1 table") {
+    withTable("tbl") {
+      sql("CREATE TABLE tbl (id bigint) USING parquet")
+      sql("CACHE TABLE tbl")
+      checkError(
+        exception = analysisException("DELETE FROM tbl WHERE id = 1"),
+        condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        sqlState = "0A000",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`tbl`",
+          "operation" -> "DELETE"))
+    }
+  }
+
   test("UPDATE TABLE") {
     val t = "testcat.ns1.ns2.tbl"
     withTable(t) {
