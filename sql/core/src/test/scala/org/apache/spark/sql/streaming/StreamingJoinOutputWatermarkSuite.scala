@@ -448,8 +448,8 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
     }
   }
 
-  // The left input is bounded only through a DATE column cast to TIMESTAMP, which eviction does
-  // not accept, so the join keeps every left row.
+  // The left input is bounded only through a DATE column cast to TIMESTAMP, so the join evicts it
+  // by that cast, and its state keeps rows of any leftTime.
   test("reject a join bounded through a cast column before a window aggregation") {
     withJoinConf {
       val (leftInput, left) = input("left")
@@ -459,13 +459,17 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
           "rightTime BETWEEN leftTime AND CAST(leftDate AS TIMESTAMP)"))
         .groupBy(window($"leftTime", "10 seconds")).count()
         .select($"window.start".cast("long"), $"count")
-      testStream(result)(AddData(leftInput, (1, 5L)), expectRejected("left"))
+      testStream(result)(AddData(leftInput, (1, 5L)),
+        expectRejected("left", "EVICTED_BY_ANOTHER_COLUMN", Map("column" -> "`leftDate`")))
     }
   }
 
   // An earlier version evicted the left input by leftTime and emitted its outer row at the
-  // watermark 390 s, which the aggregation counted. A restarted query keeps that eviction, because
-  // an aggregation follows the join, so the check does not flag the left input.
+  // watermark 390 s, which the aggregation counted. The checkpoint records neither
+  // spark.sql.streaming.join.legacy.evictByEventTime nor
+  // spark.sql.streaming.join.legacy.allowLateRowDropAfterJoin, so the restarted query restores
+  // both as true: it keeps the eviction by leftTime, and the output watermark check, which would
+  // only warn, does not flag the left input.
   test("a join evicted by another column keeps the earlier eviction from an older checkpoint") {
     withJoinConf {
       withSQLConf(SQLConf.STREAMING_JOIN_STATE_FORMAT_VERSION.key -> "2") {

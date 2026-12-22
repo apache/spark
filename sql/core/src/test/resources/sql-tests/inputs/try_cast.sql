@@ -58,3 +58,8 @@ SELECT TRY_CAST("12:34:56" AS time);
 SELECT TRY_CAST("12:34:56.789012" AS time(6));
 SELECT TRY_CAST("24:00:00" AS time);
 SELECT TRY_CAST("12:34:56 abc" AS time);
+
+-- A date far from the epoch overflows a timestamp, which gives NULL, also at runtime.
+SELECT try_cast(date_from_unix_date(2147483647) AS TIMESTAMP);
+SELECT try_cast(date_from_unix_date(2147483647 - id) AS TIMESTAMP),
+  try_cast(date_from_unix_date(2147483647 - id) AS TIMESTAMP_NTZ) FROM range(1);
