@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.datasources
 
-import org.apache.spark.{SparkConf, SparkRuntimeException}
+import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException}
 import org.apache.spark.sql.{Column, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.variant._
@@ -1040,6 +1040,92 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
         s"ORDER BY variant_get over a join produced the wrong row order: got " +
           s"${sql(query).collect().map(_.getInt(0)).toList}, expected $expectedOrder")
       assertShreddedStruct(scanColumnType(sql(query).queryExecution.optimizedPlan, "data"))
+    }
+  }
+
+  test("variant_get with a [*] path is evaluated above the scan") {
+    val shreddingConfs = Seq(
+      Nil,
+      Seq(
+        SQLConf.VARIANT_WRITE_SHREDDING_ENABLED.key -> "true",
+        SQLConf.VARIANT_FORCE_SHREDDING_SCHEMA_FOR_TEST.key ->
+          "a array<struct<b: int>>, x int"))
+    for (confs <- shreddingConfs; vectorized <- Seq("true", "false")) {
+      withSQLConf(confs: _*) {
+        withVariantParquetData("id int, v variant",
+            """(1, parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}], "x": 7}'))""",
+            """(2, parse_json('{"a": 5, "x": 8}'))""",
+            """(3, parse_json('{"x": 9}'))""") {
+          withSQLConf(
+              SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized,
+              SQLConf.PUSH_VARIANT_INTO_SCAN_PULL_OUT_EXTRACTIONS.key -> "true") {
+            def rows(query: String): Seq[Seq[Any]] =
+              sql(query).collect().toSeq.map(_.toSeq)
+            assert(rows(
+              """select id, to_json(variant_get(v, '$.a[*].b')),
+                |  variant_get(v, '$.a[*].b', 'array<int>'), v:a[*]::string
+                |from T order by id""".stripMargin) ==
+              Seq(
+                Seq(1, "[1,3]", Seq(1, 3), """[{"b":1},{"c":2},{"b":3}]"""),
+                Seq(2, null, null, null),
+                Seq(3, null, null, null)))
+
+            // A `[*]` path is not pushed, while an integer extraction of the same column is.
+            val mixed = sql(
+              "select variant_get(v, '$.x', 'int'), variant_get(v, '$.a[*].b', 'array<int>') " +
+                "from T where id = 1")
+            assert(mixed.collect().toSeq.map(_.toSeq) == Seq(Seq(7, Seq(1, 3))))
+            val scanned = assertShreddedStruct(
+              scanColumnType(mixed.queryExecution.optimizedPlan, "v"),
+              expectFullVariantSlot = true)
+            assert(scanned.fields.exists(_.dataType == IntegerType), scanned)
+            assert(!scanned.existsRecursively(_.isInstanceOf[ArrayType]), scanned)
+
+            // Not hoisted out of an aggregate function either.
+            val aggregate = sql(
+              "select count(variant_get(v, '$.a[*].b', 'array<int>')) from T")
+            assert(aggregate.collect().toSeq.map(_.toSeq) == Seq(Seq(1L)))
+            val plan = aggregate.queryExecution.optimizedPlan
+            scanColumnType(plan, "v") match {
+              case VariantType =>
+              case other =>
+                assert(assertShreddedStruct(other, expectFullVariantSlot = true).length == 1, plan)
+            }
+            assert(!plan.exists(_.expressions.exists(_.exists {
+              case a: Alias => a.name.startsWith("_ve")
+              case _ => false
+            })), plan)
+          }
+        }
+      }
+    }
+  }
+
+  test("a requested variant field path with [*] fails the read") {
+    val sourceListConf: Seq[(String, String)] =
+      if (useV2) Seq(SQLConf.USE_V1_SOURCE_LIST.key -> "") else Nil
+    for (vectorized <- Seq("true", "false")) {
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        sql("""select parse_json('{"a": [{"b": 1}, {"b": 3}], "[*]": 5}') as v""")
+          .write.parquet(path)
+        def read(dataType: DataType, variantPath: String): DataFrame = {
+          val v = StructField("v", StructType(Seq(field(0, dataType, variantPath))))
+          spark.read.schema(StructType(Seq(v))).parquet(path)
+        }
+        withSQLConf(sourceListConf ++ Seq(
+            SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized,
+            SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> vectorized): _*) {
+          val e = intercept[SparkException] {
+            read(ArrayType(IntegerType), "$.a[*].b").collect()
+          }
+          val internalError = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+            .collectFirst { case s: SparkException if s.getCondition == "INTERNAL_ERROR" => s }
+          assert(internalError.exists(_.getMessage.contains("$.a[*].b")), e)
+          // A quoted key named `[*]` is not a wildcard.
+          checkAnswer(read(IntegerType, "$['[*]']"), Row(Row(5)))
+        }
+      }
     }
   }
 

@@ -17,17 +17,23 @@
 
 package org.apache.spark.sql.execution.window
 
+import java.io.{Closeable, File}
 import java.lang.management.ManagementFactory
+import java.nio.file.Files
+import java.time.Duration
+
+import scala.util.Try
 
 import com.sun.management.UnixOperatingSystemMXBean
 
 import org.apache.spark.{LocalSparkContext, SparkConf, SparkContext, SparkException, SparkFunSuite}
 import org.apache.spark.internal.config.UNSAFE_SORTER_SPILL_READ_AHEAD_ENABLED
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, GenericInternalRow, InterpolateBFill, InterpolateFFill, InterpolateFunction, InterpolateLinear, Lag, Literal, MutableProjection, NamedExpression, NthValue, OffsetWindowFunction, SortOrder, SpecificInternalRow, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, GapFillNeighbors, GenericInternalRow, InterpolateBFill, InterpolateFFill, InterpolateFunction, InterpolateLinear, Lag, Literal, MutableProjection, NamedExpression, NthValue, OffsetWindowFunction, SortOrder, SpecificInternalRow, UnsafeProjection}
+import org.apache.spark.sql.catalyst.plans.logical.GapFillMethod
 import org.apache.spark.sql.execution.ExternalAppendOnlyUnsafeRowArray
 import org.apache.spark.sql.execution.metric.SQLMetric
-import org.apache.spark.sql.types.{DataType, DateType, IntegerType}
+import org.apache.spark.sql.types.{DataType, DateType, IntegerType, TimestampNTZType}
 
 /**
  * Tests for the window partition-size guard. Most frames track the per-row index and window
@@ -289,11 +295,97 @@ class WindowFunctionFrameSuite extends SparkFunSuite with LocalSparkContext {
     // left open would keep those files open until the task ended.
     assert(openedFiles < spilledPartitions, s"the frame left $openedFiles more files open")
   }
+
+  test("a GAP FILL frame closes the spill reader of a partition it leaves early") {
+    assume(openSpillFileCount().isDefined, "needs /proc/self/fd to list the open files")
+    // Without read-ahead, each spill reader holds one open file and no extra thread.
+    sc = new SparkContext("local", "WindowFunctionFrameSuite",
+      new SparkConf(false).set(UNSAFE_SORTER_SPILL_READ_AHEAD_ENABLED, false))
+    // One task, since a task closes the spill readers that are still open only when it ends.
+    val (fills, openedFiles) = sc.parallelize(Seq(0), 1)
+      .mapPartitions(_ => Iterator.single(spilledGapFill(GapFillMethod.ForwardFill)))
+      .collect().head
+    // The first row of each partition keeps its own value.
+    assert(fills.forall(_ == 0))
+    // Each partition spills into several files. The frame leaves each partition in its middle,
+    // where its iterator one row ahead still holds a spill file open, so only the next partition
+    // can close it. Readers left open would keep one spill file of every partition open until
+    // the task ended.
+    assert(openedFiles <= 0, s"the frame left $openedFiles more spill files open")
+  }
 }
 
 object WindowFunctionFrameSuite {
   val spilledPartitions = 20
   val spilledRows = 50
+  val minute: Long = Duration.ofMinutes(1).toNanos / 1000
+
+  /**
+   * The number of spill files (temp_local_ blocks) this JVM has open, if it can list its open
+   * files. Only spill files count, since other threads open files too.
+   */
+  def openSpillFileCount(): Option[Int] =
+    Option(new File("/proc/self/fd").listFiles()).map(_.count { fd =>
+      // A file closed after the listing has no link left to read.
+      Try(Files.readSymbolicLink(fd.toPath).toString).toOption.exists(_.contains("temp_local_"))
+    })
+
+  /**
+   * Computes the GAP FILL window function of `spilledPartitions` partitions of `spilledRows` rows
+   * with one value column that `method` fills, in one buffer that spills every 10 rows. The first
+   * row of each partition is followed by a gap. The frame leaves each partition in its middle, so
+   * only the next `prepare` can release the spill readers of the frame. The rows are read with an
+   * iterator that is closed before the next partition, so only the readers of the frame count.
+   * Returns the value field of the first row of each partition, and how many more spill files the
+   * JVM has open after the frame moved past the last partition than before the first one, while
+   * the task still runs.
+   */
+  def spilledGapFill(method: GapFillMethod): (Seq[Int], Int) = {
+    val t = AttributeReference("t", TimestampNTZType)()
+    val v = AttributeReference("v", IntegerType)()
+    val function = GapFillNeighbors(t, Seq(v), Seq(method),
+      binWidth = Literal(Duration.ofMinutes(1)), alignTo = Literal(0L, TimestampNTZType),
+      rangeStart = None, rangeEnd = None, maxGap = None, timeZoneId = None)
+    val result = new SpecificInternalRow(Seq(function.dataType))
+    val frame = new GapFillNeighborsWindowFunctionFrame(result, 0, Array(function), Seq(t, v),
+      (expressions, schema) => MutableProjection.create(expressions, schema))
+    val rows = new ExternalAppendOnlyUnsafeRowArray(1, Long.MaxValue, 10, Long.MaxValue)
+    val toUnsafeRow = UnsafeProjection.create(Array[DataType](TimestampNTZType, IntegerType))
+    val valueField = GapFillNeighbors.firstValueFields(function.fillMethods).head
+    val before = openSpillFileCount().get
+    try {
+      val fills = (0 until spilledPartitions).map { _ =>
+        rows.clear()
+        val spilledBefore = rows.spillSize
+        (0 until spilledRows).foreach { i =>
+          // A gap of 10 minutes after the first row, then one row each minute.
+          val time = if (i == 0) 0L else (9 + i) * minute
+          rows.add(toUnsafeRow(new GenericInternalRow(Array[Any](time, i))))
+        }
+        // The test needs spill readers, so every partition must write to disk.
+        assert(rows.spillSize > spilledBefore, "a partition did not spill")
+        frame.prepare(rows)
+        val iterator = rows.generateIterator()
+        try {
+          (0 until spilledRows / 2).map { i =>
+            frame.write(i, iterator.next())
+            result.getStruct(0, function.dataType.length).getInt(valueField)
+          }.head
+        } finally {
+          iterator match {
+            case closeable: Closeable => closeable.close()
+            case _ =>
+          }
+        }
+      }
+      // Move the frame past the last partition, as the window operator does for the next one.
+      rows.clear()
+      frame.prepare(rows)
+      (fills, openSpillFileCount().get - before)
+    } finally {
+      rows.clear()
+    }
+  }
 
   def openFileCount(): Option[Long] = ManagementFactory.getOperatingSystemMXBean match {
     case unix: UnixOperatingSystemMXBean => Some(unix.getOpenFileDescriptorCount)
