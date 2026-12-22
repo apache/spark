@@ -1808,11 +1808,14 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
             }
           }
         }
-        // Checks can fail, so their guards still end at the first read of a checked value.
+        // Checks can fail, so their guards still end at the first read of a checked value. The
+        // table is read with c as CHAR(5) here, and a comparison with CHAR(5) does not pad a
+        // shorter literal, so compare c with one that fills the length.
         withSQLConf(standardOn, scanOn) {
-          val guards = scanOf(sql(query)).preNormalizationFilters
+          val standardQuery = "SELECT c FROM t WHERE c = 'x    ' AND k = 1"
+          val guards = scanOf(sql(standardQuery)).preNormalizationFilters
           assert(!guards.exists(isGuardOnK1), guards)
-          checkAnswer(sql(query), Row("x    "))
+          checkAnswer(sql(standardQuery), Row("x    "))
         }
       }
     }
