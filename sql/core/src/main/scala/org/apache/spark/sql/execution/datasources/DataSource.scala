@@ -735,11 +735,20 @@ object DataSource extends Logging {
    * SPARK-44677: whether a write that specifies the native ORC format can append to a table
    * created with a Hive ORC data source name, for a seamless migration from the deprecated Hive
    * ORC implementation. The append still writes with the table's format, so the caller should also
-   * check [[hasNativeOnlyOrcSettings]].
+   * check [[hasNativeOnlyOrcSettings]] and [[hasCaseInsensitiveDuplicateColumns]].
    */
   private[sql] def isHiveOrcMigrationAppend(
       tableProvider: String, writeFormat: Class[_]): Boolean =
     isHiveOrcDataSourceName(tableProvider) && isNativeOrcFormat(writeFormat)
+
+  /**
+   * Whether the table has non-partition columns whose names differ only in case. The Hive ORC
+   * reader matches top-level columns case-insensitively, so it returns wrong results for them.
+   */
+  private[sql] def hasCaseInsensitiveDuplicateColumns(table: CatalogTable): Boolean = {
+    val names = table.dataSchema.map(_.name.toLowerCase(Locale.ROOT))
+    names.distinct.length != names.length
+  }
 
   /**
    * Whether the conf has ORC column encryption or masking. Only the native ORC writer applies

@@ -407,21 +407,43 @@ class HiveOrcQuerySuite extends OrcQueryTest with TestHiveSingleton {
         "existingFormat" -> "'org.apache.spark.sql.hive.orc'"))
   }
 
-  test("SPARK-44677: native ORC cannot append to a Hive ORC table with encryption or masking") {
-    withSQLConf(SQLConf.ORC_IMPLEMENTATION.key -> "native") {
-      Seq("orc.encrypt" -> "pii:id", "orc.mask" -> "nullify:id").foreach { case (key, value) =>
-        def batchAppend(): Unit =
-          spark.range(2).write.format("orc").mode("append").saveAsTable("t")
-        def streamAppend(options: Map[String, String]): Unit =
-          MemoryStream[Long](spark).toDF().toDF("id").writeStream.format("orc")
-            .options(options).toTable("t")
+  // Appends a row to the table `t` with a stream that specifies `orc`.
+  private def streamAppend(columns: String*): Unit = withTempDir { checkpointDir =>
+    val input = MemoryStream[Long](spark)
+    input.addData(1L)
+    val query = input.toDF().selectExpr(columns: _*).writeStream.format("orc")
+      .option("checkpointLocation", checkpointDir.getCanonicalPath)
+      .toTable("t")
+    try query.processAllAvailable() finally query.stop()
+  }
 
+  test("SPARK-44677: native ORC cannot append to a Hive ORC table with encryption or masking") {
+    def batchAppend(): Unit =
+      spark.range(2).write.format("orc").mode("append").saveAsTable("t")
+    def startStream(options: (String, String)*): Unit =
+      MemoryStream[Long](spark).toDF().toDF("id").writeStream.format("orc")
+        .options(options.toMap).toTable("t")
+    // Has the same effect as `spark.hadoop.*`.
+    def withHadoopConf(key: String, value: String)(f: => Unit): Unit = {
+      // scalastyle:off hadoopconfiguration
+      val hadoopConf = spark.sparkContext.hadoopConfiguration
+      // scalastyle:on hadoopconfiguration
+      hadoopConf.set(key, value)
+      try f finally hadoopConf.unset(key)
+    }
+
+    Seq("orc.encrypt" -> "pii:id", "orc.mask" -> "nullify:id").foreach { case (key, value) =>
+      withSQLConf(SQLConf.ORC_IMPLEMENTATION.key -> "native") {
         withTable("t") {
           sql("CREATE TABLE t (id BIGINT) USING org.apache.spark.sql.hive.orc")
-          checkHiveOrcMismatch("orc")(streamAppend(Map(key -> value)))
+          checkHiveOrcMismatch("orc")(startStream(key -> value))
           withSQLConf(key -> value) {
             checkHiveOrcMismatch("orc")(batchAppend())
-            checkHiveOrcMismatch("orc")(streamAppend(Map.empty))
+            checkHiveOrcMismatch("orc")(startStream())
+          }
+          withHadoopConf(key, value) {
+            checkHiveOrcMismatch("orc")(batchAppend())
+            checkHiveOrcMismatch("orc")(startStream())
           }
           batchAppend()
           checkAnswer(spark.table("t"), Seq(Row(0L), Row(1L)))
@@ -432,19 +454,19 @@ class HiveOrcQuerySuite extends OrcQueryTest with TestHiveSingleton {
           checkHiveOrcMismatch("orc")(batchAppend())
         }
       }
+      withSQLConf(SQLConf.ORC_IMPLEMENTATION.key -> "hive") {
+        withTable("t") {
+          sql("CREATE TABLE t (id BIGINT) USING org.apache.spark.sql.hive.orc")
+          checkHiveOrcMismatch("orc")(startStream(key -> value))
+          withSQLConf(key -> value) {
+            checkHiveOrcMismatch("orc")(startStream())
+          }
+        }
+      }
     }
   }
 
   test("SPARK-44677: writeStream with native ORC needs the columns of the Hive ORC table") {
-    def append(columns: String*): Unit = withTempDir { checkpointDir =>
-      val input = MemoryStream[Long](spark)
-      input.addData(1L)
-      val query = input.toDF().selectExpr(columns: _*).writeStream.format("orc")
-        .option("checkpointLocation", checkpointDir.getCanonicalPath)
-        .toTable("t")
-      try query.processAllAvailable() finally query.stop()
-    }
-
     Seq("native", "hive").foreach { impl =>
       withSQLConf(
           SQLConf.ORC_IMPLEMENTATION.key -> impl,
@@ -463,15 +485,58 @@ class HiveOrcQuerySuite extends OrcQueryTest with TestHiveSingleton {
             Seq(id, s, p),
             Seq(id, s, c, "3 AS d", p)).foreach { columns =>
             withClue(s"impl=$impl, columns=$columns ") {
-              checkHiveOrcMismatch("orc")(append(columns: _*))
+              checkHiveOrcMismatch("orc")(streamAppend(columns: _*))
             }
           }
           withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
-            checkHiveOrcMismatch("orc")(append("value AS ID", s, c, p))
+            checkHiveOrcMismatch("orc")(streamAppend("value AS ID", s, c, p))
           }
           // The position of the partition column, the case of names, and nullability do not matter.
-          append(p, "value AS ID", "named_struct('A', 1, 'b', 'x') AS s", c)
+          streamAppend(p, "value AS ID", "named_struct('A', 1, 'b', 'x') AS s", c)
           checkAnswer(sql("SELECT id, s.a, s.b, c, p FROM t"), Row(1L, 1, "x", "y  ", 2))
+        }
+      }
+    }
+  }
+
+  test("SPARK-44677: native ORC cannot append to a Hive ORC table with columns differing in case") {
+    def batchAppend(provider: String, columns: String*): Unit =
+      spark.range(1).selectExpr(columns: _*).write.format(provider).mode("append")
+        .saveAsTable("t")
+
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      val columns = Seq("1L AS id", "11L AS ID")
+      withSQLConf(SQLConf.ORC_IMPLEMENTATION.key -> "native") {
+        withTable("t") {
+          sql("CREATE TABLE t (id BIGINT, ID BIGINT) USING org.apache.spark.sql.hive.orc")
+          checkHiveOrcMismatch("orc")(batchAppend("orc", columns: _*))
+          checkHiveOrcMismatch("orc")(streamAppend(columns: _*))
+          // The provider of the table is still accepted.
+          batchAppend("org.apache.spark.sql.hive.orc", columns: _*)
+          assert(spark.table("t").count() === 1)
+        }
+        // The Hive ORC reader can tell nested fields apart, and does not read partition columns
+        // from the files.
+        val nestedColumns = Seq("1L AS id", "named_struct('a', 2L, 'A', 12L) AS s", "11L AS ID")
+        Seq[() => Unit](
+          () => spark.range(1).selectExpr(nestedColumns: _*).write.format("orc").mode("append")
+            .partitionBy("ID").saveAsTable("t"),
+          () => streamAppend(nestedColumns: _*)).foreach { append =>
+          withTable("t") {
+            sql("CREATE TABLE t (id BIGINT, s STRUCT<a: BIGINT, A: BIGINT>, ID BIGINT) " +
+              "USING org.apache.spark.sql.hive.orc PARTITIONED BY (ID)")
+            append()
+            checkAnswer(sql("SELECT id, s.a, s.A, ID FROM t"), Row(1L, 2L, 12L, 11L))
+          }
+        }
+      }
+      withSQLConf(SQLConf.ORC_IMPLEMENTATION.key -> "hive") {
+        withTable("t") {
+          sql("CREATE TABLE t (id BIGINT, ID BIGINT) USING org.apache.spark.sql.hive.orc")
+          checkHiveOrcMismatch("orc")(streamAppend(columns: _*))
+          // `orc` is the format of the table here, not a migration.
+          batchAppend("orc", columns: _*)
+          assert(spark.table("t").count() === 1)
         }
       }
     }
