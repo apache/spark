@@ -17,10 +17,12 @@
 
 package org.apache.spark.sql.execution.datasources.parquet
 
+import java.io.IOException
 import java.math.{BigDecimal => JBigDecimal}
 import java.nio.file.Files
 import java.time.{LocalDateTime, LocalTime}
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -29,8 +31,10 @@ import scala.reflect.runtime.universe.TypeTag
 
 import com.google.common.primitives.UnsignedLong
 import org.apache.commons.lang3.exception.ExceptionUtils
-import org.apache.hadoop.fs.{FileSystem, Path}
+import org.apache.hadoop.fs.{Abortable, FileSystem, FSDataOutputStream, LocalFileSystem, Path, StreamCapabilities}
+import org.apache.hadoop.fs.permission.FsPermission
 import org.apache.hadoop.mapreduce.{JobContext, TaskAttemptContext}
+import org.apache.hadoop.util.Progressable
 import org.apache.parquet.bytes.BytesUtils
 import org.apache.parquet.column.{Encoding, ParquetProperties}
 import org.apache.parquet.column.ParquetProperties.WriterVersion.PARQUET_1_0
@@ -44,7 +48,7 @@ import org.apache.parquet.schema.{MessageType, MessageTypeParser}
 import org.scalatest.concurrent.{Signaler, ThreadSignaler}
 import org.scalatest.time.{Seconds, Span}
 
-import org.apache.spark.{SPARK_VERSION_SHORT, SparkException, TestUtils}
+import org.apache.spark.{SPARK_VERSION_SHORT, SparkException, SparkUpgradeException, TestUtils}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.InternalRow
@@ -2499,6 +2503,68 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
     val e = readCorruptedRleSection("id >= 0 as b", writerVersion = "PARQUET_2_0")(setMaxLength)
     assertInvalidLengthReportsColumn(e, "b")
   }
+
+  test("SPARK-62917: Close the output stream when a Parquet write task fails") {
+    withSQLConf(
+      "fs.file.impl" -> classOf[OutputStreamTrackingFileSystem].getName,
+      "fs.file.impl.disable.cache" -> "true",
+      SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "EXCEPTION") {
+      withTempPath { dir =>
+        val e = intercept[SparkException] {
+          Seq(java.sql.Date.valueOf("1001-01-01")).toDF("dt").write.parquet(dir.getCanonicalPath)
+        }
+        assert(e.getCause.isInstanceOf[SparkUpgradeException])
+        val streams = OutputStreamTrackingFileSystem.closedByPath.asScala
+          .filter(_._1.toUri.getPath.startsWith(dir.getCanonicalPath))
+        assert(streams.nonEmpty)
+        assert(streams.filterNot(_._2).isEmpty)
+      }
+    }
+  }
+
+  test("SPARK-62917: Close all concurrent writers when an aborted stream fails to close") {
+    Seq(0, 1).foreach { failing =>
+      withSQLConf(
+        "fs.file.impl" -> classOf[CloseFailingFileSystem].getName,
+        "fs.file.impl.disable.cache" -> "true",
+        CloseFailingFileSystem.FAILING_PATH_KEY -> s"/p=$failing/",
+        SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS.key -> "2",
+        SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "EXCEPTION") {
+        withTempPath { dir =>
+          val df = Seq(
+            (0, java.sql.Date.valueOf("2020-01-01")),
+            (1, java.sql.Date.valueOf("2020-01-01")),
+            (failing, java.sql.Date.valueOf("1001-01-01"))).toDF("p", "dt").coalesce(1)
+          val e = intercept[SparkException] {
+            df.write.partitionBy("p").parquet(dir.getCanonicalPath)
+          }
+          assert(e.getCause.isInstanceOf[SparkUpgradeException])
+          val streams = OutputStreamTrackingFileSystem.closedByPath.asScala
+            .filter(_._1.toUri.getPath.startsWith(dir.getCanonicalPath))
+          assert(streams.size == 2)
+          assert(streams.filterNot(_._2).isEmpty)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62917: Abort an abortable output stream when a Parquet write task fails") {
+    withSQLConf(
+      "fs.file.impl" -> classOf[AbortableFileSystem].getName,
+      "fs.file.impl.disable.cache" -> "true",
+      SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "EXCEPTION") {
+      withTempPath { dir =>
+        val e = intercept[SparkException] {
+          Seq(java.sql.Date.valueOf("1001-01-01")).toDF("dt").write.parquet(dir.getCanonicalPath)
+        }
+        assert(e.getCause.isInstanceOf[SparkUpgradeException])
+        val streams = AbortableFileSystem.endByPath.asScala
+          .filter(_._1.toUri.getPath.startsWith(dir.getCanonicalPath))
+        assert(streams.nonEmpty)
+        assert(streams.values.forall(_ == "abort"))
+      }
+    }
+  }
 }
 
 class JobCommitFailureParquetOutputCommitter(outputPath: Path, context: TaskAttemptContext)
@@ -2515,6 +2581,92 @@ class TaskCommitFailureParquetOutputCommitter(outputPath: Path, context: TaskAtt
   override def commitTask(context: TaskAttemptContext): Unit = {
     sys.error("Intentional exception for testing purposes")
   }
+}
+
+/** A local file system that records whether each output stream it creates is closed. */
+class OutputStreamTrackingFileSystem extends LocalFileSystem {
+  override def create(
+      f: Path,
+      permission: FsPermission,
+      overwrite: Boolean,
+      bufferSize: Int,
+      replication: Short,
+      blockSize: Long,
+      progress: Progressable): FSDataOutputStream = {
+    val out = super.create(f, permission, overwrite, bufferSize, replication, blockSize, progress)
+    OutputStreamTrackingFileSystem.closedByPath.put(f, false)
+    new FSDataOutputStream(out, null) {
+      override def close(): Unit = {
+        super.close()
+        OutputStreamTrackingFileSystem.closedByPath.put(f, true)
+      }
+    }
+  }
+}
+
+object OutputStreamTrackingFileSystem {
+  val closedByPath = new ConcurrentHashMap[Path, Boolean]()
+}
+
+/** A tracking file system whose streams fail after closing when their path has the given part. */
+class CloseFailingFileSystem extends OutputStreamTrackingFileSystem {
+  override def create(
+      f: Path,
+      permission: FsPermission,
+      overwrite: Boolean,
+      bufferSize: Int,
+      replication: Short,
+      blockSize: Long,
+      progress: Progressable): FSDataOutputStream = {
+    val out = super.create(f, permission, overwrite, bufferSize, replication, blockSize, progress)
+    if (f.toString.contains(getConf.get(CloseFailingFileSystem.FAILING_PATH_KEY))) {
+      new FSDataOutputStream(out, null) {
+        override def close(): Unit = {
+          super.close()
+          throw new IOException(s"Failed to close $f")
+        }
+      }
+    } else {
+      out
+    }
+  }
+}
+
+object CloseFailingFileSystem {
+  val FAILING_PATH_KEY = "test.closeFailingFileSystem.failingPath"
+}
+
+/** A local file system whose streams can be aborted, like S3A's, and record how they end. */
+class AbortableFileSystem extends LocalFileSystem {
+  override def create(
+      f: Path,
+      permission: FsPermission,
+      overwrite: Boolean,
+      bufferSize: Int,
+      replication: Short,
+      blockSize: Long,
+      progress: Progressable): FSDataOutputStream = {
+    val out = super.create(f, permission, overwrite, bufferSize, replication, blockSize, progress)
+    new FSDataOutputStream(out, null) {
+      override def hasCapability(capability: String): Boolean =
+        capability == StreamCapabilities.ABORTABLE_STREAM || super.hasCapability(capability)
+
+      override def close(): Unit = {
+        super.close()
+        AbortableFileSystem.endByPath.put(f, "close")
+      }
+
+      override def abort(): Abortable.AbortableResult = {
+        getWrappedStream.close()
+        AbortableFileSystem.endByPath.put(f, "abort")
+        null
+      }
+    }
+  }
+}
+
+object AbortableFileSystem {
+  val endByPath = new ConcurrentHashMap[Path, String]()
 }
 
 case class VerifyNoAdditionalScanOutputExec(override val child: SparkPlan) extends UnaryExecNode {
