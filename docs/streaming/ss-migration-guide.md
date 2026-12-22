@@ -103,6 +103,18 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   to start with fresh state, or set `spark.sql.streaming.stateStore.stateSchemaCheck` to `false`
   to bypass these schema compatibility errors for the query.
 
+- Since Spark 4.5, in a new streaming query, the optimizer keeps a streaming limit in every
+  micro-batch. Earlier, it removed the limit in a micro-batch in which the input of the limit had no
+  more rows than the limit, for example because its source had no data in that micro-batch. Such a
+  limit keeps state, so the stateful operators changed between micro-batches. The query could then
+  fail with `CANNOT_LOAD_STATE_STORE`, for example `a.limit(3).union(b)` in Append mode, or the same
+  union under an aggregation in Complete mode, in a micro-batch in which only `b` has data. With
+  more than one limit, the query could also return fewer rows without an error: in
+  `a.limit(2).union(b.limit(4))`, the limit on `b` read the count of the removed limit on `a`.
+  Queries restarted from existing checkpoints keep the earlier behavior, so they can still fail, or
+  return fewer rows when the query has more than one limit. To get the fix, start the query with a
+  new checkpoint location.
+
 - Since Spark 4.5, a stream-stream join no longer matches rows whose equality key is NULL, as in
   batch joins: an inner or left semi join drops such a row, and an outer join outputs it at once,
   padded with NULLs, when it comes from a side the join preserves, and drops it otherwise. This
