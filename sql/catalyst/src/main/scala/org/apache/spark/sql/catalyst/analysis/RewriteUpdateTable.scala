@@ -199,7 +199,7 @@ object RewriteUpdateTable extends RewriteRowLevelCommand {
     // build a plan to write the row delta to the table
     val writeRelation = relation.copy(table = operationTable)
     val projections = buildWriteDeltaProjections(
-      rowDeltaPlan, findDataAttrs(relation), rowIdAttrs, metadataAttrs, columnUpdateAttrs)
+      rowDeltaPlan, Some(findDataAttrs(relation)), rowIdAttrs, metadataAttrs, columnUpdateAttrs)
     val groupFilterCond = if (groupFilterEnabled) Some(cond) else None
     WriteDelta(writeRelation, cond, rowDeltaPlan, relation, projections, output, groupFilterCond)
   }

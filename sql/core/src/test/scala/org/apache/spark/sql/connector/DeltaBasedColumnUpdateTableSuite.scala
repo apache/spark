@@ -23,8 +23,8 @@ import org.apache.spark.sql.catalyst.analysis.RewriteRowLevelCommand
 import org.apache.spark.sql.catalyst.optimizer.ColumnPruning
 import org.apache.spark.sql.catalyst.plans.logical.WriteDelta
 import org.apache.spark.sql.catalyst.util.RowDeltaUtils.ORIGINAL_ROW_ID_VALUE_PREFIX
-import org.apache.spark.sql.connector.catalog.{Delete, InMemoryRowLevelOperationTable, Reinsert}
-import org.apache.spark.sql.connector.expressions.FieldReference
+import org.apache.spark.sql.connector.catalog.{Column, Delete, InMemoryRowLevelOperationTable, Reinsert}
+import org.apache.spark.sql.connector.expressions.{FieldReference, Transform}
 import org.apache.spark.sql.connector.write.LogicalWriteInfo
 import org.apache.spark.sql.connector.write.RowLevelOperation.Command.UPDATE
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -228,6 +228,24 @@ class DeltaBasedColumnUpdateTableSuite extends DeltaBasedUpdateTableSuiteBase
         |""".stripMargin,
       splitTableProps)
     checkMergeFallsBackToFullWidthRows()
+  }
+
+  test("SPARK-63100: a delta MERGE with DELETE and INSERT actions writes into a table without " +
+    "data columns") {
+    // the row ID is the metadata column `_partition`, as the table has no data column to be one;
+    // the split fixture of this suite accepts such a row ID. The DELETE action, which matches no
+    // row, keeps the MERGE from being an insert-only MERGE
+    createTable(Array.empty[Column], Array.empty[Transform], splitPartitionRowIdTableProps)
+
+    sql(
+      s"""MERGE INTO $tableNameAsString t
+         |USING (SELECT 1 AS x) s
+         |ON s.x = 2
+         |WHEN MATCHED THEN DELETE
+         |WHEN NOT MATCHED THEN INSERT *
+         |""".stripMargin)
+
+    checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row())
   }
 
   test("column-update: undeclared write requirement columns are rejected") {

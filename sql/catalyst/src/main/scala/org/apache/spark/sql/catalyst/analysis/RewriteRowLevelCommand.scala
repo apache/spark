@@ -273,8 +273,6 @@ trait RewriteRowLevelCommand extends Rule[LogicalPlan] {
     val outputs = extractOutputs(plan)
     val findColOrdinal = colOrdinalFinder(plan)
 
-    // without a column update, copied rows are written through the row projection, even for a
-    // table without columns
     val (rowProjection, columnUpdateProjection) =
       newDataProjections(findColOrdinal, outputs, Some(rowAttrs), columnUpdateAttrs)
 
@@ -288,17 +286,19 @@ trait RewriteRowLevelCommand extends Rule[LogicalPlan] {
     ReplaceDataProjections(rowProjection, columnUpdateProjection, metadataProjection)
   }
 
+  // `rowAttrs` is None only for a write without data rows (a DELETE), and Some, even if empty,
+  // otherwise
   protected def buildWriteDeltaProjections(
       plan: LogicalPlan,
-      rowAttrs: Seq[Attribute],
+      rowAttrs: Option[Seq[Attribute]],
       rowIdAttrs: Seq[Attribute],
       metadataAttrs: Seq[Attribute],
       columnUpdateAttrs: Option[Seq[Attribute]]): WriteDeltaProjections = {
     val outputs = extractOutputs(plan)
     val findColOrdinal = colOrdinalFinder(plan)
 
-    val (rowProjection, columnUpdateProjection) = newDataProjections(
-      findColOrdinal, outputs, Option.when(rowAttrs.nonEmpty)(rowAttrs), columnUpdateAttrs)
+    val (rowProjection, columnUpdateProjection) =
+      newDataProjections(findColOrdinal, outputs, rowAttrs, columnUpdateAttrs)
 
     val outputsWithRowId = filterOutputs(outputs, OPERATIONS_WITH_ROW_ID)
     val rowIdProjection = newLazyRowIdProjection(findColOrdinal, outputsWithRowId, rowIdAttrs)
@@ -317,7 +317,8 @@ trait RewriteRowLevelCommand extends Rule[LogicalPlan] {
   // With column update attrs, updated, copied, and reinserted rows are projected to them and
   // inserted rows to the row attrs. The row projection is then built only if the plan inserts
   // rows, so that `LogicalWriteInfo.schema()` is empty when the command inserts none. Without
-  // column update attrs, every row with data is projected to the row attrs.
+  // column update attrs, every row with data is projected to the row attrs, if the write has
+  // them (only a delta DELETE does not).
   private def newDataProjections(
       findColOrdinal: String => Int,
       outputs: Seq[Seq[Expression]],
@@ -444,15 +445,14 @@ object RewriteRowLevelCommand {
 
   /**
    * Returns the columns of updated, copied, and reinserted rows in a column update by the given
-   * operation: its resolved `requiredDataAttributes()` if it mixes in `SupportsColumnUpdates` and
-   * declares at least one column, and None otherwise, in which case every row carries every data
-   * column. It does not look at the command; Spark builds a column update only for UPDATE, which
-   * callers ensure.
+   * operation: its resolved `requiredDataAttributes()` if it is an UPDATE that mixes in
+   * `SupportsColumnUpdates` and declares at least one column, and None otherwise, in which case
+   * every row carries every data column.
    */
   private[sql] def resolveColumnUpdateAttrs(
       relation: LogicalPlan,
       operation: RowLevelOperation): Option[Seq[AttributeReference]] = operation match {
-    case op: SupportsColumnUpdates =>
+    case op: SupportsColumnUpdates if op.command == Command.UPDATE =>
       val attrs = resolveRequiredDataAttrs(relation, op)
       Option.when(attrs.nonEmpty)(attrs)
     case _ =>

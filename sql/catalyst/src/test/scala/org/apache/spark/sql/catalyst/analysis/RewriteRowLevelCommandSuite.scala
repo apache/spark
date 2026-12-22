@@ -48,6 +48,14 @@ class RewriteRowLevelCommandSuite extends AnalysisTest {
     DataSourceV2Relation.create(table, None, None, CaseInsensitiveStringMap.empty())
   }
 
+  // a delta table without data columns, whose row ID is the metadata column `_partition`, as it
+  // has no data column to be one; the column-update split fixture accepts such a row ID for any
+  // command
+  private def deltaRelationWithoutColumns: DataSourceV2Relation = relation(
+    supportsDeltas = true,
+    schema = StructType(Nil),
+    extraProperties = Map("column-update-split-row-id" -> "_partition"))
+
   // the name and nullability of each field of a projection, if any
   private type Layout = Option[Seq[(String, Boolean)]]
 
@@ -64,7 +72,8 @@ class RewriteRowLevelCommandSuite extends AnalysisTest {
         projection.map(_.schema.fields.toSeq.map(field => field.name -> field.nullable))
       val replace = buildReplaceDataProjections(plan, rowAttrs, Nil, columnUpdateAttrs)
       val rowIdAttrs = rowAttrs.take(1)
-      val delta = buildWriteDeltaProjections(plan, rowAttrs, rowIdAttrs, Nil, columnUpdateAttrs)
+      val delta =
+        buildWriteDeltaProjections(plan, Some(rowAttrs), rowIdAttrs, Nil, columnUpdateAttrs)
       Seq(replace, delta).map { p =>
         (layout(p.rowProjection), layout(p.columnUpdateProjection), layout(p.updatedRowProjection))
       }
@@ -145,7 +154,8 @@ class RewriteRowLevelCommandSuite extends AnalysisTest {
     }
   }
 
-  test("SPARK-63100: DELETE and delete-only MERGE resolve on a table without data columns") {
+  test("SPARK-63100: DELETE and delete-only MERGE resolve on a table without data columns, where " +
+    "every write but a delta DELETE needs a row projection") {
     def deleteOnlyCommands(table: DataSourceV2Relation): Seq[LogicalPlan] = Seq(
       DeleteFromTable(table, EqualTo(Literal(1), Literal(0))),
       MergeIntoTable(
@@ -168,14 +178,16 @@ class RewriteRowLevelCommandSuite extends AnalysisTest {
           fail(s"expected ReplaceData: $other")
       }
     }
-    // a delta operation whose row ID is the metadata column `_partition`, as the table has no
-    // data column to be one; the column-update split fixture accepts such a row ID for any command
-    val deltaTable = relation(
-      supportsDeltas = true,
-      schema = StructType(Nil),
-      extraProperties = Map("column-update-split-row-id" -> "_partition"))
-    deleteOnlyCommands(deltaTable).foreach { original =>
-      assert(original.analyze.isInstanceOf[WriteDelta], original)
+    val Seq(delete, merge) = deleteOnlyCommands(deltaRelationWithoutColumns).map(_.analyze)
+    assert(delete.isInstanceOf[WriteDelta], delete)
+    merge match {
+      case write: WriteDelta =>
+        // the rewrite gives every delta MERGE a row projection, even a delete-only one
+        assert(write.projections.rowProjection.isDefined)
+        val withoutRows = write.projections.copy(rowProjection = None)
+        assert(!write.copy(projections = withoutRows).outputResolved)
+      case other =>
+        fail(s"expected WriteDelta: $other")
     }
   }
 
@@ -205,18 +217,25 @@ class RewriteRowLevelCommandSuite extends AnalysisTest {
   }
 
   test("SPARK-63100: a delta DELETE with a data projection is unresolved") {
-    val delete = DeleteFromTable(
-      relation(supportsDeltas = true),
-      EqualTo(Literal(1), Literal(1))).analyze.asInstanceOf[WriteDelta]
-    // a projection whose schema matches every table column, so only the command can reject it
-    val output = delete.table.output
-    val fullRow = ProjectingInternalRow(DataTypeUtils.fromAttributes(output), output.indices)
+    Seq(relation(supportsDeltas = true), deltaRelationWithoutColumns).foreach { table =>
+      val delete = DeleteFromTable(table, EqualTo(Literal(1), Literal(1))).analyze
+        .asInstanceOf[WriteDelta]
+      // projections whose schema matches every table column or none, so that on a table without
+      // data columns only the command can reject them
+      val output = delete.table.output
+      val fullRow = ProjectingInternalRow(DataTypeUtils.fromAttributes(output), output.indices)
+      val emptyRow = ProjectingInternalRow(StructType(Nil), IndexedSeq.empty)
 
-    assert(delete.outputResolved)
-    Seq(Some(fullRow) -> None, None -> Some(fullRow)).foreach { case (row, update) =>
-      val projections =
-        delete.projections.copy(rowProjection = row, columnUpdateProjection = update)
-      assert(!delete.copy(projections = projections).outputResolved, projections)
+      assert(delete.outputResolved, table)
+      Seq(
+        Some(fullRow) -> None,
+        Some(emptyRow) -> None,
+        None -> Some(fullRow)
+      ).foreach { case (row, update) =>
+        val projections =
+          delete.projections.copy(rowProjection = row, columnUpdateProjection = update)
+        assert(!delete.copy(projections = projections).outputResolved, projections)
+      }
     }
   }
 }

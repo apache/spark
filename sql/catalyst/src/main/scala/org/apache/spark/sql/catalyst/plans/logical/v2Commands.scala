@@ -444,25 +444,21 @@ trait RowLevelWrite extends V2WriteCommand with SupportsSubquery {
   /** Whether the write receives data rows; a delta DELETE receives only row IDs and metadata. */
   protected def writesData: Boolean = true
 
-  /** Whether a write with data may omit the row projection when the table has no columns. */
-  protected def canOmitRowProjectionWithoutColumns: Boolean = false
-
   /** Whether the data projections match the table attributes. */
   protected def dataAttrsResolved: Boolean = {
     table.skipSchemaResolution || (rowAttrsResolved && columnUpdateAttrsResolved)
   }
 
-  // validates row projection output is compatible with table attributes; a write with data may
-  // omit it if it has a column update projection, as the rewrite then builds a row projection
-  // only for inserted rows (resolution does not check that the query has no INSERT rows), or if
-  // the write allows it and the table has no columns
+  // validates row projection output is compatible with table attributes; a write without data
+  // must not have one, and a write with data may omit it only if it has a column update
+  // projection, as the rewrite then builds a row projection only for inserted rows (resolution
+  // does not check that the query has no INSERT rows)
   private def rowAttrsResolved: Boolean = projections.rowProjection match {
     case Some(projection) =>
       val inRowAttrs = DataTypeUtils.toAttributes(projection.schema)
       writesData && areCompatible(inRowAttrs, table.output)
     case None =>
-      !writesData || projections.hasColumnUpdate ||
-        (canOmitRowProjectionWithoutColumns && table.output.isEmpty)
+      !writesData || projections.hasColumnUpdate
   }
 
   // validates column update projection output is compatible with the table attributes of the
@@ -486,6 +482,17 @@ trait RowLevelWrite extends V2WriteCommand with SupportsSubquery {
     V2ExpressionUtils.resolveRefs[AttributeReference](
       operation.requiredMetadataAttributes.toImmutableArraySeq,
       originalTable)
+  }
+}
+
+object RowLevelWrite {
+  /**
+   * The names of the data columns of a write relation or table, in order. The output of a table
+   * that accepts any schema may include its metadata columns, which a row-level write does not
+   * write.
+   */
+  def dataColumnNames(relation: LogicalPlan): Seq[String] = {
+    relation.output.filterNot(attr => MetadataAttribute.isValid(attr.metadata)).map(_.name)
   }
 }
 
@@ -623,8 +630,6 @@ case class WriteDelta(
   }
 
   override protected def writesData: Boolean = operation.command != DELETE
-
-  override protected def canOmitRowProjectionWithoutColumns: Boolean = true
 
   override def outputResolved: Boolean = {
     assert(table.resolved && query.resolved,

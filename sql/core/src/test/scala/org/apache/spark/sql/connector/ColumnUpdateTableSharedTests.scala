@@ -22,11 +22,13 @@ import scala.jdk.CollectionConverters._
 import org.apache.spark.{SparkException, SparkRuntimeException}
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.ProjectingInternalRow
+import org.apache.spark.sql.catalyst.expressions.ExprId
 import org.apache.spark.sql.catalyst.optimizer.ColumnPruning
-import org.apache.spark.sql.catalyst.plans.logical.{ReplaceData, RowLevelWrite, Union, WriteDelta}
+import org.apache.spark.sql.catalyst.plans.logical.{Project, ReplaceData, RowLevelWrite, Union, WriteDelta}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.connector.catalog.{InMemoryBaseTable, InMemoryRowLevelOperationTable}
 import org.apache.spark.sql.connector.expressions.FieldReference
-import org.apache.spark.sql.connector.write.{RowLevelOperation, RowLevelOperationTable}
+import org.apache.spark.sql.connector.write.{LogicalWriteInfo, RowLevelOperation, RowLevelOperationTable}
 import org.apache.spark.sql.connector.write.RowLevelOperation.Command.UPDATE
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, V2Writes}
 import org.apache.spark.sql.internal.SQLConf
@@ -152,17 +154,48 @@ trait ColumnUpdateTableSharedTests extends UpdateTableSuiteBase {
   }
 
   // the write with its operation replaced by `newOperation(table)`, as a rule that runs after the
-  // rewrite can do, and the table that the new operation writes to
+  // rewrite can do
   private def withReplacedOperation(write: RowLevelWrite)(
-      newOperation: InMemoryRowLevelOperationTable => RowLevelOperation)
-      : (RowLevelWrite, InMemoryRowLevelOperationTable) = {
+      newOperation: InMemoryRowLevelOperationTable => RowLevelOperation): RowLevelWrite = {
     val relation = write.table.asInstanceOf[DataSourceV2Relation]
     val operationTable = relation.table.asInstanceOf[RowLevelOperationTable]
-    val t = operationTable.table.asInstanceOf[InMemoryRowLevelOperationTable]
-    val operation = newOperation(t)
+    val operation = newOperation(operationTable.table.asInstanceOf[InMemoryRowLevelOperationTable])
     assert(operation != operationTable.operation)
     val newTable = relation.copy(table = operationTable.copy(operation = operation))
-    (write.withNewTable(newTable).asInstanceOf[RowLevelWrite], t)
+    write.withNewTable(newTable).asInstanceOf[RowLevelWrite]
+  }
+
+  // the write with the given data projections
+  private def withDataProjections(
+      write: RowLevelWrite,
+      row: Option[ProjectingInternalRow],
+      columnUpdate: Option[ProjectingInternalRow]): RowLevelWrite = write match {
+    case rd: ReplaceData =>
+      rd.copy(projections =
+        rd.projections.copy(rowProjection = row, columnUpdateProjection = columnUpdate))
+    case wd: WriteDelta =>
+      wd.copy(projections =
+        wd.projections.copy(rowProjection = row, columnUpdateProjection = columnUpdate))
+  }
+
+  // the info that V2Writes passes to the write builder of the table of the write
+  private def writeInfo(write: RowLevelWrite): LogicalWriteInfo = {
+    val t = write.table.asInstanceOf[DataSourceV2Relation].table
+      .asInstanceOf[RowLevelOperationTable].table.asInstanceOf[InMemoryRowLevelOperationTable]
+    t.lastWriteInfo = null
+    V2Writes(write)
+    assert(t.lastWriteInfo != null, "V2Writes must build the write")
+    t.lastWriteInfo
+  }
+
+  // checks that V2Writes rejects the write with the message "The write of operation <class>
+  // <details>."
+  private def checkLayoutRejected(write: RowLevelWrite, details: String): Unit = {
+    checkError(
+      exception = intercept[SparkException](V2Writes(write)),
+      condition = "INTERNAL_ERROR",
+      parameters = Map("message" ->
+        s"The write of operation ${write.operation.getClass.getName} $details."))
   }
 
   // an operation of the table's kind that does not mix in column updates
@@ -274,14 +307,8 @@ trait ColumnUpdateTableSharedTests extends UpdateTableSuiteBase {
           (columnUpdateOperation(_, "pk", "dep"), "column updates of [pk, dep]"),
           (columnUpdateOperation(_, "salary", "pk", "dep"), "column updates of [salary, pk, dep]"))
         replacements.foreach { case (newOperation, expected) =>
-          val (replaced, _) = withReplacedOperation(write)(newOperation)
-          val operationClass = replaced.operation.getClass.getName
-          checkError(
-            exception = intercept[SparkException](V2Writes(replaced)),
-            condition = "INTERNAL_ERROR",
-            parameters = Map("message" ->
-              (s"The write of operation $operationClass delivers column updates of " +
-                s"[pk, dep, salary], but the operation expects $expected.")))
+          checkLayoutRejected(withReplacedOperation(write)(newOperation),
+            s"delivers column updates of [pk, dep, salary], but the operation expects $expected")
         }
       }
     }
@@ -290,28 +317,58 @@ trait ColumnUpdateTableSharedTests extends UpdateTableSuiteBase {
   test("SPARK-63100: column-update: an operation replaced after the rewrite with the same " +
     "declaration keeps the column update layout") {
     val write = analyzedSalaryUpdate()
-    val (replaced, t) = withReplacedOperation(write) { t =>
-      columnUpdateOperation(t, "pk", "dep", "salary")
-    }
+    val replaced = withReplacedOperation(write)(columnUpdateOperation(_, "pk", "dep", "salary"))
 
-    t.lastWriteInfo = null
-    V2Writes(replaced)
-    assert(t.lastWriteInfo != null, "V2Writes must build the write")
-    checkColumnUpdateSchema(t.lastWriteInfo, "pk", "dep", "salary")
+    checkColumnUpdateSchema(writeInfo(replaced), "pk", "dep", "salary")
   }
 
   test("SPARK-63100: column-update: a full-width write whose operation is replaced by a " +
     "column-update operation is rejected") {
     val write = analyzedSalaryUpdate(fullWidthTableProps)
-    val (replaced, _) = withReplacedOperation(write)(t => columnUpdateOperation(t, "pk", "salary"))
-    val operationClass = replaced.operation.getClass.getName
+    // a declaration of every data column in table order names the same columns as full rows, but
+    // the operation expects them as column updates
+    Seq(Seq("pk", "salary"), Seq("pk", "salary", "dep")).foreach { declared =>
+      val expected = declared.mkString("[", ", ", "]")
+      checkLayoutRejected(withReplacedOperation(write)(columnUpdateOperation(_, declared: _*)),
+        s"delivers full rows, but the operation expects column updates of $expected")
+    }
+  }
 
-    checkError(
-      exception = intercept[SparkException](V2Writes(replaced)),
-      condition = "INTERNAL_ERROR",
-      parameters = Map("message" ->
-        (s"The write of operation $operationClass delivers full rows, but the operation expects " +
-          "column updates of [pk, salary].")))
+  test("SPARK-63100: column-update: a column update of every data column in table order whose " +
+    "operation is replaced by a full-width operation is rejected") {
+    val write = analyzedSalaryUpdate(reqAttrsTableProps("pk,salary,dep"))
+    checkColumnUpdateProjection(write, "pk", "salary", "dep")
+
+    checkLayoutRejected(withReplacedOperation(write)(fullWidthOperation),
+      "delivers column updates of [pk, salary, dep], but the operation expects full rows")
+  }
+
+  test("SPARK-63100: column-update: a write whose row projection does not have the data columns " +
+    "of the table is rejected") {
+    // on a table that accepts any schema, resolution does not compare the row projection with the
+    // table; the SET clause lists every column, as Spark does not align the assignments there
+    val write = analyzedSalaryUpdate(
+      tablePropsWith(fullWidthTableProps, "accept-any-schema" -> "true"),
+      "pk = pk, salary = -1, dep = dep, index = index, _partition = _partition")
+    val row = write.projections.rowProjection
+      .getOrElse(fail(s"a full-width write has a row projection: ${write.projections}"))
+    val narrowRow = ProjectingInternalRow(StructType(row.schema.take(2)), row.colOrdinals.take(2))
+    val narrowWrite = withDataProjections(write, Some(narrowRow), None)
+
+    assert(narrowWrite.outputResolved)
+    checkLayoutRejected(narrowWrite,
+      "delivers rows of [pk, salary], but the table has the data columns [pk, salary, dep]")
+  }
+
+  test("SPARK-63100: column-update: a write relation narrowed after the rewrite is rejected") {
+    val write = analyzedSalaryUpdate(reqAttrsTableProps("pk,salary"))
+    val relation = write.table.asInstanceOf[DataSourceV2Relation]
+    val narrowRelation = relation.copy(output = relation.output.filter(_.name != "dep"))
+    val narrowWrite = write.withNewTable(narrowRelation).asInstanceOf[RowLevelWrite]
+
+    assert(narrowWrite.outputResolved)
+    checkLayoutRejected(narrowWrite, "writes to the data columns [pk, salary], but the table has " +
+      "the data columns [pk, salary, dep]")
   }
 
   test("SPARK-63100: column-update: the write is unresolved when its data projections do not " +
@@ -324,12 +381,7 @@ trait ColumnUpdateTableSharedTests extends UpdateTableSuiteBase {
     }
     // an UPDATE inserts no rows, so the write has no row projection
     def withColumnUpdateProjection(update: Option[ProjectingInternalRow]): RowLevelWrite = {
-      write match {
-        case rd: ReplaceData =>
-          rd.copy(projections = rd.projections.copy(columnUpdateProjection = update))
-        case wd: WriteDelta =>
-          wd.copy(projections = wd.projections.copy(columnUpdateProjection = update))
-      }
+      withDataProjections(write, None, update)
     }
 
     assert(write.outputResolved)
@@ -337,7 +389,37 @@ trait ColumnUpdateTableSharedTests extends UpdateTableSuiteBase {
       .outputResolved)
     assert(!withColumnUpdateProjection(Some(withSalaryField(_.copy(name = "bonus"))))
       .outputResolved)
+    val nullable = ProjectingInternalRow(columnUpdate.schema.asNullable, columnUpdate.colOrdinals)
+    assert(!withColumnUpdateProjection(Some(nullable)).outputResolved)
     assert(!withColumnUpdateProjection(None).outputResolved)
+  }
+
+  test("SPARK-63100: column-update: a write with a row projection for inserted rows and a column " +
+    "update projection resolves, passes both schemas and keeps both projections through pruning") {
+    val write = analyzedSalaryUpdate()
+    val dataAttrs = write.originalTable.output.take(3)
+    assert(dataAttrs.map(_.name) == Seq("pk", "salary", "dep"))
+    val rowOrdinals = dataAttrs.map(attr => write.query.output.indexWhere(_.name == attr.name))
+    val row = ProjectingInternalRow(DataTypeUtils.fromAttributes(dataAttrs), rowOrdinals)
+    val withRows = withDataProjections(write, Some(row), Some(columnUpdateProjection(write)))
+
+    assert(withRows.outputResolved)
+    val info = writeInfo(withRows)
+    assert(info.schema == row.schema)
+    checkColumnUpdateSchema(info, "pk", "dep", "salary")
+
+    // pruning to the same columns in reverse order moves both data projections to the new
+    // ordinals
+    def readColumns(w: RowLevelWrite): Seq[Seq[ExprId]] = {
+      Seq(w.projections.rowProjection, w.projections.columnUpdateProjection).map { projection =>
+        projection.get.colOrdinals.map(w.query.output(_).exprId)
+      }
+    }
+    val operationColumn +: columns = withRows.query.output
+    val pruned =
+      withRows.withPrunedQuery(Project(operationColumn +: columns.reverse, withRows.query))
+    assert(pruned.projections.rowProjection.isDefined && pruned.projections.hasColumnUpdate)
+    assert(readColumns(pruned) == readColumns(withRows))
   }
 
   test("column-update: nested struct field update narrows to the root struct column") {

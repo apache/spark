@@ -22,7 +22,7 @@ import scala.jdk.CollectionConverters._
 import org.apache.spark.{SparkEnv, SparkException, TaskContext}
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.{InternalRow, ProjectingInternalRow}
 import org.apache.spark.sql.catalyst.analysis.NoSuchTableException
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.{AppendData, LogicalPlan, OverwriteByExpression, TableSpec, UnaryNode}
@@ -912,17 +912,40 @@ trait WritingSparkTask[W <: DataWriter[InternalRow]] extends Logging with Serial
   }
 }
 
+/**
+ * A writing task of a row-level operation. A write may have no data projection for a kind of row
+ * it does not receive, so the task checks the projection that a row needs when the row arrives,
+ * and reports a missing one, which a plan built or changed outside Spark's rewrites can cause, as
+ * an internal error. The exec nodes choose a task with metadata only for a write with a metadata
+ * projection, so only a task built directly can lack one; the task checks it before the first row.
+ */
+trait RowLevelWritingSparkTask[W <: DataWriter[InternalRow]] extends WritingSparkTask[W] {
+
+  protected final def requireProjection(
+      projection: ProjectingInternalRow, rowKind: String): Unit = {
+    if (projection == null) {
+      throw SparkException.internalError(s"The write has no projection for $rowKind rows.")
+    }
+  }
+
+  protected final def requireMetadataProjection(
+      projection: Option[ProjectingInternalRow]): ProjectingInternalRow = {
+    projection.getOrElse {
+      throw SparkException.internalError("The write has no metadata projection.")
+    }
+  }
+}
+
 case class DataAndMetadataWritingSparkTask(
     projections: ReplaceDataProjections,
     sparkMetrics: Map[String, SQLMetric])
-  extends WritingSparkTask[DataWriter[InternalRow]] {
-
-  private lazy val rowProjection = projections.rowProjection.orNull
-  private lazy val updatedRowProjection = projections.updatedRowProjection.orNull
-  private lazy val metadataProjection = projections.metadataProjection.orNull
+  extends RowLevelWritingSparkTask[DataWriter[InternalRow]] {
 
   override protected def write(
       writer: DataWriter[InternalRow], iter: java.util.Iterator[InternalRow]): Unit = {
+    val rowProjection = projections.rowProjection.orNull
+    val updatedRowProjection = projections.updatedRowProjection.orNull
+    val metadataProjection = requireMetadataProjection(projections.metadataProjection)
     var numUpdatedRows = 0L
     var numCopiedRows = 0L
     val writeCopiedOrUpdatedRow: (InternalRow, InternalRow) => Unit =
@@ -934,18 +957,21 @@ case class DataAndMetadataWritingSparkTask(
 
       operation match {
         case UPDATE_OPERATION =>
+          requireProjection(updatedRowProjection, "updated")
           numUpdatedRows += 1L
           updatedRowProjection.project(row)
           metadataProjection.project(row)
           writeCopiedOrUpdatedRow(metadataProjection, updatedRowProjection)
 
         case COPY_OPERATION =>
+          requireProjection(updatedRowProjection, "copied")
           numCopiedRows += 1L
           updatedRowProjection.project(row)
           metadataProjection.project(row)
           writeCopiedOrUpdatedRow(metadataProjection, updatedRowProjection)
 
         case INSERT_OPERATION =>
+          requireProjection(rowProjection, "inserted")
           rowProjection.project(row)
           writer.write(rowProjection)
 
@@ -962,13 +988,12 @@ case class DataAndMetadataWritingSparkTask(
 case class DataWithProjectionWritingSparkTask(
     projections: ReplaceDataProjections,
     sparkMetrics: Map[String, SQLMetric])
-  extends WritingSparkTask[DataWriter[InternalRow]] {
-
-  private lazy val rowProjection = projections.rowProjection.orNull
-  private lazy val updatedRowProjection = projections.updatedRowProjection.orNull
+  extends RowLevelWritingSparkTask[DataWriter[InternalRow]] {
 
   override protected def write(
       writer: DataWriter[InternalRow], iter: java.util.Iterator[InternalRow]): Unit = {
+    val rowProjection = projections.rowProjection.orNull
+    val updatedRowProjection = projections.updatedRowProjection.orNull
     var numUpdatedRows = 0L
     var numCopiedRows = 0L
     val writeCopiedOrUpdatedRow: InternalRow => Unit =
@@ -980,16 +1005,19 @@ case class DataWithProjectionWritingSparkTask(
 
       operation match {
         case UPDATE_OPERATION =>
+          requireProjection(updatedRowProjection, "updated")
           numUpdatedRows += 1L
           updatedRowProjection.project(row)
           writeCopiedOrUpdatedRow(updatedRowProjection)
 
         case COPY_OPERATION =>
+          requireProjection(updatedRowProjection, "copied")
           numCopiedRows += 1L
           updatedRowProjection.project(row)
           writeCopiedOrUpdatedRow(updatedRowProjection)
 
         case INSERT_OPERATION =>
+          requireProjection(rowProjection, "inserted")
           rowProjection.project(row)
           writer.write(rowProjection)
 
@@ -1041,14 +1069,13 @@ object DataWritingSparkTask extends WritingSparkTask[DataWriter[InternalRow]] {
 case class DeltaWritingSparkTask(
     projections: WriteDeltaProjections,
     sparkMetrics: Map[String, SQLMetric])
-  extends WritingSparkTask[DeltaWriter[InternalRow]] {
-
-  private lazy val rowProjection = projections.rowProjection.orNull
-  private lazy val updatedRowProjection = projections.updatedRowProjection.orNull
-  private lazy val rowIdProjection = projections.rowIdProjection
+  extends RowLevelWritingSparkTask[DeltaWriter[InternalRow]] {
 
   override protected def write(
       writer: DeltaWriter[InternalRow], iter: java.util.Iterator[InternalRow]): Unit = {
+    val rowProjection = projections.rowProjection.orNull
+    val updatedRowProjection = projections.updatedRowProjection.orNull
+    val rowIdProjection = projections.rowIdProjection
     var numUpdatedRows = 0L
     var numDeletedRows = 0L
 
@@ -1063,6 +1090,7 @@ case class DeltaWritingSparkTask(
           writer.delete(null, rowIdProjection)
 
         case UPDATE_OPERATION =>
+          requireProjection(updatedRowProjection, "updated")
           numUpdatedRows += 1L
           updatedRowProjection.project(row)
           rowIdProjection.project(row)
@@ -1071,11 +1099,13 @@ case class DeltaWritingSparkTask(
         case REINSERT_OPERATION =>
           // When representUpdateAsDeleteAndInsert is true, each logical update is split
           // into a DELETE and a REINSERT. Count the REINSERT as one updated row.
+          requireProjection(updatedRowProjection, "reinserted")
           numUpdatedRows += 1L
           updatedRowProjection.project(row)
           writer.reinsert(null, updatedRowProjection)
 
         case INSERT_OPERATION =>
+          requireProjection(rowProjection, "inserted")
           rowProjection.project(row)
           writer.insert(rowProjection)
 
@@ -1092,15 +1122,14 @@ case class DeltaWritingSparkTask(
 case class DeltaWithMetadataWritingSparkTask(
     projections: WriteDeltaProjections,
     sparkMetrics: Map[String, SQLMetric])
-  extends WritingSparkTask[DeltaWriter[InternalRow]] {
-
-  private lazy val rowProjection = projections.rowProjection.orNull
-  private lazy val updatedRowProjection = projections.updatedRowProjection.orNull
-  private lazy val rowIdProjection = projections.rowIdProjection
-  private lazy val metadataProjection = projections.metadataProjection.orNull
+  extends RowLevelWritingSparkTask[DeltaWriter[InternalRow]] {
 
   override protected def write(
       writer: DeltaWriter[InternalRow], iter: java.util.Iterator[InternalRow]): Unit = {
+    val rowProjection = projections.rowProjection.orNull
+    val updatedRowProjection = projections.updatedRowProjection.orNull
+    val rowIdProjection = projections.rowIdProjection
+    val metadataProjection = requireMetadataProjection(projections.metadataProjection)
     var numUpdatedRows = 0L
     var numDeletedRows = 0L
 
@@ -1116,6 +1145,7 @@ case class DeltaWithMetadataWritingSparkTask(
           writer.delete(metadataProjection, rowIdProjection)
 
         case UPDATE_OPERATION =>
+          requireProjection(updatedRowProjection, "updated")
           numUpdatedRows += 1L
           updatedRowProjection.project(row)
           rowIdProjection.project(row)
@@ -1125,12 +1155,14 @@ case class DeltaWithMetadataWritingSparkTask(
         case REINSERT_OPERATION =>
           // When representUpdateAsDeleteAndInsert is true, each logical update is split
           // into a DELETE and a REINSERT. Count the REINSERT as one updated row.
+          requireProjection(updatedRowProjection, "reinserted")
           numUpdatedRows += 1L
           updatedRowProjection.project(row)
           metadataProjection.project(row)
           writer.reinsert(metadataProjection, updatedRowProjection)
 
         case INSERT_OPERATION =>
+          requireProjection(rowProjection, "inserted")
           rowProjection.project(row)
           writer.insert(rowProjection)
 

@@ -31,7 +31,6 @@ import org.apache.spark.sql.catalyst.util.{RowLevelWriteProjections, WriteDeltaP
 import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.write.{DeltaWriteBuilder, LogicalWriteInfoImpl, RequiresDistributionAndOrdering, SupportsDynamicOverwrite, SupportsOverwriteV2, SupportsTruncate, Write, WriteBuilder}
-import org.apache.spark.sql.connector.write.RowLevelOperation.Command.UPDATE
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.streaming.sources.{MicroBatchWrite, WriteToMicroBatchDataSource}
 import org.apache.spark.sql.internal.connector.SupportsStreamingUpdateAsAppend
@@ -113,7 +112,7 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
       WriteToDataSourceV2(Some(r), microBatchWrite, newQuery, customMetrics)
 
     case rd @ ReplaceData(r: DataSourceV2Relation, _, query, _, projections, _, _, None) =>
-      validateColumnUpdateLayout(rd)
+      validateDataLayout(rd)
       val (rowSchema, columnUpdateSchema) = dataSchemas(projections)
       val metadataSchema = projections.metadataProjection.map(_.schema)
       val writeOptions = mergeOptions(Map.empty, r.options.asCaseSensitiveMap.asScala.toMap)
@@ -125,7 +124,7 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
       rd.copy(write = Some(write), query = newQuery)
 
     case wd @ WriteDelta(r: DataSourceV2Relation, _, query, _, projections, _, _, None) =>
-      validateColumnUpdateLayout(wd)
+      validateDataLayout(wd)
       val writeOptions = mergeOptions(Map.empty, r.options.asCaseSensitiveMap.asScala.toMap)
       val deltaWriteBuilder = newDeltaWriteBuilder(r.table, writeOptions, projections)
       val deltaWrite = deltaWriteBuilder.build()
@@ -135,28 +134,41 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
   }
 
   /**
-   * Checks that the column update layout of a write matches the current operation: the layout
-   * `RewriteRowLevelCommand.resolveColumnUpdateAttrs` gives for an UPDATE, and full rows for any
-   * other write. A rule that replaces the operation after the rewrite can break this, as can an
-   * operation whose `requiredDataAttributes()` changes between calls, and the connector would
-   * then decode the rows with the wrong layout.
+   * Checks that the data layout of a write matches the original table and the current operation.
+   * A row projection and the write relation must have the names of the data columns of the
+   * original table, in table order. A column update projection must have the layout
+   * `RewriteRowLevelCommand.resolveColumnUpdateAttrs` gives for the operation, and a write without
+   * one must get None from it. A rule that narrows the write or replaces the operation after the
+   * rewrite can break this, as can an operation whose `requiredDataAttributes()` changes between
+   * calls, and the connector would then decode the rows with the wrong layout.
    */
-  private def validateColumnUpdateLayout(rowLevelWrite: RowLevelWrite): Unit = {
-    val layout = rowLevelWrite.projections.columnUpdateProjection.map(_.schema.fieldNames.toSeq)
+  private def validateDataLayout(rowLevelWrite: RowLevelWrite): Unit = {
     val operation = rowLevelWrite.operation
-    val expected = if (operation.command == UPDATE) {
-      RewriteRowLevelCommand.resolveColumnUpdateAttrs(rowLevelWrite.originalTable, operation)
-        .map(_.map(_.name))
-    } else {
-      None
+    def columns(names: Seq[String]): String = names.mkString("[", ", ", "]")
+    def mismatch(details: String): SparkException = SparkException.internalError(
+      s"The write of operation ${operation.getClass.getName} $details.")
+
+    val tableNames = RowLevelWrite.dataColumnNames(rowLevelWrite.originalTable)
+    rowLevelWrite.projections.rowProjection.foreach { rowProjection =>
+      val rowNames = rowProjection.schema.fieldNames.toSeq
+      if (rowNames != tableNames) {
+        throw mismatch(s"delivers rows of ${columns(rowNames)}, but the table has the data " +
+          s"columns ${columns(tableNames)}")
+      }
     }
+    val layout = rowLevelWrite.projections.columnUpdateProjection.map(_.schema.fieldNames.toSeq)
+    val expected = RewriteRowLevelCommand.resolveColumnUpdateAttrs(
+      rowLevelWrite.originalTable, operation).map(_.map(_.name))
     if (layout != expected) {
-      def describe(names: Option[Seq[String]]): String = names
-        .map(columns => s"column updates of ${columns.mkString("[", ", ", "]")}")
-        .getOrElse("full rows")
-      throw SparkException.internalError(
-        s"The write of operation ${operation.getClass.getName} delivers " +
-          s"${describe(layout)}, but the operation expects ${describe(expected)}.")
+      def describe(names: Option[Seq[String]]): String =
+        names.map(n => s"column updates of ${columns(n)}").getOrElse("full rows")
+      throw mismatch(
+        s"delivers ${describe(layout)}, but the operation expects ${describe(expected)}")
+    }
+    val writeNames = RowLevelWrite.dataColumnNames(rowLevelWrite.table)
+    if (writeNames != tableNames) {
+      throw mismatch(s"writes to the data columns ${columns(writeNames)}, but the table has the " +
+        s"data columns ${columns(tableNames)}")
     }
   }
 
