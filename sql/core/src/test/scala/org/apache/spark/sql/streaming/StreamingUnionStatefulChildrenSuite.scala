@@ -23,6 +23,7 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation
 import org.apache.spark.sql.classic.{Dataset, SparkSession}
 import org.apache.spark.sql.execution.streaming.{Offset, Source}
 import org.apache.spark.sql.execution.streaming.checkpointing.OffsetSeqLog
@@ -268,6 +269,29 @@ class StreamingUnionStatefulChildrenSuite extends StreamTest {
         val result = newQuery(dedups, batches)
         assert(result.statefulPerBatch.forall(_ == 3), (name, result.statefulPerBatch))
         assert(visible(result.rows) === batchAnswer(dedups, batches), name)
+    }
+  }
+
+  test("SPARK-63143: limits over union inputs without data are kept") {
+    // a and b are limited, which makes each a stateful operator (SPARK-63143), and equal plans in
+    // a micro-batch in which neither has data; c drives such micro-batches. Both fixes are needed:
+    // without the first, the optimizer removes each limit over its empty relation, and without
+    // the second, RemoveNoopUnion merges the two equal children.
+    val query = (in: Inputs) => in("a-").limit(3).union(in("b-").limit(3)).union(in("c"))
+      .dropDuplicates("k").select($"k", $"t1".cast("long"), $"t2".cast("long"))
+    val batches = Seq(
+      Batch(a = Seq((1, 100L, 100L)), b = Seq((2, 100L, 100L)), c = Seq((3, 100L, 100L))),
+      Batch(c = Seq((4, 110L, 110L))),
+      Batch(c = Seq((5, 120L, 120L))),
+      Batch(a = Seq((6, 130L, 130L)), b = Seq((7, 130L, 130L))),
+      Batch(c = Seq((8, 140L, 140L))))
+    // ConvertToLocalRelation, which the tests exclude by default, can also evaluate a limit over
+    // an empty relation.
+    Seq(ConvertToLocalRelation.ruleName, "").foreach { excludedRules =>
+      val result = newQuery(query, batches, SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> excludedRules)
+      // The two limits and the deduplication in every micro-batch.
+      assert(result.statefulPerBatch.forall(_ == 3), (excludedRules, result.statefulPerBatch))
+      assert(visible(result.rows) === batchAnswer(query, batches), excludedRules)
     }
   }
 
