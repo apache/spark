@@ -22,7 +22,6 @@ import java.util.concurrent.atomic.AtomicLong
 
 import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
-import scala.util.matching.Regex
 
 import org.apache.spark.{ErrorMessageFormat, JobArtifactSet, JobArtifactState, SparkContext, SparkEnv, SparkException, SparkThrowable, SparkThrowableHelper}
 import org.apache.spark.SparkContext.{SPARK_JOB_DESCRIPTION, SPARK_JOB_INTERRUPT_ON_CANCEL}
@@ -340,8 +339,7 @@ object SQLExecution extends Logging {
 
       val truncateLength = sc.conf.get(SQL_EVENT_TRUNCATE_LENGTH)
       val setValuePattern = SetCommand
-        .valueToRedact(queryExecution.logical, sparkSession.sessionState.conf)
-        .map(value => Regex.quote(value).r)
+        .valueRedactionPattern(queryExecution.logical, sparkSession.sessionState.conf)
 
       val desc = Option(sc.getLocalProperty(SPARK_JOB_DESCRIPTION))
         .filter(_ => truncateLength > 0)
