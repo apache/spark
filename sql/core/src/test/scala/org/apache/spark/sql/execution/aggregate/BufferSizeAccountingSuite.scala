@@ -606,7 +606,7 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
     case MapType(keyType, valueType, _) => new ArrayBasedMapData(
       new GenericArrayData(Array(valueOf(keyType, i))),
       new GenericArrayData(Array(valueOf(valueType, i))))
-    case StructType(fields) => new GenericInternalRow(fields.indices.map(j =>
+    case StructLike(fields) => new GenericInternalRow(fields.indices.map(j =>
       valueOf(fields(j).dataType, fields.length * i + j)).toArray)
     case udt: UserDefinedType[_] => valueOf(udt.sqlType, i)
     case _: FileType => valueOf(FileType.asStruct, i)
@@ -748,6 +748,8 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
       "CharType" -> Sized(Seq(CharType(80)), stringFloor),
       "VarcharType" -> Sized(Seq(VarcharType(80)), stringFloor),
       "BinaryType" -> Sized(Seq(BinaryType), stringFloor),
+      // UUID is schema-only until Spark can pass UUID values to aggregates.
+      "UuidType" -> NotAnInput,
       "VariantType" -> Sized(Seq(VariantType), stringFloor),
       "GeometryType" -> Sized(Seq(GeometryType(4326)), stringFloor),
       "GeographyType" -> Sized(Seq(GeographyType(4326)), stringFloor),
@@ -756,6 +758,9 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
       "MapType" -> Sized(Seq(MapType(StringType, VariantType),
         MapType(LongType, CalendarIntervalType)), primitiveFloor),
       "StructType" -> Sized(Seq(StructType(Seq(StructField("s", StringType),
+        StructField("n", TimestampNTZNanosType()), StructField("d", DecimalType(38, 0))))),
+        primitiveFloor),
+      "SqlObjectType" -> Sized(Seq(SqlObjectType(Array(StructField("s", StringType),
         StructField("n", TimestampNTZNanosType()), StructField("d", DecimalType(38, 0))))),
         primitiveFloor),
       // A struct of its fields.
