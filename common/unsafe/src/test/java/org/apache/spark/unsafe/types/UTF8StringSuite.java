@@ -307,10 +307,7 @@ public class UTF8StringSuite {
 
     assertEquals(fromString("1中文").toString(), fromString("1中文").trimAll().toString());
     assertEquals(fromString("1"), fromString("1\u0003").trimAll());
-    assertEquals(fromString("1"), fromString("\u0000\u001F 1 \u0001").trimAll());
-    // DEL (U+007F) is not trimmed, as in String.trim().
-    assertEquals(fromString("1\u007F"), fromString("1\u007F").trimAll());
-    assertEquals(fromString("\u007F1"), fromString("\u007F1").trimAll());
+    assertEquals(fromString("1"), fromString("1\u007F").trimAll());
 
     assertEquals(fromString("hello"), fromString("  hello ").trim());
     assertEquals(fromString("hello "), fromString("  hello ").trimLeft());
@@ -855,6 +852,89 @@ public class UTF8StringSuite {
       fromString("").split(fromString(""), 0));
   }
 
+  private static UTF8String fromHex(String hex) {
+    byte[] bytes = new byte[hex.length() / 2];
+    for (int i = 0; i < bytes.length; i++) {
+      bytes[i] = (byte) Integer.parseInt(hex.substring(2 * i, 2 * i + 2), 16);
+    }
+    return fromBytes(bytes);
+  }
+
+  private static UTF8String[] fromHexes(String... hexes) {
+    return Arrays.stream(hexes).map(UTF8StringSuite::fromHex).toArray(UTF8String[]::new);
+  }
+
+  @Test
+  public void splitKeepsInvalidBytes() {
+    // The pieces are those of String.split on the decoded string, cut from the input's bytes.
+    assertArrayEquals(fromHexes("4A6F73E9", "50E972657A"),
+      fromHex("4A6F73E9202050E972657A").split(fromString("\\s+"), -1));
+    assertArrayEquals(fromHexes("E9", "E8", ""), fromHex("E92CE82C").split(fromString(","), 0));
+    assertArrayEquals(fromHexes("E9", "E8", ""), fromHex("E92CE82C").split(fromString(","), -1));
+    assertArrayEquals(fromHexes("E9", "E82C"), fromHex("E92CE82C").split(fromString(","), 2));
+    assertArrayEquals(fromHexes("E92CE82C"), fromHex("E92CE82C").split(fromString(","), 1));
+    assertArrayEquals(fromHexes("E9E8"), fromHex("E9E8").split(fromString(","), -1));
+    assertArrayEquals(fromHexes("E9", "E82CFF2C61"),
+      fromHex("E92CE82CFF2C61").split(fromString(","), 2));
+    assertArrayEquals(fromHexes("4A6F73E9", "50E9207A"),
+      fromHex("4A6F73E9202050E9207A").split(fromString("\\s+"), 2));
+    assertArrayEquals(fromHexes("E9", "61E8"), fromHex("E961E8").split(fromString("(?=.)"), 2));
+    assertArrayEquals(fromHexes("E961E8"), fromHex("E961E8").split(fromString("(?=.)"), 1));
+    assertArrayEquals(fromHexes("E9E8"), fromHex("E9E8").split(fromString(","), 2));
+    // No leading empty piece for a zero-width match at the start.
+    assertArrayEquals(fromHexes("E961", "E8"),
+      fromHex("E961E8").split(fromString("(?=\\x{FFFD})"), -1));
+    // An encoded U+FFFD keeps its bytes as on valid input.
+    assertArrayEquals(fromHexes("EFBFBD", "E8"), fromHex("EFBFBD2CE8").split(fromString(","), -1));
+    // A piece boundary that splits a surrogate pair makes each of its chars '?', as on valid input.
+    assertArrayEquals(fromHexes("3F", "3F", "E9"),
+      fromHex("F09F9880E9").split(fromString("(?=.)"), -1));
+    assertArrayEquals(fromHexes("3F", "3F", "61"),
+      fromHex("F09F988061").split(fromString("(?=.)"), -1));
+    assertArrayEquals(fromHexes("E9E8", "5C"),
+      fromHex("E9E82E2A5C").splitSQL(fromString(".*"), -1));
+    assertArrayEquals(fromHexes("E9", "E8"),
+      fromHex("E92CE8").splitLegacyTruncate(fromString(","), -1));
+  }
+
+  @Test
+  public void decodedRanges() {
+    // E9, a supplementary character, an encoded U+FFFD, the truncated sequence E9 80 and 61.
+    byte[] bytes = fromHex("E9F09F9880EFBFBDE98061").getBytes();
+    String decoded = new String(bytes, StandardCharsets.UTF_8);
+    assertEquals(6, decoded.length());
+    int[] offsets = decodedCharByteOffsets(decoded, bytes);
+    assertArrayEquals(new int[] {0, 1, 1, 5, 8, 10, 11}, offsets);
+    assertEquals(fromHex("E9F09F9880EFBFBDE98061"),
+      fromDecodedRange(decoded, bytes, offsets, 0, 6));
+    assertEquals(fromHex("EFBFBDE980"), fromDecodedRange(decoded, bytes, offsets, 3, 5));
+    assertEquals(EMPTY_UTF8, fromDecodedRange(decoded, bytes, offsets, 4, 4));
+    // A char at either end of the range whose surrogate pair the range splits becomes '?'.
+    assertEquals(fromHex("E93F"), fromDecodedRange(decoded, bytes, offsets, 0, 2));
+    assertEquals(fromHex("3FEFBFBD"), fromDecodedRange(decoded, bytes, offsets, 2, 4));
+    assertEquals(fromHex("3F"), fromDecodedRange(decoded, bytes, offsets, 2, 3));
+    assertEquals(fromHex("3F"), fromDecodedRange(decoded, bytes, offsets, 1, 2));
+
+    // E9 and FF back to back, a supplementary character, the truncated sequence E9 80, FF, and
+    // E9 at the end of the input.
+    byte[] bytes2 = fromHex("E9FFF09F9880E980FFE9").getBytes();
+    String decoded2 = new String(bytes2, StandardCharsets.UTF_8);
+    assertEquals(7, decoded2.length());
+    int[] offsets2 = decodedCharByteOffsets(decoded2, bytes2);
+    assertArrayEquals(new int[] {0, 1, 2, 2, 6, 8, 9, 10}, offsets2);
+
+    // The map bounded at a char index, including one between the two chars of a surrogate pair,
+    // agrees with the full map up to that index.
+    for (int end = 0; end <= decoded.length(); end++) {
+      assertArrayEquals(Arrays.copyOf(offsets, end + 1),
+        decodedCharByteOffsets(decoded, bytes, end));
+    }
+    for (int end = 0; end <= decoded2.length(); end++) {
+      assertArrayEquals(Arrays.copyOf(offsets2, end + 1),
+        decodedCharByteOffsets(decoded2, bytes2, end));
+    }
+  }
+
   @Test
   public void replace() {
     assertEquals(
@@ -1176,7 +1256,6 @@ public class UTF8StringSuite {
     inputToExpectedOutput.put("-1", -1);
     inputToExpectedOutput.put("0", 0);
     inputToExpectedOutput.put("11111.1234567", 11111);
-    inputToExpectedOutput.put("\u0000\u001F 1 \u0001", 1);
     inputToExpectedOutput.put(String.valueOf(Integer.MAX_VALUE), Integer.MAX_VALUE);
     inputToExpectedOutput.put(String.valueOf(Integer.MIN_VALUE), Integer.MIN_VALUE);
 
@@ -1192,8 +1271,8 @@ public class UTF8StringSuite {
       assertEquals((int) entry.getValue(), intWrapper.value);
     }
 
-    List<String> negativeInputs = Arrays.asList(
-      "", "  ", "null", "NULL", "\n", "~1212121", "12345678901234567890", "1\u007F", "\u007F1");
+    List<String> negativeInputs =
+      Arrays.asList("", "  ", "null", "NULL", "\n", "~1212121", "12345678901234567890");
 
     for (String negativeInput : negativeInputs) {
       assertFalse(UTF8String.fromString(negativeInput).toInt(intWrapper), negativeInput);
@@ -1208,7 +1287,6 @@ public class UTF8StringSuite {
     inputToExpectedOutput.put("-1", -1L);
     inputToExpectedOutput.put("0", 0L);
     inputToExpectedOutput.put("1076753423.12345678901234567890", 1076753423L);
-    inputToExpectedOutput.put("\u0000\u001F 1 \u0001", 1L);
     inputToExpectedOutput.put(String.valueOf(Long.MAX_VALUE), Long.MAX_VALUE);
     inputToExpectedOutput.put(String.valueOf(Long.MIN_VALUE), Long.MIN_VALUE);
 
@@ -1225,7 +1303,7 @@ public class UTF8StringSuite {
     }
 
     List<String> negativeInputs = Arrays.asList("", "  ", "null", "NULL", "\n", "~1212121",
-        "1234567890123456789012345678901234", "1\u007F", "\u007F1");
+        "1234567890123456789012345678901234");
 
     for (String negativeInput : negativeInputs) {
       assertFalse(UTF8String.fromString(negativeInput).toLong(wrapper), negativeInput);

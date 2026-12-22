@@ -45,9 +45,11 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   upstream operator. A `dropDuplicates` whose columns do not include the event time column does not
   count as such a downstream operator. The only exception to the failure is a session that turns off
   all streaming unsupported-operation checks with `spark.sql.streaming.unsupportedOperationCheck`.
-  Earlier versions let such a query run, with only a warning, when the config was set to `false`.
+  Earlier versions let such a query run, with only a warning, when
+  `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` was set to `false`.
   Some of those queries returned correct results, because their downstream operator dropped or
-  re-counted no rows; they fail now too. Setting the config to `false` now fails with an error, also
+  re-counted no rows; they fail now too. Setting
+  `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` to `false` now fails with an error, also
   when it is set in the Spark configuration of an application, as for other removed configs; remove
   the setting. Setting it to `true`, the old default, is accepted and has no effect. Such a query
   also fails when it restarts from an existing checkpoint. The error names the upstream operator and
@@ -153,6 +155,23 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   whether the join qualifies and which columns it stores. An incompatible schema can fail
   with `STATE_STORE_VALUE_SCHEMA_NOT_COMPATIBLE` or
   `STREAM_STREAM_JOIN_STATE_TIMESTAMP_COLUMN_CHANGED`.
+
+- Since Spark 4.5, a `TRY_CAST` of a map whose key cast Spark does not know to keep distinct keys
+  distinct, and whose keys can be compared, is nullable, as the cast returns `NULL` when two keys
+  become equal, for example from `MAP<BIGINT, INT>` to `MAP<DOUBLE, INT>`. So is a `TRY_CAST`
+  that holds such a map cast in an array element, map value or struct field declared `NOT NULL`
+  when every array element, map value and struct field around it up to the result is declared
+  `NOT NULL` too, for example from `STRUCT<m: MAP<BIGINT, INT> NOT NULL>` to
+  `STRUCT<m: MAP<DOUBLE, INT> NOT NULL>`, as the whole result then becomes `NULL` when the map
+  cast fails. A query can fail to restart if its checkpoint records a previously non-nullable
+  result of such a `TRY_CAST` in its state, as can happen with checkpoints created before
+  Spark 4.3. The query can report
+  `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE` for a state key, such as a grouping key, or
+  `STATE_STORE_VALUE_SCHEMA_NOT_COMPATIBLE` for a state value, such as an input column retained
+  by a stream-stream join. `spark.sql.legacy.castMapAllowDuplicateKeys` does not restore the
+  previous nullability. You can use a new checkpoint location to start with fresh state, or set
+  `spark.sql.streaming.stateStore.stateSchemaCheck` to `false` to bypass these schema
+  compatibility errors for the query.
 
 - Since Spark 4.5, the results of `kll_sketch_get_quantile_bigint`, `kll_sketch_get_quantile_float`
   and `kll_sketch_get_quantile_double` are nullable even for non-NULL inputs by default. A query

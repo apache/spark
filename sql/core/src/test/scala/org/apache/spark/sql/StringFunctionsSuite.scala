@@ -221,6 +221,28 @@ class StringFunctionsSuite extends SharedSparkSession {
       Row("300", "100") :: Row("400", "100") :: Row("400-400", "100") :: Nil)
   }
 
+  test("regexp_replace keeps invalid UTF-8 bytes outside the matches") {
+    // Two distinct values whose results differ only in invalid UTF-8 bytes outside the matches.
+    checkAnswer(
+      sql("""
+        |SELECT count(DISTINCT regexp_replace(s, '\\s+', ' '))
+        |FROM VALUES
+        |  (CAST(X'4A6F73E9202050E972657A' AS STRING)),
+        |  (CAST(X'4A6F73E82050E872657A' AS STRING)) AS t(s)
+        |""".stripMargin),
+      Row(2))
+    checkAnswer(
+      sql("SELECT hex(regexp_replace(CAST(X'4A6F73E9' AS STRING), 'x', 'y'))"),
+      Row("4A6F73E9"))
+    // regexp_replace returns the same bytes as replace.
+    checkAnswer(
+      sql("""
+        |SELECT hex(replace(s, '-', ' ')), hex(regexp_replace(s, '[-]', ' '))
+        |FROM VALUES (CAST(X'E92DE8' AS STRING)) AS t(s)
+        |""".stripMargin),
+      Row("E920E8", "E920E8"))
+  }
+
   test("non-matching optional group") {
     val df = Seq(Tuple1("aaaac")).toDF("s")
 
