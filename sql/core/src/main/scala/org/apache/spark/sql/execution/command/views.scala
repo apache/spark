@@ -569,17 +569,22 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
    * with a column list means TYPE EVOLUTION: an EVOLUTION view is read without its column list, so
    * its columns would take the names of the query's output columns instead.
    *
-   * A view has a column list if it has [[CatalogTable.VIEW_HAS_COLUMN_LIST]], or, for views
-   * created before that property existed, if it stores as many query output column names as it has
-   * columns and they differ from its column names. The latter misses a column list that repeats
-   * the query's column names. It does not apply to EVOLUTION views, which may keep stale query
-   * output column names written by older versions. A column list stores one name per column, so
-   * names of a different count are stale and never mean a column list.
+   * A view has a column list only if it is not an EVOLUTION view and stores as many query output
+   * column names as it has columns: EVOLUTION views may keep stale query output column names
+   * written by older versions, and a column list stores one name per column, so names of a
+   * different count are stale and never mean a column list. Such a view has a column list if it
+   * has [[CatalogTable.VIEW_HAS_COLUMN_LIST]], which older versions keep when their ALTER VIEW
+   * ... WITH SCHEMA EVOLUTION drops the column list, or, for views created before that property
+   * existed, if its query output column names differ from its column names. The latter misses a
+   * column list that repeats the query's column names.
    *
    * It also matches a non-EVOLUTION view whose stale query output column names an earlier ALTER
    * VIEW ... WITH SCHEMA copied, when there are as many of them as the view has columns, so ALTER
    * VIEW ... WITH SCHEMA EVOLUTION stores TYPE EVOLUTION and keeps them; CREATE OR REPLACE VIEW or
    * ALTER VIEW ... AS repairs such a view (see the TODO in ViewSyncSchemaToMetaStore).
+   *
+   * With [[SQLConf.VIEW_SCHEMA_EVOLUTION_DROPS_COLUMN_LIST]] set, EVOLUTION is stored on every
+   * view, as in Spark 4.3 and earlier, so a view with a column list is read without it.
    */
   def schemaModeForAlterView(
       newSchemaMode: ViewSchemaMode,
@@ -588,11 +593,16 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
       queryColumnNames: Seq[String],
       viewColumnNames: Seq[String]): ViewSchemaMode = {
     def hasColumnList: Boolean =
-      properties.get(CatalogTable.VIEW_HAS_COLUMN_LIST).contains("true") ||
-        (currentSchemaMode != SchemaEvolution && queryColumnNames.nonEmpty &&
-          queryColumnNames.length == viewColumnNames.length &&
+      currentSchemaMode != SchemaEvolution && queryColumnNames.nonEmpty &&
+        queryColumnNames.length == viewColumnNames.length &&
+        (properties.get(CatalogTable.VIEW_HAS_COLUMN_LIST).contains("true") ||
           queryColumnNames != viewColumnNames)
-    if (newSchemaMode == SchemaEvolution && hasColumnList) SchemaTypeEvolution else newSchemaMode
+    if (newSchemaMode == SchemaEvolution &&
+        !conf.getConf(SQLConf.VIEW_SCHEMA_EVOLUTION_DROPS_COLUMN_LIST) && hasColumnList) {
+      SchemaTypeEvolution
+    } else {
+      newSchemaMode
+    }
   }
 
   /**

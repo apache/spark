@@ -19,6 +19,7 @@ package org.apache.spark.sql.execution.command
 
 import org.apache.spark.sql.{QueryTest, Row}
 import org.apache.spark.sql.catalyst.catalog.CatalogTable.VIEW_HAS_COLUMN_LIST
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.LongType
 
 /**
@@ -78,6 +79,10 @@ trait AlterViewSchemaBindingSuiteBase extends QueryTest with DDLCommandTestUtils
 
   // The stored query column names of the view `name` in `namespace`.
   protected def storedQueryColumnNames(name: String): Seq[String]
+
+  // Stores `mode` as the schema mode of the view `name` in `namespace` and drops its stored query
+  // column names, keeping its other properties.
+  protected def setStoredSchemaModeWithoutQueryColumnNames(name: String, mode: String): Unit
 
   test("EVOLUTION on a view with a reordered column list keeps the column list") {
     withTable("prices") {
@@ -174,13 +179,14 @@ trait AlterViewSchemaBindingSuiteBase extends QueryTest with DDLCommandTestUtils
   test("EVOLUTION on an EVOLUTION view with stale query column names stays EVOLUTION") {
     val viewName = "v_evo_stale_query_column_names"
     val view = s"$catalog.$namespace.$viewName"
-    // Names left over from an older write, with fewer and with more columns than the schema.
-    Seq(Seq("a", "b"), Seq("a", "b", "c", "d")).foreach { staleNames =>
+    // Names left over from an older write, with fewer, more and as many columns as the schema.
+    Seq(Seq("a", "b"), Seq("a", "b", "c", "d"), Seq("c2", "c1", "c3")).foreach { staleNames =>
       withView(view) {
         sql(s"CREATE VIEW $view WITH SCHEMA EVOLUTION AS SELECT 1 AS c1, 2 AS c2, 3 AS c3")
         setStoredQueryColumnNames(viewName, staleNames)
         sql(s"ALTER VIEW $view WITH SCHEMA EVOLUTION")
-        assert(schemaModeOf(view) == "EVOLUTION")
+        assert(schemaModeOf(view) == "EVOLUTION", s"names $staleNames")
+        assert(storedQueryColumnNames(viewName).isEmpty, s"names $staleNames")
         checkAnswer(sql(s"SELECT * FROM $view"), Row(1, 2, 3))
       }
     }
@@ -203,5 +209,35 @@ trait AlterViewSchemaBindingSuiteBase extends QueryTest with DDLCommandTestUtils
         checkAnswer(sql(s"SELECT * FROM $view"), Row(1, 2, 3))
       }
     }
+  }
+
+  test("EVOLUTION ignores the column list property on a view without stored query column names") {
+    val viewName = "v_evo_column_list_property_without_names"
+    val view = s"$catalog.$namespace.$viewName"
+    // An older version's ALTER VIEW ... WITH SCHEMA EVOLUTION drops the names and keeps the
+    // property; a later switch, such as to BINDING, keeps the view without names.
+    Seq("EVOLUTION", "BINDING").foreach { mode =>
+      withView(view) {
+        sql(s"CREATE VIEW $view (id, given) AS " +
+          "SELECT emp_id, first_name FROM VALUES (1, 'Ada') AS emp(emp_id, first_name)")
+        setStoredSchemaModeWithoutQueryColumnNames(viewName, mode)
+        assert(storedViewProperties(viewName).get(VIEW_HAS_COLUMN_LIST).contains("true"))
+        sql(s"ALTER VIEW $view WITH SCHEMA EVOLUTION")
+        assert(schemaModeOf(view) == "EVOLUTION", s"mode $mode")
+        assert(storedQueryColumnNames(viewName).isEmpty, s"mode $mode")
+      }
+    }
+  }
+
+  test("EVOLUTION drops the column list with the legacy config") {
+    val viewName = "v_evo_column_list_legacy"
+    val view = s"$catalog.$namespace.$viewName"
+    sql(s"CREATE VIEW $view (id, given) AS " +
+      "SELECT first_name, emp_id FROM VALUES (1, 'Ada') AS emp(emp_id, first_name)")
+    withSQLConf(SQLConf.VIEW_SCHEMA_EVOLUTION_DROPS_COLUMN_LIST.key -> "true") {
+      sql(s"ALTER VIEW $view WITH SCHEMA EVOLUTION")
+    }
+    assert(schemaModeOf(view) == "EVOLUTION")
+    assert(storedQueryColumnNames(viewName).isEmpty)
   }
 }

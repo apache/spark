@@ -37,6 +37,18 @@ class AlterViewSchemaBindingSuite
       CatalogV2Util.viewInfoBuilderFrom(stored).withQueryColumnNames(names.toArray).build())
   }
 
+  override protected def setStoredSchemaModeWithoutQueryColumnNames(
+      name: String,
+      mode: String): Unit = {
+    val stored = viewCatalog.getStoredView(Array(namespace), name)
+    viewCatalog.replaceView(
+      Identifier.of(Array(namespace), name),
+      CatalogV2Util.viewInfoBuilderFrom(stored)
+        .withSchemaMode(mode)
+        .withQueryColumnNames(Array.empty[String])
+        .build())
+  }
+
   override protected def storedQueryColumnNames(name: String): Seq[String] =
     Option(viewCatalog.getStoredView(Array(namespace), name).queryColumnNames)
       .map(_.toSeq).getOrElse(Seq.empty)
