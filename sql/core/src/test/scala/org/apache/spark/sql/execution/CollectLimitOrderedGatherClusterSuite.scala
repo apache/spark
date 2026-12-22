@@ -17,12 +17,8 @@
 
 package org.apache.spark.sql.execution
 
-import org.apache.spark.{LocalSparkContext, ShuffleDependency, SparkConf, SparkContext, SparkEnv,
-  SparkFunSuite, TaskContext, TestUtils}
-import org.apache.spark.rdd.RDD
-import org.apache.spark.shuffle.{BlockingShuffleManager, ShuffleBlockResolver, ShuffleHandle,
-  ShuffleReader, ShuffleReadMetricsReporter, ShuffleWriteMetricsReporter, ShuffleWriter}
-import org.apache.spark.shuffle.sort.SortShuffleManager
+import org.apache.spark.{LocalSparkContext, SparkConf, SparkContext, SparkEnv, SparkFunSuite,
+  TestUtils}
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.functions.col
@@ -32,24 +28,15 @@ import org.apache.spark.sql.internal.SQLConf
  * Runs the ordered `CollectLimitExec` gather on two executors. In local mode, all map outputs are
  * local and arrive in map index order. Here, when the map outputs are on both executors, the
  * gather also fetches those of the other executor, so some map outputs can arrive before their
- * turn, and the unordered gather would return other rows.
+ * turn, and the unordered gather can return other rows.
  */
 class CollectLimitOrderedGatherClusterSuite
     extends SparkFunSuite with LocalSparkContext with SQLConfHelper {
 
-  import CollectLimitOrderedGatherSuite.executedCollectLimit
+  import CollectLimitOrderedGatherSuite.{executedCollectLimit, gatherRDD, isOrderedGather}
 
   private val numRows = 20000L
   private val numPartitions = 20
-
-  /** Returns the `ShuffledRowRDD` that `rdd` gathers its rows with in partition order. */
-  private def orderedGatherRDD(rdd: RDD[_]): ShuffledRowRDD = {
-    def find(rdd: RDD[_]): Option[ShuffledRowRDD] = rdd match {
-      case shuffled: ShuffledRowRDD if shuffled.isOrderedGather => Some(shuffled)
-      case _ => rdd.dependencies.iterator.flatMap(dependency => find(dependency.rdd)).nextOption()
-    }
-    find(rdd).getOrElse(fail(s"No ordered gather in:\n${rdd.toDebugString}"))
-  }
 
   // With `readHostLocalDisk`, the map outputs of the other executor, which runs on the same host,
   // are read from its disk. Otherwise they are fetched from it.
@@ -90,82 +77,14 @@ class CollectLimitOrderedGatherClusterSuite
             val collectLimit = executedCollectLimit(df)
             assert(collectLimit.childMayBeOrdered)
             // Some map outputs can only arrive before their turn if they are on both executors.
-            val gather = orderedGatherRDD(rdd)
+            val gather = gatherRDD(rdd)
+            assert(isOrderedGather(gather))
             val executorIds = SparkEnv.get.mapOutputTracker
               .getMapSizesByExecutorId(gather.dependency.shuffleId, 0)
               .map(_._1.executorId).toSet
             assert(executorIds.size === 2, s"Map outputs on executors $executorIds")
           }
         }
-      }
-    }
-  }
-}
-
-/**
- * A shuffle manager that serves shuffles with the sort shuffle without being one, as a shuffle
- * plugin might.
- */
-class DelegatingSortShuffleManager(conf: SparkConf) extends BlockingShuffleManager {
-  private val sortShuffleManager = new SortShuffleManager(conf)
-
-  override def registerShuffle[K, V, C](
-      shuffleId: Int,
-      dependency: ShuffleDependency[K, V, C]): ShuffleHandle =
-    sortShuffleManager.registerShuffle(shuffleId, dependency)
-
-  override def getWriter[K, V](
-      handle: ShuffleHandle,
-      mapId: Long,
-      context: TaskContext,
-      metrics: ShuffleWriteMetricsReporter): ShuffleWriter[K, V] =
-    sortShuffleManager.getWriter(handle, mapId, context, metrics)
-
-  override def getReader[K, C](
-      handle: ShuffleHandle,
-      startMapIndex: Int,
-      endMapIndex: Int,
-      startPartition: Int,
-      endPartition: Int,
-      context: TaskContext,
-      metrics: ShuffleReadMetricsReporter): ShuffleReader[K, C] =
-    sortShuffleManager.getReader(handle, startMapIndex, endMapIndex, startPartition, endPartition,
-      context, metrics)
-
-  override def unregisterShuffle(shuffleId: Int): Boolean =
-    sortShuffleManager.unregisterShuffle(shuffleId)
-
-  override def shuffleBlockResolver: ShuffleBlockResolver =
-    sortShuffleManager.shuffleBlockResolver
-
-  override def stop(): Unit = sortShuffleManager.stop()
-}
-
-/** Runs the ordered `CollectLimitExec` gather with a shuffle manager other than the sort one. */
-class CollectLimitOrderedGatherOtherShuffleManagerSuite
-    extends SparkFunSuite with LocalSparkContext with SQLConfHelper {
-
-  test("ordered gather reads the shuffles of a shuffle manager other than the sort one") {
-    sc = new SparkContext(new SparkConf()
-      .setMaster("local[2]")
-      .setAppName("test")
-      .set("spark.shuffle.manager", classOf[DelegatingSortShuffleManager].getName))
-    val spark = new SparkSession(sc)
-    spark.withActive {
-      withSQLConf(
-        SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> "true",
-        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-        SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
-        val df = spark.range(0, 1000, 1, 4).orderBy(col("id")).offset(990)
-        val collectLimit = df.queryExecution.executedPlan match {
-          case collectLimit: CollectLimitExec => collectLimit
-          case other => fail(s"Expected a CollectLimitExec, found:\n$other")
-        }
-        assert(collectLimit.childMayBeOrdered)
-        // The ordered gather only uses the map index range reads of the `ShuffleManager` API.
-        val rdd = collectLimit.execute()
-        assert(rdd.dependencies.head.rdd.asInstanceOf[ShuffledRowRDD].isOrderedGather)
-        assert(rdd.map(_.getLong(0)).collect().toSeq === (990L until 1000L))
       }
     }
   }

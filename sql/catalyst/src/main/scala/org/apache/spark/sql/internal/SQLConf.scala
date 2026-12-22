@@ -10128,22 +10128,27 @@ object SQLConf {
       .internal()
       .doc("When true, the executor-side CollectLimitExec gather returns the child partitions in " +
         "partition index order before applying LIMIT and OFFSET, unless the planner knows that " +
-        "the child's rows come in no particular order. Each map output is read by its own " +
-        "shuffle reader, and the next map outputs are fetched while one is returned, up to " +
-        "spark.reducer.maxSizeInFlight and " +
-        "spark.sql.execution.collectLimit.orderedGather.maxMapOutputsInFlight.")
+        "the child's rows come in no particular order. Each non-empty map output is read by its " +
+        "own shuffle reader, and the next map outputs are fetched while one is returned: up to " +
+        "spark.reducer.maxSizeInFlight bytes ahead of it, and up to " +
+        "spark.sql.execution.collectLimit.orderedGather.maxMapOutputsInFlight map outputs. " +
+        "Only used with the sort shuffle manager. With another shuffle manager, such as a " +
+        "shuffle plugin, the gather returns the partitions in arrival order, as when this is " +
+        "false, and logs a warning once.")
       .version("4.5.0")
-      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(true)
 
   val COLLECT_LIMIT_ORDERED_GATHER_MAX_MAP_OUTPUTS_IN_FLIGHT =
     buildConf("spark.sql.execution.collectLimit.orderedGather.maxMapOutputsInFlight")
       .internal()
-      .doc("The maximum number of map outputs that the ordered CollectLimitExec gather fetches " +
-        "at a time.")
+      .doc("The maximum number of map outputs that the ordered CollectLimitExec gather reads at " +
+        "a time, counting the one being returned. Each is read with at most one request, so " +
+        "spark.reducer.maxReqsInFlight also caps it. spark.reducer.maxBlocksInFlightPerAddress " +
+        "is not applied across them.")
       .version("4.5.0")
-      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .intConf
       .checkValue(_ > 0, "value should be positive")
       .createWithDefault(100)

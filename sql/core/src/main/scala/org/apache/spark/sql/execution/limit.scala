@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution
 
-import org.apache.spark.TaskContext
+import org.apache.spark.{SparkEnv, TaskContext}
 import org.apache.spark.rdd.{ParallelCollectionRDD, RDD}
 import org.apache.spark.serializer.Serializer
 import org.apache.spark.sql.catalyst.InternalRow
@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGe
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
-import org.apache.spark.sql.execution.metric.{SQLShuffleReadMetricsReporter, SQLShuffleWriteMetricsReporter}
+import org.apache.spark.sql.execution.metric.{SQLMetrics, SQLShuffleReadMetricsReporter, SQLShuffleWriteMetricsReporter}
 import org.apache.spark.sql.execution.python.HybridRowQueue
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.collection.Utils
@@ -76,7 +76,29 @@ case class CollectLimitExec(
     SQLShuffleWriteMetricsReporter.createShuffleWriteMetrics(sparkContext)
   private lazy val readMetrics =
     SQLShuffleReadMetricsReporter.createShuffleReadMetrics(sparkContext)
-  override lazy val metrics = readMetrics ++ writeMetrics
+  private lazy val numMapOutputsReadInOrder =
+    SQLMetrics.createMetric(sparkContext, "number of map outputs read in order")
+  override lazy val metrics = readMetrics ++ writeMetrics ++
+    (if (orderedGather) Map("numMapOutputsReadInOrder" -> numMapOutputsReadInOrder) else Map.empty)
+
+  /**
+   * Whether the executor-side gather returns the child partitions in partition index order, so
+   * that LIMIT and OFFSET apply to the same rows as on the driver, which matters when the child is
+   * sorted and not planned as a top-K sort (see `SpecialLimits`). Not when the planner knows that
+   * the child's partitions carry no order, or with a shuffle manager other than the sort shuffle,
+   * whose shuffles the ordered gather cannot read. Decided once, so that the metrics and the
+   * execution agree.
+   */
+  private lazy val orderedGather: Boolean =
+    childMayBeOrdered && conf.getConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED) && {
+      val shuffleManager = SparkEnv.get.blockingShuffleManager
+      val supported = OrderedGatherShuffledRowRDD.supportsOrderedGather(shuffleManager)
+      if (!supported) {
+        OrderedGatherShuffledRowRDD.logArrivalOrderGather(shuffleManager)
+      }
+      supported
+    }
+
   protected override def doExecute(): RDD[InternalRow] = {
     val childRDD = child.execute()
     if (childRDD.getNumPartitions == 0 || limit == 0) {
@@ -96,19 +118,10 @@ case class CollectLimitExec(
           SinglePartition,
           serializer,
           writeMetrics)
-        // Return the child partitions in partition index order, so that LIMIT and OFFSET apply
-        // to the same rows as on the driver. This matters when the child is sorted, at any LIMIT:
-        // only a LIMIT, or a LIMIT with an OFFSET, over a sort or a projection of a sort is
-        // planned as a top-K sort, and only below `topKSortFallbackThreshold`; an OFFSET without a
-        // LIMIT never is. So a sorted OFFSET without a LIMIT, or a sorted child with, for example,
-        // an `explode` or a Python UDF between the sort and the LIMIT, is gathered here. Skipped
-        // when the planner knows that the child's partitions carry no order (`childMayBeOrdered`).
-        // TODO: `GlobalLimitExec` (a LIMIT that is not the root of the plan) still gathers in
-        // arrival order, and relies on the best-effort `InsertSortForLimitAndOffset`. It is not
-        // covered by the ordered gather yet.
-        if (childMayBeOrdered && conf.getConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED)) {
-          new ShuffledRowRDD(dependency, readMetrics, Array(CoalescedPartitionSpec(0, 1)),
-            Some(OrderedGatherOptions(conf, childRDD.getNumPartitions)))
+        if (orderedGather) {
+          new OrderedGatherShuffledRowRDD(dependency, readMetrics,
+            conf.getConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_MAX_MAP_OUTPUTS_IN_FLIGHT),
+            numMapOutputsReadInOrder)
         } else {
           new ShuffledRowRDD(dependency, readMetrics)
         }
@@ -128,8 +141,8 @@ case class CollectLimitExec(
   override def stringArgs: Iterator[Any] = {
     super.stringArgs.zipWithIndex.filter {
       case (0, 2) => false
-      // Does not change which results are correct: when false, any rows are. Hidden to keep the
-      // explain output the same.
+      // `childMayBeOrdered`. It does not change which results are correct (when false, any rows
+      // are), so it is hidden to keep the explain output, and the plans in golden files, the same.
       case (_, 3) => false
       case _ => true
     }.map(_._1)

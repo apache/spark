@@ -18,14 +18,18 @@
 package org.apache.spark.sql.execution
 
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicLong
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 
 import org.scalatest.Assertions
 
-import org.apache.spark.{ShuffleDependency, SparkEnv, TaskContext}
+import org.apache.spark.{ShuffleDependency, TaskContext}
+import org.apache.spark.internal.config
 import org.apache.spark.rdd.RDD
+import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
+import org.apache.spark.shuffle.sort.{BypassMergeSortShuffleHandle, SerializedShuffleHandle}
 import org.apache.spark.sql.{Dataset, QueryTest}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, UnsafeProjection}
@@ -39,7 +43,7 @@ import org.apache.spark.sql.connector.expressions.{Expressions, SortDirection, S
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.execution.arrow.ArrowConverters
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
-import org.apache.spark.sql.execution.metric.{SQLShuffleReadMetricsReporter,
+import org.apache.spark.sql.execution.metric.{SQLMetrics, SQLShuffleReadMetricsReporter,
   SQLShuffleWriteMetricsReporter}
 import org.apache.spark.sql.functions.{array, broadcast, col, explode, rand}
 import org.apache.spark.sql.internal.SQLConf
@@ -57,14 +61,6 @@ import org.apache.spark.sql.types.{DataType, LongType}
 class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
   import CollectLimitOrderedGatherSuite._
 
-  /** Returns the `ShuffledRowRDD` that gathers the child partitions for `CollectLimitExec`. */
-  private def gatherRDD(collectLimitRDD: RDD[InternalRow]): ShuffledRowRDD = {
-    collectLimitRDD.dependencies.map(_.rdd) match {
-      case Seq(shuffled: ShuffledRowRDD) => shuffled
-      case other => fail(s"Expected a ShuffledRowRDD, found: $other")
-    }
-  }
-
   /** Runs `f` with the ordered gather enabled, and with `confs`. */
   private def withOrderedGather(confs: (String, String)*)(f: => Unit): Unit = {
     val orderedGatherConf = SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> "true"
@@ -72,57 +68,62 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
   }
 
   /**
-   * Runs `f` with `confs` set in the conf of the `SparkEnv`, which the shuffle writers read when
-   * they are created.
-   */
-  private def withSparkEnvConf(confs: (String, String)*)(f: => Unit): Unit = {
-    val conf = SparkEnv.get.conf
-    val originals = confs.map { case (key, _) => key -> conf.getOption(key) }
-    confs.foreach { case (key, value) => conf.set(key, value) }
-    try f finally {
-      originals.foreach {
-        case (key, Some(value)) => conf.set(key, value)
-        case (key, None) => conf.remove(key)
-      }
-    }
-  }
-
-  /** Returns the `CollectLimitExec` that `df` is planned with. Requires AQE to be disabled. */
-  private def plannedCollectLimit(df: Dataset[_]): CollectLimitExec = {
-    df.queryExecution.executedPlan match {
-      case collectLimit: CollectLimitExec => collectLimit
-      case other => fail(s"Expected a CollectLimitExec, found:\n$other")
-    }
-  }
-
-  /**
    * Checks that `CollectLimitExec` reads `child`, the plan of `query`, with the ordered gather and
-   * returns the ids of `expected` that `limit` and `offset` select.
+   * returns the ids of `expected` that `limit` and `offset` select. Returns the gather.
    */
   private def checkOrderedGather(
-      query: String, child: SparkPlan, limit: Int, offset: Int, expected: Seq[Long]): Unit = {
+      query: String,
+      child: SparkPlan,
+      limit: Int,
+      offset: Int,
+      expected: Seq[Long]): ShuffledRowRDD = {
     val rdd = CollectLimitExec(limit, child, offset).execute()
-    assert(gatherRDD(rdd).isOrderedGather)
+    val gather = gatherRDD(rdd)
+    assert(isOrderedGather(gather))
     val expectedIds = if (limit < 0) expected.drop(offset) else expected.slice(offset, limit)
     assert(rdd.map(_.getLong(0)).collect().toSeq === expectedIds,
       s"query: $query, limit: $limit, offset: $offset")
+    gather
+  }
+
+  /** Returns the result of `f` and the bytes that the tasks it runs spill to disk. */
+  private def withDiskBytesSpilled[T](f: => T): (T, Long) = {
+    val sc = spark.sparkContext
+    val spilled = new AtomicLong
+    val listener = new SparkListener {
+      override def onTaskEnd(taskEnd: SparkListenerTaskEnd): Unit = {
+        Option(taskEnd.taskMetrics).foreach(metrics => spilled.addAndGet(metrics.diskBytesSpilled))
+      }
+    }
+    sc.listenerBus.waitUntilEmpty()
+    sc.addSparkListener(listener)
+    try {
+      val result = f
+      sc.listenerBus.waitUntilEmpty()
+      (result, spilled.get)
+    } finally {
+      sc.removeSparkListener(listener)
+    }
   }
 
   for (aqe <- Seq(false, true); bypassMergeThreshold <- Seq(0, 200)) {
     test("SPARK-61296: ordered gather returns the child partitions in partition order " +
       s"(AQE = $aqe, bypassMergeThreshold = $bypassMergeThreshold)") {
       val ids = (0L until 80L).filter(_ % 7 != 0)
+      val unsortedQuery = "SELECT id FROM range(0, 80, 1, 8) WHERE id % 7 != 0"
       val queries = Seq(
-        "SELECT id FROM range(0, 80, 1, 8) WHERE id % 7 != 0 ORDER BY id DESC" -> ids.reverse,
+        s"$unsortedQuery ORDER BY id DESC" -> ids.reverse,
         // Without ORDER BY, the partition order is the order of `range`.
-        "SELECT id FROM range(0, 80, 1, 8) WHERE id % 7 != 0" -> ids)
+        unsortedQuery -> ids)
       val limitsAndOffsets = Seq((11, 0), (31, 19), (100, 60), (-1, 19), (-1, 100))
       // With a bypassMergeThreshold of 0, the serialized shuffle writer (UnsafeShuffleWriter)
       // writes the map outputs and spills every 7 rows, to check that it keeps the order within
       // map outputs. With 200, the bypass writer, which never spills, writes them instead.
-      withSparkEnvConf(
-        "spark.shuffle.sort.bypassMergeThreshold" -> bypassMergeThreshold.toString,
-        "spark.shuffle.spill.numElementsForceSpillThreshold" -> "7") {
+      // `SortShuffleManager.registerShuffle` picks the writer, and the writer reads the spill
+      // threshold, from the conf of the `SparkEnv`.
+      withSparkEnvConfs(
+        config.SHUFFLE_SORT_BYPASS_MERGE_THRESHOLD.key -> bypassMergeThreshold.toString,
+        config.SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD.key -> "7") {
         withOrderedGather(
           SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
           SQLConf.SHUFFLE_PARTITIONS.key -> "8",
@@ -131,47 +132,60 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
             (query, expected) <- queries
             child = spark.sql(query).queryExecution.executedPlan
             (limit, offset) <- limitsAndOffsets
-          } checkOrderedGather(query, child, limit, offset, expected)
+          } {
+            val handle = checkOrderedGather(query, child, limit, offset, expected)
+              .dependency.shuffleHandle
+            if (bypassMergeThreshold == 0) {
+              assert(handle.isInstanceOf[SerializedShuffleHandle[_, _]], handle)
+            } else {
+              assert(handle.isInstanceOf[BypassMergeSortShuffleHandle[_, _]], handle)
+            }
+          }
+          if (bypassMergeThreshold == 0) {
+            // The gather is the only shuffle of the unsorted query, so its writer spilled.
+            val child = spark.sql(unsortedQuery).queryExecution.executedPlan
+            val (_, spilled) = withDiskBytesSpilled {
+              checkOrderedGather(unsortedQuery, child, -1, 19, ids)
+            }
+            assert(spilled > 0)
+          }
         }
       }
     }
   }
 
-  test("ordered gather applies at any LIMIT when the child may be ordered") {
+  test("SPARK-61296: ordered gather is used only when enabled and the child may be ordered") {
     val child = spark.range(0, 80, 1, 8).queryExecution.executedPlan
-    // (enabled, childMayBeOrdered, limit). The top-K threshold does not matter.
-    for {
-      enabled <- Seq(true, false)
-      childMayBeOrdered <- Seq(true, false)
-      limit <- Seq(20, 60, -1)
-    } {
-      withSQLConf(
-        SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> enabled.toString,
-        SQLConf.TOP_K_SORT_FALLBACK_THRESHOLD.key -> "50") {
-        val collectLimit = CollectLimitExec(limit, child, offset = 10, childMayBeOrdered)
-        val gather = gatherRDD(collectLimit.execute())
+    for (enabled <- Seq(true, false); childMayBeOrdered <- Seq(true, false)) {
+      withSQLConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> enabled.toString) {
+        val collectLimit = CollectLimitExec(20, child, offset = 10, childMayBeOrdered)
         val ordered = enabled && childMayBeOrdered
-        val clue = s"enabled: $enabled, childMayBeOrdered: $childMayBeOrdered, limit: $limit"
-        assert(gather.isOrderedGather === ordered, clue)
+        val clue = s"enabled: $enabled, childMayBeOrdered: $childMayBeOrdered"
+        assert(isOrderedGather(gatherRDD(collectLimit.execute())) === ordered, clue)
+        // The plan only shows the ordered gather metric when the ordered gather runs.
+        assert(collectLimit.metrics.contains("numMapOutputsReadInOrder") === ordered, clue)
       }
     }
   }
 
-  test("childMayBeOrdered is not shown in the explain output") {
+  test("SPARK-61296: childMayBeOrdered is not shown in the explain output") {
     val child = spark.range(0, 80, 1, 8).queryExecution.executedPlan
     assert(CollectLimitExec(20, child, 5, childMayBeOrdered = false).simpleString(100) ===
       CollectLimitExec(20, child, 5, childMayBeOrdered = true).simpleString(100))
   }
 
   for (aqe <- Seq(false, true)) {
-    test("CollectLimitExec knows when the rows of its child come in no particular order " +
-      s"(AQE = $aqe)") {
-      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+    test("SPARK-61296: CollectLimitExec knows when the rows of its child come in no particular " +
+      s"order (AQE = $aqe)") {
+      // The planner only looks for an order with the ordered gather enabled.
+      withOrderedGather(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
         withTempPath { path =>
+          import testImplicits._
           spark.range(0, 80, 1, 8).write.parquet(path.getCanonicalPath)
           val table = spark.read.parquet(path.getCanonicalPath)
           val sorted = table.orderBy(col("id").desc)
           val cached = sorted.select((col("id") + 1).as("id")).cache()
+          val cachedTable = table.select((col("id") * 2).as("id")).cache()
           try {
             for ((name, df, mayBeOrdered) <- Seq(
                 ("filtered table", table.filter(col("id") % 7 =!= 0).offset(5), false),
@@ -185,6 +199,11 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
                   false),
                 ("union of tables", table.union(table).offset(5), false),
                 ("join of tables", table.join(table.select(col("id")), "id").offset(5), false),
+                // Nodes that work within each partition.
+                ("table sorted within partitions", table.sortWithinPartitions("id").offset(5),
+                  false),
+                ("typed map over a table", table.as[Long].map(_ + 1).toDF().offset(5), false),
+                ("cached table", cachedTable.offset(5), false),
                 ("sorted table", sorted.offset(5), true),
                 ("sorted table with explode",
                   sorted.select(explode(array(col("id"), col("id")))).limit(20), true),
@@ -198,6 +217,9 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
                   true),
                 ("range partitioned table", table.repartitionByRange(8, col("id")).offset(5),
                   true),
+                ("range partitioned table sorted within partitions",
+                  table.repartitionByRange(8, col("id")).sortWithinPartitions("id").offset(5),
+                  true),
                 ("cached sorted table", cached.offset(5), true),
                 ("range", spark.range(0, 80, 1, 8).offset(5), true))) {
               // With AQE, the final plan is planned again with the completed query stages.
@@ -206,13 +228,15 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
             }
           } finally {
             cached.unpersist()
+            cachedTable.unpersist()
           }
         }
       }
     }
   }
 
-  test("CollectLimitExec assumes an ordered child when the ordered gather is disabled") {
+  test("SPARK-61296: CollectLimitExec assumes an ordered child when the ordered gather is " +
+    "disabled") {
     withTempPath { path =>
       spark.range(0, 80, 1, 8).write.parquet(path.getCanonicalPath)
       for (enabled <- Seq(true, false)) {
@@ -228,8 +252,9 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
   }
 
   for (aqe <- Seq(false, true)) {
-    test(s"CollectLimitExec keeps the order that a DSv2 scan reports (AQE = $aqe)") {
-      withSQLConf(
+    test(s"SPARK-61296: CollectLimitExec keeps the order that a DSv2 scan reports (AQE = $aqe)") {
+      // The planner only looks for an order with the ordered gather enabled.
+      withOrderedGather(
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
         "spark.sql.catalog.testcat" -> classOf[InMemoryTableCatalog].getName) {
         val catalog = spark.sessionState.catalogManager.catalog("testcat")
@@ -272,10 +297,10 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
             ids.flatMap(id => Seq(id, id)).slice(5, 15),
           sorted.filter(rand() * col("id") >= 0).offset(5).limit(10) -> ids.slice(5, 15),
           sorted.offset(70) -> ids.drop(70))) {
-        val collectLimit = plannedCollectLimit(df)
+        val collectLimit = executedCollectLimit(df)
         assert(collectLimit.childMayBeOrdered)
         val rdd = collectLimit.execute()
-        assert(gatherRDD(rdd).isOrderedGather)
+        assert(isOrderedGather(gatherRDD(rdd)))
         assert(rdd.map(_.getLong(0)).collect().toSeq === expected)
       }
     }
@@ -292,32 +317,29 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
       SQLShuffleWriteMetricsReporter.createShuffleWriteMetrics(sc))
   }
 
-  /** Returns an ordered gather of `dependency`. */
-  private def orderedGatherRDD(dependency: ShuffleDependency[Int, InternalRow, InternalRow]) = {
+  /** Returns a new ordered gather of `dependency`. */
+  private def newOrderedGatherRDD(dependency: ShuffleDependency[Int, InternalRow, InternalRow]) = {
     val sc = spark.sparkContext
-    new ShuffledRowRDD(dependency, SQLShuffleReadMetricsReporter.createShuffleReadMetrics(sc),
-      Array(CoalescedPartitionSpec(0, 1)), Some(OrderedGatherOptions(spark.sessionState.conf, 4)))
+    new OrderedGatherShuffledRowRDD(dependency,
+      SQLShuffleReadMetricsReporter.createShuffleReadMetrics(sc), 100,
+      SQLMetrics.createMetric(sc, "number of map outputs read in order"))
   }
 
-  test("ordered gather disallows shuffle merging") {
+  test("SPARK-61296: ordered gather disallows shuffle merging") {
     val dependency = shuffleDependency(SinglePartition)
     // Local mode never allows push-based shuffle merging, so allow it to check that the ordered
     // gather disallows it. The ordered gather never reads merged map outputs.
     dependency.setShuffleMergeAllowed(true)
-    assert(orderedGatherRDD(dependency).isOrderedGather)
+    newOrderedGatherRDD(dependency)
     assert(!dependency.shuffleMergeAllowed)
   }
 
-  test("ordered gather requires a single-partition shuffle") {
+  test("SPARK-61296: ordered gather requires a single-partition shuffle") {
     val e = intercept[IllegalArgumentException] {
-      orderedGatherRDD(shuffleDependency(RoundRobinPartitioning(2)))
+      newOrderedGatherRDD(shuffleDependency(RoundRobinPartitioning(2)))
     }
     assert(e.getMessage.contains("The ordered gather requires a single-partition shuffle"))
   }
-
-  /** Collects the long values of `df` through `toLocalIterator`. */
-  private def localIteratorCollect(df: DataFrame): Seq[Long] =
-    df.toLocalIterator().asScala.map(_.getLong(0)).toList
 
   /** Collects the long values of `df` through the Arrow batches of `toArrowBatchRdd`. */
   private def arrowCollect(df: DataFrame): Seq[Long] = {
@@ -343,44 +365,10 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
         val query = "SELECT id FROM range(0, 80, 1, 8) ORDER BY id DESC OFFSET 19"
         val expected = (0L until 80L).reverse.drop(19)
         assert(localIteratorCollect(spark.sql(query)) === expected)
-        assert(arrowCollect(spark.sql(query)) === expected)
+        val df = spark.sql(query)
+        assert(arrowCollect(df) === expected)
+        assert(executedCollectLimit(df).metrics.contains("numMapOutputsReadInOrder") === enabled)
       }
-    }
-  }
-
-  /** Returns the result of `f` and the number of shuffle block fetchers it creates. */
-  private def countShuffleBlockFetchers[T](f: => T): (T, Int) = {
-    val appender = new LogAppender("shuffle block fetchers")
-    val fetcherLogger = "org.apache.spark.storage.ShuffleBlockFetcherIterator"
-    var result: Option[T] = None
-    withLogAppender(appender, loggerNames = Seq(fetcherLogger)) {
-      result = Some(f)
-    }
-    // Every fetcher logs once which blocks it gets.
-    val numFetchers = appender.loggingEvents.count(
-      _.getMessage.getFormattedMessage.contains("blocks including"))
-    assert(numFetchers > 0, s"No fetcher logs from $fetcherLogger. Was the class renamed or moved?")
-    (result.get, numFetchers)
-  }
-
-  test("ordered gather reads each map output with its own shuffle reader") {
-    // Without a shuffle below the OFFSET, the gather is the only shuffle read. The ordered gather
-    // reads each of the 8 map outputs with its own fetcher, and the unordered gather reads them
-    // all with one.
-    for ((enabled, expectedFetchers) <- Seq((true, 8), (false, 1))) {
-      withSQLConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> enabled.toString) {
-        val df = spark.sql("SELECT id FROM range(0, 80, 1, 8) OFFSET 19")
-        val (values, fetchers) = countShuffleBlockFetchers(localIteratorCollect(df))
-        assert(values === (0L until 80L).drop(19))
-        assert(fetchers === expectedFetchers, s"ordered gather enabled: $enabled")
-      }
-    }
-  }
-
-  test("OrderedGatherOptions takes the map outputs in flight from the session conf") {
-    withSQLConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_MAX_MAP_OUTPUTS_IN_FLIGHT.key -> "7") {
-      assert(OrderedGatherOptions(spark.sessionState.conf, numMaps = 20) ===
-        OrderedGatherOptions(numMaps = 20, maxMapOutputsInFlight = 7))
     }
   }
 
@@ -418,18 +406,22 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("OrderedGatherIterator returns the map outputs in map index order") {
-    val numRows = Seq(3, 0, 2, 1)
+  test("SPARK-61296: OrderedGatherIterator returns the map outputs in map index order, " +
+    "without reading the empty ones") {
+    val numRows = Seq(3, 0, 2, 1, 0)
     // All map outputs fit in flight, so their readers are all opened before the first row.
-    val (values, opened) = orderedGather(numRows, Seq(30L, 0L, 20L, 10L),
+    val (values, opened) = orderedGather(numRows, Seq(30L, 0L, 20L, 10L, 0L),
       maxBytesInFlight = 1000, maxMapOutputsInFlight = 100)
     assert(values === mapOutputValues(numRows))
-    assert(opened === Seq((0, 0), (1, 0), (2, 0), (3, 0)))
+    assert(opened === Seq((0, 0), (2, 0), (3, 0)))
     assert(orderedGather(Nil, Nil, maxBytesInFlight = 1000, maxMapOutputsInFlight = 100) ===
       ((Nil, Nil)))
+    assert(orderedGather(Seq(0, 0), Seq(0L, 0L), maxBytesInFlight = 1000,
+      maxMapOutputsInFlight = 100) === ((Nil, Nil)))
   }
 
-  test("OrderedGatherIterator opens at most maxMapOutputsInFlight readers at a time") {
+  test("SPARK-61296: OrderedGatherIterator opens at most maxMapOutputsInFlight readers at a " +
+    "time") {
     val numRows = Seq.fill(5)(2)
     val (values, opened) = orderedGather(numRows, Seq.fill(5)(1L),
       maxBytesInFlight = 1000, maxMapOutputsInFlight = 2)
@@ -438,18 +430,29 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
     assert(opened === Seq((0, 0), (1, 0), (2, 2), (3, 4), (4, 6)))
   }
 
-  test("OrderedGatherIterator opens readers up to maxBytesInFlight, counting the map output " +
-    "being returned") {
-    val numRows = Seq.fill(4)(1)
-    val (values, opened) = orderedGather(numRows, Seq(10L, 10L, 10L, 30L),
-      maxBytesInFlight = 25, maxMapOutputsInFlight = 100)
+  test("SPARK-61296: OrderedGatherIterator opens readers up to maxBytesInFlight ahead of the " +
+    "map output being returned") {
+    val numRows = Seq.fill(5)(1)
+    val (values, opened) = orderedGather(numRows, Seq(30L, 30L, 10L, 10L, 30L),
+      maxBytesInFlight = 48, maxMapOutputsInFlight = 100)
     assert(values === mapOutputValues(numRows))
-    // Map output 3 is larger than maxBytesInFlight, so it is read on its own, once the others have
-    // been returned.
-    assert(opened === Seq((0, 0), (1, 0), (2, 1), (3, 3)))
+    // Map output 0 is being returned, so only maps 1 and 2 count: 40 bytes. Each time a map output
+    // has been returned, the next one no longer counts, which makes room for one more.
+    assert(opened === Seq((0, 0), (1, 0), (2, 0), (3, 1), (4, 2)))
   }
 
-  test("OrderedGatherIterator opens no readers once its rows are no longer asked for") {
+  test("SPARK-61296: OrderedGatherIterator opens one reader ahead even if it alone is larger " +
+    "than maxBytesInFlight") {
+    val numRows = Seq.fill(3)(1)
+    val (values, opened) = orderedGather(numRows, Seq(100L, 100L, 100L),
+      maxBytesInFlight = 48, maxMapOutputsInFlight = 100)
+    assert(values === mapOutputValues(numRows))
+    // Each map output is fetched while the one before it is returned.
+    assert(opened === Seq((0, 0), (1, 0), (2, 1)))
+  }
+
+  test("SPARK-61296: OrderedGatherIterator opens no readers once its rows are no longer asked " +
+    "for") {
     val numRows = Seq.fill(10)(5)
     val (values, opened) = orderedGather(numRows, Seq.fill(10)(1L),
       maxBytesInFlight = 1000, maxMapOutputsInFlight = 3, take = 7)
@@ -459,11 +462,12 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
   }
 }
 
-private object CollectLimitOrderedGatherSuite {
+private[execution] object CollectLimitOrderedGatherSuite {
 
   /**
-   * Returns the `CollectLimitExec` that `df` was executed with. With AQE, this is the one of the
-   * final plan, which is planned again with the completed query stages.
+   * Returns the `CollectLimitExec` that `df` was executed with, or is planned with if it has not
+   * run yet. With AQE, this is the one of the final plan, which is planned again with the
+   * completed query stages.
    */
   def executedCollectLimit(df: Dataset[_]): CollectLimitExec = {
     val executedPlan = df.queryExecution.executedPlan match {
@@ -479,6 +483,27 @@ private object CollectLimitOrderedGatherSuite {
       case other => Assertions.fail(s"Expected a CollectLimitExec, found:\n$other")
     }
   }
+
+  /** Returns the `ShuffledRowRDD` that `rdd`, the RDD of a `CollectLimitExec`, gathers with. */
+  def gatherRDD(rdd: RDD[_]): ShuffledRowRDD = {
+    def find(rdd: RDD[_]): Option[ShuffledRowRDD] = rdd match {
+      case shuffled: ShuffledRowRDD => Some(shuffled)
+      case _ => rdd.dependencies.iterator.flatMap(dependency => find(dependency.rdd)).nextOption()
+    }
+    find(rdd).getOrElse(Assertions.fail(s"No gather in:\n${rdd.toDebugString}"))
+  }
+
+  /** Whether `gather` returns the map outputs in map index order. */
+  def isOrderedGather(gather: ShuffledRowRDD): Boolean =
+    gather.isInstanceOf[OrderedGatherShuffledRowRDD]
+
+  /** Collects the long values of `df` through `CollectLimitExec.doExecute`. */
+  def collectViaExecute(df: DataFrame): Seq[Long] =
+    df.queryExecution.executedPlan.execute().map(_.getLong(0)).collect().toSeq
+
+  /** Collects the long values of `df` through `toLocalIterator`. */
+  def localIteratorCollect(df: DataFrame): Seq[Long] =
+    df.toLocalIterator().asScala.map(_.getLong(0)).toList
 
   /** The value of row `i` of a synthetic map output. */
   def mapOutputValue(mapIndex: Int, i: Int): Long = mapIndex * 100L + i

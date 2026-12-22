@@ -26,14 +26,16 @@ import org.apache.spark.sql.execution.python.{EvalPythonExec, EvalPythonUDTFExec
 import org.apache.spark.sql.internal.SQLConf
 
 /**
- * When LIMIT/OFFSET is the root node, Spark plans it as CollectLimitExec which preserves the data
- * ordering. However, when OFFSET/LIMIT is not the root node, Spark uses GlobalLimitExec which
- * shuffles all the data into one partition and then gets a slice of it. Unfortunately, the shuffle
- * reader fetches shuffle blocks in a random order and can not preserve the data ordering, which
- * violates the requirement of LIMIT/OFFSET.
+ * When LIMIT/OFFSET is the root node, Spark plans it as CollectLimitExec, which preserves the data
+ * ordering when collected on the driver, and on the executors with its ordered gather
+ * (`spark.sql.execution.collectLimit.orderedGather.enabled`). However, when OFFSET/LIMIT is not
+ * the root node, Spark uses GlobalLimitExec which shuffles all the data into one partition and
+ * then gets a slice of it. Unfortunately, the shuffle reader fetches shuffle blocks in a random
+ * order and can not preserve the data ordering, which violates the requirement of LIMIT/OFFSET.
  *
  * This rule inserts an extra local sort before LIMIT/OFFSET to preserve the data ordering.
- * TODO: add a order preserving mode in the shuffle reader.
+ * TODO: read the shuffle of GlobalLimitExec in map index order, as the ordered gather of
+ * CollectLimitExec does (SPARK-61296), instead of relying on this best-effort sort.
  */
 object InsertSortForLimitAndOffset extends Rule[SparkPlan] {
   override def apply(plan: SparkPlan): SparkPlan = {

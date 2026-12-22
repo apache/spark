@@ -137,25 +137,33 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
      * Returns false if the partitions of `plan` are known to carry no order across them, so that a
      * LIMIT or OFFSET over it may return any of its rows. `CollectLimitExec` keeps such an order by
      * gathering the partitions in partition index order. A node can create it by sorting, by range
-     * partitioning, or by producing its rows in a natural order, such as `Range`, local or cached
-     * data, or a source that reports an ordering. The nodes listed below cannot: they keep the
-     * order of their children, or produce a single partition or partitions clustered by hash, like
-     * `Window` and `Aggregate`, even when they sort within partitions. Any other node may, so this
-     * returns true for it, which is always correct but may keep an order that does not matter.
+     * partitioning, or by producing its rows in a natural order, such as `Range`, local data, or a
+     * source that reports an ordering. Cached data keeps the order of the plan it caches. The
+     * nodes listed below cannot: they keep the order of their children, work within each
+     * partition, or produce a single partition or partitions clustered by hash, like `Window` and
+     * `Aggregate`, even when they sort within partitions. Any other node may, so this returns true
+     * for it, which is always correct but may keep an order that does not matter.
      */
     private def mayBeOrdered(plan: LogicalPlan): Boolean = plan match {
       // With AQE, the plan is planned again with the completed query stages in it.
       case stage: LogicalQueryStage => mayBeOrdered(stage.logicalPlan)
       // Range partitioning orders the partitions. This must come before the cases below.
       case r: RepartitionByExpression if r.partitioning.isInstanceOf[RangePartitioning] => true
+      case r: RebalancePartitions if r.partitioning.isInstanceOf[RangePartitioning] => true
       case s: DataSourceV2ScanRelation => s.ordering.exists(_.nonEmpty)
+      // A sort within partitions keeps the order of the partitions of its child.
+      case s: logical.Sort if !s.global => mayBeOrdered(s.child)
+      // The plan whose rows are cached, or true if it is not known.
+      case m: InMemoryRelation => Option(m.cacheBuilder.logicalPlan).forall(mayBeOrdered)
       // Scans that read their partitions in no particular order.
       case _: LogicalRelation | _: DataSourceV2Relation | _: HiveTableRelation |
            _: OneRowRelation => false
       case _: Project | _: Filter | _: Aggregate | _: Join | _: Union | _: Generate | _: Expand |
            _: logical.Window | _: Sample | _: SubqueryAlias | _: LocalLimit | _: GlobalLimit |
-           _: logical.Offset | _: Repartition | _: RepartitionByExpression | _: BatchEvalPython |
-           _: ArrowEvalPython =>
+           _: logical.Offset | _: Repartition | _: RepartitionByExpression |
+           _: RebalancePartitions | _: CollectMetrics | _: BatchEvalPython | _: ArrowEvalPython |
+           _: MapInPandas | _: MapInArrow | _: DeserializeToObject | _: SerializeFromObject |
+           _: MapElements | _: TypedFilter | _: MapPartitions | _: AppendColumns =>
         plan.children.exists(mayBeOrdered)
       case _ => true
     }

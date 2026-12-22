@@ -19,28 +19,8 @@ package org.apache.spark.sql.execution
 
 import scala.collection.mutable
 
-import org.apache.spark.errors.SparkCoreErrors
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.internal.SQLConf
-
-/**
- * Options of an [[OrderedGatherIterator]].
- *
- * @param numMaps the number of map outputs of the shuffle.
- * @param maxMapOutputsInFlight the maximum number of map outputs read at a time.
- */
-private[execution] case class OrderedGatherOptions(numMaps: Int, maxMapOutputsInFlight: Int) {
-  require(numMaps >= 0, s"numMaps must not be negative: $numMaps")
-  require(maxMapOutputsInFlight > 0,
-    s"maxMapOutputsInFlight must be positive: $maxMapOutputsInFlight")
-}
-
-private[execution] object OrderedGatherOptions {
-
-  /** Creates the options from `conf`. Called on the driver. */
-  def apply(conf: SQLConf, numMaps: Int): OrderedGatherOptions = OrderedGatherOptions(
-    numMaps, conf.getConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_MAX_MAP_OUTPUTS_IN_FLIGHT))
-}
+import org.apache.spark.sql.errors.QueryExecutionErrors
 
 /**
  * Returns the map outputs of a single-partition shuffle in map index order, the same way driver
@@ -48,15 +28,22 @@ private[execution] object OrderedGatherOptions {
  *
  * Each map output is read by its own shuffle reader, which starts fetching it when it is opened.
  * So that map outputs are fetched in parallel, the readers of the next map outputs are opened
- * before their turn, up to `maxMapOutputsInFlight` map outputs and `maxBytesInFlight` bytes,
- * counting the map output being returned. A map output that arrives before its turn waits in its
- * reader. Readers are only opened as rows are asked for, so a LIMIT that stops asking for rows
- * reads at most the map outputs in flight beyond it.
+ * before their turn, up to `maxMapOutputsInFlight` map outputs, counting the one being returned,
+ * and `maxBytesInFlight` bytes, not counting it: the map output being returned is already
+ * fetched, as with `ShuffleBlockFetcherIterator`. At least one map output is opened ahead even if
+ * it alone is larger than `maxBytesInFlight`, so that large map outputs are still fetched while
+ * the one before them is returned. A map output that arrives before its turn waits in its reader.
+ * Readers are only opened as rows are asked for, so a LIMIT that stops asking for rows reads at
+ * most the map outputs in flight beyond it.
+ *
+ * Map outputs of size 0 are not read. With the sort shuffle, the only shuffle it is used with
+ * (see `CollectLimitExec`), a map output of size 0 has no block, so its reader would return no
+ * rows.
  *
  * @param mapSizes the size in bytes of each map output, by map index.
- * @param maxBytesInFlight the size of the map outputs read at a time. A larger map output is still
- *                         read, on its own.
- * @param maxMapOutputsInFlight the maximum number of map outputs read at a time.
+ * @param maxBytesInFlight the size of the map outputs opened ahead of the one being returned.
+ * @param maxMapOutputsInFlight the maximum number of map outputs read at a time, counting the one
+ *                              being returned.
  * @param readMapOutput opens the reader of the map output with the given map index.
  */
 private[execution] class OrderedGatherIterator(
@@ -64,22 +51,36 @@ private[execution] class OrderedGatherIterator(
     maxBytesInFlight: Long,
     maxMapOutputsInFlight: Int,
     readMapOutput: Int => Iterator[InternalRow]) extends Iterator[InternalRow] {
+  require(maxMapOutputsInFlight > 0,
+    s"maxMapOutputsInFlight must be positive: $maxMapOutputsInFlight")
 
   // The readers of the map outputs in flight, by map index, in map index order. The first one is
   // being returned.
   private val inFlight = new mutable.Queue[(Int, Iterator[InternalRow])]
-  private var bytesInFlight = 0L
-  // The map index of the next map output to open.
+  // The size of the map outputs in flight after the first one.
+  private var bytesAhead = 0L
+  // The map index of the next map output to open, or past the last one.
   private var nextToOpen = 0
+
+  /** Moves `nextToOpen` past the map outputs of size 0, which are not read. */
+  private def skipEmptyMapOutputs(): Unit = {
+    while (nextToOpen < mapSizes.length && mapSizes(nextToOpen) == 0) {
+      nextToOpen += 1
+    }
+  }
 
   /** Opens the readers of the next map outputs, as far as the limits on reads in flight allow. */
   private def openAhead(): Unit = {
+    skipEmptyMapOutputs()
     while (nextToOpen < mapSizes.length && (inFlight.isEmpty ||
         (inFlight.length < maxMapOutputsInFlight &&
-          bytesInFlight + mapSizes(nextToOpen) <= maxBytesInFlight))) {
+          (bytesAhead == 0 || bytesAhead + mapSizes(nextToOpen) <= maxBytesInFlight)))) {
+      if (inFlight.nonEmpty) {
+        bytesAhead += mapSizes(nextToOpen)
+      }
       inFlight.enqueue((nextToOpen, readMapOutput(nextToOpen)))
-      bytesInFlight += mapSizes(nextToOpen)
       nextToOpen += 1
+      skipEmptyMapOutputs()
     }
   }
 
@@ -88,7 +89,11 @@ private[execution] class OrderedGatherIterator(
       openAhead()
     }
     while (inFlight.nonEmpty && !inFlight.head._2.hasNext) {
-      bytesInFlight -= mapSizes(inFlight.dequeue()._1)
+      inFlight.dequeue()
+      // The next map output is now the one being returned, so it is no longer ahead.
+      if (inFlight.nonEmpty) {
+        bytesAhead -= mapSizes(inFlight.head._1)
+      }
       openAhead()
     }
     inFlight.nonEmpty
@@ -96,7 +101,7 @@ private[execution] class OrderedGatherIterator(
 
   override def next(): InternalRow = {
     if (!hasNext) {
-      throw SparkCoreErrors.endOfStreamError()
+      throw QueryExecutionErrors.endOfStreamError()
     }
     inFlight.head._2.next()
   }
