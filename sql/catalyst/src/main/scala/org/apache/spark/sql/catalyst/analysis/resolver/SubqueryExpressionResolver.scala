@@ -164,9 +164,9 @@ class SubqueryExpressionResolver(expressionResolver: ExpressionResolver, resolve
    *  - Fresh [[SubqueryRegistry]] scope to isolate the subquery expression plan resolution.
    *  - Fresh [[OperatorResolutionContext]] in order to preserve the context of the outer operator.
    * Collect outer references from the resolved subquery plan, after padding its string
-   * comparisons with CHAR columns, to use them as the subquery expression's `outerAttrs`. They
-   * are also registered as referenced attributes in the parent's traversal context, so that
-   * operators like HAVING can find them via
+   * comparisons with CHAR columns that contain an outer reference, to use them as the subquery
+   * expression's `outerAttrs`. They are also registered as referenced attributes in the parent's
+   * traversal context, so that operators like HAVING can find them via
    * [[NameScope.resolveMissingAttributesByHiddenOutput]] without a separate traversal.
    */
   private def resolveSubqueryExpressionPlan(
@@ -224,15 +224,18 @@ class SubqueryExpressionResolver(expressionResolver: ExpressionResolver, resolve
 object SubqueryExpressionResolver extends SQLConfHelper {
 
   /**
-   * Pads the string comparisons with CHAR columns in a resolved subquery plan. The padding can
-   * refer to an outer reference more than once, e.g. `n1.c IN (n2.c5, n2.s)` becomes
-   * `rpad(n1.c, 5) IN (n2.c5) OR n1.c IN (n2.s)`, so it runs before the outer references of the
-   * subquery are collected, which also name the subquery, e.g. `exists(c, c)`, and after the
-   * subquery names its own columns, which keep the names of their unpadded comparisons.
+   * Pads the string comparisons with CHAR columns that contain an outer reference in a resolved
+   * subquery plan. The padding can refer to an outer reference more than once, e.g.
+   * `n1.c IN (n2.c5, n2.s)` becomes `rpad(n1.c, 5) IN (n2.c5) OR n1.c IN (n2.s)`, so it runs
+   * before the outer references of the subquery are collected, which also name the subquery, e.g.
+   * `exists(c, c)`, and after the subquery names its own columns, which keep the names of their
+   * unpadded comparisons. Only these comparisons can change the outer references, so the others
+   * are left to the post-resolution rules, and the plans of nested subqueries are not visited
+   * again, as they were padded when they were resolved.
    */
   def padStringComparisons(resolvedPlan: LogicalPlan): LogicalPlan = {
     AnalysisHelper.allowInvokingTransformsInAnalyzer {
-      ApplyCharTypePaddingHelper.paddingForStringComparison(resolvedPlan, conf)
+      ApplyCharTypePaddingHelper.paddingForCorrelatedStringComparison(resolvedPlan, conf)
     }
   }
 }

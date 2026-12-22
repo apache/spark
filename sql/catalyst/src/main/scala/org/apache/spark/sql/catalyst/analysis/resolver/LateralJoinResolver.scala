@@ -191,7 +191,7 @@ class LateralJoinResolver(resolver: Resolver, expressionResolver: ExpressionReso
    * scopes.
    *
    * Outer references are collected using [[SubExprUtils.getOuterReferences]], after the string
-   * comparisons with CHAR columns are padded, see
+   * comparisons with CHAR columns that contain an outer reference are padded, see
    * [[SubqueryExpressionResolver.padStringComparisons]]. Only one level of correlation is
    * supported.
    *

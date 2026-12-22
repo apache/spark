@@ -34,7 +34,13 @@ import org.apache.spark.sql.catalyst.expressions.{
   OuterReference
 }
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
-import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, IN_SUBQUERY}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{
+  BINARY_COMPARISON,
+  IN,
+  IN_SUBQUERY,
+  OUTER_REFERENCE
+}
+import org.apache.spark.sql.catalyst.trees.TreePatternBits
 import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.createStringRPad
 import org.apache.spark.sql.internal.SQLConf
@@ -90,12 +96,27 @@ object ApplyCharTypePaddingHelper {
   }
 
   /**
-   * Pads the string comparisons with CHAR columns in a resolved plan and its subqueries, as the
-   * configs decide, see [[stringComparisonPadCharCol]].
+   * Pads the string comparisons with CHAR columns that contain an outer reference in the
+   * operators of a resolved subquery plan, as the configs decide, see
+   * [[stringComparisonPadCharCol]]. It does not descend into the plans of the subqueries nested
+   * in it, which are padded when they are resolved, and it leaves the comparisons without an
+   * outer reference to the [[ApplyCharTypePadding]] rule, which runs after resolution.
    */
-  private[sql] def paddingForStringComparison(plan: LogicalPlan, conf: SQLConf): LogicalPlan = {
+  private[sql] def paddingForCorrelatedStringComparison(
+      plan: LogicalPlan,
+      conf: SQLConf): LogicalPlan = {
     stringComparisonPadCharCol(conf) match {
-      case Some(padCharCol) => paddingForStringComparison(plan, padCharCol)
+      case Some(padCharCol) =>
+        val cond = (bits: TreePatternBits) => bits.containsPattern(OUTER_REFERENCE) &&
+          bits.containsAnyPattern(BINARY_COMPARISON, IN, IN_SUBQUERY)
+        plan.resolveOperatorsUpWithPruning(cond) {
+          case operator =>
+            operator.transformExpressionsUpWithPruning(cond) {
+              case e if !e.childrenResolved => e
+              case withChildrenResolved =>
+                singleNodePaddingForStringComparison(withChildrenResolved, padCharCol)
+            }
+        }
       case None => plan
     }
   }
