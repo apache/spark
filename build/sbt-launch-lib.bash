@@ -186,6 +186,8 @@ run() {
   # Configure -Dsbt.repository.config so the SBT launcher resolves SBT and Scala through
   # MAVEN_MIRROR_URL (mirror-only) or build/sbt-repositories (Google's Maven Central mirror
   # ahead of maven-central) by default, unless the user already configured it.
+  # Keep the option in its own quoted array so paths with whitespace aren't word-split.
+  local -a repo_config_args=()
   local all_opts="$SBT_OPTS $java_opts $JAVA_TOOL_OPTIONS $JDK_JAVA_OPTIONS ${java_args[*]}"
   if [[ ! "$all_opts" =~ sbt\.repository\.config ]]; then
     if [[ -n "$MAVEN_MIRROR_URL" ]]; then
@@ -197,9 +199,9 @@ run() {
   local
   maven-mirror: ${MAVEN_MIRROR_URL}
 EOF
-      addJava "-Dsbt.repository.config=$sbt_repo_config"
+      repo_config_args=("-Dsbt.repository.config=$sbt_repo_config")
     elif [[ ! -f "$HOME/.sbt/repositories" ]]; then
-      addJava "-Dsbt.repository.config=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sbt-repositories"
+      repo_config_args=("-Dsbt.repository.config=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sbt-repositories")
     fi
   fi
 
@@ -209,6 +211,7 @@ EOF
     ${SBT_OPTS:-$default_sbt_opts} \
     ${java_opts} \
     ${java_args[@]} \
+    "${repo_config_args[@]}" \
     -jar "$sbt_jar" \
     "${sbt_commands[@]}" \
     "${residual_args[@]}"
