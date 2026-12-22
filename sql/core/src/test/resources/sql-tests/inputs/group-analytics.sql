@@ -802,6 +802,60 @@ GROUP BY _w0
 HAVING _w0 IS NOT NULL
 ORDER BY _w0;
 
+-- The same when a function in HAVING delays the resolution of the condition until the window
+-- functions are extracted
+SELECT _w0, SUM(amount) AS revenue,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM (SELECT region AS _w0, amount FROM regionSales)
+GROUP BY ROLLUP(_w0)
+HAVING upper(_w0) IS NOT NULL
+ORDER BY rnk;
+
+-- With two window functions, HAVING cannot reference a generated column by its name in another
+-- case, by the name of the second generated column, or by the name that the first generated
+-- column gets when HAVING names `_w0`
+SELECT region, SUM(amount) AS revenue,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+       ROW_NUMBER() OVER (ORDER BY MAX(amount)) AS rn
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING _W0 > 100;
+
+SELECT region, SUM(amount) AS revenue,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+       ROW_NUMBER() OVER (ORDER BY MAX(amount)) AS rn
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING _w1 > 100;
+
+SELECT region, SUM(amount) AS revenue,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+       ROW_NUMBER() OVER (ORDER BY MAX(amount)) AS rn
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING _w0_1 > 100;
+
+SELECT region, SUM(amount) AS revenue,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+       ROW_NUMBER() OVER (ORDER BY MAX(amount)) AS rn
+FROM regionSales
+GROUP BY region
+HAVING _W0 > 100;
+
+SELECT region, SUM(amount) AS revenue,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+       ROW_NUMBER() OVER (ORDER BY MAX(amount)) AS rn
+FROM regionSales
+GROUP BY region
+HAVING _w1 > 100;
+
+SELECT region, SUM(amount) AS revenue,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+       ROW_NUMBER() OVER (ORDER BY MAX(amount)) AS rn
+FROM regionSales
+GROUP BY region
+HAVING _w0_1 > 100;
+
 -- The same for a name in a subquery of the HAVING condition
 SELECT region, SUM(amount) AS revenue,
        RANK() OVER (ORDER BY SUM(amount) DESC) AS _w0
@@ -837,7 +891,23 @@ ORDER BY region;
 
 DROP TEMPORARY VARIABLE rnk;
 
--- ... or to an input column, here one that is neither grouped nor aggregated
+-- ... or, in a subquery, to a column of the outer query: here o.rnk, so that HAVING keeps no group
+-- when o.rnk is 3 and every group when o.rnk is 1
+SELECT * FROM VALUES (3) AS o(rnk)
+WHERE EXISTS (SELECT region, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+              FROM regionSales
+              GROUP BY ROLLUP(region)
+              HAVING rnk <= 2);
+
+SELECT * FROM VALUES (1) AS o(rnk)
+WHERE EXISTS (SELECT region, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+              FROM regionSales
+              GROUP BY ROLLUP(region)
+              HAVING rnk <= 2);
+
+-- A name that is the alias of a window function and an input column that is neither grouped nor
+-- aggregated fails, as HAVING can use such a column only inside an aggregate function, also when
+-- the condition has an aggregate function
 SELECT region, SUM(SUM(amount)) OVER () AS amount
 FROM regionSales
 GROUP BY ROLLUP(region)
@@ -849,6 +919,28 @@ FROM regionSales
 GROUP BY region
 HAVING amount > 100
 ORDER BY region;
+
+SELECT region, SUM(SUM(amount)) OVER () AS amount
+FROM regionSales
+GROUP BY CUBE(region)
+HAVING amount > 100 AND COUNT(*) > 1L
+ORDER BY region;
+
+-- A name that is the alias of a window function and a grouping column resolves to the grouping
+-- column
+SELECT region AS r, SUM(amount) AS s,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS region
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING region IS NOT NULL
+ORDER BY r;
+
+SELECT region AS r, SUM(amount) AS s,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS region
+FROM regionSales
+GROUP BY region
+HAVING region IS NOT NULL
+ORDER BY r;
 
 -- A lateral column alias is not supported together with window functions and HAVING, as with a
 -- plain GROUP BY
@@ -961,6 +1053,116 @@ GROUP BY ROLLUP(region)
 HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = MAX(r.region))
 ORDER BY region;
 
+-- A correlated subquery in HAVING also refers to the grouping column when the SELECT list has the
+-- grouping column only under an alias
+SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
+FROM regionSales r
+GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
+ORDER BY rg;
+
+SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
+FROM regionSales r
+GROUP BY ROLLUP(region)
+HAVING NOT EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
+ORDER BY rg;
+
+-- ... as does the value of an uncorrelated IN subquery, and a correlated IN subquery
+SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
+FROM regionSales r
+GROUP BY ROLLUP(region)
+HAVING r.region IN (SELECT s.region FROM regionSales s WHERE s.amount > 50)
+ORDER BY rg;
+
+SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
+FROM regionSales r
+GROUP BY ROLLUP(region)
+HAVING 'q1' IN (SELECT s.quarter FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
+ORDER BY rg;
+
+SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
+FROM regionSales r
+GROUP BY CUBE(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
+ORDER BY rg;
+
+-- ... also when the outer reference is qualified with the table name
+SELECT region AS r, SUM(amount) AS s,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales t WHERE t.region = regionSales.region AND t.amount > 50)
+ORDER BY r;
+
+-- ... also for several grouping columns, with an outer aggregate function, in one subquery: only
+-- the groups of a region and a quarter pass, each through its only row
+SELECT region AS rg, quarter AS q, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
+FROM regionSales r
+GROUP BY CUBE(region, quarter)
+HAVING EXISTS (SELECT 1 FROM regionSales s
+               WHERE s.region = r.region AND s.quarter = r.quarter AND s.amount >= MAX(r.amount))
+ORDER BY rg, q;
+
+-- ... and for two subqueries in the condition: only north has a row above 50 and no q2 row
+SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
+FROM regionSales r
+GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50) AND
+  NOT EXISTS (SELECT 1 FROM regionSales t WHERE t.region = r.region AND t.quarter = 'q2')
+ORDER BY rg;
+
+-- An outer reference of a nested subquery in HAVING refers to the subquery around it, also when
+-- the queries read the same table, so that it can have the expression ID of a column of the
+-- outer query
+CREATE TABLE regionSalesPq USING parquet AS SELECT * FROM regionSales;
+
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
+FROM regionSalesPq r
+GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount > 90 AND
+  EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
+ORDER BY region;
+
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
+FROM regionSalesPq r
+GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount >= MAX(r.amount) AND
+  EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
+ORDER BY region;
+
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
+FROM regionSalesPq r
+GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.region = r.region AND
+  EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
+ORDER BY region;
+
+-- A grouping column that is not in the SELECT list, in grouping() and in correlated subqueries
+SELECT SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount)) AS rnk
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING GROUPING(region) = 0
+ORDER BY rnk;
+
+SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
+FROM regionSales r
+GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
+ORDER BY revenue;
+
+SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
+FROM regionSales r
+GROUP BY ROLLUP(region)
+HAVING (SELECT MAX(s.amount) FROM regionSales s WHERE s.region = r.region) > 50
+ORDER BY revenue;
+
+SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
+FROM regionSales r
+GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50) AND
+  COUNT(*) > 1L
+ORDER BY revenue;
+
 -- A grand total with window functions keeps the grouping functions in HAVING and ORDER BY
 SELECT SUM(amount) AS revenue,
        RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
@@ -1000,6 +1202,34 @@ FROM regionSales
 GROUP BY GROUPING SETS (())
 HAVING SUM(amount) > 100L;
 
+-- A grand total keeps the grouping functions in HAVING and QUALIFY when a SQL function, a lateral
+-- column alias or QUALIFY rewrites its aggregate
+CREATE TEMPORARY FUNCTION plus_one(x BIGINT) RETURNS BIGINT RETURN x + 1;
+
+SELECT plus_one(SUM(amount)) AS revenue,
+       RANK() OVER (ORDER BY SUM(amount)) AS rnk
+FROM regionSales
+GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L;
+
+SELECT SUM(amount) AS revenue,
+       RANK() OVER (ORDER BY SUM(amount)) AS rnk
+FROM regionSales
+GROUP BY GROUPING SETS (())
+QUALIFY GROUPING_ID() = 0;
+
+SELECT plus_one(SUM(amount)) AS revenue,
+       RANK() OVER (ORDER BY SUM(amount)) AS rnk
+FROM regionSales
+GROUP BY GROUPING SETS (())
+QUALIFY GROUPING_ID() = 0;
+
+SELECT SUM(amount) AS revenue, revenue * 2 AS doubled,
+       RANK() OVER (ORDER BY SUM(amount)) AS rnk
+FROM regionSales
+GROUP BY GROUPING SETS (())
+QUALIFY GROUPING_ID() = 0;
+
 -- A grouping function without GROUP BY is still an error
 SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
 FROM regionSales
@@ -1019,6 +1249,109 @@ SELECT SUM(amount) AS revenue
 FROM regionSales
 GROUP BY GROUPING SETS (())
 HAVING GROUPING_ID() = 0L AND MAX(amount) > 50;
+
+-- ... a correlated subquery in HAVING when the SELECT list has the grouping column only under an
+-- alias, also with the outer reference qualified with the table name, with a correlated IN
+-- subquery, with several grouping columns and an outer aggregate function in one subquery, and
+-- with two subqueries in the condition
+SELECT region AS rg, SUM(amount) AS revenue
+FROM regionSales r
+GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
+ORDER BY rg;
+
+SELECT region AS rg, SUM(amount) AS revenue
+FROM regionSales r
+GROUP BY ROLLUP(region)
+HAVING NOT EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
+ORDER BY rg;
+
+SELECT region AS rg, SUM(amount) AS revenue
+FROM regionSales r
+GROUP BY ROLLUP(region)
+HAVING r.region IN (SELECT s.region FROM regionSales s WHERE s.amount > 50)
+ORDER BY rg;
+
+SELECT region AS rg, SUM(amount) AS revenue
+FROM regionSales r
+GROUP BY CUBE(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
+ORDER BY rg;
+
+SELECT region AS r, SUM(amount) AS s
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales t WHERE t.region = regionSales.region AND t.amount > 50)
+ORDER BY r;
+
+SELECT region AS rg, SUM(amount) AS revenue
+FROM regionSales r
+GROUP BY ROLLUP(region)
+HAVING 'q1' IN (SELECT s.quarter FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
+ORDER BY rg;
+
+SELECT region AS rg, quarter AS q, SUM(amount) AS revenue
+FROM regionSales r
+GROUP BY CUBE(region, quarter)
+HAVING EXISTS (SELECT 1 FROM regionSales s
+               WHERE s.region = r.region AND s.quarter = r.quarter AND s.amount >= MAX(r.amount))
+ORDER BY rg, q;
+
+SELECT region AS rg, SUM(amount) AS revenue
+FROM regionSales r
+GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50) AND
+  NOT EXISTS (SELECT 1 FROM regionSales t WHERE t.region = r.region AND t.quarter = 'q2')
+ORDER BY rg;
+
+-- ... a nested correlated subquery in HAVING when the queries read the same table
+SELECT region, SUM(amount) AS revenue
+FROM regionSalesPq r
+GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount > 90 AND
+  EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
+ORDER BY region;
+
+SELECT region, SUM(amount) AS revenue
+FROM regionSalesPq r
+GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount >= MAX(r.amount) AND
+  EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
+ORDER BY region;
+
+SELECT region, SUM(amount) AS revenue
+FROM regionSalesPq r
+GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.region = r.region AND
+  EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
+ORDER BY region;
+
+-- ... a grand total with grouping_id() in HAVING or ORDER BY when a lateral column alias or a SQL
+-- function rewrites its aggregate, or in ORDER BY when the SELECT list has a generator
+SELECT SUM(amount) AS revenue, revenue * 2 AS doubled
+FROM regionSales
+GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L;
+
+SELECT SUM(amount) AS revenue, revenue * 2 AS doubled
+FROM regionSales
+GROUP BY GROUPING SETS (())
+ORDER BY GROUPING_ID();
+
+SELECT plus_one(SUM(amount)) AS revenue
+FROM regionSales
+GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L;
+
+SELECT plus_one(SUM(amount)) AS revenue
+FROM regionSales
+GROUP BY GROUPING SETS (())
+ORDER BY GROUPING_ID();
+
+SELECT explode(array(SUM(amount))) AS revenue
+FROM regionSales
+GROUP BY GROUPING SETS (())
+ORDER BY GROUPING_ID();
 
 RESET spark.sql.analyzer.singlePassResolver.enabledTentatively;
 
@@ -1040,10 +1373,87 @@ GROUP BY ROLLUP(region)
 HAVING rnk <= 2
 ORDER BY rnk;
 
+-- ... also when a name in HAVING is the alias of a window function and a grouping column, which
+-- resolves to the grouping column
+SELECT region AS r, SUM(amount) AS s,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS region
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING region IS NOT NULL
+ORDER BY r;
+
+-- With the legacy behavior, a name in the HAVING of a subquery that is the alias of a window
+-- function and a column of the outer query resolves to the window function: the groups ranked 1
+-- and 2 pass although o.rnk is 3
+SELECT * FROM VALUES (3) AS o(rnk)
+WHERE EXISTS (SELECT region, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+              FROM regionSales
+              GROUP BY ROLLUP(region)
+              HAVING rnk <= 2);
+
+-- With the legacy behavior, a name in HAVING can resolve to a column generated to compute the
+-- window functions, and is ambiguous if a column of the SELECT list has the same name
+SELECT region, SUM(amount) AS revenue,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales
+GROUP BY region
+HAVING _w0 > 100
+ORDER BY region;
+
+SELECT region, SUM(amount) AS _w0,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales
+GROUP BY region
+HAVING _w0 > 100
+ORDER BY region;
+
+-- With the legacy behavior, a correlated subquery in HAVING also refers to the grouping column
+-- when the SELECT list has it only under an alias, and an outer reference of a nested subquery
+-- refers to the subquery around it. An aggregate function of the outer query in a subquery fails,
+-- as HAVING is evaluated after the window functions.
+SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
+FROM regionSales r
+GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
+ORDER BY rg;
+
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
+FROM regionSalesPq r
+GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount > 90 AND
+  EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
+ORDER BY region;
+
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
+FROM regionSalesPq r
+GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount >= MAX(r.amount) AND
+  EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
+ORDER BY region;
+
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
+FROM regionSalesPq r
+GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.region = r.region AND
+  EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
+ORDER BY region;
+
+-- ... and without window functions, in the fixed-point analyzer
+SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false;
+
+SELECT region, SUM(amount) AS revenue
+FROM regionSalesPq r
+GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount > 90 AND
+  EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
+ORDER BY region;
+
+RESET spark.sql.analyzer.singlePassResolver.enabledTentatively;
+
 SET spark.sql.analyzer.havingBeforeWindowFunctions.enabled=true;
 
 
--- Clean up temporary views
+-- Clean up temporary views, the table and the temporary function
 DROP VIEW testData;
 DROP VIEW courseSales;
 DROP VIEW gidSrc;
@@ -1070,3 +1480,5 @@ DROP VIEW structOne;
 DROP VIEW structNested;
 DROP VIEW distSrc;
 DROP VIEW regionSales;
+DROP TABLE regionSalesPq;
+DROP TEMPORARY FUNCTION plus_one;

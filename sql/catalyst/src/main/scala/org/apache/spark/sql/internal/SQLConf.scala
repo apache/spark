@@ -445,13 +445,16 @@ object SQLConf {
       .version("5.0.0")
       .doc(
         "When true, the HAVING condition of a query with GROUPING SETS, ROLLUP or CUBE and " +
-        "window functions in the SELECT list is evaluated before the window functions and " +
-        "resolved as for a plain GROUP BY, so it cannot reference the alias of a window " +
-        "function. Also, a name in the HAVING condition of a query with window functions never " +
-        "resolves to a column that the analyzer generates to compute the window functions. " +
-        "When false, falls back to the legacy behavior, in which such a HAVING condition can " +
-        "be evaluated after the window functions, so that they also see the groups that " +
-        "HAVING removes.")
+        "window functions in the SELECT list is evaluated before the window functions, as in " +
+        "the SQL standard, so it cannot reference their results. A name in the condition that " +
+        "matches only the alias of a window function resolves to a session variable or, in a " +
+        "subquery, to a column of the outer query if one has that name, which can change the " +
+        "result without an error. Otherwise the query fails with UNRESOLVED_COLUMN. Also, a " +
+        "name in the HAVING condition of a query with window functions never resolves to a " +
+        "column that the analyzer generates to compute the window functions. When false, " +
+        "falls back to the legacy behavior, in which such a HAVING condition can reference the " +
+        "alias of a window function and can be evaluated after the window functions, so that " +
+        "they also see the groups that HAVING removes.")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(true)

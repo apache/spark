@@ -1239,9 +1239,12 @@ class Analyzer(
       }
     }
 
-    // Replaces the outer references of `plan` and of its subqueries by the attributes they map to
-    // in `attrMap`. An outer reference inside an aggregate function is kept: the aggregate is an
-    // outer expression of its own, which `UpdateOuterReferences` maps to the Aggregate output.
+    // Replaces the outer references of the operators of `plan` by the attributes they map to in
+    // `attrMap`. The plans of the subqueries in `plan` are kept: an outer reference there refers to
+    // a query in `plan`, and it can have the expression ID of an attribute of the outer query, e.g.
+    // when both read the same table. An outer reference inside an aggregate function is kept as
+    // well: the aggregate is an outer expression of its own, which `UpdateOuterReferences` maps to
+    // the Aggregate output.
     private def remapOuterReferences(
         plan: LogicalPlan,
         attrMap: AttributeMap[Attribute]): LogicalPlan = {
@@ -1253,7 +1256,7 @@ class Analyzer(
           remapped
         case _ => e.mapChildren(remap)
       }
-      plan.transformDownWithSubqueries { case p => p.mapExpressions(remap) }
+      if (attrMap.isEmpty) plan else plan.transformDown { case p => p.mapExpressions(remap) }
     }
 
     private def tryResolveHavingCondition(
@@ -1306,6 +1309,11 @@ class Analyzer(
       // the row from its grouping expression (see `ResolveRowValuePredicates`).
       val readCond =
         ResolveRowValuePredicates.readGroupedRows(cond, groupByExprs, groupingSets = true)
+      // The outer attributes of each subquery of the condition, which the outer references in its
+      // plan name, before the condition is resolved as in the aggregate clause below.
+      val subqueryOuterAttrs = readCond.collect {
+        case s: SubqueryExpression => s.exprId -> s.getOuterAttrs
+      }.toMap
       // Try resolving the condition of the filter as though it is in the aggregate clause
       val triedColumns = ResolveAggregateFunctions.newColumnIdentitySet()
       val (extraAggExprs, Seq(resolvedHavingCond)) = ResolveAggregateFunctions
@@ -1339,10 +1347,19 @@ class Analyzer(
         .zip(newChild.output))
       val newCond = resolvedHavingCond.transform {
         case a: AttributeReference => attrMap.getOrElse(a, a)
-        // A subquery was resolved against `aggregate.child` above, so its outer references point
-        // to the input of the Aggregate too. The case above remaps the copies that the subquery
-        // expression holds as its children; remap the ones in its plan as well.
-        case s: SubqueryExpression => s.withNewPlan(remapOuterReferences(s.plan, attrMap))
+        // A subquery was resolved against `aggregate.child` above, so the outer references in its
+        // plan point to the input of the Aggregate too. The subquery expression holds copies of
+        // them as its children. The resolution above replaced these, e.g. a grouping column by
+        // the SELECT item that names it, which can be an alias, and the case above remaps them to
+        // the output of the new Aggregate. Make the plan reference the same attributes, position
+        // by position.
+        case s: SubqueryExpression =>
+          val outerAttrMap = AttributeMap(subqueryOuterAttrs.getOrElse(s.exprId, Nil)
+            .zip(s.getOuterAttrs)
+            .collect { case (before: Attribute, after: Attribute) =>
+              before -> attrMap.getOrElse(after, after)
+            })
+          s.withNewPlan(remapOuterReferences(s.plan, outerAttrMap))
       }
 
       // If the SELECT list has window functions, keep the HAVING so that
@@ -3360,6 +3377,16 @@ class Analyzer(
       }.asInstanceOf[T]
     }
 
+    /**
+     * Rewrites the SQL functions below the aggregate `a` but not in it. The new aggregate keeps
+     * the marker of a lowered grand total, which a grouping function above it needs.
+     */
+    private def rewriteChild(a: Aggregate): Aggregate = {
+      val newAgg = a.copy(child = rewrite(a.child))
+      GroupingAnalyticsTransformer.copyGrandTotalAggregateTag(a, newAgg)
+      newAgg
+    }
+
     private def rewrite(plan: LogicalPlan): LogicalPlan = plan match {
       // Return if a sub-tree does not contain SQLFunctionExpression.
       case p: LogicalPlan if !p.containsPattern(SQL_FUNCTION_EXPRESSION) => p
@@ -3373,12 +3400,12 @@ class Analyzer(
         // resolved by ResolveAggregateFunctions or ResolveGroupingAnalytics, because rewriting SQL
         // functions in aggregate can add an additional project on top of the aggregate
         // which breaks the pattern matching in those rules.
-        f.copy(child = a.copy(child = rewrite(a.child)))
+        f.copy(child = rewriteChild(a))
 
       case h @ UnresolvedHaving(_, a: Aggregate) =>
         // Similarly UnresolvedHaving should be resolved by ResolveAggregateFunctions first
         // before rewriting aggregate.
-        h.copy(child = a.copy(child = rewrite(a.child)))
+        h.copy(child = rewriteChild(a))
 
       case a: Aggregate if a.resolved && hasSQLFunctionExpression(a.expressions) =>
         val child = rewrite(a.child)
@@ -3413,10 +3440,14 @@ class Analyzer(
           child
         }
         val newAgg = if (newGrouping.nonEmpty || newAggExprs.nonEmpty) {
-          a.copy(
+          val rewrittenAgg = a.copy(
             groupingExpressions = newGrouping,
             aggregateExpressions = newAggExprs.toSeq,
             child = bottomProject)
+          // A grouping function in an ORDER BY or QUALIFY above can still need the marker of a
+          // lowered grand total.
+          GroupingAnalyticsTransformer.copyGrandTotalAggregateTag(a, rewrittenAgg)
+          rewrittenAgg
         } else {
           bottomProject
         }
@@ -5036,6 +5067,8 @@ class Analyzer(
                 "proposal" -> candidateAttrs.map(_.sql).mkString(", ")))
         }
         val newAgg = agg.copy(aggregateExpressions = agg.aggregateExpressions ++ extraAggExprs)
+        // A grouping function in the condition needs the marker of a lowered grand total.
+        GroupingAnalyticsTransformer.copyGrandTotalAggregateTag(agg, newAgg)
         (newCond, newAgg)
 
       case p: Project =>
