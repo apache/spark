@@ -226,12 +226,6 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         // conjuncts, so put them back alongside the withheld ones in query order.
         val remaining = ExpressionSet(residuals ++ kept ++ filtersWithSubquery)
         normalizedFilters.filter(f => !f.deterministic || remaining.contains(f))
-      } else if (sHolder.hasRewrittenResidual) {
-        // Spark cannot tell which filters the scan enforces, so it evaluates all of them after
-        // the scan. This also keeps two scans that enforce different filters apart.
-        // TODO(SPARK-63105): with symmetric filter propagation enabled, MergeSubplans can still
-        // use one such scan for another one when the two scans compare equal.
-        normalizedFilters
       } else {
         residuals ++ filtersWithSubquery
       }
