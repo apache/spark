@@ -2327,6 +2327,29 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("SPARK-62918: UPDATE and MERGE INTO TABLE: cached v1 table") {
+    withTable("tbl") {
+      sql("CREATE TABLE tbl (id bigint) USING parquet")
+      sql("CACHE TABLE tbl")
+      checkError(
+        exception = intercept[SparkUnsupportedOperationException] {
+          sql("UPDATE tbl SET id = 1")
+        },
+        condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`tbl`",
+          "operation" -> "UPDATE TABLE"))
+      checkError(
+        exception = intercept[SparkUnsupportedOperationException] {
+          sql("MERGE INTO tbl USING source ON tbl.id = source.id WHEN MATCHED THEN DELETE")
+        },
+        condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`tbl`",
+          "operation" -> "MERGE INTO TABLE"))
+    }
+  }
+
   test("MERGE INTO TABLE") {
     val target = "testcat.ns1.ns2.target"
     val source = "testcat.ns1.ns2.source"
