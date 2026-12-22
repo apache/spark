@@ -240,4 +240,13 @@ trait AlterViewSchemaBindingSuiteBase extends QueryTest with DDLCommandTestUtils
     assert(schemaModeOf(view) == "EVOLUTION")
     assert(storedQueryColumnNames(viewName).isEmpty)
   }
+
+  test("BINDING and COMPENSATION on a view with a column list keep the requested mode") {
+    val view = s"$catalog.$namespace.v_non_evo_column_list_mode"
+    sql(s"CREATE VIEW $view (a, b) WITH SCHEMA BINDING AS SELECT 1 AS x, 2 AS y")
+    sql(s"ALTER VIEW $view WITH SCHEMA COMPENSATION")
+    assert(schemaModeOf(view) == "COMPENSATION")
+    sql(s"ALTER VIEW $view WITH SCHEMA BINDING")
+    assert(schemaModeOf(view) == "BINDING")
+  }
 }
