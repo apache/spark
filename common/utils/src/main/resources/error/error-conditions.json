@@ -11180,6 +11180,12 @@
     ],
     "sqlState" : "0A000"
   },
+  "UNSUPPORTED_JSON_VALUE_TYPE" : {
+    "message" : [
+      "Cannot write a value of type <dataType> to JSON. Cast it to STRING first."
+    ],
+    "sqlState" : "0A000"
+  },
   "UNSUPPORTED_MERGE_ACTION_VALUE" : {
     "message" : [
       "MERGE operation contains an unsupported <actionName> value."

@@ -218,6 +218,10 @@ class JacksonGenerator(
       (row: SpecializedGetters, ordinal: Int) =>
         gen.writeBinary(row.getBinary(ordinal))
 
+    case UuidType =>
+      (_: SpecializedGetters, _: Int) =>
+        throw QueryExecutionErrors.unsupportedJsonValueTypeError(dataType)
+
     case dt: DecimalType =>
       (row: SpecializedGetters, ordinal: Int) =>
         gen.writeNumber(row.getDecimal(ordinal, dt.precision, dt.scale).toJavaBigDecimal)

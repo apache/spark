@@ -3047,6 +3047,12 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map("keyType" -> toSQLType(keyType)))
   }
 
+  def unsupportedJsonValueTypeError(dataType: DataType): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "UNSUPPORTED_JSON_VALUE_TYPE",
+      messageParameters = Map("dataType" -> toSQLType(dataType)))
+  }
+
   /**
    * Restricting CHAR/VARCHAR XML map keys is a parser limitation (SQLSTATE 0A000),
    * but this is a SparkRuntimeException so XML parse modes can handle it: PERMISSIVE

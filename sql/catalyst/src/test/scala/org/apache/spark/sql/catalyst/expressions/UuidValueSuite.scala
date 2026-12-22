@@ -286,12 +286,20 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
     assert(!UDTRegistration.exists(classOf[UUID].getName))
     Seq("false", "true").foreach { enabled =>
       withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> enabled) {
-        assert(ScalaReflection.encoderFor[UUID] == AgnosticEncoders.UuidEncoder)
-        assert(fieldType(ScalaReflection.encoderFor[UuidHolder].dataType) == UuidType)
         val beanField = fieldType(JavaTypeInference.encoderFor(classOf[UuidBean]).dataType)
         if (enabled.toBoolean) {
+          assert(ScalaReflection.encoderFor[UUID] == AgnosticEncoders.UuidEncoder)
+          assert(fieldType(ScalaReflection.encoderFor[UuidHolder].dataType) == UuidType)
           assert(beanField == UuidType)
         } else {
+          checkError(
+            exception = intercept[AnalysisException](ScalaReflection.encoderFor[UUID]),
+            condition = "UNSUPPORTED_UUID_TYPE",
+            parameters = Map.empty)
+          checkError(
+            exception = intercept[AnalysisException](ScalaReflection.encoderFor[UuidHolder]),
+            condition = "UNSUPPORTED_UUID_TYPE",
+            parameters = Map.empty)
           assert(beanField.asInstanceOf[StructType].fieldNames.toSet ==
             Set("leastSignificantBits", "mostSignificantBits"))
         }
@@ -302,6 +310,9 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
   test("UUID does not acquire implicit coercions, assignments or unrelated casts") {
     for (ansi <- Seq("true", "false")) {
       withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true", SQLConf.ANSI_ENABLED.key -> ansi) {
+        val target = TypeCollection(StringType, BinaryType)
+        assert(TypeCoercion.implicitCast(Literal(values.head), target).isEmpty)
+        assert(AnsiTypeCoercion.implicitCast(Literal(values.head), target).isEmpty)
         val otherTypes = Seq(StringType, BinaryType, IntegerType, BooleanType, VariantType)
         otherTypes.foreach { other =>
           assert(TypeCoercion.findWiderTypeForTwo(UuidType, other).isEmpty)

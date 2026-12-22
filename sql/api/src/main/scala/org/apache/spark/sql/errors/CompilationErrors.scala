@@ -138,6 +138,10 @@ private[sql] trait CompilationErrors extends DataTypeErrorsBase {
       messageParameters = Map.empty)
   }
 
+  def unsupportedUuidTypeError(): Throwable = {
+    new AnalysisException(errorClass = "UNSUPPORTED_UUID_TYPE", messageParameters = Map.empty)
+  }
+
   def cannotModifyValueOfStaticConfigError(key: String): Throwable = {
     new AnalysisException(
       errorClass = "CANNOT_MODIFY_STATIC_CONFIG",
