@@ -25,6 +25,7 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.SparkUnsupportedOperationException
+import org.apache.spark.sql.avro.SchemaConverters
 import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperatorStateInfo
 import org.apache.spark.sql.execution.streaming.state.StateStoreTestsHelper.newDir
 import org.apache.spark.sql.test.SharedSparkSession
@@ -230,6 +231,19 @@ class StateSchemaCompatibilityCheckerSuite extends SharedSparkSession {
     verifySuccess(longKeySchema, longValueSchema, longKeySchema, longValueSchema)
     verifySuccess(
       keySchema65535Bytes, valueSchema65535Bytes, keySchema65535Bytes, valueSchema65535Bytes)
+  }
+
+  test("a FILE in a state schema has the Avro schema of the struct of its fields") {
+    def schema(fileType: DataType): StructType = new StructType()
+      .add("k", IntegerType)
+      .add("f", fileType)
+      .add("s", new StructType().add("g", fileType))
+      .add("a", ArrayType(fileType))
+      .add("m", MapType(StringType, fileType))
+    Seq(FileType(), FileType.external).foreach { fileType =>
+      assert(SchemaConverters.toAvroTypeWithDefaults(schema(fileType)) ===
+        SchemaConverters.toAvroTypeWithDefaults(schema(FileType.asStruct)))
+    }
   }
 
   test("SPARK-35602: checking for compatibility with schema version 1") {
