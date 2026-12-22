@@ -4073,6 +4073,42 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-60431: a common subexpression shared by split outputs is computed once") {
+    withSplitAlways {
+      // `f(id)` is an output by itself, which only reads the value the operator computed, and part
+      // of outputs that are split, whose methods take that value.
+      withIdAndS { input =>
+        Seq(true, false).foreach { deterministic =>
+          val calls = spark.sparkContext.longAccumulator
+          val count = udf((x: Long) => { calls.add(1); s"f$x" })
+          val f = if (deterministic) count else count.asNondeterministic()
+          def df: DataFrame = input().select(
+            f($"id").as("a"), concat(f($"id"), $"s").as("b"), concat($"s", f($"id")).as("c"),
+            f($"id").as("d"), ($"id" + 1).as("e"))
+          assert(splitOutputParameters(df).length == (if (deterministic) 3 else 5))
+          checkAnswer(df, (0L until 10L).map { i =>
+            Row(s"f$i", s"f$i$i", s"${i}f$i", s"f$i", i + 1)
+          })
+          calls.reset()
+          df.collect()
+          // A nondeterministic function is no common subexpression: each output calls it once.
+          assert(calls.value == (if (deterministic) 10 else 40))
+        }
+      }
+    }
+  }
+
+  test("SPARK-60431: a projection of hundreds of outputs") {
+    // Past 100 fields, by default, the projection is not in whole stage codegen at all.
+    withSQLConf(SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "1000") {
+      withIdAndS { input =>
+        def df: DataFrame = input().selectExpr(wideProjection(400): _*)
+        assert(splitOutputParameters(df).length == 400)
+        checkAnswer(df, withoutWholeStage(df))
+      }
+    }
+  }
+
   test("SPARK-60431: split outputs under the operators consuming them") {
     // The consumer decides where each output is evaluated: at the end of the stage, in an
     // aggregate's update, a join's probe, an expand's projections, or a generator's loop.

@@ -1779,7 +1779,8 @@ class CodegenContext extends Logging {
     if (passesOn(e)) {
       e.genCode(this)
     } else {
-      // A walk that refuses has taken the code of the inputs it met first; it is put back.
+      // A walk that refuses has taken the code of the inputs it met first; it is put back. The code
+      // is the only part of an input that `collectInputs` changes.
       val deferred = currentVars.map(v => if (v == null) null else v.code)
       collectInputs(Seq(e), InputPolicy.wholeStageOutput, subExprEliminationExprs) match {
         case None =>
@@ -1810,6 +1811,9 @@ class CodegenContext extends Logging {
               val call = splitCall(name, args, "void", body, audited = true).call
               wholeStageBlocksSplit += 1
               ExprCode(code"$inputs\n$call;", isNull, JavaCode.global(value, e.dataType))
+            case None if in.inputsToEvaluate.isEmpty =>
+              // Such as an output that is a common subexpression, which is evaluated already.
+              ev
             case None =>
               ev.copy(code = code"$inputs\n" + ev.code)
           }
