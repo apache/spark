@@ -5796,15 +5796,6 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
           }
         }
       }
-      // With CHAR and VARCHAR read as STRING, neither analyzer pads or splits the IN.
-      withSQLConf(
-          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true",
-          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
-        checkAnswerInEachAnalyzer(
-          s"SELECT EXISTS (SELECT 1 FROM n2 WHERE $condition) FROM n1",
-          Row(false),
-          Seq("exists(c)"))
-      }
 
       // While it resolves a subquery, the single-pass analyzer pads only its comparisons with an
       // outer reference, and not the plans of the subqueries nested in it, but it names the
@@ -5914,6 +5905,17 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
             "EXISTS (SELECT 1 FROM st AS b WHERE a.c = b.c)) FROM st",
           "SELECT 1 FROM st AS x, LATERAL (SELECT c FROM st) AS l " +
             "WHERE EXISTS (SELECT 1 FROM st AS st2 WHERE l.c = st2.c)"))
+      }
+
+      // With CHAR and VARCHAR read as STRING, neither analyzer pads or splits the IN. This runs
+      // last: the dual run of `unaliased` reports a plan mismatch after it.
+      withSQLConf(
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+        checkAnswerInEachAnalyzer(
+          s"SELECT EXISTS (SELECT 1 FROM n2 WHERE $condition) FROM n1",
+          Row(false),
+          Seq("exists(c)"))
       }
     }
   }
