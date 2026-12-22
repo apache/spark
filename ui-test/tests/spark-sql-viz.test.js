@@ -34,6 +34,7 @@ const src = readFileSync(vizPath, 'utf8');
 
 document.body.innerHTML = '<button id="plan-viz-download-btn"></button>';
 const {
+  applyModeNodeLabels,
   buildMetricsTable,
   filterMetricRows,
   formatClassicClusterLabel,
@@ -47,10 +48,10 @@ const {
   updatePlanVizModeButtons
 } = new Function(
   src +
-  '\nreturn { buildMetricsTable, filterMetricRows, formatClassicClusterLabel,' +
-  ' formatClassicNodeLabel, getPlanVizMode, placeInterval, postprocessForAdditionalMetrics,' +
-  ' preprocessGraphLayout, setupLayoutForSparkPlanCluster, stripStageAndTaskMetrics,' +
-  ' updatePlanVizModeButtons };')();
+  '\nreturn { applyModeNodeLabels, buildMetricsTable, filterMetricRows,' +
+  ' formatClassicClusterLabel, formatClassicNodeLabel, getPlanVizMode, placeInterval,' +
+  ' postprocessForAdditionalMetrics, preprocessGraphLayout, setupLayoutForSparkPlanCluster,' +
+  ' stripStageAndTaskMetrics, updatePlanVizModeButtons };')();
 
 // A size metric renders a nested Total/Min/Med/Max stat sub-table inside its value cell.
 const SIZE_VALUE =
@@ -185,20 +186,20 @@ test('formatClassicNodeLabel formats full name, metrics, XSS escaping and stage/
     const details = {
       name: longName,
       metrics: [
-        { name: 'number of output rows', value: '1,000' },
+        { name: 'rows <read & filtered>', value: '1,000 <raw & ok>' },
         { name: 'scan time', value: SIZE_VALUE }
       ]
     };
 
     expect(formatClassicNodeLabel(details, false)).toBe(
       '<b>Scan parquet spark_catalog.long_schema_name.long_table_name &lt;v2&gt;</b><br><br>' +
-      'number of output rows: 1,000<br>' +
+      'rows &lt;read &amp; filtered&gt;: 1,000 &lt;raw &amp; ok&gt;<br>' +
       'scan time total (min, med, max)<br>' +
       '25.0 MiB (3.8 MiB, N/A, 4.8 MiB)');
 
     expect(formatClassicNodeLabel(details, true)).toBe(
       '<b>Scan parquet spark_catalog.long_schema_name.long_table_name &lt;v2&gt;</b><br><br>' +
-      'number of output rows: 1,000<br>' +
+      'rows &lt;read &amp; filtered&gt;: 1,000 &lt;raw &amp; ok&gt;<br>' +
       'scan time total (min, med, max (stageId: taskId))<br>' +
       '25.0 MiB (3.8 MiB, N/A, 4.8 MiB (stage 2.0: task 4))');
   });
@@ -374,3 +375,207 @@ test('setupLayoutForSparkPlanCluster prevents vertical child overlap and horizon
     expect(c2Left - c1Right).toBeGreaterThanOrEqual(16);
     expect(labels.cluster2.attrs['text-anchor']).toBe('end');
   });
+
+test('applyModeNodeLabels updates nodes and clusters according to mode', function () {
+  const details = {
+    cluster1: {
+      name: 'WholeStageCodegen (1)',
+      metrics: [{ name: 'duration', value: SIZE_VALUE }]
+    },
+    node1: {
+      name: 'Scan parquet spark_catalog.long_schema.long_table',
+      metrics: [{ name: 'number of output rows', value: '1,000' }]
+    },
+    node2: {
+      name: 'Filter',
+      metrics: []
+    }
+  };
+  document.body.innerHTML =
+    '<input type="checkbox" id="stageId-and-taskId-checkbox">';
+  window.d3 = {
+    select: () => ({ text: () => JSON.stringify(details) })
+  };
+
+  const makeGraph = () => {
+    const nodes = {
+      c1: { id: 'cluster1', isCluster: true, label: '(1) / 25.0 MiB' },
+      n1: { id: 'node1', isCluster: false, label: 'Scan parquet...long_table' },
+      n2: { id: 'node2', isCluster: false, label: 'Filter' }
+    };
+    return { nodes: () => Object.keys(nodes), node: v => nodes[v] };
+  };
+
+  // compact: leaves DOT labels untouched.
+  const compactG = makeGraph();
+  applyModeNodeLabels(compactG, 'compact');
+  expect(compactG.node('c1').label).toBe('(1) / 25.0 MiB');
+  expect(compactG.node('n1').label).toBe('Scan parquet...long_table');
+  expect(compactG.node('n1').labelType).toBeUndefined();
+
+  // detailed: leaves clusters untouched, injects HTML table on leaf nodes with metrics only.
+  const detailedG = makeGraph();
+  applyModeNodeLabels(detailedG, 'detailed');
+  expect(detailedG.node('c1').label).toBe('(1) / 25.0 MiB');
+  expect(detailedG.node('n1').labelType).toBe('html');
+  expect(detailedG.node('n1').label).toContain('<table');
+  expect(detailedG.node('n1').label).toContain('number of output rows');
+  expect(detailedG.node('n2').label).toBe('Filter');
+  expect(detailedG.node('n2').labelType).toBeUndefined();
+
+  // classic: sets full cluster label and HTML plain-text labels on all leaf nodes.
+  const classicG = makeGraph();
+  applyModeNodeLabels(classicG, 'classic');
+  expect(classicG.node('c1').label).toBe(
+    'WholeStageCodegen (1)\nduration: total (min, med, max)\n25.0 MiB (3.8 MiB, N/A, 4.8 MiB)');
+  expect(classicG.node('n1').labelType).toBe('html');
+  expect(classicG.node('n1').label).toBe(
+    '<b>Scan parquet spark_catalog.long_schema.long_table</b><br><br>' +
+    'number of output rows: 1,000');
+  expect(classicG.node('n2').labelType).toBe('html');
+  expect(classicG.node('n2').label).toBe('<br><b>Filter</b><br><br>');
+
+  delete window.d3;
+});
+
+test('mode switch while collapsed defers rendering until expanded', function () {
+  window.localStorage.clear();
+  document.body.innerHTML =
+    '<button id="plan-viz-download-btn"></button>' +
+    '<span id="plan-viz-graph-arrow" class="arrow-open"></span>' +
+    '<div id="plan-viz-mode-group">' +
+      '<button data-viz-mode="compact" class="active" aria-pressed="true">Compact</button>' +
+      '<button data-viz-mode="detailed" aria-pressed="false">Detailed</button>' +
+      '<button data-viz-mode="classic" aria-pressed="false">Classic</button>' +
+    '</div>' +
+    '<div id="plan-viz-content" style="display:flex">' +
+      '<input type="checkbox" id="stageId-and-taskId-checkbox">' +
+    '</div>';
+
+  // Minimal d3 stub sufficient for togglePlanViz().
+  window.d3 = {
+    select: (sel) => {
+      const el = document.querySelector(sel);
+      return {
+        each: (fn) => { if (el) fn.call(el); },
+        classed: (cls) => Boolean(el && el.classList.contains(cls)),
+        style: (prop, val) => { if (el) el.style[prop] = val; }
+      };
+    }
+  };
+
+  const renderedCalls = [];
+  const sandbox = new Function(
+    'onRender',
+    src +
+    '\nrenderPlanViz = function(mode) {' +
+    '  mode = mode || currentPlanVizMode || getPlanVizMode();' +
+    '  currentPlanVizMode = mode;' +
+    '  renderedPlanVizMode = mode;' +
+    '  onRender(mode, document.getElementById("plan-viz-content").style.display);' +
+    '};' +
+    'return { initPlanVizControls, renderPlanViz, togglePlanViz };')(
+    (mode, display) => renderedCalls.push({ mode, display }));
+
+  sandbox.initPlanVizControls();
+  sandbox.renderPlanViz('compact');
+  expect(renderedCalls).toEqual([{ mode: 'compact', display: 'flex' }]);
+
+  // Collapse the section, then switch to Classic: buttons/storage update, but no hidden render.
+  sandbox.togglePlanViz();
+  expect(document.getElementById('plan-viz-content').style.display).toBe('none');
+  document.querySelector('button[data-viz-mode="classic"]').click();
+  expect(renderedCalls).toHaveLength(1);
+  expect(window.localStorage.getItem('plan-viz-mode')).toBe('classic');
+  expect(document.querySelector('button[data-viz-mode="classic"]').classList.contains('active'))
+    .toBe(true);
+
+  // Expanding shows #plan-viz-content before triggering the deferred Classic render.
+  sandbox.togglePlanViz();
+  expect(renderedCalls).toEqual([
+    { mode: 'compact', display: 'flex' },
+    { mode: 'classic', display: 'flex' }
+  ]);
+
+  // Collapse, switch away and back to Classic, then expand: no unnecessary re-render.
+  sandbox.togglePlanViz();
+  document.querySelector('button[data-viz-mode="compact"]').click();
+  document.querySelector('button[data-viz-mode="classic"]').click();
+  sandbox.togglePlanViz();
+  expect(renderedCalls).toHaveLength(2);
+
+  delete window.d3;
+  window.localStorage.clear();
+});
+
+test('in-memory mode state isolates this tab from localStorage changes in other tabs', function () {
+  window.localStorage.clear();
+  document.body.innerHTML =
+    '<button id="plan-viz-download-btn"></button>' +
+    '<span id="plan-viz-graph-arrow" class="arrow-open"></span>' +
+    '<div id="plan-viz-mode-group">' +
+      '<button data-viz-mode="compact" class="active" aria-pressed="true">Compact</button>' +
+      '<button data-viz-mode="detailed" aria-pressed="false">Detailed</button>' +
+      '<button data-viz-mode="classic" aria-pressed="false">Classic</button>' +
+    '</div>' +
+    '<div id="plan-viz-content" style="display:flex">' +
+      '<div id="plan-viz-graph">' +
+        '<input type="checkbox" id="stageId-and-taskId-checkbox">' +
+        '<div id="plan-viz-search-collapsed"><button id="plan-viz-search-toggle"></button></div>' +
+        '<div id="plan-viz-search-expanded" class="d-none">' +
+          '<input id="plan-viz-search-input">' +
+          '<button id="plan-viz-search-prev"></button>' +
+          '<button id="plan-viz-search-next"></button>' +
+          '<button id="plan-viz-search-close"></button>' +
+        '</div>' +
+      '</div>' +
+    '</div>';
+
+  const renderedModes = [];
+  const sandbox = new Function(
+    'onRender',
+    src +
+    '\nrenderPlanViz = function(mode) {' +
+    '  mode = mode || currentPlanVizMode || getPlanVizMode();' +
+    '  currentPlanVizMode = mode;' +
+    '  renderedPlanVizMode = mode;' +
+    '  onRender(mode);' +
+    '};' +
+    'return { initPlanVizControls, renderPlanViz, postprocessForAdditionalMetrics,' +
+    ' setupPlanVizSearch };')(
+    (mode) => renderedModes.push(mode));
+
+  // Tab opens in Compact mode.
+  sandbox.initPlanVizControls();
+  sandbox.renderPlanViz('compact');
+  sandbox.postprocessForAdditionalMetrics();
+  sandbox.setupPlanVizSearch();
+  expect(renderedModes).toEqual(['compact']);
+
+  // Another tab switches localStorage to Classic.
+  window.localStorage.setItem('plan-viz-mode', 'classic');
+
+  // "/" search shortcut must still work while this tab displays Compact.
+  const graphEl = document.getElementById('plan-viz-graph');
+  graphEl.matches = (sel) => sel === ':hover';
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true }));
+  expect(document.getElementById('plan-viz-search-expanded').classList.contains('d-none'))
+    .toBe(false);
+
+  // Toggling stage/task in this Compact tab must NOT silently switch it to Classic.
+  document.getElementById('stageId-and-taskId-checkbox').click();
+  expect(renderedModes).toEqual(['compact']);
+
+  // Clicking Classic in this tab must still work even though localStorage is already "classic".
+  document.querySelector('button[data-viz-mode="classic"]').click();
+  expect(renderedModes).toEqual(['compact', 'classic']);
+
+  // Switch this tab to Detailed, then another tab writes Classic to localStorage:
+  // toggling stage/task in this tab must re-render Detailed, not Classic.
+  document.querySelector('button[data-viz-mode="detailed"]').click();
+  window.localStorage.setItem('plan-viz-mode', 'classic');
+  document.getElementById('stageId-and-taskId-checkbox').click();
+  expect(renderedModes).toEqual(['compact', 'classic', 'detailed', 'detailed']);
+
+  window.localStorage.clear();
+});

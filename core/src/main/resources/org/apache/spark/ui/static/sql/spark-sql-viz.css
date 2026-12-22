@@ -276,19 +276,20 @@ svg g.cluster.search-dimmed {
   overflow-x: auto;
 }
 
-#plan-viz-content[data-viz-mode="classic"] svg g.node {
+/* Scoped on the <svg> element itself so standalone SVG exports keep Classic styling. */
+svg.plan-viz-classic g.node {
   cursor: pointer;
 }
 
-#plan-viz-content[data-viz-mode="classic"] svg g.node g.label {
+svg.plan-viz-classic g.node g.label {
   line-height: 1.35;
 }
 
-#plan-viz-content[data-viz-mode="classic"] svg g.cluster > g.label {
+svg.plan-viz-classic g.cluster > g.label {
   font-size: 0.85rem;
   font-style: normal;
 }
 
-#plan-viz-content[data-viz-mode="classic"] svg g.cluster text :first-child {
+svg.plan-viz-classic g.cluster text :first-child {
   font-size: 1em;
 }

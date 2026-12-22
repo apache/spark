@@ -38,12 +38,20 @@ var currentPlanGraph = null;
 // Node search state. matches[] is in DOM (top-down) order, index is the active match.
 var planVizSearchState = { query: "", matches: [], index: -1 };
 
+// Active visualization mode selected for this page, and the mode last rendered into the SVG.
+// Kept in memory rather than re-reading localStorage so changes in other tabs do not affect
+// this page, and mode clicks while collapsed can defer rendering until the section expands.
+var currentPlanVizMode = null;
+var renderedPlanVizMode = null;
+
 function shouldRenderPlanViz() {
   return planVizContainer().selectAll("svg").empty();
 }
 
-function renderPlanViz() {
-  var mode = getPlanVizMode();
+function renderPlanViz(mode) {
+  mode = mode || currentPlanVizMode || getPlanVizMode();
+  currentPlanVizMode = mode;
+  renderedPlanVizMode = mode;
   var classic = mode === "classic";
   applyPlanVizModeUI(mode);
 
@@ -51,6 +59,7 @@ function renderPlanViz() {
   container.selectAll("svg").remove();
 
   var svg = container.append("svg");
+  svg.classed("plan-viz-classic", classic);
   if (!classic) {
     svg.attr("width", "100%").attr("height", "70vh");
   }
@@ -327,9 +336,9 @@ function onClickAdditionalMetricsCheckbox(checkboxNode) {
   if (selectedNodeId && cachedNodeDetails) {
     updateDetailsPanel(selectedNodeId, cachedNodeDetails);
   }
-  // Re-render graph nodes when metrics are shown inline (detailed or classic mode).
-  if (getPlanVizMode() !== "compact") {
-    renderPlanViz();
+  // Re-render graph nodes when this page is rendering metrics inline (detailed or classic mode).
+  if (renderedPlanVizMode && renderedPlanVizMode !== "compact") {
+    renderPlanViz(renderedPlanVizMode);
   }
 }
 
@@ -340,6 +349,9 @@ function togglePlanViz() { // eslint-disable-line no-unused-vars
   });
   if (arrow.classed("arrow-open")) {
     d3.select("#plan-viz-content").style("display", "flex");
+    if (currentPlanVizMode && currentPlanVizMode !== renderedPlanVizMode) {
+      renderPlanViz(currentPlanVizMode);
+    }
   } else {
     d3.select("#plan-viz-content").style("display", "none");
   }
@@ -704,22 +716,37 @@ function getPlanVizMode() {
   return "compact";
 }
 
+function isPlanVizCollapsed() {
+  var arrow = document.getElementById("plan-viz-graph-arrow");
+  if (arrow && !arrow.classList.contains("arrow-open")) {
+    return true;
+  }
+  var content = document.getElementById("plan-viz-content");
+  return Boolean(content && content.style.display === "none");
+}
+
 function initPlanVizControls() {
   var stageTaskCheckbox = document.getElementById("stageId-and-taskId-checkbox");
   if (stageTaskCheckbox) {
     stageTaskCheckbox.checked =
       window.localStorage.getItem("stageId-and-taskId-checked") === "true";
   }
+  currentPlanVizMode = getPlanVizMode();
+  updatePlanVizModeButtons(currentPlanVizMode);
   var group = document.getElementById("plan-viz-mode-group");
   if (!group) return;
   group.querySelectorAll("button[data-viz-mode]").forEach(function (btn) {
     btn.addEventListener("click", function () {
       var nextMode = btn.getAttribute("data-viz-mode");
-      if (PLAN_VIZ_MODES.indexOf(nextMode) < 0 || nextMode === getPlanVizMode()) {
+      if (PLAN_VIZ_MODES.indexOf(nextMode) < 0 || nextMode === currentPlanVizMode) {
         return;
       }
+      currentPlanVizMode = nextMode;
       window.localStorage.setItem("plan-viz-mode", nextMode);
-      renderPlanViz();
+      updatePlanVizModeButtons(nextMode);
+      if (!isPlanVizCollapsed()) {
+        renderPlanViz(nextMode);
+      }
     });
   });
 }
@@ -983,7 +1010,7 @@ function setupPlanVizSearch() {
 
   document.addEventListener("keydown", function (event) {
     if (event.ctrlKey || event.metaKey || event.altKey) return;
-    if (event.key !== "/" || getPlanVizMode() === "classic") return;
+    if (event.key !== "/" || renderedPlanVizMode === "classic") return;
     var tag = event.target && event.target.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || event.target.isContentEditable) {
       return;
@@ -1189,7 +1216,7 @@ function reapplyPlanVizSearch() {
 document.addEventListener("DOMContentLoaded", function () {
   if (shouldRenderPlanViz()) {
     initPlanVizControls();
-    renderPlanViz();
+    renderPlanViz(currentPlanVizMode);
   }
 
   var zoomInBtn = document.getElementById("plan-viz-zoom-in");
@@ -1213,7 +1240,7 @@ document.addEventListener("DOMContentLoaded", function () {
 
   // Keyboard shortcuts when the SVG is focused or the user hovers over it.
   document.addEventListener("keydown", function (event) {
-    if (event.ctrlKey || event.metaKey || event.altKey || getPlanVizMode() === "classic") {
+    if (event.ctrlKey || event.metaKey || event.altKey || renderedPlanVizMode === "classic") {
       return;
     }
     var tag = event.target && event.target.tagName;
