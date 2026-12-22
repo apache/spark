@@ -240,6 +240,11 @@ private[io] class FailureGuardedLZFOutputStream(out: OutputStream, sink: OutputS
  * The output of a parallel LZF stream, which the codec's writer thread writes to. Each write and
  * close holds the same lock, so a close made after a failure waits for the write in flight. Writes
  * after close() throw an IOException instead of reaching the stream behind the gate.
+ *
+ * compress-lzf 1.2.1 flushes and closes this gate before it interrupts its writer thread, so a
+ * close() interrupted while it waits for the writer also waits here for the write in flight. This
+ * keeps the sink closed before its owner aborts it; a write that never returns needs a compress-lzf
+ * change to interrupt the writer first.
  */
 private[io] class PLZFSinkGate(sink: OutputStream) extends OutputStream {
   private var closed = false
