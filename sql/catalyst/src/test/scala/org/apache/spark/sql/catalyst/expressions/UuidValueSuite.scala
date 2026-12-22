@@ -137,6 +137,17 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
     }
   }
 
+  test("UUID sort prefixes use the first eight canonical bytes") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val input = BoundReference(0, UuidType, nullable = true)
+      val prefix = SortPrefix(SortOrder(input, Ascending))
+      values.foreach { id =>
+        checkEvaluation(prefix, id.getMostSignificantBits, InternalRow(UuidUtils.toBytes(id)))
+      }
+      checkEvaluation(prefix, null, InternalRow(null))
+    }
+  }
+
   test("UUID equality, unsigned ordering, membership and map keys use byte contents") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       val value = Literal(values(2))
