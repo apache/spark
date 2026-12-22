@@ -24269,7 +24269,10 @@ def variant_get(v: "ColumnOrName", path: Union[Column, str], targetType: str) ->
         a column containing the extraction path strings or a string representing the extraction
         path. A valid path should start with `$` and is followed by zero or more segments like
         A column that evaluates to a string.
-        `[123]`, `.name`, `['name']`, or `["name"]`.
+        `[123]`, `[*]`, `.name`, `['name']`, or `["name"]`. A `[*]` segment matches every element
+        of an array: the sub-variant is then an array of all the values the path matches, which is
+        empty if no value matches, and `targetType` applies to that whole array. The result is
+        null if there is no array at the first `[*]`.
     targetType : str
         A DDL-formatted type string. Must be a constant.
         the target data type to cast into, in a DDL-formatted string
@@ -24284,6 +24287,7 @@ def variant_get(v: "ColumnOrName", path: Union[Column, str], targetType: str) ->
     -----
     Affected by these public SQL configurations:
 
+    * ``spark.sql.mapKeyDedupPolicy``
     * ``spark.sql.session.timeZone``
     * ``spark.sql.timestampType``
 
@@ -24296,6 +24300,10 @@ def variant_get(v: "ColumnOrName", path: Union[Column, str], targetType: str) ->
     [Row(r=None)]
     >>> df.select(variant_get(parse_json(df.json), df.path, "int").alias("r")).collect()
     [Row(r=1)]
+    >>> df = spark.createDataFrame([ {'json': '''{ "a" : [{"b": 1}, {"c": 2}, {"b": 3}] }'''} ])
+    >>> v = parse_json(df.json)
+    >>> df.select(variant_get(v, "$.a[*].b", "array<int>").alias("r")).collect()
+    [Row(r=[1, 3])]
     """
     from pyspark.sql.classic.column import _to_java_column
 
@@ -24327,7 +24335,10 @@ def try_variant_get(v: "ColumnOrName", path: Union[Column, str], targetType: str
         a column containing the extraction path strings or a string representing the extraction
         path. A valid path should start with `$` and is followed by zero or more segments like
         A column that evaluates to a string.
-        `[123]`, `.name`, `['name']`, or `["name"]`.
+        `[123]`, `[*]`, `.name`, `['name']`, or `["name"]`. A `[*]` segment matches every element
+        of an array: the sub-variant is then an array of all the values the path matches, which is
+        empty if no value matches, and `targetType` applies to that whole array. The result is
+        null if there is no array at the first `[*]`.
     targetType : str
         A DDL-formatted type string. Must be a constant.
         the target data type to cast into, in a DDL-formatted string
@@ -24342,6 +24353,7 @@ def try_variant_get(v: "ColumnOrName", path: Union[Column, str], targetType: str
     -----
     Affected by these public SQL configurations:
 
+    * ``spark.sql.mapKeyDedupPolicy``
     * ``spark.sql.session.timeZone``
     * ``spark.sql.timestampType``
 
@@ -24356,6 +24368,12 @@ def try_variant_get(v: "ColumnOrName", path: Union[Column, str], targetType: str
     [Row(r=None)]
     >>> df.select(try_variant_get(parse_json(df.json), df.path, "int").alias("r")).collect()
     [Row(r=1)]
+    >>> df = spark.createDataFrame([ {'json': '''{ "a" : [{"b": 1}, {"c": 2}, {"b": 3}] }'''} ])
+    >>> v = parse_json(df.json)
+    >>> df.select(try_variant_get(v, "$.a[*].b", "array<int>").alias("r")).collect()
+    [Row(r=[1, 3])]
+    >>> df.select(try_variant_get(v, "$.a[*].b", "int").alias("r")).collect()
+    [Row(r=None)]
     """
     from pyspark.sql.classic.column import _to_java_column
 

@@ -28,7 +28,7 @@ import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
 import org.apache.spark.sql.catalyst.{InternalRow, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.{NoSuchNamespaceException, SuppliedRelationRegistry}
 import org.apache.spark.sql.catalyst.plans.logical.{MergeIntoTable, UpdateTable}
-import org.apache.spark.sql.connector.ReserveSchemaNullabilityCatalog
+import org.apache.spark.sql.connector.{ReserveSchemaNullabilityCatalog, V2InMemoryRelationCatalog}
 import org.apache.spark.sql.connector.catalog.{
   Identifier, InMemoryCatalog, InMemoryRelationCatalog, InMemoryRowLevelOperationTableCatalog, Table
 }
@@ -44,26 +44,63 @@ import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{DataTypes, StructType}
 import org.apache.spark.util.Utils
 
-class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
+abstract class ParseSqlAnalyzeSuiteBase extends QueryTest with SharedSparkSession {
 
   private def evalJson(sql: String, mode: String = "ANALYZE"): JValue = {
     val result = spark.sql(s"SELECT parse_sql($sql, '$mode')").head().getString(0)
     parse(result)
   }
 
-  private def evalStatement(sql: String, mode: String = "ANALYZE"): JObject = {
+  protected def evalStatement(sql: String, mode: String = "ANALYZE"): JObject = {
     evalJson("'" + sql.replace("'", "''") + "'", mode) match {
       case JArray(List(value: JObject)) => value
       case other => fail(s"expected one statement object, got: $other")
     }
   }
 
-  private def jsonType(name: String): JObject = JObject("name" -> JString(name))
-  private val jsonInt: JObject = jsonType("int")
-  private val jsonBigint: JObject = jsonType("bigint")
-  private val jsonString: JObject = JObject(
+  protected def evalBatch(sql: String): List[JObject] =
+    evalJson("'" + sql.replace("'", "''") + "'") match {
+      case JArray(values) => values.map(_.asInstanceOf[JObject])
+      case other => fail(s"expected a JSON array, got: $other")
+    }
+
+  /** Run a full `SELECT parse_sql(...)` and return its statement objects. */
+  protected def evalCall(query: String): List[JObject] =
+    parse(spark.sql(query).head().getString(0)) match {
+      case JArray(values) => values.map(_.asInstanceOf[JObject])
+      case other => fail(s"expected a JSON array, got: $other")
+    }
+
+  protected def nested(script: JObject): List[JObject] = script \ "statements" match {
+    case JArray(values) => values.map(_.asInstanceOf[JObject])
+    case other => fail(s"expected nested statements, got: $other")
+  }
+
+  protected def errorClass(statement: JObject): JValue = statement \ "error" \ "errorClass"
+
+  protected def queryContext(statement: JObject): JObject =
+    statement \ "error" \ "queryContext" match {
+      case JArray(List(ctx: JObject)) => ctx
+      case other => fail(s"expected one query context, got: $other")
+    }
+
+  protected val emoji = new String(Character.toChars(0x1F600))
+
+  protected def jsonType(name: String): JObject = JObject("name" -> JString(name))
+  protected val jsonInt: JObject = jsonType("int")
+  protected val jsonBigint: JObject = jsonType("bigint")
+  protected val jsonString: JObject = JObject(
     "name" -> JString("string"),
     "collation" -> JString("UTF8_BINARY"))
+
+  protected def typedColumns(columns: (String, JObject)*): JArray = JArray(columns.map {
+    case (name, dataType) => JObject("name" -> JArray(List(JString(name))), "type" -> dataType)
+  }.toList)
+
+  protected def ref(parts: String*): JArray = JArray(parts.map(JString).toList)
+}
+
+class ParseSqlAnalyzeSuite extends ParseSqlAnalyzeSuiteBase {
 
   private val jsonBoolean: JObject = jsonType("boolean")
 
@@ -190,27 +227,6 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
       assert(analyzed \ "analyze_success" === JBool(false))
     }
   }
-
-  private def evalBatch(sql: String): List[JObject] =
-    evalJson("'" + sql.replace("'", "''") + "'") match {
-      case JArray(values) => values.map(_.asInstanceOf[JObject])
-      case other => fail(s"expected a JSON array, got: $other")
-    }
-
-  private def typedColumns(columns: (String, JObject)*): JArray = JArray(columns.map {
-    case (name, dataType) => JObject("name" -> JArray(List(JString(name))), "type" -> dataType)
-  }.toList)
-
-  private def ref(parts: String*): JArray = JArray(parts.map(JString).toList)
-
-  /** Run a full `SELECT parse_sql(...)` and return its statement objects. */
-  private def evalCall(query: String): List[JObject] =
-    parse(spark.sql(query).head().getString(0)) match {
-      case JArray(values) => values.map(_.asInstanceOf[JObject])
-      case other => fail(s"expected a JSON array, got: $other")
-    }
-
-  private def errorClass(statement: JObject): JValue = statement \ "error" \ "errorClass"
 
   test("ANALYZE script sees tables and views it creates without creating them") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true",
@@ -741,6 +757,47 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
           assert(cols(0) \ "type" \ "element_nullable" === JBool(nullable))
           assert(cols(1) \ "type" \ "value_nullable" === JBool(nullable))
           assert((cols(2) \ "type" \ "fields")(0) \ "nullable" === JBool(nullable))
+      }
+    }
+  }
+
+  test("ANALYZE carries CTAS and view schemas without reloading their query sources") {
+    val cat = "parse_sql_loads"
+    val base = s"$cat.ns.base"
+    val view = s"$cat.ns.source_view"
+    withSQLConf(
+        SQLConf.PARSE_SQL_ENABLED.key -> "true",
+        SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+        s"spark.sql.catalog.$cat" -> classOf[V2InMemoryRelationCatalog].getName) {
+      val catalog = spark.sessionState.catalogManager.catalog(cat)
+        .asInstanceOf[V2InMemoryRelationCatalog]
+      // Recording a new target checks whether it already exists. Count only query sources.
+      val sources = Set("source_view", "base")
+      def sourceLoads: Seq[String] = catalog.loadRelationCalls.map(_.name()).filter(sources).sorted
+      withTable(base) {
+        withView(view) {
+          sql(s"CREATE TABLE $base (id BIGINT) USING parquet")
+          sql(s"CREATE VIEW $view AS SELECT id FROM $base")
+          for {
+            target <- Seq("parse_sql_carried", s"$cat.ns.carried")
+            create <- Seq(s"CREATE TABLE $target USING parquet", s"CREATE VIEW $target")
+          } {
+            val ddl = s"$create AS SELECT id AS carried FROM $view"
+            val state = spark.sessionState
+            catalog.resetLoadRelationCalls()
+            state.executePlan(state.sqlParser.parsePlan(ddl), CommandExecutionMode.SKIP).analyzed
+            val expected = sourceLoads
+            assert(expected.toSet === sources, ddl)
+
+            catalog.resetLoadRelationCalls()
+            val List(created, read) = evalBatch(s"$ddl; SELECT * FROM $target")
+            assert(created \ "analyze_success" === JBool(true), created)
+            assert(created \ "source_table_references" ===
+              JArray(List(ref(cat, "ns", "source_view"))))
+            assert(read \ "select_list" === typedColumns("carried" -> jsonBigint), read)
+            assert(sourceLoads === expected, ddl)
+          }
+        }
       }
     }
   }
@@ -2291,7 +2348,10 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
   test("ANALYZE resolves injected procedure variables") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       Seq("false", "true").foreach { singlePass =>
-        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+        withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
           val json = spark.sql(
             """SELECT parse_sql(
               |  'SELECT proc.parm1 AS x',
@@ -2315,7 +2375,10 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
       sql("DECLARE VARIABLE parse_sql_shadow_v INT DEFAULT 1")
       try {
         Seq("false", "true").foreach { singlePass =>
-          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+          withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
             val json = spark.sql(
               """SELECT parse_sql(
                 |  'SELECT parse_sql_shadow_v AS x',
@@ -2388,7 +2451,10 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
       sql("CREATE TABLE parse_sql_overlay_t (a BIGINT) USING parquet")
       try {
         Seq("false", "true").foreach { singlePass =>
-          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+          withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
           val supplied = spark.sql(
             """SELECT parse_sql(
               |  'SELECT a FROM parse_sql_overlay_t',
@@ -2407,7 +2473,10 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
           }
           sql("CREATE OR REPLACE TEMP VIEW parse_sql_overlay_t AS SELECT true AS a")
           try {
-            withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+            withSQLConf(
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+              SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
             val temp = spark.sql(
               """SELECT parse_sql(
                 |  'SELECT a FROM parse_sql_overlay_t',
@@ -2439,7 +2508,10 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
       withTempView("parse_sql_v") {
         sql("CREATE OR REPLACE TEMP VIEW parse_sql_v AS SELECT 1 AS a")
         Seq("false", "true").foreach { singlePass =>
-          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+          withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
             val sources = evalCall(
               """SELECT parse_sql(
                 |  'SELECT b FROM parse_sql_v;
@@ -2458,7 +2530,10 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
             }
           }
         }
-        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false") {
+        withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
           val insert = spark.sql(
             """SELECT parse_sql(
               |  'INSERT INTO parse_sql_v VALUES (2)',
@@ -2620,7 +2695,10 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
   test("ANALYZE binds supplied positional and named parameter markers") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       Seq("false", "true").foreach { singlePass =>
-        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+        withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
           val pos = spark.sql(
             """SELECT parse_sql(
               |  'SELECT abs(?) AS x',
@@ -2707,11 +2785,6 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
       assert(parsed \ "parse_success" === JBool(true))
       assert(parsed \ "analyze_success" === JNothing)
     }
-  }
-
-  private def nested(script: JObject): List[JObject] = script \ "statements" match {
-    case JArray(values) => values.map(_.asInstanceOf[JObject])
-    case other => fail(s"expected nested statements, got: $other")
   }
 
   private def checkScriptFailure(script: JObject, leaves: Int, condition: String): Unit = {
@@ -3108,14 +3181,6 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
         JString("UNSUPPORTED_FEATURE.SQL_SCRIPTING_DROP_TEMPORARY_VARIABLE")))
     }
   }
-
-  private def queryContext(statement: JObject): JObject =
-    statement \ "error" \ "queryContext" match {
-      case JArray(List(ctx: JObject)) => ctx
-      case other => fail(s"expected one query context, got: $other")
-    }
-
-  private val emoji = new String(Character.toChars(0x1F600))
 
   test("ANALYZE script EXECUTE IMMEDIATE hides script locals and allows session variable DDL") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
@@ -3588,7 +3653,7 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
       ).foreach { case (supplied, query) =>
         val overlay = s"relations => array(named_struct('name', '$supplied', 'schema', 'a INT'))"
         val result = evalCall(s"SELECT parse_sql('$query', 'ANALYZE', $overlay)").head
-        assert(errorClass(result) === JString("_LEGACY_ERROR_TEMP_1008"), result)
+        assert(errorClass(result) === JString("CANNOT_READ_VIEW_AS_STREAM.BATCH_TEMP_VIEW"), result)
       }
       val persistent = "relations => array(named_struct('name', 'parse_sql_st_p', " +
         "'schema', 'a INT'))"
@@ -4010,7 +4075,10 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
             sql("CREATE TEMPORARY FUNCTION script_payload_f() RETURNS INT " +
               "RETURN size(script_payload)")
             Seq("false", "true").foreach { singlePass =>
-              withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+              withSQLConf(
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+                SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
                 val script = evalStatement(
                   """BEGIN
                     |  FOR r AS SELECT true AS script_payload DO
@@ -4024,7 +4092,10 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
               }
             }
             // SQL function expressions are not supported by the single-pass resolver.
-            withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false") {
+            withSQLConf(
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+              SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
               val script = evalStatement(
                 "BEGIN DECLARE script_payload BOOLEAN; SELECT script_payload_f() AS n; END")
               assert(script \ "analyze_success" === JBool(true), script)
@@ -4133,7 +4204,7 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
       val changes = "UNSUPPORTED_FEATURE.CHANGE_DATA_CAPTURE_ON_RELATION"
       val probes = Seq(
         s"SELECT * FROM $local VERSION AS OF 1" -> timeTravel,
-        s"SELECT * FROM STREAM $local" -> "_LEGACY_ERROR_TEMP_1008",
+        s"SELECT * FROM STREAM $local" -> "CANNOT_READ_VIEW_AS_STREAM.BATCH_TEMP_VIEW",
         s"SELECT * FROM $global CHANGES FROM VERSION 0" -> changes,
         s"SELECT * FROM $table VERSION AS OF 1" -> timeTravel,
         s"SELECT * FROM STREAM $table" -> "UNSUPPORTED_FEATURE.TABLE_OPERATION",

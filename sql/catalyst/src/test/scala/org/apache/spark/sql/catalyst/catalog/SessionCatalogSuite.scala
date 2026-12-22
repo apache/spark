@@ -707,8 +707,27 @@ abstract class SessionCatalogSuite extends AnalysisTest with Eventually {
           sessionCatalog.alterTableDataSchema(
             TableIdentifier("t1", Some("default")), StructType(oldTab.dataSchema.drop(1)))
         },
-        condition = "_LEGACY_ERROR_TEMP_1071",
-        parameters = Map("nonExistentColumnNames" -> "[col1]"))
+        condition = "UNSUPPORTED_FEATURE.DROP_COLUMNS_FROM_DATA_SCHEMA",
+        sqlState = "0A000",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`t1`",
+          "columnNames" -> "`col1`"))
+
+      val t2 = newTable("t2", "default")
+      sessionCatalog.createTable(
+        t2.copy(schema = StructType(StructField("x.y", IntegerType) +: t2.schema.fields)),
+        ignoreIfExists = false)
+      val oldTab2 = sessionCatalog.externalCatalog.getTable("default", "t2")
+      checkError(
+        exception = intercept[AnalysisException] {
+          sessionCatalog.alterTableDataSchema(
+            TableIdentifier("t2", Some("default")), StructType(oldTab2.dataSchema.drop(1)))
+        },
+        condition = "UNSUPPORTED_FEATURE.DROP_COLUMNS_FROM_DATA_SCHEMA",
+        sqlState = "0A000",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`t2`",
+          "columnNames" -> "`x.y`"))
     }
   }
 
@@ -2116,6 +2135,53 @@ abstract class SessionCatalogSuite extends AnalysisTest with Eventually {
         // And the cache is gone.
         assert(catalog.getCachedTable(table) === null)
       }
+    }
+  }
+
+  test("SPARK-62940: replaceCachedTable replaces the cached plan only while it is the expected " +
+    "plan and the table relation cache has no TTL") {
+    val stale = Range(1, 10, 1, 10)
+    val derived = Range(2, 10, 1, 10)
+    val other = Range(3, 10, 1, 10)
+
+    val noTTL = new SQLConf()
+    noTTL.setConf(StaticSQLConf.METADATA_CACHE_TTL_SECONDS, -1L)
+    withConfAndEmptyCatalog(noTTL) { catalog =>
+      val table = QualifiedTableName(
+        CatalogManager.SESSION_CATALOG_NAME, catalog.getCurrentDatabase, "test")
+      catalog.cacheTable(table, stale)
+
+      // The entry is the expected plan, so it is replaced.
+      catalog.replaceCachedTable(table, stale, derived)
+      assert(catalog.getCachedTable(table) eq derived)
+
+      // The entry is another plan, so it is kept.
+      catalog.replaceCachedTable(table, stale, other)
+      assert(catalog.getCachedTable(table) eq derived)
+
+      // The entry is compared with the expected plan by reference: a plan equal to the entry
+      // does not match it.
+      val equalToDerived = derived.copy()
+      assert(equalToDerived == derived && !(equalToDerived eq derived))
+      catalog.replaceCachedTable(table, equalToDerived, other)
+      assert(catalog.getCachedTable(table) eq derived)
+
+      // The entry was invalidated, so no entry is inserted.
+      catalog.invalidateCachedTable(table)
+      catalog.replaceCachedTable(table, derived, other)
+      assert(catalog.getCachedTable(table) === null)
+    }
+
+    // With a TTL, a write would restart the expiry of the entry, so the entry is kept. The TTL
+    // is long enough for the entry not to expire during the test.
+    val withTTL = new SQLConf()
+    withTTL.setConf(StaticSQLConf.METADATA_CACHE_TTL_SECONDS, 3600L)
+    withConfAndEmptyCatalog(withTTL) { catalog =>
+      val table = QualifiedTableName(
+        CatalogManager.SESSION_CATALOG_NAME, catalog.getCurrentDatabase, "test")
+      catalog.cacheTable(table, stale)
+      catalog.replaceCachedTable(table, stale, derived)
+      assert(catalog.getCachedTable(table) eq stale)
     }
   }
 
