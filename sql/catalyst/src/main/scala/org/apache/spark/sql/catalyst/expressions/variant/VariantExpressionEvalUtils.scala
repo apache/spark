@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.expressions.variant
 
 import scala.util.control.NonFatal
 
-import org.apache.spark.SparkRuntimeException
+import org.apache.spark.{SparkException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.util.{ArrayData, MapData}
 import org.apache.spark.sql.errors.QueryExecutionErrors
@@ -76,17 +76,33 @@ object VariantExpressionEvalUtils {
   def isValidVariant(input: VariantVal): Boolean =
     VariantUtil.isValidVariant(input.getValue, input.getMetadata)
 
+  def canonicalizeVariant(input: VariantVal): VariantVal = {
+    val variant = new Variant(input.getValue, input.getMetadata)
+    val canonicalized = try {
+      VariantBuilder.canonicalize(variant)
+    } catch {
+      case _: VariantSizeLimitException =>
+        throw QueryExecutionErrors.variantConstructorSizeLimitError(VariantUtil.SIZE_LIMIT)
+    }
+    if (canonicalized eq variant) {
+      input
+    } else {
+      new VariantVal(canonicalized.getValue, canonicalized.getMetadata)
+    }
+  }
+
   /**
    * Parse a JSONPath for a variant manipulation function. Throws `INVALID_VARIANT_PATH` on a
-   * malformed path, or on the empty (root `$`) path unless `allowRoot` is set (as
-   * `variant_array_append` does, since `$` refers to the root array there).
+   * malformed path, on a path with `[*]`, or on the empty (root `$`) path unless `allowRoot` is
+   * set (as `variant_array_append` does, since `$` refers to the root array there).
    */
   def parseVariantPath(
       pathValue: String,
       functionName: String,
       legacyPathBackslashAsLiteral: Boolean,
       allowRoot: Boolean = false): Array[VariantPathSegment] = {
-    val parsed = VariantPathParser.parse(pathValue, legacyPathBackslashAsLiteral).getOrElse {
+    val parsed = VariantPathParser.parse(
+      pathValue, legacyPathBackslashAsLiteral, allowWildcard = false).getOrElse {
       throw QueryExecutionErrors.invalidVariantPath(pathValue, functionName)
     }
     if (!allowRoot && parsed.isEmpty) {
@@ -125,6 +141,8 @@ object VariantExpressionEvalUtils {
     segments.map {
       case ObjectExtraction(key) => new VariantBuilder.ObjectKeySegment(key)
       case ArrayExtraction(index) => new VariantBuilder.ArrayIndexSegment(index)
+      case ArrayWildcardExtraction =>
+        throw SparkException.internalError("Unexpected `[*]` in a variant manipulation path.")
     }
   }
 

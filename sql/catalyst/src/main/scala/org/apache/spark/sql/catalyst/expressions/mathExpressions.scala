@@ -684,6 +684,47 @@ case class RoundFloor(child: Expression, scale: Expression)
     copy(child = newLeft, scale = newRight)
 }
 
+/**
+ * The FLOOR or CEILING of a decimal to fewer fraction digits, with which type coercion compares
+ * decimals exactly (see `DecimalPrecisionTypeCoercion`). It renders as `floor` or `ceil`. For a
+ * decimal input and a non-negative literal scale below the input's, its result type is
+ * DECIMAL(38, scale): a common type that rounds an operand always has 38 digits, so this is the
+ * type of every comparison that uses the bound, which then needs no cast of it. When its result
+ * type holds every rounded value, it is NULL only for a NULL input, so it is as nullable as its
+ * input: unlike `floor` and `ceil`, whose nullability users see.
+ */
+case class ExactDecimalBound(child: Expression, scale: Expression, ceiling: Boolean)
+  extends RoundBase(
+    child,
+    scale,
+    if (ceiling) BigDecimal.RoundingMode.CEILING else BigDecimal.RoundingMode.FLOOR,
+    if (ceiling) "ROUND_CEILING" else "ROUND_FLOOR") {
+
+  override def inputTypes: Seq[AbstractDataType] = Seq(DecimalType, IntegerType)
+
+  override def nodeName: String = if (ceiling) "ceil" else "floor"
+
+  override def flatArguments: Iterator[Any] = Iterator(child, scale)
+
+  override protected def roundedDataType: DataType = (child.dataType, scale) match {
+    case (DecimalType.Fixed(_, s), Literal(target: Int, IntegerType))
+        if target >= 0 && target < s =>
+      DecimalType(DecimalType.MAX_PRECISION, target)
+    case _ => super.roundedDataType
+  }
+
+  override def nullable: Boolean = (child.dataType, scale) match {
+    case (DecimalType.Fixed(p, s), Literal(target: Int, IntegerType))
+        if target >= 0 && target < s && p - s + 1 + target <= DecimalType.MAX_PRECISION =>
+      child.nullable
+    case _ => true
+  }
+
+  override protected def withNewChildrenInternal(
+      newLeft: Expression, newRight: Expression): ExactDecimalBound =
+    copy(child = newLeft, scale = newRight)
+}
+
 object Factorial {
 
   def factorial(n: Int): Long = {
@@ -764,6 +805,142 @@ case class Factorial(child: Expression)
 
   override protected def withNewChildInternal(newChild: Expression): Factorial =
     copy(child = newChild)
+}
+
+@ExpressionDescription(
+  usage = "_FUNC_(expr1, expr2) - Returns the greatest common divisor of `expr1` and `expr2`.",
+  arguments = """
+    Arguments:
+      * expr1 - The first value. An expression that evaluates to an integral number.
+      * expr2 - The second value. An expression that evaluates to an integral number.
+  """,
+  examples = """
+    Examples:
+      > SELECT _FUNC_(24, 36);
+       12
+      > SELECT _FUNC_(-24, 36);
+       12
+      > SELECT _FUNC_(0, 0);
+       0
+  """,
+  since = "4.5.0",
+  group = "math_funcs")
+case class Gcd(
+    left: Expression,
+    right: Expression,
+    ansiEnabled: Boolean = SQLConf.get.ansiEnabled)
+  extends BinaryExpression with ImplicitCastInputTypes with SupportQueryContext {
+  override def nullIntolerant: Boolean = true
+
+  def this(left: Expression, right: Expression) =
+    this(left, right, ansiEnabled = SQLConf.get.ansiEnabled)
+
+  // Not LongType: an implicit cast would silently truncate a fractional argument.
+  override def inputTypes: Seq[AbstractDataType] = Seq(IntegralType, IntegralType)
+
+  override def dataType: DataType = LongType
+
+  // Overflow yields null in non-ANSI mode.
+  override def nullable: Boolean = true
+
+  override def initQueryContext(): Option[QueryContext] = if (ansiEnabled) {
+    Some(origin.context)
+  } else {
+    None
+  }
+
+  protected override def nullSafeEval(left: Any, right: Any): Any = {
+    MathUtils.gcd(
+      left.asInstanceOf[Number].longValue, right.asInstanceOf[Number].longValue, ansiEnabled,
+      getContextOrNull())
+  }
+
+  override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    val errorContext = getContextOrNullCode(ctx, ansiEnabled)
+    val result = ctx.freshName("gcd")
+    nullSafeCodeGen(ctx, ev, (leftValue, rightValue) => {
+      s"""
+        java.lang.Long $result = org.apache.spark.sql.catalyst.util.MathUtils.gcd(
+          (long) $leftValue, (long) $rightValue, $ansiEnabled, $errorContext);
+        if ($result == null) {
+          ${ev.isNull} = true;
+        } else {
+          ${ev.value} = $result;
+        }
+      """
+    })
+  }
+
+  override protected def withNewChildrenInternal(
+      newLeft: Expression, newRight: Expression): Gcd = copy(left = newLeft, right = newRight)
+}
+
+@ExpressionDescription(
+  usage = "_FUNC_(expr1, expr2) - Returns the least common multiple of `expr1` and `expr2`.",
+  arguments = """
+    Arguments:
+      * expr1 - The first value. An expression that evaluates to an integral number.
+      * expr2 - The second value. An expression that evaluates to an integral number.
+  """,
+  examples = """
+    Examples:
+      > SELECT _FUNC_(4, 6);
+       12
+      > SELECT _FUNC_(-4, 6);
+       12
+      > SELECT _FUNC_(0, 5);
+       0
+  """,
+  since = "4.5.0",
+  group = "math_funcs")
+case class Lcm(
+    left: Expression,
+    right: Expression,
+    ansiEnabled: Boolean = SQLConf.get.ansiEnabled)
+  extends BinaryExpression with ImplicitCastInputTypes with SupportQueryContext {
+  override def nullIntolerant: Boolean = true
+
+  def this(left: Expression, right: Expression) =
+    this(left, right, ansiEnabled = SQLConf.get.ansiEnabled)
+
+  // Not LongType: an implicit cast would silently truncate a fractional argument.
+  override def inputTypes: Seq[AbstractDataType] = Seq(IntegralType, IntegralType)
+
+  override def dataType: DataType = LongType
+
+  // Overflow yields null in non-ANSI mode.
+  override def nullable: Boolean = true
+
+  override def initQueryContext(): Option[QueryContext] = if (ansiEnabled) {
+    Some(origin.context)
+  } else {
+    None
+  }
+
+  protected override def nullSafeEval(left: Any, right: Any): Any = {
+    MathUtils.lcm(
+      left.asInstanceOf[Number].longValue, right.asInstanceOf[Number].longValue, ansiEnabled,
+      getContextOrNull())
+  }
+
+  override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    val errorContext = getContextOrNullCode(ctx, ansiEnabled)
+    val result = ctx.freshName("lcm")
+    nullSafeCodeGen(ctx, ev, (leftValue, rightValue) => {
+      s"""
+        java.lang.Long $result = org.apache.spark.sql.catalyst.util.MathUtils.lcm(
+          (long) $leftValue, (long) $rightValue, $ansiEnabled, $errorContext);
+        if ($result == null) {
+          ${ev.isNull} = true;
+        } else {
+          ${ev.value} = $result;
+        }
+      """
+    })
+  }
+
+  override protected def withNewChildrenInternal(
+      newLeft: Expression, newRight: Expression): Lcm = copy(left = newLeft, right = newRight)
 }
 
 @ExpressionDescription(
@@ -868,9 +1045,15 @@ case class Log1p(child: Expression) extends UnaryLogExpression(StrictMath.log1p,
   since = "1.4.0",
   group = "math_funcs")
 // scalastyle:on line.size.limit
-case class Rint(child: Expression) extends UnaryMathExpression(math.rint, "ROUND") {
+case class Rint(child: Expression) extends UnaryMathExpression(MathUtils.rint, "ROUND") {
   override def funcName: String = "rint"
   override def prettyName: String = getTagValue(FunctionRegistry.FUNC_ALIAS).getOrElse("rint")
+
+  override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    val mathUtils = MathUtils.getClass.getCanonicalName.stripSuffix("$")
+    defineCodeGen(ctx, ev, c => s"$mathUtils.rint($c)")
+  }
+
   override protected def withNewChildInternal(newChild: Expression): Rint = copy(child = newChild)
 }
 
@@ -1703,9 +1886,14 @@ abstract class RoundBase(child: Expression, scale: Expression,
   // round of Decimal would eval to null if it fails to `changePrecision`
   override def nullable: Boolean = true
 
+  override def nullIntolerant: Boolean = true
+
   override def foldable: Boolean = child.foldable
 
-  override lazy val dataType: DataType = child.dataType match {
+  override lazy val dataType: DataType = roundedDataType
+
+  /** The result type, whose precision and scale a decimal `child` is rounded to. */
+  protected def roundedDataType: DataType = child.dataType match {
     case DecimalType.Fixed(p, s) =>
       // After rounding we may need one more digit in the integral part,
       // e.g. `ceil(9.9, 0)` -> `10`, `ceil(99, -1)` -> `100`.

@@ -1,7 +1,6 @@
 ---
 layout: global
-title: "MLlib: Main Guide"
-displayTitle: "Machine Learning Library (MLlib) Guide"
+title: Machine Learning Library (MLlib) Guide
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with

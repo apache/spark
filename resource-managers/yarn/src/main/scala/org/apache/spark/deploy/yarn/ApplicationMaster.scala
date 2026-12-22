@@ -549,7 +549,7 @@ private[spark] class ApplicationMaster(
     try {
       val dumps = Utils.getThreadDump()
       val sorted = Option(userClassThread) match {
-        case Some(t) => dumps.sortBy(d => if (d.threadId == t.getId) 0 else 1)
+        case Some(t) => dumps.sortBy(d => if (d.threadId == t.threadId) 0 else 1)
         case None => dumps
       }
       logError(log"Thread dump on SparkContext initialization timeout:\n" +
@@ -746,10 +746,6 @@ private[spark] class ApplicationMaster(
       // When running pyspark, the app is run using PythonRunner. The second argument is the list
       // of files to add to PYTHONPATH, which Client.scala already handles, so it's empty.
       userArgs = Seq(args.primaryPyFile, "") ++ userArgs
-    }
-    if (args.primaryRFile != null &&
-        (args.primaryRFile.endsWith(".R") || args.primaryRFile.endsWith(".r"))) {
-      // TODO(davies): add R dependencies here
     }
 
     val mainMethod = userClassLoader.loadClass(args.userClass)

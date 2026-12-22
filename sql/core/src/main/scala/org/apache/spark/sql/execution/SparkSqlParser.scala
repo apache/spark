@@ -154,6 +154,7 @@ class SparkSqlParser extends AbstractSqlParser {
           case NamedParameterContext(params) => params.nonEmpty
           case PositionalParameterContext(params) => params.nonEmpty
           case HybridParameterContext(args, _) => args.nonEmpty
+          case AnalyzeParameterContext(params, _) => params.args.nonEmpty
         }
         if (SQLConf.get.legacyParameterSubstitutionConstantsOnly) {
           // Legacy mode: Parameters are detected but substitution is deferred to analysis phase.
@@ -161,10 +162,10 @@ class SparkSqlParser extends AbstractSqlParser {
           (variableSubstituted, PositionMapper.identity(variableSubstituted), contextHasParams)
         } else {
           // Modern mode: Perform parameter substitution during parsing.
-          val (substituted, mapper) =
+          val substitution =
             ParameterHandler.substituteParameters(variableSubstituted, context)
           // Only set hasParameters if the context actually contains parameters.
-          (substituted, mapper, contextHasParams)
+          (substitution.sqlText, substitution.positionMapper, contextHasParams)
         }
       case None =>
         // No parameter context provided; skip parameter substitution.
@@ -180,7 +181,7 @@ class SparkSqlParser extends AbstractSqlParser {
       currentOrigin.copy(
         sqlText = Some(paramSubstituted),
         startIndex = Some(0),
-        stopIndex = Some(paramSubstituted.length - 1),
+        stopIndex = Some(paramSubstituted.codePointCount(0, paramSubstituted.length) - 1),
         positionMapper = Some(positionMapper)
       )
     } else {
@@ -856,7 +857,7 @@ class SparkSqlAstBuilder extends AstBuilder {
         throw QueryParsingErrors.defineTempViewWithIfNotExistsError(ctx)
       }
 
-      withIdentClause(ctx.identifierReference(), Seq(qPlan), (ident, otherPlans) => {
+      val plan = withIdentClause(ctx.identifierReference(), Seq(qPlan), (ident, otherPlans) => {
         val viewName = normalizeTempViewIdentifier(ident, ctx)
         val tableIdentifier = TableIdentifier(viewName)
 
@@ -872,6 +873,11 @@ class SparkSqlAstBuilder extends AstBuilder {
           ctx.REPLACE != null,
           viewType = viewType)
       })
+      // With an IDENTIFIER clause, the view command is built only after the analysis of the query.
+      if (!plan.isInstanceOf[DefinesView]) {
+        plan.setTagValue(DefinesView.BUILDER_TAG, ())
+      }
+      plan
     }
   }
 
@@ -1294,7 +1300,6 @@ class SparkSqlAstBuilder extends AstBuilder {
       recordReader: StringLitContext,
       schemaLess: Boolean): ScriptInputOutputSchema = {
     if (recordWriter != null || recordReader != null) {
-      // TODO: what does this message mean?
       throw QueryParsingErrors.useDefinedRecordReaderOrWriterClassesError(ctx)
     }
 
@@ -1388,8 +1393,11 @@ class SparkSqlAstBuilder extends AstBuilder {
 
     val path = Option(ctx.path).map(x => string(visitStringLit(x))).getOrElse("")
 
-    if (!(path.isEmpty ^ storage.locationUri.isEmpty)) {
+    if (path.nonEmpty && storage.locationUri.nonEmpty) {
       throw QueryParsingErrors.directoryPathAndOptionsPathBothSpecifiedError(ctx)
+    }
+    if (path.isEmpty && storage.locationUri.isEmpty) {
+      throw QueryParsingErrors.directoryPathMissingError(ctx)
     }
 
     if (!path.isEmpty) {

@@ -145,7 +145,11 @@ class HiveParquetSourceSuite extends ParquetPartitioningTest with ParquetTest {
       singleRowDF.createOrReplaceTempView("single")
 
       Seq("true", "false").foreach { parquetConversion =>
-        withSQLConf(HiveUtils.CONVERT_METASTORE_PARQUET.key -> parquetConversion) {
+        // Single-pass does not yet apply Hive Parquet metastore conversion; pin to the
+        // fixed-point analyzer.
+        withSQLConf(
+          HiveUtils.CONVERT_METASTORE_PARQUET.key -> parquetConversion,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
           val tableName = "test_parquet_ctas"
           withTable(tableName) {
             sql(
@@ -209,7 +213,11 @@ class HiveParquetSourceSuite extends ParquetPartitioningTest with ParquetTest {
 
   test("SPARK-25993 CREATE EXTERNAL TABLE with subdirectories") {
     Seq("true", "false").foreach { parquetConversion =>
-      withSQLConf(HiveUtils.CONVERT_METASTORE_PARQUET.key -> parquetConversion) {
+      // Single-pass does not yet apply Hive Parquet metastore conversion; pin to the fixed-point
+      // analyzer.
+      withSQLConf(
+        HiveUtils.CONVERT_METASTORE_PARQUET.key -> parquetConversion,
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
         withTempPath { path =>
           withTable("parq_tbl1", "parq_tbl2", "parq_tbl3",
             "tbl1", "tbl2", "tbl3", "tbl4", "tbl5", "tbl6") {

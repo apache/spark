@@ -47,11 +47,13 @@ object TreePattern extends Enumeration  {
   val DATETIME: Value = Value
   val DYNAMIC_PRUNING_EXPRESSION: Value = Value
   val DYNAMIC_PRUNING_SUBQUERY: Value = Value
+  val EVAL_ONLY_WHEN: Value = Value
   val EXISTS_SUBQUERY = Value
   val EXPRESSION_WITH_RANDOM_SEED: Value = Value
   val EXTERNAL_UDF: Value = Value
   val EXTRACT_VALUE: Value = Value
   val FUNCTION_TABLE_RELATION_ARGUMENT_EXPRESSION: Value = Value
+  val GAP_FILL_ROWS: Value = Value
   val GENERATOR: Value = Value
   val GROUPING_ANALYTICS: Value = Value
   val GET_JSON_OBJECT: Value = Value
@@ -59,6 +61,7 @@ object TreePattern extends Enumeration  {
   val IF: Value = Value
   val IN: Value = Value
   val IN_SUBQUERY: Value = Value
+  val INFERRED_FILTER: Value = Value
   val INSET: Value = Value
   val INVOKE: Value = Value
   val JSON_TO_STRUCT: Value = Value
@@ -70,6 +73,7 @@ object TreePattern extends Enumeration  {
   val LIKE_FAMLIY: Value = Value
   val LIST_SUBQUERY: Value = Value
   val LITERAL: Value = Value
+  val LOAD_FILE_CONTENT: Value = Value
   val MAP_FROM_ARRAYS: Value = Value
   val MAP_FROM_ENTRIES: Value = Value
   val MAP_OBJECTS: Value = Value
@@ -84,12 +88,15 @@ object TreePattern extends Enumeration  {
   val OR: Value = Value
   val OUTER_REFERENCE: Value = Value
   val PARAMETER: Value = Value
+  val PARSE_SQL: Value = Value
+  val PER_PARTITION_RUNTIME_FILTER_SUBQUERY: Value = Value
   val PIPE_EXPRESSION: Value = Value
   val PLAN_EXPRESSION: Value = Value
   val PYTHON_UDF: Value = Value
   val REGEXP_EXTRACT_FAMILY: Value = Value
   val REGEXP_REPLACE: Value = Value
   val RESOLVED_STAR: Value = Value
+  val ROW_VALUE_PREDICATE: Value = Value
   val RUNTIME_REPLACEABLE: Value = Value
   val SEMI_STRUCTURED_EXTRACT: Value = Value
   val SCALAR_SUBQUERY: Value = Value
@@ -127,6 +134,7 @@ object TreePattern extends Enumeration  {
   val UNRESOLVED_DF_STAR: Value = Value
   val UNRESOLVED_FUNCTION: Value = Value
   val UNRESOLVED_IDENTIFIER: Value = Value
+  val UNRESOLVED_JSON_CONSTRUCTOR: Value = Value
   val UNRESOLVED_ORDINAL: Value = Value
   val UNRESOLVED_PLAN_ID: Value = Value
   val UNRESOLVED_REGEX: Value = Value
@@ -149,6 +157,8 @@ object TreePattern extends Enumeration  {
   val COLLECT_METRICS: Value = Value
   val COMMAND: Value = Value
   val CTE: Value = Value
+  val CTE_REUSE: Value = Value
+  val DATA_SOURCE_V2_NORMALIZED_READ: Value = Value
   val DATA_SOURCE_V2_RELATION: Value = Value
   val DATA_SOURCE_V2_SCAN_RELATION: Value = Value
   val DELETE_FROM_TABLE: Value = Value
@@ -160,9 +170,13 @@ object TreePattern extends Enumeration  {
   val EVENT_TIME_WATERMARK: Value = Value
   val EXCEPT: Value = Value
   val EXECUTE_IMMEDIATE: Value = Value
+  val EXTERNAL_LOOKUP_HINT: Value = Value
+  val EXTERNAL_LOOKUP_JOIN: Value = Value
+  val FORCE_SKIP_INLINE_CTE_DEF: Value = Value
   val INTERSECT: Value = Value
   val FILTER: Value = Value
   val GENERATE: Value = Value
+  val HIVE_SCAN_WITH_READ_MODE: Value = Value
   val INLINE_TABLE_EVAL: Value = Value
   val INNER_LIKE_JOIN: Value = Value
   val JOIN: Value = Value
@@ -171,6 +185,7 @@ object TreePattern extends Enumeration  {
   val LIMIT: Value = Value
   val LOCAL_RELATION: Value = Value
   val LOGICAL_QUERY_STAGE: Value = Value
+  val LOOKUP_ONLY_RELATION: Value = Value
   val MERGE_INTO_TABLE: Value = Value
   val METRIC_VIEW_PLACEHOLDER: Value = Value
   val NATURAL_LIKE_JOIN: Value = Value
@@ -182,6 +197,7 @@ object TreePattern extends Enumeration  {
   val PIPE_OPERATOR: Value = Value
   val PIPE_OPERATOR_SELECT: Value = Value
   val PIVOT: Value = Value
+  val PLAN_REUSE_REPARTITION: Value = Value
   val PROJECT: Value = Value
   val PYTHON_DATA_SOURCE: Value = Value
   val RELATION_CHANGES: Value = Value
@@ -213,6 +229,7 @@ object TreePattern extends Enumeration  {
   val UNRESOLVED_BIN_BY: Value = Value
   val UNRESOLVED_DEDUPLICATE: Value = Value
   val UNRESOLVED_EVENT_TIME_WATERMARK: Value = Value
+  val UNRESOLVED_GAP_FILL: Value = Value
   val UNRESOLVED_HAVING: Value = Value
   val UNRESOLVED_HINT: Value = Value
   val UNRESOLVED_INSERT: Value = Value
@@ -227,5 +244,6 @@ object TreePattern extends Enumeration  {
   val UNRESOLVED_WITH: Value = Value
 
   // Execution Plan patterns (alphabetically ordered)
+  val CTE_REUSE_EXCHANGE: Value = Value
   val EXCHANGE: Value = Value
 }

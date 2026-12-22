@@ -121,7 +121,7 @@ trait BinaryArrayExpressionWithImplicitCast
   since = "1.5.0",
   group = "collection_funcs")
 case class Size(child: Expression, legacySizeOfNull: Boolean)
-  extends UnaryExpression with ExpectsInputTypes {
+  extends UnaryExpression with ExpectsInputTypes with NoThrow {
 
   def this(child: Expression) = this(child, SQLConf.get.legacySizeOfNull)
 
@@ -331,7 +331,7 @@ case class ArraysZip(children: Seq[Expression], names: Seq[Expression])
         case (e: NamedExpression, _) => NamePlaceholder
         case (g: GetStructField, _) => Literal(g.extractFieldName)
         case (g: GetArrayStructFields, _) => Literal(g.field.name)
-        case (g: GetMapValue, _) => Literal(g.key)
+        case (GetMapValue(_, StringLiteral(key)), _) => Literal(key)
         case (_, idx) => Literal(idx.toString)
       })
   }
@@ -1544,6 +1544,8 @@ case class ArrayContains(left: Expression, right: Expression)
   @transient private lazy val ordering: Ordering[Any] =
     TypeUtils.getInterpretedOrdering(right.dataType)
 
+  // TODO: Decimals whose common type would round one of them still compare rounded values here,
+  // unlike in `map_contains_key` (see `DecimalPrecisionTypeCoercion`).
   override def inputTypes: Seq[AbstractDataType] = {
     (left.dataType, right.dataType) match {
       case (_, NullType) => Seq.empty
@@ -2878,7 +2880,7 @@ case class Get(left: Expression, right: Expression)
 
   override def inputTypes: Seq[AbstractDataType] = left.dataType match {
     case _: ArrayType => Seq(ArrayType, IntegerType)
-    // Do not apply implicit cast if the first arguement is not array type.
+    // Do not apply implicit cast if the first argument is not array type.
     case _ => Nil
   }
 
@@ -3072,7 +3074,9 @@ case class ElementAt(
           val errorContext = getContextOrNullCode(ctx)
           val utils = classOf[ArrayExpressionUtils].getName
           val assignment = s"${ev.value} = ${CodeGenerator.getValue(eval1, dataType, index)};"
-          val body = if (arrayElementNullable) {
+          // `ev.isNull` is declared only for a nullable expression. Otherwise the index raises
+          // an error or selects an element that cannot be NULL.
+          val body = if (nullable && arrayElementNullable) {
             s"""
                |if ($eval1.isNullAt($index)) {
                |  ${ev.isNull} = true;
@@ -3093,7 +3097,10 @@ case class ElementAt(
         nullSafeCodeGen(ctx, ev, (eval1, eval2) => {
           val index = ctx.freshName("elementAtIndex")
           val intIndex = ctx.freshName("elementAtIntIndex")
-          val nullCheck = if (arrayElementNullable) {
+          // `ev.isNull` is declared only for a nullable expression. Otherwise the index is 0, or
+          // selects an element that cannot be NULL, so neither this branch nor the out-of-bounds
+          // branch below is taken.
+          val nullCheck = if (nullable && arrayElementNullable) {
             s"""
                |if ($eval1.isNullAt($intIndex)) {
                |  ${ev.isNull} = true;
@@ -3104,6 +3111,7 @@ case class ElementAt(
           }
           val errorContext = getContextOrNullCode(ctx)
           val indexOutOfBoundBranch = defaultValueOutOfBound match {
+            case _ if !nullable => ""
             case Some(value) =>
               val defaultValueEval = value.genCode(ctx)
               s"""
@@ -5626,15 +5634,9 @@ case class ArrayInsert(
     }
   }
 
-  private lazy val positivePos = if (second.foldable) {
-    val pos = second.eval().asInstanceOf[Int]
-    if (pos > 0) {
-      Some(pos)
-    } else {
-      None
-    }
-  } else {
-    None
+  private lazy val positivePos = ExprUtils.tryEvalFoldable(second) match {
+    case Some(pos: Int) if pos > 0 => Some(pos)
+    case _ => None
   }
 
   override def eval(input: InternalRow): Any = {

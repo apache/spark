@@ -19,6 +19,7 @@ package org.apache.spark.util;
 
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 import com.google.common.cache.CacheBuilder
@@ -132,6 +133,15 @@ class NonFateSharingCacheSuite extends SparkFunSuite {
       )
     }
     testImpl(cache, loader, thread1Task, thread2Task)
+  }
+
+  test("SPARK-62402: the largest expiration does not overflow") {
+    val cache = NonFateSharingCache[String, String](
+      maximumSize = 0L,
+      expireAfterAccessTime = Long.MaxValue,
+      expireAfterAccessTimeUnit = TimeUnit.HOURS)
+    assert(cache.get(TEST_KEY, () => TEST_KEY) === TEST_KEY)
+    assert(cache.getIfPresent(TEST_KEY) === TEST_KEY)
   }
 
   def testImpl(
