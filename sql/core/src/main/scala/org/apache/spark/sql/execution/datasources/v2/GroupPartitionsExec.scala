@@ -692,7 +692,7 @@ private[sql] object GroupPartitionsExec {
     // is shared by the members below.
     // When reducers are applied, the stored reduced expressions are rebuilt over each
     // `KeyedPartitioning`'s own argument and reported instead of the original ones, except for a
-    // member whose argument at a reduced position reads no column, which is left out. Their
+    // member whose argument at a reduced position is a `Literal`, which is left out. Their
     // data types match the reduced partition keys for the identity-vs-transform and
     // single-side-transform reducers; for the both-sides-reduce shape no single transform
     // describes the keys, so the reduce marks it (see `KeyedShuffleSpec.reducersBothWays`).
@@ -730,24 +730,25 @@ private[sql] object GroupPartitionsExec {
       // below read, so they read the same positions.
       def projected(k: KeyedPartitioning): Seq[Expression] =
         joinKeyPositions.fold(k.expressions)(_.map(k.expressions))
-      // A member whose argument at a reduced position reads no column, e.g. a side shuffled onto
-      // an identity layout over the literal of an as-of join's `ON i.id = 1`, cannot have the
-      // reduced transform rebuilt over it, since the literal would read as one of its parameters.
-      // Such a member says nothing about the reduced keys, so it is left out of what this node
-      // reports, and the other members still describe them.
-      def readsNoColumnAtReducedPosition(k: KeyedPartitioning): Boolean = reducers.exists { rs =>
+      // A member with a `Literal` at a reduced position, e.g. a side shuffled onto an identity
+      // layout over the literal of an as-of join's `ON i.id = 1`, is left out: the reduced
+      // transform cannot be rebuilt over the literal, which would read as one of its parameters
+      // (`TransformExpression.canRebuildOver`). Its rows still carry the reduced keys, so an
+      // operator above that is keyed on the literal, e.g. an as-of join `ON 1 = c.id`, then
+      // shuffles. A member over another key that reads no column, e.g. a scalar subquery, is kept.
+      def literalAtReducedPosition(k: KeyedPartitioning): Boolean = reducers.exists { rs =>
         projected(k).zip(rs).exists {
-          case (expr, Some(_: KeyReducer)) => expr.references.isEmpty
+          case (expr, Some(_: KeyReducer)) => !TransformExpression.canRebuildOver(expr)
           case _ => false
         }
       }
       val members = PartitioningCollection.flatten(p)
       val reported: Partitioning with Expression = if (members.exists {
-        case k: KeyedPartitioning => readsNoColumnAtReducedPosition(k)
+        case k: KeyedPartitioning => literalAtReducedPosition(k)
         case _ => false
       }) {
         members.filter {
-          case k: KeyedPartitioning => !readsNoColumnAtReducedPosition(k)
+          case k: KeyedPartitioning => !literalAtReducedPosition(k)
           case _ => true
         } match {
           case Seq(single: Partitioning with Expression) => single

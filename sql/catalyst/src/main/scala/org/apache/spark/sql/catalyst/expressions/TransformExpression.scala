@@ -192,8 +192,8 @@ case class TransformExpression(
       case l: Literal => l
       case c => rewriteColumn(c) match {
         // A literal would read as a parameter from then on, so the transform would lose its column.
-        case l: Literal => throw SparkException.internalError(
-          s"Cannot rebuild $this over the literal $l: its column arguments must stay columns")
+        case k if !TransformExpression.canRebuildOver(k) => throw SparkException.internalError(
+          s"Cannot rebuild $this over the literal $k: its column arguments must stay columns")
         case rewritten => rewritten
       }
     }).asInstanceOf[TransformExpression]
@@ -204,9 +204,9 @@ case class TransformExpression(
   /**
    * This transform's identity, or None if some argument references more than one column or is not
    * deterministic (e.g. `b + c`), or is a literal whose type `Literal` equality does not compare
-   * exactly: a `FLOAT` or `DOUBLE`, alone or nested, since it equates `0.0` with `-0.0` and every
-   * NaN with every other, which a function can tell apart. Such a transform is not the same as any
-   * other, and a scan partitioned by it reports no partitioning
+   * exactly: a `FLOAT` or `DOUBLE`, alone or nested, since it equates every NaN with every other,
+   * and a top-level `0.0` with `-0.0`, which a function can tell apart. Such a transform is not the
+   * same as any other, and a scan partitioned by it reports no partitioning
    * (`KeyedPartitioning.supportsExpressions`).
    */
   lazy val functionId: Option[TransformFunctionId] = if (!literalsCompareExactly) None else {
@@ -879,10 +879,18 @@ object TransformExpression extends Logging {
   }
 
   /**
+   * Whether a transform can be rebuilt over `key` as a column argument (`rewriteColumnSlots`):
+   * any expression but a `Literal`, which would read as one of its literal parameters from then
+   * on (`columnSlots`), e.g. a column or a scalar subquery. `KeyedShuffleSpec` lays a side out on
+   * such a key, and `GroupPartitionsExec` keeps a member over one at a reduced position.
+   */
+  def canRebuildOver(key: Expression): Boolean = !key.isInstanceOf[Literal]
+
+  /**
    * Whether `Literal` equality tells apart every two values of `dataType`, so that a parameter of
    * the type can be part of a transform's identity. Not for a `FLOAT` or `DOUBLE`, alone or nested,
-   * a UDT's underlying type included: `Literal` equates `0.0` with `-0.0`, and every NaN with every
-   * other.
+   * a UDT's underlying type included: `Literal` equates every NaN with every other, and a
+   * top-level `0.0` with `-0.0`.
    */
   private def comparesExactly(dataType: DataType): Boolean = !dataType.existsRecursively {
     case FloatType | DoubleType => true

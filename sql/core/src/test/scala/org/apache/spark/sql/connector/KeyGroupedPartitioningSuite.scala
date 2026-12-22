@@ -26,12 +26,14 @@ import org.apache.spark.{SparkConf, SparkException}
 import org.apache.spark.rdd.SortedMergeCoalescedRDD
 import org.apache.spark.sql.{AnalysisException, DataFrame, ExplainSuiteHelper, QueryTest, Row}
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.encoders.ExamplePointUDT
 import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, BloomFilterMightContain, Cast, Descending, DynamicPruningExpression, ExprId, Literal, TransformExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Complete
 import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, Inner, JoinType, LeftAnti, LeftSemi, LeftSingle, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.plans.physical
 import org.apache.spark.sql.catalyst.plans.physical.{HASH_ROUTING, KeyedPartitioning, PartitioningCollection, REPLICATED_FOR_JOIN, ROUTING_LOST, SPLIT_FOR_JOIN}
+import org.apache.spark.sql.catalyst.util.GenericArrayData
 import org.apache.spark.sql.connector.catalog.{BufferedRows, Column, Identifier, InMemoryBaseTable, InMemoryCatalog, InMemoryCatalystRuntimeFilterCatalog, InMemoryTable, InMemoryTableCatalog, InMemoryWithV2FilterCatalog}
 import org.apache.spark.sql.connector.catalog.constraints.Constraint
 import org.apache.spark.sql.connector.catalog.functions._
@@ -3167,6 +3169,63 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-50593: a reducing join keeps a member laid out on a scalar subquery") {
+    // The inner as-of join lays `purchases` out on `bucket(8, <subquery>)`, and the join with
+    // `b4` above reduces both sides onto `bucket(4, _)`. The subquery is not a literal, so the
+    // reduced transform is rebuilt over it, and the reduced node keeps that member, which the
+    // aggregate keyed on the subquery's value uses instead of a shuffle of its own.
+    createTable(items, itemsColumns, Array(bucket(8, "id")))
+    sql(s"INSERT INTO testcat.ns.$items VALUES " +
+      "(1, 'aa', 40.0, cast('2020-01-02' as timestamp)), " +
+      "(1, 'ab', 41.0, cast('2020-01-15' as timestamp)), " +
+      "(2, 'bb', 10.0, cast('2020-01-02' as timestamp)), " +
+      "(3, 'cc', 15.5, cast('2020-02-01' as timestamp))")
+    createTable(purchases, purchasesColumns, Array.empty)
+    sql(s"INSERT INTO testcat.ns.$purchases VALUES " +
+      "(1, 42.0, cast('2020-01-01' as timestamp)), (3, 19.5, cast('2020-01-14' as timestamp))")
+    createTable("b4", itemsColumns, Array(bucket(4, "id")))
+    sql("INSERT INTO testcat.ns.b4 VALUES " +
+      "(1, 'x', 1.0, cast('2020-01-01' as timestamp)), " +
+      "(2, 'y', 2.0, cast('2020-01-01' as timestamp)), " +
+      "(3, 'z', 3.0, cast('2020-01-01' as timestamp))")
+    val minItem = s"(SELECT min(item_id) FROM testcat.ns.$purchases)"
+    Seq("false", "true").foreach { aqe =>
+      withSQLConf(
+          SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          // Pushed below the join, the subquery predicate would leave no key at the as-of join.
+          SQLConf.OPTIMIZER_EXCLUDED_RULES.key ->
+            ("org.apache.spark.sql.catalyst.optimizer.PushPredicateThroughJoin," +
+              "org.apache.spark.sql.catalyst.optimizer.PushDownPredicates"),
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+        val df = sql(
+          s"""SELECT k, count(*) FROM (
+             |  SELECT $minItem AS k, y.id FROM (
+             |    SELECT x.id, x.price, b.name FROM (
+             |      SELECT i.id, p.price FROM testcat.ns.$items i
+             |      ASOF JOIN testcat.ns.$purchases p
+             |        MATCH_CONDITION (i.arrive_time >= p.time) ON i.id = $minItem) x
+             |    JOIN testcat.ns.b4 b ON x.id = b.id) y)
+             |GROUP BY k""".stripMargin)
+        checkAnswer(df, Seq(Row(1, 2L)))
+        val plan = stripAQEPlan(df.queryExecution.executedPlan)
+        assert(collect(plan) { case s: ShuffleExchangeLike => s }.size == 1,
+          s"AQE $aqe: only purchases is shuffled:\n$plan")
+        val reducing = collect(plan) { case g: GroupPartitionsExec if g.reducers.isDefined => g }
+        assert(reducing.nonEmpty && reducing.forall { g =>
+          PartitioningCollection.flatten(g.outputPartitioning).exists {
+            case k: KeyedPartitioning => k.expressions.forall(_.references.isEmpty)
+            case _ => false
+          }
+        }, s"AQE $aqe: the reduced node keeps the subquery member:\n$plan")
+      }
+    }
+  }
+
   test("SPARK-50593: an identity side is not reduced onto a transform with a null parameter") {
     // A transform with a null or complex literal parameter is not reduced, against another
     // transform (see the `ReducibleFunction` javadoc) or an identity side, so with nothing else
@@ -3403,6 +3462,37 @@ class KeyGroupedPartitioningSuite
           checkAnswer(grouped, Seq(Row(0.0, 2L)))
           checkAnswer(sql("SELECT DISTINCT d FROM testcat.ns.doubles"), Seq(Row(0.0)))
           val scans = collect(grouped.queryExecution.executedPlan) { case s: BatchScanExec => s }
+          assert(scans.nonEmpty && scans.forall(!_.outputPartitioning.isInstanceOf[
+            KeyedPartitioning]), s"AQE $aqe")
+        }
+      }
+    }
+  }
+
+  test("SPARK-50593: a parameterized transform over a UDT holding a DOUBLE reports nothing") {
+    // An `ExamplePointUDT` point is stored as an array of two `DOUBLE`s, and `point_bits(p, 1)`
+    // reads the bits of its x, so it puts the points (-0.0, 1.0) and (0.0, 1.0), which are equal,
+    // under two keys. Reported, the two scans' layouts would be paired by key, and the join on `p`
+    // would lose its match, so the scans report nothing, and the join shuffles. SQL has no literal
+    // of the type, so the tables are filled through the catalog.
+    withFunction(PointBitsFunction) {
+      val cols = Array(Column.create("id", IntegerType), Column.create("p", new ExamplePointUDT))
+      val schema = StructType(Seq(
+        StructField("id", IntegerType), StructField("p", new ExamplePointUDT)))
+      Seq(("pa", 1, -0.0), ("pb", 2, 0.0)).foreach { case (table, id, x) =>
+        createTable(table, cols, Array(Expressions.apply("point_bits", Expressions.column("p"),
+          Expressions.literal(1))))
+        catalog.loadTable(Identifier.of(Array("ns"), table)).asInstanceOf[InMemoryBaseTable]
+          .withData(Array(new BufferedRows(Seq.empty, schema)
+            .withRow(InternalRow(id, new GenericArrayData(Array[Any](x, 1.0))))))
+      }
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+          val df = sql(
+            "SELECT pa.id, pb.id FROM testcat.ns.pa JOIN testcat.ns.pb ON pa.p = pb.p")
+          checkAnswer(df, Seq(Row(1, 2)))
+          val scans = collect(df.queryExecution.executedPlan) { case s: BatchScanExec => s }
           assert(scans.nonEmpty && scans.forall(!_.outputPartitioning.isInstanceOf[
             KeyedPartitioning]), s"AQE $aqe")
         }
@@ -11506,6 +11596,17 @@ class KeyGroupedPartitioningSuite
     // clustering column (the positional keyPositions model needs a single column per transform).
     assert(!physical.KeyedPartitioning.supportsExpressions(
       Seq(TransformExpression(BucketFunction, Seq(Literal(4), a, b)))))
+
+    // The shape is asked before the type, so a refused shape does not call `resultType()`, and a
+    // function whose result type cannot be read does not fail a scan it does not partition.
+    val unreadable = new ScalarFunction[Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, IntegerType, IntegerType)
+      override def resultType(): DataType = throw new IllegalStateException("not asked")
+      override def name(): String = "unreadable"
+      override def canonicalName(): String = name()
+    }
+    assert(!physical.KeyedPartitioning.supportsExpressions(
+      Seq(TransformExpression(unreadable, Seq(Literal(4), a, b)))))
   }
 
   test("SPARK-50593: integer truncate is reducible via lcm (generalized reducer, non-bucket)") {

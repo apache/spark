@@ -185,9 +185,9 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     assert(!leftColumn.hasSameReducedKeys(rightExpr), "a column member and an expression member")
   }
 
-  test("SPARK-50593: a reordered member that reads no column at a reduced position is left out") {
+  test("SPARK-50593: a reordered member with a literal at a reduced position is left out") {
     // Members [a, b] and [c, 1] share one layout. Projected onto [1, 0] they are [b, a] and
-    // [1, c], and only projected position 0 is reduced, so [1, c] reads no column there.
+    // [1, c], and only projected position 0 is reduced, so [1, c] has a literal there.
     val kp = KeyedPartitioning(Seq(exprA, exprB), Seq(row(1, 4), row(2, 5)))
     val literalMember = kp.copy(expressions = Seq(exprC, Literal(1)))
     val child =

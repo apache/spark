@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.plans.physical.KeyedPartitioning
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeUtils, GenericArrayData, IntervalUtils}
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, Reducer, ReducibleFunction, ScalarFunction}
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.types.{ArrayType, BinaryType, CalendarIntervalType, DataType, DataTypeTestUtils, DateType, DayTimeIntervalType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, ShortType, StringType, StructField, StructType, TimestampFamily, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, UserDefinedType, VarcharType, VariantType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, CalendarIntervalType, DataType, DataTypeTestUtils, DateType, DayTimeIntervalType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, ShortType, StringType, StructField, StructType, TimestampFamily, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, UserDefinedType, VarcharType, VariantType, VectorDataType, YearMonthIntervalType}
 import org.apache.spark.unsafe.types.{CalendarInterval, TimestampNanosVal, UTF8String}
 
 class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
@@ -99,9 +99,9 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
 
   test("SPARK-50593: only a new parameterized transform needs a column stored alike") {
     // A transform with literal parameters over a `UTF8_LCASE` string or a column that is or holds a
-    // `FLOAT` or `DOUBLE` may split equal values, so it is not reported. A `bucket` and a transform
-    // without parameters over the same columns are not refused here; SPARK-62150 is to refuse
-    // them through the clustering inference.
+    // `FLOAT` or `DOUBLE`, a map key and a UDT's underlying type included, may split equal values,
+    // so it is not reported. A `bucket` and a transform without parameters over the same columns
+    // are not refused here; SPARK-62150 is to refuse them through the clustering inference.
     val lcase = AttributeReference("s", StringType("UTF8_LCASE"))()
     val double = AttributeReference("d", DoubleType)()
     val float = AttributeReference("f", FloatType)()
@@ -111,7 +111,19 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     val nestedLcase =
       AttributeReference("ns", StructType(Seq(StructField("x", StringType("UTF8_LCASE")))))()
     val lcases = AttributeReference("as", ArrayType(StringType("UTF8_LCASE")))()
-    val columns = Seq(lcase, double, float, nested, doubles, doubleValues, nestedLcase, lcases)
+    val doubleKeys = AttributeReference("dk", MapType(DoubleType, IntegerType))()
+    // An `ExamplePointUDT` point is stored as an array of two `DOUBLE`s.
+    val point = AttributeReference("pt", new ExamplePointUDT)()
+    class LcaseUDT extends UserDefinedType[UTF8String] {
+      override def sqlType: DataType = StringType("UTF8_LCASE")
+      override def serialize(obj: UTF8String): Any = obj
+      override def deserialize(datum: Any): UTF8String = datum.asInstanceOf[UTF8String]
+      override def userClass: Class[UTF8String] = classOf[UTF8String]
+    }
+    val lcaseUdt = AttributeReference("lu", new LcaseUDT)()
+    val floats = AttributeReference("fv", VectorDataType(FloatType, 3))()
+    val columns = Seq(lcase, double, float, nested, doubles, doubleValues, nestedLcase, lcases,
+      doubleKeys, point, lcaseUdt, floats)
     columns.foreach { column =>
       val withParameter = TransformExpression(new NamedFunction("test.param"), Seq(column,
         Literal(1)))
@@ -122,6 +134,16 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       assert(KeyedPartitioning.supportsExpressions(Seq(bucketed)), bucketed)
       assert(KeyedPartitioning.supportsExpressions(Seq(parameterless)), parameterless)
     }
+    // A UDT is judged by its underlying type, so one stored as an `INT` is reported.
+    class IntUDT extends UserDefinedType[Integer] {
+      override def sqlType: DataType = IntegerType
+      override def serialize(obj: Integer): Any = obj
+      override def deserialize(datum: Any): Integer = datum.asInstanceOf[Integer]
+      override def userClass: Class[Integer] = classOf[Integer]
+    }
+    val intUdt = AttributeReference("iu", new IntUDT)()
+    val overIntUdt = TransformExpression(new NamedFunction("test.param"), Seq(intUdt, Literal(1)))
+    assert(KeyedPartitioning.supportsExpressions(Seq(overIntUdt)), overIntUdt)
   }
 
   test("SPARK-58769: expression equality follows the function's own equals") {

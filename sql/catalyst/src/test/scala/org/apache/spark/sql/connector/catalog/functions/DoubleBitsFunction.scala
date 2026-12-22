@@ -18,6 +18,7 @@
 package org.apache.spark.sql.connector.catalog.functions
 
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.encoders.ExamplePointUDT
 import org.apache.spark.sql.types.{DataType, DoubleType, IntegerType, LongType}
 
 /**
@@ -36,4 +37,19 @@ object DoubleBitsFunction extends SimpleFunction with ScalarFunction[Long] {
   override def toString: String = name()
   override def produceResult(input: InternalRow): Long =
     java.lang.Double.doubleToRawLongBits(input.getDouble(0))
+}
+
+/**
+ * `point_bits(col, n)`: [[DoubleBitsFunction]] over the x of an [[ExamplePointUDT]] point, whose
+ * values are stored as an array of two `DOUBLE`s. `n` is ignored.
+ */
+object PointBitsFunction extends SimpleFunction with ScalarFunction[Long] {
+  override def inputTypes(): Array[DataType] = Array(new ExamplePointUDT, IntegerType)
+  override def resultType(): DataType = LongType
+  override def name(): String = "point_bits"
+  override def canonicalName(): String = name()
+  override def description(): String = name()
+  override def toString: String = name()
+  override def produceResult(input: InternalRow): Long =
+    java.lang.Double.doubleToRawLongBits(input.getArray(0).getDouble(0))
 }

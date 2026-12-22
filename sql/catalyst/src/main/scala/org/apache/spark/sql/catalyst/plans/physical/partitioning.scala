@@ -27,12 +27,11 @@ import scala.util.Success
 import org.apache.spark.{SparkException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.optimizer.NormalizeFloatingNumbers
-import org.apache.spark.sql.catalyst.util.{truncatedString, InternalRowComparableWrapper, UnsafeRowUtils}
+import org.apache.spark.sql.catalyst.util.{truncatedString, InternalRowComparableWrapper}
 import org.apache.spark.sql.connector.catalog.functions.Reducer
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, CalendarIntervalType, DataType, IntegerType, MapType, StructType, UserDefinedType}
+import org.apache.spark.sql.types.{ArrayType, CalendarIntervalType, DataType, DoubleType, FloatType, IntegerType, MapType, StringType, StructType, UserDefinedType}
 import org.apache.spark.util.TransientBestEffortLazyVal
 
 /**
@@ -1394,10 +1393,12 @@ object KeyedPartitioning {
    * the hash their wrappers are grouped by, can handle values of `dataType`. The ordering compares
    * a map entry by entry and, in generated code, a `CALENDAR INTERVAL` by its fields, and the hash
    * reads both, though `RowOrdering.isOrderable`, the rule of `ORDER BY`, refuses both. The
-   * interpreted ordering (`NO_CODEGEN`) cannot compare an interval, so there a scan whose key sort
-   * reaches one fails. The hash cannot handle e.g. a `GEOMETRY` or a `FILE`, and neither can handle
-   * a `VARIANT`, so a scan never reports a layout over one, even with a single split, whose one key
-   * would be neither compared nor hashed: the check reads types only.
+   * interpreted ordering cannot compare an interval, and the ordering is cached per list of key
+   * types for the JVM, so a scan whose key sort reaches one fails once that list's ordering was
+   * built without generated code, e.g. under `NO_CODEGEN`, whatever the mode of later queries. The
+   * hash cannot handle e.g. a `GEOMETRY` or a `FILE`, and neither can handle a `VARIANT`, so a scan
+   * never reports a layout over one, even with a single split, whose one key would be neither
+   * compared nor hashed: the check reads types only.
    */
   private def canSortKeys(dataType: DataType): Boolean = dataType match {
     case CalendarIntervalType => true
@@ -1408,6 +1409,19 @@ object KeyedPartitioning {
     case other => RowOrdering.isOrderable(other)
   }
 
+  /**
+   * Whether equal values of `dataType` are stored alike: no `FLOAT` or `DOUBLE`, where `-0.0` and
+   * `0.0` are equal, and no string whose collation does not compare by binary equality (the test
+   * of `UnsafeRowUtils.isBinaryStable`), at any depth (`existsRecursively`: a struct's fields, an
+   * array's or a vector's elements, a map's keys and values), a UDT's underlying type included.
+   */
+  private def equalValuesStoredAlike(dataType: DataType): Boolean = !dataType.existsRecursively {
+    case udt: UserDefinedType[_] => !equalValuesStoredAlike(udt.sqlType)
+    case FloatType | DoubleType => true
+    case st: StringType => !st.supportsBinaryEquality
+    case _ => false
+  }
+
   def supportsExpressions(expressions: Seq[Expression]): Boolean = {
     // Exactly one column argument, a plain column reference, and literal parameters that `Literal`
     // equality compares exactly, which is what gives such a transform an identity
@@ -1416,20 +1430,18 @@ object KeyedPartitioning {
     // `canonicalName()`, which only comparing two transforms needs.
     //
     // A transform with literal parameters, other than one resolved from `bucket`, also needs a
-    // column whose equal values are stored alike: not a collation without binary equality, e.g.
-    // `UTF8_LCASE` (`UnsafeRowUtils.isBinaryStable`), nor a `FLOAT` or `DOUBLE`, alone or nested,
-    // where `-0.0` and `0.0` are equal (`NormalizeFloatingNumbers.needNormalize`). Over such a
-    // column, e.g. `truncate(s, 1)` puts `'A'` and `'a'` under two keys, and an aggregate over `s`
-    // would see them in two partitions. A `bucket` and a transform without parameters are not
-    // refused here.
+    // column whose equal values are stored alike (`equalValuesStoredAlike`): not a collation
+    // without binary equality, e.g. `UTF8_LCASE`, nor a `FLOAT` or `DOUBLE`, where `-0.0` and `0.0`
+    // are equal, alone or nested, a UDT's underlying type included. Over such a column, e.g.
+    // `truncate(s, 1)` puts `'A'` and `'a'` under two keys, and an aggregate over `s` would see
+    // them in two partitions. A `bucket` and a transform without parameters are not refused here.
     // TODO(SPARK-62150): drop this once the clustering inference refuses such a column for every
     // transform.
     def isSupportedTransform(transform: TransformExpression): Boolean =
       transform.literalsCompareExactly && (transform.columnSlots match {
         case Seq(col) =>
           isReference(col) && (transform.literalChildren.isEmpty ||
-            transform.fromBucketTransform || (UnsafeRowUtils.isBinaryStable(col.dataType) &&
-              !NormalizeFloatingNumbers.needNormalize(col.dataType)))
+            transform.fromBucketTransform || equalValuesStoredAlike(col.dataType))
         case _ => false
       })
 
@@ -1441,12 +1453,14 @@ object KeyedPartitioning {
     }
 
     // The scan sorts and groups the reported partition keys, so each expression's result has to be
-    // a type those handle (`canSortKeys`): a transform or a column may be e.g. a `VARIANT`.
-    expressions.forall(e => canSortKeys(e.dataType)) && expressions.forall {
+    // a type those handle (`canSortKeys`): a transform or a column may be e.g. a `VARIANT`. Asked
+    // after the shape, so that a refused shape costs no `resultType()` call and no `canSortKeys`
+    // walk.
+    expressions.forall {
       case t: TransformExpression if isSupportedTransform(t) => true
       case e: Expression if isReference(e) => true
       case _ => false
-    }
+    } && expressions.forall(e => canSortKeys(e.dataType))
   }
 
   /**
@@ -2999,9 +3013,10 @@ case class KeyedShuffleSpec(
   /**
    * A transform position is rebuilt over one of the other child's keys there ([[rebuildKey]]),
    * which must not be a `Literal`: the literal of an as-of join's `ON i.id = 1` would read as one
-   * of the transform's literal parameters, and leave the transform without a column. Nor may it be
-   * nondeterministic, which analysis already rules out for a join key. Where no key at the
-   * position qualifies, this layout does not serve, and both sides take a hash shuffle, as with
+   * of the transform's literal parameters, and leave the transform without a column. A key that
+   * reads no column must also be deterministic; analysis already rejects a nondeterministic join
+   * key, so one that reads a column is taken as it is. Where no key at the position qualifies,
+   * this layout does not serve, and both sides take a hash shuffle, as with
    * `spark.sql.sources.v2.bucketing.shuffle.enabled` off. A key that reads no column without being
    * a `Literal`, e.g. a scalar subquery, is a column argument, and is rebuilt over.
    */
@@ -3021,13 +3036,15 @@ case class KeyedShuffleSpec(
       : Option[Expression] = {
     val keys = positions.toSeq.map(clustering)
     keys.find(_.references.nonEmpty).orElse(
-      keys.find(k => k.deterministic && !k.isInstanceOf[Literal]))
+      keys.find(k => k.deterministic && TransformExpression.canRebuildOver(k)))
   }
 
   /**
    * `transform`, whose arguments other than its literal parameters are bare columns, with each
-   * replaced by `key`, which may be any expression other than a `Literal`, e.g. a scalar subquery
-   * ([[rebuildKey]]). Any other argument would lose what surrounds its column, e.g. the `+ 1` of
+   * replaced by `key`: an identity side's column, where `reducers` reduces an identity side onto
+   * `transform`, or the key [[rebuildKey]] chose, where `createPartitioning` lays a side out on
+   * it. Never a `Literal` (`TransformExpression.canRebuildOver`); e.g. a column or a scalar
+   * subquery. Any other argument would lose what surrounds its column, e.g. the `+ 1` of
    * `bucket(4, b + 1)`.
    */
   private def rebuiltOver(transform: TransformExpression, key: Expression)
