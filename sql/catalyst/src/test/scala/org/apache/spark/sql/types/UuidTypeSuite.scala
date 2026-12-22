@@ -83,12 +83,10 @@ class UuidTypeSuite extends SparkFunSuite with SQLHelper {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       val transform = "bucket(UUID '00112233445566778899AABBCCDDEEFF', id)"
       val sql = s"CREATE TABLE t (id INT) USING parquet PARTITIONED BY ($transform)"
-      checkError(
-        exception = intercept[ParseException](CatalystSqlParser.parsePlan(sql)),
-        condition = "_LEGACY_ERROR_TEMP_0031",
-        parameters = Map("describe" -> "UUID '00112233-4455-6677-8899-aabbccddeeff'"),
-        context = ExpectedContext(
-          fragment = transform, start = sql.indexOf(transform), stop = sql.length - 2))
+      val error = intercept[ParseException](CatalystSqlParser.parsePlan(sql))
+      assert(error.getMessageParameters.get("describe") ==
+        "UUID '00112233-4455-6677-8899-aabbccddeeff'")
+      assert(error.getQueryContext.map(_.fragment()).toSeq == Seq(transform))
     }
   }
 

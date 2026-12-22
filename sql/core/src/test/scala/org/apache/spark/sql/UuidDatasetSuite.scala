@@ -24,13 +24,14 @@ import scala.jdk.CollectionConverters._
 import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders
 import org.apache.spark.sql.execution.HiveResult
+import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.streaming.StreamTest
 import org.apache.spark.sql.types._
 
 case class UuidRecord(id: UUID, optional: Option[UUID], ids: Seq[UUID])
 
-class UuidDatasetSuite extends QueryTest with SharedSparkSession {
+class UuidDatasetSuite extends StreamTest {
   import testImplicits._
 
   // EncoderImplicits does not expose a UUID encoder while the type is in preview.
@@ -60,6 +61,22 @@ class UuidDatasetSuite extends QueryTest with SharedSparkSession {
       checkAnswer(spark.range(1).select(functions.lit(value)), Row(value))
       checkAnswer(spark.range(1).select(functions.typedLit(Seq(value, max))),
         Row(Seq(value, max)))
+    }
+  }
+
+  test("UUID literal filters a UUID column in batch and streaming queries") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val predicate = "id = UUID '00112233445566778899AABBCCDDEEFF'"
+      val other = UUID.fromString("00112233-4455-6677-8899-aabbccddeefe")
+      // Use an RDD so the optimizer cannot evaluate the filter on a LocalRelation.
+      val input = spark.sparkContext.parallelize(Seq(value, other, null))
+      val batch = spark.createDataset(input).toDF("id")
+      checkAnswer(batch.filter(predicate), Row(value))
+
+      val stream = MemoryStream[UUID](spark)
+      testStream(stream.toDS().toDF("id").filter(predicate))(
+        AddData(stream, value, other, null),
+        CheckAnswer(Row(value)))
     }
   }
 
