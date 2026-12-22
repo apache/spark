@@ -38,7 +38,7 @@ import org.apache.spark.sql.catalyst.analysis.AsOfVersion
 import org.apache.spark.sql.catalyst.analysis.TempTableAlreadyExistsException
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{BROADCAST, Join, JoinStrategyHint, LogicalPlan, SHUFFLE_HASH, SubqueryAlias, UnaryNode}
-import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, DateTimeConstants}
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharReadPolicy, DateTimeConstants}
 import org.apache.spark.sql.connector.catalog.{Column => V2Column}
 import org.apache.spark.sql.connector.catalog.BasicInMemoryTableCatalog
 import org.apache.spark.sql.connector.catalog.CatalogPlugin
@@ -51,7 +51,7 @@ import org.apache.spark.sql.connector.catalog.TruncatableTable
 import org.apache.spark.sql.connector.catalog.constraints.Constraint
 import org.apache.spark.sql.connector.distributions.Distribution
 import org.apache.spark.sql.connector.expressions.{SortOrder, Transform}
-import org.apache.spark.sql.execution.{ColumnarToRowExec, ExecSubqueryExpression, RDDScanExec, SparkPlan, SparkPlanInfo, SparkStrategy}
+import org.apache.spark.sql.execution.{ColumnarToRowExec, ExecSubqueryExpression, ExtendedMode, FormattedMode, RDDScanExec, SparkPlan, SparkPlanInfo, SparkStrategy}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, AQEPropagateEmptyRelation}
 import org.apache.spark.sql.execution.columnar._
 import org.apache.spark.sql.execution.command.CommandUtils
@@ -1896,6 +1896,96 @@ class CachedTableSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-59204: plan strings show a cached plan read more than once in full once") {
+    // Each cache reads the previous one twice, so without sharing the cached plans the plan
+    // string of the last one would repeat the first cached plan exponentially often. The
+    // repartition makes every cached plan adaptive, so that each one prints both its final and
+    // its initial plan, which both read the previous cache.
+    withSQLConf(
+        SQLConf.DATAFRAME_CACHE_SHOW_PLAN_ONCE_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.CAN_CHANGE_CACHED_PLAN_OUTPUT_PARTITIONING.key -> "true") {
+      val numCaches = 5
+      var df = spark.range(10).toDF("id").repartition(2).cache()
+      df.count()
+      (2 to numCaches).foreach { _ =>
+        df = df.union(df.select($"id" + 1)).repartition(2).cache()
+        df.count()
+      }
+
+      // Returns each line repeating a cached plan, with the line it repeats and the index of
+      // the line where that cached plan is shown in full, after checking that it is one.
+      val repeatedLine = """.*?[+:]- (.*) \(already shown (\d+) lines? above\)""".r
+      def checkRepeatedReads(lines: Seq[String]): Seq[(Int, String, Int)] = {
+        val repeatedReads = lines.zipWithIndex.collect {
+          case (repeatedLine(firstLine, linesAbove), i) => (i, firstLine, i - linesAbove.toInt)
+        }
+        repeatedReads.foreach { case (i, firstLine, shownAt) =>
+          // A cached plan that is not shown in full is replaced by one line under its relation.
+          assert(lines(i - 1).contains("InMemoryRelation"), lines(i))
+          assert(shownAt > 0 && lines(shownAt).endsWith(s"- $firstLine"), lines(i))
+          assert(lines(shownAt - 1).contains("InMemoryRelation"), lines(i))
+        }
+        repeatedReads
+      }
+
+      val lines = df.queryExecution.executedPlan.treeString.split("\n").toSeq
+      assert(lines.exists(_.contains("== Initial Plan ==")))
+      val repeatedReads = checkRepeatedReads(lines)
+      assert(repeatedReads.nonEmpty)
+      assert(lines.count(_.contains("InMemoryRelation")) - repeatedReads.size === numCaches)
+      // Every adaptive cached plan starts with the same line, which the count tells apart.
+      val adaptiveReads = repeatedReads.filter(_._2.startsWith("AdaptiveSparkPlan"))
+      assert(adaptiveReads.map(_._3).distinct.size === numCaches - 1)
+
+      // The count stays correct after the headers and the other plans of an explain.
+      val extended = df.queryExecution.explainString(ExtendedMode).split("\n").toSeq
+      assert(checkRepeatedReads(extended).size >= repeatedReads.size)
+
+      val formatted = df.queryExecution.explainString(FormattedMode).split("\n").toSeq
+      val formattedRepeatedLine = """.* \((\d+)\) \(already shown above\)""".r
+      val formattedRepeatedReads = formatted.collect {
+        case formattedRepeatedLine(operatorId) => operatorId
+      }
+      assert(formattedRepeatedReads.size === repeatedReads.size)
+      // The operator id in that line refers to an operator in the details section.
+      formattedRepeatedReads.foreach { operatorId =>
+        assert(formatted.exists(_.startsWith(s"($operatorId) ")), operatorId)
+      }
+    }
+  }
+
+  test("SPARK-59204: plan strings show a cached plan at every read unless enabled") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      // A union of a cached DataFrame with itself reads the same cached plan twice.
+      val cached = spark.range(10).toDF("id").cache()
+      cached.count()
+      val plan = cached.union(cached).queryExecution.executedPlan
+      val relations = plan.collect { case InMemoryTableScanExec(_, _, relation) => relation }
+      assert(relations.size === 2)
+      assert(relations.head.cachedPlan eq relations.last.cachedPlan)
+      val cachedPlanLine = relations.head.cachedPlan.treeString.split("\n").head
+
+      Seq(true, false).foreach { enabled =>
+        withSQLConf(SQLConf.DATAFRAME_CACHE_SHOW_PLAN_ONCE_ENABLED.key -> enabled.toString) {
+          val lines = plan.treeString.split("\n").toSeq
+          val formatted = cached.union(cached).queryExecution.explainString(FormattedMode)
+          if (enabled) {
+            assert(lines.count(_.endsWith(s"- $cachedPlanLine")) === 1)
+            assert(lines.count(_.contains("(already shown")) === 1)
+            assert(formatted.contains("(already shown above)"))
+          } else {
+            // Without the config, plan strings are unchanged: the cached plan is shown in full
+            // under every relation reading it, and no read refers back to another.
+            assert(lines.count(_.endsWith(s"- $cachedPlanLine")) === 2)
+            assert(!lines.exists(_.contains("(already shown")))
+            assert(!formatted.contains("(already shown"))
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-37702: cache table with temporary function ") {
     withUserDefinedFunction("udf" -> true) {
       spark.udf.register("udf", (id: Int) => id + 1)
@@ -2109,7 +2199,8 @@ class CachedTableSuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-62530: a flag-off V2 cache hit retains its output with fresh IDs") {
+  test("SPARK-62530: a V2 cache hit under other CHAR/VARCHAR typing gets fresh IDs and the " +
+    "current types") {
     withCharVarcharCacheTable { t =>
       val flag = SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key
       withSQLConf(flag -> "false", SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
@@ -2126,12 +2217,55 @@ class CachedTableSuite extends SharedSparkSession
             val fresh = spark.table(t)
             val r = relation(fresh)
             assert(r.outputSet.intersect(original.outputSet).isEmpty)
-            val types = if (inScan) Seq(CharType(3), VarcharType(2)) else cachedTypes
-            assert(r.output.map(_.dataType) == types)
+            // With or without scan reads, the hit is built again with the current types.
+            assert(r.output.map(_.dataType) == Seq(CharType(3), VarcharType(2)))
             assert(r.charVarcharReadMode == Option.when(inScan)(CharVarcharReadMode.Padding))
             // Both paths must apply the fresh read's padding to the raw cached table.
             checkAnswer(fresh.selectExpr("octet_length(c)"), Row(3))
           }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: a V2 cache hit under another read-side padding setting keeps the cached " +
+    "output with fresh IDs and the current read policy") {
+    withCharVarcharCacheTable { t =>
+      val padding = SQLConf.READ_SIDE_CHAR_PADDING.key
+      withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "false") {
+        def relation(df: DataFrame): DataSourceV2Relation =
+          df.queryExecution.analyzed.collectFirst { case r: DataSourceV2Relation => r }.get
+        val (cached, original) = withSQLConf(padding -> "false") {
+          val df = spark.table(t).cache()
+          (df, relation(df))
+        }
+        try {
+          assert(original.output.map(_.dataType) == Seq(StringType, StringType))
+          withSQLConf(padding -> "true") {
+            val policy = CharVarcharReadPolicy.fromConf(spark.sessionState.conf)
+            // Only the read mode differs, so the hit keeps the cached output.
+            assert(policy != original.readPolicy)
+            assert(policy.firstClassTypes == original.readPolicy.firstClassTypes)
+            val kept = DataSourceV2Relation.newInstanceForRead(original)
+            assert(kept.output.map(a => (a.name, a.dataType, a.metadata)) ==
+              original.output.map(a => (a.name, a.dataType, a.metadata)))
+            // In the analyzed read, read-side padding removes the CHAR/VARCHAR metadata from the
+            // relation's output and pads in a projection above it.
+            val fresh = spark.table(t)
+            for (r <- Seq(kept, relation(fresh))) {
+              assert(r.table eq original.table)
+              assert(r.output.map(_.dataType) == Seq(StringType, StringType))
+              assert(r.outputSet.intersect(original.outputSet).isEmpty)
+              // The read projection above the relation takes its read mode from this policy.
+              assert(r.readPolicy == policy)
+              assert(r.charVarcharReadMode.isEmpty)
+            }
+            assertCached(fresh)
+            // The read pads the raw cached CHAR value.
+            checkAnswer(fresh.selectExpr("octet_length(c)"), Row(3))
+          }
+        } finally {
+          cached.unpersist()
         }
       }
     }
@@ -3400,6 +3534,21 @@ class CachedTableSuite extends SharedSparkSession
               cached.unpersist()
             }
           }
+      }
+    }
+  }
+
+  test("SPARK-62964: cached VALUES with -0.0 is not reused for VALUES with 0.0") {
+    Seq("FLOAT", "DOUBLE").foreach { dataType =>
+      def query(zero: String): String =
+        s"SELECT CAST(f AS STRING) AS s FROM VALUES (CAST('$zero' AS $dataType)) AS t(f)"
+      val cached = sql(query("-0.0"))
+      cached.persist()
+      try {
+        checkAnswer(cached, Row("-0.0"))
+        checkAnswer(sql(query("0.0")), Row("0.0"))
+      } finally {
+        cached.unpersist()
       }
     }
   }

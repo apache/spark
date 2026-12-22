@@ -345,6 +345,8 @@ class UserDefinedPythonTableFunctionAnalyzeRunner(
 
   override val workerModule = "pyspark.sql.worker.analyze_udtf"
 
+  override protected def endsOnInterrupt: Boolean = true
+
   override protected def writeToPython(dataOut: DataOutputStream, pickler: Pickler): Unit = {
     // Send Python UDTF
     PythonWorkerUtils.writeUTF(name, dataOut)
