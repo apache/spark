@@ -978,6 +978,27 @@ object SQLConf {
           s"${ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH} bytes.")
       .createWithDefault(ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH.toLong)
 
+  val OBJECT_TYPE_ENABLED =
+    buildConf("spark.sql.objectType.enabled")
+      .internal()
+      .doc("When true, enables creation of OBJECT values.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val UUID_TYPE_ENABLED =
+    buildConf("spark.sql.uuidType.enabled")
+      .internal()
+      .doc("When true, enables preview UUID schema definitions. Only schema definitions and " +
+        "metadata round trips are supported; UUID values, SQL operations, and data source " +
+        "read/write support are not yet implemented. Schema JSON can always be decoded, " +
+        "regardless of this setting.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val EXTENDED_EXPLAIN_PROVIDERS = buildConf("spark.sql.extendedExplainProviders")
     .doc("A comma-separated list of classes that implement the" +
       " org.apache.spark.sql.ExtendedExplainGenerator trait. If provided, Spark will print" +
@@ -3467,6 +3488,19 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val DATAFRAME_CACHE_SHOW_PLAN_ONCE_ENABLED =
+    buildConf("spark.sql.dataframeCache.showPlanOnce.enabled")
+      .internal()
+      .doc("When true, a plan string, e.g. of explain or of the plan description in the SQL UI, " +
+        "shows a cached plan read more than once in full only at its first read, and each " +
+        "later read as a single line referring back to it. Otherwise the cached plan is shown " +
+        "in full at every read, which makes the plan string grow exponentially when caches " +
+        "nest and each one reads the previous one more than once.")
+      .version("4.0.7")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val DROP_TABLE_VIEW_ENABLED =
     buildConf("spark.sql.dropTableOnView.enabled")
       .doc("When true, DROP TABLE command will work on VIEW as well.")
@@ -5449,6 +5483,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val ENABLE_GAP_FILL_CODEGEN =
+    buildConf("spark.sql.codegen.gapFill.enabled")
+      .internal()
+      .doc("When true, the rows that GAP FILL adds can be made in whole-stage code generation " +
+        s"(${WHOLESTAGE_CODEGEN_ENABLED.key} must also be true). When false, they are always " +
+        "made interpreted. Both make the rows of one input row one at a time.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val MAX_NESTED_VIEW_DEPTH =
     buildConf("spark.sql.view.maxNestedViewDepth")
       .internal()
@@ -5578,6 +5623,18 @@ object SQLConf {
         "session's. When false, it keeps the stored ones. Views in other catalogs are not " +
         "affected.")
       .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val VIEW_SCHEMA_EVOLUTION_DROPS_COLUMN_LIST =
+    buildConf("spark.sql.legacy.viewSchemaModeChange.dropColumnListOnEvolution")
+      .internal()
+      .doc("When true, ALTER VIEW ... WITH SCHEMA EVOLUTION stores EVOLUTION and drops the " +
+        "stored query column names on every view, as in Spark 4.3 and earlier, so a view " +
+        "defined with a column list is then read without it. When false, it stores TYPE " +
+        "EVOLUTION for a view defined with a column list, as CREATE VIEW does.")
+      .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
@@ -6593,6 +6650,17 @@ object SQLConf {
       .checkValues(Set("perf", "memory"))
       .createOptional
 
+  val PYSPARK_LOCAL_DATAFRAME_STATS_ENABLED =
+    buildConf("spark.sql.pyspark.localDataFrameStats.enabled")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .doc("When enabled before DataFrame creation, Classic PySpark reports the row count " +
+        "and estimated bytes of measurable local inputs. Unmeasurable inputs keep their " +
+        "existing source statistics.")
+      .version("4.5.0")
+      .booleanConf
+      .createWithDefault(false)
+
   val PYTHON_UDF_PROFILER =
     buildConf("spark.sql.pyspark.udf.profiler")
       .doc("Configure the Python/Pandas UDF profiler by enabling or disabling it " +
@@ -7521,10 +7589,8 @@ object SQLConf {
   val GAP_FILL_ENABLED =
     buildConf("spark.sql.gapFillRelationOperator.enabled")
       .doc("Gate for the GAP FILL relation operator, which is under development. When false, " +
-        "GAP FILL queries are rejected during analysis. When true, they are analyzed, and " +
-        "until GapFillRows and GapFillNeighbors can execute, a query that passes analysis is " +
-        "rejected when it is planned, unless the optimizer removes the GAP FILL, as it does " +
-        "under LIMIT 0.")
+        "GAP FILL queries are rejected during analysis. When true, a GAP FILL with a BFILL or " +
+        "LINEAR column is still rejected when it is planned.")
       .internal()
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
@@ -7968,6 +8034,21 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val CAN_REMOVE_STREAMING_LIMIT =
+    buildConf("spark.sql.optimizer.canRemoveStreamingLimit")
+      .internal()
+      .doc("Allow EliminateLimits to remove a limit over a streaming plan whose maximum number " +
+        "of rows in a micro-batch is at most the limit, and ConvertToLocalRelation to evaluate " +
+        "a limit over a streaming LocalRelation, such as the empty relation of a source " +
+        "without data. The limit is a stateful operator, so the stateful operators of the " +
+        "query can then change from one micro-batch to the next. This flag restores the prior " +
+        "behavior: a streaming query restarted from a checkpoint written before this flag " +
+        "existed reads it as true.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN =
     buildConf("spark.sql.optimizer.propagateEmptyRelationCanPruneStreamingUnionChildren")
       .internal()
@@ -7975,6 +8056,20 @@ object SQLConf {
         "such as a source without data in a micro-batch. This flag is to restore prior " +
         "behavior for streaming queries whose checkpoint was written with it.")
       .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE =
+    buildConf("spark.sql.optimizer.canPushStatefulJoinThroughStreamingAggregate")
+      .internal()
+      .doc("Allow PushDownLeftSemiAntiJoin to push a stream-stream join below a streaming " +
+        "Aggregate when the join can be planned as a broadcast join. That depends on the size " +
+        "of the right input in each micro-batch, so the stateful operators of the query can " +
+        "change from one micro-batch to the next. This flag restores the prior behavior: a " +
+        "streaming query restarted from a checkpoint written before this flag existed reads " +
+        "it as true.")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
@@ -8435,11 +8530,33 @@ object SQLConf {
 
   val MAP_KEY_DEDUP_POLICY = buildConf("spark.sql.mapKeyDedupPolicy")
     .doc("The policy to deduplicate map keys in built-in functions: CreateMap, MapFromArrays, " +
-      "MapFromEntries, StringToMap, MapConcat and TransformKeys. EXCEPTION fails the query " +
-      "when duplicate keys are detected. LAST_WIN makes the last inserted key take precedence.")
+      "MapFromEntries, StringToMap, MapConcat and TransformKeys, and in a map cast, unless " +
+      "Spark knows that its key cast keeps distinct keys distinct, as for integral widening, " +
+      "INT to DOUBLE or BOOLEAN to INT, or the keys cannot be compared, such as a struct with " +
+      "a CALENDAR INTERVAL. It also applies in a cast from VARIANT to a map whose key " +
+      "collation can make distinct strings equal, such as UTF8_LCASE, and in variant_get and " +
+      "try_variant_get with such a map type. EXCEPTION fails the query " +
+      "when duplicate keys are detected. LAST_WIN keeps the first of the equal keys with the " +
+      "last inserted value.")
     .version("3.0.0")
     .enumConf(MapKeyDedupPolicy)
     .createWithDefault(MapKeyDedupPolicy.EXCEPTION)
+
+  val LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS =
+    buildConf("spark.sql.legacy.castMapAllowDuplicateKeys")
+      .internal()
+      .doc("When true, a map cast keeps every entry, so a key cast that turns distinct keys " +
+        "into equal ones, such as MAP<DOUBLE, INT> to MAP<INT, INT>, can return duplicate keys. " +
+        "When false, a map cast applies spark.sql.mapKeyDedupPolicy unless Spark knows " +
+        "that its key cast keeps distinct keys distinct or the keys cannot be compared. " +
+        "The same holds for a cast from VARIANT to a map whose " +
+        "key collation can make distinct strings equal, such as UTF8_LCASE, and for " +
+        "variant_get and try_variant_get with such a map type: when true, they can return " +
+        "duplicate keys.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
 
   val LEGACY_LOOSE_UPCAST = buildConf("spark.sql.legacy.doLooseUpcast")
     .internal()
@@ -9330,6 +9447,23 @@ object SQLConf {
       .doc("When true, we use legacy between implementation. This is a flag that fixes a " +
         "problem introduced by a between optimization, see ticket SPARK-49063.")
       .version("4.0.0")
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT =
+    buildConf("spark.sql.legacy.compareRowValuesAsStructs")
+      .internal()
+      .doc("When true, comparisons between row value constructors such as (a, b) < (1, 2), " +
+        "and (a, b) IS [NOT] NULL, treat the row as a struct, so a NULL field compares as a " +
+        "value that sorts first and the row is never NULL. When false, =, <>, <, <=, > and >= " +
+        "between row value constructors of the same degree compare field by field and are " +
+        "NULL when a NULL field decides them, (a, b) IS NULL is true when every field is NULL " +
+        "and (a, b) IS NOT NULL is true when no field is NULL, as in the SQL standard. A star " +
+        "field such as t.* counts as the fields it expands to. The inner fields of nested row " +
+        "values, <=>, IN, BETWEEN, CASE (a, b) WHEN and ASOF JOIN match conditions compare " +
+        "structs either way.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
 
@@ -11241,6 +11375,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   override def isFileTypeEnabled: Boolean = getConf(FILE_TYPE_ENABLED)
 
+  override def isUuidTypeEnabled: Boolean = getConf(UUID_TYPE_ENABLED)
+
   override def optionalReferencesEnabled: Boolean = getConf(OPTIONAL_REFERENCES_ENABLED)
 
   def dataSourceV2JoinPushdown: Boolean = getConf(DATA_SOURCE_V2_JOIN_PUSHDOWN)
@@ -12114,6 +12250,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def pysparkJVMStacktraceEnabled: Boolean = getConf(PYSPARK_JVM_STACKTRACE_ENABLED)
 
+  def pysparkLocalDataFrameStatsEnabled: Boolean = getConf(PYSPARK_LOCAL_DATAFRAME_STATS_ENABLED)
+
   def pythonUDFProfiler: Option[String] = getConf(PYTHON_UDF_PROFILER)
 
   def pythonUDFProfilerSamplingInterval: Long = getConf(PYTHON_UDF_PROFILER_SAMPLING_INTERVAL)
@@ -12393,6 +12531,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def legacyDuplicateBetweenInput: Boolean =
     getConf(SQLConf.LEGACY_DUPLICATE_BETWEEN_INPUT)
+
+  def legacyRowValueComparisonAsStruct: Boolean =
+    getConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT)
 
   def legacyPathOptionBehavior: Boolean = getConf(SQLConf.LEGACY_PATH_OPTION_BEHAVIOR)
 

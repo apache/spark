@@ -2138,6 +2138,53 @@ abstract class SessionCatalogSuite extends AnalysisTest with Eventually {
     }
   }
 
+  test("SPARK-62940: replaceCachedTable replaces the cached plan only while it is the expected " +
+    "plan and the table relation cache has no TTL") {
+    val stale = Range(1, 10, 1, 10)
+    val derived = Range(2, 10, 1, 10)
+    val other = Range(3, 10, 1, 10)
+
+    val noTTL = new SQLConf()
+    noTTL.setConf(StaticSQLConf.METADATA_CACHE_TTL_SECONDS, -1L)
+    withConfAndEmptyCatalog(noTTL) { catalog =>
+      val table = QualifiedTableName(
+        CatalogManager.SESSION_CATALOG_NAME, catalog.getCurrentDatabase, "test")
+      catalog.cacheTable(table, stale)
+
+      // The entry is the expected plan, so it is replaced.
+      catalog.replaceCachedTable(table, stale, derived)
+      assert(catalog.getCachedTable(table) eq derived)
+
+      // The entry is another plan, so it is kept.
+      catalog.replaceCachedTable(table, stale, other)
+      assert(catalog.getCachedTable(table) eq derived)
+
+      // The entry is compared with the expected plan by reference: a plan equal to the entry
+      // does not match it.
+      val equalToDerived = derived.copy()
+      assert(equalToDerived == derived && !(equalToDerived eq derived))
+      catalog.replaceCachedTable(table, equalToDerived, other)
+      assert(catalog.getCachedTable(table) eq derived)
+
+      // The entry was invalidated, so no entry is inserted.
+      catalog.invalidateCachedTable(table)
+      catalog.replaceCachedTable(table, derived, other)
+      assert(catalog.getCachedTable(table) === null)
+    }
+
+    // With a TTL, a write would restart the expiry of the entry, so the entry is kept. The TTL
+    // is long enough for the entry not to expire during the test.
+    val withTTL = new SQLConf()
+    withTTL.setConf(StaticSQLConf.METADATA_CACHE_TTL_SECONDS, 3600L)
+    withConfAndEmptyCatalog(withTTL) { catalog =>
+      val table = QualifiedTableName(
+        CatalogManager.SESSION_CATALOG_NAME, catalog.getCurrentDatabase, "test")
+      catalog.cacheTable(table, stale)
+      catalog.replaceCachedTable(table, stale, derived)
+      assert(catalog.getCachedTable(table) eq stale)
+    }
+  }
+
   test("SPARK-34197: refreshTable should not invalidate the relation cache for temporary views") {
     withBasicCatalog { catalog =>
       createTempView(catalog, "tbl1", Range(1, 10, 1, 10), false)
