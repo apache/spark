@@ -42,10 +42,9 @@ private[spark] object UuidTypeOps extends UuidTypeApiOps with TypeOps {
   override def getJavaLiteral(value: Any): String =
     s"new byte[] {${value.asInstanceOf[Array[Byte]].mkString(", ")}}"
 
-  override def toCatalystImpl(value: Any): Any = {
-    checkEnabled()
-    UuidUtils.toBytes(value.asInstanceOf[UUID])
-  }
+  // Reads no configuration: CatalystTypeConverters checks the preview conf once, when it creates
+  // a converter for UUID (TypeUtils.failUnsupportedDataType), as TIME and FILE do.
+  override def toCatalystImpl(value: Any): Any = UuidUtils.toBytes(value.asInstanceOf[UUID])
 
   override def toScala(value: Any): Any =
     if (value == null) null else UuidUtils.fromBytes(value.asInstanceOf[Array[Byte]])
@@ -53,7 +52,12 @@ private[spark] object UuidTypeOps extends UuidTypeApiOps with TypeOps {
   override def toScalaImpl(row: InternalRow, column: Int): Any =
     UuidUtils.fromBytes(row.getBinary(column))
 
-  private def checkEnabled(): Unit = {
+  /**
+   * Fails with UNSUPPORTED_UUID_TYPE unless the UUID preview type is enabled. Entry points that
+   * convert a java.util.UUID without creating a converter, such as Literal.apply and
+   * CatalystTypeConverters.convertToCatalyst, call this before converting.
+   */
+  def checkEnabled(): Unit = {
     if (!SQLConf.get.isUuidTypeEnabled) {
       throw QueryCompilationErrors.unsupportedUuidTypeError()
     }

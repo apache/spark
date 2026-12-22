@@ -103,7 +103,11 @@ object JavaTypeInference {
     case c: Class[_] if c == classOf[java.time.LocalDateTime] => LocalDateTimeEncoder
     case c: Class[_] if c == classOf[java.time.Duration] => DayTimeIntervalEncoder
     case c: Class[_] if c == classOf[java.time.Period] => YearMonthIntervalEncoder
-    case c: Class[_] if c == classOf[java.util.UUID] && SqlApiConf.get.isUuidTypeEnabled =>
+    // A UDT registered for java.util.UUID through UDTRegistration takes precedence over the
+    // built-in UUID mapping, in both states of spark.sql.uuidType.enabled.
+    case c: Class[_]
+        if c == classOf[java.util.UUID] && SqlApiConf.get.isUuidTypeEnabled &&
+          !UDTRegistration.exists(c.getName) =>
       AgnosticEncoders.UuidEncoder
 
     case c: Class[_] if c.isEnum => JavaEnumEncoder(ClassTag(c))
