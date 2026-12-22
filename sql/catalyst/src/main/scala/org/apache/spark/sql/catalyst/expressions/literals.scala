@@ -47,7 +47,7 @@ import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.trees.TreePattern
 import org.apache.spark.sql.catalyst.trees.TreePattern.{LITERAL, NULL_LITERAL, TRUE_OR_FALSE_LITERAL}
 import org.apache.spark.sql.catalyst.types._
-import org.apache.spark.sql.catalyst.types.ops.TypeOps
+import org.apache.spark.sql.catalyst.types.ops.{TypeOps, UuidTypeOps}
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils.{instantToMicros, localTimeToNanos}
 import org.apache.spark.sql.catalyst.util.IntervalStringStyles.ANSI_STYLE
@@ -66,7 +66,9 @@ object Literal {
   val FalseLiteral: Literal = Literal(false, BooleanType)
 
   def apply(v: Any): Literal = v match {
-    case u: java.util.UUID => Literal(TypeOps(UuidType).get.toCatalyst(u), UuidType)
+    case u: java.util.UUID =>
+      UuidTypeOps.checkEnabled()
+      Literal(UuidTypeOps.toCatalyst(u), UuidType)
     case i: Int => Literal(i, IntegerType)
     case l: Long => Literal(l, LongType)
     case d: Double => Literal(d, DoubleType)

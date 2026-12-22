@@ -331,7 +331,14 @@ class JacksonGenerator(
   // Makes the `MapKeyNamer` for a map with keys of `keyType`. A key is named by its `toString`,
   // except for a BINARY key: the `toString` of a byte array is its JVM identity, so a BINARY key
   // is written in base64, with the variant `writeBinary` uses, unless legacy naming is enabled.
+  // A key whose type contains UUID cannot be named yet: its `toString` would be a byte array's
+  // JVM identity too, so naming one fails with the error a UUID value already fails with. The
+  // expressions reject such keys at analysis; this covers `Dataset.toJSON`, which has no check.
   private def makeMapKeyNamer(keyType: DataType): MapKeyNamer = keyType match {
+    case _ if keyType.existsRecursively(_.isInstanceOf[UuidType]) =>
+      (keyArray: ArrayData, ordinal: Int) =>
+        val key = keyArray.get(ordinal, keyType)
+        throw QueryExecutionErrors.failToConvertValueToJsonError(key, key.getClass, keyType)
     case BinaryType if !options.legacyBinaryMapKeyToString =>
       val base64 = Base64Variants.getDefaultVariant
       (keyArray: ArrayData, ordinal: Int) => base64.encode(keyArray.getBinary(ordinal))

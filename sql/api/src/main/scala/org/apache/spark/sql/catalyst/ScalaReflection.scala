@@ -317,10 +317,18 @@ object ScalaReflection extends ScalaReflection {
 
       // Leaf encoders
       case t if isSubtype(t, localTypeOf[String]) => StringEncoder
-      // Unlike JavaTypeInference, this does not check spark.sql.uuidType.enabled. A Java bean
-      // field of type UUID keeps its pre-UUID-type bean inference when the conf is off, whereas a
-      // Scala UUID had no encoder before, so the conf is checked when the serializer is created.
-      case t if isSubtype(t, localTypeOf[java.util.UUID]) => UuidEncoder
+      // Unlike JavaTypeInference, this does not check spark.sql.uuidType.enabled: a Java bean
+      // field of type UUID keeps its bean inference while the conf is off, whereas UuidTypeOps
+      // rejects a Scala UUID encoder when its serializer or deserializer is created. A UDT
+      // registered for java.util.UUID through UDTRegistration is matched first, so it keeps its
+      // encoding in both conf states.
+      // TODO(SPARK-62609): The Spark Connect Scala client shares this inference but its Arrow
+      // serializer and deserializer have no UUID case yet, and there is no public
+      // spark.implicits UUID encoder. Add both before UUID graduates from preview.
+      case t
+          if isSubtype(t, localTypeOf[java.util.UUID]) &&
+            !UDTRegistration.exists(getClassNameFromType(t)) =>
+        UuidEncoder
       case t if isSubtype(t, localTypeOf[Decimal]) => DEFAULT_SPARK_DECIMAL_ENCODER
       case t if isSubtype(t, localTypeOf[BigDecimal]) => DEFAULT_SCALA_DECIMAL_ENCODER
       case t if isSubtype(t, localTypeOf[java.math.BigDecimal]) => DEFAULT_JAVA_DECIMAL_ENCODER

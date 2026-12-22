@@ -19,18 +19,36 @@ package org.apache.spark.sql.catalyst.expressions
 
 import java.util.UUID
 
+import scala.beans.BeanProperty
+import scala.collection.mutable
+
 import org.apache.spark.{SparkFunSuite, SparkRuntimeException}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow, JavaTypeInference, ScalaReflection}
-import org.apache.spark.sql.catalyst.analysis.{AnsiTypeCoercion, TypeCoercion}
-import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
+import org.apache.spark.sql.catalyst.analysis.{AnsiTypeCoercion, TypeCheckResult, TypeCoercion}
+import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
+import org.apache.spark.sql.catalyst.encoders.{AgnosticEncoders, ExpressionEncoder}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{CollectSet, CollectUnion}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
-import org.apache.spark.sql.catalyst.types.ops.TypeOps
 import org.apache.spark.sql.catalyst.util.{ArrayData, GenericArrayData, ResolveDefaultColumns, TypeUtils, UuidUtils}
+import org.apache.spark.sql.errors.DataTypeErrors.{toSQLId, toSQLType}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
+
+case class UuidHolder(id: UUID)
+
+class UuidBean {
+  @BeanProperty var id: UUID = _
+}
+
+/** A UDT that a program could register for java.util.UUID; it stores the canonical text. */
+class UuidAsStringTestUDT extends UserDefinedType[UUID] {
+  override def sqlType: DataType = StringType
+  override def serialize(obj: UUID): Any = UTF8String.fromString(obj.toString)
+  override def deserialize(datum: Any): UUID = UUID.fromString(datum.toString)
+  override def userClass: Class[UUID] = classOf[UUID]
+}
 
 class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHelper {
   private val values = Seq(
@@ -261,6 +279,66 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
     }
   }
 
+  // UDTRegistration keeps one process-wide map with no way to remove an entry, so this helper
+  // removes the test's registration through reflection when the body ends. Without it, every
+  // later suite in this JVM would infer the test UDT instead of UuidEncoder for java.util.UUID.
+  private def withUuidUdtRegistered(body: => Unit): Unit = {
+    val userClass = classOf[UUID].getName
+    assert(!UDTRegistration.exists(userClass))
+    UDTRegistration.register(userClass, classOf[UuidAsStringTestUDT].getName)
+    try body finally {
+      val udtMap = UDTRegistration.getClass.getDeclaredMethod("udtMap")
+      udtMap.setAccessible(true)
+      udtMap.invoke(UDTRegistration).asInstanceOf[mutable.Map[String, String]].remove(userClass)
+      assert(!UDTRegistration.exists(userClass))
+    }
+  }
+
+  private def fieldType(dataType: DataType): DataType =
+    dataType.asInstanceOf[StructType]("id").dataType
+
+  test("a UDT registered for java.util.UUID takes precedence over the built-in mapping") {
+    withUuidUdtRegistered {
+      Seq("false", "true").foreach { enabled =>
+        withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> enabled) {
+          assert(ScalaReflection.encoderFor[UUID].dataType.isInstanceOf[UuidAsStringTestUDT])
+          assert(fieldType(ScalaReflection.encoderFor[UuidHolder].dataType)
+            .isInstanceOf[UuidAsStringTestUDT])
+          assert(fieldType(JavaTypeInference.encoderFor(classOf[UuidBean]).dataType)
+            .isInstanceOf[UuidAsStringTestUDT])
+          assert(Literal.create(values(2)).dataType.isInstanceOf[UuidAsStringTestUDT])
+
+          val encoder = ExpressionEncoder[UuidHolder]().resolveAndBind()
+          val serialize = encoder.createSerializer()
+          val deserialize = encoder.createDeserializer()
+          values.foreach { v =>
+            val row = serialize(UuidHolder(v))
+            assert(row.getUTF8String(0).toString == v.toString)
+            assert(deserialize(row) == UuidHolder(v))
+          }
+          assert(deserialize(serialize(UuidHolder(null))) == UuidHolder(null))
+        }
+      }
+    }
+  }
+
+  test("without a registered UDT, UUID inference follows the preview conf") {
+    assert(!UDTRegistration.exists(classOf[UUID].getName))
+    Seq("false", "true").foreach { enabled =>
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> enabled) {
+        assert(ScalaReflection.encoderFor[UUID] == AgnosticEncoders.UuidEncoder)
+        assert(fieldType(ScalaReflection.encoderFor[UuidHolder].dataType) == UuidType)
+        val beanField = fieldType(JavaTypeInference.encoderFor(classOf[UuidBean]).dataType)
+        if (enabled.toBoolean) {
+          assert(beanField == UuidType)
+        } else {
+          assert(beanField.asInstanceOf[StructType].fieldNames.toSet ==
+            Set("leastSignificantBits", "mostSignificantBits"))
+        }
+      }
+    }
+  }
+
   test("UUID casts parse character columns and strip only CHAR space padding") {
     withSQLConf(
         SQLConf.UUID_TYPE_ENABLED.key -> "true",
@@ -422,6 +500,86 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
     }
   }
 
+  test("text serializers that cannot render UUID yet reject it at analysis") {
+    val tz = Some("UTC")
+    val struct = new StructType().add("id", UuidType)
+    val nested = new StructType().add("s", struct)
+    val array = new StructType().add("ids", ArrayType(UuidType))
+    val mapKey = new StructType().add("m", MapType(UuidType, IntegerType))
+    val structKey = new StructType().add("m", MapType(struct, IntegerType))
+    def unsupportedInput(fn: String, dt: DataType): TypeCheckResult =
+      DataTypeMismatch(
+        errorSubClass = "UNSUPPORTED_INPUT_TYPE",
+        messageParameters = Map("functionName" -> toSQLId(fn), "dataType" -> toSQLType(dt)))
+    def cannotConvertToJson(name: String, dt: DataType): TypeCheckResult =
+      DataTypeMismatch(
+        errorSubClass = "CANNOT_CONVERT_TO_JSON",
+        messageParameters = Map("name" -> toSQLId(name), "type" -> toSQLType(dt)))
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      Seq(struct, nested, array, mapKey, structKey).foreach { dt =>
+        val input = Literal.create(null, dt)
+        assert(StructsToCsv(Map.empty, input, tz).checkInputDataTypes() ==
+          unsupportedInput("to_csv", dt))
+        assert(StructsToXml(Map.empty, input, tz).checkInputDataTypes() ==
+          unsupportedInput("to_xml", dt))
+        assert(FormatString(Literal("%s"), input).checkInputDataTypes() ==
+          unsupportedInput("format_string", dt))
+      }
+      // An attribute field of to_xml is rejected like any other UUID field.
+      val attr = new StructType().add("_attr", UuidType)
+      assert(StructsToXml(Map.empty, Literal.create(null, attr), tz).checkInputDataTypes() ==
+        unsupportedInput("to_xml", attr))
+      // A top-level UUID argument of format_string and printf.
+      assert(FormatString(Literal("%s"), Literal(values.head)).checkInputDataTypes() ==
+        unsupportedInput("format_string", UuidType))
+      assert(FormatString(Literal("%s %s"), Literal(1), Literal(values.head))
+        .checkInputDataTypes() == unsupportedInput("format_string", UuidType))
+
+      def toJson(dt: DataType): TypeCheckResult =
+        StructsToJson(Map.empty, Literal.create(null, dt), tz).checkInputDataTypes()
+      assert(toJson(struct) == cannotConvertToJson("id", UuidType))
+      assert(toJson(nested) == cannotConvertToJson("id", UuidType))
+      assert(toJson(array) == cannotConvertToJson("ids", UuidType))
+      assert(toJson(ArrayType(UuidType)) == cannotConvertToJson("to_json", UuidType))
+      assert(toJson(mapKey) == cannotConvertToJson("m", MapType(UuidType, IntegerType)))
+      assert(toJson(structKey) == cannotConvertToJson("m", MapType(struct, IntegerType)))
+      assert(toJson(MapType(UuidType, IntegerType)) ==
+        cannotConvertToJson("to_json", MapType(UuidType, IntegerType)))
+    }
+  }
+
+  test("text serializers keep BINARY inputs and UUIDs cast to STRING") {
+    val tz = Some("UTC")
+    val value = values(2)
+    val text = value.toString
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val asString = Cast(Literal(value), StringType)
+      val bytes = Literal(Array[Byte](1, 2))
+      val binary = CreateNamedStruct(Seq(
+        Literal("b"), bytes,
+        Literal("m"), CreateMap(Seq(bytes, Literal(1)))))
+      Seq[Expression](
+        StructsToCsv(Map.empty, CreateNamedStruct(Seq(Literal("b"), bytes)), tz),
+        StructsToJson(Map.empty, binary, tz),
+        StructsToXml(Map.empty, binary, tz),
+        FormatString(Literal("%s"), bytes)).foreach { e =>
+        assert(e.checkInputDataTypes().isSuccess, e)
+      }
+      checkEvaluation(StructsToJson(Map.empty, binary, tz), """{"b":"AQI=","m":{"AQI=":1}}""")
+
+      val cast = CreateNamedStruct(Seq(
+        Literal("id"), asString,
+        Literal("m"), CreateMap(Seq(asString, Literal(1)))))
+      checkEvaluation(
+        StructsToCsv(Map.empty, CreateNamedStruct(Seq(Literal("id"), asString)), tz), text)
+      checkEvaluation(StructsToJson(Map.empty, cast, tz), s"""{"id":"$text","m":{"$text":1}}""")
+      checkEvaluation(
+        StructsToXml(Map.empty, CreateNamedStruct(Seq(Literal("_id"), asString)), tz),
+        s"""<ROW id="$text"/>""")
+      checkEvaluation(FormatString(Literal("%s"), asString), text)
+    }
+  }
+
   test("UUID JVM boundaries respect the default-off gate") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
       Seq[() => Any](
@@ -431,11 +589,29 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
           .checkInputDataTypes(),
         () => ExpressionEncoder[UUID](),
         () => Literal(values.head),
-        () => TypeOps(UuidType).get.toCatalyst(values.head)).foreach { action =>
+        () => Literal.create(values.head, UuidType),
+        () => CatalystTypeConverters.convertToCatalyst(values.head),
+        () => CatalystTypeConverters.convertToCatalyst(Seq(values.head)),
+        () => CatalystTypeConverters.createToCatalystConverter(UuidType),
+        () => CatalystTypeConverters.createToCatalystConverter(ArrayType(UuidType))
+      ).foreach { action =>
         checkError(
           exception = intercept[AnalysisException](action()),
           condition = "UNSUPPORTED_UUID_TYPE",
           parameters = Map.empty)
+      }
+    }
+  }
+
+  test("UUID converters check the preview conf when created, not per value") {
+    val toCatalyst = withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      CatalystTypeConverters.createToCatalystConverter(UuidType)
+    }
+    // Like TIME and FILE, a converter built while the type is enabled reads no configuration
+    // when it converts a value.
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      values.foreach { v =>
+        assert(toCatalyst(v).asInstanceOf[Array[Byte]].sameElements(UuidUtils.toBytes(v)))
       }
     }
   }

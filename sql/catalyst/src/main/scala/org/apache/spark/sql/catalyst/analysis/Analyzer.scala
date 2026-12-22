@@ -128,14 +128,31 @@ object FakeV2SessionCatalog extends TableCatalog with FunctionCatalog with Suppo
  * @param nestedViewDepth The nested depth in the view resolution, this enables us to limit the
  *                        depth of nested views.
  * @param maxNestedViewDepth The maximum allowed depth of nested view resolution.
- * @param relationCache A mapping from (qualified table name, time travel spec, options) to
- *                      resolved relations. This can ensure that the table is resolved only once if
- *                      a table is used multiple times in a query with the same options.
+ * @param relationCache A mapping from (qualified table name, time travel spec, options,
+ *                      CHAR/VARCHAR first-class setting) to resolved relations. This can ensure
+ *                      that the table is resolved only once if a table is used multiple times in a
+ *                      query with the same options and CHAR/VARCHAR typing.
  * @param tableCache A mapping from (catalog, identifier, time travel spec, table-state options) to
  *                   concrete tables. This pins one table state while allowing references to keep
- *                   different read-specific options.
- * @param v2ViewCache A mapping from the relation cache key of a v2 view with CHAR/VARCHAR columns,
- *                    loaded for a batch read, to its `CachedV2View` entry holding the raw stored
+ *                   different read-specific options. A reference under other CHAR/VARCHAR typing
+ *                   than the one the table was loaded under may load the table again, see
+ *                   `tableTypingCache`: a DSv2 relation takes its column types from that load and
+ *                   still reads the pinned table, while a v1 read is built from the metadata of
+ *                   that load.
+ * @param tableTypingCache A mapping from a `tableCache` key and a CHAR/VARCHAR first-class
+ *                         setting to the table whose column types the references under that
+ *                         setting take: a table this query loaded under that setting, which may be
+ *                         the pinned table, or one derived from the pinned table when that already
+ *                         shows the types of that setting. The table is loaded at most once per
+ *                         setting and query.
+ * @param plainStringPins The `tableCache` keys of the pinned tables that may report CHAR/VARCHAR
+ *                        columns as plain STRING: a table pinned while
+ *                        spark.sql.legacy.charVarcharAsString typed CHAR/VARCHAR as STRING, and the
+ *                        table of a CACHE TABLE entry, which may have been made so. A reference
+ *                        under first-class typing loads such a table again, unless this query
+ *                        recorded a load under that typing.
+ * @param v2ViewCache A mapping from the relation cache key of a v2 view, loaded for a batch read,
+ *                    to its `CachedV2View` entry holding the raw stored
  *                    [[CatalogTable]] and the unexpanded view plan built for each typing mode, so
  *                    that a later reference under other CHAR/VARCHAR settings is re-typed without
  *                    loading the view from its catalog again.
@@ -162,6 +179,8 @@ case class AnalysisContext(
     maxNestedViewDepth: Int = -1,
     relationCache: mutable.Map[RelationCacheKey, LogicalPlan] = mutable.Map.empty,
     tableCache: mutable.Map[TableCacheKey, Table] = mutable.Map.empty,
+    tableTypingCache: mutable.Map[(TableCacheKey, Boolean), Table] = mutable.Map.empty,
+    plainStringPins: mutable.Set[TableCacheKey] = mutable.Set.empty,
     v2ViewCache: mutable.Map[RelationCacheKey, CachedV2View] = mutable.Map.empty,
     changelogCache: mutable.Map[ChangelogCacheKey, ChangelogTable] = mutable.Map.empty,
     referredTempViewNames: Seq[Seq[String]] = Seq.empty,
@@ -320,6 +339,8 @@ object AnalysisContext {
       maxNestedViewDepth = maxNestedViewDepth,
       relationCache = originContext.relationCache,
       tableCache = originContext.tableCache,
+      tableTypingCache = originContext.tableTypingCache,
+      plainStringPins = originContext.plainStringPins,
       v2ViewCache = originContext.v2ViewCache,
       changelogCache = originContext.changelogCache,
       referredTempViewNames = viewDesc.viewReferredTempViewNames,
@@ -2934,6 +2955,29 @@ class Analyzer(
         f(newSubqueryPlan, SubExprUtils.getOuterReferences(newSubqueryPlan))
       } else {
         e.withNewPlan(newSubqueryPlan)
+      }
+    }
+
+    /**
+     * Analyzes the resolved plan of the subquery expression `e` of `operator` once more, as
+     * `resolveSubQuery` analyzes an unresolved one. A plan that references a CTE of a query
+     * around it is analyzed on its own while that reference is unresolved. The query around it
+     * then resolves the reference in place, and a resolved plan is not analyzed again, so the
+     * rules that skip an unresolved operator, e.g. `HandleNullInputsForUDF`, may not have applied
+     * to the operators above the reference. A rule that evaluates such a plan apart from the
+     * query around it, see `EvalSubqueriesForTimeTravel`, finishes it with this method. The plans
+     * of the subquery expressions in `e.plan` are resolved too, so they are not analyzed.
+     */
+    def analyzeResolvedSubquery(
+        e: SubqueryExpression,
+        operator: LogicalPlan): SubqueryExpression = {
+      // The outer plan of a lateral subquery is a Project over the left child, see `apply`.
+      val outer = operator match {
+        case j: LateralJoin => Project(Nil, j.left)
+        case _ => operator
+      }
+      resolveSubQuery(e, outer) { (plan, outerAttrs) =>
+        e.withNewPlan(plan).withNewOuterAttrs(outerAttrs)
       }
     }
 
