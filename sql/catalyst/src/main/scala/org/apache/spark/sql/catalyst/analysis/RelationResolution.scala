@@ -851,9 +851,9 @@ class RelationResolution(
     val key = typedRelationCacheKey(
       toCacheKey(ref.catalog, ref.identifier, ref.timeTravelSpec, ref.options))
     relationCache.get(key) match {
-      case Some(cached) if ref.timeTravelSpec.isEmpty =>
+      case Some(cached) =>
         adaptCachedRelation(cached, ref)
-      case _ =>
+      case None =>
         val catalog = catalogManager.catalog(ref.catalog.name).asTableCatalog
         val tableKey = toTableCacheKey(catalog, ref.identifier, ref.timeTravelSpec, ref.options)
         val relation = tableCache.get(tableKey) match {
@@ -876,9 +876,7 @@ class RelationResolution(
                 createRelation(ref, catalog, table)
             }
         }
-        if (ref.timeTravelSpec.isEmpty) {
-          relationCache.update(key, relation)
-        }
+        relationCache.update(key, relation)
         relation
     }
   }

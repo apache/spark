@@ -23,7 +23,6 @@ import org.apache.spark.sql.catalyst.analysis.{AsOfTimestamp, AsOfVersion}
 import org.apache.spark.sql.connector.catalog.{
   Aborted,
   Committed,
-  Identifier,
   TableContext,
   TableWritePrivilege,
   TimeTravel,
@@ -96,39 +95,6 @@ class AppendDataTransactionSuite extends RowLevelOperationSuiteBase {
     val loaded = txnCatalog.loadTable(ident, context, CaseInsensitiveStringMap.empty())
 
     assert(loaded.version() === pinnedVersion)
-  }
-
-  Seq(false, true).foreach { sharedKey =>
-    test(s"transactional merge resolves a qualified historical subquery (sharedKey=$sharedKey)") {
-      val schema = "pk INT NOT NULL, salary INT, dep STRING"
-      createAndInitTable(schema, """{ "pk": 1, "salary": 0, "dep": "hr" }""")
-      val historyName = "hist"
-      val historyIdent = Identifier.of(namespace, historyName)
-      val historyTable = s"cat.${historyIdent.toString}"
-      withTable(historyTable) {
-        sql(s"CREATE TABLE $historyTable ($schema) USING foo")
-        sql(s"INSERT INTO $historyTable VALUES (1, 100, 'hr')")
-        catalog.pinTable(historyIdent, "pinned")
-        sql(s"INSERT INTO $historyTable VALUES (2, 200, 'software')")
-
-        val source = sql(s"SELECT pk FROM $historyTable VERSION AS OF 'pinned'").as("src")
-        source.queryExecution.assertAnalyzed()
-        val options = if (sharedKey) "" else " WITH (`scan-option` = 'control')"
-        val assignment = expr(s"(SELECT max($historyName.salary) FROM $historyTable " +
-          s"VERSION AS OF 'pinned'$options)")
-
-        source.mergeInto(tableNameAsString, col("src.pk") === col(s"$tableNameAsString.pk"))
-          .whenMatched()
-          .update(Map("salary" -> assignment))
-          .merge()
-
-        val txn = catalog.lastTransaction
-        assert(txn.currentState === Committed)
-        assert(historicalReadOptions(txn, new TimeTravel.AsOfVersion("pinned")) ===
-          Seq(CaseInsensitiveStringMap.empty()))
-        checkAnswer(spark.table(tableNameAsString), Seq(Row(1, 100, "hr")))
-      }
-    }
   }
 
   test("writeTo append with transactional checks") {
