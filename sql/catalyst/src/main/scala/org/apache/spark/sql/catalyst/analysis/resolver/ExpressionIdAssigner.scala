@@ -781,9 +781,7 @@ class ExpressionIdAssigner {
    * expression IDs (see [[DeduplicateRelations]]), as does the read in the subquery once the outer
    * query is deduplicated after that. So two attributes with the same original expression ID are
    * the same attribute to the fixed-point Analyzer while it resolves a subquery, e.g. `t.c` and
-   * `t2.c` in `SELECT EXISTS (SELECT 1 FROM t AS t2 WHERE t.c = t2.c) FROM t`. A CTE reference
-   * in a subquery does not count: the fixed-point Analyzer resolves it as a part of the outer
-   * query, which gives it new expression IDs before the subquery is resolved.
+   * `t2.c` in `SELECT EXISTS (SELECT 1 FROM t AS t2 WHERE t.c = t2.c) FROM t`.
    */
   def originalExpressionId(exprId: ExprId): ExprId =
     originalExpressionIds.getOrDefault(exprId, exprId)
