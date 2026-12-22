@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeUtils, GenericArrayData}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.types.UTF8String
 
 class JacksonGeneratorSuite extends SparkFunSuite with SQLHelper {
 
@@ -100,7 +101,7 @@ class JacksonGeneratorSuite extends SparkFunSuite with SQLHelper {
 
   test("initial with Map and write out a map data") {
     val dataType = MapType(StringType, IntegerType)
-    val input = ArrayBasedMapData(Map("a" -> 1))
+    val input = ArrayBasedMapData(Map(UTF8String.fromString("a") -> 1))
     val writer = new CharArrayWriter()
     val gen = new JacksonGenerator(dataType, writer, option)
     gen.write(input)
@@ -111,12 +112,36 @@ class JacksonGeneratorSuite extends SparkFunSuite with SQLHelper {
   test("initial with Map and write out an array of maps") {
     val dataType = MapType(StringType, IntegerType)
     val input = new GenericArrayData(
-      ArrayBasedMapData(Map("a" -> 1)) :: ArrayBasedMapData(Map("b" -> 2)) :: Nil)
+      ArrayBasedMapData(Map(UTF8String.fromString("a") -> 1)) ::
+        ArrayBasedMapData(Map(UTF8String.fromString("b") -> 2)) :: Nil)
     val writer = new CharArrayWriter()
     val gen = new JacksonGenerator(dataType, writer, option)
     gen.write(input)
     gen.flush()
     assert(writer.toString === """[{"a":1},{"b":2}]""")
+  }
+
+  test("read string map keys with the typed getter, with or without sortKeys") {
+    for (keyType <- Seq(StringType, StringType("UTF8_LCASE")); sort <- Seq(false, true)) {
+      var reads = 0
+      val keys = new GenericArrayData(Array[Any](
+          UTF8String.fromString("b"), UTF8String.fromString("Z"))) {
+        override def getUTF8String(ordinal: Int): UTF8String = {
+          reads += 1
+          super.getUTF8String(ordinal)
+        }
+      }
+      val input = new ArrayBasedMapData(keys, new GenericArrayData(Array[Any](1, null)))
+      val writer = new CharArrayWriter()
+      val options = new JSONOptions(Map("sortKeys" -> sort.toString), utcId)
+      val gen = new JacksonGenerator(MapType(keyType, IntegerType), writer, options)
+      gen.write(input)
+      gen.flush()
+      // JSON sorts the rendered names, not the keys under their collation.
+      val expected = if (sort) { """{"Z":null,"b":1}""" } else { """{"b":1,"Z":null}""" }
+      assert(writer.toString === expected)
+      assert(reads === input.numElements())
+    }
   }
 
   test("write BINARY map keys in base64, the encoding of BINARY values") {
