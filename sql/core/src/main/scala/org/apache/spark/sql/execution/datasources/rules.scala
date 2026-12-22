@@ -180,12 +180,15 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
       // If the one of the provider is [[FileDataSourceV2]] and the other one is its corresponding
       // [[FileFormat]], the two providers are considered compatible.
       // SPARK-44677: native ORC can also append to a table created with a Hive ORC data source
-      // name, for a seamless migration from the deprecated Hive ORC implementation.
+      // name, for a seamless migration from the deprecated Hive ORC implementation, unless the
+      // write has settings that the Hive ORC writer ignores.
       val existingV1Provider = fallBackV2ToV1(existingProvider)
       val specifiedV1Provider = fallBackV2ToV1(specifiedProvider)
+      lazy val hadoopConf = SparkSession.active.sessionState
+        .newHadoopConfWithOptions(existingTable.storage.properties)
       val isHiveOrcMigrationAppend =
-        DataSource.isHiveOrcDataSourceName(existingTable.provider.get) &&
-          DataSource.isHiveOrcMigrationAppend(existingV1Provider, specifiedV1Provider)
+        DataSource.isHiveOrcMigrationAppend(existingTable.provider.get, specifiedV1Provider) &&
+          !DataSource.hasNativeOnlyOrcSettings(hadoopConf)
       if (existingV1Provider != specifiedV1Provider && !isHiveOrcMigrationAppend) {
         throw QueryCompilationErrors.mismatchedTableFormatError(
           tableIdentWithDB.nameParts, existingTable.provider.get, tableDesc.provider.get)

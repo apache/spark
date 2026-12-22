@@ -26,6 +26,7 @@ import scala.util.{Failure, Success, Try}
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
+import org.apache.orc.OrcConf
 
 import org.apache.spark.SparkException
 import org.apache.spark.deploy.SparkHadoopUtil
@@ -718,22 +719,36 @@ object DataSource extends Logging {
     backwardCompatibilityMap.getOrElse(provider, provider) ==
       "org.apache.spark.sql.hive.orc.OrcFileFormat"
 
-  /** Whether the provider explicitly selects native ORC regardless of `spark.sql.orc.impl`. */
-  private[sql] def isNativeOrcDataSourceName(provider: String): Boolean = {
+  /** Whether the provider is a name of the native or the Hive ORC data source. */
+  private[sql] def isOrcDataSourceName(provider: String): Boolean = {
     val name = backwardCompatibilityMap.getOrElse(provider, provider)
-    name == classOf[OrcFileFormat].getCanonicalName ||
-      name == classOf[OrcDataSourceV2].getCanonicalName
+    name.equalsIgnoreCase("orc") ||
+      name == classOf[OrcFileFormat].getCanonicalName ||
+      name == classOf[OrcDataSourceV2].getCanonicalName ||
+      isHiveOrcDataSourceName(provider)
   }
 
+  private[sql] def isNativeOrcFormat(format: Class[_]): Boolean =
+    format == classOf[OrcFileFormat] || format == classOf[OrcDataSourceV2]
+
   /**
-   * SPARK-44677: whether a write that specifies the native ORC format can append to a table of
-   * the Hive ORC format, for a seamless migration from the deprecated Hive ORC implementation.
-   * The append still writes with the table's format.
+   * SPARK-44677: whether a write that specifies the native ORC format can append to a table
+   * created with a Hive ORC data source name, for a seamless migration from the deprecated Hive
+   * ORC implementation. The append still writes with the table's format, so the caller should also
+   * check [[hasNativeOnlyOrcSettings]].
    */
   private[sql] def isHiveOrcMigrationAppend(
-      tableFormat: Class[_], writeFormat: Class[_]): Boolean =
-    tableFormat.getName == "org.apache.spark.sql.hive.orc.OrcFileFormat" &&
-      (writeFormat == classOf[OrcFileFormat] || writeFormat == classOf[OrcDataSourceV2])
+      tableProvider: String, writeFormat: Class[_]): Boolean =
+    isHiveOrcDataSourceName(tableProvider) && isNativeOrcFormat(writeFormat)
+
+  /**
+   * Whether the conf has ORC column encryption or masking. Only the native ORC writer applies
+   * them. The Hive ORC writer ignores them and writes the data in plain text.
+   */
+  private[sql] def hasNativeOnlyOrcSettings(hadoopConf: Configuration): Boolean =
+    Seq(OrcConf.ENCRYPTION, OrcConf.DATA_MASK).exists { c =>
+      Option(hadoopConf.get(c.getAttribute)).exists(_.nonEmpty)
+    }
 
   /** Given a provider name, look up the data source class definition. */
   def lookupDataSource(provider: String, conf: SQLConf): Class[_] = {
