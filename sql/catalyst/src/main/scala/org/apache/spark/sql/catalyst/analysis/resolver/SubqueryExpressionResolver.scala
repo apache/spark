@@ -241,10 +241,12 @@ object SubqueryExpressionResolver extends SQLConfHelper {
    * sides of such a comparison when it pads the subquery and collects its outer references, as it
    * can give the read of `t` in the subquery new expression IDs only afterwards, and then it
    * leaves the comparison to the post-resolution rules. Padding it here can then change the outer
-   * references, e.g. to `exists(c, c)` instead of `exists(c)`. A padding that refers to the outer
-   * column once, such as that of a CHAR or an array column, leaves them as they are, so the
-   * comparison is padded here. So is `value IN (list)`, whatever the types of its columns, as both
-   * analyzers pad it whatever their expression IDs.
+   * references, e.g. to `exists(c, c)` instead of `exists(c)`. The single-pass analyzer cannot
+   * tell another read of the outer table from another table, so it also falls back for such a
+   * comparison of two different tables, which both analyzers pad the same way. A padding that
+   * refers to the outer column once, such as that of a CHAR or an array column, leaves the outer
+   * references as they are, so the comparison is padded here. So is `value IN (list)`, whatever
+   * the types of its columns, as both analyzers pad it whatever their expression IDs.
    */
   def padStringComparisons(resolvedPlan: LogicalPlan): LogicalPlan = {
     ApplyCharTypePaddingHelper.paddingForCorrelatedStringComparison(

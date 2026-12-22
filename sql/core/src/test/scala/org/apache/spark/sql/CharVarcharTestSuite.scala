@@ -5874,6 +5874,8 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
           "FROM %s AS x, LATERAL (SELECT c FROM st) AS l"
         Seq(
           self -> (Seq("exists(c)"), Row(true)),
+          "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE st2.c = st.c) FROM st" ->
+            (Seq("exists(c)"), Row(true)),
           "SELECT (SELECT count(*) FROM st AS st2 WHERE st.c = st2.c) FROM st" ->
             (Seq("scalarsubquery(c)"), Row(1)),
           "SELECT EXISTS (SELECT 1 FROM stb WHERE st.c IN (SELECT st2.c FROM st AS st2)) FROM st" ->
@@ -5882,12 +5884,17 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
           lateral.format("stb") -> (Seq("exists(c)"), Row(true)),
           "SELECT EXISTS (SELECT 1 FROM stb WHERE st.c = stb.c) FROM st" ->
             (Seq("exists(c, c)"), Row(true)),
+          "SELECT 1 FROM st WHERE EXISTS (SELECT 1 FROM stb WHERE st.c = stb.c)" ->
+            (Seq("1"), Row(1)),
           "SELECT one FROM st, LATERAL (SELECT 1 AS one FROM st AS st2 WHERE st.c = st2.c)" ->
             (Seq("one"), Row(1))
         ).foreach { case (query, (names, row)) =>
           checkAnswerInEachAnalyzer(
             query, row, names, Some(ResolutionGap.CorrelatedPaddingOfSameTypedColumns))
         }
+        checkAnswerInEachAnalyzer(
+          "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE st.c IN (st2.c, st2.s)) FROM st",
+          Row(true), Seq("exists(c, c, c)"))
         // It still pads the correlated comparisons of columns of different types, and of CHAR
         // columns of the same type, such as `m.c = n1.c` in `nested`, whose padding refers to the
         // outer column once.
