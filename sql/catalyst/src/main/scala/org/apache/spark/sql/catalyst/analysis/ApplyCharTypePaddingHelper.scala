@@ -35,8 +35,9 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, IN_SUBQUERY}
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.createStringRPad
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{CharType, DataType, Metadata, StringType, VarcharType}
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -70,6 +71,30 @@ object ApplyCharTypePaddingHelper {
     } else {
       val newPlan = Project(projectList, cleanedRelation())
       newPlan -> relation.output.zip(newPlan.output)
+    }
+  }
+
+  /**
+   * Returns whether string comparisons with CHAR columns pad the CHAR columns too, not only the
+   * string literals, or `None` if they are not padded at all.
+   */
+  private[sql] def stringComparisonPadCharCol(conf: SQLConf): Option[Boolean] = {
+    if (conf.charVarcharAsString && !conf.charVarcharStandardSemantics) {
+      None
+    } else {
+      Some(CharVarcharReadMode.fromConf(conf).isEmpty &&
+        !conf.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_PREDICATE))
+    }
+  }
+
+  /**
+   * Pads the string comparisons with CHAR columns in a resolved plan and its subqueries, as the
+   * configs decide, see [[stringComparisonPadCharCol]].
+   */
+  private[sql] def paddingForStringComparison(plan: LogicalPlan, conf: SQLConf): LogicalPlan = {
+    stringComparisonPadCharCol(conf) match {
+      case Some(padCharCol) => paddingForStringComparison(plan, padCharCol)
+      case None => plan
     }
   }
 
@@ -115,8 +140,10 @@ object ApplyCharTypePaddingHelper {
       // CHAR column and a STRING column that is not padded at all, split the IN into an OR of
       // INs whose elements are each padded the same way, so that the value is padded for the
       // elements of each IN on its own. `InWithMixedPadding` describes how the list is split, and
-      // the TODO in `inElementPadding` lists the elements that are not padded yet.
-      case i @ InWithMixedPadding(groups) =>
+      // the TODO in `inElementPadding` lists the elements that are not padded yet. The legacy
+      // config keeps such an IN unpadded, as before the split.
+      case i @ InWithMixedPadding(groups)
+          if !SQLConf.get.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST) =>
         val unpaddedIns = groups.map { case (_, group) => i.copy(list = group) }
         val newIns = groups.zip(unpaddedIns).map { case ((padding, _), in) =>
           padding match {

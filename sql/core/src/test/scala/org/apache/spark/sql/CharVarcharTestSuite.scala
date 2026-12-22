@@ -5753,6 +5753,71 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
       }
     }
   }
+
+  // A file source test, because the single-pass analyzer does not resolve Data Source V2 tables.
+  test("char type comparison: unaliased subquery whose correlated IN list is split") {
+    withTable("n1", "n2", "st") {
+      sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
+      sql(s"CREATE TABLE st(c STRUCT<f: CHAR(2)>, c5 STRUCT<f: CHAR(5)>, s STRUCT<f: STRING>) " +
+        s"USING $format")
+      sql("INSERT INTO n1 VALUES ('a')")
+      sql("INSERT INTO n2 VALUES ('a', 'a')")
+      sql("INSERT INTO st VALUES (struct('a'), struct('a'), struct('a'))")
+      // The split IN refers to the outer `n1.c` once per IN, and an unaliased subquery is named
+      // after its outer references. The column of the last subquery keeps the name of its
+      // unpadded IN.
+      val condition = "n1.c IN (n2.c5, n2.s)"
+      val unaliased = s"SELECT EXISTS (SELECT 1 FROM n2 WHERE $condition), " +
+        s"(SELECT count(*) FROM n2 WHERE $condition), (SELECT $condition FROM n2) FROM n1"
+      val n1 = spark.createDataFrame(spark.table("n1").collectAsList(), spark.table("n1").schema)
+      val unaliasedColumn = functions.expr("EXISTS (SELECT 1 FROM n2 WHERE c IN (n2.c5, n2.s))")
+      Seq(
+        "false" ->
+          (Seq("exists(c, c)", "scalarsubquery(c, c)", "scalarsubquery(c, c)"), Row(true, 1, true)),
+        "true" -> (Seq("exists(c)", "scalarsubquery(c)", "scalarsubquery(c)"), Row(false, 0, false))
+      ).foreach { case (legacy, (names, row)) =>
+        withSQLConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST.key -> legacy) {
+          // The single-pass analyzer names the columns as the fixed-point analyzer does, without
+          // falling back to it.
+          Seq("false", "true").foreach { singlePass =>
+            withSQLConf(
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+                SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+              val df = sql(unaliased)
+              assert(df.columns.toSeq === names, s"legacy=$legacy, singlePass=$singlePass")
+              assert(df.collect().toSeq === Seq(row))
+              // An unaliased column of a DataFrame is named after its SQL too.
+              assert(n1.select(unaliasedColumn).columns.toSeq === names.take(1))
+            }
+          }
+        }
+      }
+
+      // The single-pass analyzer pads the correlated comparisons the same way: the dual run
+      // fails if the plans of the two analyzers differ.
+      withSQLConf(
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+          SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+        Seq(
+          unaliased,
+          "SELECT c FROM n1 WHERE EXISTS (SELECT 1 FROM n2 WHERE n1.c IN (n2.c5, 'a', n2.s))",
+          s"SELECT * FROM n1, LATERAL (SELECT 1 FROM n2 WHERE $condition)",
+          // Padding a struct that is an outer reference refers to it more than once.
+          "SELECT 1 FROM st WHERE EXISTS (SELECT 1 FROM st AS st2 WHERE st.c = st2.c5)",
+          "SELECT 1 FROM st WHERE EXISTS (SELECT 1 FROM st AS st2 WHERE st.c IN (st2.c5, st2.s))"
+        ).foreach { query =>
+          val parsed = spark.sessionState.sqlParser.parsePlan(query)
+          val unsupportedReason = new ResolverGuard(spark.sessionState.catalogManager)
+            .apply(parsed).planUnsupportedReason
+          assert(unsupportedReason.isEmpty, s"$query: $unsupportedReason")
+          sql(query).collect()
+        }
+      }
+    }
+  }
 }
 
 /**

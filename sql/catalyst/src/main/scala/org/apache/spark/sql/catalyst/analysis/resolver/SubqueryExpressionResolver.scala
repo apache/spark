@@ -17,7 +17,8 @@
 
 package org.apache.spark.sql.catalyst.analysis.resolver
 
-import org.apache.spark.sql.catalyst.analysis.UnresolvedInlineTable
+import org.apache.spark.sql.catalyst.SQLConfHelper
+import org.apache.spark.sql.catalyst.analysis.{ApplyCharTypePaddingHelper, UnresolvedInlineTable}
 import org.apache.spark.sql.catalyst.expressions.{
   Exists,
   Expression,
@@ -26,7 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   ScalarSubquery,
   SubExprUtils
 }
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.plans.logical.{AnalysisHelper, LogicalPlan}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 
@@ -162,9 +163,10 @@ class SubqueryExpressionResolver(expressionResolver: ExpressionResolver, resolve
    *    under the subquery root.
    *  - Fresh [[SubqueryRegistry]] scope to isolate the subquery expression plan resolution.
    *  - Fresh [[OperatorResolutionContext]] in order to preserve the context of the outer operator.
-   * Collect outer references from the resolved subquery plan to use them as the subquery
-   * expression's `outerAttrs`. They are also registered as referenced attributes in the parent's
-   * traversal context, so that operators like HAVING can find them via
+   * Collect outer references from the resolved subquery plan, after padding its string
+   * comparisons with CHAR columns, to use them as the subquery expression's `outerAttrs`. They
+   * are also registered as referenced attributes in the parent's traversal context, so that
+   * operators like HAVING can find them via
    * [[NameScope.resolveMissingAttributesByHiddenOutput]] without a separate traversal.
    */
   private def resolveSubqueryExpressionPlan(
@@ -181,7 +183,9 @@ class SubqueryExpressionResolver(expressionResolver: ExpressionResolver, resolve
     operatorResolutionContextStack.push(unresolvedSubqueryPlan, isSubqueryRoot = true)
 
     val resolvedSubqueryExpressionPlan = try {
-      val resolvedPlan = resolver.resolve(unresolvedSubqueryPlan)
+      val resolvedPlan = SubqueryExpressionResolver.padStringComparisons(
+        resolver.resolve(unresolvedSubqueryPlan)
+      )
 
       val outerReferences = processOuterReferences(resolvedPlan)
 
@@ -215,4 +219,20 @@ class SubqueryExpressionResolver(expressionResolver: ExpressionResolver, resolve
     SubExprUtils.getOuterReferences(resolvedPlan)
   }
 
+}
+
+object SubqueryExpressionResolver extends SQLConfHelper {
+
+  /**
+   * Pads the string comparisons with CHAR columns in a resolved subquery plan. The padding can
+   * refer to an outer reference more than once, e.g. `n1.c IN (n2.c5, n2.s)` becomes
+   * `rpad(n1.c, 5) IN (n2.c5) OR n1.c IN (n2.s)`, so it runs before the outer references of the
+   * subquery are collected, which also name the subquery, e.g. `exists(c, c)`, and after the
+   * subquery names its own columns, which keep the names of their unpadded comparisons.
+   */
+  def padStringComparisons(resolvedPlan: LogicalPlan): LogicalPlan = {
+    AnalysisHelper.allowInvokingTransformsInAnalyzer {
+      ApplyCharTypePaddingHelper.paddingForStringComparison(resolvedPlan, conf)
+    }
+  }
 }
