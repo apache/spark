@@ -2640,28 +2640,34 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
    * a long chain of `AND`. Each predicate comes with the constraint of the filter that it is
    * placed by, which is the predicate itself, or the constraint that a rescued predicate is the
    * simplified form of (see `withSimplified`), as that is the one that the prefixes imply.
+   * A rescued predicate goes after the other predicates placed with it and is joined with the
+   * condition, or with its conjunct, in one `AND`, so that `BooleanSimplification` can drop the
+   * part that the predicate implies, e.g. `s AND (f OR s)` to `s`. It does not when another
+   * predicate is between them, as in `(isnotnull(a) AND s) AND (f OR s)`, nor, without
+   * `evaluateNotNullChecksInOrder`, when the condition has more conjuncts than the one that the
+   * predicate implies, as in `s AND (a > 0 AND (f OR s))`.
    */
   private def withInferredPredicates(
       inferred: Seq[(Expression, Expression)],
       condition: Expression,
       child: LogicalPlan): Expression = {
-    // A rescued predicate goes next to the conjunct, so that `BooleanSimplification` can drop the
-    // part of it that the predicate implies, e.g. `s AND (f OR s)` to `s`, which it does not do
-    // when another predicate is between them, as in `(isnotnull(a) AND s) AND (f OR s)`.
-    val rescuedForms = inferred.collect { case (p, c) if !(p eq c) => p }
+    // A rescued predicate is paired with the constraint that it is the simplified form of, every
+    // other one with itself, see `withSimplified`. When two rescued predicates are placed together,
+    // only the last one is next to the condition or the conjunct.
+    def isRescued(p: (Expression, Expression)): Boolean = !(p._1 eq p._2)
     if (conf.evaluateNotNullChecksInOrder) {
       val conjuncts = splitConjunctivePredicates(condition)
       val implied = mutable.HashMap.empty[Int, ExpressionSet]
       def impliedBy(k: Int): ExpressionSet = implied.getOrElseUpdate(k,
         Filter(buildBalancedPredicate(conjuncts.take(k + 1), And), child).constraints)
-      val placed = Array.fill(conjuncts.length)(Seq.empty[Expression])
+      val placed = Array.fill(conjuncts.length)(Seq.empty[(Expression, Expression)])
       def isImpliedBy(k: Int)(p: (Expression, Expression)) = impliedBy(k).contains(p._2)
       // Places `preds`, each implied by the first `hi + 1` conjuncts and not by the first `lo`.
       def place(preds: Seq[(Expression, Expression)], lo: Int, hi: Int): Unit = {
         if (preds.isEmpty) {
           // Nothing to place.
         } else if (lo == hi) {
-          placed(lo) = preds.map(_._1)
+          placed(lo) = preds
         } else {
           val mid = (lo + hi) / 2
           val (atOrBefore, after) = preds.partition(isImpliedBy(mid))
@@ -2684,13 +2690,13 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
         hi = math.min(2 * hi + 1, last)
       }
       buildBalancedPredicate(conjuncts.zip(placed).flatMap { case (c, ps) =>
-        val (rescued, others) = ps.partition(rescuedForms.contains)
-        others :+ (rescued :+ c).reduceRight(And)
+        val (rescued, others) = ps.partition(isRescued)
+        others.map(_._1) :+ (rescued.map(_._1) :+ c).reduceRight(And)
       }, And)
     } else {
-      val (rescued, others) = inferred.map(_._1).partition(rescuedForms.contains)
-      val withRescued = (rescued :+ condition).reduceRight(And)
-      if (others.isEmpty) withRescued else And(others.reduce(And), withRescued)
+      val (rescued, others) = inferred.partition(isRescued)
+      val withRescued = (rescued.map(_._1) :+ condition).reduceRight(And)
+      if (others.isEmpty) withRescued else And(others.map(_._1).reduce(And), withRescued)
     }
   }
 

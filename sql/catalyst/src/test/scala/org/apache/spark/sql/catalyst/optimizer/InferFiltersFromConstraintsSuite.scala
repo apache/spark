@@ -1332,10 +1332,26 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         val added = addedConjuncts(query, inferred)
         assert(added.exists(_.semanticEquals(IsNotNull(gid))), (inOrder, added))
         assert(added.exists(_.semanticEquals(gid =!= 1L)), (inOrder, added))
+        // The other inferred predicates still go before the rescued one and the condition.
+        val conjuncts = conjunctsOfFilters(inferred)
+        assert(conjuncts.indexWhere(_.semanticEquals(IsNotNull(gid))) <
+          conjuncts.indexWhere(_.semanticEquals(gid =!= 1L)), (inOrder, conjuncts))
         val simplified = BooleanSimplification(inferred)
         assert(!conjunctsOfFilters(simplified).exists(_.exists(_.semanticEquals(failable(gy)))),
           (inOrder, simplified))
       }
+    }
+    // The predicates that are not rescued are placed as a balanced tree as before: here the
+    // eight checks that the one conjunct implies, which a chain would put eight levels deep.
+    val wide = LocalRelation((1 to 8).map(i => AttributeReference(s"c$i", IntegerType)()))
+    val sum = wide.output.map(c => c: Expression).reduce(Add(_, _))
+    withSQLConf(SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> "true") {
+      val Filter(condition, _) = InferOnce.execute(wide.where(sum > 0).analyze)
+      def depth(e: Expression): Int = e match {
+        case And(l, r) => 1 + math.max(depth(l), depth(r))
+        case _ => 0
+      }
+      assert(depth(condition) == 4, condition)
     }
   }
 
