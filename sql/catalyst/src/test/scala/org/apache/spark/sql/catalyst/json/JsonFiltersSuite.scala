@@ -114,9 +114,9 @@ class JsonFiltersSuite extends StructFiltersSuite {
   test("a repeated field does not count a filter without references again") {
     val jsonFilters = new JsonFilters(Seq(sources.AlwaysTrue), StructType.fromDDL("a INT, b INT"))
     val row = new GenericInternalRow(2)
-    // {"a": 1, "a": 1, "b": 2}: a filter that refers to no column is in the group of every field,
-    // so the repeat of `a` does not count it again, and stops applying predicates for the rest of
-    // the row.
+    // {"a": 1, "a": 1, "b": 2}: the only filter refers to no column, so it is in the group of
+    // every field. The repeat of `a` does not count it again, and stops applying predicates for
+    // the rest of the row.
     jsonFilters.reset()
     row.update(0, 1)
     assert(!jsonFilters.skipRow(row, 0))

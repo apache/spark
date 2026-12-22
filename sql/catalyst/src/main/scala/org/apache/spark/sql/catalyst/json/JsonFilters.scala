@@ -56,9 +56,11 @@ import org.apache.spark.util.ArrayImplicits._
  *     returns `false`. If a predicate refers to the field of such a later call, every call
  *     returns `false` without the steps 3.1-3.4 for the rest of the row (until `reset()`), and
  *     the pushed down filters that are applied again after the scan decide on the last values.
- *     A repeated field that no predicate refers to changes nothing. A pushed down filter that
- *     refers to no column, such as `AlwaysTrue`, is in the group of every field, so with such
- *     a filter every field counts as a field that a predicate refers to.
+ *     A repeated field that no predicate refers to changes nothing. With a pushed down filter that
+ *     refers to no column, such as `AlwaysTrue`, every field counts as a field that a predicate
+ *     refers to. Such a filter is put in the group of every field, unless another pushed down
+ *     filter refers to every field of the schema: then only one of the two is kept, and either
+ *     one is in the group of every field (see the TODO in `predicates`).
  *   - After `skipRow()` returns `true`, the internal state of `JsonFilters` can be inconsistent,
  *     so, `skipRow()` must not be called for the current row anymore without `reset()`.
  *
@@ -120,10 +122,14 @@ class JsonFilters(pushedFilters: Seq[sources.Filter], schema: StructType)
     // be invoked for any index due to unpredictable order of JSON fields in JSON records.
     // TODO: A pushed down filter that refers to no column, such as the `AlwaysTrue` that a boolean
     // scalar subquery can become on the V1 JSON scan, is put in the group of every field below as
-    // one predicate with one reference. So a true one drives its reference counter below zero at
-    // the second distinct field that skipRow() counts in a row, which needs no repeated key, and
-    // fails the assertion in skipRow(). The parser then treats the row as malformed, and on
-    // the partial-result path the AssertionError fails the task.
+    // one predicate with one reference, unless another pushed down filter refers to every field of
+    // the schema: `withLiterals` is keyed by the set of references, so it then keeps only one of
+    // the two predicates, depending on the iteration order of the map, and skipRow() does not
+    // apply the other one (Spark still applies both after the scan). When the filter without
+    // references is kept, a true one drives its reference counter below zero at the second
+    // distinct field that skipRow() counts in a row, which needs no repeated key, and fails the
+    // assertion in skipRow(). The parser then treats the row as malformed, and on the
+    // partial-result path the AssertionError fails the task.
     val withLiterals: Map[Set[String], JsonPredicate] = groupedByRefSet.map {
       case (refSet, pred) if refSet.isEmpty =>
         (schema.fields.map(_.name).toSet, pred.copy(totalRefs = 1))
