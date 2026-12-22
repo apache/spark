@@ -17,12 +17,14 @@
 
 package org.apache.spark.sql
 
+import java.sql.Timestamp
 import java.time.LocalDateTime
 
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, GreaterThan}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, LogicalPlan, Project}
 import org.apache.spark.sql.functions._
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 
@@ -352,6 +354,20 @@ class DataFrameSessionWindowingSuite extends SharedSparkSession {
           |GROUP BY a
           |""".stripMargin),
       Row(1, "2024-01-01 10:00:00"))
+  }
+
+  test("SPARK-63091: DISTINCT on two aliases of the same session window") {
+    withSQLConf(SQLConf.DATETIME_JAVA8API_ENABLED.key -> "false") {
+      val sessions = spark.sql(
+        """
+          |SELECT a, session_window AS x, session_window AS y
+          |FROM VALUES (1, 0), (1, 3) AS events(a, ts)
+          |GROUP BY a, session_window(timestamp_seconds(ts), '5 seconds')
+          |""".stripMargin).distinct()
+
+      val window = Row(new Timestamp(0), new Timestamp(8000))
+      checkAnswer(sessions, Row(1, window, window))
+    }
   }
 
   test("SPARK-63091: LIMIT 1 returns the merged session window") {

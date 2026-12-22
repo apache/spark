@@ -93,9 +93,11 @@ object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
         val upperSession = SessionWindow.findSessionWindow(upper.groupingExpressions)
         upper.groupOnly && upperSession.exists { key =>
           val aliases = getAliasMap(lower)
+          // Only the first alias of a session window is merged. A second alias groups the
+          // events by their original windows, so compare the other keys separately.
           lowerSession.semanticEquals(replaceAlias(key, aliases)) &&
-            ExpressionSet(lower.groupingExpressions) ==
-              ExpressionSet(upper.groupingExpressions.map(replaceAlias(_, aliases)))
+            ExpressionSet(lower.groupingExpressions.diff(Seq(lowerSession))) ==
+              ExpressionSet(upper.groupingExpressions.diff(Seq(key)).map(replaceAlias(_, aliases)))
         }
       }
 
