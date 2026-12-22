@@ -762,36 +762,19 @@ class StreamingDeduplicationWithinWatermarkSuite extends StateStoreMetricsTest
       .withWatermark("w", "10 seconds")
       .dropDuplicatesWithinWatermark("id")
       .select($"id")
-    val output = new java.util.concurrent.ConcurrentLinkedQueue[String]()
     val t = 1700000000
-    withTempDir { checkpoint =>
-      // A new query records true in its checkpoint.
-      val query = withSQLConf(key -> "true") {
-        result.writeStream
-          .option("checkpointLocation", checkpoint.getCanonicalPath)
-          .foreachBatch { (batch: DataFrame, _: Long) =>
-            // The tasks of the batch run in a job of `spark`, which has the other value.
-            spark.createDataFrame(batch.rdd, batch.schema).collect().foreach { row =>
-              output.add(row.getString(0))
-            }
-          }
-          .start()
+    // A new query records true in its checkpoint, and the tasks of each batch get false.
+    val output = outputOfForeachBatchInAnotherSession(
+        result, key, queryValue = "true", sessionValue = "false") { query =>
+      Seq(("a", t + 100, false), ("n", t + 100, true), ("n", t + 101, true),
+          ("b", t + 1000, false), ("n", t + 1001, true)).foreach { row =>
+        input.addData(row)
+        query.processAllAvailable()
       }
-      try {
-        withSQLConf(key -> "false") {
-          Seq(("a", t + 100, false), ("n", t + 100, true), ("n", t + 101, true),
-              ("b", t + 1000, false), ("n", t + 1001, true)).foreach { row =>
-            input.addData(row)
-            query.processAllAvailable()
-          }
-        }
-      } finally {
-        query.stop()
-      }
-    }
+    }.map(row => row.getString(0))
     // No watermark passes a NULL end, so the key of "n" never expires, and its duplicates are
     // dropped.
-    assert(output.toArray.toSeq === Seq("a", "n", "b"))
+    assert(output === Seq("a", "n", "b"))
   }
 
   test("SPARK-62479: dropDuplicatesWithinWatermark reads a NULL window as time 0") {

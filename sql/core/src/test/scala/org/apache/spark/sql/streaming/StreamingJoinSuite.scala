@@ -1570,11 +1570,6 @@ abstract class StreamingInnerJoinBase extends StreamingJoinSuite {
     }
   }
 
-}
-
-/** Adds tests that are specific to state format V1-V3 (not compatible with V4). */
-abstract class StreamingInnerJoinSuite extends StreamingInnerJoinBase {
-  import testImplicits._
 
   test("SPARK-63077: an end-first window in a join key is kept until its end passes the " +
       "watermark") {
@@ -1606,6 +1601,11 @@ abstract class StreamingInnerJoinSuite extends StreamingInnerJoinBase {
         CheckNewAnswer((1, 1)))
     }
   }
+}
+
+/** Adds tests that are specific to state format V1-V3 (not compatible with V4). */
+abstract class StreamingInnerJoinSuite extends StreamingInnerJoinBase {
+  import testImplicits._
 
   test("SPARK-62676: an exact decimal equi-join restarts from a rounding join's checkpoint") {
     // The rounding cast equality of earlier versions and the exact equality have the same
@@ -3342,38 +3342,21 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
     val joined = side("L", "lk", "lw")
       .join(side("R", "rk", "rw"), expr("lk = rk AND lw = rw"), "left_semi")
       .select($"lk")
-    val output = new java.util.concurrent.ConcurrentLinkedQueue[Int]()
-    withTempDir { checkpoint =>
-      // A new query records true in its checkpoint.
-      val query = withSQLConf(key -> "true",
-          SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
-        joined.writeStream
-          .option("checkpointLocation", checkpoint.getCanonicalPath)
-          .foreachBatch { (batch: DataFrame, _: Long) =>
-            // The tasks of the batch run in a job of `spark`, which has the other value.
-            spark.createDataFrame(batch.rdd, batch.schema).collect().foreach { row =>
-              output.add(row.getInt(0))
-            }
-          }
-          .start()
+    // A new query records true in its checkpoint, and the tasks of each batch get false.
+    val noDataBatches = SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key
+    val output = outputOfForeachBatchInAnotherSession(joined, key, queryValue = "true",
+        sessionValue = "false", otherQueryConfs = Seq(noDataBatches -> "false")) { query =>
+      Seq(Seq(("L", 8, 100012), ("R", 9, 100012)), Seq(("L", 7, 100020), ("R", 6, 100020)),
+          Seq(("R", 1, 100001), ("L", 1, 100001))).foreach { rows =>
+        input.addData(rows: _*)
+        query.processAllAvailable()
       }
-      try {
-        withSQLConf(key -> "false") {
-          Seq(Seq(("L", 8, 100012), ("R", 9, 100012)), Seq(("L", 7, 100020), ("R", 6, 100020)),
-              Seq(("R", 1, 100001), ("L", 1, 100001))).foreach { rows =>
-            input.addData(rows: _*)
-            query.processAllAvailable()
-          }
-        }
-      } finally {
-        query.stop()
-      }
-    }
+    }.map(row => row.getInt(0))
     // In the third batch, the late-events watermark is 100007 and the eviction watermark is
     // 100015. The right row of window [100001, 100011) is evicted in this batch, but its end is
     // after the late-events watermark, so the left row of this batch can still match it, and
     // the join keeps it for that row.
-    assert(output.toArray.toSeq === Seq(1))
+    assert(output === Seq(1))
   }
 
   for (leftWatermark <- Seq(false, true); joinOnTime <- Seq(false, true)) {
