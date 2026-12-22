@@ -1456,6 +1456,44 @@ class StreamSuite extends StreamTest {
       spark.sparkContext.setLocalProperty("spark.jobGroup.id", prevJobId)
     }
   }
+
+  /** A Py4J error whose message, a Python traceback over 1 MB long, ends in `exceptionName`. */
+  private def longPy4JException(exceptionName: String): py4j.Py4JException = {
+    val traceback = "  File \"/python/pyspark/sql/utils.py\", line 174, in call\r\n" * 20000
+    new py4j.Py4JException(
+      "py4j.protocol.Py4JJavaError: An error occurred while calling o44.call.\n" + traceback +
+        s": $exceptionName")
+  }
+
+  Seq(classOf[InterruptedException] -> true, classOf[RuntimeException] -> false).foreach {
+    case (exceptionClass, expected) =>
+      test("SPARK-62932: isInterruptionException doesn't overflow on a long py4j message " +
+          s"ending in ${exceptionClass.getSimpleName}") {
+        val e = longPy4JException(exceptionClass.getName)
+        assert(StreamExecution.isInterruptionException(
+          ForeachBatchUserFuncException(e), spark.sparkContext) === expected)
+      }
+  }
+
+  test("SPARK-62932: isInterruptionException checks py4j messages across line terminators") {
+    val prefix = "py4j.protocol.Py4JJavaError: An error occurred while calling"
+    // NEL (U+0085), LINE SEPARATOR (U+2028) and PARAGRAPH SEPARATOR (U+2029).
+    val otherLineTerminators = Seq(0x85, 0x2028, 0x2029).map(_.toChar)
+    (Seq(
+      s"$prefix o1.call.\r\n: java.lang.InterruptedException" -> true,
+      s"$prefix o1.call.\r: java.io.InterruptedIOException" -> true,
+      s"$prefix o1.call.\n: java.nio.channels.ClosedByInterruptException" -> true,
+      s"before\r\n$prefix\r\n\r\n: java.lang.InterruptedException after" -> true,
+      s"$prefix o1.call.\n: java.lang.RuntimeException" -> false,
+      ": java.lang.InterruptedException" -> false,
+      s": java.lang.InterruptedException\n$prefix o1.call." -> false
+    ) ++ otherLineTerminators.map { c =>
+      s"$prefix o1.call.$c: java.lang.InterruptedException" -> true
+    }).foreach { case (message, expected) =>
+      assert(StreamExecution.isInterruptionException(
+        new py4j.Py4JException(message), spark.sparkContext) === expected, message)
+    }
+  }
 }
 
 abstract class FakeSource extends StreamSourceProvider {

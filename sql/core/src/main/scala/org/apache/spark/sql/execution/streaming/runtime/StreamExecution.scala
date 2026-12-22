@@ -858,8 +858,8 @@ object StreamExecution {
     classOf[InterruptedIOException].getName,
     classOf[ClosedByInterruptException].getName)
   val PROXY_ERROR = (
-    "py4j.protocol.Py4JJavaError: An error occurred while calling" +
-      s"((.|\\r\\n|\\r|\\n)*)(${IO_EXCEPTION_NAMES.mkString("|")})").r
+    "(?s)py4j.protocol.Py4JJavaError: An error occurred while calling" +
+      s"(.*)(${IO_EXCEPTION_NAMES.mkString("|")})").r
 
   @scala.annotation.tailrec
   def isInterruptionException(e: Throwable, sc: SparkContext): Boolean = {
