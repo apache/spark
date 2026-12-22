@@ -240,13 +240,19 @@ public class UTF8StringSuite {
     assertFalse(EMPTY_UTF8.contains(fromString("a")));
     assertTrue(fromString("aaaaab").contains(fromString("aaab")));
     assertFalse(fromString("aaaaaa").contains(fromString("aaab")));
+
+    UTF8String view = fromBytes("xxhello world__".getBytes(StandardCharsets.UTF_8), 2, 11);
+    assertTrue(view.contains(fromBytes("___hello".getBytes(StandardCharsets.UTF_8), 3, 5)));
+    assertFalse(view.contains(fromBytes("___xxh".getBytes(StandardCharsets.UTF_8), 3, 3)));
   }
 
   @Test
   public void containsRawBytes() {
     // Unlike indexOf, contains can match inside a UTF-8 character.
     UTF8String source = fromString("€");
-    assertTrue(source.contains(fromBytes(new byte[] {(byte) 0x82, (byte) 0xac})));
+    UTF8String suffix = fromBytes(new byte[] {(byte) 0x82, (byte) 0xac});
+    assertTrue(source.contains(suffix));
+    assertEquals(-1, source.indexOf(suffix, 0));
     assertFalse(source.contains(fromBytes(new byte[] {(byte) 0x82, (byte) 0xad})));
     assertTrue(fromBytes(new byte[] {1, 0, (byte) 0xff}).contains(
         fromBytes(new byte[] {0, (byte) 0xff})));
