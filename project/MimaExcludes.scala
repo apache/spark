@@ -33,11 +33,29 @@ import com.typesafe.tools.mima.core.*
  */
 object MimaExcludes {
 
-  // Exclude rules for 5.0.x from 4.4.0 (add 5.0-specific filters below as needed).
-  lazy val v50excludes: Seq[Problem => Boolean] = v44excludes
+  // Exclude rules for 5.0.x from 4.5.0 (add 5.0-specific filters below as needed).
+  lazy val v50excludes: Seq[Problem => Boolean] = v45excludes ++ Seq(
+    // [SPARK-62387][R] Remove SparkR
+    ProblemFilters.exclude[MissingClassProblem]("org.apache.spark.deploy.RRunner"),
+    ProblemFilters.exclude[MissingClassProblem]("org.apache.spark.deploy.RRunner$")
+  )
+
+  // Exclude rules for 4.5.x from 4.4.0 (add 4.5-specific filters below as needed).
+  lazy val v45excludes: Seq[Problem => Boolean] = v44excludes ++ Seq(
+    // [SPARK-60775][SQL][PYTHON] Add SparkSession.getOrCreateDataFrame
+    ProblemFilters.exclude[ReversedMissingMethodProblem](
+      "org.apache.spark.sql.SparkSession.getOrCreateDataFrame")
+  )
 
   // Exclude rules for 4.4.x from 4.3.0 (add 4.4-specific filters below as needed).
   lazy val v44excludes: Seq[Problem => Boolean] = v43excludes ++ Seq(
+    // [SPARK-57500][SQL] The private MySQLDialect no longer overrides this method.
+    ProblemFilters.exclude[InaccessibleMethodProblem](
+      "org.apache.spark.sql.connector.util.V2ExpressionSQLBuilder.escapeStringLiteralForLikePattern"),
+    // [SPARK-60217][SQL] Remove the unused createZstdInputStream overload that built a default
+    // Hadoop conf; callers pass the read's conf to the remaining overload.
+    ProblemFilters.exclude[DirectMissingMethodProblem](
+      "org.apache.spark.io.HadoopCodecStreams.createZstdInputStream"),
     // [SPARK-58896] Decision tree leaf counts moved behind NodeStats. The old package-private
     // numLeave accessors are removed from concrete models.
     ProblemFilters.exclude[DirectMissingMethodProblem](
@@ -48,7 +66,26 @@ object MimaExcludes {
     ProblemFilters.exclude[DirectMissingMethodProblem](
       "org.apache.spark.ml.regression.DecisionTreeRegressionModel.predictVariance"),
     // BIN BY DataFrame API.
-    ProblemFilters.exclude[ReversedMissingMethodProblem]("org.apache.spark.sql.Dataset.binBy")
+    ProblemFilters.exclude[ReversedMissingMethodProblem]("org.apache.spark.sql.Dataset.binBy"),
+    // [SPARK-58111] Scan and write schema narrowing for column-level UPDATE in DSv2
+    ProblemFilters.exclude[ReversedMissingMethodProblem](
+      "org.apache.spark.sql.connector.write.RowLevelOperationInfo.updatedColumns"),
+    // [SPARK-58645][SQL] Add recursive mode to variant explode table-valued functions
+    ProblemFilters.exclude[ReversedMissingMethodProblem](
+      "org.apache.spark.sql.TableValuedFunction.variant_explode"),
+    ProblemFilters.exclude[ReversedMissingMethodProblem](
+      "org.apache.spark.sql.TableValuedFunction.variant_explode_outer"),
+    // [SPARK-61387][SS] The real-time mode streaming shuffle reader takes its reduce partition.
+    // StreamingShuffleReader is internal: org.apache.spark.shuffle is left out of the API docs.
+    ProblemFilters.exclude[DirectMissingMethodProblem](
+      "org.apache.spark.shuffle.streaming.StreamingShuffleReader.this"),
+    ProblemFilters.exclude[DirectMissingMethodProblem](
+      "org.apache.spark.shuffle.streaming.StreamingShuffleReader.<init>$default$3"),
+    ProblemFilters.exclude[IncompatibleResultTypeProblem](
+      "org.apache.spark.shuffle.streaming.StreamingShuffleReader.<init>$default$4"),
+    // [SPARK-62779][SS] The internal iterator factory takes a callback to detect zero writers.
+    ProblemFilters.exclude[DirectMissingMethodProblem](
+      "org.apache.spark.shuffle.streaming.StreamingShuffleReaderIteratorFactory.create")
   )
 
   // Exclude rules for 4.3.x from 4.2.0 (add 4.3-specific filters below as needed).
@@ -184,6 +221,7 @@ object MimaExcludes {
     ProblemFilters.exclude[Problem]("org.apache.spark.sql.errors.*"),
     ProblemFilters.exclude[Problem]("org.apache.spark.sql.classic.*"),
     ProblemFilters.exclude[Problem]("org.apache.spark.sql.connect.*"),
+    ProblemFilters.exclude[Problem]("org.apache.spark.sql.metricview.*"),
     ProblemFilters.exclude[Problem]("org.apache.spark.sql.scripting.*"),
     ProblemFilters.exclude[Problem]("org.apache.spark.types.variant.*"),
     ProblemFilters.exclude[Problem]("org.apache.spark.ui.flamegraph.*"),
@@ -222,6 +260,7 @@ object MimaExcludes {
 
   def excludes(version: String): Seq[Problem => Boolean] = version match {
     case v if v.startsWith("5.0") => v50excludes
+    case v if v.startsWith("4.5") => v45excludes
     case v if v.startsWith("4.4") => v44excludes
     case v if v.startsWith("4.3") => v43excludes
     case v if v.startsWith("4.2") => v42excludes

@@ -28,26 +28,28 @@ import scala.jdk.CollectionConverters._
 import scala.reflect.runtime.universe.TypeTag
 import scala.util.control.NonFatal
 
+import org.apache.hadoop.fs.Path
+
 import org.apache.spark.{SPARK_VERSION, SparkConf, SparkContext, SparkException, TaskContext}
 import org.apache.spark.annotation.{DeveloperApi, Experimental, Stable, Unstable}
 import org.apache.spark.api.java.JavaRDD
 import org.apache.spark.internal.Logging
-import org.apache.spark.internal.LogKeys.{CALL_SITE_LONG_FORM, CLASS_NAME, CONFIG}
+import org.apache.spark.internal.LogKeys.{CALL_SITE_LONG_FORM, CLASS_NAME, CONFIG, CONFIG2}
 import org.apache.spark.internal.config.{ConfigEntry, EXECUTOR_ALLOW_SPARK_CONTEXT}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.scheduler.{SparkListener, SparkListenerApplicationEnd}
 import org.apache.spark.sql
-import org.apache.spark.sql.{AnalysisException, Artifact, DataSourceRegistration, Encoder, Encoders, ExperimentalMethods, Row, SparkSessionBuilder, SparkSessionCompanion, SparkSessionExtensions, SparkSessionExtensionsProvider, UDTFRegistration}
+import org.apache.spark.sql.{AnalysisException, Artifact, DataSourceRegistration, Encoder, Encoders, ExperimentalMethods, Row, SaveMode, SparkSessionBuilder, SparkSessionCompanion, SparkSessionExtensions, SparkSessionExtensionsProvider, UDTFRegistration}
 import org.apache.spark.sql.api.python.PythonSQLUtils
 import org.apache.spark.sql.artifact.ArtifactManager
 import org.apache.spark.sql.catalyst._
-import org.apache.spark.sql.catalyst.analysis.{GeneralParameterizedQuery, NameParameterizedQuery, ParameterizedQueryArgumentsValidator, PosParameterizedQuery, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.analysis.{GeneralParameterizedQuery, NameParameterizedQuery, OptionalReferences, ParameterizedQueryArgumentsValidator, PosParameterizedQuery, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.encoders._
-import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Expression, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Expression, Literal, UnsafeRow}
 import org.apache.spark.sql.catalyst.parser.{HybridParameterContext, NamedParameterContext, ParserInterface, PositionalParameterContext}
-import org.apache.spark.sql.catalyst.plans.logical.{CompoundBody, LocalRelation, LogicalPlan, OneRowRelation, Project, Range}
+import org.apache.spark.sql.catalyst.plans.logical.{CompoundBody, LocalRelation, LogicalPlan, OneRowRelation, Project, Range, Statistics}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, TypeUtils}
 import org.apache.spark.sql.classic.SparkSession.applyAndLoadExtensions
 import org.apache.spark.sql.errors.SqlScriptingErrors
 import org.apache.spark.sql.execution._
@@ -57,7 +59,7 @@ import org.apache.spark.sql.functions.lit
 import org.apache.spark.sql.internal._
 import org.apache.spark.sql.internal.StaticSQLConf.CATALOG_IMPLEMENTATION
 import org.apache.spark.sql.sources.BaseRelation
-import org.apache.spark.sql.types.{DataType, StructType}
+import org.apache.spark.sql.types.{DataType, DecimalType, StructType, UserDefinedType}
 import org.apache.spark.sql.util.ExecutionListenerManager
 import org.apache.spark.util.{CallSite, SparkFileUtils, ThreadUtils, Utils}
 import org.apache.spark.util.ArrayImplicits._
@@ -421,6 +423,30 @@ class SparkSession private(
     new Dataset(self, Range(start, end, step, numPartitions), Encoders.LONG)
   }
 
+  /** @inheritdoc */
+  override def getOrCreateDataFrame(
+      path: String,
+      create: () => org.apache.spark.sql.DataFrame): DataFrame = {
+    if (!isDataFrameMaterialized(path)) {
+      materializeDataFrame(create(), path)
+    }
+    read.parquet(path)
+  }
+
+  private[sql] def isDataFrameMaterialized(path: String): Boolean = {
+    val markerPath = new Path(path, SparkSession.GET_OR_CREATE_MARKER)
+    markerPath.getFileSystem(sessionState.newHadoopConf()).exists(markerPath)
+  }
+
+  private[sql] def materializeDataFrame(df: org.apache.spark.sql.DataFrame, path: String): Unit = {
+    // Overwrite instead of failing, so that a partial dataset left by an interrupted write is
+    // replaced instead of blocking every later run.
+    df.write.mode(SaveMode.Overwrite).parquet(path)
+    // Written last, so that the marker is only there once the data is complete.
+    val markerPath = new Path(path, SparkSession.GET_OR_CREATE_MARKER)
+    markerPath.getFileSystem(sessionState.newHadoopConf()).create(markerPath, true).close()
+  }
+
   /**
    * Creates a `DataFrame` from an `RDD[InternalRow]`.
    */
@@ -428,12 +454,20 @@ class SparkSession private(
       catalystRows: RDD[InternalRow],
       schema: StructType,
       isStreaming: Boolean = false): DataFrame = {
+    internalCreateDataFrame(catalystRows, schema, isStreaming, None)
+  }
+
+  private def internalCreateDataFrame(
+      catalystRows: RDD[InternalRow],
+      schema: StructType,
+      isStreaming: Boolean,
+      originStats: Option[Statistics]): DataFrame = {
     // TODO: use MutableProjection when rowRDD is another DataFrame and the applied
     // schema differs from the existing schema on any field data type.
     val logicalPlan = LogicalRDD(
       toAttributes(schema),
       catalystRows,
-      isStreaming = isStreaming)(self)
+      isStreaming = isStreaming)(self, originStats = originStats)
     Dataset.ofRows(self, logicalPlan)
   }
 
@@ -552,7 +586,11 @@ class SparkSession private(
           }
           // In legacy mode, wrap with PosParameterizedQuery for analyzer binding
           if (args.nonEmpty && sessionState.conf.legacyParameterSubstitutionConstantsOnly) {
-            PosParameterizedQuery(parsed, paramContext.params)
+            PosParameterizedQuery(
+              parsed,
+              paramContext.params,
+              hasOptionalReferences = sessionState.conf.optionalReferencesEnabled &&
+                OptionalReferences.hasOptionalReferences(parsed))
           } else {
             parsed
           }
@@ -663,34 +701,12 @@ class SparkSession private(
     // Even if args is empty, we need to detect and reject parameter markers in the SQL.
     val parsedPlan = if (args.nonEmpty) {
       // Resolve and validate parameter arguments
-      val paramMap = args.zipWithIndex.map { case (arg, idx) =>
-        val name = if (idx < paramNames.length && paramNames(idx).nonEmpty) {
-          paramNames(idx)
-        } else {
-          s"_pos_$idx"
-        }
-        val expr = arg match {
-          case literal: Literal =>
-            // Already a Literal expression from ResolveExecuteImmediate - use it directly
-            literal
-          case _ =>
-            // Raw value or Column - convert to expression using lit()
-            lit(arg).expr
-        }
-        name -> expr
-      }.toMap
-
-      val resolvedParams = resolveAndValidateParameters(paramMap)
-      val paramExpressions = args.indices.map { idx =>
-        val name = if (idx < paramNames.length && paramNames(idx).nonEmpty) {
-          paramNames(idx)
-        } else {
-          s"_pos_$idx"
-        }
-        resolvedParams(name)
-      }.toSeq
-
-      val paramContext = HybridParameterContext(paramExpressions, paramNames.toSeq)
+      val expressions = args.map {
+        case literal: Literal => literal
+        case arg => lit(arg).expr
+      }.toImmutableArraySeq
+      val paramContext = HybridParameterContext.prepare(
+        expressions, paramNames.toImmutableArraySeq)(resolveAndValidateParameters)
       val parsed = sessionState.sqlParser.parsePlanWithParameters(sqlText, paramContext)
 
       // In legacy mode, wrap with GeneralParameterizedQuery for analyzer binding
@@ -698,7 +714,9 @@ class SparkSession private(
         GeneralParameterizedQuery(
           parsed,
           args.map(lit(_).expr).toImmutableArraySeq,
-          paramNames.toImmutableArraySeq
+          paramNames.toImmutableArraySeq,
+          hasOptionalReferences = sessionState.conf.optionalReferencesEnabled &&
+            OptionalReferences.hasOptionalReferences(parsed)
         )
       } else {
         parsed
@@ -886,6 +904,40 @@ class SparkSession private(
   }
 
   /**
+   * Leave originStats unset for partial measurements so LogicalRDD reads the fallback size
+   * at planning time.
+   */
+  private[sql] def applySchemaToPythonRDD(
+      rdd: RDD[Array[Any]],
+      schemaString: String,
+      rowCount: Long,
+      measuredVariableColumns: Int,
+      paddedPayloadBytes: Long): DataFrame = {
+    val schema = DataType.fromJson(schemaString).asInstanceOf[StructType]
+    val sizeInBytes = if (rowCount == 0) {
+      Some(BigInt(0))
+    } else {
+      var fixedBytesPerRow =
+        UnsafeRow.calculateBitSetWidthInBytes(schema.length) + 8L * schema.length
+      var variableColumns = 0
+      schema.iterator.map(f => UserDefinedType.sqlType(f.dataType))
+        .filterNot(UnsafeRow.isFixedLength)
+        .foreach {
+          // UnsafeRowWriter reserves these bytes even for a null wide decimal.
+          case _: DecimalType => fixedBytesPerRow += 16
+          case _ => variableColumns += 1
+        }
+      Option.when(variableColumns == measuredVariableColumns) {
+        // Keep nonempty, zero-column inputs from multiplying a join estimate by zero.
+        BigInt(rowCount) * math.max(8L, fixedBytesPerRow) + paddedPayloadBytes
+      }
+    }
+    val stats = sizeInBytes.map(bytes => Statistics(bytes, rowCount = Some(rowCount)))
+    internalCreateDataFrame(
+      pythonRDDToInternalRows(rdd, schema), schema, isStreaming = false, originStats = stats)
+  }
+
+  /**
    * Apply `schema` to an RDD.
    *
    * @note Used by PySpark only
@@ -893,11 +945,18 @@ class SparkSession private(
   private[sql] def applySchemaToPythonRDD(
       rdd: RDD[Array[Any]],
       schema: StructType): DataFrame = {
-    val rowRdd = rdd.mapPartitions { iter =>
+    internalCreateDataFrame(pythonRDDToInternalRows(rdd, schema), schema)
+  }
+
+  private def pythonRDDToInternalRows(
+      rdd: RDD[Array[Any]],
+      schema: StructType): RDD[InternalRow] = {
+    // A FILE in Python local data needs the same flag as in a query.
+    TypeUtils.failIfFileTypeDisabled(schema, sessionState.conf)
+    rdd.mapPartitions { iter =>
       val fromJava = python.EvaluatePython.makeFromJava(schema)
       iter.map(r => fromJava(r).asInstanceOf[InternalRow])
     }
-    internalCreateDataFrame(rowRdd, schema)
   }
 
   /**
@@ -942,6 +1001,12 @@ class SparkSession private(
 @Stable
 object SparkSession extends SparkSessionCompanion with Logging {
   override private[sql] type Session = SparkSession
+
+  /**
+   * Name of the file that marks a dataset written by `SparkSession.getOrCreateDataFrame` as
+   * complete. It starts with an underscore so that it is ignored when the dataset is read back.
+   */
+  private[sql] val GET_OR_CREATE_MARKER = "_spark_getorcreate_success"
 
   /**
    * Builder for [[SparkSession]].
@@ -1267,8 +1332,23 @@ object SparkSession extends SparkSessionCompanion with Logging {
   private def applyExtensions(
       sparkContext: SparkContext,
       extensions: SparkSessionExtensions): SparkSessionExtensions = {
-    val extensionConfClassNames = sparkContext.conf.get(StaticSQLConf.SPARK_SESSION_EXTENSIONS)
-      .getOrElse(Seq.empty)
+    val extensionConfClassNames = {
+      val defaultKey = StaticSQLConf.SPARK_SESSION_EXTENSIONS_DEFAULT_LIST.key
+      val userKey = StaticSQLConf.SPARK_SESSION_EXTENSIONS.key
+      val defaultClassNames =
+        sparkContext.conf.get(StaticSQLConf.SPARK_SESSION_EXTENSIONS_DEFAULT_LIST)
+          .getOrElse(Seq.empty)
+      val userClassNames = sparkContext.conf.get(StaticSQLConf.SPARK_SESSION_EXTENSIONS)
+        .getOrElse(Seq.empty)
+      // Last-win: drop operator defaults also listed by the user, then apply defaults first.
+      defaultClassNames.distinct.filter(userClassNames.contains(_)).foreach { className =>
+        logWarning(log"Extension ${MDC(CLASS_NAME, className)} is listed in both " +
+          log"${MDC(CONFIG, defaultKey)} and ${MDC(CONFIG2, userKey)}; dropping every " +
+          log"occurrence of it from ${MDC(CONFIG, defaultKey)}; it is applied where it " +
+          log"appears in ${MDC(CONFIG2, userKey)}.")
+      }
+      defaultClassNames.filterNot(userClassNames.contains(_)) ++ userClassNames
+    }
     extensionConfClassNames.foreach { extensionConfClassName =>
       try {
         val extensionConfClass = Utils.classForName(extensionConfClassName)

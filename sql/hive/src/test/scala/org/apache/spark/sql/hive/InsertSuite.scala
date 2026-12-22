@@ -24,7 +24,7 @@ import java.util.Locale
 import org.apache.hadoop.fs.Path
 import org.scalatest.BeforeAndAfter
 
-import org.apache.spark.{SparkException, SparkThrowable}
+import org.apache.spark.{SparkException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.sql.{QueryTest, _}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.Hex
@@ -764,6 +764,87 @@ class InsertSuite extends QueryTest with TestHiveSingleton with BeforeAndAfter {
     }
   }
 
+  test("SPARK-60519: geospatial types are unsupported when writing to a Hive serde directory") {
+    // WKB of POINT(1 2).
+    val wkb = "0101000000000000000000F03F0000000000000040"
+    // Disable native data source conversion so that PARQUET and ORC also go through the Hive
+    // serde path (HiveFileFormat) like TEXTFILE.
+    withSQLConf(HiveUtils.CONVERT_METASTORE_INSERT_DIR.key -> "false") {
+      Seq("TEXTFILE", "PARQUET", "ORC").foreach { fileFormat =>
+        Seq(
+          s"ST_GeomFromWKB(X'$wkb', 4326)" -> GeometryType(4326),
+          s"ST_GeogFromWKB(X'$wkb')" -> GeographyType(4326),
+          s"ARRAY(ST_GeomFromWKB(X'$wkb', 4326))" -> ArrayType(GeometryType(4326))
+        ).foreach { case (expr, dt) =>
+          withTempDir { dir =>
+            // InsertIntoHiveDirCommand wraps the failure in a SparkException, so assert on the
+            // cause.
+            val e = intercept[SparkException] {
+              sql(
+                s"""
+                   |INSERT OVERWRITE LOCAL DIRECTORY '${dir.toURI.getPath}'
+                   |STORED AS $fileFormat
+                   |SELECT $expr AS c
+                 """.stripMargin)
+            }
+            checkError(
+              exception = e.getCause.asInstanceOf[AnalysisException],
+              condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+              parameters = Map(
+                "columnName" -> "`c`",
+                "columnType" -> s"\"${dt.sql}\"",
+                "format" -> "Hive"))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-60545: TIMESTAMP_NTZ type is unsupported when writing to a Hive serde directory") {
+    // Disable native data source conversion so that PARQUET and ORC also go through the Hive
+    // serde path (HiveFileFormat) like TEXTFILE.
+    withSQLConf(HiveUtils.CONVERT_METASTORE_INSERT_DIR.key -> "false") {
+      Seq("TEXTFILE", "PARQUET", "ORC").foreach { fileFormat =>
+        Seq(
+          "TIMESTAMP_NTZ'2026-01-01 00:00:00'" -> "TIMESTAMP_NTZ",
+          "ARRAY(TIMESTAMP_NTZ'2026-01-01 00:00:00')" -> "ARRAY<TIMESTAMP_NTZ>"
+        ).foreach { case (expr, columnType) =>
+          withTempDir { dir =>
+            // InsertIntoHiveDirCommand wraps the failure in a SparkException, so assert on the
+            // cause.
+            val e = intercept[SparkException] {
+              sql(
+                s"""
+                   |INSERT OVERWRITE LOCAL DIRECTORY '${dir.toURI.getPath}'
+                   |STORED AS $fileFormat
+                   |SELECT $expr AS c
+                 """.stripMargin)
+            }
+            checkError(
+              exception = e.getCause.asInstanceOf[AnalysisException],
+              condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+              parameters = Map(
+                "columnName" -> "`c`",
+                "columnType" -> s""""$columnType"""",
+                "format" -> "Hive"))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-60565: Write collated strings to a Hive serde directory") {
+    withTempDir { dir =>
+      sql(
+        s"""
+           |INSERT OVERWRITE LOCAL DIRECTORY '${dir.toURI.getPath}'
+           |ROW FORMAT DELIMITED FIELDS TERMINATED BY ',' COLLECTION ITEMS TERMINATED BY ':'
+           |SELECT 'a' COLLATE UNICODE_CI AS c1, ARRAY('b' COLLATE UNICODE_CI, 'c') AS c2
+         """.stripMargin)
+      checkAnswer(spark.read.text(dir.getCanonicalPath), Row("a,b:c"))
+    }
+  }
+
   test("insert overwrite to dir from temp table") {
     withTempView("test_insert_table") {
       spark.range(10).selectExpr("id", "id AS str").createOrReplaceTempView("test_insert_table")
@@ -995,6 +1076,47 @@ class InsertSuite extends QueryTest with TestHiveSingleton with BeforeAndAfter {
         parameters = Map(
           "details" -> "The spec ([d=Some()]) contains an empty partition column value")
       )
+    }
+  }
+
+  test("SPARK-62801: INSERT and saveAsTable append into a converted Hive table reject an " +
+      "empty partition value for a NOT NULL partition column") {
+    withSQLConf(
+      SQLConf.STORE_ASSIGNMENT_POLICY.key -> SQLConf.StoreAssignmentPolicy.ANSI.toString,
+      HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true",
+      HiveUtils.CONVERT_INSERTING_PARTITIONED_TABLE.key -> "true",
+      "hive.exec.dynamic.partition.mode" -> "nonstrict") {
+      withTable("t") {
+        sql("CREATE TABLE t(i INT, p STRING NOT NULL) STORED AS PARQUET PARTITIONED BY (p)")
+        val df = Seq((1, "")).toDF("i", "p")
+        Seq(
+          () => sql("INSERT INTO t SELECT 1, ''"),
+          () => df.write.mode(SaveMode.Append).format("hive").partitionBy("p").saveAsTable("t")
+        ).foreach { write =>
+          checkError(
+            exception = intercept[SparkRuntimeException](write()),
+            condition = "INVALID_NOT_NULL_PARTITION_VALUE",
+            parameters = Map("columnName" -> "`p`"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62801: INSERT into a Hive serde table rejects an empty partition value for a " +
+      "NOT NULL partition column when enforceNotNull is enabled") {
+    withSQLConf(
+      SQLConf.STORE_ASSIGNMENT_POLICY.key -> SQLConf.StoreAssignmentPolicy.ANSI.toString,
+      SQLConf.FILE_SOURCE_INSERT_ENFORCE_NOT_NULL.key -> "true",
+      "hive.exec.dynamic.partition.mode" -> "nonstrict") {
+      withTable("t") {
+        sql("CREATE TABLE t(i INT, p STRING NOT NULL) STORED AS TEXTFILE PARTITIONED BY (p)")
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            sql("INSERT INTO t SELECT 1, ''")
+          },
+          condition = "INVALID_NOT_NULL_PARTITION_VALUE",
+          parameters = Map("columnName" -> "`p`"))
+      }
     }
   }
 

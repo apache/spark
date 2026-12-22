@@ -17,19 +17,21 @@
 
 package org.apache.spark.sql.execution.arrow
 
+import java.io.{DataOutputStream, IOException, OutputStream}
+
 import scala.jdk.CollectionConverters._
 
-import org.apache.arrow.vector.{VectorSchemaRoot, ViewVarBinaryVector, ViewVarCharVector}
+import org.apache.arrow.vector.{TimeStampVector, VectorSchemaRoot, ViewVarBinaryVector, ViewVarCharVector}
 import org.apache.arrow.vector.complex.ListViewVector
 import org.apache.arrow.vector.types.pojo.{ArrowType, FieldType}
 
-import org.apache.spark.{SparkArithmeticException, SparkFunSuite, SparkUnsupportedOperationException}
+import org.apache.spark.{SparkArithmeticException, SparkFunSuite, SparkUnsupportedOperationException, TaskContext}
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.YearUDT
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.encoders.RowEncoder.{encoderFor => toRowEncoder}
-import org.apache.spark.sql.catalyst.expressions.GenericInternalRow
+import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection}
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.{Geography => InternalGeography, Geometry => InternalGeometry}
 import org.apache.spark.sql.types._
@@ -196,7 +198,7 @@ class ArrowWriterSuite extends SparkFunSuite {
       fromEpochNanos(Long.MaxValue),
       fromEpochNanos(Long.MinValue + 1))
 
-    def check(dt: DataType, timeZoneId: String): Unit = {
+    def check(dt: DataType, timeZoneId: String, grid: Int): Unit = {
       val schema = new StructType().add("value", dt, nullable = true)
       val writer = ArrowWriter.create(schema, timeZoneId)
       assert(writer.schema === schema)
@@ -206,26 +208,51 @@ class ArrowWriterSuite extends SparkFunSuite {
       }
       writer.finish()
 
-      val reader = new ArrowColumnVector(writer.root.getFieldVectors().get(0))
+      val vector = writer.root.getFieldVectors().get(0).asInstanceOf[TimeStampVector]
+      val reader = new ArrowColumnVector(vector)
       values.zipWithIndex.foreach { case (v, rowId) =>
+        assert(vector.get(rowId) === v.epochMicros * 1000L + v.nanosWithinMicro)
         val got = dt match {
           case _: TimestampNTZNanosType => reader.getTimestampNTZNanos(rowId)
           case _: TimestampLTZNanosType => reader.getTimestampLTZNanos(rowId)
         }
         assert(got.epochMicros === v.epochMicros)
-        assert(got.nanosWithinMicro === v.nanosWithinMicro)
+        assert(got.nanosWithinMicro === v.nanosWithinMicro / grid * grid)
       }
       assert(reader.isNullAt(values.length))
       writer.root.close()
     }
 
-    check(TimestampNTZNanosType(9), null)
-    check(TimestampLTZNanosType(9), "UTC")
-    // The value path packs the full nanosecond value regardless of the column precision (precision
-    // is carried in the Arrow field metadata, not the value), so p=7 round-trips identically to
-    // p=9; exercising it guards the value path against a future precision-enforcing change.
-    check(TimestampNTZNanosType(7), null)
-    check(TimestampLTZNanosType(7), "UTC")
+    check(TimestampNTZNanosType(9), null, grid = 1)
+    check(TimestampLTZNanosType(9), "UTC", grid = 1)
+    // The writer packs the full value regardless of precision; the reader floors it.
+    check(TimestampNTZNanosType(7), null, grid = 100)
+    check(TimestampLTZNanosType(7), "UTC", grid = 100)
+  }
+
+  test("timestamp nanos array elements and map keys / values are floored on read") {
+    def ts(nanosWithinMicro: Int): TimestampNanosVal =
+      TimestampNanosVal.fromParts(123456L, nanosWithinMicro.toShort)
+    val schema = new StructType()
+      .add("arr", ArrayType(TimestampNTZNanosType(7)))
+      .add("map", MapType(TimestampNTZNanosType(7), TimestampLTZNanosType(8)))
+    val writer = ArrowWriter.create(schema, "UTC")
+    writer.write(InternalRow(
+      new GenericArrayData(Array[Any](ts(789), null)),
+      new ArrayBasedMapData(
+        new GenericArrayData(Array[Any](ts(789), ts(812))),
+        new GenericArrayData(Array[Any](ts(789), null)))))
+    writer.finish()
+
+    val arr = new ArrowColumnVector(writer.root.getFieldVectors().get(0)).getArray(0)
+    assert(arr.getTimestampNTZNanos(0) === ts(700))
+    assert(arr.isNullAt(1))
+    val map = new ArrowColumnVector(writer.root.getFieldVectors().get(1)).getMap(0)
+    assert(map.keyArray().getTimestampNTZNanos(0) === ts(700))
+    assert(map.keyArray().getTimestampNTZNanos(1) === ts(800))
+    assert(map.valueArray().getTimestampLTZNanos(0) === ts(780))
+    assert(map.valueArray().isNullAt(1))
+    writer.root.close()
   }
 
   test("timestamp nanos out of range raises DATETIME_OVERFLOW") {
@@ -996,6 +1023,115 @@ class ArrowWriterSuite extends SparkFunSuite {
     writer.root.close()
   }
 
+  test("FILE") {
+    def file(
+        uri: String,
+        offset: java.lang.Long = null,
+        size: java.lang.Long = null,
+        contentType: String = null,
+        checksum: String = null,
+        inline: Array[Byte] = null): InternalRow = InternalRow(
+      UTF8String.fromString(uri),
+      offset,
+      size,
+      UTF8String.fromString(contentType),
+      UTF8String.fromString(checksum),
+      inline)
+    def checkFile(
+        struct: InternalRow,
+        uri: String,
+        offset: java.lang.Long,
+        size: java.lang.Long,
+        contentType: String,
+        checksum: String,
+        inline: Array[Byte]): Unit = {
+      assert(struct.numFields === 6)
+      assert(struct.getUTF8String(0) === UTF8String.fromString(uri))
+      assert(if (offset == null) struct.isNullAt(1) else struct.getLong(1) === offset)
+      assert(if (size == null) struct.isNullAt(2) else struct.getLong(2) === size)
+      assert(struct.getUTF8String(3) === UTF8String.fromString(contentType))
+      assert(struct.getUTF8String(4) === UTF8String.fromString(checksum))
+      if (inline == null) assert(struct.isNullAt(5)) else assert(struct.getBinary(5) === inline)
+    }
+
+    Seq(FileType(), FileType.external).foreach { ft =>
+      Seq(false, true).foreach { largeVarTypes =>
+        val schema = new StructType().add("value", ft)
+        // GenericInternalRow input and UnsafeRow input take different paths to getStruct.
+        val rows = Seq(
+          file("s3://bucket/a.pdf", 10L, 2048L, "application/pdf", "MD5:abc", Array[Byte](1, 2)),
+          file("/data/b.txt"),
+          null,
+          file("/data/c.txt", inline = Array.empty[Byte])).map(f => InternalRow(f))
+        val unsafeRows = rows.map(r => UnsafeProjection.create(schema)(r).copy())
+        Seq(rows, unsafeRows).foreach { input =>
+          val writer = ArrowWriter.create(schema, null, largeVarTypes = largeVarTypes)
+          assert(writer.schema === schema)
+          input.foreach(writer.write)
+          writer.finish()
+
+          val reader = new ArrowColumnVector(writer.root.getFieldVectors().get(0))
+          assert(reader.dataType === ft)
+          checkFile(
+            reader.getStruct(0),
+            "s3://bucket/a.pdf",
+            10L,
+            2048L,
+            "application/pdf",
+            "MD5:abc",
+            Array[Byte](1, 2))
+          checkFile(reader.getStruct(1), "/data/b.txt", null, null, null, null, null)
+          assert(reader.isNullAt(2))
+          checkFile(reader.getStruct(3), "/data/c.txt", null, null, null, null, Array.empty[Byte])
+
+          // Reset and write again.
+          writer.reset()
+          writer.write(InternalRow(file("/data/d.txt")))
+          writer.finish()
+          val again = new ArrowColumnVector(writer.root.getFieldVectors().get(0))
+          checkFile(again.getStruct(0), "/data/d.txt", null, null, null, null, null)
+          writer.root.close()
+        }
+      }
+    }
+  }
+
+  test("nested FILE") {
+    val schema = new StructType()
+      .add("s", new StructType().add("f", FileType.external))
+      .add("a", ArrayType(FileType()))
+      .add("m", MapType(StringType, FileType.external))
+    val f = InternalRow(UTF8String.fromString("/data/b.txt"), null, null, null, null, null)
+    val writer = ArrowWriter.create(schema, null)
+    assert(writer.schema === schema)
+    writer.write(
+      InternalRow(
+        InternalRow(f),
+        new GenericArrayData(Array[Any](f, null)),
+        ArrayBasedMapData(Array[Any](UTF8String.fromString("k")), Array[Any](f))))
+    writer.write(InternalRow(InternalRow(null), null, null))
+    writer.finish()
+
+    val s = new ArrowColumnVector(writer.root.getFieldVectors().get(0))
+    assert(s.dataType === schema("s").dataType)
+    assert(
+      s.getStruct(0).getStruct(0, 6).getUTF8String(0) === UTF8String.fromString("/data/b.txt"))
+    assert(s.getStruct(1).isNullAt(0))
+    val a = new ArrowColumnVector(writer.root.getFieldVectors().get(1))
+    assert(a.dataType === ArrayType(FileType()))
+    val arr = a.getArray(0)
+    assert(arr.numElements() === 2)
+    assert(arr.getStruct(0, 6).getUTF8String(0) === UTF8String.fromString("/data/b.txt"))
+    assert(arr.isNullAt(1))
+    val m = new ArrowColumnVector(writer.root.getFieldVectors().get(2))
+    assert(m.dataType === MapType(StringType, FileType.external))
+    val map = m.getMap(0)
+    assert(
+      map.valueArray().getStruct(0, 6).getUTF8String(0) ===
+        UTF8String.fromString("/data/b.txt"))
+    writer.root.close()
+  }
+
   test("struct") {
     val schema = new StructType()
       .add("struct", new StructType().add("i", IntegerType).add("str", StringType))
@@ -1274,5 +1410,26 @@ class ArrowWriterSuite extends SparkFunSuite {
     assert(array0.numElements() === 0)
 
     writer.root.close()
+  }
+
+  test("SPARK-60737: ArrowWriterWrapper closes its allocator on task completion if starting the " +
+      "stream fails") {
+    val failingOut = new DataOutputStream(new OutputStream {
+      override def write(b: Int): Unit = throw new IOException("write failure")
+    })
+    val context = TaskContext.empty()
+    try {
+      intercept[IOException] {
+        val input = new ArrowWriterWrapper.InputWriter(context)
+        input.withInputWrite {
+          input.createAndStartArrowWriter(new StructType().add("s", StringType),
+            "UTC", "ArrowWriterSuite", largeVarTypes = false, failingOut)
+        }
+      }
+    } finally {
+      context.markTaskCompleted(None)
+    }
+    assert(!ArrowUtils.rootAllocator.getChildAllocators.asScala
+      .exists(_.getName == "stdout writer for ArrowWriterSuite"))
   }
 }

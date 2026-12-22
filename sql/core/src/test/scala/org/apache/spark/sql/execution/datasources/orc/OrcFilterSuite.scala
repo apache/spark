@@ -43,14 +43,14 @@ import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
-import org.apache.spark.tags.ExtendedSQLTest
+import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
 
 /**
  * A test suite that tests Apache ORC filter API based filter pushdown optimization.
  */
-@ExtendedSQLTest
+@DataSourceV2Test
 class OrcFilterSuite extends OrcTest with SharedSparkSession {
   import testImplicits.{toRichColumn, ColumnConstructorExt}
 
@@ -631,8 +631,9 @@ class OrcFilterSuite extends OrcTest with SharedSparkSession {
       )
       checkFilterPredicate(
         $"_1" < 2 || $"_1" > 3,
-        "leaf-0 = (LESS_THAN _1 2), leaf-1 = (LESS_THAN_EQUALS _1 3), " +
-          "expr = (or leaf-0 (not leaf-1))"
+        "leaf-0 = (IS_NULL _1), leaf-1 = (LESS_THAN _1 2), " +
+          "leaf-2 = (LESS_THAN_EQUALS _1 3), " +
+          "expr = (and (not leaf-0) (or leaf-1 (not leaf-2)))"
       )
       checkFilterPredicate(
         $"_1" < 2 && $"_1" > 3,

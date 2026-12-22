@@ -24,11 +24,13 @@ import org.apache.spark.sql.connector.catalog.{Identifier, Table}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.CatalogHelper
 import org.apache.spark.sql.connector.catalog.CatalogV2Util.withDefaultOwnership
 import org.apache.spark.sql.execution.command
+import org.apache.spark.tags.DataSourceV2Test
 
 /**
  * The class contains tests for the `ALTER TABLE .. SET LOCATION` command to
  * check V2 table catalogs.
  */
+@DataSourceV2Test
 class AlterTableSetLocationSuite
   extends command.AlterTableSetLocationSuiteBase with CommandSuiteBase {
 
@@ -60,8 +62,9 @@ class AlterTableSetLocationSuite
         exception = intercept[AnalysisException] {
           sql(s"ALTER TABLE $t PARTITION(ds='2017-06-10') SET LOCATION 's3://bucket/path'")
         },
-        condition = "_LEGACY_ERROR_TEMP_1045",
-        parameters = Map.empty
+        condition = "NOT_SUPPORTED_COMMAND_FOR_V2_TABLE",
+        sqlState = "0A000",
+        parameters = Map("cmd" -> "ALTER TABLE ... PARTITION ... SET LOCATION")
       )
     }
   }

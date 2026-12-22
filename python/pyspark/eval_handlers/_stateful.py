@@ -43,6 +43,7 @@ from pyspark.sql.conversion import (
     ArrowBatchTransformer,
     ArrowToPandasConversion,
     PandasToArrowConversion,
+    RowFileRefConversion,
 )
 from pyspark.sql.pandas.types import to_arrow_type
 from pyspark.sql.pandas.utils import (
@@ -98,17 +99,14 @@ class PandasGroupedMapWithStateUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]
         ]
     )
 
-    def __init__(self, udfs: list[UDF], runner_conf: RunnerConf, eval_conf: EvalConf) -> None:
+    def __init__(self, udf_descs: list[UDF], runner_conf: RunnerConf, eval_conf: EvalConf) -> None:
         require_minimum_pandas_version()
         require_minimum_pyarrow_version()
-        super().__init__(udfs, runner_conf, eval_conf)
-
-        assert len(udfs) == 1, "One GROUPED_MAP_PANDAS_UDF_WITH_STATE UDF expected here."
+        super().__init__(udf_descs, runner_conf, eval_conf)
 
         # See FlatMapGroupsInPandasWithStateExec for how arg_offsets are used to
         # distinguish between grouping attributes and data attributes.
-        self._func, self._return_type = udfs[0].func, udfs[0].return_type
-        parsed_offsets = extract_key_value_indexes(udfs[0].args_offsets)
+        parsed_offsets = extract_key_value_indexes(self._udf_desc.args_offsets)
         self._key_offsets = parsed_offsets[0][0]
         self._value_offsets = parsed_offsets[0][1]
 
@@ -228,13 +226,13 @@ class PandasGroupedMapWithStateUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]
             # The number of columns of the result must match the return type,
             # but an empty result with no columns at all is acceptable.
             if not (
-                len(result.columns) == len(self._return_type)
+                len(result.columns) == len(self._udf_desc.return_type)
                 or (len(result.columns) == 0 and result.empty)
             ):
                 raise PySparkRuntimeError(
                     errorClass="RESULT_COLUMN_SCHEMA_MISMATCH",
                     messageParameters={
-                        "expected": str(len(self._return_type)),
+                        "expected": str(len(self._udf_desc.return_type)),
                         "actual": str(len(result.columns)),
                     },
                 )
@@ -393,7 +391,11 @@ class PandasGroupedMapWithStateUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]
                     # Flush a batch once the record threshold is exceeded.
                     if pdf_data_cnt > self._arrow_max_records_per_batch:
                         yield construct_record_batch(
-                            pdfs, pdf_data_cnt, self._return_type, state_pdfs, state_data_cnt
+                            pdfs,
+                            pdf_data_cnt,
+                            self._udf_desc.return_type,
+                            state_pdfs,
+                            state_data_cnt,
                         )
                         pdfs = []
                         state_pdfs = []
@@ -408,7 +410,7 @@ class PandasGroupedMapWithStateUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]
         # Flush the trailing batch if it has any data or state left.
         if pdf_data_cnt > 0 or state_data_cnt > 0:
             yield construct_record_batch(
-                pdfs, pdf_data_cnt, self._return_type, state_pdfs, state_data_cnt
+                pdfs, pdf_data_cnt, self._udf_desc.return_type, state_pdfs, state_data_cnt
             )
 
 
@@ -420,24 +422,21 @@ class PandasTransformWithStateUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"])
 
     eval_type = PythonEvalType.SQL_TRANSFORM_WITH_STATE_PANDAS_UDF
 
-    def __init__(self, udfs: list[UDF], runner_conf: RunnerConf, eval_conf: EvalConf) -> None:
+    def __init__(self, udf_descs: list[UDF], runner_conf: RunnerConf, eval_conf: EvalConf) -> None:
         require_minimum_pandas_version()
         require_minimum_pyarrow_version()
-        super().__init__(udfs, runner_conf, eval_conf)
-
-        assert len(udfs) == 1, "One TRANSFORM_WITH_STATE_PANDAS UDF expected here."
-        self._func, self._return_type = udfs[0].func, udfs[0].return_type
+        super().__init__(udf_descs, runner_conf, eval_conf)
 
         # See TransformWithStateInPandasExec for how arg_offsets are used to
         # distinguish between grouping attributes and data attributes
-        parsed_offsets = extract_key_value_indexes(udfs[0].args_offsets)
+        parsed_offsets = extract_key_value_indexes(self._udf_desc.args_offsets)
         assert len(parsed_offsets) == 1, (
             "Expected one pair of offsets for TRANSFORM_WITH_STATE_PANDAS UDF."
         )
 
         self._key_offsets = parsed_offsets[0][0]
         self._value_offsets = parsed_offsets[0][1]
-        self._output_schema = StructType([StructField("_0", self._return_type)])
+        self._output_schema = StructType([StructField("_0", self._udf_desc.return_type)])
 
         self._stateful_processor_api_client = StatefulProcessorApiClient(
             eval_conf.state_server_socket_port,  # type: ignore[arg-type]
@@ -515,7 +514,7 @@ class PandasTransformWithStateUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"])
 
         def convert_results(result_iter: Iterable[pd.DataFrame]) -> Iterator[pa.RecordBatch]:
             for result in result_iter:
-                if isinstance(self._return_type, StructType) and not isinstance(
+                if isinstance(self._udf_desc.return_type, StructType) and not isinstance(
                     result, pd.DataFrame
                 ):
                     raise PySparkValueError(
@@ -573,13 +572,10 @@ class PandasTransformWithStateInitStateUDFHandler(BatchEvalTypeHandler["pa.Recor
 
     eval_type = PythonEvalType.SQL_TRANSFORM_WITH_STATE_PANDAS_INIT_STATE_UDF
 
-    def __init__(self, udfs: list[UDF], runner_conf: RunnerConf, eval_conf: EvalConf) -> None:
+    def __init__(self, udf_descs: list[UDF], runner_conf: RunnerConf, eval_conf: EvalConf) -> None:
         require_minimum_pandas_version()
         require_minimum_pyarrow_version()
-        super().__init__(udfs, runner_conf, eval_conf)
-
-        assert len(udfs) == 1, "One TRANSFORM_WITH_STATE_PANDAS_INIT_STATE UDF expected here."
-        self._func, self._return_type = udfs[0].func, udfs[0].return_type
+        super().__init__(udf_descs, runner_conf, eval_conf)
 
         # See TransformWithStateInPandasExec for how arg_offsets are used to
         # distinguish between grouping attributes and data attributes.
@@ -588,10 +584,10 @@ class PandasTransformWithStateInitStateUDFHandler(BatchEvalTypeHandler["pa.Recor
         #     [groupingKeyOffsets, dedupDataOffsets],
         #     [initStateGroupingOffsets, dedupInitDataOffsets]
         # ]
-        parsed_offsets = extract_key_value_indexes(udfs[0].args_offsets)
+        parsed_offsets = extract_key_value_indexes(self._udf_desc.args_offsets)
         self._key_offsets = parsed_offsets[0][0]
         self._init_key_offsets = parsed_offsets[1][0]
-        self._output_schema = StructType([StructField("_0", self._return_type)])
+        self._output_schema = StructType([StructField("_0", self._udf_desc.return_type)])
 
         self._stateful_processor_api_client = StatefulProcessorApiClient(
             eval_conf.state_server_socket_port,  # type: ignore[arg-type]
@@ -728,7 +724,7 @@ class PandasTransformWithStateInitStateUDFHandler(BatchEvalTypeHandler["pa.Recor
             # TODO(SPARK-49100): add verification that elements in result_iter are
             # indeed of type pd.DataFrame and conform to assigned cols
             for result in result_iter:
-                if isinstance(self._return_type, StructType) and not isinstance(
+                if isinstance(self._udf_desc.return_type, StructType) and not isinstance(
                     result, pd.DataFrame
                 ):
                     raise PySparkValueError(
@@ -793,16 +789,13 @@ class RowTransformWithStateUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
 
     eval_type = PythonEvalType.SQL_TRANSFORM_WITH_STATE_PYTHON_ROW_UDF
 
-    def __init__(self, udfs: list[UDF], runner_conf: RunnerConf, eval_conf: EvalConf) -> None:
+    def __init__(self, udf_descs: list[UDF], runner_conf: RunnerConf, eval_conf: EvalConf) -> None:
         require_minimum_pyarrow_version()
-        super().__init__(udfs, runner_conf, eval_conf)
-
-        assert len(udfs) == 1, "One TRANSFORM_WITH_STATE_PYTHON_ROW UDF expected here."
-        self._func, self._return_type = udfs[0].func, udfs[0].return_type
+        super().__init__(udf_descs, runner_conf, eval_conf)
 
         # See TransformWithStateInPySparkExec for how arg_offsets are used to
         # distinguish between grouping attributes and data attributes.
-        parsed_offsets = extract_key_value_indexes(udfs[0].args_offsets)
+        parsed_offsets = extract_key_value_indexes(self._udf_desc.args_offsets)
         self._key_offsets = parsed_offsets[0][0]
 
         self._stateful_processor_api_client = StatefulProcessorApiClient(
@@ -810,6 +803,8 @@ class RowTransformWithStateUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
             eval_conf.grouping_key_schema,  # type: ignore[arg-type]
             auth_secret=eval_conf.state_server_auth_secret,
         )
+        # The return type does not change, so its FILE conversion is built once.
+        self._output_converter = RowFileRefConversion.output_converter(self._udf_desc.return_type)
 
     def run(self, split_index: int, data: Iterator[pa.RecordBatch]) -> Iterator[pa.RecordBatch]:
         """Apply transformWithStateInPySpark UDF over Row objects.
@@ -824,6 +819,8 @@ class RowTransformWithStateUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
         """
         import pyarrow as pa
 
+        input_converters = RowFileRefConversion.cached_input_converters()
+
         def generate_data_batches() -> Iterator[tuple[Any, Any]]:
             """
             Deserialize ArrowRecordBatches and return a generator of
@@ -835,12 +832,16 @@ class RowTransformWithStateUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
             """
             for batch in data:
                 DataRow = Row(*batch.schema.names)
+                file_converters = input_converters(batch.schema)
 
                 # Iterate row by row without converting the whole batch.
                 num_cols = batch.num_columns
                 for row_idx in range(batch.num_rows):
                     row_key = tuple(batch[o][row_idx].as_py() for o in self._key_offsets)
-                    row = DataRow(*(batch.column(i)[row_idx].as_py() for i in range(num_cols)))
+                    values = [batch.column(i)[row_idx].as_py() for i in range(num_cols)]
+                    if file_converters is not None:
+                        values = RowFileRefConversion.convert_row(file_converters, values)
+                    row = DataRow(*values)
                     yield row_key, row
 
         def convert_results(result_rows: Iterable[Any]) -> Iterator[pa.RecordBatch]:
@@ -850,12 +851,15 @@ class RowTransformWithStateUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
             # Convert spark type to arrow type
             # TODO: we need to make this configurable, currently using default values.
             arrow_type = to_arrow_type(
-                self._return_type,
+                self._udf_desc.return_type,
                 timezone="UTC",
                 prefers_large_types=False,
             )
 
             rows_as_dict = [row.asDict(True) for row in result_rows]
+            output_converter = self._output_converter
+            if output_converter is not None:
+                rows_as_dict = [output_converter(row) for row in rows_as_dict]
 
             pdf_schema = pa.schema(list(arrow_type))
             record_batch = pa.RecordBatch.from_pylist(rows_as_dict, schema=pdf_schema)
@@ -900,12 +904,9 @@ class RowTransformWithStateInitStateUDFHandler(BatchEvalTypeHandler["pa.RecordBa
 
     eval_type = PythonEvalType.SQL_TRANSFORM_WITH_STATE_PYTHON_ROW_INIT_STATE_UDF
 
-    def __init__(self, udfs: list[UDF], runner_conf: RunnerConf, eval_conf: EvalConf) -> None:
+    def __init__(self, udf_descs: list[UDF], runner_conf: RunnerConf, eval_conf: EvalConf) -> None:
         require_minimum_pyarrow_version()
-        super().__init__(udfs, runner_conf, eval_conf)
-
-        assert len(udfs) == 1, "One TRANSFORM_WITH_STATE_PYTHON_ROW_INIT_STATE UDF expected here."
-        self._func, self._return_type = udfs[0].func, udfs[0].return_type
+        super().__init__(udf_descs, runner_conf, eval_conf)
 
         # See TransformWithStateInPandasExec for how arg_offsets are used to
         # distinguish between grouping attributes and data attributes.
@@ -914,7 +915,7 @@ class RowTransformWithStateInitStateUDFHandler(BatchEvalTypeHandler["pa.RecordBa
         #     [groupingKeyOffsets, dedupDataOffsets],
         #     [initStateGroupingOffsets, dedupInitDataOffsets]
         # ]
-        parsed_offsets = extract_key_value_indexes(udfs[0].args_offsets)
+        parsed_offsets = extract_key_value_indexes(self._udf_desc.args_offsets)
         self._key_offsets = parsed_offsets[0][0]
         self._init_key_offsets = parsed_offsets[1][0]
 
@@ -928,6 +929,8 @@ class RowTransformWithStateInitStateUDFHandler(BatchEvalTypeHandler["pa.RecordBa
         self._arrow_max_records_per_batch = (
             arrow_max_records_per_batch if arrow_max_records_per_batch > 0 else 2**31 - 1
         )
+        # The return type does not change, so its FILE conversion is built once.
+        self._output_converter = RowFileRefConversion.output_converter(self._udf_desc.return_type)
 
     def run(self, split_index: int, data: Iterator[pa.RecordBatch]) -> Iterator[pa.RecordBatch]:
         """Apply transformWithStateInPySpark UDF with initial state over Rows.
@@ -943,6 +946,12 @@ class RowTransformWithStateInitStateUDFHandler(BatchEvalTypeHandler["pa.RecordBa
         wrapped in a single struct column for the output stream.
         """
         import pyarrow as pa
+
+        # One cache for each column, as the data and the initial state have their own schemas.
+        input_converters = {
+            name: RowFileRefConversion.cached_input_converters()
+            for name in ("inputData", "initState")
+        }
 
         def extract_rows(
             cur_batch: pa.RecordBatch, col_name: str, offsets: list
@@ -965,12 +974,16 @@ class RowTransformWithStateInitStateUDFHandler(BatchEvalTypeHandler["pa.RecordBa
             if table.num_rows == 0:
                 return None
 
+            # The struct column type is shared by every batch; `table` is built anew for each.
+            file_converters = input_converters[col_name](data_column.type)
+
             def row_iterator() -> Iterator[tuple[Any, Any]]:
                 for row_idx in range(table.num_rows):
                     key = tuple(table.column(o)[row_idx].as_py() for o in offsets)
-                    row = DataRow(
-                        *(table.column(i)[row_idx].as_py() for i in range(table.num_columns))
-                    )
+                    values = [table.column(i)[row_idx].as_py() for i in range(table.num_columns)]
+                    if file_converters is not None:
+                        values = RowFileRefConversion.convert_row(file_converters, values)
+                    row = DataRow(*values)
                     yield (key, row)
 
             return row_iterator()
@@ -1031,12 +1044,15 @@ class RowTransformWithStateInitStateUDFHandler(BatchEvalTypeHandler["pa.RecordBa
             # Convert spark type to arrow type
             # TODO: we need to make this configurable, currently using default values.
             arrow_type = to_arrow_type(
-                self._return_type,
+                self._udf_desc.return_type,
                 timezone="UTC",
                 prefers_large_types=False,
             )
 
             rows_as_dict = [row.asDict(True) for row in result_rows]
+            output_converter = self._output_converter
+            if output_converter is not None:
+                rows_as_dict = [output_converter(row) for row in rows_as_dict]
 
             pdf_schema = pa.schema(list(arrow_type))
             record_batch = pa.RecordBatch.from_pylist(rows_as_dict, schema=pdf_schema)

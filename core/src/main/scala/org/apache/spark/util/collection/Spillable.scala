@@ -105,7 +105,7 @@ private[spark] abstract class Spillable[C](taskMemoryManager: TaskMemoryManager)
       logSpillage(currentMemory, _elementsRead)
       spill(collection)
       _elementsRead = 0
-      _memoryBytesSpilled += currentMemory
+      addMemoryBytesSpilled(currentMemory)
       releaseMemory()
     }
     shouldSpill
@@ -124,7 +124,7 @@ private[spark] abstract class Spillable[C](taskMemoryManager: TaskMemoryManager)
         0L
       } else {
         val freeMemory = myMemoryThreshold - initialMemoryThreshold
-        _memoryBytesSpilled += freeMemory
+        addMemoryBytesSpilled(freeMemory)
         releaseMemory()
         freeMemory
       }
@@ -137,6 +137,14 @@ private[spark] abstract class Spillable[C](taskMemoryManager: TaskMemoryManager)
    * @return number of bytes spilled in total
    */
   def memoryBytesSpilled: Long = _memoryBytesSpilled
+
+  /**
+   * Record the memory bytes accounted to a spill. Subclasses override this to also report the
+   * same value to the task metrics, so that a spill is visible as soon as it happens.
+   */
+  protected def addMemoryBytesSpilled(size: Long): Unit = {
+    _memoryBytesSpilled += size
+  }
 
   /**
    * Release our memory back to the execution pool so that other tasks can grab it.
@@ -153,7 +161,7 @@ private[spark] abstract class Spillable[C](taskMemoryManager: TaskMemoryManager)
    * @param elements number of elements read from input since last spill
    */
   @inline private def logSpillage(size: Long, elements: Int): Unit = {
-    val threadId = Thread.currentThread().getId
+    val threadId = Thread.currentThread().threadId
     logInfo(log"Thread ${MDC(LogKeys.THREAD_ID, threadId)} " +
       log"spilling in-memory map of ${MDC(LogKeys.BYTE_SIZE,
         org.apache.spark.util.Utils.bytesToString(size))} " +

@@ -18,7 +18,11 @@
 package org.apache.spark.sql.catalyst.expressions.variant
 
 import java.time.ZoneId
+import java.util.ArrayDeque
+import java.util.concurrent.ConcurrentHashMap
 
+import scala.util.control.NonFatal
+import scala.util.matching.Regex
 import scala.util.parsing.combinator.RegexParsers
 
 import org.apache.spark.SparkRuntimeException
@@ -34,7 +38,7 @@ import org.apache.spark.sql.catalyst.json.JsonInferSchema
 import org.apache.spark.sql.catalyst.plans.logical.{FunctionSignature, InputParameter}
 import org.apache.spark.sql.catalyst.trees.{BinaryLike, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{TreePattern, VARIANT_GET}
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, ArrayData, GenericArrayData, QuotingUtils}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapBuilder, ArrayBasedMapData, ArrayData, GenericArrayData, QuotingUtils}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
@@ -347,13 +351,15 @@ case class VariantFromEntries(child: Expression)
   }
 }
 
-// A path segment in the `VariantGet` expression represents either an object key access or an array
-// index access.
+// A path segment in the `VariantGet` expression represents an object key access, an array index
+// access, or an access to every element of an array.
 sealed abstract class VariantPathSegment extends Serializable
 
 case class ObjectExtraction(key: String) extends VariantPathSegment
 
 case class ArrayExtraction(index: Int) extends VariantPathSegment
+
+case object ArrayWildcardExtraction extends VariantPathSegment
 
 object VariantPathParser extends RegexParsers {
   private def root: Parser[Char] = '$'
@@ -366,10 +372,13 @@ object VariantPathParser extends RegexParsers {
       ArrayExtraction(index.toInt)
     }
 
+  // Parse wildcard segment `[*]`.
+  private def wildcard: Parser[VariantPathSegment] = "[*]" ^^^ ArrayWildcardExtraction
+
   override def skipWhitespace: Boolean = false
 
   // Parse key segment like `.name`, `['name']`, or `["name"]`.
-  private def key: Parser[VariantPathSegment] =
+  private def literalBackslashKey: Parser[VariantPathSegment] =
     for {
       key <- '.' ~> "[^\\.\\[]+".r | "['" ~> "[^']*".r <~ "']" |
         "[\"" ~> """[^"]*""".r <~ "\"]"
@@ -377,9 +386,87 @@ object VariantPathParser extends RegexParsers {
       ObjectExtraction(key)
     }
 
-  private val parser: Parser[List[VariantPathSegment]] = phrase(root ~> rep(key | index))
+  // Only bracket keys decode escapes.
+  private val escapedKey: Parser[VariantPathSegment] =
+    '.' ~> "[^\\.\\[]+".r ^^ ObjectExtraction |
+      "['" ~> """[^'\\]*+(?:\\[\s\S][^'\\]*+)*+""".r <~ "']" ^^ { k =>
+        ObjectExtraction(unescapeQuotedKey(k, '\''))
+      } |
+      "[\"" ~> """[^"\\]*+(?:\\[\s\S][^"\\]*+)*+""".r <~ "\"]" ^^ { k =>
+        ObjectExtraction(unescapeQuotedKey(k, '"'))
+      }
 
-  def parse(str: String): Option[Array[VariantPathSegment]] = {
+  // Match a surrogate pair, `\uXXXX`, or a backslash followed by one character.
+  private val escapeSeq =
+    ("""\\(u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|""" +
+      """u[0-9a-fA-F]{4}|[\s\S])""").r
+
+  // Unrecognized escapes remain literal.
+  private def unescapeQuotedKey(raw: String, quote: Char): String =
+    if (raw.indexOf('\\') < 0) raw
+    else escapeSeq.replaceAllIn(raw, m =>
+      Regex.quoteReplacement(decodeEscape(m.group(1), quote)))
+
+  private def decodeEscape(esc: String, quote: Char): String = esc match {
+    case "b" => "\b"
+    case "f" => "\f"
+    case "n" => "\n"
+    case "r" => "\r"
+    case "t" => "\t"
+    case "/" => "/"
+    case "\\" => "\\"
+    case "'" if quote == '\'' => "'"
+    case "\"" if quote == '"' => "\""
+    case escape if escape.length == 11 =>
+      val high = Integer.parseInt(escape.substring(1, 5), 16).toChar
+      val low = Integer.parseInt(escape.substring(7), 16).toChar
+      s"$high$low"
+    case escape if escape.length == 5 =>
+      val decoded = Integer.parseInt(escape.substring(1), 16).toChar
+      if (Character.isSurrogate(decoded)) "\\" + escape else decoded.toString
+    case other => "\\" + other
+  }
+
+  // Escape and quote a key using bracket notation.
+  private[variant] def quoteKey(key: String, quote: Char): String = {
+    val result = new java.lang.StringBuilder(key.length + 4).append('[').append(quote)
+    var i = 0
+    while (i < key.length) {
+      key.charAt(i) match {
+        case '\\' => result.append("\\\\")
+        case c if c == quote => result.append('\\').append(c)
+        case '\b' => result.append("\\b")
+        case '\f' => result.append("\\f")
+        case '\n' => result.append("\\n")
+        case '\r' => result.append("\\r")
+        case '\t' => result.append("\\t")
+        case c if c < 0x20 => result.append("\\u%04x".format(c.toInt))
+        case c => result.append(c)
+      }
+      i += 1
+    }
+    result.append(quote).append(']').toString
+  }
+
+  private val escapedParser = phrase(root ~> rep(escapedKey | index))
+  private val literalBackslashParser = phrase(root ~> rep(literalBackslashKey | index))
+  // Used only for a path that contains `[*]`, so that parsing other paths costs what it did
+  // without the wildcard.
+  private val escapedWildcardParser = phrase(root ~> rep(escapedKey | index | wildcard))
+  private val literalBackslashWildcardParser =
+    phrase(root ~> rep(literalBackslashKey | index | wildcard))
+
+  // A path with a `[*]` segment does not parse if `allowWildcard` is false.
+  def parse(
+      str: String,
+      legacyPathBackslashAsLiteral: Boolean,
+      allowWildcard: Boolean = true): Option[Array[VariantPathSegment]] = {
+    val hasWildcard = allowWildcard && str.contains("[*]")
+    val parser = if (legacyPathBackslashAsLiteral) {
+      if (hasWildcard) literalBackslashWildcardParser else literalBackslashParser
+    } else {
+      if (hasWildcard) escapedWildcardParser else escapedParser
+    }
     try {
       this.parseAll(parser, str) match {
         case Success(result, _) => Some(result.toArray)
@@ -408,6 +495,7 @@ object VariantPathArg {
   private def parseFoldableExpression(
       child: Expression,
       functionName: String,
+      legacyPathBackslashAsLiteral: Boolean,
       allowRoot: Boolean): Option[FoldableVariantPath] = {
     val value = child.eval()
     if (value == null) {
@@ -415,16 +503,18 @@ object VariantPathArg {
     } else {
       val pathStr = value.asInstanceOf[UTF8String].toString
       Some(FoldableVariantPath(
-        VariantExpressionEvalUtils.parseVariantPath(pathStr, functionName, allowRoot), pathStr))
+        VariantExpressionEvalUtils.parseVariantPath(
+          pathStr, functionName, legacyPathBackslashAsLiteral, allowRoot), pathStr))
     }
   }
 
   def fromExpression(
       child: Expression,
       functionName: String,
+      legacyPathBackslashAsLiteral: Boolean,
       allowRoot: Boolean = false): Option[VariantPathArg] = {
     if (child.foldable) {
-      parseFoldableExpression(child, functionName, allowRoot)
+      parseFoldableExpression(child, functionName, legacyPathBackslashAsLiteral, allowRoot)
     } else {
       Some(DynamicVariantPath(child))
     }
@@ -433,9 +523,10 @@ object VariantPathArg {
   def foldableFromExpression(
       child: Expression,
       functionName: String,
+      legacyPathBackslashAsLiteral: Boolean,
       allowRoot: Boolean = false): Option[FoldableVariantPath] = {
     if (child.foldable) {
-      parseFoldableExpression(child, functionName, allowRoot)
+      parseFoldableExpression(child, functionName, legacyPathBackslashAsLiteral, allowRoot)
     } else {
       None
     }
@@ -448,8 +539,10 @@ object VariantManipulationExpressionUtils extends QueryErrorsBase {
   def foldablePath(
       path: Expression,
       functionName: String,
+      legacyPathBackslashAsLiteral: Boolean,
       allowRoot: Boolean = false): Option[FoldableVariantPath] =
-    VariantPathArg.foldableFromExpression(path, functionName, allowRoot)
+    VariantPathArg.foldableFromExpression(
+      path, functionName, legacyPathBackslashAsLiteral, allowRoot)
 
   def checkValueType(dataType: DataType): TypeCheckResult = {
     if (dataType == NullType || VariantGet.checkDataType(dataType, allowStructsAndMaps = false)) {
@@ -489,7 +582,9 @@ case class VariantGet(
     path: Expression,
     targetType: DataType,
     failOnError: Boolean,
-    timeZoneId: Option[String] = None)
+    timeZoneId: Option[String] = None,
+    legacyPathBackslashAsLiteral: Boolean =
+      SQLConf.get.getConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL))
     extends BinaryExpression
     with TimeZoneAwareExpression
     with ExpectsInputTypes
@@ -498,7 +593,7 @@ case class VariantGet(
     val check = super.checkInputDataTypes()
     if (check.isFailure) {
       check
-    } else if (!VariantGet.checkDataType(targetType)) {
+    } else if (!VariantGet.checkDataType(targetType, allowFileType = true)) {
       DataTypeMismatch(
         errorSubClass = "CAST_WITHOUT_SUGGESTION",
         messageParameters =
@@ -513,9 +608,22 @@ case class VariantGet(
   @transient private lazy val parsedPath: Option[Array[VariantPathSegment]] = {
     if (path.foldable) {
       val pathValue = path.eval().toString
-      Some(VariantGet.getParsedPath(pathValue, prettyName))
+      Some(VariantGet.getParsedPath(pathValue, prettyName, legacyPathBackslashAsLiteral))
     } else {
       None
+    }
+  }
+
+  // Whether `path` is a constant whose parsed segments include `[*]`; a quoted key named `[*]`, as
+  // in `$['[*]']`, does not count. Also false for a constant path that fails to evaluate: callers
+  // then treat it as a path without `[*]`, and whichever code evaluates it next raises its error.
+  @transient lazy val hasWildcardPath: Boolean = path.foldable && {
+    try {
+      val p = path.eval()
+      p != null && p.toString.contains("[*]") && VariantPathParser
+        .parse(p.toString, legacyPathBackslashAsLiteral).exists(_.contains(ArrayWildcardExtraction))
+    } catch {
+      case NonFatal(_) => false
     }
   }
 
@@ -532,7 +640,8 @@ case class VariantGet(
   private lazy val castArgs = VariantCastArgs(
     failOnError,
     timeZoneId,
-    zoneId)
+    zoneId,
+    SQLConf.get.getConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS))
 
   override def eval(input: InternalRow): Any = {
     val _ = parsedPath
@@ -544,7 +653,7 @@ case class VariantGet(
       VariantGet.variantGet(input.asInstanceOf[VariantVal], pp, dataType, castArgs)
     case _ =>
       VariantGet.variantGet(input.asInstanceOf[VariantVal], path.asInstanceOf[UTF8String], dataType,
-        castArgs, prettyName)
+        castArgs, prettyName, legacyPathBackslashAsLiteral)
   }
 
   protected override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
@@ -569,7 +678,9 @@ case class VariantGet(
       if (!${ev.isNull}) {
         Object $tmp = org.apache.spark.sql.catalyst.expressions.variant.VariantGet.variantGet(
           ${childCode.value}, $parsedPathArg, $dataTypeArg,
-          $castArgsArg${if (parsedPath.isEmpty) s""", "$prettyName"""" else ""});
+          $castArgsArg${if (parsedPath.isEmpty) {
+            s""", "$prettyName", $legacyPathBackslashAsLiteral"""
+          } else ""});
         if ($tmp == null) {
           ${ev.isNull} = true;
         } else {
@@ -592,36 +703,66 @@ case class VariantGet(
 }
 
 // Several parameters used by `VariantGet.cast`. Packed together to simplify parameter passing.
+// `allowDuplicateMapKeys` is the value of `spark.sql.legacy.castMapAllowDuplicateKeys`, see
+// `VariantGet.buildMap`.
 case class VariantCastArgs(
     failOnError: Boolean,
     zoneStr: Option[String],
-    zoneId: ZoneId)
+    zoneId: ZoneId,
+    allowDuplicateMapKeys: Boolean) {
+  // Building a `Cast` is costly, so each scalar cast is built once and reused for every value.
+  @transient private lazy val scalarCasts =
+    new ConcurrentHashMap[(DataType, DataType), Option[Cast]]()
+
+  /**
+   * Returns a TRY cast from `from` to `to` that reads its input from ordinal 0, or None if the
+   * types cannot be cast.
+   */
+  def scalarCast(from: DataType, to: DataType): Option[Cast] =
+    scalarCasts.computeIfAbsent((from, to), _ =>
+      if (Cast.canAnsiCast(from, to)) {
+        Some(Cast(BoundReference(0, from, nullable = false), to, zoneStr, EvalMode.TRY))
+      } else {
+        None
+      })
+}
 
 case object VariantGet {
   /**
    * Returns whether a data type can be cast into/from variant. For scalar types, we allow a subset
    * of them. For nested types, we reject map types with a non-string key type.
+   *
+   * With `allowFileType`, for a cast from a variant, a FILE of unknown mode is accepted as well,
+   * also nested. A FILE cannot be cast to a variant yet.
    */
-  def checkDataType(dataType: DataType, allowStructsAndMaps: Boolean = true): Boolean =
+  def checkDataType(
+      dataType: DataType,
+      allowStructsAndMaps: Boolean = true,
+      allowFileType: Boolean = false): Boolean =
     dataType match {
     case _: CharType | _: VarcharType => false
     case _: NumericType | BooleanType | _: StringType | BinaryType | _: DatetimeType |
         VariantType =>
       true
-    case ArrayType(elementType, _) => checkDataType(elementType, allowStructsAndMaps)
+    case ArrayType(elementType, _) =>
+      checkDataType(elementType, allowStructsAndMaps, allowFileType)
     case MapType(_: CharType | _: VarcharType, _, _) => false
     case MapType(_: StringType, valueType, _) if allowStructsAndMaps =>
-        checkDataType(valueType, allowStructsAndMaps)
+        checkDataType(valueType, allowStructsAndMaps, allowFileType)
     case StructType(fields) if allowStructsAndMaps =>
-        fields.forall(f => checkDataType(f.dataType, allowStructsAndMaps))
+        fields.forall(f => checkDataType(f.dataType, allowStructsAndMaps, allowFileType))
+    case FileType(FileTypeMode.UNKNOWN) => allowFileType && allowStructsAndMaps
     case _ => false
   }
 
   /**
    * Get parsed Array[VariantPathSegment] from string representing path
    */
-  def getParsedPath(pathValue: String, prettyName: String): Array[VariantPathSegment] = {
-    VariantPathParser.parse(pathValue).getOrElse {
+  def getParsedPath(
+      pathValue: String,
+      prettyName: String,
+      legacyPathBackslashAsLiteral: Boolean): Array[VariantPathSegment] = {
+    VariantPathParser.parse(pathValue, legacyPathBackslashAsLiteral).getOrElse {
       throw QueryExecutionErrors.invalidVariantGetPath(pathValue, prettyName)
     }
   }
@@ -633,15 +774,66 @@ case object VariantGet {
       dataType: DataType,
       castArgs: VariantCastArgs): Any = {
     var v = new Variant(input.getValue, input.getMetadata)
-    for (path <- parsedPath) {
-      v = path match {
+    var i = 0
+    while (i < parsedPath.length) {
+      v = parsedPath(i) match {
         case ObjectExtraction(key) if v.getType == Type.OBJECT => v.getFieldByKey(key)
         case ArrayExtraction(index) if v.getType == Type.ARRAY => v.getElementAtIndex(index)
+        case ArrayWildcardExtraction if v.getType == Type.ARRAY =>
+          val matches = wildcardMatches(v, parsedPath, i, castArgs.failOnError)
+          // The array is already built with only the metadata it needs.
+          return if (dataType == VariantType) {
+            new VariantVal(matches.getValue, matches.getMetadata)
+          } else {
+            VariantGet.cast(matches, dataType, castArgs)
+          }
         case _ => null
       }
       if (v == null) return null
+      i += 1
     }
     VariantGet.cast(v, dataType, castArgs)
+  }
+
+  /**
+   * Returns a variant array of every value in `v` that `parsedPath` matches from `start`, the
+   * index of its first `[*]`. Values with no match are skipped.
+   */
+  private def wildcardMatches(
+      v: Variant,
+      parsedPath: Array[VariantPathSegment],
+      start: Int,
+      failOnError: Boolean): Variant = {
+    val builder = new VariantBuilder(false)
+    val arrayStart = builder.getWritePos
+    val offsets = new java.util.ArrayList[Integer]()
+    def collect(v: Variant, i: Int): Unit = {
+      if (i == parsedPath.length) {
+        offsets.add(builder.getWritePos - arrayStart)
+        builder.appendVariant(v)
+      } else {
+        parsedPath(i) match {
+          case ObjectExtraction(key) if v.getType == Type.OBJECT =>
+            val field = v.getFieldByKey(key)
+            if (field != null) collect(field, i + 1)
+          case ArrayExtraction(index) if v.getType == Type.ARRAY =>
+            val element = v.getElementAtIndex(index)
+            if (element != null) collect(element, i + 1)
+          case ArrayWildcardExtraction if v.getType == Type.ARRAY =>
+            for (j <- 0 until v.arraySize()) collect(v.getElementAtIndex(j), i + 1)
+          case _ =>
+        }
+      }
+    }
+    try {
+      collect(v, start)
+      builder.finishWritingArray(arrayStart, offsets)
+      builder.result()
+    } catch {
+      case _: VariantSizeLimitException =>
+        throw QueryExecutionErrors.variantSizeLimitError(
+          VariantUtil.SIZE_LIMIT, if (failOnError) "variant_get" else "try_variant_get")
+    }
   }
 
   /**
@@ -652,9 +844,10 @@ case object VariantGet {
       path: UTF8String,
       dataType: DataType,
       castArgs: VariantCastArgs,
-      prettyName: String): Any = {
+      prettyName: String,
+      legacyPathBackslashAsLiteral: Boolean): Any = {
     val pathValue = path.toString
-    val parsedPath = VariantGet.getParsedPath(pathValue, prettyName)
+    val parsedPath = VariantGet.getParsedPath(pathValue, prettyName, legacyPathBackslashAsLiteral)
     variantGet(input, parsedPath, dataType, castArgs)
   }
 
@@ -693,7 +886,7 @@ case object VariantGet {
     val variantType = v.getType
     if (variantType == Type.NULL) return null
     if (variantType == Type.UUID) {
-      // There's no UUID type in Spark. We only allow it to be cast to string.
+      // A VARIANT UUID can only be cast to the default STRING type.
       if (dataType == StringType) {
         return UTF8String.fromString(v.getUuid.toString)
       } else {
@@ -702,26 +895,28 @@ case object VariantGet {
     }
     dataType match {
       case _: AtomicType =>
-        val input = variantType match {
+        val (value, valueType): (Any, DataType) = variantType match {
           case Type.OBJECT | Type.ARRAY =>
-            return if (dataType.isInstanceOf[StringType]) {
-              UTF8String.fromString(v.toJson(castArgs.zoneId))
-            } else {
-              invalidCast()
+            dataType match {
+              case st: StringType if !StringHelper.isPlainString(st) =>
+                (UTF8String.fromString(v.toJson(castArgs.zoneId)), StringType)
+              case _: StringType =>
+                return UTF8String.fromString(v.toJson(castArgs.zoneId))
+              case _ =>
+                return invalidCast()
             }
-          case Type.BOOLEAN => Literal(v.getBoolean, BooleanType)
-          case Type.LONG => Literal(v.getLong, LongType)
-          case Type.STRING => Literal(UTF8String.fromString(v.getString),
-            StringType)
-          case Type.DOUBLE => Literal(v.getDouble, DoubleType)
+          case Type.BOOLEAN => (v.getBoolean, BooleanType)
+          case Type.LONG => (v.getLong, LongType)
+          case Type.STRING => (UTF8String.fromString(v.getString), StringType)
+          case Type.DOUBLE => (v.getDouble, DoubleType)
           case Type.DECIMAL =>
             val d = Decimal(v.getDecimal)
-            Literal(d, DecimalType(d.precision, d.scale))
-          case Type.DATE => Literal(v.getLong.toInt, DateType)
-          case Type.TIMESTAMP => Literal(v.getLong, TimestampType)
-          case Type.TIMESTAMP_NTZ => Literal(v.getLong, TimestampNTZType)
-          case Type.FLOAT => Literal(v.getFloat, FloatType)
-          case Type.BINARY => Literal(v.getBinary, BinaryType)
+            (d, DecimalType(d.precision, d.scale))
+          case Type.DATE => (v.getLong.toInt, DateType)
+          case Type.TIMESTAMP => (v.getLong, TimestampType)
+          case Type.TIMESTAMP_NTZ => (v.getLong, TimestampNTZType)
+          case Type.FLOAT => (v.getFloat, FloatType)
+          case Type.BINARY => (v.getBinary, BinaryType)
           // We have handled other cases and should never reach here. This case is only intended
           // to by pass the compiler exhaustiveness check.
           case _ => throw new SparkRuntimeException(
@@ -729,23 +924,25 @@ case object VariantGet {
             messageParameters = Map("id" -> v.getTypeInfo.toString)
           )
         }
-        input.dataType match {
+        valueType match {
           case LongType if dataType == TimestampType =>
-            try castLongToTimestamp(input.value.asInstanceOf[Long])
+            try castLongToTimestamp(value.asInstanceOf[Long])
             catch {
               case _: ArithmeticException => invalidCast()
             }
           case _: DecimalType if dataType == TimestampType =>
-            try castDecimalToTimestamp(input.value.asInstanceOf[Decimal])
+            try castDecimalToTimestamp(value.asInstanceOf[Decimal])
             catch {
               case _: ArithmeticException => invalidCast()
             }
+          // `Cast` returns the value as is when the types match.
+          case _ if valueType == dataType => value
           case _ =>
-            if (Cast.canAnsiCast(input.dataType, dataType)) {
-              val result = Cast(input, dataType, castArgs.zoneStr, EvalMode.TRY).eval()
-              if (result == null) invalidCast() else result
-            } else {
-              invalidCast()
+            castArgs.scalarCast(valueType, dataType) match {
+              case Some(cast) =>
+                val result = cast.eval(new GenericInternalRow(Array[Any](value)))
+                if (result == null) invalidCast() else result
+              case None => invalidCast()
             }
         }
       case ArrayType(elementType, _) =>
@@ -759,7 +956,7 @@ case object VariantGet {
         } else {
           invalidCast()
         }
-      case MapType(_: StringType, valueType, _) =>
+      case mt @ MapType(kt: StringType, valueType, _) if StringHelper.isPlainString(kt) =>
         if (variantType == Type.OBJECT) {
           val size = v.objectSize()
           val keyArray = new Array[Any](size)
@@ -769,7 +966,7 @@ case object VariantGet {
             keyArray(i) = UTF8String.fromString(field.key)
             valueArray(i) = cast(field.value, valueType, castArgs)
           }
-          ArrayBasedMapData(keyArray, valueArray)
+          buildMap(keyArray, valueArray, mt, castArgs)
         } else {
           invalidCast()
         }
@@ -788,6 +985,91 @@ case object VariantGet {
         } else {
           invalidCast()
         }
+      // An object casts to a FILE by the names of its public fields, matched case-insensitively.
+      // A missing field is NULL, and other keys, including `inline`, are ignored: a string in a
+      // variant does not hold the bytes of `inline`, and the internal field cannot be set this
+      // way. A field given twice is an error, and so is a value that is not a valid FILE; both
+      // are NULL when `failOnError` is false, like any other failed cast.
+      case _: FileType =>
+        if (variantType == Type.OBJECT) {
+          val row = new GenericInternalRow(FileType.FIELDS.length)
+          val seen = new Array[Boolean](FileType.PUBLIC_FIELDS.length)
+          var i = 0
+          while (i < v.objectSize()) {
+            val field = v.getFieldAtIndex(i)
+            val idx = FileType.PUBLIC_FIELDS.indexWhere(_.name.equalsIgnoreCase(field.key))
+            if (idx >= 0) {
+              if (seen(idx)) {
+                if (!castArgs.failOnError) return null
+                throw QueryExecutionErrors.castToFileTypeDuplicateFieldError(
+                  VariantType, FileType.PUBLIC_FIELDS(idx).name)
+              }
+              seen(idx) = true
+              row.update(idx, cast(field.value, FileType.PUBLIC_FIELDS(idx).dataType, castArgs))
+            }
+            i += 1
+          }
+          if (castArgs.failOnError) {
+            FileTypeCastUtils.validateFileTypeRow(row, VariantType)
+          } else if (FileTypeCastUtils.isValidFileTypeRow(row)) {
+            row
+          } else {
+            null
+          }
+        } else {
+          invalidCast()
+        }
+    }
+  }
+
+  /**
+   * Whether a cast from a variant object to `mapType` applies `spark.sql.mapKeyDedupPolicy` to its
+   * result, see `buildMap`. `allowDuplicateMapKeys` is the value of
+   * `spark.sql.legacy.castMapAllowDuplicateKeys`.
+   */
+  def deduplicatesMapKeys(mapType: MapType, allowDuplicateMapKeys: Boolean): Boolean =
+    !allowDuplicateMapKeys && (mapType.keyType match {
+      case s: StringType => !s.supportsBinaryEquality
+      case _ => false
+    })
+
+  /**
+   * Builds the map that a cast from a variant object to `mapType` returns, from the object's field
+   * names and cast values. The field names of an object are distinct, but a key collation without
+   * binary equality, such as UTF8_LCASE, can make two of them equal. So such a map applies
+   * `spark.sql.mapKeyDedupPolicy`, as a map-to-map cast does, unless
+   * `spark.sql.legacy.castMapAllowDuplicateKeys` is true: under EXCEPTION, a duplicate key fails
+   * the cast when `castArgs.failOnError` is true and makes it return NULL otherwise.
+   */
+  def buildMap(
+      keys: Array[_],
+      values: Array[_],
+      mapType: MapType,
+      castArgs: VariantCastArgs): Any = {
+    if (deduplicatesMapKeys(mapType, castArgs.allowDuplicateMapKeys)) {
+      buildMap(keys, values, new ArrayBasedMapBuilder(mapType.keyType, mapType.valueType),
+        castArgs)
+    } else {
+      ArrayBasedMapData(keys, values)
+    }
+  }
+
+  /**
+   * Builds the map of `buildMap` for a map type whose keys `deduplicatesMapKeys`, with `builder`,
+   * a fresh builder of its key and value types. `from` leaves the builder fresh also when it fails,
+   * so a caller can reuse one builder for every map.
+   */
+  def buildMap(
+      keys: Array[_],
+      values: Array[_],
+      builder: ArrayBasedMapBuilder,
+      castArgs: VariantCastArgs): Any = {
+    try {
+      builder.from(new GenericArrayData(keys), new GenericArrayData(values))
+    } catch {
+      case e: SparkRuntimeException
+          if !castArgs.failOnError && e.getCondition == "DUPLICATED_MAP_KEY" =>
+        null
     }
   }
 
@@ -883,11 +1165,11 @@ abstract class VariantGetExpressionBuilderBase(failOnError: Boolean) extends Exp
 
 // scalastyle:off line.size.limit
 @ExpressionDescription(
-  usage = "_FUNC_(v, path[, type]) - Extracts a sub-variant from `v` according to `path`, and then cast the sub-variant to `type`. When `type` is omitted, it is default to `variant`. Returns null if the path does not exist. Throws an exception if the cast fails.",
+  usage = "_FUNC_(v, path[, type]) - Extracts a sub-variant from `v` according to `path`, and then cast the sub-variant to `type`. When `type` is omitted, it is default to `variant`. Returns null if the path does not exist. A `[*]` in `path` matches every element of an array, and the sub-variant is then an array of all the values `path` matches, which is empty if no value matches. `type` applies to that whole array, so use an array type such as `array<int>` to cast its values. Returns null if there is no array at the first `[*]`. Throws an exception if the cast fails.",
   arguments = """
     Arguments:
       * v - A variant value to extract from.
-      * path - A string literal in JSONPath format that identifies the sub-variant to extract.
+      * path - A string expression in JSONPath format that identifies the sub-variant to extract.
       * type - An optional string literal naming the SQL type to cast the extracted sub-variant to.
           When omitted, it defaults to `variant`.
   """,
@@ -903,6 +1185,10 @@ abstract class VariantGetExpressionBuilderBase(failOnError: Boolean) extends Exp
        NULL
       > SELECT _FUNC_(parse_json('[1, "hello"]'), '$[1]');
        "hello"
+      > SELECT _FUNC_(parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}]}'), '$.a[*].b');
+       [1,3]
+      > SELECT _FUNC_(parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}]}'), '$.a[*].b', 'array<int>');
+       [1,3]
   """,
   since = "4.0.0",
   group = "variant_funcs"
@@ -912,11 +1198,11 @@ object VariantGetExpressionBuilder extends VariantGetExpressionBuilderBase(true)
 
 // scalastyle:off line.size.limit
 @ExpressionDescription(
-  usage = "_FUNC_(v, path[, type]) - Extracts a sub-variant from `v` according to `path`, and then cast the sub-variant to `type`. When `type` is omitted, it is default to `variant`. Returns null if the path does not exist or the cast fails.",
+  usage = "_FUNC_(v, path[, type]) - Extracts a sub-variant from `v` according to `path`, and then cast the sub-variant to `type`. When `type` is omitted, it is default to `variant`. Returns null if the path does not exist or the cast fails. A `[*]` in `path` matches every element of an array, and the sub-variant is then an array of all the values `path` matches, which is empty if no value matches. `type` applies to that whole array, so use an array type such as `array<int>` to cast its values. Returns null if there is no array at the first `[*]`.",
   arguments = """
     Arguments:
       * v - A variant value to extract from.
-      * path - A string literal in JSONPath format that identifies the sub-variant to extract.
+      * path - A string expression in JSONPath format that identifies the sub-variant to extract.
       * type - An optional string literal naming the SQL type to cast the extracted sub-variant to.
           When omitted, it defaults to `variant`.
   """,
@@ -933,6 +1219,12 @@ object VariantGetExpressionBuilder extends VariantGetExpressionBuilderBase(true)
       > SELECT _FUNC_(parse_json('[1, "hello"]'), '$[1]');
        "hello"
       > SELECT _FUNC_(parse_json('[1, "hello"]'), '$[1]', 'int');
+       NULL
+      > SELECT _FUNC_(parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}]}'), '$.a[*].b');
+       [1,3]
+      > SELECT _FUNC_(parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}]}'), '$.a[*].b', 'array<int>');
+       [1,3]
+      > SELECT _FUNC_(parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}]}'), '$.a[*].b', 'int');
        NULL
   """,
   since = "4.0.0",
@@ -969,9 +1261,15 @@ object TryVariantGetExpressionBuilder extends VariantGetExpressionBuilderBase(fa
   group = "variant_funcs"
 )
 // scalastyle:on line.size.limit
-case class VariantDelete(children: Seq[Expression])
+case class VariantDelete(
+    children: Seq[Expression],
+    legacyPathBackslashAsLiteral: Boolean =
+      SQLConf.get.getConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL))
     extends Expression
     with ExpectsInputTypes {
+
+  def this(children: Seq[Expression]) =
+    this(children, SQLConf.get.getConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL))
 
   override def dataType: DataType = VariantType
 
@@ -996,7 +1294,8 @@ case class VariantDelete(children: Seq[Expression])
   private def pathChildren: Seq[Expression] = children.tail
 
   @transient private lazy val pathArgs: Seq[VariantPathArg] =
-    pathChildren.flatMap(VariantPathArg.fromExpression(_, prettyName))
+    pathChildren.flatMap(
+      VariantPathArg.fromExpression(_, prettyName, legacyPathBackslashAsLiteral))
 
   override def eval(input: InternalRow): Any = {
     val inputVariant = variantChild.eval(input).asInstanceOf[VariantVal]
@@ -1011,7 +1310,8 @@ case class VariantDelete(children: Seq[Expression])
         case DynamicVariantPath(expr) =>
           val pathVal = expr.eval(input).asInstanceOf[UTF8String]
           if (pathVal != null) {
-            current = VariantExpressionEvalUtils.deleteAtPath(current, pathVal)
+            current = VariantExpressionEvalUtils.deleteAtPath(
+              current, pathVal, legacyPathBackslashAsLiteral)
           }
       }
       i += 1
@@ -1034,7 +1334,8 @@ case class VariantDelete(children: Seq[Expression])
         s"""
            |${pCode.code}
            |if (!${pCode.isNull}) {
-           |  $current = $cls.deleteAtPath($current, ${pCode.value});
+           |  $current = $cls.deleteAtPath(
+           |    $current, ${pCode.value}, $legacyPathBackslashAsLiteral);
            |}
          """.stripMargin
     }.mkString("\n")
@@ -1093,9 +1394,15 @@ case class VariantDelete(children: Seq[Expression])
   group = "variant_funcs"
 )
 // scalastyle:on line.size.limit
-case class VariantPick(children: Seq[Expression])
+case class VariantPick(
+    children: Seq[Expression],
+    legacyPathBackslashAsLiteral: Boolean =
+      SQLConf.get.getConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL))
     extends Expression
     with ExpectsInputTypes {
+
+  def this(children: Seq[Expression]) =
+    this(children, SQLConf.get.getConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL))
 
   override def dataType: DataType = VariantType
 
@@ -1119,7 +1426,8 @@ case class VariantPick(children: Seq[Expression])
   private def pathChildren: Seq[Expression] = children.tail
 
   @transient private lazy val pathArgs: Seq[VariantPathArg] =
-    pathChildren.flatMap(VariantPathArg.fromExpression(_, prettyName, allowRoot = true))
+    pathChildren.flatMap(VariantPathArg.fromExpression(
+      _, prettyName, legacyPathBackslashAsLiteral, allowRoot = true))
 
   // When every path is constant, the keep-tree is the same for all rows, so build it once here and
   // reuse it rather than rebuilding it per row. `None` means at least one path is dynamic.
@@ -1148,7 +1456,8 @@ case class VariantPick(children: Seq[Expression])
         case DynamicVariantPath(expr) =>
           val pathVal = expr.eval(input).asInstanceOf[UTF8String]
           if (pathVal != null) {
-            paths.add(VariantExpressionEvalUtils.parsePickPath(pathVal))
+            paths.add(VariantExpressionEvalUtils.parsePickPath(
+              pathVal, legacyPathBackslashAsLiteral))
           }
       }
       i += 1
@@ -1191,7 +1500,7 @@ case class VariantPick(children: Seq[Expression])
             s"""
                |${pCode.code}
                |if (!${pCode.isNull}) {
-               |  $paths.add($cls.parsePickPath(${pCode.value}));
+               |  $paths.add($cls.parsePickPath(${pCode.value}, $legacyPathBackslashAsLiteral));
                |}
              """.stripMargin
         }.mkString("\n")
@@ -1223,7 +1532,9 @@ case class VariantInsert(
     input: Expression,
     path: Expression,
     value: Expression,
-    failOnError: Boolean = true)
+    failOnError: Boolean = true,
+    legacyPathBackslashAsLiteral: Boolean =
+      SQLConf.get.getConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL))
     extends TernaryExpression
     with ExpectsInputTypes {
 
@@ -1248,7 +1559,7 @@ case class VariantInsert(
   }
 
   @transient private lazy val foldablePath: Option[FoldableVariantPath] =
-    VariantManipulationExpressionUtils.foldablePath(path, prettyName)
+    VariantManipulationExpressionUtils.foldablePath(path, prettyName, legacyPathBackslashAsLiteral)
 
   override def eval(input: InternalRow): Any = {
     val _ = foldablePath
@@ -1261,11 +1572,11 @@ case class VariantInsert(
       case Some(parsed) =>
         VariantExpressionEvalUtils.insertAtPath(
           inputVariant, parsed.javaSegments, parsed.pathStr, valValue, value.dataType, prettyName,
-          failOnError)
+          failOnError, legacyPathBackslashAsLiteral)
       case None =>
         VariantExpressionEvalUtils.insertAtPath(
           inputVariant, p.asInstanceOf[UTF8String], valValue, value.dataType, prettyName,
-          failOnError)
+          failOnError, legacyPathBackslashAsLiteral)
     }
   }
 
@@ -1277,9 +1588,11 @@ case class VariantInsert(
         val parsedArg = ctx.addReferenceObj("insertPath", parsed)
         s"""$cls.insertAtPath(
            |  $vVal, $parsedArg.javaSegments(), $parsedArg.pathStr(), $valVal, $fromArg,
-           |  "$prettyName", $failOnError)""".stripMargin
+           |  "$prettyName", $failOnError, $legacyPathBackslashAsLiteral)""".stripMargin
       case None =>
-        s"""$cls.insertAtPath($vVal, $pVal, $valVal, $fromArg, "$prettyName", $failOnError)"""
+        s"""$cls.insertAtPath(
+           |  $vVal, $pVal, $valVal, $fromArg, "$prettyName", $failOnError,
+           |  $legacyPathBackslashAsLiteral)""".stripMargin
     }
     nullSafeCodeGen(ctx, ev, (vVal, pVal, valVal) =>
       VariantManipulationExpressionUtils.assignVariantResult(
@@ -1385,7 +1698,9 @@ case class VariantSet(
     path: Expression,
     value: Expression,
     createIfMissing: Expression,
-    failOnError: Boolean = true)
+    failOnError: Boolean = true,
+    legacyPathBackslashAsLiteral: Boolean =
+      SQLConf.get.getConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL))
     extends QuaternaryExpression
     with ExpectsInputTypes
     with QueryErrorsBase {
@@ -1423,7 +1738,7 @@ case class VariantSet(
   }
 
   @transient private lazy val foldablePath: Option[FoldableVariantPath] =
-    VariantManipulationExpressionUtils.foldablePath(path, prettyName)
+    VariantManipulationExpressionUtils.foldablePath(path, prettyName, legacyPathBackslashAsLiteral)
 
   override def eval(input: InternalRow): Any = {
     val _ = foldablePath
@@ -1437,11 +1752,11 @@ case class VariantSet(
       case Some(parsed) =>
         VariantExpressionEvalUtils.setAtPath(
           inputVariant, parsed.javaSegments, parsed.pathStr, valValue, value.dataType,
-          createIfMissingValue, prettyName, failOnError)
+          createIfMissingValue, prettyName, failOnError, legacyPathBackslashAsLiteral)
       case None =>
         VariantExpressionEvalUtils.setAtPath(
           inputVariant, p.asInstanceOf[UTF8String], valValue, value.dataType,
-          createIfMissingValue, prettyName, failOnError)
+          createIfMissingValue, prettyName, failOnError, legacyPathBackslashAsLiteral)
     }
   }
 
@@ -1454,10 +1769,12 @@ case class VariantSet(
           val parsedArg = ctx.addReferenceObj("setPath", parsed)
           s"""$cls.setAtPath(
              |  $vVal, $parsedArg.javaSegments(), $parsedArg.pathStr(), $valVal, $fromArg,
-             |  $createVal, "$prettyName", $failOnError)""".stripMargin
+             |  $createVal, "$prettyName", $failOnError,
+             |  $legacyPathBackslashAsLiteral)""".stripMargin
         case None =>
           s"""$cls.setAtPath(
-             |  $vVal, $pVal, $valVal, $fromArg, $createVal, "$prettyName", $failOnError)"""
+             |  $vVal, $pVal, $valVal, $fromArg, $createVal, "$prettyName", $failOnError,
+             |  $legacyPathBackslashAsLiteral)"""
             .stripMargin
     }
     nullSafeCodeGen(ctx, ev, (vVal, pVal, valVal, createVal) =>
@@ -1578,7 +1895,9 @@ case class VariantArrayAppend(
     input: Expression,
     path: Expression,
     value: Expression,
-    failOnError: Boolean = true)
+    failOnError: Boolean = true,
+    legacyPathBackslashAsLiteral: Boolean =
+      SQLConf.get.getConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL))
     extends TernaryExpression
     with ExpectsInputTypes {
 
@@ -1603,7 +1922,8 @@ case class VariantArrayAppend(
   }
 
   @transient private lazy val foldablePath: Option[FoldableVariantPath] =
-    VariantManipulationExpressionUtils.foldablePath(path, prettyName, allowRoot = true)
+    VariantManipulationExpressionUtils.foldablePath(
+      path, prettyName, legacyPathBackslashAsLiteral, allowRoot = true)
 
   override def eval(input: InternalRow): Any = {
     val _ = foldablePath
@@ -1616,11 +1936,11 @@ case class VariantArrayAppend(
       case Some(parsed) =>
         VariantExpressionEvalUtils.arrayAppendAtPath(
           inputVariant, parsed.javaSegments, parsed.pathStr, valValue, value.dataType, prettyName,
-          failOnError)
+          failOnError, legacyPathBackslashAsLiteral)
       case None =>
         VariantExpressionEvalUtils.arrayAppendAtPath(
           inputVariant, p.asInstanceOf[UTF8String], valValue, value.dataType, prettyName,
-          failOnError)
+          failOnError, legacyPathBackslashAsLiteral)
     }
   }
 
@@ -1632,9 +1952,11 @@ case class VariantArrayAppend(
         val parsedArg = ctx.addReferenceObj("appendPath", parsed)
         s"""$cls.arrayAppendAtPath(
            |  $vVal, $parsedArg.javaSegments(), $parsedArg.pathStr(), $valVal, $fromArg,
-           |  "$prettyName", $failOnError)""".stripMargin
+           |  "$prettyName", $failOnError, $legacyPathBackslashAsLiteral)""".stripMargin
       case None =>
-        s"""$cls.arrayAppendAtPath($vVal, $pVal, $valVal, $fromArg, "$prettyName", $failOnError)"""
+        s"""$cls.arrayAppendAtPath(
+           |  $vVal, $pVal, $valVal, $fromArg, "$prettyName", $failOnError,
+           |  $legacyPathBackslashAsLiteral)""".stripMargin
     }
     nullSafeCodeGen(ctx, ev, (vVal, pVal, valVal) =>
       VariantManipulationExpressionUtils.assignVariantResult(
@@ -1819,33 +2141,76 @@ object VariantStripNullsExpressionBuilder extends ExpressionBuilder {
   }
 }
 
-case class VariantExplode(child: Expression) extends UnaryExpression with Generator
-  with ExpectsInputTypes {
-  override def inputTypes: Seq[AbstractDataType] = Seq(VariantType)
+case class VariantExplode(child: Expression, recursive: Expression)
+  extends BinaryExpression with Generator
+  with ExpectsInputTypes
+  with QueryErrorsBase {
+  override def left: Expression = child
+  override def right: Expression = recursive
+
+  override def inputTypes: Seq[AbstractDataType] = Seq(VariantType, BooleanType)
+
+  override def checkInputDataTypes(): TypeCheckResult = {
+    val check = super.checkInputDataTypes()
+    if (check.isFailure) {
+      check
+    } else if (!recursive.foldable) {
+      DataTypeMismatch(
+        errorSubClass = "NON_FOLDABLE_INPUT",
+        messageParameters = Map(
+          "inputName" -> toSQLId("recursive"),
+          "inputType" -> toSQLType(recursive.dataType),
+          "inputExpr" -> toSQLExpr(recursive)))
+    } else if (recursive.eval() == null) {
+      DataTypeMismatch(
+        errorSubClass = "UNEXPECTED_NULL",
+        messageParameters = Map("exprName" -> "recursive"))
+    } else {
+      TypeCheckResult.TypeCheckSuccess
+    }
+  }
+
+  private lazy val isRecursive = recursive.foldable && (recursive.eval() match {
+    case value: Boolean => value
+    case _ => false
+  })
 
   override def prettyName: String = "variant_explode"
 
-  override protected def withNewChildInternal(newChild: Expression): VariantExplode =
-    copy(child = newChild)
+  override protected def withNewChildrenInternal(
+      newLeft: Expression,
+      newRight: Expression): VariantExplode =
+    copy(child = newLeft, recursive = newRight)
 
   override def eval(input: InternalRow): IterableOnce[InternalRow] = {
     val inputVariant = child.eval(input).asInstanceOf[VariantVal]
-    VariantExplode.variantExplode(inputVariant, inputVariant == null)
+    if (isRecursive) {
+      VariantExplode.variantExplodeRecursive(inputVariant, inputVariant == null)
+    } else {
+      VariantExplode.variantExplode(inputVariant, inputVariant == null)
+    }
   }
 
   override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     val childCode = child.genCode(ctx)
     val cls = classOf[VariantExplode].getName
+    val method = if (isRecursive) "variantExplodeRecursive" else "variantExplode"
     val code = code"""
       ${childCode.code}
-      scala.collection.Seq<InternalRow> ${ev.value} = $cls.variantExplode(
+      scala.collection.IterableOnce<InternalRow> ${ev.value} = $cls.$method(
           ${childCode.value}, ${childCode.isNull});
     """
     ev.copy(code = code, isNull = FalseLiteral)
   }
 
   override def elementSchema: StructType = {
-    new StructType()
+    val schema = new StructType()
+    val schemaWithPath = if (isRecursive) {
+      schema.add("path", StringType, nullable = false)
+    } else {
+      schema
+    }
+    schemaWithPath
       .add("pos", IntegerType, nullable = false)
       .add("key", StringType, nullable = true)
       .add("value", VariantType, nullable = false)
@@ -1853,17 +2218,19 @@ case class VariantExplode(child: Expression) extends UnaryExpression with Genera
 }
 
 trait VariantExplodeGeneratorBuilderBase extends GeneratorBuilder {
-  override def functionSignature: Option[FunctionSignature] =
-    Some(FunctionSignature(Seq(InputParameter("input"))))
+  override def functionSignature: Option[FunctionSignature] = Some(FunctionSignature(Seq(
+    InputParameter("input"),
+    InputParameter("recursive", Some(Literal.create(false, BooleanType))))))
+
   override def buildGenerator(funcName: String, expressions: Seq[Expression]): Generator = {
-    assert(expressions.size == 1)
-    VariantExplode(expressions(0))
+    assert(expressions.size == 2)
+    VariantExplode(expressions(0), expressions(1))
   }
 }
 
 // scalastyle:off line.size.limit line.contains.tab
 @ExpressionDescription(
-  usage = "_FUNC_(expr) - It separates a variant object/array into multiple rows containing its fields/elements. Its result schema is `struct<pos int, key string, value variant>`. `pos` is the position of the field/element in its parent object/array, and `value` is the field/element value. `key` is the field name when exploding a variant object, or is NULL when exploding a variant array. It ignores any input that is not a variant array/object, including SQL NULL, variant null, and any other variant values.",
+  usage = "_FUNC_(expr[, recursive]) - It separates a variant object/array into multiple rows containing its fields/elements. Its result schema is `struct<pos int, key string, value variant>`. When `recursive` is true, it also emits all nested descendants and adds a leading `path string` column containing each field/element's JSONPath. `pos` is the position of the field/element in its parent object/array, and `value` is the field/element value. `key` is the field name when exploding a variant object, or is NULL when exploding a variant array. It ignores any input that is not a variant array/object, including SQL NULL, variant null, and any other variant values.",
   examples = """
     Examples:
       > SELECT * from _FUNC_(parse_json('["hello", "world"]'));
@@ -1872,6 +2239,10 @@ trait VariantExplodeGeneratorBuilderBase extends GeneratorBuilder {
       > SELECT * from _FUNC_(input => parse_json('{"a": true, "b": 3.14}'));
        0	a	true
        1	b	3.14
+      > SELECT * from _FUNC_(parse_json('{"a": [1, 2]}'), true);
+       $.a	0	a	[1,2]
+       $.a[0]	0	NULL	1
+       $.a[1]	1	NULL	2
   """,
   since = "4.0.0",
   group = "variant_funcs")
@@ -1882,7 +2253,7 @@ object VariantExplodeGeneratorBuilder extends VariantExplodeGeneratorBuilderBase
 
 // scalastyle:off line.size.limit line.contains.tab
 @ExpressionDescription(
-  usage = "_FUNC_(expr) - It separates a variant object/array into multiple rows containing its fields/elements. Its result schema is `struct<pos int, key string, value variant>`. `pos` is the position of the field/element in its parent object/array, and `value` is the field/element value. `key` is the field name when exploding a variant object, or is NULL when exploding a variant array. It ignores any input that is not a variant array/object, including SQL NULL, variant null, and any other variant values.",
+  usage = "_FUNC_(expr[, recursive]) - It separates a variant object/array into multiple rows containing its fields/elements. Its result schema is `struct<pos int, key string, value variant>`. When `recursive` is true, it also emits all nested descendants and adds a leading `path string` column containing each field/element's JSONPath. `pos` is the position of the field/element in its parent object/array, and `value` is the field/element value. `key` is the field name when exploding a variant object, or is NULL when exploding a variant array. Unlike variant_explode, if the given variant is not a variant array/object, including SQL NULL, variant null, and any other variant values, then a single NULL row is produced.",
   examples = """
     Examples:
       > SELECT * from _FUNC_(parse_json('["hello", "world"]'));
@@ -1891,6 +2262,10 @@ object VariantExplodeGeneratorBuilder extends VariantExplodeGeneratorBuilderBase
       > SELECT * from _FUNC_(input => parse_json('{"a": true, "b": 3.14}'));
        0	a	true
        1	b	3.14
+      > SELECT * from _FUNC_(parse_json('{"a": [1, 2]}'), true);
+       $.a	0	a	[1,2]
+       $.a[0]	0	NULL	1
+       $.a[1]	1	NULL	2
   """,
   since = "4.0.0",
   group = "variant_funcs")
@@ -1930,6 +2305,78 @@ object VariantExplode {
         result
       case _ => Nil
     }
+  }
+
+  private case class ExplodeEntry(path: String, pos: Int, key: UTF8String, value: Variant)
+
+  def variantExplodeRecursive(
+      input: VariantVal,
+      isNull: Boolean): Iterator[InternalRow] = {
+    if (isNull) {
+      return Iterator.empty
+    }
+
+    val stack = new ArrayDeque[ExplodeEntry]()
+    pushChildren(new Variant(input.getValue, input.getMetadata), "$", stack)
+    new Iterator[InternalRow] {
+      override def hasNext: Boolean = !stack.isEmpty
+
+      override def next(): InternalRow = {
+        val entry = stack.pop()
+        pushChildren(entry.value, entry.path, stack)
+        InternalRow(
+          UTF8String.fromString(entry.path),
+          entry.pos,
+          entry.key,
+          new VariantVal(entry.value.getValue, entry.value.getMetadata))
+      }
+    }
+  }
+
+  private def pushChildren(
+      v: Variant,
+      parentPath: String,
+      stack: ArrayDeque[ExplodeEntry]): Unit = {
+    v.getType match {
+      case Type.OBJECT =>
+        for (i <- v.objectSize() - 1 to 0 by -1) {
+          val field = v.getFieldAtIndex(i)
+          stack.push(ExplodeEntry(
+            appendObjectPath(parentPath, field.key),
+            i,
+            UTF8String.fromString(field.key),
+            field.value))
+        }
+      case Type.ARRAY =>
+        for (i <- v.arraySize() - 1 to 0 by -1) {
+          stack.push(ExplodeEntry(
+            s"$parentPath[$i]",
+            i,
+            null,
+            v.getElementAtIndex(i)))
+        }
+      case _ =>
+    }
+  }
+
+  // Use dot notation for dot-safe keys and single-quoted bracket notation for other keys.
+  // Emitted paths target the default escaped-path parser, regardless of the legacy parser setting.
+  private def appendObjectPath(parentPath: String, key: String): String = {
+    if (isDotSafeKey(key)) {
+      s"$parentPath.$key"
+    } else {
+      s"$parentPath${VariantPathParser.quoteKey(key, '\'')}"
+    }
+  }
+
+  // Dot-safe keys are non-empty and identifier-like: an ASCII letter, `_`, or non-ASCII character
+  // first, then those or ASCII digits. All other keys use bracket notation.
+  private def isDotSafeKey(key: String): Boolean = {
+    def isStart(c: Char): Boolean =
+      (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80
+    def isPart(c: Char): Boolean = isStart(c) || (c >= '0' && c <= '9')
+    key.nonEmpty && isStart(key.charAt(0)) &&
+      (1 until key.length).forall(i => isPart(key.charAt(i)))
   }
 }
 
@@ -1993,14 +2440,6 @@ object SchemaOfVariant {
     case ArrayType(elementType, _) => s"ARRAY<${printSchema(elementType)}>"
     case _ => dataType.sql
   }
-
-  // Dummy class to use for UUID, which doesn't currently exist in Spark.
-  private class UuidType extends DataType {
-    override def defaultSize: Int = 16
-    override def typeName: String = "uuid"
-    private[spark] override def asNullable: UuidType = this
-  }
-  private case object UuidType extends UuidType
 
   /**
    * Return the schema of a variant. Struct fields are guaranteed to be sorted alphabetically.
@@ -2094,6 +2533,9 @@ case class SchemaOfVariantAgg(
 
   override def nullable: Boolean = false
 
+  override def defaultResult: Option[Literal] =
+    Option(Literal.create(eval(createAggregationBuffer()), dataType))
+
   override def createAggregationBuffer(): DataType = NullType
 
   override def update(buffer: DataType, input: InternalRow): DataType = {
@@ -2163,6 +2605,36 @@ case class IsValidVariant(child: Expression) extends UnaryExpression
   override def prettyName: String = "is_valid_variant"
 
   override protected def withNewChildInternal(newChild: Expression): IsValidVariant =
+    copy(child = newChild)
+}
+
+/**
+ * Internal expression. It returns the canonical encoding of a variant, so that values which are
+ * equal under the variant equality rules have identical bytes. It is not registered as a SQL
+ * function; it is meant to be inserted before operators that compare variants bytewise, such as
+ * GROUP BY and DISTINCT. Already canonical inputs are returned unchanged. The rebuild can exceed
+ * the variant size limit for an input that itself fits, for example when container offsets share
+ * one payload, and then fails with `VARIANT_CONSTRUCTOR_SIZE_LIMIT`.
+ */
+case class CanonicalizeVariant(child: Expression)
+    extends UnaryExpression with ExpectsInputTypes {
+  override def nullIntolerant: Boolean = true
+
+  override def inputTypes: Seq[AbstractDataType] = Seq(VariantType)
+
+  override def dataType: DataType = VariantType
+
+  override def prettyName: String = "canonicalize_variant"
+
+  override protected def nullSafeEval(input: Any): Any =
+    VariantExpressionEvalUtils.canonicalizeVariant(input.asInstanceOf[VariantVal])
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    val helperClass = VariantExpressionEvalUtils.getClass.getName.stripSuffix("$")
+    defineCodeGen(ctx, ev, input => s"$helperClass.canonicalizeVariant($input)")
+  }
+
+  override protected def withNewChildInternal(newChild: Expression): CanonicalizeVariant =
     copy(child = newChild)
 }
 

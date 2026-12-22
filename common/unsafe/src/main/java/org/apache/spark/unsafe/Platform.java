@@ -65,9 +65,7 @@ public final class Platform {
 
     try {
       Class<?> cls = Class.forName("java.nio.DirectByteBuffer");
-      Constructor<?> constructor = (majorVersion < 21) ?
-        cls.getDeclaredConstructor(Long.TYPE, Integer.TYPE) :
-        cls.getDeclaredConstructor(Long.TYPE, Long.TYPE);
+      Constructor<?> constructor = cls.getDeclaredConstructor(Long.TYPE, Long.TYPE);
       Field cleanerField = cls.getDeclaredField("cleaner");
       if (!constructor.trySetAccessible()) {
         constructor = null;
@@ -284,6 +282,21 @@ public final class Platform {
       }
 
     }
+  }
+
+  /** The offset of an instance field in its objects, as the running JVM lays them out. */
+  public static long objectFieldOffset(Field field) {
+    return _UNSAFE.objectFieldOffset(field);
+  }
+
+  /** The offset of the first element of an array of class {@code arrayClass}. */
+  public static int arrayBaseOffset(Class<?> arrayClass) {
+    return _UNSAFE.arrayBaseOffset(arrayClass);
+  }
+
+  /** The distance between consecutive elements of an array of class {@code arrayClass}. */
+  public static int arrayIndexScale(Class<?> arrayClass) {
+    return _UNSAFE.arrayIndexScale(arrayClass);
   }
 
   /**

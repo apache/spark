@@ -30,10 +30,13 @@ import scala.util.control.NonFatal
 import com.google.common.collect.Lists
 import org.scalatest.time.SpanSugar._
 
-import org.apache.spark.SparkEnv
+import org.apache.spark.{SparkEnv, SparkException, SparkIllegalArgumentException}
 import org.apache.spark.api.python.SimplePythonFunction
 import org.apache.spark.connect.proto
-import org.apache.spark.sql.IntegratedUDFTestUtils
+import org.apache.spark.sql.{IntegratedUDFTestUtils, Row}
+import org.apache.spark.sql.catalyst.expressions.Cast
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, SubqueryAlias}
+import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connect.{PythonTestDepsChecker, SparkConnectTestUtils}
 import org.apache.spark.sql.connect.common.InvalidPlanInput
 import org.apache.spark.sql.connect.config.Connect
@@ -44,9 +47,24 @@ import org.apache.spark.sql.pipelines.graph.{DataflowGraph, PipelineUpdateContex
 import org.apache.spark.sql.pipelines.logging.PipelineEvent
 import org.apache.spark.sql.streaming.StreamingQueryListener
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.LongType
 import org.apache.spark.util.ArrayImplicits._
 
 class SparkConnectSessionHolderSuite extends SharedSparkSession {
+
+  test("SPARK-62402: inactive operations cache expiration bounds") {
+    // A static conf, read from `SparkEnv` when a session first uses the cache.
+    val sparkConf = SparkEnv.get.conf
+    val key = Connect.CONNECT_INACTIVE_OPERATIONS_CACHE_EXPIRATION_MINS.key
+    val previous = sparkConf.getOption(key)
+    try {
+      sparkConf.set(key, Long.MaxValue.toString)
+      val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+      assert(sessionHolder.listInactiveOperations().isEmpty)
+    } finally {
+      previous.fold(sparkConf.remove(key))(sparkConf.set(key, _))
+    }
+  }
 
   test("DataFrame cache: Successful put and get") {
     val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
@@ -67,6 +85,23 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
 
     val expectedDf2 = sessionHolder.getDataFrameOrThrow(id2)
     assert(expectedDf2 == df2)
+  }
+
+  test("DataFrame cache: Duplicate IDs are not overwritten") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    val df1 = spark.range(1).toDF()
+    val df2 = spark.range(2).toDF()
+    val dfId = "duplicate-id"
+
+    sessionHolder.cacheDataFrameById(dfId, df1)
+    val error = intercept[SparkException] {
+      sessionHolder.cacheDataFrameById(dfId, df2)
+    }
+    checkError(
+      exception = error,
+      condition = "INTERNAL_ERROR",
+      parameters = Map("message" -> s"A dataframe is already associated with id $dfId"))
+    assert(sessionHolder.getDataFrameOrThrow(dfId) eq df1)
   }
 
   test("DataFrame cache: Should throw when dataframe is not found") {
@@ -577,6 +612,64 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
     }
   }
 
+  test(
+    "SPARK-62941: Self-join of a cached plan whose HAVING is re-resolved to an alias with a " +
+      "correlated subquery") {
+    // The session plan cache gives both sides of the self-join the same unresolved plan, so
+    // `DeduplicateRelations` renews the attribute that the subquery correlates on, on one side,
+    // after the analyzer records the HAVING condition before type coercion.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+      val planner = new SparkConnectPlanner(sessionHolder)
+      val relation = buildRelation(
+        "SELECT k, w, CAST(k AS DOUBLE) AS v " +
+          "FROM (SELECT k, v, k + 1 AS w FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)) s " +
+          "GROUP BY k, w " +
+          "HAVING v >= 1.5 AND EXISTS (SELECT 1 FROM VALUES (2), (3) AS x(b) WHERE x.b = w)")
+      // The client runs the DataFrame first, which caches its plan.
+      val df = Dataset.ofRows(spark, planner.transformRelation(relation, cachePlan = true))
+      assert(df.collect().toSeq === Seq(Row(2, 3, 2.0)))
+
+      def alias(name: String): proto.Relation = proto.Relation
+        .newBuilder()
+        .setSubqueryAlias(proto.SubqueryAlias.newBuilder().setInput(relation).setAlias(name))
+        .setCommon(proto.RelationCommon.newBuilder().setPlanId(Random.nextLong()))
+        .build()
+      val join = proto.Relation
+        .newBuilder()
+        .setJoin(
+          proto.Join
+            .newBuilder()
+            .setLeft(alias("a"))
+            .setRight(alias("b"))
+            .setJoinType(proto.Join.JoinType.JOIN_TYPE_INNER)
+            .addUsingColumns("k"))
+        .setCommon(proto.RelationCommon.newBuilder().setPlanId(Random.nextLong()))
+        .build()
+      val joinPlan = planner.transformRelation(join, cachePlan = true)
+      joinPlan match {
+        case Join(SubqueryAlias(_, left), SubqueryAlias(_, right), _, _, _) =>
+          assert(left eq right, joinPlan)
+        case _ => fail(s"Unexpected plan: $joinPlan")
+      }
+      val joined = Dataset.ofRows(spark, joinPlan)
+      assert(joined.collect().toSeq === Seq(Row(2, 3, 2.0, 3, 2.0)))
+      // Both sides went back, so the HAVING conditions compare the DOUBLE alias.
+      val conditions = joined.queryExecution.analyzed.collect {
+        case Filter(condition, _: Aggregate) => condition
+      }
+      assert(conditions.length == 2, joined.queryExecution.analyzed)
+      conditions.foreach { condition =>
+        assert(
+          !condition.exists {
+            case Cast(_, LongType, _, _) => true
+            case _ => false
+          },
+          condition)
+      }
+    }
+  }
+
   test("Test duplicate operation IDs") {
     val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
     sessionHolder.addOperationId("DUMMY")
@@ -636,6 +729,30 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
   test("listInactiveOperations returns empty for new session") {
     val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
     assert(sessionHolder.listInactiveOperations().isEmpty)
+  }
+
+  test("SPARK-62546: Reject a negative inactive operations cache expiration") {
+    val key = Connect.CONNECT_INACTIVE_OPERATIONS_CACHE_EXPIRATION_MINS.key
+    val serverConf = spark.sharedState.conf
+    try {
+      // Each Spark Connect session is a new session of the server, which applies the static
+      // configs of the server.
+      serverConf.set(key, "-1")
+      checkError(
+        exception = intercept[SparkIllegalArgumentException] {
+          spark.newSession().conf.get(key)
+        },
+        condition = "INVALID_CONF_VALUE.REQUIREMENT",
+        parameters = Map(
+          "confName" -> key,
+          "confValue" -> "-60000ms",
+          "confRequirement" -> "The expiration time must be non-negative."))
+      // Zero, which expires inactive operations at once, is still allowed.
+      serverConf.set(key, "0")
+      assert(spark.newSession().conf.get(key) === "0")
+    } finally {
+      serverConf.remove(key)
+    }
   }
 
   test("listActiveOperationIds returns all active operations") {

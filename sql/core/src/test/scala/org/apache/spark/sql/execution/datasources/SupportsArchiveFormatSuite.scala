@@ -31,14 +31,17 @@ import org.apache.commons.compress.archivers.tar.{TarArchiveEntry, TarArchiveOut
 import org.apache.commons.compress.archivers.zip.{ZipArchiveEntry, ZipArchiveOutputStream}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{GlobPattern, Path}
+import org.apache.hadoop.io.compress.GzipCodec
 
-import org.apache.spark.{SparkFunSuite, SparkRuntimeException, TaskContext, TaskContextImpl}
+import org.apache.spark.{SparkFunSuite, SparkRuntimeException, SparkUnsupportedOperationException, TaskContext, TaskContextImpl}
+import org.apache.spark.io.HadoopCodecStreams
 import org.apache.spark.sql.catalyst.FileSourceOptions
 
 /**
  * Unit tests for the streaming [[SupportsArchiveFormat]] engine: `isArchivePath` dispatch and
  * `readArchiveEntries` (entry ordering, gzip handling, dir/dotfile skipping, lazy advance, the
- * non-closing entry stream, and cleanup). Nothing here touches local disk -- entries are streams.
+ * non-closing entry stream, and cleanup). No entry is unpacked to local disk -- entries are
+ * streams.
  */
 class SupportsArchiveFormatSuite extends SparkFunSuite {
 
@@ -97,8 +100,8 @@ class SupportsArchiveFormatSuite extends SparkFunSuite {
 
   /**
    * Writes a zip with one STORED (uncompressed) entry that uses a data descriptor: general-purpose
-   * bit 3 is set and the local header's crc/size fields are zeroed, so the real values live only in
-   * the trailing data descriptor.
+   * bit 3 is set and the local header's crc/size fields are zeroed, so the real values live in the
+   * trailing data descriptor and in the central directory, where `ZipFile` reads them.
    */
   private def writeStoredEntryWithDataDescriptor(file: File, name: String, body: String): Unit = {
     val nameBytes = name.getBytes(StandardCharsets.UTF_8)
@@ -148,22 +151,20 @@ class SupportsArchiveFormatSuite extends SparkFunSuite {
     def u16(v: Int): Unit = this.u16(out, v)
     def u32(v: Long): Unit = this.u32(out, v)
     val size = data.length.toLong
-    // Local file header (sig 0x04034b50): version, GP flags = 0x0001 (bit 0 = encrypted), STORED
-    // method (0), mod time/date, crc, compressed & uncompressed sizes, name & extra lengths.
+    // Local file header: GP flags = 0x0001 (bit 0 = encrypted), STORED method.
     val localHeaderOffset = out.size()
     u32(0x04034b50L); u16(10); u16(0x0001); u16(0); u16(0); u16(0)
     u32(crc); u32(size); u32(size)
     u16(nameBytes.length); u16(0)
     out.write(nameBytes); out.write(data)
-    // Central directory record (sig 0x02014b50): mirrors the header, same 0x0001 encrypted flag,
-    // and points back at the local header offset.
+    // Central directory, with the same encrypted flag.
     val cdOffset = out.size()
     u32(0x02014b50L); u16(20); u16(10); u16(0x0001); u16(0); u16(0); u16(0)
     u32(crc); u32(size); u32(size)
     u16(nameBytes.length); u16(0); u16(0); u16(0); u16(0); u32(0); u32(localHeaderOffset.toLong)
     out.write(nameBytes)
     val cdSize = out.size() - cdOffset
-    // End of central directory (sig 0x06054b50): 1 entry, directory size and offset.
+    // End of central directory.
     u32(0x06054b50L); u16(0); u16(0); u16(1); u16(1)
     u32(cdSize.toLong); u32(cdOffset.toLong); u16(0)
     val fos = new FileOutputStream(file)
@@ -330,8 +331,7 @@ class SupportsArchiveFormatSuite extends SparkFunSuite {
       writeTar(tar, Seq(textEntry("a.csv", "a"), textEntry("b.csv", "b"), textEntry("c.csv", "c")))
 
       val opened = ArrayBuffer[String]()
-      // parseEntry yields a single element without reading the stream, so each invocation maps to
-      // exactly one consumed output element -- letting us observe when the next entry is opened.
+      // parseEntry yields one element per entry, so `opened` shows when each entry is opened.
       val it = SupportsArchiveFormat.readArchiveEntries(
         new Path(tar.toURI), new Configuration(), archivePathFilter = None) {
         (entry, _) =>
@@ -339,8 +339,7 @@ class SupportsArchiveFormatSuite extends SparkFunSuite {
           Iterator.single(entry.getName)
       }
 
-      // Construction opens only the first entry; later entries open on demand as iteration
-      // crosses each entry boundary (never all upfront).
+      // Construction opens only the first entry; later entries open on demand.
       assert(opened.toList == List("a.csv"))
       assert(it.hasNext)
       assert(it.next() == "a.csv")
@@ -413,7 +412,7 @@ class SupportsArchiveFormatSuite extends SparkFunSuite {
           (entry, _) => Iterator.single(entry.getName)
         }
         assert(it.hasNext)
-        it.next() // open the archive and register the completion listener
+        it.next()
         // Simulate task completion without exhausting/closing the iterator.
         ctx.markTaskCompleted(None)
       } finally {
@@ -563,17 +562,15 @@ class SupportsArchiveFormatSuite extends SparkFunSuite {
   test("readArchiveEntries: an encrypted zip entry that is skipped does not throw") {
     withTempDir { dir =>
       val zip = new File(dir, "encrypted-dotfile.zip")
-      // The encrypted entry has a dotfile name the engine filters out, so it is never read; its
-      // readability must not be checked (else it would throw CANNOT_READ_ZIP_ENTRY on a skip).
+      // The dotfile name is filtered out, so the entry's readability must never be checked.
       writeEncryptedEntry(zip, "._skipped.csv", "secret")
       assert(collect(zip).isEmpty)
     }
   }
 
   // ----- 7z -----------------------------------------------------------------
-  // 7z keeps its entry index at the end of the file, so the reader seeks rather than streaming
-  // forward like tar and zip. These cases confirm the `.7z` dispatch and that the seek-based
-  // container surfaces entries through the same engine.
+  // 7z keeps its entry index at the end of the file, so the reader seeks, as it does for zip;
+  // tar is read forward.
 
   test("readArchiveEntries: empty 7z yields empty iterator") {
     withTempDir { dir =>
@@ -633,7 +630,6 @@ class SupportsArchiveFormatSuite extends SparkFunSuite {
         textEntry("sub/a.csv", "a"),
         textEntry("sub/b.csv", "b"),
         textEntry("other/c.csv", "c")))
-      // The glob matches the entry's full path, so `sub/*` selects only the `sub/` entries.
       assert(collectFiltered(tar, "sub/*") == Seq("sub/a.csv", "sub/b.csv"))
     }
   }
@@ -678,5 +674,41 @@ class SupportsArchiveFormatSuite extends SparkFunSuite {
       Map(FileSourceOptions.ARCHIVE_PATH_FILTER -> ""))
     assert(options.archivePathFilter.isEmpty)
     assert(options.archivePathFilterPattern.isEmpty)
+  }
+
+  // ----- decompression -------------------------------------------------------
+
+  test("readArchiveEntries: a forced decompression codec is rejected when the archive is opened") {
+    // The driver-side checks normally reject the `decompression` option first; this backstop in
+    // the archive reader covers any path that reaches it with the internal codec key still set,
+    // both for a codec class and for `none` (encoded as an empty value).
+    withTempDir { dir =>
+      val entries = Seq(textEntry("a.csv", "1\n"))
+      val archives = Seq(
+        new File(dir, "data.tar") -> writeTar _,
+        new File(dir, "data.tar.gz") -> writeTarGz _,
+        new File(dir, "data.zip") -> writeZip _,
+        new File(dir, "data.7z") -> writeSevenZ _)
+      archives.foreach { case (file, write) => write(file, entries) }
+      for ((file, _) <- archives; codec <- Seq(classOf[GzipCodec].getName, "")) {
+        val conf = new Configuration()
+        conf.set(HadoopCodecStreams.DECOMPRESSION_CODEC_CONF, codec)
+        withClue(s"${file.getName} with codec '$codec': ") {
+          checkError(
+            exception = intercept[SparkUnsupportedOperationException] {
+              SupportsArchiveFormat.readArchiveEntries(
+                  new Path(file.toURI), conf, archivePathFilter = None) { (entry, _) =>
+                Iterator.single(entry.getName)
+              }.toList
+            },
+            condition = "UNSUPPORTED_FEATURE.DECOMPRESSION_CODEC_FOR_ARCHIVE",
+            sqlState = Some("0A000"),
+            parameters = Map(
+              "option" -> "\"decompression\"",
+              "path" -> s".*${Pattern.quote(file.getName)}"),
+            matchPVals = true)
+        }
+      }
+    }
   }
 }
