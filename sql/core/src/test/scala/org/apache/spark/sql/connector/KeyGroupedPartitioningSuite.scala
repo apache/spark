@@ -3579,29 +3579,32 @@ class KeyGroupedPartitioningSuite
     createTable("t1", Array(Column.create("a", LongType), Column.create("c", LongType)),
       Array(identity("a"), identity("c")))
     sql("INSERT INTO testcat.ns.t1 VALUES (1, 1), (1, 2), (1, 3), (2, 4), (2, 5)")
-    createTable("p", Array(Column.create("y", LongType)), Array.empty)
-    sql("INSERT INTO testcat.ns.p VALUES (0), (1), (2), (3), (4)")
-    createTable("q", Array(Column.create("m", LongType), Column.create("n", LongType)),
-      Array(bucket(4, "m")))
-    sql("INSERT INTO testcat.ns.q VALUES (1, 0), (2, 3), (3, 9)")
+    createTable("p", Array(Column.create("x", LongType), Column.create("y", LongType)),
+      Array.empty)
+    sql("INSERT INTO testcat.ns.p VALUES (0, 0), (0, 1), (0, 2), (1, 3), (1, 4)")
+    createTable("q", Array(Column.create("m", LongType), Column.create("n", LongType),
+      Column.create("z", LongType)), Array(bucket(4, "m")))
+    sql("INSERT INTO testcat.ns.q VALUES (1, 0, 0), (2, 1, 3), (3, 2, 9)")
 
-    // The broadcast join reports `[a, c]` and `[a, y + 1]`. The first projects to `[a]`, 2
-    // partitions, and can serve as the layout. The second keeps 5 partitions and cannot. So `q`,
-    // with 3 partitions and no exchange, ranks first, and the other side is shuffled onto it.
-    // `q` and `[a]` cover only one of the two join keys, so the co-partition key requirement is
-    // turned off. `q` is bucketed, so the storage-partitioned join cannot pair it with `[a]`.
+    // For clustering on `[a, x, y]`, the broadcast join's `[a, c]` and `[a, y + 1]` both
+    // project to `[a]` (2 partitions). `[x + 1, y + 1]` has no template position, so it keeps
+    // all 5 partitions but cannot serve. Only the 2 partitions count against `q`'s 3.
     withSQLConf(
+        SQLConf.BROADCAST_HASH_JOIN_OUTPUT_PARTITIONING_EXPAND_LIMIT.key -> "32",
         SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
         SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "false",
+        SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_DISTRIBUTION.key -> "false",
         SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
       val df = sql(
         """SELECT /*+ BROADCAST(p) */ * FROM testcat.ns.t1
-          |JOIN testcat.ns.p ON t1.c = p.y + 1
-          |JOIN testcat.ns.q ON t1.a = q.m AND p.y = q.n""".stripMargin)
-      checkAnswer(df, Seq(Row(1L, 1L, 0L, 1L, 0L), Row(2L, 4L, 3L, 2L, 3L)))
-      assert(collectAllShuffles(df.queryExecution.executedPlan)
-        .map(_.outputPartitioning.numPartitions) == Seq(3))
+          |JOIN testcat.ns.p ON t1.a = p.x + 1 AND t1.c = p.y + 1
+          |JOIN testcat.ns.q ON t1.a = q.m AND p.x = q.n AND p.y = q.z""".stripMargin)
+      checkAnswer(df, Seq(Row(1L, 1L, 0L, 0L, 1L, 0L, 0L), Row(2L, 4L, 1L, 3L, 2L, 1L, 3L)))
+      val plan = df.queryExecution.executedPlan
+      assert(collectAllShuffles(plan).map(_.outputPartitioning.numPartitions) == Seq(3))
+      assert(satisfiesRequirements(plan))
     }
   }
 
@@ -5096,9 +5099,8 @@ class KeyGroupedPartitioningSuite
     // A one-side shuffle builds its partition expression over the shuffled side's own join key,
     // which can be over several columns, so `keyPositions` maps that layout to nothing. A re-plan
     // has to pair it as it stands: `forceOptimizeSkewedJoin` re-runs `EnsureRequirements` on a
-    // plan whose pair fails validation, which is what nests a second shuffle over the first. A
-    // bucketed template (`bucket(4, b + c)`) is not covered here: it cannot be reused as a
-    // template, and it pairs through its transform argument.
+    // plan whose pair fails validation, which is what nests a second shuffle over the first.
+    // This test covers the identity layout, not a bucketed layout such as `bucket(4, b + c)`.
     createIdentityIdTable()
     createPlain2Table()
     val expected = Seq(Row(1L, 0L, 1L), Row(2L, 0L, 2L), Row(2L, 1L, 1L), Row(3L, 1L, 2L))

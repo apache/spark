@@ -591,9 +591,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     val y = $"y".int
     val bucketD = TransformExpression(TestBucketFunction, Seq(d), Some(4))
     val bucketY = TransformExpression(TestBucketFunction, Seq(y), Some(4))
-    // One identity-form position (`b` is the cluster key) and one reference-form position. `b` is
-    // an attribute so that dropping it leaves a cluster key uncovered: an expression over several
-    // columns covers none even before a projection (see `meetsCoPartitionKeyRequirement`).
+    // Dropping the identity position leaves `b` uncovered. The reference position covers only `d`.
     val left = KeyedShuffleSpec(
       KeyedPartitioning(Seq(b, bucketD), Seq(InternalRow(1, 0), InternalRow(2, 1))),
       ClusteredDistribution(Seq(b, d)))

@@ -2815,7 +2815,7 @@ case class KeyedShuffleSpec(
   /**
    * Whether every argument of `transform` is a bare column. `isTransformExpressionCompatible` asks
    * it of both sides before it compares anything, and `templateFor` asks it of a reference-form
-   * template. `rebuiltOver` requires it unless the transform's single argument is the cluster key.
+   * template. `rebuiltOver` asserts it.
    *
    * `keyPositions` pairs two sides up by the column each expression references. That pairing
    * describes one key space when the argument is the column itself. `bucket(4, b + 1)` is a
@@ -2906,16 +2906,13 @@ case class KeyedShuffleSpec(
   }
 
   /**
-   * `transform` with each argument replaced by `key`, which may be any expression. For a
-   * reference-form transform the arguments are bare columns, each replaced by `key`; for a
-   * transform-argument template the single argument is the cluster key, which `key` replaces. Any
-   * other argument would lose what surrounds its column, e.g. the `+ 1` of `bucket(4, b + 1)`.
+   * `transform`, whose arguments are bare columns, with each replaced by `key`, which may be any
+   * expression. Any other argument would lose what surrounds its column, e.g. the `+ 1` of
+   * `bucket(4, b + 1)`.
    */
   private def rebuiltOver(transform: TransformExpression, key: Expression)
       : TransformExpression = {
-    assert(argumentsAreColumns(transform) ||
-      partitioning.transformArgument(transform, distribution).isDefined,
-      s"Cannot rebuild $transform over $key")
+    assert(argumentsAreColumns(transform), s"Cannot rebuild $transform over $key")
     transform.copy(children = transform.children.map(_ => key))
   }
 
@@ -3176,7 +3173,7 @@ case class KeyedShuffleSpec(
         // rebuilt transform applies the same function to the other child's key at that position.
         case (te: TransformExpression, Some(TransformArgumentTemplate(position))) =>
           val key = clustering(position)
-          rebuiltOver(te, key).copy(storedKey = !DataType.equalsStructurally(
+          te.copy(children = Seq(key), storedKey = !DataType.equalsStructurally(
             key.dataType, te.children.head.dataType, ignoreNullability = true))
         // The identity template: the other child's key at that position, which equals this
         // side's key for matching rows. `canCreatePartitioning` guarantees the position is
