@@ -218,7 +218,8 @@ class LateralJoinResolver(resolver: Resolver, expressionResolver: ExpressionReso
 
     try {
       val resolvedPlan = SubqueryExpressionResolver.padStringComparisons(
-        resolver.resolve(unresolvedLateralJoin.right.plan)
+        resolver.resolve(unresolvedLateralJoin.right.plan),
+        expressionIdAssigner
       )
       val rightOutput = scopes.current.output
       val outerReferences = SubExprUtils.getOuterReferences(resolvedPlan)

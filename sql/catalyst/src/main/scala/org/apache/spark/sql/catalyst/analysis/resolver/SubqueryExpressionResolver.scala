@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   ScalarSubquery,
   SubExprUtils
 }
-import org.apache.spark.sql.catalyst.plans.logical.{AnalysisHelper, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 
@@ -184,7 +184,8 @@ class SubqueryExpressionResolver(expressionResolver: ExpressionResolver, resolve
 
     val resolvedSubqueryExpressionPlan = try {
       val resolvedPlan = SubqueryExpressionResolver.padStringComparisons(
-        resolver.resolve(unresolvedSubqueryPlan)
+        resolver.resolve(unresolvedSubqueryPlan),
+        expressionIdAssigner
       )
 
       val outerReferences = processOuterReferences(resolvedPlan)
@@ -232,10 +233,24 @@ object SubqueryExpressionResolver extends SQLConfHelper {
    * unpadded comparisons. Only these comparisons can change the outer references, so the others
    * are left to the post-resolution rules, and the plans of nested subqueries are not visited
    * again, as they were padded when they were resolved.
+   *
+   * A comparison of two attributes that have the same original expression ID, see
+   * [[ExpressionIdAssigner.originalExpressionId]], is left to the post-resolution rules as well,
+   * e.g. `t.c = t2.c` in `SELECT EXISTS (SELECT 1 FROM t AS t2 WHERE t.c = t2.c) FROM t`. The
+   * fixed-point Analyzer still sees one attribute on both sides of it when it pads the subquery
+   * and collects its outer references, as it gives the read of `t` in the subquery new expression
+   * IDs only afterwards, so the comparison does not change the outer references there either.
    */
-  def padStringComparisons(resolvedPlan: LogicalPlan): LogicalPlan = {
-    AnalysisHelper.allowInvokingTransformsInAnalyzer {
-      ApplyCharTypePaddingHelper.paddingForCorrelatedStringComparison(resolvedPlan, conf)
-    }
+  def padStringComparisons(
+      resolvedPlan: LogicalPlan,
+      expressionIdAssigner: ExpressionIdAssigner): LogicalPlan = {
+    ApplyCharTypePaddingHelper.paddingForCorrelatedStringComparison(
+      plan = resolvedPlan,
+      conf = conf,
+      isSameAttribute = (left, right) =>
+        left.semanticEquals(right) ||
+        expressionIdAssigner.originalExpressionId(left.exprId) ==
+          expressionIdAssigner.originalExpressionId(right.exprId)
+    )
   }
 }

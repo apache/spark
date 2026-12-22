@@ -230,6 +230,10 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 class ExpressionIdAssigner {
   private val globalExpressionIds = new HashSet[ExprId]
   private val cteRelationRefOutputIds = new HashSet[ExprId]
+  // The expression ID that each output attribute of a read of a relation that the query names
+  // had before it got a new one, for the first read of that output in a query or subquery, see
+  // [[originalExpressionId]].
+  private val originalExpressionIds = new HashMap[ExprId, ExprId]
 
   private val mappingStack = new ExpressionIdAssigner.Stack
   mappingStack.push(ExpressionIdAssigner.StackEntry())
@@ -243,6 +247,8 @@ class ExpressionIdAssigner {
    *   because any nested subquery operator may reference outer attributes.
    *   If the new branch is related to a subquery root, we propagate current `mapping` as the new
    *   `outerMapping` for the next level.
+   *   The branches of a query or subquery share its `readExpressionIds`, and a subquery root
+   *   starts new ones, see [[originalExpressionId]].
    */
   def pushMapping(isSubqueryRoot: Boolean = false): Unit = {
     val currentStackEntry = mappingStack.peek()
@@ -256,7 +262,18 @@ class ExpressionIdAssigner {
       currentStackEntry.outerMapping
     }
 
-    mappingStack.push(ExpressionIdAssigner.StackEntry(outerMapping = outerMapping))
+    val readExpressionIds = if (isSubqueryRoot) {
+      new HashSet[ExprId]
+    } else {
+      currentStackEntry.readExpressionIds
+    }
+
+    mappingStack.push(
+      ExpressionIdAssigner.StackEntry(
+        outerMapping = outerMapping,
+        readExpressionIds = readExpressionIds
+      )
+    )
   }
 
   /**
@@ -319,10 +336,16 @@ class ExpressionIdAssigner {
    *
    * `oldOperator` is present for already resolved subtrees (e.g. DataFrames), but for SQL queries
    * it will be `None`, because that logical plan is analyzed for the first time.
+   *
+   * `readsNamedRelation` is whether `newOperator` reads a relation that the query names, as
+   * opposed to e.g. a CTE reference or a leaf operator of a DataFrame. For such a read, it also
+   * records the expression IDs that the output of `oldOperator` had, if it is the first read of
+   * them in the current query or subquery, see [[originalExpressionId]].
    */
   def createMappingForLeafOperator(
       newOperator: LeafNode,
-      oldOperator: Option[LeafNode] = None): Unit = {
+      oldOperator: Option[LeafNode] = None,
+      readsNamedRelation: Boolean = false): Unit = {
     if (mappingStack.peek().mapping.isDefined) {
       throw SparkException.internalError(
         "Attempt to overwrite existing mapping. " +
@@ -340,12 +363,19 @@ class ExpressionIdAssigner {
           )
         }
 
+        val isFirstRead = readsNamedRelation && oldOperator.output.forall { attribute =>
+          !mappingStack.peek().readExpressionIds.contains(attribute.exprId)
+        }
+
         newOperator.output.zip(oldOperator.output).foreach {
           case (newAttribute, oldAttribute) =>
             newMapping.put(oldAttribute.exprId, newAttribute.exprId)
             newMapping.put(newAttribute.exprId, newAttribute.exprId)
 
             registerLeafOperatorAttribute(newOperator, newAttribute)
+            if (readsNamedRelation) {
+              registerReadAttribute(newAttribute, oldAttribute, isFirstRead)
+            }
         }
 
         if (newOperator.metadataOutput.length != oldOperator.metadataOutput.length) {
@@ -361,18 +391,27 @@ class ExpressionIdAssigner {
             newMapping.put(newAttribute.exprId, newAttribute.exprId)
 
             registerLeafOperatorAttribute(newOperator, newAttribute)
+            if (readsNamedRelation) {
+              registerReadAttribute(newAttribute, oldAttribute, isFirstRead)
+            }
         }
       case None =>
         newOperator.output.foreach { newAttribute =>
           newMapping.put(newAttribute.exprId, newAttribute.exprId)
 
           registerLeafOperatorAttribute(newOperator, newAttribute)
+          if (readsNamedRelation) {
+            registerReadAttribute(newAttribute, newAttribute, isFirstRead = true)
+          }
         }
 
         newOperator.metadataOutput.foreach { newAttribute =>
           newMapping.put(newAttribute.exprId, newAttribute.exprId)
 
           registerLeafOperatorAttribute(newOperator, newAttribute)
+          if (readsNamedRelation) {
+            registerReadAttribute(newAttribute, newAttribute, isFirstRead = true)
+          }
         }
     }
 
@@ -731,6 +770,25 @@ class ExpressionIdAssigner {
   }
 
   /**
+   * Returns the expression ID that the output attribute of a leaf operator with `exprId` had
+   * before [[Resolver.handleLeafOperator]] gave it a new one, if the leaf operator reads a
+   * relation that the query names and is the first read of that output in its query or subquery,
+   * or `exprId` itself otherwise.
+   *
+   * The fixed-point Analyzer looks up the relations that a subquery names while it resolves the
+   * plan of the subquery on its own. There the first read of a relation keeps the expression IDs
+   * of the relation, as the first read of it in the outer query does, and the other reads get new
+   * expression IDs (see [[DeduplicateRelations]]), as does the read in the subquery once the outer
+   * query is deduplicated after that. So two attributes with the same original expression ID are
+   * the same attribute to the fixed-point Analyzer while it resolves a subquery, e.g. `t.c` and
+   * `t2.c` in `SELECT EXISTS (SELECT 1 FROM t AS t2 WHERE t.c = t2.c) FROM t`. A CTE reference
+   * in a subquery does not count: the fixed-point Analyzer resolves it as a part of the outer
+   * query, which gives it new expression IDs before the subquery is resolved.
+   */
+  def originalExpressionId(exprId: ExprId): ExprId =
+    originalExpressionIds.getOrDefault(exprId, exprId)
+
+  /**
    * Insert the subquery expression id to the current mapping.
    * Some optimization rules rely on subquery expression ids such as [[mergeScalarSubqueries]].
    * And some subquery expression id may be referenced in other operators. (e.g.: [[Exists]]
@@ -866,6 +924,21 @@ class ExpressionIdAssigner {
   }
 
   /**
+   * Registers that the current query or subquery reads `oldAttribute` as `newAttribute`, and
+   * records the original expression ID of `newAttribute` if it is the first read of it there, see
+   * [[originalExpressionId]].
+   */
+  private def registerReadAttribute(
+      newAttribute: Attribute,
+      oldAttribute: Attribute,
+      isFirstRead: Boolean): Unit = {
+    mappingStack.peek().readExpressionIds.add(oldAttribute.exprId)
+    if (isFirstRead && newAttribute.exprId != oldAttribute.exprId) {
+      originalExpressionIds.put(newAttribute.exprId, oldAttribute.exprId)
+    }
+  }
+
+  /**
    * Update `newMapping` with the `oldId -> remappedId` mapping, based on the principles described
    * in [[createMappingFromChildMappings]]:
    * 1. If no mapping from `oldId` exists, we create it
@@ -908,10 +981,16 @@ class ExpressionIdAssigner {
 object ExpressionIdAssigner {
   type Mapping = HashMap[ExprId, ExprId]
 
+  /**
+   * `readExpressionIds` holds the expression IDs that the reads of the relations that the current
+   * query or subquery names had before they got new ones, see
+   * [[ExpressionIdAssigner.originalExpressionId]].
+   */
   case class StackEntry(
       mapping: Option[Mapping] = None,
       outerMapping: Option[Mapping] = None,
-      childMappings: ArrayDeque[Mapping] = new ArrayDeque[Mapping])
+      childMappings: ArrayDeque[Mapping] = new ArrayDeque[Mapping],
+      readExpressionIds: HashSet[ExprId] = new HashSet[ExprId])
 
   type Stack = ArrayDeque[StackEntry]
 

@@ -5756,14 +5756,16 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
 
   // A file source test, because the single-pass analyzer does not resolve Data Source V2 tables.
   test("char type comparison: unaliased subquery whose correlated IN list is split") {
-    withTable("n1", "n2", "st") {
+    withTable("n1", "n2", "st", "stb") {
       sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
       sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
       sql(s"CREATE TABLE st(c STRUCT<f: CHAR(2)>, c5 STRUCT<f: CHAR(5)>, s STRUCT<f: STRING>) " +
         s"USING $format")
+      sql(s"CREATE TABLE stb(c STRUCT<f: CHAR(2)>) USING $format")
       sql("INSERT INTO n1 VALUES ('a')")
       sql("INSERT INTO n2 VALUES ('a', 'a')")
       sql("INSERT INTO st VALUES (struct('a'), struct('a'), struct('a'))")
+      sql("INSERT INTO stb SELECT named_struct('f', 'a')")
       // The split IN refers to the outer `n1.c` once per IN, and an unaliased subquery is named
       // after its outer references. The column of the last subquery keeps the name of its
       // unpadded IN.
@@ -5820,28 +5822,79 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
         }
       }
 
+      val mixedWithLiteral =
+        "SELECT c FROM n1 WHERE EXISTS (SELECT 1 FROM n2 WHERE n1.c IN (n2.c5, 'a', n2.s))"
+      // Padding a struct that is an outer reference refers to it more than once.
+      val structQueries = Seq(
+        "SELECT 1 FROM st WHERE EXISTS (SELECT 1 FROM st AS st2 WHERE st.c = st2.c5)",
+        "SELECT 1 FROM st WHERE EXISTS (SELECT 1 FROM st AS st2 WHERE st.c IN (st2.c5, st2.s))")
+      val dualRunQueries = Seq(
+        unaliased,
+        nested,
+        uncorrelated,
+        mixedWithLiteral,
+        s"SELECT * FROM n1, LATERAL (SELECT 1 FROM n2 WHERE $condition)") ++ structQueries
       // The single-pass analyzer pads the correlated comparisons the same way: the dual run
       // fails if the plans of the two analyzers differ.
-      withSQLConf(
+      def checkInDualRun(queries: Seq[String]): Unit = withSQLConf(
           SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
           SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
           SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
-        Seq(
-          unaliased,
-          nested,
-          uncorrelated,
-          "SELECT c FROM n1 WHERE EXISTS (SELECT 1 FROM n2 WHERE n1.c IN (n2.c5, 'a', n2.s))",
-          s"SELECT * FROM n1, LATERAL (SELECT 1 FROM n2 WHERE $condition)",
-          // Padding a struct that is an outer reference refers to it more than once.
-          "SELECT 1 FROM st WHERE EXISTS (SELECT 1 FROM st AS st2 WHERE st.c = st2.c5)",
-          "SELECT 1 FROM st WHERE EXISTS (SELECT 1 FROM st AS st2 WHERE st.c IN (st2.c5, st2.s))"
-        ).foreach { query =>
+        queries.foreach { query =>
           val parsed = spark.sessionState.sqlParser.parsePlan(query)
           val unsupportedReason = new ResolverGuard(spark.sessionState.catalogManager)
             .apply(parsed).planUnsupportedReason
           assert(unsupportedReason.isEmpty, s"$query: $unsupportedReason")
           sql(query).collect()
         }
+      }
+      checkInDualRun(dualRunQueries)
+      // The dual run returns the plan of the fixed-point analyzer without comparing the plans if
+      // the single-pass analyzer does not support a query while it resolves it, so the queries
+      // that the dual run alone runs above also run in the single-pass analyzer alone.
+      checkAnswerInEachAnalyzer(mixedWithLiteral, Row("a "))
+      structQueries.foreach(checkAnswerInEachAnalyzer(_, Row(1)))
+
+      // With the read-side padding off, a correlated comparison of CHAR columns of the same
+      // length is padded too, and padding a struct that is an outer reference refers to it
+      // twice. The fixed-point analyzer resolves a subquery with the expression IDs of the first
+      // read of a table in the outer query on the first read of it in the subquery, and pads a
+      // comparison of the two only after it collects the outer references, which then name the
+      // outer column once, as in `self`. The single-pass analyzer does the same. The outer column
+      // is named twice when the column it is compared with is of another table, as in `cross`,
+      // or of a CTE reference, which the fixed-point analyzer resolves, and gives new expression
+      // IDs, as a part of the outer query, or when either column comes from another read of the
+      // table than the first one in its query.
+      val self = "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE st.c = st2.c) FROM st"
+      val cross = "SELECT EXISTS (SELECT 1 FROM stb WHERE st.c = stb.c) FROM st"
+      checkAnswerInEachAnalyzer(self, Row(true), Seq("exists(c)"))
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+        val twoReads = "SELECT EXISTS (SELECT 1 FROM st AS a JOIN st AS b ON a.c = b.c WHERE %s)"
+        val outerTwoReads = "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE %s) " +
+          "FROM st AS x JOIN st AS y ON x.c = y.c"
+        Seq(
+          self -> (Seq("exists(c)"), Row(true)),
+          "SELECT (SELECT count(*) FROM st AS st2 WHERE st.c = st2.c) FROM st" ->
+            (Seq("scalarsubquery(c)"), Row(1)),
+          "SELECT EXISTS (SELECT 1 FROM stb WHERE st.c IN (SELECT st2.c FROM st AS st2)) FROM st" ->
+            (Seq("exists(c)"), Row(true)),
+          s"${twoReads.format("st.c = a.c")} FROM st" -> (Seq("exists(c)"), Row(true)),
+          s"${twoReads.format("st.c = b.c")} FROM st" -> (Seq("exists(c, c)"), Row(true)),
+          outerTwoReads.format("x.c = st2.c") -> (Seq("exists(c)"), Row(true)),
+          outerTwoReads.format("y.c = st2.c") -> (Seq("exists(c, c)"), Row(true)),
+          "WITH s AS (SELECT c FROM st) " +
+            "SELECT EXISTS (SELECT 1 FROM s AS s2 WHERE s.c = s2.c) FROM s" ->
+            (Seq("exists(c, c)"), Row(true)),
+          cross -> (Seq("exists(c, c)"), Row(true))
+        ).foreach { case (query, (names, row)) =>
+          checkAnswerInEachAnalyzer(query, row, names)
+        }
+        checkAnswerInEachAnalyzer(
+          "SELECT one FROM st, LATERAL (SELECT 1 AS one FROM st AS st2 WHERE st.c = st2.c)",
+          Row(1))
+        checkInDualRun(dualRunQueries :+
+          ("SELECT EXISTS (SELECT 1 FROM st AS a WHERE " +
+            "EXISTS (SELECT 1 FROM st AS b WHERE a.c = b.c)) FROM st"))
       }
     }
   }
@@ -5850,9 +5903,13 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
    * Checks the answer of a query in the fixed-point analyzer, in the single-pass analyzer alone
    * and tentatively, and in dual run, which fails if the plans of the two analyzers differ. The
    * single-pass analyzer alone runs before the others: it fails rather than fall back to the
-   * fixed-point analyzer, so the other modes run it too.
+   * fixed-point analyzer, so the other modes run it too. If `expectedColumns` is not empty, it
+   * also checks the column names of the query in each of them.
    */
-  private def checkAnswerInEachAnalyzer(query: String, expected: Row): Unit = {
+  private def checkAnswerInEachAnalyzer(
+      query: String,
+      expected: Row,
+      expectedColumns: Seq[String] = Nil): Unit = {
     Seq(
       "single-pass" -> Seq(
         SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true",
@@ -5873,8 +5930,12 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
         SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false")
     ).foreach { case (analyzer, analyzerConf) =>
       withSQLConf(analyzerConf: _*) {
+        val df = sql(query)
+        if (expectedColumns.nonEmpty) {
+          assert(df.columns.toSeq === expectedColumns, s"$query in $analyzer")
+        }
         // Not `checkAnswer`, whose plans the single-pass analyzer does not resolve.
-        assert(sql(query).collect().toSeq === Seq(expected), s"$query in $analyzer")
+        assert(df.collect().toSeq === Seq(expected), s"$query in $analyzer")
       }
     }
   }
@@ -5897,6 +5958,10 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
         assert(!spark.sessionState.conf.contains(legacyKey))
         // The IN is not split, as with the config set to true.
         checkAnswerInEachAnalyzer("SELECT e FROM v", Row(false))
+        withSQLConf(legacyKey -> "false") {
+          // The IN is split, as the session sets the config to false.
+          checkAnswerInEachAnalyzer("SELECT e FROM v", Row(true))
+        }
       }
     }
   }

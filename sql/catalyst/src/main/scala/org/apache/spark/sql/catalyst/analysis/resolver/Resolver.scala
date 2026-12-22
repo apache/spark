@@ -158,6 +158,11 @@ class Resolver(
    * are resolved. For example, `BROADCAST(db.t)` doesn't apply to `SELECT * FROM t JOIN t2`.
    */
   private val relationIdentifiersForHints = new IdentityHashMap[SubqueryAlias, Seq[String]]
+  /**
+   * Whether a relation that the query names, an [[UnresolvedRelation]], is being resolved, see
+   * [[handleLeafOperator]].
+   */
+  private var resolvingNamedRelation = false
   private val lateralJoinResolver = new LateralJoinResolver(this, expressionResolver)
   private val pipeOperatorResolver = new PipeOperatorResolver(this)
   private val posParameterizedQueryResolver = new PosParameterizedQueryResolver(this)
@@ -812,16 +817,22 @@ class Resolver(
           unresolvedRelation.tableNotFound(multipartId, searchPath)
       }
 
-      resolvedRelation match {
-        case subqueryAlias: SubqueryAlias =>
-          relationIdentifiersForHints.put(subqueryAlias, unresolvedRelation.multipartIdentifier)
-          try {
-            resolve(subqueryAlias)
-          } finally {
-            relationIdentifiersForHints.remove(subqueryAlias)
-          }
-        case other =>
-          resolve(other)
+      val wasResolvingNamedRelation = resolvingNamedRelation
+      resolvingNamedRelation = true
+      try {
+        resolvedRelation match {
+          case subqueryAlias: SubqueryAlias =>
+            relationIdentifiersForHints.put(subqueryAlias, unresolvedRelation.multipartIdentifier)
+            try {
+              resolve(subqueryAlias)
+            } finally {
+              relationIdentifiersForHints.remove(subqueryAlias)
+            }
+          case other =>
+            resolve(other)
+        }
+      } finally {
+        resolvingNamedRelation = wasResolvingNamedRelation
       }
     }
   }
@@ -948,11 +959,19 @@ class Resolver(
    *    [[NameScope.output]] and [[NameScope.hiddenOutput]] are updated). It's OK to call
    *    `output` on a [[LeafNode]], because it's not recursive (this call fits the single-pass
    *    framework).
+   * A leaf operator of a relation that the query names, other than a [[CTERelationRef]], is a read
+   * that the fixed-point Analyzer looks up while it resolves the query or subquery that names it,
+   * see [[ExpressionIdAssigner.originalExpressionId]].
    */
   override def handleLeafOperator(leafOperator: LeafNode): LogicalPlan = {
+    val readsNamedRelation =
+      resolvingNamedRelation && !leafOperator.isInstanceOf[CTERelationRef]
     val leafOperatorWithAssignedExpressionIds = leafOperator match {
       case leafOperator if expressionIdAssigner.shouldPreserveLeafOperatorIds(leafOperator) =>
-        expressionIdAssigner.createMappingForLeafOperator(newOperator = leafOperator)
+        expressionIdAssigner.createMappingForLeafOperator(
+          newOperator = leafOperator,
+          readsNamedRelation = readsNamedRelation
+        )
 
         leafOperator
 
@@ -982,7 +1001,8 @@ class Resolver(
 
         expressionIdAssigner.createMappingForLeafOperator(
           newOperator = newLeafOperator,
-          oldOperator = Some(originalLeafOperator)
+          oldOperator = Some(originalLeafOperator),
+          readsNamedRelation = readsNamedRelation
         )
 
         newLeafOperator

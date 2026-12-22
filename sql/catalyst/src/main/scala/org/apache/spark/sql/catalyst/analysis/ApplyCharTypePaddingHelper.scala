@@ -101,10 +101,17 @@ object ApplyCharTypePaddingHelper {
    * [[stringComparisonPadCharCol]]. It does not descend into the plans of the subqueries nested
    * in it, which are padded when they are resolved, and it leaves the comparisons without an
    * outer reference to the [[ApplyCharTypePadding]] rule, which runs after resolution.
+   *
+   * `isSameAttribute` decides whether the two attributes of a comparison of two columns, or of a
+   * column value of an IN subquery and the column the subquery returns at its position, are the
+   * same attribute, which needs no padding. Such a comparison is left to the
+   * [[ApplyCharTypePadding]] rule too, which pads it if the attributes have different expression
+   * IDs.
    */
   private[sql] def paddingForCorrelatedStringComparison(
       plan: LogicalPlan,
-      conf: SQLConf): LogicalPlan = {
+      conf: SQLConf,
+      isSameAttribute: (Attribute, Attribute) => Boolean): LogicalPlan = {
     stringComparisonPadCharCol(conf) match {
       case Some(padCharCol) =>
         val cond = (bits: TreePatternBits) => bits.containsPattern(OUTER_REFERENCE) &&
@@ -114,7 +121,11 @@ object ApplyCharTypePaddingHelper {
             operator.transformExpressionsUpWithPruning(cond) {
               case e if !e.childrenResolved => e
               case withChildrenResolved =>
-                singleNodePaddingForStringComparison(withChildrenResolved, padCharCol)
+                singleNodePaddingForStringComparison(
+                  withChildrenResolved,
+                  padCharCol,
+                  isSameAttribute
+                )
             }
         }
       case None => plan
@@ -138,7 +149,8 @@ object ApplyCharTypePaddingHelper {
 
   private[sql] def singleNodePaddingForStringComparison(
       expression: Expression,
-      padCharCol: Boolean): Expression =
+      padCharCol: Boolean,
+      isSameAttribute: (Attribute, Attribute) => Boolean = _.semanticEquals(_)): Expression =
     expression match {
       // String literal is treated as char type when it's compared to a char type column.
       // We should pad the shorter one to the longer length.
@@ -187,7 +199,7 @@ object ApplyCharTypePaddingHelper {
       // For char type column or inner field comparison, pad the shorter one to the longer length.
       case b @ BinaryComparison(e1 @ AttrOrOuterRef(left), e2 @ AttrOrOuterRef(right))
           // For the same attribute, they must be the same length and no padding is needed.
-          if !left.semanticEquals(right) =>
+          if !isSameAttribute(left, right) =>
         val outerRefs = (e1, e2) match {
           case (_: OuterReference, _: OuterReference) => Seq(left, right)
           case (_: OuterReference, _) => Seq(left)
@@ -211,7 +223,7 @@ object ApplyCharTypePaddingHelper {
       // equal the value at their position, so pad each column value and the column at its
       // position as `v = c` pads them.
       case i @ InSubquery(_, query: ListQuery) if i.resolved =>
-        padInSubqueryWithColumns(i, query, padCharCol)
+        padInSubqueryWithColumns(i, query, padCharCol, isSameAttribute)
 
       case other => other
     }
@@ -283,10 +295,11 @@ object ApplyCharTypePaddingHelper {
   private def padInSubqueryWithColumns(
       i: InSubquery,
       query: ListQuery,
-      padCharCol: Boolean): Expression = {
+      padCharCol: Boolean,
+      isSameAttribute: (Attribute, Attribute) => Boolean): Expression = {
     val outputs = query.childOutputs
     val paddedPairs = i.values.zip(outputs).map {
-      case (e @ AttrOrOuterRef(attr), output) if !attr.semanticEquals(output) =>
+      case (e @ AttrOrOuterRef(attr), output) if !isSameAttribute(attr, output) =>
         val Seq(newValue, newOutput) =
           CharVarcharUtils.addPaddingInStringComparison(Seq(attr, output), padCharCol)
         val value = if (newValue eq attr) {
