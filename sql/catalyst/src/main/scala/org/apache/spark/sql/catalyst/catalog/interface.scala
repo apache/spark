@@ -813,6 +813,22 @@ object CatalogTable {
 
   val VIEW_SCHEMA_MODE = VIEW_PREFIX + "schemaMode"
 
+  /**
+   * Set by CREATE VIEW on a view with a column list (`CREATE VIEW v (c1, ...) AS ...`) and removed
+   * by ALTER VIEW ... AS and by CREATE OR REPLACE VIEW without a column list. For such views, ALTER
+   * VIEW ... WITH SCHEMA EVOLUTION means TYPE EVOLUTION, as in CREATE VIEW. The property counts
+   * only for a view that is not EVOLUTION and stores one query column name per column, because
+   * Spark versions that predate it also keep it when their ALTER VIEW ... WITH SCHEMA EVOLUTION
+   * drops the column list.
+   *
+   * Spark versions that predate this property keep it when their ALTER VIEW ... AS redefines the
+   * view. A later ALTER VIEW ... WITH SCHEMA EVOLUTION then stores TYPE EVOLUTION for a view that
+   * no longer has a column list, until ALTER VIEW ... UNSET TBLPROPERTIES ('view.hasColumnList')
+   * removes the property, CREATE OR REPLACE VIEW in any version replaces the view, or ALTER VIEW
+   * ... AS in a version that knows the property redefines it.
+   */
+  val VIEW_HAS_COLUMN_LIST = VIEW_PREFIX + "hasColumnList"
+
   /** Frozen expanded PATH at view creation (PATH feature); not a SQL config property. */
   val VIEW_RESOLUTION_PATH = VIEW_PREFIX + "resolutionPath"
 
