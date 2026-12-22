@@ -324,13 +324,15 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
   }
 
   def invalidArrayIndexError(
-      index: Int,
+      index: Long,
       numElements: Int,
       context: QueryContext): ArrayIndexOutOfBoundsException = {
     new SparkArrayIndexOutOfBoundsException(
       errorClass = "INVALID_ARRAY_INDEX",
       messageParameters = Map(
-        "indexValue" -> toSQLValue(index, IntegerType),
+        // Render the index as a number whatever its integral type, as for an INT index:
+        // `toSQLValue` would add the `L` suffix of a BIGINT literal.
+        "indexValue" -> index.toString,
         "arraySize" -> toSQLValue(numElements, IntegerType)),
       context = getQueryContext(context),
       summary = getSummary(context))
@@ -4069,6 +4071,25 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map("operation" -> "compute BIN BY bucket boundaries"),
       context = Array.empty,
       summary = "")
+  }
+
+  def gapFillOverflowError(context: QueryContext): SparkArithmeticException = {
+    new SparkArithmeticException(
+      errorClass = "DATETIME_OVERFLOW",
+      messageParameters = Map("operation" -> "compute GAP FILL bin starts"),
+      context = getQueryContext(context),
+      summary = getSummary(context))
+  }
+
+  def gapFillTooManyRowsError(
+      numRows: Long,
+      limit: Long,
+      context: QueryContext): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "GAP_FILL_TOO_MANY_ROWS",
+      messageParameters = Map("numRows" -> numRows.toString, "limit" -> limit.toString),
+      context = getQueryContext(context),
+      summary = getSummary(context))
   }
 
   def invalidParseSqlContext(parameter: String, value: String): SparkRuntimeException = {

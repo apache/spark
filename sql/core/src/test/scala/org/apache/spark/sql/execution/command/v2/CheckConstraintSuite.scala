@@ -242,6 +242,26 @@ class CheckConstraintSuite extends QueryTest with CommandSuiteBase with DDLComma
     }
   }
 
+  test("SPARK-62678: CREATE TABLE stores the predicate of a row value comparison by its fields") {
+    // As for the comparisons of the fields written out, so that a write checks the predicate.
+    withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
+      Seq(
+        "(a, b) IS NOT NULL" -> "a IS NOT NULL AND b IS NOT NULL",
+        "(a, b) <> (1, 2)" -> "NOT (a = 1 AND b = 2)").foreach { case (rowValues, fields) =>
+        val predicates = Seq(rowValues, fields).map { cond =>
+          var predicate: AnyRef = null
+          withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { t =>
+            sql(s"CREATE TABLE $t (a INT, b INT, CONSTRAINT c1 CHECK ($cond)) $defaultUsing")
+            predicate = getCheckConstraint(loadTable(nonPartitionCatalog, "ns", "tbl")).predicate()
+          }
+          predicate
+        }
+        assert(predicates.head != null, rowValues)
+        assert(predicates.head == predicates(1), rowValues)
+      }
+    }
+  }
+
   test("SPARK-59962: Check added by ALTER TABLE reading a computed value twice") {
     // NULLIF reads `id + 1` twice. A predicate stored with a column pre-evaluated under the ALTER
     // TABLE would make every later write fail to resolve it.

@@ -85,8 +85,8 @@ class InterpretedSafeProjection(expressions: Seq[Expression]) extends Projection
         new GenericArrayData(result)
       }
 
-    case st: StructType =>
-      val fieldTypes = st.fields.map(_.dataType)
+    case StructLike(fields) =>
+      val fieldTypes = fields.map(_.dataType)
       val fieldConverters = fieldTypes.map(generateNullSafeValueConverter)
       v => {
         val row = v.asInstanceOf[InternalRow]

@@ -1652,6 +1652,10 @@ class Dataset[T] private[sql](
   /** @inheritdoc */
   def collect(): Array[T] = withAction("collect", queryExecution)(collectFromPlan)
 
+  /**
+   * Returns all rows as Catalyst internal rows, tracked as a "collect" action like `collect()`.
+   * Each value keeps its internal form, such as a `UTF8String` with the exact bytes of a string.
+   */
   private[sql] def collectInternalRows(): Array[InternalRow] =
     withAction("collect", queryExecution)(_.executeCollect())
 
