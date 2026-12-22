@@ -92,7 +92,14 @@ class FPMTestsMixin:
             ]
         )
 
-        ps = PrefixSpan()
+        self.assertEqual(PrefixSpan().getIntermediateStorageLevel(), "MEMORY_AND_DISK")
+        ps = PrefixSpan(intermediateStorageLevel="DISK_ONLY")
+        self.assertEqual(ps.getIntermediateStorageLevel(), "DISK_ONLY")
+        ps.setParams(intermediateStorageLevel="MEMORY_ONLY")
+        self.assertEqual(ps.getIntermediateStorageLevel(), "MEMORY_ONLY")
+        ps.setIntermediateStorageLevel("DISK_ONLY")
+        self.assertEqual(ps.getIntermediateStorageLevel(), "DISK_ONLY")
+        self.assertEqual(ps.copy().getIntermediateStorageLevel(), "DISK_ONLY")
         ps.setMinSupport(0.5)
         ps.setMaxPatternLength(5)
 
