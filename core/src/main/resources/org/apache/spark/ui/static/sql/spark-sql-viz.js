@@ -92,7 +92,6 @@ function renderPlanViz(mode) {
     var viewBox = svg.attr("viewBox").split(" ");
     svg.attr("width", viewBox[2]).attr("height", viewBox[3]);
   }
-  postprocessForAdditionalMetrics();
   if (!classic) {
     setupZoomAndPan(svg, zoomLayer);
     reapplyPlanVizSearch();
@@ -315,11 +314,11 @@ function getAbsolutePosition(d3selection) {
 }
 
 /*
- * Wire #stageId-and-taskId-checkbox and sync its saved state after rendering.
+ * Wire #stageId-and-taskId-checkbox and restore its saved state from localStorage.
  */
 function postprocessForAdditionalMetrics() {
   var checkboxNode = $("#stageId-and-taskId-checkbox");
-  // This runs on every (re)render, so replace the click handler instead of adding another one.
+  // Idempotent: replace any existing listener instead of stacking another one.
   checkboxNode.off("click.planViz").on("click.planViz", function() {
     onClickAdditionalMetricsCheckbox($(this));
   });
@@ -576,10 +575,9 @@ function buildMetricsTable(metrics, showStageTask, enableSort) {
  * Also updates the detail side panel with the selected node's metrics.
  */
 function setupSelectionForSparkPlanNode(g, openDetailsPanel) {
-  const showPanel = openDetailsPanel !== false;
   const linkedNodes = new Map();
   const linkedEdges = new Map();
-  const nodeDetails = showPanel ? getNodeDetails() : null;
+  const nodeDetails = openDetailsPanel ? getNodeDetails() : null;
 
   g.edges().forEach(function (e) {
     const edge = g.edge(e);
@@ -606,13 +604,13 @@ function setupSelectionForSparkPlanNode(g, openDetailsPanel) {
         const arrowShaft = $(arrowHead.node()).parents("g.edgePath").children("path");
         arrowShaft.addClass("linked");
       });
-      if (showPanel) {
+      if (openDetailsPanel) {
         updateDetailsPanel(selectNode, nodeDetails);
       }
     });
   });
 
-  if (!showPanel) return;
+  if (!openDetailsPanel) return;
 
   // Add click handlers for clusters (WholeStageCodegen groups)
   planVizContainer().selectAll("g.cluster").each(function() {
@@ -726,13 +724,8 @@ function isPlanVizCollapsed() {
 }
 
 function initPlanVizControls() {
-  var stageTaskCheckbox = document.getElementById("stageId-and-taskId-checkbox");
-  if (stageTaskCheckbox) {
-    stageTaskCheckbox.checked =
-      window.localStorage.getItem("stageId-and-taskId-checked") === "true";
-  }
+  postprocessForAdditionalMetrics();
   currentPlanVizMode = getPlanVizMode();
-  updatePlanVizModeButtons(currentPlanVizMode);
   var group = document.getElementById("plan-viz-mode-group");
   if (!group) return;
   group.querySelectorAll("button[data-viz-mode]").forEach(function (btn) {
@@ -743,8 +736,9 @@ function initPlanVizControls() {
       }
       currentPlanVizMode = nextMode;
       window.localStorage.setItem("plan-viz-mode", nextMode);
-      updatePlanVizModeButtons(nextMode);
-      if (!isPlanVizCollapsed()) {
+      if (isPlanVizCollapsed()) {
+        updatePlanVizModeButtons(nextMode);
+      } else {
         renderPlanViz(nextMode);
       }
     });

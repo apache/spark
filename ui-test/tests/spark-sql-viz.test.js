@@ -541,19 +541,18 @@ test('in-memory mode state isolates this tab from localStorage changes in other 
     '  renderedPlanVizMode = mode;' +
     '  onRender(mode);' +
     '};' +
-    'return { initPlanVizControls, renderPlanViz, postprocessForAdditionalMetrics,' +
-    ' setupPlanVizSearch };')(
+    'return { initPlanVizControls, renderPlanViz, setupPlanVizSearch };')(
     (mode) => renderedModes.push(mode));
 
-  // Tab opens in Compact mode.
+  // Tab opens in Compact mode (initPlanVizControls wires #stageId-and-taskId-checkbox once).
   sandbox.initPlanVizControls();
   sandbox.renderPlanViz('compact');
-  sandbox.postprocessForAdditionalMetrics();
   sandbox.setupPlanVizSearch();
   expect(renderedModes).toEqual(['compact']);
 
-  // Another tab switches localStorage to Classic.
+  // Another tab switches localStorage to Classic and checks stageId/taskId.
   window.localStorage.setItem('plan-viz-mode', 'classic');
+  window.localStorage.setItem('stageId-and-taskId-checked', 'true');
 
   // "/" search shortcut must still work while this tab displays Compact.
   const graphEl = document.getElementById('plan-viz-graph');
@@ -566,9 +565,13 @@ test('in-memory mode state isolates this tab from localStorage changes in other 
   document.getElementById('stageId-and-taskId-checkbox').click();
   expect(renderedModes).toEqual(['compact']);
 
-  // Clicking Classic in this tab must still work even though localStorage is already "classic".
+  // Clicking Classic in this tab must still work even though localStorage is already "classic",
+  // and must not overwrite this tab's checkbox state from another tab's localStorage write.
+  document.getElementById('stageId-and-taskId-checkbox').checked = false;
+  window.localStorage.setItem('stageId-and-taskId-checked', 'true');
   document.querySelector('button[data-viz-mode="classic"]').click();
   expect(renderedModes).toEqual(['compact', 'classic']);
+  expect(document.getElementById('stageId-and-taskId-checkbox').checked).toBe(false);
 
   // Switch this tab to Detailed, then another tab writes Classic to localStorage:
   // toggling stage/task in this tab must re-render Detailed, not Classic.
