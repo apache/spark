@@ -18,6 +18,7 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import scala.collection.mutable.ArrayBuffer
+import scala.util.control.NonFatal
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
@@ -252,29 +253,61 @@ case class CreateMap(children: Seq[Expression], useStringTypeWhenEmpty: Boolean)
 
   override def stateful: Boolean = true
 
-  override def eval(input: InternalRow): Any = {
-    var i = 0
-    while (i < keys.length) {
-      mapBuilder.put(keys(i).eval(input), values(i).eval(input))
-      i += 1
+  @transient private lazy val constantKeyArray: Option[ArrayData] = try {
+    if (keys.forall(_.isInstanceOf[Literal])) {
+      ArrayBasedMapBuilder.tryBuildKeyArray(
+        dataType.keyType, keys.length, keys.iterator.map(_.eval(EmptyRow)))
+    } else {
+      None
     }
-    mapBuilder.build()
+  } catch {
+    // Defer failures until evaluation since a conditional branch may never run.
+    case NonFatal(_) => None
+  }
+
+  override def eval(input: InternalRow): Any = doEval(input)
+
+  @transient private lazy val doEval: InternalRow => MapData = constantKeyArray match {
+    case Some(keyArray) => input => {
+      val valueArray = new Array[Any](values.length)
+      var i = 0
+      while (i < values.length) {
+        valueArray(i) = values(i).eval(input)
+        i += 1
+      }
+      new ArrayBasedMapData(keyArray, new GenericArrayData(valueArray))
+    }
+    case None => input => {
+      var i = 0
+      while (i < keys.length) {
+        mapBuilder.put(keys(i).eval(input), values(i).eval(input))
+        i += 1
+      }
+      mapBuilder.build()
+    }
   }
 
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     val MapType(keyDt, valueDt, _) = dataType
-    val (allocationKeyData, assignKeys, keyArrayData) =
-      GenArrayData.genCodeToCreateArrayData(ctx, keyDt, keys, "createMap")
+    val (allocationKeyData, assignKeys, keyArrayData) = constantKeyArray match {
+      case Some(keyArray) => ("", "", ctx.addReferenceObj("mapKeys", keyArray))
+      case None => GenArrayData.genCodeToCreateArrayData(ctx, keyDt, keys, "createMap")
+    }
     val (allocationValueData, assignValues, valueArrayData) =
       GenArrayData.genCodeToCreateArrayData(ctx, valueDt, values, "createMap")
-    val builderTerm = ctx.addReferenceObj("mapBuilder", mapBuilder)
+    val createMap = if (constantKeyArray.isDefined) {
+      s"new ${classOf[ArrayBasedMapData].getName}($keyArrayData, $valueArrayData)"
+    } else {
+      val builderTerm = ctx.addReferenceObj("mapBuilder", mapBuilder)
+      s"$builderTerm.from($keyArrayData, $valueArrayData)"
+    }
     val code =
       code"""
        $allocationKeyData
        $assignKeys
        $allocationValueData
        $assignValues
-       final MapData ${ev.value} = $builderTerm.from($keyArrayData, $valueArrayData);
+       final MapData ${ev.value} = $createMap;
       """
     ev.copy(code = code, isNull = FalseLiteral)
   }
