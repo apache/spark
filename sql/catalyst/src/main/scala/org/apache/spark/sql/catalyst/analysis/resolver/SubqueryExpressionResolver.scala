@@ -233,13 +233,18 @@ object SubqueryExpressionResolver extends SQLConfHelper {
    * are left to the post-resolution rules, and the plans of nested subqueries are not visited
    * again, as they were padded when they were resolved.
    *
-   * A comparison that pads two columns of the same type falls back to the fixed-point Analyzer,
-   * e.g. `t.c = t2.c` in `SELECT EXISTS (SELECT 1 FROM t AS t2 WHERE t.c = t2.c) FROM t` with
-   * read-side padding off. The fixed-point Analyzer can still see one attribute on both sides of
-   * such a comparison when it pads the subquery and collects its outer references, as it can give
-   * the read of `t` in the subquery new expression IDs only afterwards, and then it leaves the
-   * comparison to the post-resolution rules. Padding it here can then change the outer
-   * references, e.g. to `exists(c, c)` instead of `exists(c)` for a struct column `c`.
+   * A comparison that pads two columns of the same type falls back to the fixed-point Analyzer if
+   * the padding of a side that is an outer reference refers to its column more than once, e.g.
+   * `t.c = t2.c` in `SELECT EXISTS (SELECT 1 FROM t AS t2 WHERE t.c = t2.c) FROM t` with
+   * read-side padding off and a nullable struct column `c`, whose padding refers to `t.c` in its
+   * NULL check and in its fields. The fixed-point Analyzer can still see one attribute on both
+   * sides of such a comparison when it pads the subquery and collects its outer references, as it
+   * can give the read of `t` in the subquery new expression IDs only afterwards, and then it
+   * leaves the comparison to the post-resolution rules. Padding it here can then change the outer
+   * references, e.g. to `exists(c, c)` instead of `exists(c)`. A padding that refers to the outer
+   * column once, such as that of a CHAR or an array column, leaves them as they are, so the
+   * comparison is padded here. So is `value IN (list)`, whatever the types of its columns, as both
+   * analyzers pad it whatever their expression IDs.
    */
   def padStringComparisons(resolvedPlan: LogicalPlan): LogicalPlan = {
     ApplyCharTypePaddingHelper.paddingForCorrelatedStringComparison(

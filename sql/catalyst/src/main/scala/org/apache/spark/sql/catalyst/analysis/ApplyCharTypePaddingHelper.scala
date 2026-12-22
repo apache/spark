@@ -31,7 +31,8 @@ import org.apache.spark.sql.catalyst.expressions.{
   Literal,
   NamedExpression,
   Or,
-  OuterReference
+  OuterReference,
+  SubExprUtils
 }
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{
@@ -102,7 +103,8 @@ object ApplyCharTypePaddingHelper {
    * in it, which are padded when they are resolved, and it leaves the comparisons without an
    * outer reference to the [[ApplyCharTypePadding]] rule, which runs after resolution.
    *
-   * It calls `onSameTypedColumnsPadded` before it pads two columns of the same type, see
+   * It calls `onSameTypedColumnsPadded` before it pads two columns of the same type if the padding
+   * of a side that is an outer reference refers to its column more than once, see
    * [[singleNodePaddingForStringComparison]].
    */
   private[sql] def paddingForCorrelatedStringComparison(
@@ -117,11 +119,16 @@ object ApplyCharTypePaddingHelper {
           case operator =>
             operator.transformExpressionsUpWithPruning(cond) {
               case e if !e.childrenResolved => e
+              // The tree pattern bits of a subquery expression include those of its plan, so an
+              // IN subquery whose list query alone refers to this plan passes `cond`. Pad only the
+              // comparisons whose own operands hold an outer reference.
+              case e @ (_: BinaryComparison | _: In | _: InSubquery)
+                  if !SubExprUtils.containsOuter(e) => e
               case withChildrenResolved =>
                 singleNodePaddingForStringComparison(
                   withChildrenResolved,
                   padCharCol,
-                  onSameTypedColumnsPadded
+                  Some(onSameTypedColumnsPadded)
                 )
             }
         }
@@ -150,12 +157,15 @@ object ApplyCharTypePaddingHelper {
    * Two columns of the same type compared with each other, or a column value of an IN subquery
    * and the column of the same type that the subquery returns at its position, are padded only if
    * `padCharCol` is true and they have different expression IDs: a column compared with itself
-   * needs no padding. `onSameTypedColumnsPadded` is called before such columns are padded.
+   * needs no padding. If `onSameTypedColumnsPadded` is given, it is called before such columns are
+   * padded if the padding of a side that is an outer reference refers to its column more than
+   * once, as the padding of a nullable struct column does. The value and the columns of
+   * `value IN (list)` are padded without calling it, whatever their types and expression IDs.
    */
   private[sql] def singleNodePaddingForStringComparison(
       expression: Expression,
       padCharCol: Boolean,
-      onSameTypedColumnsPadded: () => Unit = () => ()): Expression =
+      onSameTypedColumnsPadded: Option[() => Unit] = None): Expression =
     expression match {
       // String literal is treated as char type when it's compared to a char type column.
       // We should pad the shorter one to the longer length.
@@ -213,7 +223,10 @@ object ApplyCharTypePaddingHelper {
         }
         val newChildren =
           CharVarcharUtils.addPaddingInStringComparison(Seq(left, right), padCharCol)
-        checkSameTypedColumnsPadded(left, right, newChildren.head, onSameTypedColumnsPadded)
+        onSameTypedColumnsPadded.foreach { callback =>
+          checkSameTypedColumnsPadded(
+            Seq(e1 -> newChildren.head, e2 -> newChildren(1)), left, right, callback)
+        }
         if (outerRefs.nonEmpty) {
           b.withNewChildren(newChildren.map(_.transform {
             case a: Attribute if outerRefs.exists(_.semanticEquals(a)) => OuterReference(a)
@@ -302,13 +315,15 @@ object ApplyCharTypePaddingHelper {
       i: InSubquery,
       query: ListQuery,
       padCharCol: Boolean,
-      onSameTypedColumnsPadded: () => Unit): Expression = {
+      onSameTypedColumnsPadded: Option[() => Unit]): Expression = {
     val outputs = query.childOutputs
     val paddedPairs = i.values.zip(outputs).map {
       case (e @ AttrOrOuterRef(attr), output) if !attr.semanticEquals(output) =>
         val Seq(newValue, newOutput) =
           CharVarcharUtils.addPaddingInStringComparison(Seq(attr, output), padCharCol)
-        checkSameTypedColumnsPadded(attr, output, newValue, onSameTypedColumnsPadded)
+        onSameTypedColumnsPadded.foreach { callback =>
+          checkSameTypedColumnsPadded(Seq(e -> newValue), attr, output, callback)
+        }
         val value = if (newValue eq attr) {
           e
         } else if (e.isInstanceOf[OuterReference]) {
@@ -338,15 +353,24 @@ object ApplyCharTypePaddingHelper {
   }
 
   /**
-   * Calls `onSameTypedColumnsPadded` if `left`, padded to `paddedLeft` in its comparison with
-   * `right`, is padded and has the same type as `right`.
+   * Calls `onSameTypedColumnsPadded` if `left` and `right` have the same type and the padding of a
+   * side that is an outer reference refers to its column more than once. `sides` holds the sides
+   * of the comparison of `left` and `right` that can be outer references, each with its padding.
+   * A padding that refers to the outer column once, such as that of a CHAR or an array column,
+   * leaves the outer references of the subquery as they are, see
+   * [[SubqueryExpressionResolver.padStringComparisons]].
    */
   private def checkSameTypedColumnsPadded(
+      sides: Seq[(Expression, Expression)],
       left: Attribute,
       right: Attribute,
-      paddedLeft: Expression,
       onSameTypedColumnsPadded: () => Unit): Unit = {
-    if ((paddedLeft ne left) &&
+    val outerColumnReferredMoreThanOnce = sides.exists {
+      case (OuterReference(outer: Attribute), padded) =>
+        padded.collect { case a: Attribute if a.semanticEquals(outer) => a }.length > 1
+      case _ => false
+    }
+    if (outerColumnReferredMoreThanOnce &&
         CharVarcharUtils.getRawType(left.dataType, left.metadata) ==
           CharVarcharUtils.getRawType(right.dataType, right.metadata)) {
       onSameTypedColumnsPadded()
