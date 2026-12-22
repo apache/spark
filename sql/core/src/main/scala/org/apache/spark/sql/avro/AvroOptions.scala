@@ -165,6 +165,7 @@ private[sql] class AvroOptions(
    */
   val datetimeRebaseModeInRead: String = parameters
     .get(DATETIME_REBASE_MODE)
+    .map(mode => Option(mode).map(_.toUpperCase(Locale.ROOT)).orNull)
     .getOrElse(SQLConf.get.getConf(SQLConf.AVRO_REBASE_MODE_IN_READ).toString)
 
   val useStableIdForUnionType: Boolean =

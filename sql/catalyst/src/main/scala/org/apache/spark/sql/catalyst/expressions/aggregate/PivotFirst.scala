@@ -89,7 +89,10 @@ case class PivotFirst(
 
   private val usesTreeMap: Boolean = !TypeUtils.typeWithProperEquals(pivotColumn.dataType)
 
-  private val (pivotIndex, slotOfValue, slotValues) = {
+  // The slot of a null pivot value, or -1 when no pivot value is null, is kept apart from
+  // pivotIndex: when pivotIndex is a TreeMap, its comparison-based insertion and lookup throw NPE
+  // on a null key.
+  private val (pivotIndex, nullSlot, slotOfValue, slotValues) = {
     val slots = new Array[Int](pivotColumnValues.length)
     val values = mutable.ArrayBuffer.empty[Any]
     var index: Map[Any, Int] = if (usesTreeMap) {
@@ -97,27 +100,28 @@ case class PivotFirst(
     } else {
       HashMap.empty[Any, Int]
     }
+    var nullSlot = -1
     pivotColumnValues.zipWithIndex.foreach { case (value, i) =>
-      index.get(value) match {
-        case Some(existingSlot) =>
-          slots(i) = existingSlot
+      val existingSlot = if (value == null) Some(nullSlot).filter(_ >= 0) else index.get(value)
+      existingSlot match {
+        case Some(slot) =>
+          slots(i) = slot
         case None =>
           slots(i) = values.length
-          index = index.updated(value, values.length)
+          if (value == null) {
+            nullSlot = values.length
+          } else {
+            index = index.updated(value, values.length)
+          }
           values += value
       }
     }
-    (index, slots, values.toSeq)
+    (index, nullSlot, slots, values.toSeq)
   }
 
-  // Null-safe lookup into pivotIndex. When pivotIndex is a TreeMap, its comparison-based lookup
-  // throws NPE on null keys. Returning -1 for null is safe on the TreeMap path because null can
-  // never be a TreeMap key (insertion would also NPE), so it can never match any pivot value.
-  // Otherwise, pivotIndex is a HashMap that handles null keys safely via hash-based lookup.
-  private def findPivotIndex(key: Any): Int = key match {
-    case null if usesTreeMap => -1
-    case _ => pivotIndex.getOrElse(key, -1)
-  }
+  // A null pivot column value goes to the slot of the null pivot value, if there is one.
+  private def findPivotIndex(key: Any): Int =
+    if (key == null) nullSlot else pivotIndex.getOrElse(key, -1)
 
   // Values that compare as equal share a slot, so this counts distinct slots; the output has one
   // element per entry in slotOfValue.

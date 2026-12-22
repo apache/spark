@@ -434,7 +434,20 @@ private[sql] object QueryParsingErrors extends DataTypeErrorsBase {
       minValue: BigDecimal,
       maxValue: BigDecimal,
       typeName: String,
-      ctx: NumberContext): Throwable = {
+      ctx: NumberContext): Throwable =
+    invalidNumericLiteralRangeError(
+      rawStrippedQualifier,
+      minValue,
+      maxValue,
+      typeName,
+      ctx: ParserRuleContext)
+
+  def invalidNumericLiteralRangeError(
+      rawStrippedQualifier: String,
+      minValue: BigDecimal,
+      maxValue: BigDecimal,
+      typeName: String,
+      ctx: ParserRuleContext): Throwable = {
     new ParseException(
       errorClass = "INVALID_NUMERIC_LITERAL_RANGE",
       messageParameters = Map(
@@ -492,6 +505,10 @@ private[sql] object QueryParsingErrors extends DataTypeErrorsBase {
       errorClass = "UNSUPPORTED_DATATYPE",
       messageParameters = Map("typeName" -> toSQLType(dataType)),
       ctx)
+  }
+
+  def unsupportedUuidTypeError(ctx: PrimitiveDataTypeContext): Throwable = {
+    new ParseException(errorClass = "UNSUPPORTED_UUID_TYPE", messageParameters = Map.empty, ctx)
   }
 
   def charVarcharTypeMissingLengthError(

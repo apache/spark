@@ -349,8 +349,12 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
   // cannot fail, they only spare a row scan from padding those rows. Whether a scan returns
   // batches does not depend on them.
   def preNormalizationFilters: Seq[Expression] = Nil
-  // Disable bucketed scan based on physical query plan, see rule
-  // [[DisableUnnecessaryBucketedScan]] for details.
+  // Whether this scan's bucketing is disabled. The flag is frozen at planning:
+  // FileSourceStrategy sets it from `spark.sql.sources.bucketing.enabled` and where the scan
+  // normalizes a bucket column (SPARK-62526). DisableUnnecessaryBucketedScan may later disable a
+  // scan the query plan does not need bucketed (see that rule). `bucketedScan` no longer reads
+  // the live config, so a caller that builds a scan directly must set this from the config; the
+  // `false` default means bucketed whatever the live config.
   def disableBucketedScan: Boolean
   // The output attributes whose values the scan normalizes, see [[CharVarcharReadNormalization]].
   def normalizedAttributeIds: Set[ExprId] = Set.empty
@@ -437,7 +441,7 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
     SQLMetrics.postDriverMetricUpdates(sparkContext, executionId, driverMetrics.values.toSeq)
   }
 
-  private def isDynamicPruningFilter(e: Expression): Boolean =
+  protected def isDynamicPruningFilter(e: Expression): Boolean =
     e.exists(_.isInstanceOf[PlanExpression[_]])
 
 
@@ -494,8 +498,13 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
 
   // exposed for testing
   lazy val bucketedScan: Boolean = {
-    if (getSqlConf(relation.sparkSession).bucketingEnabled && relation.bucketSpec.isDefined
-      && !disableBucketedScan) {
+    // The bucketing decision is frozen into `disableBucketedScan` at planning: FileSourceStrategy
+    // sets it from `spark.sql.sources.bucketing.enabled` (true when bucketing is off and the scan
+    // reads every bucket column) and where the scan normalizes a bucket column (SPARK-62526), so a
+    // scan rebuilt after planning (the copy PlanAdaptiveDynamicPruningFilters makes at AQE stage
+    // creation) keeps the decision the plan was built with instead of re-reading the live config
+    // (SPARK-60610).
+    if (relation.bucketSpec.isDefined && !disableBucketedScan) {
       val spec = relation.bucketSpec.get
       val bucketColumns = spec.bucketColumnNames.flatMap(n => toAttribute(n))
       bucketColumns.size == spec.bucketColumnNames.size
@@ -791,8 +800,13 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
  * @param optionalNumCoalescedBuckets Number of coalesced buckets.
  * @param dataFilters Filters on non-partition columns.
  * @param tableIdentifier Identifier for the table in the metastore.
- * @param disableBucketedScan Disable bucketed scan based on physical query plan, see rule
- *                            [[DisableUnnecessaryBucketedScan]] for details.
+ * @param disableBucketedScan Whether bucketing is disabled for this scan, frozen at planning.
+ *                            FileSourceStrategy sets it from `spark.sql.sources.bucketing.enabled`
+ *                            and where the scan normalizes a bucket column (SPARK-62526), and
+ *                            DisableUnnecessaryBucketedScan may later disable a scan the query
+ *                            plan does not need bucketed (see that rule). A caller building a scan
+ *                            directly must set it from the config; the `false` default means
+ *                            bucketed whatever the live config.
  * @param storageFilters Filters evaluated by the storage layer (e.g. parquet reader) to drive
  *                       value-column IO pruning based on key-column evaluation. May contain
  *                       subqueries, which `preparedStorageFilters` materializes on the driver.
@@ -1117,21 +1131,35 @@ case class FileSourceScanExec(
   }
 
   /**
-   * Create an RDD for non-bucketed reads.
-   * The bucketed variant of this function is [[createBucketedReadRDD]].
-   *
-   * @param readFile a function to read each (part of a) file.
-   * @param selectedPartitions Hive-style partition that are part of the read.
+   * Partition count of the scan's output RDD when no dynamic pruning filter is present, computed
+   * without materializing `inputRDD` (which builds reader closures and posts driver metrics before
+   * an execution ID is active) or caching splits for [[createReadRDD]] (so execution still uses
+   * the live `leafNodeDefaultParallelism`).
    */
-  private def createReadRDD(
-      readFile: PartitionedFile => Iterator[InternalRow],
-      selectedPartitions: ScanFileListing): RDD[InternalRow] = {
+  private[sql] def staticNumPartitions: Option[Int] = {
+    if (partitionFilters.exists(isDynamicPruningFilter) ||
+        dataFilters.exists(isDynamicPruningFilter)) {
+      None
+    } else if (useSingleTaskExecution) {
+      Some(1)
+    } else if (bucketedScan) {
+      Some(optionalNumCoalescedBuckets.getOrElse(relation.bucketSpec.get.numBuckets))
+    } else {
+      Some(computeReadPartitions(selectedPartitions, logSplitPlanning = false).size)
+    }
+  }
+
+  private def computeReadPartitions(
+      selectedPartitions: ScanFileListing,
+      logSplitPlanning: Boolean): Seq[FilePartition] = {
     val openCostInBytes = getSqlConf(relation.sparkSession).filesOpenCostInBytes
     val maxSplitBytes =
       FilePartition.maxSplitBytes(relation.sparkSession, selectedPartitions)
-    logInfo(log"Planning scan with bin packing, max size: ${MDC(MAX_SPLIT_BYTES, maxSplitBytes)} " +
-      log"bytes, open cost is considered as scanning ${MDC(OPEN_COST_IN_BYTES, openCostInBytes)} " +
-      log"bytes.")
+    if (logSplitPlanning) {
+      logInfo(log"Planning scan with bin packing, max size: " +
+        log"${MDC(MAX_SPLIT_BYTES, maxSplitBytes)} bytes, open cost is considered as scanning " +
+        log"${MDC(OPEN_COST_IN_BYTES, openCostInBytes)} bytes.")
+    }
 
     // Filter files with bucket pruning if possible
     val bucketingEnabled = getSqlConf(relation.sparkSession).bucketingEnabled
@@ -1164,8 +1192,21 @@ case class FileSourceScanExec(
       }
     }.toArray.sortBy(_.length)(implicitly[Ordering[Long]].reverse)
 
-    val partitions = FilePartition
+    FilePartition
       .getFilePartitions(relation.sparkSession, splitFiles.toImmutableArraySeq, maxSplitBytes)
+  }
+
+  /**
+   * Create an RDD for non-bucketed reads.
+   * The bucketed variant of this function is [[createBucketedReadRDD]].
+   *
+   * @param readFile a function to read each (part of a) file.
+   * @param selectedPartitions Hive-style partition that are part of the read.
+   */
+  private def createReadRDD(
+      readFile: PartitionedFile => Iterator[InternalRow],
+      selectedPartitions: ScanFileListing): RDD[InternalRow] = {
+    val partitions = computeReadPartitions(selectedPartitions, logSplitPlanning = true)
 
     new FileScanRDD(relation.sparkSession, readFile, partitions,
       new StructType(requiredSchema.fields ++ relation.partitionSchema.fields),

@@ -32,6 +32,7 @@ import org.apache.avro.Schema.Type._
 import org.apache.avro.file.{DataFileReader, DataFileWriter}
 import org.apache.avro.generic.{GenericData, GenericDatumReader, GenericDatumWriter, GenericRecord}
 import org.apache.avro.generic.GenericData.{EnumSymbol, Fixed}
+import org.apache.hadoop.fs.Path
 
 import org.apache.spark.{SPARK_VERSION_SHORT, SparkArithmeticException, SparkConf, SparkException, SparkRuntimeException, SparkThrowable, SparkUpgradeException}
 import org.apache.spark.TestUtils.assertExceptionMsg
@@ -4171,6 +4172,23 @@ class AvroV1Suite extends AvroSuite {
       }
     }
   }
+
+  test("SPARK-63040: isSplitable does not build the Avro options for each file") {
+    withTempPath { missing =>
+      val format = new AvroFileFormat()
+      // Building `AvroOptions` opens `avroSchemaUrl`, so a missing schema file fails the check
+      // if it builds them.
+      val options = Map("avroSchemaUrl" -> missing.toURI.toString)
+      assert(format.isSplitable(spark, options, new Path("a.avro")))
+      withSQLConf(SQLConf.ARCHIVE_FORMAT_READER_ENABLED.key -> "false") {
+        assert(format.isSplitable(spark, options, new Path("a.tar")))
+      }
+      withSQLConf(SQLConf.ARCHIVE_FORMAT_READER_ENABLED.key -> "true") {
+        assert(!format.isSplitable(spark, options, new Path("a.tar")))
+        assert(format.isSplitable(spark, options, new Path("a.avro")))
+      }
+    }
+  }
 }
 
 class AvroV2Suite extends AvroSuite with ExplainSuiteHelper {
@@ -4277,7 +4295,7 @@ class AvroV2Suite extends AvroSuite with ExplainSuiteHelper {
       })
 
       val fileScan = df.queryExecution.executedPlan collectFirst {
-        case BatchScanExec(_, f: AvroScan, _, _, _, _, _, _, _, _) => f
+        case BatchScanExec(_, f: AvroScan, _, _, _, _, _, _, _, _, _) => f
       }
       assert(fileScan.nonEmpty)
       assert(fileScan.get.partitionFilters.nonEmpty)
@@ -4311,7 +4329,7 @@ class AvroV2Suite extends AvroSuite with ExplainSuiteHelper {
       assert(filterCondition.isDefined)
 
       val fileScan = df.queryExecution.executedPlan collectFirst {
-        case BatchScanExec(_, f: AvroScan, _, _, _, _, _, _, _, _) => f
+        case BatchScanExec(_, f: AvroScan, _, _, _, _, _, _, _, _, _) => f
       }
       assert(fileScan.nonEmpty)
       assert(fileScan.get.partitionFilters.isEmpty)
@@ -4392,7 +4410,7 @@ class AvroV2Suite extends AvroSuite with ExplainSuiteHelper {
             .where("value = 'a'")
 
           val fileScan = df.queryExecution.executedPlan collectFirst {
-            case BatchScanExec(_, f: AvroScan, _, _, _, _, _, _, _, _) => f
+            case BatchScanExec(_, f: AvroScan, _, _, _, _, _, _, _, _, _) => f
           }
           assert(fileScan.nonEmpty)
           if (filtersPushdown) {
