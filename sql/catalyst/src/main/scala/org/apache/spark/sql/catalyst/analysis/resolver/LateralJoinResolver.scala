@@ -84,7 +84,7 @@ class LateralJoinResolver(resolver: Resolver, expressionResolver: ExpressionReso
     )
 
     val (resolvedSubqueryPlan, rightOutput, outerReferences) =
-      resolveLateralSubqueryPlan(unresolvedLateralJoin)
+      resolveLateralSubqueryPlan(unresolvedLateralJoin, leftNameScope.output)
 
     ExpressionIdAssigner.assertOutputsHaveNoConflictingExpressionIds(
       Seq(leftNameScope.output, rightOutput)
@@ -197,10 +197,14 @@ class LateralJoinResolver(resolver: Resolver, expressionResolver: ExpressionReso
    *
    * The subquery mapping is collected on pop (`collectChildMapping = true`) so the caller can fold
    * the right output IDs into the parent mapping via
-   * [[ExpressionIdAssigner.createMappingFromChildMappings]].
+   * [[ExpressionIdAssigner.createMappingFromChildMappings]]. If the subquery output and
+   * `leftOutput` have attributes with the same original expression ID, the pop drops the original
+   * expression IDs of the rereads of the subquery at once, see
+   * [[ExpressionIdAssigner.originalExpressionId]].
    */
   private def resolveLateralSubqueryPlan(
-      unresolvedLateralJoin: LateralJoin
+      unresolvedLateralJoin: LateralJoin,
+      leftOutput: Seq[Attribute]
   ): (LogicalPlan, Seq[Attribute], Seq[Expression]) = {
     expressionIdAssigner.pushMapping(isSubqueryRoot = true)
     queryBlockScopes.push()
@@ -216,6 +220,7 @@ class LateralJoinResolver(resolver: Resolver, expressionResolver: ExpressionReso
       isSubqueryRoot = true
     )
 
+    var outputOverlapsLeftOutput = false
     try {
       val resolvedPlan = SubqueryExpressionResolver.padStringComparisons(
         resolver.resolve(unresolvedLateralJoin.right.plan),
@@ -223,6 +228,8 @@ class LateralJoinResolver(resolver: Resolver, expressionResolver: ExpressionReso
       )
       val rightOutput = scopes.current.output
       val outerReferences = SubExprUtils.getOuterReferences(resolvedPlan)
+      outputOverlapsLeftOutput =
+        expressionIdAssigner.haveCommonOriginalExpressionId(leftOutput, rightOutput)
 
       (resolvedPlan, rightOutput, outerReferences)
     } finally {
@@ -231,7 +238,10 @@ class LateralJoinResolver(resolver: Resolver, expressionResolver: ExpressionReso
       cteRegistry.popScope()
       scopes.popScope()
       queryBlockScopes.pop()
-      expressionIdAssigner.popMapping(collectChildMapping = true)
+      expressionIdAssigner.popMapping(
+        collectChildMapping = true,
+        dropRereadsAtOnce = outputOverlapsLeftOutput
+      )
     }
   }
 

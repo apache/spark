@@ -305,18 +305,23 @@ class ExpressionIdAssigner {
    *   It is important that we don't collect mappings including a#1 from the left child and collect
    *   new mapping for a#1 from the right child of the join.
    *   When oldOutputSet is empty, do not do any filtering of current `childMapping`.
+   * @param dropRereadsAtOnce for a subquery root, whether the original expression IDs of the
+   *   reads of the subquery that the enclosing query or subquery has already read are dropped at
+   *   once rather than before the enclosing subquery pads its comparisons, see [[endReads]].
    *
    * Popping the mapping of a subquery root ends the reads of the subquery, see [[endReads]].
    */
   def popMapping(
       collectChildMapping: Boolean = false,
-      oldOutputSet: Set[ExprId] = Set.empty): Unit = {
+      oldOutputSet: Set[ExprId] = Set.empty,
+      dropRereadsAtOnce: Boolean = false): Unit = {
     val childStackEntry = mappingStack.pop()
 
     if (childStackEntry.isSubqueryRoot) {
       endReads(
         reads = childStackEntry.reads,
         enclosingReads = mappingStack.peek().reads,
+        dropRereadsAtOnce = dropRereadsAtOnce,
         joinEnclosingReads = false
       )
     }
@@ -801,23 +806,46 @@ class ExpressionIdAssigner {
    * Analyzer while it resolves a subquery, e.g. `t.c` and `t2.c` in
    * `SELECT EXISTS (SELECT 1 FROM t AS t2 WHERE t.c = t2.c) FROM t`.
    *
-   * When the resolution of a subquery or a view body ends, the original expression IDs of its
-   * reads of the relations and views that its enclosing query or subquery has already read are
-   * dropped, see [[endReads]], because the fixed-point Analyzer gives such a read new expression
-   * IDs before it pads the comparisons with its output. E.g. `l.c` in
-   * {{{
-   *   SELECT EXISTS (SELECT 1 FROM t AS t2 WHERE l.c = t2.c) FROM t, LATERAL (SELECT c FROM t) AS l
-   * }}}
-   * gets new expression IDs before the EXISTS subquery is resolved, as a [[LateralJoin]] is not
-   * resolved while the output of its subquery overlaps with the output of its left side, and
-   * `b.c` in
+   * When the resolution of a subquery ends, the original expression IDs of its reads of the
+   * relations and views that its enclosing query or subquery has already read are dropped before
+   * the enclosing subquery pads its comparisons, see [[endReads]]: the fixed-point Analyzer
+   * deduplicates the plan of a subquery before it pads it, which gives such a read new expression
+   * IDs, e.g. `b.c` in
    * {{{
    *   SELECT EXISTS (SELECT 1 FROM t AS a WHERE t.c IN (SELECT b.c FROM t AS b)) FROM t
    * }}}
-   * gets new ones before the plan of the EXISTS subquery is padded, as it is deduplicated first.
+   * The subqueries of the enclosing query that it resolves before that, e.g. an EXISTS above a
+   * [[LateralJoin]], still see the expression IDs of the relation, unless the read is in a LATERAL
+   * subquery whose output overlaps with the output of the left side of the [[LateralJoin]]: the
+   * join is not resolved until the read gets new expression IDs, so they are dropped at once, e.g.
+   * for `l.c` in
+   * {{{
+   *   SELECT EXISTS (SELECT 1 FROM t AS t2 WHERE l.c = t2.c) FROM t, LATERAL (SELECT c FROM t) AS l
+   * }}}
+   * but not if the left side is `(SELECT c AS d FROM t) AS x`.
    */
   def originalExpressionId(exprId: ExprId): ExprId =
     originalExpressionIds.getOrDefault(exprId, exprId)
+
+  /**
+   * Returns whether an attribute of `output` has the same original expression ID as an attribute
+   * of `otherOutput`, see [[originalExpressionId]].
+   */
+  def haveCommonOriginalExpressionId(
+      output: Seq[Attribute],
+      otherOutput: Seq[Attribute]): Boolean = {
+    val originalExprIds = output.map(attribute => originalExpressionId(attribute.exprId)).toSet
+    otherOutput.exists { attribute =>
+      originalExprIds.contains(originalExpressionId(attribute.exprId))
+    }
+  }
+
+  /**
+   * Drops the original expression IDs that the subqueries of the current subquery left to drop
+   * before it pads its comparisons, see [[endReads]].
+   */
+  def dropDeferredOriginalExpressionIds(): Unit =
+    dropDeferredOriginalExpressionIds(mappingStack.peek().reads)
 
   /**
    * Runs `body`, which resolves a view body, with reads of its own, which judge whether a read in
@@ -826,7 +854,9 @@ class ExpressionIdAssigner {
    * the expression IDs of the relation, e.g. the read of `t` in a view body
    * `SELECT EXISTS (SELECT 1 FROM t AS t2 WHERE t.c = t2.c) AS e FROM t` that `SELECT e FROM t, v`
    * reads. When `body` ends, its reads become reads of the enclosing query or subquery, so a later
-   * read of the same relation there is not the first one, see [[endReads]].
+   * read of the same relation there is not the first one, and its reads of the relations that the
+   * enclosing query or subquery has already read lose their original expression IDs, as if the
+   * view body shared the reads of the enclosing query, see [[endReads]].
    */
   def withViewBodyReads[T](body: => T): T = {
     val enclosingReads = mappingStack.peek().reads
@@ -839,6 +869,7 @@ class ExpressionIdAssigner {
       endReads(
         reads = viewBodyReads,
         enclosingReads = enclosingReads,
+        dropRereadsAtOnce = true,
         joinEnclosingReads = true
       )
     }
@@ -1031,20 +1062,28 @@ class ExpressionIdAssigner {
 
   /**
    * Ends `reads`, the reads of a subquery or a view body, whose enclosing query or subquery has
-   * `enclosingReads`. Drops the original expression IDs that `reads` recorded for a read of a
-   * relation or a view that `enclosingReads` has already read, see [[originalExpressionId]]. The
-   * comparisons in the subquery or the view body are padded by now, so these original expression
-   * IDs only matter to the comparisons with its output. If `joinEnclosingReads`, as for a view
-   * body, the reads become reads of the enclosing query or subquery too, with the original
-   * expression IDs that are not dropped. The reads of a subquery do not.
+   * `enclosingReads`, see [[originalExpressionId]]. The comparisons in the subquery or the view
+   * body are padded by now, so the original expression IDs of its reads only matter to the
+   * comparisons with its output. It drops those that its subqueries left to drop, and those that
+   * `reads` recorded for a read of a relation or a view that `enclosingReads` has already read:
+   * at once if `dropRereadsAtOnce`, or else before the enclosing subquery pads its comparisons,
+   * see [[dropDeferredOriginalExpressionIds]]. If `joinEnclosingReads`, as for a view body, the
+   * reads become reads of the enclosing query or subquery too, with the original expression IDs
+   * that are not dropped. The reads of a subquery do not.
    */
   private def endReads(
       reads: ExpressionIdAssigner.Reads,
       enclosingReads: ExpressionIdAssigner.Reads,
+      dropRereadsAtOnce: Boolean,
       joinEnclosingReads: Boolean): Unit = {
+    dropDeferredOriginalExpressionIds(reads)
     reads.originalExpressionIds.forEach { (exprId, originalExprId) =>
       if (enclosingReads.readExpressionIds.contains(originalExprId)) {
-        originalExpressionIds.remove(exprId)
+        if (dropRereadsAtOnce) {
+          originalExpressionIds.remove(exprId)
+        } else {
+          enclosingReads.deferredDrops.add(exprId)
+        }
       } else if (joinEnclosingReads) {
         enclosingReads.originalExpressionIds.put(exprId, originalExprId)
       }
@@ -1052,6 +1091,11 @@ class ExpressionIdAssigner {
     if (joinEnclosingReads) {
       enclosingReads.readExpressionIds.addAll(reads.readExpressionIds)
     }
+  }
+
+  private def dropDeferredOriginalExpressionIds(reads: ExpressionIdAssigner.Reads): Unit = {
+    reads.deferredDrops.forEach(exprId => originalExpressionIds.remove(exprId))
+    reads.deferredDrops.clear()
   }
 
   private def setCurrentReads(reads: ExpressionIdAssigner.Reads): Unit = {
@@ -1117,13 +1161,15 @@ object ExpressionIdAssigner {
   /**
    * The reads of the relations and persistent views that a query, a subquery or a view body
    * names. `readExpressionIds` holds the expression IDs that their output had before it got new
-   * ones, or that the output of the first read of a view in the query has, and
-   * `originalExpressionIds` the original expression IDs that they recorded, see
-   * [[ExpressionIdAssigner.originalExpressionId]].
+   * ones, or that the output of the first read of a view in the query has,
+   * `originalExpressionIds` the original expression IDs that they recorded, and `deferredDrops`
+   * the expression IDs whose original expression IDs the subqueries of the query or subquery left
+   * to drop before it pads its comparisons, see [[ExpressionIdAssigner.originalExpressionId]].
    */
   class Reads {
     val readExpressionIds = new HashSet[ExprId]
     val originalExpressionIds = new HashMap[ExprId, ExprId]
+    val deferredDrops = new HashSet[ExprId]
   }
 
   type Stack = ArrayDeque[StackEntry]

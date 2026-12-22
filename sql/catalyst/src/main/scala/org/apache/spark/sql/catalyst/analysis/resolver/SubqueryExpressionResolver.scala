@@ -240,10 +240,13 @@ object SubqueryExpressionResolver extends SQLConfHelper {
    * fixed-point Analyzer still sees one attribute on both sides of it when it pads the subquery
    * and collects its outer references, as it gives the read of `t` in the subquery new expression
    * IDs only afterwards, so the comparison does not change the outer references there either.
+   * The original expression IDs that the nested subqueries left to drop before this padding are
+   * dropped first, see [[ExpressionIdAssigner.dropDeferredOriginalExpressionIds]].
    */
   def padStringComparisons(
       resolvedPlan: LogicalPlan,
       expressionIdAssigner: ExpressionIdAssigner): LogicalPlan = {
+    expressionIdAssigner.dropDeferredOriginalExpressionIds()
     ApplyCharTypePaddingHelper.paddingForCorrelatedStringComparison(
       plan = resolvedPlan,
       conf = conf,

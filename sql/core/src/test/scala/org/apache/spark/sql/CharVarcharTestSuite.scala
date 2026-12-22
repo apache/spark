@@ -5886,25 +5886,32 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
         checkAnswerInEachAnalyzer(
           "SELECT one FROM st, LATERAL (SELECT 1 AS one FROM st AS st2 WHERE st.c = st2.c)",
           Row(1))
-        // When a LATERAL or IN subquery reads a table that the query or subquery enclosing it has
-        // already read, as `st AS x` and `st AS a` do, the fixed-point analyzer gives that read
-        // new expression IDs before it pads the comparisons with its output, so the outer column
-        // is named twice. It does not when the enclosing query reads another table, as `stb`.
+        // The fixed-point analyzer deduplicates the plan of a subquery before it pads it, so the
+        // read of `st` in an IN or LATERAL subquery gets new expression IDs before the comparisons
+        // of an enclosing subquery that has already read `st`, as the reads named `a` do, and the
+        // outer column is named twice. It resolves an EXISTS above a LATERAL join before that,
+        // unless the output of the LATERAL subquery overlaps with the output of the left side, as
+        // with `st AS x`, but not `(SELECT c AS d FROM st) AS x` or `stb AS x`.
         val lateral = "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE l.c = st2.c) " +
           "FROM %s AS x, LATERAL (SELECT c FROM st) AS l"
         Seq(
           lateral.format("st") -> Seq("exists(c, c)"),
           lateral.format("stb") -> Seq("exists(c)"),
+          lateral.format("(SELECT c AS d FROM st)") -> Seq("exists(c)"),
           "SELECT EXISTS (SELECT 1 FROM st AS a WHERE st.c IN (SELECT b.c FROM st AS b)) FROM st" ->
-            Seq("exists(c, c)")
+            Seq("exists(c, c)"),
+          "SELECT EXISTS (SELECT 1 FROM (SELECT c AS d FROM st) AS a, " +
+            "LATERAL (SELECT c FROM st) AS l WHERE l.c = st.c) FROM st" -> Seq("exists(c, c)")
         ).foreach { case (query, names) =>
           checkAnswerInEachAnalyzer(query, Row(true), names)
         }
+        val lateralInWhere = "SELECT 1 FROM %s AS x, LATERAL (SELECT c FROM st) AS l " +
+          "WHERE EXISTS (SELECT 1 FROM st AS st2 WHERE l.c = st2.c)"
         checkInDualRun(dualRunQueries ++ Seq(
           "SELECT EXISTS (SELECT 1 FROM st AS a WHERE " +
             "EXISTS (SELECT 1 FROM st AS b WHERE a.c = b.c)) FROM st",
-          "SELECT 1 FROM st AS x, LATERAL (SELECT c FROM st) AS l " +
-            "WHERE EXISTS (SELECT 1 FROM st AS st2 WHERE l.c = st2.c)"))
+          lateralInWhere.format("st"),
+          lateralInWhere.format("(SELECT c AS d FROM st)")))
       }
 
       // With CHAR and VARCHAR read as STRING, neither analyzer pads or splits the IN. This runs
@@ -6049,6 +6056,13 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
               assert(outerReferences === Seq(1), s"singlePass=$singlePass")
             }
           }
+          // The view body reads `st`, but the output of `v` does not overlap with the output of
+          // the LATERAL subquery, so the EXISTS sees `l.c` before it gets new expression IDs.
+          checkAnswerInEachAnalyzer(
+            "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE l.c = st2.c) " +
+              "FROM v AS x, LATERAL (SELECT c FROM st) AS l",
+            Row(true),
+            Seq("exists(c)"))
 
           // The fixed-point analyzer gives every read of a persistent view in a query the output
           // expression IDs of the first one, so `vc.c` and `w.c` are one column when it pads the
