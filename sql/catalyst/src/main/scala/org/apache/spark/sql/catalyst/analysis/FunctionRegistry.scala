@@ -30,6 +30,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate._
+import org.apache.spark.sql.catalyst.expressions.fileref.{CopyFileExpressionBuilder, CreateFileExpressionBuilder, TryCopyFileExpressionBuilder}
 import org.apache.spark.sql.catalyst.expressions.ml._
 import org.apache.spark.sql.catalyst.expressions.st._
 import org.apache.spark.sql.catalyst.expressions.variant._
@@ -1038,6 +1039,9 @@ object FunctionRegistry {
 
   private def miscExpressions: Seq[FunctionRegistryEntry] = Seq(
     // misc functions
+    expressionBuilder("create_file", CreateFileExpressionBuilder),
+    expressionBuilder("copy_file", CopyFileExpressionBuilder),
+    expressionBuilder("try_copy_file", TryCopyFileExpressionBuilder),
     expression[TryAesDecrypt]("try_aes_decrypt"),
     expression[TryReflect]("try_reflect"),
     expression[AssertTrue]("assert_true"),

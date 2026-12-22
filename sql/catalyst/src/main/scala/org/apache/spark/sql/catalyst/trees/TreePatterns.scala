@@ -40,7 +40,9 @@ object TreePattern extends Enumeration  {
   val COALESCE: Value = Value
   val COMMON_EXPR_REF: Value = Value
   val CONCAT: Value = Value
+  val COPY_FILE: Value = Value
   val COUNT: Value = Value
+  val CREATE_FILE: Value = Value
   val CREATE_MAP: Value = Value
   val CREATE_NAMED_STRUCT: Value = Value
   val CURRENT_LIKE: Value = Value

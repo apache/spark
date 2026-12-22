@@ -272,6 +272,12 @@ class ExpressionInfoSuite extends SharedSparkSession {
       "org.apache.spark.sql.catalyst.expressions.SparkVersion",
       // Throws an error
       "org.apache.spark.sql.catalyst.expressions.RaiseErrorExpressionBuilder",
+      // Writes files at the destinations of the examples, from tables that the examples do not
+      // create, so the examples are not run here. The write functions are tested in
+      // FileTypeWriteFunctionsSuite.
+      "org.apache.spark.sql.catalyst.expressions.fileref.CreateFileExpressionBuilder",
+      "org.apache.spark.sql.catalyst.expressions.fileref.CopyFileExpressionBuilder",
+      "org.apache.spark.sql.catalyst.expressions.fileref.TryCopyFileExpressionBuilder",
       "org.apache.spark.sql.catalyst.expressions.AssertTrue",
       // Requires dynamic class loading not available in this test suite.
       "org.apache.spark.sql.catalyst.expressions.FromAvro",

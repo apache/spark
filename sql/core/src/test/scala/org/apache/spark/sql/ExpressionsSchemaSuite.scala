@@ -127,6 +127,10 @@ class ExpressionsSchemaSuite extends SharedSparkSession {
               // to_protobuf functions because these functions dynamically load the
               // AvroDataToCatalyst or CatalystDataToAvro classes which are not available in this
               // test.
+          case _ if funcName == "create_file" || funcName == "copy_file" ||
+            funcName == "try_copy_file" =>
+              // Skip running the example queries of the write functions, which insert into tables
+              // that the examples do not create. FileTypeWriteFunctionsSuite tests the functions.
           case exampleRe(sql, _) =>
             // parse_sql and the INTERPOLATE functions need their feature flags.
             withSQLConf(

@@ -978,6 +978,20 @@ object SQLConf {
           s"${ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH} bytes.")
       .createWithDefault(ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH.toLong)
 
+  val FILE_TYPE_RESTRICT_WRITE_FUNCTIONS_TO_DML =
+    buildConf("spark.sql.fileType.restrictWriteFunctionsToDml.enabled")
+      .internal()
+      .doc("When true, the functions that write a file, CREATE_FILE, COPY_FILE and " +
+        "TRY_COPY_FILE, run only in a statement that stores its result, such as INSERT, CREATE " +
+        "TABLE AS SELECT or MERGE. A query that stores nothing, such as a SELECT, a view " +
+        "definition or a CACHE TABLE, fails with FILE_CREATING_EXPRESSION_NOT_ALLOWED.NOT_DML, " +
+        "so that the files are not written and their references lost. A streaming query is " +
+        "admitted, as its sink stores the result. When false, the functions run in any query.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(true)
+
   val OBJECT_TYPE_ENABLED =
     buildConf("spark.sql.objectType.enabled")
       .internal()

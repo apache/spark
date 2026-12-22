@@ -263,6 +263,111 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
         "actualBytes" -> actualBytes.toString))
   }
 
+  def createFileContentRequiredError(): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "CREATE_FILE_ILLEGAL_USAGE.CONTENT_REQUIRED",
+      messageParameters = Map.empty)
+  }
+
+  def createFileDestinationRequiredError(): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "CREATE_FILE_ILLEGAL_USAGE.DESTINATION_PATH_REQUIRED",
+      messageParameters = Map.empty)
+  }
+
+  def createFileIfFileExistsModeError(input: String): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "CREATE_FILE_ILLEGAL_USAGE.IF_FILE_EXISTS_MODE",
+      messageParameters = Map("input" -> input))
+  }
+
+  def createFileFileAlreadyExistsError(path: String): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "CREATE_FILE_ERROR.FILE_ALREADY_EXISTS",
+      messageParameters = Map("path" -> path))
+  }
+
+  def createFileFailedToWriteFileError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "CREATE_FILE_ERROR.FAILED_TO_WRITE_FILE",
+      messageParameters = Map(
+        "path" -> path,
+        "cause" -> Option(cause.getMessage).getOrElse(cause.getClass.getName)),
+      cause = cause)
+  }
+
+  def createFileWriteUnauthorizedError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "CREATE_FILE_AUTHORIZATION_ERROR.WRITE_UNAUTHORIZED",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def copyFileDestinationRequiredError(functionName: String): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "COPY_FILE_ILLEGAL_USAGE.DESTINATION_PATH_REQUIRED",
+      messageParameters = Map("functionName" -> functionName))
+  }
+
+  def copyFileIfFileExistsModeError(functionName: String, input: String): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "COPY_FILE_ILLEGAL_USAGE.IF_FILE_EXISTS_MODE",
+      messageParameters = Map("functionName" -> functionName, "input" -> input))
+  }
+
+  def copyFileFileNotExistsError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "COPY_FILE_ERROR.FILE_NOT_EXISTS",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def copyFileFileAlreadyExistsError(path: String): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "COPY_FILE_ERROR.FILE_ALREADY_EXISTS",
+      messageParameters = Map("path" -> path))
+  }
+
+  def copyFileFailedToCopyError(
+      sourcePath: String,
+      destinationPath: String,
+      cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "COPY_FILE_ERROR.FAILED_TO_COPY_FILE",
+      messageParameters = Map(
+        "sourcePath" -> sourcePath,
+        "destinationPath" -> destinationPath,
+        "cause" -> Option(cause.getMessage).getOrElse(cause.getClass.getName)),
+      cause = cause)
+  }
+
+  def copyFileNoUriError(): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "COPY_FILE_ERROR.NO_URI",
+      messageParameters = Map.empty)
+  }
+
+  def copyFileReadUnauthorizedError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "COPY_FILE_AUTHORIZATION_ERROR.READ_UNAUTHORIZED",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def copyFileWriteUnauthorizedError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "COPY_FILE_AUTHORIZATION_ERROR.WRITE_UNAUTHORIZED",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def fileCreatingExpressionNotAllowedError(functionName: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "FILE_CREATING_EXPRESSION_NOT_ALLOWED.NOT_DML",
+      messageParameters = Map("functionName" -> functionName),
+      origin = origin)
+  }
+
   def cannotParseDecimalError(): Throwable = {
     new SparkRuntimeException(
       errorClass = "CANNOT_PARSE_DECIMAL",

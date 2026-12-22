@@ -16,13 +16,13 @@
  */
 package org.apache.spark.sql.catalyst.expressions.fileref
 
-import java.io.{Closeable, EOFException, FileNotFoundException, IOException}
+import java.io.{Closeable, EOFException, FileNotFoundException, IOException, OutputStream}
 import java.nio.file.AccessDeniedException
 
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileStatus, FileSystem, Path}
+import org.apache.hadoop.fs.{EtagSource, FileStatus, FileSystem, Path, PathIsDirectoryException}
 import org.apache.hadoop.fs.Options.OpenFileOptions.{FS_OPTION_OPENFILE_SPLIT_END, FS_OPTION_OPENFILE_SPLIT_START}
 import org.apache.hadoop.security.AccessControlException
 import org.apache.hadoop.util.functional.FutureIO
@@ -47,6 +47,9 @@ object FileByteRequest {
   /** The bytes in `[offset, offset + length)`. Neither `offset` nor `length` is negative. */
   case class ByteRange(offset: Long, length: Long) extends FileByteRequest
 }
+
+/** What storage reports about a file: its length and, when it has one, an integrity token. */
+case class FileMetadata(size: Long, checksum: Option[String])
 
 /**
  * The storage layer that reads the bytes a FILE value refers to. It sees paths, not FILE values:
@@ -79,6 +82,21 @@ trait FileStorageInterface extends Closeable {
    */
   def getFileContent(path: String, maxBytes: Long, request: FileByteRequest): Array[Byte]
 
+  /**
+   * The metadata of the file at `path`. Throws the Hadoop FileSystem exceptions unmapped:
+   * FileNotFoundException, AccessDeniedException / AccessControlException, and an IOException
+   * for a directory; callers map them to their own error conditions.
+   */
+  def getFileMetadata(path: String): FileMetadata
+
+  /**
+   * Writes a file at `path` with `write` and returns its metadata. With `overwrite` false the
+   * write is put-if-absent: an existing file is kept and FileAlreadyExistsException is thrown.
+   * A failed `write` leaves no file behind where the file system supports it. Exceptions are
+   * thrown unmapped, as for getFileMetadata.
+   */
+  def writeFile(path: String, overwrite: Boolean)(write: OutputStream => Unit): FileMetadata
+
   override def close(): Unit = {}
 }
 
@@ -92,6 +110,26 @@ object FileStorageInterface {
    */
   def get(conf: SQLConf, hadoopConf: Configuration): FileStorageInterface =
     new HadoopFileStorage(hadoopConf)
+}
+
+/** The integrity tokens of files, as FILE values carry them in `checksum`. */
+object FileChecksums {
+
+  /**
+   * The ETag of `status` as an algorithm-tagged checksum, `ETAG:` followed by the quoted tag, or
+   * None when the file system reports no ETag. A tag that is already quoted, or weak, is kept.
+   */
+  def fromStatus(status: FileStatus): Option[String] = status match {
+    case source: EtagSource if source.getEtag != null && source.getEtag.nonEmpty =>
+      Some("ETAG:" + quote(source.getEtag))
+    case _ => None
+  }
+
+  private def quote(etag: String): String = {
+    val quoted = etag.length >= 2 && etag.startsWith("\"") && etag.endsWith("\"")
+    val weak = etag.startsWith("W/\"") && etag.endsWith("\"")
+    if (quoted || weak) etag else "\"" + etag + "\""
+  }
 }
 
 private[fileref] class FileIsDirectoryException(path: String)
@@ -158,6 +196,38 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
       case NonFatal(e) =>
         throw QueryExecutionErrors.loadFileContentFailedToReadError(path, e)
     }
+  }
+
+  override def getFileMetadata(path: String): FileMetadata = {
+    val hadoopPath = new Path(path)
+    val status = hadoopPath.getFileSystem(hadoopConf).getFileStatus(hadoopPath)
+    if (status.isDirectory) {
+      throw new PathIsDirectoryException(path)
+    }
+    FileMetadata(status.getLen, FileChecksums.fromStatus(status))
+  }
+
+  override def writeFile(path: String, overwrite: Boolean)(
+      write: OutputStream => Unit): FileMetadata = {
+    val hadoopPath = new Path(path)
+    val fs = hadoopPath.getFileSystem(hadoopConf)
+    val out = fs.create(hadoopPath, overwrite)
+    var closed = false
+    try {
+      write(out)
+      out.close()
+      closed = true
+    } catch {
+      case e: Throwable =>
+        // The file was created by this call, so the partial file is removed. Best effort: the
+        // failure that is rethrown is the one of the write.
+        if (!closed) {
+          try out.close() catch { case NonFatal(_) => }
+          try fs.delete(hadoopPath, false) catch { case NonFatal(_) => }
+        }
+        throw e
+    }
+    getFileMetadata(path)
   }
 
   // The status of `path`, or None only when the lookup finds no file. Other failures must not

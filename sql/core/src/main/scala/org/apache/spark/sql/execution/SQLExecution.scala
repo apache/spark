@@ -34,6 +34,7 @@ import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources.v2.V2CommandExec
 import org.apache.spark.sql.execution.exchange.{PipelinedShuffleResultExec, ShuffleExchangeExec, ShuffleExchangeLike}
+import org.apache.spark.sql.execution.fileref.FileWriteFunctionsOutsideDml
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLExecutionEnd, SparkListenerSQLExecutionStart}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.StaticSQLConf.SQL_EVENT_TRUNCATE_LENGTH
@@ -403,6 +404,8 @@ object SQLExecution extends Logging {
                     }
                     sc.listenerBus.post(startEvent.copy(
                       physicalPlanDescription = planDesc, sparkPlanInfo = planInfo))
+                    // Only here is it known whether a statement stores the result of the query.
+                    FileWriteFunctionsOutsideDml.check(queryExecution)
                     f()
                   }
                   plan match {

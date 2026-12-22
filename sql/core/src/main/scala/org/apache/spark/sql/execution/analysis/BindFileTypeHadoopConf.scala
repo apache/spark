@@ -17,17 +17,18 @@
 package org.apache.spark.sql.execution.analysis
 
 import org.apache.spark.broadcast.Broadcast
-import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
+import org.apache.spark.sql.catalyst.expressions.fileref.FileStorageExpression
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.TreePattern.LOAD_FILE_CONTENT
+import org.apache.spark.sql.catalyst.trees.TreePattern.{COPY_FILE, CREATE_FILE, LOAD_FILE_CONTENT}
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.util.SerializableConfiguration
 
 /**
- * Gives the [[LoadFileContent]] expressions of a plan the Hadoop configuration of the session, in
- * a broadcast, so that a task reads a file with the file system settings and credentials of the
- * session, including the ones that are not Spark configuration. A scan of a file source also
+ * Gives the [[FileStorageExpression]]s of a plan, which are the reads of FILE values and the
+ * functions that write a file, the Hadoop configuration of the session, in a broadcast, so that a
+ * task reads or writes a file with the file system settings and credentials of the session,
+ * including the ones that are not Spark configuration. A scan of a file source also
  * applies the options of its read or table, such as an `fs.s3a.endpoint` given with
  * `DataFrameReader.option`, to the Hadoop configuration it reads with; the read of a FILE value
  * does not, also when the value comes from that scan. One broadcast serves the expressions of one
@@ -43,15 +44,16 @@ import org.apache.spark.util.SerializableConfiguration
 case class BindFileTypeHadoopConf(session: SparkSession) extends Rule[LogicalPlan] {
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    if (!plan.containsPattern(LOAD_FILE_CONTENT)) {
+    if (!plan.containsAnyPattern(LOAD_FILE_CONTENT, CREATE_FILE, COPY_FILE)) {
       plan
     } else {
       lazy val hadoopConf: Broadcast[SerializableConfiguration] =
         session.sparkContext.broadcast(
           new SerializableConfiguration(session.sessionState.newHadoopConf()))
-      plan.resolveExpressionsWithPruning(_.containsPattern(LOAD_FILE_CONTENT)) {
-        case load: LoadFileContent if load.hadoopConf.isEmpty =>
-          load.copy(hadoopConf = Some(hadoopConf))
+      plan.resolveExpressionsWithPruning(
+          _.containsAnyPattern(LOAD_FILE_CONTENT, CREATE_FILE, COPY_FILE)) {
+        case storage: FileStorageExpression if storage.hadoopConf.isEmpty =>
+          storage.withHadoopConf(hadoopConf)
       }
     }
   }
