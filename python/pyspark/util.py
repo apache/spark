@@ -70,6 +70,7 @@ if typing.TYPE_CHECKING:
         SQLArrowElementwiseUDFType,
         SQLArrowTableUDFType,
         SQLArrowUDTFType,
+        SQLBatchedElementwiseUDFType,
         SQLBatchedUDFType,
         SQLScalarArrowElementwiseUDFType,
         SQLScalarArrowIterElementwiseUDFType,
@@ -692,6 +693,7 @@ class PythonEvalType:
     SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF: "SQLScalarPandasIterElementwiseUDFType" = 104
     SQL_SCALAR_ARROW_ELEMENTWISE_UDF: "SQLScalarArrowElementwiseUDFType" = 105
     SQL_SCALAR_ARROW_ITER_ELEMENTWISE_UDF: "SQLScalarArrowIterElementwiseUDFType" = 106
+    SQL_BATCHED_ELEMENTWISE_UDF: "SQLBatchedElementwiseUDFType" = 107
 
     SQL_SCALAR_PANDAS_UDF: "PandasScalarUDFType" = 200
     SQL_GROUPED_MAP_PANDAS_UDF: "PandasGroupedMapUDFType" = 201

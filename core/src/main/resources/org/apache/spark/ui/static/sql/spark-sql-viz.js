@@ -331,24 +331,18 @@ function getNodeDetails() {
 
 /*
  * Format a metric value for display in the detail panel.
- * Detects "total (min, med, max ...)\nVALUE (v1, v2, v3 (...))" patterns
- * and renders them as a structured sub-table.
+ * Renders "total (min, med, max ...)\nTOTAL (MIN, MED, MAX (...))" (size, timing, nsTiming) and
+ * "(min, med, max ...):\n(MIN, MED, MAX (...))" (average) as a structured sub-table, and returns
+ * a single-line value, such as a sum, as is. The header line, not the metric type, tells the two
+ * apart, since a V2 custom metric, such as a Python data source metric, has its own type.
  */
-/*
- * Format a metric value for display in the detail panel.
- * Uses metricType to determine layout instead of regex parsing.
- * Types: "size", "timing", "nsTiming" have total + (min, med, max).
- *        "average" has (min, med, max) only.
- *        "sum" is a plain value.
- */
-function formatMetricValue(val, metricType, showStageTask) {
+function formatMetricValue(val, showStageTask) {
   var lines = val.split("\n");
   if (lines.length < 2) return val;
 
   // Multi-line: header line + data line
   var dataLine = lines[1].trim();
-  var hasTotal = (metricType === "size" || metricType === "timing"
-    || metricType === "nsTiming");
+  var hasTotal = lines[0].indexOf("total ") === 0;
 
   // Parse data: "TOTAL (MIN, MED, MAX (stage X: task Y))" or "(MIN, MED, MAX (...))"
   var total = null, min, med, maxVal, stageId = "", taskId = "";
@@ -361,13 +355,14 @@ function formatMetricValue(val, metricType, showStageTask) {
   }
   // Now dataLine is "(MIN, MED, MAX ...)" — strip outer parens
   var inner = dataLine.replace(/^\(/, "").replace(/\)$/, "");
-  // Split by comma, but respect parenthesized stage/task
+  // Split by ", " outside the parenthesized stage/task. A thousands separator in an average
+  // metric's value has no space after it.
   var parts = [];
   var depth = 0, start = 0;
   for (var i = 0; i < inner.length; i++) {
     if (inner[i] === "(") depth++;
     else if (inner[i] === ")") depth--;
-    else if (inner[i] === "," && depth === 0) {
+    else if (inner[i] === "," && inner[i + 1] === " " && depth === 0) {
       parts.push(inner.substring(start, i).trim());
       start = i + 1;
     }
@@ -530,7 +525,7 @@ function buildMetricsTable(metrics, showStageTask, enableSort) {
     var name = htmlEscape(m.name);
     var val = htmlEscape(m.value);
     html += "<tr><td>" + name + "</td><td>" +
-      formatMetricValue(val, m.type, showStageTask) + "</td></tr>";
+      formatMetricValue(val, showStageTask) + "</td></tr>";
   });
   html += "</tbody></table>";
   return html;

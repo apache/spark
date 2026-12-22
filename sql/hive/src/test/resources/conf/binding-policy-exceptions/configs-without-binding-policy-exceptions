@@ -562,7 +562,6 @@ spark.sql.execution.arrow.pyspark.enabled
 spark.sql.execution.arrow.pyspark.fallback.enabled
 spark.sql.execution.arrow.pyspark.selfDestruct.enabled
 spark.sql.execution.arrow.pyspark.validateSchema.enabled
-spark.sql.execution.arrow.sparkr.enabled
 spark.sql.execution.arrow.transformWithStateInPySpark.maxStateRecordsPerBatch
 spark.sql.execution.arrow.useLargeVarTypes
 spark.sql.execution.broadcastHashJoin.outputPartitioningExpandLimit
@@ -1066,7 +1065,6 @@ spark.sql.streaming.stateStore.stateSchemaCheck
 spark.sql.streaming.stateStore.unloadOnCommit
 spark.sql.streaming.stateStore.valueStateSchemaEvolutionThreshold
 spark.sql.streaming.statefulOperator.allowMultiple
-spark.sql.streaming.statefulOperator.checkCorrectness.enabled
 spark.sql.streaming.statefulOperator.useStrictDistribution
 spark.sql.streaming.stopActiveRunOnRestart
 spark.sql.streaming.stopTimeout

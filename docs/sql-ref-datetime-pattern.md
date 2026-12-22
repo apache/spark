@@ -1,7 +1,6 @@
 ---
 layout: global
-title: Datetime patterns
-displayTitle: Datetime Patterns for Formatting and Parsing
+title: Datetime Patterns for Formatting and Parsing
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
