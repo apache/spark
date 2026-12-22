@@ -1439,10 +1439,13 @@ object KeyedPartitioning {
    * connector's transform, computes from the value as stored. The two differ for a string of a
    * non-binary collation, whose equal values 'A' and 'a' under `UTF8_LCASE` have different bytes
    * (`UnsafeRowUtils.isBinaryStable`), and for a `FLOAT` or `DOUBLE`, whose equal values `0.0` and
-   * `-0.0`, or two NaNs, have different bits (`NormalizeFloatingNumbers.needNormalize`), also as
-   * the stored form of a user-defined type, which a sort-merge join compares as that form. An
-   * aggregate normalizes a floating point key, but under the column's own exprId, so its
-   * clustering still names the column. A `bucket` over the bytes, or a transform of the bits,
+   * `-0.0`, or two NaNs, have different bits (`NormalizeFloatingNumbers.needNormalize`). They
+   * differ too for a user-defined type stored as such a value, which a sort-merge join compares,
+   * and a grouped map and a cogroup group, as that value. An aggregate and a window cut groups by
+   * its bytes, so they did not need the refusal, but a layout does not say which operator it
+   * serves; once both zeros share a partition they give the rows they give with V2 bucketing
+   * disabled. An aggregate normalizes a floating point key, but under the column's own exprId, so
+   * its clustering still names the column. A `bucket` over the bytes, or a transform of the bits,
    * then splits equal values, so such a reference covers no cluster key, whoever built the
    * expression: a scan, or a broadcast hash join that reports the streamed side's layout over the
    * build side's key, e.g. over `c.s COLLATE UTF8_BINARY` (SPARK-62150). It holds for every
@@ -1526,8 +1529,14 @@ object KeyedPartitioning {
    * an array or a map, and inside another user-defined type's `sqlType`.
    */
   private def withoutUserDefinedTypes(dataType: DataType): DataType =
-    dataType.transformRecursively {
-      case udt: UserDefinedType[_] => withoutUserDefinedTypes(udt.sqlType)
+    if (dataType.existsRecursively(_.isInstanceOf[UserDefinedType[_]])) {
+      dataType.transformRecursively {
+        case udt: UserDefinedType[_] => withoutUserDefinedTypes(udt.sqlType)
+      }
+    } else {
+      // Most types hold no user-defined type, and `transformRecursively` would copy each struct,
+      // array or map in them.
+      dataType
     }
 
   /** A column, or a field of one, as `supportsExpressions` admits a partition key's argument. */

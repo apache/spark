@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.catalyst.util.ArrayData
 import org.apache.spark.sql.connector.catalog.functions.ScalarFunction
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, DataType, DecimalType, DoubleType, ExampleBaseTypeUDT, ExampleDoubleUDT, FloatType, IntegerType, LongType, MapType, StringType, StructField, StructType, TestUDT}
+import org.apache.spark.sql.types.{ArrayType, DataType, DecimalType, DoubleType, ExampleBaseTypeUDT, ExampleDoubleUDT, ExampleStoredAsUDT, FloatType, IntegerType, LongType, MapType, StringType, StructField, StructType, TestUDT}
 import org.apache.spark.unsafe.types.UTF8String
 
 class DistributionSuite extends SparkFunSuite with SQLHelper {
@@ -745,6 +745,9 @@ class DistributionSuite extends SparkFunSuite with SQLHelper {
       new TestUDT.MyDenseVectorUDT -> false,
       StructType(Seq(StructField("u", doubleUDT))) -> false,
       ArrayType(doubleUDT) -> false,
+      // Inside another user-defined type's `sqlType`, and stored as a collated string.
+      new ExampleStoredAsUDT(StructType(Seq(StructField("d", doubleUDT)))) -> false,
+      new ExampleStoredAsUDT(StringType("UTF8_LCASE")) -> false,
       new ExampleBaseTypeUDT -> true
     ).foreach { case (dataType, covers) =>
       val col = AttributeReference("u", dataType)()
@@ -759,6 +762,12 @@ class DistributionSuite extends SparkFunSuite with SQLHelper {
     val wu = AttributeReference("wu", StructType(Seq(StructField("u", doubleUDT))))()
     val udtField = GetStructField(wu, 0)
     checkSatisfied(transformedBy(udtField), ClusteredDistribution(Seq(udtField)), false)
+    // An index computed from such a type is not stable either: the strings of 0.0 and -0.0 stored
+    // as it differ in length, so they pick different elements.
+    val udtIndexed = AttributeReference("ints", ArrayType(IntegerType))()
+    val ud = AttributeReference("ud", doubleUDT)()
+    checkSatisfied(KeyedPartitioning(Seq(GetArrayItem(udtIndexed, Length(Cast(ud, StringType)))),
+      Seq(InternalRow(1), InternalRow(2))), ClusteredDistribution(Seq(udtIndexed, ud)), false)
 
     // `spark.sql.legacy.v2.bucketing.transformClustersUnstableColumns.enabled` restores the rule
     // from before: a reference that is a cluster key covers it, whatever its type.

@@ -176,3 +176,12 @@ class ExampleDoubleUDT extends UserDefinedType[ExampleDouble] {
 
   override def userClass: Class[ExampleDouble] = classOf[ExampleDouble]
 }
+
+// A user-defined type stored as any given `sqlType`, for rules that read a type's stored form.
+class ExampleStoredAsUDT(override val sqlType: DataType) extends UserDefinedType[AnyRef] {
+  override def serialize(obj: AnyRef): Any = obj
+
+  override def deserialize(datum: Any): AnyRef = datum.asInstanceOf[AnyRef]
+
+  override def userClass: Class[AnyRef] = classOf[AnyRef]
+}

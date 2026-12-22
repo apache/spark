@@ -23,7 +23,7 @@ import org.apache.logging.log4j.Level
 
 import org.apache.spark.{SparkConf, SparkException}
 import org.apache.spark.rdd.SortedMergeCoalescedRDD
-import org.apache.spark.sql.{AnalysisException, DataFrame, ExplainSuiteHelper, QueryTest, Row}
+import org.apache.spark.sql.{AnalysisException, DataFrame, Encoders, ExplainSuiteHelper, KeyValueGroupedDataset, QueryTest, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, BloomFilterMightContain, Cast, Descending, DynamicPruningExpression, ExprId, Literal, TransformExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Complete
@@ -3772,6 +3772,90 @@ class KeyGroupedPartitioningSuite
           }
           assert(expected == Seq(Row(1L)), s"aqe=$aqe")
           checkAnswer(sql(query), expected)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62150: a one-side shuffle does not lay a side out on a transform of a " +
+      "user-defined type stored as a DOUBLE") {
+    // `pl` has no layout, so with the one-side shuffle it would be laid out on `pr`'s
+    // `sign_bit(v)`, which keeps its -0.0 row apart from `pl`'s 0.0, while the sort-merge join
+    // matches them.
+    withFunction(SignBitFunction) {
+      val cols = Array(Column.create("s", StringType("UTF8_LCASE")),
+        Column.create("v", new ExampleDoubleUDT))
+      createTable("pl", cols, Array.empty)
+      createTable("pr", cols, Array(Expressions.apply("sign_bit", Expressions.column("v"))))
+      appendWithDoubleUDT("pl", "a" -> 0.0)
+      appendWithDoubleUDT("pr", "a" -> -0.0, "x" -> 1.0)
+      val query = "SELECT /*+ MERGE(pl, pr) */ count(*) FROM testcat.ns.pl pl " +
+        "JOIN testcat.ns.pr pr ON pl.v = pr.v"
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+            SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+          checkAnswer(sql(query), Row(1L))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62150: a grouped map over a transform of a user-defined type stored as a " +
+      "DOUBLE shuffles") {
+    // A grouped map compares its key as its stored DOUBLE, so 0.0 and -0.0 form one group, while
+    // `sign_bit(v)` keys them apart.
+    import testImplicits._
+    withFunction(SignBitFunction) {
+      val cols = Array(Column.create("s", StringType("UTF8_LCASE")),
+        Column.create("v", new ExampleDoubleUDT))
+      createTable("gm", cols, Array(Expressions.apply("sign_bit", Expressions.column("v"))))
+      appendWithDoubleUDT("gm", "a" -> 0.0, "b" -> -0.0)
+      val schema = StructType(Seq(StructField("s", StringType("UTF8_LCASE")),
+        StructField("v", new ExampleDoubleUDT)))
+      val keySchema = StructType(Seq(StructField("v", new ExampleDoubleUDT)))
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+          val df = spark.table("testcat.ns.gm").groupBy($"v")
+            .as[Row, Row](Encoders.row(keySchema), Encoders.row(schema))
+            .mapGroups((_, rows) => rows.size)(Encoders.scalaInt).toDF("n")
+          checkAnswer(df, Seq(Row(2)))
+          assert(shuffleCount(df) == 1, s"aqe=$aqe")
+        }
+      }
+    }
+  }
+
+  test("SPARK-62150: a cogroup over a transform of a user-defined type stored as a DOUBLE " +
+      "shuffles") {
+    // With the one-side shuffle, two `sign_bit(v)` sides paired as they stood and kept 0.0 apart
+    // from -0.0, while a cogroup groups each side by its stored DOUBLE. A group's key is its
+    // first row's, and the test catalog returns each side's `sign_bit` 0 split, which holds its
+    // 0.0 rows, first, so both keys are 0.0. Where one side's key is -0.0 and the other's 0.0,
+    // `CoGroupedIterator` fails, as it does with V2 bucketing disabled (see the migration guide).
+    withFunction(SignBitFunction) {
+      val cols = Array(Column.create("s", StringType("UTF8_LCASE")),
+        Column.create("v", new ExampleDoubleUDT))
+      Seq("c1", "c2").foreach { t =>
+        createTable(t, cols, Array(Expressions.apply("sign_bit", Expressions.column("v"))))
+      }
+      appendWithDoubleUDT("c1", "a" -> 0.0, "b" -> -0.0, "c" -> 0.0)
+      appendWithDoubleUDT("c2", "d" -> -0.0, "e" -> 0.0)
+      val schema = StructType(Seq(StructField("s", StringType("UTF8_LCASE")),
+        StructField("v", new ExampleDoubleUDT)))
+      val keySchema = StructType(Seq(StructField("v", new ExampleDoubleUDT)))
+      def grouped(t: String): KeyValueGroupedDataset[Row, Row] =
+        spark.table(s"testcat.ns.$t").groupBy(col("v"))
+          .as[Row, Row](Encoders.row(keySchema), Encoders.row(schema))
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+            SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+          val df = grouped("c1").cogroup(grouped("c2")) { (_, l, r) =>
+            Iterator((l.size, r.size))
+          }(Encoders.tuple(Encoders.scalaInt, Encoders.scalaInt)).toDF("l", "r")
+          checkAnswer(df, Seq(Row(3, 2)))
+          assert(shuffleCount(df) == 2, s"aqe=$aqe")
         }
       }
     }
