@@ -2548,17 +2548,21 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     // for every row that reaches that conjunct (without whole-stage codegen, the `Project`
     // computes all its columns on every row it gets), while a filter in-lined below it computes
     // the column only where that conjunct evaluates it. So the `isnotnull` is added only where
-    // keeping the filter above the `Project` gives up nothing that in-lining it gains: that
-    // conjunct evaluates the column on every row it is evaluated on (see `evaluatesOnEveryRow`);
+    // keeping the filter above the `Project` gives up nothing that in-lining it gains, and only
+    // where the filter reads the column once, as one that reads it more often is kept above the
+    // `Project` anyway (and a later rule could simplify a conjunct that reads it more than once
+    // once the column is known not to be NULL, e.g. `u = u` to `true`, so that the filter would
+    // read it once and be in-lined after all): that conjunct evaluates the column on every row it
+    // is evaluated on (see `evaluatesOnEveryRow`);
     // the column is the only expensive one of the `Project`, and its other columns cannot fail and
     // are not nested, so that the `Project` cannot fail on, or spend much on, the rows the filter
     // removes, and nested schema pruning still applies; the column does not read only partition
     // or file metadata columns, over which the in-lined filter can prune partitions or files; and
-    // every conjunct that does not read the column goes below the `Project` with
-    // `PushPredicateThroughNonJoin` (a non-deterministic `Project` is not in-lined either), which
-    // pushes the ones before the first conjunct on an expensive column (it runs before this rule,
-    // so those are already below unless it is excluded) and the ones after it that are not
-    // `throwable` (ANSI arithmetic errors do not count), so that the in-lined filter would not
+    // every other conjunct goes below the `Project` with `PushPredicateThroughNonJoin` (a
+    // non-deterministic `Project` is not in-lined either), which pushes the ones before the
+    // conjunct on an expensive column (it runs before this rule, so those are already below unless
+    // it is excluded) and the ones after it that are not `throwable` (ANSI arithmetic errors do not
+    // count), so that the in-lined filter would not
     // take them into a scan where they prune partitions or are pushed to the source. No conjunct
     // may hold a subquery, which can stop that rule from pushing any of them. Nor is any added with
     // `spark.sql.legacy.inferFailableFiltersFromConstraints`, with which a filter that this rule
@@ -2596,12 +2600,14 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
         case _ => None
       }
       lazy val noSubquery = !conjuncts.exists(SubqueryExpression.hasSubquery)
+      def readsOnce(a: Attribute): Boolean =
+        condition.collect { case r: Attribute if r.semanticEquals(a) => r }.length == 1
       val inOrder = overFailable.filter {
         case IsNotNull(e) => e.references.forall { a =>
           val reader = conjuncts.indexWhere(_.references.contains(a))
-          heldColumn.exists(_.semanticEquals(a)) && reader >= 0 &&
+          heldColumn.exists(_.semanticEquals(a)) && reader >= 0 && readsOnce(a) &&
             evaluatesOnEveryRow(conjuncts(reader), a) && noSubquery &&
-            conjuncts.drop(reader).forall(c => c.references.contains(a) || !c.throwable)
+            conjuncts.drop(reader + 1).forall(!_.throwable)
         }
         case _ => false
       }
@@ -2759,7 +2765,7 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
    * `when(x > 5, x) + u > 0` does not on a row where `x` is at most 5, nor `u / k > 0` on a row
    * where `k` is NULL, or 0 without ANSI mode.
    */
-  private def evaluatesOnEveryRow(e: Expression, a: Attribute): Boolean = e match {
+  private[optimizer] def evaluatesOnEveryRow(e: Expression, a: Attribute): Boolean = e match {
     case r: Attribute => r.semanticEquals(a)
     case u @ (_: Cast | _: UnaryMinus | _: Abs | _: Not | _: IsNull | _: IsNotNull |
         _: GetStructField | _: Upper | _: Lower | _: Length) =>

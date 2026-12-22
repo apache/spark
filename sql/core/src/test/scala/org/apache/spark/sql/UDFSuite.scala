@@ -1374,6 +1374,10 @@ class UDFSuite extends SharedSparkSession {
         val path = dir.getCanonicalPath
         spark.range(0, 10, 1, 1).write.parquet(path)
         def scan: DataFrame = spark.read.parquet(path)
+        val kPath = path + "_k"
+        spark.range(0, 10, 1, 1).select($"id", when($"id" =!= 3, $"id" + 1).as("k"))
+          .write.parquet(kPath)
+        def withK: DataFrame = spark.read.parquet(kPath)
         for (v1 <- Seq("parquet", ""); codegen <- Seq("true", "false")) {
           withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> v1,
               SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
@@ -1406,10 +1410,9 @@ class UDFSuite extends SharedSparkSession {
               }
               check(scan.select($"id", g($"id").as("u")).where(when($"id" > 5, $"id") + $"u" > 0),
                 4, 8)
-              // Nor does the division on the row where `k` is NULL, as it evaluates `k` first:
-              // 9 calls in the filter and 7 in the projection.
-              check(scan.select($"id", when($"id" =!= 3, $"id" + 1).as("k"), g($"id").as("u"))
-                .where($"u" / $"k" > 0), 7, 16)
+              // Nor does the division on the row where `k`, read from the file, is NULL, as it
+              // evaluates `k` first: 9 calls in the filter and 7 in the projection.
+              check(withK.select($"id", $"k", g($"id").as("u")).where($"u" / $"k" > 0), 7, 16)
               // A string function of the result evaluates it too.
               val h = udf { (i: Long) =>
                 calls.add(1)
@@ -1438,7 +1441,9 @@ class UDFSuite extends SharedSparkSession {
         val path = dir.getCanonicalPath
         spark.range(0, 10, 1, 1).write.parquet(path)
         def scan: DataFrame = spark.read.parquet(path)
-        // `q` fails on id 3. A check over it would be pushed below the projection alone.
+        // `q` fails on id 3. A check over it would be pushed below the projection alone. No check
+        // is inferred over `u` or `v` either, as the projection computes two UDF columns and one
+        // that can fail.
         def projected: DataFrame = scan.select($"id", f($"id").as("u"), f($"id").as("v"),
           (lit(10L) / ($"id" - 3)).as("q"))
         withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
