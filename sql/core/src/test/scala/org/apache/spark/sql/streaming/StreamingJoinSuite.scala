@@ -37,10 +37,11 @@ import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression
 import org.apache.spark.sql.catalyst.plans.{LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
+import org.apache.spark.sql.catalyst.util.stringToFile
 import org.apache.spark.sql.execution.datasources.v2.state.StateSourceOptions
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.streaming.checkpointing.{CheckpointFileManager, OffsetMap, OffsetSeq, OffsetSeqLog}
-import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperatorStateInfo
+import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorStateInfo, StateStoreSaveExec}
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.{StreamingSymmetricHashJoinExec, StreamingSymmetricHashJoinHelper}
 import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StreamExecution}
 import org.apache.spark.sql.execution.streaming.state._
@@ -3954,6 +3955,126 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
           AddData(rightInput, (2, 6)),
           CheckNewAnswer((2, 6L)),
           assertNumJoins(2))
+      }
+    }
+  }
+
+  /** A left semi join of a streaming aggregation of `left` with `right`, streaming or batch. */
+  private def leftSemiJoinOverAggregate(left: DataFrame, right: DataFrame): DataFrame = {
+    val aggregated = left.toDF("lk", "t")
+      .select($"lk", timestamp_seconds($"t").as("lt"))
+      .withWatermark("lt", "0 seconds")
+      .groupBy("lk", "lt").count()
+    val rightWithTime = right.toDF("rk", "s")
+      .select($"rk", timestamp_seconds($"s").as("rt"))
+      .withWatermark("rt", "0 seconds")
+    aggregated.join(rightWithTime, expr("lk = rk AND lt = rt"), "left_semi")
+      .select($"lk", $"lt".cast("long"), $"count")
+  }
+
+  private def assertJoinAboveAggregate(above: Boolean): AssertOnQuery = AssertOnQuery { q =>
+    val plan = q.lastExecution.executedPlan
+    val joins = plan.collect { case j: StreamingSymmetricHashJoinExec => j }
+    assert(joins.size == 1, plan)
+    assert(joins.head.exists(_.isInstanceOf[StateStoreSaveExec]) == above, plan)
+    true
+  }
+
+  test("SPARK-63142: left semi join over an aggregation in a micro-batch without right data") {
+    val leftRows = Seq((1, 5), (2, 10), (3, 15), (4, 20), (5, 100), (6, 200))
+    val rightRows = Seq((1, 5), (2, 10), (4, 20), (5, 100), (6, 200))
+    val leftInput = MemoryStream[(Int, Int)]
+    val rightInput = MemoryStream[(Int, Int)]
+    val joined = leftSemiJoinOverAggregate(leftInput.toDF(), rightInput.toDF())
+    val batchAnswer = leftSemiJoinOverAggregate(leftRows.toDF(), rightRows.toDF()).collect()
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      testStream(joined)(
+        MultiAddData(leftInput, leftRows(0))(rightInput, rightRows(0)),
+        CheckNewAnswer(),
+        assertJoinAboveAggregate(above = true),
+        // The right input has no data, so its plan is an empty relation, which can be broadcast.
+        AddData(leftInput, leftRows(1)),
+        CheckNewAnswer((1, 5L, 1L)),
+        assertJoinAboveAggregate(above = true),
+        MultiAddData(leftInput, leftRows(2))(rightInput, rightRows(1)),
+        CheckNewAnswer(),
+        MultiAddData(leftInput, leftRows(3))(rightInput, rightRows(2)),
+        CheckNewAnswer((2, 10L, 1L)),
+        MultiAddData(leftInput, leftRows(4))(rightInput, rightRows(3)),
+        CheckNewAnswer((4, 20L, 1L)),
+        MultiAddData(leftInput, leftRows(5))(rightInput, rightRows(4)),
+        CheckNewAnswer((5, 100L, 1L)),
+        assertJoinAboveAggregate(above = true),
+        // The watermark has not passed the last group yet, so it is still in the state.
+        CheckAnswer(batchAnswer.filter(_.getInt(0) != 6).toSeq: _*))
+    }
+  }
+
+  test("SPARK-63142: a checkpoint without the conf keeps the join below the aggregation") {
+    val key = SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE.key
+    withTempDir { checkpointDir =>
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      val joined = leftSemiJoinOverAggregate(leftInput.toDF(), rightInput.toDF())
+      // A small default size lets the right input be broadcast in every micro-batch, with data
+      // or not, so earlier versions push the join below the aggregation in every micro-batch.
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+          SQLConf.DEFAULT_SIZE_IN_BYTES.key -> "1") {
+        // Write the checkpoint as earlier versions do.
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
+            additionalConfs = Map(key -> "true")),
+          MultiAddData(leftInput, (1, 5))(rightInput, (1, 5)),
+          CheckNewAnswer(),
+          assertJoinAboveAggregate(above = false),
+          StopStream)
+
+        // Remove the conf from the offset log, as in a checkpoint written before it existed.
+        removeConfFromOffsetLog(checkpointDir, key, "true")
+
+        // The legacy value applies, so the join stays below the aggregation, which counts the
+        // row of the first micro-batch from its state.
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+          MultiAddData(leftInput, (1, 5), (2, 10))(rightInput, (2, 10)),
+          CheckNewAnswer((1, 5L, 2L)),
+          assertJoinAboveAggregate(above = false))
+      }
+    }
+  }
+
+  test("SPARK-63142: left semi join over an aggregation with right micro-batches of any size") {
+    withTempDir { rightDir =>
+      val leftRows = Seq((1, 10), (2, 20), (3, 30))
+      // One file per micro-batch: small, large, then small again.
+      val rightFiles = Seq(Seq((1, 10)), (2 to 301).map(i => (i, i * 10)), Seq((302, 3020)))
+      def writeRightFile(i: Int): Unit = stringToFile(new File(rightDir, s"$i.json"),
+        rightFiles(i).map { case (k, t) => s"""{"rk":$k,"rs":$t}""" }.mkString("\n"))
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = spark.readStream.schema("rk INT, rs INT").json(rightDir.getCanonicalPath)
+      val joined = leftSemiJoinOverAggregate(leftInput.toDF(), rightInput)
+      val batchAnswer =
+        leftSemiJoinOverAggregate(leftRows.toDF(), rightFiles.flatten.toDF()).collect()
+      // The file and the left row of a micro-batch are added together, so that they land in it.
+      def microBatch(i: Int): StreamAction = StreamProgressLockedActions(Seq(
+        Execute { _ => writeRightFile(i) },
+        AddData(leftInput, leftRows(i))))
+      // The file source reports the size of its files, so a small micro-batch of the right input
+      // can be broadcast, and a large one cannot.
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "1000") {
+        testStream(joined)(
+          microBatch(0),
+          CheckNewAnswer(),
+          assertJoinAboveAggregate(above = true),
+          microBatch(1),
+          CheckNewAnswer((1, 10L, 1L)),
+          assertJoinAboveAggregate(above = true),
+          microBatch(2),
+          CheckNewAnswer((2, 20L, 1L)),
+          assertJoinAboveAggregate(above = true),
+          // The watermark has not passed the last group yet, so it is still in the state.
+          CheckAnswer(batchAnswer.filter(_.getInt(0) != 3).toSeq: _*))
       }
     }
   }
