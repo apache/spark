@@ -319,9 +319,9 @@ object ScalaReflection extends ScalaReflection {
       case t if isSubtype(t, localTypeOf[String]) => StringEncoder
       // Unlike JavaTypeInference, this does not check spark.sql.uuidType.enabled: a Java bean
       // field of type UUID keeps its bean inference while the conf is off, whereas UuidTypeOps
-      // rejects a Scala UUID encoder when its serializer or deserializer is created. A UDT
-      // registered for java.util.UUID through UDTRegistration is matched first, so it keeps its
-      // encoding in both conf states.
+      // rejects a Scala UUID encoder when its serializer or deserializer is created. This case
+      // steps aside when a UDT is registered for java.util.UUID through UDTRegistration, so the
+      // UDT case below keeps its encoding in both conf states.
       // TODO(SPARK-62609): The Spark Connect Scala client shares this inference but its Arrow
       // serializer and deserializer have no UUID case yet, and there is no public
       // spark.implicits UUID encoder. Add both before UUID graduates from preview.
