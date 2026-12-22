@@ -416,6 +416,65 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       Literal("www.apache.org"), Literal("."), Literal.create(null, IntegerType)), null)
   }
 
+  test("split_part keeps invalid UTF-8 bytes in the part it returns") {
+    def fromHex(hex: String): UTF8String =
+      UTF8String.fromBytes(hex.grouped(2).map(Integer.parseInt(_, 16).toByte).toArray)
+    val s = $"s".string.at(0)
+    val row = create_row(fromHex("4A6F73E92050E8"))
+    checkEvaluation(SplitPart(s, Literal(" "), Literal(1)), fromHex("4A6F73E9"), row)
+    checkEvaluation(SplitPart(s, Literal(" "), Literal(2)), fromHex("50E8"), row)
+    // The delimiter is a literal string, not a regex.
+    checkEvaluation(
+      SplitPart(s, Literal("."), Literal(2)), fromHex("E8"), create_row(fromHex("E92EE8")))
+  }
+
+  test("translate keeps invalid UTF-8 bytes in the text it copies") {
+    def fromHex(hex: String): UTF8String =
+      UTF8String.fromBytes(hex.grouped(2).map(Integer.parseInt(_, 16).toByte).toArray)
+    val s = $"s".string.at(0)
+    val replacementChar = 0xFFFD.toChar.toString
+    // Valid input, including an encoded U+FFFD, keeps its result.
+    checkEvaluation(StringTranslate(s, Literal("-"), Literal(" ")), fromHex("EFBFBD2061"),
+      create_row(fromHex("EFBFBD2D61")))
+    // Two values that differ only in their ill-formed bytes keep different results.
+    checkEvaluation(StringTranslate(s, Literal("-"), Literal(" ")), fromHex("4A6F73E92050E9"),
+      create_row(fromHex("4A6F73E92D50E9")))
+    checkEvaluation(StringTranslate(s, Literal("-"), Literal(" ")), fromHex("4A6F73E82050E8"),
+      create_row(fromHex("4A6F73E82D50E8")))
+    // '-' is mapped to 'b' and 'a' is deleted, between ill-formed bytes.
+    checkEvaluation(StringTranslate(s, Literal("-a"), Literal("b")), fromHex("E962E8"),
+      create_row(fromHex("E92D61E8")))
+    // A mapped U+FFFD is translated, whether it is encoded or decoded from ill-formed bytes.
+    checkEvaluation(StringTranslate(s, Literal(replacementChar), Literal("?")), "?A?",
+      create_row(fromHex("E941EFBFBD")))
+    // A mapped supplementary character (U+1F600, F09F9880) between ill-formed bytes is written
+    // once as its translation, without its original bytes, or is deleted.
+    val grinning = new String(Character.toChars(0x1F600))
+    checkEvaluation(StringTranslate(s, Literal(grinning), Literal("X")), fromHex("E958E8"),
+      create_row(fromHex("E9F09F9880E8")))
+    checkEvaluation(StringTranslate(s, Literal(grinning), Literal("")), fromHex("E9E8"),
+      create_row(fromHex("E9F09F9880E8")))
+  }
+
+  test("mask keeps invalid UTF-8 bytes in the text it copies") {
+    def fromHex(hex: String): UTF8String =
+      UTF8String.fromBytes(hex.grouped(2).map(Integer.parseInt(_, 16).toByte).toArray)
+    val s = $"s".string.at(0)
+    // Valid input, including an encoded U+FFFD, keeps its result.
+    checkEvaluation(new Mask(s), fromHex("EFBFBD58786E"), create_row(fromHex("EFBFBD416131")))
+    // The ill-formed bytes, which mask leaves unmasked by default, keep their bytes.
+    checkEvaluation(new Mask(s), fromHex("E9"), create_row(fromHex("E9")))
+    checkEvaluation(new Mask(s), fromHex("587878E9"), create_row(fromHex("4A6F73E9")))
+    // A masked U+FFFD is written as its replacement, whether it is encoded or decoded from
+    // ill-formed bytes.
+    checkEvaluation(
+      new Mask(s, Literal('X'), Literal('x'), Literal('n'), Literal('*')), "*X*",
+      create_row(fromHex("E941EFBFBD")))
+    // A masked supplementary upper-case letter (U+1D400, F09D9080) between ill-formed bytes is
+    // written once as 'X', without its original bytes.
+    checkEvaluation(new Mask(s), fromHex("E958E8"), create_row(fromHex("E9F09D9080E8")))
+  }
+
   test("SPARK-40213: ascii for Latin-1 Supplement characters") {
     // scalastyle:off
     checkEvaluation(Ascii(Literal("¥")), 165, create_row("¥"))
