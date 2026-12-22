@@ -22,8 +22,11 @@ import java.lang.reflect.Field
 import scala.util.Try
 import scala.util.control.NonFatal
 
-import org.apache.hadoop.fs.{FSDataOutputStream, Path, StreamCapabilities}
+import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.{FileSystem, FilterFileSystem, FSDataOutputStream, Path, StreamCapabilities}
 import org.apache.hadoop.mapreduce._
+import org.apache.parquet.crypto.EncryptionPropertiesFactory
+import org.apache.parquet.crypto.keytools.PropertiesDrivenCryptoFactory
 import org.apache.parquet.hadoop.{ParquetFileWriter, ParquetOutputFormat, ParquetRecordWriter}
 import org.apache.parquet.hadoop.util.HadoopPositionOutputStream
 import org.apache.parquet.io.PositionOutputStream
@@ -38,11 +41,16 @@ class ParquetOutputWriter(val path: String, context: TaskAttemptContext)
   extends OutputWriter {
 
   private val recordWriter: RecordWriter[Void, InternalRow] = {
-    new ParquetOutputFormat[InternalRow]() {
-      override def getDefaultWorkFile(context: TaskAttemptContext, extension: String): Path = {
-        new Path(path)
-      }
-    }.getRecordWriter(context)
+    val file = new ParquetOutputWriter.OutputTrackingPath(path)
+    try {
+      new ParquetOutputFormat[InternalRow]() {
+        override def getDefaultWorkFile(context: TaskAttemptContext, extension: String): Path = {
+          if (ParquetOutputWriter.usesCustomCryptoFactory(context)) new Path(path) else file
+        }
+      }.getRecordWriter(context)
+    } catch {
+      case t: Throwable => Utils.tryWithSafeFinally(throw t)(file.releaseOutput())
+    }
   }
 
   override def write(row: InternalRow): Unit = recordWriter.write(null, row)
@@ -91,6 +99,48 @@ private object ParquetOutputWriter extends Logging {
               logWarning(log"Failed to close the output stream of an aborted Parquet writer", e)
           }
         }
+    }
+  }
+
+  /**
+   * parquet-java also gives the output path to the crypto factory, and a user-defined factory may
+   * depend on the actual file system of the path.
+   */
+  private def usesCustomCryptoFactory(context: TaskAttemptContext): Boolean = {
+    val factory =
+      context.getConfiguration.get(EncryptionPropertiesFactory.CRYPTO_FACTORY_CLASS_PROPERTY_NAME)
+    factory != null && factory != classOf[PropertiesDrivenCryptoFactory].getName
+  }
+
+  /**
+   * A path that keeps the last output stream created through it, since parquet-java neither closes
+   * nor exposes the stream when it fails to create a record writer.
+   */
+  private class OutputTrackingPath(path: String) extends Path(path) {
+    private var out: Option[FSDataOutputStream] = None
+
+    def releaseOutput(): Unit = out.foreach { stream =>
+      if (stream.hasCapability(StreamCapabilities.ABORTABLE_STREAM)) {
+        stream.abort()
+      } else {
+        stream.close()
+      }
+    }
+
+    override def getFileSystem(conf: Configuration): FileSystem = {
+      new FilterFileSystem(super.getFileSystem(conf)) {
+        override def create(
+            f: Path,
+            overwrite: Boolean,
+            bufferSize: Int,
+            replication: Short,
+            blockSize: Long): FSDataOutputStream = {
+          // `f` may be this path, and a file system may keep its path after the stream is closed.
+          val stream = fs.create(new Path(f.toUri), overwrite, bufferSize, replication, blockSize)
+          out = Some(stream)
+          stream
+        }
+      }
     }
   }
 }
