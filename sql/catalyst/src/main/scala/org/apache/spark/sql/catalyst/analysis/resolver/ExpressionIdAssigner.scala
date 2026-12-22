@@ -814,15 +814,18 @@ class ExpressionIdAssigner {
    * {{{
    *   SELECT EXISTS (SELECT 1 FROM t AS a WHERE t.c IN (SELECT b.c FROM t AS b)) FROM t
    * }}}
-   * The subqueries of the enclosing query that it resolves before that, e.g. an EXISTS above a
-   * [[LateralJoin]], still see the expression IDs of the relation, unless the read is in a LATERAL
-   * subquery whose output overlaps with the output of the left side of the [[LateralJoin]]: the
-   * join is not resolved until the read gets new expression IDs, so they are dropped at once, e.g.
-   * for `l.c` in
+   * They are dropped at once for a LATERAL subquery whose output overlaps with the output of the
+   * left side of its [[LateralJoin]], which the fixed-point Analyzer does not resolve until the
+   * read gets new expression IDs, so that a subquery above the join sees them renewed, e.g. `l.c`
+   * in
    * {{{
    *   SELECT EXISTS (SELECT 1 FROM t AS t2 WHERE l.c = t2.c) FROM t, LATERAL (SELECT c FROM t) AS l
    * }}}
-   * but not if the left side is `(SELECT c AS d FROM t) AS x`.
+   * Otherwise the subqueries that the enclosing query resolves after the LATERAL subquery see the
+   * original expression IDs, as an EXISTS directly on the join sees the read with the expression
+   * IDs of the relation in the fixed-point Analyzer if the left side is
+   * `(SELECT c AS d FROM t) AS x`, though not every such subquery does there, e.g. one above a
+   * filter on `l.c`.
    */
   def originalExpressionId(exprId: ExprId): ExprId =
     originalExpressionIds.getOrDefault(exprId, exprId)

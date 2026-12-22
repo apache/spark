@@ -5889,9 +5889,7 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
         // The fixed-point analyzer deduplicates the plan of a subquery before it pads it, so the
         // read of `st` in an IN or LATERAL subquery gets new expression IDs before the comparisons
         // of an enclosing subquery that has already read `st`, as the reads named `a` do, and the
-        // outer column is named twice. It resolves an EXISTS above a LATERAL join before that,
-        // unless the output of the LATERAL subquery overlaps with the output of the left side, as
-        // with `st AS x`, but not `(SELECT c AS d FROM st) AS x` or `stb AS x`.
+        // outer column is named twice.
         val lateral = "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE l.c = st2.c) " +
           "FROM %s AS x, LATERAL (SELECT c FROM st) AS l"
         Seq(
