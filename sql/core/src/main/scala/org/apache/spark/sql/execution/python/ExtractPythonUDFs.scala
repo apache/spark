@@ -296,6 +296,11 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
       case p: BatchEvalPython => p
       case p: ArrowEvalPython => p
 
+      // An UPDATE or a MERGE that is not rewritten as a row-level operation does not run. The
+      // planner rejects it, and it names the table only when the table is the command's child.
+      case u: UpdateTable => u
+      case m: MergeIntoTable => m
+
       // A DELETE that is not rewritten as a row-level operation does not read its table: the
       // planner expects the table as its child, and translates the condition into filters for the
       // data source or rejects the DELETE. A Python UDF left in the condition cannot be translated.
