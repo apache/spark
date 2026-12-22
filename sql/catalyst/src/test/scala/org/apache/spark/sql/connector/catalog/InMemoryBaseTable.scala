@@ -1523,7 +1523,7 @@ private class BufferedRowsReader(
             }
             val childRow = row.toSeq(writeSchema)(writeIndex).asInstanceOf[InternalRow]
             val childWriteSchema = writeSchema.fields(writeIndex).dataType.asInstanceOf[StructType]
-            val childReadSchema = readSchema.fields(writeIndex).dataType.asInstanceOf[StructType]
+            val childReadSchema = readSchema.fields(readIndex).dataType.asInstanceOf[StructType]
             val resultValue = new Array[Any](fields.length)
             fields.zipWithIndex.foreach { case (childField, idx) =>
               val childValue = extractFieldValue(childField, childReadSchema,
@@ -1723,6 +1723,7 @@ case class Commit(id: Long, writeSummary: Option[WriteSummary] = None)
 
 sealed trait Operation
 case object Write extends Operation
+case object WriteColumnUpdate extends Operation
 case object Delete extends Operation
 case object Update extends Operation
 case object Reinsert extends Operation

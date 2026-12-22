@@ -21,10 +21,12 @@ lambdas such as ``transform(arr, x -> udf(x))`` by ``ExtractPythonUDFFromLambda`
 Each UDF argument arrives as ``array^depth<T>`` (one ``array`` level per enclosing lambda, see
 ``EvalConf.elementwise_nesting``). The handlers flatten the arguments to their leaves, evaluate the
 UDF over the flat elements, and re-nest the flat result using the first argument's list shape. The
-row-at-a-time handler converts the leaves to Python values. The scalar and scalar iterator
-handlers pass whole flat columns to the UDF: each family shares its flatten / re-nest logic in an
-abstract base, whose Arrow subclass uses the base's Arrow conversions and whose pandas subclass
-takes the pandas conversions from ``_PandasElementwiseUDFHandler``.
+row-at-a-time handlers convert the leaves to Python values and the results back, each as its
+top-level counterpart does (a pickled UDF, an Arrow-optimized UDF, or one with the legacy pandas
+conversion), so that a UDF returns the same value inside and outside a lambda. The scalar and
+scalar iterator handlers pass whole flat columns to the UDF: each family shares its flatten /
+re-nest logic in an abstract base, whose Arrow subclass uses the base's Arrow conversions and whose
+pandas subclass takes the pandas conversions from ``_PandasElementwiseUDFHandler``.
 
 pyarrow (and pandas) are imported lazily so the module stays importable and its handlers register
 without them installed.
@@ -33,8 +35,10 @@ without them installed.
 from __future__ import annotations
 
 import collections
+import decimal
+import math
 from abc import abstractmethod
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, Optional
 
 from pyspark.errors import PySparkRuntimeError, PySparkTypeError, PySparkValueError
@@ -55,8 +59,29 @@ from pyspark.sql.conversion import (
     PandasToArrowConversion,
 )
 from pyspark.sql.pandas.types import to_arrow_type
-from pyspark.sql.pandas.utils import require_minimum_pyarrow_version
-from pyspark.sql.types import ArrayType, DataType, StructField, StructType
+from pyspark.sql.pandas.utils import require_minimum_pandas_version, require_minimum_pyarrow_version
+from pyspark.sql.types import (
+    ArrayType,
+    BinaryType,
+    BooleanType,
+    ByteType,
+    DataType,
+    DateType,
+    DayTimeIntervalType,
+    DecimalType,
+    DoubleType,
+    FloatType,
+    IntegerType,
+    LongType,
+    MapType,
+    ShortType,
+    StringType,
+    StructField,
+    StructType,
+    TimestampNTZType,
+    TimestampType,
+    TimeType,
+)
 from pyspark.util import PythonEvalType
 
 if TYPE_CHECKING:
@@ -173,12 +198,187 @@ def _elementwise_output_schema(return_type: DataType, runner_conf: RunnerConf) -
     return pa.schema([pa.field("_0", arrow_type)])
 
 
-class ArrowElementwiseUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
-    """SQL_ARROW_ELEMENTWISE_UDF: a row-at-a-time ``@udf`` lifted out of a higher-order function
-    lambda. Flatten each argument to its leaves, convert them to Python values, invoke the UDF once
-    per element tuple, convert the results to the declared Arrow type and re-nest them."""
+def _java_double_to_string(value: float) -> str:
+    """``java.lang.Double.toString``: what the JVM makes of a Python float returned for a string."""
+    if value != value:
+        return "NaN"
+    if value in (float("inf"), float("-inf")):
+        return "Infinity" if value > 0 else "-Infinity"
+    if value == 0:
+        return "-0.0" if math.copysign(1.0, value) < 0 else "0.0"
+    sign, digits, exponent = decimal.Decimal(repr(value)).as_tuple()
+    digit_str = "".join(map(str, digits)).rstrip("0") or "0"
+    # The value is 0.<digit_str> * 10^point.
+    point = len(digits) + int(exponent)
+    prefix = "-" if sign else ""
+    if 1e-3 <= abs(value) < 1e7:
+        if point <= 0:
+            return f"{prefix}0.{'0' * -point}{digit_str}"
+        if point >= len(digit_str):
+            return f"{prefix}{digit_str}{'0' * (point - len(digit_str))}.0"
+        return f"{prefix}{digit_str[:point]}.{digit_str[point:]}"
+    fraction = digit_str[1:] or "0"
+    return f"{prefix}{digit_str[0]}.{fraction}E{point - 1}"
 
-    eval_type = PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF
+
+def _pickled_result_coercer(data_type: DataType) -> Callable[[Any], Any]:
+    """Return a function that maps a pickled UDF's Python result to the value the JVM would make of
+    it for ``data_type``, or ``None`` where the JVM makes NULL.
+
+    A top-level pickled UDF returns its result pickled. The JVM unpickles it and converts it with
+    ``EvaluatePython.makeFromJava``, which accepts only the Java types that fit the declared type
+    and otherwise yields NULL, e.g. a float for an int, or a string for anything but a string. An
+    integer is narrowed to the declared width by wrapping. This mirrors those rules on the Python
+    value, which keeps its Python type so the usual Python-to-Arrow conversion can follow. The
+    rules apply recursively to the elements of an array, map and struct.
+
+    Not mirrored: a non-string value returned for a string is converted by Python's ``str`` instead
+    of the JVM's ``toString`` unless it is a bool, an int, a float or a decimal; and a type that
+    ``makeFromJava`` does not handle (such as an interval) is passed through unchanged.
+    """
+    if isinstance(data_type, BooleanType):
+
+        def coerce_boolean(value: Any) -> Any:
+            return value if isinstance(value, bool) else None
+
+        return coerce_boolean
+
+    if isinstance(data_type, (ByteType, ShortType, IntegerType, LongType)):
+        bits = {ByteType: 8, ShortType: 16, IntegerType: 32, LongType: 64}[type(data_type)]
+        modulus = 1 << bits
+
+        def coerce_integral(value: Any) -> Any:
+            # A bool is a Java Boolean, and an int that does not fit a long a BigInteger; neither
+            # converts. Every other int does, narrowed to the declared width by wrapping.
+            if isinstance(value, bool) or not isinstance(value, int):
+                return None
+            if not -(1 << 63) <= value < (1 << 63):
+                return None
+            wrapped = value % modulus
+            return wrapped - modulus if wrapped >= modulus >> 1 else wrapped
+
+        return coerce_integral
+
+    if isinstance(data_type, (FloatType, DoubleType)):
+
+        def coerce_fractional(value: Any) -> Any:
+            # Only a float is a Java Double; an int is not widened.
+            return value if isinstance(value, float) else None
+
+        return coerce_fractional
+
+    if isinstance(data_type, DecimalType):
+        context = decimal.Context(prec=max(data_type.precision, 38) * 2)
+        quantum = decimal.Decimal(1).scaleb(-data_type.scale)
+
+        def coerce_decimal(value: Any) -> Any:
+            if not isinstance(value, decimal.Decimal):
+                return None
+            # `Decimal.apply` rounds half up, whereas the Arrow conversion rounds half even.
+            return value.quantize(quantum, rounding=decimal.ROUND_HALF_UP, context=context)
+
+        return coerce_decimal
+
+    if isinstance(data_type, StringType):
+
+        def coerce_string(value: Any) -> Any:
+            if value is None or isinstance(value, str):
+                return value
+            # What `Object.toString` makes of the unpickled Java value.
+            if isinstance(value, bool):
+                return "true" if value else "false"
+            if isinstance(value, float):
+                return _java_double_to_string(value)
+            return str(value)
+
+        return coerce_string
+
+    if isinstance(data_type, BinaryType):
+
+        def coerce_binary(value: Any) -> Any:
+            if isinstance(value, str):
+                return value.encode("utf-8")
+            return value if isinstance(value, (bytes, bytearray)) else None
+
+        return coerce_binary
+
+    if isinstance(
+        data_type, (DateType, TimeType, TimestampType, TimestampNTZType, DayTimeIntervalType)
+    ):
+
+        def coerce_datetime(value: Any) -> Any:
+            # The pickled path converts the value to its internal integer first, so a value of the
+            # wrong Python type fails here as it does there.
+            return value if value is None or isinstance(data_type.toInternal(value), int) else None
+
+        return coerce_datetime
+
+    if isinstance(data_type, ArrayType):
+        coerce_element = _pickled_result_coercer(data_type.elementType)
+
+        def coerce_array(value: Any) -> Any:
+            if not isinstance(value, (list, tuple)):
+                return None
+            return [coerce_element(v) for v in value]
+
+        return coerce_array
+
+    if isinstance(data_type, MapType):
+        coerce_key = _pickled_result_coercer(data_type.keyType)
+        coerce_value = _pickled_result_coercer(data_type.valueType)
+
+        def coerce_map(value: Any) -> Any:
+            if not isinstance(value, dict):
+                return None
+            return {coerce_key(k): coerce_value(v) for k, v in value.items()}
+
+        return coerce_map
+
+    if isinstance(data_type, StructType):
+        field_names = data_type.fieldNames()
+        coerce_fields = [_pickled_result_coercer(f.dataType) for f in data_type.fields]
+
+        def coerce_struct(value: Any) -> Any:
+            if value is None:
+                return None
+            # The positions of a tuple or list, the names of a dict or an object, as
+            # `StructType.toInternal` takes them.
+            if isinstance(value, dict):
+                values = tuple(value.get(n) for n in field_names)
+            elif isinstance(value, (list, tuple)):
+                values = tuple(value)
+            elif hasattr(value, "__dict__"):
+                values = tuple(value.__dict__.get(n) for n in field_names)
+            else:
+                raise PySparkValueError(
+                    errorClass="UNEXPECTED_TUPLE_WITH_STRUCT",
+                    messageParameters={"tuple": str(value)},
+                )
+            if len(values) != len(coerce_fields):
+                raise PySparkValueError(
+                    errorClass="AXIS_LENGTH_MISMATCH",
+                    messageParameters={
+                        "expected_length": str(len(coerce_fields)),
+                        "actual_length": str(len(values)),
+                    },
+                )
+            return tuple(coerce(v) for coerce, v in zip(coerce_fields, values))
+
+        return coerce_struct
+
+    return lambda value: value
+
+
+class _RowElementwiseUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
+    """Base of the row-at-a-time element-wise handlers: a ``@udf`` lifted out of a higher-order
+    function lambda. Flatten each argument to its leaves, convert them to Python values, invoke the
+    UDF once per element tuple, convert the results to the declared Arrow type and re-nest them.
+
+    Each flavor (pickled, Arrow-optimized, Arrow-optimized with the legacy pandas conversion)
+    supplies the conversions of its top-level counterpart, so a UDF called inside a lambda returns
+    exactly what it returns outside one. The conversions work on the flat leaf elements, never on
+    the nested lists."""
+
     _multi_udf = True
 
     def __init__(self, udf_descs: list[UDF], runner_conf: RunnerConf, eval_conf: EvalConf) -> None:
@@ -199,44 +399,38 @@ class ArrowElementwiseUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
         nesting = eval_conf.elementwise_nesting
         self._udf_infos = []
         for udf_index, udf in enumerate(udf_descs):
-            udf_return_type = udf.return_type
             wrapped_func, args_kwargs_offsets = wrap_kwargs_support(
                 self._funcs[udf_index], udf.args_offsets, udf.kwargs_offsets
             )
             depth = nesting[udf_index] if nesting is not None else 1
-            # Each argument arrives as ``array^depth<T>``; convert its leaves with the element type
+            # Each argument arrives as ``array^depth<T>``; the conversions see the element type
             # ``T`` reached by peeling ``depth`` array levels.
-            arg_converters = [
-                ArrowTableToRowsConversion._create_converter(
-                    field.dataType,
-                    none_on_identity=True,
-                    binary_as_bytes=runner_conf.binary_as_bytes,
-                )
-                for field in _elementwise_input_schema(
-                    eval_conf.input_type, args_kwargs_offsets, depth
-                )
-            ]
+            leaf_schema = _elementwise_input_schema(
+                eval_conf.input_type, args_kwargs_offsets, depth
+            )
             self._udf_infos.append(
                 (
                     wrapped_func,
                     args_kwargs_offsets,
                     depth,
-                    arg_converters,
-                    # UDF returns one value per element; return type was pickled, unchanged. This is
-                    # per-element, so element type equals the declared return type.
-                    to_arrow_type(
-                        udf_return_type,
-                        timezone="UTC",
-                        prefers_large_types=runner_conf.use_large_var_types,
-                    ),
-                    LocalDataToArrowConversion._create_converter(
-                        udf_return_type,
-                        none_on_identity=True,
-                        int_to_decimal_coercion_enabled=runner_conf.int_to_decimal_coercion_enabled,
-                    ),
+                    self._prepare_conversions(udf.return_type, leaf_schema),
                 )
             )
         self._col_names = [f"_{i}" for i in range(len(udf_descs))]
+
+    @abstractmethod
+    def _prepare_conversions(self, return_type: DataType, leaf_schema: StructType) -> Any:
+        """Build whatever the flavor needs to convert one UDF's flat inputs and results, given the
+        UDF's declared ``return_type`` and the ``leaf_schema`` of its arguments."""
+
+    @abstractmethod
+    def _to_udf_columns(self, flat_batch: pa.RecordBatch, conversions: Any) -> list[list[Any]]:
+        """Convert the flat batch to one list of Python values per argument."""
+
+    @abstractmethod
+    def _to_flat_array(self, results: list[Any], conversions: Any) -> pa.Array:
+        """Convert the UDF's results over the flat elements to an Arrow array of the declared
+        return type."""
 
     def run(self, split_index: int, data: Iterator[pa.RecordBatch]) -> Iterator[pa.RecordBatch]:
         import pyarrow as pa
@@ -255,25 +449,13 @@ class ArrowElementwiseUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
             # shape would misalign every UDF but the first. The rewrite always passes at least
             # one array argument, so `offsets` is non-empty.
             output_arrays = []
-            for (
-                wrapped_func,
-                offsets,
-                depth,
-                arg_converters,
-                arrow_element_type,
-                result_conv,
-            ) in self._udf_infos:
+            for wrapped_func, offsets, depth, conversions in self._udf_infos:
                 # Flatten each argument `depth` list levels to its leaves; the first argument's
                 # per-level shapes drive the re-nest.
                 flat_batch, list_lengths_by_level, large_list_by_level = (
                     _elementwise_flatten_inputs(input_batch, offsets, depth)
                 )
-                columns = []
-                for column, conv in zip(flat_batch.columns, arg_converters):
-                    values = ArrowTableToRowsConversion._to_pylist(column)
-                    if conv is not None:
-                        values = [conv(v) for v in values]
-                    columns.append(values)
+                columns = self._to_udf_columns(flat_batch, conversions)
 
                 total_elements = flat_batch.num_rows
                 # Stream the argument tuples rather than materializing a batch-sized list.
@@ -282,24 +464,167 @@ class ArrowElementwiseUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
                 verify_result_row_count(len(results), total_elements)
 
                 # Convert results and re-nest to array<R> using that UDF's offsets.
-                converted = (
-                    [result_conv(r) for r in results] if result_conv is not None else results
-                )
-                try:
-                    flat_arr = pa.array(converted, type=arrow_element_type)
-                # Catch ArrowTypeError as well as ArrowInvalid: the element-wise wrapper
-                # commonly returns list/struct-typed elements, whose type mismatches surface
-                # as ArrowTypeError, so both are caught before falling back to an explicit
-                # cast.
-                except (pa.lib.ArrowInvalid, pa.lib.ArrowTypeError):
-                    flat_arr = pa.array(converted).cast(
-                        target_type=arrow_element_type, safe=self._runner_conf.safecheck
-                    )
+                flat_arr = self._to_flat_array(results, conversions)
                 output_arrays.append(
                     _elementwise_renest_output(flat_arr, list_lengths_by_level, large_list_by_level)
                 )
 
             yield pa.RecordBatch.from_arrays(output_arrays, self._col_names)
+
+
+class _ArrowConvertedElementwiseUDFHandler(_RowElementwiseUDFHandler):
+    """Base of the handlers whose arguments and results convert as in an Arrow-optimized UDF's
+    Arrow conversion (``ArrowBatchedUDFArrowHandler``): the arguments become Python values with
+    timestamps as the process-local wall clock, and the results go through
+    ``LocalDataToArrowConversion``. The flavors differ in how a result that does not match the
+    declared type is handled."""
+
+    def _prepare_conversions(self, return_type: DataType, leaf_schema: StructType) -> Any:
+        runner_conf = self._runner_conf
+        arg_converters = [
+            ArrowTableToRowsConversion._create_converter(
+                field.dataType,
+                none_on_identity=True,
+                binary_as_bytes=runner_conf.binary_as_bytes,
+            )
+            for field in leaf_schema
+        ]
+        return (
+            arg_converters,
+            # UDF returns one value per element; return type was pickled, unchanged. This is
+            # per-element, so element type equals the declared return type.
+            to_arrow_type(
+                return_type,
+                timezone="UTC",
+                prefers_large_types=runner_conf.use_large_var_types,
+            ),
+            LocalDataToArrowConversion._create_converter(
+                return_type,
+                none_on_identity=True,
+                int_to_decimal_coercion_enabled=runner_conf.int_to_decimal_coercion_enabled,
+            ),
+        )
+
+    def _to_udf_columns(self, flat_batch: pa.RecordBatch, conversions: Any) -> list[list[Any]]:
+        arg_converters = conversions[0]
+        columns = []
+        for column, conv in zip(flat_batch.columns, arg_converters):
+            values = ArrowTableToRowsConversion._to_pylist(column)
+            if conv is not None:
+                values = [conv(v) for v in values]
+            columns.append(values)
+        return columns
+
+
+class ArrowElementwiseUDFHandler(_ArrowConvertedElementwiseUDFHandler):
+    """SQL_ARROW_ELEMENTWISE_UDF: an Arrow-optimized ``@udf`` lifted out of a higher-order function
+    lambda, with the Arrow conversion of ``ArrowBatchedUDFArrowHandler``: a result that does not
+    match the declared type goes through Arrow's cast, which follows
+    ``spark.sql.execution.pandas.convertToArrowArraySafely``."""
+
+    eval_type = PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF
+    variant_conf = "use_legacy_pandas_udf_conversion"
+    variant_value = False
+
+    def _to_flat_array(self, results: list[Any], conversions: Any) -> pa.Array:
+        import pyarrow as pa
+
+        _, arrow_element_type, result_conv = conversions
+        converted = [result_conv(r) for r in results] if result_conv is not None else results
+        try:
+            return pa.array(converted, type=arrow_element_type)
+        except pa.lib.ArrowInvalid:
+            # Same as ``ArrowBatchedUDFArrowHandler``: only ArrowInvalid falls back to the cast.
+            return pa.array(converted).cast(
+                target_type=arrow_element_type, safe=self._runner_conf.safecheck
+            )
+
+
+class ArrowElementwiseLegacyPandasUDFHandler(_RowElementwiseUDFHandler):
+    """SQL_ARROW_ELEMENTWISE_UDF with ``spark.sql.legacy.execution.pythonUDF.pandas.conversion
+    .enabled``: the legacy pandas conversion of ``ArrowBatchedUDFLegacyPandasHandler``, under which
+    the UDF sees timestamps in the session time zone and a result goes through pandas first."""
+
+    eval_type = PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF
+    variant_conf = "use_legacy_pandas_udf_conversion"
+    variant_value = True
+
+    def __init__(self, udf_descs: list[UDF], runner_conf: RunnerConf, eval_conf: EvalConf) -> None:
+        require_minimum_pandas_version()
+        super().__init__(udf_descs, runner_conf, eval_conf)
+
+    def _prepare_conversions(self, return_type: DataType, leaf_schema: StructType) -> Any:
+        # Legacy coerces String/Binary for Arrow compatibility
+        coerce = (
+            str
+            if isinstance(return_type, StringType)
+            else bytes
+            if isinstance(return_type, BinaryType)
+            else None
+        )
+        return leaf_schema, return_type, coerce
+
+    def _to_udf_columns(self, flat_batch: pa.RecordBatch, conversions: Any) -> list[list[Any]]:
+        leaf_schema = conversions[0]
+        return [
+            series.tolist()  # type: ignore[operator]
+            for series in ArrowToPandasConversion.to_pandas(
+                flat_batch,
+                timezone=self._runner_conf.timezone,
+                schema=leaf_schema,
+                struct_in_pandas="row",
+                ndarray_as_list=True,
+                prefer_int_ext_dtype=self._runner_conf.prefer_int_ext_dtype,
+                df_for_struct=False,
+            )
+        ]
+
+    def _to_flat_array(self, results: list[Any], conversions: Any) -> pa.Array:
+        import pandas as pd
+
+        _, return_type, coerce = conversions
+        if coerce:
+            results = [coerce(v) if v is not None else v for v in results]
+        runner_conf = self._runner_conf
+        return PandasToArrowConversion.from_pandas(
+            [pd.Series(results)],
+            StructType([StructField("_0", return_type)]),
+            timezone=runner_conf.timezone,
+            safecheck=runner_conf.safecheck,
+            arrow_cast=True,
+            prefers_large_types=runner_conf.use_large_var_types,
+            assign_cols_by_name=runner_conf.assign_cols_by_name,
+            int_to_decimal_coercion_enabled=runner_conf.int_to_decimal_coercion_enabled,
+        ).column(0)
+
+
+class BatchedElementwiseUDFHandler(_ArrowConvertedElementwiseUDFHandler):
+    """SQL_BATCHED_ELEMENTWISE_UDF: a pickled ``@udf`` lifted out of a higher-order function
+    lambda. Outside a lambda such a UDF's result is pickled and converted by the JVM, which turns a
+    result whose Python type does not fit the declared type into NULL and narrows an integer
+    result by wrapping it. Here the result is Arrow-encoded instead, so ``_pickled_result_coercer``
+    applies the same rules to each result first. That is independent of
+    ``spark.sql.execution.pandas.convertToArrowArraySafely``, which a pickled UDF never honors.
+    The arguments are converted as for an Arrow-optimized UDF: process-local timestamps, as the
+    pickled path gives."""
+
+    eval_type = PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF
+
+    def _prepare_conversions(self, return_type: DataType, leaf_schema: StructType) -> Any:
+        return (
+            *super()._prepare_conversions(return_type, leaf_schema),
+            _pickled_result_coercer(return_type),
+        )
+
+    def _to_flat_array(self, results: list[Any], conversions: Any) -> pa.Array:
+        import pyarrow as pa
+
+        _, arrow_element_type, result_conv, coerce = conversions
+        converted = [coerce(r) for r in results]
+        if result_conv is not None:
+            converted = [result_conv(r) for r in converted]
+        # The coerced values fit the declared type, so no cast (and no safecheck) is involved.
+        return pa.array(converted, type=arrow_element_type)
 
 
 class _VectorizedElementwiseUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
@@ -320,13 +645,20 @@ class _VectorizedElementwiseUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
         self, output: Any, return_type: DataType, output_schema: pa.Schema
     ) -> pa.RecordBatch:
         """Convert one UDF result over flat elements to a one-column batch, one row per element:
-        coerce it to the UTC-typed ``output_schema``."""
+        coerce it to the UTC-typed ``output_schema``.
+
+        The cast is always safe, as in the base ``SQL_SCALAR_ARROW_UDF`` and
+        ``SQL_SCALAR_ARROW_ITER_UDF`` paths, so a result that does not fit the declared type
+        raises instead of overflowing or truncating. ``runner_conf.safecheck``
+        (``spark.sql.execution.pandas.convertToArrowArraySafely``) applies to pandas UDFs and
+        Arrow-optimized Python UDFs (the pandas flavor and ``ArrowElementwiseUDFHandler`` here),
+        not to Arrow UDFs."""
         import pyarrow as pa
 
         return ArrowBatchTransformer.enforce_schema(
             pa.RecordBatch.from_arrays([output], names=output_schema.names),
             output_schema,
-            safecheck=self._runner_conf.safecheck,
+            safecheck=True,
         )
 
 

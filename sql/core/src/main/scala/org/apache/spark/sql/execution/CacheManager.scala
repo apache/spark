@@ -17,12 +17,13 @@
 
 package org.apache.spark.sql.execution
 
+import java.util.{Collections, IdentityHashMap}
+
 import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.fs.{FileSystem, Path}
 
-import org.apache.spark.SparkException
 import org.apache.spark.internal.{Logging, MessageWithContext}
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.analysis.{ExternalLookupJoinEligibility,
@@ -30,7 +31,7 @@ import org.apache.spark.sql.catalyst.analysis.{ExternalLookupJoinEligibility,
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SubqueryExpression}
 import org.apache.spark.sql.catalyst.optimizer.EliminateResolvedHint
-import org.apache.spark.sql.catalyst.plans.logical.{Command, LogicalPlan, ResolvedHint, SubqueryAlias, View}
+import org.apache.spark.sql.catalyst.plans.logical.{Command, LogicalPlan, MergeIntoTable, ResolvedHint, SubqueryAlias, UpdateTable, View}
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
 import org.apache.spark.sql.catalyst.util.sideBySide
 import org.apache.spark.sql.classic.{Dataset, SparkSession}
@@ -42,12 +43,12 @@ import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.command.CommandUtils
 import org.apache.spark.sql.execution.datasources.{
+  ApplyCharTypePadding,
   FileIndex,
   HadoopFsRelation,
   LogicalRelation,
   LogicalRelationWithTable}
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, ChangelogTable, DataSourceV2Relation, ExtractV2CatalogAndIdentifier, ExtractV2Table, FileTable, V2TableRefreshUtil}
-import org.apache.spark.sql.execution.python.InProcessPythonUDFBuilder
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.BaseRelation
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
@@ -233,7 +234,20 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
       plan: LogicalPlan,
       cascade: Boolean,
       blocking: Boolean): Unit = {
-    uncacheByCondition(spark, _.sameResult(plan), cascade, blocking)
+    // Both checks share the plans without their read modes, so each is derived at most once.
+    val matches = matchesAcrossReadModes(plan)
+    uncacheByEntryCondition(
+      spark,
+      shouldRemove = matches { (entryPlan, target) =>
+        if (cascade) {
+          existsWithSubqueries(entryPlan)(_.sameResult(target))
+        } else {
+          entryPlan.sameResult(target)
+        }
+      },
+      refersToRemoved = matches((entryPlan, target) => entryPlan.exists(_.sameResult(target))),
+      cascade,
+      blocking)
   }
 
   def uncacheTableOrView(
@@ -267,8 +281,8 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
       case v: View =>
         isSameName(name, v.desc.identifier.nameParts, resolver)
 
-      case HiveTableRelation(catalogTable, _, _, _, _) =>
-        isSameName(name, catalogTable.identifier.nameParts, resolver)
+      case r: HiveTableRelation =>
+        isSameName(name, r.tableMeta.identifier.nameParts, resolver)
 
       case _ => false
     }
@@ -307,10 +321,23 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
       blocking: Boolean): Unit = {
     val shouldRemove: LogicalPlan => Boolean =
       if (cascade) {
-        _.exists(isMatchedPlan)
+        plan => existsWithSubqueries(plan)(isMatchedPlan)
       } else {
         isMatchedPlan
       }
+    uncacheByEntryCondition(spark, shouldRemove, _.exists(isMatchedPlan), cascade, blocking)
+  }
+
+  /**
+   * Un-caches the entries whose plan `shouldRemove` holds for. Without `cascade`, the entries
+   * whose plan `refersToRemoved` holds for, and that are not loaded yet, are re-compiled.
+   */
+  private def uncacheByEntryCondition(
+      spark: SparkSession,
+      shouldRemove: LogicalPlan => Boolean,
+      refersToRemoved: LogicalPlan => Boolean,
+      cascade: Boolean,
+      blocking: Boolean): Unit = {
     val plansToUncache = cachedData.filter(cd => shouldRemove(cd.plan))
     this.synchronized {
       cachedData = cachedData.filterNot(cd => plansToUncache.exists(_ eq cd))
@@ -336,7 +363,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
         //    will keep it as it is. It means the physical plan has been re-compiled already in the
         //    other thread.
         val cacheAlreadyLoaded = cd.cachedRepresentation.cacheBuilder.isCachedColumnBuffersLoaded
-        cd.plan.exists(isMatchedPlan) && !cacheAlreadyLoaded
+        !cacheAlreadyLoaded && refersToRemoved(cd.plan)
       })
     }
   }
@@ -358,7 +385,98 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
    */
   def recacheByPlan(spark: SparkSession, plan: LogicalPlan): Unit = {
     val normalized = QueryExecution.normalize(spark, plan)
-    recacheByCondition(spark, _.plan.exists(_.sameResult(normalized)))
+    val matches = matchesAcrossReadModes(normalized) { (entryPlan, target) =>
+      existsWithSubqueries(entryPlan)(_.sameResult(target))
+    }
+    recacheByCondition(spark, cd => matches(cd.plan))
+  }
+
+  /**
+   * Like [[recacheByPlan]] for `relation`, a [[LogicalRelation]] or [[HiveTableRelation]] of a
+   * catalog table whose file index, if it has one, the caller has refreshed, and also re-caches
+   * the entries that read a relation of the same catalog table: a relation analyzed with other
+   * CHAR/VARCHAR typing does not match by plan, though it reads the same data.
+   */
+  private[sql] def recacheByTableRelation(spark: SparkSession, relation: LogicalPlan): Unit = {
+    val readsRelation = readsTableRelation(spark, relation)
+    val readsTable = readsCatalogTable(relation)
+    // A selected entry may read the table through a file index other than the one of `relation`,
+    // such as an entry made under other CHAR/VARCHAR typing, whose relation was resolved again
+    // since, or in another session. The rebuilt entry reuses the indexes of its plan, so each file
+    // index of a relation of the table in a selected entry is refreshed first, once per call: the
+    // condition runs for every entry before any is rebuilt. As in `recacheByPath`, indexes are
+    // compared by reference.
+    val refreshedIndexes =
+      Collections.newSetFromMap(new IdentityHashMap[FileIndex, java.lang.Boolean])
+    relation match {
+      case LogicalRelationWithTable(fs: HadoopFsRelation, _) => refreshedIndexes.add(fs.location)
+      case _ =>
+    }
+    recacheByCondition(spark, { cd =>
+      val selected = readsRelation(cd.plan)
+      if (selected) {
+        (cd.plan +: subqueryPlans(cd.plan)).foreach(_.foreach {
+          case r @ LogicalRelationWithTable(fs: HadoopFsRelation, _) if readsTable(r) =>
+            if (refreshedIndexes.add(fs.location)) fs.location.refresh()
+          case _ =>
+        })
+      }
+      selected
+    })
+  }
+
+  /**
+   * Like [[uncacheQuery]] with `cascade` for `relation`, a [[LogicalRelation]] or
+   * [[HiveTableRelation]] of a catalog table, and also un-caches the entries that read a relation
+   * of the same catalog table, which [[recacheByTableRelation]] re-caches.
+   */
+  private[sql] def uncacheByTableRelation(
+      spark: SparkSession,
+      relation: LogicalPlan,
+      blocking: Boolean = false): Unit = {
+    val readsRelation = readsTableRelation(spark, relation)
+    // With `cascade`, no remaining entry is re-compiled, so `refersToRemoved` is not used.
+    uncacheByEntryCondition(spark, readsRelation, readsRelation, cascade = true, blocking)
+  }
+
+  // Whether a cache entry's plan contains `relation` by plan, as invalidation by plan with
+  // `cascade` finds it, or reads a relation of the same catalog table.
+  private def readsTableRelation(
+      spark: SparkSession,
+      relation: LogicalPlan): LogicalPlan => Boolean = {
+    val normalized = QueryExecution.normalize(spark, relation)
+    val matches = matchesAcrossReadModes(normalized) { (entryPlan, target) =>
+      existsWithSubqueries(entryPlan)(_.sameResult(target))
+    }
+    val readsTable = readsCatalogTable(relation)
+    plan => matches(plan) || existsWithSubqueries(plan)(readsTable)
+  }
+
+  // Whether a plan node is a LogicalRelation or HiveTableRelation of the catalog table that
+  // `relation` reads. Tables are compared by their full name: the identifier of a table of a
+  // multi-level namespace keeps only the last namespace segment.
+  private def readsCatalogTable(relation: LogicalPlan): LogicalPlan => Boolean = {
+    def tableOf(node: LogicalPlan): Option[Seq[String]] = node match {
+      case LogicalRelationWithTable(_, Some(table)) => Some(table.fullIdent)
+      case h: HiveTableRelation => Some(h.tableMeta.fullIdent)
+      case _ => None
+    }
+    tableOf(relation) match {
+      case Some(name) => node => tableOf(node).contains(name)
+      case None => _ => false
+    }
+  }
+
+  /**
+   * Like [[recacheByPlan]], but only re-caches the entries that refer to the given plan outside
+   * subquery expressions.
+   */
+  private[sql] def recacheByPlanOutsideSubqueries(spark: SparkSession, plan: LogicalPlan): Unit = {
+    val normalized = QueryExecution.normalize(spark, plan)
+    val matches = matchesAcrossReadModes(normalized) { (entryPlan, target) =>
+      entryPlan.exists(_.sameResult(target))
+    }
+    recacheByCondition(spark, cd => matches(cd.plan))
   }
 
   /**
@@ -370,9 +488,75 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
       includeTimeTravel: Boolean = true): Unit = {
     val resolver = spark.sessionState.conf.resolver
     def shouldInvalidate(entry: CachedData): Boolean = {
-      entry.plan.exists(isMatchedTableOrView(_, name, resolver, includeTimeTravel))
+      existsWithSubqueries(entry.plan)(isMatchedTableOrView(_, name, resolver, includeTimeTravel))
     }
     recacheByCondition(spark, shouldInvalidate)
+  }
+
+  /**
+   * Returns whether `f` holds for any node of `plan`, including nodes inside subquery expressions,
+   * so that an entry reading the target only inside a subquery is selected like one reading it in
+   * the main plan. For example, write-driven invalidation skips time-travel relations, so an entry
+   * that reads a table at a pinned version and live only inside a subquery must still match
+   * through the subquery.
+   */
+  private def existsWithSubqueries(plan: LogicalPlan)(f: LogicalPlan => Boolean): Boolean =
+    plan.exists(f) || subqueryPlans(plan).exists(_.exists(f))
+
+  /** All subquery plans of `plan`, including nested ones, or none if it has no subquery. */
+  private def subqueryPlans(plan: LogicalPlan): Seq[LogicalPlan] =
+    if (plan.containsPattern(PLAN_EXPRESSION)) plan.subqueriesAll else Nil
+
+  /**
+   * Returns whether `entryMatches` holds for the plan of a cache entry and `target`, the plan that
+   * invalidation by plan looks for. A relation that records a CHAR/VARCHAR read mode reads the
+   * same data as the padding projection that analysis builds without the read mode, see
+   * spark.sql.charVarchar.readSideInScan.enabled. So when either plan has such a relation, the
+   * plans are compared again with each such relation replaced by that projection, which reaches
+   * an entry built under either value of the setting. Cache lookup compares the plans as they are,
+   * so a scan that normalizes and a projection never share an entry.
+   *
+   * The checks returned for one `target` share the plans without their read modes: the target's
+   * and each entry plan's are derived at most once, so one invalidation can apply several checks
+   * to the same entries. The checks are not thread-safe.
+   */
+  private def matchesAcrossReadModes(target: LogicalPlan)
+      : ((LogicalPlan, LogicalPlan) => Boolean) => LogicalPlan => Boolean = {
+    lazy val targetWithoutReadModes = withoutReadModes(target)
+    // Keyed by identity: the checks see the plan objects of the entries, and hashing a plan by
+    // value would walk it.
+    val entriesWithoutReadModes = new IdentityHashMap[LogicalPlan, Option[LogicalPlan]]()
+    entryMatches => entryPlan => entryMatches(entryPlan, target) || {
+      val entryWithoutReadModes = entriesWithoutReadModes.computeIfAbsent(
+        entryPlan, (p: LogicalPlan) => withoutReadModes(p))
+      (entryWithoutReadModes.isDefined || targetWithoutReadModes.isDefined) &&
+        entryMatches(
+          entryWithoutReadModes.getOrElse(entryPlan),
+          targetWithoutReadModes.getOrElse(target))
+    }
+  }
+
+  /**
+   * `plan` with each relation that records a CHAR/VARCHAR read mode replaced by the padding
+   * projection of that mode, or None if no relation of `plan` records a read mode.
+   */
+  private def withoutReadModes(plan: LogicalPlan): Option[LogicalPlan] = {
+    val hasReadMode = existsWithSubqueries(plan) {
+      case r: LogicalRelation => r.charVarcharReadMode.isDefined
+      case r: HiveTableRelation => r.charVarcharReadMode.isDefined
+      case r: DataSourceV2Relation => r.charVarcharReadMode.isDefined
+      case _ => false
+    }
+    Option.when(hasReadMode) {
+      plan.transformUpWithSubqueries {
+        case r: LogicalRelation if r.charVarcharReadMode.isDefined =>
+          ApplyCharTypePadding.withReadModeAsProjection(r)
+        case r: HiveTableRelation if r.charVarcharReadMode.isDefined =>
+          ApplyCharTypePadding.withReadModeAsProjection(r)
+        case r: DataSourceV2Relation if r.charVarcharReadMode.isDefined =>
+          r.withReadModeAsProjection
+      }
+    }
   }
 
   /**
@@ -405,26 +589,14 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
   private def tryRebuildCacheEntry(spark: SparkSession, cd: CachedData): Option[CachedData] = {
     val sessionWithConfigsOff = getOrCloneSessionWithConfigsOff(spark)
     sessionWithConfigsOff.withActive {
-      tryRefreshPlan(sessionWithConfigsOff, cd.plan).flatMap { refreshedPlan =>
-        try {
-          val qe = QueryExecution.create(
-            sessionWithConfigsOff,
-            refreshedPlan,
-            refreshPhaseEnabled = false)
-          val newKey = qe.normalized
-          val newCache = InMemoryRelation(cd.cachedRepresentation.cacheBuilder, qe)
-          Some(cd.copy(plan = newKey, cachedRepresentation = newCache))
-        } catch {
-          // Re-caching follows the command that invalidated the entry, e.g. a committed write,
-          // and plans the entry in that command's session. In-process Python UDFs check that
-          // session's configuration while planning; if it rejects them, drop the entry rather
-          // than fail a command whose work is done. Other failures still propagate.
-          case e: SparkException
-              if InProcessPythonUDFBuilder.isUnsupportedSessionConfiguration(e) =>
-            logWarning(log"Removed cache entry ${MDC(DATAFRAME_CACHE_ENTRY, cd)} because it " +
-              log"cannot be re-planned in the session that invalidated it", e)
-            None
-        }
+      tryRefreshPlan(sessionWithConfigsOff, cd.plan).map { refreshedPlan =>
+        val qe = QueryExecution.create(
+          sessionWithConfigsOff,
+          refreshedPlan,
+          refreshPhaseEnabled = false)
+        val newKey = qe.normalized
+        val newCache = InMemoryRelation(cd.cachedRepresentation.cacheBuilder, qe)
+        cd.copy(plan = newKey, cachedRepresentation = newCache)
       }
     }
   }
@@ -444,12 +616,27 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
    */
   private def tryRefreshPlan(spark: SparkSession, plan: LogicalPlan): Option[LogicalPlan] = {
     try {
-      stripRootSubqueryAliases(plan) match {
+      val root = stripRootSubqueryAliases(plan)
+      val unwrapped = ApplyCharTypePadding.stripV2TablePadding(root)
+      // Only a scan-mode read or refresh needs the captured policy. With the switch off for
+      // both, keep the original distinction between a cached table and a cached projection.
+      val useReadPolicy = unwrapped match {
+        case r: DataSourceV2Relation =>
+          r.readPolicy.inScan || spark.sessionState.conf.getConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED)
+        case _ => false
+      }
+      val candidate = if (useReadPolicy) unwrapped else root
+      candidate match {
         case r @ ExtractV2CatalogAndIdentifier(catalog, ident)
             if r.timeTravelSpec.isEmpty && !r.table.isInstanceOf[ChangelogTable] =>
           val table = CatalogV2Util.getTable(catalog, ident, options = r.options)
           if (r.table.id == table.id) {
-            Some(DataSourceV2Relation.create(table, Some(catalog), Some(ident), r.options))
+            Some(if (useReadPolicy) {
+              ApplyCharTypePadding.refreshedTableRead(r, table)
+            } else {
+              DataSourceV2Relation.create(table, Some(catalog), Some(ident), r.options)
+            })
           } else {
             None
           }
@@ -568,7 +755,11 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
     //   that a lookup side reads keep using cached data. Today the whole definition is skipped.
     val lookupSidePlans =
       if (entries.isEmpty) Nil else ExternalLookupJoinEligibility.lookupSidePlans(plan)
-    val newPlan = plan.transformDownWithPruning(node => !lookupSidePlans.exists(_ eq node)) {
+    // An UPDATE or a MERGE that was not rewritten as a row-level operation does not run, so
+    // nothing under it needs cached data. The planner only rejects it, and it needs the relation
+    // of the target to name the table.
+    val newPlan = plan.transformDownWithPruning(node => !node.isInstanceOf[UpdateTable] &&
+        !node.isInstanceOf[MergeIntoTable] && !lookupSidePlans.exists(_ eq node)) {
       case command: Command => command
 
       case currentFragment =>
@@ -635,58 +826,70 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
       fs: FileSystem,
       includeTimeTravel: Boolean): Unit = {
     val qualifiedPath = fs.makeQualified(resourcePath)
+    // Cache entries can share a file index, so each index is refreshed once per call. That is
+    // enough, because the condition runs for every entry before any matched entry is rebuilt.
+    // Indexes are compared by reference: InMemoryFileIndex equality compares root paths only.
+    val refreshedIndexes =
+      Collections.newSetFromMap(new IdentityHashMap[FileIndex, java.lang.Boolean])
     recacheByCondition(
       spark,
-      _.plan.exists(lookupAndRefresh(_, fs, qualifiedPath, includeTimeTravel)))
+      entry => lookupAndRefresh(entry.plan, fs, qualifiedPath, includeTimeTravel, refreshedIndexes))
   }
 
   /**
-   * Traverses a given `plan` and searches for the occurrences of `qualifiedPath` in the
-   * [[org.apache.spark.sql.execution.datasources.FileIndex]] of any [[HadoopFsRelation]] nodes
-   * in the plan. If found, we refresh the metadata and return true. Otherwise, this method returns
-   * false.
+   * Searches `plan`, including its subqueries, for the
+   * [[org.apache.spark.sql.execution.datasources.FileIndex]] of file-backed relations under
+   * `qualifiedPath`, refreshes each matching index that is not in `refreshedIndexes` yet, and
+   * returns whether any was found. Unless `includeTimeTravel` is true, relations pinned to a
+   * time-travel version are neither found nor refreshed. Every match is refreshed because the
+   * rebuilt cache entry reuses these indexes. Each distinct index in `plan` is checked against
+   * the path and the time-travel rule at most once, and an index already in `refreshedIndexes`
+   * passed that check for an earlier entry of the same `recacheByPath` call.
    */
   private def lookupAndRefresh(
       plan: LogicalPlan,
       fs: FileSystem,
       qualifiedPath: Path,
-      includeTimeTravel: Boolean): Boolean = {
-    plan match {
+      includeTimeTravel: Boolean,
+      refreshedIndexes: java.util.Set[FileIndex]): Boolean = {
+    def fileIndexOf(node: LogicalPlan): Option[FileIndex] = node match {
       case lr: LogicalRelation => lr.relation match {
-        case hr: HadoopFsRelation =>
-          refreshFileIndexIfNecessary(hr.location, fs, qualifiedPath, includeTimeTravel)
-        case _ => false
+        case hr: HadoopFsRelation => Some(hr.location)
+        case _ => None
       }
 
       case relation @ ExtractV2Table(fileTable: FileTable)
           if includeTimeTravel || relation.timeTravelSpec.isEmpty =>
-        refreshFileIndexIfNecessary(
-          fileTable.fileIndex,
-          fs,
-          qualifiedPath,
-          includeTimeTravel)
+        Some(fileTable.fileIndex)
 
-      case _ => false
+      case _ => None
     }
+
+    val seenIndexes = Collections.newSetFromMap(new IdentityHashMap[FileIndex, java.lang.Boolean])
+    val fileIndexes = (plan +: subqueryPlans(plan)).flatMap(_.flatMap(fileIndexOf)).filter {
+      fileIndex => seenIndexes.add(fileIndex) && (refreshedIndexes.contains(fileIndex) ||
+        needToRefresh(fileIndex, fs, qualifiedPath, includeTimeTravel))
+    }
+    fileIndexes.foreach { fileIndex =>
+      if (refreshedIndexes.add(fileIndex)) fileIndex.refresh()
+    }
+    fileIndexes.nonEmpty
   }
 
   /**
-   * Refresh the given [[FileIndex]] if one of its root paths is a subdirectory of
-   * `qualifiedPath` and either `includeTimeTravel` is true or the index is not an immutable
-   * time-travel snapshot.
-   * @return whether the [[FileIndex]] was refreshed.
+   * Returns whether the given [[FileIndex]] must be refreshed: one of its root paths is a
+   * subdirectory of `qualifiedPath`, and either `includeTimeTravel` is true or the index is not
+   * an immutable time-travel snapshot.
    */
-  private def refreshFileIndexIfNecessary(
+  private def needToRefresh(
       fileIndex: FileIndex,
       fs: FileSystem,
       qualifiedPath: Path,
       includeTimeTravel: Boolean): Boolean = {
-    val needToRefresh = (includeTimeTravel || !fileIndex.isTimeTravel) &&
+    (includeTimeTravel || !fileIndex.isTimeTravel) &&
       fileIndex.rootPaths
         .map(_.makeQualified(fs.getUri, fs.getWorkingDirectory))
         .exists(isSubDir(qualifiedPath, _))
-    if (needToRefresh) fileIndex.refresh()
-    needToRefresh
   }
 
   /**

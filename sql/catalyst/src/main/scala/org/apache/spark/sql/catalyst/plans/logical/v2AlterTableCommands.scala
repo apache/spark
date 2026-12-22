@@ -111,9 +111,9 @@ case class AddColumns(
     table: LogicalPlan,
     columnsToAdd: Seq[QualifiedColType]) extends AlterTableCommand {
   columnsToAdd.foreach { c =>
-    TypeUtils.failWithIntervalType(c.dataType)
+    TypeUtils.failWithIntervalType(c.name, c.dataType)
     TypeUtils.failUnsupportedDataType(c.dataType, conf)
-    TypeUtils.checkFileTypeHasQualifier(c.dataType)
+    TypeUtils.checkFileTypeHasQualifier(Seq(c.name -> c.dataType))
   }
 
   override lazy val resolved: Boolean = table.resolved && columnsToAdd.forall(_.resolved)
@@ -145,9 +145,9 @@ case class ReplaceColumns(
     table: LogicalPlan,
     columnsToAdd: Seq[QualifiedColType]) extends AlterTableCommand {
   columnsToAdd.foreach { c =>
-    TypeUtils.failWithIntervalType(c.dataType)
+    TypeUtils.failWithIntervalType(c.name, c.dataType)
     TypeUtils.failUnsupportedDataType(c.dataType, conf)
-    TypeUtils.checkFileTypeHasQualifier(c.dataType)
+    TypeUtils.checkFileTypeHasQualifier(Seq(c.name -> c.dataType))
   }
 
   override lazy val resolved: Boolean = table.resolved && columnsToAdd.forall(_.resolved)
@@ -274,7 +274,9 @@ case class AlterColumns(
     table: LogicalPlan,
     specs: Seq[AlterColumnSpec],
     fromCommentOn: Boolean = false) extends AlterTableCommand {
-  specs.foreach(_.newDataType.foreach(TypeUtils.checkFileTypeHasQualifier))
+  specs.foreach { spec =>
+    spec.newDataType.foreach(dt => TypeUtils.checkFileTypeHasQualifier(Seq(spec.column.name -> dt)))
+  }
 
   override def changes: Seq[TableChange] = {
     specs.flatMap { spec =>

@@ -22,14 +22,14 @@ import scala.jdk.CollectionConverters._
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.util.RebaseDateTime.RebaseSpec
 import org.apache.spark.sql.connector.expressions.Expression
-import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, Count, Max, Min}
+import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, Count, CountStar, Max, Min}
 import org.apache.spark.sql.connector.read.{SupportsPushDownAggregates, SupportsPushDownVariantExtractions, VariantExtraction}
 import org.apache.spark.sql.execution.datasources.{AggregatePushDownUtils, PartitioningAwareFileIndex}
 import org.apache.spark.sql.execution.datasources.parquet.{ParquetFilters, ParquetUtils, SparkToParquetSchemaConverter}
 import org.apache.spark.sql.execution.datasources.v2.{FileScanBuilder, V2ColumnUtils}
 import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.sources.Filter
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructField, StructType, UserDefinedType, VariantType}
+import org.apache.spark.sql.types.{ArrayType, DataType, FileType, MapType, StructField, StructType, UserDefinedType, VariantType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
 
@@ -132,6 +132,19 @@ case class ParquetScanBuilder(
     // For a column that a file does not have, the reader returns the existence default of the
     // column, if it has one (see `ParquetColumnVector`), which the footer does not know about.
     if (aggregatedFields.exists(_.hasExistenceDefaultValue)) {
+      return false
+    }
+    // The footer holds one column chunk per leaf, and a FILE column has one per field, so the
+    // chunk of a column's statistics is not at its top-level position once the data schema holds
+    // a FILE, also under a user-defined type. Only COUNT(*), which needs the row counts alone, is
+    // answered from the footer then.
+    def holdsFile(dt: DataType): Boolean = dt.existsRecursively {
+      case _: FileType => true
+      case udt: UserDefinedType[_] => holdsFile(udt.sqlType)
+      case _ => false
+    }
+    if (holdsFile(dataSchema) &&
+        !aggregation.aggregateExpressions.forall(_.isInstanceOf[CountStar])) {
       return false
     }
 

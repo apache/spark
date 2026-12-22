@@ -601,13 +601,14 @@ class DataFrameReaderWriterSuite extends SharedSparkSession with BeforeAndAfter 
     val df = spark.read.text(Utils.createTempDir(namePrefix = "text").getCanonicalPath)
 
     var w = df.write.partitionBy("value")
-    var e = intercept[AnalysisException](w.jdbc(null, null, null))
-    Seq("jdbc", "partitioning").foreach { s =>
-      assert(e.getMessage.toLowerCase(Locale.ROOT).contains(s.toLowerCase(Locale.ROOT)))
-    }
+    checkError(
+      exception = intercept[AnalysisException](w.jdbc(null, null, null)),
+      condition = "PARTITIONING_NOT_SUPPORTED",
+      sqlState = "42000",
+      parameters = Map("operation" -> "jdbc"))
 
     w = df.write.bucketBy(2, "value")
-    e = intercept[AnalysisException](w.jdbc(null, null, null))
+    var e = intercept[AnalysisException](w.jdbc(null, null, null))
     Seq("jdbc", "does not support bucketBy right now").foreach { s =>
       assert(e.getMessage.toLowerCase(Locale.ROOT).contains(s.toLowerCase(Locale.ROOT)))
     }
@@ -711,11 +712,41 @@ class DataFrameReaderWriterSuite extends SharedSparkSession with BeforeAndAfter 
 
     // when users do not specify the schema
     val e = intercept[AnalysisException] { dfReader.load() }
-    assert(e.getMessage.contains("A schema needs to be specified when using"))
+    checkError(
+      exception = e,
+      condition = "UNABLE_TO_INFER_SCHEMA",
+      parameters = Map("format" -> "org.apache.spark.sql.sources.AllDataTypesScanSource"),
+      sqlState = "42KD9")
 
     // when users specify the schema
     val inputSchema = new StructType().add("s", StringType, nullable = false)
     assert(dfReader.schema(inputSchema).load().count() == 10)
+  }
+
+  test("read a data source that does not support reads") {
+    checkError(
+      exception = intercept[AnalysisException] {
+        spark.read.format(classOf[WriteOnlyDataSourceForTest].getName).load()
+      },
+      condition = "DATA_SOURCE_BATCH_SCAN_NOT_SUPPORTED",
+      parameters = Map("description" -> classOf[WriteOnlyDataSourceForTest].getName),
+      sqlState = "0A000")
+  }
+
+  test("read a table whose storage option conflicts with an extra option") {
+    withTable("t1151") {
+      sql("CREATE TABLE t1151 (a INT) USING parquet OPTIONS (k 'v1')")
+      checkError(
+        exception = intercept[AnalysisException] {
+          spark.read.option("k", "v2").table("t1151").collect()
+        },
+        condition = "CONFLICTING_EXTRA_OPTION_WITH_TABLE_PROPERTY",
+        parameters = Map(
+          "table" -> "`spark_catalog`.`default`.`t1151`",
+          "key" -> "'k'",
+          "config" -> "\"spark.sql.legacy.extraOptionsBehavior.enabled\""),
+        sqlState = "42710")
+    }
   }
 
   test("text - API and behavior regarding schema") {
@@ -758,9 +789,11 @@ class DataFrameReaderWriterSuite extends SharedSparkSession with BeforeAndAfter 
     testRead(Option(dir).map(spark.read.text).get, data, textSchema)
 
     // Reader, with user specified schema, should just apply user schema on the file data
-    val e = intercept[AnalysisException] { spark.read.schema(userSchema).textFile() }
-    assert(e.getMessage.toLowerCase(Locale.ROOT).contains(
-      "user specified schema not supported"))
+    checkError(
+      exception = intercept[AnalysisException] { spark.read.schema(userSchema).textFile() },
+      condition = "USER_SPECIFIED_SCHEMA_NOT_SUPPORTED",
+      sqlState = "0A000",
+      parameters = Map("operation" -> "textFile"))
     intercept[AnalysisException] { spark.read.schema(userSchema).textFile(dir) }
     intercept[AnalysisException] { spark.read.schema(userSchema).textFile(dir, dir) }
     intercept[AnalysisException] { spark.read.schema(userSchema).textFile(Seq(dir, dir): _*) }
@@ -1137,10 +1170,37 @@ class DataFrameReaderWriterSuite extends SharedSparkSession with BeforeAndAfter 
   test("SPARK-18899: append to a bucketed table using DataFrameWriter with mismatched bucketing") {
     withTable("t") {
       Seq(1 -> "a", 2 -> "b").toDF("i", "j").write.bucketBy(2, "i").saveAsTable("t")
-      val e = intercept[AnalysisException] {
-        Seq(3 -> "c").toDF("i", "j").write.bucketBy(3, "i").mode("append").saveAsTable("t")
-      }
-      assert(e.message.contains("Specified bucketing does not match that of the existing table"))
+      checkError(
+        exception = intercept[AnalysisException] {
+          Seq(3 -> "c").toDF("i", "j").write.bucketBy(3, "i").mode("append").saveAsTable("t")
+        },
+        condition = "BUCKETING_MISMATCH",
+        sqlState = "42P10",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`t`",
+          "specifiedBucketing" -> "3 buckets, bucket columns: [`i`]",
+          "existingBucketing" -> "2 buckets, bucket columns: [`i`]"))
+      checkError(
+        exception = intercept[AnalysisException] {
+          Seq(3 -> "c").toDF("i", "j").write.bucketBy(2, "i").sortBy("j").mode("append")
+            .saveAsTable("t")
+        },
+        condition = "BUCKETING_MISMATCH",
+        sqlState = "42P10",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`t`",
+          "specifiedBucketing" -> "2 buckets, bucket columns: [`i`], sort columns: [`j`]",
+          "existingBucketing" -> "2 buckets, bucket columns: [`i`]"))
+      checkError(
+        exception = intercept[AnalysisException] {
+          Seq(3 -> "c").toDF("i", "j").write.mode("append").saveAsTable("t")
+        },
+        condition = "BUCKETING_MISMATCH",
+        sqlState = "42P10",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`t`",
+          "specifiedBucketing" -> "not bucketed",
+          "existingBucketing" -> "2 buckets, bucket columns: [`i`]"))
     }
   }
 
@@ -1148,12 +1208,47 @@ class DataFrameReaderWriterSuite extends SharedSparkSession with BeforeAndAfter 
     withTable("t") {
       sql("CREATE TABLE t USING org.apache.spark.sql.test.DefaultSource")
 
-      val e = intercept[AnalysisException] {
-        Seq(1 -> "a").toDF("a", "b").write
-          .format("org.apache.spark.sql.test.DefaultSource")
-          .mode("append").saveAsTable("t")
-      }
-      assert(e.message.contains("The column number of the existing table"))
+      checkError(
+        exception = intercept[AnalysisException] {
+          Seq(1 -> "a").toDF("a", "b").write
+            .format("org.apache.spark.sql.test.DefaultSource")
+            .mode("append").saveAsTable("t")
+        },
+        condition = "INSERT_COLUMN_ARITY_MISMATCH.TOO_MANY_DATA_COLUMNS",
+        sqlState = "21S01",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`t`",
+          "tableColumns" -> "`a`",
+          "dataColumns" -> "`a`, `b`"))
+    }
+  }
+
+  test("saveAsTable: column count mismatch with a column name that has a backtick") {
+    withTable("t") {
+      Seq(1).toDF("i").write.format("parquet").saveAsTable("t")
+      checkError(
+        exception = intercept[AnalysisException] {
+          Seq((1, 2)).toDF("i", "a`b").write.format("parquet").mode("append").saveAsTable("t")
+        },
+        condition = "INSERT_COLUMN_ARITY_MISMATCH.TOO_MANY_DATA_COLUMNS",
+        sqlState = "21S01",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`t`",
+          "tableColumns" -> "`i`",
+          "dataColumns" -> "`i`, `a``b`"))
+    }
+  }
+
+  test("saveAsTable: append into a view") {
+    withView("v") {
+      sql("CREATE VIEW v AS SELECT 1 AS i, 'a' AS j")
+      checkError(
+        exception = intercept[AnalysisException] {
+          Seq(2 -> "b").toDF("i", "j").write.mode("append").saveAsTable("v")
+        },
+        condition = "VIEW_WRITE_NOT_ALLOWED",
+        sqlState = "42809",
+        parameters = Map("name" -> "`spark_catalog`.`default`.`v`"))
     }
   }
 
@@ -1168,10 +1263,13 @@ class DataFrameReaderWriterSuite extends SharedSparkSession with BeforeAndAfter 
   test("SPARK-16848: table API throws an exception for user specified schema") {
     withTable("t") {
       val schema = StructType(StructField("a", StringType) :: Nil)
-      val e = intercept[AnalysisException] {
-        spark.read.schema(schema).table("t")
-      }.getMessage
-      assert(e.contains("User specified schema not supported with `table`"))
+      checkError(
+        exception = intercept[AnalysisException] {
+          spark.read.schema(schema).table("t")
+        },
+        condition = "USER_SPECIFIED_SCHEMA_NOT_SUPPORTED",
+        sqlState = "0A000",
+        parameters = Map("operation" -> "table"))
     }
   }
 
@@ -1577,4 +1675,12 @@ class DataFrameReaderWriterSuite extends SharedSparkSession with BeforeAndAfter 
       exception = intercept[SparkIllegalArgumentException](dataFrameWriter.save()),
       condition = "_LEGACY_ERROR_TEMP_2047")
   }
+}
+
+class WriteOnlyDataSourceForTest extends CreatableRelationProvider {
+  override def createRelation(
+      sqlContext: SQLContext,
+      mode: SaveMode,
+      parameters: Map[String, String],
+      data: DataFrame): BaseRelation = null
 }

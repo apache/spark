@@ -32,6 +32,7 @@ import org.apache.spark.sql.catalyst.{QualifiedTableName, TableIdentifier}
 import org.apache.spark.sql.catalyst.catalog._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.execution.datasources._
@@ -86,16 +87,26 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
 
     catalogProxy.getCachedTable(tableIdentifier) match {
       case null => None // Cache miss
-      case logical @ LogicalRelationWithTable(relation: HadoopFsRelation, _) =>
+      case logical @ LogicalRelationWithTable(relation: HadoopFsRelation, catalogTable) =>
         val cachedRelationFileFormatClass = relation.fileFormat.getClass
 
         expectedFileFormat match {
           case `cachedRelationFileFormatClass` =>
+            val expectedSchema =
+              if (sparkSession.sessionState.conf.getConf(CONVERT_METASTORE_AS_NULLABLE)) {
+                schemaInMetastore.asNullable
+              } else {
+                schemaInMetastore
+              }
             // If we have the same paths, same schema, and same partition spec,
             // we will use the cached relation.
             val useCached =
               relation.location.rootPaths.toSet == pathsInMetastore.toSet &&
                 DataTypeUtils.sameType(logical.schema, schemaInMetastore) &&
+                // `sameType` ignores nullability. Compare it in the catalog table, to which
+                // `inferIfNeeded` applied `spark.sql.hive.convertMetastoreAsNullable`, so that a
+                // relation cached with the other value of the configuration is not reused.
+                catalogTable.exists(t => DataType.equalsStructurally(t.schema, expectedSchema)) &&
                 // We don't support hive bucketed tables. This function `getCached` is only used for
                 // converting supported Hive tables to data source tables.
                 relation.bucketSpec.isEmpty &&
@@ -104,9 +115,12 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
             if (useCached) {
               Some(logical)
             } else {
-              // If the cached relation is not updated, we invalidate it right away.
-              catalogProxy.invalidateCachedTable(tableIdentifier)
-              None
+              retypedCached(logical, relation, pathsInMetastore, schemaInMetastore, expectedSchema,
+                partitionSchema).orElse {
+                // If the cached relation is not updated, we invalidate it right away.
+                catalogProxy.invalidateCachedTable(tableIdentifier)
+                None
+              }
             }
           case _ =>
             logWarningUnexpectedFileFormat(tableIdentifier, expectedFileFormat,
@@ -118,6 +132,47 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
         logWarningUnexpectedFileFormat(tableIdentifier, expectedFileFormat, other.toString)
         catalogProxy.invalidateCachedTable(tableIdentifier)
         None
+    }
+  }
+
+  /**
+   * The cached `logical` relation with the CHAR/VARCHAR typing of `schemaInMetastore`, if the two
+   * differ in nothing else: the relation was cached under other CHAR/VARCHAR typing
+   * (spark.sql.preserveCharVarcharTypeInfo or spark.sql.charVarchar.standardSemantics.enabled),
+   * such as by a reference to the table in a persisted view of other typing. The returned relation
+   * keeps the cached file index and its listing, as `FindDataSourceTable` does for data source
+   * tables, and the cached relation stays in the cache. A relation whose partition columns are
+   * typed otherwise is not derived, since its file index reports the partition schema.
+   */
+  private def retypedCached(
+      logical: LogicalRelation,
+      relation: HadoopFsRelation,
+      pathsInMetastore: Seq[Path],
+      schemaInMetastore: StructType,
+      expectedSchema: StructType,
+      partitionSchema: Option[StructType]): Option[LogicalRelation] = {
+    val fields = new FindDataSourceTable.FieldLookup(schemaInMetastore, sessionState.conf.resolver)
+    def retype(schema: StructType): StructType = StructType(schema.map { field =>
+      fields.find(field.name) match {
+        case Some(f) if CharVarcharUtils.getRawTypeString(f.metadata).isDefined =>
+          CharVarcharUtils.charVarcharField(field,
+            firstClassTypes = CharVarcharUtils.hasCharVarchar(f.dataType),
+            restoreDeclaredTypes = true)
+        case _ => field
+      }
+    })
+    logical.catalogTable.filter { _ =>
+      relation.location.rootPaths.toSet == pathsInMetastore.toSet &&
+        relation.bucketSpec.isEmpty &&
+        relation.partitionSchema == partitionSchema.getOrElse(StructType(Nil))
+    }.map { table =>
+      LogicalRelation(
+        relation.copy(dataSchema = retype(relation.dataSchema))(sparkSession),
+        table.copy(schema = retype(table.schema)))
+    }.filter { retyped =>
+      // The checks of `getCached` for a cached relation it reuses, against the re-typed relation.
+      DataTypeUtils.sameType(retyped.schema, schemaInMetastore) &&
+        retyped.catalogTable.exists(t => DataType.equalsStructurally(t.schema, expectedSchema))
     }
   }
 
@@ -222,7 +277,12 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
       }
 
     val result = if (relation.isPartitioned) {
-      val partitionSchema = relation.tableMeta.partitionSchema
+      val partitionSchema =
+        if (sparkSession.sessionState.conf.getConf(CONVERT_METASTORE_AS_NULLABLE)) {
+          relation.tableMeta.partitionSchema.asNullable
+        } else {
+          relation.tableMeta.partitionSchema
+        }
       val rootPaths: Seq[Path] = if (lazyPruningEnabled) {
         Seq(tablePath)
       } else {
@@ -270,7 +330,10 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
           val fsRelation = HadoopFsRelation(
             location = fileIndex,
             partitionSchema = partitionSchema,
-            dataSchema = updatedTable.dataSchema,
+            // The nested fields are nullable, as in the Hive relation and in the conversion of a
+            // table without partitions. The top-level fields follow convertMetastoreAsNullable.
+            dataSchema = StructType(updatedTable.dataSchema.map(f =>
+              f.copy(dataType = f.dataType.asNullable))),
             bucketSpec = hiveBucketSpec,
             fileFormat = fileFormat,
             options = enableDynamicPartition)(sparkSession = sparkSession)
@@ -312,6 +375,11 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
         logicalRelation
       })
     }
+    val convertConfKey = if (fileType == "parquet") {
+      HiveUtils.CONVERT_METASTORE_PARQUET.key
+    } else {
+      HiveUtils.CONVERT_METASTORE_ORC.key
+    }
     // The inferred schema may have different field names as the table schema, we should respect
     // it, but also respect the exprId in table relation output.
     if (result.output.length != relation.output.length) {
@@ -320,7 +388,7 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
         messageParameters = Map(
           "resLen" ->  result.output.length.toString,
           "relLen" -> relation.output.length.toString,
-          "key" -> HiveUtils.CONVERT_METASTORE_PARQUET.key,
+          "key" -> convertConfKey,
           "ident" -> relation.tableMeta.identifier.toString))
     }
     if (!result.output.zip(relation.output).forall {
@@ -328,7 +396,7 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
       throw new AnalysisException(
         errorClass = "_LEGACY_ERROR_TEMP_3097",
         messageParameters = Map(
-          "key" -> HiveUtils.CONVERT_METASTORE_PARQUET.key,
+          "key" -> convertConfKey,
           "ident" -> relation.tableMeta.identifier.toString))
     }
     val newOutput = result.output.zip(relation.output).map {

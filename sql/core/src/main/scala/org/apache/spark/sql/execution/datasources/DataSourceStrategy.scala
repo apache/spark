@@ -43,7 +43,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{AppendData, InsertIntoDir, I
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, StreamingSourceIdentifyingName, Unassigned}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.PushableExpression
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadNormalization, CharVarcharUtils, PushableExpression}
 import org.apache.spark.sql.classic.{SparkSession, Strategy}
 import org.apache.spark.sql.connector.catalog.{SupportsRead, V1Table}
 import org.apache.spark.sql.connector.catalog.TableCapability._
@@ -54,6 +54,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution
 import org.apache.spark.sql.execution.{RowDataSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.command._
+import org.apache.spark.sql.execution.datasources.jdbc.JDBCRelation
 import org.apache.spark.sql.execution.datasources.v2.{ExtractV2Table, PushedDownOperators}
 import org.apache.spark.sql.execution.streaming.runtime.StreamingRelation
 import org.apache.spark.sql.internal.SQLConf
@@ -124,12 +125,15 @@ object DataSourceAnalysis extends Rule[LogicalPlan] {
       }
     }
 
-    // We first drop all leading static partitions using dropWhile and check if there is
-    // any static partition appear after dynamic partitions.
-    partitionList.dropWhile(_.isDefined).collectFirst {
-      case Some(_) =>
+    // A static partition may not follow the first dynamic partition.
+    val firstDynamic = partitionList.indexWhere(_.isEmpty)
+    if (firstDynamic >= 0) {
+      val staticAfterDynamic = partitionList.indexWhere(_.isDefined, firstDynamic)
+      if (staticAfterDynamic >= 0) {
         throw QueryCompilationErrors.invalidOrderingForConstantValuePartitionColumnError(
-          targetPartitionSchema)
+          targetPartitionSchema.fields(staticAfterDynamic).name,
+          targetPartitionSchema.fields(firstDynamic).name)
+      }
     }
 
     assert(partitionList.take(staticPartitions.size).forall(_.isDefined))
@@ -238,6 +242,72 @@ object DataSourceAnalysis extends Rule[LogicalPlan] {
  * data source.
  */
 class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] {
+  import FindDataSourceTable.FieldLookup
+
+  // Whether `cached` types its CHAR/VARCHAR columns differently from a relation built now from
+  // `table`, the metadata the read received: CHAR/VARCHAR were first-class types
+  // (spark.sql.preserveCharVarcharTypeInfo or spark.sql.charVarchar.standardSemantics.enabled) when
+  // it was built and are not now, or the other way around. As `LogicalRelation.apply` types a
+  // build, a build types a column as CHAR/VARCHAR only when `table` does and the current configs
+  // make CHAR/VARCHAR first-class types: the metadata of a `DelegatingTable` keeps the declared
+  // CHAR/VARCHAR types under every typing. A column that the catalog schema keeps as STRING with
+  // CHAR/VARCHAR metadata is STRING in every build, so it never makes a relation stale. Without a
+  // catalog schema, the relation is compared with the current configs.
+  private def hasStaleCharVarcharTypes(
+      cached: LogicalRelation,
+      table: CatalogTable,
+      fields: FieldLookup): Boolean = {
+    lazy val firstClassTypes = conf.charVarcharFirstClassTypes
+    cached.output.exists { attr =>
+      CharVarcharUtils.getRawTypeString(attr.metadata).isDefined && {
+        val builtFirstClass = if (table.schema.isEmpty) {
+          Some(firstClassTypes)
+        } else {
+          fields.find(attr.name).map(f => CharVarcharUtils.hasCharVarchar(f.dataType) &&
+            firstClassTypes)
+        }
+        builtFirstClass.exists(_ != CharVarcharUtils.hasCharVarchar(attr.dataType))
+      }
+    }
+  }
+
+  // The relation of a stale `cached` with the CHAR/VARCHAR typing of `table`, derived from it where
+  // a new resolution would only repeat work: an InMemoryFileIndex, whose listing it keeps, a
+  // CatalogFileIndex of the partitions the catalog tracks, whose file listing cache it keeps, or a
+  // JDBC relation, whose partitions it keeps, so that it equals the cached relation again once the
+  // typing returns and still matches a CACHE TABLE entry. None for other relations and file
+  // indexes, and for a file index that types a CHAR/VARCHAR partition column, which are resolved
+  // again.
+  private def retypedRelation(
+      cached: LogicalRelation,
+      table: CatalogTable,
+      fields: FieldLookup): Option[BaseRelation] = {
+    def retype(schema: StructType): StructType = StructType(schema.map { field =>
+      fields.find(field.name) match {
+        case Some(f) if CharVarcharUtils.getRawTypeString(f.metadata).isDefined =>
+          CharVarcharUtils.charVarcharField(field,
+            firstClassTypes = CharVarcharUtils.hasCharVarchar(f.dataType),
+            restoreDeclaredTypes = true)
+        case _ => field
+      }
+    })
+    if (table.schema.isEmpty) {
+      None
+    } else {
+      cached.relation match {
+        // A CatalogFileIndex reads only the table's identifier, location, storage properties and
+        // partition columns, none of which re-typing the data columns changes.
+        case fs: HadoopFsRelation if (fs.location.isInstanceOf[InMemoryFileIndex] ||
+              fs.location.isInstanceOf[CatalogFileIndex]) &&
+            retype(fs.partitionSchema) == fs.partitionSchema =>
+          Some(fs.copy(dataSchema = retype(fs.dataSchema))(sparkSession))
+        case jdbc: JDBCRelation =>
+          Some(jdbc.copy(schema = retype(jdbc.schema))(jdbc.sparkSession, jdbc.databaseMetadata))
+        case _ => None
+      }
+    }
+  }
+
   private def readDataSourceTable(
       table: CatalogTable, extraOptions: CaseInsensitiveStringMap): LogicalPlan = {
     val qualifiedTableName =
@@ -246,7 +316,32 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
     val dsOptions = DataSourceUtils.generateDatasourceOptions(extraOptions, table)
     val readFileSourceTableCacheIgnoreOptions =
       SQLConf.get.getConf(SQLConf.READ_FILE_SOURCE_TABLE_CACHE_IGNORE_OPTIONS)
-    catalog.getCachedTable(qualifiedTableName) match {
+    val fields = new FieldLookup(table.schema, conf.resolver)
+    val cached = catalog.getCachedTable(qualifiedTableName) match {
+      // The plan above the relation is resolved against its types, so a relation built under
+      // other CHAR/VARCHAR typing is replaced by one with the types of a fresh build. It no longer
+      // matches a CACHE TABLE entry made under the earlier typing, so the table is read from its
+      // source rather than the cached data while the typing configs differ from the values it was
+      // cached with. Once the configs return, the entry matches again only when the relation read
+      // then equals the one it holds: a derived relation does, and so does one resolved again
+      // that compares by value, while one resolved again that compares by reference, such as a
+      // file relation over a MetadataLogFileIndex, no longer matches until the table is cached
+      // again. A derived relation replaces the cached one only without a time-to-live of
+      // the cache, whose expiry a write would restart, and only if the entry is still the one
+      // read here: otherwise each read under the other typing derives it again.
+      case stale: LogicalRelation if hasStaleCharVarcharTypes(stale, table, fields) =>
+        retypedRelation(stale, table, fields) match {
+          case Some(relation) =>
+            val plan = LogicalRelation(relation, table)
+            catalog.replaceCachedTable(qualifiedTableName, stale, plan)
+            plan
+          case None =>
+            catalog.invalidateCachedTable(qualifiedTableName)
+            null
+        }
+      case other => other
+    }
+    cached match {
       case null =>
         val dataSource =
           DataSource(
@@ -269,7 +364,7 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
       // 2. Return a new LogicalRelation with the updated HadoopFsRelation
       // This ensures the relation reflects any changes in data source options.
       // Otherwise, leave the cached table relation as is
-      case r @ LogicalRelation(fsRelation: HadoopFsRelation, _, _, _, _)
+      case r @ LogicalRelation(fsRelation: HadoopFsRelation, _, _, _, _, _)
         if !readFileSourceTableCacheIgnoreOptions &&
           (new CaseInsensitiveStringMap(fsRelation.options.asJava) !=
           new CaseInsensitiveStringMap(dsOptions.asJava)) =>
@@ -307,7 +402,7 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
       i.copy(table = DDLUtils.readHiveTable(tableMeta))
 
     case append @ AppendData(
-        ExtractV2Table(V1Table(table: CatalogTable)), _, _, _, _, _, _) if !append.isByName =>
+        ExtractV2Table(V1Table(table: CatalogTable)), _, _, _, _, _, _, _) if !append.isByName =>
       InsertIntoStatement(UnresolvedCatalogRelation(table),
         table.partitionColumnNames.map(name => name -> None).toMap,
         Seq.empty, append.query, false, append.isByName)
@@ -380,6 +475,34 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
   }
 }
 
+private[sql] object FindDataSourceTable {
+  /**
+   * Finds for a column name the field that `schema.find(f => resolver(f.name, name))` finds, for
+   * the resolver of case-sensitive or case-insensitive analysis, without a scan of the whole schema
+   * per name: the first lookup groups the fields by a key that two names share whenever the
+   * resolver matches them, and the resolver then picks the first match in the group of the name.
+   */
+  class FieldLookup(schema: StructType, resolver: Resolver) {
+    private lazy val fieldsByKey = schema.fields.toSeq.groupBy(f => key(f.name))
+
+    // String.equalsIgnoreCase, the resolver of case-insensitive analysis, matches two names
+    // without surrogates only when Character.toLowerCase(Character.toUpperCase(_)) maps their
+    // characters to the same characters, and never matches a name with a surrogate with one
+    // without, so the names with surrogates share one key, which no other name maps to. The
+    // resolver of case-sensitive analysis matches only equal names, which share a key too.
+    private def key(name: String): String = {
+      if (name.exists(Character.isSurrogate)) {
+        Character.MIN_SURROGATE.toString
+      } else {
+        name.map(c => Character.toLowerCase(Character.toUpperCase(c)))
+      }
+    }
+
+    def find(name: String): Option[StructField] =
+      fieldsByKey.getOrElse(key(name), Nil).find(f => resolver(f.name, name))
+  }
+}
+
 
 /**
  * A Strategy for planning scans over data sources defined using the sources API.
@@ -387,6 +510,8 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
 object DataSourceStrategy
   extends Strategy with Logging with CastSupport with PredicateHelper with SQLConfHelper {
 
+  // Keep the source kinds that support scan-side normalization in sync with
+  // ApplyCharTypePadding.isScanOwned, which omits the normalization projection for them.
   def apply(plan: LogicalPlan): Seq[execution.SparkPlan] = plan match {
     case PhysicalOperation(projects, filters, l @ LogicalRelationWithTable(t: CatalystScan, _)) =>
       pruneFilterProjectRaw(
@@ -411,6 +536,30 @@ object DataSourceStrategy
         filters,
         (a, _) => toCatalystRDD(l, a, t.buildScan(a.map(_.name).toArray))) :: Nil
 
+    // A TableScan returns every column and filters nothing, so the filters stay above the scan.
+    // The scan normalizes only the columns that the query references, as a pruned scan does.
+    case PhysicalOperation(projects, filters,
+                           l @ LogicalRelationWithTable(baseRelation: TableScan, _))
+        if l.charVarcharReadMode.isDefined =>
+      val required = AttributeSet(projects.flatMap(_.references) ++ filters.flatMap(_.references))
+      val normalization = l.charVarcharReadMode.flatMap { mode =>
+        CharVarcharReadNormalization.fromScanOutput(mode, l.output, l.output, required.contains)
+      }
+      val scan = RowDataSourceScanExec(
+        l.output,
+        l.output.toStructType,
+        Set.empty,
+        Set.empty,
+        PushedDownOperators(None, None, None, None, Seq.empty, Seq.empty, Seq.empty, None),
+        toCatalystRDD(l, baseRelation.buildScan()),
+        baseRelation,
+        l.stream,
+        None,
+        normalization)
+      val filtered = filters.reduceLeftOption(expressions.And)
+        .map(execution.FilterExec(_, scan)).getOrElse(scan)
+      (if (projects == l.output) filtered else execution.ProjectExec(projects, filtered)) :: Nil
+
     case l @ LogicalRelationWithTable(baseRelation: TableScan, _) =>
       RowDataSourceScanExec(
         l.output,
@@ -421,9 +570,20 @@ object DataSourceStrategy
         toCatalystRDD(l, baseRelation.buildScan()),
         baseRelation,
         l.stream,
+        None,
         None) :: Nil
 
     case _ => Nil
+  }
+
+  // The normalization of the CHAR/VARCHAR values that a scan of `columns` returns, which the
+  // scan applies to the rows the source returns.
+  private def scanNormalization(
+      relation: LogicalRelation,
+      columns: Seq[Attribute]): Option[CharVarcharReadNormalization] = {
+    relation.charVarcharReadMode.flatMap { mode =>
+      CharVarcharReadNormalization.fromOutput(mode, columns)
+    }
   }
 
   // Based on Public API.
@@ -446,8 +606,8 @@ object DataSourceStrategy
   //  1. A `Seq[Attribute]`, containing all required column attributes. Used to handle relation
   //     traits that support column pruning (e.g. `PrunedScan` and `PrunedFilteredScan`).
   //
-  //  2. A `Seq[Expression]`, containing all gathered Catalyst filter expressions, only used for
-  //     `CatalystScan`.
+  //  2. A `Seq[Expression]` for `CatalystScan`: predicates the source may evaluate on raw
+  //     values. A predicate that needs a normalized value stays above the scan.
   //
   //  3. A `Seq[Filter]`, containing all data source `Filter`s that are converted from (possibly a
   //     subset of) Catalyst filter expressions and can be handled by `relation`.  Used to handle
@@ -468,11 +628,27 @@ object DataSourceStrategy
       case a: AttributeReference => relation.attributeMap(a) // Match original case of attributes.
     }}
 
-    val (unhandledPredicates, pushedFilters, handledFilters) =
-      selectFilters(relation.relation, candidatePredicates)
+    val normalizedOutput = AttributeSet(CharVarcharReadNormalization.normalizedAttributes(
+      CharVarcharReadNormalization.ofRelation(relation.charVarcharReadMode, relation.output),
+      relation.output))
+    def readsNormalized(p: Expression): Boolean = p.references.exists(normalizedOutput.contains)
+    // A source can reject NULLs on a top-level CHAR/VARCHAR column without reading its value.
+    // It must not compare raw values or use IS NULL to discard a non-null value before a check.
+    val scanPredicates = candidatePredicates.filter {
+      case expressions.IsNotNull(a: Attribute) if a.dataType.isInstanceOf[StringType] => true
+      case p => !readsNormalized(p)
+    }
+    val (unhandledScanPredicates, pushedFilters, handledFilters) =
+      selectFilters(relation.relation, scanPredicates)
 
-    // Combines all Catalyst filter `Expression`s that are either not convertible to data source
-    // `Filter`s or cannot be handled by `relation`.
+    // Keep filters the source cannot handle and all predicates on normalized columns. Even if
+    // the source handles IS NOT NULL, the scan must still read and check the non-null values.
+    val unhandledPredicates = if (normalizedOutput.isEmpty) {
+      unhandledScanPredicates
+    } else {
+      unhandledScanPredicates.filterNot(readsNormalized) ++
+        candidatePredicates.filter(readsNormalized)
+    }
     val filterCondition = unhandledPredicates.reduceLeftOption(expressions.And)
 
     if (projects.map(_.toAttribute) == projects &&
@@ -493,10 +669,11 @@ object DataSourceStrategy
         pushedFilters.toSet,
         handledFilters,
         PushedDownOperators(None, None, None, None, Seq.empty, Seq.empty, Seq.empty, None),
-        scanBuilder(requestedColumns, candidatePredicates, pushedFilters),
+        scanBuilder(requestedColumns, scanPredicates, pushedFilters),
         relation.relation,
         relation.stream,
-        relation.catalogTable.map(_.identifier))
+        relation.catalogTable.map(_.identifier),
+        scanNormalization(relation, requestedColumns))
       filterCondition.map(execution.FilterExec(_, scan)).getOrElse(scan)
     } else {
       // A set of column attributes that are only referenced by pushed down filters.  We can
@@ -517,10 +694,11 @@ object DataSourceStrategy
         pushedFilters.toSet,
         handledFilters,
         PushedDownOperators(None, None, None, None, Seq.empty, Seq.empty, Seq.empty, None),
-        scanBuilder(requestedColumns, candidatePredicates, pushedFilters),
+        scanBuilder(requestedColumns, scanPredicates, pushedFilters),
         relation.relation,
         relation.stream,
-        relation.catalogTable.map(_.identifier))
+        relation.catalogTable.map(_.identifier),
+        scanNormalization(relation, requestedColumns))
       execution.ProjectExec(
         projects, filterCondition.map(execution.FilterExec(_, scan)).getOrElse(scan))
     }

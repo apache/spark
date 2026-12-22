@@ -18,12 +18,13 @@
 package org.apache.spark.sql
 
 import scala.collection.mutable.ArrayBuffer
+import scala.reflect.ClassTag
 
-import org.apache.spark.{SparkArithmeticException, SparkConf, SparkRuntimeException}
+import org.apache.spark.{SparkArithmeticException, SparkConf, SparkNumberFormatException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.serializer.JavaSerializer
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{CreateNamedStruct, EqualTo, Expression,
-  ExprId, GetStructField, GreaterThanOrEqual, Literal, NamedExpression, OuterReference,
+import org.apache.spark.sql.catalyst.expressions.{Attribute, CreateNamedStruct, EqualTo, EvalOnlyWhen,
+  Expression, ExprId, GetStructField, GreaterThanOrEqual, Literal, NamedExpression, OuterReference,
   PlanExpression, Rand, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, GeneratePredicate}
 import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftSemi}
@@ -1539,9 +1540,8 @@ class SubquerySuite extends SharedSparkSession
       checkAnswer(df, Seq(Row(0, 0), Row(2, 0)))
       // need to execute the query before we can examine fs.inputRDDs()
       assert(stripAQEPlan(df.queryExecution.executedPlan) match {
-        case WholeStageCodegenExec(ColumnarToRowExec(InputAdapter(
-            fs @ FileSourceScanExec(_, _, _, _, partitionFilters, _, _, _, _, _, _, _)))) =>
-          partitionFilters.exists(ExecSubqueryExpression.hasSubquery) &&
+        case WholeStageCodegenExec(ColumnarToRowExec(InputAdapter(fs: FileSourceScanExec))) =>
+          fs.partitionFilters.exists(ExecSubqueryExpression.hasSubquery) &&
             fs.inputRDDs().forall(
               _.asInstanceOf[FileScanRDD].filePartitions.forall(
                 _.files.forall(_.urlEncodedPath.contains("p=0"))))
@@ -1760,6 +1760,232 @@ class SubquerySuite extends SharedSparkSession
             |    )
             |) = 2""".stripMargin),
       Row(1) :: Row(1) :: Row(null) :: Row(null) :: Nil)
+  }
+
+  test("SPARK-61482: a Python UDF over an aggregate in COUNT-bug handling runs only where " +
+      "it is needed") {
+    import IntegratedUDFTestUtils._
+
+    assume(shouldTestPythonUDFs)
+
+    val inv = TestFailingPythonUDF(name = "inv")
+    registerTestUDF(inv, spark)
+
+    // Every outer row has matching inner rows, so count(*) is never 0. Before this change the
+    // Python UDF was lifted out of the conditional branch and inv(0) from the zero-row result
+    // was evaluated for every outer row, failing even here; now it runs only for outer rows
+    // without matching inner rows, of which there are none.
+    withTempView("lo", "ri") {
+      Seq(2, 3, 6).toDF("a").createOrReplaceTempView("lo")
+      Seq((2, 3.0), (2, 3.0), (3, 2.0), (6, 1.0)).toDF("c", "d").createOrReplaceTempView("ri")
+
+      checkAnswer(
+        sql("SELECT lo.a, (SELECT sum(x) FROM (SELECT inv(count(*)) AS x FROM ri " +
+          "WHERE ri.c = lo.a)) FROM lo ORDER BY lo.a"),
+        Row(2, 50) :: Row(3, 100) :: Row(6, 100) :: Nil)
+      // The same in a LATERAL subquery.
+      checkAnswer(
+        sql("SELECT lo.a, t.x FROM lo, LATERAL (SELECT inv(count(*)) AS x FROM ri " +
+          "WHERE ri.c = lo.a) t ORDER BY lo.a"),
+        Row(2, 50) :: Row(3, 100) :: Row(6, 100) :: Nil)
+
+      // With the config off, the UDF is evaluated for every row again and the query fails.
+      withSQLConf(
+          SQLConf.DECORRELATE_INNER_QUERY_COUNT_BUG_EVAL_UDF_CONDITIONALLY_ENABLED.key -> "false") {
+        val e = intercept[Exception] {
+          sql("SELECT lo.a, (SELECT sum(x) FROM (SELECT inv(count(*)) AS x FROM ri " +
+            "WHERE ri.c = lo.a)) FROM lo").collect()
+        }
+        assert(e.getMessage.contains("ZeroDivisionError"))
+      }
+    }
+  }
+
+  test("SPARK-61482: a Python UDF over an aggregate is evaluated for the non-matching outer " +
+      "rows and interleaved with the matching ones in input order") {
+    import IntegratedUDFTestUtils._
+
+    assume(shouldTestPythonUDFs)
+
+    // Identity UDFs, so a non-matching outer row evaluates udf(0) = 0 and the query returns
+    // results. Odd `a` have no matching `ri` row, so the conditional branch is taken and the UDF
+    // is evaluated for them; even `a` match, so the UDF is skipped and the row streams. `udf` is
+    // deterministic (its result over zero rows is reused), `rnd` is marked non-deterministic (so
+    // it goes through the buffered path that interleaves the skipped rows back in order).
+    val udf = TestPythonUDF(name = "udf")
+    registerTestUDF(udf, spark)
+    val rnd = TestPythonUDF(name = "rnd", deterministic = false)
+    registerTestUDF(rnd, spark)
+
+    withTempView("lo", "ri") {
+      (1 to 8).toDF("a").createOrReplaceTempView("lo")
+      Seq(2, 4, 6, 8).toDF("c").createOrReplaceTempView("ri")
+
+      // A small batch size, so the buffered path sends several batches rather than one.
+      withSQLConf(SQLConf.PYTHON_UDF_MAX_RECORDS_PER_BATCH.key -> "2") {
+        val expected = (1 to 8).map(a => Row(a, if (a % 2 == 0) 1 else 0))
+        // Nested so that it is decorrelated through DecorrelateInnerQuery's domain join (a single
+        // top-level aggregate would go through constructLeftJoins; see SPARK-61660).
+        for (name <- Seq("udf", "rnd")) {
+          val scalar = s"SELECT lo.a, (SELECT sum(x) FROM (SELECT $name(count(*)) AS x FROM ri " +
+            "WHERE ri.c = lo.a)) FROM lo ORDER BY lo.a"
+          checkAnswer(sql(scalar), expected)
+          // The query gets the marker (the count-bug subquery is decorrelated into the main plan).
+          assert(
+            sql(scalar).queryExecution.optimizedPlan.exists(
+              _.expressions.exists(_.exists(_.isInstanceOf[EvalOnlyWhen]))),
+            s"the $name query should get an EvalOnlyWhen marker")
+        }
+        // The same through a LATERAL join.
+        checkAnswer(
+          sql("SELECT lo.a, t.x FROM lo, LATERAL (SELECT udf(count(*)) AS x FROM ri " +
+            "WHERE ri.c = lo.a) t ORDER BY lo.a"),
+          expected)
+      }
+    }
+  }
+
+  test("SPARK-61482: an IN subquery with a UDF over an aggregate runs the UDF only where " +
+      "needed") {
+    import IntegratedUDFTestUtils._
+
+    assume(shouldTestPythonUDFs)
+
+    val inv = TestFailingPythonUDF(name = "inv")
+    registerTestUDF(inv, spark)
+
+    withTempView("lo", "ri") {
+      // Every outer row matches, so inv(0) from the zero-row result must not run.
+      Seq(2, 6).toDF("a").createOrReplaceTempView("lo")
+      Seq(2, 6).toDF("c").createOrReplaceTempView("ri")
+      // inv(count(*)) = inv(1) = 100 for each matching row, so 100 is in the subquery result;
+      // RewritePredicateSubquery turns the IN predicate into a semi join.
+      val in = "SELECT lo.a FROM lo WHERE 100 IN " +
+        "(SELECT inv(count(*)) FROM ri WHERE ri.c = lo.a) ORDER BY lo.a"
+      checkAnswer(sql(in), Row(2) :: Row(6) :: Nil)
+      assert(
+        sql(in).queryExecution.optimizedPlan.exists(
+          _.expressions.exists(_.exists(_.isInstanceOf[EvalOnlyWhen]))),
+        "the IN subquery should get an EvalOnlyWhen marker")
+      // With the config off, inv(0) is evaluated for every row again and the query fails.
+      withSQLConf(
+          SQLConf.DECORRELATE_INNER_QUERY_COUNT_BUG_EVAL_UDF_CONDITIONALLY_ENABLED.key -> "false") {
+        val e = intercept[Exception](sql(in).collect())
+        assert(e.getMessage.contains("ZeroDivisionError"))
+      }
+      // An outer row with no matching row genuinely evaluates inv(0), so it still fails.
+      sql("SELECT * FROM VALUES (2), (3), (6) AS t(a)").createOrReplaceTempView("lo")
+      val e = intercept[Exception](sql(in).collect())
+      assert(e.getMessage.contains("ZeroDivisionError"))
+    }
+  }
+
+  test("SPARK-61482: an EXISTS subquery is unaffected, since its output is pruned") {
+    import IntegratedUDFTestUtils._
+
+    assume(shouldTestPythonUDFs)
+
+    val inv = TestFailingPythonUDF(name = "inv")
+    registerTestUDF(inv, spark)
+
+    withTempView("lo", "ri") {
+      Seq(2, 6).toDF("a").createOrReplaceTempView("lo")
+      Seq(2, 6).toDF("c").createOrReplaceTempView("ri")
+      // The subquery's output (the UDF) is pruned before ExtractPythonUDFs runs, so inv is never
+      // evaluated and the result does not depend on the config; no marker is added.
+      val ex = "SELECT lo.a FROM lo WHERE EXISTS " +
+        "(SELECT inv(count(*)) FROM ri WHERE ri.c = lo.a) ORDER BY lo.a"
+      checkAnswer(sql(ex), Row(2) :: Row(6) :: Nil)
+      assert(
+        !sql(ex).queryExecution.optimizedPlan.exists(
+          _.expressions.exists(_.exists(_.isInstanceOf[EvalOnlyWhen]))),
+        "an EXISTS subquery should have no marker")
+      withSQLConf(
+          SQLConf.DECORRELATE_INNER_QUERY_COUNT_BUG_EVAL_UDF_CONDITIONALLY_ENABLED.key -> "false") {
+        checkAnswer(sql(ex), Row(2) :: Row(6) :: Nil)
+      }
+    }
+  }
+
+  test("SPARK-61482: a scalar pandas UDF over an aggregate is evaluated through the row path") {
+    import IntegratedUDFTestUtils._
+
+    assume(shouldTestPandasUDFs)
+
+    // A scalar pandas UDF is evaluated by ArrowEvalPythonExec; with the marker's condition it
+    // reads rows instead of columnar input. `pdf` is the identity, so a matching row (count 1)
+    // gives 1 and a non-matching row gives pdf(0) = 0.
+    val pdf = TestScalarPandasUDF(name = "pdf")
+    registerTestUDF(pdf, spark)
+
+    withTempView("lo", "ri") {
+      (1 to 6).toDF("a").createOrReplaceTempView("lo")
+      Seq(2, 4, 6).toDF("c").createOrReplaceTempView("ri")
+      val scalar = "SELECT lo.a, (SELECT sum(x) FROM (SELECT pdf(count(*)) AS x FROM ri " +
+        "WHERE ri.c = lo.a)) FROM lo ORDER BY lo.a"
+      checkAnswer(sql(scalar), (1 to 6).map(a => Row(a, if (a % 2 == 0) 1 else 0)))
+      // The pandas UDF (evaluated by ArrowEvalPythonExec) gets the marker; that it reads rows
+      // rather than columnar input with a condition is covered by ExtractPythonUDFsSuite.
+      assert(
+        sql(scalar).queryExecution.optimizedPlan.exists(
+          _.expressions.exists(_.exists(_.isInstanceOf[EvalOnlyWhen]))),
+        "the pandas query should get an EvalOnlyWhen marker")
+    }
+  }
+
+  test("SPARK-61482: a failing Python UDF over an aggregate still fails for a non-matching " +
+      "outer row") {
+    import IntegratedUDFTestUtils._
+
+    assume(shouldTestPythonUDFs)
+
+    val inv = TestFailingPythonUDF(name = "inv")
+    registerTestUDF(inv, spark)
+
+    withTempView("lo", "ri") {
+      // `3` has no matching row, so its zero-row count(*) = 0 reaches inv(0) and fails; the
+      // matching rows never evaluate the UDF.
+      Seq(2, 3, 6).toDF("a").createOrReplaceTempView("lo")
+      Seq(2, 6).toDF("c").createOrReplaceTempView("ri")
+      val e = intercept[Exception] {
+        sql("SELECT lo.a, (SELECT sum(x) FROM (SELECT inv(count(*)) AS x FROM ri " +
+          "WHERE ri.c = lo.a)) FROM lo").collect()
+      }
+      assert(e.getMessage.contains("ZeroDivisionError"))
+    }
+  }
+
+  test("SPARK-61482: a guarded Python UDF keeps working and its plan has no marker") {
+    import IntegratedUDFTestUtils._
+
+    assume(shouldTestPythonUDFs)
+
+    val inv = TestFailingPythonUDF(name = "inv")
+    registerTestUDF(inv, spark)
+
+    // The UDF is guarded by the aggregate value, so over zero rows the branch folds away and no
+    // UDF is left in the zero-row result; the marker is dropped and the plan matches the one
+    // without this change, computing the same result for every outer row, matched or not.
+    val guarded =
+      "SELECT l.a, (SELECT sum(d) FROM (SELECT CASE WHEN count(*) = 0 THEN 0 " +
+        "ELSE inv(100 div count(*)) END AS d FROM r WHERE r.c = l.a)) FROM l ORDER BY l.a"
+    checkAnswer(
+      sql(guarded),
+      Row(null, 0) :: Row(null, 0) :: Row(1, 0) :: Row(1, 0) :: Row(2, 2) :: Row(2, 2) ::
+        Row(3, 1) :: Row(6, 1) :: Nil)
+    assert(
+      !sql(guarded).queryExecution.optimizedPlan.exists(
+        _.expressions.exists(_.exists(_.isInstanceOf[EvalOnlyWhen]))),
+      "a guarded UDF should leave no EvalOnlyWhen marker in the plan")
+
+    // An unguarded UDF over an aggregate keeps the marker.
+    val unguarded =
+      "SELECT l.a, (SELECT sum(d) FROM (SELECT inv(count(*)) AS d FROM r WHERE r.c = l.a)) " +
+        "FROM l WHERE l.a IN (2, 3, 6)"
+    assert(
+      sql(unguarded).queryExecution.optimizedPlan.exists(
+        _.expressions.exists(_.exists(_.isInstanceOf[EvalOnlyWhen]))),
+      "an unguarded UDF over an aggregate should keep an EvalOnlyWhen marker")
   }
 
   test("SPARK-28441: COUNT bug with nasty predicate expr with PythonUDF") {
@@ -2790,6 +3016,108 @@ class SubquerySuite extends SharedSparkSession
     assert(exposedAttribute.exprId == outerReferenceAttribute.exprId)
   }
 
+  test("SPARK-62946: resolve outer references of a subquery in an ORDER BY aggregate against " +
+      "the input of the aggregate") {
+    // The single-pass resolver does not resolve these outer references the way the fixed-point
+    // analyzer does yet.
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      withTempView("orders", "fx") {
+        sql("CREATE TEMPORARY VIEW orders(store, region, qty) AS VALUES " +
+          "(1, 'eu', 2), (1, 'us', 3), (2, 'eu', 5), (2, NULL, 1)")
+        sql("CREATE TEMPORARY VIEW fx(region, w) AS VALUES ('eu', 2), ('us', 3)")
+        val weighted = "sum(qty * (SELECT max(w) FROM fx WHERE fx.region = o.region))"
+
+        def outerReferenceIds(plan: LogicalPlan): Seq[ExprId] = plan.flatMap {
+          _.expressions.flatMap(_.flatMap {
+            case s: SubqueryExpression =>
+              s.plan.flatMap(_.expressions.flatMap(_.collect {
+                case o: OuterReference => o.e.asInstanceOf[Attribute].exprId
+              }))
+            case _ => Nil
+          })
+        }
+
+        // A grouping column that is not in the SELECT list resolves to the input of the
+        // aggregate, as it does when it is in the SELECT list.
+        Seq("store", "store, region").foreach { selectList =>
+          val df = sql(s"SELECT $selectList FROM orders o GROUP BY store, region " +
+            s"ORDER BY $weighted NULLS FIRST, store")
+          checkAnswer(df.select("store"), Row(2) :: Row(1) :: Row(1) :: Row(2) :: Nil)
+          val agg = df.queryExecution.analyzed.collectFirst { case a: Aggregate => a }.get
+          assert(outerReferenceIds(agg) ==
+            agg.child.output.filter(_.name == "region").map(_.exprId))
+        }
+
+        // A selected grouping column whose name is ambiguous among the input of the aggregate.
+        checkAnswer(
+          sql("SELECT o.store, o.qty FROM orders o CROSS JOIN (SELECT 0 AS qty) p " +
+            "GROUP BY o.store, o.qty " +
+            "ORDER BY sum((SELECT max(w) FROM fx WHERE w > qty)) NULLS FIRST, o.store"),
+          Row(1, 3) :: Row(2, 5) :: Row(1, 2) :: Row(2, 1) :: Nil)
+
+        // A column that is neither grouped nor selected.
+        checkAnswer(
+          sql(s"SELECT store FROM orders o GROUP BY store ORDER BY $weighted DESC"),
+          Row(1) :: Row(2) :: Nil)
+        checkAnswer(
+          sql("SELECT store FROM orders o GROUP BY store ORDER BY sum(CASE WHEN EXISTS " +
+            "(SELECT 1 FROM fx WHERE fx.region = o.region) THEN 0 ELSE qty END) DESC"),
+          Row(2) :: Row(1) :: Nil)
+        checkAnswer(
+          sql(s"SELECT store FROM orders o GROUP BY ROLLUP(store) ORDER BY $weighted DESC"),
+          Row(null) :: Row(1) :: Row(2) :: Nil)
+        checkAnswer(
+          sql(s"SELECT store FROM orders o GROUP BY store HAVING store > 0 ORDER BY $weighted"),
+          Row(2) :: Row(1) :: Nil)
+
+        // Outside an aggregate function, the column still cannot be referenced.
+        val e = intercept[AnalysisException] {
+          sql("SELECT store FROM orders o GROUP BY store " +
+            "ORDER BY (SELECT max(w) FROM fx WHERE fx.region = o.region)").collect()
+        }
+        assert(e.getCondition.startsWith("UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY"))
+      }
+    }
+  }
+
+  test("SPARK-62946: legacy resolution of outer references of a subquery in ORDER BY and " +
+      "HAVING over an aggregate") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.LEGACY_ORDER_BY_AND_HAVING_SUBQUERY_OUTER_REFERENCES.key -> "true") {
+      withTempView("orders", "fx") {
+        sql("CREATE TEMPORARY VIEW orders(store, region, qty) AS VALUES " +
+          "(1, 'eu', 2), (1, 'us', 3), (2, 'eu', 5), (2, NULL, 1)")
+        sql("CREATE TEMPORARY VIEW fx(region, w) AS VALUES ('eu', 2), ('us', 3)")
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("SELECT store FROM orders o GROUP BY store " +
+              "ORDER BY sum(qty * (SELECT max(w) FROM fx WHERE fx.region = o.region))").collect()
+          },
+          condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+          parameters = Map("objectName" -> "`o`.`region`", "proposal" -> "`fx`.`region`, `fx`.`w`"),
+          context = ExpectedContext(fragment = "o.region", start = 102, stop = 109))
+        try {
+          sql("DECLARE VARIABLE qty INT DEFAULT 2")
+          checkAnswer(
+            sql("SELECT store FROM orders o GROUP BY store " +
+              "ORDER BY (SELECT max(w) FROM fx WHERE fx.w > qty), store"),
+            Row(1) :: Row(2) :: Nil)
+          sql("DECLARE OR REPLACE VARIABLE qty INT DEFAULT 100")
+          checkAnswer(
+            sql("SELECT o.store, o.qty FROM orders o CROSS JOIN (SELECT 0 AS qty) p " +
+              "GROUP BY o.store, o.qty HAVING sum((SELECT max(w) FROM fx WHERE w > qty)) > 0"),
+            Nil)
+        } finally {
+          sql("DROP TEMPORARY VARIABLE IF EXISTS qty")
+        }
+      }
+    }
+  }
+
   // The SPARK-58481 SQL cases below must reach the physical InSubqueryExec, whose nullability and
   // multi-column evaluation are under test. A deterministic IN referencing only one join input
   // of an inner join is pushed into that input by PushPredicateThroughJoin and then rewritten
@@ -3399,6 +3727,155 @@ class SubquerySuite extends SharedSparkSession
         sql("SELECT * FROM t1 WHERE t1.a = 1 AND " +
           "t1.b = (SELECT max(t2.b) FROM t2 WHERE t2.a = t1.a)"),
         Row(1, 2))
+    }
+  }
+
+  test("SPARK-61444: COUNT bug with a result on zero rows that fails to evaluate") {
+    withTempView("o", "o2", "e", "i") {
+      Seq(1, 2).toDF("k").createOrReplaceTempView("o")
+      Seq(1, 2, 3).toDF("k").createOrReplaceTempView("o2")
+      Seq.empty[Int].toDF("k").createOrReplaceTempView("e")
+      Seq((1, 100), (1, 200), (2, 300)).toDF("k", "v").createOrReplaceTempView("i")
+      // The outer row k = 3 of o2 has no matching rows and uses the result on zero rows. The query
+      // is still optimized and planned, and fails when it runs.
+      def checkFailsAtRuntime[T <: SparkThrowable : ClassTag](
+          query: String,
+          condition: String): Unit = withClue(query) {
+        val df = sql(query)
+        df.queryExecution.executedPlan
+        val e = intercept[T](df.collect())
+        assert(e.getCondition === condition)
+      }
+      def checkFailsWhileOptimized[T <: SparkThrowable : ClassTag](
+          query: String,
+          condition: String): Unit = withClue(query) {
+        val e = intercept[T](sql(query).queryExecution.executedPlan)
+        assert(e.getCondition === condition)
+      }
+
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        // Every outer row has matching rows, so the result on zero rows is not used, and the
+        // queries must not fail while the subquery is rewritten.
+        // The top Aggregate, handled in RewriteCorrelatedScalarSubquery.constructLeftJoins.
+        checkAnswer(
+          sql("SELECT k, (SELECT 10 / coalesce(max(v), 0) FROM i WHERE i.k = o.k) FROM o"),
+          Row(1, 0.05) :: Row(2, 10.0 / 300) :: Nil)
+        checkAnswer(
+          sql("SELECT k, (SELECT CAST(coalesce(max(CAST(v AS STRING)), 'x') AS INT) " +
+            "FROM i WHERE i.k = o.k) FROM o"),
+          Row(1, 200) :: Row(2, 300) :: Nil)
+        checkAnswer(
+          sql("SELECT k FROM o WHERE (SELECT 10 / coalesce(max(v), 0) FROM i WHERE i.k = o.k) " +
+            "> 0.04"),
+          Row(1) :: Nil)
+        // A HAVING clause whose condition fails to evaluate on zero rows, handled in
+        // DecorrelateInnerQuery with the default confs.
+        checkAnswer(
+          sql("SELECT k, (SELECT count(*) FROM i WHERE i.k = o.k HAVING 10 / count(*) > 0) " +
+            "FROM o"),
+          Row(1, 2) :: Row(2, 1) :: Nil)
+        // A lower Aggregate, handled in DecorrelateInnerQuery.
+        checkAnswer(
+          sql("SELECT k, (SELECT max(c) FROM (SELECT 10 / count(*) c FROM i WHERE i.k = o.k)) " +
+            "FROM o"),
+          Row(1, 5.0) :: Row(2, 10.0) :: Nil)
+        // LATERAL, EXISTS and IN subqueries, also handled in DecorrelateInnerQuery.
+        checkAnswer(
+          sql("SELECT o.k, t.d FROM o, " +
+            "LATERAL (SELECT 10 / coalesce(max(i.v), 0) d FROM i WHERE i.k = o.k) t"),
+          Row(1, 0.05) :: Row(2, 10.0 / 300) :: Nil)
+        checkAnswer(
+          sql("SELECT k FROM o WHERE " +
+            "EXISTS (SELECT 10 / coalesce(max(v), 0) FROM i WHERE i.k = o.k)"),
+          Row(1) :: Row(2) :: Nil)
+        checkAnswer(
+          sql("SELECT k FROM o WHERE " +
+            "5 IN (SELECT 1000 / coalesce(max(v), 0) FROM i WHERE i.k = o.k)"),
+          Row(1) :: Nil)
+
+        // A grouped subquery and EXISTS don't use the result on zero rows, so they don't fail
+        // for the outer row k = 3 of o2 either.
+        checkAnswer(
+          sql("SELECT k, (SELECT 10 / coalesce(max(v), 0) FROM i WHERE i.k = o2.k GROUP BY i.k) " +
+            "FROM o2"),
+          Row(1, 0.05) :: Row(2, 10.0 / 300) :: Row(3, null) :: Nil)
+        checkAnswer(
+          sql("SELECT k FROM o2 WHERE " +
+            "EXISTS (SELECT 10 / coalesce(max(v), 0) FROM i WHERE i.k = o2.k)"),
+          Row(1) :: Row(2) :: Row(3) :: Nil)
+
+        Seq(
+          "SELECT k, (SELECT 10 / coalesce(max(v), 0) FROM i WHERE i.k = o2.k) FROM o2",
+          "SELECT k FROM o2 WHERE (SELECT 10 / coalesce(max(v), 0) FROM i WHERE i.k = o2.k) " +
+            "> 0.04",
+          "SELECT k, (SELECT count(*) FROM i WHERE i.k = o2.k HAVING 10 / count(*) > 0) FROM o2",
+          "SELECT k, (SELECT max(c) FROM (SELECT 10 / count(*) c FROM i WHERE i.k = o2.k)) " +
+            "FROM o2",
+          "SELECT o2.k, t.d FROM o2, " +
+            "LATERAL (SELECT 10 / coalesce(max(i.v), 0) d FROM i WHERE i.k = o2.k) t",
+          "SELECT k FROM o2 WHERE " +
+            "5 IN (SELECT 1000 / coalesce(max(v), 0) FROM i WHERE i.k = o2.k)"
+        ).foreach(checkFailsAtRuntime[SparkArithmeticException](_, "DIVIDE_BY_ZERO"))
+        checkFailsAtRuntime[SparkNumberFormatException](
+          "SELECT k, (SELECT CAST(coalesce(max(CAST(v AS STRING)), 'x') AS INT) " +
+            "FROM i WHERE i.k = o2.k) FROM o2",
+          "CAST_INVALID_INPUT")
+
+        // Without DecorrelateInnerQuery, the HAVING clause is handled in CASE 3 of
+        // RewriteCorrelatedScalarSubquery.constructLeftJoins.
+        withSQLConf(SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "false") {
+          checkAnswer(
+            sql("SELECT k, (SELECT count(*) FROM i WHERE i.k = o.k HAVING 10 / count(*) > 0) " +
+              "FROM o"),
+            Row(1, 2) :: Row(2, 1) :: Nil)
+          checkFailsAtRuntime[SparkArithmeticException](
+            "SELECT k, (SELECT count(*) FROM i WHERE i.k = o2.k HAVING 10 / count(*) > 0) " +
+              "FROM o2",
+            "DIVIDE_BY_ZERO")
+        }
+
+        // A failing expression without attributes or aggregates is also a column of the
+        // subquery, outside the conditional branch, so the query still fails while it is
+        // optimized, even when the outer table is empty.
+        Seq("o2", "e").foreach { outer =>
+          checkFailsWhileOptimized[SparkArithmeticException](
+            s"SELECT $outer.k, t.c, t.d FROM $outer, " +
+              s"LATERAL (SELECT count(*) c, 10 / 0 d FROM i WHERE i.k = $outer.k) t",
+            "DIVIDE_BY_ZERO")
+        }
+      }
+
+      // An expression can also fail to evaluate with ANSI mode off.
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+        checkAnswer(
+          sql("SELECT k, (SELECT element_at(array(1, 2), CAST(count(v) AS INT)) FROM i " +
+            "WHERE i.k = o.k) FROM o"),
+          Row(1, 2) :: Row(2, 1) :: Nil)
+        checkFailsAtRuntime[SparkRuntimeException](
+          "SELECT k, (SELECT element_at(array(1, 2), CAST(count(v) AS INT)) FROM i " +
+            "WHERE i.k = o2.k) FROM o2",
+          "INVALID_INDEX_OF_ZERO")
+      }
+    }
+  }
+
+  test("SPARK-61927: keep the written order of a throwable condition and a predicate subquery") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("t1", "t2") {
+        sql("CREATE TABLE t1 (a INT, b INT) USING parquet")
+        sql("INSERT INTO t1 VALUES (1, 0), (4, 2)")
+        sql("CREATE TABLE t2 (c INT) USING parquet")
+        sql("INSERT INTO t2 VALUES (2)")
+        // The guard removes the row (1, 0) before a condition written after it divides by b.
+        val guard =
+          "CASE WHEN b = 0 THEN false WHEN b < 0 THEN raise_error('negative b') ELSE true END"
+        checkAnswer(
+          sql(s"SELECT * FROM t1 WHERE $guard AND a / b IN (SELECT c FROM t2)"),
+          Row(4, 2))
+        checkAnswer(
+          sql(s"SELECT * FROM t1 WHERE b IN (SELECT c FROM t2) AND $guard AND a / b > 1"),
+          Row(4, 2))
+      }
     }
   }
 }

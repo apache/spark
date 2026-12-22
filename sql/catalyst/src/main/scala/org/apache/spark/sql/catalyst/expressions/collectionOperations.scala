@@ -331,7 +331,7 @@ case class ArraysZip(children: Seq[Expression], names: Seq[Expression])
         case (e: NamedExpression, _) => NamePlaceholder
         case (g: GetStructField, _) => Literal(g.extractFieldName)
         case (g: GetArrayStructFields, _) => Literal(g.field.name)
-        case (g: GetMapValue, _) => Literal(g.key)
+        case (GetMapValue(_, StringLiteral(key)), _) => Literal(key)
         case (_, idx) => Literal(idx.toString)
       })
   }
@@ -1544,6 +1544,8 @@ case class ArrayContains(left: Expression, right: Expression)
   @transient private lazy val ordering: Ordering[Any] =
     TypeUtils.getInterpretedOrdering(right.dataType)
 
+  // TODO: Decimals whose common type would round one of them still compare rounded values here,
+  // unlike in `map_contains_key` (see `DecimalPrecisionTypeCoercion`).
   override def inputTypes: Seq[AbstractDataType] = {
     (left.dataType, right.dataType) match {
       case (_, NullType) => Seq.empty
@@ -2878,7 +2880,7 @@ case class Get(left: Expression, right: Expression)
 
   override def inputTypes: Seq[AbstractDataType] = left.dataType match {
     case _: ArrayType => Seq(ArrayType, IntegerType)
-    // Do not apply implicit cast if the first arguement is not array type.
+    // Do not apply implicit cast if the first argument is not array type.
     case _ => Nil
   }
 

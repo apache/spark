@@ -20,7 +20,6 @@ package org.apache.spark.sql.classic
 import org.apache.spark.SparkRuntimeException
 import org.apache.spark.annotation.Stable
 import org.apache.spark.api.python.PythonEvalType
-import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.sql
 import org.apache.spark.sql.{AnalysisException, Column, Encoder}
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedAlias, UnresolvedAttribute, UnresolvedOrdinal}
@@ -29,14 +28,14 @@ import org.apache.spark.sql.catalyst.expressions.aggregate._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.toPrettySQL
+import org.apache.spark.sql.catalyst.util.{toPrettySQL, ArrayData, GenericArrayData}
 import org.apache.spark.sql.classic.ClassicConversions._
 import org.apache.spark.sql.classic.ExpressionUtils.generateAlias
 import org.apache.spark.sql.classic.TypedAggUtils.withInputType
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.QueryExecution
 import org.apache.spark.sql.streaming.OutputMode
-import org.apache.spark.sql.types.{IntegerType, NumericType, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, NumericType, StringType, StructType}
 import org.apache.spark.util.ArrayImplicits._
 
 /**
@@ -222,48 +221,6 @@ class RelationalGroupedDataset protected[sql](
       case _ =>
         throw QueryExecutionErrors.pivotNotAfterGroupByUnsupportedError()
     }
-  }
-
-  /**
-   * Applies the given serialized R function `func` to each group of data. For each unique group,
-   * the function will be passed the group key and an iterator that contains all of the elements in
-   * the group. The function can return an iterator containing elements of an arbitrary type which
-   * will be returned as a new `DataFrame`.
-   *
-   * This function does not support partial aggregation, and as a result requires shuffling all
-   * the data in the [[Dataset]]. If an application intends to perform an aggregation over each
-   * key, it is best to use the reduce function or an
-   * `org.apache.spark.sql.expressions#Aggregator`.
-   *
-   * Internally, the implementation will spill to disk if any given group is too large to fit into
-   * memory.  However, users must take care to avoid materializing the whole iterator for a group
-   * (for example, by calling `toList`) unless they are sure that this is possible given the memory
-   * constraints of their cluster.
-   *
-   * @since 2.0.0
-   */
-  private[sql] def flatMapGroupsInR(
-      f: Array[Byte],
-      packageNames: Array[Byte],
-      broadcastVars: Array[Broadcast[Object]],
-      outputSchema: StructType): DataFrame = {
-      val groupingNamedExpressions = groupingExprs.map(alias)
-      val groupingCols = groupingNamedExpressions.map(Column(_))
-      val groupingDataFrame = df.select(groupingCols : _*)
-      val groupingAttributes = groupingNamedExpressions.map(_.toAttribute)
-      Dataset.ofRows(
-        df.sparkSession,
-        FlatMapGroupsInR(
-          f,
-          packageNames,
-          broadcastVars,
-          outputSchema,
-          groupingDataFrame.exprEnc.deserializer,
-          df.exprEnc.deserializer,
-          df.exprEnc.schema,
-          groupingAttributes,
-          df.logicalPlan.output,
-          df.logicalPlan))
   }
 
   /**
@@ -675,19 +632,44 @@ private[sql] object RelationalGroupedDataset {
     // This is to prevent unintended OOM errors when the number of distinct values is large
     val maxValues = df.sparkSession.sessionState.conf.dataFramePivotMaxValues
     // Get the distinct values of the column and sort them so its consistent
-    val values = df.select(pivotColumn)
+    val sortedValues = df.select(pivotColumn)
       .distinct()
       .limit(maxValues + 1)
       .sort(pivotColumn) // ensure that the output columns are in a consistent logical order
-      .collect()
-      .map(_.get(0))
-      .toImmutableArraySeq
+    val pivotType = sortedValues.schema.head.dataType
+    val values = if (hasStringValues(pivotType)) {
+      // A string that is not valid UTF-8 loses its ill-formed bytes when it becomes a Java String,
+      // so a literal rebuilt from that String would match none of the rows it was collected from.
+      // Collect such values as internal values, and return them as literals of the pivot
+      // column's type, which keep the bytes the rows hold.
+      sortedValues.collectInternalRows()
+        .map { row =>
+          val value = (row.get(0, pivotType), pivotType) match {
+            // Copied to a GenericArrayData, which plans and Literal.sql show by its elements, such
+            // as [a,b], where the UnsafeArrayData that the row holds shows an object name.
+            case (array: ArrayData, ArrayType(elementType, _)) =>
+              new GenericArrayData(array.toObjectArray(elementType))
+            case (other, _) => other
+          }
+          Literal(value, pivotType)
+        }
+        .toImmutableArraySeq
+    } else {
+      sortedValues.collect().map(_.get(0)).toImmutableArraySeq
+    }
 
     if (values.length > maxValues) {
       throw QueryCompilationErrors.aggregationFunctionAppliedOnNonNumericColumnError(
         pivotColumn.toString, maxValues)
     }
     values
+  }
+
+  /** Whether pivot values of `dataType` are strings, or arrays of strings. */
+  private def hasStringValues(dataType: DataType): Boolean = dataType match {
+    case _: StringType => true
+    case ArrayType(_: StringType, _) => true
+    case _ => false
   }
 
   /**
