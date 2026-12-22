@@ -402,6 +402,7 @@ class DataFrameCreationTests(
         for rows, schema in [
             ([([1, 2],)], "a array<int>"),
             ([(bytearray(b"abc"),)], "a binary"),
+            ([("\ud800",)], "a string"),
         ]:
             with self.subTest(schema=schema, count=len(rows)):
                 with self.sql_conf({"spark.sql.defaultSizeInBytes": "1m"}):
