@@ -22,12 +22,13 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
+import scala.Option;
+
 import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
-import org.apache.spark.sql.catalyst.types.PhysicalDataType;
-import org.apache.spark.sql.catalyst.types.PhysicalStructType;
+import org.apache.spark.sql.catalyst.types.ops.TypeOps$;
 import org.apache.spark.sql.execution.RowToColumnConverter;
 import org.apache.spark.sql.internal.SQLConf;
 import org.apache.spark.sql.types.*;
@@ -1023,8 +1024,9 @@ public abstract class WritableColumnVector extends ColumnVector {
     this.defaultCapacity = capacity;
     this.hugeVectorThreshold = SQLConf.get().vectorizedHugeVectorThreshold();
     this.hugeVectorReserveRatio = SQLConf.get().vectorizedHugeVectorReserveRatio();
-    PhysicalDataType representation = PhysicalDataType.apply(type);
-    this.isStruct = representation instanceof PhysicalStructType;
+    DataType representation = TypeOps$.MODULE$.rowRepresentationOrSelf(type);
+    Option<StructField[]> structFields = StructLike.unapply(representation);
+    this.isStruct = structFields.isDefined();
 
     if (isArray()) {
       DataType childType;
@@ -1037,10 +1039,11 @@ public abstract class WritableColumnVector extends ColumnVector {
       }
       this.childColumns = new WritableColumnVector[1];
       this.childColumns[0] = reserveNewInternalColumn(childCapacity, childType);
-    } else if (representation instanceof PhysicalStructType st) {
-      this.childColumns = new WritableColumnVector[st.fields().length];
+    } else if (isStruct) {
+      StructField[] fields = structFields.get();
+      this.childColumns = new WritableColumnVector[fields.length];
       for (int i = 0; i < childColumns.length; ++i) {
-        this.childColumns[i] = reserveNewInternalColumn(capacity, st.fields()[i].dataType());
+        this.childColumns[i] = reserveNewInternalColumn(capacity, fields[i].dataType());
       }
     } else if (type instanceof MapType mapType) {
       this.childColumns = new WritableColumnVector[2];

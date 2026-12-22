@@ -307,14 +307,10 @@ private object RowToColumnConverter {
     }
   }
 
-  private def getConverterForType(dataType: DataType, nullable: Boolean): TypeConverter = {
-    dataType match {
-      case StructLike(_) => getConverterForTypeDefault(dataType, nullable)
-      case _ =>
-        TypeOps.rowRepresentation(dataType).map(getConverterForType(_, nullable))
-          .getOrElse(getConverterForTypeDefault(dataType, nullable))
-    }
-  }
+  private def getConverterForType(dataType: DataType, nullable: Boolean): TypeConverter =
+    // A framework type stored as a struct, such as FileType, is converted as its representation.
+    TypeOps.rowRepresentation(dataType).map(getConverterForType(_, nullable))
+      .getOrElse(getConverterForTypeDefault(dataType, nullable))
 
   private def getConverterForTypeDefault(dataType: DataType, nullable: Boolean): TypeConverter = {
     val core = dataType match {

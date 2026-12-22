@@ -258,18 +258,25 @@ public class ColumnVectorUtils {
           appendValue(dst.arrayData(), at.elementType(), o);
         }
       }
-    } else if (PhysicalDataType.apply(t) instanceof PhysicalStructType st) {
-      if (src.isNullAt(fieldIdx)) {
-        dst.appendStruct(true);
-      } else {
-        dst.appendStruct(false);
-        Row c = src.getStruct(fieldIdx);
-        for (int i = 0; i < st.fields().length; i++) {
-          appendValue(dst.getChild(i), st.fields()[i].dataType(), c, i);
-        }
-      }
+    } else if (t instanceof StructType st) {
+      appendStructValue(dst, st.fields(), src, fieldIdx);
+    } else if (t instanceof SqlObjectType ot) {
+      appendStructValue(dst, ot.fields(), src, fieldIdx);
     } else {
       appendValue(dst, t, src.get(fieldIdx));
+    }
+  }
+
+  private static void appendStructValue(
+      WritableColumnVector dst, StructField[] fields, Row src, int fieldIdx) {
+    if (src.isNullAt(fieldIdx)) {
+      dst.appendStruct(true);
+    } else {
+      dst.appendStruct(false);
+      Row c = src.getStruct(fieldIdx);
+      for (int i = 0; i < fields.length; i++) {
+        appendValue(dst.getChild(i), fields[i].dataType(), c, i);
+      }
     }
   }
 

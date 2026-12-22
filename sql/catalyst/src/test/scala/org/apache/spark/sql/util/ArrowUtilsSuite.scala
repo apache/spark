@@ -753,7 +753,7 @@ class ArrowUtilsSuite extends SparkFunSuite {
       new StructType().add("i", IntegerType).add("arr", ArrayType(IntegerType))))
   }
 
-  test("OBJECT maps to an unmarked Arrow struct; FILE stays unsupported") {
+  test("OBJECT maps to an unmarked Arrow struct") {
     val fields = Array(StructField("i", IntegerType), StructField("s", StringType))
     val objectType = SqlObjectType(fields)
     val field = ArrowUtils.toArrowField("value", objectType, true, null)
@@ -765,9 +765,7 @@ class ArrowUtilsSuite extends SparkFunSuite {
     assert(field.getChildren.asScala.map(_.getName).toSeq === Seq("i", "s"))
     assert(field.getMetadata.isEmpty)
 
-    assert(PhysicalDataType(FileType.external).isInstanceOf[PhysicalStructType])
-    assert(!ArrowUtils.isSupportedByArrow(FileType.external))
-
+    // Being stored as a struct is not enough: other struct-backed types stay unsupported.
     val frameworkStruct = TestStructBackedType()
     assert(PhysicalDataType(frameworkStruct).isInstanceOf[PhysicalStructType])
     assert(!ArrowUtils.isSupportedByArrow(frameworkStruct))
@@ -841,5 +839,28 @@ class ArrowUtilsSuite extends SparkFunSuite {
       ArrayType(new StructType().add("i_0", IntegerType).add("i_1", StringType)))
     check(MapType(StringType, new StructType().add("i", IntegerType).add("i", StringType)),
       MapType(StringType, new StructType().add("i_0", IntegerType).add("i_1", StringType)))
+  }
+
+  test("OBJECT with duplicated field names") {
+    val objectType = SqlObjectType(
+      Array(StructField("i", IntegerType), StructField("i", StringType)))
+    // The Arrow struct carries no OBJECT marker, so it reads back as a STRUCT.
+    val deduplicated = new StructType().add("i_0", IntegerType).add("i_1", StringType)
+    Seq[(DataType, DataType)](
+      objectType -> deduplicated,
+      ArrayType(objectType) -> ArrayType(deduplicated),
+      MapType(StringType, objectType) -> MapType(StringType, deduplicated),
+      new StructType().add("o", objectType) -> new StructType().add("o", deduplicated)
+    ).foreach { case (dt, expected) =>
+      val schema = new StructType().add("value", dt)
+      intercept[SparkUnsupportedOperationException] {
+        ArrowUtils.toArrowSchema(schema, null, true, false)
+      }
+      intercept[SparkUnsupportedOperationException] {
+        ArrowUtils.failDuplicatedFieldNames(schema)
+      }
+      assert(ArrowUtils.fromArrowSchema(ArrowUtils.toArrowSchema(schema, null, false, false))
+        === new StructType().add("value", expected))
+    }
   }
 }

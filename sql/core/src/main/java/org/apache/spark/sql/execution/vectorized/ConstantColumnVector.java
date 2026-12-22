@@ -19,8 +19,9 @@ package org.apache.spark.sql.execution.vectorized;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 
-import org.apache.spark.sql.catalyst.types.PhysicalDataType;
-import org.apache.spark.sql.catalyst.types.PhysicalStructType;
+import scala.Option;
+
+import org.apache.spark.sql.catalyst.types.ops.TypeOps$;
 import org.apache.spark.sql.types.*;
 import org.apache.spark.sql.vectorized.ColumnVector;
 import org.apache.spark.sql.vectorized.ColumnarArray;
@@ -65,10 +66,13 @@ public class ConstantColumnVector extends ColumnVector {
     super(type);
     this.numRows = numRows;
 
-    if (PhysicalDataType.apply(type) instanceof PhysicalStructType structType) {
-      this.childData = new ConstantColumnVector[structType.fields().length];
-      for (int i = 0; i < structType.fields().length; i++) {
-        this.childData[i] = new ConstantColumnVector(1, structType.fields()[i].dataType());
+    Option<StructField[]> structFields =
+      StructLike.unapply(TypeOps$.MODULE$.rowRepresentationOrSelf(type));
+    if (structFields.isDefined()) {
+      StructField[] fields = structFields.get();
+      this.childData = new ConstantColumnVector[fields.length];
+      for (int i = 0; i < fields.length; i++) {
+        this.childData[i] = new ConstantColumnVector(1, fields[i].dataType());
       }
     } else if (type instanceof CalendarIntervalType) {
       // Three columns. Months as int. Days as Int. Microseconds as Long.

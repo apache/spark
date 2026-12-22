@@ -23,8 +23,6 @@ import java.util.Map;
 import org.apache.spark.SparkUnsupportedOperationException;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
-import org.apache.spark.sql.catalyst.types.PhysicalDataType;
-import org.apache.spark.sql.catalyst.types.PhysicalStructType;
 import org.apache.spark.sql.errors.QueryExecutionErrors;
 import org.apache.spark.sql.types.*;
 import org.apache.spark.sql.vectorized.ColumnarArray;
@@ -91,8 +89,8 @@ public final class MutableColumnarRow extends InternalRow {
           row.setLong(i, getLong(i));
         } else if (dt instanceof TimestampNTZType) {
           row.setLong(i, getLong(i));
-        } else if (PhysicalDataType.apply(dt) instanceof PhysicalStructType structType) {
-          row.update(i, getStruct(i, structType.fields().length).copy());
+        } else if (dt instanceof StructType) {
+          row.update(i, getStruct(i, ((StructType) dt).fields().length).copy());
         } else if (dt instanceof ArrayType) {
           row.update(i, getArray(i).copy());
         } else if (dt instanceof MapType) {
@@ -103,6 +101,8 @@ public final class MutableColumnarRow extends InternalRow {
           row.update(i, getTimestampNTZNanos(i));
         } else if (dt instanceof TimestampLTZNanosType) {
           row.update(i, getTimestampLTZNanos(i));
+        } else if (dt instanceof SqlObjectType objectType) {
+          row.update(i, getStruct(i, objectType.fields().length).copy());
         } else {
           throw new RuntimeException("Not implemented. " + dt);
         }
@@ -225,7 +225,7 @@ public final class MutableColumnarRow extends InternalRow {
       return getLong(ordinal);
     } else if (dataType instanceof ArrayType) {
       return getArray(ordinal);
-    } else if (PhysicalDataType.apply(dataType) instanceof PhysicalStructType structType) {
+    } else if (dataType instanceof StructType structType) {
       return getStruct(ordinal, structType.fields().length);
     } else if (dataType instanceof MapType) {
       return getMap(ordinal);
@@ -235,6 +235,8 @@ public final class MutableColumnarRow extends InternalRow {
       return getTimestampNTZNanos(ordinal);
     } else if (dataType instanceof TimestampLTZNanosType) {
       return getTimestampLTZNanos(ordinal);
+    } else if (dataType instanceof SqlObjectType objectType) {
+      return getStruct(ordinal, objectType.fields().length);
     } else {
       throw new SparkUnsupportedOperationException(
         "UNSUPPORTED_DATATYPE", Map.of("typeName", QueryExecutionErrors.toSQLType(dataType)));
