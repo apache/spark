@@ -40,17 +40,20 @@ const {
   formatClassicClusterLabel,
   formatClassicNodeLabel,
   getPlanVizMode,
-  placeInterval,
   postprocessForAdditionalMetrics,
   preprocessGraphLayout,
+  reserveClusterLabelWidths,
+  restoreNodeWidths,
   setupLayoutForSparkPlanCluster,
+  setupTooltipForSparkPlanNode,
   stripStageAndTaskMetrics,
   updatePlanVizModeButtons
 } = new Function(
   src +
   '\nreturn { applyModeNodeLabels, buildMetricsTable, filterMetricRows,' +
-  ' formatClassicClusterLabel, formatClassicNodeLabel, getPlanVizMode, placeInterval,' +
-  ' postprocessForAdditionalMetrics, preprocessGraphLayout, setupLayoutForSparkPlanCluster,' +
+  ' formatClassicClusterLabel, formatClassicNodeLabel, getPlanVizMode,' +
+  ' postprocessForAdditionalMetrics, preprocessGraphLayout, reserveClusterLabelWidths,' +
+  ' restoreNodeWidths, setupLayoutForSparkPlanCluster, setupTooltipForSparkPlanNode,' +
   ' stripStageAndTaskMetrics, updatePlanVizModeButtons };')();
 
 // A size metric renders a nested Total/Min/Med/Max stat sub-table inside its value cell.
@@ -166,7 +169,7 @@ test('postprocessForAdditionalMetrics does not stack click handlers across rende
   setItem.mockRestore();
 });
 
-test('stripStageAndTaskMetrics strips stage/task annotations while preserving driver values',
+test('stripStageAndTaskMetrics strips stage/task annotations while preserving custom values',
   function () {
     expect(stripStageAndTaskMetrics(SIZE_VALUE)).toBe(
       'total (min, med, max)\n25.0 MiB (3.8 MiB, N/A, 4.8 MiB)');
@@ -178,6 +181,9 @@ test('stripStageAndTaskMetrics strips stage/task annotations while preserving dr
     expect(stripStageAndTaskMetrics(
       'total (min, med, max (stageId: taskId))\n1.2 KiB (300.0 B, 400.0 B, 500.0 B (driver))'))
       .toBe('total (min, med, max)\n1.2 KiB (300.0 B, 400.0 B, 500.0 B (driver))');
+
+    // Single-line custom V2 metric text that happens to mention "stage" and "task" stays intact.
+    expect(stripStageAndTaskMetrics('(staged tasks: 5)')).toBe('(staged tasks: 5)');
   });
 
 test('formatClassicNodeLabel formats full name, metrics, XSS escaping and stage/task toggle',
@@ -187,6 +193,7 @@ test('formatClassicNodeLabel formats full name, metrics, XSS escaping and stage/
       name: longName,
       metrics: [
         { name: 'rows <read & filtered>', value: '1,000 <raw & ok>' },
+        { name: 'custom v2 metric', value: '(staged tasks: 5)' },
         { name: 'scan time', value: SIZE_VALUE }
       ]
     };
@@ -194,12 +201,14 @@ test('formatClassicNodeLabel formats full name, metrics, XSS escaping and stage/
     expect(formatClassicNodeLabel(details, false)).toBe(
       '<b>Scan parquet spark_catalog.long_schema_name.long_table_name &lt;v2&gt;</b><br><br>' +
       'rows &lt;read &amp; filtered&gt;: 1,000 &lt;raw &amp; ok&gt;<br>' +
+      'custom v2 metric (staged tasks: 5)<br>' +
       'scan time total (min, med, max)<br>' +
       '25.0 MiB (3.8 MiB, N/A, 4.8 MiB)');
 
     expect(formatClassicNodeLabel(details, true)).toBe(
       '<b>Scan parquet spark_catalog.long_schema_name.long_table_name &lt;v2&gt;</b><br><br>' +
       'rows &lt;read &amp; filtered&gt;: 1,000 &lt;raw &amp; ok&gt;<br>' +
+      'custom v2 metric (staged tasks: 5)<br>' +
       'scan time total (min, med, max (stageId: taskId))<br>' +
       '25.0 MiB (3.8 MiB, N/A, 4.8 MiB (stage 2.0: task 4))');
   });
@@ -296,16 +305,7 @@ test('preprocessGraphLayout applies mode spacing and edge-label policy', functio
   delete window.d3;
 });
 
-test('placeInterval centers when clear and shifts away from nearby obstacles', function () {
-  // Open on both sides: symmetric expansion around [100, 200] to width 200 => [50, 250].
-  expect(placeInterval(100, 200, 200, -Infinity, Infinity, 16)).toBe(50);
-  // Left neighbor ends at 70 (minLeft = 86): shifts right to [86, 286].
-  expect(placeInterval(100, 200, 200, 70, Infinity, 16)).toBe(86);
-  // Right neighbor starts at 230 (maxLeft = 14): shifts left to [14, 214].
-  expect(placeInterval(100, 200, 200, -Infinity, 230, 16)).toBe(14);
-});
-
-test('setupLayoutForSparkPlanCluster prevents vertical child overlap and horizontal collision',
+test('setupLayoutForSparkPlanCluster grows vertically for multi-line labels and centers fallback',
   function () {
     const makeSelection = (map) => ({
       empty: () => false,
@@ -316,7 +316,7 @@ test('setupLayoutForSparkPlanCluster prevents vertical child overlap and horizon
       }
     });
 
-    // Left cluster c1: [50, 350], label 260x60; right cluster c2: [400, 550], label 300x60.
+    // Cluster c1: width 300 (fits 260px label); c2: width 150 (narrower than 300px label).
     // Child nodes omit width/height (dagre-d3 strips them in postProcessGraph).
     const rects = {
       cluster1: { x: '-150', y: '-100', width: '300', height: '200' },
@@ -350,15 +350,13 @@ test('setupLayoutForSparkPlanCluster prevents vertical child overlap and horizon
     // Cluster tops at y=0, child tops at y=25 => 25px clearance; label needs 60 + 16 = 76px (+51).
     const nodes = {
       c1: { id: 'cluster1', isCluster: true, x: 200, y: 100 },
-      c2: { id: 'cluster2', isCluster: true, x: 475, y: 100 },
+      c2: { id: 'cluster2', isCluster: true, x: 600, y: 100 },
       n1: { id: 'node1', isCluster: false, x: 200, y: 50 },
-      n2: { id: 'node2', isCluster: false, x: 475, y: 50 }
+      n2: { id: 'node2', isCluster: false, x: 600, y: 50 }
     };
-    const parents = { n1: 'c1', n2: 'c2' };
     const fakeGraph = {
       nodes: () => Object.keys(nodes),
       node: (v) => nodes[v],
-      parent: (v) => parents[v],
       children: (v) => v === 'c1' ? ['n1'] : (v === 'c2' ? ['n2'] : [])
     };
 
@@ -366,13 +364,11 @@ test('setupLayoutForSparkPlanCluster prevents vertical child overlap and horizon
 
     expect(parseFloat(rects.cluster1.y)).toBe(-151);
     expect(parseFloat(rects.cluster1.height)).toBe(251);
+    expect(parseFloat(rects.cluster1.width)).toBe(300);
     expect(parseFloat(rects.cluster2.y)).toBe(-151);
     expect(parseFloat(rects.cluster2.height)).toBe(251);
-
-    const c1Right = nodes.c1.x + parseFloat(rects.cluster1.x) + parseFloat(rects.cluster1.width);
-    const c2Left = nodes.c2.x + parseFloat(rects.cluster2.x);
     expect(parseFloat(rects.cluster2.width)).toBe(320);
-    expect(c2Left - c1Right).toBeGreaterThanOrEqual(16);
+    expect(parseFloat(rects.cluster2.x)).toBe(-160);
     expect(labels.cluster2.attrs['text-anchor']).toBe('end');
   });
 
@@ -581,4 +577,350 @@ test('in-memory mode state isolates this tab from localStorage changes in other 
   expect(renderedModes).toEqual(['compact', 'classic', 'detailed', 'detailed']);
 
   window.localStorage.clear();
+});
+
+test('controls initialize and switch modes when localStorage is blocked or full', function () {
+  document.body.innerHTML =
+    '<button id="plan-viz-download-btn"></button>' +
+    '<span id="plan-viz-graph-arrow" class="arrow-open"></span>' +
+    '<div id="plan-viz-mode-group">' +
+      '<button data-viz-mode="compact" class="active" aria-pressed="true">Compact</button>' +
+      '<button data-viz-mode="detailed" aria-pressed="false">Detailed</button>' +
+      '<button data-viz-mode="classic" aria-pressed="false">Classic</button>' +
+    '</div>' +
+    '<div id="plan-viz-content" style="display:flex">' +
+      '<input type="checkbox" id="stageId-and-taskId-checkbox">' +
+    '</div>';
+
+  // 1. Blocked site storage: accessing window.localStorage itself throws SecurityError.
+  const origStorageDesc = Object.getOwnPropertyDescriptor(window, 'localStorage');
+  Object.defineProperty(window, 'localStorage', {
+    configurable: true,
+    get() { throw new Error('Access is denied for this document.'); }
+  });
+  try {
+    const rendered = [];
+    const sandbox = new Function(
+      'onRender',
+      src +
+      '\nrenderPlanViz = function(mode) {' +
+      '  mode = mode || currentPlanVizMode || getPlanVizMode();' +
+      '  currentPlanVizMode = mode;' +
+      '  renderedPlanVizMode = mode;' +
+      '  onRender(mode);' +
+      '};' +
+      'return { initPlanVizControls, renderPlanViz };')(
+      (mode) => rendered.push(mode));
+
+    expect(() => sandbox.initPlanVizControls()).not.toThrow();
+    sandbox.renderPlanViz();
+    expect(rendered).toEqual(['compact']);
+
+    document.querySelector('button[data-viz-mode="classic"]').click();
+    expect(rendered).toEqual(['compact', 'classic']);
+  } finally {
+    Object.defineProperty(window, 'localStorage', origStorageDesc);
+  }
+
+  // 2. Full storage: setItem throws QuotaExceededError; mode switching must still render.
+  const setItemSpy = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    throw new Error('QuotaExceededError');
+  });
+  try {
+    document.body.innerHTML =
+      '<button id="plan-viz-download-btn"></button>' +
+      '<span id="plan-viz-graph-arrow" class="arrow-open"></span>' +
+      '<div id="plan-viz-mode-group">' +
+        '<button data-viz-mode="compact" class="active" aria-pressed="true">Compact</button>' +
+        '<button data-viz-mode="detailed" aria-pressed="false">Detailed</button>' +
+        '<button data-viz-mode="classic" aria-pressed="false">Classic</button>' +
+      '</div>' +
+      '<div id="plan-viz-content" style="display:flex">' +
+        '<input type="checkbox" id="stageId-and-taskId-checkbox">' +
+      '</div>';
+
+    const rendered = [];
+    const sandbox = new Function(
+      'onRender',
+      src +
+      '\nrenderPlanViz = function(mode) {' +
+      '  mode = mode || currentPlanVizMode || getPlanVizMode();' +
+      '  currentPlanVizMode = mode;' +
+      '  renderedPlanVizMode = mode;' +
+      '  onRender(mode);' +
+      '};' +
+      'return { initPlanVizControls, renderPlanViz };')(
+      (mode) => rendered.push(mode));
+
+    sandbox.initPlanVizControls();
+    sandbox.renderPlanViz('compact');
+    document.querySelector('button[data-viz-mode="classic"]').click();
+    expect(rendered).toEqual(['compact', 'classic']);
+    document.getElementById('stageId-and-taskId-checkbox').click();
+    expect(rendered).toEqual(['compact', 'classic', 'classic']);
+  } finally {
+    setItemSpy.mockRestore();
+  }
+});
+
+test('SVG download expands and renders a pending collapsed mode switch while DOT stays collapsed',
+  async function () {
+    window.localStorage.clear();
+    document.body.innerHTML =
+      '<select id="plan-viz-format-select">' +
+        '<option value="svg">SVG</option>' +
+        '<option value="dot">DOT</option>' +
+      '</select>' +
+      '<button id="plan-viz-download-btn"></button>' +
+      '<span id="plan-viz-graph-arrow" class="arrow-open"></span>' +
+      '<div id="plan-viz-mode-group">' +
+        '<button data-viz-mode="compact" class="active" aria-pressed="true">Compact</button>' +
+        '<button data-viz-mode="detailed" aria-pressed="false">Detailed</button>' +
+        '<button data-viz-mode="classic" aria-pressed="false">Classic</button>' +
+      '</div>' +
+      '<div id="plan-viz-content" style="display:flex">' +
+        '<div id="plan-viz-graph"><input type="checkbox" id="stageId-and-taskId-checkbox"></div>' +
+      '</div>' +
+      '<div id="plan-viz-metadata"><div class="dot-file">digraph G { 0; }</div></div>';
+
+    const wrapEl = (el) => ({
+      empty: () => !el,
+      node: () => el,
+      each: (fn) => { if (el) fn.call(el); },
+      classed: (cls) => Boolean(el && el.classList.contains(cls)),
+      style: (prop, val) => { if (el) el.style[prop] = val; },
+      text: () => el ? el.textContent : '',
+      select: (sub) => wrapEl(el ? el.querySelector(sub) : null),
+      insert: () => ({ text: () => {} }),
+      attr: () => {}
+    });
+    window.d3 = {
+      select: (sel) => wrapEl(typeof sel === 'string' ? document.querySelector(sel) : sel)
+    };
+    window.uiRoot = '';
+    const origFetch = window.fetch;
+    window.fetch = jest.fn().mockResolvedValue({ text: async () => '' });
+
+    const downloads = [];
+    const rendered = [];
+    try {
+      const sandbox = new Function(
+        'onRender', 'onDownload',
+        src +
+        '\nrenderPlanViz = function(mode) {' +
+        '  mode = mode || currentPlanVizMode || getPlanVizMode();' +
+        '  currentPlanVizMode = mode;' +
+        '  renderedPlanVizMode = mode;' +
+        '  const graph = document.getElementById("plan-viz-graph");' +
+        '  const oldSvg = graph.querySelector("svg");' +
+        '  if (oldSvg) oldSvg.remove();' +
+        '  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");' +
+        '  svg.setAttribute("data-mode", mode);' +
+        '  svg.setAttribute("viewBox", "0 0 100 50");' +
+        '  graph.appendChild(svg);' +
+        '  onRender(mode, document.getElementById("plan-viz-content").style.display);' +
+        '};' +
+        'downloadPlanBlob = function(blob, ext) {' +
+        '  onDownload(blob, ext);' +
+        '};' +
+        'return { initPlanVizControls, renderPlanViz, togglePlanViz };')(
+        (mode, display) => rendered.push({ mode, display }),
+        (blob, ext) => downloads.push({ blob, ext }));
+
+      sandbox.initPlanVizControls();
+      sandbox.renderPlanViz('compact');
+      sandbox.togglePlanViz();
+      document.querySelector('button[data-viz-mode="classic"]').click();
+      expect(rendered).toHaveLength(1);
+
+      // DOT download must not expand or force a Classic render.
+      document.getElementById('plan-viz-format-select').value = 'dot';
+      document.getElementById('plan-viz-download-btn').click();
+      await Promise.resolve();
+      expect(rendered).toHaveLength(1);
+      expect(document.getElementById('plan-viz-content').style.display).toBe('none');
+      expect(downloads[0].ext).toBe('dot');
+
+      // SVG download must expand and render Classic before cloning the SVG.
+      document.getElementById('plan-viz-format-select').value = 'svg';
+      document.getElementById('plan-viz-download-btn').click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(rendered).toEqual([
+        { mode: 'compact', display: 'flex' },
+        { mode: 'classic', display: 'flex' }
+      ]);
+      expect(document.getElementById('plan-viz-content').style.display).toBe('flex');
+      expect(downloads[1].ext).toBe('svg');
+      const svgText = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsText(downloads[1].blob);
+      });
+      expect(svgText).toContain('data-mode="classic"');
+    } finally {
+      window.fetch = origFetch;
+      delete window.d3;
+      window.localStorage.clear();
+    }
+  });
+
+test('reserveClusterLabelWidths widens one child per cluster and restoreNodeWidths reverts it',
+  function () {
+    const nodes = {
+      c1: { isCluster: true },
+      c2: { isCluster: true },
+      c3: { isCluster: true },
+      r1: { isCluster: false, width: 80 },
+      r2: { isCluster: false, width: 80 },
+      r3a: { isCluster: false, width: 90 },
+      r3b: { isCluster: false, width: 110 }
+    };
+    const children = { c1: ['r1'], c2: ['r2'], c3: ['r3a', 'r3b'] };
+    const outEdges = { r1: [], r2: [], r3a: [{ v: 'r3a', w: 'r3b' }], r3b: [] };
+    const fakeGraph = {
+      node: (v) => nodes[v],
+      children: (v) => children[v] || [],
+      outEdges: (v) => outEdges[v] || []
+    };
+
+    const minWidths = new Map([['c1', 360], ['c2', 360], ['c3', 360]]);
+    const saved = reserveClusterLabelWidths(fakeGraph, minWidths);
+
+    expect(nodes.r1.width).toBe(360);
+    expect(nodes.r2.width).toBe(360);
+    // In a multi-node cluster, widens the root child (r3b) rather than lower nodes (r3a).
+    expect(nodes.r3a.width).toBe(90);
+    expect(nodes.r3b.width).toBe(360);
+
+    restoreNodeWidths(fakeGraph, saved);
+    expect(nodes.r1.width).toBe(80);
+    expect(nodes.r2.width).toBe(80);
+    expect(nodes.r3b.width).toBe(110);
+  });
+
+test('setupTooltipForSparkPlanNode sets lazy tooltip attributes without eager instantiation',
+  function () {
+    document.body.innerHTML =
+      '<div id="plan-viz-graph">' +
+        '<svg><g class="node" id="node0"><rect></rect></g></svg>' +
+      '</div>';
+
+    const fakeGraph = {
+      nodes: () => ['0'],
+      node: () => ({ id: 'node0', tooltip: 'Range (0, 10)' })
+    };
+
+    setupTooltipForSparkPlanNode(fakeGraph);
+
+    const el = document.getElementById('node0');
+    expect(el.getAttribute('data-bs-toggle')).toBe('tooltip');
+    expect(el.getAttribute('data-bs-placement')).toBe('top');
+    expect(el.getAttribute('title')).toBe('Range (0, 10)');
+  });
+
+test('pending search debounce does not highlight or dim Classic mode after switching', function () {
+  jest.useFakeTimers();
+  window.localStorage.clear();
+  document.body.innerHTML =
+    '<button id="plan-viz-download-btn"></button>' +
+    '<span id="plan-viz-graph-arrow" class="arrow-open"></span>' +
+    '<div id="plan-viz-mode-group">' +
+      '<button data-viz-mode="compact" class="active" aria-pressed="true">Compact</button>' +
+      '<button data-viz-mode="classic" aria-pressed="false">Classic</button>' +
+    '</div>' +
+    '<div id="plan-viz-content" style="display:flex">' +
+      '<div id="plan-viz-graph">' +
+        '<input type="checkbox" id="stageId-and-taskId-checkbox">' +
+        '<div id="plan-viz-search-collapsed"><button id="plan-viz-search-toggle"></button></div>' +
+        '<div id="plan-viz-search-expanded">' +
+          '<input id="plan-viz-search-input">' +
+          '<span id="plan-viz-search-count"></span>' +
+          '<button id="plan-viz-search-prev"></button>' +
+          '<button id="plan-viz-search-next"></button>' +
+          '<button id="plan-viz-search-close"></button>' +
+        '</div>' +
+        '<svg>' +
+          '<g class="node" id="node0"><rect></rect></g>' +
+          '<g class="node" id="node1"><rect></rect></g>' +
+        '</svg>' +
+      '</div>' +
+    '</div>' +
+    '<div id="plan-viz-metadata"><div class="node-details">' +
+      '{"node0":{"name":"BatchScan"},"node1":{"name":"Project"}}' +
+    '</div></div>';
+
+  const makeSel = (els) => ({
+    nodes: () => els,
+    text: () => els[0] ? els[0].textContent : '',
+    select: (sub) => {
+      const found = els[0] && els[0].querySelector(sub);
+      return makeSel(found ? [found] : []);
+    },
+    selectAll: (sub) => makeSel(els[0] ? [...els[0].querySelectorAll(sub)] : []),
+    classed: (cls, val) => {
+      els.forEach((e) => e.classList.toggle(cls, val));
+      return makeSel(els);
+    }
+  });
+  window.d3 = {
+    select: (sel) => makeSel(document.querySelector(sel) ? [document.querySelector(sel)] : [])
+  };
+
+  try {
+    const fakeGraph = {
+      nodes: () => ['0', '1'],
+      node: (v) => v === '0'
+        ? { id: 'node0', label: 'BatchScan' }
+        : { id: 'node1', label: 'Project' },
+      parent: () => null
+    };
+    const sandbox = new Function(
+      'fakeGraph',
+      src +
+      '\nrenderPlanViz = function(mode) {' +
+      '  currentPlanVizMode = mode;' +
+      '  renderedPlanVizMode = mode;' +
+      '  currentPlanGraph = fakeGraph;' +
+      '  if (mode !== "classic") reapplyPlanVizSearch();' +
+      '};' +
+      'return { initPlanVizControls, renderPlanViz, setupPlanVizSearch };')(fakeGraph);
+
+    sandbox.initPlanVizControls();
+    sandbox.renderPlanViz('compact');
+    sandbox.setupPlanVizSearch();
+
+    // Type in Compact search, switch to Classic at 40 ms (before the 80 ms debounce fires).
+    const input = document.getElementById('plan-viz-search-input');
+    input.value = 'BatchScan';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    jest.advanceTimersByTime(40);
+    document.querySelector('button[data-viz-mode="classic"]').click();
+    jest.advanceTimersByTime(80);
+
+    expect(document.querySelectorAll('#plan-viz-graph .search-match')).toHaveLength(0);
+    expect(document.querySelectorAll('#plan-viz-graph .search-dimmed')).toHaveLength(0);
+
+    // Switching back to Compact reapplies the typed query that is still shown in the input box.
+    document.querySelector('button[data-viz-mode="compact"]').click();
+    expect(document.querySelectorAll('#plan-viz-graph .search-match')).toHaveLength(1);
+    expect(document.querySelectorAll('#plan-viz-graph .search-dimmed')).toHaveLength(1);
+    expect(document.getElementById('plan-viz-search-count').textContent).toBe('1/1');
+
+    // Clearing the input and switching to Classic within the 80 ms debounce window must also
+    // clear the stale count/matches when returning to Compact.
+    input.value = '';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    jest.advanceTimersByTime(40);
+    document.querySelector('button[data-viz-mode="classic"]').click();
+    jest.advanceTimersByTime(80);
+    document.querySelector('button[data-viz-mode="compact"]').click();
+    expect(document.querySelectorAll('#plan-viz-graph .search-match')).toHaveLength(0);
+    expect(document.querySelectorAll('#plan-viz-graph .search-dimmed')).toHaveLength(0);
+    expect(document.getElementById('plan-viz-search-count').textContent).toBe('');
+  } finally {
+    jest.useRealTimers();
+    delete window.d3;
+    window.localStorage.clear();
+  }
 });
