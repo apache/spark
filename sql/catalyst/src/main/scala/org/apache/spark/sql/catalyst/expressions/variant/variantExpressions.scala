@@ -808,7 +808,7 @@ case object VariantGet {
     val variantType = v.getType
     if (variantType == Type.NULL) return null
     if (variantType == Type.UUID) {
-      // There's no UUID type in Spark. We only allow it to be cast to string.
+      // A VARIANT UUID can only be cast to the default STRING type.
       if (dataType == StringType) {
         return UTF8String.fromString(v.getUuid.toString)
       } else {
@@ -2352,14 +2352,6 @@ object SchemaOfVariant {
     case ArrayType(elementType, _) => s"ARRAY<${printSchema(elementType)}>"
     case _ => dataType.sql
   }
-
-  // Dummy class to use for UUID, which doesn't currently exist in Spark.
-  private class UuidType extends DataType {
-    override def defaultSize: Int = 16
-    override def typeName: String = "uuid"
-    private[spark] override def asNullable: UuidType = this
-  }
-  private case object UuidType extends UuidType
 
   /**
    * Return the schema of a variant. Struct fields are guaranteed to be sorted alphabetically.

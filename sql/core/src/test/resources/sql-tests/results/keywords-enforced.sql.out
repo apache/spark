@@ -453,6 +453,7 @@ UPDATES	false
 USE	false
 USER	true
 USING	true
+UUID	false
 VALUE	false
 VALUES	false
 VAR	false

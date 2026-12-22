@@ -987,6 +987,18 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val UUID_TYPE_ENABLED =
+    buildConf("spark.sql.uuidType.enabled")
+      .internal()
+      .doc("When true, enables preview UUID schema definitions. Only schema definitions and " +
+        "metadata round trips are supported; UUID values, SQL operations, and data source " +
+        "read/write support are not yet implemented. Schema JSON can always be decoded, " +
+        "regardless of this setting.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val EXTENDED_EXPLAIN_PROVIDERS = buildConf("spark.sql.extendedExplainProviders")
     .doc("A comma-separated list of classes that implement the" +
       " org.apache.spark.sql.ExtendedExplainGenerator trait. If provided, Spark will print" +
@@ -11299,6 +11311,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   override def isVectorTypeEnabled: Boolean = getConf(VECTOR_TYPE_ENABLED)
 
   override def isFileTypeEnabled: Boolean = getConf(FILE_TYPE_ENABLED)
+
+  override def isUuidTypeEnabled: Boolean = getConf(UUID_TYPE_ENABLED)
 
   override def optionalReferencesEnabled: Boolean = getConf(OPTIONAL_REFERENCES_ENABLED)
 
