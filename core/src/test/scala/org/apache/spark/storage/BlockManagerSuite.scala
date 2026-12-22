@@ -35,6 +35,7 @@ import scala.reflect.classTag
 
 import com.esotericsoftware.kryo.KryoException
 import org.mockito.{ArgumentCaptor, ArgumentMatchers => mc}
+import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.{atLeastOnce, doAnswer, mock, never, spy, times, verify, when}
 import org.scalatest.PrivateMethodTester
 import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimits}
@@ -72,7 +73,6 @@ import org.apache.spark.util._
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.collection.Utils.createArray
 import org.apache.spark.util.io.ChunkedByteBuffer
-import org.mockito.ArgumentMatchers.any
 
 class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTester
   with LocalSparkContext with ResetSystemProperties with EncryptionFunSuite with TimeLimits {
