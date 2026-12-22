@@ -4029,9 +4029,10 @@ abstract class JsonSuite
       $"a" === 5 || $"b" === 2,
       expected = Seq.empty,
       badRecord = "[1,null,3]")
-    // A later value of a key that cannot be converted is not set in the row, so it does not count
-    // as a repeat: the pushed down predicate is applied once `b` is set and skips the record, and
-    // the FAILFAST read does not fail, unlike the read with the filter pushdown disabled.
+    // The later value of `a` cannot be parsed as an integer, so the parser does not set it in
+    // the row and it does not count as a repeat: the pushed down predicate is applied once `b` is
+    // set and skips the record, and the FAILFAST read does not fail, unlike the read with
+    // the filter pushdown disabled.
     checkFilterPushdownWithMalformedRecord(
       """{"a": 1, "a": "bad", "b": 3}""",
       "a INT, b INT",

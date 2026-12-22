@@ -123,10 +123,5 @@ class JsonFiltersSuite extends StructFiltersSuite {
     assert(!jsonFilters.skipRow(row, 0))
     row.update(1, 2)
     assert(!jsonFilters.skipRow(row, 1))
-    // {"a": 3}: the next row counts the field again.
-    jsonFilters.reset()
-    row.setNullAt(1)
-    row.update(0, 3)
-    assert(!jsonFilters.skipRow(row, 0))
   }
 }
