@@ -1570,7 +1570,6 @@ abstract class StreamingInnerJoinBase extends StreamingJoinSuite {
     }
   }
 
-
   test("SPARK-63077: an end-first window in a join key is kept until its end passes the " +
       "watermark") {
     withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
