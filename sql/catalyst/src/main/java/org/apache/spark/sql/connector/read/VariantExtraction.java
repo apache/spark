@@ -39,12 +39,11 @@ import org.apache.spark.sql.types.Metadata;
  * not push such an extraction down, unless {@code spark.sql.legacy.castMapAllowDuplicateKeys} is
  * true, in which case the extraction keeps every field.
  * <p>
- * A path can have the array wildcard {@code [*]}, which matches every element of an array, and
- * never the fields of an object. The extracted value is then a variant array of all the values
- * that the path matches, in order and without the elements that have no match, which the expected
- * data type applies to as a whole. It is an empty array if no value matches, and null if there is
- * no array at the first {@code [*]}. Several {@code [*]} give one flat array. A data source that
- * does not evaluate such a path this way must not accept the extraction.
+ * A path can contain the array wildcard {@code [*]}, which matches every element of an array
+ * (not the fields of an object). The result is a variant array of the matched values: empty if
+ * nothing matches, null if the value at the first {@code [*]} is not an array, and flat if the
+ * path has several {@code [*]}. The expected data type applies to the whole array. A data source
+ * that cannot evaluate such a path must reject the extraction.
  *
  * @since 4.1.0
  */

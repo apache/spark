@@ -321,10 +321,9 @@ class VariantInRelation(forDataSourceV2: Boolean = false) {
           case _ => false
         })
 
-  // An extraction with several `[*]` in its path stays above the scan when cast errors are
-  // deferred. Collecting its matches can fail with VARIANT_SIZE_LIMIT, see
-  // `VariantGet.hasSeveralWildcards`, which the deferral does not cover, so in the scan the error
-  // would also fail rows that the query does not extract from.
+  // An extraction with several `[*]` can fail with VARIANT_SIZE_LIMIT (see
+  // `VariantGet.hasSeveralWildcards`). Cast-error deferral does not cover that error, so when it
+  // is enabled the extraction stays above the scan.
   private def isPushable(v: VariantGet): Boolean =
     v.path.foldable && !(v.hasSeveralWildcards && deferCastErrorEnabled) &&
       isPushableTarget(v.dataType, v.failOnError)

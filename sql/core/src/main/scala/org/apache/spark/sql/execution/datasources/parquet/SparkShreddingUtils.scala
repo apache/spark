@@ -824,7 +824,7 @@ case object SparkShreddingUtils {
               }
               schemaPath(i) = SchemaPathSegment(rawPath(i), isObject, typedIdx, extractionIdx)
             }
-            // The matches of a path with `[*]` are not read with a reader, see `extractField`.
+            // A path with `[*]` does not read through `reader`.
             if (rawPath.contains(ArrayWildcardExtraction)) schema = null
             val reader = ParquetVariantReader(schema, f.dataType, VariantCastArgs(
               metadata.failOnError,
@@ -897,10 +897,9 @@ case object SparkShreddingUtils {
     reader.read(row, topLevelMetadata)
   }
 
-  // Extract a variant struct field whose path reaches its first `[*]` at `pathIdx`, where `row`
-  // holds an array `typed_value`: an array of every value that the rest of the path matches, as
-  // the target type. It is a separate method, so that the closure does not capture the loop
-  // variables of `extractField`.
+  // Extract a field whose path has its first `[*]` at `pathIdx`, where `row` has an array
+  // `typed_value`. Not inlined, so that the closure does not capture the loop variables of
+  // `extractField`.
   private def extractWildcardMatches(
       row: InternalRow,
       topLevelMetadata: Array[Byte],
@@ -911,9 +910,8 @@ case object SparkShreddingUtils {
       collectMatches(row, topLevelMetadata, schema, field, pathIdx, matches)
     }
 
-  // Add to `matches` every value in `row` that the path of `field` matches from `pathIdx`. It
-  // steps into `row` as `extractField` does, except that a value with no match is skipped, and
-  // that `[*]` steps into every element of an array.
+  // Add to `matches` every value in `row` that the path matches from `pathIdx`. Same steps as
+  // `extractField`, except that `[*]` visits every array element and a missing value is skipped.
   private def collectMatches(
       row: InternalRow,
       topLevelMetadata: Array[Byte],
@@ -949,7 +947,7 @@ case object SparkShreddingUtils {
         val arr = row.getArray(path.typedIdx)
         val elementSchema = schema.arraySchema
         val isWildcard = path.rawPath == ArrayWildcardExtraction
-        // An array index steps into one element, if it is within bounds.
+        // `[*]` visits every element, an index at most one.
         var i = if (isWildcard) 0 else path.extractionIdx
         val end = if (isWildcard) arr.numElements() else math.min(i + 1, arr.numElements())
         while (i < end) {

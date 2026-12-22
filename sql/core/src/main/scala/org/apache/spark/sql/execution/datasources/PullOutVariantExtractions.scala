@@ -161,10 +161,8 @@ object PullOutVariantExtractions extends Rule[LogicalPlan] {
     // no benefit. It would also break Once-batch idempotence: the hoisted `_ve0` is a VariantType
     // attribute, so a wrapping `cast(_ve0 as string)` (e.g. from `v:a::string`, which desugars to
     // `cast(variant_get(v, '$.a') as string)`) would match the Cast branch below on the next pass.
-    // An extraction with several `[*]` in its path is not pushed down when cast errors are
-    // deferred, see `VariantInRelation.isPushable`, so it is not hoisted then: the hoisted
-    // extraction would be evaluated, with no deferral, on rows that the query does not extract
-    // from.
+    // An extraction with several `[*]` is not pushed down when cast errors are deferred (see
+    // `VariantInRelation.isPushable`), so it is not hoisted then.
     case g: VariantGet =>
       !g.targetType.isInstanceOf[VariantType] && g.path.foldable &&
         !(g.hasSeveralWildcards &&
