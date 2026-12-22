@@ -3196,14 +3196,13 @@ class EnsureRequirementsSuite extends SharedSparkSession {
       Seq((None, true), (None, true)))
   }
 
-  test("SPARK-59671: an as-of join gets no keyed alignment, so its sides shuffle") {
-    // `EnsureRequirements.checkKeyGroupCompatible` plans a keyed alignment for the sort-merge and
-    // shuffled-hash joins only, and an as-of join is a `ShuffledJoin` outside that list: its
-    // matches are read in the order within a partition, which neither a spread nor a repeating
-    // side preserves. The same shapes an inner join stamps and aligns must fall back to a
-    // shuffle here.
+  test("SPARK-59671: an as-of join never splits or replicates a key during alignment") {
+    // Even with partial clustering enabled, all three splits of key 1 must stay together.
     withSQLConf(
+        SQLConf.V2_BUCKETING_ENABLED.key -> "true",
         SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTITION_FILTER_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "false",
         SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true") {
       val asOf = SortMergeAsOfJoinExec(
         leftKeys = Seq(exprA),
@@ -3218,11 +3217,24 @@ class EnsureRequirementsSuite extends SharedSparkSession {
           Seq(InternalRow(1), InternalRow(1), InternalRow(1)))),
         right = DummySparkPlan(outputPartitioning = KeyedPartitioning(Seq(exprB),
           Seq(InternalRow(1), InternalRow(2)))))
-      EnsureRequirements.apply(asOf).children.foreach { child =>
-        assert(groupPartitionsNodes(child).isEmpty,
-          s"an as-of join builds no stamped side:\n$child")
-        assert(child.collectFirst { case s: ShuffleExchangeExec => s }.isDefined,
-          s"the side shuffles onto a hash layout:\n$child")
+      val planned = EnsureRequirements.apply(asOf)
+      assert(ValidateRequirements.validate(planned))
+      assert(planned.collect { case s: ShuffleExchangeExec => s }.isEmpty, planned)
+      planned.children.foreach { child =>
+        val groups = groupPartitionsNodes(child)
+        assert(groups.size == 1 && groups.head.ungroupingOrigin.isEmpty, child)
+        assert(child.outputPartitioning.numPartitions == 1, child)
+      }
+      assert(EnsureRequirements.apply(planned) == planned)
+
+      // Without key alignment the two layouts differ, so both sides still need a shuffle.
+      withSQLConf(SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "false") {
+        val shuffled = EnsureRequirements.apply(asOf)
+        shuffled.children.foreach { child =>
+          assert(groupPartitionsNodes(child).isEmpty, child)
+          assert(child.collectFirst { case s: ShuffleExchangeExec => s }.isDefined, child)
+        }
+        assert(ValidateRequirements.validate(shuffled))
       }
     }
   }
