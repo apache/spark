@@ -69,11 +69,9 @@ ignored_file_patterns = (
     ".pre-commit-config.yaml",
     "/dev/.rat-excludes",
     "/dev/.scalafmt.conf",
-    "/dev/check_pyspark_custom_errors.py",
     "/dev/check-license",
     "/dev/check-protos.py",
     "/dev/connect-jvm-client-mima-check",
-    "/dev/lint-python",
     "/dev/lint-scala",
     "/dev/mima",
     "/dev/reformat-python",
@@ -1944,6 +1942,13 @@ build = Module(
         r"\.mvn/",
         r"\.sbtopts$",
         r"dev/test-dependencies\.sh$",
+        # The test infrastructure itself. A bug here can break or silently skip tests in
+        # every job, and only a full run exercises it. These are listed explicitly because
+        # lint-python also claims the .py files, so they would no longer fall through to root.
+        # dev/sparktestsupport/tests/ is ignored above, so it selects only lint-python.
+        r"dev/run-tests\.py$",
+        r"dev/is-changed\.py$",
+        "dev/sparktestsupport/",
         # Core PR CI workflows and composite actions affect every job.
         r"\.github/workflows/build_and_test\.yml$",
         r"\.github/workflows/build_main\.yml$",
@@ -1968,6 +1973,26 @@ lint_js = Module(
         r"dev/spark-test-image/lint/",
     ],
     shell_script_test_goals=[ShellScriptTestGoal("dev/lint-js")],
+)
+
+lint_python = Module(
+    name="lint-python",
+    dependencies=[],
+    source_file_regexes=[
+        # Every Python file, including ones that root also claims.
+        r".*\.pyi?$",
+        # YAML inputs to the mypy typing tests that dev/lint-python runs through pytest.
+        r".*/tests/typing/",
+        r"pyproject\.toml$",
+        r"python/mypy\.ini$",
+        r"dev/lint-python$",
+        r"dev/spark-test-image/lint/",
+    ],
+    shell_script_test_goals=[ShellScriptTestGoal("dev/lint-python")],
+    # Ignored Python files (such as maintainer tools under dev/ and sparktestsupport tests)
+    # stay ignored so they don't select other modules or break PySpark smart test selection,
+    # while still running the Python linter.
+    match_ignored_files=True,
 )
 
 lint_r = Module(
@@ -2108,7 +2133,14 @@ docker_integration_tests = Module(
 root = Module(
     name="root",
     dependencies=[build, core],  # Changes to build should trigger all tests.
-    source_file_regexes=[],
+    source_file_regexes=[
+        # These belong to a PySpark packaging module and to docs respectively. They stay on
+        # root, as they were before lint-python claimed every .py file, until a module owns
+        # them. Files that no module claims also select root, so this list only matters for
+        # files another module claims too, such as the .py files that lint-python claims.
+        r"dev/pip-sanity-check\.py$",
+        r"sql/gen-sql-[^/]*\.py$",
+    ],
     # In order to run all of the tests, enable every test profile:
     build_profile_flags=list(
         set(itertools.chain.from_iterable(m.build_profile_flags for m in all_modules))
