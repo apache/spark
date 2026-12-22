@@ -44,7 +44,7 @@ Project [try_to_timestamp(22 05 2020 Friday, Some(dd MM yyyy EEEEEE), TimestampT
 -- !query
 select try_to_time(null), try_to_time('00:12:00'), try_to_time('01:02:03', 'HH:mm:ss')
 -- !query analysis
-Project [try_to_time(to_time(null, None)) AS try_to_time(to_time(NULL))#x, try_to_time(to_time(00:12:00, None)) AS try_to_time(to_time(00:12:00))#x, try_to_time(to_time(01:02:03, Some(HH:mm:ss))) AS try_to_time(to_time(01:02:03, HH:mm:ss))#x]
+Project [try_to_time(null, None) AS try_to_time(NULL)#x, try_to_time(00:12:00, None) AS try_to_time(00:12:00)#x, try_to_time(01:02:03, Some(HH:mm:ss)) AS try_to_time(01:02:03, HH:mm:ss)#x]
 +- OneRowRelation
 
 
@@ -60,7 +60,7 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "inputType" : "\"INT\"",
     "paramIndex" : "first",
     "requiredType" : "\"STRING\"",
-    "sqlExpr" : "\"to_time(1)\""
+    "sqlExpr" : "\"try_to_time(1)\""
   },
   "queryContext" : [ {
     "objectType" : "",
@@ -75,19 +75,95 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 -- !query
 select try_to_time('12:00:00 abc')
 -- !query analysis
-Project [try_to_time(to_time(12:00:00 abc, None)) AS try_to_time(to_time(12:00:00 abc))#x]
+Project [try_to_time(12:00:00 abc, None) AS try_to_time(12:00:00 abc)#x]
 +- OneRowRelation
 
 
 -- !query
 select try_to_time('10:11:12.', 'HH:mm:ss.SSSSSS')
 -- !query analysis
-Project [try_to_time(to_time(10:11:12., Some(HH:mm:ss.SSSSSS))) AS try_to_time(to_time(10:11:12., HH:mm:ss.SSSSSS))#x]
+Project [try_to_time(10:11:12., Some(HH:mm:ss.SSSSSS)) AS try_to_time(10:11:12., HH:mm:ss.SSSSSS)#x]
 +- OneRowRelation
 
 
 -- !query
 select try_to_time('24-00', 'HH-mm')
 -- !query analysis
-Project [try_to_time(to_time(24-00, Some(HH-mm))) AS try_to_time(to_time(24-00, HH-mm))#x]
+Project [try_to_time(24-00, Some(HH-mm)) AS try_to_time(24-00, HH-mm)#x]
 +- OneRowRelation
+
+
+-- !query
+select try_to_time(element_at(array('10:00:00'), 5))
+-- !query analysis
+Project [try_to_time(element_at(array(10:00:00), 5, None, false), None) AS try_to_time(element_at(array(10:00:00), 5))#x]
++- OneRowRelation
+
+
+-- !query
+select try_to_time('10:00', element_at(array('HH:mm'), 5))
+-- !query analysis
+Project [try_to_time(10:00, Some(element_at(array(HH:mm), 5, None, false))) AS try_to_time(10:00, element_at(array(HH:mm), 5))#x]
++- OneRowRelation
+
+
+-- !query
+select try_to_time(s), try_to_time(s, 'HH:mm'), try_to_time('10:00', s)
+from (select string(id) || 'x' as s from range(1))
+-- !query analysis
+Project [try_to_time(s#x, None) AS try_to_time(s)#x, try_to_time(s#x, Some(HH:mm)) AS try_to_time(s, HH:mm)#x, try_to_time(10:00, Some(s#x)) AS try_to_time(10:00, s)#x]
++- SubqueryAlias __auto_generated_subquery_name
+   +- Project [concat(cast(id#xL as string), x) AS s#x]
+      +- Range (0, 1, step=1)
+
+
+-- !query
+select try_to_time(element_at(array(s), 5)) from (select string(id) as s from range(1))
+-- !query analysis
+Project [try_to_time(element_at(array(s#x), 5, None, false), None) AS try_to_time(element_at(array(s), 5))#x]
++- SubqueryAlias __auto_generated_subquery_name
+   +- Project [cast(id#xL as string) AS s#x]
+      +- Range (0, 1, step=1)
+
+
+-- !query
+select try_to_time('10:00', element_at(array(s), 5)) from (select string(id) as s from range(1))
+-- !query analysis
+Project [try_to_time(10:00, Some(element_at(array(s#x), 5, None, false))) AS try_to_time(10:00, element_at(array(s), 5))#x]
++- SubqueryAlias __auto_generated_subquery_name
+   +- Project [cast(id#xL as string) AS s#x]
+      +- Range (0, 1, step=1)
+
+
+-- !query
+select try_make_timestamp_ntz(element_at(array(date'2024-01-01'), 5), time'10:00:00')
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+select try_make_timestamp_ntz(date'2024-01-01', element_at(array(time'10:00:00'), 5))
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+select try_make_timestamp_ntz(date_from_unix_date(2147483647), time'10:00:00')
+-- !query analysis
+Project [try_make_timestamp_ntz(date_from_unix_date(2147483647), 10:00:00) AS try_make_timestamp_ntz(date_from_unix_date(2147483647), TIME '10:00:00')#x]
++- OneRowRelation
+
+
+-- !query
+select try_make_timestamp_ntz(element_at(array(date_from_unix_date(id)), 5), time'10:00:00')
+from range(1)
+-- !query analysis
+Project [try_make_timestamp_ntz(element_at(array(date_from_unix_date(cast(id#xL as int))), 5, None, false), 10:00:00) AS try_make_timestamp_ntz(element_at(array(date_from_unix_date(id)), 5), TIME '10:00:00')#x]
++- Range (0, 1, step=1)
+
+
+-- !query
+select try_make_timestamp_ntz(date_from_unix_date(2147483647 - id), time'10:00:00') from range(1)
+-- !query analysis
+Project [try_make_timestamp_ntz(date_from_unix_date(cast((cast(2147483647 as bigint) - id#xL) as int)), 10:00:00) AS try_make_timestamp_ntz(date_from_unix_date((2147483647 - id)), TIME '10:00:00')#x]
++- Range (0, 1, step=1)
