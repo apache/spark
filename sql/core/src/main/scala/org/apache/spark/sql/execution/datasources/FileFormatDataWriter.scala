@@ -21,9 +21,9 @@ import scala.collection.mutable
 import org.apache.hadoop.fs.{FileAlreadyExistsException, Path}
 import org.apache.hadoop.mapreduce.TaskAttemptContext
 
-import org.apache.spark.TaskOutputFileAlreadyExistException
+import org.apache.spark.{TaskContext, TaskOutputFileAlreadyExistException}
 import org.apache.spark.internal.Logging
-import org.apache.spark.internal.LogKeys.{CONFIG, NUM_CONCURRENT_WRITER}
+import org.apache.spark.internal.LogKeys.{CONFIG, NUM_CONCURRENT_WRITER, PATH}
 import org.apache.spark.internal.io.{FileCommitProtocol, FileNameSpec}
 import org.apache.spark.internal.io.FileCommitProtocol.TaskCommitMessage
 import org.apache.spark.shuffle.FetchFailedException
@@ -450,14 +450,24 @@ class DynamicPartitionDataConcurrentWriter(
           statsTrackers.foreach(_.closeFile(status.outputWriter.path()))
         } catch {
           case t: Throwable =>
-            if (failure == null) failure = t else if (t ne failure) failure.addSuppressed(t)
+            if (failure == null) failure = t
+            if (TaskContext.get().isInterrupted()) {
+              // `close()` may have cleared the interrupt. Set it again to not wait for the others.
+              Thread.currentThread().interrupt()
+            } else {
+              logWarning(log"Failed to close ${MDC(PATH, status.outputWriter.path())}", t)
+            }
         } finally {
           status.outputWriter = null
         }
       }
     })
     concurrentWriters.clear()
-    if (failure != null) throw failure
+    if (failure != null) {
+      // Do not interrupt `abortTask`.
+      Thread.interrupted()
+      throw failure
+    }
   }
 
   override def write(record: InternalRow): Unit = {
