@@ -158,7 +158,10 @@ class SetCommandSuite extends SharedSparkSession with ResetSystemProperties  {
       "-- comment\rSET spark.my.password=" -> "hunter2value",
       "-- comment\\\ncontinued\nSET spark.my.password=" -> "hunter2value",
       "/* a /* nested */ comment */ SET spark.my.password=" -> "hunter2value",
-      s"-- ${"long " * 10000}\n/* ${"long " * 10000} */ SET spark.my.password=" -> "hunter2value"
+      s"-- ${"long " * 10000}\n/* ${"long " * 10000} */ SET spark.my.password=" -> "hunter2value",
+      "-- comment\n" * 10000 + "SET spark.my.password=" -> "hunter2value",
+      // The lexer also skips Unicode whitespace.
+      Character.toString(0xA0) + "SET spark.my.password=" -> "hunter2value"
     ).foreach { case (prefix, value) =>
       val expected = prefix.substring(0, prefix.indexOf('=') + 1) + REDACTION_REPLACEMENT_TEXT
       assert(SetCommand.redactValue(spark, prefix + value) === expected)
@@ -169,9 +172,17 @@ class SetCommandSuite extends SharedSparkSession with ResetSystemProperties  {
       "SET spark.my.password=",
       "SET spark.my.password",
       "SELECT 'spark.my.password=hunter2value'",
-      "-- SET\nSELECT 'spark.my.password=hunter2value'"
+      "-- SET\nSELECT 'spark.my.password=hunter2value'",
+      "-- comment\n" * 10000 + "SELECT 'spark.my.password=hunter2value'"
     ).foreach { sqlText =>
       assert(SetCommand.redactValue(spark, sqlText) === sqlText)
     }
+
+    // The text is parsed with the conf of the given session.
+    val session = spark.newSession()
+    session.conf.set(SQLConf.ANSI_ENABLED.key, "true")
+    session.conf.set(SQLConf.DOUBLE_QUOTED_IDENTIFIERS.key, "true")
+    assert(SetCommand.redactValue(session, """SET "spark.my.password"=hunter2value""") ===
+      s"""SET "spark.my.password"=$REDACTION_REPLACEMENT_TEXT""")
   }
 }

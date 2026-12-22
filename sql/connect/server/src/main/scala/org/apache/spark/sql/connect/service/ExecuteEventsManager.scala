@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.connect.service
 
+import scala.jdk.CollectionConverters._
+
 import com.fasterxml.jackson.annotation.JsonIgnore
 import com.google.protobuf.Message
 
@@ -26,6 +28,7 @@ import org.apache.spark.sql.catalyst.{QueryPlanningTracker, QueryPlanningTracker
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.connect.IllegalStateErrors
 import org.apache.spark.sql.connect.common.ProtoUtils
+import org.apache.spark.sql.execution.command.SetCommand
 import org.apache.spark.util.{Clock, Utils}
 
 object ExecuteEventsManager {
@@ -119,6 +122,49 @@ case class ExecuteEventsManager(executeHolder: ExecuteHolder, clock: Clock) {
 
   private def sessionStatus = sessionHolder.eventManager.status
 
+  /**
+   * The request whose SQL texts have the value of a `SET key=value` command redacted when the key
+   * or the value matches the redaction regexes, to describe the request in the job description
+   * and the listener events. This is not in [[ExecuteHolder]] because a lazy val would parse the
+   * SQL texts while holding the monitor of the holder.
+   */
+  private[connect] lazy val redactedRequest: proto.ExecutePlanRequest = {
+    val request = executeHolder.request
+    if (request.hasPlan) {
+      // The statement text starts one level below the plan.
+      val maxLevel = ExecuteEventsManager.MAX_STATEMENT_NESTING_LEVEL + 1
+      request.toBuilder.setPlan(redactSetValues(request.getPlan, maxLevel)).build()
+    } else {
+      request
+    }
+  }
+
+  /** Redacts the SQL texts down to `maxLevel`. The descriptions omit the deeper messages. */
+  private def redactSetValues[T <: Message](message: T, maxLevel: Int): T = {
+    val builder = message.toBuilder
+    if (maxLevel > 0) {
+      message.getAllFields.asScala.foreach {
+        case (field, child: Message) =>
+          builder.setField(field, redactSetValues(child, maxLevel - 1))
+        case (field, children: java.util.List[_]) =>
+          children.asScala.zipWithIndex.foreach {
+            case (child: Message, i) =>
+              builder.setRepeatedField(field, i, redactSetValues(child, maxLevel - 1))
+            case _ =>
+          }
+        case _ =>
+      }
+    }
+    builder match {
+      case sql: proto.SQL.Builder =>
+        sql.setQuery(SetCommand.redactValue(sessionHolder.session, sql.getQuery))
+      case sqlCommand: proto.SqlCommand.Builder =>
+        sqlCommand.setSql(SetCommand.redactValue(sessionHolder.session, sqlCommand.getSql))
+      case _ =>
+    }
+    builder.build().asInstanceOf[T]
+  }
+
   @volatile private var _status: ExecuteStatus = ExecuteStatus.Pending
 
   private var error = Option.empty[Boolean]
@@ -184,7 +230,7 @@ case class ExecuteEventsManager(executeHolder: ExecuteHolder, clock: Clock) {
   def postStarted(): Unit = {
     assertStatus(List(ExecuteStatus.Pending), ExecuteStatus.Started)
     val request = executeHolder.request
-    val redactedPlan = executeHolder.redactedRequest.getPlan
+    val redactedPlan = redactedRequest.getPlan
     val plan: Message =
       redactedPlan.getOpTypeCase match {
         case proto.Plan.OpTypeCase.COMMAND => redactedPlan.getCommand

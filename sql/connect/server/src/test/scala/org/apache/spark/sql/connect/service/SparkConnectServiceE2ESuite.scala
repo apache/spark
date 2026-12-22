@@ -613,10 +613,19 @@ class SparkConnectServiceE2ESuite extends SparkConnectServerTest {
           .setCommand(proto.Command.newBuilder().setSqlCommand(sqlCommand))
           .build()
         client.execute(plan).foreach(_ => ())
+        // The Swift client sends the query in `Plan.root`.
+        client.execute(buildPlan(query)).foreach(_ => ())
+        val showString = proto.ShowString.newBuilder().setInput(buildPlan(query).getRoot)
+        val showPlan = proto.Plan
+          .newBuilder()
+          .setRoot(proto.Relation.newBuilder().setShowString(showString))
+          .build()
+        client.execute(showPlan).foreach(_ => ())
       }
       spark.sparkContext.listenerBus.waitUntilEmpty()
+      assert(!texts.asScala.exists(_.contains("hunter2value")))
       val setTexts = texts.asScala.toSeq.filter(_.contains("SET spark.my.password"))
-      assert(setTexts.size === 4)
+      assert(setTexts.size === 10)
       setTexts.foreach { text =>
         assert(text.contains(s"SET spark.my.password=$REDACTION_REPLACEMENT_TEXT"))
       }

@@ -17,15 +17,19 @@
 
 package org.apache.spark.sql.execution.command
 
+import java.util.Locale
+
 import scala.util.control.NonFatal
 import scala.util.matching.Regex
+
+import org.antlr.v4.runtime.{CharStreams, Token}
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{CONFIG, CONFIG2, KEY, VALUE}
 import org.apache.spark.sql.{AnalysisException, Row, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.VariableResolution
 import org.apache.spark.sql.catalyst.expressions.Attribute
-import org.apache.spark.sql.catalyst.parser.ParseException
+import org.apache.spark.sql.catalyst.parser.{ParseException, SqlBaseLexer}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.classic.ClassicConversions.castToImpl
@@ -214,10 +218,6 @@ case class SetCommand(kv: Option[(String, Option[String])])
 object SetCommand {
   val VariableName = """hivevar:([^=]+)""".r
 
-  // `SET` after optional comments.
-  private val SetStatementPrefix =
-    """(?is)\s*(?:--(?:[^\r\n]*\\\n)*[^\r\n]*\s*|/\*.*?\*/\s*)*SET\b""".r
-
   // Everything after the first `=`.
   private val SetStatementValue = """(?s)(?<==).+""".r
 
@@ -239,11 +239,13 @@ object SetCommand {
    * key or the value matches the redaction regexes. Only the text of a `SET` statement is parsed.
    */
   private[sql] def redactValue(sparkSession: SparkSession, sqlText: String): String = {
-    val pattern = if (SetStatementPrefix.findPrefixOf(sqlText).isDefined) {
+    val pattern = if (startsWithSet(sqlText)) {
       try {
-        valueRedactionPattern(
-          sparkSession.sessionState.sqlParser.parsePlan(sqlText),
-          sparkSession.sessionState.conf)
+        // The parser reads the conf of the thread.
+        val conf = sparkSession.sessionState.conf
+        SQLConf.withExistingConf(conf) {
+          valueRedactionPattern(sparkSession.sessionState.sqlParser.parsePlan(sqlText), conf)
+        }
       } catch {
         case NonFatal(_) => None
       }
@@ -251,6 +253,18 @@ object SetCommand {
       None
     }
     Utils.redact(pattern, sqlText)
+  }
+
+  /** Returns whether the first token after whitespace and comments is `SET`. */
+  private def startsWithSet(sqlText: String): Boolean = {
+    // The lexer matches keywords in upper case only.
+    val lexer = new SqlBaseLexer(CharStreams.fromString(sqlText.toUpperCase(Locale.ROOT)))
+    lexer.removeErrorListeners()
+    var token = lexer.nextToken()
+    while (token.getChannel == Token.HIDDEN_CHANNEL) {
+      token = lexer.nextToken()
+    }
+    token.getType == SqlBaseLexer.SET
   }
 }
 

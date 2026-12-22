@@ -31,7 +31,6 @@ import org.apache.spark.sql.Observation
 import org.apache.spark.sql.connect.common.ProtoUtils
 import org.apache.spark.sql.connect.config.Connect.{CONNECT_EXECUTE_REATTACHABLE_ENABLED, CONNECT_SESSION_RESULT_CHUNKING_MAX_CHUNK_SIZE}
 import org.apache.spark.sql.connect.execution.{ExecuteGrpcResponseSender, ExecuteResponseObserver, ExecuteThreadRunner}
-import org.apache.spark.sql.execution.command.SetCommand
 import org.apache.spark.util.SystemClock
 
 /**
@@ -102,28 +101,6 @@ private[connect] class ExecuteHolder(
       }
     } else {
       None
-    }
-  }
-
-  /**
-   * The request whose SQL command text has the value of a `SET key=value` command redacted when
-   * the key or the value matches the redaction regexes, to describe the request in the job
-   * description and the listener events.
-   */
-  lazy val redactedRequest: proto.ExecutePlanRequest = {
-    val plan = request.getPlan
-    if (plan.hasCommand && plan.getCommand.hasSqlCommand) {
-      val sqlCommand = plan.getCommand.getSqlCommand.toBuilder
-      sqlCommand.setSql(SetCommand.redactValue(session, sqlCommand.getSql))
-      if (sqlCommand.getInput.hasSql) {
-        val sql = sqlCommand.getInputBuilder.getSqlBuilder
-        sql.setQuery(SetCommand.redactValue(session, sql.getQuery))
-      }
-      val redacted = request.toBuilder
-      redacted.getPlanBuilder.getCommandBuilder.setSqlCommand(sqlCommand)
-      redacted.build()
-    } else {
-      request
     }
   }
 
