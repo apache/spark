@@ -110,6 +110,26 @@ class UuidDatasetSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("cached UUID filters retain matching rows with batch pruning enabled") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.IN_MEMORY_PARTITION_PRUNING.key -> "true",
+        SQLConf.OPTIMIZER_INSET_CONVERSION_THRESHOLD.key -> "10") {
+      val df = Seq(value, max, null).toDF("id").cache()
+      try {
+        assert(df.count() == 3)
+        val id = $"id"
+        checkAnswer(df.filter(id === value), Row(value))
+        checkAnswer(df.filter(id <=> value), Row(value))
+        checkAnswer(df.filter(id >= max), Row(max))
+        checkAnswer(df.filter(id <= value), Row(value))
+        checkAnswer(df.filter(id.isin(value, new UUID(0L, 0L))), Row(value))
+      } finally {
+        df.unpersist()
+      }
+    }
+  }
+
   test("Dataset.toJSON fails for a UUID map key instead of naming it by a byte array") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       val df = Seq(value).toDF("id")

@@ -623,9 +623,8 @@ object CatalystTypeConverters {
    *  This is used to create an RDD or test results with correct types for Catalyst.
    */
   def convertToCatalyst(a: Any): Any = a match {
-    case u: java.util.UUID =>
-      UuidTypeOps.checkEnabled()
-      UuidTypeOps.toCatalyst(u)
+    // With the preview off, preserve external UUIDs (e.g. UDT filter values) unchanged.
+    case u: java.util.UUID if SQLConf.get.isUuidTypeEnabled => UuidTypeOps.toCatalyst(u)
     case s: String => StringConverter.toCatalyst(s)
     case c: Char => StringConverter.toCatalyst(c.toString)
     case d: Date => DateConverter.toCatalyst(d)

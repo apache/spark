@@ -170,6 +170,7 @@ object Literal {
 
   def create(v: Any, dataType: DataType): Literal = {
     dataType match {
+      case UuidType if v.isInstanceOf[java.util.UUID] => Literal(v)
       case _: YearMonthIntervalType if v.isInstanceOf[Period] =>
         Literal(CatalystTypeConverters.createToCatalystConverter(dataType)(v), dataType)
       case _: DayTimeIntervalType if v.isInstanceOf[Duration] =>
