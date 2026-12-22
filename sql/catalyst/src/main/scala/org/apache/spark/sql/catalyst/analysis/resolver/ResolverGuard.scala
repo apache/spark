@@ -357,6 +357,24 @@ class ResolverGuard(
       .orElse {
         aggregate.aggregateExpressions.collectFirst { case CheckExpression(reason) => reason }
       }
+      .orElse(checkRowValuePredicatesInAggregate(aggregate.aggregateExpressions))
+  }
+
+  /**
+   * The fixed-point Analyzer reads a row value that an aggregate groups by as a whole, such as
+   * `(a, b)` in `SELECT (a, b) = (1, 2) ... GROUP BY (a, b)`, from the grouping expression before
+   * it compares or null-tests it (see `ResolveRowValuePredicates`). The single-pass resolver does
+   * not, so it leaves row value predicates in the expressions an aggregate resolves to it: those
+   * of the aggregate, and of a HAVING or ORDER BY over it.
+   */
+  private def checkRowValuePredicatesInAggregate(expressions: Seq[Expression]) = {
+    val hasRowValuePredicate = expressions.exists(_.exists {
+      case function: UnresolvedFunction =>
+        function.isInternal && function.nameParts.size == 1 && RowValueComparison.functionNames
+          .contains(function.nameParts.head.toLowerCase(Locale.ROOT))
+      case _ => false
+    })
+    if (hasRowValuePredicate) Some("row value predicate resolved against an aggregate") else None
   }
 
   private def checkJoin(join: Join) = {
@@ -516,6 +534,12 @@ class ResolverGuard(
   private def checkSort(sort: Sort) =
     checkOperator(sort.child).orElse {
       sort.order.collectFirst { case CheckExpression(reason) => reason }
+    }.orElse {
+      sort.child match {
+        case _: Aggregate | Filter(_, _: Aggregate) | UnresolvedHaving(_, _: Aggregate) =>
+          checkRowValuePredicatesInAggregate(sort.order)
+        case _ => None
+      }
     }
 
   private def checkOneRowRelation(oneRowRelation: OneRowRelation) = None
@@ -706,7 +730,8 @@ class ResolverGuard(
    *     qualifications but not yet supported by the single-pass resolver.
    *   - Subset of built-in functions defined in:
    *     - [[ResolverGuard.UNSUPPORTED_FUNCTION_NAMES]]
-   *   - Non-builtin functions, see [[isBuiltinFunction]].
+   *   - Non-builtin functions, see [[isBuiltinFunction]], except the internal functions the parser
+   *     compares row values with (see [[RowValueComparison]]).
    */
   private def checkUnresolvedFunction(unresolvedFunction: UnresolvedFunction) = {
     val nameParts = unresolvedFunction.nameParts
@@ -715,6 +740,9 @@ class ResolverGuard(
       // Unqualified: reject if unsupported, else non-builtin or check children (same as master)
       if (isUnsupportedFunction(funcName)) {
         Some(s"unsupported function ${funcName}")
+      } else if (unresolvedFunction.isInternal &&
+          RowValueComparison.functionNames.contains(funcName)) {
+        unresolvedFunction.children.collectFirst { case CheckExpression(reason) => reason }
       } else if (!isBuiltinFunction(funcName)) {
         Some("non-builtin function")
       } else {
@@ -799,6 +827,7 @@ class ResolverGuard(
 
   private def checkHaving(having: UnresolvedHaving) =
     checkExpression(having.havingCondition).orElse(checkOperator(having.child))
+      .orElse(checkRowValuePredicatesInAggregate(Seq(having.havingCondition)))
 
   private def checkSample(sample: Sample) = {
     checkOperator(sample.child)

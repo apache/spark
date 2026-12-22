@@ -34,7 +34,7 @@ import org.scalatest.time.{Millis, Span}
 import org.scalatest.time.SpanSugar._
 
 import org.apache.spark.SparkEnv
-import org.apache.spark.sql.{Dataset, Encoder, QueryTest, Row}
+import org.apache.spark.sql.{DataFrame, Dataset, Encoder, QueryTest, Row}
 import org.apache.spark.sql.catalyst.encoders.{encoderFor, ExpressionEncoder}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.plans.physical.AllTuples
@@ -1038,6 +1038,40 @@ trait StreamTest extends SharedSparkSession with TimeLimits {
       assert(content.contains(key) && !updated.contains(key))
       updated
     }
+  }
+
+  /**
+   * Runs `df` with `queryValue` for `conf`, and each batch in a job of `spark` with
+   * `sessionValue`, as `spark.createDataFrame(batchDF.rdd, batchDF.schema)` in `foreachBatch`
+   * does: the tasks of the batch then get the confs of `spark`, not of the query. `run` adds the
+   * input and waits for it. Returns the rows of all batches.
+   */
+  protected def outputOfForeachBatchInAnotherSession(
+      df: DataFrame,
+      conf: String,
+      queryValue: String,
+      sessionValue: String,
+      otherQueryConfs: Seq[(String, String)] = Nil)(
+      run: StreamingQuery => Unit): Seq[Row] = {
+    val output = new java.util.concurrent.ConcurrentLinkedQueue[Row]()
+    withTempDir { checkpoint =>
+      val query = withSQLConf((conf -> queryValue) +: otherQueryConfs: _*) {
+        df.writeStream
+          .option("checkpointLocation", checkpoint.getCanonicalPath)
+          .foreachBatch { (batch: DataFrame, _: Long) =>
+            spark.createDataFrame(batch.rdd, batch.schema).collect().foreach(output.add)
+          }
+          .start()
+      }
+      try {
+        withSQLConf(conf -> sessionValue) {
+          run(query)
+        }
+      } finally {
+        query.stop()
+      }
+    }
+    output.toArray(Array.empty[Row]).toSeq
   }
 
   object AwaitTerminationTester {

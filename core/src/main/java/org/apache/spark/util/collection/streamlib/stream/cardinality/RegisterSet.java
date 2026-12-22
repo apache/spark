@@ -1,6 +1,6 @@
 // Copied from stream-lib v2.9.8 (https://github.com/addthis/stream-lib)
 //   src/main/java/com/clearspring/analytics/stream/cardinality/RegisterSet.java
-// Only the package prefix com.clearspring.analytics is changed.
+// Changed: the package prefix, and some code that Spark does not use is removed.
 
 /*
  * Copyright (C) 2012 Clearspring Technologies, Inc.
@@ -104,11 +104,5 @@ public class RegisterSet {
 
     int[] readOnlyBits() {
         return M;
-    }
-
-    public int[] bits() {
-        int[] copy = new int[size];
-        System.arraycopy(M, 0, copy, 0, M.length);
-        return copy;
     }
 }
