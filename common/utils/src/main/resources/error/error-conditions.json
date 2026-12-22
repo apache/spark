@@ -9695,6 +9695,37 @@
     ],
     "sqlState" : "22000"
   },
+  "TO_FILE_AUTHORIZATION_ERROR" : {
+    "message" : [
+      "Cannot create a FILE value from a path. TRY_TO_FILE returns NULL instead."
+    ],
+    "subClass" : {
+      "READ_UNAUTHORIZED" : {
+        "message" : [
+          "The user is not authorized to read the file at path <path>."
+        ]
+      }
+    },
+    "sqlState" : "42501"
+  },
+  "TO_FILE_ERROR" : {
+    "message" : [
+      "Cannot create a FILE value from a path. TRY_TO_FILE returns NULL for a missing file, a directory and an invalid path."
+    ],
+    "subClass" : {
+      "FAILED_TO_READ_FILE" : {
+        "message" : [
+          "Failed to read the metadata of the file at path <path>. Cause: <cause>."
+        ]
+      },
+      "FILE_NOT_EXISTS" : {
+        "message" : [
+          "The file at path <path> does not exist."
+        ]
+      }
+    },
+    "sqlState" : "58030"
+  },
   "TRAILING_COMMA_IN_SELECT" : {
     "message" : [
       "Trailing comma detected in SELECT clause. Remove the trailing comma before the FROM clause."

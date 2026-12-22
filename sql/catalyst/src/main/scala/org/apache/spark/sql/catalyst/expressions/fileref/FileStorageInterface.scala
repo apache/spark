@@ -22,7 +22,7 @@ import java.nio.file.AccessDeniedException
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileStatus, FileSystem, Path}
+import org.apache.hadoop.fs.{EtagSource, FileStatus, FileSystem, Path, PathIsDirectoryException}
 import org.apache.hadoop.fs.Options.OpenFileOptions.{FS_OPTION_OPENFILE_SPLIT_END, FS_OPTION_OPENFILE_SPLIT_START}
 import org.apache.hadoop.security.AccessControlException
 import org.apache.hadoop.util.functional.FutureIO
@@ -48,15 +48,18 @@ object FileByteRequest {
   case class ByteRange(offset: Long, length: Long) extends FileByteRequest
 }
 
+/** What storage reports about a file: its length and, when it has one, an integrity token. */
+case class FileMetadata(size: Long, checksum: Option[String])
+
 /**
- * The storage layer that reads the bytes a FILE value refers to. It sees paths, not FILE values:
- * [[FileContentReader]] decides which bytes a value stands for and asks this interface for the
- * ones that live in storage.
+ * The storage layer that reads the bytes a FILE value refers to, and the metadata of the files
+ * that FILE values are made from. It sees paths, not FILE values: [[FileContentReader]] decides
+ * which bytes a value stands for and asks this interface for the ones that live in storage.
  *
- * An instance is not thread safe. [[LoadFileContent]] closes an instance that it creates in a task
- * when the task completes, and never closes one that it creates outside a task, for a read that
- * the driver evaluates while a query runs, so an implementation must not depend on close() to
- * release what it holds.
+ * An instance is not thread safe. A [[FileStorageExpression]] closes an instance that it creates
+ * in a task when the task completes, and never closes one that it creates outside a task, for an
+ * expression that the driver evaluates while a query runs, so an implementation must not depend
+ * on close() to release what it holds.
  */
 trait FileStorageInterface extends Closeable {
 
@@ -79,6 +82,13 @@ trait FileStorageInterface extends Closeable {
    */
   def getFileContent(path: String, maxBytes: Long, request: FileByteRequest): Array[Byte]
 
+  /**
+   * The metadata of the file at `path`. Throws the Hadoop FileSystem exceptions unmapped:
+   * FileNotFoundException, AccessDeniedException / AccessControlException, and an IOException
+   * for a directory; callers map them to their own error conditions.
+   */
+  def getFileMetadata(path: String): FileMetadata
+
   override def close(): Unit = {}
 }
 
@@ -92,6 +102,31 @@ object FileStorageInterface {
    */
   def get(conf: SQLConf, hadoopConf: Configuration): FileStorageInterface =
     new HadoopFileStorage(hadoopConf)
+}
+
+/** The checksums of files, in the `<algorithm>:<digest>` form of the `checksum` of a FILE. */
+object FileChecksums {
+
+  /**
+   * The `ETAG` checksum of the file of `status`, when its file system reports an etag through
+   * [[EtagSource]]; None otherwise. An etag that is already quoted (`"..."`) or weak (`W/"..."`)
+   * is kept, and any other is put in double quotes, so that a store whose listings strip the
+   * quotes gives the same checksum as its lookups.
+   */
+  def fromStatus(status: FileStatus): Option[String] = status match {
+    case s: EtagSource =>
+      Option(s.getEtag).filter(_.nonEmpty).map { etag =>
+        if (isQuoted(etag) || (etag.startsWith("W/") && isQuoted(etag.substring(2)))) {
+          "ETAG:" + etag
+        } else {
+          "ETAG:\"" + etag + "\""
+        }
+      }
+    case _ => None
+  }
+
+  private def isQuoted(etag: String): Boolean =
+    etag.length >= 2 && etag.head == '"' && etag.last == '"'
 }
 
 private[fileref] class FileIsDirectoryException(path: String)
@@ -158,6 +193,17 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
       case NonFatal(e) =>
         throw QueryExecutionErrors.loadFileContentFailedToReadError(path, e)
     }
+  }
+
+  override def getFileMetadata(path: String): FileMetadata = {
+    val hadoopPath = try new Path(path) catch {
+      case e: IllegalArgumentException => throw new InvalidFilePathException(e)
+    }
+    val status = hadoopPath.getFileSystem(hadoopConf).getFileStatus(hadoopPath)
+    if (status.isDirectory) {
+      throw new PathIsDirectoryException(path)
+    }
+    FileMetadata(status.getLen, FileChecksums.fromStatus(status))
   }
 
   // The status of `path`, or None only when the lookup finds no file. Other failures must not
