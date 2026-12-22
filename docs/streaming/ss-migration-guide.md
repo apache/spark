@@ -411,7 +411,8 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   which the right input of the join was small enough to broadcast, for example because its source
   had no data in that micro-batch, so the stateful operators changed between micro-batches and the
   query could fail with `CANNOT_LOAD_STATE_STORE`. Queries restarted from existing checkpoints keep
-  the plan rules of the Spark version that wrote them.
+  the plan rules of the Spark version that wrote them, so a query that failed this way keeps
+  failing after the upgrade; start it from a new checkpoint.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
