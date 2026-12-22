@@ -18,7 +18,6 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import scala.collection.mutable.ArrayBuffer
-import scala.util.control.NonFatal
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
@@ -31,6 +30,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, LeafLike, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern._
+import org.apache.spark.sql.catalyst.types.PhysicalDataType
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
@@ -253,49 +253,62 @@ case class CreateMap(children: Seq[Expression], useStringTypeWhenEmpty: Boolean)
 
   override def stateful: Boolean = true
 
-  @transient private lazy val constantKeyArray: Option[ArrayData] = try {
+  private def constantKeyArray: Option[ArrayData] = {
     if (keys.forall(_.isInstanceOf[Literal])) {
       ArrayBasedMapBuilder.tryBuildKeyArray(
         dataType.keyType, keys.length, keys.iterator.map(_.eval(EmptyRow)))
     } else {
       None
     }
-  } catch {
-    // Defer failures until evaluation since a conditional branch may never run.
-    case NonFatal(_) => None
   }
 
   override def eval(input: InternalRow): Any = doEval(input)
 
-  @transient private lazy val doEval: InternalRow => MapData = constantKeyArray match {
-    case Some(keyArray) => input => {
-      val valueArray = new Array[Any](values.length)
-      var i = 0
-      while (i < values.length) {
-        valueArray(i) = values(i).eval(input)
-        i += 1
-      }
-      new ArrayBasedMapData(keyArray, new GenericArrayData(valueArray))
-    }
-    case None => input => {
-      var i = 0
-      while (i < keys.length) {
-        mapBuilder.put(keys(i).eval(input), values(i).eval(input))
-        i += 1
-      }
-      mapBuilder.build()
+  @transient private lazy val doEval: InternalRow => MapData = {
+    val valueExprs = values
+    constantKeyArray match {
+      case Some(keyArray) =>
+        input => {
+          val valueArray = new Array[Any](valueExprs.length)
+          var i = 0
+          while (i < valueExprs.length) {
+            valueArray(i) = valueExprs(i).eval(input)
+            i += 1
+          }
+          new ArrayBasedMapData(keyArray, new GenericArrayData(valueArray))
+        }
+      case None =>
+        val keyExprs = keys
+        val builder = mapBuilder
+        input => {
+          var i = 0
+          while (i < keyExprs.length) {
+            builder.put(keyExprs(i).eval(input), valueExprs(i).eval(input))
+            i += 1
+          }
+          builder.build()
+        }
     }
   }
 
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     val MapType(keyDt, valueDt, _) = dataType
-    val (allocationKeyData, assignKeys, keyArrayData) = constantKeyArray match {
-      case Some(keyArray) => ("", "", ctx.addReferenceObj("mapKeys", keyArray))
+    val constantKeys = constantKeyArray
+    val (allocationKeyData, assignKeys, keyArrayData) = constantKeys match {
+      case Some(keyArray) =>
+        // Match the generated array layout so unsafe projections can copy primitive keys in bulk.
+        val mapKeys = if (CodeGenerator.isPrimitiveType(keyDt) &&
+            !UnsafeArrayData.shouldUseGenericArrayData(keyDt.defaultSize, keyArray.numElements())) {
+          ArrayData.toArrayData(keyArray.toArray(keyDt)(PhysicalDataType(keyDt).tag))
+        } else {
+          keyArray
+        }
+        ("", "", ctx.addReferenceObj("mapKeys", mapKeys))
       case None => GenArrayData.genCodeToCreateArrayData(ctx, keyDt, keys, "createMap")
     }
     val (allocationValueData, assignValues, valueArrayData) =
       GenArrayData.genCodeToCreateArrayData(ctx, valueDt, values, "createMap")
-    val createMap = if (constantKeyArray.isDefined) {
+    val createMap = if (constantKeys.isDefined) {
       s"new ${classOf[ArrayBasedMapData].getName}($keyArrayData, $valueArrayData)"
     } else {
       val builderTerm = ctx.addReferenceObj("mapBuilder", mapBuilder)

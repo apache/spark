@@ -778,8 +778,35 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     val ctx = new CodegenContext
     map.genCode(ctx)
     assert(!ctx.references.exists(_.isInstanceOf[ArrayBasedMapBuilder]))
+    assert(ctx.references.exists(_.isInstanceOf[GenericArrayData]))
     checkEvaluation(MapKeys(map), Seq("b", "a"), InternalRow(1))
     checkEvaluation(map, create_map("b" -> null, "a" -> 2), InternalRow(null))
+  }
+
+  test("SPARK-63148: CreateMap preserves primitive key arrays in generated code") {
+    val pairs = Seq(
+      (Literal(true), Literal(false)),
+      (Literal(1.toByte), Literal(2.toByte)),
+      (Literal(1.toShort), Literal(2.toShort)),
+      (Literal(1), Literal(2)),
+      (Literal(1L), Literal(2L)),
+      (Literal(1.5f), Literal(2.5f)),
+      (Literal(1.5d), Literal(2.5d)))
+    withSQLConf(SQLConf.DISABLE_MAP_KEY_NORMALIZATION.key -> "true") {
+      for ((left, right) <- pairs) {
+        val map = CreateMap(Seq(left, BoundReference(0, IntegerType, false), right, Literal(3)))
+        val ctx = new CodegenContext
+        map.genCode(ctx)
+        val keys = ctx.references.collectFirst { case a: UnsafeArrayData => a }.get
+        assert(keys.toObjectArray(left.dataType).toSeq == Seq(left.value, right.value))
+        val input = InternalRow(2)
+        val interpreted = map.eval(input).asInstanceOf[MapData].keyArray()
+        assert(interpreted.isInstanceOf[GenericArrayData])
+        assert(interpreted eq map.eval(InternalRow(4)).asInstanceOf[MapData].keyArray())
+        checkEvaluation(GetMapValue(map, left), 2, input)
+        checkEvaluation(GetMapValue(map, right), 3, input)
+      }
+    }
   }
 
   test("SPARK-63148: CreateMap reuses literal keys only for hash-based equality") {
@@ -883,6 +910,31 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
         }
       }
     }
+  }
+
+  test("SPARK-63148: CreateMap evaluates nondeterministic keys for every row") {
+    def map: CreateMap = CreateMap(Seq(MonotonicallyIncreasingID(), Literal(1)))
+    val ctx = new CodegenContext
+    map.genCode(ctx)
+    assert(ctx.references.exists(_.isInstanceOf[ArrayBasedMapBuilder]))
+    for (mode <- Seq("CODEGEN_ONLY", "NO_CODEGEN")) {
+      withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> mode) {
+        val projection = MutableProjection.create(Seq(map))
+        projection.initialize(0)
+        for (i <- 0L to 1L) {
+          val result = projection(EmptyRow).getMap(0)
+          assert(result.keyArray().getLong(0) == i)
+          assert(result.valueArray().getInt(0) == 1)
+        }
+      }
+    }
+  }
+
+  test("SPARK-63148: CreateMap evaluates lambda variable keys for every element") {
+    val x = NamedLambdaVariable("x", IntegerType, nullable = false)
+    val lambda = LambdaFunction(CreateMap(Seq(x, Literal(1))), Seq(x))
+    val transform = ArrayTransform(CreateArray(Seq(Literal(1), Literal(2))), lambda)
+    checkEvaluation(transform, Seq(Map(1 -> 1), Map(2 -> 1)))
   }
 
   test("SPARK-63148: CreateMap defers literal key ordering errors until the map is evaluated") {
