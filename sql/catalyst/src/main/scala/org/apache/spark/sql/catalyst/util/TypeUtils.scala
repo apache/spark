@@ -80,17 +80,23 @@ object TypeUtils extends QueryErrorsBase {
     }
   }
 
+  private def isValidMapKeyType(keyType: DataType): Boolean = {
+    !keyType.existsRecursively {
+      case _: MapType | _: VariantType | _: FileType | _: VectorDataType => true
+      case _ => false
+    }
+  }
+
   def checkForMapKeyType(keyType: DataType): TypeCheckResult = {
-    if (keyType.existsRecursively(dt => dt.isInstanceOf[MapType] || dt.isInstanceOf[VariantType] ||
-      dt.isInstanceOf[FileType])) {
+    if (isValidMapKeyType(keyType)) {
+      TypeCheckResult.TypeCheckSuccess
+    } else {
       DataTypeMismatch(
         errorSubClass = "INVALID_MAP_KEY_TYPE",
         messageParameters = Map(
           "keyType" -> toSQLType(keyType)
         )
       )
-    } else {
-      TypeCheckResult.TypeCheckSuccess
     }
   }
 
