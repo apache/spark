@@ -390,6 +390,7 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
         case t: TempResolvedColumn if t.hasTried => withPosition(t) {
           resolve(t.nameParts, OptionalReferences.optionalNamePartIndices(t)).getOrElse(t) match {
             case _: UnresolvedAttribute => t
+            case Alias(child, _) if !isTopLevel && !keepInputColumnCoercionOnReResolution => child
             case other => other
           }
         }
@@ -411,7 +412,7 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
   // "Column c2 not found".
   protected def resolveColWithAgg(e: Expression, plan: LogicalPlan): Expression = plan match {
     case agg: Aggregate =>
-      e.transformWithPruning(_.containsAnyPattern(UNRESOLVED_ATTRIBUTE)) {
+      val resolved = e.transformWithPruning(_.containsAnyPattern(UNRESOLVED_ATTRIBUTE)) {
         case u: UnresolvedAttribute =>
           try {
             agg.child.resolve(u.nameParts, conf.resolver).map({
@@ -424,7 +425,31 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
               u
           }
       }
+      if (!(resolved eq e) && !keepInputColumnCoercionOnReResolution) {
+        resolved match {
+          case sortOrder: SortOrder => rememberBeforeTypeCoercion(sortOrder.child)
+          case other => rememberBeforeTypeCoercion(other)
+        }
+      }
+      resolved
     case _ => e
+  }
+
+  protected def keepInputColumnCoercionOnReResolution: Boolean =
+    conf.getConf(SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION)
+
+  // Sets `TempResolvedColumn.beforeTypeCoercion` of the new columns in `host`. It is kept on the
+  // columns, as rules replace the nodes above them. Nothing is recorded while `host` holds a
+  // parameter marker: `BindParameters` binds it once, so going back to `host` would leave it
+  // unbound.
+  private def rememberBeforeTypeCoercion(host: Expression): Unit = {
+    if (!host.containsPattern(PARAMETER)) {
+      host.foreach {
+        case t: TempResolvedColumn if t.beforeTypeCoercion.isEmpty =>
+          t.beforeTypeCoercion = Some(TempResolvedColumnBeforeTypeCoercion(host, t))
+        case _ =>
+      }
+    }
   }
 
   protected def resolveLateralColumnAlias(selectList: Seq[Expression]): Seq[Expression] = {

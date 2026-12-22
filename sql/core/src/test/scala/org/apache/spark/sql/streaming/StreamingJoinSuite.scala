@@ -37,10 +37,11 @@ import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression
 import org.apache.spark.sql.catalyst.plans.{LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
+import org.apache.spark.sql.catalyst.util.stringToFile
 import org.apache.spark.sql.execution.datasources.v2.state.StateSourceOptions
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.streaming.checkpointing.{CheckpointFileManager, OffsetMap, OffsetSeq, OffsetSeqLog}
-import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperatorStateInfo
+import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorStateInfo, StateStoreSaveExec}
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.{StreamingSymmetricHashJoinExec, StreamingSymmetricHashJoinHelper}
 import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StreamExecution}
 import org.apache.spark.sql.execution.streaming.state._
@@ -1570,11 +1571,116 @@ abstract class StreamingInnerJoinBase extends StreamingJoinSuite {
     }
   }
 
+  test("SPARK-63077: an end-first window in a join key is kept until its end passes the " +
+      "watermark") {
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      // The end comes first, so the old read takes the start as the event time.
+      val endFirst = struct(
+        (timestamp_seconds($"t") + expr("INTERVAL 10 SECONDS")).as("end"),
+        timestamp_seconds($"t").as("start"))
+      val left = leftInput.toDF().toDF("lk", "t")
+        .select($"lk", endFirst.as("lw"))
+        .withWatermark("lw", "15 seconds")
+      val right = rightInput.toDF().toDF("rk", "t")
+        .select($"rk", endFirst.as("rw"))
+        .withWatermark("rw", "15 seconds")
+      val joined = left.join(right, expr("lk = rk AND lw = rw")).select($"lk", $"rk")
+
+      testStream(joined)(
+        AddData(leftInput, (1, 100001)),
+        CheckNewAnswer(),
+        AddData(rightInput, (9, 100012)),
+        CheckNewAnswer(),
+        AddData(leftInput, (8, 100012)),
+        CheckNewAnswer(),
+        // The watermark is 100007, before the end of window [100001, 100011), so the state key
+        // predicate keeps the left row, and the right row is not late.
+        AddData(rightInput, (1, 100001)),
+        CheckNewAnswer((1, 1)))
+    }
+  }
 }
 
 /** Adds tests that are specific to state format V1-V3 (not compatible with V4). */
 abstract class StreamingInnerJoinSuite extends StreamingInnerJoinBase {
   import testImplicits._
+
+  test("SPARK-62676: an exact decimal equi-join restarts from a rounding join's checkpoint") {
+    // The rounding cast equality of earlier versions and the exact equality have the same
+    // join key, and the exact equality's bound checks apply to the rows stored before the
+    // restart, whether or not b is nullable.
+    Seq(false, true).foreach { notNullRight =>
+      withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+        withTempDir { checkpointDir =>
+          val leftInput = MemoryStream[(Int, String)]
+          val rightInput = MemoryStream[(Int, String)]
+          val left = leftInput.toDF()
+            .select($"_1".as("lid"), $"_2".cast("decimal(38,6)").as("a"))
+          val rightValue = $"_2".cast("decimal(38,3)")
+          val right = rightInput.toDF().select($"_1".as("rid"),
+            (if (notNullRight) coalesce(rightValue, lit(0).cast("decimal(38,3)")) else rightValue)
+              .as("b"))
+          def joined(condition: Column): DataFrame =
+            left.join(right, condition).select($"lid", $"rid")
+
+          testStream(joined(left("a").cast("decimal(38,3)") === right("b")))(
+            StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+            AddData(leftInput, (1, "1.0005")),
+            CheckAnswer(),
+            StopStream)
+          testStream(joined(left("a") === right("b")))(
+            StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+            // The rounding equality would join the stored 1.0005 with 1.001.
+            AddData(rightInput, (2, "1.001")),
+            CheckNewAnswer(),
+            AddData(leftInput, (3, "1.001")),
+            CheckNewAnswer((3, 2)),
+            StopStream)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62676: an exact decimal IN between join sides restarts from a rounding " +
+      "join's checkpoint") {
+    // The exact check of an IN whose value alone is rounded refers to the items of the other
+    // side, so it applies to the rows stored before the restart even for NOT NULL items. A
+    // one-item IN adds no equi-join key, so the state schema does not change.
+    Seq(true, false).foreach { twoItems =>
+      withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+        withTempDir { checkpointDir =>
+          val leftInput = MemoryStream[(Int, Int, String)]
+          val rightInput = MemoryStream[(Int, Int, String, String)]
+          val left = leftInput.toDF()
+            .select($"_1".as("lk"), $"_2".as("lid"), $"_3".cast("decimal(38,6)").as("a"))
+          def notNull(column: Column): Column =
+            coalesce(column.cast("decimal(38,3)"), lit(0).cast("decimal(38,3)"))
+          val right = rightInput.toDF().select($"_1".as("rk"), $"_2".as("rid"),
+            notNull($"_3").as("b"), notNull($"_4").as("c"))
+          val items = if (twoItems) Seq(right("b"), right("c")) else Seq(right("b"))
+          def joined(value: Column): DataFrame =
+            left.join(right, left("lk") === right("rk") && value.isin(items: _*))
+              .select($"lid", $"rid")
+
+          testStream(joined(left("a").cast("decimal(38,3)")))(
+            StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+            AddData(leftInput, (1, 1, "1.0005")),
+            CheckAnswer(),
+            StopStream)
+          testStream(joined(left("a")))(
+            StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+            // The rounding IN would join the stored 1.0005 with 1.001.
+            AddData(rightInput, (1, 2, "1.001", "2")),
+            CheckNewAnswer(),
+            AddData(leftInput, (1, 3, "1.001")),
+            CheckNewAnswer((3, 2)),
+            StopStream)
+        }
+      }
+    }
+  }
 
   testWithAppendAndUpdate("stream stream inner join on windows - with watermark") { outputMode =>
     val input1 = MemoryStream[Int]
@@ -3217,6 +3323,42 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
 
   import testImplicits._
 
+  test("SPARK-63077: left semi join in foreachBatch that runs a batch in a job of another " +
+      "session keeps the readWindowEnd value of the query") {
+    val key = SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key
+    // One input for both sides, so that the rows of a batch arrive together.
+    val input = MemoryStream[(String, Int, Int)]
+    // The end comes first, so the old read takes the start as the event time. The fields are
+    // nullable, as the join key that the join makes of the window column is, so that the join
+    // finds the left input's window column among its keys and has a cutoff on the right key.
+    val time = timestamp_seconds($"t")
+    val endFirst = struct(
+      when($"t" >= 0, time + expr("INTERVAL 10 SECONDS")).as("end"),
+      when($"t" >= 0, time).as("start"))
+    def side(name: String, k: String, w: String): DataFrame =
+      input.toDF().toDF("side", "k", "t").where($"side" === name)
+        .select($"k".as(k), endFirst.as(w))
+        .withWatermark(w, "15 seconds")
+    val joined = side("L", "lk", "lw")
+      .join(side("R", "rk", "rw"), expr("lk = rk AND lw = rw"), "left_semi")
+      .select($"lk")
+    // A new query records true in its checkpoint, and the tasks of each batch get false.
+    val noDataBatches = SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key
+    val output = outputOfForeachBatchInAnotherSession(joined, key, queryValue = "true",
+        sessionValue = "false", otherQueryConfs = Seq(noDataBatches -> "false")) { query =>
+      Seq(Seq(("L", 8, 100012), ("R", 9, 100012)), Seq(("L", 7, 100020), ("R", 6, 100020)),
+          Seq(("R", 1, 100001), ("L", 1, 100001))).foreach { rows =>
+        input.addData(rows: _*)
+        query.processAllAvailable()
+      }
+    }.map(row => row.getInt(0))
+    // In the third batch, the late-events watermark is 100007 and the eviction watermark is
+    // 100015. The right row of window [100001, 100011) is evicted in this batch, but its end is
+    // after the late-events watermark, so the left row of this batch can still match it, and
+    // the join keeps it for that row.
+    assert(output === Seq(1))
+  }
+
   for (leftWatermark <- Seq(false, true); joinOnTime <- Seq(false, true)) {
     test(s"left semi output watermark follows output event time: " +
         s"left watermark=$leftWatermark, equality=$joinOnTime") {
@@ -3879,6 +4021,126 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
           AddData(rightInput, (2, 6)),
           CheckNewAnswer((2, 6L)),
           assertNumJoins(2))
+      }
+    }
+  }
+
+  /** A left semi join of a streaming aggregation of `left` with `right`, streaming or batch. */
+  private def leftSemiJoinOverAggregate(left: DataFrame, right: DataFrame): DataFrame = {
+    val aggregated = left.toDF("lk", "t")
+      .select($"lk", timestamp_seconds($"t").as("lt"))
+      .withWatermark("lt", "0 seconds")
+      .groupBy("lk", "lt").count()
+    val rightWithTime = right.toDF("rk", "s")
+      .select($"rk", timestamp_seconds($"s").as("rt"))
+      .withWatermark("rt", "0 seconds")
+    aggregated.join(rightWithTime, expr("lk = rk AND lt = rt"), "left_semi")
+      .select($"lk", $"lt".cast("long"), $"count")
+  }
+
+  private def assertJoinAboveAggregate(above: Boolean): AssertOnQuery = AssertOnQuery { q =>
+    val plan = q.lastExecution.executedPlan
+    val joins = plan.collect { case j: StreamingSymmetricHashJoinExec => j }
+    assert(joins.size == 1, plan)
+    assert(joins.head.exists(_.isInstanceOf[StateStoreSaveExec]) == above, plan)
+    true
+  }
+
+  test("SPARK-63142: left semi join over an aggregation in a micro-batch without right data") {
+    val leftRows = Seq((1, 5), (2, 10), (3, 15), (4, 20), (5, 100), (6, 200))
+    val rightRows = Seq((1, 5), (2, 10), (4, 20), (5, 100), (6, 200))
+    val leftInput = MemoryStream[(Int, Int)]
+    val rightInput = MemoryStream[(Int, Int)]
+    val joined = leftSemiJoinOverAggregate(leftInput.toDF(), rightInput.toDF())
+    val batchAnswer = leftSemiJoinOverAggregate(leftRows.toDF(), rightRows.toDF()).collect()
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      testStream(joined)(
+        MultiAddData(leftInput, leftRows(0))(rightInput, rightRows(0)),
+        CheckNewAnswer(),
+        assertJoinAboveAggregate(above = true),
+        // The right input has no data, so its plan is an empty relation, which can be broadcast.
+        AddData(leftInput, leftRows(1)),
+        CheckNewAnswer((1, 5L, 1L)),
+        assertJoinAboveAggregate(above = true),
+        MultiAddData(leftInput, leftRows(2))(rightInput, rightRows(1)),
+        CheckNewAnswer(),
+        MultiAddData(leftInput, leftRows(3))(rightInput, rightRows(2)),
+        CheckNewAnswer((2, 10L, 1L)),
+        MultiAddData(leftInput, leftRows(4))(rightInput, rightRows(3)),
+        CheckNewAnswer((4, 20L, 1L)),
+        MultiAddData(leftInput, leftRows(5))(rightInput, rightRows(4)),
+        CheckNewAnswer((5, 100L, 1L)),
+        assertJoinAboveAggregate(above = true),
+        // The watermark has not passed the last group yet, so it is still in the state.
+        CheckAnswer(batchAnswer.filter(_.getInt(0) != 6).toSeq: _*))
+    }
+  }
+
+  test("SPARK-63142: a checkpoint without the conf keeps the join below the aggregation") {
+    val key = SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE.key
+    withTempDir { checkpointDir =>
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      val joined = leftSemiJoinOverAggregate(leftInput.toDF(), rightInput.toDF())
+      // A small default size lets the right input be broadcast in every micro-batch, with data
+      // or not, so earlier versions push the join below the aggregation in every micro-batch.
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+          SQLConf.DEFAULT_SIZE_IN_BYTES.key -> "1") {
+        // Write the checkpoint as earlier versions do.
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
+            additionalConfs = Map(key -> "true")),
+          MultiAddData(leftInput, (1, 5))(rightInput, (1, 5)),
+          CheckNewAnswer(),
+          assertJoinAboveAggregate(above = false),
+          StopStream)
+
+        // Remove the conf from the offset log, as in a checkpoint written before it existed.
+        removeConfFromOffsetLog(checkpointDir, key, "true")
+
+        // The legacy value applies, so the join stays below the aggregation, which counts the
+        // row of the first micro-batch from its state.
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+          MultiAddData(leftInput, (1, 5), (2, 10))(rightInput, (2, 10)),
+          CheckNewAnswer((1, 5L, 2L)),
+          assertJoinAboveAggregate(above = false))
+      }
+    }
+  }
+
+  test("SPARK-63142: left semi join over an aggregation with right micro-batches of any size") {
+    withTempDir { rightDir =>
+      val leftRows = Seq((1, 10), (2, 20), (3, 30))
+      // One file per micro-batch: small, large, then small again.
+      val rightFiles = Seq(Seq((1, 10)), (2 to 301).map(i => (i, i * 10)), Seq((302, 3020)))
+      def writeRightFile(i: Int): Unit = stringToFile(new File(rightDir, s"$i.json"),
+        rightFiles(i).map { case (k, t) => s"""{"rk":$k,"rs":$t}""" }.mkString("\n"))
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = spark.readStream.schema("rk INT, rs INT").json(rightDir.getCanonicalPath)
+      val joined = leftSemiJoinOverAggregate(leftInput.toDF(), rightInput)
+      val batchAnswer =
+        leftSemiJoinOverAggregate(leftRows.toDF(), rightFiles.flatten.toDF()).collect()
+      // The file and the left row of a micro-batch are added together, so that they land in it.
+      def microBatch(i: Int): StreamAction = StreamProgressLockedActions(Seq(
+        Execute { _ => writeRightFile(i) },
+        AddData(leftInput, leftRows(i))))
+      // The file source reports the size of its files, so a small micro-batch of the right input
+      // can be broadcast, and a large one cannot.
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "1000") {
+        testStream(joined)(
+          microBatch(0),
+          CheckNewAnswer(),
+          assertJoinAboveAggregate(above = true),
+          microBatch(1),
+          CheckNewAnswer((1, 10L, 1L)),
+          assertJoinAboveAggregate(above = true),
+          microBatch(2),
+          CheckNewAnswer((2, 20L, 1L)),
+          assertJoinAboveAggregate(above = true),
+          // The watermark has not passed the last group yet, so it is still in the state.
+          CheckAnswer(batchAnswer.filter(_.getInt(0) != 3).toSeq: _*))
       }
     }
   }

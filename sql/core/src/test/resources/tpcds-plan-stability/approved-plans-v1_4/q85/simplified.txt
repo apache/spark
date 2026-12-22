@@ -49,7 +49,7 @@ TakeOrderedAndProject [substr(r_reason_desc, 1, 20),avg(ws_quantity),avg(wr_refu
                                   InputAdapter
                                     BroadcastExchange #5
                                       WholeStageCodegen (3)
-                                        Filter [cd_demo_sk,cd_marital_status,cd_education_status]
+                                        Filter [cd_marital_status,cd_education_status,cd_demo_sk]
                                           ColumnarToRow
                                             InputAdapter
                                               Scan parquet spark_catalog.default.customer_demographics [cd_demo_sk,cd_marital_status,cd_education_status]

@@ -417,6 +417,23 @@ class SessionCatalog(
     tableRelationCache.put(t, l)
   }
 
+  /**
+   * Replaces the cached plan of `t` by `replacement`, a plan derived from `expected`, if the entry
+   * is still `expected`, compared by reference, and the cache has no time-to-live
+   * (`spark.sql.metadataCacheTTLSeconds`): a write restarts the expiry of the entry, which bounds
+   * how long its plan, such as a file listing, is reused.
+   */
+  def replaceCachedTable(
+      t: QualifiedTableName,
+      expected: LogicalPlan,
+      replacement: LogicalPlan): Unit = {
+    if (cacheTTL <= 0) {
+      tableRelationCache.asMap().computeIfPresent(t,
+        (_: QualifiedTableName, cached: LogicalPlan) =>
+          if (cached eq expected) replacement else cached)
+    }
+  }
+
   /** This method provides a way to invalidate a cached plan. */
   def invalidateCachedTable(key: QualifiedTableName): Unit = {
     tableRelationCache.invalidate(key)
