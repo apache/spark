@@ -293,12 +293,23 @@ class GeneratedProjectionSuite extends SparkFunSuite with ExpressionEvalHelper {
       val safeCopyProjection = GenerateSafeProjection.generate(
         Seq(BoundReference(0, objectType, nullable = false)))
       val safeCopy = safeCopyProjection(InternalRow(source))
+      val safeArrayCopyProjection = GenerateSafeProjection.generate(
+        Seq(BoundReference(0, objectArrayType, nullable = false)))
+      val safeArrayCopy = safeArrayCopyProjection(InternalRow(source.getArray(2)))
       val arrayCopyProjection = GenerateUnsafeProjection.generate(
         Seq(BoundReference(0, objectArrayType, nullable = false)))
       val arrayCopy = arrayCopyProjection(InternalRow(source.getArray(2)))
       sourceProjection(InternalRow(objectRow(11)))
       assertObject(rowCopy.getStruct(0, 5), 9)
-      assertObject(safeCopy.getStruct(0, 5), 9)
+      val safeObject = safeCopy.getStruct(0, 5)
+      assert(safeObject.isInstanceOf[GenericInternalRow])
+      assertObject(safeObject, 9)
+      val safeArrayElem0 = safeArrayCopy.getArray(0).getStruct(0, 3)
+      val safeArrayElem2 = safeArrayCopy.getArray(0).getStruct(2, 3)
+      assert(safeArrayElem0.isInstanceOf[GenericInternalRow])
+      assert(safeArrayElem2.isInstanceOf[GenericInternalRow])
+      assertLeaf(safeArrayElem0, 9, "value-9")
+      assertLeaf(safeArrayElem2, 10, null)
       assertLeaf(arrayCopy.getArray(0).getStruct(0, 3), 9, "value-9")
       assertLeaf(arrayCopy.getArray(0).getStruct(2, 3), 10, null)
     }
