@@ -45,7 +45,7 @@ class BucketedWriteWithoutHiveSupportSuite extends BucketedWriteSuite with Share
 
   // This test is not in `BucketedWriteSuite`, because the Hive variant of the suite also runs
   // with ORC, which does not support VARIANT.
-  test("SPARK-60339: bucketed by VARIANT column") {
+  test("SPARK-63170: bucketed by VARIANT column") {
     val df = Seq(1 -> "1", 2 -> "1.0").toDF("i", "json")
       .selectExpr("i", "parse_json(json) AS v", "named_struct('v', parse_json(json)) AS s")
 
