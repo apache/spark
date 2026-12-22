@@ -269,7 +269,7 @@ Input [3]: [ss_hdemo_sk#2, ss_store_sk#3, s_store_sk#8]
 Output [3]: [hd_demo_sk#10, hd_dep_count#11, hd_vehicle_count#12]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/household_demographics]
-PushedFilters: [Or(Or(And(EqualTo(hd_dep_count,4),LessThanOrEqual(hd_vehicle_count,6)),And(EqualTo(hd_dep_count,2),LessThanOrEqual(hd_vehicle_count,4))),And(EqualTo(hd_dep_count,0),LessThanOrEqual(hd_vehicle_count,2))), IsNotNull(hd_demo_sk)]
+PushedFilters: [IsNotNull(hd_dep_count), IsNotNull(hd_vehicle_count), Or(Or(And(EqualTo(hd_dep_count,4),LessThanOrEqual(hd_vehicle_count,6)),And(EqualTo(hd_dep_count,2),LessThanOrEqual(hd_vehicle_count,4))),And(EqualTo(hd_dep_count,0),LessThanOrEqual(hd_vehicle_count,2))), IsNotNull(hd_demo_sk)]
 ReadSchema: struct<hd_demo_sk:bigint,hd_dep_count:int,hd_vehicle_count:int>
 
 (20) ColumnarToRow [codegen id : 3]
@@ -277,7 +277,7 @@ Input [3]: [hd_demo_sk#10, hd_dep_count#11, hd_vehicle_count#12]
 
 (21) Filter [codegen id : 3]
 Input [3]: [hd_demo_sk#10, hd_dep_count#11, hd_vehicle_count#12]
-Condition : (((((hd_dep_count#11 = 4) AND (hd_vehicle_count#12 <= 6)) OR ((hd_dep_count#11 = 2) AND (hd_vehicle_count#12 <= 4))) OR ((hd_dep_count#11 = 0) AND (hd_vehicle_count#12 <= 2))) AND isnotnull(hd_demo_sk#10))
+Condition : (((isnotnull(hd_dep_count#11) AND isnotnull(hd_vehicle_count#12)) AND ((((hd_dep_count#11 = 4) AND (hd_vehicle_count#12 <= 6)) OR ((hd_dep_count#11 = 2) AND (hd_vehicle_count#12 <= 4))) OR ((hd_dep_count#11 = 0) AND (hd_vehicle_count#12 <= 2)))) AND isnotnull(hd_demo_sk#10))
 
 (22) Project [codegen id : 3]
 Output [1]: [hd_demo_sk#10]

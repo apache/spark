@@ -136,15 +136,19 @@ case class GenerateExec(
 
   override def supportCodegen: Boolean = generator match {
     case _: Unnest => conf.getConf(SQLConf.ENABLE_UNNEST_CODEGEN)
+    case g: GapFillRows =>
+      conf.getConf(SQLConf.ENABLE_GAP_FILL_CODEGEN) && g.supportCodegen && !outer
     case g => g.supportCodegen
   }
 
   /**
    * Whether this node starts its generated stage and reads the child rows through an iterator.
-   * The UNNEST loop returns after any output row and continues on the next call, which loses rows
-   * if an operator below it in the same stage holds its loop position in local variables.
+   * The loops of UNNEST and of GAP FILL, which may make many rows from one input row, return
+   * after any output row and continue on the next call, which loses rows if an operator below it
+   * in the same stage holds its loop position in local variables.
    */
-  private[execution] def startsCodegenStage: Boolean = generator.isInstanceOf[Unnest]
+  private[execution] def startsCodegenStage: Boolean =
+    generator.isInstanceOf[Unnest] || generator.isInstanceOf[GapFillRows]
 
   override def inputRDDs(): Seq[RDD[InternalRow]] = {
     if (startsCodegenStage) {
@@ -156,14 +160,16 @@ case class GenerateExec(
 
   protected override def doProduce(ctx: CodegenContext): String = boundGenerator match {
     case u: Unnest => codeGenUnnest(ctx, u)
+    case g: GapFillRows => codeGenManyRows(ctx, g)
     case _ => child.asInstanceOf[CodegenSupport].produce(ctx, this)
   }
 
-  // The UNNEST loop returns after each output row that reaches the stage output, so the row needs
-  // no copy.
+  // The loop of a Generate that starts its stage returns after each output row that reaches the
+  // stage output, so the row needs no copy.
   override def needCopyResult: Boolean = !startsCodegenStage
 
-  // The UNNEST loop reads the stage's input, so it stops at a LIMIT fused above it.
+  // The loop of a Generate that starts its stage reads the stage's input, so it stops at a LIMIT
+  // fused above it.
   override protected def canCheckLimitNotReached: Boolean = startsCodegenStage
 
   override def doConsume(ctx: CodegenContext, input: Seq[ExprCode], row: ExprCode): String = {
@@ -457,6 +463,78 @@ case class GenerateExec(
          |}
       """.stripMargin
     }
+  }
+
+  /**
+   * Generates the loop for [[GapFillRows]], which may make many rows from one input row. Like the
+   * UNNEST loop, it starts its stage. The current input row and the iterator over its rows are
+   * fields, so the loop can return after any output row and continue on the next call, and the
+   * rows of one input row are never all in memory at once. The loop also stops when a downstream
+   * LIMIT has all its rows. It reads the next input row only after the last row of the current
+   * one, so the current input row stays valid while its rows are made.
+   *
+   * The work for each input row is one method of the generated class, which takes the input row
+   * and sets the iterator field, so a wide input does not push the loop past the 8000 bytes
+   * HotSpot JIT-compiles. In it, the generator reads the input columns as variables, read from the
+   * input row, as it reads the variables of a child in its stage. Code that reads variables is not
+   * split into other methods, so the whole generator stays in this method, where the variables
+   * are declared. As `consume` does for the columns that its parent reads, the method reads each
+   * column that the generator reads once, before the code of the generator, so a column that the
+   * generator reads twice is declared once. The required child columns are read for every output
+   * row, after the loop may have returned, so they read the field.
+   */
+  private def codeGenManyRows(ctx: CodegenContext, manyRows: GapFillRows): String = {
+    val input = ctx.addMutableState(
+      javaType = "scala.collection.Iterator",
+      variableName = "input",
+      initFunc = v => s"$v = inputs[0];",
+      forceInline = true)
+    val row = ctx.addMutableState("InternalRow", "generateRow", forceInline = true)
+    val rows = ctx.addMutableState("scala.collection.Iterator", "generatedRows",
+      forceInline = true)
+    val loadRow = ctx.freshName("loadRow")
+    ctx.INPUT_ROW = loadRow
+    ctx.currentVars = null
+    val inputColumns = child.output.zipWithIndex.map { case (attr, i) =>
+      BoundReference(i, attr.dataType, attr.nullable).genCode(ctx)
+    }
+    ctx.INPUT_ROW = null
+    ctx.currentVars = inputColumns
+    val readInputColumns =
+      evaluateRequiredVariables(child.output, inputColumns, generator.references)
+    val data = manyRows.genCode(ctx)
+    ctx.currentVars = null
+    ctx.INPUT_ROW = row
+    val childColumns = BindReferences.bindReferences[Expression](requiredChildOutput, child.output)
+      .map(_.genCode(ctx))
+    val schema = manyRows.dataType.asInstanceOf[ArrayType].elementType.asInstanceOf[StructType]
+    val current = ctx.freshName("generatedRow")
+    val values = schema.fields.toImmutableArraySeq.zipWithIndex.map { case (field, i) =>
+      codeGenAccessor(ctx, current, s"st_col${i}", s"$i", field.dataType, field.nullable, Nil)
+    }
+    val loadName = ctx.freshName("generateLoad")
+    val load = ctx.addNewFunction(loadName,
+      s"""
+         |private void $loadName(InternalRow $loadRow) {
+         |  $readInputColumns
+         |  ${data.code}
+         |  $rows = ${data.value};
+         |}
+       """.stripMargin)
+    val numOutput = metricTerm(ctx, "numOutputRows")
+    s"""
+       |while ($limitNotReachedCond (($rows != null && $rows.hasNext()) || $input.hasNext())) {
+       |  if ($rows == null || !$rows.hasNext()) {
+       |    $row = (InternalRow) $input.next();
+       |    $load($row);
+       |    continue;
+       |  }
+       |  $numOutput.add(1);
+       |  InternalRow $current = (InternalRow) $rows.next();
+       |  ${consume(ctx, childColumns ++ values)}
+       |  $shouldStopCheckCode
+       |}
+     """.stripMargin
   }
 
   /**
