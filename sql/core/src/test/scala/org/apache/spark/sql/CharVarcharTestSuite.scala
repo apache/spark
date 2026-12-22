@@ -32,13 +32,13 @@ import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
 import org.apache.spark.sql.catalyst.analysis.resolver.ResolverGuard
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{
-  Alias, ArrayJoin, Attribute, AttributeReference, Cast, Concat, EqualTo, Expression, GreaterThan,
-  In, InSet, KnownNotNull, Literal, ScalarSubquery, StringRPad, StringToMap, Upper
+  Alias, ArrayJoin, Attribute, AttributeReference, Cast, Concat, EqualTo, Exists, Expression,
+  GreaterThan, In, InSet, KnownNotNull, Literal, ScalarSubquery, StringRPad, StringToMap, Upper
 }
 import org.apache.spark.sql.catalyst.expressions.Cast.toSQLId
 import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
 import org.apache.spark.sql.catalyst.plans.logical.{
-  Aggregate, AppendData, Filter, LogicalPlan, OneRowRelation, Project, Union
+  Aggregate, AppendData, Filter, LogicalPlan, OneRowRelation, Project, Union, View
 }
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, V2ExpressionBuilder}
 import org.apache.spark.sql.classic.Dataset
@@ -5796,6 +5796,15 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
           }
         }
       }
+      // With CHAR and VARCHAR read as STRING, neither analyzer pads or splits the IN.
+      withSQLConf(
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+        checkAnswerInEachAnalyzer(
+          s"SELECT EXISTS (SELECT 1 FROM n2 WHERE $condition) FROM n1",
+          Row(false),
+          Seq("exists(c)"))
+      }
 
       // While it resolves a subquery, the single-pass analyzer pads only its comparisons with an
       // outer reference, and not the plans of the subqueries nested in it, but it names the
@@ -5828,12 +5837,9 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
       val structQueries = Seq(
         "SELECT 1 FROM st WHERE EXISTS (SELECT 1 FROM st AS st2 WHERE st.c = st2.c5)",
         "SELECT 1 FROM st WHERE EXISTS (SELECT 1 FROM st AS st2 WHERE st.c IN (st2.c5, st2.s))")
-      val dualRunQueries = Seq(
-        unaliased,
-        nested,
-        uncorrelated,
-        mixedWithLiteral,
-        s"SELECT * FROM n1, LATERAL (SELECT 1 FROM n2 WHERE $condition)") ++ structQueries
+      val splitLateral = s"SELECT * FROM n1, LATERAL (SELECT 1 FROM n2 WHERE $condition)"
+      val dualRunQueries =
+        Seq(unaliased, nested, uncorrelated, mixedWithLiteral, splitLateral) ++ structQueries
       // The single-pass analyzer pads the correlated comparisons the same way: the dual run
       // fails if the plans of the two analyzers differ.
       def checkInDualRun(queries: Seq[String]): Unit = withSQLConf(
@@ -5853,6 +5859,7 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
       // the single-pass analyzer does not support a query while it resolves it, so the queries
       // that the dual run alone runs above also run in the single-pass analyzer alone.
       checkAnswerInEachAnalyzer(mixedWithLiteral, Row("a "))
+      checkAnswerInEachAnalyzer(splitLateral, Row("a ", 1))
       structQueries.foreach(checkAnswerInEachAnalyzer(_, Row(1)))
 
       // With the read-side padding off, a correlated comparison of CHAR columns of the same
@@ -5888,9 +5895,25 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
         checkAnswerInEachAnalyzer(
           "SELECT one FROM st, LATERAL (SELECT 1 AS one FROM st AS st2 WHERE st.c = st2.c)",
           Row(1))
-        checkInDualRun(dualRunQueries :+
-          ("SELECT EXISTS (SELECT 1 FROM st AS a WHERE " +
-            "EXISTS (SELECT 1 FROM st AS b WHERE a.c = b.c)) FROM st"))
+        // When a LATERAL or IN subquery reads a table that the query or subquery enclosing it has
+        // already read, as `st AS x` and `st AS a` do, the fixed-point analyzer gives that read
+        // new expression IDs before it pads the comparisons with its output, so the outer column
+        // is named twice. It does not when the enclosing query reads another table, as `stb`.
+        val lateral = "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE l.c = st2.c) " +
+          "FROM %s AS x, LATERAL (SELECT c FROM st) AS l"
+        Seq(
+          lateral.format("st") -> Seq("exists(c, c)"),
+          lateral.format("stb") -> Seq("exists(c)"),
+          "SELECT EXISTS (SELECT 1 FROM st AS a WHERE st.c IN (SELECT b.c FROM st AS b)) FROM st" ->
+            Seq("exists(c, c)")
+        ).foreach { case (query, names) =>
+          checkAnswerInEachAnalyzer(query, Row(true), names)
+        }
+        checkInDualRun(dualRunQueries ++ Seq(
+          "SELECT EXISTS (SELECT 1 FROM st AS a WHERE " +
+            "EXISTS (SELECT 1 FROM st AS b WHERE a.c = b.c)) FROM st",
+          "SELECT 1 FROM st AS x, LATERAL (SELECT c FROM st) AS l " +
+            "WHERE EXISTS (SELECT 1 FROM st AS st2 WHERE l.c = st2.c)"))
       }
     }
   }
@@ -5936,8 +5959,9 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
     }
   }
 
-  // The subqueries of a view are padded with the configs stored in the view, not with those of
-  // the session that reads it, by both analyzers.
+  // When the query reads only the view, as here, both analyzers pad the subqueries of the view
+  // body with the value of spark.sql.legacy.noCharPaddingInMixedInList stored in the view, unless
+  // the session that reads it sets the config.
   test("char type comparison: subqueries of a view keep its mixed IN list config") {
     withTable("n1", "n2") {
       sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
@@ -5991,6 +6015,63 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
           s"FROM n1, LATERAL (SELECT 1 AS k FROM n2 WHERE $condition) x")
         // The IN is split, so the EXISTS and the LATERAL subquery each match a row.
         checkAnswerInEachAnalyzer("SELECT e, k FROM v", Row(true, 1))
+      }
+    }
+  }
+
+  test("char type comparison: correlated subqueries over the reads of a view") {
+    withTable("st") {
+      sql(s"CREATE TABLE st(c STRUCT<f: CHAR(2)>) USING $format")
+      sql("INSERT INTO st SELECT named_struct('f', 'a')")
+      // With the read-side padding off, a correlated comparison of CHAR columns of the same
+      // length is padded too, as in the test of the split IN list above.
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+        withView("v", "vc", "vs") {
+          sql("CREATE VIEW v AS " +
+            "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE st.c = st2.c) AS e FROM st")
+          // Both analyzers resolve the reads of a view body on their own, so the EXISTS in it has
+          // one outer reference, though the query reads `st` before the view.
+          val viewAfterTable = "SELECT e FROM st, v"
+          checkAnswerInEachAnalyzer(viewAfterTable, Row(true))
+          Seq("true", "false").foreach { singlePass =>
+            withSQLConf(
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+                SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+              val outerReferences = sql(viewAfterTable).queryExecution.analyzed.collect {
+                case view: View =>
+                  view.child.flatMap(_.expressions.flatMap(_.collect {
+                    case exists: Exists => exists.outerAttrs.length
+                  }))
+              }.flatten
+              assert(outerReferences === Seq(1), s"singlePass=$singlePass")
+            }
+          }
+
+          // The fixed-point analyzer gives every read of a persistent view in a query the output
+          // expression IDs of the first one, so `vc.c` and `w.c` are one column when it pads the
+          // subquery.
+          sql("CREATE VIEW vc AS SELECT c FROM st")
+          checkAnswerInEachAnalyzer(
+            "SELECT EXISTS (SELECT 1 FROM vc AS w WHERE vc.c = w.c) FROM vc",
+            Row(true),
+            Seq("exists(c)"))
+          // But it builds a temporary view again for each read, with new expression IDs.
+          withTempView("tv") {
+            sql("CREATE TEMPORARY VIEW tv AS SELECT c FROM st")
+            checkAnswerInEachAnalyzer(
+              "SELECT EXISTS (SELECT 1 FROM tv AS w WHERE tv.c = w.c) FROM tv",
+              Row(true),
+              Seq("exists(c, c)"))
+          }
+          // The output of this view is the output of its read of `st`, which gets new expression
+          // IDs when the query has read `st` before it.
+          sql("CREATE VIEW vs WITH SCHEMA EVOLUTION AS SELECT c FROM st")
+          checkAnswerInEachAnalyzer(
+            "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE vs.c = st2.c) FROM st, vs",
+            Row(true),
+            Seq("exists(c, c)"))
+        }
       }
     }
   }

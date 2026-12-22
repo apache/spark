@@ -37,6 +37,7 @@ class ViewResolver(
     with ResolverMetricTracker
     {
   private val cteRegistry = resolver.getCteRegistry
+  private val expressionIdAssigner = resolver.getExpressionIdAssigner
   private val queryBlockScopes = resolver.getQueryBlockScopes
   private val nestedObjectRegistry = resolver.getNestedObjectRegistry
   private val scopes = resolver.getNameScopes
@@ -87,12 +88,16 @@ class ViewResolver(
    *   - Replace the necessary configurations in [[SQLConf]] with those that were stored with the
    *     view.
    *   - Resolve the view plan using parent [[Resolver]] in an opaque [[NameScope]], so that outer
-   *     references from the view body cannot leak into the enclosing query.
+   *     references from the view body cannot leak into the enclosing query, and with reads of its
+   *     own, see [[ExpressionIdAssigner.withViewBodyReads]].
    *   - For a view WITH SCHEMA TYPE EVOLUTION, take the CHAR/VARCHAR types from its query columns
    *     with [[ViewResolution.withQueryCharVarcharTypes]], and for a fixed-schema v2 view,
    *     reconcile its CHAR/VARCHAR columns with `ViewResolution.withV2ViewColumnTypes`. If
    *     this rewrites the child, replace the enclosing query's [[NameScope]] output with the
    *     rewritten columns.
+   *   - Register the read of a persistent view that the query names, see
+   *     [[ExpressionIdAssigner.registerViewRead]]. The fixed-point Analyzer takes a temporary view
+   *     from the session catalog for each read rather than from its relation cache.
    *   - Sets the views child as analyzed in order to avoid recursing into it using rewrite rules.
    *   - Return the resolved [[View]] with the resolved child and the original
    *     [[UnresolvedRelation.options]].
@@ -116,7 +121,9 @@ class ViewResolver(
         scopes.pushScope(scopeType = NameScopeType.Opaque)
 
         try {
-          resolver.lookupMetadataAndResolve(unresolvedView.child)
+          expressionIdAssigner.withViewBodyReads {
+            resolver.lookupMetadataAndResolve(unresolvedView.child)
+          }
         } finally {
           popViewBodyScopeIntoOuter()
           queryBlockScopes.pop()
@@ -130,6 +137,10 @@ class ViewResolver(
       ViewResolution.withV2ViewColumnTypes(unresolvedView.desc, resolvedViewQuery))
     if ((resolvedChild ne resolvedViewQuery) || resolvedChild.output != scopes.current.output) {
       scopes.overwriteCurrent(output = Some(resolvedChild.output))
+    }
+    // Not for a view outside the relations that the query names, e.g. in the plan of a DataFrame.
+    if (!unresolvedView.isTempView && !sourceUnresolvedRelationStack.isEmpty) {
+      expressionIdAssigner.registerViewRead(unresolvedView.desc.identifier, resolvedChild.output)
     }
     resolvedChild.setAnalyzed()
 

@@ -239,6 +239,11 @@ class Resolver(
   def getNestedObjectRegistry: NestedObjectRegistry = nestedObjectRegistry
 
   /**
+   * Get the [[ExpressionIdAssigner]] which is a single instance per query resolution.
+   */
+  def getExpressionIdAssigner: ExpressionIdAssigner = expressionIdAssigner
+
+  /**
    * Get the [[ViewResolver]] bound to the used [[Resolver]].
    */
   def getViewResolver: ViewResolver = viewResolver
@@ -960,8 +965,8 @@ class Resolver(
    *    `output` on a [[LeafNode]], because it's not recursive (this call fits the single-pass
    *    framework).
    * A leaf operator of a relation that the query names, other than a [[CTERelationRef]], is a read
-   * that the fixed-point Analyzer looks up while it resolves the query or subquery that names it,
-   * see [[ExpressionIdAssigner.originalExpressionId]].
+   * that the fixed-point Analyzer looks up while it resolves the query, subquery or view body that
+   * names it, see [[ExpressionIdAssigner.originalExpressionId]].
    */
   override def handleLeafOperator(leafOperator: LeafNode): LogicalPlan = {
     val readsNamedRelation =
