@@ -941,8 +941,8 @@ public abstract class WritableColumnVector extends ColumnVector {
 
   /**
    * True if this column stores its values as a struct, with one child column per field: a
-   * StructType, or a framework type whose row representation is one, such as FileType. Set once
-   * at construction, so that appending values does not look the type up.
+   * StructType, a SqlObjectType, or a framework type whose row representation is a struct, such
+   * as FileType. Set once at construction, so that appending values does not look the type up.
    */
   private final boolean isStruct;
 

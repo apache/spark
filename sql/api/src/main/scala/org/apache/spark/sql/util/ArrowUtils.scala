@@ -370,6 +370,8 @@ private[sql] object ArrowUtils {
               largeVarTypes,
               Metadata.empty,
               losslessInternalTypes)).asJava)
+      // OBJECT has no marker in Arrow, so `fromArrowField` reads it back as a STRUCT. Callers that
+      // need the logical type must keep the Spark schema, as the Arrow cache does.
       case StructLike(fields) =>
         val fieldType =
           new FieldType(nullable, ArrowType.Struct.INSTANCE, null, toArrowMetaData(metadata))

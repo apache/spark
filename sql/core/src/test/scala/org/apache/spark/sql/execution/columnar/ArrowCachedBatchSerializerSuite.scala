@@ -36,10 +36,11 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, GenericInternalRow}
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
 import org.apache.spark.sql.columnar.CachedBatch
-import org.apache.spark.sql.execution.{ColumnarToRowExec, FileSourceScanExec, InputAdapter, RowToColumnarExec}
+import org.apache.spark.sql.execution.{ColumnarToRowExec, FileSourceScanExec, InputAdapter, RowToColumnarExec, RowToColumnConverter}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper}
 import org.apache.spark.sql.execution.arrow.ArrowWriter
 import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec}
+import org.apache.spark.sql.execution.vectorized.{OnHeapColumnVector, WritableColumnVector}
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.test.{ExamplePoint, ExamplePointUDT, SharedSparkSession}
 import org.apache.spark.sql.types._
@@ -211,6 +212,24 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
         cached, attributes, attributes, conf).map(objectCacheValues).collect().toSeq
       assertObjectCacheValues(result)
     }
+  }
+
+  test("non-Arrow columnar input caches direct and nested OBJECT values") {
+    val rows = objectCacheRows()
+    val attributes = objectAttributes
+    val input = spark.sparkContext.parallelize(Seq(0), 1).mapPartitions { _ =>
+      val schema = StructType(attributes.map(a => StructField(a.name, a.dataType)))
+      val columns = attributes
+        .map(a => new OnHeapColumnVector(rows.length, a.dataType)).toArray[WritableColumnVector]
+      val converter = new RowToColumnConverter(schema)
+      rows.foreach(converter.convert(_, columns))
+      Iterator(new ColumnarBatch(columns.toArray[ColumnVector], rows.length))
+    }
+    val serializer = new ArrowCachedBatchSerializer
+    val conf = spark.sessionState.conf
+    val cached = serializer.convertColumnarBatchToCachedBatch(
+      input, attributes, StorageLevel.MEMORY_ONLY, conf)
+    assertObjectCacheValues(materializedObjectCacheValues(serializer, cached, conf))
   }
 
   override protected def sparkConf = {
@@ -2431,7 +2450,7 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     case _: DayTimeIntervalType => "dayTimeInterval"
     case CalendarIntervalType => "calendarInterval"
     case _: ArrayType => "array"
-    case _: StructType => "struct"
+    case StructLike(_) => "struct"
     case _: MapType => "map"
     case _: UserDefinedType[_] => "udt"
     case _: GeometryType => "geometry"
