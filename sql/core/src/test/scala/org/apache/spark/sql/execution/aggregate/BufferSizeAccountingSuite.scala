@@ -748,6 +748,8 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
       "CharType" -> Sized(Seq(CharType(80)), stringFloor),
       "VarcharType" -> Sized(Seq(VarcharType(80)), stringFloor),
       "BinaryType" -> Sized(Seq(BinaryType), stringFloor),
+      // UUID is schema-only until Spark can pass UUID values to aggregates.
+      "UuidType" -> NotAnInput,
       "VariantType" -> Sized(Seq(VariantType), stringFloor),
       "GeometryType" -> Sized(Seq(GeometryType(4326)), stringFloor),
       "GeographyType" -> Sized(Seq(GeographyType(4326)), stringFloor),
