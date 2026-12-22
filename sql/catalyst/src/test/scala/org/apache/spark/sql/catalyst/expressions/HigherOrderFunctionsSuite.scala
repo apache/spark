@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodegenFallback}
-import org.apache.spark.sql.catalyst.util.GenericArrayData
+import org.apache.spark.sql.catalyst.util.{GenericArrayData, MapData}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
@@ -199,6 +199,21 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
     checkEvaluation(expr, Seq(2, 3, 4))
   }
 
+  test("SPARK-62959: MapFilter codegen rebinds fallback lambda variables by expression ID") {
+    val input = Literal.create(
+      create_map(1 -> 2, 3 -> 4), MapType(IntegerType, IntegerType, valueContainsNull = false))
+    val keyArg = NamedLambdaVariable("k", IntegerType, nullable = false)
+    val valueArg = NamedLambdaVariable("v", IntegerType, nullable = false)
+    val detachedKey = keyArg.copy(value = new java.util.concurrent.atomic.AtomicReference[Any]())
+    val detachedValue =
+      valueArg.copy(value = new java.util.concurrent.atomic.AtomicReference[Any]())
+    val function = LambdaFunction(
+      CodegenFallbackExpr(detachedKey < detachedValue), Seq(keyArg, valueArg))
+    val expr = MapFilter(input, function).bind(validateBinding)
+
+    checkEvaluation(expr, create_map(1 -> 2, 3 -> 4))
+  }
+
   test("ArraySort") {
     val a0 = Literal.create(Seq(2, 1, 3), ArrayType(IntegerType))
     val a1 = Literal.create(Seq[Integer](), ArrayType(IntegerType))
@@ -283,6 +298,185 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
     checkEvaluation(mapFilter(mia0, customFunc), Map(1 -> Seq(0, 1, 2)))
     checkEvaluation(mapFilter(mia1, customFunc), Map(1 -> Seq(0, 1, 2)))
     checkEvaluation(mapFilter(mian, customFunc), null)
+  }
+
+  test("SPARK-62959: MapFilter codegen") {
+    val isTrue: (Expression, Expression) => Expression = (_, _) => Literal.TrueLiteral
+
+    // NULL map returns NULL; an empty map returns an empty (non-NULL) map.
+    val nullMap = Literal.create(null, MapType(IntegerType, IntegerType, valueContainsNull = false))
+    val emptyMap = Literal.create(
+      create_map(), MapType(IntegerType, IntegerType, valueContainsNull = false))
+    checkEvaluation(mapFilter(nullMap, isTrue), null)
+    checkEvaluation(mapFilter(emptyMap, isTrue), Map.empty[Int, Int])
+
+    // A NULL predicate result drops the entry.
+    val intMap = Literal.create(
+      create_map(1 -> 10, 2 -> 20, 3 -> 30),
+      MapType(IntegerType, IntegerType, valueContainsNull = false))
+    checkEvaluation(
+      mapFilter(intMap, (k, _) => If(k === 2, Literal(null, BooleanType), Literal.TrueLiteral)),
+      Map(1 -> 10, 3 -> 30))
+
+    // NULL values are passed to the lambda and kept or dropped by its result.
+    val nullableBoolMap = Literal.create(
+      create_map(Seq(1, 2, 3, 4), Seq(null, true, false, null)),
+      MapType(IntegerType, BooleanType, valueContainsNull = true))
+    checkEvaluation(mapFilter(nullableBoolMap, (_, v) => v), Map(2 -> true))
+
+    val nullableValueMap = Literal.create(
+      create_map(1 -> null, 2 -> 10, 3 -> null),
+      MapType(IntegerType, IntegerType, valueContainsNull = true))
+    checkEvaluation(mapFilter(nullableValueMap, (_, v) => v.isNull),
+      create_map(1 -> null, 3 -> null))
+
+    // Complex values and keys.
+    val structType = StructType(Seq(
+      StructField("id", IntegerType),
+      StructField("name", StringType)))
+    val structMap = Literal.create(
+      create_map(Seq(1, 2), Seq(create_row(10, "a"), null)),
+      MapType(IntegerType, structType, valueContainsNull = true))
+    checkEvaluation(
+      mapFilter(structMap, isTrue),
+      create_map(Seq(1, 2), Seq(create_row(10, "a"), null)))
+    checkEvaluation(
+      mapFilter(structMap, (_, v) => v.isNull),
+      create_map(Seq(2), Seq(null)))
+
+    val mapValueMap = Literal.create(
+      create_map(Seq(1, 2), Seq(create_map("x" -> 1), create_map("y" -> 2))),
+      MapType(
+        IntegerType,
+        MapType(StringType, IntegerType, valueContainsNull = false),
+        valueContainsNull = false))
+    checkEvaluation(mapFilter(mapValueMap, (k, _) => k === 2),
+      create_map(Seq(2), Seq(create_map("y" -> 2))))
+
+    val keyStructType = StructType(Seq(
+      StructField("a", IntegerType),
+      StructField("b", IntegerType)))
+    val structKeyMap = Literal.create(
+      create_map(Seq(create_row(1, 2), create_row(3, 4)), Seq(10, 20)),
+      MapType(keyStructType, IntegerType, valueContainsNull = false))
+    checkEvaluation(mapFilter(structKeyMap, (_, v) => v === 20),
+      create_map(Seq(create_row(3, 4)), Seq(20)))
+
+    // UTF-8 keys, including an empty key.
+    // scalastyle:off nonascii
+    val stringMap = Literal.create(
+      create_map(
+        Seq("中文", "🙂", "", "abc"),
+        Seq(1, 2, 3, 4)),
+      MapType(StringType, IntegerType, valueContainsNull = false))
+    checkEvaluation(mapFilter(stringMap, (_, v) => v =!= Literal(2)),
+      create_map(Seq("中文", "", "abc"), Seq(1, 3, 4)))
+    // scalastyle:on nonascii
+
+    // Floating-point keys are copied as-is: -0.0 and NaN keep their bits and are not normalized.
+    def doubleKeyBits(map: MapData): Seq[Long] = {
+      val keys = map.keyArray()
+      (0 until keys.numElements()).map(i => java.lang.Double.doubleToRawLongBits(keys.getDouble(i)))
+    }
+    def floatKeyBits(map: MapData): Seq[Int] = {
+      val keys = map.keyArray()
+      (0 until keys.numElements()).map(i => java.lang.Float.floatToRawIntBits(keys.getFloat(i)))
+    }
+
+    val doubleKeyMap = Literal.create(
+      create_map(Seq(0.0, -0.0, Double.NaN, 1.0), Seq(1, 2, 3, 4)),
+      MapType(DoubleType, IntegerType, valueContainsNull = false))
+    def doubleExpr: Expression = mapFilter(doubleKeyMap, (_, v) => v =!= Literal(4))
+    checkEvaluation(doubleExpr, create_map(Seq(0.0, -0.0, Double.NaN), Seq(1, 2, 3)))
+    val expectedDoubleBits = Seq(0.0, -0.0, Double.NaN)
+      .map(d => java.lang.Double.doubleToRawLongBits(d))
+    Seq(
+      evaluateWithoutCodegen(doubleExpr, EmptyRow),
+      evaluateWithUnsafeProjection(doubleExpr, EmptyRow).get(0, doubleKeyMap.dataType)
+    ).foreach { result =>
+      assert(doubleKeyBits(result.asInstanceOf[MapData]) === expectedDoubleBits)
+    }
+
+    val floatKeyMap = Literal.create(
+      create_map(Seq(0.0f, -0.0f, Float.NaN, 1.0f), Seq(1, 2, 3, 4)),
+      MapType(FloatType, IntegerType, valueContainsNull = false))
+    def floatExpr: Expression = mapFilter(floatKeyMap, (_, v) => v =!= Literal(4))
+    checkEvaluation(floatExpr, create_map(Seq(0.0f, -0.0f, Float.NaN), Seq(1, 2, 3)))
+    val expectedFloatBits = Seq(0.0f, -0.0f, Float.NaN)
+      .map(f => java.lang.Float.floatToRawIntBits(f))
+    Seq(
+      evaluateWithoutCodegen(floatExpr, EmptyRow),
+      evaluateWithUnsafeProjection(floatExpr, EmptyRow).get(0, floatKeyMap.dataType)
+    ).foreach { result =>
+      assert(floatKeyBits(result.asInstanceOf[MapData]) === expectedFloatBits)
+    }
+
+    // Duplicate keys are preserved: no deduplication is applied.
+    val duplicateKeyMap = Literal.create(
+      create_map(Seq(1, 1, 2), Seq(10, 20, 30)),
+      MapType(IntegerType, IntegerType, valueContainsNull = false))
+    checkEvaluation(mapFilter(duplicateKeyMap, isTrue),
+      create_map(Seq(1, 1, 2), Seq(10, 20, 30)))
+
+    // The lambda can reference an outer column from the input row.
+    val outer = BoundReference(0, IntegerType, nullable = false)
+    val outerExpr = mapFilter(intMap, (k, _) => k > outer)
+    checkEvaluation(outerExpr, Map(2 -> 20, 3 -> 30), create_row(1))
+    checkEvaluation(outerExpr, Map.empty[Int, Int], create_row(3))
+
+    // Nested higher-order functions.
+    val m1 = Literal.create(
+      create_map(1 -> 1, 2 -> 2), MapType(IntegerType, IntegerType, valueContainsNull = false))
+    val m2 = Literal.create(
+      create_map(3 -> 30, 4 -> 4), MapType(IntegerType, IntegerType, valueContainsNull = false))
+    checkEvaluation(mapFilter(MapConcat(Seq(m1, m2)), (k, _) => k > 1),
+      create_map(2 -> 2, 3 -> 30, 4 -> 4))
+    checkEvaluation(mapFilter(mapFilter(m1, (k, _) => k > 1), (_, v) => v < 10),
+      create_map(2 -> 2))
+
+    val arrayOfMaps = Literal.create(
+      Seq(Map(1 -> 1, 2 -> 2), Map(2 -> 20)),
+      ArrayType(MapType(IntegerType, IntegerType, valueContainsNull = false), containsNull = true))
+    checkEvaluation(
+      transform(arrayOfMaps, m => mapFilter(m, (k, _) => k === 2)),
+      Seq(Map(2 -> 2), Map(2 -> 20)))
+    checkEvaluation(
+      transform(arrayOfMaps, m => mapFilter(m, (k, _) => k >= Size(m))),
+      Seq(Map(2 -> 2), Map(2 -> 20)))
+
+    // A CodegenFallback subexpression inside the lambda is evaluated through eval.
+    val smallMap = Literal.create(
+      create_map(1 -> 0, 2 -> 10, 3 -> -1),
+      MapType(IntegerType, IntegerType, valueContainsNull = false))
+    checkEvaluation(
+      mapFilter(smallMap, (k, v) => CodegenFallbackExpr(k > v)),
+      Map(1 -> 0, 3 -> -1))
+
+    val expr = mapFilter(intMap, (k, v) => k > v)
+    val ctx = new CodegenContext
+    ctx.INPUT_ROW = null
+    val code = expr.genCode(ctx).code.toString
+    assert(code.contains("ArrayBasedMapData"))
+    assert(code.contains(".keyArray()") && code.contains(".valueArray()"))
+  }
+
+  test("SPARK-62959: MapFilter codegen evaluates the predicate once per entry") {
+    val mapType = MapType(IntegerType, IntegerType, valueContainsNull = false)
+    val inputMap = create_map(1 -> 10, 2 -> 20, 3 -> 30)
+    val map = BoundReference(0, mapType, nullable = false)
+    val expr = mapFilter(map, (k, v) => CountingBooleanExpr(k < v))
+
+    withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY") {
+      val projection = UnsafeProjection.create(Seq(expr))
+      try {
+        CountingBooleanExpr.reset()
+        val result = projection(new GenericInternalRow(Array[Any](inputMap))).getMap(0)
+        assert(result.numElements === 3)
+        assert(CountingBooleanExpr.value === 3)
+      } finally {
+        CountingBooleanExpr.reset()
+      }
+    }
   }
 
   test("ArrayFilter") {
@@ -1017,14 +1211,18 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
     val name = "lambdaName*/b"
     def v(): NamedLambdaVariable = NamedLambdaVariable(name, IntegerType, nullable = false)
     val array = Literal.create(Seq(1, 2), ArrayType(IntegerType, containsNull = false))
-    val (e1, i1, e2, i2, e3, e4, e5, acc1, acc2) = (v(), v(), v(), v(), v(), v(), v(), v(), v())
+    val map = Literal.create(
+      create_map(1 -> 2, 3 -> 4), MapType(IntegerType, IntegerType, valueContainsNull = false))
+    val (e1, i1, e2, i2, e3, e4, e5, acc1, acc2, mk, mv) =
+      (v(), v(), v(), v(), v(), v(), v(), v(), v(), v(), v())
     Seq[(Expression, Any)](
       ArrayTransform(array, LambdaFunction(e1 + i1, Seq(e1, i1))) -> Seq(1, 3),
       ArrayFilter(array, LambdaFunction(e2 > i2, Seq(e2, i2))) -> Seq(1, 2),
       ArrayExists(array, LambdaFunction(e3 > 1, Seq(e3))) -> true,
       ArrayForAll(array, LambdaFunction(e4 > 0, Seq(e4))) -> true,
       ArrayAggregate(array, Literal(0), LambdaFunction(acc1 + e5, Seq(acc1, e5)),
-        LambdaFunction(acc2, Seq(acc2))) -> 3
+        LambdaFunction(acc2, Seq(acc2))) -> 3,
+      MapFilter(map, LambdaFunction(mk < mv, Seq(mk, mv))) -> create_map(1 -> 2, 3 -> 4)
     ).foreach { case (expr, expected) =>
       checkEvaluation(expr, expected)
       val code = expr.genCode(new CodegenContext).code.toString
@@ -1040,4 +1238,23 @@ case class CodegenFallbackExpr(child: Expression) extends UnaryExpression with C
   override def eval(input: InternalRow): Any = child.eval(input)
   override protected def withNewChildInternal(newChild: Expression): CodegenFallbackExpr =
     copy(child = newChild)
+}
+
+case class CountingBooleanExpr(child: Expression) extends UnaryExpression with CodegenFallback {
+  override def nullable: Boolean = false
+  override def dataType: DataType = BooleanType
+  override def eval(input: InternalRow): Any = {
+    CountingBooleanExpr.recordEval()
+    child.eval(input).asInstanceOf[Boolean]
+  }
+  override protected def withNewChildInternal(newChild: Expression): CountingBooleanExpr =
+    copy(child = newChild)
+}
+
+object CountingBooleanExpr {
+  private val counter = new java.util.concurrent.atomic.AtomicInteger(0)
+
+  def recordEval(): Unit = counter.incrementAndGet()
+  def reset(): Unit = counter.set(0)
+  def value: Int = counter.get()
 }

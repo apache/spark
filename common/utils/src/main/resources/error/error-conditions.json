@@ -2766,7 +2766,7 @@
   "DUPLICATED_MAP_KEY" : {
     "message" : [
       "Duplicate map key <key> was found, please check the input data.",
-      "If you want to remove the duplicated keys, you can set <mapKeyDedupPolicy> to \"LAST_WIN\" so that the key inserted at last takes precedence."
+      "If you want to remove the duplicated keys, you can set <mapKeyDedupPolicy> to \"LAST_WIN\" so that the first of the equal keys is kept with the value inserted last."
     ],
     "sqlState" : "23505"
   },
@@ -3541,6 +3541,12 @@
       "The time column in GAP FILL must be TIMESTAMP, TIMESTAMP_NTZ, or DATE. Column <columnName> has type <columnType>."
     ],
     "sqlState" : "42K09"
+  },
+  "GAP_FILL_TOO_MANY_ROWS" : {
+    "message" : [
+      "GAP FILL would add <numRows> rows for one input row, more than the limit of <limit>. Use a wider BIN WIDTH, a shorter RANGE BETWEEN, or MAX GAP."
+    ],
+    "sqlState" : "54000"
   },
   "GENERATED_COLUMN_WITH_DEFAULT_VALUE" : {
     "message" : [
@@ -6542,7 +6548,7 @@
   "INVALID_VARIANT_GET_PATH" : {
     "message" : [
       "The path `<path>` is not a valid variant extraction path in `<functionName>`.",
-      "A valid path should start with `$` and is followed by zero or more segments like `[123]`, `.name`, `['name']`, or `[\"name\"]`."
+      "A valid path should start with `$` and is followed by zero or more segments like `[123]`, `[*]`, `.name`, `['name']`, or `[\"name\"]`."
     ],
     "sqlState" : "22023"
   },
@@ -6563,6 +6569,29 @@
     "message" : [
       "For the <functionName> function, degree must be 1.0, 2.0, or float('inf'), but got <degree>."
     ],
+    "sqlState" : "22023"
+  },
+  "INVALID_VECTOR_TYPE" : {
+    "message" : [
+      "The VECTOR data type is invalid."
+    ],
+    "subClass" : {
+      "COORDINATE_TYPE" : {
+        "message" : [
+          "The coordinate type <coordinateType> is not supported. Supported coordinate types are: <supportedTypes>."
+        ]
+      },
+      "COORDINATE_TYPE_MISSING" : {
+        "message" : [
+          "The coordinate type is missing."
+        ]
+      },
+      "DIMENSION" : {
+        "message" : [
+          "The dimension <dimension> must be an integer between 1 and <maxDimension>, inclusive."
+        ]
+      }
+    },
     "sqlState" : "22023"
   },
   "INVALID_WHERE_CONDITION" : {
@@ -7652,14 +7681,14 @@
       ""
     ],
     "subClass" : {
-      "WITHOUT_SUGGESTION" : {
+      "DEFAULT" : {
         "message" : [
-          "The <roundedValue> rounded half up from <originalValue> cannot be represented as Decimal(<precision>, <scale>)."
+          "<value> cannot be represented as Decimal(<precision>, <scale>)."
         ]
       },
-      "WITH_SUGGESTION" : {
+      "WITH_ROUND_ATTEMPT" : {
         "message" : [
-          "<value> cannot be represented as Decimal(<precision>, <scale>). If necessary set <config> to \"false\" to bypass this error, and return NULL instead."
+          "The <roundedValue> rounded half up from <originalValue> cannot be represented as Decimal(<precision>, <scale>)."
         ]
       }
     },
@@ -9388,6 +9417,11 @@
           "Its state is evicted by <column>, which the join condition bounds, not by its event time, so add a range condition that bounds the event time of that input by the other input's watermark, or a watermark in the join keys."
         ]
       },
+      "EVICTED_BY_ANOTHER_KEY" : {
+        "message" : [
+          "Its state is evicted by its join key <key>, which the other input's watermark bounds, not by its event time, so move the other input's watermark to its side of the equality on which this input's watermark is set."
+        ]
+      },
       "NESTED_EVENT_TIME" : {
         "message" : [
           "Its event time is only inside a struct, array or map column, which state eviction does not use, so keep it as a top-level column of that input and bound it by a range condition on the other input's watermark, or add a watermark in the join keys."
@@ -9406,6 +9440,34 @@
       "Stream-stream <joinType> join between two streaming DataFrame/Datasets is not supported: its range condition <comparison> uses the column <column> more than once, so Spark derives no bound on the join state from it. Write each time column once in the range condition, for example `a > b + 5` instead of `a + a > b + b + 10`, or add a watermark to the join keys."
     ],
     "sqlState" : "0A000"
+  },
+  "STREAM_STREAM_JOIN_STATE_ORDER_CHANGED" : {
+    "message" : [
+      "Cannot restart the stream-stream join from the checkpoint because of the order of the state format version 4 state of the <side> input. The query orders that state by <queryOrderKind> <queryOrderBy> at position <queryOrderPosition>, where the position of a JOIN_KEY counts the join keys and that of an EVENT_TIME the input's columns."
+    ],
+    "subClass" : {
+      "EVENT_TIME" : {
+        "message" : [
+          "The checkpoint orders it by EVENT_TIME <checkpointOrderBy> at position <checkpointOrderPosition>: the watermark or the join keys changed the order, and the query would read and evict the stored rows by the wrong timestamps. Revert the watermark change or start the query from a new checkpoint."
+        ]
+      },
+      "JOIN_KEY" : {
+        "message" : [
+          "The checkpoint orders it by JOIN_KEY <checkpointOrderBy> at position <checkpointOrderPosition>: the watermark or the join keys changed the order, and the query would read and evict the stored rows by the wrong timestamps. Revert the watermark change or start the query from a new checkpoint."
+        ]
+      },
+      "RANDOM_BUCKETS" : {
+        "message" : [
+          "The checkpoint orders it by RANDOM_BUCKETS, as that input had no watermark and no join key carried one: the watermark or the join keys changed the order, and the query would read and evict the stored rows by the wrong timestamps. Revert the watermark change or start the query from a new checkpoint."
+        ]
+      },
+      "UNRECOGNIZED" : {
+        "message" : [
+          "The checkpoint records its order as <checkpointRecord>, which a later version of Spark wrote and this version does not recognize, so it cannot tell whether the query keeps that order. Restart the query with the version of Spark that wrote the checkpoint, or start the query from a new checkpoint."
+        ]
+      }
+    },
+    "sqlState" : "55019"
   },
   "STREAM_STREAM_JOIN_STATE_TIMESTAMP_COLUMN_CHANGED" : {
     "message" : [
@@ -10666,6 +10728,11 @@
           "MATERIALIZED CTE <cteName> in a correlated subquery."
         ]
       },
+      "MATERIALIZED_CTE_IN_TIME_TRAVEL_TIMESTAMP" : {
+        "message" : [
+          "MATERIALIZED CTE <cteName> evaluated for the timestamp of a time travel that references a CTE of an enclosing query. Such a timestamp is evaluated on its own, apart from the rest of the query. Remove MATERIALIZED, or define every CTE that the timestamp references in the WITH clause of its scalar subquery."
+        ]
+      },
       "MATERIALIZED_CTE_WITH_OUTER_REFERENCE" : {
         "message" : [
           "MATERIALIZED CTE referencing the outer query column <colName>."
@@ -11436,6 +11503,12 @@
   "UNSUPPORTED_TYPED_LITERAL" : {
     "message" : [
       "Literals of the type <unsupportedType> are not supported. Supported types are <supportedTypes>."
+    ],
+    "sqlState" : "0A000"
+  },
+  "UNSUPPORTED_UUID_TYPE" : {
+    "message" : [
+      "The data type UUID is not supported."
     ],
     "sqlState" : "0A000"
   },
