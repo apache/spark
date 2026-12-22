@@ -5868,7 +5868,9 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
       // as for these structs, also of two tables and in a LATERAL subquery. It pads an IN list
       // without falling back, whatever the types of its columns.
       val self = "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE st.c = st2.c) FROM st"
-      checkAnswerInEachAnalyzer(self, Row(true), Seq("exists(c)"))
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+        checkAnswerInEachAnalyzer(self, Row(true), Seq("exists(c)"))
+      }
       withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
         val lateral = "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE l.c = st2.c) " +
           "FROM %s AS x, LATERAL (SELECT c FROM st) AS l"
@@ -6104,7 +6106,7 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
     }
   }
 
-  test("char type comparison: subqueries of a view read with the configs it was created with") {
+  test("char type comparison: split IN lists in the EXISTS and LATERAL subqueries of a view") {
     withTable("n1", "n2") {
       sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
       sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
