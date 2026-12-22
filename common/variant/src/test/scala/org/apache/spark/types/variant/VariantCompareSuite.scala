@@ -55,6 +55,16 @@ class VariantCompareSuite extends AnyFunSuite { // scalastyle:ignore funsuite
     }
   }
 
+  private def fuzz(check: Random => Unit): Unit = {
+    val seed = Random.nextLong()
+    val rand = new Random(seed)
+    for (i <- 0 until 300) {
+      withClue(s"seed=$seed iteration=$i: ") {
+        check(rand)
+      }
+    }
+  }
+
   test("order by logical type and then by value") {
     checkOrder(
       json("null"), json("false"), json("true"), json("-1"),
@@ -100,8 +110,7 @@ class VariantCompareSuite extends AnyFunSuite { // scalastyle:ignore funsuite
   }
 
   test("fuzz: compare mixed numeric types against their exact decimal values") {
-    val rand = new Random(42)
-    for (_ <- 0 until 300) {
+    fuzz { rand =>
       val n = rand.nextLong()
       val decimal = JBigDecimal.valueOf(n, rand.nextInt(VariantUtil.MAX_DECIMAL16_PRECISION + 1))
       val f = decimal.floatValue()
@@ -123,8 +132,7 @@ class VariantCompareSuite extends AnyFunSuite { // scalastyle:ignore funsuite
   }
 
   test("fuzz: compare numbers nested in arrays and objects") {
-    val rand = new Random(42)
-    for (_ <- 0 until 300) {
+    fuzz { rand =>
       val x = rand.nextInt()
       val y = if (rand.nextBoolean()) x else rand.nextInt()
       var left = x.toString
@@ -146,29 +154,26 @@ class VariantCompareSuite extends AnyFunSuite { // scalastyle:ignore funsuite
   }
 
   test("fuzz: compare strings, binary values and UUIDs by unsigned bytes") {
-    val rand = new Random(42)
     def compareBytes(x: Array[Byte], y: Array[Byte]): Int =
       Integer.signum(Arrays.compareUnsigned(x, y))
 
-    for (i <- 0 until 300) {
-      withClue(s"iteration $i: ") {
-        val prefix = rand.nextString(rand.nextInt(32))
-        val x = prefix + rand.nextString(rand.nextInt(16))
-        val y = prefix + rand.nextString(rand.nextInt(16))
-        checkComparison(build(_.appendString(x)), build(_.appendString(y)),
-          compareBytes(x.getBytes(StandardCharsets.UTF_8), y.getBytes(StandardCharsets.UTF_8)))
+    fuzz { rand =>
+      val prefix = rand.nextString(rand.nextInt(32))
+      val x = prefix + rand.nextString(rand.nextInt(16))
+      val y = prefix + rand.nextString(rand.nextInt(16))
+      checkComparison(build(_.appendString(x)), build(_.appendString(y)),
+        compareBytes(x.getBytes(StandardCharsets.UTF_8), y.getBytes(StandardCharsets.UTF_8)))
 
-        val bytes = rand.nextBytes(rand.nextInt(32))
-        val a = bytes ++ rand.nextBytes(rand.nextInt(16))
-        val b = bytes ++ rand.nextBytes(rand.nextInt(16))
-        checkComparison(build(_.appendBinary(a)), build(_.appendBinary(b)), compareBytes(a, b))
+      val bytes = rand.nextBytes(rand.nextInt(32))
+      val a = bytes ++ rand.nextBytes(rand.nextInt(16))
+      val b = bytes ++ rand.nextBytes(rand.nextInt(16))
+      checkComparison(build(_.appendBinary(a)), build(_.appendBinary(b)), compareBytes(a, b))
 
-        val left = new UUID(rand.nextLong(), rand.nextLong())
-        val high = if (rand.nextBoolean()) left.getMostSignificantBits else rand.nextLong()
-        val right = new UUID(high, rand.nextLong())
-        checkComparison(build(_.appendUuid(left)), build(_.appendUuid(right)),
-          Integer.signum(left.toString.compareTo(right.toString)))
-      }
+      val left = new UUID(rand.nextLong(), rand.nextLong())
+      val high = if (rand.nextBoolean()) left.getMostSignificantBits else rand.nextLong()
+      val right = new UUID(high, rand.nextLong())
+      checkComparison(build(_.appendUuid(left)), build(_.appendUuid(right)),
+        Integer.signum(left.toString.compareTo(right.toString)))
     }
   }
 
