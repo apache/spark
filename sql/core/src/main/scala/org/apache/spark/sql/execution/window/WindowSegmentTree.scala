@@ -17,7 +17,6 @@
 
 package org.apache.spark.sql.execution.window
 
-import java.io.Closeable
 import java.util.{LinkedHashMap => JLinkedHashMap, Map => JMap}
 
 import scala.collection.mutable
@@ -339,11 +338,6 @@ private[window] class WindowSegmentTree(
 
   // ---------- Internals ----------
 
-  private def closeIterator(iterator: Iterator[UnsafeRow]): Unit = iterator match {
-    case closeable: Closeable => closeable.close()
-    case _ =>
-  }
-
   private def computeBlockAggregates(
       array: ExternalAppendOnlyUnsafeRowArray,
       n: Int,
@@ -372,7 +366,7 @@ private[window] class WindowSegmentTree(
       }
       result
     } finally {
-      closeIterator(iter)
+      WindowFunctionFrame.closeIterator(iter)
     }
   }
 
@@ -482,7 +476,7 @@ private[window] class WindowSegmentTree(
         i += 1
       }
     } finally {
-      closeIterator(iter)
+      WindowFunctionFrame.closeIterator(iter)
     }
 
     val allLevels = mutable.ArrayBuffer[Array[InternalRow]](leaves)

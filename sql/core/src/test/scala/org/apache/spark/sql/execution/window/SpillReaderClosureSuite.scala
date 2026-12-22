@@ -108,7 +108,9 @@ class SpillReaderClosureSuite extends QueryTest with SharedSparkSession {
 
   private def testPartitionCursor(name: String, expression: String)(
       expected: (Long, Long) => Any): Unit = {
-    Seq(4, 16).foreach { partitions =>
+    // The count is JVM-wide. Allow unrelated file activity, but use enough partitions that
+    // even one leaked reader per completed partition exceeds the limit of 14.
+    Seq(16, 32).foreach { partitions =>
       test(s"SPARK-61251: $name closes cursors across $partitions spilled partitions") {
         withSQLConf(
             SQLConf.SHUFFLE_PARTITIONS.key -> "1",
@@ -127,8 +129,7 @@ class SpillReaderClosureSuite extends QueryTest with SharedSparkSession {
             val start = v - v % rowsPerPartition
             Row(v, expected(v, start))
           }
-          // The frame and output cursors can each have four readers on the current partition.
-          checkFilesAndRows(df.queryExecution.executedPlan, rows, maxOpenFiles = 10)
+          checkFilesAndRows(df.queryExecution.executedPlan, rows, maxOpenFiles = 14)
         }
       }
     }
@@ -173,7 +174,7 @@ class SpillReaderClosureSuite extends QueryTest with SharedSparkSession {
         Row(k, v, if (v < 3) null else (math.max(0, v - 4) to (v - 3)).sum.toLong)
       }
       val plan = df.queryExecution.executedPlan
-      checkFilesAndRows(plan, expected, maxOpenFiles = 10)
+      checkFilesAndRows(plan, expected, maxOpenFiles = 14)
       val window = plan.collectFirst { case w: WindowExec => w }.get
       assert(window.metrics("numSegmentTreeFrames").value == 16)
       assert(window.metrics("numSegmentTreeFallbackFrames").value == 16)
@@ -207,15 +208,17 @@ class SpillReaderClosureSuite extends QueryTest with SharedSparkSession {
         SQLConf.WINDOW_SEGMENT_TREE_MIN_PARTITION_ROWS.key -> "1",
         SQLConf.WINDOW_SEGMENT_TREE_BLOCK_SIZE.key -> "16",
         SQLConf.WINDOW_EXEC_BUFFER_IN_MEMORY_THRESHOLD.key -> "1",
-        SQLConf.WINDOW_EXEC_BUFFER_SPILL_THRESHOLD.key -> "64") {
+        SQLConf.WINDOW_EXEC_BUFFER_SPILL_THRESHOLD.key -> "128") {
       withTempView("spill_window") {
-        spark.range(0, 256, 1, 1).createOrReplaceTempView("spill_window")
+        // Each of the three spills has eight blocks. Seven scans stop before the end of
+        // each spill, so missing closes exceed 14 even when readers are opened lazily.
+        val numRows = 512L
+        spark.range(0, numRows, 1, 1).createOrReplaceTempView("spill_window")
         val df = sql("SELECT id, sum(id) OVER (ORDER BY id " +
           "ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) FROM spill_window")
-        // Keep the two persistent cursors small while exercising many partial blocks.
         checkFilesAndRows(df.queryExecution.executedPlan,
-          (0L until 256L).map(v => Row(v, if (v == 255) v else v + v + 1)),
-          segmentTree = true)
+          (0L until numRows).map(v => Row(v, if (v == numRows - 1) v else v + v + 1)),
+          segmentTree = true, maxOpenFiles = 14)
       }
     }
   }
