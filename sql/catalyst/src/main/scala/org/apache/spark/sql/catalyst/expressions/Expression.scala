@@ -1492,7 +1492,7 @@ trait CommutativeExpression extends Expression {
    */
   protected def orderCommutative(
       f: PartialFunction[CommutativeExpression, Seq[Expression]]): Seq[Expression] =
-    gatherCommutative(this, f).sorted(CommutativeExpression.canonicalOrdering)
+    gatherCommutative(this, f).sortBy(_.hashCode())
 
   /**
    * Reorders only the two direct children of a binary commutative operator, without flattening
@@ -1557,8 +1557,14 @@ trait CommutativeExpression extends Expression {
     }
   }
 
+  /** The canonicalized children of this binary operator, in an order that ignores theirs. */
+  protected def orderedBinaryOperands: (Expression, Expression) = {
+    val Seq(l, r) = children.map(_.canonicalized)
+    if (CommutativeExpression.compareCanonicalized(l, r) <= 0) (l, r) else (r, l)
+  }
+
   private def buildOrderedBinaryOp(build: (Expression, Expression) => Expression): Expression = {
-    val Seq(l, r) = children.map(_.canonicalized).sorted(CommutativeExpression.canonicalOrdering)
+    val (l, r) = orderedBinaryOperands
     val result = build(l, r)
     // Computed bottom-up here, so that checking a deep chain later does not recurse through it.
     result.resolved
@@ -1592,10 +1598,18 @@ object CommutativeExpression {
     new ThreadLocal[java.util.IdentityHashMap[Expression, java.lang.Boolean]]
 
   /**
-   * Orders canonicalized operands by `hashCode`, and unequal operands with equal hashes by their
-   * structure, so that the order does not depend on the order of the original operands.
+   * Compares the two canonicalized operands of a binary operator by `hashCode`, and unequal
+   * operands with equal hashes by their structure, so that their order does not depend on the
+   * order of the original operands. The operands of a flattened chain are not compared this way:
+   * they keep their order when their hashes are equal, as re-associating an integral chain can
+   * change its value (SPARK-62225).
    */
-  private[expressions] val canonicalOrdering: Ordering[Expression] = (x, y) => {
+  private def compareCanonicalized(x: Expression, y: Expression): Int = {
+    val result = Integer.compare(x.hashCode(), y.hashCode())
+    if (result != 0 || (x eq y)) result else compareStructure(x, y)
+  }
+
+  private def compareStructure(x: Expression, y: Expression): Int = {
     val pairs = scala.collection.mutable.Stack[(Expression, Expression)]((x, y))
     var result = 0
     while (result == 0 && pairs.nonEmpty) {

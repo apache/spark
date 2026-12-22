@@ -22,6 +22,7 @@ import java.util.TimeZone
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
+import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
 import org.apache.spark.sql.catalyst.plans.logical.Range
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.MULTI_COMMUTATIVE_OP_OPT_THRESHOLD
@@ -588,14 +589,16 @@ class CanonicalizeSuite extends SparkFunSuite {
   }
 
   test("SPARK-60178: canonicalize a deep floating-point Add/Multiply chain") {
-    val columns = (1 to 10000).map(i => AttributeReference(s"c$i", DoubleType)())
+    val columns = (1 to 30000).map(i => AttributeReference(s"c$i", DoubleType)())
     val thrown = runOnSmallStack {
       Seq[(Expression, Expression) => Expression](Add(_, _), Multiply(_, _)).foreach { op =>
-        // Resolved one operator at a time, as the analyzer does, so that only the
-        // canonicalization can recurse through the chain.
+        // The lazy values that recurse through a chain are computed one operator at a time, so
+        // that only the canonicalization and the comparison can recurse through it.
         def resolvedOp(l: Expression, r: Expression): Expression = {
           val e = op(l, r)
-          assert(e.resolved)
+          assert(e.resolved && e.deterministic)
+          e.height
+          e.treePatternBits
           e
         }
         val leftDeep = columns.reduceLeft[Expression](resolvedOp)
@@ -603,10 +606,20 @@ class CanonicalizeSuite extends SparkFunSuite {
         // The same chains with the two operands of every operator swapped.
         val leftDeepCommuted = columns.reduceLeft[Expression]((acc, c) => resolvedOp(c, acc))
         val rightDeepCommuted = columns.reduceRight[Expression]((c, acc) => resolvedOp(acc, c))
-        // `semanticEquals` is not used, as `deterministic` recurses once per level.
         assert(leftDeep.semanticHash() == leftDeepCommuted.semanticHash())
         assert(rightDeep.semanticHash() == rightDeepCommuted.semanticHash())
         assert(leftDeep.semanticHash() != rightDeep.semanticHash())
+        assert(leftDeep.semanticEquals(leftDeepCommuted))
+        assert(rightDeep.semanticEquals(rightDeepCommuted))
+        assert(!leftDeep.semanticEquals(rightDeep))
+        // Only the innermost operands differ.
+        val otherInnermost = (columns.last +: columns.tail).reduceLeft[Expression](resolvedOp)
+        assert(!leftDeep.semanticEquals(otherInnermost))
+
+        // The chains are also compared as a part of the keys of other expressions.
+        val equivalence = new EquivalentExpressions
+        assert(!equivalence.addExpr(Sum(leftDeep).toAggregateExpression()))
+        assert(equivalence.addExpr(Sum(leftDeepCommuted).toAggregateExpression()))
 
         // An integral Add above a cast checks that its re-associated canonical form is resolved,
         // which reads the canonical form of the chain.
@@ -648,14 +661,53 @@ class CanonicalizeSuite extends SparkFunSuite {
 
     val a = AttributeReference("a", DoubleType)()
     assert(Add(a, Add(x, y, ctx), ctx).semanticEquals(Add(a, Add(y, x, ctx), ctx)))
-    assert(Least(Seq(x, y)).semanticEquals(Least(Seq(y, x))))
-    val ordering = CommutativeExpression.canonicalOrdering
-    val Seq(cx, cy) = Seq(x, y).map(_.canonicalized)
-    assert(Seq(cx, cy).sorted(ordering) == Seq(cy, cx).sorted(ordering))
-    // Equal operands that are distinct objects compare as equal.
-    assert(ordering.compare(cx, Add(Literal(0.73D), Literal(0.06D), ctx).canonicalized) == 0)
+    assert(Multiply(x, y, ctx).semanticEquals(Multiply(y, x, ctx)))
+    // Equal operands that are distinct objects.
+    val commutedX = Add(Literal(0.73D), Literal(0.06D), ctx)
+    assert(Add(x, commutedX, ctx).semanticEquals(Add(commutedX, x, ctx)))
   }
 
+  test("SPARK-60178: the re-association setting is not a part of the hash") {
+    // Hashes order the operands of every commutative operator, including the operators that the
+    // setting does not affect, so they are the ones from before the setting existed.
+    val contexts = for {
+      evalMode <- EvalMode.values.toSeq
+      allowPrecisionLoss <- Seq(true, false)
+    } yield {
+      val Seq(on, off) =
+        Seq(true, false).map(NumericEvalContext(evalMode, allowPrecisionLoss, _))
+      assert(on != off)
+      assert(on.hashCode() == off.hashCode())
+      assert(on.hashCode() ==
+        BeforeReassociationSetting.NumericEvalContext(evalMode, allowPrecisionLoss).hashCode())
+      on
+    }
+    assert(contexts.map(_.hashCode()).distinct.size == contexts.size)
+  }
+
+  test("SPARK-60178: equality of Add and Multiply") {
+    val Seq(a, b, c) = Seq("a", "b", "c").map(AttributeReference(_, DoubleType)())
+    val ansi = NumericEvalContext(EvalMode.ANSI)
+    val legacy = NumericEvalContext(EvalMode.LEGACY)
+    Seq[(Expression, Expression, NumericEvalContext) => Expression](
+      Add(_, _, _), Multiply(_, _, _)).foreach { op =>
+      val chain = op(op(a, b, ansi), c, ansi)
+      assert(chain == op(op(a, b, ansi), c, ansi))
+      assert(chain.hashCode() == op(op(a, b, ansi), c, ansi).hashCode())
+      assert(chain != op(op(b, a, ansi), c, ansi))
+      assert(chain != op(a, op(b, c, ansi), ansi))
+      assert(chain != op(op(a, b, legacy), c, ansi))
+      assert(chain != op(op(a, b, ansi), c, legacy))
+      // Both operands are chains.
+      assert(op(chain, chain, ansi) == op(chain, op(op(a, b, ansi), c, ansi), ansi))
+      assert(op(chain, chain, ansi) != op(chain, op(op(a, c, ansi), b, ansi), ansi))
+      assert(op(chain, chain, ansi) != op(op(op(a, c, ansi), b, ansi), chain, ansi))
+      assert(chain != a && a != chain)
+      assert(!chain.equals(null))
+    }
+    assert(!Add(a, b, ansi).equals(Multiply(a, b, ansi)))
+    assert(Add(Multiply(a, b, ansi), c, ansi) != Add(Add(a, b, ansi), c, ansi))
+  }
 
   test("unit test for gatherCommutative()") {
     val addExpression = Add(
@@ -669,4 +721,8 @@ class CanonicalizeSuite extends SparkFunSuite {
       { case Add(l, r, _) => Seq(l, r)})
     assert(commutativeExpressions == Seq(Literal(1), Literal(2), Literal(3)))
   }
+}
+
+private object BeforeReassociationSetting {
+  case class NumericEvalContext(evalMode: EvalMode.Value, allowDecimalPrecisionLoss: Boolean)
 }

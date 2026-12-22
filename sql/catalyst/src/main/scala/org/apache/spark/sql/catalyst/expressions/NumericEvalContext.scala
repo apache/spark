@@ -16,6 +16,8 @@
  */
 package org.apache.spark.sql.catalyst.expressions
 
+import scala.util.hashing.MurmurHash3
+
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -39,6 +41,7 @@ import org.apache.spark.sql.internal.SQLConf
  *                                  Corresponds to
  *                                  spark.sql.legacy.canonicalization.reassociateInexactArithmetic.
  */
+// scalastyle:off equals.hash.code
 case class NumericEvalContext private(
     evalMode: EvalMode.Value,
     allowDecimalPrecisionLoss: Boolean,
@@ -46,7 +49,17 @@ case class NumericEvalContext private(
 ) {
   def withReassociateInexactArithmetic(reassociate: Boolean): NumericEvalContext =
     new NumericEvalContext(evalMode, allowDecimalPrecisionLoss, reassociate)
+
+  // Leaves out `reassociateInexactArithmetic`, so that adding it did not change the hash. The
+  // hashes of the operands order them in the canonical form of every commutative operator, and the
+  // order can decide the result type of an exact decimal chain, and so whether it re-associates.
+  override def hashCode(): Int = {
+    val prefixHash = MurmurHash3.mix(MurmurHash3.productSeed, productPrefix.hashCode)
+    val evalModeHash = MurmurHash3.mix(prefixHash, evalMode.##)
+    MurmurHash3.finalizeHash(MurmurHash3.mix(evalModeHash, allowDecimalPrecisionLoss.##), 2)
+  }
 }
+// scalastyle:on equals.hash.code
 
 case object NumericEvalContext {
 

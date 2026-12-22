@@ -331,6 +331,7 @@ class MicroBatchExecution(
           .map(_.toBoolean)
       }
     }.getOrElse(streamConf.getConf(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC))
+    InexactArithmeticStartupCheck(planWithDedupKeys, reassociateInexactArithmetic)
     val analyzedPlanForStream = planWithDedupKeys.transformAllExpressionsWithSubqueries {
       case a: Add if a.evalContext.reassociateInexactArithmetic != reassociateInexactArithmetic =>
         a.copy(evalContext =

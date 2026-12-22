@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import scala.annotation.tailrec
 import scala.math.{max, min}
 
 import org.apache.spark.{QueryContext, SparkException}
@@ -544,7 +545,7 @@ object BinaryArithmetic {
    * Integral and interval chains are not covered, although their association can decide an
    * overflow error in ANSI mode or a NULL in TRY mode (SPARK-62225).
    */
-  private[expressions] def isNonAssociative(e: BinaryArithmetic): Boolean =
+  private[sql] def isNonAssociative(e: BinaryArithmetic): Boolean =
     (e.left.dataType, e.right.dataType) match {
       case (FloatType | DoubleType, _) => true
       case (DecimalType.Fixed(p1, s1), DecimalType.Fixed(p2, s2)) =>
@@ -555,6 +556,45 @@ object BinaryArithmetic {
         uncappedPrecision > DecimalType.MAX_PRECISION
       case _ => false
     }
+
+  /**
+   * Field equality of two operators of the class `opClass`, without recursion through the
+   * operators of this class nested in them. The canonical form of a chain of non-associative
+   * operators is as deep as the chain, and is compared as a part of many keys.
+   */
+  private[expressions] def chainEquals(
+      x: BinaryArithmetic,
+      y: BinaryArithmetic,
+      opClass: Class[_ <: BinaryArithmetic]): Boolean = {
+    def bothNested(a: Expression, b: Expression): Boolean =
+      (a ne b) && opClass.isInstance(a) && opClass.isInstance(b)
+
+    @tailrec
+    def loop(a: Expression, b: Expression, pending: List[(Expression, Expression)]): Boolean = {
+      val (opA, opB) = (opClass.cast(a), opClass.cast(b))
+      if (opA.evalContext != opB.evalContext) {
+        false
+      } else if (bothNested(opA.left, opB.left)) {
+        if (bothNested(opA.right, opB.right)) {
+          loop(opA.left, opB.left, (opA.right, opB.right) :: pending)
+        } else {
+          opA.right == opB.right && loop(opA.left, opB.left, pending)
+        }
+      } else if (opA.left != opB.left) {
+        false
+      } else if (bothNested(opA.right, opB.right)) {
+        loop(opA.right, opB.right, pending)
+      } else if (opA.right != opB.right) {
+        false
+      } else {
+        pending match {
+          case (nextA, nextB) :: rest => loop(nextA, nextB, rest)
+          case Nil => true
+        }
+      }
+    }
+    (x eq y) || loop(x, y, Nil)
+  }
 }
 
 @ExpressionDescription(
@@ -641,6 +681,13 @@ case class Add(
   override protected def withNewChildrenInternal(newLeft: Expression, newRight: Expression): Add =
     copy(left = newLeft, right = newRight)
 
+  override def equals(other: Any): Boolean = other match {
+    case that: Add => BinaryArithmetic.chainEquals(this, that, classOf[Add])
+    case _ => false
+  }
+
+  override def hashCode(): Int = super.hashCode()
+
   override lazy val canonicalized: Expression = {
     // SPARK-60178: Floating-point addition, and decimal addition capped at the maximum precision,
     // is commutative but not associative, so only the two direct children can be reordered.
@@ -660,8 +707,7 @@ case class Add(
         // SPARK-40903: Avoid reordering decimal Add for canonicalization if the result data type
         // is changed, which may cause data checking error within ComplexTypeMergingExpression.
         // Swapping the two children never changes it, so they are still ordered.
-        val Seq(l, r) =
-          children.map(_.canonicalized).sorted(CommutativeExpression.canonicalOrdering)
+        val (l, r) = orderedBinaryOperands
         Add(l, r, evalContext)
       }
     }
@@ -844,6 +890,13 @@ case class Multiply(
 
   override protected def withNewChildrenInternal(
     newLeft: Expression, newRight: Expression): Multiply = copy(left = newLeft, right = newRight)
+
+  override def equals(other: Any): Boolean = other match {
+    case that: Multiply => BinaryArithmetic.chainEquals(this, that, classOf[Multiply])
+    case _ => false
+  }
+
+  override def hashCode(): Int = super.hashCode()
 
   override lazy val canonicalized: Expression = {
     // SPARK-60178: Floating-point multiplication, and decimal multiplication capped at the maximum

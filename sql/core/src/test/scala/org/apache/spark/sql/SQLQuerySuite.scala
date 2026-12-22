@@ -4081,6 +4081,44 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     }
   }
 
+  test("SPARK-60178: operands with equal hashes keep the order of an integral chain") {
+    // The operands with 1 and -2 have equal hashes. Long.MaxValue + 1 overflows, but
+    // Long.MaxValue - 2 + 1 does not.
+    val query =
+      """
+        |SELECT
+        |  try_add(try_add(id ^ 9223372036854775807L, id ^ 1L), id ^ -2L),
+        |  try_add(try_add(id ^ 9223372036854775807L, id ^ -2L), id ^ 1L)
+        |FROM range(0, 1, 1, 1)
+      """.stripMargin
+    for (cse <- Seq("true", "false"); wholeStage <- Seq("true", "false")) {
+      withSQLConf(
+        SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> cse,
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
+        checkAnswer(sql(query), Row(null, 9223372036854775806L))
+      }
+    }
+  }
+
+  test("SPARK-60178: GROUP BY matches a re-associated exact decimal sum of mixed precisions") {
+    for (ansi <- Seq("true", "false"); reassociate <- Seq("true", "false")) {
+      withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> ansi,
+        SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true",
+        SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key -> reassociate) {
+        checkAnswer(
+          sql(
+            """
+              |SELECT ((1000000052BD - 1000000001BD) + b) + c
+              |FROM (SELECT CAST(id AS DECIMAL(10, 0)) AS b, CAST(id AS DECIMAL(9, 0)) AS c
+              |      FROM range(2))
+              |GROUP BY ((1000000052BD - 1000000001BD) + c) + b
+            """.stripMargin),
+          Seq(Row(BigDecimal(51)), Row(BigDecimal(53))))
+      }
+    }
+  }
+
   test("SPARK-60178: the legacy setting of the reading session applies to a persisted view") {
     withTable("t") {
       withView("v") {
