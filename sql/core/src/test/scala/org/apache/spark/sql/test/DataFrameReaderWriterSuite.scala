@@ -1684,6 +1684,9 @@ class DataFrameReaderWriterSuite extends SharedSparkSession with BeforeAndAfter 
       "fs.file.impl.disable.cache" -> "true",
       SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS.key -> "10") {
       withTempPath { dir =>
+        val failure = new IOException("first")
+        Seq(failure, failure, new IOException("second"))
+          .foreach(CloseFailingLocalFileSystem.failures.add)
         val e = intercept[SparkException] {
           Seq((0, "a"), (1, "b"), (2, "c")).toDF("p", "v").coalesce(1)
             .write.partitionBy("p").text(dir.getCanonicalPath)
@@ -1692,8 +1695,8 @@ class DataFrameReaderWriterSuite extends SharedSparkSession with BeforeAndAfter 
           .filter(_._1.toUri.getPath.startsWith(dir.getCanonicalPath))
         assert(streams.size == 3)
         assert(streams.filterNot(_._2).isEmpty)
-        assert(e.getCause.isInstanceOf[IOException])
-        assert(e.getCause.getSuppressed.length == 2)
+        assert(e.getCause.getMessage == "first")
+        assert(e.getCause.getSuppressed.map(_.getMessage).toSeq == Seq("second"))
       }
     }
   }
@@ -1723,7 +1726,7 @@ class CloseFailingLocalFileSystem extends LocalFileSystem {
       override def close(): Unit = {
         super.close()
         CloseFailingLocalFileSystem.closedByPath.put(f, true)
-        throw new IOException(s"Failed to close $f")
+        throw CloseFailingLocalFileSystem.failures.poll()
       }
     }
   }
@@ -1731,4 +1734,5 @@ class CloseFailingLocalFileSystem extends LocalFileSystem {
 
 object CloseFailingLocalFileSystem {
   val closedByPath = new ConcurrentHashMap[Path, Boolean]()
+  val failures = new ConcurrentLinkedQueue[IOException]()
 }

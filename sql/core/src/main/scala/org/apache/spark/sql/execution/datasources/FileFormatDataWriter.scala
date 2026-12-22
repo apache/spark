@@ -450,7 +450,7 @@ class DynamicPartitionDataConcurrentWriter(
           statsTrackers.foreach(_.closeFile(status.outputWriter.path()))
         } catch {
           case t: Throwable =>
-            if (failure == null) failure = t else failure.addSuppressed(t)
+            if (failure == null) failure = t else if (t ne failure) failure.addSuppressed(t)
         } finally {
           status.outputWriter = null
         }
