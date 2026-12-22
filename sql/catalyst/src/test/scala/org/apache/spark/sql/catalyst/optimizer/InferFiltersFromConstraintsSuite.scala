@@ -730,6 +730,10 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         }
         val throws = If(k > 0, Literal(true), Cast(RaiseError(Literal("x")), BooleanType))
         assert(conjuncts(i > 1 && k > 0, inOrder).contains(IsNotNull(i).canonicalized))
+        // The conjunct on `i` itself may throw: it stays above the projection either way.
+        val throwingReader =
+          i + If(k > 0, Literal(1), Cast(RaiseError(Literal("x")), IntegerType)) > 0
+        assert(conjuncts(throwingReader, inOrder).contains(IsNotNull(i).canonicalized))
         // ANSI arithmetic errors are not `throwable` either, and a `throwable` conjunct before the
         // one on `i` is pushed anyway.
         Seq(i > 1 && Divide(Literal(10), k) > 0, throws && i > 1).foreach { c =>
