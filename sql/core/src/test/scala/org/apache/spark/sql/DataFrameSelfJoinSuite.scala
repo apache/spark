@@ -697,6 +697,25 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
     checkAnswer(left.join(b, po("x") === b("k") && b("k") > 0, "left"), expected)
     val b2 = b.filter(lit(true))
     checkAnswer(left.join(b2, po("x") === b("k") && b2("k") > 0, "left"), expected)
+
+    // References of different Datasets that share an old expr ID are each rebound to the column
+    // of their own Dataset, also when both Datasets are on the right side.
+    val keys = Seq((1, "x"), (2, "y"), (3, "z")).toDF("k", "v")
+    val keyA = keys.filter($"k" === 1)
+    val keyB = keys.filter($"k" === 2)
+    val keyC = keys.filter($"k" === 3)
+    def pairLookup(): DataFrame = po.join(keyA, po("x") === keyA("k"), "left")
+      .join(keyB.crossJoin(keyC), po("x") === keyB("k") && keyC("k") === 3, "left")
+    checkAnswer(pairLookup(), Seq(
+      Row(1, "x", 1, "x", null, null, null, null),
+      Row(2, "y", null, null, 2, "y", 3, "z"),
+      Row(2, "z", null, null, 2, "y", 3, "z"),
+      Row(3, "x", null, null, null, null, null, null)))
+    withSQLConf(
+      SQLConf.REBIND_RENEWED_SELF_JOIN_COLUMN_REFERENCES.key -> "false",
+      SQLConf.DONT_DEDUPLICATE_EXPRESSION_IF_EXPR_ID_IN_OUTPUT.key -> "true") {
+      assertAmbiguousSelfJoin(pairLookup())
+    }
   }
 
   fixedPointTest("SPARK-63092: ambiguous self-joins that can't be rebound safely still fail") {
