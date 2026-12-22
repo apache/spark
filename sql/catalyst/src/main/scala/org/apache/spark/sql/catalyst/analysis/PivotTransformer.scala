@@ -180,6 +180,7 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
         val listed = Option.when(values.nonEmpty)(InSet(pivotColumn, HashSet() ++ values))
         (listed ++ Option.when(nullValues.nonEmpty)(IsNull(pivotColumn))).reduce(Or)
       }
+      val hasSeveralPivotValues = pivotValues.lengthCompare(1) > 0
       val pivotAggregates: Seq[NamedExpression] = pivotValues.flatMap { value =>
         aggregates.map { aggregate =>
           val filteredAggregate = aggregate
@@ -190,16 +191,14 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
                   if restrictsByFilter(aggregateExpression.aggregateFunction) =>
                 val condition = pivotValueCondition(pivotColumn, value)
                 val isDistinct = aggregateExpression.isDistinct
-                val sharesGuard = isDistinct && pivotValues.size > 1
                 aggregateExpression.copy(
                   // One copy per pivot value: a runtime-replaceable aggregate such as any_value
                   // becomes a declarative one such as First, whose buffer is tied to its instance.
                   aggregateFunction = guardArguments(
                     aggregateExpression.aggregateFunction.clone().asInstanceOf[AggregateFunction],
                     condition,
-                    if (sharesGuard) listedCondition else condition,
-                    // Otherwise the optimizer guards the DISTINCT key.
-                    guardsAll = isDistinct && !conf.rewriteCountDistinctConditionalEnabled),
+                    if (isDistinct && hasSeveralPivotValues) listedCondition else condition,
+                    guardsAll = isDistinct),
                   filter = Some(aggregateExpression.filter.map(And(_, condition))
                     .getOrElse(condition)))
               // Already restricted by the FILTER added above.
@@ -218,8 +217,10 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
                   Nil
                 )
               case aggregateFunction: AggregateFunction =>
-                aggregateFunction.withNewChildren(aggregateFunction.children.map { child =>
-                  createIfExpression(child, pivotColumn, value)
+                aggregateFunction.withNewChildren(aggregateFunction.children.map {
+                  case order: SortOrder =>
+                    order.copy(child = createIfExpression(order.child, pivotColumn, value))
+                  case child => createIfExpression(child, pivotColumn, value)
                 })
             }
             .transform {
@@ -297,7 +298,8 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
    * FILTER, such as the Expand of a DISTINCT aggregate. A deterministic one is wrapped in
    * `If(deterministicCondition, argument, NULL)` instead: a DISTINCT copy passes the condition that
    * the pivot column has one of the listed pivot values, so that its copies share one distinct
-   * group. `guardsAll` wraps every one that is not a constant. A cast of the only ORDER BY key
+   * group. A DISTINCT copy wraps every one that is not a constant (`guardsAll`), so that the rows
+   * of unlisted pivot values make one NULL distinct key. A cast of the only ORDER BY key
    * gets the If inside it, as the key does, so that listagg's DISTINCT check still sees a cast of
    * the key.
    */

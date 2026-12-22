@@ -20,7 +20,8 @@ package org.apache.spark.sql
 import java.time.LocalDateTime
 import java.util.Locale
 
-import org.apache.spark.sql.catalyst.expressions.{EqualNullSafe, Expression, If, InSet, Or}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, EqualNullSafe, Expression, If, InSet,
+  Or}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, PivotFirst}
 import org.apache.spark.sql.catalyst.plans.logical.Expand
 import org.apache.spark.sql.expressions.Aggregator
@@ -367,14 +368,16 @@ class DataFramePivotSuite extends SharedSparkSession {
         case _ => false
       })
       checkAnswer(many, Row(Seq(2L) +: Seq(3L) +: Seq.fill(manyValues.size - 2)(Seq.empty): _*))
-      // Without the optimizer's DISTINCT key guard, PIVOT guards every DISTINCT argument.
+      // A DISTINCT copy also guards an argument that cannot fail, whatever the optimizer guards.
       val safe = "collect_list(DISTINCT a) RESPECT NULLS"
-      withSQLConf(SQLConf.REWRITE_COUNT_DISTINCT_CONDITIONAL_ENABLED.key -> "true") {
-        assert(guards(pivoted(safe)).isEmpty)
-      }
-      withSQLConf(SQLConf.REWRITE_COUNT_DISTINCT_CONDITIONAL_ENABLED.key -> "false") {
-        assert(guards(pivoted(safe)).map(_.getClass) == Seq(classOf[InSet], classOf[InSet]))
-        checkAnswer(pivoted(safe), Row(Seq(4), Seq(9)))
+      Seq("true", "false").foreach { enabled =>
+        withSQLConf(SQLConf.REWRITE_COUNT_DISTINCT_CONDITIONAL_ENABLED.key -> enabled) {
+          assert(guards(pivoted(safe)).map(_.getClass) == Seq(classOf[InSet], classOf[InSet]))
+          assert(pivoted(safe).queryExecution.optimizedPlan.collect {
+            case e: Expand => e.projections.size
+          } == Seq(1))
+          checkAnswer(pivoted(safe), Row(Seq(4), Seq(9)))
+        }
       }
       // A non-distinct copy, and a single pivot value, keep the copy's own pivot value.
       assert(guards(pivoted("collect_list(a DIV b) RESPECT NULLS")).map(_.getClass) ==
@@ -411,19 +414,70 @@ class DataFramePivotSuite extends SharedSparkSession {
     // The FILTERs would evaluate the pivot column once per pivot value.
     val countInputs = udaf(CountInputsAggregator, Encoders.STRING)
     val random = udf(() => scala.util.Random.nextDouble()).asNondeterministic()
-    val df = Seq((1, "a"), (2, "b")).toDF("g", "v")
+    val df = Seq((1, "a", 1), (2, "b", 2)).toDF("g", "v", "ts")
+    def pivoted(aggregate: Column): DataFrame =
+      df.groupBy("g").pivot(when(random() > 0.5, "x").otherwise("y"), Seq("x", "y")).agg(aggregate)
+    val isX = "(CASE WHEN (UDF() > 0.5) THEN x ELSE y END <=> x)"
+    val v = s"(IF($isX, v, NULL))"
+    val ts = s"(IF($isX, ts, NULL))"
+    val delimiter = s"(IF($isX, ,, NULL))"
     withSQLConf(SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES.key -> "false") {
       checkError(
-        exception = intercept[AnalysisException] {
-          df.groupBy("g").pivot(when(random() > 0.5, "x").otherwise("y"), Seq("x", "y"))
-            .agg(countInputs($"v"))
-        },
+        exception = intercept[AnalysisException](pivoted(countInputs($"v"))),
         condition = "AGGREGATE_FUNCTION_WITH_NONDETERMINISTIC_EXPRESSION",
-        parameters = Map("sqlExpr" -> ("\"countinputsaggregator$((IF((CASE WHEN (UDF() > 0.5) " +
-          "THEN x ELSE y END <=> x), v, NULL)))\"")),
+        parameters = Map("sqlExpr" -> ("\"countinputsaggregator$(" + v + ")\"")),
         context = ExpectedContext(
           fragment = "apply",
           callSitePattern = getCurrentClassCallSitePattern))
+      // The IF goes inside the ORDER BY keys, which stay sort orders.
+      checkError(
+        exception = intercept[AnalysisException](pivoted(expr("array_agg(v ORDER BY ts)"))),
+        condition = "AGGREGATE_FUNCTION_WITH_NONDETERMINISTIC_EXPRESSION",
+        parameters = Map(
+          "sqlExpr" -> s"\"collect_list($v) WITHIN GROUP (ORDER BY $ts ASC NULLS FIRST)\""),
+        context = ExpectedContext(fragment = "array_agg(v ORDER BY ts)", start = 0, stop = 23))
+      val listagg = "listagg(v, ',') WITHIN GROUP (ORDER BY ts)"
+      checkError(
+        exception = intercept[AnalysisException](pivoted(expr(listagg))),
+        condition = "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT",
+        parameters = Map(
+          "inputName" -> "`delimiter`",
+          "inputType" -> "\"STRING\"",
+          "inputExpr" -> ("\"" + delimiter + "\""),
+          "sqlExpr" -> s"\"listagg($v, $delimiter, $ts ASC NULLS FIRST)\""),
+        context = ExpectedContext(fragment = listagg, start = 0, stop = 41))
+    }
+  }
+
+  test("SPARK-62803: PIVOT guards the DISTINCT key where the optimizer cannot") {
+    withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES.key -> "false",
+        SQLConf.REWRITE_COUNT_DISTINCT_CONDITIONAL_ENABLED.key -> "true") {
+      // The row of k = 3, which is not a pivot value, overflows b + 1.
+      val df = Seq((1, 10, 1), (1, 10, 1), (2, 20, 2), (3, 30, Int.MaxValue)).toDF("k", "a", "b")
+      def guardsA(pivoted: DataFrame): Boolean = pivoted.queryExecution.optimizedPlan.exists {
+        case e: Expand => e.projections.flatten.exists {
+          case If(_: InSet, a: Attribute, _) => a.name == "a"
+          case _ => false
+        }
+        case _ => false
+      }
+      withUserDefinedFunction("count_pairs" -> true) {
+        spark.udf.register("count_pairs", udaf(CountPairsAggregator))
+        // The optimizer does not guard a key beside one that can fail, b + 1.
+        val mixed = df.groupBy().pivot("k", Seq(1, 2)).agg(expr("count_pairs(DISTINCT a, b + 1)"))
+        assert(guardsA(mixed))
+        checkAnswer(mixed, Row("1", "1"))
+      }
+      withTempView("t") {
+        df.createOrReplaceTempView("t")
+        // Nor a key whose FILTER holds a subquery.
+        val subquery = sql("SELECT * FROM (SELECT k, a FROM t) PIVOT (collect_list(DISTINCT a) " +
+          "FILTER (WHERE a >= (SELECT min(a) FROM t)) RESPECT NULLS FOR k IN (1, 2))")
+        assert(guardsA(subquery))
+        checkAnswer(subquery, Row(Seq(10), Seq(20)))
+      }
     }
   }
 
@@ -934,6 +988,15 @@ class DataFramePivotSuite extends SharedSparkSession {
 }
 
 /** Counts every input, NULLs included, and returns the count as a string. */
+private object CountPairsAggregator extends Aggregator[(Int, Int), Long, String] {
+  override def zero: Long = 0L
+  override def reduce(count: Long, input: (Int, Int)): Long = count + 1
+  override def merge(count1: Long, count2: Long): Long = count1 + count2
+  override def finish(count: Long): String = count.toString
+  override def bufferEncoder: Encoder[Long] = Encoders.scalaLong
+  override def outputEncoder: Encoder[String] = Encoders.STRING
+}
+
 private object CountInputsAggregator extends Aggregator[String, Long, String] {
   override def zero: Long = 0L
   override def reduce(count: Long, input: String): Long = count + 1

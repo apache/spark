@@ -362,7 +362,7 @@ SELECT * FROM (SELECT user_id, ts FROM clicks)
   PIVOT (array_agg(DISTINCT ts ORDER BY ts DESC) FOR user_id IN (1, 2))
 -- !query analysis
 Project [1#x, 2#x]
-+- Aggregate [collect_list(distinct ts#x, 0, 0, true, ts#x DESC NULLS LAST) FILTER (WHERE (user_id#x <=> cast(1 as int))) AS 1#x, collect_list(distinct ts#x, 0, 0, true, ts#x DESC NULLS LAST) FILTER (WHERE (user_id#x <=> cast(2 as int))) AS 2#x]
++- Aggregate [collect_list(distinct if (user_id#x INSET 1, 2) ts#x else null, 0, 0, true, if (user_id#x INSET 1, 2) ts#x else null DESC NULLS LAST) FILTER (WHERE (user_id#x <=> cast(1 as int))) AS 1#x, collect_list(distinct if (user_id#x INSET 1, 2) ts#x else null, 0, 0, true, if (user_id#x INSET 1, 2) ts#x else null DESC NULLS LAST) FILTER (WHERE (user_id#x <=> cast(2 as int))) AS 2#x]
    +- SubqueryAlias __auto_generated_subquery_name
       +- Project [user_id#x, ts#x]
          +- SubqueryAlias clicks
@@ -404,7 +404,7 @@ SELECT * FROM (SELECT user_id, page FROM clicks)
   PIVOT (listagg(DISTINCT page, ',') WITHIN GROUP (ORDER BY page DESC) FOR user_id IN (1, 2))
 -- !query analysis
 Project [1#x, 2#x]
-+- Aggregate [listagg(distinct page#x, ,, page#x DESC NULLS LAST, 0, 0) FILTER (WHERE (user_id#x <=> cast(1 as int))) AS 1#x, listagg(distinct page#x, ,, page#x DESC NULLS LAST, 0, 0) FILTER (WHERE (user_id#x <=> cast(2 as int))) AS 2#x]
++- Aggregate [listagg(distinct if (user_id#x INSET 1, 2) page#x else null, ,, if (user_id#x INSET 1, 2) page#x else null DESC NULLS LAST, 0, 0) FILTER (WHERE (user_id#x <=> cast(1 as int))) AS 1#x, listagg(distinct if (user_id#x INSET 1, 2) page#x else null, ,, if (user_id#x INSET 1, 2) page#x else null DESC NULLS LAST, 0, 0) FILTER (WHERE (user_id#x <=> cast(2 as int))) AS 2#x]
    +- SubqueryAlias __auto_generated_subquery_name
       +- Project [user_id#x, page#x]
          +- SubqueryAlias clicks
@@ -420,7 +420,7 @@ SELECT * FROM VALUES (1, 10), (2, 20), (1, 10) AS t(p, n)
   PIVOT (listagg(DISTINCT n, ',') WITHIN GROUP (ORDER BY n) FOR p IN (1, 2))
 -- !query analysis
 Project [1#x, 2#x]
-+- Aggregate [listagg(distinct cast(n#x as string), ,, n#x ASC NULLS FIRST, 0, 0) FILTER (WHERE (p#x <=> cast(1 as int))) AS 1#x, listagg(distinct cast(n#x as string), ,, n#x ASC NULLS FIRST, 0, 0) FILTER (WHERE (p#x <=> cast(2 as int))) AS 2#x]
++- Aggregate [listagg(distinct cast(if (p#x INSET 1, 2) n#x else null as string), ,, if (p#x INSET 1, 2) n#x else null ASC NULLS FIRST, 0, 0) FILTER (WHERE (p#x <=> cast(1 as int))) AS 1#x, listagg(distinct cast(if (p#x INSET 1, 2) n#x else null as string), ,, if (p#x INSET 1, 2) n#x else null ASC NULLS FIRST, 0, 0) FILTER (WHERE (p#x <=> cast(2 as int))) AS 2#x]
    +- SubqueryAlias t
       +- LocalRelation [p#x, n#x]
 
@@ -430,7 +430,7 @@ SELECT * FROM VALUES (1, 10), (2, 20), (1, 10) AS t(p, n)
   PIVOT (listagg(DISTINCT cast(n AS STRING), ',') WITHIN GROUP (ORDER BY n) FOR p IN (1, 2))
 -- !query analysis
 Project [1#x, 2#x]
-+- Aggregate [listagg(distinct cast(n#x as string), ,, n#x ASC NULLS FIRST, 0, 0) FILTER (WHERE (p#x <=> cast(1 as int))) AS 1#x, listagg(distinct cast(n#x as string), ,, n#x ASC NULLS FIRST, 0, 0) FILTER (WHERE (p#x <=> cast(2 as int))) AS 2#x]
++- Aggregate [listagg(distinct cast(if (p#x INSET 1, 2) n#x else null as string), ,, if (p#x INSET 1, 2) n#x else null ASC NULLS FIRST, 0, 0) FILTER (WHERE (p#x <=> cast(1 as int))) AS 1#x, listagg(distinct cast(if (p#x INSET 1, 2) n#x else null as string), ,, if (p#x INSET 1, 2) n#x else null ASC NULLS FIRST, 0, 0) FILTER (WHERE (p#x <=> cast(2 as int))) AS 2#x]
    +- SubqueryAlias t
       +- LocalRelation [p#x, n#x]
 
@@ -483,7 +483,7 @@ SELECT * FROM (SELECT user_id, page FROM clicks)
   PIVOT (array_agg(DISTINCT page ORDER BY page) RESPECT NULLS FOR user_id IN (1, 2))
 -- !query analysis
 Project [1#x, 2#x]
-+- Aggregate [collect_list(distinct page#x, 0, 0, false, page#x ASC NULLS FIRST) FILTER (WHERE (user_id#x <=> cast(1 as int))) AS 1#x, collect_list(distinct page#x, 0, 0, false, page#x ASC NULLS FIRST) FILTER (WHERE (user_id#x <=> cast(2 as int))) AS 2#x]
++- Aggregate [collect_list(distinct if (user_id#x INSET 1, 2) page#x else null, 0, 0, false, if (user_id#x INSET 1, 2) page#x else null ASC NULLS FIRST) FILTER (WHERE (user_id#x <=> cast(1 as int))) AS 1#x, collect_list(distinct if (user_id#x INSET 1, 2) page#x else null, 0, 0, false, if (user_id#x INSET 1, 2) page#x else null ASC NULLS FIRST) FILTER (WHERE (user_id#x <=> cast(2 as int))) AS 2#x]
    +- SubqueryAlias __auto_generated_subquery_name
       +- Project [user_id#x, page#x]
          +- SubqueryAlias clicks
