@@ -19,6 +19,7 @@ package org.apache.spark.types.variant
 
 import java.math.{BigDecimal => JBigDecimal}
 import java.nio.charset.StandardCharsets
+import java.time.ZoneOffset
 import java.util.{Arrays, UUID}
 
 import scala.util.Random
@@ -37,14 +38,18 @@ class VariantCompareSuite extends AnyFunSuite { // scalastyle:ignore funsuite
   }
 
   private def checkComparison(left: Variant, right: Variant, expected: Int): Unit = {
-    val result = Variant.compare(left, right)
-    assert(Integer.signum(result) == expected)
+    def show(v: Variant): String = s"${v.getType}(${v.toJson(ZoneOffset.UTC)})"
 
-    val a = VariantBuilder.canonicalize(left)
-    val b = VariantBuilder.canonicalize(right)
-    val sameBytes = a.getValue.sameElements(b.getValue) &&
-      a.getMetadata.sameElements(b.getMetadata)
-    assert((result == 0) == sameBytes)
+    withClue(s"${show(left)} vs ${show(right)}: ") {
+      val result = Variant.compare(left, right)
+      assert(Integer.signum(result) == expected)
+
+      val a = VariantBuilder.canonicalize(left)
+      val b = VariantBuilder.canonicalize(right)
+      val sameBytes = a.getValue.sameElements(b.getValue) &&
+        a.getMetadata.sameElements(b.getMetadata)
+      assert((result == 0) == sameBytes)
+    }
   }
 
   private def checkOrder(values: Variant*): Unit = {
@@ -55,15 +60,8 @@ class VariantCompareSuite extends AnyFunSuite { // scalastyle:ignore funsuite
     }
   }
 
-  private def fuzz(check: Random => Unit): Unit = {
-    val seed = Random.nextLong()
-    val rand = new Random(seed)
-    for (i <- 0 until 300) {
-      withClue(s"seed=$seed iteration=$i: ") {
-        check(rand)
-      }
-    }
-  }
+  private def compareBytes(x: Array[Byte], y: Array[Byte]): Int =
+    Integer.signum(Arrays.compareUnsigned(x, y))
 
   test("order by logical type and then by value") {
     checkOrder(
@@ -109,8 +107,9 @@ class VariantCompareSuite extends AnyFunSuite { // scalastyle:ignore funsuite
       json("9" * 37 + "8"), json("9" * 38))
   }
 
-  test("fuzz: compare mixed numeric types against their exact decimal values") {
-    fuzz { rand =>
+  test("compare mixed numeric types against their exact decimal values") {
+    val rand = new Random()
+    for (_ <- 0 until 300) {
       val n = rand.nextLong()
       val decimal = JBigDecimal.valueOf(n, rand.nextInt(VariantUtil.MAX_DECIMAL16_PRECISION + 1))
       val f = decimal.floatValue()
@@ -124,51 +123,53 @@ class VariantCompareSuite extends AnyFunSuite { // scalastyle:ignore funsuite
       for ((left, x, xRank) <- values; (right, y, yRank) <- values) {
         val cmp = x.compareTo(y)
         val expected = if (cmp == 0) Integer.compare(xRank, yRank) else cmp
-        withClue(s"${left.getType}($x) vs ${right.getType}($y): ") {
-          checkComparison(left, right, expected)
-        }
+        checkComparison(left, right, expected)
       }
     }
   }
 
-  test("fuzz: compare numbers nested in arrays and objects") {
-    fuzz { rand =>
+  test("compare nested numbers after equivalent random variants") {
+    import VariantCompareSuite.{generate, render}
+    val rand = new Random()
+    for (_ <- 0 until 300) {
+      val tree = generate(rand, 2 + rand.nextInt(4))
+      val left = render(tree, rand)
+      val right = render(tree, rand)
+      checkComparison(json(left), json(right), 0)
+
       val x = rand.nextInt()
       val y = if (rand.nextBoolean()) x else rand.nextInt()
-      var left = x.toString
-      var right = s"$y.0"
-      val depth = 2 + rand.nextInt(4)
-      for (_ <- 0 until depth) {
-        if (rand.nextBoolean()) {
-          left = s"[0,$left]"
-          right = s"[0.0,$right]"
-        } else {
-          left = s"""{"a":0,"b":$left}"""
-          right = s"""{"b":$right,"a":0.0}"""
-        }
-      }
-      withClue(s"$left vs $right: ") {
-        checkComparison(json(left), json(right), Integer.compare(x, y))
-      }
+      checkComparison(
+        json(s"""[{"a":$left,"b":$x}]"""),
+        json(s"""[{"b":$y.0,"a":$right}]"""),
+        Integer.compare(x, y))
     }
   }
 
-  test("fuzz: compare strings, binary values and UUIDs by unsigned bytes") {
-    def compareBytes(x: Array[Byte], y: Array[Byte]): Int =
-      Integer.signum(Arrays.compareUnsigned(x, y))
-
-    fuzz { rand =>
+  test("compare strings with a shared prefix by unsigned UTF-8 bytes") {
+    val rand = new Random()
+    for (_ <- 0 until 300) {
       val prefix = rand.nextString(rand.nextInt(32))
       val x = prefix + rand.nextString(rand.nextInt(16))
       val y = prefix + rand.nextString(rand.nextInt(16))
       checkComparison(build(_.appendString(x)), build(_.appendString(y)),
         compareBytes(x.getBytes(StandardCharsets.UTF_8), y.getBytes(StandardCharsets.UTF_8)))
+    }
+  }
 
-      val bytes = rand.nextBytes(rand.nextInt(32))
-      val a = bytes ++ rand.nextBytes(rand.nextInt(16))
-      val b = bytes ++ rand.nextBytes(rand.nextInt(16))
-      checkComparison(build(_.appendBinary(a)), build(_.appendBinary(b)), compareBytes(a, b))
+  test("compare binary values with a shared prefix by unsigned bytes") {
+    val rand = new Random()
+    for (_ <- 0 until 300) {
+      val prefix = rand.nextBytes(rand.nextInt(32))
+      val x = prefix ++ rand.nextBytes(rand.nextInt(16))
+      val y = prefix ++ rand.nextBytes(rand.nextInt(16))
+      checkComparison(build(_.appendBinary(x)), build(_.appendBinary(y)), compareBytes(x, y))
+    }
+  }
 
+  test("compare UUIDs in the same order as their hexadecimal strings") {
+    val rand = new Random()
+    for (_ <- 0 until 300) {
       val left = new UUID(rand.nextLong(), rand.nextLong())
       val high = if (rand.nextBoolean()) left.getMostSignificantBits else rand.nextLong()
       val right = new UUID(high, rand.nextLong())
@@ -258,5 +259,60 @@ class VariantCompareSuite extends AnyFunSuite { // scalastyle:ignore funsuite
     for (x <- lower; y <- higherValue; z <- higherKey) {
       checkOrder(x, y, z)
     }
+  }
+}
+
+object VariantCompareSuite {
+  private sealed trait FuzzValue
+  private case class FuzzObject(fields: Seq[(String, FuzzValue)]) extends FuzzValue
+  private case class FuzzArray(elements: Seq[FuzzValue]) extends FuzzValue
+  private case class FuzzScalar(spellings: Seq[String]) extends FuzzValue
+
+  // scalastyle:off nonascii
+  private val fuzzKeys = Seq("", "a", "b", "z", "key", "\u00e9", "\ue000", "\ud800\udc00")
+  private val fuzzStrings =
+    Seq("", "x", "hello", "y" * 70, "\u00e9t\u00e9", "\ud800\udc00" * 20)
+  // scalastyle:on nonascii
+
+  private def generate(rand: Random, depth: Int): FuzzValue = {
+    if (depth <= 0) {
+      generateScalar(rand)
+    } else {
+      rand.nextInt(6) match {
+        case 0 => generateScalar(rand)
+        case 1 | 2 => FuzzArray(Seq.fill(1 + rand.nextInt(3))(generate(rand, depth - 1)))
+        case _ => FuzzObject(rand.shuffle(fuzzKeys).take(1 + rand.nextInt(3))
+          .map(key => key -> generate(rand, depth - 1)))
+      }
+    }
+  }
+
+  private def generateScalar(rand: Random): FuzzValue = rand.nextInt(10) match {
+    case 0 => FuzzScalar(Seq(rand.nextBoolean().toString))
+    case 1 => FuzzScalar(Seq("null"))
+    case 2 => FuzzScalar(Seq("\"" + fuzzStrings(rand.nextInt(fuzzStrings.size)) + "\""))
+    case 3 =>
+      val n = rand.nextInt(200) - 100
+      FuzzScalar(Seq(s"$n", s"$n.0", s"$n.00"))
+    case 4 =>
+      val n = (rand.nextInt(200) - 100) * 100003
+      FuzzScalar(Seq(s"$n", s"$n.0", s"$n.000"))
+    case 5 =>
+      val n = rand.nextInt(99) + 1
+      FuzzScalar(Seq(s"$n.5", s"$n.50", s"$n.500"))
+    case 6 => FuzzScalar(Seq("100000000000000000000", "100000000000000000000.0"))
+    case 7 =>
+      val doubles = Seq(Seq("1.5e0", "15e-1"), Seq("-0e0", "0e0"), Seq("2.5e2", "250e0"))
+      FuzzScalar(doubles(rand.nextInt(doubles.size)))
+    case 8 => FuzzObject(Seq.empty)
+    case _ => FuzzArray(Seq.empty)
+  }
+
+  private def render(value: FuzzValue, rand: Random): String = value match {
+    case FuzzObject(fields) =>
+      rand.shuffle(fields).map { case (key, field) => "\"" + key + "\":" + render(field, rand) }
+        .mkString("{", ",", "}")
+    case FuzzArray(elements) => elements.map(render(_, rand)).mkString("[", ",", "]")
+    case FuzzScalar(spellings) => spellings(rand.nextInt(spellings.size))
   }
 }
