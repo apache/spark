@@ -1315,6 +1315,30 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     assert(front >= 0 && front < frontCondition, (front, frontCondition))
   }
 
+  test("SPARK-62902: a rescued filter is next to the condition, so the part that it implies is " +
+    "dropped") {
+    // `x = 1` is written below the aggregate, so constant propagation does not put it into the
+    // condition above, and the failing part stays there unless the rescued `id <> 1` absorbs it.
+    // Both branches of the OR need `id`, so `isnotnull(id)` is inferred without a rescue; it must
+    // not come between the rescued filter and the OR.
+    val relation = LocalRelation($"x".int, $"y".double, $"id".long)
+    val Seq(x, y, id) = relation.output
+    val grouped = relation.where(x === 1).groupBy(x)(x, max(y).as("y"), max(id).as("id")).analyze
+    val Seq(gx, gy, gid) = grouped.output
+    val query = grouped.where((failable(gy) && gid > 0L && gx === 0) || gid =!= 1L).analyze
+    Seq(true, false).foreach { inOrder =>
+      withSQLConf(SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> inOrder.toString) {
+        val inferred = InferOnce.execute(query)
+        val added = addedConjuncts(query, inferred)
+        assert(added.exists(_.semanticEquals(IsNotNull(gid))), (inOrder, added))
+        assert(added.exists(_.semanticEquals(gid =!= 1L)), (inOrder, added))
+        val simplified = BooleanSimplification(inferred)
+        assert(!conjunctsOfFilters(simplified).exists(_.exists(_.semanticEquals(failable(gy)))),
+          (inOrder, simplified))
+      }
+    }
+  }
+
   test("SPARK-62902: a rescued filter of a join condition is inferred across an inner join") {
     val left = LocalRelation($"x".int, $"y".double, $"id".long)
     val Seq(x, y, id) = left.output

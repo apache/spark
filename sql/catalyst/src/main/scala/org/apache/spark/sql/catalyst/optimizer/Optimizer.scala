@@ -2645,6 +2645,10 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
       inferred: Seq[(Expression, Expression)],
       condition: Expression,
       child: LogicalPlan): Expression = {
+    // A rescued predicate goes next to the conjunct, so that `BooleanSimplification` can drop the
+    // part of it that the predicate implies, e.g. `s AND (f OR s)` to `s`, which it does not do
+    // when another predicate is between them, as in `(isnotnull(a) AND s) AND (f OR s)`.
+    val rescuedForms = inferred.collect { case (p, c) if !(p eq c) => p }
     if (conf.evaluateNotNullChecksInOrder) {
       val conjuncts = splitConjunctivePredicates(condition)
       val implied = mutable.HashMap.empty[Int, ExpressionSet]
@@ -2679,9 +2683,14 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
         lo = hi + 1
         hi = math.min(2 * hi + 1, last)
       }
-      buildBalancedPredicate(conjuncts.zip(placed).flatMap { case (c, ps) => ps :+ c }, And)
+      buildBalancedPredicate(conjuncts.zip(placed).flatMap { case (c, ps) =>
+        val (rescued, others) = ps.partition(rescuedForms.contains)
+        others :+ (rescued :+ c).reduceRight(And)
+      }, And)
     } else {
-      And(inferred.map(_._1).reduce(And), condition)
+      val (rescued, others) = inferred.map(_._1).partition(rescuedForms.contains)
+      val withRescued = (rescued :+ condition).reduceRight(And)
+      if (others.isEmpty) withRescued else And(others.reduce(And), withRescued)
     }
   }
 
