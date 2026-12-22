@@ -247,6 +247,28 @@ object Cast extends QueryErrorsBase {
     }
   }
 
+  // Whether a TRY_CAST holds, in an array element, map value or struct field, a map cast that can
+  // fail on a duplicate map key (see `mayFailOnDuplicateMapKey`) with every slot from it up to the
+  // result declared NOT NULL. Under TRY, the failure is caught only where the slot it fills can
+  // hold NULL, and otherwise reaches the nearest enclosing value that can, as the comment above
+  // `cast` says. So such a chain makes the result NULL, and the TRY_CAST's `nullable` counts it,
+  // as it does for `tryUpCastCanOverflow`. A map key cannot hold a map.
+  private[sql] def tryCastMapFailureReachesResult(from: DataType, to: DataType): Boolean = {
+    def failureReachesSlot(from: DataType, to: DataType): Boolean =
+      mayFailOnDuplicateMapKey(from, to) || tryCastMapFailureReachesResult(from, to)
+    (from, to) match {
+      case (ArrayType(fromType, _), ArrayType(toType, false)) =>
+        failureReachesSlot(fromType, toType)
+      case (MapType(_, fromValue, _), MapType(_, toValue, false)) =>
+        failureReachesSlot(fromValue, toValue)
+      case (StructType(fromFields), StructType(toFields)) if fromFields.length == toFields.length =>
+        fromFields.zip(toFields).exists { case (fromField, toField) =>
+          !toField.nullable && failureReachesSlot(fromField.dataType, toField.dataType)
+        }
+      case _ => false
+    }
+  }
+
   // A cast from a VARIANT leaves a missing key as NULL in every mode, and under TRY also an
   // invalid FILE object, so it cannot fill a FILE slot that is not nullable, at any depth.
   private def variantFileInNotNullSlot(to: DataType): Boolean = to match {
@@ -304,6 +326,31 @@ object Cast extends QueryErrorsBase {
 
     case _ =>
       Cast.canAnsiCast(from, to)
+  }
+
+  /**
+   * Whether a TRY cast of a value that is not NULL can return NULL although `to` is an up-cast of
+   * `from`. A DATE far from the epoch overflows the microseconds of a timestamp, and the
+   * conversion between the TIMESTAMP and TIMESTAMP_NTZ families shifts the value by the time
+   * zone's offset, which overflows near an end of the range. Such a conversion in an array
+   * element, map key or value, or struct field that `to` declares NOT NULL fails the enclosing
+   * value instead of leaving NULL in the slot, so it counts too when every slot enclosing it is
+   * NOT NULL as well.
+   */
+  private def tryUpCastCanOverflow(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (DateType, TimestampType | TimestampNTZType | _: AnyTimestampNanoType) => true
+    case _ if TimestampFamily.isLtz(from) && TimestampFamily.isNtz(to) ||
+        TimestampFamily.isNtz(from) && TimestampFamily.isLtz(to) => true
+    case (ArrayType(fromType, _), ArrayType(toType, false)) =>
+      tryUpCastCanOverflow(fromType, toType)
+    case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, valueContainsNull)) =>
+      tryUpCastCanOverflow(fromKey, toKey) ||
+        (!valueContainsNull && tryUpCastCanOverflow(fromValue, toValue))
+    case (StructType(fromFields), StructType(toFields)) if fromFields.length == toFields.length =>
+      fromFields.zip(toFields).exists { case (fromField, toField) =>
+        !toField.nullable && tryUpCastCanOverflow(fromField.dataType, toField.dataType)
+      }
+    case _ => false
   }
 
   /**
@@ -609,7 +656,12 @@ object Cast extends QueryErrorsBase {
   /**
    * Returns true iff we can safely up-cast the `from` type to `to` type without any truncating or
    * precision lose or possible runtime failures. For example, long -> int, string -> int are not
-   * up-cast.
+   * up-cast. Some up-casts can still fail at runtime, also inside an array, map or struct: a DATE
+   * far from the epoch cast to a timestamp type, a conversion between the TIMESTAMP and
+   * TIMESTAMP_NTZ families, at any fractional-second precision, near an end of their range, see
+   * `tryUpCastCanOverflow`, and a map up-cast whose key cast can merge distinct keys, e.g.
+   * MAP<BIGINT, INT> to MAP<DOUBLE, INT>, on a duplicate map key under
+   * `spark.sql.mapKeyDedupPolicy`, see `containsMapCastThatMayFailOnDuplicateKey`.
    */
   def canUpCast(from: DataType, to: DataType): Boolean = UpCastRule.canUpCast(from, to)
 
@@ -836,6 +888,133 @@ object Cast extends QueryErrorsBase {
   }
 
   def resolvableNullability(from: Boolean, to: Boolean): Boolean = !from || to
+
+  /**
+   * Returns whether casting map keys from `from` to `to` can turn distinct keys into equal ones,
+   * e.g. DOUBLE to INT turns 1.2 and 1.7 into 1, so the cast map has to apply
+   * `spark.sql.mapKeyDedupPolicy`. Conservative: returns false only for casts known to be
+   * one-to-one. For keys that [[ArrayBasedMapBuilder]] can compare, a false positive costs the
+   * duplicate-key check on every map the cast builds while
+   * `spark.sql.legacy.castMapAllowDuplicateKeys` is false, keeps a cast holding the map cast out of
+   * DSv2 translation, and, through `mayFailOnDuplicateMapKey`, makes a TRY_CAST nullable whose
+   * result is the map, or holds it in an array element, map value or struct field declared NOT
+   * NULL with every slot around it up to the result declared NOT NULL as well.
+   */
+  private[sql] def mapKeyCastMayMergeKeys(from: DataType, to: DataType): Boolean =
+    (from, to) match {
+      case _ if from == to => false
+      // Only an empty map has NULL keys, as `forceNullable` notes.
+      case (NullType, _) => false
+      case (ArrayType(fromElement, _), ArrayType(toElement, _)) =>
+        mapKeyCastMayMergeKeys(fromElement, toElement)
+      case (StructType(fromFields), StructType(toFields)) =>
+        fromFields.length != toFields.length || fromFields.zip(toFields).exists {
+          case (fromField, toField) =>
+            mapKeyCastMayMergeKeys(fromField.dataType, toField.dataType)
+        }
+      // A collation without binary equality makes distinct strings equal, and CHAR/VARCHAR
+      // constraints pad or truncate.
+      case (_, s: StringType) if !s.supportsBinaryEquality || s.constraint != NoConstraint => true
+      // A BINARY value casts to the same bytes.
+      case (_: StringType | BooleanType | _: IntegralType | BinaryType, _: StringType) => false
+      case (fromType: IntegralType, toType: IntegralType) =>
+        fromType.defaultSize > toType.defaultSize
+      case (ByteType | ShortType, FloatType | DoubleType) => false
+      case (IntegerType | FloatType, DoubleType) => false
+      case (fromType @ (_: IntegralType | _: DecimalType), toType: DecimalType) =>
+        !toType.isWiderThan(fromType)
+      case (BooleanType, _: IntegralType | FloatType | DoubleType) => false
+      // A day-time interval ending in SECOND keeps the microseconds as they are.
+      case (_: DayTimeIntervalType, to: DayTimeIntervalType)
+          if to.endField == DayTimeIntervalType.SECOND => false
+      // A year-month interval ending in MONTH keeps the months as they are.
+      case (_: YearMonthIntervalType, to: YearMonthIntervalType)
+          if to.endField == YearMonthIntervalType.MONTH => false
+      // A double has 15 significant decimal digits, so decimals of at most 15 digits convert to
+      // distinct doubles. A negative scale, which `spark.sql.legacy.allowNegativeScaleOfDecimal`
+      // allows, can exceed the DOUBLE range, where distinct decimals become Infinity.
+      case (d: DecimalType, DoubleType) => d.precision > 15 || d.scale < 0
+      // E.g. DATE to TIMESTAMP stays here although it looks one-to-one: it takes each date's start
+      // of day in the session time zone, and in a zone that skipped a day, DATE'2011-12-30' and
+      // DATE'2011-12-31' start at the same instant in Pacific/Apia. DATE to TIMESTAMP_NTZ also
+      // stays here: it overflows for dates more than about 292,000 years from 1970, which TRY_CAST
+      // turns into NULL in a struct field or array element of a key.
+      case _ => true
+    }
+
+  /**
+   * Returns whether the key types of a map cast, from `fromKey` to `toKey`, require rebuilding the
+   * map to apply `spark.sql.mapKeyDedupPolicy`: the key cast can merge distinct keys, and
+   * [[ArrayBasedMapBuilder]] can compare the keys. It cannot compare keys that are not orderable,
+   * e.g. a struct with a CALENDAR INTERVAL, which also fail `map` and `map_from_arrays`, so the
+   * cast keeps such keys as they are, as before. This decides from the key types alone: the cast
+   * also keeps every entry when `spark.sql.legacy.castMapAllowDuplicateKeys` is true.
+   */
+  private[sql] def mapKeyCastNeedsDeduplication(fromKey: DataType, toKey: DataType): Boolean =
+    mapKeyCastMayMergeKeys(fromKey, toKey) && ArrayBasedMapBuilder.supportsKeyType(toKey)
+
+  /**
+   * Returns whether a cast of `from` to `to` is itself a map cast that can fail on a duplicate map
+   * key, as its keys need deduplication, see `mapKeyCastNeedsDeduplication`. TRY_CAST returns NULL
+   * for such a failure, also when the cast is otherwise an up-cast, e.g. MAP<BIGINT, INT> to
+   * MAP<DOUBLE, INT>. A nested map that fails makes NULL the nearest enclosing array element, map
+   * value or struct field that can hold NULL, or the result, which `tryCastMapFailureReachesResult`
+   * covers, so this does not look inside `from`. This does not read the configs
+   * that make the cast keep duplicate keys or the last entry, as they are read when the cast runs,
+   * after nullability is fixed at analysis.
+   */
+  private[sql] def mayFailOnDuplicateMapKey(from: DataType, to: DataType): Boolean =
+    (from, to) match {
+      case (MapType(fromKey, _, _), MapType(toKey, _, _)) =>
+        mapKeyCastNeedsDeduplication(fromKey, toKey)
+      case _ => false
+    }
+
+  /**
+   * Returns whether a cast of `from` to `to` holds, itself or in an array element, map value or
+   * struct field at any depth, a map cast that can fail on a duplicate map key, see
+   * `mayFailOnDuplicateMapKey`. Such a cast can fail at runtime also when it is an up-cast.
+   */
+  private[sql] def containsMapCastThatMayFailOnDuplicateKey(from: DataType, to: DataType): Boolean =
+    mayFailOnDuplicateMapKey(from, to) || ((from, to) match {
+      case (ArrayType(fromType, _), ArrayType(toType, _)) =>
+        containsMapCastThatMayFailOnDuplicateKey(fromType, toType)
+      // A map key cannot hold a map.
+      case (MapType(_, fromValue, _), MapType(_, toValue, _)) =>
+        containsMapCastThatMayFailOnDuplicateKey(fromValue, toValue)
+      case (StructType(fromFields), StructType(toFields)) if fromFields.length == toFields.length =>
+        fromFields.zip(toFields).exists { case (fromField, toField) =>
+          containsMapCastThatMayFailOnDuplicateKey(fromField.dataType, toField.dataType)
+        }
+      case _ => false
+    })
+
+  /**
+   * Returns whether a cast of `from` to `to` can apply `spark.sql.mapKeyDedupPolicy` to a map it
+   * returns, in any eval mode: it holds a map cast that can fail on a duplicate map key, see
+   * `containsMapCastThatMayFailOnDuplicateKey`, or it casts a VARIANT, itself or in an array
+   * element, map value or struct field at any depth, to a type holding a map whose keys
+   * `VariantGet.deduplicatesMapKeys`. Like `mayFailOnDuplicateMapKey`, this decides from the types
+   * alone and does not read `spark.sql.legacy.castMapAllowDuplicateKeys`.
+   */
+  private[sql] def mayApplyMapKeyDedupPolicy(from: DataType, to: DataType): Boolean =
+    containsMapCastThatMayFailOnDuplicateKey(from, to) || castsVariantToDedupMap(from, to)
+
+  private def castsVariantToDedupMap(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (VariantType, _) => to.existsRecursively {
+      case m: MapType => variant.VariantGet.deduplicatesMapKeys(m, allowDuplicateMapKeys = false)
+      case _ => false
+    }
+    case (ArrayType(fromType, _), ArrayType(toType, _)) => castsVariantToDedupMap(fromType, toType)
+    // A map key cannot hold a VARIANT.
+    case (MapType(_, fromValue, _), MapType(_, toValue, _)) =>
+      castsVariantToDedupMap(fromValue, toValue)
+    case (StructType(fromFields), StructType(toFields)) if fromFields.length == toFields.length =>
+      fromFields.zip(toFields).exists { case (fromField, toField) =>
+        castsVariantToDedupMap(fromField.dataType, toField.dataType)
+      }
+    case _ => false
+  }
 
   // A cast from VARIANT returns NULL for a struct field whose key is missing, and for an array
   // element or map value whose JSON value is null, unless that element or value is itself a
@@ -1086,7 +1265,11 @@ case class Cast(
   } else {
     (child.dataType, dataType) match {
       case (_: StringType, BinaryType) => child.nullable
-      case _ => child.nullable || !Cast.canUpCast(child.dataType, dataType)
+      // An up-cast that can still overflow, and the TRY cast returns NULL for it.
+      case (from, to) if Cast.tryUpCastCanOverflow(from, to) => true
+      case _ => child.nullable || !Cast.canUpCast(child.dataType, dataType) ||
+        Cast.mayFailOnDuplicateMapKey(child.dataType, dataType) ||
+        Cast.tryCastMapFailureReachesResult(child.dataType, dataType)
     }
   }
 
@@ -1113,7 +1296,8 @@ case class Cast(
   private lazy val castArgs = variant.VariantCastArgs(
     evalMode != EvalMode.TRY,
     timeZoneId,
-    zoneId)
+    zoneId,
+    allowDuplicateMapKeys)
 
   def needsTimeZone: Boolean = Cast.needsTimeZone(child.dataType, dataType)
 
@@ -1795,8 +1979,9 @@ case class Cast(
       identity
   }
 
-  private[this] def castArray(fromType: DataType, toType: DataType): Any => Any = {
-    val elementCast = cast(fromType, toType)
+  private[this] def castArray(
+      fromType: DataType, toType: DataType, toContainsNull: Boolean): Any => Any = {
+    val elementCast = cast(fromType, toType, toContainsNull)
     // TODO: Could be faster?
     buildCast[ArrayData](_, array => {
       val values = new Array[Any](array.numElements())
@@ -1811,19 +1996,37 @@ case class Cast(
     })
   }
 
+  // Read once per instance: the interpreted TRY cast builds its cast function again for every
+  // input, see `cast`.
+  private lazy val allowDuplicateMapKeys =
+    SQLConf.get.getConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS)
+
+  // Whether a map cast rebuilds its result to apply `spark.sql.mapKeyDedupPolicy`, as the key
+  // cast can turn distinct keys into equal ones. The key types are checked first, so a map cast
+  // that needs no deduplication does not read the config.
+  private[this] def castMapAppliesDedupPolicy(from: MapType, to: MapType): Boolean =
+    Cast.mapKeyCastNeedsDeduplication(from.keyType, to.keyType) && !allowDuplicateMapKeys
+
   private[this] def castMap(from: MapType, to: MapType): Any => Any = {
-    val keyCast = castArray(from.keyType, to.keyType)
-    val valueCast = castArray(from.valueType, to.valueType)
+    // A map key cannot be NULL.
+    val keyCast = castArray(from.keyType, to.keyType, toContainsNull = false)
+    val valueCast = castArray(from.valueType, to.valueType, to.valueContainsNull)
+    val deduplicateKeys = castMapAppliesDedupPolicy(from, to)
     buildCast[MapData](_, map => {
       val keys = keyCast(map.keyArray()).asInstanceOf[ArrayData]
       val values = valueCast(map.valueArray()).asInstanceOf[ArrayData]
-      new ArrayBasedMapData(keys, values)
+      if (deduplicateKeys) {
+        // A fresh builder per map, as holding one would put mutable state in Cast.
+        new ArrayBasedMapBuilder(to.keyType, to.valueType).from(keys, values)
+      } else {
+        new ArrayBasedMapData(keys, values)
+      }
     })
   }
 
   private[this] def castStruct(from: StructType, to: StructType): Any => Any = {
     val castFuncs: Array[(Any) => Any] = from.fields.zip(to.fields).map {
-      case (fromField, toField) => cast(fromField.dataType, toField.dataType)
+      case (fromField, toField) => cast(fromField.dataType, toField.dataType, toField.nullable)
     }
     // TODO: Could be faster?
     buildCast[InternalRow](_, row => {
@@ -1879,7 +2082,8 @@ case class Cast(
         case _: GeographyType => castToGeography(from)
         case _: GeometryType => castToGeometry(from)
         case array: ArrayType =>
-          castArray(from.asInstanceOf[ArrayType].elementType, array.elementType)
+          castArray(from.asInstanceOf[ArrayType].elementType, array.elementType,
+            array.containsNull)
         case map: MapType => castMap(from.asInstanceOf[MapType], map)
         case struct: StructType => castStruct(from.asInstanceOf[StructType], struct)
         case udt: UserDefinedType[_] if udt.acceptsType(from) =>
@@ -1905,8 +2109,12 @@ case class Cast(
       throw QueryExecutionErrors.cannotCastError(from, FileType())
   }
 
-  private def cast(from: DataType, to: DataType): Any => Any = {
-    if (!isTryCast || canUseLegacyCastForTryCast) {
+  // Under TRY, a conversion that fails gives NULL in the value it fills: the result, an array
+  // element, a map value or a struct field. An element, value or field that the target type
+  // declares NOT NULL, or a map key, cannot hold NULL (`toNullable` is false), so its failure
+  // reaches the conversion of the nearest enclosing value that can, or the result.
+  private def cast(from: DataType, to: DataType, toNullable: Boolean): Any => Any = {
+    if (!isTryCast || canUseLegacyCastForTryCast || !toNullable) {
       castInternal(from, to)
     } else {
       (input: Any) =>
@@ -1933,7 +2141,7 @@ case class Cast(
     }
   }
 
-  protected[this] lazy val cast: Any => Any = cast(child.dataType, dataType)
+  protected[this] lazy val cast: Any => Any = cast(child.dataType, dataType, toNullable = true)
 
   protected override def nullSafeEval(input: Any): Any = cast(input)
 
@@ -1955,8 +2163,8 @@ case class Cast(
     val eval = child.genCode(ctx)
     val nullSafeCast = nullSafeCastFunction(child.dataType, dataType, ctx)
 
-    ev.copy(code = eval.code +
-      castCode(ctx, eval.value, eval.isNull, ev.value, ev.isNull, dataType, nullSafeCast))
+    ev.copy(code = eval.code + castCode(ctx, eval.value, eval.isNull, ev.value, ev.isNull,
+      dataType, nullSafeCast, resultNullable = true))
   }
 
   // The function arguments are: `input`, `result` and `resultIsNull`. We don't need `inputIsNull`
@@ -2011,7 +2219,8 @@ case class Cast(
     case _: GeometryType => castToGeometryCode(from)
 
     case array: ArrayType =>
-      castArrayCode(from.asInstanceOf[ArrayType].elementType, array.elementType, ctx)
+      castArrayCode(
+        from.asInstanceOf[ArrayType].elementType, array.elementType, array.containsNull, ctx)
     case map: MapType => castMapCode(from.asInstanceOf[MapType], map, ctx)
     case struct: StructType => castStructCode(from.asInstanceOf[StructType], struct, ctx)
     case udt: UserDefinedType[_] if udt.acceptsType(from) =>
@@ -2042,10 +2251,14 @@ case class Cast(
 
   // Since we need to cast input expressions recursively inside ComplexTypes, such as Map's
   // Key and Value, Struct's field, we need to name out all the variable names involved in a cast.
+  // Under TRY, only a result that can be NULL (`resultNullable`) catches the failure of its
+  // conversion, as in the interpreted `cast`.
   protected[this] def castCode(ctx: CodegenContext, input: ExprValue, inputIsNull: ExprValue,
-    result: ExprValue, resultIsNull: ExprValue, resultType: DataType, cast: CastFunction): Block = {
+    result: ExprValue, resultIsNull: ExprValue, resultType: DataType, cast: CastFunction,
+    resultNullable: Boolean): Block = {
     val javaType = JavaCode.javaType(resultType)
-    val castCodeWithTryCatchIfNeeded = if (!isTryCast || canUseLegacyCastForTryCast) {
+    val catchesFailure = isTryCast && !canUseLegacyCastForTryCast && resultNullable
+    val castCodeWithTryCatchIfNeeded = if (!catchesFailure) {
       s"${cast(input, result, resultIsNull)}"
     } else {
       s"""
@@ -3062,7 +3275,10 @@ case class Cast(
   }
 
   private[this] def castArrayCode(
-      fromType: DataType, toType: DataType, ctx: CodegenContext): CastFunction = {
+      fromType: DataType,
+      toType: DataType,
+      toContainsNull: Boolean,
+      ctx: CodegenContext): CastFunction = {
     val elementCast = nullSafeCastFunction(fromType, toType, ctx)
     val arrayClass = JavaCode.javaType(classOf[GenericArrayData])
     val fromElementNull = ctx.freshVariable("feNull", BooleanType)
@@ -3085,8 +3301,8 @@ case class Cast(
             boolean $fromElementNull = false;
             $javaType $fromElementPrim =
               ${CodeGenerator.getValue(c, fromType, j)};
-            ${castCode(ctx, fromElementPrim,
-              fromElementNull, toElementPrim, toElementNull, toType, elementCast)}
+            ${castCode(ctx, fromElementPrim, fromElementNull, toElementPrim, toElementNull,
+              toType, elementCast, resultNullable = toContainsNull)}
             if ($toElementNull) {
               $values[$j] = null;
             } else {
@@ -3099,8 +3315,9 @@ case class Cast(
   }
 
   private[this] def castMapCode(from: MapType, to: MapType, ctx: CodegenContext): CastFunction = {
-    val keysCast = castArrayCode(from.keyType, to.keyType, ctx)
-    val valuesCast = castArrayCode(from.valueType, to.valueType, ctx)
+    // A map key cannot be NULL.
+    val keysCast = castArrayCode(from.keyType, to.keyType, toContainsNull = false, ctx)
+    val valuesCast = castArrayCode(from.valueType, to.valueType, to.valueContainsNull, ctx)
 
     val mapClass = JavaCode.javaType(classOf[ArrayBasedMapData])
 
@@ -3112,16 +3329,29 @@ case class Cast(
     val convertedValues = ctx.freshVariable("convertedValues", ArrayType(to.valueType))
     val convertedValuesNull = ctx.freshVariable("convertedValuesNull", BooleanType)
 
+    val buildMap = if (castMapAppliesDedupPolicy(from, to)) {
+      val builderClass = classOf[ArrayBasedMapBuilder].getName
+      val toKeyType = ctx.addReferenceObj("toKeyType", to.keyType, classOf[DataType].getName)
+      val toValueType =
+        ctx.addReferenceObj("toValueType", to.valueType, classOf[DataType].getName)
+      // One builder per generated instance, as `from` leaves it fresh, also when it fails.
+      val builder = ctx.addMutableState(builderClass, "mapBuilder",
+        v => s"$v = new $builderClass($toKeyType, $toValueType);")
+      s"$builder.from($convertedKeys, $convertedValues)"
+    } else {
+      s"new $mapClass($convertedKeys, $convertedValues)"
+    }
+
     (c, evPrim, evNull) =>
       code"""
         final ArrayData $keys = $c.keyArray();
         final ArrayData $values = $c.valueArray();
-        ${castCode(ctx, keys, FalseLiteral,
-          convertedKeys, convertedKeysNull, ArrayType(to.keyType), keysCast)}
-        ${castCode(ctx, values, FalseLiteral,
-          convertedValues, convertedValuesNull, ArrayType(to.valueType), valuesCast)}
+        ${castCode(ctx, keys, FalseLiteral, convertedKeys, convertedKeysNull,
+          ArrayType(to.keyType), keysCast, resultNullable = false)}
+        ${castCode(ctx, values, FalseLiteral, convertedValues, convertedValuesNull,
+          ArrayType(to.valueType), valuesCast, resultNullable = false)}
 
-        $evPrim = new $mapClass($convertedKeys, $convertedValues);
+        $evPrim = $buildMap;
       """
   }
 
@@ -3149,8 +3379,8 @@ case class Cast(
         } else {
           $fromType $fromFieldPrim =
             ${CodeGenerator.getValue(tmpInput, from.fields(i).dataType, i.toString)};
-          ${castCode(ctx, fromFieldPrim,
-            fromFieldNull, toFieldPrim, toFieldNull, to.fields(i).dataType, cast)}
+          ${castCode(ctx, fromFieldPrim, fromFieldNull, toFieldPrim, toFieldNull,
+            to.fields(i).dataType, cast, resultNullable = to.fields(i).nullable)}
           if ($toFieldNull) {
             $tmpResult.setNullAt($i);
           } else {

@@ -524,9 +524,10 @@ class DateExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       DateAdd(Literal(Date.valueOf("2016-02-28")), positiveIntLit), 49627)
     checkEvaluation(
       DateAdd(Literal(Date.valueOf("2016-02-28")), negativeIntLit), -15910)
-    checkConsistencyBetweenInterpretedAndCodegen(DateAdd, DateType, ByteType)
-    checkConsistencyBetweenInterpretedAndCodegen(DateAdd, DateType, ShortType)
-    checkConsistencyBetweenInterpretedAndCodegenAllowingException(DateAdd, DateType, IntegerType)
+    checkConsistencyBetweenInterpretedAndCodegen(DateAdd(_, _), DateType, ByteType)
+    checkConsistencyBetweenInterpretedAndCodegen(DateAdd(_, _), DateType, ShortType)
+    checkConsistencyBetweenInterpretedAndCodegenAllowingException(
+      DateAdd(_, _), DateType, IntegerType)
   }
 
   test("SPARK-59859: date_add fails on overflow instead of wrapping around") {
@@ -596,9 +597,10 @@ class DateExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       DateSub(Literal(Date.valueOf("2016-02-28")), positiveIntLit), -15909)
     checkEvaluation(
       DateSub(Literal(Date.valueOf("2016-02-28")), negativeIntLit), 49628)
-    checkConsistencyBetweenInterpretedAndCodegen(DateSub, DateType, ByteType)
-    checkConsistencyBetweenInterpretedAndCodegen(DateSub, DateType, ShortType)
-    checkConsistencyBetweenInterpretedAndCodegenAllowingException(DateSub, DateType, IntegerType)
+    checkConsistencyBetweenInterpretedAndCodegen(DateSub(_, _), DateType, ByteType)
+    checkConsistencyBetweenInterpretedAndCodegen(DateSub(_, _), DateType, ShortType)
+    checkConsistencyBetweenInterpretedAndCodegenAllowingException(
+      DateSub(_, _), DateType, IntegerType)
   }
 
   test("SPARK-59859: date_sub fails on overflow instead of wrapping around") {
