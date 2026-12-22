@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodegenFallback, ExprCode}
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMON_EXPR_REF, TreePattern, WITH_EXPRESSION}
 import org.apache.spark.sql.types.DataType
 
@@ -271,6 +272,9 @@ case class With(child: Expression, defs: Seq[CommonExpressionDef])
 }
 
 object With {
+  // Keep a scoped expression at its evaluation site instead of hoisting it into a projection.
+  val READ_IN_PLACE = TreeNodeTag[Unit]("with_read_in_place")
+
   /**
    * Helper function to create a [[With]] statement with an arbitrary number of common expressions.
    * Note that the number of arguments in `commonExprs` should be the same as the number of

@@ -2,6 +2,10 @@
 -- queries refer to do not exist, so that the results do not depend on the machine: the reads
 -- that succeed, the content of the files and the code generation modes are covered by
 -- FileTypeContentSuite.
+--SET spark.sql.fileType.enabled = true
+--SET spark.sql.ansi.enabled = true
+--SET spark.sql.stableDerivedColumnAlias.enabled = false
+
 --SET spark.sql.codegen.wholeStage = true
 --SET spark.sql.adaptive.enabled = false
 
@@ -63,7 +67,7 @@ EXPLAIN EXTENDED SELECT CAST(f AS STRING) FROM files WHERE id = 1;
 -- Planning does not read the files that the projections of the view refer to.
 EXPLAIN EXTENDED SELECT id, CAST(f AS BINARY) FROM files;
 
--- Only a cast that is written reads: implicit casts, and the casts of a FILE in another type, fail.
+-- Only a cast that is written reads; implicit casts and unsupported target types fail.
 SELECT concat(f, 'x') FROM files;
 SELECT f = 'x' FROM files;
 SELECT f IN ('x', 'y') FROM files;
@@ -72,8 +76,16 @@ SELECT upper(f) FROM files;
 SELECT CAST(f AS INT) FROM files;
 SELECT int(f) FROM files;
 SELECT date(f) FROM files;
-SELECT CAST(array(f) AS ARRAY<STRING>) FROM files;
-SELECT CAST(array(f) AS STRING) FROM files;
-SELECT CAST(named_struct('x', f) AS STRUCT<x: BINARY>) FROM files;
+SELECT CAST(array(f) AS ARRAY<INT>) FROM files;
+
+-- Nested reads preserve the container on TRY_CAST and render the contents for STRING.
+SELECT TRY_CAST(array(f, CAST(NULL AS FILE)) AS ARRAY<STRING>) FROM files WHERE id = 1;
+SELECT TRY_CAST(array(f) AS STRING) FROM files WHERE id = 1;
+SELECT TRY_CAST(named_struct('x', f, 'i', 5) AS STRUCT<x: BINARY, i: INT>)
+FROM files WHERE id = 1;
+SELECT TRY_CAST(map('k', f) AS MAP<STRING, STRING>) FROM files WHERE id = 1;
+SELECT CAST(array(f) AS ARRAY<STRING>) FROM files WHERE id = 1;
+SELECT CAST(array(f) AS STRING) FROM files WHERE id = 5;
+SELECT CAST(named_struct('x', f) AS STRUCT<x: BINARY>) FROM files WHERE id = 5;
 
 DROP VIEW files;

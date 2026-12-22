@@ -17,10 +17,12 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.FunctionIdentifier
-import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Cast, EvalMode, Expression, Literal}
+import org.apache.spark.sql.catalyst.{FunctionIdentifier, InternalRow}
+import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayTransform, AttributeReference, Cast, EvalMode, Expression, FileTypeCastUtils, GenericInternalRow, LeafExpression, Literal, TransformValues, With}
+import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
-import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.optimizer.RewriteWithExpression
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, OneRowRelation, Project}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
@@ -110,17 +112,78 @@ class FileCastCoercionSuite extends AnalysisTest {
     }
   }
 
-  test("a FILE that is nested in another type keeps failing to cast") {
-    val array = AttributeReference("a", ArrayType(FileType.external))()
-    val struct = AttributeReference("s", new StructType().add("x", FileType.external))()
-    val map = AttributeReference("m", MapType(StringType, FileType.external))()
-    Seq(array, struct, map).foreach { attr =>
-      val e = intercept[AnalysisException] {
-        val analyzer = getAnalyzer
-        analyzer.checkAnalysis(analyzer.execute(project(userCast(attr, StringType), attr)))
+  test("nested FILE casts rewrite arrays, structs and map values") {
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+      val array = AttributeReference("a", ArrayType(FileType.external))()
+      val struct = AttributeReference("s", new StructType().add("x", FileType.external))()
+      val map = AttributeReference("m", MapType(StringType, FileType.external))()
+      Seq(array -> classOf[ArrayTransform], struct -> classOf[With],
+        map -> classOf[TransformValues]).foreach { case (attr, expected) =>
+        Seq(EvalMode.ANSI, EvalMode.LEGACY, EvalMode.TRY).foreach { mode =>
+          val cast = FileCastCoercion(userCast(attr, StringType, mode)).asInstanceOf[Cast]
+          assert(expected.isInstance(cast.child))
+          val loads = cast.collect { case l: LoadFileContent => l }
+          assert(loads.size === 1)
+          assert(loads.head.failOnError === (mode != EvalMode.TRY))
+          val analyzed = getAnalyzer.execute(
+            Project(Seq(UnresolvedAlias(userCast(attr, StringType, mode))), LocalRelation(attr)))
+          assert(analyzed.output.map(_.name) === Seq(attr.name))
+        }
       }
-      assert(e.getCondition === "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
+      val nonNullArray = AttributeReference("nn", ArrayType(FileType.external, false))()
+      val arrayCast = FileCastCoercion(userCast(nonNullArray, ArrayType(BinaryType)))
+        .asInstanceOf[Cast]
+      assert(arrayCast.child.dataType === ArrayType(BinaryType, containsNull = true))
+      val nonNullMap = AttributeReference("nm", MapType(StringType, FileType.external, false))()
+      val mapCast = FileCastCoercion(userCast(nonNullMap, MapType(StringType, BinaryType)))
+        .asInstanceOf[Cast]
+      assert(mapCast.child.dataType === MapType(StringType, BinaryType, valueContainsNull = true))
+      val unsupported = userCast(array, ArrayType(IntegerType))
+      assert(FileCastCoercion(unsupported) eq unsupported)
+      val implicitCast = Cast(array, ArrayType(StringType))
+      assert(FileCastCoercion(implicitCast) eq implicitCast)
+      Seq(unsupported, implicitCast).foreach { cast =>
+        val analyzer = getAnalyzer
+        val error = intercept[AnalysisException] {
+          analyzer.checkAnalysis(analyzer.execute(project(cast, array)))
+        }
+        assert(error.getCondition === "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
+      }
+      Seq(Cast.RECOLORED_USER_CAST, Cast.FUNCTION_CAST).foreach { tag =>
+        val cast = Cast(array, StringType)
+        cast.setTagValue(tag, ())
+        assert(FileCastCoercion(cast).asInstanceOf[Cast].child.isInstanceOf[ArrayTransform])
+      }
+      val mismatched = userCast(struct, new StructType().add("x", StringType).add("y", LongType))
+      assert(FileCastCoercion(mismatched) eq mismatched)
     }
+  }
+
+  test("a nondeterministic struct child is evaluated once") {
+    case class CountingStruct() extends LeafExpression with CodegenFallback {
+      var count = 0
+      override lazy val deterministic: Boolean = false
+      override def nullable: Boolean = false
+      override def dataType: DataType = new StructType()
+        .add("f", FileType.external).add("i", IntegerType)
+      override def eval(input: InternalRow): Any = {
+        count += 1
+        new GenericInternalRow(Array[Any](null, count))
+      }
+    }
+    val source = CountingStruct()
+    val target = new StructType().add("f", StringType).add("i", IntegerType)
+    val rewritten = FileTypeCastUtils.rewriteFiles(source, target, failOnError = true).get
+    val result = rewritten.eval(InternalRow.empty).asInstanceOf[InternalRow]
+    assert(result.isNullAt(0))
+    assert(result.getInt(1) === 1)
+    assert(source.count === 1)
+    val plan = Project(Seq(Alias(rewritten, "s")()), OneRowRelation())
+    val optimized = RewriteWithExpression(plan).asInstanceOf[Project]
+    val second = optimized.projectList.head.eval(InternalRow.empty).asInstanceOf[InternalRow]
+    assert(second.getInt(1) === 2)
+    assert(source.count === 2)
+    assert(FileTypeCastUtils.rewriteFiles(source, source.dataType, failOnError = true).isEmpty)
   }
 
   test("casts of other types are unchanged") {

@@ -19,12 +19,13 @@ package org.apache.spark.sql.catalyst.expressions
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.types.{DataType, FileType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, FileType, MapType, StringType, StructType}
 
 /**
- * Helpers for casts to the FILE type, shared by the interpreted and the generated paths of
- * [[Cast]] and by the cast of a variant to a FILE.
+ * Helpers for casts to and from the FILE type. Casts to FILE use the same validation in the
+ * interpreted and generated paths and for variants.
  */
 object FileTypeCastUtils {
 
@@ -65,4 +66,60 @@ object FileTypeCastUtils {
    */
   def isValidFileTypeRow(row: InternalRow): Boolean =
     row == null || !row.isNullAt(FileType.URI_INDEX)
+
+  /** Replaces FILE leaves cast to STRING or BINARY with reads of their contents. */
+  def rewriteFiles(
+      expr: Expression,
+      targetType: DataType,
+      failOnError: Boolean): Option[Expression] = {
+    (expr.dataType, targetType) match {
+      case (_: FileType, _: StringType) | (_: FileType, BinaryType) =>
+        Some(LoadFileContent(expr, failOnError))
+
+      case (StructType(srcFields), StructType(tgtFields))
+          if srcFields.length == tgtFields.length =>
+        // The source may be nondeterministic, so evaluate it once for the null check and fields.
+        val definition = CommonExpressionDef(expr)
+        val source = new CommonExpressionRef(definition)
+        val fields = srcFields.zip(tgtFields).zipWithIndex.map {
+          case ((srcField, tgtField), idx) =>
+            val field = GetStructField(source, idx, Some(srcField.name))
+            val rewritten = rewriteFiles(field, tgtField.dataType, failOnError)
+            (srcField.name, field, rewritten)
+        }
+        if (fields.forall(_._3.isEmpty)) {
+          None
+        } else {
+          val pairs = fields.flatMap { case (name, field, rewritten) =>
+            Seq(Literal(name), rewritten.getOrElse(field))
+          }
+          val rebuilt = CreateNamedStruct(pairs.toSeq)
+          val result = With(If(IsNull(source), Literal.create(null, rebuilt.dataType), rebuilt),
+            Seq(definition))
+          // A struct may be inside a lambda or conditional branch.
+          result.setTagValue(With.READ_IN_PLACE, ())
+          Some(result)
+        }
+
+      case (ArrayType(srcElem, containsNull), ArrayType(tgtElem, _)) =>
+        val param = NamedLambdaVariable("x", srcElem, containsNull)
+        rewriteFiles(param, tgtElem, failOnError).map { body =>
+          ArrayTransform(expr, LambdaFunction(body, Seq(param)))
+        }
+
+      case (MapType(srcKey, srcVal, valNullable), MapType(_, tgtVal, _)) =>
+        // FILE cannot occur in map keys.
+        val key = NamedLambdaVariable("k", srcKey, nullable = false)
+        val value = NamedLambdaVariable("v", srcVal, valNullable)
+        rewriteFiles(value, tgtVal, failOnError).map { body =>
+          TransformValues(expr, LambdaFunction(body, Seq(key, value)))
+        }
+
+      case (source, _: StringType) if source.existsRecursively(_.isInstanceOf[FileType]) =>
+        val replacement = source.transformRecursively { case _: FileType => StringType }
+        rewriteFiles(expr, replacement, failOnError)
+
+      case _ => None
+    }
+  }
 }

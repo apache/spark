@@ -910,6 +910,14 @@ class SQLQueryTestSuite extends SharedSparkSession
     }
   }
 
+  test("normalizes common expression ids") {
+    val input = "commonexpressionref(CommonExpressionId(123,false)) " +
+      "commonexpressiondef(x, CommonExpressionId(456,true))"
+    val expected = "commonexpressionref(CommonExpressionId(x,false)) " +
+      "commonexpressiondef(x, CommonExpressionId(x,true))"
+    assert(normalizeCommonExpressionIds(input) === expected)
+  }
+
   test("Test logic for determining whether a query is semantically sorted") {
     withTempView("t1", "t2") {
       spark.sql("CREATE TEMP VIEW t1 AS SELECT * FROM VALUES (1, 1) AS t1(a, b)")

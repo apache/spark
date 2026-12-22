@@ -21,7 +21,7 @@ import java.io._
 import java.nio.charset.StandardCharsets.UTF_8
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.catalyst.analysis.{FunctionRegistry, TempResolvedColumn}
+import org.apache.spark.sql.catalyst.analysis.{FileCastCoercion, FunctionRegistry, TempResolvedColumn}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.expressions.objects.InvokeLike
@@ -98,6 +98,16 @@ package object util extends Logging {
         PrettyAttribute(sql, u.dataType)
       } else {
         PrettyAttribute(sql)
+      }
+    // Render the original cast, including complex targets that Cast.sql normally omits.
+    case c: Cast if c.getTagValue(FileCastCoercion.ORIGINAL_CHILD).isDefined =>
+      val child = usePrettyExpression(
+        c.getTagValue(FileCastCoercion.ORIGINAL_CHILD).get, shouldTrimTempResolvedColumn)
+      if (c.containsTag(Cast.FUNCTION_CAST)) {
+        PrettyAttribute(child.sql, c.dataType)
+      } else {
+        val name = if (c.isTryCast) "TRY_CAST" else "CAST"
+        PrettyAttribute(s"$name(${child.sql} AS ${c.dataType.sql})", c.dataType)
       }
     // A read of a file is an implementation detail of a cast of a FILE, so that a name shows the
     // cast as written, such as `upper(CAST(f AS STRING))`. Plans still show the read.

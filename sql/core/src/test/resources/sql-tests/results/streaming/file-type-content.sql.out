@@ -32,6 +32,22 @@ struct<>
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_golden_file_type_content_nested_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TABLE IF EXISTS streaming_sql_golden_file_type_content_nested_failed_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 CREATE TABLE streaming_sql_golden_file_type_content_source (id INT, f FILE EXTERNAL) USING parquet
 -- !query schema
 struct<>
@@ -152,6 +168,95 @@ org.apache.spark.SparkRuntimeException
     "path" : "file:///no/such/dir/a.bin"
   }
 }
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_file_type_content_nested_sink
+(id INT, a ARRAY<STRING>, s STRING) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_file_type_content_nested_flow AS
+INSERT INTO streaming_sql_golden_file_type_content_nested_sink BY NAME
+SELECT id, TRY_CAST(array(f) AS ARRAY<STRING>) AS a,
+  TRY_CAST(named_struct('f', f) AS STRING) AS s
+FROM STREAM(streaming_sql_golden_file_type_content_source)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_file_type_content_nested_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT * FROM streaming_sql_golden_file_type_content_nested_sink ORDER BY id
+-- !query schema
+struct<id:int,a:array<string>,s:string>
+-- !query output
+1	[null]	{null}
+2	[null]	{null}
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_file_type_content_nested_failed_sink
+(id INT, a ARRAY<BINARY>) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_file_type_content_nested_failed_flow AS
+INSERT INTO streaming_sql_golden_file_type_content_nested_failed_sink BY NAME
+SELECT id, CAST(array(f) AS ARRAY<BINARY>) AS a
+FROM STREAM(streaming_sql_golden_file_type_content_source)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_file_type_content_nested_failed_flow
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "LOAD_FILE_ERROR.FILE_NOT_EXISTS",
+  "sqlState" : "22KD1",
+  "messageParameters" : {
+    "path" : "file:///no/such/dir/a.bin"
+  }
+}
+
+
+-- !query
+DROP TABLE streaming_sql_golden_file_type_content_nested_failed_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TABLE streaming_sql_golden_file_type_content_nested_sink
+-- !query schema
+struct<>
+-- !query output
+
 
 
 -- !query

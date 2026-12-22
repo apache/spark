@@ -573,7 +573,7 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT CAST(array(f) AS ARRAY<STRING>) FROM files
+SELECT CAST(array(f) AS ARRAY<INT>) FROM files
 -- !query schema
 struct<>
 -- !query output
@@ -584,64 +584,80 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
   "messageParameters" : {
     "sqlExpr" : "\"array(f)\"",
     "srcType" : "\"ARRAY<FILE>\"",
-    "targetType" : "\"ARRAY<STRING>\""
+    "targetType" : "\"ARRAY<INT>\""
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
     "startIndex" : 8,
-    "stopIndex" : 38,
-    "fragment" : "CAST(array(f) AS ARRAY<STRING>)"
+    "stopIndex" : 35,
+    "fragment" : "CAST(array(f) AS ARRAY<INT>)"
   } ]
 }
 
 
 -- !query
-SELECT CAST(array(f) AS STRING) FROM files
+SELECT TRY_CAST(array(f, CAST(NULL AS FILE)) AS ARRAY<STRING>) FROM files WHERE id = 1
+-- !query schema
+struct<TRY_CAST(array(f, CAST(NULL AS FILE)) AS ARRAY<STRING>):array<string>>
+-- !query output
+[null,null]
+
+
+-- !query
+SELECT TRY_CAST(array(f) AS STRING) FROM files WHERE id = 1
+-- !query schema
+struct<TRY_CAST(array(f) AS STRING):string>
+-- !query output
+[null]
+
+
+-- !query
+SELECT TRY_CAST(named_struct('x', f, 'i', 5) AS STRUCT<x: BINARY, i: INT>)
+FROM files WHERE id = 1
+-- !query schema
+struct<TRY_CAST(named_struct(x, f, i, 5) AS STRUCT<x: BINARY, i: INT>):struct<x:binary,i:int>>
+-- !query output
+{"x":null,"i":5}
+
+
+-- !query
+SELECT TRY_CAST(map('k', f) AS MAP<STRING, STRING>) FROM files WHERE id = 1
+-- !query schema
+struct<TRY_CAST(map(k, f) AS MAP<STRING, STRING>):map<string,string>>
+-- !query output
+{"k":null}
+
+
+-- !query
+SELECT CAST(array(f) AS ARRAY<STRING>) FROM files WHERE id = 1
 -- !query schema
 struct<>
 -- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
+org.apache.spark.SparkRuntimeException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-  "sqlState" : "42K09",
+  "errorClass" : "LOAD_FILE_ERROR.FILE_NOT_EXISTS",
+  "sqlState" : "22KD1",
   "messageParameters" : {
-    "sqlExpr" : "\"CAST(array(f) AS STRING)\"",
-    "srcType" : "\"ARRAY<FILE>\"",
-    "targetType" : "\"STRING\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 31,
-    "fragment" : "CAST(array(f) AS STRING)"
-  } ]
+    "path" : "file:///no/such/dir/a.bin"
+  }
 }
 
 
 -- !query
-SELECT CAST(named_struct('x', f) AS STRUCT<x: BINARY>) FROM files
+SELECT CAST(array(f) AS STRING) FROM files WHERE id = 5
 -- !query schema
-struct<>
+struct<CAST(array(f) AS STRING):string>
 -- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-  "sqlState" : "42K09",
-  "messageParameters" : {
-    "sqlExpr" : "\"named_struct(x, f)\"",
-    "srcType" : "\"STRUCT<x: FILE>\"",
-    "targetType" : "\"STRUCT<x: BINARY>\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 54,
-    "fragment" : "CAST(named_struct('x', f) AS STRUCT<x: BINARY>)"
-  } ]
-}
+[null]
+
+
+-- !query
+SELECT CAST(named_struct('x', f) AS STRUCT<x: BINARY>) FROM files WHERE id = 5
+-- !query schema
+struct<CAST(named_struct(x, f) AS STRUCT<x: BINARY>):struct<x:binary>>
+-- !query output
+{"x":null}
 
 
 -- !query

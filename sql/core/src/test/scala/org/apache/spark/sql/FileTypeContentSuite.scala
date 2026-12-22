@@ -216,9 +216,13 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
           Row(2, Array.empty[Byte], Array.empty[Byte]),
           Row(3, Array[Byte](7), Array[Byte](7))))
       // The inline bytes are not bounded by the maximum size of a file.
-      withSQLConf(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key -> "1") {
+      withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true", SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key -> "1") {
         checkAnswer(sql("SELECT CAST(f AS BINARY) FROM files WHERE id = 1"),
           Row(Array[Byte](1, 2, 3)))
+        checkAnswer(sql("SELECT CAST(array(f) AS ARRAY<BINARY>), " +
+          "TRY_CAST(named_struct('x', f) AS STRUCT<x: BINARY>) FROM files WHERE id = 1"),
+          Row(Seq(Array[Byte](1, 2, 3)), Row(Array[Byte](1, 2, 3))))
       }
     }
   }
@@ -1074,21 +1078,94 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
     }
   }
 
-  test("a FILE in another type keeps failing to cast to STRING") {
+  test("casts of nested FILE values read each file") {
+    def checkRows(df: DataFrame, expected: Row): Unit = {
+      // checkAnswer creates a Dataset operator unsupported by the single-pass analyzer.
+      val actual = df.collect().toSeq
+      RowComparisonUtils.sameRows(Seq(expected), actual).foreach(fail(_))
+    }
     withTempDir { dir =>
-      withLiteralFilesView((1, writeFile(dir, "a.txt", digits), None, None)) {
-        Seq("false", "true").foreach { singlePass =>
-          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
-            Seq(
-              "SELECT CAST(array(f) AS STRING) FROM files",
-              "SELECT CAST(array(f) AS ARRAY<STRING>) FROM files",
-              "SELECT CAST(named_struct('x', f) AS STRING) FROM files",
-              "SELECT CAST(named_struct('x', f) AS STRUCT<x: STRING>) FROM files",
-              "SELECT CAST(map('k', f) AS MAP<STRING, STRING>) FROM files",
-              "SELECT CAST(map('k', f) AS MAP<STRING, BINARY>) FROM files").foreach { query =>
-              withClue(s"single-pass $singlePass: $query: ") {
-                val e = intercept[AnalysisException](sql(query))
-                assert(e.getCondition.startsWith("DATATYPE_MISMATCH"))
+      val uri = writeFile(dir, "a.txt", utf8("ab"))
+      val missing = new File(dir, "missing.txt").toURI.toString
+      val oversized = writeFile(dir, "large.txt", utf8("abc"))
+      def fileLiteral(path: String): String = s"CAST(named_struct('uri', '$path', " +
+        "'offset', CAST(NULL AS BIGINT), 'size', CAST(NULL AS BIGINT), " +
+        "'content_type', CAST(NULL AS STRING), 'checksum', CAST(NULL AS STRING)) AS FILE)"
+      val absent = fileLiteral(missing)
+      val tooLarge = fileLiteral(oversized)
+      withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+        withLiteralFilesView((1, uri, None, None)) {
+          Seq("false", "true").foreach { ansi =>
+            Seq("false", "true").foreach { singlePass =>
+              Seq("false", "true").foreach { codegen =>
+                withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi,
+                    SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+                    SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen,
+                    SQLConf.CODEGEN_FACTORY_MODE.key ->
+                      (if (codegen == "true") "CODEGEN_ONLY" else "NO_CODEGEN"),
+                    SQLConf.LEGACY_COMPLEX_TYPES_TO_STRING.key -> "false",
+                    SQLConf.STABLE_DERIVED_COLUMN_ALIAS_ENABLED.key -> "false",
+                    SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key -> "2") {
+                  withClue(s"ansi=$ansi, single-pass=$singlePass, codegen=$codegen: ") {
+                    Seq("CAST", "TRY_CAST").foreach { cast =>
+                      val df = sql(s"SELECT $cast(array(f, f) AS ARRAY<STRING>), " +
+                        s"$cast(array(f) AS ARRAY<BINARY>), " +
+                        s"$cast(map('k', f) AS MAP<STRING, BINARY>), " +
+                        s"$cast(named_struct('f', f, 'i', 5) AS " +
+                        "STRUCT<f: STRING, i: INT>), " +
+                        s"$cast(array(f, f) AS STRING), $cast(map('k', f) AS STRING), " +
+                        s"$cast(named_struct('f', f, 'i', 5) AS STRING) FROM files")
+                      checkRows(df, Row(Seq("ab", "ab"), Seq(utf8("ab")),
+                        Map("k" -> utf8("ab")), Row("ab", 5), "[ab, ab]", "{k -> ab}",
+                        "{ab, 5}"))
+                    }
+                    val query = s"SELECT TRY_CAST(array(f, $absent, CAST(NULL AS FILE)) AS " +
+                      "ARRAY<STRING>), TRY_CAST(map('a', f, 'b', " + absent + ") AS " +
+                      "MAP<STRING, STRING>), TRY_CAST(named_struct('a', f, 'b', " + absent +
+                      ") AS STRUCT<a: STRING, b: BINARY>) FROM files"
+                    checkRows(sql(query), Row(Seq("ab", null, null),
+                      Map("a" -> "ab", "b" -> null), Row("ab", null)))
+                    checkRows(sql(s"SELECT TRY_CAST(array(f, $tooLarge) AS " +
+                      "ARRAY<STRING>) FROM files"), Row(Seq("ab", null)))
+                    assert(loadError {
+                      sql(s"SELECT CAST(array(f, $tooLarge) AS ARRAY<STRING>) FROM files")
+                        .collect()
+                    }.getCondition === "LOAD_FILE_ERROR.CONTENT_TOO_LARGE")
+                    checkRows(sql("SELECT CAST(array(named_struct('f', array(f))) AS " +
+                      "ARRAY<STRUCT<f: ARRAY<STRING>>>), " +
+                      "CAST(map('k', named_struct('f', f)) AS " +
+                      "MAP<STRING, STRUCT<f: STRING>>) FROM files"),
+                      Row(Seq(Row(Seq("ab"))), Map("k" -> Row("ab"))))
+                    val fromDataset = spark.table("files").selectExpr("array(f) AS a")
+                    checkRows(fromDataset.select(col("a").cast("array<string>")),
+                      Row(Seq("ab")))
+                    val planned = sql(s"SELECT CAST(array($absent) AS ARRAY<STRING>)")
+                    val loads = planned.queryExecution.analyzed.expressions.flatMap(
+                      _.collect { case l: LoadFileContent => l })
+                    assert(loads.nonEmpty && loads.forall(_.hadoopConf.isDefined))
+                    assert(planned.queryExecution.optimizedPlan.expressions.exists(
+                      _.exists(_.isInstanceOf[LoadFileContent])))
+                    checkLoadError("LOAD_FILE_ERROR.FILE_NOT_EXISTS", Map("path" -> missing)) {
+                      sql(s"SELECT CAST(array(f, $absent) AS ARRAY<STRING>) FROM files").collect()
+                    }
+                    checkRows(sql("SELECT CAST(CAST(NULL AS ARRAY<FILE>) AS ARRAY<STRING>), " +
+                      "CAST(CAST(NULL AS STRUCT<f: FILE>) AS STRUCT<f: STRING>), " +
+                      "CAST(CAST(NULL AS MAP<STRING, FILE>) AS MAP<STRING, BINARY>)"),
+                      Row(null, null, null))
+                    val named = sql("SELECT CAST(a AS ARRAY<STRING>), " +
+                      "upper(CAST(a AS STRING)) FROM (SELECT array(f) AS a FROM files)")
+                    assert(named.columns.toSeq === Seq("a", "upper(CAST(a AS STRING))"))
+                    checkRows(named, Row(Seq("ab"), "[AB]"))
+                    val expressionName = sql("SELECT CAST(array(f) AS ARRAY<STRING>) FROM files")
+                    assert(expressionName.columns.toSeq ===
+                      Seq("CAST(array(f) AS ARRAY<STRING>)"))
+                    checkRows(expressionName, Row(Seq("ab")))
+                    checkRows(sql("SELECT string(array(f)) FROM files"), Row("[ab]"))
+                    intercept[AnalysisException] {
+                      sql("SELECT CAST(array(f) AS ARRAY<INT>) FROM files")
+                    }
+                  }
+                }
               }
             }
           }
