@@ -243,7 +243,7 @@ object LoadFileContent {
   // Used when no analyzer bound the Hadoop configuration of the session, as for an expression that
   // was built directly rather than by the analysis of a query. The reads of an analyzed plan on
   // the driver, such as the projection of a top-N collect, use the bound configuration.
-  private def fallbackHadoopConf(): Configuration = {
+  private[fileref] def fallbackHadoopConf(): Configuration = {
     val sparkConf = Option(SparkEnv.get).map(_.conf).getOrElse(new SparkConf(false))
     val conf = SparkHadoopUtil.get.newConfiguration(sparkConf)
     val hadoopPrefix = "spark.hadoop."

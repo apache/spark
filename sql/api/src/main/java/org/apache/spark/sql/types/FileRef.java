@@ -17,14 +17,21 @@
 
 package org.apache.spark.sql.types;
 
+import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.InputStream;
 import java.io.Serializable;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.Objects;
+import java.util.ServiceLoader;
 import java.util.StringJoiner;
 
 import javax.annotation.Nullable;
 
 import org.apache.spark.annotation.Unstable;
+import org.apache.spark.sql.errors.DataTypeErrors;
+import org.apache.spark.sql.internal.FileRefStorageProvider;
 
 /**
  * The external value of the {@link FileType FILE} data type: a reference to a file, with metadata
@@ -37,6 +44,15 @@ import org.apache.spark.annotation.Unstable;
  * inline in the value. A FileRef carries those inline bytes, so that a value converts to a FileRef
  * and back without loss, but its API has no constructor or getter for them. The canonical JSON
  * form of a value, as shown by {@code Dataset.show()}, includes them.
+ *
+ * <p>{@link #open()} and {@link #asLocalFile()} read the bytes of a value, and
+ * {@link #fromBytes(byte[], String)} and {@link #fromLocalFile(File, String)} write a file and
+ * return a reference to it, so that a UDF reads and produces files without a storage client of
+ * its own. They go through the Hadoop FileSystem configured for the path, with the Hadoop
+ * configuration of the session: in a UDF the one of the query that calls it, and elsewhere on the
+ * driver the one of the active session. They work in the JVMs that run Spark SQL, its drivers and
+ * executors, and fail with {@code FILE_TYPE_STORAGE_UNAVAILABLE} elsewhere, such as in a Spark
+ * Connect client, except for {@link #open()} of a value that carries its bytes inline.
  *
  * <p>A FileRef is a value: two FileRefs are equal when all their fields are equal. This is
  * unrelated to the FILE type in SQL, which defines no equality.
@@ -120,6 +136,119 @@ public final class FileRef implements Serializable {
   @Nullable
   public String checksum() {
     return checksum;
+  }
+
+  /**
+   * Returns a stream of the referenced bytes. The bytes are the ones a cast of the value to BINARY
+   * reads: the inline bytes when the value carries them, otherwise the bytes in
+   * {@code [offset, offset + size)} of the file at {@link #uri}, or the whole file when neither
+   * {@code offset} nor {@code size} is set. Unlike a cast, the bytes are streamed, so the bound of
+   * {@code spark.sql.fileType.maxBytesToRead} does not apply.
+   *
+   * <p>The caller closes the stream. An invalid value or a file that cannot be opened fails with
+   * a {@code LOAD_FILE_ERROR}, as a cast does; so does a file that ends before the range.
+   */
+  public InputStream open() {
+    if (inline != null) {
+      return new ByteArrayInputStream(inline);
+    }
+    return storage("open").open(this);
+  }
+
+  /**
+   * Returns a local file with the referenced bytes, the ones {@link #open()} returns. The file is a
+   * copy, which the caller may read but must not change. It is deleted when the task that called
+   * this method completes, or, outside a task, when the JVM exits.
+   *
+   * <p>Fails as {@link #open()} does.
+   */
+  public File asLocalFile() {
+    return storage("asLocalFile").asLocalFile(this);
+  }
+
+  /**
+   * Writes {@code bytes} to a new file at {@code destinationPath} and returns a reference to it.
+   * The content type is inferred from the bytes and the name of the path, and is not set when it
+   * cannot be inferred.
+   *
+   * @param bytes the content of the file
+   * @param destinationPath the path of the file to write, which must not exist
+   * @see #fromBytes(byte[], String, String)
+   */
+  public static FileRef fromBytes(byte[] bytes, String destinationPath) {
+    return fromBytes(bytes, destinationPath, null);
+  }
+
+  /**
+   * Writes {@code bytes} to a new file at {@code destinationPath} and returns a reference to it.
+   *
+   * <p>An existing file is never overwritten: the call fails with
+   * {@code FILE_TYPE_WRITE_ERROR.DESTINATION_EXISTS} and leaves it as it is. The reference has
+   * {@code destinationPath} as its {@code uri}, the length of the file as its {@code size}, the
+   * object-store etag of the file, when the file system reports one, as its {@code checksum}, and
+   * {@code contentType} as its content type.
+   *
+   * @param bytes the content of the file
+   * @param destinationPath the path of the file to write, which must not exist
+   * @param contentType the MIME/content type of the bytes, inferred when null
+   */
+  public static FileRef fromBytes(
+      byte[] bytes,
+      String destinationPath,
+      @Nullable String contentType) {
+    Objects.requireNonNull(bytes, "bytes");
+    return storage("fromBytes").fromBytes(bytes, destinationPath, contentType);
+  }
+
+  /**
+   * Copies {@code localFile} to a new file at {@code destinationPath} and returns a reference to
+   * it. The content type is inferred from the first bytes of the file and the name of the path,
+   * and is not set when it cannot be inferred.
+   *
+   * @param localFile the local file to copy
+   * @param destinationPath the path of the file to write, which must not exist
+   * @see #fromLocalFile(File, String, String)
+   */
+  public static FileRef fromLocalFile(File localFile, String destinationPath) {
+    return fromLocalFile(localFile, destinationPath, null);
+  }
+
+  /**
+   * Copies {@code localFile} to a new file at {@code destinationPath} and returns a reference to
+   * it, as {@link #fromBytes(byte[], String, String)} does for bytes.
+   *
+   * @param localFile the local file to copy
+   * @param destinationPath the path of the file to write, which must not exist
+   * @param contentType the MIME/content type of the file, inferred when null
+   */
+  public static FileRef fromLocalFile(
+      File localFile,
+      String destinationPath,
+      @Nullable String contentType) {
+    Objects.requireNonNull(localFile, "localFile");
+    return storage("fromLocalFile").fromLocalFile(localFile, destinationPath, contentType);
+  }
+
+  // The storage, or an error naming `method` when this JVM has none.
+  private static FileRefStorageProvider storage(String method) {
+    FileRefStorageProvider provider = StorageHolder.PROVIDER;
+    if (provider == null) {
+      throw DataTypeErrors.fileRefStorageUnavailableError(method);
+    }
+    return provider;
+  }
+
+  // Loaded once, when a method first needs it.
+  private static final class StorageHolder {
+    @Nullable static final FileRefStorageProvider PROVIDER = load();
+
+    @Nullable
+    private static FileRefStorageProvider load() {
+      Iterator<FileRefStorageProvider> providers =
+          ServiceLoader.load(FileRefStorageProvider.class, FileRef.class.getClassLoader())
+              .iterator();
+      return providers.hasNext() ? providers.next() : null;
+    }
   }
 
   /** Returns the referenced bytes stored inline, or null. Internal to Spark. */
