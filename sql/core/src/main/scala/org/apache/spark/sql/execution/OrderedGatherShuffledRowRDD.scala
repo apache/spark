@@ -70,6 +70,10 @@ private[execution] class OrderedGatherShuffledRowRDD(
     val conf = SparkEnv.get.conf
     // Note: we use getSizeAsMb when no suffix is provided for backwards compatibility
     val maxBytesInFlight = conf.get(config.REDUCER_MAX_SIZE_IN_FLIGHT) * 1024 * 1024
+    // Each map output is read with at most one request, so this also keeps the task within
+    // spark.reducer.maxReqsInFlight. TODO: spark.reducer.maxBlocksInFlightPerAddress is enforced by
+    // each reader on its own, not across them, so the task can have more blocks in flight from one
+    // address than it allows. Counting the open readers per address here would enforce it.
     val maxInFlight = math.min(maxMapOutputsInFlight, conf.get(config.REDUCER_MAX_REQS_IN_FLIGHT))
     val shuffleManager = SparkEnv.get.shuffleManagerFor(dependency)
     new OrderedGatherIterator(mapSizes, maxBytesInFlight, maxInFlight, mapIndex => {
