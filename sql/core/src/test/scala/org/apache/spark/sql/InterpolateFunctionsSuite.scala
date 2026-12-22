@@ -529,17 +529,24 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
     }
   }
 
-  test("LINEAR fills the infinite value next to one infinite end, in both time orders") {
+  test("LINEAR fills the infinite value next to one infinite end, in both sort orders") {
     withSQLConf(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> "true") {
-      Seq("ASC", "DESC").foreach { order =>
-        checkAnswer(
-          sql(s"""SELECT ts, interpolate_linear(v) OVER (ORDER BY ts $order) FROM VALUES
-                 |  (TIMESTAMP_NTZ '2026-01-01 00:00:00', CAST('Infinity' AS DOUBLE)),
-                 |  (TIMESTAMP_NTZ '2026-01-01 00:10:00', NULL),
-                 |  (TIMESTAMP_NTZ '2026-01-01 00:20:00', 5.0D)
-                 |  AS t(ts, v)""".stripMargin),
-          Seq(Row(ts(0), Double.PositiveInfinity), Row(ts(10), Double.PositiveInfinity),
-            Row(ts(20), 5.0)))
+      val infinity = "CAST('Infinity' AS DOUBLE)"
+      // The infinite value at the earlier time, then at the later time.
+      Seq(
+        (infinity, "5.0D", Double.PositiveInfinity, 5.0),
+        ("5.0D", infinity, 5.0, Double.PositiveInfinity)).foreach {
+        case (earlier, later, earlierValue, laterValue) =>
+          Seq("ASC", "DESC").foreach { order =>
+            checkAnswer(
+              sql(s"""SELECT ts, interpolate_linear(v) OVER (ORDER BY ts $order) FROM VALUES
+                     |  (TIMESTAMP_NTZ '2026-01-01 00:00:00', $earlier),
+                     |  (TIMESTAMP_NTZ '2026-01-01 00:10:00', NULL),
+                     |  (TIMESTAMP_NTZ '2026-01-01 00:20:00', $later)
+                     |  AS t(ts, v)""".stripMargin),
+              Seq(Row(ts(0), earlierValue), Row(ts(10), Double.PositiveInfinity),
+                Row(ts(20), laterValue)))
+          }
       }
     }
   }
