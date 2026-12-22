@@ -154,30 +154,30 @@ class BlockManagerMasterEndpoint(
     case _updateBlockInfo @
         UpdateBlockInfo(blockManagerId, blockId, storageLevel, deserializedSize, size, checksum) =>
 
-      @inline def handleResult(updateBlockInfo: UpdateBlockInfo)(success: Boolean): Unit = {
+      @inline def handleResult(blockUpdatedInfo: => BlockUpdatedInfo)(success: Boolean): Unit = {
         // SPARK-30594: we should not post `SparkListenerBlockUpdated` when updateBlockInfo
         // returns false since the block info would be updated again later.
         if (success) {
-          listenerBus.post(SparkListenerBlockUpdated(BlockUpdatedInfo(updateBlockInfo)))
+          listenerBus.post(SparkListenerBlockUpdated(blockUpdatedInfo))
         }
         context.reply(success)
       }
 
       if (blockId.isShuffle) {
-        updateShuffleBlockInfo(blockId, blockManagerId).foreach(handleResult(_updateBlockInfo))
+        updateShuffleBlockInfo(blockId, blockManagerId)
+          .foreach(handleResult(BlockUpdatedInfo(_updateBlockInfo, None, None)))
       } else {
         val originalStatus = getBlockStatus(blockManagerId, blockId)
         val success =
           updateBlockInfo(blockManagerId, blockId, storageLevel, deserializedSize, size, checksum)
         val status = getBlockStatus(blockManagerId, blockId)
-
-        // The SparkListenerBlockUpdated expects memSize and diskSize to be positive deltas.
-        val memSizeDelta = Math.abs(
-          status.map(_.memSize).getOrElse(0L) - originalStatus.map(_.memSize).getOrElse(0L))
-        val diskSizeDelta = Math.abs(
-          status.map(_.diskSize).getOrElse(0L) - originalStatus.map(_.diskSize).getOrElse(0L))
-        val updateInfo = _updateBlockInfo.copy(memSize = memSizeDelta, diskSize = diskSizeDelta)
-        handleResult(updateInfo)(success)
+        handleResult {
+          val memSizeDelta =
+            status.map(_.memSize).getOrElse(0L) - originalStatus.map(_.memSize).getOrElse(0L)
+          val diskSizeDelta =
+            status.map(_.diskSize).getOrElse(0L) - originalStatus.map(_.diskSize).getOrElse(0L)
+          BlockUpdatedInfo(_updateBlockInfo, Some(memSizeDelta), Some(diskSizeDelta))
+        }(success)
       }
 
     case GetLocations(blockId) =>

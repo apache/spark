@@ -22,7 +22,7 @@ import org.apache.spark.storage.BlockManagerMessages.UpdateBlockInfo
 
 /**
  * :: DeveloperApi ::
- * Stores information about a block status in a block manager.
+ * Stores information about a block status update in a block manager.
  */
 @DeveloperApi
 case class BlockUpdatedInfo(
@@ -30,16 +30,23 @@ case class BlockUpdatedInfo(
     blockId: BlockId,
     storageLevel: StorageLevel,
     memSize: Long,
-    diskSize: Long)
+    diskSize: Long,
+    memDelta: Option[Long],
+    diskDelta: Option[Long])
 
 private[spark] object BlockUpdatedInfo {
 
-  private[spark] def apply(updateBlockInfo: UpdateBlockInfo): BlockUpdatedInfo = {
+  private[spark] def apply(
+      updateBlockInfo: UpdateBlockInfo,
+      memDelta: Option[Long],
+      diskDelta: Option[Long]): BlockUpdatedInfo = {
     BlockUpdatedInfo(
       updateBlockInfo.blockManagerId,
       updateBlockInfo.blockId,
       updateBlockInfo.storageLevel,
       updateBlockInfo.memSize,
-      updateBlockInfo.diskSize)
+      updateBlockInfo.diskSize,
+      memDelta,
+      diskDelta)
   }
 }

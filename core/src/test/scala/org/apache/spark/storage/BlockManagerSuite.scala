@@ -72,6 +72,7 @@ import org.apache.spark.util._
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.collection.Utils.createArray
 import org.apache.spark.util.io.ChunkedByteBuffer
+import org.mockito.ArgumentMatchers.any
 
 class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTester
   with LocalSparkContext with ResetSystemProperties with EncryptionFunSuite with TimeLimits {
@@ -2108,7 +2109,7 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     val result = master.driverEndpoint.askSync[Boolean](updateInfo)
 
     assert(!result)
-    verify(liveListenerBus, never()).post(SparkListenerBlockUpdated(BlockUpdatedInfo(updateInfo)))
+    verify(liveListenerBus, never()).post(SparkListenerBlockUpdated(any[BlockUpdatedInfo]()))
   }
 
   test("we reject putting blocks when we have the wrong shuffle resolver") {

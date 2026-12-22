@@ -149,7 +149,8 @@ class JsonProtocolSuite extends SparkFunSuite {
     }
     val blockUpdated =
       SparkListenerBlockUpdated(BlockUpdatedInfo(BlockManagerId("Stars",
-        "In your multitude...", 300), RDDBlockId(0, 0), StorageLevel.MEMORY_ONLY, 100L, 0L))
+        "In your multitude...", 300), RDDBlockId(0, 0), StorageLevel.MEMORY_ONLY, 100L, 0L,
+        Some(100L), Some(0L)))
     val stageExecutorMetrics =
       SparkListenerStageExecutorMetrics("1", 2, 3,
         new ExecutorMetrics(Array(543L, 123456L, 12345L, 1234L, 123L, 12L, 432L,
@@ -747,6 +748,34 @@ class JsonProtocolSuite extends SparkFunSuite {
     """.stripMargin
     val oldJson = newJson.removeField("Partition ID")
     assert(JsonProtocol.taskInfoFromJson(oldJson).partitionId === -1)
+  }
+
+  test("BlockUpdated backward compatibility") {
+    val oldJson =
+      """
+        |{
+        |  "Event": "SparkListenerBlockUpdated",
+        |  "Block Updated Info": {
+        |    "Block Manager ID": {
+        |      "Executor ID": "Stars",
+        |      "Host": "In your multitude...",
+        |      "Port": 300
+        |    },
+        |    "Block ID": "rdd_0_0",
+        |    "Storage Level": {
+        |      "Use Disk": false,
+        |      "Use Memory": true,
+        |      "Use Off Heap": false,
+        |      "Deserialized": true,
+        |      "Replication": 1
+        |    },
+        |    "Memory Size": 100,
+        |    "Disk Size": 0
+        |  }
+        |}""".stripMargin
+    val event = JsonProtocol.blockUpdateFromJson(oldJson)
+    assert(event.blockUpdatedInfo.memDelta.isEmpty)
+    assert(event.blockUpdatedInfo.diskDelta.isEmpty)
   }
 
   test("AccumulableInfo value de/serialization") {
@@ -3136,7 +3165,9 @@ private[spark] object JsonProtocolSuite extends Assertions {
       |      "Replication": 1
       |    },
       |    "Memory Size": 100,
-      |    "Disk Size": 0
+      |    "Disk Size": 0,
+      |    "Memory Size Delta": 100,
+      |    "Disk Size Delta": 0
       |  }
       |}
     """.stripMargin

@@ -778,316 +778,328 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
   }
 
   test("storage events") {
-    val listener = new AppStatusListener(store, conf, true)
-    val maxMemory = 42L
+    Seq(None, Some(())).foreach { useDelta =>
+      val listener = new AppStatusListener(store, conf, true)
+      val maxMemory = 42L
 
-    // Register a couple of block managers.
-    val bm1 = BlockManagerId("1", "1.example.com", 42)
-    val bm2 = BlockManagerId("2", "2.example.com", 84)
-    Seq(bm1, bm2).foreach { bm =>
-      listener.onExecutorAdded(SparkListenerExecutorAdded(1L, bm.executorId,
-        new ExecutorInfo(bm.host, 1, Map.empty, Map.empty)))
-      listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(1L, bm, maxMemory))
-      check[ExecutorSummaryWrapper](bm.executorId) { exec =>
-        assert(exec.info.maxMemory === maxMemory)
+      // Register a couple of block managers.
+      val bm1 = BlockManagerId("1", "1.example.com", 42)
+      val bm2 = BlockManagerId("2", "2.example.com", 84)
+      Seq(bm1, bm2).foreach { bm =>
+        listener.onExecutorAdded(SparkListenerExecutorAdded(1L, bm.executorId,
+          new ExecutorInfo(bm.host, 1, Map.empty, Map.empty)))
+        listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(1L, bm, maxMemory))
+        check[ExecutorSummaryWrapper](bm.executorId) { exec =>
+          assert(exec.info.maxMemory === maxMemory)
+        }
       }
-    }
 
-    val rdd1b1 = RddBlock(1, 1, 1L, 2L)
-    val rdd1b2 = RddBlock(1, 2, 3L, 4L)
-    val rdd2b1 = RddBlock(2, 1, 5L, 6L)
-    val level = StorageLevel.MEMORY_AND_DISK
+      val rdd1b1 = RddBlock(1, 1, 1L, 2L)
+      val rdd1b2 = RddBlock(1, 2, 3L, 4L)
+      val rdd2b1 = RddBlock(2, 1, 5L, 6L)
+      val level = StorageLevel.MEMORY_AND_DISK
 
-    // Submit a stage for the first RDD before it's marked for caching, to make sure later
-    // the listener picks up the correct storage level.
-    val rdd1Info = new RDDInfo(rdd1b1.rddId, "rdd1", 2, StorageLevel.NONE, false, Nil)
-    val stage0 = new StageInfo(0, 0, "stage0", 4, Seq(rdd1Info), Nil, "details0",
-      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID)
-    listener.onStageSubmitted(SparkListenerStageSubmitted(stage0, new Properties()))
-    listener.onStageCompleted(SparkListenerStageCompleted(stage0))
-    assert(store.count(classOf[RDDStorageInfoWrapper]) === 0)
+      // Submit a stage for the first RDD before it's marked for caching, to make sure later
+      // the listener picks up the correct storage level.
+      val rdd1Info = new RDDInfo(rdd1b1.rddId, "rdd1", 2, StorageLevel.NONE, false, Nil)
+      val stage0 = new StageInfo(0, 0, "stage0", 4, Seq(rdd1Info), Nil, "details0",
+        resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID)
+      listener.onStageSubmitted(SparkListenerStageSubmitted(stage0, new Properties()))
+      listener.onStageCompleted(SparkListenerStageCompleted(stage0))
+      assert(store.count(classOf[RDDStorageInfoWrapper]) === 0)
 
-    // Submit a stage and make sure the RDDs are recorded.
-    rdd1Info.storageLevel = level
-    val rdd2Info = new RDDInfo(rdd2b1.rddId, "rdd2", 1, level, false, Nil)
-    val stage = new StageInfo(1, 0, "stage1", 4, Seq(rdd1Info, rdd2Info), Nil, "details1",
-      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID)
-    listener.onStageSubmitted(SparkListenerStageSubmitted(stage, new Properties()))
+      // Submit a stage and make sure the RDDs are recorded.
+      rdd1Info.storageLevel = level
+      val rdd2Info = new RDDInfo(rdd2b1.rddId, "rdd2", 1, level, false, Nil)
+      val stage = new StageInfo(1, 0, "stage1", 4, Seq(rdd1Info, rdd2Info), Nil, "details1",
+        resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID)
+      listener.onStageSubmitted(SparkListenerStageSubmitted(stage, new Properties()))
 
-    check[RDDStorageInfoWrapper](rdd1b1.rddId) { wrapper =>
-      assert(wrapper.info.name === rdd1Info.name)
-      assert(wrapper.info.numPartitions === rdd1Info.numPartitions)
-      assert(wrapper.info.storageLevel === rdd1Info.storageLevel.description)
-    }
+      check[RDDStorageInfoWrapper](rdd1b1.rddId) { wrapper =>
+        assert(wrapper.info.name === rdd1Info.name)
+        assert(wrapper.info.numPartitions === rdd1Info.numPartitions)
+        assert(wrapper.info.storageLevel === rdd1Info.storageLevel.description)
+      }
 
-    // Add partition 1 replicated on two block managers.
-    listener.onBlockUpdated(SparkListenerBlockUpdated(
-      BlockUpdatedInfo(bm1, rdd1b1.blockId, level, rdd1b1.memSize, rdd1b1.diskSize)))
+      // Add partition 1 replicated on two block managers.
+      listener.onBlockUpdated(SparkListenerBlockUpdated(
+        BlockUpdatedInfo(bm1, rdd1b1.blockId, level, rdd1b1.memSize, rdd1b1.diskSize,
+          useDelta.map(_ => rdd1b1.memSize), useDelta.map(_ => rdd1b1.diskSize))))
 
-    check[RDDStorageInfoWrapper](rdd1b1.rddId) { wrapper =>
-      assert(wrapper.info.numCachedPartitions === 1L)
-      assert(wrapper.info.memoryUsed === rdd1b1.memSize)
-      assert(wrapper.info.diskUsed === rdd1b1.diskSize)
+      check[RDDStorageInfoWrapper](rdd1b1.rddId) { wrapper =>
+        assert(wrapper.info.numCachedPartitions === 1L)
+        assert(wrapper.info.memoryUsed === rdd1b1.memSize)
+        assert(wrapper.info.diskUsed === rdd1b1.diskSize)
 
-      assert(wrapper.info.dataDistribution.isDefined)
-      assert(wrapper.info.dataDistribution.get.size === 1)
+        assert(wrapper.info.dataDistribution.isDefined)
+        assert(wrapper.info.dataDistribution.get.size === 1)
 
-      val dist = wrapper.info.dataDistribution.get.head
-      assert(dist.address === bm1.hostPort)
-      assert(dist.memoryUsed === rdd1b1.memSize)
-      assert(dist.diskUsed === rdd1b1.diskSize)
-      assert(dist.memoryRemaining === maxMemory - dist.memoryUsed)
+        val dist = wrapper.info.dataDistribution.get.head
+        assert(dist.address === bm1.hostPort)
+        assert(dist.memoryUsed === rdd1b1.memSize)
+        assert(dist.diskUsed === rdd1b1.diskSize)
+        assert(dist.memoryRemaining === maxMemory - dist.memoryUsed)
 
-      assert(wrapper.info.partitions.isDefined)
-      assert(wrapper.info.partitions.get.size === 1)
+        assert(wrapper.info.partitions.isDefined)
+        assert(wrapper.info.partitions.get.size === 1)
 
-      val part = wrapper.info.partitions.get.head
-      assert(part.blockName === rdd1b1.blockId.name)
-      assert(part.storageLevel === level.description)
-      assert(part.memoryUsed === rdd1b1.memSize)
-      assert(part.diskUsed === rdd1b1.diskSize)
-      assert(part.executors === Seq(bm1.executorId))
-    }
+        val part = wrapper.info.partitions.get.head
+        assert(part.blockName === rdd1b1.blockId.name)
+        assert(part.storageLevel === level.description)
+        assert(part.memoryUsed === rdd1b1.memSize)
+        assert(part.diskUsed === rdd1b1.diskSize)
+        assert(part.executors === Seq(bm1.executorId))
+      }
 
-    check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
-      assert(exec.info.rddBlocks === 1L)
-      assert(exec.info.memoryUsed === rdd1b1.memSize)
-      assert(exec.info.diskUsed === rdd1b1.diskSize)
-    }
+      check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
+        assert(exec.info.rddBlocks === 1L)
+        assert(exec.info.memoryUsed === rdd1b1.memSize)
+        assert(exec.info.diskUsed === rdd1b1.diskSize)
+      }
 
-    listener.onBlockUpdated(SparkListenerBlockUpdated(
-      BlockUpdatedInfo(bm2, rdd1b1.blockId, level, rdd1b1.memSize, rdd1b1.diskSize)))
+      listener.onBlockUpdated(SparkListenerBlockUpdated(
+        BlockUpdatedInfo(bm2, rdd1b1.blockId, level, rdd1b1.memSize, rdd1b1.diskSize,
+          useDelta.map(_ => rdd1b1.memSize), useDelta.map(_ => rdd1b1.diskSize))))
 
-    check[RDDStorageInfoWrapper](rdd1b1.rddId) { wrapper =>
-      assert(wrapper.info.numCachedPartitions === 1L)
-      assert(wrapper.info.memoryUsed === rdd1b1.memSize * 2)
-      assert(wrapper.info.diskUsed === rdd1b1.diskSize * 2)
-      assert(wrapper.info.dataDistribution.get.size === 2L)
-      assert(wrapper.info.partitions.get.size === 1L)
+      check[RDDStorageInfoWrapper](rdd1b1.rddId) { wrapper =>
+        assert(wrapper.info.numCachedPartitions === 1L)
+        assert(wrapper.info.memoryUsed === rdd1b1.memSize * 2)
+        assert(wrapper.info.diskUsed === rdd1b1.diskSize * 2)
+        assert(wrapper.info.dataDistribution.get.size === 2L)
+        assert(wrapper.info.partitions.get.size === 1L)
 
-      val dist = wrapper.info.dataDistribution.get.find(_.address == bm2.hostPort).get
-      assert(dist.memoryUsed === rdd1b1.memSize)
-      assert(dist.diskUsed === rdd1b1.diskSize)
-      assert(dist.memoryRemaining === maxMemory - dist.memoryUsed)
+        val dist = wrapper.info.dataDistribution.get.find(_.address == bm2.hostPort).get
+        assert(dist.memoryUsed === rdd1b1.memSize)
+        assert(dist.diskUsed === rdd1b1.diskSize)
+        assert(dist.memoryRemaining === maxMemory - dist.memoryUsed)
 
-      val part = wrapper.info.partitions.get(0)
-      assert(part.memoryUsed === rdd1b1.memSize * 2)
-      assert(part.diskUsed === rdd1b1.diskSize * 2)
-      assert(part.executors === Seq(bm1.executorId, bm2.executorId))
-      assert(part.storageLevel === twoReplicaMemAndDiskLevel.description)
-    }
+        val part = wrapper.info.partitions.get(0)
+        assert(part.memoryUsed === rdd1b1.memSize * 2)
+        assert(part.diskUsed === rdd1b1.diskSize * 2)
+        assert(part.executors === Seq(bm1.executorId, bm2.executorId))
+        assert(part.storageLevel === twoReplicaMemAndDiskLevel.description)
+      }
 
-    check[ExecutorSummaryWrapper](bm2.executorId) { exec =>
-      assert(exec.info.rddBlocks === 1L)
-      assert(exec.info.memoryUsed === rdd1b1.memSize)
-      assert(exec.info.diskUsed === rdd1b1.diskSize)
-    }
+      check[ExecutorSummaryWrapper](bm2.executorId) { exec =>
+        assert(exec.info.rddBlocks === 1L)
+        assert(exec.info.memoryUsed === rdd1b1.memSize)
+        assert(exec.info.diskUsed === rdd1b1.diskSize)
+      }
 
-    // Add a second partition only to bm 1.
-    listener.onBlockUpdated(SparkListenerBlockUpdated(
-      BlockUpdatedInfo(bm1, rdd1b2.blockId, level, rdd1b2.memSize, rdd1b2.diskSize)))
+      // Add a second partition only to bm 1.
+      listener.onBlockUpdated(SparkListenerBlockUpdated(
+        BlockUpdatedInfo(bm1, rdd1b2.blockId, level, rdd1b2.memSize, rdd1b2.diskSize,
+          useDelta.map(_ => rdd1b2.memSize), useDelta.map(_ => rdd1b2.diskSize))))
 
-    check[RDDStorageInfoWrapper](rdd1b1.rddId) { wrapper =>
-      assert(wrapper.info.numCachedPartitions === 2L)
-      assert(wrapper.info.memoryUsed === 2 * rdd1b1.memSize + rdd1b2.memSize)
-      assert(wrapper.info.diskUsed === 2 * rdd1b1.diskSize + rdd1b2.diskSize)
-      assert(wrapper.info.dataDistribution.get.size === 2L)
-      assert(wrapper.info.partitions.get.size === 2L)
+      check[RDDStorageInfoWrapper](rdd1b1.rddId) { wrapper =>
+        assert(wrapper.info.numCachedPartitions === 2L)
+        assert(wrapper.info.memoryUsed === 2 * rdd1b1.memSize + rdd1b2.memSize)
+        assert(wrapper.info.diskUsed === 2 * rdd1b1.diskSize + rdd1b2.diskSize)
+        assert(wrapper.info.dataDistribution.get.size === 2L)
+        assert(wrapper.info.partitions.get.size === 2L)
 
-      val dist = wrapper.info.dataDistribution.get.find(_.address == bm1.hostPort).get
-      assert(dist.memoryUsed === rdd1b1.memSize + rdd1b2.memSize)
-      assert(dist.diskUsed === rdd1b1.diskSize + rdd1b2.diskSize)
-      assert(dist.memoryRemaining === maxMemory - dist.memoryUsed)
+        val dist = wrapper.info.dataDistribution.get.find(_.address == bm1.hostPort).get
+        assert(dist.memoryUsed === rdd1b1.memSize + rdd1b2.memSize)
+        assert(dist.diskUsed === rdd1b1.diskSize + rdd1b2.diskSize)
+        assert(dist.memoryRemaining === maxMemory - dist.memoryUsed)
 
-      val part = wrapper.info.partitions.get.find(_.blockName === rdd1b2.blockId.name).get
-      assert(part.storageLevel === level.description)
-      assert(part.memoryUsed === rdd1b2.memSize)
-      assert(part.diskUsed === rdd1b2.diskSize)
-      assert(part.executors === Seq(bm1.executorId))
-    }
+        val part = wrapper.info.partitions.get.find(_.blockName === rdd1b2.blockId.name).get
+        assert(part.storageLevel === level.description)
+        assert(part.memoryUsed === rdd1b2.memSize)
+        assert(part.diskUsed === rdd1b2.diskSize)
+        assert(part.executors === Seq(bm1.executorId))
+      }
 
-    check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
-      assert(exec.info.rddBlocks === 2L)
-      assert(exec.info.memoryUsed === rdd1b1.memSize + rdd1b2.memSize)
-      assert(exec.info.diskUsed === rdd1b1.diskSize + rdd1b2.diskSize)
-    }
+      check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
+        assert(exec.info.rddBlocks === 2L)
+        assert(exec.info.memoryUsed === rdd1b1.memSize + rdd1b2.memSize)
+        assert(exec.info.diskUsed === rdd1b1.diskSize + rdd1b2.diskSize)
+      }
 
-    // Evict block 1 from memory in bm 1. Note that because of SPARK-29319, the disk size
-    // is reported as "0" here to avoid double-counting; the current behavior of the block
-    // manager is to provide the actual disk size of the block.
-    listener.onBlockUpdated(SparkListenerBlockUpdated(
-      BlockUpdatedInfo(bm1, rdd1b1.blockId, StorageLevel.DISK_ONLY,
-        rdd1b1.memSize, 0L)))
+      // Evict block 1 from memory in bm 1.
+      // Note that because of SPARK-29319, the disk size used to be double-counted.
+      val diskDoubleCount = if (useDelta.isDefined) 0L else rdd1b1.diskSize
+      listener.onBlockUpdated(SparkListenerBlockUpdated(
+        BlockUpdatedInfo(bm1, rdd1b1.blockId, StorageLevel.DISK_ONLY, rdd1b1.memSize,
+          rdd1b1.diskSize, useDelta.map(_ => -rdd1b1.memSize), useDelta.map(_ => 0L))))
 
-    check[RDDStorageInfoWrapper](rdd1b1.rddId) { wrapper =>
-      assert(wrapper.info.numCachedPartitions === 2L)
-      assert(wrapper.info.memoryUsed === rdd1b1.memSize + rdd1b2.memSize)
-      assert(wrapper.info.diskUsed === 2 * rdd1b1.diskSize + rdd1b2.diskSize)
-      assert(wrapper.info.dataDistribution.get.size === 2L)
-      assert(wrapper.info.partitions.get.size === 2L)
-    }
+      check[RDDStorageInfoWrapper](rdd1b1.rddId) { wrapper =>
+        assert(wrapper.info.numCachedPartitions === 2L)
+        assert(wrapper.info.memoryUsed === rdd1b1.memSize + rdd1b2.memSize)
+        assert(wrapper.info.diskUsed === diskDoubleCount + 2 * rdd1b1.diskSize + rdd1b2.diskSize)
+        assert(wrapper.info.dataDistribution.get.size === 2L)
+        assert(wrapper.info.partitions.get.size === 2L)
+      }
 
-    check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
-      assert(exec.info.rddBlocks === 2L)
-      assert(exec.info.memoryUsed === rdd1b2.memSize)
-      assert(exec.info.diskUsed === rdd1b1.diskSize + rdd1b2.diskSize)
-    }
+      check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
+        assert(exec.info.rddBlocks === 2L)
+        assert(exec.info.memoryUsed === rdd1b2.memSize)
+        assert(exec.info.diskUsed === diskDoubleCount + rdd1b1.diskSize + rdd1b2.diskSize)
+      }
 
-    // Remove block 1 from bm 1; note memSize = 0 due to the eviction above.
-    listener.onBlockUpdated(SparkListenerBlockUpdated(
-      BlockUpdatedInfo(bm1, rdd1b1.blockId, StorageLevel.NONE, 0, rdd1b1.diskSize)))
+      // Remove block 1 from bm 1; note memSize = 0 due to the eviction above.
+      listener.onBlockUpdated(SparkListenerBlockUpdated(
+        BlockUpdatedInfo(bm1, rdd1b1.blockId, StorageLevel.NONE, 0, rdd1b1.diskSize,
+          useDelta.map(_ => 0L), useDelta.map(_ => -rdd1b1.diskSize))))
 
-    check[RDDStorageInfoWrapper](rdd1b1.rddId) { wrapper =>
-      assert(wrapper.info.numCachedPartitions === 2L)
-      assert(wrapper.info.memoryUsed === rdd1b1.memSize + rdd1b2.memSize)
-      assert(wrapper.info.diskUsed === rdd1b1.diskSize + rdd1b2.diskSize)
-      assert(wrapper.info.dataDistribution.get.size === 2L)
-      assert(wrapper.info.partitions.get.size === 2L)
+      check[RDDStorageInfoWrapper](rdd1b1.rddId) { wrapper =>
+        assert(wrapper.info.numCachedPartitions === 2L)
+        assert(wrapper.info.memoryUsed === rdd1b1.memSize + rdd1b2.memSize)
+        assert(wrapper.info.diskUsed === diskDoubleCount + rdd1b1.diskSize + rdd1b2.diskSize)
+        assert(wrapper.info.dataDistribution.get.size === 2L)
+        assert(wrapper.info.partitions.get.size === 2L)
 
-      val dist = wrapper.info.dataDistribution.get.find(_.address == bm1.hostPort).get
-      assert(dist.memoryUsed === rdd1b2.memSize)
-      assert(dist.diskUsed === rdd1b2.diskSize)
-      assert(dist.memoryRemaining === maxMemory - dist.memoryUsed)
+        val dist = wrapper.info.dataDistribution.get.find(_.address == bm1.hostPort).get
+        assert(dist.memoryUsed === rdd1b2.memSize)
+        assert(dist.diskUsed === diskDoubleCount + rdd1b2.diskSize)
+        assert(dist.memoryRemaining === maxMemory - dist.memoryUsed)
 
-      val part = wrapper.info.partitions.get.find(_.blockName === rdd1b1.blockId.name).get
-      assert(part.storageLevel === level.description)
-      assert(part.memoryUsed === rdd1b1.memSize)
-      assert(part.diskUsed === rdd1b1.diskSize)
-      assert(part.executors === Seq(bm2.executorId))
-    }
+        val part = wrapper.info.partitions.get.find(_.blockName === rdd1b1.blockId.name).get
+        assert(part.storageLevel === level.description)
+        assert(part.memoryUsed === rdd1b1.memSize)
+        assert(part.diskUsed === diskDoubleCount + rdd1b1.diskSize)
+        assert(part.executors === Seq(bm2.executorId))
+      }
 
-    check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
-      assert(exec.info.rddBlocks === 1L)
-      assert(exec.info.memoryUsed === rdd1b2.memSize)
-      assert(exec.info.diskUsed === rdd1b2.diskSize)
-    }
+      check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
+        assert(exec.info.rddBlocks === 1L)
+        assert(exec.info.memoryUsed === rdd1b2.memSize)
+        assert(exec.info.diskUsed === diskDoubleCount + rdd1b2.diskSize)
+      }
 
-    // Remove block 1 from bm 2. This should leave only block 2's info in the store.
-    listener.onBlockUpdated(SparkListenerBlockUpdated(
-      BlockUpdatedInfo(bm2, rdd1b1.blockId, StorageLevel.NONE, rdd1b1.memSize, rdd1b1.diskSize)))
+      // Remove block 1 from bm 2. This should leave only block 2's info in the store.
+      listener.onBlockUpdated(SparkListenerBlockUpdated(
+        BlockUpdatedInfo(bm2, rdd1b1.blockId, StorageLevel.NONE, rdd1b1.memSize, rdd1b1.diskSize,
+          useDelta.map(_ => -rdd1b1.memSize), useDelta.map(_ => -rdd1b1.diskSize))))
 
-    check[RDDStorageInfoWrapper](rdd1b1.rddId) { wrapper =>
-      assert(wrapper.info.numCachedPartitions === 1L)
-      assert(wrapper.info.memoryUsed === rdd1b2.memSize)
-      assert(wrapper.info.diskUsed === rdd1b2.diskSize)
-      assert(wrapper.info.dataDistribution.get.size === 1L)
-      assert(wrapper.info.partitions.get.size === 1L)
-      assert(wrapper.info.partitions.get(0).blockName === rdd1b2.blockId.name)
-    }
+      check[RDDStorageInfoWrapper](rdd1b1.rddId) { wrapper =>
+        assert(wrapper.info.numCachedPartitions === 1L)
+        assert(wrapper.info.memoryUsed === rdd1b2.memSize)
+        assert(wrapper.info.diskUsed === diskDoubleCount + rdd1b2.diskSize)
+        assert(wrapper.info.dataDistribution.get.size === 1L)
+        assert(wrapper.info.partitions.get.size === 1L)
+        assert(wrapper.info.partitions.get(0).blockName === rdd1b2.blockId.name)
+      }
 
-    check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
-      assert(exec.info.rddBlocks === 1L)
-      assert(exec.info.memoryUsed === rdd1b2.memSize)
-      assert(exec.info.diskUsed === rdd1b2.diskSize)
-    }
+      check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
+        assert(exec.info.rddBlocks === 1L)
+        assert(exec.info.memoryUsed === rdd1b2.memSize)
+        assert(exec.info.diskUsed === diskDoubleCount + rdd1b2.diskSize)
+      }
 
-    check[ExecutorSummaryWrapper](bm2.executorId) { exec =>
-      assert(exec.info.rddBlocks === 0L)
-      assert(exec.info.memoryUsed === 0L)
-      assert(exec.info.diskUsed === 0L)
-    }
+      check[ExecutorSummaryWrapper](bm2.executorId) { exec =>
+        assert(exec.info.rddBlocks === 0L)
+        assert(exec.info.memoryUsed === 0L)
+        assert(exec.info.diskUsed === 0L)
+      }
 
-    // Add a block from a different RDD. Verify the executor is updated correctly and also that
-    // the distribution data for both rdds is updated to match the remaining memory.
-    listener.onBlockUpdated(SparkListenerBlockUpdated(
-      BlockUpdatedInfo(bm1, rdd2b1.blockId, level, rdd2b1.memSize, rdd2b1.diskSize)))
+      // Add a block from a different RDD. Verify the executor is updated correctly and also that
+      // the distribution data for both rdds is updated to match the remaining memory.
+      listener.onBlockUpdated(SparkListenerBlockUpdated(
+        BlockUpdatedInfo(bm1, rdd2b1.blockId, level, rdd2b1.memSize, rdd2b1.diskSize,
+          useDelta.map(_ => rdd2b1.memSize), useDelta.map(_ => rdd2b1.diskSize))))
 
-    check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
-      assert(exec.info.rddBlocks === 2L)
-      assert(exec.info.memoryUsed === rdd1b2.memSize + rdd2b1.memSize)
-      assert(exec.info.diskUsed === rdd1b2.diskSize + rdd2b1.diskSize)
-    }
+      check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
+        assert(exec.info.rddBlocks === 2L)
+        assert(exec.info.memoryUsed === rdd1b2.memSize + rdd2b1.memSize)
+        assert(exec.info.diskUsed === diskDoubleCount + rdd1b2.diskSize + rdd2b1.diskSize)
+      }
 
-    check[RDDStorageInfoWrapper](rdd1b2.rddId) { wrapper =>
-      assert(wrapper.info.dataDistribution.get.size === 1L)
-      val dist = wrapper.info.dataDistribution.get(0)
-      assert(dist.memoryRemaining === maxMemory - rdd2b1.memSize - rdd1b2.memSize )
-    }
+      check[RDDStorageInfoWrapper](rdd1b2.rddId) { wrapper =>
+        assert(wrapper.info.dataDistribution.get.size === 1L)
+        val dist = wrapper.info.dataDistribution.get(0)
+        assert(dist.memoryRemaining === maxMemory - rdd2b1.memSize - rdd1b2.memSize)
+      }
 
-    check[RDDStorageInfoWrapper](rdd2b1.rddId) { wrapper =>
-      assert(wrapper.info.dataDistribution.get.size === 1L)
+      check[RDDStorageInfoWrapper](rdd2b1.rddId) { wrapper =>
+        assert(wrapper.info.dataDistribution.get.size === 1L)
 
-      val dist = wrapper.info.dataDistribution.get(0)
-      assert(dist.memoryUsed === rdd2b1.memSize)
-      assert(dist.diskUsed === rdd2b1.diskSize)
-      assert(dist.memoryRemaining === maxMemory - rdd2b1.memSize - rdd1b2.memSize )
-    }
+        val dist = wrapper.info.dataDistribution.get(0)
+        assert(dist.memoryUsed === rdd2b1.memSize)
+        assert(dist.diskUsed === rdd2b1.diskSize)
+        assert(dist.memoryRemaining === maxMemory - rdd2b1.memSize - rdd1b2.memSize)
+      }
 
-    // Add block1 of rdd1 back to bm 1.
-    listener.onBlockUpdated(SparkListenerBlockUpdated(
-      BlockUpdatedInfo(bm1, rdd1b1.blockId, level, rdd1b1.memSize, rdd1b1.diskSize)))
+      // Add block1 of rdd1 back to bm 1.
+      listener.onBlockUpdated(SparkListenerBlockUpdated(
+        BlockUpdatedInfo(bm1, rdd1b1.blockId, level, rdd1b1.memSize, rdd1b1.diskSize,
+          useDelta.map(_ => rdd1b1.memSize), useDelta.map(_ => rdd1b1.diskSize))))
 
-    check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
-      assert(exec.info.rddBlocks === 3L)
-      assert(exec.info.memoryUsed === rdd1b1.memSize + rdd1b2.memSize + rdd2b1.memSize)
-      assert(exec.info.diskUsed === rdd1b1.diskSize + rdd1b2.diskSize + rdd2b1.diskSize)
-    }
+      check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
+        assert(exec.info.rddBlocks === 3L)
+        assert(exec.info.memoryUsed === rdd1b1.memSize + rdd1b2.memSize + rdd2b1.memSize)
+        assert(exec.info.diskUsed === diskDoubleCount + rdd1b1.diskSize + rdd1b2.diskSize +
+          rdd2b1.diskSize)
+      }
 
-    // Unpersist RDD1.
-    listener.onUnpersistRDD(SparkListenerUnpersistRDD(rdd1b1.rddId))
-    intercept[NoSuchElementException] {
-      check[RDDStorageInfoWrapper](rdd1b1.rddId) { _ => () }
-    }
+      // Unpersist RDD1.
+      listener.onUnpersistRDD(SparkListenerUnpersistRDD(rdd1b1.rddId))
+      intercept[NoSuchElementException] {
+        check[RDDStorageInfoWrapper](rdd1b1.rddId) { _ => () }
+      }
 
-    // executor1 now only contains block1 from rdd2.
-    check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
-      assert(exec.info.rddBlocks === 1L)
-      assert(exec.info.memoryUsed === rdd2b1.memSize)
-      assert(exec.info.diskUsed === rdd2b1.diskSize)
-    }
+      // executor1 now only contains block1 from rdd2.
+      check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
+        assert(exec.info.rddBlocks === 1L)
+        assert(exec.info.memoryUsed === rdd2b1.memSize)
+        assert(exec.info.diskUsed === rdd2b1.diskSize)
+      }
 
-    // Unpersist RDD2.
-    listener.onUnpersistRDD(SparkListenerUnpersistRDD(rdd2b1.rddId))
-    intercept[NoSuchElementException] {
-      check[RDDStorageInfoWrapper](rdd2b1.rddId) { _ => () }
-    }
+      // Unpersist RDD2.
+      listener.onUnpersistRDD(SparkListenerUnpersistRDD(rdd2b1.rddId))
+      intercept[NoSuchElementException] {
+        check[RDDStorageInfoWrapper](rdd2b1.rddId) { _ => () }
+      }
 
-    check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
-      assert(exec.info.rddBlocks === 0L)
-      assert(exec.info.memoryUsed === 0)
-      assert(exec.info.diskUsed === 0)
-    }
+      check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
+        assert(exec.info.rddBlocks === 0L)
+        assert(exec.info.memoryUsed === 0)
+        assert(exec.info.diskUsed === 0)
+      }
 
-    // Update a StreamBlock.
-    val stream1 = StreamBlockId(1, 1L)
-    listener.onBlockUpdated(SparkListenerBlockUpdated(
-      BlockUpdatedInfo(bm1, stream1, level, 1L, 1L)))
+      // Update a StreamBlock.
+      val stream1 = StreamBlockId(1, 1L)
+      listener.onBlockUpdated(SparkListenerBlockUpdated(
+        BlockUpdatedInfo(bm1, stream1, level, 1L, 1L, None, None)))
 
-    check[StreamBlockData](Array(stream1.name, bm1.executorId)) { stream =>
-      assert(stream.name === stream1.name)
-      assert(stream.executorId === bm1.executorId)
-      assert(stream.hostPort === bm1.hostPort)
-      assert(stream.storageLevel === level.description)
-      assert(stream.useMemory === level.useMemory)
-      assert(stream.useDisk === level.useDisk)
-      assert(stream.deserialized === level.deserialized)
-      assert(stream.memSize === 1L)
-      assert(stream.diskSize === 1L)
-    }
+      check[StreamBlockData](Array(stream1.name, bm1.executorId)) { stream =>
+        assert(stream.name === stream1.name)
+        assert(stream.executorId === bm1.executorId)
+        assert(stream.hostPort === bm1.hostPort)
+        assert(stream.storageLevel === level.description)
+        assert(stream.useMemory === level.useMemory)
+        assert(stream.useDisk === level.useDisk)
+        assert(stream.deserialized === level.deserialized)
+        assert(stream.memSize === 1L)
+        assert(stream.diskSize === 1L)
+      }
 
-    // Drop a StreamBlock.
-    listener.onBlockUpdated(SparkListenerBlockUpdated(
-      BlockUpdatedInfo(bm1, stream1, StorageLevel.NONE, 0L, 0L)))
-    intercept[NoSuchElementException] {
-      check[StreamBlockData](stream1.name) { _ => () }
-    }
+      // Drop a StreamBlock.
+      listener.onBlockUpdated(SparkListenerBlockUpdated(
+        BlockUpdatedInfo(bm1, stream1, StorageLevel.NONE, 0L, 0L, None, None)))
+      intercept[NoSuchElementException] {
+        check[StreamBlockData](stream1.name) { _ => () }
+      }
 
-    // Update a BroadcastBlock.
-    val broadcast1 = BroadcastBlockId(1L)
-    listener.onBlockUpdated(SparkListenerBlockUpdated(
-      BlockUpdatedInfo(bm1, broadcast1, level, 1L, 1L)))
+      // Update a BroadcastBlock.
+      val broadcast1 = BroadcastBlockId(1L)
+      listener.onBlockUpdated(SparkListenerBlockUpdated(
+        BlockUpdatedInfo(bm1, broadcast1, level, 1L, 1L, useDelta.map(_ => 1L),
+          useDelta.map(_ => 1L))))
 
-    check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
-      assert(exec.info.memoryUsed === 1L)
-      assert(exec.info.diskUsed === 1L)
-    }
+      check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
+        assert(exec.info.memoryUsed === 1L)
+        assert(exec.info.diskUsed === 1L)
+      }
 
-    // Drop a BroadcastBlock.
-    listener.onBlockUpdated(SparkListenerBlockUpdated(
-      BlockUpdatedInfo(bm1, broadcast1, StorageLevel.NONE, 1L, 1L)))
-    check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
-      assert(exec.info.memoryUsed === 0)
-      assert(exec.info.diskUsed === 0)
+      // Drop a BroadcastBlock.
+      listener.onBlockUpdated(SparkListenerBlockUpdated(
+        BlockUpdatedInfo(bm1, broadcast1, StorageLevel.NONE, 1L, 1L, useDelta.map(_ => -1L),
+        useDelta.map(_ => -1L))))
+      check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
+        assert(exec.info.memoryUsed === 0)
+        assert(exec.info.diskUsed === 0)
+      }
     }
   }
 
@@ -1779,14 +1791,14 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
 
     // Add partition 1 replicated on two block managers.
     listener.onBlockUpdated(SparkListenerBlockUpdated(
-      BlockUpdatedInfo(bm1, rdd1b1.blockId, level, rdd1b1.memSize, rdd1b1.diskSize)))
+      BlockUpdatedInfo(bm1, rdd1b1.blockId, level, rdd1b1.memSize, rdd1b1.diskSize, None, None)))
 
     listener.onBlockUpdated(SparkListenerBlockUpdated(
-      BlockUpdatedInfo(bm2, rdd1b1.blockId, level, rdd1b1.memSize, rdd1b1.diskSize)))
+      BlockUpdatedInfo(bm2, rdd1b1.blockId, level, rdd1b1.memSize, rdd1b1.diskSize, None, None)))
 
     // Add a second partition only to bm 1.
     listener.onBlockUpdated(SparkListenerBlockUpdated(
-      BlockUpdatedInfo(bm1, rdd1b2.blockId, level, rdd1b2.memSize, rdd1b2.diskSize)))
+      BlockUpdatedInfo(bm1, rdd1b2.blockId, level, rdd1b2.memSize, rdd1b2.diskSize, None, None)))
 
     check[RDDStorageInfoWrapper](rdd1b1.rddId) { wrapper =>
       assert(wrapper.info.numCachedPartitions === 2L)
@@ -1924,8 +1936,8 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
     val stage = new StageInfo(0, 0, "stage0", 1, Seq(rddInfo), Nil, "details0",
       resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID)
     listener.onStageSubmitted(SparkListenerStageSubmitted(stage, new Properties()))
-    val rddBlockUpdated = SparkListenerBlockUpdated(
-      BlockUpdatedInfo(bm, rddBlock.blockId, level, rddBlock.memSize, rddBlock.diskSize))
+    val rddBlockUpdated = SparkListenerBlockUpdated(BlockUpdatedInfo(
+      bm, rddBlock.blockId, level, rddBlock.memSize, rddBlock.diskSize, None, None))
     listener.onBlockUpdated(rddBlockUpdated)
     // Re-register the block manager while its executor is still alive, e.g. after a fetch
     // failure. Then it reports its blocks again.
@@ -1964,9 +1976,9 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
     listener.onStageSubmitted(SparkListenerStageSubmitted(stage, new Properties()))
     // One replica is in memory, and the other is on disk
     listener.onBlockUpdated(SparkListenerBlockUpdated(BlockUpdatedInfo(
-      bm1, rddBlock.blockId, StorageLevel.MEMORY_ONLY, rddBlock.memSize, 0L)))
+      bm1, rddBlock.blockId, StorageLevel.MEMORY_ONLY, rddBlock.memSize, 0L, None, None)))
     val bm2Updated = SparkListenerBlockUpdated(BlockUpdatedInfo(
-      bm2, rddBlock.blockId, StorageLevel.DISK_ONLY, 0L, rddBlock.diskSize))
+      bm2, rddBlock.blockId, StorageLevel.DISK_ONLY, 0L, rddBlock.diskSize, None, None))
     listener.onBlockUpdated(bm2Updated)
     // Re-register the block manager of the replica on disk. Then it reports the block again.
     listener.onBlockManagerRemoved(SparkListenerBlockManagerRemoved(time, bm2))
@@ -1987,86 +1999,96 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
   }
 
   test("SPARK-62646: Subtract the sizes of a block removed from a BlockManager") {
-    val listener = new AppStatusListener(store, conf, true)
-    val bm = BlockManagerId("1", "1.example.com", 42)
-    listener.onExecutorAdded(SparkListenerExecutorAdded(1L, bm.executorId,
-      new ExecutorInfo(bm.host, 1, Map.empty, Map.empty)))
-    listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(1L, bm, 87L, Some(43L), Some(44L)))
-    val level = StorageLevel.MEMORY_AND_DISK
-    val rddBlock1 = RddBlock(1, 1, 1L, 2L)
-    val rddBlock2 = RddBlock(1, 2, 3L, 4L)
-    val rddInfo = new RDDInfo(rddBlock1.rddId, "rdd1", 2, level, false, Nil)
-    val stage = new StageInfo(0, 0, "stage0", 2, Seq(rddInfo), Nil, "details0",
-      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID)
-    listener.onStageSubmitted(SparkListenerStageSubmitted(stage, new Properties()))
-    Seq(rddBlock1, rddBlock2).foreach { block =>
-      listener.onBlockUpdated(SparkListenerBlockUpdated(
-        BlockUpdatedInfo(bm, block.blockId, level, block.memSize, block.diskSize)))
-    }
-    val broadcast = BroadcastBlockId(1L, "piece0")
-    listener.onBlockUpdated(SparkListenerBlockUpdated(
-      BlockUpdatedInfo(bm, broadcast, level, 5L, 6L)))
-    val offHeapBroadcast = BroadcastBlockId(2L, "piece0")
-    listener.onBlockUpdated(SparkListenerBlockUpdated(
-      BlockUpdatedInfo(bm, offHeapBroadcast, StorageLevel.OFF_HEAP, 7L, 0L)))
-    // BlockManager reports a removed block with its sizes and with replication 0, which keeps
-    // the memory, disk and off-heap flags of its storage level.
-    val removedLevel = StorageLevel(level.toInt, 0)
-    listener.onBlockUpdated(SparkListenerBlockUpdated(BlockUpdatedInfo(
-      bm, rddBlock1.blockId, removedLevel, rddBlock1.memSize, rddBlock1.diskSize)))
-    listener.onBlockUpdated(SparkListenerBlockUpdated(
-      BlockUpdatedInfo(bm, broadcast, removedLevel, 5L, 6L)))
-    listener.onBlockUpdated(SparkListenerBlockUpdated(BlockUpdatedInfo(
-      bm, offHeapBroadcast, StorageLevel(StorageLevel.OFF_HEAP.toInt, 0), 7L, 0L)))
+    Seq(None, Some(())).foreach { useDelta =>
+      val listener = new AppStatusListener(store, conf, true)
+      val bm = BlockManagerId("1", "1.example.com", 42)
+      listener.onExecutorAdded(SparkListenerExecutorAdded(1L, bm.executorId,
+        new ExecutorInfo(bm.host, 1, Map.empty, Map.empty)))
+      listener.onBlockManagerAdded(
+        SparkListenerBlockManagerAdded(1L, bm, 87L, Some(43L), Some(44L)))
+      val level = StorageLevel.MEMORY_AND_DISK
+      val rddBlock1 = RddBlock(1, 1, 1L, 2L)
+      val rddBlock2 = RddBlock(1, 2, 3L, 4L)
+      val rddInfo = new RDDInfo(rddBlock1.rddId, "rdd1", 2, level, false, Nil)
+      val stage = new StageInfo(0, 0, "stage0", 2, Seq(rddInfo), Nil, "details0",
+        resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID)
+      listener.onStageSubmitted(SparkListenerStageSubmitted(stage, new Properties()))
+      Seq(rddBlock1, rddBlock2).foreach { block =>
+        listener.onBlockUpdated(SparkListenerBlockUpdated(
+          BlockUpdatedInfo(bm, block.blockId, level, block.memSize, block.diskSize,
+            useDelta.map(_ => block.memSize), useDelta.map(_ => block.diskSize))))
+      }
+      val broadcast = BroadcastBlockId(1L, "piece0")
+      listener.onBlockUpdated(SparkListenerBlockUpdated(BlockUpdatedInfo(
+        bm, broadcast, level, 5L, 6L, useDelta.map(_ => 5L), useDelta.map(_ => 6L))))
+      val offHeapBroadcast = BroadcastBlockId(2L, "piece0")
+      listener.onBlockUpdated(SparkListenerBlockUpdated(BlockUpdatedInfo(
+        bm, offHeapBroadcast, StorageLevel.OFF_HEAP, 7L, 0L, useDelta.map(_ => 7L),
+        useDelta.map(_ => 0L))))
+      // BlockManager reports a removed block with its sizes and with replication 0, which keeps
+      // the memory, disk and off-heap flags of its storage level.
+      val removedLevel = StorageLevel(level.toInt, 0)
+      listener.onBlockUpdated(SparkListenerBlockUpdated(BlockUpdatedInfo(
+        bm, rddBlock1.blockId, removedLevel, rddBlock1.memSize, rddBlock1.diskSize,
+        useDelta.map(_ => -rddBlock1.memSize), useDelta.map(_ => -rddBlock1.diskSize))))
+      listener.onBlockUpdated(SparkListenerBlockUpdated(BlockUpdatedInfo(
+        bm, broadcast, removedLevel, 5L, 6L, useDelta.map(_ => -5L), useDelta.map(_ => -6L))))
+      listener.onBlockUpdated(SparkListenerBlockUpdated(BlockUpdatedInfo(
+        bm, offHeapBroadcast, StorageLevel(StorageLevel.OFF_HEAP.toInt, 0), 7L, 0L,
+        useDelta.map(_ => -7L), useDelta.map(_ => 0L))))
 
-    check[ExecutorSummaryWrapper](bm.executorId) { exec =>
-      assert(exec.info.memoryUsed == rddBlock2.memSize)
-      assert(exec.info.diskUsed == rddBlock2.diskSize)
-      assert(exec.info.memoryMetrics.get.usedOnHeapStorageMemory == rddBlock2.memSize)
-      assert(exec.info.memoryMetrics.get.usedOffHeapStorageMemory == 0)
-    }
-    check[RDDStorageInfoWrapper](rddBlock1.rddId) { wrapper =>
-      assert(wrapper.info.memoryUsed == rddBlock2.memSize)
-      assert(wrapper.info.diskUsed == rddBlock2.diskSize)
-      val dist = wrapper.info.dataDistribution.get.head
-      assert(dist.memoryUsed == rddBlock2.memSize)
-      assert(dist.diskUsed == rddBlock2.diskSize)
+      check[ExecutorSummaryWrapper](bm.executorId) { exec =>
+        assert(exec.info.memoryUsed == rddBlock2.memSize)
+        assert(exec.info.diskUsed == rddBlock2.diskSize)
+        assert(exec.info.memoryMetrics.get.usedOnHeapStorageMemory == rddBlock2.memSize)
+        assert(exec.info.memoryMetrics.get.usedOffHeapStorageMemory == 0)
+      }
+      check[RDDStorageInfoWrapper](rddBlock1.rddId) { wrapper =>
+        assert(wrapper.info.memoryUsed == rddBlock2.memSize)
+        assert(wrapper.info.diskUsed == rddBlock2.diskSize)
+        val dist = wrapper.info.dataDistribution.get.head
+        assert(dist.memoryUsed == rddBlock2.memSize)
+        assert(dist.diskUsed == rddBlock2.diskSize)
+      }
     }
   }
 
   test("SPARK-62711: Do not count the removal of an RDD block that an executor does not have") {
-    val listener = new AppStatusListener(store, conf, true)
-    val bm = BlockManagerId("1", "1.example.com", 42)
-    listener.onExecutorAdded(SparkListenerExecutorAdded(1L, bm.executorId,
-      new ExecutorInfo(bm.host, 1, Map.empty, Map.empty)))
-    listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(1L, bm, 42L))
-    val rddBlock = RddBlock(1, 1, 1L, 2L)
-    val level = StorageLevel.MEMORY_AND_DISK
-    val rddInfo = new RDDInfo(rddBlock.rddId, "rdd1", 2, level, false, Nil)
-    val rddInfo2 = new RDDInfo(2, "rdd2", 1, level, false, Nil)
-    val stage = new StageInfo(0, 0, "stage0", 2, Seq(rddInfo, rddInfo2), Nil, "details0",
-      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID)
-    listener.onStageSubmitted(SparkListenerStageSubmitted(stage, new Properties()))
-    listener.onBlockUpdated(SparkListenerBlockUpdated(
-      BlockUpdatedInfo(bm, rddBlock.blockId, level, rddBlock.memSize, rddBlock.diskSize)))
-    // Tasks fail before they store another block of the RDD and a block of another RDD.
-    // BlockManager still reports the removal of those blocks, with sizes 0 and an invalid
-    // storage level.
-    Seq(RDDBlockId(rddBlock.rddId, 2), RDDBlockId(rddInfo2.id, 0)).foreach { blockId =>
-      listener.onBlockUpdated(SparkListenerBlockUpdated(
-        BlockUpdatedInfo(bm, blockId, StorageLevel(0, 0), 0L, 0L)))
-    }
-    check[ExecutorSummaryWrapper](bm.executorId) { exec =>
-      assert(exec.info.rddBlocks == 1)
-    }
-    check[RDDStorageInfoWrapper](rddInfo2.id) { rdd =>
-      assert(rdd.info.dataDistribution.isEmpty)
-    }
+    Seq(None, Some(())).foreach { useDelta =>
+      val listener = new AppStatusListener(store, conf, true)
+      val bm = BlockManagerId("1", "1.example.com", 42)
+      listener.onExecutorAdded(SparkListenerExecutorAdded(1L, bm.executorId,
+        new ExecutorInfo(bm.host, 1, Map.empty, Map.empty)))
+      listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(1L, bm, 42L))
+      val rddBlock = RddBlock(1, 1, 1L, 2L)
+      val level = StorageLevel.MEMORY_AND_DISK
+      val rddInfo = new RDDInfo(rddBlock.rddId, "rdd1", 2, level, false, Nil)
+      val rddInfo2 = new RDDInfo(2, "rdd2", 1, level, false, Nil)
+      val stage = new StageInfo(0, 0, "stage0", 2, Seq(rddInfo, rddInfo2), Nil, "details0",
+        resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID)
+      listener.onStageSubmitted(SparkListenerStageSubmitted(stage, new Properties()))
+      listener.onBlockUpdated(SparkListenerBlockUpdated(BlockUpdatedInfo(
+        bm, rddBlock.blockId, level, rddBlock.memSize, rddBlock.diskSize,
+        useDelta.map(_ => rddBlock.memSize), useDelta.map(_ => rddBlock.diskSize))))
+      // Tasks fail before they store another block of the RDD and a block of another RDD.
+      // BlockManager still reports the removal of those blocks, with sizes 0 and an invalid
+      // storage level.
+      Seq(RDDBlockId(rddBlock.rddId, 2), RDDBlockId(rddInfo2.id, 0)).foreach { blockId =>
+        listener.onBlockUpdated(SparkListenerBlockUpdated(BlockUpdatedInfo(
+          bm, blockId, StorageLevel(0, 0), 0L, 0L, useDelta.map(_ => 0L), useDelta.map(_ => 0L))))
+      }
+      check[ExecutorSummaryWrapper](bm.executorId) { exec =>
+        assert(exec.info.rddBlocks == 1)
+      }
+      check[RDDStorageInfoWrapper](rddInfo2.id) { rdd =>
+        assert(rdd.info.dataDistribution.isEmpty)
+      }
 
-    listener.onUnpersistRDD(SparkListenerUnpersistRDD(rddBlock.rddId))
-    check[ExecutorSummaryWrapper](bm.executorId) { exec =>
-      assert(exec.info.memoryUsed == 0)
-      assert(exec.info.diskUsed == 0)
+      listener.onUnpersistRDD(SparkListenerUnpersistRDD(rddBlock.rddId))
+      check[ExecutorSummaryWrapper](bm.executorId) { exec =>
+        assert(exec.info.memoryUsed == 0)
+        assert(exec.info.diskUsed == 0)
+      }
     }
   }
 
