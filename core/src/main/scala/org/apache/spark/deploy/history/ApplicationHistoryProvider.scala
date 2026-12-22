@@ -55,6 +55,12 @@ private[history] case class LoadedAppUI(ui: SparkUI) {
 
   def valid: Boolean = _valid
 
+  /** Marks the UI as invalid, without waiting for the requests that are using it. */
+  def markInvalid(): Unit = {
+    _valid = false
+  }
+
+  /** Marks the UI as invalid and waits for the requests that are using it. */
   def invalidate(): Unit = {
     lock.writeLock().lock()
     try {

@@ -18,6 +18,7 @@
 package org.apache.spark.deploy.history
 
 import java.io._
+import java.net.URLClassLoader
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, StandardOpenOption}
 import java.util.{Date, Locale}
@@ -48,15 +49,16 @@ import org.apache.spark.io._
 import org.apache.spark.scheduler._
 import org.apache.spark.scheduler.cluster.ExecutorInfo
 import org.apache.spark.security.GroupMappingServiceProvider
-import org.apache.spark.status.AppStatusStore
+import org.apache.spark.status.{AppHistoryServerPlugin, AppStatusStore, ElementTrackingStore}
 import org.apache.spark.status.KVUtils
 import org.apache.spark.status.KVUtils.KVStoreScalaSerializer
 import org.apache.spark.status.api.v1.{ApplicationAttemptInfo, ApplicationInfo}
 import org.apache.spark.status.protobuf.KVStoreProtobufSerializer
 import org.apache.spark.storage.BlockManagerId
 import org.apache.spark.tags.ExtendedLevelDBTest
+import org.apache.spark.ui.SparkUI
 import org.apache.spark.util.{Clock, JsonProtocol, ManualClock, Utils}
-import org.apache.spark.util.kvstore.InMemoryStore
+import org.apache.spark.util.kvstore.{InMemoryStore, KVStore}
 import org.apache.spark.util.logging.DriverLogger
 
 abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with PrivateMethodTester {
@@ -1427,6 +1429,261 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
       assert(appInfo.head.attempts.head.completed)
 
       provider.onUIDetached(appId, None, freshUI.get.ui)
+    }
+  }
+
+  for {
+    storeType <- Seq("in-memory", "disk", "hybrid")
+    completeDuringReplay <- Seq(true, false)
+  } {
+    val step = if (completeDuringReplay) "replaying the log" else "creating the UI"
+    test(s"SPARK-63163: app completes while its UI is loading ($storeType store, $step)") {
+      withUILoadTestProvider(storeType) { (provider, storeDir) =>
+        val log = writeInProgressLog("app1")
+        provider.checkForLogs()
+
+        def completeApp(): Unit = {
+          completeLog("app1", log)
+          provider.checkForLogs()
+          assert(provider.getListing().next().attempts.head.completed)
+        }
+
+        val loadingUI = if (completeDuringReplay) {
+          provider.afterReplay = () => completeApp()
+          provider.getAppUI("app1", None).get
+        } else {
+          withUISetupHook {
+            completeApp()
+            // The load has opened the store, so it must not be deleted yet.
+            if (storeType == "disk") {
+              assert(appStoreExists(storeDir, "app1"))
+            }
+          } {
+            provider.getAppUI("app1", None).get
+          }
+        }
+        assert(!loadingUI.valid)
+        provider.onUIDetached("app1", None, loadingUI.ui)
+        assert(!appStoreExists(storeDir, "app1"))
+
+        val reloadedUI = provider.getAppUI("app1", None).get
+        assert(reloadedUI.valid)
+        assert(showsCompletedApp(reloadedUI))
+        provider.onUIDetached("app1", None, reloadedUI.ui)
+        // The store built from the final log is kept.
+        assert(appStoreExists(storeDir, "app1") === (storeType != "in-memory"))
+      }
+    }
+  }
+
+  test("SPARK-63163: ApplicationCache reloads a UI once if its app completes meanwhile") {
+    withUILoadTestProvider("disk") { (provider, _) =>
+      val log = writeInProgressLog("app1")
+      provider.checkForLogs()
+      provider.afterReplay = () => {
+        completeLog("app1", log)
+        provider.checkForLogs()
+      }
+
+      var loads = 0
+      val cache = new ApplicationCache(new ApplicationCacheOperations {
+        override def getAppUI(appId: String, attemptId: Option[String]): Option[LoadedAppUI] = {
+          loads += 1
+          provider.getAppUI(appId, attemptId)
+        }
+        override def attachSparkUI(
+            appId: String, attemptId: Option[String], ui: SparkUI, completed: Boolean): Unit = {}
+        override def detachSparkUI(appId: String, attemptId: Option[String], ui: SparkUI): Unit =
+          provider.onUIDetached(appId, attemptId, ui)
+      }, 1, new ManualClock())
+
+      (1 to 2).foreach { _ =>
+        cache.withSparkUI("app1", None) { ui =>
+          assert(ui.store.applicationInfo().attempts.head.completed)
+        }
+        assert(loads === 2)
+      }
+    }
+  }
+
+  Seq(true, false).foreach { fastParsing =>
+    test("SPARK-63163: a UI stays valid if the log of its in-progress app grows while it is " +
+        s"loading (fastInProgressParsing = $fastParsing)") {
+      // Otherwise a UI that takes longer to load than the scan interval would never be served.
+      withUILoadTestProvider("disk", _.set(FAST_IN_PROGRESS_PARSING, fastParsing)) {
+        (provider, _) =>
+          val log = writeInProgressLog("app1")
+          provider.checkForLogs()
+          provider.afterReplay = () => {
+            writeInProgressLog("app1", SparkListenerJobStart(0, 1L, Nil, null))
+            provider.checkForLogs()
+          }
+          val ui = provider.getAppUI("app1", None).get
+          assert(ui.valid)
+
+          completeLog("app1", log)
+          provider.checkForLogs()
+          assert(!ui.valid)
+      }
+    }
+  }
+
+  test("SPARK-63163: a UI stays valid if the log of its completed app is parsed again") {
+    // Without fast parsing, an app is completed once its in-progress log has the end event.
+    withUILoadTestProvider("disk", _.set(FAST_IN_PROGRESS_PARSING, false)) { (provider, _) =>
+      writeInProgressLog("app1", SparkListenerApplicationEnd(5L))
+      provider.checkForLogs()
+      assert(provider.getListing().next().attempts.head.completed)
+      provider.afterReplay = () => {
+        writeInProgressLog(
+          "app1", SparkListenerApplicationEnd(5L), SparkListenerJobStart(0, 1L, Nil, null))
+        provider.checkForLogs()
+      }
+      assert(provider.getAppUI("app1", None).get.valid)
+    }
+  }
+
+  Seq(true, false).foreach { fastParsing =>
+    test("SPARK-63163: the log of an in-progress app grows after its UI is detached " +
+        s"(fastInProgressParsing = $fastParsing)") {
+      withUILoadTestProvider("disk", _.set(FAST_IN_PROGRESS_PARSING, fastParsing)) {
+        (provider, storeDir) =>
+          writeInProgressLog("app1")
+          provider.checkForLogs()
+          val oldUI = provider.getAppUI("app1", None).get
+          provider.onUIDetached("app1", None, oldUI.ui)
+          assert(appStoreExists(storeDir, "app1"))
+
+          writeInProgressLog("app1", SparkListenerJobStart(0, 1L, Nil, null))
+          provider.checkForLogs()
+          provider.getAppUI("app1", None).get.ui.store.job(0)
+      }
+    }
+  }
+
+  test("SPARK-63163: app completes while a load of its UI that fails is in progress") {
+    withUILoadTestProvider("disk") { (provider, storeDir) =>
+      val log = writeInProgressLog("app1")
+      provider.checkForLogs()
+      withUISetupHook {
+        completeLog("app1", log)
+        provider.checkForLogs()
+        throw new IllegalStateException("setup failed")
+      } {
+        intercept[IllegalStateException](provider.getAppUI("app1", None))
+      }
+      assert(!appStoreExists(storeDir, "app1"))
+
+      val ui = provider.getAppUI("app1", None).get
+      assert(ui.valid)
+      assert(showsCompletedApp(ui))
+    }
+  }
+
+  test("SPARK-63163: event log is deleted while the UI is loading") {
+    withUILoadTestProvider("disk") { (provider, storeDir) =>
+      val log = writeInProgressLog("app1")
+      provider.checkForLogs()
+      provider.afterReplay = () => {
+        assert(log.delete())
+        provider.clock.advance(1)
+        provider.checkForLogs()
+        assert(provider.getListing().isEmpty)
+      }
+      val ui = provider.getAppUI("app1", None).get
+      assert(!ui.valid)
+      provider.onUIDetached("app1", None, ui.ui)
+      assert(!appStoreExists(storeDir, "app1"))
+      assert(provider.getAppUI("app1", None).isEmpty)
+    }
+  }
+
+  test("SPARK-63163: UI is loaded right before the listing of its completed app is updated") {
+    withUILoadTestProvider("disk") { (provider, _) =>
+      // Keep the in-progress log, as the load still uses it.
+      writeInProgressLog("app1")
+      provider.checkForLogs()
+      writeCompletedLog("app1")
+
+      val scanThread = new Thread(() => provider.checkForLogs(), "test-scan")
+      scanThread.setDaemon(true)
+      // Updating the listing needs this lock.
+      val ui = provider.listing.synchronized {
+        scanThread.start()
+        eventually(timeout(30.seconds), interval(10.milliseconds)) {
+          assert(scanThread.getState === Thread.State.BLOCKED)
+          assert(scanThread.getStackTrace.exists(_.getMethodName.contains("addListing")))
+        }
+        provider.getAppUI("app1", None).get
+      }
+      scanThread.join(30000)
+      assert(!scanThread.isAlive)
+      assert(!ui.valid)
+    }
+  }
+
+  test("SPARK-63163: app completes while its UI is being detached") {
+    withUILoadTestProvider("disk") { (provider, storeDir) =>
+      val log = writeInProgressLog("app1")
+      provider.checkForLogs()
+      val ui = provider.getAppUI("app1", None).get
+
+      val detachThread =
+        new Thread(() => provider.onUIDetached("app1", None, ui.ui), "test-detach")
+      val scanThread = new Thread(() => provider.checkForLogs(), "test-scan")
+      Seq(detachThread, scanThread).foreach(_.setDaemon(true))
+      // A request that is still using the UI.
+      ui.lock.readLock().lock()
+      try {
+        detachThread.start()
+        eventually(timeout(30.seconds), interval(10.milliseconds)) {
+          assert(ui.lock.hasQueuedThread(detachThread))
+        }
+        completeLog("app1", log)
+        scanThread.start()
+        eventually(timeout(30.seconds), interval(10.milliseconds)) {
+          assert(!scanThread.isAlive || ui.lock.hasQueuedThread(scanThread))
+        }
+        assert(appStoreExists(storeDir, "app1"))
+      } finally {
+        ui.lock.readLock().unlock()
+      }
+      Seq(detachThread, scanThread).foreach { thread =>
+        thread.join(30000)
+        assert(!thread.isAlive)
+      }
+      assert(!ui.valid)
+      assert(!appStoreExists(storeDir, "app1"))
+      assert(showsCompletedApp(provider.getAppUI("app1", None).get))
+    }
+  }
+
+  Seq("disk", "hybrid").foreach { storeType =>
+    test(s"SPARK-63163: outdated app store does not survive a restart ($storeType store)") {
+      withTempDir { storeDir =>
+        val conf = createTestConf(useHybridStore = storeType == "hybrid")
+          .set(LOCAL_STORE_DIR, storeDir.getAbsolutePath)
+        val log = writeInProgressLog("app1")
+        val provider = new FsHistoryProvider(conf)
+        try {
+          provider.checkForLogs()
+          val ui = provider.getAppUI("app1", None).get
+          completeLog("app1", log)
+          provider.checkForLogs()
+          assert(!ui.valid)
+        } finally {
+          // The invalidated UI is not detached before the History Server stops.
+          provider.stop()
+        }
+
+        val restarted = new FsHistoryProvider(conf)
+        try {
+          restarted.checkForLogs()
+          assert(showsCompletedApp(restarted.getAppUI("app1", None).get))
+        } finally {
+          restarted.stop()
+        }
+      }
     }
   }
 
@@ -3609,6 +3866,91 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
     }
   }
 
+  /** A provider that can run a function after the next replay of an event log for a UI. */
+  private class UILoadTestProvider(conf: SparkConf, val clock: ManualClock)
+    extends FsHistoryProvider(conf, clock) {
+
+    var afterReplay: () => Unit = () => ()
+
+    private[spark] override def rebuildAppStore(
+        store: KVStore,
+        reader: EventLogFileReader,
+        lastUpdated: Long): Unit = {
+      super.rebuildAppStore(store, reader, lastUpdated)
+      val fn = afterReplay
+      afterReplay = () => ()
+      fn()
+    }
+  }
+
+  /** Runs `body` with a provider that uses the given type of store, and the store directory. */
+  private def withUILoadTestProvider(
+      storeType: String,
+      updateConf: SparkConf => SparkConf = identity)(
+      body: (UILoadTestProvider, File) => Unit): Unit = {
+    withTempDir { storeDir =>
+      val conf = createTestConf(
+        inMemory = storeType == "in-memory", useHybridStore = storeType == "hybrid")
+      if (storeType != "in-memory") {
+        conf.set(LOCAL_STORE_DIR, storeDir.getAbsolutePath)
+      }
+      val provider = new UILoadTestProvider(updateConf(conf), new ManualClock(1L))
+      try {
+        body(provider, storeDir)
+      } finally {
+        provider.stop()
+      }
+    }
+  }
+
+  /** Runs `hook` when `body` loads a UI, after the app store is opened. */
+  private def withUISetupHook[T](hook: => Unit)(body: => T): T = {
+    var result: Option[T] = None
+    withTempDir { dir =>
+      val services = new File(dir, "META-INF/services")
+      assert(services.mkdirs())
+      Files.write(new File(services, classOf[AppHistoryServerPlugin].getName).toPath,
+        classOf[UISetupHookPlugin].getName.getBytes(StandardCharsets.UTF_8))
+      Utils.tryWithResource(new URLClassLoader(
+          Array(dir.toURI.toURL), Utils.getContextOrSparkClassLoader)) { loader =>
+        UISetupHookPlugin.hook = () => hook
+        try {
+          result = Some(Utils.withContextClassLoader(loader)(body))
+        } finally {
+          UISetupHookPlugin.hook = () => ()
+        }
+      }
+    }
+    result.get
+  }
+
+  private def writeInProgressLog(appId: String, events: SparkListenerEvent*): File = {
+    val log = newLogFile(appId, None, inProgress = true)
+    writeFile(log, None,
+      SparkListenerApplicationStart(appId, Some(appId), 1L, "test", None) +: events: _*)
+    log
+  }
+
+  private def writeCompletedLog(appId: String): Unit = {
+    writeFile(newLogFile(appId, None, inProgress = false), None,
+      SparkListenerApplicationStart(appId, Some(appId), 1L, "test", None),
+      SparkListenerApplicationEnd(5L))
+  }
+
+  /** Replaces the in-progress log of an app with the log of the completed app. */
+  private def completeLog(appId: String, inProgressLog: File): Unit = {
+    writeCompletedLog(appId)
+    assert(inProgressLog.delete())
+  }
+
+  private def appStoreExists(storeDir: File, appId: String): Boolean = {
+    Option(new File(storeDir, "apps").list()).exists(_.exists(_.startsWith(appId)))
+  }
+
+  private def showsCompletedApp(ui: LoadedAppUI): Boolean = {
+    ui.ui.store.applicationInfo().attempts.head.completed
+  }
+
   private class SafeModeTestProvider(conf: SparkConf, clock: Clock)
     extends FsHistoryProvider(conf, clock) {
 
@@ -3621,6 +3963,18 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
 
   }
 
+}
+
+/** Runs `UISetupHookPlugin.hook` when a UI is created. See `withUISetupHook`. */
+class UISetupHookPlugin extends AppHistoryServerPlugin {
+  override def createListeners(conf: SparkConf, store: ElementTrackingStore): Seq[SparkListener] =
+    Nil
+
+  override def setupUI(ui: SparkUI): Unit = UISetupHookPlugin.hook()
+}
+
+object UISetupHookPlugin {
+  @volatile var hook: () => Unit = () => ()
 }
 
 class TestGroupsMappingProvider extends GroupMappingServiceProvider {
