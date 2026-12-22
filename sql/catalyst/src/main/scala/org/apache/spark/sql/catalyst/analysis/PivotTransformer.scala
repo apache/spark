@@ -17,9 +17,12 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
+import scala.collection.immutable.HashSet
+
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
+  AliasHelper,
   And,
   Attribute,
   AttributeSet,
@@ -30,10 +33,11 @@ import org.apache.spark.sql.catalyst.expressions.{
   ExprUtils,
   ExtractValue,
   If,
+  InSet,
+  IsNull,
   Literal,
   NamedExpression,
   Or,
-  PredicateHelper,
   RuntimeReplaceableAggregate,
   SortOrder,
   UserDefinedExpression
@@ -62,7 +66,7 @@ import org.apache.spark.sql.types.StringType
  * Object used to transform [[Pivot]] node into a [[Project]] or [[Aggregate]] (based on the tree
  * structure below the [[Pivot]]).
  */
-object PivotTransformer extends PredicateHelper with SQLConfHelper {
+object PivotTransformer extends AliasHelper with SQLConfHelper {
 
   /**
    * Transform a pivot operation into an [[Aggregate]] or a combination of [[Aggregate]]s and
@@ -102,7 +106,7 @@ object PivotTransformer extends PredicateHelper with SQLConfHelper {
    *        - Handle special cases for [[First]], [[Last]], and [[ApproximatePercentile]] which
    *          have specific semantics around null handling.
    *        - Use a FILTER instead of the If for some aggregates, such as listagg, see
-   *          [[isRestrictedByFilter]].
+   *          [[isRestrictedByFilter]], when the pivot column is deterministic.
    */
   def apply(
       child: LogicalPlan,
@@ -167,9 +171,15 @@ object PivotTransformer extends PredicateHelper with SQLConfHelper {
       }
       Project(groupByExpressionsAttributes ++ pivotOutputs, secondAgg)
     } else {
-      // Shared by the DISTINCT copies, see guardArguments.
-      lazy val listedCondition = buildBalancedPredicate(
-        pivotValues.map(pivotValueCondition(pivotColumn, _)), Or)
+      // The FILTERs would evaluate a non-deterministic pivot column once per pivot value.
+      def restrictsByFilter(function: AggregateFunction): Boolean =
+        pivotColumn.deterministic && isRestrictedByFilter(function)
+      // Shared by the DISTINCT copies, see guardArguments. An InSet keeps the plan linear.
+      lazy val listedCondition: Expression = {
+        val (nullValues, values) = evalPivotValues.partition(_ == null)
+        val listed = Option.when(values.nonEmpty)(InSet(pivotColumn, HashSet() ++ values))
+        (listed ++ Option.when(nullValues.nonEmpty)(IsNull(pivotColumn))).reduce(Or)
+      }
       val pivotAggregates: Seq[NamedExpression] = pivotValues.flatMap { value =>
         aggregates.map { aggregate =>
           val filteredAggregate = aggregate
@@ -177,20 +187,24 @@ object PivotTransformer extends PredicateHelper with SQLConfHelper {
               // TODO: Evaluate these FILTERs with one generated projection per task instead of one
               // predicate per pivot value, and let any_value stop testing them once it has a value.
               case aggregateExpression: AggregateExpression
-                  if isRestrictedByFilter(aggregateExpression.aggregateFunction) =>
+                  if restrictsByFilter(aggregateExpression.aggregateFunction) =>
                 val condition = pivotValueCondition(pivotColumn, value)
+                val isDistinct = aggregateExpression.isDistinct
+                val sharesGuard = isDistinct && pivotValues.size > 1
                 aggregateExpression.copy(
                   // One copy per pivot value: a runtime-replaceable aggregate such as any_value
                   // becomes a declarative one such as First, whose buffer is tied to its instance.
                   aggregateFunction = guardArguments(
                     aggregateExpression.aggregateFunction.clone().asInstanceOf[AggregateFunction],
                     condition,
-                    if (aggregateExpression.isDistinct) listedCondition else condition),
+                    if (sharesGuard) listedCondition else condition,
+                    // Otherwise the optimizer guards the DISTINCT key.
+                    guardsAll = isDistinct && !conf.rewriteCountDistinctConditionalEnabled),
                   filter = Some(aggregateExpression.filter.map(And(_, condition))
                     .getOrElse(condition)))
               // Already restricted by the FILTER added above.
               case aggregateFunction: AggregateFunction
-                  if isRestrictedByFilter(aggregateFunction) =>
+                  if restrictsByFilter(aggregateFunction) =>
                 aggregateFunction
               case First(expression, _) =>
                 First(createIfExpression(expression, pivotColumn, value), true)
@@ -283,25 +297,31 @@ object PivotTransformer extends PredicateHelper with SQLConfHelper {
    * FILTER, such as the Expand of a DISTINCT aggregate. A deterministic one is wrapped in
    * `If(deterministicCondition, argument, NULL)` instead: a DISTINCT copy passes the condition that
    * the pivot column has one of the listed pivot values, so that its copies share one distinct
-   * group. A cast of the only ORDER BY key gets the If inside it, as the key does, so that
-   * listagg's DISTINCT check still sees a cast of the key.
+   * group. `guardsAll` wraps every one that is not a constant. A cast of the only ORDER BY key
+   * gets the If inside it, as the key does, so that listagg's DISTINCT check still sees a cast of
+   * the key.
    */
   private def guardArguments(
       function: AggregateFunction,
       condition: Expression,
-      deterministicCondition: Expression): AggregateFunction = {
-    def isSafe(e: Expression): Boolean = e.foldable || ExprUtils.canEvaluateUnconditionally(e)
+      deterministicCondition: Expression,
+      guardsAll: Boolean): AggregateFunction = {
+    def isSafe(e: Expression): Boolean =
+      e.foldable || (!guardsAll && ExprUtils.canEvaluateUnconditionally(e))
     def guard(e: Expression): Expression = If(
       if (e.deterministic) deterministicCondition else condition,
       e,
       Literal.create(null, e.dataType))
+    // Without aliases, as in listagg's DISTINCT check.
+    def isSameKey(left: Expression, right: Expression): Boolean =
+      trimAliases(left).semanticEquals(trimAliases(right))
     val castKey = function.children.collect { case order: SortOrder => order.child } match {
       case Seq(key) => function.children.collectFirst {
-        case cast: Cast if cast.child.semanticEquals(key) && !(isSafe(cast) && isSafe(key)) => key
+        case cast: Cast if isSameKey(cast.child, key) && !(isSafe(cast) && isSafe(key)) => key
       }
       case _ => None
     }
-    def isCastKey(e: Expression): Boolean = castKey.exists(_.semanticEquals(e))
+    def isCastKey(e: Expression): Boolean = castKey.exists(isSameKey(_, e))
     function.withNewChildren(function.children.map {
       case order: SortOrder if isCastKey(order.child) || !isSafe(order.child) =>
         order.copy(child = guard(order.child))
