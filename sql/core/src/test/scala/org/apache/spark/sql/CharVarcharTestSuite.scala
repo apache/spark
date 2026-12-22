@@ -5860,10 +5860,7 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
       // twice. The fixed-point analyzer resolves a subquery with the expression IDs of the first
       // read of a table in the outer query on the first read of it in the subquery, and pads a
       // comparison of the two only after it collects the outer references, which then name the
-      // outer column once, as in `self`. The single-pass analyzer does the same. The outer column
-      // is named twice when the column it is compared with is of another table, as in `cross`,
-      // or when either column comes from another read of the table than the first one in its
-      // query.
+      // outer column once, as in `self`. The single-pass analyzer does the same.
       val self = "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE st.c = st2.c) FROM st"
       val cross = "SELECT EXISTS (SELECT 1 FROM stb WHERE st.c = stb.c) FROM st"
       checkAnswerInEachAnalyzer(self, Row(true), Seq("exists(c)"))
