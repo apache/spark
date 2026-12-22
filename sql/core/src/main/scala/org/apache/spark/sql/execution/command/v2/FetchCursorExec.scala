@@ -226,12 +226,13 @@ case class FetchCursorExec(
   }
 
   /**
-   * Fetches multiple cursor columns into a single STRUCT variable.
+   * Prepares the assignment of multiple cursor columns to a single STRUCT variable.
    * This is a SQL Standard special case that allows:
    *   FETCH cursor_with_multiple_columns INTO single_struct_variable
    *
    * Each cursor column is cast to the corresponding struct field type using
-   * ANSI store assignment rules.
+   * ANSI store assignment rules. The target is resolved against its live declaration, so the
+   * caller must apply the returned action in the same critical section, as `run` does.
    */
   private def fetchIntoStruct(
       targetVar: VariableReference,

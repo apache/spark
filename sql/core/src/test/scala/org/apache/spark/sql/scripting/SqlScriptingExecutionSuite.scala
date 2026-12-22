@@ -899,7 +899,7 @@ class SqlScriptingExecutionSuite extends SharedSparkSession {
   test("a handler declared in a handler body does not handle an error its own body raises") {
     // The nested handler is skipped when lookup returns to its frame: the second division goes to
     // the handler of the outer block. A nested handler that caught its own error again would run
-    // the statements adding 100 and 1000 as well.
+    // twice, and the script would return 120; the statement adding 1000 runs in neither case.
     val script = """
       |BEGIN
       |  DECLARE c INT DEFAULT 0;
