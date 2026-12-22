@@ -184,8 +184,7 @@ class SubqueryExpressionResolver(expressionResolver: ExpressionResolver, resolve
 
     val resolvedSubqueryExpressionPlan = try {
       val resolvedPlan = SubqueryExpressionResolver.padStringComparisons(
-        resolver.resolve(unresolvedSubqueryPlan),
-        expressionIdAssigner
+        resolver.resolve(unresolvedSubqueryPlan)
       )
 
       val outerReferences = processOuterReferences(resolvedPlan)
@@ -234,26 +233,22 @@ object SubqueryExpressionResolver extends SQLConfHelper {
    * are left to the post-resolution rules, and the plans of nested subqueries are not visited
    * again, as they were padded when they were resolved.
    *
-   * A comparison of two attributes that have the same original expression ID, see
-   * [[ExpressionIdAssigner.originalExpressionId]], is left to the post-resolution rules as well,
-   * e.g. `t.c = t2.c` in `SELECT EXISTS (SELECT 1 FROM t AS t2 WHERE t.c = t2.c) FROM t`. The
-   * fixed-point Analyzer still sees one attribute on both sides of it when it pads the subquery
-   * and collects its outer references, as it gives the read of `t` in the subquery new expression
-   * IDs only afterwards, so the comparison does not change the outer references there either.
-   * The original expression IDs that the nested subqueries left to drop before this padding are
-   * dropped first, see [[ExpressionIdAssigner.dropDeferredOriginalExpressionIds]].
+   * A comparison that pads two columns of the same type falls back to the fixed-point Analyzer,
+   * e.g. `t.c = t2.c` in `SELECT EXISTS (SELECT 1 FROM t AS t2 WHERE t.c = t2.c) FROM t` with
+   * read-side padding off. The fixed-point Analyzer can still see one attribute on both sides of
+   * such a comparison when it pads the subquery and collects its outer references, as it can give
+   * the read of `t` in the subquery new expression IDs only afterwards, and then it leaves the
+   * comparison to the post-resolution rules. Padding it here can then change the outer
+   * references, e.g. to `exists(c, c)` instead of `exists(c)` for a struct column `c`.
    */
-  def padStringComparisons(
-      resolvedPlan: LogicalPlan,
-      expressionIdAssigner: ExpressionIdAssigner): LogicalPlan = {
-    expressionIdAssigner.dropDeferredOriginalExpressionIds()
+  def padStringComparisons(resolvedPlan: LogicalPlan): LogicalPlan = {
     ApplyCharTypePaddingHelper.paddingForCorrelatedStringComparison(
       plan = resolvedPlan,
       conf = conf,
-      isSameAttribute = (left, right) =>
-        left.semanticEquals(right) ||
-        expressionIdAssigner.originalExpressionId(left.exprId) ==
-          expressionIdAssigner.originalExpressionId(right.exprId)
+      onSameTypedColumnsPadded = () =>
+        throw new ExplicitlyUnsupportedResolverFeature(
+          ResolutionGap.CorrelatedPaddingOfSameTypedColumns
+        )
     )
   }
 }
