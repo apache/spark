@@ -22,6 +22,8 @@ import java.util.concurrent.TimeUnit
 
 import scala.language.implicitConversions
 
+import org.antlr.v4.runtime.{CharStreams, Token}
+
 import org.apache.spark.{SparkException, SparkThrowable}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, _}
@@ -424,7 +426,8 @@ class ExpressionParserSuite extends AnalysisTest {
       assertEqual("cast(a as object /* c */ <o object -- c\n <y int>>)", $"a".cast(nested))
       assertEqual("cast(a as object<o array<object<y int>>>)",
         $"a".cast(SqlObjectType(Array(StructField("o", ArrayType(y))))))
-      // OBJECT<>, OBJECT as an identifier and EMPTY OBJECT leave '>>' a shift operator.
+      // OBJECT<>, EMPTY OBJECT and OBJECT as an identifier leave '>>' a shift operator, except for
+      // an identifier compared with '<' when no '>' comparison follows it before the '>>'.
       hasShiftRight("cast(a as object<>) is null or 2 >> 1 = 1")
       hasShiftRight("cast(a as object<o object<>>) is null or 2 >> 1 = 1")
       assertEqual("object >> 1", ShiftRight($"object", Literal(1)))
@@ -432,6 +435,18 @@ class ExpressionParserSuite extends AnalysisTest {
         $"object" > 1 || ShiftRight(Literal(2), Literal(1)) === 1)
       assertEqual("object.object >> 1", ShiftRight($"object.object", Literal(1)))
       hasShiftRight("json_query(a, '$.b' EMPTY OBJECT ON EMPTY) is null or 2 >> 1 = 1")
+      hasShiftRight("object <= 1 or 2 >> 1 = 1")
+      hasShiftRight("object <=> 1 or 2 >> 1 = 1")
+      hasShiftRight("object << 1 or 2 >> 1 = 1")
+      hasShiftRight("object < 1 and x > 2 or 3 >> 1 = 1")
+      // A '<' in or after a comment that follows OBJECT is not the token after OBJECT.
+      Seq(
+        "select object /* a /* b */ < c */ , 2 >> 1 from t",
+        "select object -- c \\\n<- arrow\n, 2 >> 1 from t",
+        "select object -- c\r, 2\n< 3, 4 >> 1 from t").foreach { sql =>
+        val plan = defaultParser.parsePlan(sql)
+        assert(plan.expressions.exists(_.exists(_.isInstanceOf[ShiftRight])), sql)
+      }
     }
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
       checkError(
@@ -443,6 +458,24 @@ class ExpressionParserSuite extends AnalysisTest {
           "configKey" -> "spark.sql.objectType.enabled",
           "configValue" -> "true"))
       assertEqual("object >> 1", ShiftRight($"object", Literal(1)))
+    }
+  }
+
+  test("SPARK-62155: a leading OBJECT lexes the same whenever the lexer is configured") {
+    def tokenTypes(configureFirst: Boolean): Seq[Int] = {
+      val lexer = new SqlBaseLexer(
+        new UpperCaseCharStream(CharStreams.fromString("object < 1 or 2 >> 1 = 1")))
+      if (configureFirst) AbstractParser.configureLexer(lexer, SQLConf.get)
+      val first = lexer.nextToken().getType
+      if (!configureFirst) AbstractParser.configureLexer(lexer, SQLConf.get)
+      first +: Iterator.continually(lexer.nextToken().getType).takeWhile(_ != Token.EOF).toSeq
+    }
+    Seq("true", "false").foreach { enabled =>
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> enabled) {
+        val types = tokenTypes(configureFirst = true)
+        assert(types === tokenTypes(configureFirst = false))
+        assert(types.contains(SqlBaseLexer.SHIFT_RIGHT) === (enabled == "false"))
+      }
     }
   }
 

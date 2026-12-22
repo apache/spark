@@ -392,6 +392,7 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
         "configValue" -> "true"),
       cause = null)
   }
+
   def checkObjectTypeEnabled(): Unit = {
     if (!SqlApiConf.get.objectTypeEnabled) {
       throw objectTypeNotEnabledError()

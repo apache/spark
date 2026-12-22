@@ -196,6 +196,16 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
       assert(parse("map<object<y int>, object<y int>>") === MapType(y, y))
       assert(parse("object<a array<array<object<y int>>>>") ===
         SqlObjectType(Array(StructField("a", ArrayType(ArrayType(y))))))
+      // Whatever the lexer hides between OBJECT and '<' does not affect closing nested types.
+      // scalastyle:off nonascii
+      val separators = Seq("\u00A0", "\u2007", "\u202F", "/* x /* y */ */", "-- c\r")
+      // scalastyle:on nonascii
+      separators.foreach { sep =>
+        assert(parse(s"object$sep<o object$sep<y int>>") ===
+          SqlObjectType(Array(StructField("o", y))), sep)
+        assert(parse(s"array<object$sep<o object$sep<y int>>>") ===
+          ArrayType(SqlObjectType(Array(StructField("o", y)))), sep)
+      }
       // `sql` round trip.
       val t = parse(
         "object<`a b`: int not null comment 'c', o: object<y: array<int>>, e: object<>>")

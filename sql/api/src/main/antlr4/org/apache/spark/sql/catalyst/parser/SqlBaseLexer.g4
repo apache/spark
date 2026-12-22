@@ -87,33 +87,18 @@ import java.util.Deque;
   }
 
   /**
-   * OBJECT is also an identifier and appears in `EMPTY OBJECT`, so count it as an opening
-   * complex type only when the next significant character is '<' starting a type parameter
-   * list: not '<>' (OBJECT<> is never counted, so needs no decrement), '<=' or '<<'.
+   * Runs for each '<' token and counts it as opening an OBJECT type parameter list when the
+   * previous token on the default channel is OBJECT. `OBJECT<>`, whose '<>' is one token, and
+   * OBJECT followed by '<=', '<=>' or '<<' are never counted.
+   *
+   * OBJECT is also an identifier, and the lexer cannot tell a type parameter list from a
+   * comparison: while `object_type_enabled` is true, `object < 1` increases the counter as well.
+   * Only a '>' token decreases it, and a '>' that closes a type undoes only the increase of that
+   * type. So a later '>>' or '>>>' in the same text, with no '>' comparison in between, becomes
+   * separate '>' tokens instead of a shift operator, and the statement fails to parse.
    */
-  public void incComplexTypeLevelCounterIfTypeParameters() {
-    if (!object_type_enabled) {
-      return;
-    }
-    int i = 1;
-    while (true) {
-      int c = _input.LA(i);
-      if (Character.isWhitespace(c)) {
-        i++;
-      } else if (c == '/' && _input.LA(i + 1) == '*') {
-        // shortcut: nested bracketed comments end at the first '*/'.
-        i += 2;
-        while (_input.LA(i) != IntStream.EOF &&
-            !(_input.LA(i) == '*' && _input.LA(i + 1) == '/')) i++;
-        i += 2;
-      } else if (c == '-' && _input.LA(i + 1) == '-') {
-        while (_input.LA(i) != IntStream.EOF && _input.LA(i) != '\n') i++;
-      } else {
-        break;
-      }
-    }
-    int next = _input.LA(i + 1);
-    if (_input.LA(i) == '<' && next != '>' && next != '=' && next != '<') {
+  public void incComplexTypeLevelCounterIfObjectTypeParameters() {
+    if (object_type_enabled && lastDefaultChannelTokenType == OBJECT) {
       incComplexTypeLevelCounter();
     }
   }
@@ -148,8 +133,8 @@ import java.util.Deque;
   public boolean double_quoted_identifiers = false;
 
   /**
-   * When true, OBJECT<...> type syntax is enabled and `OBJECT` followed by `<` increments
-   * `complex_type_level_counter`.
+   * When true, OBJECT<...> type syntax is enabled and a '<' that follows OBJECT increases
+   * `complex_type_level_counter`, see `incComplexTypeLevelCounterIfObjectTypeParameters`.
    */
   public boolean object_type_enabled = false;
 
@@ -553,7 +538,7 @@ NULL: 'NULL';
 NULLS: 'NULLS';
 NUMERIC: 'NUMERIC';
 NORELY: 'NORELY';
-OBJECT: 'OBJECT' {incComplexTypeLevelCounterIfTypeParameters();};
+OBJECT: 'OBJECT';
 OF: 'OF';
 OFFSET: 'OFFSET';
 OMIT: 'OMIT';
@@ -754,7 +739,7 @@ EQ  : '=' | '==';
 NSEQ: '<=>';
 NEQ : '<>';
 NEQJ: '!=';
-LT  : '<';
+LT  : '<' {incComplexTypeLevelCounterIfObjectTypeParameters();};
 LTE : '<=' | '!>';
 GT  : '>' {decComplexTypeLevelCounter();};
 GTE : '>=' | '!<';
