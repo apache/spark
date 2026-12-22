@@ -80,17 +80,23 @@ object TypeUtils extends QueryErrorsBase {
     }
   }
 
+  private def isValidMapKeyType(keyType: DataType): Boolean = {
+    !keyType.existsRecursively {
+      case _: MapType | _: VariantType | _: FileType | _: VectorDataType => true
+      case _ => false
+    }
+  }
+
   def checkForMapKeyType(keyType: DataType): TypeCheckResult = {
-    if (keyType.existsRecursively(dt => dt.isInstanceOf[MapType] || dt.isInstanceOf[VariantType] ||
-      dt.isInstanceOf[FileType])) {
+    if (isValidMapKeyType(keyType)) {
+      TypeCheckResult.TypeCheckSuccess
+    } else {
       DataTypeMismatch(
         errorSubClass = "INVALID_MAP_KEY_TYPE",
         messageParameters = Map(
           "keyType" -> toSQLType(keyType)
         )
       )
-    } else {
-      TypeCheckResult.TypeCheckSuccess
     }
   }
 
@@ -177,7 +183,21 @@ object TypeUtils extends QueryErrorsBase {
     if (!conf.timestampNanosTypesEnabled && containsTimestampNanosType(dataType)) {
       throw DataTypeErrors.timestampNanosTypesNotEnabledError()
     }
-    failIfFileTypeDisabled(dataType, conf)
+    val fileTypeDisabled = !conf.isFileTypeEnabled
+    // When FILE is disabled, use its traversal to check VECTOR without reading the VECTOR
+    // setting for schemas that don't contain it.
+    def isDisabledFileOrVector(t: DataType): Boolean = t match {
+      case _: FileType => fileTypeDisabled
+      case _: VectorDataType => !conf.isVectorTypeEnabled
+      case _ => false
+    }
+    if ((fileTypeDisabled || !conf.isVectorTypeEnabled) &&
+        dataType.existsRecursively(isDisabledFileOrVector)) {
+      if (fileTypeDisabled && dataType.existsRecursively(_.isInstanceOf[FileType])) {
+        throw QueryCompilationErrors.unsupportedFileTypeError()
+      }
+      throw DataTypeErrors.vectorTypeNotEnabledError()
+    }
     if (!conf.geospatialEnabled && dataType.existsRecursively(isGeoSpatialType)) {
       throw new org.apache.spark.sql.AnalysisException(
         errorClass = "UNSUPPORTED_FEATURE.GEOSPATIAL_DISABLED",
