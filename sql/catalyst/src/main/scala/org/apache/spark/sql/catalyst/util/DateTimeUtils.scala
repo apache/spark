@@ -1582,36 +1582,13 @@ object DateTimeUtils extends SparkDateTimeUtils {
    */
   def timeBucketFromTimestampDTInterval(
       bucketMicros: Long, tsMicros: Long, originMicros: Long, zoneId: ZoneId): (Long, Long) = {
-    val diff = MathUtils.subtractExact(tsMicros, originMicros)
-    val k = MathUtils.floorDiv(diff, bucketMicros)
-
-    def boundary(kk: Long): Long =
-      timeBucketFromIndexDTInterval(bucketMicros, kk, originMicros, zoneId)
-
     if (bucketMicros / MICROS_PER_DAY != 0) {
-      // Multi-day: calendar-day arithmetic makes boundaries drift off the linear grid as offset
-      // shifts accumulate between origin and ts. A DST shift (e.g. America/Los_Angeles) is 1h, so
-      // the estimate is off by at most one; a date-line shift (e.g. Pacific/Apia 2011) can reach a
-      // full bucket, so it can be off by more than one. Step the index until the bucket contains
-      // ts: the first loop walks down while the start is past ts, the second walks up while the
-      // next start is not, landing on boundary(k) <= ts < boundary(k + 1). The start of the last
-      // step is kept, so it is not computed again.
-      var adjusted = k
-      var start = boundary(adjusted)
-      while (start > tsMicros) {
-        adjusted = MathUtils.subtractExact(adjusted, 1L)
-        start = boundary(adjusted)
-      }
-      var next = boundary(MathUtils.addExact(adjusted, 1L))
-      while (next <= tsMicros) {
-        adjusted = MathUtils.addExact(adjusted, 1L)
-        start = next
-        next = boundary(MathUtils.addExact(adjusted, 1L))
-      }
-      return (adjusted, start)
+      return searchDayBucket(bucketMicros, tsMicros, originMicros, zoneId, IndexAndStart)
     }
     // Sub-day: pure UTC arithmetic, the linear estimate is exact.
-    (k, boundary(k))
+    val diff = MathUtils.subtractExact(tsMicros, originMicros)
+    val k = MathUtils.floorDiv(diff, bucketMicros)
+    (k, timeBucketFromIndexDTInterval(bucketMicros, k, originMicros, zoneId))
   }
 
   /**
@@ -1633,6 +1610,39 @@ object DateTimeUtils extends SparkDateTimeUtils {
       zoneId: ZoneId): (Long, Long, Long) = {
     require(bucketMicros >= MICROS_PER_DAY,
       s"A bucket of $bucketMicros microseconds is under a day")
+    searchDayBucket(bucketMicros, tsMicros, originMicros, zoneId, IndexStartAndNext)
+  }
+
+  /**
+   * Makes the result of [[searchDayBucket]] from the index of the bucket, its start and the start
+   * of the next bucket. Each caller passes a shared instance, so the search allocates only the
+   * result that its caller returns.
+   */
+  private trait DayBucketResult[R] {
+    def apply(index: Long, start: Long, next: Long): R
+  }
+
+  private object IndexAndStart extends DayBucketResult[(Long, Long)] {
+    override def apply(index: Long, start: Long, next: Long): (Long, Long) = (index, start)
+  }
+
+  private object IndexStartAndNext extends DayBucketResult[(Long, Long, Long)] {
+    override def apply(index: Long, start: Long, next: Long): (Long, Long, Long) =
+      (index, start, next)
+  }
+
+  /**
+   * The search for the bucket of a day or more containing `tsMicros`, shared by
+   * [[timeBucketFromTimestampDTInterval]] and [[timeBucketAndNextFromTimestampDTInterval]].
+   * It returns `result` applied to the index of the bucket, its start and the start of the next
+   * bucket.
+   */
+  private def searchDayBucket[R](
+      bucketMicros: Long,
+      tsMicros: Long,
+      originMicros: Long,
+      zoneId: ZoneId,
+      result: DayBucketResult[R]): R = {
     val diff = MathUtils.subtractExact(tsMicros, originMicros)
     val k = MathUtils.floorDiv(diff, bucketMicros)
 
@@ -1658,7 +1668,7 @@ object DateTimeUtils extends SparkDateTimeUtils {
       start = next
       next = boundary(MathUtils.addExact(adjusted, 1L))
     }
-    (adjusted, start, next)
+    result(adjusted, start, next)
   }
 
   /**
