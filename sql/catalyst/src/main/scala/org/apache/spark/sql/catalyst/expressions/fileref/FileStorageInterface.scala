@@ -84,8 +84,10 @@ trait FileStorageInterface extends Closeable {
 
   /**
    * The metadata of the file at `path`. Throws the Hadoop FileSystem exceptions unmapped:
-   * FileNotFoundException, AccessDeniedException / AccessControlException, and an IOException
-   * for a directory; callers map them to their own error conditions.
+   * FileNotFoundException for a missing file, AccessDeniedException / AccessControlException
+   * for a refused lookup, and PathIsDirectoryException for a directory; a path that Hadoop cannot
+   * parse, such as the empty string, throws InvalidFilePathException. Callers map them to their
+   * own error conditions.
    */
   def getFileMetadata(path: String): FileMetadata
 

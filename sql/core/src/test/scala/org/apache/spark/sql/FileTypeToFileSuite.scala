@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.expressions.fileref.{FileStorageExpression,
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.execution.ExtendedMode
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions.{call_function, col}
 import org.apache.spark.sql.internal.SQLConf
@@ -207,7 +208,7 @@ class FileTypeToFileSuite extends StreamTest with AdaptiveSparkPlanHelper {
           assert(FileTypeDriverAccessFileSystem.statusLookupsOf(missing) === 0)
           assertNoDriverAccess()
 
-          // TRY_TO_FILE gives NULL for the missing file, which a filter on the value drops.
+          // TRY_TO_FILE gives NULL for the missing file, and the filter keeps only its row.
           checkAnswer(
             sql("SELECT id FROM (SELECT id, try_to_file(path) AS f FROM paths) " +
               "WHERE f IS NULL"),
@@ -255,11 +256,23 @@ class FileTypeToFileSuite extends StreamTest with AdaptiveSparkPlanHelper {
           sql("CREATE TABLE pt (id INT, p STRING) USING parquet PARTITIONED BY (p)")
           sql("INSERT INTO pt VALUES (1, 'a.txt'), (2, 'missing.txt')")
           val prefix = FileTypeDriverAccessFileSystem.uriOf(dir) + "/"
-          Seq("parquet", "").foreach { v1List =>
-            withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> v1List) {
-              val df = sql(s"SELECT id FROM pt WHERE try_to_file(concat('$prefix', p)) IS NULL")
-              checkPlannedWithoutLookup(df)
-              checkAnswer(df, Row(2))
+          val filter = s"try_to_file(concat('$prefix', p)) IS NULL"
+          // A table of a file source in the session catalog reads through the V1 file source.
+          val df = sql(s"SELECT id FROM pt WHERE $filter")
+          checkPlannedWithoutLookup(df)
+          checkAnswer(df, Row(2))
+          assertNoDriverAccess()
+          // A V2 file scan, which a read through the DataFrameReader gets when parquet is not a
+          // V1 source, pushes its partition filters in FileScanBuilder.
+          withTempPath { path =>
+            sql("SELECT id, p FROM pt").write.partitionBy("p").parquet(path.getCanonicalPath)
+            withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
+              val v2 = spark.read.parquet(path.getCanonicalPath).where(filter).select("id")
+              assert(collect(v2.queryExecution.executedPlan) {
+                case b: BatchScanExec => b
+              }.nonEmpty)
+              checkPlannedWithoutLookup(v2)
+              checkAnswer(v2, Row(2))
               assertNoDriverAccess()
             }
           }
@@ -280,6 +293,14 @@ class FileTypeToFileSuite extends StreamTest with AdaptiveSparkPlanHelper {
       assert(storageExpressions.forall(_.hadoopConf.isDefined), analyzed)
       // One broadcast serves the plan of the analysis.
       assert(storageExpressions.map(_.hadoopConf.get.id).distinct.size === 1)
+      // Plans that differ in the broadcast only are the same plan.
+      storageExpressions.foreach {
+        case t: ToFile => assert(t.canonicalized === t.copy(hadoopConf = None).canonicalized)
+        case t: TryToFile => assert(t.canonicalized === t.copy(hadoopConf = None).canonicalized)
+        case _ =>
+      }
+      assert(storageExpressions.count(e => e.isInstanceOf[ToFile]) === 2)
+      assert(storageExpressions.count(e => e.isInstanceOf[TryToFile]) === 1)
       assert(storageExpressions.exists(_.isInstanceOf[LoadFileContent]))
       assert(df.collect().head.getString(2) === "abc")
     }

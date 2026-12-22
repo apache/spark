@@ -46,12 +46,15 @@ import org.apache.spark.util.SerializableConfiguration
  * one (see [[FileChecksums]]); `offset`, `content_type` and the inline bytes are not set. The
  * value is a FILE of unknown mode, which can be written to a FILE EXTERNAL column.
  *
- * The metadata is looked up when the expression is evaluated, in the tasks, as the bytes of
- * [[LoadFileContent]] are read, and never while the query is planned: the expression is not
- * foldable, and the planners that evaluate expressions on the driver leave it to the tasks, see
- * [[LoadFileContent.readsFile]]. It is deterministic and expensive, so that the optimizer pushes
- * a filter that does not use its result below the projection that makes it, and keeps one that
- * does above, and no metadata is looked up for the rows that the pushed filter drops.
+ * The metadata is looked up where the expression is evaluated, as the bytes of
+ * [[LoadFileContent]] are read: in the tasks, or on the driver for the operators that evaluate
+ * expressions there while a query runs, such as the projection of a top-N collect whose sort
+ * order looks up no file and the build keys of a broadcast hash join. It is never looked up
+ * while the query is planned: the expression is not foldable, and the planners that evaluate
+ * expressions on the driver leave it to the tasks, see [[LoadFileContent.readsFile]]. It is
+ * deterministic and expensive, so that the optimizer pushes a filter that does not use its
+ * result below the projection that makes it, and keeps one that does above, and no metadata is
+ * looked up for the rows that the pushed filter drops.
  *
  * A missing file fails with `TO_FILE_ERROR.FILE_NOT_EXISTS`, a file that the file system refuses
  * to look up with an access-denied error with `TO_FILE_AUTHORIZATION_ERROR.READ_UNAUTHORIZED`,
@@ -107,13 +110,16 @@ sealed trait ToFileBase
    */
   def toFile(path: UTF8String): InternalRow = {
     val pathString = path.toString
-    val metadata = try storage.getFileMetadata(pathString) catch {
+    // Forced before the try, so that a failure to set up the storage keeps its own error.
+    val fileStorage = storage
+    val metadata = try fileStorage.getFileMetadata(pathString) catch {
       case NonFatal(e) =>
-        val (error, repeatable) = ToFileBase.mapError(pathString, e)
         // A transient failure must fail the task, so that two evaluations of one row cannot see
         // different values.
-        if (!failOnError && repeatable && !LoadFileContent.isInterrupt(e)) return null
-        throw error
+        if (!failOnError && ToFileBase.isRepeatable(e) && !LoadFileContent.isInterrupt(e)) {
+          return null
+        }
+        throw ToFileBase.toFileError(pathString, e)
     }
     val values = new Array[Any](FileType.FIELDS.length)
     values(FileType.URI_INDEX) = path
@@ -139,15 +145,20 @@ sealed trait ToFileBase
 
 object ToFileBase {
 
-  // The error of a failed lookup of the metadata of `path`, and whether the failure is
-  // repeatable, rather than one that a second lookup may not have.
-  private def mapError(path: String, e: Throwable): (Throwable, Boolean) = e match {
-    case _: FileNotFoundException => (QueryExecutionErrors.toFileNotExistsError(path, e), true)
+  // Whether a failed lookup of the metadata of a file is repeatable, rather than one that a
+  // second lookup may not have.
+  private def isRepeatable(e: Throwable): Boolean = e match {
+    case _: FileNotFoundException | _: AccessDeniedException | _: AccessControlException |
+         _: PathIsDirectoryException | _: InvalidFilePathException => true
+    case _ => false
+  }
+
+  // The error of a failed lookup of the metadata of `path`.
+  private def toFileError(path: String, e: Throwable): Throwable = e match {
+    case _: FileNotFoundException => QueryExecutionErrors.toFileNotExistsError(path, e)
     case _: AccessDeniedException | _: AccessControlException =>
-      (QueryExecutionErrors.toFileReadUnauthorizedError(path, e), true)
-    case _: PathIsDirectoryException | _: InvalidFilePathException =>
-      (QueryExecutionErrors.toFileFailedToReadError(path, e), true)
-    case _ => (QueryExecutionErrors.toFileFailedToReadError(path, e), false)
+      QueryExecutionErrors.toFileReadUnauthorizedError(path, e)
+    case _ => QueryExecutionErrors.toFileFailedToReadError(path, e)
   }
 }
 

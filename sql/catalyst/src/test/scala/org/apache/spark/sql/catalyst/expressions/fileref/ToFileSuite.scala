@@ -23,11 +23,12 @@ import java.nio.file.{AccessDeniedException, Files}
 
 import org.apache.hadoop.fs.{EtagSource, FileStatus, Path, PathIsDirectoryException, RawLocalFileSystem}
 
-import org.apache.spark.{SparkFunSuite, SparkRuntimeException}
+import org.apache.spark.{SparkException, SparkFunSuite, SparkRuntimeException, TaskContext}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.{BoundReference, CodegenObjectFactoryMode, Expression, ExpressionEvalHelper, GenericInternalRow, GetStructField, Literal, Uuid}
+import org.apache.spark.sql.catalyst.expressions.codegen.GenerateMutableProjection
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BinaryType, FileType, IntegerType, NullType, StringType}
 import org.apache.spark.unsafe.types.UTF8String
@@ -263,6 +264,25 @@ class ToFileSuite extends SparkFunSuite with ExpressionEvalHelper {
     Seq(ToFile(path), TryToFile(path)).foreach { expr =>
       val e = intercept[SparkRuntimeException](expr.eval(input(p)))
       assert(e.getCondition === "TO_FILE_ERROR.FAILED_TO_READ_FILE")
+    }
+  }
+
+  test("a failure to set up the storage keeps its own error") {
+    // In a task, the storage of an expression that no analyzer bound fails to be set up while
+    // testing. That failure is not a failed lookup of the path, also for TRY_TO_FILE.
+    Seq(ToFile(path), TryToFile(path)).foreach { expr =>
+      // Compiled outside the task, whose SQL configuration is read-only.
+      val generated = GenerateMutableProjection.generate(Seq(expr))
+      Seq[InternalRow => Any](expr.eval, generated(_)).foreach { evaluate =>
+        TaskContext.setTaskContext(TaskContext.empty())
+        try {
+          val e = intercept[SparkException](evaluate(input("/no/such/file")))
+          assert(e.getCondition === "INTERNAL_ERROR", e)
+          assert(e.getMessage.contains("without the Hadoop configuration of the session"), e)
+        } finally {
+          TaskContext.unset()
+        }
+      }
     }
   }
 
