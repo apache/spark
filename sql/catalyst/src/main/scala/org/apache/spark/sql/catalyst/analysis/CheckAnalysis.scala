@@ -260,7 +260,8 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
     }
     val missingCol = a.sql
     // A column that `ExtractWindowExpressions` generated for the window functions above a HAVING
-    // is left out, as no name in the HAVING condition can resolve to it.
+    // is internal and is left out of the proposals: a name in the HAVING condition is not meant to
+    // resolve to it, for the exception see `Analyzer.WINDOW_INPUT_BELOW_HAVING`.
     val candidates = operator.inputSet.toSeq
       .filterNot(Analyzer.isWindowInputBelowHaving)
       .map(attr => attr.qualifier :+ attr.name)

@@ -773,8 +773,9 @@ GROUP BY region
 HAVING RNK <= 2
 ORDER BY region;
 
--- A name in HAVING never resolves to a column generated to compute the window functions: it
--- resolves to the column with that name, or fails if only a window function has that alias
+-- A name in HAVING does not resolve to a column generated to compute the window functions, except
+-- in the documented cases after the IDENTIFIER clauses below: it resolves to the column with that
+-- name, or fails if only a window function has that alias
 SELECT region, SUM(amount) AS revenue,
        RANK() OVER (ORDER BY SUM(amount) DESC) AS _w0
 FROM regionSales
@@ -1031,6 +1032,68 @@ GROUP BY ROLLUP(region)
 HAVING IDENTIFIER('_w0') > 100
 ORDER BY region;
 
+-- The documented exceptions: the name that an IDENTIFIER clause builds from an argument that
+-- cannot be evaluated when the window functions are extracted is not reserved, so it resolves to
+-- the generated column, here the sum of the group: an argument with an optional reference that
+-- names no column or variable, ...
+SET spark.sql.optionalReferences.enabled=true;
+
+SELECT region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY region
+HAVING IDENTIFIER(coalesce(nosuch?, '_w0')) > 100
+ORDER BY region;
+
+-- ... while an optional reference to a variable is evaluated, so the name is reserved ...
+DECLARE OR REPLACE VARIABLE v STRING DEFAULT '_w0';
+
+SELECT region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY region
+HAVING IDENTIFIER(coalesce(v?, 'x')) > 100
+ORDER BY region;
+
+DROP TEMPORARY VARIABLE v;
+
+RESET spark.sql.optionalReferences.enabled;
+
+-- ... or, under spark.sql.legacy.parameterSubstitution.constantsOnly, a parameter marker in a
+-- HAVING inside a scalar subquery in the SELECT list, where two groups pass, ...
+SET spark.sql.legacy.parameterSubstitution.constantsOnly=true;
+
+EXECUTE IMMEDIATE 'SELECT (SELECT COUNT(*) FROM (SELECT region, SUM(SUM(amount)) OVER () AS total
+  FROM regionSales GROUP BY region HAVING IDENTIFIER(:c) > 100)) AS n' USING '_w0' AS c;
+
+-- ... inside an EXISTS subquery in the WHERE clause, where two groups pass, so that the row of
+-- the outer query is returned, ...
+EXECUTE IMMEDIATE 'SELECT * FROM VALUES (1) AS o(x) WHERE EXISTS (SELECT region,
+  SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region HAVING IDENTIFIER(:c) > 100)'
+  USING '_w0' AS c;
+
+-- ... or inside an IN subquery in the WHERE clause, where two groups pass, so that the subquery
+-- returns 2 - 1 and the row of the outer query is returned
+EXECUTE IMMEDIATE 'SELECT * FROM VALUES (1) AS o(x) WHERE x IN (SELECT COUNT(*) - 1 FROM
+  (SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+  HAVING IDENTIFIER(:c) > 100))' USING '_w0' AS c;
+
+-- A HAVING in a derived table of the query waits until the parameter marker is bound, so the name
+-- is reserved, ...
+EXECUTE IMMEDIATE 'SELECT COUNT(*) AS n FROM (SELECT region, SUM(SUM(amount)) OVER () AS total
+  FROM regionSales GROUP BY region HAVING IDENTIFIER(:c) > 100)' USING '_w0' AS c;
+
+-- ... and so does a HAVING of a query with window functions whose condition has a subquery with
+-- such a HAVING, so that the name in the subquery is reserved, ...
+EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY region HAVING EXISTS (SELECT 1 FROM (SELECT region, SUM(SUM(amount)) OVER () AS t2
+  FROM regionSales GROUP BY region HAVING IDENTIFIER(:c) > 100)) ORDER BY region'
+  USING '_w0' AS c;
+
+-- ... and a HAVING in a CTE of the query
+EXECUTE IMMEDIATE 'WITH w AS (SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY region HAVING IDENTIFIER(:c) > 100) SELECT COUNT(*) AS n FROM w' USING '_w0' AS c;
+
+RESET spark.sql.legacy.parameterSubstitution.constantsOnly;
+
 -- A name in a lambda function, which possibly becomes a column only after the window functions are
 -- extracted, cannot resolve to a generated column either
 SELECT region, SUM(SUM(amount)) OVER () AS total
@@ -1073,6 +1136,36 @@ ORDER BY region;
 
 DROP TEMPORARY VARIABLE _w0;
 
+-- HAVING is evaluated before the window functions also under
+-- spark.sql.legacy.keepInputColumnCoercionOnReResolution, under which a name in the condition that
+-- is an input column and a SELECT alias, here `amount`, still resolves again to the alias, but
+-- with the type coercion done for the input column: the window functions see only the groups that
+-- HAVING keeps, the alias of a window function that is also an input column fails, and a SELECT
+-- alias named `_w0` resolves to that alias, not to the generated column of that name for the
+-- MIN(amount) that the window function orders by
+SET spark.sql.legacy.keepInputColumnCoercionOnReResolution=true;
+
+SELECT region, MAX(amount) AS amount, COUNT(*) OVER () AS cnt
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING amount > 50
+ORDER BY region;
+
+SELECT region, SUM(SUM(amount)) OVER () AS amount
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING amount > 100
+ORDER BY region;
+
+SELECT region, SUM(amount) AS _w0, MAX(amount) AS amount,
+       RANK() OVER (ORDER BY MIN(amount) DESC) AS rnk
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING _w0 > 100 AND amount > 50
+ORDER BY region;
+
+RESET spark.sql.legacy.keepInputColumnCoercionOnReResolution;
+
 -- As with a plain GROUP BY, a name in HAVING that is the alias of a window function can still
 -- resolve to a session variable
 DECLARE OR REPLACE VARIABLE rnk INT DEFAULT 1;
@@ -1093,6 +1186,15 @@ ORDER BY region;
 
 DROP TEMPORARY VARIABLE rnk;
 
+-- ... or to a local variable of a SQL script, here 1, so that HAVING keeps every group ...
+--QUERY-DELIMITER-START
+BEGIN
+  DECLARE rnk INT DEFAULT 1;
+  SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+  FROM regionSales GROUP BY ROLLUP(region) HAVING rnk <= 2 ORDER BY region;
+END;
+--QUERY-DELIMITER-END
+
 -- ... or, in a subquery, to a column of the outer query: here o.rnk, so that HAVING keeps no group
 -- when o.rnk is 3 and every group when o.rnk is 1
 SELECT * FROM VALUES (3) AS o(rnk)
@@ -1106,6 +1208,21 @@ WHERE EXISTS (SELECT region, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
               FROM regionSales
               GROUP BY ROLLUP(region)
               HAVING rnk <= 2);
+
+-- ... or to a function that can be called without parentheses, here current_date, which is never
+-- NULL, so that HAVING keeps no group ...
+SELECT region, LAG(SUM(amount)) OVER (ORDER BY region) AS current_date
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING current_date IS NULL
+ORDER BY region;
+
+-- ... as with a plain GROUP BY
+SELECT region, LAG(SUM(amount)) OVER (ORDER BY region) AS current_date
+FROM regionSales
+GROUP BY region
+HAVING current_date IS NULL
+ORDER BY region;
 
 -- A name that is the alias of a window function and an input column that is neither grouped nor
 -- aggregated fails, as HAVING can use such a column only inside an aggregate function, also when
@@ -1168,6 +1285,20 @@ FROM regionSales
 GROUP BY ROLLUP(region)
 HAVING region IS NOT NULL
 ORDER BY region;
+
+-- A query whose SELECT list also has a generator function keeps the previous placement, as the
+-- configuration doc says: HAVING is evaluated after the window functions, which also see the
+-- group that HAVING removes, here the grand total, and it can reference the alias of a window
+-- function
+SELECT explode(array(region)) AS col, COUNT(*) OVER () AS cnt
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING col IS NOT NULL;
+
+SELECT explode(array(region)) AS col, COUNT(*) OVER () AS cnt
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING cnt > 3;
 
 -- grouping() and grouping_id() with arguments in HAVING, also when the condition needs an implicit
 -- cast
@@ -1441,6 +1572,82 @@ FROM regionSales
 GROUP BY GROUPING SETS (())
 QUALIFY GROUPING_ID() = 0;
 
+-- A grand total returns one row also when its SELECT list computes nothing but a SQL function
+-- without arguments apart from window functions: with a grouping function in HAVING, QUALIFY or
+-- ORDER BY, without one, without GROUP BY, and over an empty input ...
+CREATE TEMPORARY FUNCTION one() RETURNS INT RETURN 1;
+
+SELECT one() AS x, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L;
+
+SELECT one() AS x, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+QUALIFY GROUPING_ID() = 0L;
+
+SELECT one() AS x
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+ORDER BY GROUPING_ID();
+
+SELECT one() AS x, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+ORDER BY GROUPING_ID();
+
+SELECT one() AS x
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L;
+
+SELECT one() AS x, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (());
+
+SELECT one() AS x
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING true;
+
+SELECT one() AS x, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+WHERE c > 5
+GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L;
+
+SELECT one() AS x
+FROM VALUES (1), (2), (3) AS t(c)
+WHERE c > 5
+GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L;
+
+SELECT one() AS x
+FROM VALUES (1), (2), (3) AS t(c)
+WHERE c > 5
+HAVING true;
+
+-- ... as does a grand total that computes a literal, a SQL function without arguments together
+-- with an aggregate function or a grouping function, or a SQL function of a literal
+SELECT 1 AS x, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L;
+
+SELECT one() AS x, SUM(c) AS s, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L;
+
+SELECT one() AS x, GROUPING_ID() AS g, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (());
+
+SELECT plus_one(1) AS x, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L;
+
 -- A grouping function without GROUP BY is still an error
 SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
 FROM regionSales
@@ -1602,6 +1809,15 @@ WHERE EXISTS (SELECT region, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
               GROUP BY ROLLUP(region)
               HAVING rnk <= 2);
 
+-- With the legacy behavior, a name in HAVING that is the alias of a window function and the name
+-- of a function that can be called without parentheses resolves to the window function, which is
+-- NULL for the first row, the grand total
+SELECT region, LAG(SUM(amount)) OVER (ORDER BY region) AS current_date
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING current_date IS NULL
+ORDER BY region;
+
 -- With the legacy behavior, a name in HAVING can resolve to a column generated to compute the
 -- window functions, and is ambiguous if a column of the SELECT list has the same name
 SELECT region, SUM(amount) AS revenue,
@@ -1723,10 +1939,44 @@ ORDER BY region;
 
 RESET spark.sql.analyzer.singlePassResolver.enabledTentatively;
 
-SET spark.sql.analyzer.havingBeforeWindowFunctions.enabled=true;
+-- With the legacy behavior, a name in HAVING that is the alias of a window function resolves to
+-- the window function also when a local variable of a SQL script has that name
+--QUERY-DELIMITER-START
+BEGIN
+  DECLARE rnk INT DEFAULT 1;
+  SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+  FROM regionSales GROUP BY ROLLUP(region) HAVING rnk <= 2 ORDER BY region;
+END;
+--QUERY-DELIMITER-END
+
+-- With the legacy behavior, the window functions also see the groups that HAVING removes under
+-- spark.sql.legacy.keepInputColumnCoercionOnReResolution too
+SET spark.sql.legacy.keepInputColumnCoercionOnReResolution=true;
+
+SELECT region, MAX(amount) AS amount, COUNT(*) OVER () AS cnt
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING amount > 50
+ORDER BY region;
+
+RESET spark.sql.legacy.keepInputColumnCoercionOnReResolution;
+
+-- With the legacy behavior too, a grand total whose SELECT list computes nothing but a SQL
+-- function without arguments apart from window functions returns one row
+SELECT one() AS x, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L;
+
+SELECT one() AS x, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+QUALIFY GROUPING_ID() = 0L;
+
+RESET spark.sql.analyzer.havingBeforeWindowFunctions.enabled;
 
 
--- Clean up temporary views, the table and the temporary function
+-- Clean up temporary views, the table and the temporary functions
 DROP VIEW testData;
 DROP VIEW courseSales;
 DROP VIEW gidSrc;
@@ -1755,3 +2005,4 @@ DROP VIEW distSrc;
 DROP VIEW regionSales;
 DROP TABLE regionSalesPq;
 DROP TEMPORARY FUNCTION plus_one;
+DROP TEMPORARY FUNCTION one;

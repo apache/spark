@@ -446,18 +446,26 @@ object SQLConf {
       .doc(
         "When true, the HAVING condition of a query with GROUPING SETS, ROLLUP or CUBE and " +
         "window functions in the SELECT list is evaluated before the window functions, as in " +
-        "the SQL standard, so it cannot reference their results. A name in the condition that " +
-        "matches only the alias of a window function resolves to a session variable or, in a " +
-        "subquery, to a column of the outer query if one has that name, which can change the " +
-        "result without an error. Otherwise the query fails with UNRESOLVED_COLUMN. Such a " +
-        "query also fails with " +
+        "the SQL standard, so it cannot reference their results. This does not apply when the " +
+        "SELECT list also has a generator function such as explode; such a query behaves as " +
+        "when this configuration is false. A name in the condition that matches only the alias " +
+        "of a window function resolves to a function of that name that can be called without " +
+        "parentheses, such as current_date, to a variable of that name, such as a local " +
+        "variable of a SQL script or a session variable, or, in a subquery, to a column of the " +
+        "outer query if one has that name, which can change the result without an error. " +
+        "Otherwise the query fails with UNRESOLVED_COLUMN. Such a query also fails with " +
         "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_AGGREGATE_WITH_WINDOW_AND_HAVING if its " +
         "SELECT list references a lateral column alias, as with a plain GROUP BY. Also, a " +
-        "name in the HAVING condition of a query with window functions never resolves to a " +
-        "column that the analyzer generates to compute the window functions. When false, " +
-        "falls back to the legacy behavior, in which such a HAVING condition can reference the " +
-        "alias of a window function and can be evaluated after the window functions, so that " +
-        "they also see the groups that HAVING removes.")
+        "name in the HAVING condition of a query with window functions does not resolve to a " +
+        "column that the analyzer generates to compute the window functions, except a name " +
+        "that an IDENTIFIER clause builds from an argument that cannot be evaluated when the " +
+        "window functions are extracted, such as an argument with an optional reference that " +
+        "names no column or variable or, under " +
+        "spark.sql.legacy.parameterSubstitution.constantsOnly, a parameter marker in a HAVING " +
+        "inside a scalar subquery in the SELECT list or inside an EXISTS or IN subquery in the " +
+        "WHERE clause. When false, falls back to the legacy behavior, in which such a HAVING " +
+        "condition can reference the alias of a window function and can be evaluated after the " +
+        "window functions, so that they also see the groups that HAVING removes.")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(true)

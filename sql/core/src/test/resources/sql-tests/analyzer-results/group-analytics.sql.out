@@ -3981,6 +3981,226 @@ Sort [region#x ASC NULLS FIRST], true
 
 
 -- !query
+SET spark.sql.optionalReferences.enabled=true
+-- !query analysis
+SetCommand (spark.sql.optionalReferences.enabled,Some(true))
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY region
+HAVING IDENTIFIER(coalesce(nosuch?, '_w0')) > 100
+ORDER BY region
+-- !query analysis
+Sort [region#x ASC NULLS FIRST], true
++- Project [region#x, total#xL]
+   +- Project [region#x, _w0#xL, total#xL, total#xL]
+      +- Window [sum(_w0#xL) windowspecdefinition(specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS total#xL]
+         +- Filter (_w0#xL > cast(100 as bigint))
+            +- Aggregate [region#x], [region#x, sum(amount#x) AS _w0#xL]
+               +- SubqueryAlias regionsales
+                  +- View (`regionSales`, [region#x, quarter#x, amount#x])
+                     +- Project [cast(region#x as string) AS region#x, cast(quarter#x as string) AS quarter#x, cast(amount#x as int) AS amount#x]
+                        +- Project [region#x, quarter#x, amount#x]
+                           +- SubqueryAlias regionSales
+                              +- LocalRelation [region#x, quarter#x, amount#x]
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE v STRING DEFAULT '_w0'
+-- !query analysis
+CreateVariable default(cast(_w0 as string), sql=''_w0''), true
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.v
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY region
+HAVING IDENTIFIER(coalesce(v?, 'x')) > 100
+ORDER BY region
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 90,
+    "stopIndex" : 118,
+    "fragment" : "IDENTIFIER(coalesce(v?, 'x'))"
+  } ]
+}
+
+
+-- !query
+DROP TEMPORARY VARIABLE v
+-- !query analysis
+DropVariable false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.v
+
+
+-- !query
+RESET spark.sql.optionalReferences.enabled
+-- !query analysis
+ResetCommand spark.sql.optionalReferences.enabled
+
+
+-- !query
+SET spark.sql.legacy.parameterSubstitution.constantsOnly=true
+-- !query analysis
+SetCommand (spark.sql.legacy.parameterSubstitution.constantsOnly,Some(true))
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT (SELECT COUNT(*) FROM (SELECT region, SUM(SUM(amount)) OVER () AS total
+  FROM regionSales GROUP BY region HAVING IDENTIFIER(:c) > 100)) AS n' USING '_w0' AS c
+-- !query analysis
+Project [scalar-subquery#x [] AS n#xL]
+:  +- Aggregate [count(1) AS count(1)#xL]
+:     +- SubqueryAlias __auto_generated_subquery_name
+:        +- Project [region#x, total#xL]
+:           +- Project [region#x, _w0#xL, total#xL, total#xL]
+:              +- Window [sum(_w0#xL) windowspecdefinition(specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS total#xL]
+:                 +- Filter (_w0#xL > cast(100 as bigint))
+:                    +- Aggregate [region#x], [region#x, sum(amount#x) AS _w0#xL]
+:                       +- SubqueryAlias regionsales
+:                          +- View (`regionSales`, [region#x, quarter#x, amount#x])
+:                             +- Project [cast(region#x as string) AS region#x, cast(quarter#x as string) AS quarter#x, cast(amount#x as int) AS amount#x]
+:                                +- Project [region#x, quarter#x, amount#x]
+:                                   +- SubqueryAlias regionSales
+:                                      +- LocalRelation [region#x, quarter#x, amount#x]
++- OneRowRelation
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT * FROM VALUES (1) AS o(x) WHERE EXISTS (SELECT region,
+  SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region HAVING IDENTIFIER(:c) > 100)'
+  USING '_w0' AS c
+-- !query analysis
+Project [x#x]
++- Filter exists#x []
+   :  +- Project [region#x, total#xL]
+   :     +- Project [region#x, _w0#xL, total#xL, total#xL]
+   :        +- Window [sum(_w0#xL) windowspecdefinition(specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS total#xL]
+   :           +- Filter (_w0#xL > cast(100 as bigint))
+   :              +- Aggregate [region#x], [region#x, sum(amount#x) AS _w0#xL]
+   :                 +- SubqueryAlias regionsales
+   :                    +- View (`regionSales`, [region#x, quarter#x, amount#x])
+   :                       +- Project [cast(region#x as string) AS region#x, cast(quarter#x as string) AS quarter#x, cast(amount#x as int) AS amount#x]
+   :                          +- Project [region#x, quarter#x, amount#x]
+   :                             +- SubqueryAlias regionSales
+   :                                +- LocalRelation [region#x, quarter#x, amount#x]
+   +- SubqueryAlias o
+      +- LocalRelation [x#x]
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT * FROM VALUES (1) AS o(x) WHERE x IN (SELECT COUNT(*) - 1 FROM
+  (SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+  HAVING IDENTIFIER(:c) > 100))' USING '_w0' AS c
+-- !query analysis
+Project [x#x]
++- Filter cast(x#x as bigint) IN (list#x [])
+   :  +- Project [(count(1) - 1)#xL]
+   :     +- Aggregate [(count(1) - cast(1 as bigint)) AS (count(1) - 1)#xL]
+   :        +- SubqueryAlias __auto_generated_subquery_name
+   :           +- Project [region#x, total#xL]
+   :              +- Project [region#x, _w0#xL, total#xL, total#xL]
+   :                 +- Window [sum(_w0#xL) windowspecdefinition(specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS total#xL]
+   :                    +- Filter (_w0#xL > cast(100 as bigint))
+   :                       +- Aggregate [region#x], [region#x, sum(amount#x) AS _w0#xL]
+   :                          +- SubqueryAlias regionsales
+   :                             +- View (`regionSales`, [region#x, quarter#x, amount#x])
+   :                                +- Project [cast(region#x as string) AS region#x, cast(quarter#x as string) AS quarter#x, cast(amount#x as int) AS amount#x]
+   :                                   +- Project [region#x, quarter#x, amount#x]
+   :                                      +- SubqueryAlias regionSales
+   :                                         +- LocalRelation [region#x, quarter#x, amount#x]
+   +- SubqueryAlias o
+      +- LocalRelation [x#x]
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT COUNT(*) AS n FROM (SELECT region, SUM(SUM(amount)) OVER () AS total
+  FROM regionSales GROUP BY region HAVING IDENTIFIER(:c) > 100)' USING '_w0' AS c
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "EXECUTE IMMEDIATE",
+    "objectName" : "",
+    "startIndex" : 119,
+    "stopIndex" : 132,
+    "fragment" : "IDENTIFIER(:c)"
+  } ]
+}
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY region HAVING EXISTS (SELECT 1 FROM (SELECT region, SUM(SUM(amount)) OVER () AS t2
+  FROM regionSales GROUP BY region HAVING IDENTIFIER(:c) > 100)) ORDER BY region'
+  USING '_w0' AS c
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "EXECUTE IMMEDIATE",
+    "objectName" : "",
+    "startIndex" : 203,
+    "stopIndex" : 216,
+    "fragment" : "IDENTIFIER(:c)"
+  } ]
+}
+
+
+-- !query
+EXECUTE IMMEDIATE 'WITH w AS (SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY region HAVING IDENTIFIER(:c) > 100) SELECT COUNT(*) AS n FROM w' USING '_w0' AS c
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "EXECUTE IMMEDIATE",
+    "objectName" : "",
+    "startIndex" : 103,
+    "stopIndex" : 116,
+    "fragment" : "IDENTIFIER(:c)"
+  } ]
+}
+
+
+-- !query
+RESET spark.sql.legacy.parameterSubstitution.constantsOnly
+-- !query analysis
+ResetCommand spark.sql.legacy.parameterSubstitution.constantsOnly
+
+
+-- !query
 SELECT region, SUM(SUM(amount)) OVER () AS total
 FROM regionSales
 GROUP BY region
@@ -4117,6 +4337,90 @@ DropVariable false
 
 
 -- !query
+SET spark.sql.legacy.keepInputColumnCoercionOnReResolution=true
+-- !query analysis
+SetCommand (spark.sql.legacy.keepInputColumnCoercionOnReResolution,Some(true))
+
+
+-- !query
+SELECT region, MAX(amount) AS amount, COUNT(*) OVER () AS cnt
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING amount > 50
+ORDER BY region
+-- !query analysis
+Sort [region#x ASC NULLS FIRST], true
++- Project [region#x, amount#x, cnt#xL]
+   +- Project [region#x, amount#x, cnt#xL, cnt#xL]
+      +- Window [count(1) windowspecdefinition(specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS cnt#xL]
+         +- Filter (amount#x > 50)
+            +- Aggregate [region#x, spark_grouping_id#xL], [region#x, max(amount#x) AS amount#x]
+               +- Expand [[region#x, quarter#x, amount#x, region#x, 0], [region#x, quarter#x, amount#x, null, 1]], [region#x, quarter#x, amount#x, region#x, spark_grouping_id#xL]
+                  +- Project [region#x, quarter#x, amount#x, region#x AS region#x]
+                     +- SubqueryAlias regionsales
+                        +- View (`regionSales`, [region#x, quarter#x, amount#x])
+                           +- Project [cast(region#x as string) AS region#x, cast(quarter#x as string) AS quarter#x, cast(amount#x as int) AS amount#x]
+                              +- Project [region#x, quarter#x, amount#x]
+                                 +- SubqueryAlias regionSales
+                                    +- LocalRelation [region#x, quarter#x, amount#x]
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS amount
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING amount > 100
+ORDER BY region
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`amount`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 99,
+    "stopIndex" : 104,
+    "fragment" : "amount"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS _w0, MAX(amount) AS amount,
+       RANK() OVER (ORDER BY MIN(amount) DESC) AS rnk
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING _w0 > 100 AND amount > 50
+ORDER BY region
+-- !query analysis
+Sort [region#x ASC NULLS FIRST], true
++- Project [region#x, _w0#xL, amount#x, rnk#x]
+   +- Project [region#x, _w0#xL, amount#x, _w0#x, rnk#x, rnk#x]
+      +- Window [rank(_w0#x) windowspecdefinition(_w0#x DESC NULLS LAST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS rnk#x], [_w0#x DESC NULLS LAST]
+         +- Filter ((_w0#xL > cast(100 as bigint)) AND (amount#x > 50))
+            +- Aggregate [region#x, spark_grouping_id#xL], [region#x, sum(amount#x) AS _w0#xL, max(amount#x) AS amount#x, min(amount#x) AS _w0#x]
+               +- Expand [[region#x, quarter#x, amount#x, region#x, 0], [region#x, quarter#x, amount#x, null, 1]], [region#x, quarter#x, amount#x, region#x, spark_grouping_id#xL]
+                  +- Project [region#x, quarter#x, amount#x, region#x AS region#x]
+                     +- SubqueryAlias regionsales
+                        +- View (`regionSales`, [region#x, quarter#x, amount#x])
+                           +- Project [cast(region#x as string) AS region#x, cast(quarter#x as string) AS quarter#x, cast(amount#x as int) AS amount#x]
+                              +- Project [region#x, quarter#x, amount#x]
+                                 +- SubqueryAlias regionSales
+                                    +- LocalRelation [region#x, quarter#x, amount#x]
+
+
+-- !query
+RESET spark.sql.legacy.keepInputColumnCoercionOnReResolution
+-- !query analysis
+ResetCommand spark.sql.legacy.keepInputColumnCoercionOnReResolution
+
+
+-- !query
 DECLARE OR REPLACE VARIABLE rnk INT DEFAULT 1
 -- !query analysis
 CreateVariable default(cast(1 as int), sql='1'), true
@@ -4177,6 +4481,16 @@ DropVariable false
 
 
 -- !query
+BEGIN
+  DECLARE rnk INT DEFAULT 1;
+  SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+  FROM regionSales GROUP BY ROLLUP(region) HAVING rnk <= 2 ORDER BY region;
+END
+-- !query analysis
+LocalRelation [region#x, revenue#xL, rnk#x]
+
+
+-- !query
 SELECT * FROM VALUES (3) AS o(rnk)
 WHERE EXISTS (SELECT region, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
               FROM regionSales
@@ -4226,6 +4540,26 @@ Project [rnk#x]
    :                                      +- LocalRelation [region#x, quarter#x, amount#x]
    +- SubqueryAlias o
       +- LocalRelation [rnk#x]
+
+
+-- !query
+SELECT region, LAG(SUM(amount)) OVER (ORDER BY region) AS current_date
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING current_date IS NULL
+ORDER BY region
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT region, LAG(SUM(amount)) OVER (ORDER BY region) AS current_date
+FROM regionSales
+GROUP BY region
+HAVING current_date IS NULL
+ORDER BY region
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
 
 
 -- !query
@@ -4401,6 +4735,52 @@ org.apache.spark.sql.AnalysisException
     "lca" : "`revenue`"
   }
 }
+
+
+-- !query
+SELECT explode(array(region)) AS col, COUNT(*) OVER () AS cnt
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING col IS NOT NULL
+-- !query analysis
+Filter isnotnull(col#x)
++- Project [col#x, cnt#xL]
+   +- Generate explode(_gen_input_0#x), false, [col#x]
+      +- Project [_gen_input_0#x, cnt#xL]
+         +- Project [_gen_input_0#x, cnt#xL, cnt#xL]
+            +- Window [count(1) windowspecdefinition(specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS cnt#xL]
+               +- Aggregate [region#x, spark_grouping_id#xL], [array(region#x) AS _gen_input_0#x]
+                  +- Expand [[region#x, quarter#x, amount#x, region#x, 0], [region#x, quarter#x, amount#x, null, 1]], [region#x, quarter#x, amount#x, region#x, spark_grouping_id#xL]
+                     +- Project [region#x, quarter#x, amount#x, region#x AS region#x]
+                        +- SubqueryAlias regionsales
+                           +- View (`regionSales`, [region#x, quarter#x, amount#x])
+                              +- Project [cast(region#x as string) AS region#x, cast(quarter#x as string) AS quarter#x, cast(amount#x as int) AS amount#x]
+                                 +- Project [region#x, quarter#x, amount#x]
+                                    +- SubqueryAlias regionSales
+                                       +- LocalRelation [region#x, quarter#x, amount#x]
+
+
+-- !query
+SELECT explode(array(region)) AS col, COUNT(*) OVER () AS cnt
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING cnt > 3
+-- !query analysis
+Filter (cnt#xL > cast(3 as bigint))
++- Project [col#x, cnt#xL]
+   +- Generate explode(_gen_input_0#x), false, [col#x]
+      +- Project [_gen_input_0#x, cnt#xL]
+         +- Project [_gen_input_0#x, cnt#xL, cnt#xL]
+            +- Window [count(1) windowspecdefinition(specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS cnt#xL]
+               +- Aggregate [region#x, spark_grouping_id#xL], [array(region#x) AS _gen_input_0#x]
+                  +- Expand [[region#x, quarter#x, amount#x, region#x, 0], [region#x, quarter#x, amount#x, null, 1]], [region#x, quarter#x, amount#x, region#x, spark_grouping_id#xL]
+                     +- Project [region#x, quarter#x, amount#x, region#x AS region#x]
+                        +- SubqueryAlias regionsales
+                           +- View (`regionSales`, [region#x, quarter#x, amount#x])
+                              +- Project [cast(region#x as string) AS region#x, cast(quarter#x as string) AS quarter#x, cast(amount#x as int) AS amount#x]
+                                 +- Project [region#x, quarter#x, amount#x]
+                                    +- SubqueryAlias regionSales
+                                       +- LocalRelation [region#x, quarter#x, amount#x]
 
 
 -- !query
@@ -5496,6 +5876,233 @@ Filter (0 = cast(0 as bigint))
 
 
 -- !query
+CREATE TEMPORARY FUNCTION one() RETURNS INT RETURN 1
+-- !query analysis
+CreateSQLFunctionCommand one, INT, 1, false, true, false, false
+
+
+-- !query
+SELECT one() AS x, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L
+-- !query analysis
+Project [x#x, cnt#xL]
++- Project [x#x, cnt#xL, cnt#xL]
+   +- Window [count(1) windowspecdefinition(specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS cnt#xL]
+      +- Filter (0 = 0)
+         +- Project [one() AS x#x]
+            +- Project
+               +- Aggregate
+                  +- SubqueryAlias t
+                     +- LocalRelation [c#x]
+
+
+-- !query
+SELECT one() AS x, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+QUALIFY GROUPING_ID() = 0L
+-- !query analysis
+Filter (0 = 0)
++- Project [x#x, cnt#xL]
+   +- Project [x#x, cnt#xL, cnt#xL]
+      +- Window [count(1) windowspecdefinition(specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS cnt#xL]
+         +- Project [one() AS x#x]
+            +- Project
+               +- Aggregate
+                  +- SubqueryAlias t
+                     +- LocalRelation [c#x]
+
+
+-- !query
+SELECT one() AS x
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+ORDER BY GROUPING_ID()
+-- !query analysis
+Sort [0 ASC NULLS FIRST], true
++- Project [one() AS x#x]
+   +- Project
+      +- Aggregate
+         +- SubqueryAlias t
+            +- LocalRelation [c#x]
+
+
+-- !query
+SELECT one() AS x, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+ORDER BY GROUPING_ID()
+-- !query analysis
+Sort [0 ASC NULLS FIRST], true
++- Project [x#x, cnt#xL]
+   +- Project [x#x, cnt#xL, cnt#xL]
+      +- Window [count(1) windowspecdefinition(specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS cnt#xL]
+         +- Project [one() AS x#x]
+            +- Project
+               +- Aggregate
+                  +- SubqueryAlias t
+                     +- LocalRelation [c#x]
+
+
+-- !query
+SELECT one() AS x
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L
+-- !query analysis
+Filter (0 = 0)
++- Project [one() AS x#x]
+   +- Project
+      +- Aggregate
+         +- SubqueryAlias t
+            +- LocalRelation [c#x]
+
+
+-- !query
+SELECT one() AS x, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+-- !query analysis
+Project [x#x, cnt#xL]
++- Project [x#x, cnt#xL, cnt#xL]
+   +- Window [count(1) windowspecdefinition(specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS cnt#xL]
+      +- Project [one() AS x#x]
+         +- Project
+            +- Aggregate
+               +- SubqueryAlias t
+                  +- LocalRelation [c#x]
+
+
+-- !query
+SELECT one() AS x
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING true
+-- !query analysis
+Filter cast(true as boolean)
++- Project [one() AS x#x]
+   +- Project
+      +- Aggregate
+         +- SubqueryAlias t
+            +- LocalRelation [c#x]
+
+
+-- !query
+SELECT one() AS x, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+WHERE c > 5
+GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L
+-- !query analysis
+Project [x#x, cnt#xL]
++- Project [x#x, cnt#xL, cnt#xL]
+   +- Window [count(1) windowspecdefinition(specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS cnt#xL]
+      +- Filter (0 = 0)
+         +- Project [one() AS x#x]
+            +- Project
+               +- Aggregate
+                  +- Filter (c#x > 5)
+                     +- SubqueryAlias t
+                        +- LocalRelation [c#x]
+
+
+-- !query
+SELECT one() AS x
+FROM VALUES (1), (2), (3) AS t(c)
+WHERE c > 5
+GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L
+-- !query analysis
+Filter (0 = 0)
++- Project [one() AS x#x]
+   +- Project
+      +- Aggregate
+         +- Filter (c#x > 5)
+            +- SubqueryAlias t
+               +- LocalRelation [c#x]
+
+
+-- !query
+SELECT one() AS x
+FROM VALUES (1), (2), (3) AS t(c)
+WHERE c > 5
+HAVING true
+-- !query analysis
+Filter cast(true as boolean)
++- Project [one() AS x#x]
+   +- Project
+      +- Aggregate
+         +- Filter (c#x > 5)
+            +- SubqueryAlias t
+               +- LocalRelation [c#x]
+
+
+-- !query
+SELECT 1 AS x, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L
+-- !query analysis
+Project [x#x, cnt#xL]
++- Project [x#x, cnt#xL, cnt#xL]
+   +- Window [count(1) windowspecdefinition(specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS cnt#xL]
+      +- Filter (0 = 0)
+         +- Aggregate [1 AS x#x]
+            +- SubqueryAlias t
+               +- LocalRelation [c#x]
+
+
+-- !query
+SELECT one() AS x, SUM(c) AS s, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L
+-- !query analysis
+Project [x#x, s#xL, cnt#xL]
++- Project [x#x, s#xL, cnt#xL, cnt#xL]
+   +- Window [count(1) windowspecdefinition(specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS cnt#xL]
+      +- Filter (0 = 0)
+         +- Project [one() AS x#x, s#xL]
+            +- Project [s#xL]
+               +- Aggregate [sum(c#x) AS s#xL]
+                  +- SubqueryAlias t
+                     +- LocalRelation [c#x]
+
+
+-- !query
+SELECT one() AS x, GROUPING_ID() AS g, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+-- !query analysis
+Project [x#x, g#xL, cnt#xL]
++- Project [x#x, g#xL, cnt#xL, cnt#xL]
+   +- Window [count(1) windowspecdefinition(specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS cnt#xL]
+      +- Project [one() AS x#x, g#xL]
+         +- Project [g#xL]
+            +- Aggregate [0 AS g#xL]
+               +- SubqueryAlias t
+                  +- LocalRelation [c#x]
+
+
+-- !query
+SELECT plus_one(1) AS x, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L
+-- !query analysis
+Project [x#xL, cnt#xL]
++- Project [x#xL, cnt#xL, cnt#xL]
+   +- Window [count(1) windowspecdefinition(specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS cnt#xL]
+      +- Filter (0 = 0)
+         +- Project [plus_one(x#xL) AS x#xL]
+            +- Project [1#x, cast(1#x as bigint) AS x#xL]
+               +- Aggregate [1 AS 1#x]
+                  +- SubqueryAlias t
+                     +- LocalRelation [c#x]
+
+
+-- !query
 SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
 FROM regionSales
 HAVING GROUPING_ID() = 0L
@@ -6099,6 +6706,29 @@ Project [rnk#x]
 
 
 -- !query
+SELECT region, LAG(SUM(amount)) OVER (ORDER BY region) AS current_date
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING current_date IS NULL
+ORDER BY region
+-- !query analysis
+Sort [region#x ASC NULLS FIRST], true
++- Filter isnull(current_date#xL)
+   +- Project [region#x, current_date#xL]
+      +- Project [region#x, _w0#xL, current_date#xL, current_date#xL]
+         +- Window [lag(_w0#xL, -1, null) windowspecdefinition(region#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, -1, -1)) AS current_date#xL], [region#x ASC NULLS FIRST]
+            +- Aggregate [region#x, spark_grouping_id#xL], [region#x, sum(amount#x) AS _w0#xL]
+               +- Expand [[region#x, quarter#x, amount#x, region#x, 0], [region#x, quarter#x, amount#x, null, 1]], [region#x, quarter#x, amount#x, region#x, spark_grouping_id#xL]
+                  +- Project [region#x, quarter#x, amount#x, region#x AS region#x]
+                     +- SubqueryAlias regionsales
+                        +- View (`regionSales`, [region#x, quarter#x, amount#x])
+                           +- Project [cast(region#x as string) AS region#x, cast(quarter#x as string) AS quarter#x, cast(amount#x as int) AS amount#x]
+                              +- Project [region#x, quarter#x, amount#x]
+                                 +- SubqueryAlias regionSales
+                                    +- LocalRelation [region#x, quarter#x, amount#x]
+
+
+-- !query
 SELECT region, SUM(amount) AS revenue,
        RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
 FROM regionSales
@@ -6515,9 +7145,88 @@ ResetCommand spark.sql.analyzer.singlePassResolver.enabledTentatively
 
 
 -- !query
-SET spark.sql.analyzer.havingBeforeWindowFunctions.enabled=true
+BEGIN
+  DECLARE rnk INT DEFAULT 1;
+  SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+  FROM regionSales GROUP BY ROLLUP(region) HAVING rnk <= 2 ORDER BY region;
+END
 -- !query analysis
-SetCommand (spark.sql.analyzer.havingBeforeWindowFunctions.enabled,Some(true))
+LocalRelation [region#x, revenue#xL, rnk#x]
+
+
+-- !query
+SET spark.sql.legacy.keepInputColumnCoercionOnReResolution=true
+-- !query analysis
+SetCommand (spark.sql.legacy.keepInputColumnCoercionOnReResolution,Some(true))
+
+
+-- !query
+SELECT region, MAX(amount) AS amount, COUNT(*) OVER () AS cnt
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING amount > 50
+ORDER BY region
+-- !query analysis
+Sort [region#x ASC NULLS FIRST], true
++- Filter (amount#x > 50)
+   +- Project [region#x, amount#x, cnt#xL]
+      +- Project [region#x, amount#x, cnt#xL, cnt#xL]
+         +- Window [count(1) windowspecdefinition(specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS cnt#xL]
+            +- Aggregate [region#x, spark_grouping_id#xL], [region#x, max(amount#x) AS amount#x]
+               +- Expand [[region#x, quarter#x, amount#x, region#x, 0], [region#x, quarter#x, amount#x, null, 1]], [region#x, quarter#x, amount#x, region#x, spark_grouping_id#xL]
+                  +- Project [region#x, quarter#x, amount#x, region#x AS region#x]
+                     +- SubqueryAlias regionsales
+                        +- View (`regionSales`, [region#x, quarter#x, amount#x])
+                           +- Project [cast(region#x as string) AS region#x, cast(quarter#x as string) AS quarter#x, cast(amount#x as int) AS amount#x]
+                              +- Project [region#x, quarter#x, amount#x]
+                                 +- SubqueryAlias regionSales
+                                    +- LocalRelation [region#x, quarter#x, amount#x]
+
+
+-- !query
+RESET spark.sql.legacy.keepInputColumnCoercionOnReResolution
+-- !query analysis
+ResetCommand spark.sql.legacy.keepInputColumnCoercionOnReResolution
+
+
+-- !query
+SELECT one() AS x, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L
+-- !query analysis
+Filter (0 = 0)
++- Project [x#x, cnt#xL]
+   +- Project [x#x, cnt#xL, cnt#xL]
+      +- Window [count(1) windowspecdefinition(specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS cnt#xL]
+         +- Project [one() AS x#x]
+            +- Project
+               +- Aggregate
+                  +- SubqueryAlias t
+                     +- LocalRelation [c#x]
+
+
+-- !query
+SELECT one() AS x, COUNT(*) OVER () AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+QUALIFY GROUPING_ID() = 0L
+-- !query analysis
+Filter (0 = 0)
++- Project [x#x, cnt#xL]
+   +- Project [x#x, cnt#xL, cnt#xL]
+      +- Window [count(1) windowspecdefinition(specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS cnt#xL]
+         +- Project [one() AS x#x]
+            +- Project
+               +- Aggregate
+                  +- SubqueryAlias t
+                     +- LocalRelation [c#x]
+
+
+-- !query
+RESET spark.sql.analyzer.havingBeforeWindowFunctions.enabled
+-- !query analysis
+ResetCommand spark.sql.analyzer.havingBeforeWindowFunctions.enabled
 
 
 -- !query
@@ -6687,3 +7396,9 @@ DropTable false, false
 DROP TEMPORARY FUNCTION plus_one
 -- !query analysis
 DropFunctionCommand plus_one, false, true
+
+
+-- !query
+DROP TEMPORARY FUNCTION one
+-- !query analysis
+DropFunctionCommand one, false, true

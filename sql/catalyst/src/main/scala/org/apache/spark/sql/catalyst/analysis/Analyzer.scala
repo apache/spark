@@ -574,8 +574,11 @@ object Analyzer {
   /**
    * Metadata key of the columns, such as `_w0`, that `ExtractWindowExpressions` adds to an
    * Aggregate with a HAVING clause for the window functions above it, when
-   * [[SQLConf.HAVING_BEFORE_WINDOW_FUNCTIONS]] is enabled. No name in the HAVING condition can
-   * resolve to them, so the error for a column that cannot be resolved does not propose them.
+   * [[SQLConf.HAVING_BEFORE_WINDOW_FUNCTIONS]] is enabled. A name in the HAVING condition does
+   * not resolve to them, so the error for a column that cannot be resolved does not propose them.
+   * The exception is a name that an IDENTIFIER clause builds from an argument that cannot be
+   * evaluated when the window functions are extracted, see `identifierNameParts` and
+   * `waitingAggregates` in `ExtractWindowExpressions`.
    */
   val WINDOW_INPUT_BELOW_HAVING = "__window_input_below_having"
 
@@ -1282,12 +1285,13 @@ class Analyzer(
       val aggForResolving = aggregate.copy(groupingExpressions = groupByExprs)
       // HAVING is evaluated before the window functions of the SELECT list, so it cannot
       // reference their results. Resolve its columns against the SELECT list without the window
-      // functions. A name that matches only the alias of a window function then resolves,
-      // through the last-resort resolution below, to a column of the outer query or a session
-      // variable of that name if there is one. Otherwise it stays unresolved and is resolved
-      // again against the Aggregate that `ExtractWindowExpressions` puts below the Window
-      // operators, which does not output the window functions, so the query fails with
-      // UNRESOLVED_COLUMN, as for a plain GROUP BY.
+      // functions. A name that matches only the alias of a window function then resolves to a
+      // function of that name that can be called without parentheses, such as current_date, or,
+      // through the last-resort resolution below, to a column of the outer query or a variable
+      // of that name, such as a SQL script local variable or a session variable, if there is
+      // one. Otherwise it stays unresolved and is resolved again against the Aggregate that
+      // `ExtractWindowExpressions` puts below the Window operators, which does not output the
+      // window functions, so the query fails with UNRESOLVED_COLUMN, as for a plain GROUP BY.
       val havingBeforeWindow = conf.getConf(SQLConf.HAVING_BEFORE_WINDOW_FUNCTIONS) &&
         aggregate.aggregateExpressions.exists(WindowExpression.hasWindowExpression)
       val aggForColumnResolving = if (havingBeforeWindow) {
@@ -3455,18 +3459,16 @@ class Analyzer(
         } else {
           child
         }
-        val newAgg = if (newGrouping.nonEmpty || newAggExprs.nonEmpty) {
-          val rewrittenAgg = a.copy(
-            groupingExpressions = newGrouping,
-            aggregateExpressions = newAggExprs.toSeq,
-            child = bottomProject)
-          // A grouping function in an ORDER BY or QUALIFY above can still need the marker of a
-          // lowered grand total.
-          GroupingAnalyticsTransformer.copyGrandTotalAggregateTag(a, rewrittenAgg)
-          rewrittenAgg
-        } else {
-          bottomProject
-        }
+        // The Aggregate stays also when no grouping and no aggregate expressions remain: an
+        // Aggregate without grouping expressions returns one row even over an empty input, so it
+        // cannot be replaced by its child.
+        val newAgg = a.copy(
+          groupingExpressions = newGrouping,
+          aggregateExpressions = newAggExprs.toSeq,
+          child = bottomProject)
+        // A grouping function in an ORDER BY or QUALIFY above can still need the marker of a
+        // lowered grand total.
+        GroupingAnalyticsTransformer.copyGrandTotalAggregateTag(a, newAgg)
         if (topProjectList.nonEmpty) Project(topProjectList, newAgg) else newAgg
 
       case p: Project if p.resolved && hasSQLFunctionExpression(p.expressions) =>
@@ -4360,9 +4362,10 @@ class Analyzer(
      * argument names a column of the query instead, the IDENTIFIER clause fails as not constant,
      * so the name parts returned then are never built. Returns no name parts if the argument
      * cannot be evaluated, e.g. while it holds a parameter marker, see `waitingAggregates`. Nor
-     * can an argument with an optional reference (`spark.sql.optionalReferences.enabled`) be
-     * evaluated, as only the "Resolve Optional References" batch replaces the reference, so the
-     * name that the IDENTIFIER clause builds from it is not reserved.
+     * can an argument with an optional reference (`spark.sql.optionalReferences.enabled`) that
+     * names no column or variable be evaluated, as only the "Resolve Optional References" batch
+     * replaces such a reference, so the name that the IDENTIFIER clause builds from it is not
+     * reserved. An optional reference to a variable resolves here, so that name is reserved.
      */
     private def identifierNameParts(identifierExpr: Expression): Seq[String] = {
       val argument = if (identifierExpr.resolved) {
@@ -4630,9 +4633,11 @@ class Analyzer(
      * node, e.g. for a parameter marker without a value, nothing waits, so that the query fails
      * as before. Parameter markers reach the analyzer only under
      * `spark.sql.legacy.parameterSubstitution.constantsOnly`. `ResolveSubquery` analyzes the plan
-     * of a subquery on its own, before `BindParameters` binds its parameter markers, so a HAVING
-     * of a subquery block does not wait, and the name that such an IDENTIFIER clause builds is not
-     * reserved.
+     * of a subquery expression, such as a scalar, EXISTS or IN subquery, on its own, before
+     * `BindParameters` binds its parameter markers, so a HAVING inside a subquery expression does
+     * not wait, and the name that such an IDENTIFIER clause builds is not reserved, unless the
+     * subquery expression is in the condition of a HAVING that waits. A HAVING in a derived table
+     * or a CTE of the query is part of `plan`, so it waits.
      */
     private def waitingAggregates(plan: LogicalPlan): Seq[Aggregate] = {
       if (conf.getConf(SQLConf.HAVING_BEFORE_WINDOW_FUNCTIONS) &&
@@ -4682,7 +4687,15 @@ class Analyzer(
         // output of the Aggregate created here. Name the expressions extracted for the window
         // functions so that none of these columns can resolve to them, also once a later rule
         // rewrites the condition, see `columnNames`, and mark them, so that the error for a
-        // column that cannot be resolved does not propose them.
+        // column that cannot be resolved does not propose them. The exception is a name that an
+        // IDENTIFIER clause builds from an argument that cannot be evaluated here, e.g. an
+        // argument with an optional reference that names no column or variable or, under
+        // `spark.sql.legacy.parameterSubstitution.constantsOnly`, a parameter marker in a HAVING
+        // inside a scalar subquery in the SELECT list or inside an EXISTS or IN subquery in the
+        // WHERE clause: such a name is not reserved, see `identifierNameParts`, and can still
+        // resolve to them. A HAVING in a derived table or a CTE waits for the parameter marker
+        // instead, and so does a HAVING whose condition has a subquery with one, so these names
+        // are reserved, see `waitingAggregates`.
         val havingBeforeWindow = conf.getConf(SQLConf.HAVING_BEFORE_WINDOW_FUNCTIONS)
         val reservedNames = if (havingBeforeWindow) columnNames(condition) else Set.empty[String]
         val (windowExpressions, aggregateExpressions) =
