@@ -380,7 +380,7 @@ class DataFramePivotSuite extends SharedSparkSession {
   test("SPARK-55483: pivot with null non-atomic pivot column should not throw NPE") {
     // When the pivot column is a non-atomic type (struct, array), PivotFirst uses a TreeMap
     // whose comparison-based lookup throws NPE on null keys. Null pivot column values should
-    // be silently ignored since they can never match any declared pivot value.
+    // be silently ignored since they match none of the declared pivot values here.
     withTempView("struct_pivot_data") {
       sql(
         """CREATE OR REPLACE TEMP VIEW struct_pivot_data AS
@@ -641,6 +641,17 @@ class DataFramePivotSuite extends SharedSparkSession {
     checkAnswer(df, Row(1, 10L, 10L, 20L) :: Row(2, 30L, 30L, null) :: Nil)
   }
 
+  test("SPARK-62938: a null listed twice among the pivot values counts the null rows twice") {
+    val df = Seq(("x", "a,b"), ("y", null), ("y", null)).toDF("k", "s")
+    // An atomic pivot column, whose values PivotFirst indexes with a HashMap, and an array one,
+    // which it indexes with a TreeMap. Both null pivot values share the slot of the first one.
+    Seq($"s", split($"s", ",")).foreach { pivotColumn =>
+      val pivoted = df.groupBy("k").pivot(pivotColumn, Seq(null, null)).count()
+      assert(usesPivotFirst(pivoted))
+      checkAnswer(pivoted, Row("x", null, null) :: Row("y", 2L, 2L) :: Nil)
+    }
+  }
+
   test("SPARK-58959: signed zeros and repeated NaN as pivot values") {
     withTempView("dup_zero_pivot") {
       sql(
@@ -668,6 +679,73 @@ class DataFramePivotSuite extends SharedSparkSession {
           |  DOUBLE('NaN') AS x, DOUBLE('NaN') AS y, 2.0D AS z))""".stripMargin)
       assert(usesPivotFirst(nanDf))
       checkAnswer(nanDf, Row(null, null, 20L))
+    }
+  }
+
+  test("SPARK-62938: pivot without values counts a string that is not valid UTF-8") {
+    val replacementChar = 0xFFFD.toChar.toString
+    val df = Seq(("x", Array[Byte](0x61, 0xFF.toByte))).toDF("k", "b")
+    // Nothing matches, so regexp_replace returns the bytes 61 FF, which are not valid UTF-8.
+    val replaced = regexp_replace($"b".cast("string"), "-", "")
+    assert(df.select(is_valid_utf8(replaced)).head() === Row(false))
+    val pivoted = df.groupBy("k").pivot(replaced).count()
+    assert(pivoted.schema.fieldNames.toSeq === Seq("k", "a" + replacementChar))
+    checkAnswer(pivoted, Row("x", 1L))
+  }
+
+  test("SPARK-62938: pivot without values counts an array of strings that are not valid UTF-8") {
+    val replacementChar = 0xFFFD.toChar.toString
+    val df = Seq(("x", Array[Byte](0x61, 0xFF.toByte))).toDF("k", "b")
+    // regexp_extract_all returns an array whose element holds the bytes 61 FF.
+    val extracted = regexp_extract_all($"b".cast("string"), lit("(.+)"), lit(1))
+    assert(df.select(is_valid_utf8(extracted(0))).head() === Row(false))
+    val pivoted = df.groupBy("k").pivot(extracted).count()
+    assert(pivoted.schema.fieldNames.toSeq === Seq("k", s"[a$replacementChar]"))
+    checkAnswer(pivoted, Row("x", 1L))
+  }
+
+  test("SPARK-62938: pivot without values keeps strings that decode to the same text apart") {
+    val replacementChar = 0xFFFD.toChar.toString
+    val df = Seq(
+      ("x", Array[Byte](0x61, 0xFF.toByte)),
+      ("x", Array[Byte](0x61, 0xFF.toByte)),
+      ("x", Array[Byte](0x61, 0xFE.toByte))).toDF("k", "b")
+      .select($"k", $"b".cast("string").as("s"))
+    assert(df.select(is_valid_utf8($"s")).distinct().collect() === Array(Row(false)))
+    val pivoted = df.groupBy("k").pivot("s").count()
+    // Both values decode to the same text, which names both columns. The columns follow the
+    // order of the values' bytes: 61 FE, then 61 FF.
+    assert(pivoted.schema.fieldNames.toSeq === Seq("k") ++ Seq.fill(2)("a" + replacementChar))
+    checkAnswer(pivoted, Row("x", 1L, 2L))
+  }
+
+  test("SPARK-62938: pivot without values over an array whose elements cannot be null") {
+    val df = Seq(("x", "a,b"), ("x", "a,b"), ("y", "c")).toDF("k", "s")
+    val pieces = split($"s", ",")
+    assert(df.select(pieces).schema.head.dataType === ArrayType(StringType, containsNull = false))
+    val pivoted = df.groupBy("k").pivot(pieces).count()
+    assert(pivoted.schema.fieldNames.toSeq === Seq("k", "[a, b]", "[c]"))
+    checkAnswer(pivoted, Row("x", 2L, null) :: Row("y", null, 1L) :: Nil)
+  }
+
+  test("SPARK-62938: plans show the array values that pivot without values collects") {
+    val df = Seq(("x", "a,b"), ("y", "c")).toDF("k", "s")
+    val pivoted = df.groupBy("k").pivot(split($"s", ",")).count()
+    val plan = pivoted.queryExecution.analyzed.toString
+    assert(plan.contains("[a,b]") && plan.contains("[c]"), plan)
+    assert(!plan.contains("UnsafeArrayData"), plan)
+    checkAnswer(pivoted, Row("x", 1L, null) :: Row("y", null, 1L) :: Nil)
+  }
+
+  test("SPARK-62938: pivot without values over arrays with a null row") {
+    val df = Seq(("x", "a,b"), ("y", null)).toDF("k", "s")
+    // Both arrays are null for the null string, so null is one of the collected pivot values.
+    Seq(split($"s", ","), regexp_extract_all($"s", lit("([a-z])"), lit(1))).foreach { pieces =>
+      val pivoted = df.groupBy("k").pivot(pieces).count()
+      assert(usesPivotFirst(pivoted))
+      assert(pivoted.schema.fieldNames.length === 3)
+      assert(pivoted.schema.fieldNames(1) === "null")
+      checkAnswer(pivoted, Row("x", null, 1L) :: Row("y", 1L, null) :: Nil)
     }
   }
 }

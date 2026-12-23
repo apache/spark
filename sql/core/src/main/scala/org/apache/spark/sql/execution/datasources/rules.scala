@@ -169,7 +169,7 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
       val existingTable = catalog.getTableMetadata(tableIdentWithDB)
 
       if (existingTable.isViewLike) {
-        throw QueryCompilationErrors.saveDataIntoViewNotAllowedError()
+        throw QueryCompilationErrors.writeIntoViewNotAllowedError(tableIdentWithDB, c)
       }
 
       // Check if the specified data source match the data source of the existing table.
@@ -182,7 +182,7 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
       val existingV1Provider = fallBackV2ToV1(existingProvider)
       if (existingV1Provider != fallBackV2ToV1(specifiedProvider)) {
         throw QueryCompilationErrors.mismatchedTableFormatError(
-          tableName, existingProvider, specifiedProvider)
+          tableIdentWithDB.nameParts, existingTable.provider.get, tableDesc.provider.get)
       }
       tableDesc.storage.locationUri match {
         case Some(location) if location.getPath != existingTable.location.getPath =>
@@ -193,7 +193,7 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
 
       if (query.schema.length != existingTable.schema.length) {
         throw QueryCompilationErrors.mismatchedTableColumnNumberError(
-          tableName, existingTable, query)
+          tableIdentWithDB, existingTable, query)
       }
 
       val resolver = conf.resolver
@@ -204,8 +204,8 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
       // if the column names do not match.
       val adjustedColumns = tableCols.map { col =>
         query.resolve(Seq(col), resolver).getOrElse {
-          val inputColumns = query.schema.map(_.name).mkString(", ")
-          throw QueryCompilationErrors.cannotResolveColumnGivenInputColumnsError(col, inputColumns)
+          throw QueryCompilationErrors.unresolvedColumnError(
+            Seq(col), query.schema.map(_.name).toArray)
         }
       }
 
@@ -213,9 +213,8 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
       val specifiedPartCols = CatalogUtils.normalizePartCols(
         tableName, tableCols, tableDesc.partitionColumnNames, resolver)
       if (specifiedPartCols != existingTable.partitionColumnNames) {
-        val existingPartCols = existingTable.partitionColumnNames.mkString(", ")
         throw QueryCompilationErrors.mismatchedTablePartitionColumnError(
-          tableName, specifiedPartCols, existingPartCols)
+          tableIdentWithDB.nameParts, specifiedPartCols, existingTable.partitionColumnNames)
       }
 
       // Check if the specified bucketing match the existing table.
@@ -223,12 +222,8 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
         CatalogUtils.normalizeBucketSpec(tableName, tableCols, bucketSpec, resolver)
       }
       if (specifiedBucketSpec != existingTable.bucketSpec) {
-        val specifiedBucketString =
-          specifiedBucketSpec.map(_.toString).getOrElse("not bucketed")
-        val existingBucketString =
-          existingTable.bucketSpec.map(_.toString).getOrElse("not bucketed")
         throw QueryCompilationErrors.mismatchedTableBucketingError(
-          tableName, specifiedBucketString, existingBucketString)
+          tableIdentWithDB, specifiedBucketSpec, existingTable.bucketSpec)
       }
 
       // Check if the specified clustering columns match the existing table.
@@ -710,9 +705,11 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
           // TODO: views that Spark 4.1.0+ synced before this fix keep stale names until their
           // schema changes again or they are recreated, as their reads need no sync, and ALTER
           // VIEW ... WITH SCHEMA still copies them. A view that such an ALTER has already switched
-          // returns swapped columns or fails until it is recreated, redefined with
-          // ALTER VIEW ... AS, or switched back to WITH SCHEMA EVOLUTION, because later syncs
-          // never remove the names.
+          // returns swapped columns or fails until it is recreated or redefined with
+          // ALTER VIEW ... AS, because later syncs never remove the names. Switching it back to
+          // WITH SCHEMA EVOLUTION also repairs it when it stores more or fewer names than it has
+          // columns; with as many names as columns, the names look like a column list, so it gets
+          // TYPE EVOLUTION and keeps them.
           val newProperties = if (viewSchemaMode == SchemaEvolution) {
             metaData.properties.filterNot(_._1.startsWith(CatalogTable.VIEW_QUERY_OUTPUT_PREFIX))
           } else {
