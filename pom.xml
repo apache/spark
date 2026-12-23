@@ -217,7 +217,7 @@
     <commons-cli.version>1.5.0</commons-cli.version>
     <bouncycastle.version>1.77</bouncycastle.version>
     <tink.version>1.9.0</tink.version>
-    <netty.version>4.1.101.Final</netty.version>
+    <netty.version>4.1.100.Final</netty.version>
     <!--
     If you are changing Arrow version specification, please check
     ./python/pyspark/sql/pandas/utils.py, and ./python/setup.py too.
@@ -1261,7 +1261,7 @@
       <dependency>
         <groupId>com.ibm.db2</groupId>
         <artifactId>jcc</artifactId>
-        <version>12.1.4.0</version>
+        <version>11.5.8.0</version>
         <scope>test</scope>
       </dependency>
       <dependency>

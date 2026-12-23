@@ -1110,8 +1110,9 @@ object DependencyOverrides {
     // Needs to be consistent with the jettison and jdom2 versions in `pom.xml`.
     dependencyOverrides += "org.codehaus.jettison" % "jettison" % "1.5.4",
     dependencyOverrides += "org.jdom" % "jdom2" % "2.0.6.1",
-    // Keep every netty module on one version. Arrow 12 needs netty 4.1.101 or older, but sbt
-    // ignores the netty exclusion on ZooKeeper and would pick a newer, mixed netty version.
+    // Keep every netty module on one version. sbt ignores the netty exclusion on ZooKeeper and
+    // would pick a newer, mixed netty version. Do not use netty 4.1.101 or newer with gRPC 1.56:
+    // its HTTP/2 decoder calls Http2Headers.isEmpty(), which gRPC 1.56 does not implement.
     // Needs to be consistent with `netty.version` in `pom.xml`.
     dependencyOverrides ++= Seq(
       "netty-all", "netty-buffer", "netty-codec", "netty-codec-http", "netty-codec-http2",
@@ -1119,7 +1120,7 @@ object DependencyOverrides {
       "netty-resolver", "netty-transport", "netty-transport-classes-epoll",
       "netty-transport-classes-kqueue", "netty-transport-native-epoll",
       "netty-transport-native-kqueue", "netty-transport-native-unix-common"
-    ).map(m => "io.netty" % m % "4.1.101.Final"))
+    ).map(m => "io.netty" % m % "4.1.100.Final"))
 }
 
 /**
@@ -1585,6 +1586,12 @@ object TestSettings {
   lazy val settings = Seq (
     // Fork new JVMs for tests and set Java options for those
     fork := true,
+    // The DB2 JDBC driver bundles an old, unshaded lz4-java. Put it last on the test classpath, so
+    // that it does not shadow the lz4-java that Spark uses.
+    (Test / fullClasspath) := {
+      val (db2Driver, others) = (Test / fullClasspath).value.partition(_.data.getName.startsWith("jcc-"))
+      others ++ db2Driver
+    },
     // Setting SPARK_DIST_CLASSPATH is a simple way to make sure any child processes
     // launched by the tests have access to the correct test-time classpath.
     (Test / envVars) ++= Map(
