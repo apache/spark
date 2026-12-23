@@ -3054,6 +3054,9 @@ case class KeyedShuffleSpec(
   override def canCreatePartitioning: Boolean =
     SQLConf.get.v2BucketingShuffleEnabled &&
       !SQLConf.get.v2BucketingPartiallyClusteredDistributionEnabled &&
+      // An empty layout can describe a join result, but has no partition to receive rows
+      // from another child.
+      partitioning.numPartitions > 0 &&
       // Shuffling another child onto these partition keys assigns each key a single partition, so
       // an ungrouped partitioning cannot be reproduced: its duplicate keys live in more than one
       // partition. This is the local gate. Such a spec is not reachable in a planned tree for a
