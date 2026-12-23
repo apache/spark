@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   ExprUtils,
   GroupedRowField,
   In,
+  InSet,
   InSubquery,
   ListQuery,
   Literal,
@@ -35,7 +36,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   OuterReference
 }
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
-import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, IN_SUBQUERY}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, IN_SUBQUERY, INSET}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.createStringRPad
 import org.apache.spark.sql.types.{CharType, DataType, Metadata, StringType, VarcharType}
@@ -90,10 +91,10 @@ object ApplyCharTypePaddingHelper {
       plan: LogicalPlan,
       padCharCol: Boolean): LogicalPlan = {
     plan.resolveOperatorsUpWithSubqueriesAndPruning(
-        _.containsAnyPattern(BINARY_COMPARISON, IN, IN_SUBQUERY)) {
+        _.containsAnyPattern(BINARY_COMPARISON, IN, IN_SUBQUERY, INSET)) {
       case operator =>
         operator.transformExpressionsUpWithPruning(
-            _.containsAnyPattern(BINARY_COMPARISON, IN, IN_SUBQUERY)) {
+            _.containsAnyPattern(BINARY_COMPARISON, IN, IN_SUBQUERY, INSET)) {
           case e if !e.childrenResolved => e
           case withChildrenResolved =>
             singleNodePaddingForStringComparison(withChildrenResolved, padCharCol)
@@ -167,6 +168,11 @@ object ApplyCharTypePaddingHelper {
           if i.resolved && attr.dataType.isInstanceOf[StringType] && list.forall(_.foldable) =>
         padInWithLiterals(i, padCharCol)
 
+      // Such as the guard that PIVOT builds over its listed values.
+      case i @ InSet(AttrOrOuterRef(attr), _)
+          if i.resolved && attr.dataType.isInstanceOf[StringType] =>
+        padInSetWithLiterals(i, padCharCol)
+
       // For char type column or inner field comparison, pad the shorter one to the longer length.
       case b @ BinaryComparison(e1 @ AttrOrOuterRef(left), e2 @ AttrOrOuterRef(right))
           // For the same attribute, they must be the same length and no padding is needed.
@@ -226,6 +232,27 @@ object ApplyCharTypePaddingHelper {
               )
             )
           case _ => None
+        }
+        .getOrElse(i)
+    case _ => i
+  }
+
+  /** Pads `value INSET (values)` whose value is a CHAR column as [[padInWithLiterals]] does. */
+  private def padInSetWithLiterals(i: InSet, padCharCol: Boolean): Expression = i.child match {
+    case e @ AttrOrOuterRef(attr) =>
+      CharVarcharUtils
+        .getRawType(attr.metadata)
+        .collect {
+          case c: CharType =>
+            val lengths = i.hset.toSeq.collect { case s: UTF8String => s.numChars() }
+            val targetLen = (c.length +: lengths).max
+            i.copy(
+              child = addPadding(e, c.length, targetLen, alwaysPad = padCharCol),
+              hset = i.hset.map {
+                case s: UTF8String if s.numChars() < targetLen =>
+                  createStringRPad(Literal(s, e.dataType), Literal(targetLen)).eval()
+                case other => other
+              })
         }
         .getOrElse(i)
     case _ => i
