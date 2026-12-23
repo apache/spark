@@ -1052,6 +1052,28 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     assert(InvocationCounter.count == 0)
   }
 
+  test("EXPLAIN and parse_sql ANALYZE in a SQL script do not invoke a CALL assigned INTO") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    // The script runs the EXPLAIN, which does not run the assignment it explains.
+    sql(
+      """BEGIN
+        |  DECLARE v INT;
+        |  EXPLAIN EXECUTE IMMEDIATE 'CALL cat.ns.counter()' INTO v;
+        |END""".stripMargin).collect()
+    withSessionVariable("call_into_target") {
+      sql("DECLARE VARIABLE call_into_target INT")
+      withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+        val statement = "EXECUTE IMMEDIATE CALL cat.ns.counter() INTO call_into_target"
+        sql(
+          s"""BEGIN
+             |  SELECT parse_sql('$statement', 'ANALYZE');
+             |END""".stripMargin).collect()
+      }
+    }
+    assert(InvocationCounter.count == 0)
+  }
+
   test("debug codegen helpers do not invoke an unexecuted CALL") {
     InvocationCounter.reset()
     catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)

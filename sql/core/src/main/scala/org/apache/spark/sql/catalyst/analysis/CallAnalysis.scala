@@ -112,10 +112,11 @@ object CallAnalysis {
    * Run `f` with every CALL left unexecuted on this thread, including a CALL inside EXECUTE
    * IMMEDIATE and one that a SQL script or a DataFrame built during `f` would run: the analysis
    * does not run it, and command execution stages it instead. For callers that analyze or
-   * explain statements without running them.
+   * explain statements without running them. A SQL script that runs `f`, as for EXPLAIN in a
+   * script, does not run what `f` analyzes, so `f` is not in that script.
    */
   private[sql] def withoutExecution[T](f: => T): T =
-    withContext(_.copy(executionSuppressed = true))(f)
+    withContext(_.copy(executionSuppressed = true, inScript = false))(f)
 
   /** Runs code with commands deferred or not, as [[stagingUnlessCommandRuns]] decides. */
   private[sql] trait CommandDeferral {
