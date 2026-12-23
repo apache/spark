@@ -777,10 +777,7 @@ class CachedRemoteRelation(LogicalPlan):
                         # timeout here is non-fatal: the eviction is best effort and the server
                         # performs it independently, so on timeout we log and move on.
                         timeout = session.client._rpc_deadlines.release_relation
-                        for _ in session.client._execute_without_retry(
-                            req, timeout, use_unary_rpc=True
-                        ):
-                            pass
+                        session.client._execute_without_retry(req, timeout)
             except Exception as e:
                 logger.warning(f"RemoveRemoteCachedRelation failed with exception: {e}.")
 

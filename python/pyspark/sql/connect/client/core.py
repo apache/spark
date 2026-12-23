@@ -1849,34 +1849,21 @@ class SparkConnectClient(object):
             self._handle_error(error, req.operation_id)
 
     def _execute_without_retry(
-        self, req: pb2.ExecutePlanRequest, timeout: Optional[float], *, use_unary_rpc: bool = False
-    ) -> Iterator[pb2.ExecutePlanResponse]:
-        """Send ExecutePlan once, without retrying or reattaching.
-
-        The caller prepares the request and consumes the iterator to finish the RPC. Use
-        unary-unary only for commands returning a single response, such as cached-relation release
-        at interpreter exit.
-        """
+        self, req: pb2.ExecutePlanRequest, timeout: Optional[float]
+    ) -> pb2.ExecutePlanResponse:
+        # !!HACK ALERT!!
+        # unary_stream does not work on Python's exit for an unknown reasons
+        # Therefore, here we open unary_unary channel instead.
+        # See also :class:`SparkConnectServiceStub`.
+        request_serializer = pb2.ExecutePlanRequest.SerializeToString
+        response_deserializer = pb2.ExecutePlanResponse.FromString
+        channel = self._channel.unary_unary(
+            "/spark.connect.SparkConnectService/ExecutePlan",
+            request_serializer=request_serializer,
+            response_deserializer=response_deserializer,
+        )
         metadata = self._execute_plan_metadata(req.operation_id)
-        if use_unary_rpc:
-            # The generated unary-stream call is unreliable at interpreter exit.
-            call = self._channel.unary_unary(
-                "/spark.connect.SparkConnectService/ExecutePlan",
-                request_serializer=pb2.ExecutePlanRequest.SerializeToString,
-                response_deserializer=pb2.ExecutePlanResponse.FromString,
-            )
-            yield call(req, metadata=metadata, timeout=timeout)
-            return
-
-        with disable_gc():
-            responses = iter(self._stub.ExecutePlan(req, metadata=metadata, timeout=timeout))
-        while True:
-            try:
-                with disable_gc():
-                    response = next(responses)
-            except StopIteration:
-                return
-            yield response
+        return channel(req, metadata=metadata, timeout=timeout)  # type: ignore[arg-type]
 
     def _builder_metadata(self) -> List[Tuple[str, str]]:
         return [
