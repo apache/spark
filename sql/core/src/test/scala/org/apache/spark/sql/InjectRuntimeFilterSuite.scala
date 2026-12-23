@@ -21,6 +21,8 @@ import java.io.File
 
 import org.apache.spark.sql.catalyst.expressions.{Alias, BloomFilterMightContain, DynamicPruningExpression, DynamicPruningSubquery, Expression, ExternalUserDefinedFunction, Literal, ScalarSubquery, XxHash64}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, BloomFilterAggregate}
+import org.apache.spark.sql.catalyst.expressions.json.MultiGetJsonObjectEvaluator
+import org.apache.spark.sql.catalyst.expressions.objects.Invoke
 import org.apache.spark.sql.catalyst.optimizer.InjectRuntimeFilter
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPlan}
 import org.apache.spark.sql.columnar.CachedBatch
@@ -34,7 +36,7 @@ import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
 import org.apache.spark.sql.execution.planmerging.MergeSubplans
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{IntegerType, StructType}
+import org.apache.spark.sql.types.{IntegerType, ObjectType, StructType}
 import org.apache.spark.storage.StorageLevel
 import org.apache.spark.udf.worker.UDFWorkerSpecification
 import org.apache.spark.util.sketch.BloomFilter
@@ -2226,6 +2228,58 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
         "bf1.c1 = bf2.c2 where square(bf2.a2) = 62" )
       assertDidNotRewriteWithBloomFilter("select * from bf1 join bf2 on " +
         "bf1.c1 = square(bf2.c2) where bf2.a2 = 62" )
+    }
+  }
+
+  test("SPARK-57512: add bloom filter whose creation side reads shared get_json_object paths") {
+    withTable("rf_json_fact", "rf_json_dim") {
+      spark.range(0, 2000, 1, 4).selectExpr("id", "CAST(id % 50 AS STRING) AS key")
+        .write.format("parquet").saveAsTable("rf_json_fact")
+      spark.range(0, 50, 1, 1).selectExpr(
+        "to_json(named_struct('k', CAST(id AS STRING), 'v', concat('v', CAST(id AS STRING)), " +
+          "'flag', IF(id = 1, 'x', 'y'))) AS j")
+        .write.format("parquet").saveAsTable("rf_json_dim")
+      // The shared parse of `$.k` and `$.v` reaches the creation side's filter through the
+      // `IsNotNull` that filter inference adds on the join key.
+      def query(otherFilter: String): DataFrame = sql(
+        s"""SELECT f.id, d.v FROM rf_json_fact f JOIN (
+           |  SELECT get_json_object(j, '$$.k') AS k, get_json_object(j, '$$.v') AS v,
+           |    get_json_object(j, '$$.flag') AS flag, j
+           |  FROM rf_json_dim) d
+           |ON f.key = d.k WHERE d.flag = 'x'$otherFilter""".stripMargin)
+      val expected = (0 until 2000).filter(_ % 50 == 1).map(i => Row(i.toLong, "v1"))
+      def isSharedParse(e: Expression): Boolean = e match {
+        case i: Invoke => i.functionName == "evaluate" &&
+          i.targetObject.dataType == ObjectType(classOf[MultiGetJsonObjectEvaluator])
+        case _ => false
+      }
+      Seq(true, false).foreach { sharedParsing =>
+        Seq(true, false).foreach { delegates =>
+          withSQLConf(
+            SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true",
+            SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "0",
+            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+            SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "false",
+            SQLConf.GET_JSON_OBJECT_SHARED_PARSING_ENABLED.key -> sharedParsing.toString,
+            SQLConf.DELEGATE_EXPRESSION_ENABLED.key -> delegates.toString) {
+            val df = query("")
+            val plan = df.queryExecution.optimizedPlan
+            val filtersReadingSharedParse = plan.collect {
+              case f: Filter if f.condition.exists(isSharedParse) => f
+            }
+            assert(filtersReadingSharedParse.nonEmpty == sharedParsing,
+              s"sharedParsing=$sharedParsing delegates=$delegates:\n$plan")
+            assert(getNumBloomFilters(plan) == 1,
+              s"sharedParsing=$sharedParsing delegates=$delegates:\n$plan")
+            checkAnswer(df, expected)
+            // Any other `Invoke`, here the one is_valid_utf8 is replaced with, still keeps the
+            // creation side from getting a bloom filter.
+            val withOtherInvoke = query(" AND is_valid_utf8(d.j)")
+            assert(getNumBloomFilters(withOtherInvoke.queryExecution.optimizedPlan) == 0)
+            checkAnswer(withOtherInvoke, expected)
+          }
+        }
+      }
     }
   }
 

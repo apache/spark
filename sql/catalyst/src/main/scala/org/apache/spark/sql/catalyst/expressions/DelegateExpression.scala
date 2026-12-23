@@ -30,31 +30,44 @@ import org.apache.spark.sql.types.DataType
  *
  * `DelegateExpression` lets a high-level function (e.g. `right(a, b)`) stay readable in the
  * optimized logical plan, and lets optimizer rules introduce such nodes (e.g.
- * `multi_get_json_object`), without hand-written `eval`/`doGenCode`. Every behavior delegates to
- * `definition`, a real child fully visible to the optimizer. It is created in two ways:
+ * `multi_get_json_object`), without hand-written `eval`/`doGenCode`. `definition` is a real child,
+ * fully visible to the optimizer, and the wrapper forwards to it `dataType`, `nullable`,
+ * `foldable`, `stateful`, `nullIntolerant`, `deterministic`, `canonicalized`, `eval` and
+ * `doGenCode`. It does not forward `isTotal` or `contextIndependentFoldable`, which report false.
+ * It is created in two ways:
  *   - `ReplaceExpressions` replaces a [[DelegateReplaceable]] function with one, at the start of
  *     optimization, where other [[RuntimeReplaceable]] functions become their replacement. The
- *     analyzer never sees a delegate for such a function.
+ *     analyzed plan of an ordinary query holds no delegate for such a function, but analysis-time
+ *     callers of `ReplaceExpressions.replace` can build one: e.g. a GAP FILL clause value that the
+ *     optimizer evaluates keeps the replaced value, delegate included, in the analyzed plan.
  *   - An optimizer rule builds one directly with [[DelegateExpression.wrap]].
  * Both honor `spark.sql.optimizer.delegateExpression.enabled`: with it off, the bare `definition`
  * is used instead.
  *
  * `name`/`inputs` are purely informational (EXPLAIN/SQL): nothing enforces that `definition`
- * matches what they claim, and later rules rewrite `definition` but not `inputs`, so the wrapper
- * is never exposed to physical planning or external systems.
- * `LowerDelegateExpression` strips it to `definition` in `QueryExecution.createSparkPlan` -- the
- * single entry point to the planner, used by both the main query and AQE re-planning -- so the
- * planner and every physical consumer (join-key extraction, data source pushdown, columnar rules,
- * codegen) sees the real executed expression. (Data source V2 pushdown runs earlier, in the logical
- * optimizer, so it unfolds the wrapper directly in `V2ExpressionBuilder`.) The wrapper survives the
- * logical optimizer, so the optimized plan stays readable and optimizer rules can introduce these
- * nodes; `eval`/`doGenCode` still delegate, as a safety net if a delegate ever reaches execution.
+ * matches what they claim, and later rules rewrite `definition` but not `inputs`.
+ * `LowerDelegateExpression` strips the wrapper to `definition` in the plan's expressions and in the
+ * build keys of dynamic partition pruning, in `QueryExecution.createSparkPlan` -- the single entry
+ * point to the planner, used by both the main query and AQE re-planning -- so the planner and every
+ * physical consumer of those expressions (join-key extraction, data source pushdown during
+ * planning, columnar rules, codegen) see the real executed expression. Data source V2 pushdown runs
+ * earlier, in the logical optimizer, and `V2ExpressionBuilder` translates a delegate as its
+ * definition. The wrapper survives the logical optimizer, so the optimized plan stays readable and
+ * optimizer rules can introduce these nodes; `eval`/`doGenCode` still delegate, so a delegate that
+ * reaches execution stays correct.
  *
- * Note: because the strip runs before planning, a `DelegateExpression` created by a *physical* rule
- * (after `createSparkPlan`) is not stripped and may reach an external system un-lowered. That is
- * acceptable -- like any other expression the system does not recognize, it simply falls back, and
- * `eval`/`doGenCode` keep it correct within Spark. Optimizer-inserted nodes (the common case) are
- * always stripped, so physical-rule insertion is the only uncovered path.
+ * Note: the strip does not reach a delegate that
+ *   - a *physical* rule builds, after `createSparkPlan`;
+ *   - logical-phase scan pushdown hands to a source as a raw Catalyst filter: to a
+ *     `SupportsPushDownCatalystFilters` builder such as `FileScanBuilder`, which keeps it in the
+ *     `FileScan` of the physical scan, to the partition predicates of V2 connectors, to V1 data
+ *     source filter translation, to catalog partition listing in `PruneFileSourcePartitions`, and
+ *     to streaming V2 source pushdown.
+ * Such a delegate still evaluates through its definition but renders from its display inputs, and
+ * V1 filter translation and catalog filter conversion do not look through it. No current delegate
+ * loses a pushdown this way, because those translators understand neither definition of `right`
+ * nor of `multi_get_json_object`; a future delegate whose definition they understand must be
+ * unwrapped there.
  *
  * By the same token, a *logical* consumer that pattern-matches a specific shape does not see
  * through the wrapper to its `definition`: e.g. `ExtractEquiJoinKeys`, `PartitionPruning`,
@@ -78,10 +91,9 @@ case class DelegateExpression(
   override def foldable: Boolean = definition.foldable
   override def stateful: Boolean = definition.stateful
   // Delegate `nullIntolerant` too (it is not derived from children, unlike `throwable`), so that
-  // null-intolerance optimizations -- `IsNotNull`-constraint inference in
-  // `QueryPlanConstraints.scanNullIntolerantAttribute` and `NullPropagation`'s `IsNull`/`IsNotNull`
-  // simplifications -- still fire while the wrapper is in the logical plan (e.g. for the
-  // `multi_get_json_object` delegate, whose `Invoke` definition is null-intolerant).
+  // `IsNotNull`-constraint inference in `QueryPlanConstraints.scanNullIntolerantAttribute` still
+  // fires while the wrapper is in the logical plan (e.g. for the `multi_get_json_object` delegate,
+  // whose `Invoke` definition is null-intolerant).
   override def nullIntolerant: Boolean = definition.nullIntolerant
   override lazy val deterministic: Boolean = definition.deterministic
   override lazy val canonicalized: Expression = definition.canonicalized
@@ -123,7 +135,8 @@ object DelegateExpression {
  * When `ReplaceExpressions` replaces it at the start of optimization, the replacement is
  * `definition` wrapped in a [[DelegateExpression]] that renders the call, e.g. `right(s, 2)`. The
  * optimizer sees and optimizes `definition` like any other expression, and the wrapper is stripped
- * before physical planning. With `spark.sql.optimizer.delegateExpression.enabled` off, the
+ * from the plan's expressions before physical planning, except where the [[DelegateExpression]]
+ * doc says it is not. With `spark.sql.optimizer.delegateExpression.enabled` off, the
  * replacement is the bare `definition`, so the function behaves exactly as a plain
  * `RuntimeReplaceable` with that replacement.
  */

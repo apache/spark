@@ -25,7 +25,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, TypeCheckResult, UnresolvedException, UnresolvedFunction}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
-import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, CodegenFallback, ExprCode, FalseLiteral}
+import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, CodegenFallback, ExprCode, FalseLiteral, JavaCode}
 import org.apache.spark.sql.catalyst.expressions.codegen.Block.BlockHelper
 import org.apache.spark.sql.catalyst.expressions.json.{GetJsonObjectEvaluator, JsonExpressionUtils,
   JsonObjectEvaluator, JsonPathParser, JsonPathResult, JsonQueryLookup, JsonTableEvaluator,
@@ -191,10 +191,13 @@ object GetJsonObject {
  *
  * It is inserted by `OptimizeCsvJsonExprs` (after analysis, so its inputs are resolved), and is the
  * optimizer-constructed showcase for [[DelegateExpression]]: instead of hand-written
- * eval/doGenCode, it builds a typed delegate directly -- the high-level call
- * `multi_get_json_object(json, p1, ..., pn)` stays visible via `inputs`, while the `definition`
- * delegates evaluation to [[MultiGetJsonObjectEvaluator]] through an `Invoke`. The delegate stays
- * in logical plans and is lowered to its definition before physical planning.
+ * eval/doGenCode, it evaluates through an `Invoke` of [[MultiGetJsonObjectEvaluator]]. With
+ * `spark.sql.optimizer.delegateExpression.enabled` on, `apply` wraps that `Invoke` in a delegate
+ * named `multi_get_json_object`, so the high-level call `multi_get_json_object(json, p1, ..., pn)`
+ * stays visible via `inputs`; with it off, `apply` returns the `Invoke` alone.
+ * `QueryExecution.createSparkPlan` lowers a delegate in the plan's expressions to its definition
+ * before physical planning, while a filter that logical-phase scan pushdown hands to a source can
+ * keep it, as the [[DelegateExpression]] doc says.
  */
 object MultiGetJsonObject {
   val name: String = "multi_get_json_object"
@@ -245,13 +248,24 @@ object MultiGetJsonObject {
     case Some((_, paths)) => paths
     case None => throw new IllegalArgumentException(s"Not a multi_get_json_object: $e")
   }
+
+  /**
+   * Whether `e` is the evaluator call that `apply` builds as the definition: an `Invoke` of
+   * `evaluate` on the evaluator holder. It matches with the delegate config on and off, since the
+   * delegate wraps the same call.
+   */
+  def isEvaluatorCall(e: Expression): Boolean = e match {
+    case i: Invoke => i.targetObject.isInstanceOf[MultiGetJsonObjectEvaluatorHolder] &&
+      i.functionName == "evaluate"
+    case _ => false
+  }
 }
 
 /** Holds one mutable JSON evaluator per fresh expression copy. */
 private case class MultiGetJsonObjectEvaluatorHolder(
     paths: Seq[UTF8String],
     simplePaths: Seq[Seq[GetJsonObject.SimpleJsonPathSegment]])
-  extends LeafExpression with CodegenFallback {
+  extends LeafExpression {
 
   @transient private lazy val evaluator = MultiGetJsonObjectEvaluator(paths, simplePaths)
 
@@ -259,6 +273,15 @@ private case class MultiGetJsonObjectEvaluatorHolder(
   override def nullable: Boolean = false
   override def stateful: Boolean = true
   override def eval(input: InternalRow): Any = evaluator
+
+  // Registers this copy's evaluator once, so generated code reads it from a field rather than
+  // evaluating the holder on every row.
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    val evaluatorRef = ctx.addReferenceObj(
+      "multiGetJsonObjectEvaluator", evaluator, classOf[MultiGetJsonObjectEvaluator].getName)
+    ExprCode.forNonNullValue(JavaCode.global(evaluatorRef, dataType))
+  }
+
   override def withNewChildrenInternal(
       newChildren: IndexedSeq[Expression]): Expression = copy()
 }

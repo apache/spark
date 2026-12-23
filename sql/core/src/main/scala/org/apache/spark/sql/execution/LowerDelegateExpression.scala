@@ -23,13 +23,18 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{DELEGATE_EXPRESSION, DYNAMIC_PRUNING_SUBQUERY}
 
 /**
- * Strips every [[DelegateExpression]] down to its `definition`. Run on the optimized logical plan
- * in [[QueryExecution.createSparkPlan]] -- the single entry point to the planner, used by both the
- * main query and AQE re-planning -- so the planner and every physical consumer (join-key
- * extraction, V1 / cached-batch pushdown, columnar rules, codegen) sees the real executed
- * expression rather than the informational wrapper. Data source V2 pushdown runs earlier, in the
- * logical optimizer, so it unfolds the wrapper separately in `V2ExpressionBuilder`. The wrapper
- * remains in the optimized logical plan for EXPLAIN.
+ * Strips every [[DelegateExpression]] in the plan's expressions down to its `definition`. Run on
+ * the optimized logical plan in [[QueryExecution.createSparkPlan]] -- the single entry point to the
+ * planner, used by both the main query and AQE re-planning -- so the planner and every physical
+ * consumer of those expressions (join-key extraction, V1 / cached-batch pushdown, columnar rules,
+ * codegen) see the real executed expression rather than the informational wrapper. Data source V2
+ * pushdown runs earlier, in the logical optimizer, and `V2ExpressionBuilder` translates a delegate
+ * as its definition. The wrapper remains in the optimized logical plan for EXPLAIN.
+ *
+ * The rule does not reach a delegate that logical-phase scan pushdown already handed on as a raw
+ * Catalyst filter: the filters a V2 `FileScan` keeps, the partition predicates of V2 connectors, V1
+ * data source filter translation, catalog partition listing in `PruneFileSourcePartitions` and
+ * streaming V2 source pushdown. The [[DelegateExpression]] doc describes these cases.
  *
  * The build keys of a [[DynamicPruningSubquery]], and the keys and value of the broadcast it may
  * reuse instead, are not its children, so the traversal does not reach them. They are lowered here

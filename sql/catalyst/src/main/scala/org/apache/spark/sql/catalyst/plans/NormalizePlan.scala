@@ -99,9 +99,9 @@ object NormalizePlan extends PredicateHelper {
     // Defined as a named rule (rather than inline) so it can also be applied to a
     // `DelegateExpression`'s `inputs`, which are display-only metadata -- not children -- and so
     // are never reached by `transformAllExpressions`. Normalizing them explicitly keeps the
-    // informational call deterministic across runs (e.g. `right(g#0, g#0)` in EXPLAIN), since expr
-    // ids come from a process-global counter; the `definition` child is reached by the normal
-    // traversal.
+    // informational call deterministic across runs (e.g. `right(g#0, cast(g#0 as int))` in
+    // EXPLAIN), since expr ids come from a process-global counter; the `definition` child is
+    // reached by the normal traversal.
     lazy val rule: PartialFunction[Expression, Expression] = {
       case d: DelegateExpression =>
         d.copy(inputs = d.inputs.map(_.transform(rule)))

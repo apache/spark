@@ -981,8 +981,11 @@ object QueryExecution {
       plan: LogicalPlan): SparkPlan = {
     // TODO: We use next(), i.e. take the first plan returned by the planner, here for now,
     //       but we will implement to choose the best plan.
-    // Strip DelegateExpression to its definition right before planning, so the planner and every
-    // physical consumer (pushdown, columnar rules, codegen) sees the real executed expression. The
+    // Strip DelegateExpression to its definition in the plan's expressions right before planning,
+    // so the planner and every physical consumer of them (pushdown, columnar rules, codegen) see
+    // the real executed expression. Filters that logical-phase scan pushdown already handed on --
+    // to a V2 FileScan, V2 partition predicates, V1 filter translation, catalog partition listing
+    // and streaming V2 sources -- keep the wrapper, as the DelegateExpression doc describes. The
     // wrapper is purely informational and stays in the optimized logical plan for EXPLAIN.
     planner.plan(ReturnAnswer(LowerDelegateExpression(plan))).next()
   }

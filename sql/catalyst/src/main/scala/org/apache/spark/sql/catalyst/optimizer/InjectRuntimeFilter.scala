@@ -19,6 +19,7 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
+import org.apache.spark.sql.catalyst.expressions.objects.Invoke
 import org.apache.spark.sql.catalyst.optimizer.PerPartitionRuntimeFilterSubquery.{withoutPlaceholders, WithPlaceholders}
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, ExtractSingleColumnNullAwareAntiJoin}
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -419,8 +420,14 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
   }
 
   private def isSimpleExpression(e: Expression): Boolean = {
-    !e.containsAnyPattern(PYTHON_UDF, SCALA_UDF, INVOKE, JSON_TO_STRUCT, LIKE_FAMLIY,
-      REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, EXTERNAL_UDF, LOAD_FILE_CONTENT)
+    !e.containsAnyPattern(PYTHON_UDF, SCALA_UDF, JSON_TO_STRUCT, LIKE_FAMLIY,
+      REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, EXTERNAL_UDF, LOAD_FILE_CONTENT) &&
+      // The shared get_json_object parse is an `Invoke` of its evaluator, which costs per row what
+      // the get_json_object calls it replaces cost. Any other `Invoke` keeps `e` not simple.
+      !(e.containsPattern(INVOKE) && e.exists {
+        case i: Invoke => !MultiGetJsonObject.isEvaluatorCall(i)
+        case _ => false
+      })
   }
 
   // A broadcast hash join can build only a side that its join type allows, and a hint can rule it

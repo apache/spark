@@ -28,7 +28,8 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.Cast._
-import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjection
+import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, GenerateUnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.json.MultiGetJsonObjectEvaluator
 import org.apache.spark.sql.catalyst.expressions.objects.Invoke
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{PST, UTC, UTC_OPT}
@@ -1113,6 +1114,47 @@ class JsonExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       Seq((Literal("a"), Literal(1))), Seq(false), Seq(false))
     assert(jsonObject.stateful)
     assert(jsonObject.freshCopyIfContainsStatefulExpression() ne jsonObject)
+  }
+
+  test("SPARK-57512: shared get_json_object reads its evaluator from a field in generated code") {
+    val jsonInput = BoundReference(0, StringType, nullable = true)
+    val paths = Seq("$.a", "$.b[1]", "$.c.d")
+    val inputs = Seq(
+      """{"a":"x","b":[1,{"e":2}],"c":{"d":null}}""",
+      """{"a":1,"c":{"d":"y"}}""",
+      """{"a":"before-error","b":""",
+      """[1,2]""",
+      null)
+    Seq(true, false).foreach { delegates =>
+      withSQLConf(SQLConf.DELEGATE_EXPRESSION_ENABLED.key -> delegates.toString) {
+        val shared = MultiGetJsonObject(jsonInput, paths)
+        val definition = shared match {
+          case d: DelegateExpression => d.definition
+          case other => other
+        }
+        // The definition is the `Invoke` of `evaluate` on the evaluator holder.
+        definition match {
+          case i: Invoke if i.functionName == "evaluate" &&
+              i.targetObject.dataType == ObjectType(classOf[MultiGetJsonObjectEvaluator]) =>
+          case other => fail(s"unexpected shared get_json_object definition: $other")
+        }
+        val ctx = new CodegenContext
+        val code = shared.genCode(ctx).code.toString
+        assert(ctx.references.count(_.isInstanceOf[MultiGetJsonObjectEvaluator]) == 1,
+          s"the evaluator is not a reference of the generated code: ${ctx.references}")
+        assert(!code.contains(".eval("), s"generated code evaluates an expression per row:\n$code")
+
+        // `checkEvaluation` runs the interpreted and the generated code. A NULL JSON gives a NULL
+        // struct; any other row gives what get_json_object gives for each path.
+        inputs.foreach { input =>
+          val row = InternalRow(UTF8String.fromString(input))
+          val expected = Option(input).map { _ =>
+            InternalRow.fromSeq(paths.map(p => GetJsonObject(jsonInput, Literal(p)).eval(row)))
+          }.orNull
+          checkEvaluation(shared, expected, row)
+        }
+      }
+    }
   }
 
   test("JSON_OBJECT raises JSON_OBJECT_NULL_KEY before the value in interpreted and codegen") {

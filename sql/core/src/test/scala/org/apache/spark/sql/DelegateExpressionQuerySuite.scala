@@ -33,8 +33,11 @@ import org.apache.spark.sql.types.StringType
  * has always been, and `ReplaceExpressions` turns it into a delegate that stays readable in the
  * optimized plan and is lowered to its real definition (by `LowerDelegateExpression`) before
  * physical planning, so the planner, pushdown, columnar rules and codegen see the actual executed
- * expression. `spark.sql.optimizer.delegateExpression.enabled` turns the wrapper off, and every
- * test of results runs both ways.
+ * expression. `spark.sql.optimizer.delegateExpression.enabled` turns the wrapper off. The tests of
+ * results that do not depend on the wrapper being present run with delegates enabled and disabled,
+ * while the tests of the delegate in the optimized plan, of the analyzed plan of right(), of the
+ * hybrid analyzer and of dynamic partition pruning build keys run with delegates enabled, and the
+ * tests of `LowerDelegateExpression` alone build their delegates directly.
  */
 class DelegateExpressionQuerySuite
   extends QueryTest with SharedSparkSession with AdaptiveSparkPlanHelper {
