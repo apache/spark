@@ -24,7 +24,9 @@ import org.apache.spark.shuffle.{BlockingShuffleManager, ShuffleBlockResolver, S
   ShuffleReader, ShuffleReadMetricsReporter, ShuffleWriteMetricsReporter, ShuffleWriter}
 import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.sql.catalyst.{InternalRow, SQLConfHelper}
+import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
 import org.apache.spark.sql.classic.SparkSession
+import org.apache.spark.sql.execution.exchange.{ORDERED_LIMIT, ShuffleExchangeExec}
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
 
@@ -71,7 +73,39 @@ class DelegatingSortShuffleManager(conf: SparkConf) extends BlockingShuffleManag
 class CollectLimitOrderedGatherFallbackSuite
     extends SparkFunSuite with LocalSparkContext with SQLConfHelper {
 
-  import CollectLimitOrderedGatherSuite.{gatherRDD, isOrderedGather}
+  import CollectLimitOrderedGatherSuite.{gatherRDD, isOrderedGather, physicalPlan}
+
+  test("SPARK-61296: ordered limit exchange warns only when its fallback read is built") {
+    sc = new SparkContext(new SparkConf()
+      .setMaster("local[2]")
+      .setAppName("test")
+      .set("spark.shuffle.manager", classOf[DelegatingSortShuffleManager].getName))
+    val spark = new SparkSession(sc)
+    spark.withActive {
+      withSQLConf(
+        SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+        val child = spark.range(0, 80, 1, 8).queryExecution.executedPlan
+        val exchange = ShuffleExchangeExec(SinglePartition, child, ORDERED_LIMIT)
+        val appender = new LogAppender("ordered exchange fallback")
+        ShuffledRowRDD.arrivalOrderGatherLogged.set(false)
+        withLogAppender(appender, loggerNames = Seq(classOf[ShuffledRowRDD].getName)) {
+          assert(exchange.metrics.nonEmpty)
+        }
+        assert(!appender.loggingEvents.exists(
+          _.getMessage.getFormattedMessage.contains("in arrival order")))
+        var rdd: RDD[InternalRow] = null
+        withLogAppender(appender, loggerNames = Seq(classOf[ShuffledRowRDD].getName)) {
+          rdd = exchange.execute()
+        }
+        assert(appender.loggingEvents.exists(
+          _.getMessage.getFormattedMessage.contains("in arrival order")))
+        assert(!isOrderedGather(rdd.asInstanceOf[ShuffledRowRDD]))
+        assert(!exchange.shuffleDependency.shuffleMergeAllowed)
+        assert(rdd.map(_.getLong(0)).collect().toSeq === (0L until 80L))
+      }
+    }
+  }
 
   test("SPARK-61296: gather reads in arrival order with a shuffle manager other than the sort " +
     "shuffle") {
@@ -90,21 +124,28 @@ class CollectLimitOrderedGatherFallbackSuite
         var collectLimit: CollectLimitExec = null
         var rdd: RDD[InternalRow] = null
         // The warning is logged once per JVM, so let this query log it.
-        OrderedGatherShuffledRowRDD.arrivalOrderGatherLogged.set(false)
-        // The gather decides when the plan is built or executed, whichever reads it first.
+        ShuffledRowRDD.arrivalOrderGatherLogged.set(false)
+        // Building the plan, reading metrics, and collecting on the driver do not gather.
         withLogAppender(appender,
-            loggerNames = Seq(classOf[OrderedGatherShuffledRowRDD].getName)) {
+            loggerNames = Seq(classOf[ShuffledRowRDD].getName)) {
           collectLimit = df.queryExecution.executedPlan match {
             case collectLimit: CollectLimitExec => collectLimit
             case other => fail(s"Expected a CollectLimitExec, found:\n$other")
           }
+          assert(!collectLimit.metrics.contains("numMapOutputsFetchedInOrder"))
+          assert(collectLimit.executeCollect().map(_.getLong(0)).toSeq === (990L until 1000L))
+        }
+        assert(!appender.loggingEvents.exists(
+          _.getMessage.getFormattedMessage.contains("in arrival order")))
+        withLogAppender(appender,
+            loggerNames = Seq(classOf[ShuffledRowRDD].getName)) {
           rdd = collectLimit.execute()
         }
-        assert(collectLimit.childMayBeOrdered)
+        assert(InsertSortForLimitAndOffset.readsSortedInput(physicalPlan(collectLimit.child)))
         assert(appender.loggingEvents.exists(
           _.getMessage.getFormattedMessage.contains("in arrival order")))
         // The plan does not show the ordered gather metric for a gather that did not order.
-        assert(!collectLimit.metrics.contains("numMapOutputsReadInOrder"))
+        assert(!collectLimit.metrics.contains("numMapOutputsFetchedInOrder"))
         // The gather reads the shuffle as with the flag disabled.
         assert(!isOrderedGather(gatherRDD(rdd)))
         // Local mode reads the map outputs in map index order, so the arrival order is right here.

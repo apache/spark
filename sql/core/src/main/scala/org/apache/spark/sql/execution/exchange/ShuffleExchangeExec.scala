@@ -171,6 +171,11 @@ sealed trait ShuffleOrigin
 // Spark is free to optimize it as long as the requirements are still ensured.
 case object ENSURE_REQUIREMENTS extends ShuffleOrigin
 
+// A single-partition LIMIT/OFFSET shuffle of input in total partition-by-partition order. Its
+// map outputs are read in map index order. The planner does not produce it yet; GlobalLimitExec
+// is a follow-up.
+case object ORDERED_LIMIT extends ShuffleOrigin
+
 // Indicates that the shuffle operator was added by the user-specified repartition operator. Spark
 // can still optimize it via changing shuffle partition number, as data partitioning won't change.
 case object REPARTITION_BY_COL extends ShuffleOrigin
@@ -212,6 +217,12 @@ case class ShuffleExchangeExec(
     advisoryPartitionSize: Option[Long] = None,
     pipelined: Boolean = false)
   extends ShuffleExchangeLike {
+
+  require(shuffleOrigin != ORDERED_LIMIT || outputPartitioning == SinglePartition,
+    "The ordered limit requires a single-partition shuffle")
+  if (shuffleOrigin == ORDERED_LIMIT && pipelined) {
+    throw SparkException.internalError("An ordered limit shuffle cannot be pipelined")
+  }
 
   private lazy val writeMetrics =
     SQLShuffleWriteMetricsReporter.createShuffleWriteMetrics(sparkContext)
@@ -264,7 +275,30 @@ case class ShuffleExchangeExec(
   override def numPartitions: Int = shuffleDependency.partitioner.numPartitions
 
   override def getShuffleRDD(partitionSpecs: Array[ShufflePartitionSpec]): RDD[InternalRow] = {
-    new ShuffledRowRDD(shuffleDependency, readMetrics, partitionSpecs)
+    if (shuffleOrigin == ORDERED_LIMIT) {
+      require(partitionSpecs.toSeq match {
+        case Seq(CoalescedPartitionSpec(0, 1, _)) => true
+        case _ => false
+      }, "The ordered limit requires a single full reducer partition")
+      orderedShuffleRDD()
+    } else {
+      new ShuffledRowRDD(shuffleDependency, readMetrics, partitionSpecs)
+    }
+  }
+
+  /** Builds the ordered read or the ordinary arrival-order fallback. */
+  private def orderedShuffleRDD(): ShuffledRowRDD = {
+    val enabled = conf.getConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED)
+    val shuffleManager = SparkEnv.get.blockingShuffleManager
+    if (enabled && ShuffledRowRDD.supportsOrderedGather(shuffleManager)) {
+      ShuffledRowRDD.orderedGather(shuffleDependency, readMetrics,
+        conf.getConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_MAX_MAP_OUTPUTS_IN_FLIGHT))
+    } else {
+      if (enabled) {
+        ShuffledRowRDD.logArrivalOrderGather(shuffleManager)
+      }
+      new ShuffledRowRDD(shuffleDependency, readMetrics)
+    }
   }
 
   override def runtimeStatistics: Statistics = {
@@ -297,6 +331,10 @@ case class ShuffleExchangeExec(
         serializer,
         writeMetrics,
         pipelined)
+      if (shuffleOrigin == ORDERED_LIMIT) {
+        // Ordered per-map readers never read merged outputs; disable merging before map submission.
+        dep.setShuffleMergeAllowed(false)
+      }
       allocatedShuffleId = Some(dep.shuffleId)
       metrics("numPartitions").set(dep.partitioner.numPartitions)
       val executionId = sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
@@ -309,7 +347,11 @@ case class ShuffleExchangeExec(
   protected override def doExecute(): RDD[InternalRow] = {
     // The ShuffleRowRDD will be cached in SparkPlan.executeRDD and reused if this plan is used by
     // multiple plans.
-    new ShuffledRowRDD(shuffleDependency, readMetrics)
+    if (shuffleOrigin == ORDERED_LIMIT) {
+      orderedShuffleRDD()
+    } else {
+      new ShuffledRowRDD(shuffleDependency, readMetrics)
+    }
   }
 
   override protected def withNewChildInternal(newChild: SparkPlan): ShuffleExchangeExec =

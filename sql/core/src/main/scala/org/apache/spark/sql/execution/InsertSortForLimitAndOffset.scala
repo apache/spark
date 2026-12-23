@@ -198,8 +198,13 @@ object InsertSortForLimitAndOffset extends Rule[SparkPlan] {
    * Whether the rows of a plan are in a total order when read partition by partition: below a
    * chain of operators that keep each partition's rows in order, and the partitions, there is a
    * global [[SortExec]], the scan of a cache of such a plan, or a plan that [[isGloballySorted]].
+   * This check is independent of the non-root ordering-aware LIMIT/OFFSET flags; the root uses
+   * its own `spark.sql.execution.collectLimit.orderedGather.enabled` flag.
+   *
+   * TODO: a DSv2 source that fully accepts a pushed-down TopN over several partitions, but not
+   * the OFFSET, is not detected, since the pushed sort is not reported as the scan's ordering.
    */
-  private def readsSortedInput(plan: SparkPlan): Boolean = plan match {
+  private[execution] def readsSortedInput(plan: SparkPlan): Boolean = plan match {
     case s: SortExec if s.global => true
     case s: InMemoryTableScanExec if readsSortedInput(cachedPlan(s)) => true
     case TableCacheQueryStageExec(_, s: InMemoryTableScanExec)

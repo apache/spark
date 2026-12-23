@@ -10345,8 +10345,9 @@ object SQLConf {
     buildConf("spark.sql.execution.collectLimit.orderedGather.enabled")
       .internal()
       .doc("When true, the executor-side CollectLimitExec gather returns the child partitions in " +
-        "partition index order before applying LIMIT and OFFSET, unless the planner knows that " +
-        "the child's rows come in no particular order. Each non-empty map output is read by its " +
+        "partition index order before applying LIMIT and OFFSET when the child is a global sort, " +
+        "a cached global sort, or a range-partitioned sorted input, through order-keeping " +
+        "operators, as for a non-root LIMIT/OFFSET. Each non-empty map output is read by its " +
         "own shuffle reader, and the next map outputs are fetched while one is returned: up to " +
         "spark.reducer.maxSizeInFlight bytes ahead of it, and up to " +
         "spark.sql.execution.collectLimit.orderedGather.maxMapOutputsInFlight map outputs. " +

@@ -33,7 +33,7 @@ import org.apache.spark.sql.internal.SQLConf
 class CollectLimitOrderedGatherClusterSuite
     extends SparkFunSuite with LocalSparkContext with SQLConfHelper {
 
-  import CollectLimitOrderedGatherSuite.{executedCollectLimit, gatherRDD, isOrderedGather}
+  import CollectLimitOrderedGatherSuite.{gatherRDD, isOrderedGather}
 
   private val numRows = 20000L
   private val numPartitions = 20
@@ -74,8 +74,6 @@ class CollectLimitOrderedGatherClusterSuite
             // With AQE, this runs the final plan, whose root is the CollectLimitExec.
             val rdd = df.queryExecution.executedPlan.execute()
             assert(rdd.map(_.getLong(0)).collect().toSeq === expected)
-            val collectLimit = executedCollectLimit(df)
-            assert(collectLimit.childMayBeOrdered)
             // Some map outputs can only arrive before their turn if they are on both executors.
             val gather = gatherRDD(rdd)
             assert(isOrderedGather(gather))

@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 import org.apache.spark.{LocalSparkContext, SparkConf, SparkContext, SparkEnv, SparkFunSuite,
   TaskContext}
+import org.apache.spark.internal.config
 import org.apache.spark.scheduler.{SparkListener, SparkListenerStageSubmitted}
 import org.apache.spark.shuffle.{FetchFailedException, ShuffleHandle, ShuffleReader,
   ShuffleReadMetricsReporter}
@@ -44,14 +45,16 @@ class CollectLimitOrderedGatherFetchFailureSuite
    * Collects `query` of the range [0, 80) in 8 partitions through `CollectLimitExec.doExecute`,
    * while reading map output `failMapIndex` fails in the first attempt of its stage.
    *
-   * @return the values returned, the number of fetch failures raised, and the number of retried
-   *         stage attempts.
+   * @return the values returned, the number of fetch failures raised, the number of retried
+   *         stage attempts, the number of failing readers opened, and the fetched-output metric.
    */
   private def collectWithFailingMapOutput(
-      failMapIndex: Int)(query: DataFrame => DataFrame): (Seq[Long], Int, Int) = {
+      failMapIndex: Int)(query: DataFrame => DataFrame): (Seq[Long], Int, Int, Int, Long) = {
     sc = new SparkContext(new SparkConf()
       .setMaster("local[2]")
       .setAppName("test")
+      .set(config.REDUCER_MAX_REQS_IN_FLIGHT.key, "8")
+      .set(config.REDUCER_MAX_SIZE_IN_FLIGHT.key, "48m")
       .set("spark.shuffle.manager", classOf[FailingReadShuffleManager].getName))
     val retriedStages = new AtomicInteger(0)
     sc.addSparkListener(new SparkListener {
@@ -63,34 +66,44 @@ class CollectLimitOrderedGatherFetchFailureSuite
     })
     FailingReadShuffleManager.failMapIndex.set(failMapIndex)
     FailingReadShuffleManager.numFailures.set(0)
+    FailingReadShuffleManager.numFailingReadersOpened.set(0)
     val spark = new SparkSession(sc)
     spark.withActive {
       withSQLConf(
         SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> "true",
+        SQLConf.COLLECT_LIMIT_ORDERED_GATHER_MAX_MAP_OUTPUTS_IN_FLIGHT.key -> "8",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
-        val rdd = query(spark.range(0, 80, 1, 8).toDF()).queryExecution.executedPlan.execute()
+        val plan = query(spark.range(0, 80, 1, 8).toDF()).queryExecution.executedPlan
+        val rdd = plan.execute()
         assert(isOrderedGather(gatherRDD(rdd)))
         val values = rdd.map(_.getLong(0)).collect().toSeq
         sc.listenerBus.waitUntilEmpty()
-        (values, FailingReadShuffleManager.numFailures.get, retriedStages.get)
+        (values, FailingReadShuffleManager.numFailures.get, retriedStages.get,
+          FailingReadShuffleManager.numFailingReadersOpened.get,
+          plan.metrics("numMapOutputsFetchedInOrder").value)
       }
     }
   }
 
   test("SPARK-61296: ordered gather returns the right rows after a fetch failure") {
-    val (values, numFailures, retriedStages) = collectWithFailingMapOutput(3)(_.offset(19))
+    val (values, numFailures, retriedStages, readersOpened, _) =
+      collectWithFailingMapOutput(3)(_.offset(19))
     assert(values === (19L until 80L))
     // The scheduler recomputes the lost map output and runs the gather again.
     assert(numFailures === 1)
     assert(retriedStages > 0)
+    assert(readersOpened > 0)
   }
 
   test("SPARK-61296: ordered gather ignores a failing map output after the limit") {
     // Map output 0 holds the 5 rows of the LIMIT, so map output 7 is opened ahead but never read.
-    val (values, numFailures, retriedStages) = collectWithFailingMapOutput(7)(_.limit(5))
+    val (values, numFailures, retriedStages, readersOpened, fetchedOutputs) =
+      collectWithFailingMapOutput(7)(_.limit(5))
     assert(values === (0L until 5L))
     assert(numFailures === 0)
     assert(retriedStages === 0)
+    assert(readersOpened > 0)
+    assert(fetchedOutputs === 8L)
   }
 }
 
@@ -121,16 +134,16 @@ private[spark] class FailingReadShuffleManager(conf: SparkConf) extends SortShuf
         .next()
       val mapId = blocks.head._1.asInstanceOf[ShuffleBlockId].mapId
       new ShuffleReader[K, C] {
-        // Fails when read, as a fetcher does once the fetch of the block fails.
-        override def read(): Iterator[Product2[K, C]] = new Iterator[Product2[K, C]] {
-          override def hasNext: Boolean = {
-            FailingReadShuffleManager.numFailures.incrementAndGet()
-            throw new FetchFailedException(address, handle.shuffleId, mapId, startMapIndex,
-              startPartition, "Injected fetch failure")
-          }
-          override def next(): Product2[K, C] = {
-            hasNext
-            throw new NoSuchElementException
+        // A real fetcher surfaces a failed fetch on iteration, not when its reader is opened.
+        override def read(): Iterator[Product2[K, C]] = {
+          FailingReadShuffleManager.numFailingReadersOpened.incrementAndGet()
+          new Iterator[Product2[K, C]] {
+            override def hasNext: Boolean = true
+            override def next(): Product2[K, C] = {
+              FailingReadShuffleManager.numFailures.incrementAndGet()
+              throw new FetchFailedException(address, handle.shuffleId, mapId, startMapIndex,
+                startPartition, "Injected fetch failure")
+            }
           }
         }
       }
@@ -143,4 +156,6 @@ private[spark] object FailingReadShuffleManager {
   val failMapIndex = new AtomicInteger(-1)
   /** The number of fetch failures raised. */
   val numFailures = new AtomicInteger(0)
+  /** The number of failing readers opened. */
+  val numFailingReadersOpened = new AtomicInteger(0)
 }

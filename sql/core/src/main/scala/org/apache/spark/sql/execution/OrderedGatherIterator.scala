@@ -41,7 +41,9 @@ import org.apache.spark.sql.errors.QueryExecutionErrors
  * rows.
  *
  * @param mapSizes the size in bytes of each map output, by map index.
- * @param maxBytesInFlight the size of the map outputs opened ahead of the one being returned.
+ * @param maxBytesInFlight the maximum total size in bytes of the map outputs opened ahead of the
+ *                         one being returned; one map output is opened ahead even if it alone is
+ *                         larger.
  * @param maxMapOutputsInFlight the maximum number of map outputs read at a time, counting the one
  *                              being returned.
  * @param readMapOutput opens the reader of the map output with the given map index.

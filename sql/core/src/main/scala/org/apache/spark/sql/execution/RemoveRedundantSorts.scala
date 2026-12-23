@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution
 
 import org.apache.spark.sql.catalyst.expressions.SortOrder
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.execution.exchange.ShuffleExchangeLike
+import org.apache.spark.sql.execution.exchange.{ORDERED_LIMIT, ShuffleExchangeLike}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -54,8 +54,10 @@ object RemoveRedundantSorts extends Rule[SparkPlan] {
           child.outputPartitioning.satisfies(s.requiredChildDistribution.head) =>
       child
 
+    // An ordered-limit shuffle keeps its child's partition order.
     case shuffle: ShuffleExchangeLike
-        if shuffle.requiredChildOrdering.head.isEmpty && shuffle.outputOrdering.isEmpty =>
+        if shuffle.shuffleOrigin != ORDERED_LIMIT && shuffle.requiredChildOrdering.head.isEmpty &&
+          shuffle.outputOrdering.isEmpty =>
       shuffle.child match {
         case SortExec(_, false, sortChild, _) => shuffle.withNewChildren(Seq(sortChild))
         case _ => shuffle

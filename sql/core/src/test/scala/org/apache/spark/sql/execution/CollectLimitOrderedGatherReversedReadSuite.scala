@@ -19,13 +19,18 @@ package org.apache.spark.sql.execution
 
 import java.util.concurrent.atomic.AtomicInteger
 
-import org.apache.spark.{SparkConf, SparkEnv, TaskContext}
-import org.apache.spark.internal.config.{REDUCER_MAX_SIZE_IN_FLIGHT, SHUFFLE_MANAGER}
+import org.apache.spark.{SparkConf, SparkEnv, SparkException, TaskContext}
+import org.apache.spark.internal.config.{REDUCER_MAX_REQS_IN_FLIGHT, REDUCER_MAX_SIZE_IN_FLIGHT,
+  SHUFFLE_MANAGER}
 import org.apache.spark.shuffle.{BaseShuffleHandle, BlockStoreShuffleReader, ShuffleHandle,
   ShuffleReader, ShuffleReadMetricsReporter}
 import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.sql.QueryTest
+import org.apache.spark.sql.catalyst.expressions.{Descending, SortOrder}
+import org.apache.spark.sql.catalyst.plans.physical.{RoundRobinPartitioning, SinglePartition}
 import org.apache.spark.sql.classic.DataFrame
+import org.apache.spark.sql.execution.adaptive.{CoalesceShufflePartitions, OptimizeShuffleWithLocalRead, OptimizeSkewInRebalancePartitions}
+import org.apache.spark.sql.execution.exchange.{ORDERED_LIMIT, ShuffleExchangeExec}
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -36,8 +41,8 @@ import org.apache.spark.sql.test.SharedSparkSession
  * unordered gather would return the same rows as the ordered one.
  */
 class CollectLimitOrderedGatherReversedReadSuite extends QueryTest with SharedSparkSession {
-  import CollectLimitOrderedGatherSuite.{collectViaExecute, executedCollectLimit,
-    localIteratorCollect}
+  import CollectLimitOrderedGatherSuite.{collectViaExecute, executedCollectLimit, gatherRDD,
+    isOrderedGather, localIteratorCollect}
 
   override protected def sparkConf: SparkConf = super.sparkConf
     .set(SHUFFLE_MANAGER.key, classOf[ReversedBlockOrderShuffleManager].getName)
@@ -84,6 +89,142 @@ class CollectLimitOrderedGatherReversedReadSuite extends QueryTest with SharedSp
     }
   }
 
+  test("SPARK-61296: AQE ordered gather preserves a cached global sort with reversed reads") {
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+      SQLConf.SHUFFLE_PARTITIONS.key -> "8",
+      SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+      SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> "true",
+      SQLConf.COLLECT_LIMIT_ORDERED_GATHER_MAX_MAP_OUTPUTS_IN_FLIGHT.key -> "100") {
+      val cached = spark.range(0, 80, 1, 8).toDF().orderBy(col("id").desc).cache()
+      try {
+        cached.count()
+        val expected = (0L until 80L).reverse.drop(19)
+        val ordered = cached.offset(19)
+        assert(collectViaExecute(ordered) === expected)
+        assert(isOrderedGather(gatherRDD(executedCollectLimit(ordered).execute())))
+        withSQLConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> "false") {
+          assert(collectViaExecute(cached.offset(19)) !== expected)
+        }
+      } finally {
+        cached.unpersist()
+      }
+    }
+  }
+
+  for (maxReqsInFlight <- Seq(0, -1)) {
+    test("SPARK-61296: ordered gather accepts nonpositive maxReqsInFlight " +
+      s"($maxReqsInFlight)") {
+      withSparkEnvConfs(
+        REDUCER_MAX_REQS_IN_FLIGHT.key -> maxReqsInFlight.toString,
+        REDUCER_MAX_SIZE_IN_FLIGHT.key -> "48m") {
+        withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.SHUFFLE_PARTITIONS.key -> "8",
+          SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+          SQLConf.TOP_K_SORT_FALLBACK_THRESHOLD.key -> "1",
+          SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> "true",
+          SQLConf.COLLECT_LIMIT_ORDERED_GATHER_MAX_MAP_OUTPUTS_IN_FLIGHT.key -> "3") {
+          val df = spark.range(0, 80, 1, 8).toDF().orderBy(col("id").desc).offset(10).limit(30)
+          assert(isOrderedGather(gatherRDD(executedCollectLimit(df).execute())))
+          assert(collectViaExecute(df) === (0L until 80L).reverse.slice(10, 40))
+        }
+      }
+    }
+  }
+
+  for ((name, maxMapOutputs, maxBytes, maxReqs, expectedPeak) <- Seq(
+      ("defaults", 100, "48m", Int.MaxValue, 8),
+      ("three map outputs", 3, "48m", Int.MaxValue, 3),
+      ("one map output", 1, "48m", Int.MaxValue, 1),
+      ("zero bytes", 100, "0m", Int.MaxValue, 2),
+      ("two requests", 100, "48m", 2, 2),
+      ("zero requests", 100, "48m", 0, 1))) {
+    test(s"SPARK-61296: ordered gather read-ahead window ($name)") {
+      withSparkEnvConfs(
+        REDUCER_MAX_REQS_IN_FLIGHT.key -> maxReqs.toString,
+        REDUCER_MAX_SIZE_IN_FLIGHT.key -> maxBytes) {
+        withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.SHUFFLE_PARTITIONS.key -> "8",
+          SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+          SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> "true",
+          SQLConf.COLLECT_LIMIT_ORDERED_GATHER_MAX_MAP_OUTPUTS_IN_FLIGHT.key ->
+            maxMapOutputs.toString) {
+          val df = spark.range(0, 80, 1, 8).toDF().orderBy(col("id")).offset(19)
+          assert(isOrderedGather(gatherRDD(executedCollectLimit(df).execute())))
+          ReversedBlockOrderShuffleManager.resetOpenReaders()
+          assert(localIteratorCollect(df) === (19L until 80L))
+          assert(ReversedBlockOrderShuffleManager.peakOpenReaders.get === expectedPeak)
+        }
+      }
+    }
+  }
+
+  test("SPARK-61296: ordered limit exchange reads map outputs in order") {
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.SHUFFLE_PARTITIONS.key -> "8",
+      SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> "true") {
+      val child = spark.range(0, 80, 1, 8).toDF().orderBy(col("id").desc)
+        .queryExecution.executedPlan
+      val exchange = ShuffleExchangeExec(SinglePartition, child, ORDERED_LIMIT)
+      // The dependency is checked before any map stage or read RDD is submitted.
+      assert(!exchange.shuffleDependency.shuffleMergeAllowed)
+      val rdd = exchange.execute()
+      assert(rdd.map(_.getLong(0)).collect().toSeq === (0L until 80L).reverse)
+      assert(isOrderedGather(rdd.asInstanceOf[ShuffledRowRDD]))
+
+      val adaptiveRead = exchange.getShuffleRDD(Array(CoalescedPartitionSpec(0, 1)))
+      assert(isOrderedGather(adaptiveRead.asInstanceOf[ShuffledRowRDD]))
+      assert(adaptiveRead.map(_.getLong(0)).collect().toSeq === (0L until 80L).reverse)
+      intercept[IllegalArgumentException] {
+        exchange.getShuffleRDD(Array(PartialMapperPartitionSpec(0, 0, 1)))
+      }
+      intercept[IllegalArgumentException] {
+        ShuffleExchangeExec(RoundRobinPartitioning(2), child, ORDERED_LIMIT)
+      }
+      intercept[SparkException] {
+        ShuffleExchangeExec(SinglePartition, child, ORDERED_LIMIT, pipelined = true)
+      }
+    }
+  }
+
+  test("SPARK-61296: an ordered limit exchange uses the ordinary read when disabled") {
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.SHUFFLE_PARTITIONS.key -> "8",
+      SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> "false") {
+      val child = spark.range(0, 80, 1, 8).toDF().orderBy(col("id").desc)
+        .queryExecution.executedPlan
+      val exchange = ShuffleExchangeExec(SinglePartition, child, ORDERED_LIMIT)
+      val rdd = exchange.execute()
+      assert(!isOrderedGather(rdd.asInstanceOf[ShuffledRowRDD]))
+      assert(!exchange.shuffleDependency.shuffleMergeAllowed)
+      assert(rdd.map(_.getLong(0)).collect().toSeq !== (0L until 80L).reverse)
+    }
+  }
+
+  test("SPARK-61296: AQE read rules exclude ordered limit shuffles") {
+    assert(!CoalesceShufflePartitions(spark).supportedShuffleOrigins.contains(ORDERED_LIMIT))
+    assert(!OptimizeShuffleWithLocalRead.supportedShuffleOrigins.contains(ORDERED_LIMIT))
+    assert(!OptimizeSkewInRebalancePartitions.supportedShuffleOrigins.contains(ORDERED_LIMIT))
+  }
+
+  test("SPARK-61296: ordered limit shuffles retain a local input sort") {
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.REMOVE_REDUNDANT_SORTS_ENABLED.key -> "true") {
+      val child = spark.range(0, 80, 1, 8).toDF().queryExecution.executedPlan
+      val sort = SortExec(Seq(SortOrder(child.output.head, Descending)),
+        global = false, child = child)
+      val ordered = ShuffleExchangeExec(SinglePartition, sort, ORDERED_LIMIT)
+      assert(RemoveRedundantSorts(ordered).children.head.isInstanceOf[SortExec])
+      val ordinary = ShuffleExchangeExec(SinglePartition, sort)
+      assert(!RemoveRedundantSorts(ordinary).children.head.isInstanceOf[SortExec])
+    }
+  }
+
   test("SPARK-61296: ordered gather reads each map output with its own shuffle reader") {
     // Without a shuffle below the OFFSET, the gather is the only shuffle read. The ordered gather
     // reads each of the 8 map outputs with its own reader, and the unordered gather reads them
@@ -97,7 +238,7 @@ class CollectLimitOrderedGatherReversedReadSuite extends QueryTest with SharedSp
           s"ordered gather enabled: $enabled")
         if (enabled) {
           assert(values === (0L until 80L).drop(19))
-          val metric = executedCollectLimit(df).metrics("numMapOutputsReadInOrder")
+          val metric = executedCollectLimit(df).metrics("numMapOutputsFetchedInOrder")
           assert(metric.value === expectedReaders)
         }
       }
@@ -126,12 +267,45 @@ private[spark] class ReversedBlockOrderShuffleManager(conf: SparkConf)
       .getMapSizesByExecutorId(
         handle.shuffleId, startMapIndex, endMapIndex, startPartition, endPartition)
       .map { case (address, blocks) => (address, blocks.reverse) }
-    new BlockStoreShuffleReader(
-      handle.asInstanceOf[BaseShuffleHandle[K, _, C]], blocksByAddress, context, metrics)
+    val baseHandle = handle.asInstanceOf[BaseShuffleHandle[K, _, C]]
+    val reader = new BlockStoreShuffleReader(baseHandle, blocksByAddress, context, metrics)
+    if (baseHandle.dependency.partitioner.numPartitions != 1) {
+      reader
+    } else {
+      // Wrap the real reader to count open gather readers without changing their data or order.
+      new ShuffleReader[K, C] {
+        override def read(): Iterator[Product2[K, C]] = {
+          val rows = reader.read()
+          val open = ReversedBlockOrderShuffleManager.openReaders.incrementAndGet()
+          ReversedBlockOrderShuffleManager.peakOpenReaders.updateAndGet(n => math.max(n, open))
+          new Iterator[Product2[K, C]] {
+            private var finished = false
+
+            override def hasNext: Boolean = {
+              val result = rows.hasNext
+              if (!result && !finished) {
+                finished = true
+                ReversedBlockOrderShuffleManager.openReaders.decrementAndGet()
+              }
+              result
+            }
+
+            override def next(): Product2[K, C] = rows.next()
+          }
+        }
+      }
+    }
   }
 }
 
 private[spark] object ReversedBlockOrderShuffleManager {
   /** The number of readers created. Local mode runs all tasks in this JVM. */
   val numReaders = new AtomicInteger(0)
+  val openReaders = new AtomicInteger(0)
+  val peakOpenReaders = new AtomicInteger(0)
+
+  def resetOpenReaders(): Unit = {
+    openReaders.set(0)
+    peakOpenReaders.set(0)
+  }
 }

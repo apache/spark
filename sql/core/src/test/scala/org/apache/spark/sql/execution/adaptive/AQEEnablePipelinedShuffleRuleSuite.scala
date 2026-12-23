@@ -21,7 +21,7 @@ import org.apache.spark.sql.QueryTest
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, SinglePartition}
 import org.apache.spark.sql.execution.{SparkPlan, UnionExec}
-import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
+import org.apache.spark.sql.execution.exchange.{ORDERED_LIMIT, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.SortMergeJoinExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -31,6 +31,17 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
 
   private def exchangesWithPipelined(plan: SparkPlan): Seq[Boolean] =
     plan.collect { case s: ShuffleExchangeExec => s.pipelined }
+
+  test("an ordered limit prevents mixed pipelined shuffle candidates") {
+    withSQLConf(SQLConf.EXCHANGE_REUSE_ENABLED.key -> "false") {
+      val leaf = spark.range(0, 8, 1, 2).queryExecution.sparkPlan
+      val ordered = ShuffleExchangeExec(SinglePartition, leaf, ORDERED_LIMIT)
+      val candidate = ShuffleExchangeExec(SinglePartition, leaf)
+      val result = AQEEnablePipelinedShuffle.flipEligibleExchanges(
+        UnionExec(Seq(ordered, candidate)))
+      assert(exchangesWithPipelined(result) === Seq(false, false))
+    }
+  }
 
   test("a regular sibling prevents a mixed pipelined job") {
     // A free candidate and its blocked twin would form a mixed job. The regular sibling must

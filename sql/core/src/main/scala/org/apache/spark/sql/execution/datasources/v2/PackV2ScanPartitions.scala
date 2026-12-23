@@ -21,7 +21,7 @@ import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{FilterExec, ProjectExec, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
-import org.apache.spark.sql.execution.exchange.{ShuffleExchangeExec, ValidateRequirements}
+import org.apache.spark.sql.execution.exchange.{ORDERED_LIMIT, ShuffleExchangeExec, ValidateRequirements}
 import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
 
 /**
@@ -62,7 +62,9 @@ object PackV2ScanPartitions extends Rule[SparkPlan] {
       conf.v2ScanPartitionPackingMinPartitionNum,
       conf.v2ScanPartitionPackingMaxPartitionNum)
     plan.transformUp {
-      case shuffle: ShuffleExchangeExec if readsOneScan(shuffle.child) =>
+      // An ordered-limit shuffle keeps its child's partition order.
+      case shuffle: ShuffleExchangeExec
+          if shuffle.shuffleOrigin != ORDERED_LIMIT && readsOneScan(shuffle.child) =>
         shuffle.withNewChildren(Seq(packAtLowestSafePoint(shuffle.child, packing)))
     }
   }

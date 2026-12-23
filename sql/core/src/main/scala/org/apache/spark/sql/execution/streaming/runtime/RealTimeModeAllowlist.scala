@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, RangePartitio
 import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.datasources.v2.RealTimeStreamScanExec
-import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
+import org.apache.spark.sql.execution.exchange.{ORDERED_LIMIT, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.streaming.operators.stateful._
 import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.TransformWithStateExec
 
@@ -154,11 +154,13 @@ object RealTimeModeAllowlist extends Logging {
    * its `RangePartitioner` runs a separate job that samples the input to compute range bounds (see
    * `ShuffleExchangeExec.prepareShuffleDependency`), and that job cannot complete while the source
    * keeps producing. Rejecting it here fails the query fast with the usual allowlist error instead
-   * of letting it stall on a sampling job that never finishes.
+   * of letting it stall on a sampling job that never finishes. An ordered-limit shuffle reads map
+   * outputs separately from a blocking shuffle, which a pipelined shuffle cannot serve.
    */
   private def isAllowed(node: SparkPlan): Boolean = {
     allowedOperators.contains(node.getClass.getName) && (node match {
-      case e: ShuffleExchangeExec => supportsPartitioning(e.outputPartitioning)
+      case e: ShuffleExchangeExec =>
+        e.shuffleOrigin != ORDERED_LIMIT && supportsPartitioning(e.outputPartitioning)
       case _ => true
     })
   }
