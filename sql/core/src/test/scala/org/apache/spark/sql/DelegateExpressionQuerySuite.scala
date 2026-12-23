@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql
 
+import java.util.Locale
+
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.resolver.ResolverRunner
 import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, BroadcastValueProjection, Cast, DelegateExpression, DynamicPruningSubquery, ImplicitCastInput, Literal, MultiGetJsonObject, TypeCheckInput, Upper}
@@ -405,7 +407,7 @@ class DelegateExpressionQuerySuite
     withUserDefinedFunction("counted_upper" -> true) {
       spark.udf.register("counted_upper", (s: String) => {
         calls.add(1)
-        if (s == null) null else s.toUpperCase
+        if (s == null) null else s.toUpperCase(Locale.ROOT)
       })
       Seq(("NO_CODEGEN", "false"), ("CODEGEN_ONLY", "true")).foreach { case (mode, wholeStage) =>
         withSQLConf(
