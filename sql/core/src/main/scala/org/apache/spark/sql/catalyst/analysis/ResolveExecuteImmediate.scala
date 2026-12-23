@@ -169,7 +169,8 @@ object ResolveExecuteImmediate {
 
     analyzed match {
       // CALL can be introduced only after EXPLAIN or parse_sql starts analysis.
-      case c: Call if CallAnalysis.executionSuppressed =>
+      case c: Call if CallAnalysis.executionSuppressed && !(hasIntoClause && c.execute &&
+          CallAnalysis.runsAssignedCall) =>
         return if (c.execute) CallAnalysis.stage(c) else c
       case _ =>
     }
@@ -187,7 +188,9 @@ object ResolveExecuteImmediate {
         // resulting CommandResult, which carries the procedure's real output and rows.
         case c: Call if c.execute =>
           val classicSession = sparkSession.asInstanceOf[ClassicSparkSession]
-          withHiddenLocalVariables(classicSession.sessionState.executePlan(c).commandExecuted)
+          CallAnalysis.withExecution {
+            withHiddenLocalVariables(classicSession.sessionState.executePlan(c).commandExecuted)
+          }
         case other => other
       }
     } else if (QueryExecution.isEagerlyExecutedCommand(analyzed)) {

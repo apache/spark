@@ -1160,7 +1160,8 @@ class SparkConnectServiceSuite
               .setExplainMode(proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_EXTENDED))
           .build()
         new SparkConnectAnalyzeHandler(null).process(request, sparkSessionHolder)
-        assert(CountingProcedure.invocations.get() == 0)
+        // EXPLAIN runs the command with its references, as their execution would.
+        assert(CountingProcedure.invocations.get() == 1)
         assert(spark.table("explain_call_ref").collect().map(_.getInt(0)).toSeq == Seq(42))
       }
     }
@@ -2122,44 +2123,111 @@ class SparkConnectServiceSuite
     }
   }
 
-  test("EXPLAIN does not run a command that reads a CALL reference") {
+  test("EXPLAIN runs the command or script of SQL with references with its CALLs") {
     withCountingProcedure(spark) {
-      withTable("sink", "audit") {
-        spark.sql("CREATE TABLE sink (n BIGINT) USING parquet")
+      val handler = new SparkConnectAnalyzeHandler(null)
+      val insert = "INSERT INTO sink SELECT count(*) FROM source"
+      // Each root, and what `sink` holds after EXPLAIN ran it with the CALL's row.
+      Seq(
+        insert -> Seq(Row(1L)),
+        s"EXECUTE IMMEDIATE '$insert'" -> Seq(Row(1L)),
+        "CREATE TABLE sink USING parquet AS SELECT count(*) AS n FROM source" -> Seq(Row(1L)),
+        // A condition of the script reads the CALL.
+        """BEGIN
+          |  IF (SELECT count(*) = 0 FROM source) THEN
+          |    INSERT INTO audit VALUES (1);
+          |  END IF;
+          |END""".stripMargin -> Nil,
+        // A column of the CALL resolves, so the handler does not run.
+        """BEGIN
+          |  DECLARE EXIT HANDLER FOR SQLEXCEPTION
+          |  BEGIN
+          |    INSERT INTO audit VALUES (1);
+          |  END;
+          |  INSERT INTO sink SELECT arg FROM source;
+          |END""".stripMargin -> Seq(Row(7L))).foreach { case (root, sinkRows) =>
+        withTable("sink", "audit") {
+          if (!root.startsWith("CREATE TABLE")) {
+            spark.sql("CREATE TABLE sink (n BIGINT) USING parquet")
+          }
+          spark.sql("CREATE TABLE audit (n BIGINT) USING parquet")
+          CountingProcedure.invocations.set(0)
+          val relation = withSqlReference(sqlRelation(root), sqlRelation(countingCallSql))
+          withClue(root) {
+            handler.process(explainRequest(relation), sparkSessionHolder)
+            assert(CountingProcedure.invocations.get() == 1)
+            assert(spark.table("sink").collect().toSeq == sinkRows)
+            assert(spark.table("audit").count() == 0)
+          }
+        }
+      }
+    }
+  }
+
+  test("EXPLAIN of a SQL script runs a CALL that it assigns INTO variables") {
+    withCountingProcedure(spark) {
+      withTable("audit") {
         spark.sql("CREATE TABLE audit (n BIGINT) USING parquet")
         val handler = new SparkConnectAnalyzeHandler(null)
-        val insert = "INSERT INTO sink SELECT count(*) FROM source"
         Seq(
-          insert,
-          s"EXECUTE IMMEDIATE '$insert'",
-          // A SQL script does not handle the failure as an error of its own.
           s"""BEGIN
+             |  DECLARE calls INT;
+             |  DECLARE arg INT;
              |  DECLARE EXIT HANDLER FOR SQLEXCEPTION
              |  BEGIN
              |    INSERT INTO audit VALUES (1);
              |  END;
-             |  $insert;
-             |END""".stripMargin).foreach { root =>
-          val relation = withSqlReference(sqlRelation(root), sqlRelation(countingCallSql))
-          checkError(
-            exception = withClue(root) {
-              intercept[AnalysisException] {
-                handler.process(explainRequest(relation), sparkSessionHolder)
-              }
-            },
-            condition = "UNSUPPORTED_FEATURE.READ_UNEXECUTED_CALL",
-            sqlState = "0A000",
-            parameters = Map.empty)
-          assert(CountingProcedure.invocations.get() == 0)
-          assert(spark.table("sink").count() == 0)
-          assert(spark.table("audit").count() == 0)
+             |  EXECUTE IMMEDIATE '$countingCallSql' INTO calls, arg;
+             |END""".stripMargin,
+          s"""BEGIN
+             |  DECLARE calls INT;
+             |  DECLARE arg INT;
+             |  EXECUTE IMMEDIATE '$countingCallSql' INTO calls, arg;
+             |  IF calls IS NULL THEN
+             |    INSERT INTO audit VALUES (2);
+             |  END IF;
+             |END""".stripMargin).foreach { script =>
+          // The script acts on the variables, so the CALL runs, as when the script runs.
+          withClue(script) {
+            CountingProcedure.invocations.set(0)
+            handler.process(explainRequest(sqlRelation(script)), sparkSessionHolder)
+            assert(CountingProcedure.invocations.get() == 1)
+            assert(spark.table("audit").count() == 0)
+          }
         }
-        // Executing the relation runs the CALL and the INSERT reads its row.
-        val relation = withSqlReference(sqlRelation(insert), sqlRelation(countingCallSql))
-        val plan = new SparkConnectPlanner(sparkSessionHolder).transformRelation(relation)
-        Dataset.ofRows(spark, plan).collect()
+      }
+    }
+  }
+
+  test("ExecutePlan reuses the command of SQL with references that EXPLAIN ran") {
+    withCountingProcedure(spark) {
+      withTable("sink") {
+        spark.sql("CREATE TABLE sink (n BIGINT) USING parquet")
+        // The command does not read the CALL reference.
+        val reference = proto.Relation
+          .newBuilder()
+          .setSubqueryAlias(
+            proto.SubqueryAlias
+              .newBuilder()
+              .setAlias("source")
+              .setInput(sqlRelation(countingCallSql)))
+        val relation = proto.Relation
+          .newBuilder()
+          .setCommon(proto.RelationCommon.newBuilder().setPlanId(8218))
+          .setWithRelations(
+            proto.WithRelations
+              .newBuilder()
+              .setRoot(sqlRelation("INSERT INTO sink VALUES (42)"))
+              .addReferences(reference))
+          .build()
+        val holder = sparkSessionHolder
+        withSQLConf(Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED.key -> "true") {
+          new SparkConnectAnalyzeHandler(null).process(explainRequest(relation), holder)
+          val plan = new SparkConnectPlanner(holder).transformRelation(relation, cachePlan = true)
+          Dataset.ofRows(spark, plan).collect()
+        }
+        assert(spark.table("sink").collect().toSeq == Seq(Row(42L)))
         assert(CountingProcedure.invocations.get() == 1)
-        assert(spark.table("sink").collect().toSeq == Seq(Row(1L)))
       }
     }
   }

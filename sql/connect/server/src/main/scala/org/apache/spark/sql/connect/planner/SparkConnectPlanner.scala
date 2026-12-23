@@ -3481,29 +3481,34 @@ class SparkConnectPlanner private (
       throw InvalidInputErrors.invalidSQLWithReferences(query)
     }
 
-    // Eagerly execute commands of the provided SQL string, with given references.
+    // Eagerly execute commands of the provided SQL string, with given references. Under
+    // `CallAnalysis.withoutExecution`, as for EXPLAIN, a command or SQL script there runs as it
+    // does on execution, with its CALLs, and its result is reused like other results.
     val sql = query.getRoot.getSql
-    this.synchronized {
-      try {
-        // A reference is the root of the DataFrame of its temporary view, so a CALL there runs.
-        asRootRelations {
+    CallAnalysis.stagingUnlessCommandRuns(deferCommands =>
+      this.synchronized {
+        try {
+          // A reference is the root of the DataFrame of its temporary view, so a CALL there runs.
+          asRootRelations {
+            query.getReferencesList.asScala.foreach { ref =>
+              Dataset
+                .ofRows(session, transformRelation(ref.getSubqueryAlias.getInput))
+                .createOrReplaceTempView(ref.getSubqueryAlias.getAlias)
+            }
+          }
+          // A CALL at the root of the SQL of a relation that is the input of another relation is
+          // nested under that relation, so it fails with NESTED_CALL instead of running here.
+          deferCommands {
+            if (relationDepth > 1) CallAnalysis.asNestedInput(executeSQL(sql, tracker))
+            else executeSQL(sql, tracker)
+          }
+        } finally {
+          // drop all temporary views
           query.getReferencesList.asScala.foreach { ref =>
-            Dataset
-              .ofRows(session, transformRelation(ref.getSubqueryAlias.getInput))
-              .createOrReplaceTempView(ref.getSubqueryAlias.getAlias)
+            session.catalog.dropTempView(ref.getSubqueryAlias.getAlias)
           }
         }
-        // A CALL at the root of the SQL of a relation that is the input of another relation is
-        // nested under that relation, so it fails with NESTED_CALL instead of running here.
-        if (relationDepth > 1) CallAnalysis.asNestedInput(executeSQL(sql, tracker))
-        else executeSQL(sql, tracker)
-      } finally {
-        // drop all temporary views
-        query.getReferencesList.asScala.foreach { ref =>
-          session.catalog.dropTempView(ref.getSubqueryAlias.getAlias)
-        }
-      }
-    }
+      })
   }
 
   private def executeSQL(

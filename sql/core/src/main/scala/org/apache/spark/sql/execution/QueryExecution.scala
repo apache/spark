@@ -310,7 +310,7 @@ class QueryExecution(
           case WithCTE(c: Command, _) => (commandExecutionName(c), CommandExecutionMode.SKIP)
           case _ => ("multi-commands", CommandExecutionMode.SKIP) // Union / WithCTE(Union)
         }
-        CallAnalysis.checkNoStagedCallRead(node)
+        CallAnalysis.beforeCommandRuns()
         eagerlyExecute(node, name, mode)
       // A runnable CALL runs at execution time like a command, but is handled outside
       // isEagerlyExecutedCommand on purpose: a Call's output is known only after it runs, so

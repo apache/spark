@@ -19,22 +19,25 @@ package org.apache.spark.sql.catalyst.analysis
 
 import scala.util.Try
 
-import org.apache.spark.sql.catalyst.plans.logical.{Call, CommandResult, CompoundBody, CompoundPlanStatement, ExecuteImmediateCommand, LogicalPlan, SimpleCaseStatement, SingleStatement, SubqueryAlias, UnresolvedWith}
+import org.apache.spark.sql.catalyst.plans.logical.{Call, CompoundBody, CompoundPlanStatement, LogicalPlan, SimpleCaseStatement, SingleStatement, SubqueryAlias, UnresolvedWith}
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, TreePatternBits}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{CALL, PLAN_EXPRESSION, UNRESOLVED_WITH}
-import org.apache.spark.sql.errors.QueryCompilationErrors
 
 /**
  * How CALLs are handled on a thread: whether they run, whether a CALL is rejected where it would
- * be staged, whether a CALL at the root of a DataFrame is nested in another plan, and whether a
- * CALL was staged. Each scope of [[CallAnalysis]] sets one of the first three for the code it
- * runs and restores the outer context when it ends, keeping a CALL that it staged recorded.
+ * be staged, whether a CALL at the root of a DataFrame is nested in another plan, whether a
+ * command may run, whether a SQL script runs, and whether a CALL was staged. Each scope of
+ * [[CallAnalysis]] sets some of the others for the code it runs and restores the outer context
+ * when it ends, keeping a CALL that it staged recorded.
  *
  * @param executionSuppressed Set by [[CallAnalysis.withoutExecution]]: no CALL runs, and command
  *                            execution stages a CALL instead.
  * @param rejectsCalls Set by [[CallAnalysis.rejectingCalls]]: staging a CALL fails.
  * @param nestedInput Set by [[CallAnalysis.asNestedInput]]: a CALL at the root of a DataFrame
  *                    fails with NESTED_CALL.
+ * @param defersCommands Set by [[CallAnalysis.stagingUnlessCommandRuns]]: a command or a SQL
+ *                       script stops the code before it runs.
+ * @param inScript Set by [[CallAnalysis.asScriptStatements]]: a SQL script runs.
  * @param stagedCall Whether a CALL was staged, as reported by
  *                   [[CallAnalysis.trackingStagedCalls]].
  */
@@ -42,6 +45,8 @@ private[sql] case class CallAnalysisContext(
     executionSuppressed: Boolean = false,
     rejectsCalls: Boolean = false,
     nestedInput: Boolean = false,
+    defersCommands: Boolean = false,
+    inScript: Boolean = false,
     stagedCall: Boolean = false)
 
 object CallAnalysis {
@@ -58,12 +63,12 @@ object CallAnalysis {
     }
   }
 
-  // Thrown where a CALL is rejected, or where a command would read the result of a staged CALL.
+  // Thrown where a CALL is rejected, or where a command would run while commands are deferred.
   // Neither is a `SparkThrowable`, so the exception handler of a SQL script does not catch them
   // and run its own statements. The caller of `rejectingCalls` reports a rejected CALL with its
-  // own error, and `withoutExecution` reports the read of a staged CALL.
+  // own error, and `stagingUnlessCommandRuns` runs its code again.
   private class RejectedCallSignal extends RuntimeException(null, null, false, false)
-  private class StagedCallReadSignal extends RuntimeException(null, null, false, false)
+  private class DeferredCommandSignal extends RuntimeException(null, null, false, false)
 
   private[sql] def inNestedInput: Boolean = context.get().nestedInput
 
@@ -77,9 +82,28 @@ object CallAnalysis {
 
   /**
    * Run `f`, a SQL script, whose statements are not nested in the plan that runs the script: a
-   * script does not return the result of a CALL statement, so its CALLs run as roots.
+   * script does not return the result of a CALL statement, so its CALLs run as roots. A script
+   * runs commands, so it does not start where commands are deferred.
    */
-  private[sql] def asScriptStatements[T](f: => T): T = withContext(_.copy(nestedInput = false))(f)
+  private[sql] def asScriptStatements[T](f: => T): T = {
+    beforeCommandRuns()
+    withContext(_.copy(nestedInput = false, inScript = true))(f)
+  }
+
+  /**
+   * Whether a CALL that EXECUTE IMMEDIATE assigns INTO variables runs under
+   * [[withoutExecution]]: in a SQL script that runs, as for a Spark Connect EXPLAIN request, the
+   * statements after it act on the variables, so it runs through [[withExecution]], as the script
+   * does when it is executed. Elsewhere, as for EXPLAIN of the statement, it is staged.
+   */
+  private[sql] def runsAssignedCall: Boolean = {
+    val current = context.get()
+    current.executionSuppressed && current.inScript && !current.rejectsCalls
+  }
+
+  /** Run `f` with CALLs executed, under [[withoutExecution]] too. */
+  private[sql] def withExecution[T](f: => T): T =
+    withContext(_.copy(executionSuppressed = false))(f)
 
   private[sql] def executionSuppressed: Boolean = context.get().executionSuppressed
 
@@ -87,39 +111,53 @@ object CallAnalysis {
    * Run `f` with every CALL left unexecuted on this thread, including a CALL inside EXECUTE
    * IMMEDIATE and one that a SQL script or a DataFrame built during `f` would run: the analysis
    * does not run it, and command execution stages it instead. For callers that analyze or
-   * explain statements without running them. A command that would read the result of a staged
-   * CALL, as the command of SQL with references can, does not run either, as it would compute
-   * its result from no rows: `f` fails with UNSUPPORTED_FEATURE.READ_UNEXECUTED_CALL.
+   * explain statements without running them.
    */
-  private[sql] def withoutExecution[T](f: => T): T = {
-    val outermost = !executionSuppressed
-    try withContext(_.copy(executionSuppressed = true))(f) catch {
-      case _: StagedCallReadSignal if outermost =>
-        throw QueryCompilationErrors.readUnexecutedCallError()
-    }
+  private[sql] def withoutExecution[T](f: => T): T =
+    withContext(_.copy(executionSuppressed = true))(f)
+
+  /** Runs code with commands deferred or not, as [[stagingUnlessCommandRuns]] decides. */
+  private[sql] trait CommandDeferral {
+    def apply[T](f: => T): T
   }
 
   /**
-   * Fails, under [[withoutExecution]], if `command`, which is about to run, reads the result of
-   * a staged CALL, so that it does not run.
+   * Run `body`, which may run commands even under [[withoutExecution]], such as the command or
+   * SQL script of SQL with references, which a Spark Connect EXPLAIN request runs. There, a
+   * command would read a staged CALL as a result without rows or columns, and the result of
+   * `body` would not be reused, as a CALL was staged for it. So `body` runs first with its CALLs
+   * staged, and the code that it runs through the deferral it gets stops before a command or a
+   * SQL script runs; then `body` runs again with execution, CALLs included, so that the command
+   * writes and returns what it does when `body` is executed. If that code runs no command, as for
+   * a query or a CALL at its root, no CALL runs. Outside [[withoutExecution]], under
+   * [[rejectingCalls]] and inside an outer `stagingUnlessCommandRuns`, which decides for it,
+   * `body` just runs.
    */
-  private[sql] def checkNoStagedCallRead(command: LogicalPlan): Unit = {
-    if (executionSuppressed && readsStagedCall(command)) {
-      throw new StagedCallReadSignal
+  private[sql] def stagingUnlessCommandRuns[T](body: CommandDeferral => T): T = {
+    val outer = context.get()
+    if (!outer.executionSuppressed || outer.rejectsCalls || outer.defersCommands) {
+      body(noDeferral)
+    } else {
+      try body(deferral) catch {
+        case _: DeferredCommandSignal =>
+          // Nothing ran: forget the CALLs that were staged, as they now run.
+          context.set(outer)
+          withContext(_.copy(executionSuppressed = false))(body(noDeferral))
+      }
     }
   }
 
-  // A staged CALL that the command reads is the result of a DataFrame of the CALL, such as a
-  // temporary view of a reference of SQL with references. The command that an EXECUTE IMMEDIATE
-  // runs is not a child, so it is searched too.
-  private def readsStagedCall(plan: LogicalPlan): Boolean = {
-    var found = false
-    plan.foreachWithSubqueries {
-      case CommandResult(_, call: Call, _, _) if !call.execute => found = true
-      case ExecuteImmediateCommand(command) => found ||= readsStagedCall(command)
-      case _ =>
-    }
-    found
+  private val deferral = new CommandDeferral {
+    override def apply[T](f: => T): T = withContext(_.copy(defersCommands = true))(f)
+  }
+
+  private val noDeferral = new CommandDeferral {
+    override def apply[T](f: => T): T = f
+  }
+
+  /** Stops the code that defers commands before a command runs. */
+  private[sql] def beforeCommandRuns(): Unit = {
+    if (context.get().defersCommands) throw new DeferredCommandSignal
   }
 
   /**

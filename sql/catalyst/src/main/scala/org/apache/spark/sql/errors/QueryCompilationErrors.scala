@@ -1859,12 +1859,6 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       origin = origin)
   }
 
-  def readUnexecutedCallError(): Throwable = {
-    new AnalysisException(
-      errorClass = "UNSUPPORTED_FEATURE.READ_UNEXECUTED_CALL",
-      messageParameters = Map.empty)
-  }
-
   def nonFoldableArgumentError(
       funcName: String,
       paramName: String,
