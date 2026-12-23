@@ -1286,6 +1286,15 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       }
     }
 
+    // Whether the walk is inside a conversion of a TIMESTAMP to a number through
+    // convertTimestamp, which only the rules that see through unix time functions use.
+    var inTimestampToNumber = false
+    def underTimestampToNumber(body: => Seq[Expression]): Seq[Expression] = {
+      val outer = inTimestampToNumber
+      inTimestampToNumber = true
+      try body finally inTimestampToNumber = outer
+    }
+
     def countFloatRounding(dataType: DataType): Unit = {
       if (!inexactTermsAsExact && dataType == FloatType) floatRoundings += 1
     }
@@ -1303,7 +1312,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
         Seq.empty
       } else {
         inexactMicros += maxErrorMicros
-        collect(child, negate, contextMicros)
+        underTimestampToNumber(collect(child, negate, contextMicros))
       }
     }
 
@@ -1403,7 +1412,19 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
             case _: NumericType =>
               Multiply(Cast(lit, DoubleType), Literal(unitMicros))
             case _: TimestampType =>
-              Multiply(PreciseTimestampConversion(lit, TimestampType, LongType), Literal(1000000.0))
+              // A TIMESTAMP literal outside a conversion of a TIMESTAMP to a number gives no terms,
+              // as before: compared with an event time plus intervals, as in
+              // lt > TIMESTAMP '2024-01-01 00:00:00', its conjunct holds no watermark, and under
+              // the any-sign rules its constant cutoff would cap the cutoff of the other conjuncts.
+              // When the terms do not see through unix time functions, as for a checkpoint written
+              // before Spark 4.5, a literal inside a cast to a number gives no terms either, so
+              // such a checkpoint keeps its earlier cutoffs.
+              if (lit.value == null || !inTimestampToNumber) {
+                invalid = true
+                Literal(0.0)
+              } else {
+                Literal(lit.value.asInstanceOf[Long].toDouble)
+              }
           }
           Seq(negateIfNeeded(castedLit, negate))
         case a @ _ =>
