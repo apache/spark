@@ -23,7 +23,7 @@ import java.util.concurrent.{ConcurrentHashMap, LinkedBlockingQueue, ThreadPoolE
 import java.util.concurrent.locks.ReentrantReadWriteLock
 
 import scala.collection
-import scala.collection.mutable.{HashMap, ListBuffer, Map, Set}
+import scala.collection.mutable.{ArrayBuilder, HashMap, HashSet, ListBuffer, Map, Set}
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.Duration
 import scala.jdk.CollectionConverters._
@@ -1310,25 +1310,35 @@ private[spark] class MapOutputTrackerMaster(
       dep: ShuffleDependency[_, _, _],
       startMapIndex: Int,
       endMapIndex: Int): Seq[String] = {
-    if (!shuffleLocalityEnabled ||
-        dep.rdd.partitions.length >= SHUFFLE_PREF_MAP_THRESHOLD ||
-        dep.partitioner.numPartitions >= SHUFFLE_PREF_REDUCE_THRESHOLD) {
-      Nil
-    } else {
-      val shuffleStatus = shuffleStatuses.get(dep.shuffleId).orNull
-      if (shuffleStatus != null) {
-        shuffleStatus.withMapStatuses { statuses =>
-          if (startMapIndex < endMapIndex &&
-              (startMapIndex >= 0 && endMapIndex <= statuses.length)) {
-            val statusesPicked = statuses.slice(startMapIndex, endMapIndex).filter(_ != null)
-            statusesPicked.map(_.location.host).distinct.toImmutableArraySeq
-          } else {
-            Nil
+    if (!shuffleLocalityEnabled) return Nil
+
+    val shuffleStatus = shuffleStatuses.get(dep.shuffleId).orNull
+    if (shuffleStatus != null) {
+      shuffleStatus.withMapStatuses { statuses =>
+        if (startMapIndex < 0 || endMapIndex > statuses.length || startMapIndex >= endMapIndex) {
+          Nil
+        } else if (endMapIndex - startMapIndex == 1) {
+          val status = statuses(startMapIndex)
+          if (status == null) Nil else List(status.location.host)
+        } else {
+          val seen = new HashSet[String]
+          val hosts = new ArrayBuilder.ofRef[String]
+          var i = startMapIndex
+          while (i < endMapIndex) {
+            val status = statuses(i)
+            if (status != null) {
+              val host = status.location.host
+              if (seen.add(host)) {
+                hosts += host
+              }
+            }
+            i += 1
           }
+          hosts.result().toImmutableArraySeq
         }
-      } else {
-        Nil
       }
+    } else {
+      Nil
     }
   }
 
