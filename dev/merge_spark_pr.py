@@ -52,20 +52,31 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 # Like spark_merge_footer below, importable because this script's directory is on sys.path.
-from prmerge.title import (
-    BRACKET_TAG_RE,
-    COMPONENTS,
-    LEADING_TAGS,
-    SPARK_ID_RE,
-    VERSION_TAG_RE,
-    Component,
-    Title,
-    bracketed,
-    is_net_revert,
-    leading_jira_ids,
-    leading_title_tags,
-    unwrap_wrappers,
-)
+try:
+    from prmerge.title import (
+        BRACKET_TAG_RE,
+        COMPONENTS,
+        LEADING_TAGS,
+        SPARK_ID_RE,
+        VERSION_TAG_RE,
+        Component,
+        Title,
+        bracketed,
+        is_net_revert,
+        leading_jira_ids,
+        leading_title_tags,
+        unwrap_wrappers,
+    )
+except ImportError as exc:
+    if __name__ != "__main__" or not (
+        exc.name == "prmerge" or (exc.name or "").startswith("prmerge.")
+    ):
+        raise
+    sys.stderr.write(
+        f"Could not import prmerge ({exc}); refusing to merge.\n"
+        "Update dev/merge_spark_pr.py and dev/prmerge/ together from master and retry.\n"
+    )
+    sys.exit(-1)
 
 # Shared with dev/pr_merge_status.py so the two committer tools agree on where a PR landed.
 # Importable because Python puts this script's own directory first on sys.path.
@@ -151,8 +162,9 @@ JIRA_BASE = "https://issues.apache.org/jira/browse"
 JIRA_API_BASE = "https://issues.apache.org/jira"
 # Prefix added to temporary branches
 BRANCH_PREFIX = "PR_TOOL"
-# Set to a truthy value to skip the check that compares this script against apache/spark master.
-# Intended for committers iterating on the merge script itself, where a local diff is expected.
+# Set to a truthy value to skip the check that compares the merge tooling against apache/spark
+# master. Intended for committers iterating on the merge tooling itself, where a local diff is
+# expected.
 SKIP_VERSION_CHECK = os.environ.get("SKIP_VERSION_CHECK", "")
 # Paths of this script and its prmerge library relative to the repo root. A newer commit to
 # master that touches either one makes a local checkout stale.
@@ -5289,7 +5301,7 @@ def check_script_up_to_date():
     # trip the check. Best-effort: if master cannot be reached we warn and proceed rather than
     # block merges on a transient network/rate error.
     if SKIP_VERSION_CHECK:
-        print("SKIP_VERSION_CHECK is set; not verifying this script against master.")
+        print("SKIP_VERSION_CHECK is set; not verifying the merge tooling against master.")
         return
 
     for path in MERGE_TOOL_REPO_PATHS:
@@ -5301,8 +5313,8 @@ def check_script_up_to_date():
             commits = json.load(urlopen(request))
         except Exception as e:
             print_error(
-                "Could not check %s against master (%s). Proceeding with the local copy."
-                % (path, e)
+                "Could not verify merge tooling against master (failed on %s: %s). "
+                "Proceeding with the local copy." % (path, e)
             )
             return
         if not commits:
@@ -5325,8 +5337,8 @@ def check_script_up_to_date():
             "Your local %s is out of date: apache/spark master has a newer revision (%s) that is "
             "not in your local history. Update it before merging, e.g.:\n"
             "    git fetch %s master && git checkout --no-overlay %s/master -- %s\n"
-            "then re-run. Set SKIP_VERSION_CHECK=1 to bypass (e.g. when changing this script "
-            "itself)."
+            "then re-run. Set SKIP_VERSION_CHECK=1 to bypass (e.g. when changing the merge "
+            "tooling itself)."
             % (
                 path,
                 latest_sha[:12],

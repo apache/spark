@@ -25,6 +25,7 @@ import subprocess
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlparse
 
 import merge_spark_pr as script
 
@@ -34,25 +35,31 @@ class CheckScriptUpToDateTests(unittest.TestCase):
         """Run the check against canned GitHub answers and a set of commits in local history.
 
         GitHub and git are mocked so that no network or repository is needed: ``urlopen`` answers
-        with the latest master commit of each path in ``latest_by_path``, and the
-        ``git merge-base --is-ancestor`` check succeeds for the shas in ``local_history``.
-        Returns the messages passed to ``fail`` (the first one stops the check) and the paths
-        that were queried.
+        with the latest master commit of each path in ``latest_by_path`` (or raises if the value
+        is an exception), and the ``git merge-base --is-ancestor`` check succeeds for the shas in
+        ``local_history``. Returns ``(errors, queried, output, git_calls)``.
         """
-        queried = []
+        requests_seen = []
+        git_calls = []
 
         def urlopen(request):
-            path = request.full_url.split("path=")[1].split("&")[0]
-            queried.append(path)
-            return io.BytesIO(json.dumps([{"sha": latest_by_path[path]}]).encode())
+            params = parse_qs(urlparse(request.full_url).query)
+            requests_seen.append(params)
+            path = params["path"][0]
+            answer = latest_by_path[path]
+            if isinstance(answer, Exception):
+                raise answer
+            return io.BytesIO(json.dumps([{"sha": answer}]).encode())
 
         def merge_base(cmd, **kwargs):
+            git_calls.append(cmd)
             if cmd[-2] not in local_history:
                 raise subprocess.CalledProcessError(1, cmd)
 
         fail = Mock(side_effect=SystemExit)
+        output = io.StringIO()
         with (
-            redirect_stdout(io.StringIO()),
+            redirect_stdout(output),
             patch.dict(
                 script.check_script_up_to_date.__globals__,
                 urlopen=urlopen,
@@ -66,25 +73,50 @@ class CheckScriptUpToDateTests(unittest.TestCase):
                 script.check_script_up_to_date()
             except SystemExit:
                 pass
-        return [c.args[0] for c in fail.call_args_list], queried
+
+        # Assert request and git arguments outside the mocks so production `except Exception`
+        # cannot swallow a failed assertion as a network error.
+        for params in requests_seen:
+            self.assertEqual(params.get("sha"), ["master"])
+            self.assertEqual(params.get("per_page"), ["1"])
+        for cmd in git_calls:
+            self.assertEqual(cmd[:3], ["git", "merge-base", "--is-ancestor"])
+            self.assertEqual(len(cmd), 5)
+            self.assertEqual(cmd[4], "HEAD")
+
+        queried = [params["path"][0] for params in requests_seen]
+        return [c.args[0] for c in fail.call_args_list], queried, output.getvalue(), git_calls
 
     def test_checks_the_script_and_the_library(self):
-        errors, queried = self.check(
+        errors, queried, _, _ = self.check(
             {"dev/merge_spark_pr.py": "a" * 40, "dev/prmerge": "b" * 40},
             local_history={"a" * 40, "b" * 40},
         )
         self.assertEqual(errors, [])
         self.assertEqual(queried, ["dev/merge_spark_pr.py", "dev/prmerge"])
 
-    def test_a_newer_commit_to_the_library_alone_is_stale(self):
-        errors, _ = self.check(
-            {"dev/merge_spark_pr.py": "a" * 40, "dev/prmerge": "b" * 40},
-            local_history={"a" * 40},
+    def test_a_newer_commit_to_either_path_is_stale(self):
+        latest = {"dev/merge_spark_pr.py": "a" * 40, "dev/prmerge": "b" * 40}
+        for stale_path, local_history, expected_sha in (
+            ("dev/merge_spark_pr.py", {"b" * 40}, "aaaaaaaaaaaa"),
+            ("dev/prmerge", {"a" * 40}, "bbbbbbbbbbbb"),
+        ):
+            with self.subTest(stale_path=stale_path):
+                errors, _, _, _ = self.check(latest, local_history=local_history)
+                self.assertEqual(len(errors), 1)
+                self.assertIn(f"Your local {stale_path} is out of date", errors[0])
+                self.assertIn(expected_sha, errors[0])
+
+    def test_network_error_warns_and_stops_checking(self):
+        errors, queried, output, git_calls = self.check(
+            {"dev/merge_spark_pr.py": OSError("network down"), "dev/prmerge": "b" * 40},
+            local_history=set(),
         )
-        self.assertEqual(len(errors), 1)
-        self.assertIn("Your local dev/prmerge is out of date", errors[0])
-        self.assertIn("bbbbbbbbbbbb", errors[0])
-        self.assertIn("-- dev/merge_spark_pr.py dev/prmerge", errors[0])
+        self.assertEqual(errors, [])
+        self.assertEqual(queried, ["dev/merge_spark_pr.py"])
+        self.assertEqual(git_calls, [])
+        self.assertIn("dev/merge_spark_pr.py", output)
+        self.assertIn("network down", output)
 
 
 if __name__ == "__main__":

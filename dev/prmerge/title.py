@@ -237,10 +237,10 @@ class Title:
         Traceback (most recent call last):
             ...
         ValueError: title must start with [SPARK-NNNNN], [MINOR], or [TRIVIAL]: 'No brackets'
-        >>> Title.parse("[SPARK-1234][SQL][SPARK-123] Fix")
+        >>> Title.parse("[SPARK-1][SQL][SPARK-2]")
         Traceback (most recent call last):
             ...
-        ValueError: [SPARK-NNNNN] tags must all appear before other tags: '[SPARK-1234][SQL][SPARK-123] Fix'
+        ValueError: [SPARK-NNNNN] tags must all appear before other tags: '[SPARK-1][SQL][SPARK-2]'
         >>> Title.parse("[SPARK-1234][MINOR][SQL] Fix")
         Traceback (most recent call last):
             ...
