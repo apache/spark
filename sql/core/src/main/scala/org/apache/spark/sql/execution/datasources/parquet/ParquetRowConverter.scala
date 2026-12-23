@@ -146,7 +146,7 @@ private[parquet] class ParquetPrimitiveConverter(val updater: ParentContainerUpd
  * @param int96RebaseSpec the specification of rebasing INT96 timestamp from Julian to Proleptic
  *                        Gregorian calendar
  * @param updater An updater which propagates converted field values to the parent container
- * @param catalystFieldsInFile For each field of `catalystType`, whether the file has it, when
+ * @param catalystFieldsInFile For each field of `catalystFields`, whether the file has it, when
  *                             `parquetType` may differ from the file's own schema
  */
 private[parquet] class ParquetRowConverter(
@@ -841,8 +841,14 @@ private[parquet] class ParquetRowConverter(
       val column = new ColumnIOFactory().getColumnIO(messageType)
       val guessedElementType = schemaConverter.convertField(column.getChild(0)).sparkType
       val isLegacy = schemaConverter.isElementType(repeatedType, parquetSchema.getName)
+      // Parquet groups convert to StructType, so normalize SqlObjectType to StructType for
+      // layout detection against the guessed element type.
+      val normalizedElementType = elementType.transformRecursively {
+        case SqlObjectType(fields) => StructType(fields)
+      }
 
-      if (DataType.equalsIgnoreCompatibleNullability(guessedElementType, elementType) || isLegacy) {
+      if (DataType.equalsIgnoreCompatibleNullability(guessedElementType, normalizedElementType) ||
+          isLegacy) {
         // If the repeated field corresponds to the element type, creates a new converter using the
         // type of the repeated field.
         newConverter(repeatedType, elementType, new ParentContainerUpdater {

@@ -319,6 +319,8 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
         val support = new ParquetWriteSupport
         support.init(parquetWriterConf(schema))
         rows.zipWithIndex.foreach { case (row, index) =>
+          // Mock RecordConsumer to record the calls the write support makes, so the test can
+          // check their group and field nesting in order without writing a Parquet file.
           val consumer = mock(classOf[RecordConsumer])
           support.prepareForWrite(consumer)
           support.write(row)
@@ -444,6 +446,181 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
           assert(result.schema === structSchema)
           checkAnswer(result, expected)
         }
+      }
+    }
+  }
+
+  test("row-based Parquet reader handles legacy 2-level LIST of OBJECT elements") {
+    import ParquetCompatibilityTest._
+    val flatLegacySchema =
+      """message root {
+        |  optional group l (LIST) {
+        |    repeated group element {
+        |      required binary str (UTF8);
+        |      required int32 num;
+        |    }
+        |  }
+        |}
+        |""".stripMargin
+    val nestedLegacySchema =
+      """message root {
+        |  optional group l (LIST) {
+        |    repeated group element {
+        |      optional group inner {
+        |        required binary str (UTF8);
+        |      }
+        |      required int32 num;
+        |    }
+        |  }
+        |}
+        |""".stripMargin
+
+    def readListRows(path: String, requestedSchema: StructType): Seq[InternalRow] = {
+      val conf = spark.sessionState.newHadoopConf()
+      val filePath = new Path(path)
+      val file = PartitionedFile(
+        InternalRow.empty,
+        SparkPath.fromPathString(path),
+        0,
+        filePath.getFileSystem(conf).getFileStatus(filePath).getLen)
+      val reader = new ParquetFileFormat().buildReaderWithPartitionValues(
+        spark,
+        requestedSchema,
+        new StructType(),
+        requestedSchema,
+        Nil,
+        Map(FileFormat.OPTION_RETURNING_BATCH -> "false"),
+        conf)
+      reader(file).map(_.copy()).toSeq
+    }
+
+    withTempDir { dir =>
+      val flatPath = new Path(dir.toURI.toString, "legacy-list-flat.parquet").toString
+      writeDirect(flatPath, flatLegacySchema, { rc =>
+        rc.message {
+          rc.field("l", 0) {
+            rc.group {
+              rc.field("element", 0) {
+                rc.group {
+                  rc.field("str", 0) { rc.addBinary(Binary.fromString("a")) }
+                  rc.field("num", 1) { rc.addInteger(1) }
+                }
+                rc.group {
+                  rc.field("str", 0) { rc.addBinary(Binary.fromString("b")) }
+                  rc.field("num", 1) { rc.addInteger(2) }
+                }
+              }
+            }
+          }
+        }
+      })
+
+      val nestedPath = new Path(dir.toURI.toString, "legacy-list-nested.parquet").toString
+      writeDirect(nestedPath, nestedLegacySchema, { rc =>
+        rc.message {
+          rc.field("l", 0) {
+            rc.group {
+              rc.field("element", 0) {
+                rc.group {
+                  rc.field("inner", 0) {
+                    rc.group {
+                      rc.field("str", 0) { rc.addBinary(Binary.fromString("x")) }
+                    }
+                  }
+                  rc.field("num", 1) { rc.addInteger(1) }
+                }
+              }
+            }
+          }
+        }
+      })
+
+      withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false") {
+        val flatStructReq = StructType(Seq(
+          StructField("l", ArrayType(StructType(Seq(StructField("str", StringType)))))))
+        val flatObjectReq = StructType(Seq(
+          StructField("l", ArrayType(SqlObjectType(Array(StructField("str", StringType)))))))
+        def extractFlat(rows: Seq[InternalRow]): Seq[Seq[String]] = rows.map { r =>
+          val arr = r.getArray(0)
+          (0 until arr.numElements()).map(i => arr.getStruct(i, 1).getString(0))
+        }
+        assert(extractFlat(readListRows(flatPath, flatObjectReq)) ===
+          extractFlat(readListRows(flatPath, flatStructReq)))
+        assert(extractFlat(readListRows(flatPath, flatObjectReq)) === Seq(Seq("a", "b")))
+
+        val innerStruct = StructType(Seq(StructField("str", StringType)))
+        val innerObject = SqlObjectType(Array(StructField("str", StringType)))
+        val nestedStructReq = StructType(Seq(
+          StructField("l", ArrayType(StructType(Seq(StructField("inner", innerStruct)))))))
+        val nestedObjectOuterReq = StructType(Seq(
+          StructField("l", ArrayType(SqlObjectType(Array(StructField("inner", innerStruct)))))))
+        val nestedObjectInnerReq = StructType(Seq(
+          StructField("l", ArrayType(StructType(Seq(StructField("inner", innerObject)))))))
+        def extractNested(rows: Seq[InternalRow]): Seq[Seq[String]] = rows.map { r =>
+          val arr = r.getArray(0)
+          (0 until arr.numElements()).map(i => arr.getStruct(i, 1).getStruct(0, 1).getString(0))
+        }
+        val expectedNested = extractNested(readListRows(nestedPath, nestedStructReq))
+        assert(expectedNested === Seq(Seq("x")))
+        assert(extractNested(readListRows(nestedPath, nestedObjectOuterReq)) === expectedNested)
+        assert(extractNested(readListRows(nestedPath, nestedObjectInnerReq)) === expectedNested)
+      }
+    }
+  }
+
+  test("Parquet field-ID read fails when only OBJECT fields carry field IDs and file has none") {
+    import ParquetCompatibilityTest._
+    val parquetSchema =
+      """message root {
+        |  optional group o {
+        |    optional int32 x;
+        |  }
+        |}
+        |""".stripMargin
+    val idMeta = new MetadataBuilder().putLong(ParquetUtils.FIELD_ID_METADATA_KEY, 1L).build()
+    val objectSchema = StructType(Seq(
+      StructField("o", SqlObjectType(Array(StructField("x", IntegerType, true, idMeta))))))
+    val fileStructSchema = StructType(Seq(
+      StructField("o", StructType(Seq(StructField("x", IntegerType))))))
+
+    withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "no-field-id.parquet").toString
+      writeDirect(path, parquetSchema, { rc =>
+        rc.message {
+          rc.field("o", 0) {
+            rc.group {
+              rc.field("x", 0) { rc.addInteger(42) }
+            }
+          }
+        }
+      })
+
+      withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.PARQUET_FIELD_ID_READ_ENABLED.key -> "true",
+        SQLConf.IGNORE_MISSING_PARQUET_FIELD_ID.key -> "false",
+        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false") {
+        val conf = spark.sessionState.newHadoopConf()
+        val filePath = new Path(path)
+        val file = PartitionedFile(
+          InternalRow.empty,
+          SparkPath.fromPathString(path),
+          0,
+          filePath.getFileSystem(conf).getFileStatus(filePath).getLen)
+        val reader = new ParquetFileFormat().buildReaderWithPartitionValues(
+          spark,
+          fileStructSchema,
+          new StructType(),
+          objectSchema,
+          Nil,
+          Map(FileFormat.OPTION_RETURNING_BATCH -> "false"),
+          conf)
+        val e = intercept[Exception] {
+          reader(file).toSeq
+        }
+        assert(e.getMessage.contains("Spark read schema expects field Ids"))
       }
     }
   }

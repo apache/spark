@@ -385,16 +385,6 @@ private[sql] object AvroUtils extends Logging {
       catalystPath: Seq[String],
       positionalFieldMatch: Boolean,
       dataSchemaPositions: Array[Int] = Array.empty) {
-    def this(
-        avroSchema: Schema,
-        catalystSchema: StructType,
-        avroPath: Seq[String],
-        catalystPath: Seq[String],
-        positionalFieldMatch: Boolean,
-        dataSchemaPositions: Array[Int]) = {
-      this(avroSchema, catalystSchema: DataType, avroPath, catalystPath,
-        positionalFieldMatch, dataSchemaPositions)
-    }
 
     private val catalystFields = StructLike.unapply(catalystSchema).get
     if (avroSchema.getType != Schema.Type.RECORD) {
