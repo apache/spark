@@ -334,6 +334,35 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     override def resultType(): DataType = reported
   }
 
+  test("SPARK-50593: a transform over a literal offers a reducer its parameters only") {
+    // `bucket(8, id)` rebuilt over `Literal(8)`: values and types are the same, and only the count
+    // is a parameter. Both sides take the shared key as their argument, so the pair is compared
+    // over it, see `KeyedShuffleSpec.readOverSharedKey`.
+    val offered = scala.collection.mutable.ArrayBuffer.empty[(Seq[Any], Seq[Any])]
+    val fn = new FakeBucket {
+      override def reducer(
+          thisParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]],
+          other: ReducibleFunction[_, _],
+          otherParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]])
+          : Reducer[java.lang.Long, java.lang.Long] = {
+        offered += ((thisParams.toSeq.map(_.value), otherParams.toSeq.map(_.value)))
+        null
+      }
+    }
+    val k = $"k".int
+    def spec(transform: TransformExpression, key: Expression): KeyedShuffleSpec =
+      KeyedShuffleSpec(
+        KeyedPartitioning(Seq(transform), Seq(InternalRow(0L))), ClusteredDistribution(Seq(key)))
+    val overLiteral = bucketTransform(fn, 8, k).rewriteColumnSlots(_ => Literal(8))
+    withSQLConf(
+        SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true") {
+      spec(overLiteral, Literal(8)).reducersBothWays(spec(bucketTransform(fn, 4, k), k))
+    }
+    assert(offered.toSet == Set((Seq(8), Seq(4)), (Seq(4), Seq(8))), offered)
+  }
+
   test("SPARK-62858: a same-function pair is read as it stands when its result types are alike") {
     val a = $"a".long
     def bucket(function: ScalarFunction[_]): TransformExpression =

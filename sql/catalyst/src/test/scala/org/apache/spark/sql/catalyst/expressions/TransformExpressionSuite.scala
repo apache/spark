@@ -307,12 +307,14 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     intercept[IllegalArgumentException](transform.copy(parameterPositions = BitSet(2)))
   }
 
-  test("SPARK-50593: a transform is not rebuilt over a literal") {
-    // A literal child reads as a parameter, so a column argument rebuilt as one would leave the
-    // transform with no column; that fails with a clear error rather than later.
-    val e = intercept[SparkException](bucket(new NamedFunction("test.bucket"), a)
-      .rewriteColumnSlots(_ => Literal(1)))
-    assert(e.getCondition == "INTERNAL_ERROR" && e.getMessage.contains("over the literal 1"), e)
+  test("SPARK-50593: a transform rebuilt over a literal keeps its parameters") {
+    // `bucket(8, id)` over `Literal(8)`: values and types are the same, and only the first
+    // argument is a parameter. Rebuilt over a column again, the column replaces the literal there.
+    val overLiteral = bucket(new NamedFunction("test.bucket"), a, numBuckets = 8)
+      .rewriteColumnSlots(_ => Literal(8))
+    assert(overLiteral.children == Seq(Literal(8), Literal(8)))
+    assert(overLiteral.literalChildren == Seq(Literal(8)))
+    assert(overLiteral.rewriteColumnSlots(_ => b).children == Seq(Literal(8), b))
   }
 
   test("SPARK-50593: rewriting a reduced transform's column keeps its partner's shape in step") {

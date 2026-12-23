@@ -1069,10 +1069,10 @@ case class KeyedPartitioning(
    * one answers, per expression, which cluster key the expression is a function *of*. That is
    * what `KeyedShuffleSpec.createPartitioning` needs for a reference-form transform, since it
    * rebuilds the expression over a key of the other side's clustering at `keyPositions(i)`,
-   * chosen by `rebuildKey`: a deterministic key that is not a `Literal`, preferring one that reads
-   * a column. Handing it the second form above would rebuild a `years(ts)` clustered on
-   * `years(ts)` as `years(years(ts))`; an identity-form position takes the other child's key
-   * instead, and a transform-argument position replaces the transform's argument with that key
+   * chosen by `rebuildKey`, which prefers one that reads a column. Handing it the second form
+   * above would rebuild a `years(ts)` clustered on `years(ts)` as `years(years(ts))`; an
+   * identity-form position takes the other child's key instead, and a transform-argument position
+   * replaces the transform's argument with that key
    * (`KeyedShuffleSpec.templateFor`). The two agree where an expression's single reference is a
    * cluster key. The identity form and a transform argument widen this set; a template places the
    * identity form that `canPairAsItsKey` accepts, a reference-form transform over bare columns, or
@@ -2129,13 +2129,6 @@ trait LeafShuffleSpec extends ShuffleSpec {
    */
   def canEvaluatePartitioning: Boolean = true
 
-  /**
-   * Whether [[createPartitioning]] can build a partitioning over `clustering`, the keys of a child
-   * to be shuffled onto this layout. Only a [[KeyedShuffleSpec]] can answer false, for a key it
-   * cannot rebuild a transform over.
-   */
-  def canCreatePartitioningOver(clustering: Seq[Expression]): Boolean = true
-
   override final def flatten: Seq[LeafShuffleSpec] = Seq(this)
 }
 
@@ -3007,50 +3000,14 @@ case class KeyedShuffleSpec(
   }
 
   /**
-   * A reference or transform-argument template rebuilds its transform over one of the other
-   * child's keys at its positions ([[rebuildKey]]), which must not be a `Literal`: the literal of
-   * an as-of join's `ON i.id = 1` would read as one of the transform's literal parameters, and
-   * leave the transform without a column. A key that reads no column must also be deterministic;
-   * analysis already rejects a nondeterministic join key, so one that reads a column is taken as
-   * it is. Where no key at the positions qualifies, this layout does not serve, and both sides
-   * take a hash shuffle, as with `spark.sql.sources.v2.bucketing.shuffle.enabled` off. A key that
-   * reads no column without being a `Literal`, e.g. a scalar subquery, is a column argument, and
-   * is rebuilt over. An identity template takes the other child's key as it stands, so any key
-   * serves it.
+   * The key at `positions` of `clustering` to lay a side out on: the first that reads a column, so
+   * that a shuffled side is not laid out on a constant where it has one, or else the first, e.g.
+   * the literal of an as-of join's `ON i.id = 1` or a scalar subquery.
    */
-  override def canCreatePartitioningOver(clustering: Seq[Expression]): Boolean =
-    partitioning.expressions.indices.forall { i =>
-      templates(i) match {
-        case Some(ReferenceTemplate(_)) => rebuildKey(clustering, keyPositions(i)).isDefined
-        case Some(TransformArgumentTemplate(_)) =>
-          rebuildKey(clustering, transformArgumentPositions(i)).isDefined
-        case _ => true
-      }
-    }
-
-  /**
-   * The key at `positions` of `clustering` to lay a side out on: the first that reads a column, or
-   * else the first deterministic one that is not a `Literal`, e.g. a scalar subquery, which
-   * `TransformExpression.columnSlots` reads as a column argument. A key that reads a column is
-   * preferred, so that a shuffled side is not laid out on a constant where it has one.
-   */
-  private def rebuildKey(clustering: Seq[Expression], positions: Iterable[Int])
-      : Option[Expression] = {
+  private def rebuildKey(clustering: Seq[Expression], positions: Iterable[Int]): Expression = {
     val keys = positions.toSeq.map(clustering)
-    keys.find(_.references.nonEmpty).orElse(
-      keys.find(k => k.deterministic && TransformExpression.canRebuildOver(k)))
+    keys.find(_.references.nonEmpty).getOrElse(keys.head)
   }
-
-  /**
-   * The key to rebuild `transform` over for a reference or transform-argument template, see
-   * `rebuildKey`. `canCreatePartitioningOver` admitted the clustering, so some key qualifies.
-   */
-  private def templateKey(
-      transform: TransformExpression,
-      clustering: Seq[Expression],
-      positions: Iterable[Int]): Expression =
-    rebuildKey(clustering, positions).getOrElse(throw SparkException.internalError(
-      s"No deterministic key that is not a literal to rebuild $transform over in $clustering"))
 
   /**
    * Fails planning when `rebuilt`, a transform laid out over the other child's cluster keys,
@@ -3090,8 +3047,9 @@ case class KeyedShuffleSpec(
    * `transform`, whose arguments other than its literal parameters are bare columns, with each
    * replaced by `key`: an identity side's column, where `reducers` reduces an identity side onto
    * `transform`, or the key [[rebuildKey]] chose, where `createPartitioning` lays a side out on
-   * it. Never a `Literal` (`TransformExpression.canRebuildOver`); e.g. a column or a scalar
-   * subquery. Any other argument would lose what surrounds its column, e.g. the `+ 1` of
+   * it, e.g. a column, a literal or a scalar subquery. The literal parameters are kept
+   * (`TransformExpression.rewriteColumnSlots`). Any other argument would lose what surrounds its
+   * column, e.g. the `+ 1` of
    * `bucket(4, b + 1)`.
    */
   private def rebuiltOver(transform: TransformExpression, key: Expression)
@@ -3369,24 +3327,22 @@ case class KeyedShuffleSpec(
           // column, which the check below requires to be stored as it is, goes to the function by
           // storage, see `storedKey`. A join's key has the column's type, so its transform stays
           // equal to the layout's, which e.g. `UnionExec` compares.
-          val key = templateKey(te, clustering, keyPositions(i))
+          val key = rebuildKey(clustering, keyPositions(i))
           rebuiltOver(te, key).copy(storedKey = !DataType.equalsStructurally(
             key.dataType, te.references.head.dataType, ignoreNullability = true))
         // The transform-argument template: the transform's argument was the cluster key, so the
         // rebuilt transform applies the same function, with the same literal parameters, to the
         // other child's key at that position.
         case (te: TransformExpression, Some(TransformArgumentTemplate(_))) =>
-          val key = templateKey(te, clustering, transformArgumentPositions(i))
+          val key = rebuildKey(clustering, transformArgumentPositions(i))
           te.rewriteColumnSlots(_ => key).copy(storedKey = !DataType.equalsStructurally(
             key.dataType, te.columnSlots.head.dataType, ignoreNullability = true))
         // The identity template: the other child's key at a position this layout's expression is,
-        // which equals this side's key for matching rows. A key that reads a column is preferred
-        // where there is one, as `rebuildKey` does, so that a literal key does not lay the shuffled
-        // side out on a constant. `canCreatePartitioning` guarantees a position is placeable. The
+        // which equals this side's key for matching rows, one that reads a column where there is
+        // one, see `rebuildKey`. `canCreatePartitioning` guarantees a position is placeable. The
         // key's type is not checked against this layout's column type, which only a cogroup that
         // does not coerce its keys can tell apart (SPARK-60782).
-        case (_, Some(IdentityTemplate(position))) =>
-          rebuildKey(clustering, identityPositions(i)).getOrElse(clustering(position))
+        case (_, Some(IdentityTemplate(_))) => rebuildKey(clustering, identityPositions(i))
         case _ =>
           throw SparkException.internalError(
             s"Cannot lay a child out for ${partitioning.expressions(i)}: no key places it")

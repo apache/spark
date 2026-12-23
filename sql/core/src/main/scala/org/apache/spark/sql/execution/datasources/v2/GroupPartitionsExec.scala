@@ -677,7 +677,7 @@ private[sql] object GroupPartitionsExec {
 
   /**
    * What a node with this `grouping` over `child` reports. Derived once, at planning time, because
-   * this rebuilds the `KeyedPartitioning`s of the child's on top of the grouping, and the planner
+   * this rebuilds every `KeyedPartitioning` of the child's on top of the grouping, and the planner
    * asks a node for its partitioning many times. Reads no live config, or storing it would freeze
    * one.
    */
@@ -691,8 +691,7 @@ private[sql] object GroupPartitionsExec {
     // `PartitioningCollection`). So the grouping is computed once, and the layout it describes
     // is shared by the members below.
     // When reducers are applied, the stored reduced expressions are rebuilt over each
-    // `KeyedPartitioning`'s own argument and reported instead of the original ones, except for a
-    // member whose argument at a reduced position is a `Literal`, which is left out. Their
+    // `KeyedPartitioning`'s own argument and reported instead of the original ones. Their
     // data types match the reduced partition keys for the identity-vs-transform and
     // single-side-transform reducers; for the both-sides-reduce shape no single transform
     // describes the keys, so the reduce marks it (see `KeyedShuffleSpec.reducersBothWays`).
@@ -726,41 +725,9 @@ private[sql] object GroupPartitionsExec {
       // child's marker, and the guard above is what lets that carry over, and the origin this
       // node's producer stamped, which `computeGrouping` wrote into it.
       val layout = grouping.layout
-      // A member's expressions at the projected positions, which both the filter and the rewrite
-      // below read, so they read the same positions.
-      def projected(k: KeyedPartitioning): Seq[Expression] =
-        joinKeyPositions.fold(k.expressions)(_.map(k.expressions))
-      // A member with a `Literal` at a reduced position, e.g. a side shuffled onto an identity
-      // layout over the literal of an as-of join's `ON i.id = 1`, is left out: the reduced
-      // transform cannot be rebuilt over the literal, which would read as one of its parameters
-      // (`TransformExpression.canRebuildOver`). Its rows still carry the reduced keys, so an
-      // operator above that is keyed on the literal, e.g. an as-of join `ON 1 = c.id`, then
-      // shuffles. A member over another key that reads no column, e.g. a scalar subquery, is kept.
-      def literalAtReducedPosition(k: KeyedPartitioning): Boolean = reducers.exists { rs =>
-        projected(k).zip(rs).exists {
-          case (expr, Some(_: KeyReducer)) => !TransformExpression.canRebuildOver(expr)
-          case _ => false
-        }
-      }
-      val members = PartitioningCollection.flatten(p)
-      val reported: Partitioning with Expression = if (members.exists {
-        case k: KeyedPartitioning => literalAtReducedPosition(k)
-        case _ => false
-      }) {
-        members.filter {
-          case k: KeyedPartitioning => !literalAtReducedPosition(k)
-          case _ => true
-        } match {
-          case Seq(single: Partitioning with Expression) => single
-          case Seq() | Seq(_) => return UnknownPartitioning(grouping.partitions.size)
-          case several => PartitioningCollection.fromPartitionings(several)
-        }
-      } else {
-        p
-      }
-      reported.transform {
+      p.transform {
         case k: KeyedPartitioning =>
-          val projectedExpressions = projected(k)
+          val projectedExpressions = joinKeyPositions.fold(k.expressions)(_.map(k.expressions))
           val effectiveExpressions = reducers match {
             case Some(exprs) =>
               assert(projectedExpressions.length == exprs.length)

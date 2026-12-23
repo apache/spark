@@ -2990,10 +2990,9 @@ class KeyGroupedPartitioningSuite
       mixedKeyGroupPartitions(a2, dt2, o2).canonicalized)
   }
 
-  test("SPARK-50593: a literal as-of join key does not shuffle a side onto a transform layout") {
-    // An as-of join keeps an `ON i.id = 1` as an equi-join key, so `purchases` would be shuffled
-    // onto `bucket(8, 1)`, and a literal in the column's place would read as a parameter. The
-    // bucket layout does not serve then, and both sides take a hash shuffle.
+  test("SPARK-50593: a literal as-of join key lays a side out on a transform layout") {
+    // An as-of join keeps an `ON i.id = 1` as an equi-join key, so `purchases` is shuffled onto
+    // `bucket(8, 1)`: the literal is in the column's place, and the count stays the parameter.
     createTable(items, itemsColumns, Array(bucket(8, "id")))
     sql(s"INSERT INTO testcat.ns.$items VALUES " +
       "(1, 'aa', 40.0, cast('2020-01-02' as timestamp)), " +
@@ -3020,7 +3019,12 @@ class KeyGroupedPartitioningSuite
         }
         val literal = asOf("i.id = 1")
         checkAnswer(literal, Seq(Row(1, "aa", 42.0), Row(1, "ab", 19.5), Row(2, "bb", null)))
-        assert(shuffles(literal) == 2, "both sides take a hash shuffle")
+        assert(shuffles(literal) == 1, "purchases is shuffled onto the bucket layout")
+        val layout = collect(stripAQEPlan(literal.queryExecution.executedPlan)) {
+          case s: ShuffleExchangeLike => s.outputPartitioning
+        }.collect { case k: KeyedPartitioning => k.expressions }.flatten
+        assert(layout.map { case t: TransformExpression => t.columnSlots }
+          .forall(_.forall(_.isInstanceOf[Literal])) && layout.size == 1, layout)
         // A position that also has a key reading a column is rebuilt over that one, so only
         // `purchases` is shuffled, onto the bucket layout.
         val both = asOf("i.id = p.item_id AND i.id = 1")
@@ -3114,8 +3118,7 @@ class KeyGroupedPartitioningSuite
     // An identity position takes the key that reads a column where it has one, whichever order
     // the keys come in, so `purchases` is not laid out on the literal and sent to one task.
     // Where the literal is the only key, the side is laid out on it; a reducing join
-    // above it then leaves that member out of the reduced layout, where rebuilding the reduced
-    // transform over the literal would fail planning.
+    // above it then rebuilds the reduced transform over the literal there.
     createTable(items, itemsColumns, Array(identity("id")))
     sql(s"INSERT INTO testcat.ns.$items VALUES " +
       "(1, 'aa', 40.0, cast('2020-01-02' as timestamp)), " +
@@ -3168,6 +3171,51 @@ class KeyGroupedPartitioningSuite
             case s: ShuffleExchangeLike => s
           }.size == 1, reduced.queryExecution.executedPlan)
         }
+      }
+    }
+  }
+
+  test("SPARK-50593: a reducing join keeps a member laid out on a literal") {
+    // The inner as-of join lays `purchases` out on the literal of `ON i.id = 1`, and the join with
+    // `b4` above reduces both sides onto `bucket(4, _)`, rebuilding the reduced transform over the
+    // literal. The top as-of join `ON 1 = c.id` reuses that layout, as on master.
+    createTable(items, itemsColumns, Array(identity("id")))
+    sql(s"INSERT INTO testcat.ns.$items VALUES " +
+      "(1, 'aa', 40.0, cast('2020-01-02' as timestamp)), " +
+      "(1, 'ab', 41.0, cast('2020-01-15' as timestamp)), " +
+      "(2, 'bb', 10.0, cast('2020-01-02' as timestamp))")
+    createTable(purchases, purchasesColumns, Array.empty)
+    sql(s"INSERT INTO testcat.ns.$purchases VALUES " +
+      "(1, 42.0, cast('2020-01-01' as timestamp)), (3, 19.5, cast('2020-01-14' as timestamp))")
+    Seq("b4", "c4").foreach { table =>
+      createTable(table, itemsColumns, Array(bucket(4, "id")))
+      sql(s"INSERT INTO testcat.ns.$table VALUES " +
+        "(1, 'aa', 1.0, cast('2019-01-01' as timestamp)), " +
+        "(2, 'q', 2.0, cast('2019-01-01' as timestamp))")
+    }
+    Seq(true, false).foreach { adaptive =>
+      withSQLConf(
+          SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+          SQLConf.OPTIMIZER_EXCLUDED_RULES.key ->
+            ("org.apache.spark.sql.catalyst.optimizer.PushPredicateThroughJoin," +
+              "org.apache.spark.sql.catalyst.optimizer.PushDownPredicates")) {
+        val df = sql(
+          s"""SELECT y.id, y.name, c.name FROM (
+             |  SELECT x.id, x.name, x.arrive_time FROM (
+             |    SELECT i.id, i.name, i.arrive_time FROM testcat.ns.$items i
+             |    ASOF JOIN testcat.ns.$purchases p
+             |      MATCH_CONDITION (i.arrive_time >= p.time) ON i.id = 1) x
+             |  JOIN testcat.ns.b4 b ON x.id = b.id) y
+             |ASOF JOIN testcat.ns.c4 c MATCH_CONDITION (y.arrive_time >= c.arrive_time)
+             |  ON 1 = c.id""".stripMargin)
+        checkAnswer(df, Seq(Row(1, "aa", "aa"), Row(1, "ab", "aa")))
+        val plan = stripAQEPlan(df.queryExecution.executedPlan)
+        assert(collect(plan) { case s: ShuffleExchangeLike => s }.size == 1, plan)
       }
     }
   }

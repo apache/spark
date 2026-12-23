@@ -93,6 +93,11 @@ object TransformFunctionId {
  *
  * @param function the transform function itself. Spark will use it to decide whether two
  *                 partition transform expressions are compatible.
+ * @param parameterPositions the positions of `children` that are parameters, e.g. the bucket count
+ *                           or the truncate width: those the connector gave as literals, recorded
+ *                           by `V2ExpressionUtils` and kept by every rewrite. Every other child is
+ *                           a column argument, whatever a rewrite puts there, a `Literal`
+ *                           included. Each position holds a `Literal`.
  * @param reducedWith the transform this one's partition keys were reduced together with, if they
  *                    were. A storage-partitioned join can reduce both sides' keys onto a common
  *                    key space, and when both sides reduce that space is a third one that neither
@@ -196,12 +201,7 @@ case class TransformExpression(
   def rewriteColumnSlots(rewriteColumn: Expression => Expression): TransformExpression =
     withNewChildren(children.zipWithIndex.map {
       case (parameter, i) if parameterPositions(i) => parameter
-      case (column, _) => rewriteColumn(column) match {
-        // A literal would read as a parameter from then on, so the transform would lose its column.
-        case k if !TransformExpression.canRebuildOver(k) => throw SparkException.internalError(
-          s"Cannot rebuild $this over the literal $k: its column arguments must stay columns")
-        case rewritten => rewritten
-      }
+      case (column, _) => rewriteColumn(column)
     }).asInstanceOf[TransformExpression]
 
   /** The arguments at positions other than [[parameterPositions]]. */
@@ -889,14 +889,6 @@ object TransformExpression extends Logging {
       })
     }
   }
-
-  /**
-   * Whether a transform can be rebuilt over `key` as a column argument (`rewriteColumnSlots`):
-   * any expression but a `Literal`, which would read as one of its literal parameters from then
-   * on (`columnSlots`), e.g. a column or a scalar subquery. `KeyedShuffleSpec` lays a side out on
-   * such a key, and `GroupPartitionsExec` keeps a member over one at a reduced position.
-   */
-  def canRebuildOver(key: Expression): Boolean = !key.isInstanceOf[Literal]
 
   /**
    * Whether `Literal` equality tells apart every two values of `dataType`, so that a parameter of

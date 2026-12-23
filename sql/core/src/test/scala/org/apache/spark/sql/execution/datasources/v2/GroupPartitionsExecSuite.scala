@@ -188,9 +188,10 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     assert(!leftColumn.hasSameReducedKeys(rightExpr), "a column member and an expression member")
   }
 
-  test("SPARK-50593: a reordered member with a literal at a reduced position is left out") {
+  test("SPARK-50593: a reduce rebuilds the reduced transform over a member's literal") {
     // Members [a, b] and [c, 1] share one layout. Projected onto [1, 0] they are [b, a] and
-    // [1, c], and only projected position 0 is reduced, so [1, c] has a literal there.
+    // [1, c], and only projected position 0 is reduced, so [1, c] has the reduced transform
+    // rebuilt over its literal there.
     val kp = KeyedPartitioning(Seq(exprA, exprB), Seq(row(1, 4), row(2, 5)))
     val literalMember = kp.copy(expressions = Seq(exprC, Literal(1)))
     val child =
@@ -198,15 +199,17 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     val reduced = TransformExpression(BucketFunction, Seq(Literal(2), exprB), BitSet(0))
     val gpe = GroupPartitionsExec(child, joinKeyPositions = Some(Seq(1, 0)),
       reducers = Some(Seq(Some(KeyReducer(BucketReducer(2), reduced)), None)))
-    val members = PartitioningCollection.flatten(gpe.outputPartitioning)
-      .collect { case k: KeyedPartitioning => k.expressions }
-    assert(members.size == 1 && members.head.head.references.nonEmpty, members)
-    // The mirrored member [1, c] is [c, 1] there and reads a column at position 0, so it stays.
-    val mirrored = GroupPartitionsExec(DummySparkPlan(outputPartitioning =
-        PartitioningCollection(Seq(kp, kp.copy(expressions = Seq(Literal(1), exprC))))),
+    def members(plan: GroupPartitionsExec): Seq[Seq[Expression]] =
+      PartitioningCollection.flatten(plan.outputPartitioning)
+        .collect { case k: KeyedPartitioning => k.expressions }
+    val overLiteral = reduced.rewriteColumnSlots(_ => Literal(1))
+    assert(members(gpe) == Seq(Seq(reduced, exprA), Seq(overLiteral, exprC)))
+    // The reduced transform can be over a literal itself, e.g. where the other side is laid out
+    // on one. Each member's column takes its place there.
+    val ontoLiteral = GroupPartitionsExec(DummySparkPlan(outputPartitioning = kp),
       joinKeyPositions = Some(Seq(1, 0)),
-      reducers = Some(Seq(Some(KeyReducer(BucketReducer(2), reduced)), None)))
-    assert(PartitioningCollection.flatten(mirrored.outputPartitioning).size == 2)
+      reducers = Some(Seq(Some(KeyReducer(BucketReducer(2), overLiteral)), None)))
+    assert(members(ontoLiteral) == Seq(Seq(reduced, exprA)))
   }
 
   test("SPARK-59285: a reduced key space's type reaches the reported partitioning with no key " +
