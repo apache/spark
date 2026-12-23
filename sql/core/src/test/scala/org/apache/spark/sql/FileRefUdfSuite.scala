@@ -20,15 +20,16 @@ import java.io.File
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.util.Locale
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{EtagSource, FileStatus, FileSystem, FSDataInputStream, FSDataOutputStream, Path}
 import org.apache.hadoop.fs.permission.FsPermission
 import org.apache.hadoop.util.Progressable
+import org.scalatest.Assertions
 
 import org.apache.spark.{SparkConf, SparkException, SparkThrowable}
-import org.apache.spark.sql.catalyst.expressions.ScalaUDF
-import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode
+import org.apache.spark.sql.catalyst.expressions.{CodegenObjectFactoryMode, ScalaUDF}
 import org.apache.spark.sql.functions.{col, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -177,14 +178,14 @@ class FileRefUdfSuite extends QueryTest with SharedSparkSession {
       withTempDir { dir =>
         val path = s"$SCHEME://${dir.getAbsolutePath}"
         val write = udf((name: String) => FileRef.fromBytes(utf8(name * 3), s"$path/$name"))
-        val passThrough = udf((s: String) => s.toUpperCase)
+        val passThrough = udf((s: String) => s.toUpperCase(Locale.ROOT))
         withCodegenModes { mode =>
           val df = Seq(s"$mode-a").toDF("name")
             .select(readOpen(write(col("name"))), write(passThrough(col("name"))))
           assert(boundUdfs(df).count(_.hadoopConf.isDefined) === 3)
           // A UDF that holds no FILE is not bound.
           assert(boundUdfs(df).exists(_.hadoopConf.isEmpty))
-          val name = s"${mode.toUpperCase}-A"
+          val name = s"${mode.toUpperCase(Locale.ROOT)}-A"
           assert(df.collect().toSeq === Seq(Row(s"$mode-a" * 3,
             new FileRef(s"$path/$name", null, 3L * name.length, null,
               s"""ETAG:"etag-${3 * name.length}""""))))
@@ -240,7 +241,7 @@ object FileRefUdfSuite {
   def findCause(e: Throwable, condition: String): SparkThrowable = {
     Iterator.iterate(e)(_.getCause).takeWhile(_ != null).collectFirst {
       case t: SparkThrowable if t.getCondition == condition => t
-    }.getOrElse(throw new AssertionError(s"No cause with $condition in $e", e))
+    }.getOrElse(Assertions.fail(s"No cause with $condition in $e", e))
   }
 
   /** Status of a file with an etag. */
