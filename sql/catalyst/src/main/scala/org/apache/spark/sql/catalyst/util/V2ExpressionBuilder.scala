@@ -427,7 +427,7 @@ class V2ExpressionBuilder(
         case m: MapType => VariantGet.deduplicatesMapKeys(m, allowDuplicateMapKeys = false)
         case _ => false
       } => None
-    case v: VariantGet if v.path.foldable =>
+    case v: VariantGet if v.path.foldable && !v.hasWildcardPath =>
       (Option(v.path.eval()).map(_.toString), generateExpression(v.child)) match {
         case (Some(path), Some(colRef: FieldReference))
             if !v.legacyPathBackslashAsLiteral ||

@@ -28,7 +28,11 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, caseSensitiveResolution}
 import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
-import org.apache.spark.sql.catalyst.types.{DataTypeUtils, PhysicalDataType, UninitializedPhysicalType}
+import org.apache.spark.sql.catalyst.types.{
+  DataTypeUtils,
+  PhysicalDataType,
+  PhysicalStructType,
+  UninitializedPhysicalType}
 import org.apache.spark.sql.catalyst.util.{CollationFactory, StringConcat}
 import org.apache.spark.sql.errors.DataTypeErrors
 import org.apache.spark.sql.internal.SQLConf
@@ -95,6 +99,21 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     val nestedObject = SqlObjectType(Array(StructField("o", threeFieldObject)))
     assert(nestedObject.simpleString(2) ===
       "object<o:object<a:int,b:int,... 1 more fields>>")
+  }
+
+  test("StructLike extracts STRUCT and OBJECT layouts") {
+    val fields = Array(StructField("a", IntegerType))
+
+    assert(StructLike.unapply(StructType(fields)).exists(_.sameElements(fields)))
+    assert(StructLike.unapply(SqlObjectType(fields)).exists(_.sameElements(fields)))
+    assert(StructLike.unapply(ArrayType(IntegerType)).isEmpty)
+  }
+
+  test("STRUCT and OBJECT have the same physical layout") {
+    val fields = Array(StructField("a", IntegerType))
+
+    assert(PhysicalDataType(StructType(fields)) === PhysicalStructType(fields))
+    assert(PhysicalDataType(SqlObjectType(fields)) === PhysicalStructType(fields))
   }
 
   test("construct with add") {
