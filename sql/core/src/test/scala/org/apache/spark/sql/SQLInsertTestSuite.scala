@@ -1333,13 +1333,25 @@ class DSV2SQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSession 
 
   test("multi-insert rejects a clause that reads a table an earlier INSERT INTO REPLACE WHERE " +
       "writes") {
-    withMultiInsertTables {
+    withTable("p", "snap") {
+      // The in-memory table overwrites by a condition on its partition columns only.
+      createTable("p", Seq("id", "d"), Seq("int", "string"), Seq("d"))
+      createTable("snap", Seq("id", "d"), Seq("int", "string"))
+      sql("INSERT INTO p VALUES (1, 'a'), (2, 'b')")
       // An INSERT INTO ... REPLACE WHERE is a V2 overwrite by a condition.
-      checkMultiInsertReadsEarlierTarget(
-        "FROM t2 INSERT INTO t1 REPLACE WHERE i = 3 SELECT i " +
-          "INSERT INTO t3 SELECT i WHERE i NOT IN (SELECT i FROM t1)",
-        readingClause = 2,
-        writingClause = 1)
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("FROM p INSERT INTO p REPLACE WHERE d = 'a' SELECT id * 10, d WHERE d = 'a' " +
+            "INSERT INTO snap SELECT id, d")
+        },
+        condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+        sqlState = Some("42809"),
+        parameters = Map(
+          "relation" -> "`testcat`.`p`",
+          "readingClause" -> "2",
+          "writingClause" -> "1"))
+      checkAnswer(spark.table("p"), Seq(Row(1, "a"), Row(2, "b")))
+      checkAnswer(spark.table("snap"), Nil)
     }
   }
 

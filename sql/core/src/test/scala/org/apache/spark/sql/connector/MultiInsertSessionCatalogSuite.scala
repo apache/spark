@@ -103,12 +103,13 @@ class MultiInsertSessionCatalogSuite extends QueryTest with SharedSparkSession {
   // statement is analyzed under the legacy conf, which skips the check, so that its plan has the
   // reads that the check rejects.
   private def checkReadsOfEvents(query: String)(isV1Read: LogicalRelation => Boolean): Unit = {
-    val reads = withSQLConf(LEGACY_ALLOW_MULTI_INSERT_READ_AFTER_WRITE.key -> "true") {
-      analyzedPlan(query).collectWithSubqueries {
-        case r: LogicalRelation => r
-        case r: DataSourceV2Relation => r
+    val reads: Seq[LogicalPlan] =
+      withSQLConf(LEGACY_ALLOW_MULTI_INSERT_READ_AFTER_WRITE.key -> "true") {
+        analyzedPlan(query).collectWithSubqueries {
+          case r: LogicalRelation => r
+          case r: DataSourceV2Relation => r
+        }
       }
-    }
     assert(!reads.exists(_.isInstanceOf[DataSourceV2Relation]),
       s"A read of events is a DSv2 relation:\n${reads.mkString("\n")}")
     assert(reads.nonEmpty && reads.forall {
