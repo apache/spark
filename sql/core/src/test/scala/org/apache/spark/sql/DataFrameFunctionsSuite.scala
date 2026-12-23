@@ -4519,6 +4519,42 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     )
   }
 
+  test("SPARK-62959: map_filter codegen") {
+    val df = Seq(
+      (Some(Map("a" -> 1, "b" -> 2, "c" -> 3)), Some(Map("d" -> 4)), 1),
+      (Some(Map("a" -> 1)), Some(Map("c" -> 4)), 2),
+      (None, Some(Map("x" -> 5)), 3),
+      (Some(Map.empty[String, Int]), Some(Map.empty[String, Int]), 4)
+    ).toDF("m1", "m2", "threshold")
+
+    def query: DataFrame = df.selectExpr(
+      "map_filter(map_concat(m1, m2), (k, v) -> v > threshold)",
+      "map_filter(m1, (k, v) -> length(k) >= threshold)")
+
+    val expected = Seq(
+      Row(
+        Map[String, Any]("b" -> 2, "c" -> 3, "d" -> 4),
+        Map[String, Any]("a" -> 1, "b" -> 2, "c" -> 3)),
+      Row(Map[String, Any]("c" -> 4), Map.empty[String, Any]),
+      Row(null, null),
+      Row(Map.empty[String, Any], Map.empty[String, Any]))
+
+    // A local relation runs the projection inside whole-stage codegen.
+    withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
+      val codegenQuery = query
+      assert(codegenQuery.queryExecution.executedPlan.exists(_.isInstanceOf[WholeStageCodegenExec]),
+        "expected the map_filter query to run inside whole-stage codegen")
+      checkAnswer(codegenQuery, expected)
+    }
+
+    // With whole-stage codegen disabled and NO_CODEGEN, interpreted eval gives the same results.
+    withSQLConf(
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+      SQLConf.CODEGEN_FACTORY_MODE.key -> "NO_CODEGEN") {
+      checkAnswer(query, expected)
+    }
+  }
+
   test("filter function - array for primitive type not containing null") {
     val df = Seq(
       Seq(1, 9, 8, 7),
