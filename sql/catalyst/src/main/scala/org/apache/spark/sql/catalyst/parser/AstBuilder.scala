@@ -38,8 +38,7 @@ import org.apache.spark.sql.catalyst.analysis.FunctionRegistry.FUNC_ALIAS
 import org.apache.spark.sql.catalyst.catalog.{BucketSpec, CatalogStorageFormat, ClusterBySpec}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AnyValue, First, Last}
-import org.apache.spark.sql.catalyst.expressions.json.JsonPathParser
-import org.apache.spark.sql.catalyst.expressions.json.PathInstruction.Named
+import org.apache.spark.sql.catalyst.expressions.variant.{ObjectExtraction, VariantPathParser}
 import org.apache.spark.sql.catalyst.parser.SqlBaseParser._
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -2911,7 +2910,12 @@ class AstBuilder extends DataTypeAstBuilder
       throw QueryParsingErrors.tableSampleSystemRepeatableError(ctx)
     }
 
-    val seed: Option[Long] = Option(ctx.seed).map(_.getText.toLong)
+    val seed: Option[Long] = Option(ctx.seed).map { s =>
+      s.getText.toLongOption.getOrElse {
+        throw QueryParsingErrors.invalidNumericLiteralRangeError(
+          s.getText, Long.MinValue, Long.MaxValue, LongType.simpleString, s)
+      }
+    }
 
     ctx.sampleMethod() match {
       case ctx: SampleByRowsContext =>
@@ -3839,7 +3843,25 @@ class AstBuilder extends DataTypeAstBuilder
     val left = expression(ctx.left)
     val right = expression(ctx.right)
     val operator = ctx.comparisonOperator().getChild(0).asInstanceOf[TerminalNode]
+    val rowValues = for {
+      leftRow <- rowValue(ctx.left, left)
+      rightRow <- rowValue(ctx.right, right)
+      if operator.getSymbol.getType != SqlBaseParser.NSEQ && !isInAsOfMatchCondition(ctx) &&
+        !conf.legacyRowValueComparisonAsStruct
+    } yield (leftRow, rightRow)
     operator.getSymbol.getType match {
+      // A star field such as `(t.*, c)` stands for fields that are known only once the analyzer
+      // expands it, so the degrees are compared then.
+      case op if rowValues.exists { case (l, r) => hasStar(l) || hasStar(r) } =>
+        UnresolvedFunction(
+          Seq(RowValueComparison.compareRowsFunctionName),
+          Seq(Literal(comparisonSymbol(op)), rowValues.get._1, rowValues.get._2),
+          isDistinct = false,
+          isInternal = true)
+      case op if rowValues.exists { case (l, r) => l.valExprs.length == r.valExprs.length } =>
+        compareRowValues(
+          RowValueComparison.fields(rowValues.get._1), comparisonSymbol(op),
+          RowValueComparison.fields(rowValues.get._2))
       case SqlBaseParser.EQ =>
         EqualTo(left, right)
       case SqlBaseParser.NSEQ =>
@@ -3855,6 +3877,81 @@ class AstBuilder extends DataTypeAstBuilder
       case SqlBaseParser.GTE =>
         GreaterThanOrEqual(left, right)
     }
+  }
+
+  /**
+   * Returns `e` if `ctx` is a row value constructor such as `(a, b)`, possibly in redundant
+   * parentheses.
+   */
+  private def rowValue(ctx: ParserRuleContext, e: Expression): Option[CreateNamedStruct] = {
+    (ctx, e) match {
+      case (v: ValueExpressionDefaultContext, struct: CreateNamedStruct)
+          if v.primaryExpression.isInstanceOf[RowConstructorContext] =>
+        Some(struct)
+      case (v: ValueExpressionDefaultContext, _) => v.primaryExpression match {
+        case p: ParenthesizedExpressionContext => rowValue(p.expression, e)
+        case _ => None
+      }
+      case (p: PredicatedContext, _) if p.predicate == null => rowValue(p.valueExpression, e)
+      case (x: ExpressionContext, _) => rowValue(x.booleanExpression, e)
+      case _ => None
+    }
+  }
+
+  // A star written with an alias, as in `(t.* AS x, c)`, is a star field too, so the row takes
+  // the star path, where the star stays inside the row's struct, rather than being counted as
+  // one field and expanded among the arguments of the per-field functions.
+  private def hasStar(row: CreateNamedStruct): Boolean =
+    RowValueComparison.fields(row).exists(_.isInstanceOf[Star])
+
+  private def comparisonSymbol(operator: Int): String = operator match {
+    case SqlBaseParser.EQ => "="
+    case SqlBaseParser.NEQ | SqlBaseParser.NEQJ => "<>"
+    case SqlBaseParser.LT => "<"
+    case SqlBaseParser.LTE => "<="
+    case SqlBaseParser.GT => ">"
+    case SqlBaseParser.GTE => ">="
+  }
+
+  /**
+   * Whether `ctx` is in the MATCH_CONDITION of an ASOF JOIN, which orders its operands as structs,
+   * so row values anywhere in it keep the struct comparison and null test. The ASOF JOIN's ON
+   * clause, and a subquery in the match condition, which is a query of its own, compare row values
+   * field by field.
+   */
+  private def isInAsOfMatchCondition(ctx: ParserRuleContext): Boolean = {
+    var child: ParserRuleContext = ctx
+    var parent = ctx.getParent
+    while (parent != null) {
+      parent match {
+        case criteria: AsofJoinCriteriaContext => return criteria.matchExpr eq child
+        case _: QueryContext => return false
+        case _ =>
+      }
+      child = parent
+      parent = parent.getParent
+    }
+    false
+  }
+
+  /**
+   * Compares row values field by field (ISO/IEC 9075-2 8.2), so that a NULL field makes the
+   * result unknown unless another field decides it: `(a, b) = (x, y)` is `a = x AND b = y`, and
+   * `(a, b) < (x, y)` is `a < x OR (a = x AND b < y)` (see [[RowValueComparison]]). The
+   * comparison is built once the fields are resolved, so that each pair is coerced as an ordering
+   * of the pair would be (see `RowValueComparison.fieldEquality`), and it keeps the fields of both
+   * rows until an aggregate that groups by one of them reads it (see `RowValuePredicate`).
+   *
+   * TODO: the inner fields of nested row values, row value IN lists (SPARK-24395),
+   * BETWEEN and `CASE (a, b) WHEN` still compare row values as structs.
+   */
+  private def compareRowValues(
+      left: Seq[Expression],
+      symbol: String,
+      right: Seq[Expression]): Expression = {
+    UnresolvedFunction(
+      Seq(RowValueComparison.comparisonFunctionNames(symbol)), left ++ right, isDistinct = false,
+      isInternal = true)
   }
 
   /**
@@ -4008,10 +4105,38 @@ class AstBuilder extends DataTypeAstBuilder
         }
       case SqlBaseParser.RLIKE =>
         invertIfNotDefined(RLike(e, expression(ctx.pattern)))
-      case SqlBaseParser.NULL if withNot != null =>
-        IsNotNull(e)
       case SqlBaseParser.NULL =>
-        IsNull(e)
+        // A row value is NULL if every field is NULL and NOT NULL if no field is NULL
+        // (ISO/IEC 9075-2 8.8), so `(1, NULL)` is neither.
+        val isNull = withNot == null
+        val row = ctx.getParent match {
+          // Only a row value walks up for an ASOF match condition, as in `visitComparison`, so a
+          // scalar null test does not pay for a walk that grows with its depth.
+          case p: PredicatedContext if !conf.legacyRowValueComparisonAsStruct =>
+            rowValue(p.valueExpression, e).filterNot(_ => isInAsOfMatchCondition(p))
+          case _ => None
+        }
+        row match {
+          // The fields of a star are known only once the analyzer expands it.
+          case Some(r) if hasStar(r) =>
+            val name = if (isNull) {
+              RowValueComparison.isNullFunctionName
+            } else {
+              RowValueComparison.isNotNullFunctionName
+            }
+            UnresolvedFunction(Seq(name), Seq(r), isDistinct = false, isInternal = true)
+          // Built once the fields are resolved, so that an aggregate that groups by the row can
+          // read it (see `RowValuePredicate`).
+          case Some(r) =>
+            val name = if (isNull) {
+              RowValueComparison.fieldsIsNullFunctionName
+            } else {
+              RowValueComparison.fieldsIsNotNullFunctionName
+            }
+            UnresolvedFunction(Seq(name), RowValueComparison.fields(r), isDistinct = false,
+              isInternal = true)
+          case None => if (isNull) IsNull(e) else IsNotNull(e)
+        }
       case SqlBaseParser.TRUE => withNot match {
         case null => EqualNullSafe(e, Literal(true))
         case _ => Not(EqualNullSafe(e, Literal(true)))
@@ -4719,6 +4844,7 @@ class AstBuilder extends DataTypeAstBuilder
    */
   override def visitSimpleCase(ctx: SimpleCaseContext): Expression = withOrigin(ctx) {
     val e = expression(ctx.value)
+    CaseWhen.markSimpleCaseOperand(e)
     val branches = ctx.whenClause.asScala.map { wCtx =>
       (EqualTo(e, expression(wCtx.condition)), expression(wCtx.result))
     }
@@ -4812,15 +4938,23 @@ class AstBuilder extends DataTypeAstBuilder
     // When `field` starts with a bracket, do not add a `.` as the bracket already implies nesting
     // Also the bracket will imply case sensitive field extraction.
     val path = if (field.startsWith("[")) "$" + field else s"$$.$field"
-    val parsedPath = JsonPathParser.parse(path)
+    val legacyPathBackslashAsLiteral =
+      conf.getConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL)
+    val parsedPath = VariantPathParser.parse(path, legacyPathBackslashAsLiteral)
     if (parsedPath.isEmpty) {
       throw new ParseException(
         errorClass = "PARSE_SYNTAX_ERROR",
         messageParameters = Map("error" -> s"'$field'", "hint" -> ""),
         ctx = ctx)
     }
-    val potentialAlias = parsedPath.get.collect { case Named(name) => name }.lastOption
-    val node = SemiStructuredExtract(expression(ctx.col), path)
+    // Before Spark 4.4, colon paths were named by the JSON path parser, which read a bracket key
+    // `'*'` as a wildcard and skipped the whitespace before a key, so the legacy mode still names
+    // the column after the last other key, without its leading whitespace.
+    val potentialAlias = parsedPath.get.collect {
+      case ObjectExtraction(name) if !(legacyPathBackslashAsLiteral && name == "*") =>
+        if (legacyPathBackslashAsLiteral) name.replaceFirst("^\\s+", "") else name
+    }.lastOption
+    val node = SemiStructuredExtract(expression(ctx.col), path, legacyPathBackslashAsLiteral)
     potentialAlias.map { colName => Alias(node, colName)() }.getOrElse(node)
   }
 

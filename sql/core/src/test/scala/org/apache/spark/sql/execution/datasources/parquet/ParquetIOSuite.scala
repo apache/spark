@@ -17,12 +17,13 @@
 
 package org.apache.spark.sql.execution.datasources.parquet
 
-import java.io.{ByteArrayInputStream, File}
+import java.io.{ByteArrayInputStream, File, IOException}
 import java.math.{BigDecimal => JBigDecimal}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
 import java.time.{LocalDateTime, LocalTime}
 import java.util.{Arrays, Locale}
+import java.util.concurrent.ConcurrentHashMap
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -32,10 +33,12 @@ import scala.reflect.runtime.universe.TypeTag
 import com.google.common.primitives.UnsignedLong
 import org.apache.commons.lang3.exception.ExceptionUtils
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileSystem, Path}
+import org.apache.hadoop.fs.{Abortable, FileSystem, FSDataOutputStream, LocalFileSystem, Path, StreamCapabilities}
+import org.apache.hadoop.fs.permission.FsPermission
 import org.apache.hadoop.mapred.FileSplit
 import org.apache.hadoop.mapreduce.{JobContext, TaskAttemptContext, TaskAttemptID}
 import org.apache.hadoop.mapreduce.task.TaskAttemptContextImpl
+import org.apache.hadoop.util.Progressable
 import org.apache.parquet.bytes.BytesUtils
 import org.apache.parquet.column.{Encoding, ParquetProperties}
 import org.apache.parquet.column.ParquetProperties.WriterVersion.PARQUET_1_0
@@ -58,7 +61,7 @@ import org.mockito.Mockito.{mock, times, verify}
 import org.scalatest.concurrent.{Signaler, ThreadSignaler}
 import org.scalatest.time.{Seconds, Span}
 
-import org.apache.spark.{SPARK_VERSION_SHORT, SparkException, TestUtils}
+import org.apache.spark.{SPARK_VERSION_SHORT, SparkException, SparkRuntimeException, SparkUpgradeException, TestUtils}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.InternalRow
@@ -2091,6 +2094,31 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62912: Fail to write a NULL value to a non-nullable field") {
+    Seq(false, true).foreach { legacyFormat =>
+      Seq(
+        (StructField("v", IntegerType, nullable = false), null, "\nv\n"),
+        (StructField("v", new StructType().add("x", IntegerType, nullable = false)),
+          InternalRow(null), "\nv\nx\n"),
+        (StructField("v", ArrayType(IntegerType, containsNull = false)),
+          new GenericArrayData(Array[Any](null)), "\nv\nelement\n"),
+        (StructField("v", MapType(IntegerType, IntegerType, valueContainsNull = false)),
+          ArrayBasedMapData(Array[Any](1), Array[Any](null)), "\nv\nvalue\n")
+      ).foreach { case (field, value, walkedTypePath) =>
+        val conf = parquetWriterConf(new StructType(Array(field)))
+        conf.set(SQLConf.PARQUET_WRITE_LEGACY_FORMAT.key, legacyFormat.toString)
+        val support = new ParquetWriteSupport
+        support.init(conf)
+        // The write fails within the record, so it needs no real Parquet output.
+        support.prepareForWrite(mock(classOf[RecordConsumer]))
+        checkError(
+          exception = intercept[SparkRuntimeException](support.write(InternalRow(value))),
+          condition = "NOT_NULL_ASSERT_VIOLATION",
+          parameters = Map("walkedTypePath" -> walkedTypePath))
+      }
+    }
+  }
+
   test("Write Spark version into Parquet metadata") {
     withTempPath { dir =>
       spark.range(1).repartition(1).write.parquet(dir.getAbsolutePath)
@@ -2881,6 +2909,68 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62917: Close the output stream when a Parquet write task fails") {
+    withSQLConf(
+      "fs.file.impl" -> classOf[OutputStreamTrackingFileSystem].getName,
+      "fs.file.impl.disable.cache" -> "true",
+      SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "EXCEPTION") {
+      withTempPath { dir =>
+        val e = intercept[SparkException] {
+          Seq(java.sql.Date.valueOf("1001-01-01")).toDF("dt").write.parquet(dir.getCanonicalPath)
+        }
+        assert(e.getCause.isInstanceOf[SparkUpgradeException])
+        val streams = OutputStreamTrackingFileSystem.closedByPath.asScala
+          .filter(_._1.toUri.getPath.startsWith(dir.getCanonicalPath))
+        assert(streams.nonEmpty)
+        assert(streams.filterNot(_._2).isEmpty)
+      }
+    }
+  }
+
+  test("SPARK-62917: Close all concurrent writers when an aborted stream fails to close") {
+    Seq(0, 1).foreach { failing =>
+      withSQLConf(
+        "fs.file.impl" -> classOf[CloseFailingFileSystem].getName,
+        "fs.file.impl.disable.cache" -> "true",
+        CloseFailingFileSystem.FAILING_PATH_KEY -> s"/p=$failing/",
+        SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS.key -> "2",
+        SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "EXCEPTION") {
+        withTempPath { dir =>
+          val df = Seq(
+            (0, java.sql.Date.valueOf("2020-01-01")),
+            (1, java.sql.Date.valueOf("2020-01-01")),
+            (failing, java.sql.Date.valueOf("1001-01-01"))).toDF("p", "dt").coalesce(1)
+          val e = intercept[SparkException] {
+            df.write.partitionBy("p").parquet(dir.getCanonicalPath)
+          }
+          assert(e.getCause.isInstanceOf[SparkUpgradeException])
+          val streams = OutputStreamTrackingFileSystem.closedByPath.asScala
+            .filter(_._1.toUri.getPath.startsWith(dir.getCanonicalPath))
+          assert(streams.size == 2)
+          assert(streams.filterNot(_._2).isEmpty)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62917: Abort an abortable output stream when a Parquet write task fails") {
+    withSQLConf(
+      "fs.file.impl" -> classOf[AbortableFileSystem].getName,
+      "fs.file.impl.disable.cache" -> "true",
+      SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "EXCEPTION") {
+      withTempPath { dir =>
+        val e = intercept[SparkException] {
+          Seq(java.sql.Date.valueOf("1001-01-01")).toDF("dt").write.parquet(dir.getCanonicalPath)
+        }
+        assert(e.getCause.isInstanceOf[SparkUpgradeException])
+        val streams = AbortableFileSystem.endByPath.asScala
+          .filter(_._1.toUri.getPath.startsWith(dir.getCanonicalPath))
+        assert(streams.nonEmpty)
+        assert(streams.values.forall(_ == "abort"))
+      }
+    }
+  }
+
   private def binaryCaptureSchema: StructType = new StructType()
     .add("value", BinaryType)
     .add("elements", ArrayType(BinaryType))
@@ -2997,6 +3087,92 @@ class TaskCommitFailureParquetOutputCommitter(outputPath: Path, context: TaskAtt
   override def commitTask(context: TaskAttemptContext): Unit = {
     sys.error("Intentional exception for testing purposes")
   }
+}
+
+/** A local file system that records whether each output stream it creates is closed. */
+class OutputStreamTrackingFileSystem extends LocalFileSystem {
+  override def create(
+      f: Path,
+      permission: FsPermission,
+      overwrite: Boolean,
+      bufferSize: Int,
+      replication: Short,
+      blockSize: Long,
+      progress: Progressable): FSDataOutputStream = {
+    val out = super.create(f, permission, overwrite, bufferSize, replication, blockSize, progress)
+    OutputStreamTrackingFileSystem.closedByPath.put(f, false)
+    new FSDataOutputStream(out, null) {
+      override def close(): Unit = {
+        super.close()
+        OutputStreamTrackingFileSystem.closedByPath.put(f, true)
+      }
+    }
+  }
+}
+
+object OutputStreamTrackingFileSystem {
+  val closedByPath = new ConcurrentHashMap[Path, Boolean]()
+}
+
+/** A tracking file system whose streams fail after closing when their path has the given part. */
+class CloseFailingFileSystem extends OutputStreamTrackingFileSystem {
+  override def create(
+      f: Path,
+      permission: FsPermission,
+      overwrite: Boolean,
+      bufferSize: Int,
+      replication: Short,
+      blockSize: Long,
+      progress: Progressable): FSDataOutputStream = {
+    val out = super.create(f, permission, overwrite, bufferSize, replication, blockSize, progress)
+    if (f.toString.contains(getConf.get(CloseFailingFileSystem.FAILING_PATH_KEY))) {
+      new FSDataOutputStream(out, null) {
+        override def close(): Unit = {
+          super.close()
+          throw new IOException(s"Failed to close $f")
+        }
+      }
+    } else {
+      out
+    }
+  }
+}
+
+object CloseFailingFileSystem {
+  val FAILING_PATH_KEY = "test.closeFailingFileSystem.failingPath"
+}
+
+/** A local file system whose streams can be aborted, like S3A's, and record how they end. */
+class AbortableFileSystem extends LocalFileSystem {
+  override def create(
+      f: Path,
+      permission: FsPermission,
+      overwrite: Boolean,
+      bufferSize: Int,
+      replication: Short,
+      blockSize: Long,
+      progress: Progressable): FSDataOutputStream = {
+    val out = super.create(f, permission, overwrite, bufferSize, replication, blockSize, progress)
+    new FSDataOutputStream(out, null) {
+      override def hasCapability(capability: String): Boolean =
+        capability == StreamCapabilities.ABORTABLE_STREAM || super.hasCapability(capability)
+
+      override def close(): Unit = {
+        super.close()
+        AbortableFileSystem.endByPath.put(f, "close")
+      }
+
+      override def abort(): Abortable.AbortableResult = {
+        getWrappedStream.close()
+        AbortableFileSystem.endByPath.put(f, "abort")
+        null
+      }
+    }
+  }
+}
+
+object AbortableFileSystem {
+  val endByPath = new ConcurrentHashMap[Path, String]()
 }
 
 /** Remembers the last instance whose `init` ran, which a reader creates for itself by name. */

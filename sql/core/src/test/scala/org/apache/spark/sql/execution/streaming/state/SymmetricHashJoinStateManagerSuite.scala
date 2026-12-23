@@ -170,7 +170,8 @@ abstract class SymmetricHashJoinStateManagerBaseSuite extends StreamTest with Be
       stateFormatVersion: Int,
       skipNullsForStreamStreamJoins: Boolean = false,
       metric: Option[SQLMetric] = None,
-      joinKeyOrdinalForWatermark: Option[Int] = None)
+      joinKeyOrdinalForWatermark: Option[Int] = None,
+      readWindowEnd: Boolean = true)
     (f: SymmetricHashJoinStateManager => Unit): Unit = {
     // HDFS store providers do not support virtual column families
     val storeProvider = if (stateFormatVersion >= 3) {
@@ -191,7 +192,8 @@ abstract class SymmetricHashJoinStateManagerBaseSuite extends StreamTest with Be
           LeftSide, inputValueAttribs, joinKeyExprs, Some(stateInfo), storeConf, new Configuration,
           partitionId = 0, None, None, stateFormatVersion, metric,
           joinStoreGenerator = new JoinStateManagerStoreGenerator(),
-          joinKeyOrdinalForWatermark = joinKeyOrdinalForWatermark)
+          joinKeyOrdinalForWatermark = joinKeyOrdinalForWatermark,
+          readWindowEnd = readWindowEnd)
         try {
           f(manager)
         } finally {
@@ -231,7 +233,8 @@ abstract class SymmetricHashJoinStateManagerBaseSuite extends StreamTest with Be
       val manager = SymmetricHashJoinStateManager(
         LeftSide, inputValueAttribs, joinKeyExprs, Some(stateInfo), storeConf, new Configuration,
         partitionId = 0, None, None, stateFormatVersion, metric,
-        joinStoreGenerator = new JoinStateManagerStoreGenerator())
+        joinStoreGenerator = new JoinStateManagerStoreGenerator(),
+        readWindowEnd = true)
       try {
         f(manager)
       } finally {
@@ -408,14 +411,12 @@ class SymmetricHashJoinStateManagerEventTimeInKeySuite
     val value = UnsafeProjection.create(attributes.map(_.dataType).toArray)
       .apply(new GenericInternalRow(Array[Any](windowRow, 1)))
 
-    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
-      withJoinStateManager(attributes, Seq[Expression](attributes.head), 4,
-          joinKeyOrdinalForWatermark = Some(0)) { manager =>
-        manager.append(key, value, matched = false)
-        val indexed = manager.asInstanceOf[SupportsEvictByTimestamp]
-        assert(indexed.evictByTimestamp(0L) === 0L)
-        assert(manager.get(key).size === 1)
-      }
+    withJoinStateManager(attributes, Seq[Expression](attributes.head), 4,
+        joinKeyOrdinalForWatermark = Some(0), readWindowEnd = true) { manager =>
+      manager.append(key, value, matched = false)
+      val indexed = manager.asInstanceOf[SupportsEvictByTimestamp]
+      assert(indexed.evictByTimestamp(0L) === 0L)
+      assert(manager.get(key).size === 1)
     }
   }
 
@@ -434,9 +435,11 @@ class SymmetricHashJoinStateManagerEventTimeInKeySuite
       .apply(new GenericInternalRow(Array[Any](windowRow, 1)))
 
     Seq(true, false).foreach { readWindowEnd =>
-      withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> readWindowEnd.toString) {
+      // The conf has the other value: the manager uses the value it is given, which the operator
+      // reads when the plan is built.
+      withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> (!readWindowEnd).toString) {
         withJoinStateManager(attributes, Seq[Expression](attributes.head), 4,
-            joinKeyOrdinalForWatermark = Some(0)) { manager =>
+            joinKeyOrdinalForWatermark = Some(0), readWindowEnd = readWindowEnd) { manager =>
           manager.append(key, value, matched = false)
           val indexed = manager.asInstanceOf[SupportsEvictByTimestamp]
           val expected = if (readWindowEnd) 0L else 1L
@@ -810,13 +813,12 @@ class SymmetricHashJoinStateManagerEventTimeInValueSuite
       .apply(new GenericInternalRow(Array[Any](1,
         new GenericInternalRow(Array[Any](null, 100001000000L)))))
 
-    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
-      withJoinStateManager(attributes, Seq[Expression](attributes.head), 4) { manager =>
-        manager.append(key, value, matched = false)
-        val indexed = manager.asInstanceOf[SupportsEvictByTimestamp]
-        assert(indexed.evictByTimestamp(0L) === 0L)
-        assert(manager.get(key).size === 1)
-      }
+    withJoinStateManager(attributes, Seq[Expression](attributes.head), 4,
+        readWindowEnd = true) { manager =>
+      manager.append(key, value, matched = false)
+      val indexed = manager.asInstanceOf[SupportsEvictByTimestamp]
+      assert(indexed.evictByTimestamp(0L) === 0L)
+      assert(manager.get(key).size === 1)
     }
   }
 
@@ -833,8 +835,11 @@ class SymmetricHashJoinStateManagerEventTimeInValueSuite
         new GenericInternalRow(Array[Any](100011000000L, 100001000000L)))))
 
     Seq(true, false).foreach { readWindowEnd =>
-      withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> readWindowEnd.toString) {
-        withJoinStateManager(attributes, Seq[Expression](attributes.head), 4) { manager =>
+      // The conf has the other value: the manager uses the value it is given, which the operator
+      // reads when the plan is built.
+      withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> (!readWindowEnd).toString) {
+        withJoinStateManager(attributes, Seq[Expression](attributes.head), 4,
+            readWindowEnd = readWindowEnd) { manager =>
           manager.append(key, value, matched = false)
           val indexed = manager.asInstanceOf[SupportsEvictByTimestamp]
           val expected = if (readWindowEnd) 0L else 1L

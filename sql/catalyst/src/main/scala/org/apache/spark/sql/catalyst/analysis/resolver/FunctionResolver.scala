@@ -37,6 +37,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   GroupingID,
   InheritAnalysisRules,
   ResolvedCollation,
+  RowValuePredicate,
   TryEval,
   UnresolvedCollation,
   WindowFunction
@@ -135,7 +136,8 @@ class FunctionResolver(
    *    - In case [[ExpressionWithRandomSeed.seedExpression]] is not foldable, throw
    *      `SEED_EXPRESSION_IS_UNFOLDABLE` exception.
    *    - Initialize the seed of [[ExpressionWithRandomSeed]];
-   *    - Resolve the replacement expression of [[InheritAnalysisRules]];
+   *    - Resolve the replacement expression of [[InheritAnalysisRules]], and replace a
+   *      [[RowValuePredicate]] with its replacement, as `ResolveRowValuePredicates` does;
    *    - Type coerce [[TryEval]]'s child. Copying tags is specifically important for
    *      [[FunctionRegistry.FUNC_ALIAS]];
    *    - Use [[AggregateExpressionResolver]] to resolve [[AggregateExpression]];
@@ -261,6 +263,15 @@ class FunctionResolver(
           .asInstanceOf[ExpressionWithRandomSeed]
         coerceExpressionTypes(
           expression = withNewSeed,
+          expressionTreeTraversal = traversals.current
+        )
+      // `ResolverGuard` leaves the expressions an aggregate resolves to the fixed-point Analyzer,
+      // which reads a row the aggregate groups by from its grouping expression first.
+      case rowValuePredicate: RowValuePredicate =>
+        val resolvedRowValuePredicate =
+          withResolvedChildren(rowValuePredicate, expressionResolver.resolve _)
+        coerceExpressionTypes(
+          expression = resolvedRowValuePredicate.asInstanceOf[RowValuePredicate].predicate,
           expressionTreeTraversal = traversals.current
         )
       case inheritAnalysisRules: InheritAnalysisRules =>
