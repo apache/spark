@@ -2782,39 +2782,6 @@ object Right extends DelegateFunction {
 }
 
 /**
- * [[Right]] computed from one read of each argument. [[Right]] uses it for nondeterministic
- * arguments, which its `If` form would read twice. As in that form, `len` is not read when `str`
- * is null.
- */
-private case class RightOnce(str: Expression, len: Expression)
-  extends BinaryExpression {
-  override def nullIntolerant: Boolean = true
-  override def left: Expression = str
-  override def right: Expression = len
-  override def dataType: DataType = str.dataType
-  // The `If` form is nullable for any arguments, through its null branch.
-  override def nullable: Boolean = true
-  override def prettyName: String = "right"
-
-  override protected def nullSafeEval(s: Any, l: Any): Any = {
-    val n = l.asInstanceOf[Int]
-    if (n <= 0) {
-      UTF8String.EMPTY_UTF8
-    } else {
-      s.asInstanceOf[UTF8String].substringSQL(-n, Int.MaxValue)
-    }
-  }
-
-  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
-    defineCodeGen(ctx, ev, (s, l) =>
-      s"$l <= 0 ? UTF8String.EMPTY_UTF8 : $s.substringSQL(-($l), Integer.MAX_VALUE)")
-
-  override protected def withNewChildrenInternal(
-      newLeft: Expression, newRight: Expression): RightOnce =
-    copy(str = newLeft, len = newRight)
-}
-
-/**
  * Returns the leftmost n characters from the string.
  */
 // scalastyle:off line.size.limit
