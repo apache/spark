@@ -133,7 +133,7 @@ object CreateFile {
  * NULL could take: a call without it fails with `CREATE_FILE_ILLEGAL_USAGE.CONTENT_REQUIRED`, and
  * an explicit NULL content gives NULL.
  */
-// scalastyle:off line.size.limit
+// scalastyle:off line.size.limit line.contains.tab
 @ExpressionDescription(
   usage = """
     _FUNC_(content, destination_path [, if_file_exists] [, content_type]) - Writes string or binary content to destination_path, atomically, and returns a FILE value that refers to the new file. The file is written only by a statement that stores its result, such as INSERT or CREATE TABLE AS SELECT.
@@ -147,11 +147,15 @@ object CreateFile {
   """,
   examples = """
     Examples:
-      > INSERT INTO greetings SELECT _FUNC_('hello, world', '/tmp/greetings/hello.txt');
+      > CREATE TABLE greetings (f FILE EXTERNAL) USING parquet;
+      > INSERT INTO greetings SELECT _FUNC_('hello, world', '/tmp/spark-examples/create_file/hello.txt', 'overwrite');
+      > SELECT CAST(f AS STRING), f.size, f.content_type FROM greetings;
+       hello, world	12	text/plain
+      > DROP TABLE greetings;
   """,
   since = "4.5.0",
   group = "misc_funcs")
-// scalastyle:on line.size.limit
+// scalastyle:on line.size.limit line.contains.tab
 object CreateFileExpressionBuilder extends ExpressionBuilder {
 
   // The default of the content. It is not NULL: an explicit NULL content is a different object,

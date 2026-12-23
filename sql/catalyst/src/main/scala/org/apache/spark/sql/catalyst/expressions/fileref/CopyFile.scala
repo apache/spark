@@ -243,7 +243,7 @@ trait CopyFileExpressionBuilderBase extends ExpressionBuilder {
   }
 }
 
-// scalastyle:off line.size.limit
+// scalastyle:off line.size.limit line.contains.tab
 @ExpressionDescription(
   usage = """
     _FUNC_(file, destination [, if_file_exists]) - Copies the bytes of a FILE value to destination, the path of a file, and returns a FILE value that refers to the copy. The copy is written only by a statement that stores its result, such as INSERT or CREATE TABLE AS SELECT.
@@ -256,11 +256,15 @@ trait CopyFileExpressionBuilderBase extends ExpressionBuilder {
   """,
   examples = """
     Examples:
-      > INSERT INTO copies SELECT _FUNC_(f, '/tmp/copies/hello.txt') FROM greetings;
+      > CREATE TABLE copies (f FILE EXTERNAL) USING parquet;
+      > INSERT INTO copies SELECT _FUNC_(create_file('hello, world', '/tmp/spark-examples/copy_file/hello.txt', 'overwrite'), '/tmp/spark-examples/copy_file/copy.txt', 'overwrite');
+      > SELECT CAST(f AS STRING), f.size, f.content_type FROM copies;
+       hello, world	12	text/plain
+      > DROP TABLE copies;
   """,
   since = "4.5.0",
   group = "misc_funcs")
-// scalastyle:on line.size.limit
+// scalastyle:on line.size.limit line.contains.tab
 object CopyFileExpressionBuilder extends CopyFileExpressionBuilderBase {
   override protected def newExpression(
       file: Expression,
@@ -281,7 +285,11 @@ object CopyFileExpressionBuilder extends CopyFileExpressionBuilderBase {
   """,
   examples = """
     Examples:
-      > INSERT INTO copies SELECT _FUNC_(f, '/tmp/copies/hello.txt') FROM greetings;
+      > CREATE TABLE try_copies (f FILE EXTERNAL) USING parquet;
+      > INSERT INTO try_copies SELECT _FUNC_(CAST(named_struct('uri', 'file:///no/such/dir/hello.txt', 'offset', CAST(NULL AS BIGINT), 'size', CAST(NULL AS BIGINT), 'content_type', CAST(NULL AS STRING), 'checksum', CAST(NULL AS STRING)) AS FILE), '/tmp/spark-examples/try_copy_file/copy.txt');
+      > SELECT f IS NULL FROM try_copies;
+       true
+      > DROP TABLE try_copies;
   """,
   since = "4.5.0",
   group = "misc_funcs")

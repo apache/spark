@@ -157,7 +157,12 @@ class ExpressionInfoSuite extends SharedSparkSession {
       "org.apache.spark.sql.catalyst.expressions.Collate",
       classOf[ShiftLeft].getName,
       classOf[ShiftRight].getName,
-      classOf[ShiftRightUnsigned].getName
+      classOf[ShiftRightUnsigned].getName,
+      // The functions that write a file run only in a statement that stores its result, so their
+      // examples also create, read and drop the table that they write.
+      "org.apache.spark.sql.catalyst.expressions.fileref.CreateFileExpressionBuilder",
+      "org.apache.spark.sql.catalyst.expressions.fileref.CopyFileExpressionBuilder",
+      "org.apache.spark.sql.catalyst.expressions.fileref.TryCopyFileExpressionBuilder"
     )
     spark.sessionState.functionRegistry.listFunction().foreach { funcId =>
       val info = spark.sessionState.catalog.lookupFunctionInfo(funcId)
@@ -272,12 +277,6 @@ class ExpressionInfoSuite extends SharedSparkSession {
       "org.apache.spark.sql.catalyst.expressions.SparkVersion",
       // Throws an error
       "org.apache.spark.sql.catalyst.expressions.RaiseErrorExpressionBuilder",
-      // Writes files at the destinations of the examples, from tables that the examples do not
-      // create, so the examples are not run here. The write functions are tested in
-      // FileTypeWriteFunctionsSuite.
-      "org.apache.spark.sql.catalyst.expressions.fileref.CreateFileExpressionBuilder",
-      "org.apache.spark.sql.catalyst.expressions.fileref.CopyFileExpressionBuilder",
-      "org.apache.spark.sql.catalyst.expressions.fileref.TryCopyFileExpressionBuilder",
       "org.apache.spark.sql.catalyst.expressions.AssertTrue",
       // Requires dynamic class loading not available in this test suite.
       "org.apache.spark.sql.catalyst.expressions.FromAvro",
