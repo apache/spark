@@ -1103,6 +1103,21 @@ class ParquetSchemaSuite extends ParquetSchemaTest {
     }
   }
 
+  test("ParquetToSparkSchemaConverter rejects non-struct read type for group column") {
+    val parquetSchema = MessageTypeParser.parseMessageType(
+      """message root {
+        |  optional group g {
+        |    optional int32 a;
+        |  }
+        |}
+        |""".stripMargin)
+    val nonStructReadSchema = StructType(Seq(StructField("g", StringType)))
+    intercept[ClassCastException] {
+      new ParquetToSparkSchemaConverter()
+        .convertParquetColumn(parquetSchema, Some(nonStructReadSchema))
+    }
+  }
+
   test("DataType string parser compatibility") {
     // This is the generated string from previous versions of the Spark SQL, using the following:
     // val schema = StructType(List(

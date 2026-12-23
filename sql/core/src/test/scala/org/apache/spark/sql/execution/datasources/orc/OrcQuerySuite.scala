@@ -128,6 +128,42 @@ abstract class OrcQueryTest extends OrcTest {
     }
   }
 
+  test("OBJECT in ARRAY and MAP round-trip through ORC serializer and deserializer") {
+    val obj = SqlObjectType(Array(StructField("leaf", IntegerType)))
+    val schema = StructType(Seq(
+      StructField("arr", ArrayType(obj)),
+      StructField("mp", MapType(StringType, obj))))
+    val row = InternalRow(
+      new org.apache.spark.sql.catalyst.util.GenericArrayData(
+        Array[Any](InternalRow(1), null)),
+      org.apache.spark.sql.catalyst.util.ArrayBasedMapData(
+        Array[Any](org.apache.spark.unsafe.types.UTF8String.fromString("k"),
+          org.apache.spark.unsafe.types.UTF8String.fromString("n")),
+        Array[Any](InternalRow(2), null)))
+
+    val serializer = new OrcSerializer(schema)
+    val deserializer = new OrcDeserializer(schema, Array(0, 1))
+    val serialized = serializer.serialize(row)
+    assert(serialized.getSchema.toString ===
+      "struct<arr:array<struct<leaf:int>>,mp:map<string,struct<leaf:int>>>")
+
+    val materialized = deserializer.deserialize(serialized)
+    val arr = materialized.getArray(0)
+    assert(arr.numElements() === 2)
+    assert(arr.getStruct(0, 1).getInt(0) === 1)
+    assert(arr.isNullAt(1))
+
+    val mp = materialized.getMap(1)
+    assert(mp.numElements() === 2)
+    val entries = (0 until mp.numElements()).map { i =>
+      val k = mp.keyArray().getUTF8String(i).toString
+      val v = if (mp.valueArray().isNullAt(i)) None
+        else Some(mp.valueArray().getStruct(i, 1).getInt(0))
+      k -> v
+    }.toMap
+    assert(entries === Map("k" -> Some(2), "n" -> None))
+  }
+
   test("OBJECT schema conversion and CHAR/VARCHAR rewrite use ORC STRUCT groups") {
     val nestedObject = SqlObjectType(Array(StructField("leaf", IntegerType)))
     val outerObject = SqlObjectType(Array(
