@@ -399,6 +399,15 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     checkAnswer(sql("CALL cat.ns.complex('X', 'Y')"), Row(1, "X1", "Y1") :: Nil)
   }
 
+  test("current_catalog() and current_schema() parameter defaults read the context of the CALL") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "context"), UnboundCurrentContextProcedure)
+    checkAnswer(sql("CALL cat.ns.context()"), Row("spark_catalog", "default") :: Nil)
+    sql("CREATE NAMESPACE IF NOT EXISTS cat.ns")
+    sql("USE cat.ns")
+    checkAnswer(sql("CALL cat.ns.context()"), Row("cat", "ns") :: Nil)
+    checkAnswer(sql("CALL cat.ns.context('X')"), Row("X", "ns") :: Nil)
+  }
+
   test("parameters with invalid default values") {
     catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundInvalidDefaultProcedure)
     checkError(
@@ -1306,6 +1315,34 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
 
     override def call(input: InternalRow): java.util.Iterator[Scan] = {
       throw new UnsupportedOperationException()
+    }
+  }
+
+  object UnboundCurrentContextProcedure extends UnboundProcedure {
+    override def name: String = "context"
+    override def description: String = "current catalog and schema procedure"
+    override def bind(inputType: StructType): BoundProcedure = CurrentContextProcedure
+  }
+
+  object CurrentContextProcedure extends BoundProcedure {
+    override def name: String = "context"
+
+    override def description: String = "current catalog and schema procedure"
+
+    override def isDeterministic: Boolean = true
+
+    override def parameters: Array[ProcedureParameter] = Array(
+      ProcedureParameter.in("cat", DataTypes.StringType).defaultValue("current_catalog()").build(),
+      ProcedureParameter.in("sch", DataTypes.StringType).defaultValue("current_schema()").build()
+    )
+
+    def outputType: StructType = new StructType()
+      .add("cat", DataTypes.StringType)
+      .add("sch", DataTypes.StringType)
+
+    override def call(input: InternalRow): java.util.Iterator[Scan] = {
+      val row = InternalRow(input.getUTF8String(0), input.getUTF8String(1))
+      Collections.singleton[Scan](Result(outputType, Array(row))).iterator()
     }
   }
 

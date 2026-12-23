@@ -32,7 +32,7 @@ import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.catalog.{CatalogDatabase, InMemoryCatalog, SessionCatalog}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.{Literal => ExprLiteral}
-import org.apache.spark.sql.catalyst.optimizer.{ConstantFolding, Optimizer}
+import org.apache.spark.sql.catalyst.optimizer.{ConstantFolding, Optimizer, ReplaceCurrentLike}
 import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMON_EXPR_REF, PLAN_EXPRESSION, WITH_EXPRESSION}
@@ -219,11 +219,20 @@ object ResolveDefaultColumns extends QueryErrorsBase
       field: StructField,
       statementType: String,
       metadataKey: String = CURRENT_DEFAULT_COLUMN_METADATA_KEY): Expression = {
-    field.metadata.getExpression[Expression](metadataKey) match {
-      case (sql, Some(expr)) =>
-        analyze(field.name, field.dataType, expr, sql, statementType)
-      case (sql, _) =>
-        analyze(field.name, field.dataType, sql, statementType)
+    def analyzeMetadata(): Expression = {
+      field.metadata.getExpression[Expression](metadataKey) match {
+        case (sql, Some(expr)) =>
+          analyze(field.name, field.dataType, expr, sql, statementType)
+        case (sql, _) =>
+          analyze(field.name, field.dataType, sql, statementType)
+      }
+    }
+    if (metadataKey == EXISTS_DEFAULT_COLUMN_METADATA_KEY) {
+      // A stored existence default must denote the same value for every reader, so one that is
+      // not folded yet reads the built-in context, also when an analyzer of a session runs.
+      withAnalyzerCatalogManager(DefaultColumnAnalyzer.catalogManager)(analyzeMetadata())
+    } else {
+      analyzeMetadata()
     }
   }
 
@@ -666,13 +675,57 @@ object ResolveDefaultColumns extends QueryErrorsBase
   object DefaultColumnOptimizer extends Optimizer(DefaultColumnAnalyzer.catalogManager)
 
   /**
+   * The [[CatalogManager]] of the analyzer that runs on this thread, which [[Analyzer]] sets for
+   * the duration of each analysis. It is a plain `ThreadLocal`, so that it does not leak into the
+   * threads that an analysis starts.
+   */
+  private val analyzerCatalogManager = new ThreadLocal[CatalogManager]
+
+  /** Runs `f` with `catalogManager` as the [[CatalogManager]] of the analyzer on this thread. */
+  private[sql] def withAnalyzerCatalogManager[T](catalogManager: CatalogManager)(f: => T): T = {
+    val previous = analyzerCatalogManager.get()
+    analyzerCatalogManager.set(catalogManager)
+    try f finally {
+      if (previous == null) {
+        analyzerCatalogManager.remove()
+      } else {
+        analyzerCatalogManager.set(previous)
+      }
+    }
+  }
+
+  /**
+   * The [[CatalogManager]] whose current catalog, namespace and path the current-like functions
+   * of a default read: that of the analyzer on this thread, which analyzes the statement that
+   * applies the default or the DDL that stores its existence default. There is none, and the
+   * built-in context of [[DefaultColumnAnalyzer]] applies, when no analyzer runs on this thread,
+   * as for a reader of an existence default in a task, when the analyzer is
+   * [[DefaultColumnAnalyzer]] itself, or when the legacy config asks for the built-in context.
+   */
+  private def currentCatalogManagerOfDefaults: Option[CatalogManager] = {
+    Option(analyzerCatalogManager.get())
+      .filterNot(_ eq DefaultColumnAnalyzer.catalogManager)
+      .filterNot { _ =>
+        SQLConf.get.getConf(SQLConf.LEGACY_DEFAULT_COLUMN_IGNORE_CURRENT_CATALOG_AND_NAMESPACE)
+      }
+  }
+
+  /**
    * Runs the finish-analysis rules on the plan of a default value and constant-folds it. A `With`,
-   * which NULLIF and BETWEEN build, is not foldable, so it is folded first by `foldWiths`.
+   * which NULLIF and BETWEEN build, is not foldable, so it is folded first by `foldWiths`. The
+   * current catalog, namespace and path are those of [[currentCatalogManagerOfDefaults]], if any,
+   * and else those of the built-in context, which `FinishAnalysis` folds. The current user is the
+   * one of `CurrentUserContext` either way, as for any query.
    */
   // TODO(SPARK-62491): A runtime error from folding escapes without the column name, here and in
   // V2 DDL, which folds a default in the optimizer. Wrap it in INVALID_DEFAULT_VALUE.
-  private[sql] def finishAnalysisAndFold(plan: LogicalPlan): LogicalPlan =
-    ConstantFolding(DefaultColumnOptimizer.FinishAnalysis(plan).mapExpressions(foldWiths))
+  private[sql] def finishAnalysisAndFold(plan: LogicalPlan): LogicalPlan = {
+    val withCurrentValues = currentCatalogManagerOfDefaults
+      .map(catalogManager => ReplaceCurrentLike(catalogManager)(plan))
+      .getOrElse(plan)
+    ConstantFolding(
+      DefaultColumnOptimizer.FinishAnalysis(withCurrentValues).mapExpressions(foldWiths))
+  }
 
   /**
    * `e` with each `With` folded as far as its definitions allow. Each foldable definition is

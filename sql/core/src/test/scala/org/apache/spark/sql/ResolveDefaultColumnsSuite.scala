@@ -18,22 +18,24 @@
 package org.apache.spark.sql
 
 import java.time.Instant
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
+import scala.jdk.CollectionConverters._
 import scala.util.Try
 
 import org.apache.spark.{SparkArithmeticException, SparkRuntimeException}
-import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.{CurrentUserContext, InternalRow, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.TableOutputResolver
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Between, Divide, Expression, LeafExpression, Literal, NullIf, Rand, TypeOf}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, DateTimeUtils, ResolveDefaultColumns}
-import org.apache.spark.sql.connector.catalog.{InMemoryRowLevelOperationTableCatalog, InMemoryTableCatalog}
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, InMemoryRowLevelOperationTableCatalog, InMemoryTableCatalog, Table}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{BooleanType, DataType, DoubleType, IntegerType, MetadataBuilder, StringType, StructField}
+import org.apache.spark.sql.types.{BooleanType, DataType, DoubleType, IntegerType, MetadataBuilder, StringType, StructField, StructType}
 
 class ResolveDefaultColumnsSuite extends SharedSparkSession {
   test("column without default value defined (null as default)") {
@@ -623,6 +625,287 @@ class ResolveDefaultColumnsSuite extends SharedSparkSession {
       }
     }
   }
+
+  // The legacy config that folds current_catalog(), current_schema() and current_path() in a
+  // default with the default catalog and its default namespace.
+  private val legacyIgnoreCurrentContextKey =
+    "spark.sql.legacy.defaultColumn.ignoreCurrentCatalogAndNamespace"
+
+  /** The EXISTS_DEFAULT metadata of `column` of the session catalog table `table`. */
+  private def existsDefault(table: TableIdentifier, column: String): String = {
+    spark.sessionState.catalog.getTableMetadata(table).schema(column).metadata
+      .getString(ResolveDefaultColumns.EXISTS_DEFAULT_COLUMN_METADATA_KEY)
+  }
+
+  test("a current_schema() default takes the schema of the session that inserts the row") {
+    withDatabase("s1") {
+      sql("CREATE DATABASE s1")
+      sql("CREATE TABLE s1.t (i INT, sch STRING DEFAULT current_schema()) USING parquet")
+      sql("USE s1")
+      sql("INSERT INTO t (i) VALUES (1)")
+      checkAnswer(sql("SELECT i, sch FROM s1.t"), Row(1, "s1"))
+    }
+  }
+
+  test("current_schema() and current_database() defaults of a v1 table on each INSERT form") {
+    withDatabase("s1", "s2") {
+      sql("CREATE DATABASE s1")
+      sql("CREATE DATABASE s2")
+      sql("CREATE TABLE s1.t (i INT, sch STRING DEFAULT current_schema(), " +
+        "db STRING DEFAULT current_database()) USING parquet")
+      sql("USE s1")
+      // The columns that an INSERT with a column list omits, from VALUES and from a query.
+      sql("INSERT INTO t (i) VALUES (1)")
+      sql("INSERT INTO t (i) SELECT 2")
+      // An explicit DEFAULT, in VALUES and in a query. A v1 table rejects a by-position INSERT
+      // of fewer columns than it has, see "column with default value defined".
+      sql("INSERT INTO t VALUES (3, DEFAULT, DEFAULT)")
+      sql("INSERT INTO t SELECT 4, DEFAULT, DEFAULT")
+      // The schema of the session counts, not the schema of the table.
+      sql("USE s2")
+      sql("INSERT INTO s1.t (i) VALUES (5)")
+      sql("INSERT INTO s1.t VALUES (6, DEFAULT, DEFAULT)")
+      checkAnswer(sql("SELECT i, sch, db FROM s1.t"),
+        (1 to 4).map(Row(_, "s1", "s1")) ++ (5 to 6).map(Row(_, "s2", "s2")))
+    }
+  }
+
+  test("current-like defaults of a v1 table take the current catalog of the session") {
+    withSQLConf("spark.sql.catalog.testcat" -> classOf[InMemoryTableCatalog].getName) {
+      withDatabase("s1") {
+        sql("CREATE DATABASE s1")
+        sql("CREATE TABLE s1.t (i INT, cat STRING DEFAULT current_catalog(), " +
+          "sch STRING DEFAULT current_schema()) USING parquet")
+        sql("CREATE NAMESPACE IF NOT EXISTS testcat.ns")
+        withCurrentCatalogAndNamespace {
+          sql("USE testcat.ns")
+          sql("INSERT INTO spark_catalog.s1.t (i) VALUES (1)")
+          sql("INSERT INTO spark_catalog.s1.t VALUES (2, DEFAULT, DEFAULT)")
+        }
+        checkAnswer(sql("SELECT i, cat, sch FROM s1.t"),
+          Seq(Row(1, "testcat", "ns"), Row(2, "testcat", "ns")))
+      }
+    }
+  }
+
+  test("a current_path() default takes the path of the session that applies it") {
+    withDatabase("s1") {
+      sql("CREATE DATABASE s1")
+      sql("CREATE TABLE s1.t (i INT, p STRING DEFAULT current_path()) USING parquet")
+      sql("USE s1")
+      val sessionPath = sql("SELECT current_path()").head().getString(0)
+      assert(sessionPath.contains("spark_catalog.s1"))
+      sql("INSERT INTO t (i) VALUES (1)")
+      withSQLConf(SQLConf.PATH_ENABLED.key -> "true") {
+        sql("SET PATH = spark_catalog.s1, system.builtin")
+        try {
+          val setPath = sql("SELECT current_path()").head().getString(0)
+          assert(setPath == "spark_catalog.s1,system.builtin")
+          sql("INSERT INTO spark_catalog.s1.t (i) VALUES (2)")
+          sql("INSERT INTO spark_catalog.s1.t VALUES (3, DEFAULT)")
+          checkAnswer(sql("SELECT i, p FROM spark_catalog.s1.t"),
+            Seq(Row(1, sessionPath), Row(2, setPath), Row(3, setPath)))
+        } finally {
+          sql("SET PATH = DEFAULT_PATH")
+        }
+      }
+    }
+  }
+
+  test("current-like defaults of a v2 table on each INSERT form") {
+    // The conf lets INSERT WITH SCHEMA EVOLUTION fill the trailing columns of a by-position
+    // INSERT of fewer columns than the table has.
+    withSQLConf("spark.sql.catalog.testcat" -> classOf[InMemoryTableCatalog].getName,
+        SQLConf.INSERT_INTO_NESTED_TYPE_COERCION_ENABLED.key -> "true") {
+      withTable("testcat.ns.t") {
+        sql("CREATE TABLE testcat.ns.t (i INT, cat STRING DEFAULT current_catalog(), " +
+          "sch STRING DEFAULT current_schema()) USING foo")
+        withCurrentCatalogAndNamespace {
+          sql("USE testcat.ns")
+          sql("INSERT INTO t (i) VALUES (1)")
+          sql("INSERT INTO t (i) SELECT 2")
+          sql("INSERT INTO t VALUES (3, DEFAULT, DEFAULT)")
+          sql("INSERT INTO t SELECT 4, DEFAULT, DEFAULT")
+          sql("INSERT WITH SCHEMA EVOLUTION INTO t VALUES (5)")
+          sql("INSERT WITH SCHEMA EVOLUTION INTO t SELECT 6")
+        }
+        checkAnswer(spark.table("testcat.ns.t"), (1 to 6).map(Row(_, "testcat", "ns")))
+      }
+    }
+  }
+
+  test("UPDATE and MERGE apply current-like defaults with the session's catalog and namespace") {
+    withSQLConf(
+        "spark.sql.catalog.cat" -> classOf[InMemoryRowLevelOperationTableCatalog].getName) {
+      withTable("cat.ns.t") {
+        sql("CREATE TABLE cat.ns.t (i INT, cur_cat STRING DEFAULT current_catalog(), " +
+          "cur_sch STRING DEFAULT current_schema()) USING foo")
+        sql("INSERT INTO cat.ns.t VALUES (1, 'x', 'y'), (2, 'x', 'y')")
+        withCurrentCatalogAndNamespace {
+          sql("USE cat.ns")
+          sql("UPDATE t SET cur_cat = DEFAULT, cur_sch = DEFAULT WHERE i = 1")
+          sql("MERGE INTO t USING (SELECT 2 AS i) AS s ON t.i = s.i " +
+            "WHEN MATCHED THEN UPDATE SET cur_cat = DEFAULT, cur_sch = DEFAULT")
+          sql("MERGE INTO t USING (SELECT 3 AS i) AS s ON t.i = s.i " +
+            "WHEN NOT MATCHED THEN INSERT (i) VALUES (s.i)")
+          sql("MERGE INTO t USING (SELECT 4 AS i) AS s ON t.i = s.i " +
+            "WHEN NOT MATCHED THEN INSERT (i, cur_cat, cur_sch) VALUES (s.i, DEFAULT, DEFAULT)")
+        }
+        checkAnswer(spark.table("cat.ns.t"), (1 to 4).map(Row(_, "cat", "ns")))
+      }
+    }
+  }
+
+  test("SET VAR = DEFAULT evaluates a current_schema() default in the schema of the session") {
+    withDatabase("s1") {
+      sql("CREATE DATABASE s1")
+      withSessionVariable("v", "w") {
+        // DECLARE evaluates its default in the statement, as any expression of a query.
+        sql("DECLARE VARIABLE v STRING DEFAULT current_schema()")
+        checkAnswer(sql("SELECT v"), Row("default"))
+        sql("USE s1")
+        sql("DECLARE VARIABLE w STRING DEFAULT current_schema()")
+        checkAnswer(sql("SELECT w"), Row("s1"))
+        sql("SET VAR v = DEFAULT")
+        checkAnswer(sql("SELECT v"), Row("s1"))
+      }
+    }
+  }
+
+  test("a v1 existence default of current_schema() is the schema of the DDL session") {
+    withDatabase("s1") {
+      sql("CREATE DATABASE s1")
+      sql("CREATE TABLE s1.t2 (i INT) USING parquet")
+      sql("INSERT INTO s1.t2 VALUES (1)")
+      sql("USE s1")
+      sql("CREATE TABLE t (i INT, sch STRING DEFAULT current_schema()) USING parquet")
+      sql("ALTER TABLE t2 ADD COLUMNS (sch STRING DEFAULT current_schema())")
+      sql("USE default")
+      assert(existsDefault(TableIdentifier("t", Some("s1")), "sch") == "'s1'")
+      assert(existsDefault(TableIdentifier("t2", Some("s1")), "sch") == "'s1'")
+      // The row written before ADD COLUMNS reads the existence default in any session.
+      checkAnswer(sql("SELECT i, sch FROM s1.t2"), Row(1, "s1"))
+    }
+  }
+
+  test("a v2 existence default of current_schema() is the namespace of the DDL session") {
+    withSQLConf("spark.sql.catalog.testcat" -> classOf[InMemoryTableCatalog].getName) {
+      withTable("testcat.ns.t2") {
+        sql("CREATE TABLE testcat.ns.t2 (i INT) USING foo")
+        sql("INSERT INTO testcat.ns.t2 VALUES (1)")
+        withCurrentCatalogAndNamespace {
+          sql("USE testcat.ns")
+          sql("ALTER TABLE t2 ADD COLUMNS (cat STRING DEFAULT current_catalog(), " +
+            "sch STRING DEFAULT current_schema())")
+        }
+        checkAnswer(spark.table("testcat.ns.t2"), Row(1, "testcat", "ns"))
+      }
+    }
+  }
+
+  test("an existence default that is not folded yet reads the built-in context in any session") {
+    // A catalog may store an existence default that is not folded yet. Every reader, in a task or
+    // in the analysis of a statement of any session, must read the same value from it.
+    val field = StructField("sch", StringType, metadata = new MetadataBuilder()
+      .putString(ResolveDefaultColumns.CURRENT_DEFAULT_COLUMN_METADATA_KEY, "current_schema()")
+      .putString(ResolveDefaultColumns.EXISTS_DEFAULT_COLUMN_METADATA_KEY, "current_schema()")
+      .build())
+    // What the analysis of a statement reads: the existence default that `Table.columns` of a V1
+    // table computes, the existence default of the field, and its current default.
+    val probed = new ConcurrentLinkedQueue[(String, String, Expression)]()
+    withSQLConf(
+        "spark.sql.catalog.probecat" -> classOf[ExistenceDefaultProbeCatalog].getName) {
+      withDatabase("s1") {
+        sql("CREATE DATABASE s1")
+        sql("USE s1")
+        // A task reads it outside of any analysis.
+        assert(ResolveDefaultColumns.getExistenceDefaultValue(field).toString == "default")
+        withTable("probecat.ns.t") {
+          sql("CREATE TABLE probecat.ns.t (i INT) USING foo")
+          ExistenceDefaultProbeCatalog.probe.set { () =>
+            val column = CatalogV2Util.structTypeToV2Columns(StructType(Seq(field))).head
+            probed.add((column.defaultValue().getValue.value().toString,
+              ResolveDefaultColumns.getExistenceDefaultValue(field).toString,
+              ResolveDefaultColumns.analyze(field, "INSERT")))
+          }
+          try {
+            sql("SELECT * FROM probecat.ns.t").collect()
+          } finally {
+            ExistenceDefaultProbeCatalog.probe.set(() => ())
+          }
+        }
+      }
+    }
+    // The analyzer of the session loaded the table, where the current default is evaluated in the
+    // session. Tables are also loaded outside of it, for example to refresh them after the
+    // analysis, where no session context applies.
+    assert(probed.asScala.exists(_._3 == Literal("s1")))
+    probed.asScala.foreach { case (columnsExistsDefault, existsDefault, _) =>
+      assert(columnsExistsDefault == "default")
+      assert(existsDefault == "default")
+    }
+  }
+
+  test("a current_user() default reads the same user as SELECT current_user()") {
+    val testUser = "default_column_test_user"
+    withTable("t") {
+      sql("CREATE TABLE t (i INT, u STRING DEFAULT current_user()) USING parquet")
+      sql("INSERT INTO t (i) VALUES (1)")
+      val user = sql("SELECT current_user()").head().getString(0)
+      val previous = CurrentUserContext.CURRENT_USER.get()
+      CurrentUserContext.CURRENT_USER.set(testUser)
+      try {
+        assert(sql("SELECT current_user()").head().getString(0) == testUser)
+        sql("INSERT INTO t (i) VALUES (2)")
+        sql("INSERT INTO t VALUES (3, DEFAULT)")
+      } finally {
+        CurrentUserContext.CURRENT_USER.set(previous)
+      }
+      checkAnswer(spark.table("t"), Seq(Row(1, user), Row(2, testUser), Row(3, testUser)))
+    }
+  }
+
+  test("with the legacy config, current-like defaults ignore the current catalog and namespace") {
+    withSQLConf(legacyIgnoreCurrentContextKey -> "true",
+        "spark.sql.catalog.testcat" -> classOf[InMemoryTableCatalog].getName) {
+      withDatabase("s1") {
+        sql("CREATE DATABASE s1")
+        sql("CREATE TABLE s1.t (i INT, cat STRING DEFAULT current_catalog(), " +
+          "sch STRING DEFAULT current_schema()) USING parquet")
+        sql("CREATE TABLE s1.t2 (i INT) USING parquet")
+        sql("INSERT INTO s1.t2 VALUES (1)")
+        withTable("testcat.ns.t") {
+          sql("CREATE TABLE testcat.ns.t (i INT, cat STRING DEFAULT current_catalog(), " +
+            "sch STRING DEFAULT current_schema()) USING foo")
+          withCurrentCatalogAndNamespace {
+            sql("USE s1")
+            sql("INSERT INTO t (i) VALUES (1)")
+            sql("CREATE TABLE t3 (i INT, sch STRING DEFAULT current_schema()) USING parquet")
+            sql("ALTER TABLE t2 ADD COLUMNS (sch STRING DEFAULT current_schema())")
+            sql("USE testcat.ns")
+            sql("INSERT INTO t (i) VALUES (1)")
+          }
+          checkAnswer(spark.table("testcat.ns.t"), Row(1, "spark_catalog", "default"))
+        }
+        checkAnswer(sql("SELECT i, cat, sch FROM s1.t"), Row(1, "spark_catalog", "default"))
+        assert(existsDefault(TableIdentifier("t3", Some("s1")), "sch") == "'default'")
+        assert(existsDefault(TableIdentifier("t2", Some("s1")), "sch") == "'default'")
+        checkAnswer(sql("SELECT i, sch FROM s1.t2"), Row(1, "default"))
+      }
+    }
+  }
+}
+
+/** An [[InMemoryTableCatalog]] that runs `probe` whenever an analysis loads one of its tables. */
+class ExistenceDefaultProbeCatalog extends InMemoryTableCatalog {
+  override def loadTable(ident: Identifier): Table = {
+    ExistenceDefaultProbeCatalog.probe.get().apply()
+    super.loadTable(ident)
+  }
+}
+
+object ExistenceDefaultProbeCatalog {
+  val probe = new AtomicReference[() => Unit](() => ())
 }
 
 /** A foldable integer that counts how many times it is evaluated. */
