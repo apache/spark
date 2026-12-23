@@ -113,7 +113,9 @@ private[spark] trait ListenerBus[L <: AnyRef, E] extends Logging {
       } else {
         null
       }
-      lazy val listenerName = Utils.getFormattedClassName(listener)
+      // Null-safe, so that the failure of a null listener is logged rather than dropped.
+      lazy val listenerName =
+        if (listener == null) "null" else Utils.getFormattedClassName(listener)
       try {
         doPostEvent(listener, event)
         if (Thread.interrupted()) {
@@ -123,21 +125,45 @@ private[spark] trait ListenerBus[L <: AnyRef, E] extends Logging {
         }
       } catch {
         case ie: InterruptedException =>
-          logError(log"Interrupted while posting to " +
-            log"${MDC(LISTENER, listenerName)}. Removing that listener.", ie)
+          logBestEffort {
+            logError(log"Interrupted while posting to " +
+              log"${MDC(LISTENER, listenerName)}. Removing that listener.", ie)
+          }
           removeListenerOnError(listener)
         case NonFatal(e) if !isIgnorableException(e) =>
-          logError(log"Listener ${MDC(LISTENER, listenerName)} threw an exception", e)
+          logBestEffort {
+            logError(log"Listener ${MDC(LISTENER, listenerName)} threw an exception", e)
+          }
       } finally {
         if (maybeTimerContext != null) {
           val elapsed = maybeTimerContext.stop()
           if (logSlowEventEnabled && elapsed > logSlowEventThreshold) {
-            logInfo(log"Process of event ${MDC(EVENT, redactEvent(event))} by" +
-              log"listener ${MDC(LISTENER, listenerName)} took " +
-              log"${MDC(TOTAL_TIME, elapsed / 1000000d)}ms.")
+            logBestEffort {
+              logInfo(log"Process of event ${MDC(EVENT, redactEvent(event))} by" +
+                log"listener ${MDC(LISTENER, listenerName)} took " +
+                log"${MDC(TOTAL_TIME, elapsed / 1000000d)}ms.")
+            }
           }
         }
       }
+    }
+  }
+
+  /**
+   * Runs a logging call of `postToAll` on a best-effort basis. A failure to log, e.g. from an
+   * appender that does not ignore exceptions, must not escape `postToAll`: the remaining listeners
+   * would not get the event, an interrupted listener would not be removed, and the dispatch thread
+   * of an `AsyncEventQueue` would exit, which also stops the SparkContext if that error can be
+   * logged.
+   *
+   * The failure is dropped. log4j reports the failure of an appender to its status logger, but a
+   * failure before log4j is called, e.g. while building the message, is not reported anywhere.
+   */
+  private def logBestEffort(logIt: => Unit): Unit = {
+    try {
+      logIt
+    } catch {
+      case NonFatal(_) =>
     }
   }
 
