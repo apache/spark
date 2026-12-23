@@ -4674,14 +4674,26 @@ class AstBuilder extends DataTypeAstBuilder
       case expressions =>
         expressions
     }
-    val order = ctx.sortItem.asScala.map(visitSortItem)
+    // ORDER BY in the argument list, as in array_agg(x ORDER BY y), is a shorthand for
+    // WITHIN GROUP (ORDER BY ...).
+    val argumentOrder = Option(ctx.functionArgumentOrder)
+    val isOrderingInArguments = argumentOrder.isDefined
+    if (isOrderingInArguments && !ctx.sortItem.isEmpty) {
+      throw QueryParsingErrors.orderByInArgumentsAndWithinGroupError(name, ctx)
+    }
+    val order = argumentOrder.map(_.sortItem).getOrElse(ctx.sortItem)
+      .asScala.map(visitSortItem)
     val filter = Option(ctx.where).map(expression(_))
     val ignoreNulls =
       Option(ctx.nullsOption).map(_.getType == SqlBaseParser.IGNORE)
 
-    // Is this an IDENTIFIER clause instead of a function call?
+    // Is this an IDENTIFIER clause instead of a function call? The legacy setting ignores a
+    // WITHIN GROUP clause here.
     if (ctx.functionName.identFunc != null &&
       arguments.length == 1 && // One argument
+      (order.isEmpty || // No ORDER BY, in the arguments or in WITHIN GROUP
+        (!isOrderingInArguments &&
+          conf.getConf(SQLConf.LEGACY_IDENTIFIER_CLAUSE_IGNORE_WITHIN_GROUP))) &&
       ctx.setQuantifier == null && // No other clause
       ctx.where == null &&
       ctx.nullsOption == null &&
@@ -4701,7 +4713,8 @@ class AstBuilder extends DataTypeAstBuilder
           } else {
             None
           }
-          UnresolvedFunction(ident, args, isDistinct, filterExpr, ignoreNulls, orderings)
+          UnresolvedFunction(ident, args, isDistinct, filterExpr, ignoreNulls, orderings,
+            isOrderingInArguments = isOrderingInArguments)
         }
       )
 
