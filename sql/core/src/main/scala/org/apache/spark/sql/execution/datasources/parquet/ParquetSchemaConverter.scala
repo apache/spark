@@ -127,18 +127,9 @@ class ParquetToSparkSchemaConverter(
    * metadata, narrow numeric types or the original interpretation of an INT96 timestamp.
    */
   private[parquet] def reconcileUuidTypes(schema: StructType, file: MessageType): StructType = {
-    def containsUuid(t: Type): Boolean = {
-      if (t.isPrimitive) {
-        t.getLogicalTypeAnnotation == LogicalTypeAnnotation.uuidType()
-      } else {
-        val fields = t.asGroupType().getFields.iterator()
-        while (fields.hasNext) {
-          if (containsUuid(fields.next())) return true
-        }
-        false
-      }
+    if (ParquetSchemaConverter.findUuid(file).isEmpty && !schema.existsRecursively(_ == UuidType)) {
+      return schema
     }
-    if (!containsUuid(file) && !schema.existsRecursively(_ == UuidType)) return schema
 
     def reconcile(stored: DataType, t: Type): DataType = (stored, t) match {
       case (a: ArrayType, g: GroupType)
@@ -165,6 +156,9 @@ class ParquetToSparkSchemaConverter(
           }
         })
       case (UuidType, _) => inferredUuidType(t)
+      case (udt: UserDefinedType[_], _) if udt.sqlType == UuidType &&
+          t.getLogicalTypeAnnotation == LogicalTypeAnnotation.uuidType() =>
+        if (inferredUuidType(t) == UuidType) udt else BinaryType
       case _ if t.getLogicalTypeAnnotation == LogicalTypeAnnotation.uuidType() =>
         inferredUuidType(t)
       case _ => stored
@@ -295,12 +289,14 @@ class ParquetToSparkSchemaConverter(
       case groupColumn: GroupColumnIO if targetType.contains(VariantType) =>
         if (SQLConf.get.getConf(SQLConf.VARIANT_ALLOW_READING_SHREDDED)) {
           // We need the underlying file type regardless of the config.
+          ParquetSchemaConverter.checkNoUuidInVariant(groupColumn.getType)
           val col = convertGroupField(groupColumn, ignoreVariantAnnotation = true)
           col.copy(sparkType = VariantType, variantFileType = Some(col))
         } else {
           convertVariantField(groupColumn)
         }
       case groupColumn: GroupColumnIO if targetType.exists(VariantMetadata.isVariantStruct) =>
+        ParquetSchemaConverter.checkNoUuidInVariant(groupColumn.getType)
         val col = convertGroupField(groupColumn, ignoreVariantAnnotation = true)
         col.copy(sparkType = targetType.get, variantFileType = Some(col))
       case groupColumn: GroupColumnIO =>
@@ -509,6 +505,7 @@ class ParquetToSparkSchemaConverter(
             s"Invalid Spark read type: expected $field to be variant type but found " +
               s"${if (sparkReadType.isEmpty) { "None" } else {sparkReadType.get.sql} }")
           if (SQLConf.get.getConf(SQLConf.VARIANT_ALLOW_READING_SHREDDED)) {
+            ParquetSchemaConverter.checkNoUuidInVariant(field)
             val col = convertInternal(groupColumn)
             col.copy(sparkType = VariantType, variantFileType = Some(col))
           } else {
@@ -1022,6 +1019,27 @@ private[sql] object ParquetSchemaConverter {
 
   val EMPTY_MESSAGE: MessageType =
     Types.buildMessage().named(ParquetSchemaConverter.SPARK_PARQUET_SCHEMA_NAME)
+
+  private[parquet] def findUuid(t: Type): Option[Type] = {
+    if (t.isPrimitive) {
+      Option.when(t.getLogicalTypeAnnotation == LogicalTypeAnnotation.uuidType())(t)
+    } else {
+      val fields = t.asGroupType().getFields.iterator()
+      while (fields.hasNext) {
+        val uuid = findUuid(fields.next())
+        if (uuid.isDefined) return uuid
+      }
+      None
+    }
+  }
+
+  // Shredded Variant reconstruction does not support UUID. Falling back to BINARY here
+  // would silently change the Variant value's type, even with the UUID preview disabled.
+  private[parquet] def checkNoUuidInVariant(t: Type): Unit = {
+    findUuid(t).foreach { uuid =>
+      throw QueryCompilationErrors.illegalParquetTypeError(uuid.toString)
+    }
+  }
 
   def checkConversionRequirement(f: => Boolean, message: String): Unit = {
     if (!f) {

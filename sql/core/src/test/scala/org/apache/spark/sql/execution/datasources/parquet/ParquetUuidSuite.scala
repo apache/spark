@@ -33,11 +33,19 @@ import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.{BINARY, FIXED_
 
 import org.apache.spark.{SparkException, SparkThrowable}
 import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
+import org.apache.spark.sql.catalyst.util.UuidUtils
 import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+
+class ParquetUuidTestUDT extends UserDefinedType[UUID] {
+  override def sqlType: DataType = UuidType
+  override def serialize(obj: UUID): Any = UuidUtils.toBytes(obj)
+  override def deserialize(datum: Any): UUID = UuidUtils.fromBytes(datum.asInstanceOf[Array[Byte]])
+  override def userClass: Class[UUID] = classOf[UUID]
+}
 
 class ParquetUuidSuite extends QueryTest with ParquetTest with SharedSparkSession {
   private val id = UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
@@ -287,6 +295,55 @@ class ParquetUuidSuite extends QueryTest with ParquetTest with SharedSparkSessio
     }
   }
 
+  test("SPARK-62609: reject shredded Variant UUIDs instead of returning Variant BINARY") {
+    withTempPath { file =>
+      val schema = Types.buildMessage().optionalGroup().as(LogicalTypeAnnotation.variantType(1))
+        .required(BINARY).named("metadata")
+        .optional(BINARY).named("value")
+        .optional(FIXED_LEN_BYTE_ARRAY).length(16).as(LogicalTypeAnnotation.uuidType())
+        .named("typed_value").named("v").named("root")
+      val writer = ExampleParquetWriter.builder(new Path(file.toURI)).withType(schema).build()
+      try {
+        val row = new SimpleGroupFactory(schema).newGroup()
+        val v = row.addGroup("v")
+        v.add("metadata", Binary.fromConstantByteArray(Array[Byte](1, 0, 0)))
+        v.add("typed_value", Binary.fromConstantByteArray(bytes(id)))
+        writer.write(row)
+      } finally {
+        writer.close()
+      }
+      for (enabled <- Seq("false", "true")) {
+        withSQLConf(
+            SQLConf.UUID_TYPE_ENABLED.key -> enabled,
+            SQLConf.VARIANT_ALLOW_READING_SHREDDED.key -> "true",
+            SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "true") {
+          withAllParquetReaders {
+            val e = intercept[SparkException] {
+              spark.read.schema("v VARIANT").parquet(file.getPath).collect()
+            }
+            val errors = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+              .collect { case t: SparkThrowable => t.getCondition }.toList
+            assert(errors.contains("PARQUET_TYPE_ILLEGAL"), errors)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: preserve a UUID-backed UDT in the footer only with the preview enabled") {
+    withTempPath { file =>
+      val schema = new StructType().add("id", new ParquetUuidTestUDT)
+      writeFile(new Path(file.toURI), annotated = true, dictionary = false,
+        metadata = Map(ParquetReadSupport.SPARK_METADATA_KEY -> schema.json))
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+        assert(spark.read.parquet(file.getPath).schema == schema)
+      }
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+        assert(spark.read.parquet(file.getPath).schema == binarySchema)
+      }
+    }
+  }
+
   test("SPARK-62609: physical UUID annotation takes precedence over stale Spark metadata") {
     for (stored <- Seq(BinaryType, StringType)) {
       withTempPath { file =>
@@ -320,10 +377,17 @@ class ParquetUuidSuite extends QueryTest with ParquetTest with SharedSparkSessio
     }
   }
 
-  test("SPARK-62609: CREATE TABLE LIKE cannot copy UUIDs into an unsupported format") {
+  test("SPARK-62609: CREATE TABLE LIKE checks the UUID preview and target format") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       withTable("uuid_src", "uuid_dest") {
         sql("CREATE TABLE uuid_src (id UUID) USING parquet")
+        withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+          val error = intercept[AnalysisException] {
+            sql("CREATE TABLE uuid_dest LIKE uuid_src")
+          }
+          assert(error.getCondition == "UNSUPPORTED_UUID_TYPE", error.getMessage)
+          assert(!spark.catalog.tableExists("uuid_dest"))
+        }
         val e = intercept[AnalysisException] {
           sql("CREATE TABLE uuid_dest LIKE uuid_src USING json")
         }

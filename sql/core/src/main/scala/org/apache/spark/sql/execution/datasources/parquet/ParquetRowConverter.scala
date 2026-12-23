@@ -1011,6 +1011,8 @@ private[parquet] class ParquetRowConverter(
      targetType: DataType, parquetType: GroupType, updater: ParentContainerUpdater)
     extends ParquetGroupConverter(updater) {
 
+    ParquetSchemaConverter.checkNoUuidInVariant(parquetType)
+
     private[this] var currentRow: Any = _
     private[this] val parquetSparkType = SparkShreddingUtils.parquetTypeToSparkType(parquetType)
     private[this] val variantSchema = SparkShreddingUtils.buildVariantSchema(parquetSparkType)
