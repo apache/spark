@@ -763,7 +763,10 @@ class CachedRemoteRelation(LogicalPlan):
             try:
                 command = RemoveRemoteCachedRelation(self).command(session=session.client)
                 # Bound the finalizer so a stalled release cannot block foreachBatch completion.
-                session.client._execute_cleanup_command(command)
+                for _ in session.client._execute_command_without_retry(
+                    command, session.client._rpc_deadlines.release_relation, use_unary_rpc=True
+                ):
+                    pass
             except Exception as e:
                 logger.warning(f"RemoveRemoteCachedRelation failed with exception: {e}.")
 

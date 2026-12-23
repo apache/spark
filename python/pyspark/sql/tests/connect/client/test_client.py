@@ -1620,7 +1620,7 @@ class SparkConnectClientTestCase(unittest.TestCase):
         cleanup_command = proto.Command()
         cleanup_command.ml_command.clean_cache.SetInParent()
         # This module stubs _cleanup_ml_cache to prevent live RPCs at interpreter exit.
-        client._execute_cleanup_command(cleanup_command)
+        client._execute_ml_cache_command(cleanup_command)
         self.assertEqual(
             captured,
             [
@@ -1641,7 +1641,7 @@ class SparkConnectClientTestCase(unittest.TestCase):
         client.close()
 
         client, captured = make_client(RpcDeadlines.disabled())
-        client._execute_cleanup_command(cleanup_command)
+        client._execute_ml_cache_command(cleanup_command)
         self.assertIsNone(captured[0]["timeout"])
         self.assertEqual(captured[0]["responses"], 2)
         client.close()
@@ -1655,6 +1655,81 @@ class SparkConnectClientTestCase(unittest.TestCase):
         self.assertEqual(client._delete_ml_cache(["model-id"]), [])
         client._stub.ExecutePlan.assert_called_once()
         client.close()
+
+    def test_cache_release_does_not_retry_or_reattach(self):
+        self.addCleanup(setattr, connect_logger, "disabled", connect_logger.disabled)
+        connect_logger.disabled = False
+
+        from types import SimpleNamespace
+
+        from pyspark.sql.connect.plan import CachedRemoteRelation
+
+        for release in ("relation", "ml_delete", "ml_cleanup"):
+            for code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED):
+                with self.subTest(release=release, code=code):
+                    client = SparkConnectClient(
+                        "sc://foo/",
+                        retry_policy=dict(max_retries=1, initial_backoff=0, jitter=0),
+                    )
+                    # Mock only the transport: cleanup must handle a retryable RPC failure itself.
+                    client._stub = mock.MagicMock()
+                    client._channel = mock.MagicMock()
+                    error = TestException("cleanup failed", code)
+                    call = client._channel.unary_unary.return_value
+                    call.side_effect = error
+                    client._stub.ExecutePlan.side_effect = error
+                    try:
+                        if release == "relation":
+                            relation = CachedRemoteRelation(
+                                "df-id", spark_session=SimpleNamespace(client=client)
+                            )
+                            with self.assertLogs(connect_logger, level="WARNING"):
+                                relation.__del__()
+                            call.assert_called_once()
+                            client._stub.ExecutePlan.assert_not_called()
+                        elif release == "ml_delete":
+                            self.assertEqual(client._delete_ml_cache(["model-id"]), [])
+                            client._stub.ExecutePlan.assert_called_once()
+                        else:
+                            command = proto.Command()
+                            command.ml_command.clean_cache.SetInParent()
+                            with self.assertRaises(TestException):
+                                client._execute_ml_cache_command(command)
+                            client._stub.ExecutePlan.assert_called_once()
+                        client._stub.Config.assert_not_called()
+                        client._stub.ReattachExecute.assert_not_called()
+                        request = (
+                            call.call_args.args[0]
+                            if release == "relation"
+                            else client._stub.ExecutePlan.call_args.args[0]
+                        )
+                        self.assertFalse(
+                            any(opt.HasField("reattach_options") for opt in request.request_options)
+                        )
+                    finally:
+                        client.close()
+
+    def test_ml_cache_release_does_not_reattach_after_partial_response(self):
+        for code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED):
+            with self.subTest(code=code):
+                client = SparkConnectClient("sc://foo/")
+                # A stream that fails after returning an ML result must also get only one attempt.
+                client._stub = mock.MagicMock()
+
+                def responses():
+                    response = proto.ExecutePlanResponse(session_id=client._session_id)
+                    response.ml_command_result.operator_info.obj_ref.id = "model-id"
+                    yield response
+                    raise TestException("stream failed", code)
+
+                client._stub.ExecutePlan.return_value = responses()
+                try:
+                    self.assertEqual(client._delete_ml_cache(["model-id"]), [])
+                    client._stub.ExecutePlan.assert_called_once()
+                    client._stub.Config.assert_not_called()
+                    client._stub.ReattachExecute.assert_not_called()
+                finally:
+                    client.close()
 
 
 @unittest.skipIf(not should_test_connect, connect_requirement_message)
