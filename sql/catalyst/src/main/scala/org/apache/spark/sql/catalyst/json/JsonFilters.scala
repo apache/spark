@@ -59,8 +59,8 @@ import org.apache.spark.util.ArrayImplicits._
  *     A repeated field that no predicate refers to changes nothing. With a pushed down filter that
  *     refers to no column, such as `AlwaysTrue`, every field counts as a field that a predicate
  *     refers to. Such a filter is put in the group of every field, unless another pushed down
- *     filter refers to every field of the schema: then only one of the two is kept, and either
- *     one is in the group of every field (see the TODO in `predicates`).
+ *     filter refers to every field of the schema: then only one of the two is kept, in the group
+ *     of every field (see the TODO in `predicates`).
  *   - After `skipRow()` returns `true`, the internal state of `JsonFilters` can be inconsistent,
  *     so, `skipRow()` must not be called for the current row anymore without `reset()`.
  *
