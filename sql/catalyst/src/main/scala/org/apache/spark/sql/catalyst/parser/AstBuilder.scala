@@ -395,7 +395,7 @@ class AstBuilder extends DataTypeAstBuilder
     CompoundBody(buff.toSeq, label, isScope, handlers.toSeq, currentConditions)
   }
 
-  private def visitBeginEndCompoundBlockImpl(
+  protected def visitBeginEndCompoundBlockImpl(
       ctx: BeginEndCompoundBlockContext,
       parsingCtx: SqlScriptingParsingContext): CompoundBody = {
     val labelText =
@@ -639,7 +639,9 @@ class AstBuilder extends DataTypeAstBuilder
       val labelText = getIdentifierText(ctx.strictIdentifier()).toLowerCase(Locale.ROOT)
       var parentCtx = ctx.parent
 
-      while (Option(parentCtx).isDefined) {
+      // A label is only visible inside the procedure body that contains the statement:
+      // do not follow the parse tree into the script around a CREATE PROCEDURE.
+      while (Option(parentCtx).isDefined && !parentCtx.isInstanceOf[CreateProcedureContext]) {
         if (leaveOrIterateContextHasLabel(parentCtx, labelText, isIterate = false)) {
           return LeaveStatement(labelText)
         }
@@ -655,7 +657,9 @@ class AstBuilder extends DataTypeAstBuilder
       val labelText = getIdentifierText(ctx.strictIdentifier()).toLowerCase(Locale.ROOT)
       var parentCtx = ctx.parent
 
-      while (Option(parentCtx).isDefined) {
+      // A label is only visible inside the procedure body that contains the statement:
+      // do not follow the parse tree into the script around a CREATE PROCEDURE.
+      while (Option(parentCtx).isDefined && !parentCtx.isInstanceOf[CreateProcedureContext]) {
         if (leaveOrIterateContextHasLabel(parentCtx, labelText, isIterate = true)) {
           return IterateStatement(labelText)
         }
