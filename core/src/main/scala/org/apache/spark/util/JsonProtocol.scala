@@ -667,6 +667,7 @@ private[spark] object JsonProtocol extends JsonUtils {
     g.writeNumberField("Result Serialization Time", taskMetrics.resultSerializationTime)
     g.writeNumberField("Memory Bytes Spilled", taskMetrics.memoryBytesSpilled)
     g.writeNumberField("Disk Bytes Spilled", taskMetrics.diskBytesSpilled)
+    g.writeNumberField("Disk Spill Write Time", taskMetrics.diskSpillWriteTime)
     g.writeFieldName("Shuffle Read Metrics")
     writeShuffleReadMetrics()
     g.writeFieldName("Shuffle Write Metrics")
@@ -965,7 +966,8 @@ private[spark] object JsonProtocol extends JsonUtils {
       case `blockUpdate` => blockUpdateFromJson(json)
       case `resourceProfileAdded` => resourceProfileAddedFromJson(json)
       case other =>
-        val otherClass = Utils.classForName(other)
+        // `other` comes from event log content so it may ref unsupported types.
+        val otherClass = Utils.classForName(other, initialize = false)
         if (classOf[SparkListenerEvent].isAssignableFrom(otherClass)) {
           mapper.readValue(json.toString, otherClass)
             .asInstanceOf[SparkListenerEvent]
@@ -1333,6 +1335,8 @@ private[spark] object JsonProtocol extends JsonUtils {
     metrics.setResultSerializationTime(json.get("Result Serialization Time").extractLong)
     metrics.incMemoryBytesSpilled(json.get("Memory Bytes Spilled").extractLong)
     metrics.incDiskBytesSpilled(json.get("Disk Bytes Spilled").extractLong)
+    metrics.incDiskSpillWriteTime(
+      jsonOption(json.get("Disk Spill Write Time")).map(_.extractLong).getOrElse(0L))
 
     // Shuffle read metrics
     jsonOption(json.get("Shuffle Read Metrics")).foreach { readJson =>

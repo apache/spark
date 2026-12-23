@@ -106,6 +106,8 @@ class PlanGenerationTestSuite extends ConnectFunSuite with Logging {
 
   private val printer = JsonFormat.printer().usingTypeRegistry(registry)
 
+  private val testUDT = new TestUDT.NewArrayUDT()
+
   private var session: SparkSession = _
 
   override protected def beforeAll(): Unit = {
@@ -608,6 +610,39 @@ class PlanGenerationTestSuite extends ConnectFunSuite with Logging {
     simple.selectExpr("rand(123) BETWEEN 0.1 AND 0.2")
   }
 
+  test("binBy") {
+    val input = session
+      .range(1)
+      .selectExpr(
+        "TIMESTAMP_NTZ '2024-01-01 00:00:00' AS start",
+        "TIMESTAMP_NTZ '2024-01-01 00:10:00' AS end",
+        "100.0D AS value")
+    input.binBy(
+      rangeStart = input("start"),
+      rangeEnd = input("end"),
+      binWidth = fn.expr("INTERVAL 5 MINUTES"),
+      distributeUniform = Array(input("value")))
+  }
+
+  test("binBy all_options") {
+    val input = session
+      .range(1)
+      .selectExpr(
+        "TIMESTAMP_NTZ '2024-01-01 00:00:00' AS start",
+        "TIMESTAMP_NTZ '2024-01-01 00:10:00' AS end",
+        "100.0D AS value",
+        "20.0F AS value2")
+    input.binBy(
+      rangeStart = input("start"),
+      rangeEnd = input("end"),
+      binWidth = fn.expr("INTERVAL 5 MINUTES"),
+      distributeUniform = Array(input("value"), input("value2")),
+      alignTo = fn.expr("TIMESTAMP_NTZ '2024-01-01 00:02:00'"),
+      binStartName = "window_start",
+      binEndName = "window_end",
+      binDistributeRatioName = "ratio")
+  }
+
   test("unpivot values") {
     simple.unpivot(
       ids = Array(fn.col("id"), fn.col("a")),
@@ -664,6 +699,23 @@ class PlanGenerationTestSuite extends ConnectFunSuite with Logging {
 
   test("unionByName allowMissingColumns") {
     simple.unionByName(right, allowMissingColumns = true)
+  }
+
+  test("unionByName nested arrays of structs") {
+    // The fields of the innermost struct are in a different order on the right side, so the
+    // analyzer rewrites `arr` with two nested `transform` calls.
+    createLocalRelation("struct<id:bigint,arr:array<struct<s:array<struct<a:int,b:string>>>>>")
+      .unionByName(
+        createLocalRelation(
+          "struct<arr:array<struct<s:array<struct<b:string,a:int>>>>,id:bigint>"))
+  }
+
+  test("unionByName nested arrays of structs allowMissingColumns") {
+    // Each side misses a struct field of the other, so the analyzer rewrites `arr` on both sides.
+    createLocalRelation("struct<id:bigint,arr:array<struct<a:int,b:string>>>")
+      .unionByName(
+        createLocalRelation("struct<arr:array<struct<c:int,a:int>>,id:bigint>"),
+        allowMissingColumns = true)
   }
 
   test("intersect") {
@@ -1371,6 +1423,10 @@ class PlanGenerationTestSuite extends ConnectFunSuite with Logging {
     fn.sqrt("b")
   }
 
+  functionTest("try_abs") {
+    fn.try_abs(fn.col("a"))
+  }
+
   functionTest("try_add") {
     fn.try_add(fn.col("a"), fn.col("a"))
   }
@@ -1385,6 +1441,10 @@ class PlanGenerationTestSuite extends ConnectFunSuite with Logging {
 
   functionTest("try_multiply") {
     fn.try_multiply(fn.col("a"), fn.col("a"))
+  }
+
+  functionTest("try_negative") {
+    fn.try_negative(fn.col("a"))
   }
 
   functionTest("try_subtract") {
@@ -1543,6 +1603,10 @@ class PlanGenerationTestSuite extends ConnectFunSuite with Logging {
     fn.floor(fn.col("b"), lit(2))
   }
 
+  functionTest("gcd") {
+    fn.gcd(fn.col("a"), lit(12))
+  }
+
   functionTest("greatest") {
     fn.greatest(fn.col("a"), fn.col("d").getItem("a"))
   }
@@ -1557,6 +1621,10 @@ class PlanGenerationTestSuite extends ConnectFunSuite with Logging {
 
   functionTest("hypot") {
     fn.hypot(fn.col("a"), fn.col("b"))
+  }
+
+  functionTest("lcm") {
+    fn.lcm(fn.col("a"), lit(6))
   }
 
   functionTest("least") {
@@ -1721,6 +1789,10 @@ class PlanGenerationTestSuite extends ConnectFunSuite with Logging {
 
   functionTest("xxh3_128") {
     fn.xxh3_128(fn.col("g").cast("binary"))
+  }
+
+  functionTest("farm_fingerprint") {
+    fn.farm_fingerprint(fn.col("g"))
   }
 
   functionTest("hash") {
@@ -2266,6 +2338,26 @@ class PlanGenerationTestSuite extends ConnectFunSuite with Logging {
     binary.select(fn.bitmap_or_agg(fn.col("bytes")))
   }
 
+  test("function bitmap_and") {
+    binary.select(fn.bitmap_and(fn.col("bytes"), fn.col("bytes")))
+  }
+
+  test("function bitmap_or") {
+    binary.select(fn.bitmap_or(fn.col("bytes"), fn.col("bytes")))
+  }
+
+  test("function bitmap_andnot") {
+    binary.select(fn.bitmap_andnot(fn.col("bytes"), fn.col("bytes")))
+  }
+
+  test("function bitmap_xor") {
+    binary.select(fn.bitmap_xor(fn.col("bytes"), fn.col("bytes")))
+  }
+
+  test("function bitmap_xor_agg") {
+    binary.select(fn.bitmap_xor_agg(fn.col("bytes")))
+  }
+
   private def temporalFunctionTest(name: String)(f: => Column): Unit = {
     test("function " + name) {
       temporals.select(f)
@@ -2589,6 +2681,10 @@ class PlanGenerationTestSuite extends ConnectFunSuite with Logging {
     fn.slice(fn.col("e"), 0, 5)
   }
 
+  functionTest("trim_array") {
+    fn.trim_array(fn.col("e"), 2)
+  }
+
   functionTest("array_join") {
     fn.array_join(fn.col("e"), ";")
   }
@@ -2817,6 +2913,10 @@ class PlanGenerationTestSuite extends ConnectFunSuite with Logging {
 
   functionTest("variant_strip_nulls") {
     fn.variant_strip_nulls(fn.parse_json(fn.col("g")), false)
+  }
+
+  functionTest("variant_pick") {
+    fn.variant_pick(fn.parse_json(fn.col("g")), "$.a", "$.b")
   }
 
   functionTest("variant_get") {
@@ -3274,6 +3374,14 @@ class PlanGenerationTestSuite extends ConnectFunSuite with Logging {
 
   functionTest("typeof") {
     fn.typeof(fn.col("g"))
+  }
+
+  functionTest("wrap_udt") {
+    fn.wrap_udt(fn.array(fn.col("b")), testUDT)
+  }
+
+  functionTest("unwrap_udt") {
+    fn.unwrap_udt(fn.wrap_udt(fn.array(fn.col("b")), testUDT))
   }
 
   functionTest("stack") {

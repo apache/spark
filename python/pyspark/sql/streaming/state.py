@@ -16,10 +16,10 @@
 #
 import datetime
 import json
-from typing import Tuple, Optional
+from typing import Optional, Tuple
 
+from pyspark.errors import PySparkRuntimeError, PySparkTypeError, PySparkValueError
 from pyspark.sql.types import Row, StructType, TimestampType
-from pyspark.errors import PySparkTypeError, PySparkValueError, PySparkRuntimeError
 
 __all__ = ["GroupState", "GroupStateTimeout"]
 
@@ -216,8 +216,8 @@ class GroupState:
             raise PySparkRuntimeError(
                 errorClass="CANNOT_WITHOUT",
                 messageParameters={
-                    "condition1": "set timeout duration",
-                    "condition2": "enabling processing time timeout in applyInPandasWithState",
+                    "condition1": "set timeout timestamp",
+                    "condition2": "enabling event time timeout in applyInPandasWithState",
                 },
             )
 

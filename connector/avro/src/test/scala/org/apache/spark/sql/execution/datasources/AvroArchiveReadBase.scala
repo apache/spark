@@ -22,9 +22,11 @@ import java.io.{ByteArrayInputStream, IOException}
 import org.apache.avro.file.{DataFileConstants, DataFileStream}
 import org.apache.avro.generic.{GenericDatumReader, GenericRecord}
 
+import org.apache.spark.sql.Row
+
 /**
- * Binds [[ArchiveReadSuiteBase]]'s hooks to Avro, adding the streaming-reader regression tests
- * that have no format-agnostic analogue.
+ * Binds [[ArchiveReadSuiteBase]]'s hooks to Avro, adding the Avro-only tests that have no
+ * format-agnostic analogue.
  */
 trait AvroArchiveReadBase extends ArchiveReadSuiteBase {
 
@@ -46,6 +48,22 @@ trait AvroArchiveReadBase extends ArchiveReadSuiteBase {
     "archive inference widens a column's type across entries like a directory")
 
   // ----- Avro-specific tests -------------------------------------------------
+
+  test("Avro: positionalFieldMatching resolves a pruned read against the full schema") {
+    // This is a second deserializer construction site, and it is handed a pruned required schema
+    // like the per-file reader is (SPARK-59108). The two columns have different types, so a wrong
+    // pairing fails the read.
+    withArchiveFile() { archive =>
+      writeArchive(archive, Seq(entryName(0) -> encodeFile(sampleDf((1, "Alice"), (2, "Bob")))))
+      val df = read(
+        archive.getCanonicalPath,
+        extraOptions = Map("positionalFieldMatching" -> "true"),
+        schema = "num INT, label STRING")
+      checkAnswer(df.select("label"), Seq(Row("Alice"), Row("Bob")))
+      checkAnswer(df.select("num"), Seq(Row(1), Row(2)))
+      checkAnswer(df, Seq(Row(1, "Alice"), Row(2, "Bob")))
+    }
+  }
 
   test("Avro: a truncated entry fails fast instead of spinning") {
     // A DataFileStream must throw on a truncated entry rather than loop forever. Cut at the header
@@ -76,6 +94,17 @@ trait AvroArchiveReadBase extends ArchiveReadSuiteBase {
       while (stream.hasNext) { stream.next(); count += 1 }
       assert(count == 3, s"expected all 3 records read through 1-byte reads, got $count")
     } finally stream.close()
+  }
+
+  test("SPARK-62907: the DSv2 Avro source rejects an archive read with the avroSchema option") {
+    // Like a given schema, the `avroSchema` option makes the schema without reading any file.
+    withArchiveFile() { archive =>
+      writeArchive(archive, Seq(entryName(0) -> encodeFile(sampleDf((1, "Alice"), (2, "Bob")))))
+      val avroSchema = """{"type": "record", "name": "r", "fields": [""" +
+        """{"name": "id", "type": "int"}, {"name": "name", "type": "string"}]}"""
+      checkArchiveRejectedByDataSourceV2(
+        spark.read.options(readOptions).option("avroSchema", avroSchema), archive, archive)
+    }
   }
 }
 

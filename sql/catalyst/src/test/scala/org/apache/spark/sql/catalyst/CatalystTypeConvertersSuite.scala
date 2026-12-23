@@ -22,7 +22,13 @@ import java.time.{Duration, Instant, LocalDate, LocalDateTime, LocalTime, Period
 
 import org.apache.spark.{SparkFunSuite, SparkIllegalArgumentException}
 import org.apache.spark.sql.Row
-import org.apache.spark.sql.catalyst.expressions.UnsafeArrayData
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{
+  BoundReference,
+  GenericInternalRow,
+  InterpretedSafeProjection,
+  UnsafeArrayData}
+import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjection
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeConstants, DateTimeUtils, GenericArrayData, IntervalUtils, STUtils}
 import org.apache.spark.sql.internal.SQLConf
@@ -58,6 +64,54 @@ class CatalystTypeConvertersSuite extends SparkFunSuite with SQLHelper {
   test("null handling for individual values") {
     for (dataType <- simpleTypes) {
       assert(CatalystTypeConverters.createToScalaConverter(dataType)(null) === null)
+    }
+  }
+
+  test("STRUCT and OBJECT use Row converters") {
+    val fields = Array(StructField("i", IntegerType), StructField("s", StringType))
+    val input = Row(1, "a")
+
+    Seq(StructType(fields), SqlObjectType(fields)).foreach { dataType =>
+      val toCatalyst = CatalystTypeConverters.createToCatalystConverter(dataType)
+      val toScala = CatalystTypeConverters.createToScalaConverter(dataType)
+      val catalyst = toCatalyst(input).asInstanceOf[InternalRow]
+
+      assert(catalyst.getInt(0) === 1)
+      assert(catalyst.getUTF8String(1).toString === "a")
+      val result = toScala(catalyst).asInstanceOf[Row]
+      assert(result.toSeq === input.toSeq)
+      assert(result.schema === StructType(fields))
+    }
+  }
+
+  test("interpreted safe projection converts unsafe STRUCT and OBJECT layouts to safe rows") {
+    val fields = Array(StructField("i", IntegerType))
+
+    Seq[DataType](StructType(fields), SqlObjectType(fields)).foreach { dataType =>
+      val unsafeProj = GenerateUnsafeProjection.generate(
+        Seq(BoundReference(0, dataType, nullable = false)))
+      val safeProj = InterpretedSafeProjection.createProjection(
+        Seq(BoundReference(0, dataType, nullable = false)))
+
+      val unsafeInput = unsafeProj(InternalRow(InternalRow(1)))
+      val result = safeProj(unsafeInput).getStruct(0, fields.length)
+      unsafeProj(InternalRow(InternalRow(2)))
+
+      assert(result.isInstanceOf[GenericInternalRow])
+      assert(result.getInt(0) === 1)
+    }
+  }
+
+  test("InternalRow writer copies STRUCT and OBJECT layouts") {
+    val fields = Array(StructField("i", IntegerType))
+
+    Seq(StructType(fields), SqlObjectType(fields)).foreach { dataType =>
+      val nested = new GenericInternalRow(Array[Any](1))
+      val output = new GenericInternalRow(1)
+
+      InternalRow.getWriter(0, dataType)(output, nested)
+      nested.setInt(0, 2)
+      assert(output.getStruct(0, fields.length).getInt(0) === 1)
     }
   }
 
@@ -738,6 +792,27 @@ class CatalystTypeConvertersSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("converting FileRef to FILE via convertToCatalyst") {
+    val ref = new FileRef("s3://bucket/a.pdf", 1L, 10L, "text/plain", "MD5:x")
+    def checkFileRow(value: Any): Unit = {
+      assert(value.isInstanceOf[InternalRow])
+      val row = value.asInstanceOf[InternalRow]
+      assert(row.numFields === FileType.FIELDS.length)
+      assert(row.getUTF8String(FileType.URI_INDEX).toString === "s3://bucket/a.pdf")
+      assert(row.getLong(FileType.OFFSET_INDEX) === 1L)
+      assert(row.getLong(FileType.SIZE_INDEX) === 10L)
+      assert(row.getUTF8String(FileType.CONTENT_TYPE_INDEX).toString === "text/plain")
+      assert(row.getUTF8String(FileType.CHECKSUM_INDEX).toString === "MD5:x")
+      assert(row.isNullAt(FileType.INLINE_INDEX))
+    }
+    checkFileRow(CatalystTypeConverters.convertToCatalyst(ref))
+    // A FileRef nested in a Row, as in a state value that a Row encoder reads.
+    val nested = CatalystTypeConverters.convertToCatalyst(Row(1, ref, Seq(ref)))
+      .asInstanceOf[InternalRow]
+    checkFileRow(nested.get(1, FileType()))
+    checkFileRow(nested.getArray(2).get(0, FileType()))
+  }
+
   test("convertToCatalyst null handling for geospatial types") {
     assert(CatalystTypeConverters.convertToCatalyst(null: Geometry) === null)
     assert(CatalystTypeConverters.convertToCatalyst(null: Geography) === null)
@@ -804,6 +879,23 @@ class CatalystTypeConvertersSuite extends SparkFunSuite with SQLHelper {
     val result = CatalystTypeConverters.createToScalaConverter(gt)(catalystVal)
     assert(result.isInstanceOf[Geography])
     assert(result === geog)
+  }
+
+  test("SPARK-60470: createToScalaConverter for geospatial fields at non-zero ordinals") {
+    // WKB bytes for POINT (3 4), distinct from `pointWkb`.
+    val otherPointWkb: Array[Byte] = "010100000000000000000008400000000000001040"
+      .grouped(2).map(Integer.parseInt(_, 16).toByte).toArray
+    Seq(
+      (GeometryType(0), Geometry.fromWKB(pointWkb, 0), Geometry.fromWKB(otherPointWkb, 0)),
+      (GeographyType(4326), Geography.fromWKB(pointWkb, 4326),
+        Geography.fromWKB(otherPointWkb, 4326))
+    ).foreach { case (dt, first, second) =>
+      val schema = new StructType().add("first", dt).add("second", dt)
+      val toCatalyst = CatalystTypeConverters.createToCatalystConverter(schema)
+      val toScala = CatalystTypeConverters.createToScalaConverter(schema)
+      val row = Row(first, second)
+      assert(toScala(toCatalyst(row)) === row)
+    }
   }
 
   test("null handling for geospatial individual values") {

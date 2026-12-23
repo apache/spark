@@ -23,10 +23,11 @@ import java.time.{Instant, LocalDateTime, ZoneId}
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters.MapHasAsScala
 
+import org.apache.spark.sql.catalyst.analysis.TestRelation
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Cast, CurrentDate, CurrentTime, CurrentTimestamp, CurrentTimestampNanos, CurrentTimeZone, Expression, InSubquery, ListQuery, Literal, LocalTimestamp, LocalTimestampNanos, Now}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Attribute, AttributeReference, Cast, CurrentDate, CurrentTime, CurrentTimestamp, CurrentTimestampNanos, CurrentTimeZone, EqualTo, Expression, InSubquery, ListQuery, Literal, LocalTimestamp, LocalTimestampNanos, Now, ScalarSubquery}
 import org.apache.spark.sql.catalyst.plans.PlanTest
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{AppendData, Filter, InsertOnlyMerge, LocalRelation, LogicalPlan, OverwriteByExpression, Project, V2WriteCommand}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.catalyst.trees.TreePattern
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -275,6 +276,141 @@ class ComputeCurrentTimeSuite extends PlanTest {
     assert(lits.toSet.size == 1)
   }
 
+  private val writeTable = TestRelation(Seq(AttributeReference("ts", TimestampType)()))
+
+  /** Returns an overwrite of `writeTable` by `condition` that stores the analyzed `query`. */
+  private def overwrite(
+      query: LogicalPlan,
+      condition: Expression = EqualTo(writeTable.output.head, CurrentTimestamp()))
+    : OverwriteByExpression = {
+    query.setAnalyzed()
+    OverwriteByExpression.byName(writeTable, query, condition).storeAnalyzedQuery()
+      .asInstanceOf[OverwriteByExpression]
+  }
+
+  /** Returns an analyzed query that reads the current time, also in a subquery. */
+  private def queryWithCurrentTime(): LogicalPlan = {
+    val subquery = ScalarSubquery(Project(Seq(Alias(Now(), "now")()), LocalRelation()))
+    val query = Project(
+      Seq(Alias(CurrentTimestamp(), "ts")(), Alias(subquery, "s")()), LocalRelation())
+    query.setAnalyzed()
+    query
+  }
+
+  test("the stored analyzed query of an overwrite reads the same current time as its condition") {
+    val plan = Optimize.execute(overwrite(queryWithCurrentTime()))
+      .asInstanceOf[OverwriteByExpression]
+    val stored = plan.analyzedQuery.get
+    assert(stored.analyzed)
+    assert(!stored.containsPattern(TreePattern.CURRENT_LIKE))
+    assert(!stored.subqueries.exists(_.containsPattern(TreePattern.CURRENT_LIKE)))
+    // The condition, the query child and the stored query, with its subquery, read one time.
+    val lits = literals[Long](plan) ++ literals[Long](stored)
+    assert(lits.nonEmpty && lits.toSet.size == 1)
+  }
+
+  test("the stored analyzed query of an overwrite reads the same current time as a condition " +
+      "with a subquery") {
+    val conditionSubquery =
+      ScalarSubquery(Project(Seq(Alias(CurrentTimestamp(), "now")()), LocalRelation()))
+    val condition = EqualTo(writeTable.output.head, conditionSubquery)
+    val plan = Optimize.execute(overwrite(queryWithCurrentTime(), condition))
+      .asInstanceOf[OverwriteByExpression]
+    val stored = plan.analyzedQuery.get
+    assert(stored.analyzed)
+    assert(!stored.containsPattern(TreePattern.CURRENT_LIKE))
+    val lits = literals[Long](plan) ++ literals[Long](stored)
+    assert(lits.nonEmpty && lits.toSet.size == 1)
+  }
+
+  test("the stored analyzed query of an overwrite reads the same current date as a condition " +
+      "with a TIME to TIMESTAMP cast") {
+    val castCondition = EqualTo(
+      writeTable.output.head, Cast(Literal(0L, TimeType(6)), TimestampType, Some("UTC")))
+    assert(!castCondition.containsPattern(TreePattern.CURRENT_LIKE))
+    val plan = Optimize.execute(overwrite(queryWithCurrentTime(), castCondition))
+      .asInstanceOf[OverwriteByExpression]
+    val stored = plan.analyzedQuery.get
+    assert(stored.analyzed)
+    assert(!stored.containsPattern(TreePattern.CURRENT_LIKE))
+    assert(!stored.subqueries.exists(_.containsPattern(TreePattern.CURRENT_LIKE)))
+    // The rewritten condition holds the command's only date literal, the current date in UTC,
+    // and the current timestamp of the stored query, with its subquery, falls on that date.
+    val dates = dateLiterals(plan)
+    assert(dates.size == 1, plan)
+    val timestamps = literalsWithType(stored, TimestampType)
+    assert(timestamps.size == 2 && timestamps.toSet.size == 1, stored)
+    val timestampDate =
+      DateTimeUtils.microsToDays(timestamps.head.asInstanceOf[Long], ZoneId.of("UTC"))
+    assert(timestampDate == dates.head)
+  }
+
+  test("a stored query without the current time is kept as it is") {
+    val noTime = LocalRelation(AttributeReference("ts", TimestampType)())
+    val plan = Optimize.execute(overwrite(noTime)).asInstanceOf[OverwriteByExpression]
+    assert(plan.analyzedQuery.get eq noTime)
+  }
+
+  test("the stored analyzed query of a command whose own expressions read no current time " +
+      "is kept as analyzed") {
+    def checkKept(command: LogicalPlan, stored: LogicalPlan): Unit = {
+      val plan = Optimize.execute(command).asInstanceOf[V2WriteCommand]
+      // The rule computed the current time in the query child.
+      assert(!plan.query.containsPattern(TreePattern.CURRENT_LIKE), plan)
+      val kept = plan match {
+        case a: AppendData => a.analyzedQuery
+        case m: InsertOnlyMerge => m.analyzedQuery
+        case o: OverwriteByExpression => o.analyzedQuery
+        case other => fail(s"Unexpected command: $other")
+      }
+      assert(kept.exists(_ eq stored), plan)
+    }
+
+    val appendQuery = queryWithCurrentTime()
+    checkKept(AppendData.byName(writeTable, appendQuery).storeAnalyzedQuery(), appendQuery)
+    val mergeQuery = queryWithCurrentTime()
+    checkKept(InsertOnlyMerge(writeTable, mergeQuery, Nil).storeAnalyzedQuery(), mergeQuery)
+    // A condition without the current time, and one that casts a string, not a TIME value, to
+    // a timestamp, which the rule does not rewrite.
+    val ts = writeTable.output.head
+    Seq(
+      EqualTo(ts, Literal(0L, TimestampType)),
+      EqualTo(ts, Cast(Literal("2020-01-01"), TimestampType, Some("UTC")))).foreach { condition =>
+      val query = queryWithCurrentTime()
+      checkKept(overwrite(query, condition), query)
+    }
+  }
+
+  test("the rewritten stored query updates the nullability of TIME to TIMESTAMP casts") {
+    // A projection of a TIME to TIMESTAMP cast of a non-null value, and a parent projection that
+    // refers to it.
+    def castQuery(): LogicalPlan = {
+      val cast = Alias(Cast(Literal(0L, TimeType(6)), TimestampNTZType, Some("UTC")), "ts")()
+      assert(!cast.nullable)
+      Project(Seq(cast.toAttribute), Project(Seq(cast), LocalRelation()))
+    }
+    def checkNullability(query: LogicalPlan): Unit = query match {
+      case Project(Seq(ref: Attribute), child @ Project(Seq(alias: Alias), _)) =>
+        // The rule replaced the cast with a date and time builder call, which is nullable.
+        assert(ComputeCurrentTime.isMakeTimestampBuilder(alias.child), alias)
+        assert(alias.nullable, alias)
+        assert(ref.nullable == child.output.head.nullable, query)
+      case other => fail(s"Unexpected query: $other")
+    }
+
+    val plan = Optimize.execute(overwrite(castQuery())).asInstanceOf[OverwriteByExpression]
+    val stored = plan.analyzedQuery.get
+    assert(stored.analyzed)
+    checkNullability(stored)
+
+    val inSubquery = Project(Seq(Alias(ScalarSubquery(castQuery()), "s")()), LocalRelation())
+    val plan2 = Optimize.execute(overwrite(inSubquery)).asInstanceOf[OverwriteByExpression]
+    val stored2 = plan2.analyzedQuery.get
+    assert(stored2.analyzed)
+    assert(stored2.subqueries.length == 1, stored2)
+    checkNullability(stored2.subqueries.head)
+  }
+
   test("analyzer should use consistent timestamps for different timezones") {
     val localTimestamps = ZoneId.SHORT_IDS.asScala
       .map { case (zoneId, _) => Alias(LocalTimestamp(Some(zoneId)), zoneId)() }.toSeq
@@ -336,6 +472,32 @@ class ComputeCurrentTimeSuite extends PlanTest {
     checkLiterals({ zoneId: String => LocalTimestamp(Some(zoneId)) }, numUniqueZoneIds)
     checkLiterals({ _: String => Now() }, 1)
     checkLiterals({ zoneId: String => CurrentDate(Some(zoneId)) }, numUniqueZoneIds)
+  }
+
+  test("applyForExpression rewrites current date/time leaves to literals") {
+    val date = ComputeCurrentTime.applyForExpression(CurrentDate(Some("UTC")))
+    assert(date.isInstanceOf[Literal] && date.dataType == DateType)
+    val timestamp = ComputeCurrentTime.applyForExpression(CurrentTimestamp())
+    assert(timestamp.isInstanceOf[Literal] && timestamp.dataType == TimestampType)
+  }
+
+  test("applyForExpression shares the provided instant across expressions") {
+    val instant = Instant.now()
+    val timestamp = ComputeCurrentTime.applyForExpression(CurrentTimestamp(), instant)
+    val now = ComputeCurrentTime.applyForExpression(Now(), instant)
+    assert(timestamp.isInstanceOf[Literal] && now.isInstanceOf[Literal])
+    val micros = DateTimeUtils.instantToMicros(instant)
+    assert(timestamp.asInstanceOf[Literal].value == micros)
+    assert(now.asInstanceOf[Literal].value == micros)
+  }
+
+  test("applyForExpression does not descend into subquery plans") {
+    // current_timestamp() inside the subquery plan is left for a separate pass.
+    val subquery = ScalarSubquery(
+      Project(Seq(Alias(CurrentTimestamp(), "ts")()), LocalRelation()))
+    val rewritten = ComputeCurrentTime.applyForExpression(subquery)
+    val innerPlan = rewritten.asInstanceOf[ScalarSubquery].plan
+    assert(innerPlan.expressions.exists(_.exists(_.isInstanceOf[CurrentTimestamp])))
   }
 
   test("CAST(time AS TIMESTAMP_NTZ) is stabilized with the query current date") {

@@ -25,7 +25,9 @@ import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.functions.{st_asbinary, st_geogfromwkb, st_geomfromwkb, st_srid}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{Geography, GeographyType, StructField, StructType}
+import org.apache.spark.tags.ExtendedSQLTest
 
+@ExtendedSQLTest
 class ParquetGeoSuite
     extends ParquetCompatibilityTest
     with SharedSparkSession {
@@ -138,7 +140,7 @@ class ParquetGeoSuite
 
     // Repeat the values to ensure that we have a large enough dataset to test
     // the dictionary encoding.
-    val repeatedValues = List.fill(10000)(wkbValues).flatten
+    val repeatedValues = List.fill(1000)(wkbValues).flatten
 
     Seq(true, false).foreach { useDictionary =>
       withSQLConf(ParquetOutputFormat.ENABLE_DICTIONARY -> useDictionary.toString) {

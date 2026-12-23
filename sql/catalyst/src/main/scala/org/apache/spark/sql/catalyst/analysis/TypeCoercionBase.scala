@@ -49,55 +49,10 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.MultipartIdentifierHelper
-import org.apache.spark.sql.connector.catalog.procedures.BoundProcedure
 import org.apache.spark.sql.errors.DataTypeErrors.cannotMergeIncompatibleDataTypesError
-import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.internal.types.AbstractStringType
-import org.apache.spark.sql.types.{
-  AbstractDataType,
-  DataType,
-  StringHelper,
-  StringType,
-  TypeCollection
-}
+import org.apache.spark.sql.types.DataType
 
 abstract class TypeCoercionBase extends TypeCoercionHelper {
-
-  /**
-   * R1 promotion for CHAR(n)/VARCHAR(n): where a plain string is expected, promote to STRING the
-   * same way SHORT promotes to INT, and return the promoted type.
-   *
-   * CharType and VarcharType extend StringType, so an expectation such as
-   * `StringTypeWithCollation` accepts them as-is and the implicit cast rules leave the length
-   * constraint in place. Expressions that then require all their string inputs to share a single
-   * type (`overlay`, `string_agg`, ...) cannot unify CHAR(n) with STRING, and RuntimeReplaceable
-   * ones (`right`) build literals from the constrained type that no longer match their other
-   * branches.
-   *
-   * The expectation must actually mention a string type. Promoting at an `AnyDataType` site would
-   * strip the length from pass-through expressions such as `max`, `lag`, and `element_at`, which
-   * are required to preserve CHAR/VARCHAR (R2/R3).
-   */
-  protected def charVarcharToPlainString(
-      inType: DataType,
-      expectedType: AbstractDataType): Option[DataType] = inType match {
-    case st: StringType
-        if SQLConf.get.charVarcharStandardSemantics && !StringHelper.isPlainString(st) =>
-      val plain = StringHelper.plainStringType(st)
-      if (expectsStringType(expectedType) && expectedType.acceptsType(plain)) {
-        Some(plain)
-      } else {
-        None
-      }
-    case _ => None
-  }
-
-  private def expectsStringType(expectedType: AbstractDataType): Boolean = expectedType match {
-    case _: StringType => true
-    case _: AbstractStringType => true
-    case TypeCollection(types) => types.exists(expectsStringType)
-    case _ => false
-  }
 
   /**
    * Type coercion rule that combines multiple type coercion rules and applies them in a single tree
@@ -124,7 +79,7 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
    */
   object ProcedureArgumentCoercion extends Rule[LogicalPlan] {
     override def apply(plan: LogicalPlan): LogicalPlan = plan resolveOperators {
-      case c @ Call(ResolvedProcedure(_, _, procedure: BoundProcedure), args, _) if c.resolved =>
+      case c @ Call(ResolvedBoundProcedure(_, _, procedure), args, _) if c.resolved =>
         val expectedDataTypes = procedure.parameters.map(_.dataType)
         val coercedArgs = args.zip(expectedDataTypes).map {
           case (arg, expectedType) => implicitCast(arg, expectedType).getOrElse(arg)
@@ -139,7 +94,7 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
    */
   object DefaultValueExpressionCoercion extends Rule[LogicalPlan] {
     override def apply(plan: LogicalPlan): LogicalPlan = plan resolveOperators {
-      case createTable @ CreateTable(_, cols, _, _, _) if createTable.resolved &&
+      case createTable @ CreateTable(_, cols, _, _, _, _, _) if createTable.resolved &&
         cols.exists(_.defaultValue.isDefined) =>
         val newCols = cols.map { c =>
           c.copy(defaultValue = c.defaultValue.map(d =>
@@ -152,7 +107,7 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
         }
         createTable.copy(columns = newCols)
 
-      case replaceTable @ ReplaceTable(_, cols, _, _, _) if replaceTable.resolved &&
+      case replaceTable @ ReplaceTable(_, cols, _, _, _, _, _) if replaceTable.resolved &&
         cols.exists(_.defaultValue.isDefined) =>
         val newCols = cols.map { c =>
           c.copy(defaultValue = c.defaultValue.map(d =>
@@ -267,7 +222,7 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
             if s.childrenResolved && !s.byName &&
             s.children.forall(_.output.length == s.children.head.output.length) && !s.resolved =>
           val newChildren: Seq[LogicalPlan] = withOrigin(s.origin) {
-            buildNewChildrenWithWiderTypes(s.children)
+            buildNewChildrenWithWiderTypes(s.children, isUnion = true)
           }
           if (newChildren.isEmpty) {
             s -> Nil
@@ -289,7 +244,8 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
               val widerType = findWiderTypeForTwo(attr.dataType, dt)
               if (widerType.isDefined && widerType.get == dt) {
                 if (attr.dataType != dt) {
-                  Alias(Cast(attr, dt), attr.name)()
+                  Alias(Cast(attr, dt), attr.name)(
+                    explicitMetadata = Union.coercionCastMetadata(attr, dt))
                 } else {
                   attr
                 }
@@ -302,7 +258,9 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
     }
 
     /** Build new children with the widest types for each attribute among all the children */
-    private def buildNewChildrenWithWiderTypes(children: Seq[LogicalPlan]): Seq[LogicalPlan] = {
+    private def buildNewChildrenWithWiderTypes(
+        children: Seq[LogicalPlan],
+        isUnion: Boolean = false): Seq[LogicalPlan] = {
       require(children.forall(_.output.length == children.head.output.length))
 
       // Get a sequence of data types, each of which is the widest type of this specific attribute
@@ -312,7 +270,7 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
 
       if (targetTypes.exists(_.isDefined)) {
         // Add an extra Project if the targetTypes are different from the original types.
-        children.map(widenTypes(_, targetTypes))
+        children.map(widenTypes(_, targetTypes, isUnion))
       } else {
         Nil
       }
@@ -332,13 +290,22 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
       getWidestTypes(children, attrIndex + 1, castedTypes)
     }
 
-    /** Given a plan, add an extra project on top to widen some columns' data types. */
-    private def widenTypes(plan: LogicalPlan, targetTypes: Seq[Option[DataType]]): LogicalPlan = {
+    /**
+     * Given a plan, add an extra project on top to widen some columns' data types. For a union,
+     * a cast that changes only nullability keeps the column's declared CHAR/VARCHAR type, see
+     * Union.coercionCastMetadata. INTERSECT and EXCEPT take their output from the first child
+     * only, so their casts keep no metadata.
+     */
+    private def widenTypes(
+        plan: LogicalPlan,
+        targetTypes: Seq[Option[DataType]],
+        isUnion: Boolean): LogicalPlan = {
       var changed = false
       val casted = plan.output.zip(targetTypes).map {
         case (e, Some(dt)) if e.dataType != dt =>
           changed = true
-          Alias(Cast(e, dt, Some(conf.sessionLocalTimeZone)), e.name)()
+          val metadata = if (isUnion) Union.coercionCastMetadata(e, dt) else None
+          Alias(Cast(e, dt, Some(conf.sessionLocalTimeZone)), e.name)(explicitMetadata = metadata)
         case (e, _) => e
       }
       if (changed) {

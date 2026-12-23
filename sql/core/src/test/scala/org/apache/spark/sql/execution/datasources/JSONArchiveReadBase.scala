@@ -21,16 +21,18 @@ import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 
-import org.apache.spark.sql.AnalysisException
+import org.apache.spark.SparkException
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{NullType, StringType}
 
 /**
  * Binds [[ArchiveReadSuiteBase]]'s file-format hooks to JSON. JSON opts into the shared
  * schema-inference and complex-type tests (see `supportsSchemaInference`/`supportsComplexTypes`),
- * and adds the JSON-specific tests with no format-agnostic analogue: NullType canonicalization,
- * field-union/null-in-loose merging, and multi-line documents. Reusable across archive formats: a
- * `JSON<Container>ArchiveReadSuite` mixes this in alongside the archive-format trait.
+ * and adds JSON-specific tests with no format-agnostic analogue, such as NullType
+ * canonicalization, field-union/null-in-loose merging, and multi-line documents. Reusable across
+ * archive formats: a `JSON<Container>ArchiveReadSuite` mixes this in alongside the archive-format
+ * trait.
  */
 trait JSONArchiveReadBase extends ArchiveReadSuiteBase {
 
@@ -42,6 +44,10 @@ trait JSONArchiveReadBase extends ArchiveReadSuiteBase {
   override protected def readOptions: Map[String, String] = Map.empty
 
   override protected def readSchema: String = "id INT, name STRING"
+
+  override protected def supportsDecompressionCodec: Boolean = true
+  override protected def multiLineInferenceOptions: Option[Map[String, String]] =
+    Some(Map("multiLine" -> "true"))
 
   /** Raw JSON bytes, for tests that need precise control over the record layout. */
   protected def jsonBytes(s: String): Array[Byte] = s.getBytes(StandardCharsets.UTF_8)
@@ -71,8 +77,6 @@ trait JSONArchiveReadBase extends ArchiveReadSuiteBase {
   }
 
   test("JSON: multiline inference merges archive entries with loose files") {
-    // multiLine + mixed inputs: inference reads every archive entry and loose file as one whole
-    // document and infers a single schema, matching a directory read of the same files.
     val opts = Map("multiLine" -> "true")
     withTempDir { dir =>
       writeArchive(new File(dir, s"data.${archiveExtensions.head}"),
@@ -95,8 +99,7 @@ trait JSONArchiveReadBase extends ArchiveReadSuiteBase {
   test("JSON: a field typed in the archive but null in a loose file is not collapsed to string") {
     // One inference pass over all inputs keeps the loose file's null `v` as NullType until the end,
     // so it widens with the archive's int. Inferring the loose file alone and merging two finished
-    // schemas would have canonicalized `v` to string first and yielded string here -- diverging
-    // from a directory read of the same files.
+    // schemas would have canonicalized `v` to string first and yielded string here.
     val archived = jsonBytes("{\"k\":1,\"v\":10}\n{\"k\":2,\"v\":20}\n")
     val loose = jsonBytes("{\"k\":3,\"v\":null}\n")
     withTempDir { dir =>
@@ -115,10 +118,8 @@ trait JSONArchiveReadBase extends ArchiveReadSuiteBase {
   }
 
   test("JSON: archive inference honors the encoding option like a directory") {
-    // A non-UTF-8 (UTF-16) archive: inference must decode each entry with `encoding`, exactly as
-    // the scan and a directory read do. Reading the bytes as UTF-8 would mis-parse them, diverging
-    // from a directory read of the same files. multiLine makes the whole document one record, so
-    // line-separator handling does not enter the test.
+    // multiLine makes the whole document one record, so line-separator handling does not enter the
+    // test.
     val opts = Map("encoding" -> "UTF-16", "multiLine" -> "true")
     val bytes = "{\n  \"id\": 1,\n  \"name\": \"Alice\"\n}".getBytes(StandardCharsets.UTF_16)
     withTempDir { dir =>
@@ -136,10 +137,8 @@ trait JSONArchiveReadBase extends ArchiveReadSuiteBase {
   }
 
   test("JSON: archive inference auto-detects a non-UTF-8 charset with no encoding option") {
-    // With no `encoding` set, inference parses each record from its raw bytes, so Jackson
-    // auto-detects the charset (here UTF-16, carrying a BOM) exactly as the scan and a directory
-    // read do. Forcing the bytes through UTF-8 would mis-parse them into a corrupt-record-only
-    // schema, diverging from a directory read of the same files.
+    // With no `encoding` set, Jackson auto-detects the charset (here UTF-16, carrying a BOM) from
+    // the raw bytes; forcing them through UTF-8 would infer a corrupt-record-only schema.
     val opts = Map("multiLine" -> "true")
     val bytes = "{\n  \"id\": 1,\n  \"name\": \"Alice\"\n}".getBytes(StandardCharsets.UTF_16)
     withTempDir { dir =>
@@ -166,12 +165,77 @@ trait JSONArchiveReadBase extends ArchiveReadSuiteBase {
       extraOptions = Map("multiLine" -> "true"))
   }
 
+  test("JSON: streaming multi-line top-level arrays match a directory read") {
+    withSQLConf(SQLConf.JSON_STREAM_MULTILINE_TOP_LEVEL_ARRAY.key -> "true") {
+      assertArchiveMatchesDir(
+        Seq(
+          "a.json" -> jsonBytes("""[{"id":1,"name":"Alice"},{"id":2,"name":"Bob"}]"""),
+          "b.json" -> jsonBytes("""[{"id":3,"name":"Carol"}]""")),
+        extraOptions = Map("multiLine" -> "true"))
+      // Jackson auto-detects UTF-16/32, so only a non-UTF charset shows `encoding` is applied.
+      // scalastyle:off nonascii
+      assertArchiveMatchesDir(
+        Seq("a.json" -> "[{\"id\":1,\"name\":\"Jos\u00e9\"},{\"id\":2,\"name\":\"Bob\"}]"
+          .getBytes(StandardCharsets.ISO_8859_1)),
+        extraOptions = Map("multiLine" -> "true", "encoding" -> "ISO-8859-1"))
+      // scalastyle:on nonascii
+    }
+  }
+
+  gridTest("JSON: streaming archive arrays resume after a partial element")(
+      Seq("PERMISSIVE", "DROPMALFORMED", "FAILFAST")) { mode =>
+    withSQLConf(SQLConf.JSON_STREAM_MULTILINE_TOP_LEVEL_ARRAY.key -> "true") {
+      val document = """[{"id":"bad","name":"Alice"},{"id":2,"name":"Bob"}]"""
+      withArchiveFile() { archive =>
+        writeArchive(archive, Seq(entryName(0) -> jsonBytes(document)))
+        val df = read(
+          archive.getCanonicalPath,
+          Map("multiLine" -> "true", "mode" -> mode),
+          s"$readSchema, _corrupt_record STRING")
+
+        mode match {
+          case "PERMISSIVE" =>
+            checkAnswer(df, Seq(Row(null, "Alice", document), Row(2, "Bob", null)))
+          case "DROPMALFORMED" =>
+            checkAnswer(df, Row(2, "Bob", null))
+          case "FAILFAST" =>
+            val error = intercept[SparkException](df.collect())
+            assert(error.getCause.asInstanceOf[SparkException].getCondition ===
+              "MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION")
+        }
+      }
+    }
+  }
+
+  gridTest("JSON: streaming archive arrays handle terminal malformed input")(
+      Seq("PERMISSIVE", "DROPMALFORMED", "FAILFAST")) { mode =>
+    withSQLConf(SQLConf.JSON_STREAM_MULTILINE_TOP_LEVEL_ARRAY.key -> "true") {
+      val document = """[{"id":1,"name":"Alice"} {"id":2,"name":"Bob"}]"""
+      withArchiveFile() { archive =>
+        writeArchive(archive, Seq(entryName(0) -> jsonBytes(document)))
+        val df = read(
+          archive.getCanonicalPath,
+          Map("multiLine" -> "true", "mode" -> mode),
+          s"$readSchema, _corrupt_record STRING")
+
+        mode match {
+          case "PERMISSIVE" =>
+            checkAnswer(df, Seq(Row(1, "Alice", null), Row(null, null, document)))
+          case "DROPMALFORMED" =>
+            checkAnswer(df, Row(1, "Alice", null))
+          case "FAILFAST" =>
+            val error = intercept[SparkException](df.collect())
+            assert(error.getCause.asInstanceOf[SparkException].getCondition ===
+              "MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION")
+        }
+      }
+    }
+  }
+
   test("JSON: a malformed record in an archive entry matches a directory read (both modes)") {
-    // Permissive mode (the default): a malformed record parses to nulls with its raw text echoed
-    // into `_corrupt_record`. The archive path wires its own FailureSafeParser in `readStream` --
-    // and in multiLine it echoes the entry's pre-buffered bytes rather than re-reading the file --
-    // so assert the corrupt-record column matches a directory read of the same files in both the
-    // line-delimited and whole-document modes.
+    // The archive path wires its own FailureSafeParser in `readStream`, and in multiLine echoes the
+    // entry's buffered bytes rather than re-reading the file, so check `_corrupt_record` in both
+    // modes.
     val corruptSchema = s"$readSchema, _corrupt_record STRING"
     // Line-delimited: a good record, then a malformed one on the next line.
     assertArchiveMatchesDir(
@@ -205,20 +269,17 @@ trait JSONArchiveReadBase extends ArchiveReadSuiteBase {
     }
   }
 
-  test("JSON: the DSv2 path refuses to infer a schema for an archive (UNABLE_TO_INFER_SCHEMA)") {
-    // Forcing json off the v1 source list routes the archive read through the DSv2 JsonTable, which
-    // cannot read archives and must fail with UNABLE_TO_INFER_SCHEMA, not parse raw bytes.
-    withArchiveFile() { archive =>
-      writeArchive(archive, Seq(entryName(0) -> encodeFile(sampleDf((1, "Alice"), (2, "Bob")))))
-      withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
-        val e = intercept[AnalysisException] {
-          spark.read.options(readOptions).format(format).load(archive.getCanonicalPath)
+  Seq("singleVariantColumn" -> "v", "explodeEmbeddedArray" -> "Records").foreach {
+    case (option, value) =>
+      test(s"SPARK-62907: the DSv2 JSON source rejects an archive read with the $option option") {
+        // Like a given schema, the option makes the VARIANT schema without reading any file.
+        withArchiveFile() { archive =>
+          writeArchive(archive, Seq(entryName(0) -> jsonBytes(
+            """{"Records": [{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}]}""")))
+          checkArchiveRejectedByDataSourceV2(
+            spark.read.options(readOptions).option(option, value), archive, archive)
         }
-        assert(e.getCondition == "UNABLE_TO_INFER_SCHEMA",
-          s"expected UNABLE_TO_INFER_SCHEMA on the DSv2 path, got " +
-            s"${e.getCondition}: ${e.getMessage}")
       }
-    }
   }
 }
 

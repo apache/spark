@@ -17,24 +17,24 @@
 import os
 import unittest
 
-from pyspark.testing.connectutils import should_test_connect
 from pyspark.sql.functions import lit, udtf
 from pyspark.sql.tests.test_udtf import (
     BaseUDTFTestsMixin,
-    UDTFArrowTestsMixin,
+    FileRefUDTFTestsMixin,
     LegacyUDTFArrowTestsMixin,
+    UDTFArrowTestsMixin,
 )
-from pyspark.testing.connectutils import ReusedConnectTestCase
+from pyspark.testing.connectutils import ReusedConnectTestCase, should_test_connect
 
 if should_test_connect:
     from pyspark.errors.exceptions.connect import (
+        InvalidPlanInput,
         PickleException,
         PythonException,
-        InvalidPlanInput,
     )
 
 
-class UDTFParityTests(BaseUDTFTestsMixin, ReusedConnectTestCase):
+class UDTFParityTests(BaseUDTFTestsMixin, FileRefUDTFTestsMixin, ReusedConnectTestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()

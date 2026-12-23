@@ -27,5 +27,9 @@ import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
  */
 case class BridgedRelationId(
     unresolvedRelation: UnresolvedRelation,
-    catalogAndNamespace: Seq[String]
+    catalogAndNamespace: Seq[String],
+    // Active CHAR/VARCHAR typing mode so views in the same namespace with different captured
+    // CHAR/VARCHAR settings keep distinct bridged entries for v2 views.
+    charVarcharFirstClassTypes: Boolean = false,
+    keepCharVarcharTypesInV2Views: Boolean = false
 )

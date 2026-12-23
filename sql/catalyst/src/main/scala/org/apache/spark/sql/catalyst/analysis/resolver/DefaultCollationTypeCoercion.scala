@@ -19,10 +19,12 @@ package org.apache.spark.sql.catalyst.analysis.resolver
 
 import org.apache.spark.sql.catalyst.expressions.{
   Cast,
+  Collation,
   DefaultStringProducingExpression,
   Expression,
   Literal
 }
+import org.apache.spark.sql.catalyst.util.CollationFactory
 import org.apache.spark.sql.types.{DataType, StringType}
 
 /**
@@ -40,17 +42,48 @@ import org.apache.spark.sql.types.{DataType, StringType}
 object DefaultCollationTypeCoercion {
 
   /**
-   * Apply [[View]]'s default collation to the expression.
+   * Apply the default collation of the enclosing database object to the expression. Only
+   * [[ViewResolver]] pushes a default collation; at the root it is `None`, so no default
+   * collation is applied.
+   *
+   * If the default collation is UTF8_BINARY, it does not need to be applied since it's a noop.
    */
   def apply(expression: Expression, collation: String): Expression = {
+    if (CollationFactory.collationNameToId(collation) ==
+      CollationFactory.UTF8_BINARY_COLLATION_ID) {
+      expression
+    } else {
+      applyCollation(expression, collation)
+    }
+  }
+
+  private def applyCollation(expression: Expression, collation: String): Expression = {
     val collatedStringType = StringType(collation)
     expression match {
-      case _: DefaultStringProducingExpression if collatedStringType != StringType =>
+      case collationExpr: Collation if hasDefaultStringType(collationExpr.child.dataType) =>
+        Cast(
+          child = collationExpr.withNewChildren(
+            Seq(applyCollation(collationExpr.child, collation))),
+          dataType = collatedStringType)
+      // Skip an expression carrying an explicitly collated string type (e.g. `JSON_ARRAY(...
+      // RETURNING STRING COLLATE UTF8_BINARY)`): a deliberate choice the object/view default must
+      // not overwrite. Only the explicit `COLLATE` form is a distinct instance;
+      // `DataTypeAstBuilder` returns the companion for a plain `STRING`, so a plain
+      // `RETURNING STRING` is indistinguishable from omission and recolored like it.
+      // `isExplicitlyCollatedStringType` tells the distinct instance from the companion by
+      // reference identity.
+      case e: DefaultStringProducingExpression if !isExplicitlyCollatedStringType(e.dataType) =>
         Cast(child = expression, dataType = collatedStringType)
       case literal: Literal if hasDefaultStringType(literal.dataType) =>
-        literal.copy(dataType = replaceDefaultStringType(literal.dataType, collatedStringType))
+        val newLiteral =
+          literal.copy(dataType = replaceDefaultStringType(literal.dataType, collatedStringType))
+        newLiteral.copyTagsFrom(literal)
+        newLiteral
       case cast: Cast if shouldApplyCollationToCast(cast) =>
-        cast.copy(dataType = replaceDefaultStringType(cast.dataType, collatedStringType))
+        val newCast =
+          cast.copy(dataType = replaceDefaultStringType(cast.dataType, collatedStringType))
+        newCast.copyTagsFrom(cast)
+        newCast
       case _ => expression
     }
   }
@@ -85,6 +118,13 @@ object DefaultCollationTypeCoercion {
       case stringType: StringType => stringType.eq(StringType)
       case _ => false
     }
+
+  /**
+   * A [[StringType]] with an explicit collation -- even the default UTF8_BINARY, which is still a
+   * distinct instance from the companion-object default (see [[isDefaultStringType]]).
+   */
+  private def isExplicitlyCollatedStringType(dataType: DataType): Boolean =
+    dataType.isInstanceOf[StringType] && !isDefaultStringType(dataType)
 
   /**
    * When a default collation is specified for a View,

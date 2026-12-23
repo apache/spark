@@ -17,10 +17,14 @@
 
 package org.apache.spark.sql.execution.streaming.runtime
 
+import java.util.{Collections, IdentityHashMap}
 import java.util.concurrent._
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
 
-import org.apache.spark.{SparkIllegalArgumentException, SparkRuntimeException, SparkThrowable}
+import scala.annotation.tailrec
+import scala.util.control.NonFatal
+
+import org.apache.spark.{SparkContext, SparkIllegalArgumentException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.internal.LogKeys.{BATCH_ID, PRETTY_ID_STRING}
 import org.apache.spark.sql.catalyst.streaming.WriteToStream
 import org.apache.spark.sql.classic.SparkSession
@@ -29,7 +33,7 @@ import org.apache.spark.sql.execution.streaming.{AvailableNowTrigger, OneTimeTri
 import org.apache.spark.sql.execution.streaming.checkpointing.{AsyncCommitLog, AsyncOffsetSeqLog, CommitMetadataBase, OffsetSeqBase, OffsetSeqLog}
 import org.apache.spark.sql.execution.streaming.operators.stateful.StateStoreWriter
 import org.apache.spark.sql.streaming.Trigger
-import org.apache.spark.util.{Clock, ThreadUtils}
+import org.apache.spark.util.{Clock, ErrorNotifier, ThreadUtils}
 
 /**
  * Class to execute micro-batches when async progress tracking is enabled
@@ -54,6 +58,14 @@ class AsyncProgressTrackingMicroBatchExecution(
 
   // to cache the batch id of the last batch written to storage
   private val lastBatchPersistedToDurableStorage = new AtomicLong(-1)
+
+  // Error that caused RTM to interrupt the query execution thread. ErrorNotifier retains the
+  // first async error, which may instead be an earlier failure from a non-interrupting operation.
+  private val interruptingAsyncError = new AtomicReference[Throwable]()
+
+  // A batch loop failure that stop() did not cause. It is classified before the final source
+  // commit, during which stop() can set TERMINATED. Only the query thread accesses it.
+  private var failureBeforeStop: Throwable = _
 
   // used to check during the first batch if the pipeline is stateful
   private var isFirstBatch: Boolean = true
@@ -149,7 +161,13 @@ class AsyncProgressTrackingMicroBatchExecution(
   private def interruptStreamExecutionWithError(th: Throwable): Unit = {
     logError(log"Interrupting stream execution due to error in async " +
       log"progress tracking for query ${MDC(PRETTY_ID_STRING, prettyIdString)}", th)
-    errorNotifier.markError(th)
+    if (interruptingAsyncError.compareAndSet(null, th)) {
+      // Do not attach the primary error to an earlier retained error. The final wrapper points to
+      // both, and sharing the primary across those branches breaks Throwable's rendered chain.
+      errorNotifier.tryMarkError(th)
+    } else {
+      errorNotifier.markError(th)
+    }
 
     // Immediately stop further processing.
     sparkSession.sparkContext.cancelJobGroup(runId.toString)
@@ -158,7 +176,7 @@ class AsyncProgressTrackingMicroBatchExecution(
     //   but this thread cannot stop until stop() returns.
     queryExecutionThread.interrupt()
 
-    // Codes after interrupt may never run, for critical cleanup, put them in cleanup().
+    // The query execution thread may spawn new jobs, so cancel again to prevent a leak.
     sparkSession.sparkContext.cancelJobGroup(runId.toString)
     asyncWritesExecutorService.shutdownNow()
   }
@@ -301,22 +319,35 @@ class AsyncProgressTrackingMicroBatchExecution(
   }
 
   /**
-   * Categorize a raw IO failure surfaced via an async log-write future, then route it through
-   * the standard async error handling path. CompletableFuture wraps the underlying cause in
-   * CompletionException, so unwrap before checking whether it has already been categorized.
-   * `wrapAsLogWriteFailure` is one of the [[StreamingErrors]] log-write-failure factories.
+   * Normalize and categorize a failure from an async log-write future, then route it through the
+   * standard async error handling path.
+   *
+   * @param wrapAsLogWriteFailure factory for an uncategorized log-write failure
    */
-  private def handleAsyncLogWriteError(
+  private[streaming] def handleAsyncLogWriteError(
       asyncWriteError: Throwable,
       batchId: Long,
       wrapAsLogWriteFailure: (Long, String, Throwable) => Throwable): Unit = {
-    val rootCause = asyncWriteError match {
-      case ce: CompletionException if ce.getCause != null => ce.getCause
-      case ee: ExecutionException if ee.getCause != null => ee.getCause
-      case other => other
+    val seenWrappers = Collections.newSetFromMap(
+      new IdentityHashMap[Throwable, java.lang.Boolean]())
+    @tailrec
+    def unwrapFutureFailure(error: Throwable): Throwable = {
+      if (!seenWrappers.add(error)) {
+        error
+      } else {
+        error match {
+          case _: SparkThrowable => error
+          case wrapper: CompletionException if wrapper.getCause != null =>
+            unwrapFutureFailure(wrapper.getCause)
+          case wrapper: ExecutionException if wrapper.getCause != null =>
+            unwrapFutureFailure(wrapper.getCause)
+          case other => other
+        }
+      }
     }
+    val rootCause = unwrapFutureFailure(asyncWriteError)
     val categorized = if (rootCause.isInstanceOf[SparkThrowable]) {
-      asyncWriteError
+      rootCause
     } else {
       wrapAsLogWriteFailure(batchId, resolvedCheckpointRoot, rootCause)
     }
@@ -328,20 +359,51 @@ class AsyncProgressTrackingMicroBatchExecution(
     }
   }
 
+  override protected def isInterruptedByStop(e: Throwable, sc: SparkContext): Boolean =
+    failureBeforeStop == null && super.isInterruptedByStop(e, sc)
+
   override protected def runActivatedStream(sparkSessionForStream: SparkSession): Unit = {
     try {
       super.runActivatedStream(sparkSessionForStream)
     } catch {
-      case e: Throwable
-        if StreamExecution.isInterruptionException(e, sparkSession.sparkContext) &&
-          errorNotifier.getError().isDefined =>
-        throw new SparkRuntimeException(
-          errorClass = "STREAMING_ASYNC_OPERATION_FAILED",
-          messageParameters = Map("message" -> errorNotifier.getError().get.getMessage),
-          cause = errorNotifier.getError().get
-        )
       case e: Throwable =>
-        throw e
+        val executionError = getAsyncOperationFailure(
+          thrownError = e,
+          isInterruption = StreamExecution.isInterruptionException(
+            e, sparkSession.sparkContext),
+          interruptingError = Option(interruptingAsyncError.get()),
+          notifierError = errorNotifier.getError()).getOrElse(e)
+        if (!isInterruptedByStop(executionError, sparkSession.sparkContext)) {
+          failureBeforeStop = executionError
+        }
+        throw executionError
+    } finally {
+      try {
+        queryExecutionThread.runUninterruptibly {
+          stopAsyncWrites()
+          commitAllSources()
+        }
+      } catch {
+        case NonFatal(commitError) if failureBeforeStop != null =>
+          addSuppressedIfDisjoint(
+            StreamExecution.queryFailureCause(failureBeforeStop), commitError)
+        // Without a failure the batch loop only exits on stop(), and a stop should not fail.
+        case NonFatal(commitError) =>
+          logWarning(log"Failed to commit the remaining source offsets of query " +
+            log"${MDC(PRETTY_ID_STRING, prettyIdString)} after it was stopped", commitError)
+        // runStream only rethrows a fatal cause to the UncaughtExceptionHandler, not a suppressed
+        // one, so the fatal error must replace the failure.
+        case fatalCommitError: Throwable if failureBeforeStop != null =>
+          addSuppressedIfDisjoint(fatalCommitError, failureBeforeStop)
+          throw fatalCommitError
+      }
+    }
+  }
+
+  // Throwable rejects suppressing itself, and a shared node renders as [CIRCULAR REFERENCE].
+  private def addSuppressedIfDisjoint(error: Throwable, suppressed: Throwable): Unit = {
+    if (ErrorNotifier.haveDisjointThrowableGraphs(error, suppressed)) {
+      error.addSuppressed(suppressed)
     }
   }
 
@@ -358,7 +420,7 @@ class AsyncProgressTrackingMicroBatchExecution(
     commitLog.purge(commitLog.writtenToDurableStorage.peek())
   }
 
-  override def cleanup(): Unit = {
+  private def stopAsyncWrites(): Unit = {
     if (trigger.isInstanceOf[RealTimeTrigger] && errorNotifier.getError().isDefined) {
       // No pending tasks in the queue should be executed if there was an error.
       asyncWritesExecutorService.shutdownNow()
@@ -368,22 +430,19 @@ class AsyncProgressTrackingMicroBatchExecution(
     } else {
       ThreadUtils.shutdown(asyncWritesExecutorService)
     }
-    if (asyncWritesExecutorService.isShutdown) {
+    // Only warn if the executor has not terminated, so that the final source commit still runs.
+    if (asyncWritesExecutorService.isTerminated) {
       logInfo(log"Async progress tracking executor for query " +
         log"${MDC(PRETTY_ID_STRING, prettyIdString)} has been shutdown")
     } else {
       logWarning(log"Async progress tracking executor for query " +
-        log"${MDC(PRETTY_ID_STRING, prettyIdString)} failed to shutdown properly")
-      throw new TimeoutException(
-        "Failed to shutdown Async Progress Tracking executor in 30 seconds")
+        log"${MDC(PRETTY_ID_STRING, prettyIdString)} did not terminate in 30 seconds")
     }
-    commitAllSources()
-    super.cleanup()
   }
 
   // used for testing
   def areWritesPendingOrInProgress(): Boolean = {
-    asyncWritesExecutorService.getQueue.size() > 0 || asyncWritesExecutorService.getActiveCount > 0
+    !asyncWritesExecutorService.getQueue.isEmpty || asyncWritesExecutorService.getActiveCount > 0
   }
 
   override protected def getTrigger(): TriggerExecutor = validateAndGetTrigger()
@@ -465,6 +524,35 @@ object AsyncProgressTrackingMicroBatchExecution {
   // for testing purposes
   val ASYNC_PROGRESS_TRACKING_OVERRIDE_SINK_SUPPORT_CHECK =
     "_asyncProgressTrackingOverrideSinkSupportCheck"
+
+  /**
+   * @return an async-operation wrapper with the interrupting error as its cause and any
+   *         independent earlier error as suppressed context, or None when the thrown error is
+   *         unrelated or fatal
+   */
+  private[streaming] def getAsyncOperationFailure(
+      thrownError: Throwable,
+      isInterruption: Boolean,
+      interruptingError: Option[Throwable],
+      notifierError: Option[Throwable]): Option[SparkRuntimeException] = {
+    val primaryError = interruptingError.orElse(notifierError)
+    val shouldWrap = (isInterruption && primaryError.isDefined) ||
+      (NonFatal(thrownError) && interruptingError.isDefined &&
+        notifierError.exists(_ eq thrownError))
+
+    primaryError.filter(_ => shouldWrap).map { error =>
+      val failure = new SparkRuntimeException(
+        errorClass = "STREAMING_ASYNC_OPERATION_FAILED",
+        messageParameters = Map("message" -> error.getMessage),
+        cause = error)
+      notifierError
+        .filterNot(_ eq error)
+        // A shared node renders as [CIRCULAR REFERENCE] after the first branch prints it.
+        .filter(ErrorNotifier.haveDisjointThrowableGraphs(error, _))
+        .foreach(failure.addSuppressed)
+      failure
+    }
+  }
 
   private def getAsyncProgressTrackingCheckpointingIntervalMs(
       extraOptions: Map[String, String],

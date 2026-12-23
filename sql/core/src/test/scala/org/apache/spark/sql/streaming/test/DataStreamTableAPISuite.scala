@@ -20,9 +20,10 @@ package org.apache.spark.sql.streaming.test
 import java.io.File
 import java.util
 
+import org.apache.hadoop.fs.Path
 import org.scalatest.BeforeAndAfter
 
-import org.apache.spark.sql.{AnalysisException, Row, SaveMode}
+import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SaveMode}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
@@ -116,11 +117,29 @@ class DataStreamTableAPISuite extends StreamTest with BeforeAndAfter {
 
   test("read: stream table API with non-streaming temp view") {
     val tblName = "my_table"
-    withTable(tblName) {
+    withTempView(tblName) {
       spark.range(3).createOrReplaceTempView(tblName)
-      intercept[AnalysisException] {
-        spark.readStream.table(tblName)
-      }.message.contains("is not a temp view of streaming logical plan")
+      checkError(
+        exception = intercept[AnalysisException] {
+          spark.readStream.table(tblName)
+        },
+        condition = "CANNOT_READ_VIEW_AS_STREAM.BATCH_TEMP_VIEW",
+        sqlState = "42KDE",
+        parameters = Map("viewName" -> s"`$tblName`"))
+    }
+  }
+
+  test("read: stream table API with permanent view") {
+    val viewName = "my_view"
+    withView(viewName) {
+      spark.sql(s"CREATE VIEW $viewName AS SELECT 1 AS a")
+      checkError(
+        exception = intercept[AnalysisException] {
+          spark.readStream.table(viewName)
+        },
+        condition = "CANNOT_READ_VIEW_AS_STREAM.PERMANENT_VIEW",
+        sqlState = "42KDE",
+        parameters = Map("viewName" -> s"`spark_catalog`.`default`.`$viewName`"))
     }
   }
 
@@ -256,10 +275,13 @@ class DataStreamTableAPISuite extends StreamTest with BeforeAndAfter {
     spark.table(tableIdentifier).createOrReplaceTempView(tempViewIdentifier)
 
     withTempDir { checkpointDir =>
-      val exc = intercept[AnalysisException] {
-        runStreamQueryAppendMode(tempViewIdentifier, checkpointDir, Seq.empty, Seq.empty)
-      }
-      assert(exc.getMessage.contains("doesn't support streaming write"))
+      checkError(
+        exception = intercept[AnalysisException] {
+          runStreamQueryAppendMode(tempViewIdentifier, checkpointDir, Seq.empty, Seq.empty)
+        },
+        condition = "VIEW_WRITE_NOT_ALLOWED",
+        sqlState = "42809",
+        parameters = Map("name" -> tempViewIdentifier))
     }
   }
 
@@ -273,10 +295,13 @@ class DataStreamTableAPISuite extends StreamTest with BeforeAndAfter {
     spark.sql(s"CREATE VIEW $viewIdentifier AS SELECT id, data FROM $tableIdentifier")
 
     withTempDir { checkpointDir =>
-      val exc = intercept[AnalysisException] {
-        runStreamQueryAppendMode(viewIdentifier, checkpointDir, Seq.empty, Seq.empty)
-      }
-      assert(exc.getMessage.contains(s"Streaming into views $viewIdentifier is not supported"))
+      checkError(
+        exception = intercept[AnalysisException] {
+          runStreamQueryAppendMode(viewIdentifier, checkpointDir, Seq.empty, Seq.empty)
+        },
+        condition = "VIEW_WRITE_NOT_ALLOWED",
+        sqlState = "42809",
+        parameters = Map("name" -> s"`spark_catalog`.`default`.`$viewIdentifier`"))
     }
   }
 
@@ -345,11 +370,254 @@ class DataStreamTableAPISuite extends StreamTest with BeforeAndAfter {
     checkAnswer(spark.table(tableName), Seq.empty)
 
     withTempDir { checkpointDir =>
-      val exc = intercept[AnalysisException] {
-        runStreamQueryAppendMode(tableName, checkpointDir, Seq.empty, Seq.empty)
+      checkError(
+        exception = intercept[AnalysisException] {
+          runStreamQueryAppendMode(tableName, checkpointDir, Seq.empty, Seq.empty)
+        },
+        condition = "TABLE_FORMAT_MISMATCH",
+        sqlState = "42KD7",
+        parameters = Map(
+          "tableName" -> s"`spark_catalog`.`default`.`$tableName`",
+          "specifiedFormat" -> "'parquet'",
+          "existingFormat" -> "'json'"))
+    }
+  }
+
+  test("write: write to a table without streaming write support") {
+    val tableIdentifier = "teststream.table_name"
+    withTable(tableIdentifier) {
+      spark.sql(s"CREATE TABLE $tableIdentifier (id bigint, data string) USING foo")
+      withTempDir { checkpointDir =>
+        checkError(
+          exception = intercept[AnalysisException] {
+            runStreamQueryAppendMode(tableIdentifier, checkpointDir, Seq.empty, Seq.empty)
+          },
+          condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          sqlState = "0A000",
+          parameters = Map(
+            "tableName" -> "`teststream`.`table_name`",
+            "operation" -> "streaming write"))
       }
-      assert(exc.getMessage.contains("The input source(parquet) is different from the table " +
-        s"$tableName's data source provider(json)"))
+    }
+  }
+
+  test("SPARK-60665: write to a partitioned table with the partitioning of the table") {
+    def writeAndCheck(tableName: String, partitionColumns: Option[Seq[String]]): Unit = {
+      withTempDir { checkpointDir =>
+        val input = MemoryStream[Int]
+        val writer = input.toDF().selectExpr("value AS i", "value % 2 AS p")
+          .writeStream
+          .format("parquet")
+          .option("checkpointLocation", checkpointDir.getCanonicalPath)
+        val query = partitionColumns.map(cols => writer.partitionBy(cols: _*)).getOrElse(writer)
+          .toTable(tableName)
+        try {
+          input.addData(1, 2)
+          query.processAllAvailable()
+        } finally {
+          query.stop()
+        }
+      }
+      checkAnswer(spark.table(tableName), Seq(Row(1, 1), Row(2, 0)))
+      assert(spark.table(tableName).inputFiles.map(new Path(_).getParent.getName).toSet ===
+        Set("p=0", "p=1"))
+    }
+
+    val tableName = "partition_test"
+    // An empty `partitionBy()` is the same as no `partitionBy`, which Spark Connect always sends.
+    Seq(None, Some(Seq.empty[String]), Some(Seq("P"))).foreach { partitionColumns =>
+      withTable(tableName) {
+        sql(s"CREATE TABLE $tableName (i INT, p INT) USING parquet PARTITIONED BY (p)")
+        writeAndCheck(tableName, partitionColumns)
+      }
+    }
+    withTable(tableName) {
+      writeAndCheck(tableName, Some(Seq("p")))
+      assert(spark.sessionState.catalog.getTableMetadata(TableIdentifier(tableName))
+        .partitionColumnNames === Seq("p"))
+    }
+  }
+
+  test("SPARK-60665: write to an existing table with mismatched partitioning") {
+    val tableName = "partition_test"
+    val df = MemoryStream[Int].toDF().selectExpr("value AS i", "value % 2 AS p")
+    def startQuery(data: DataFrame, partitionColumns: Option[Seq[String]]): Unit = {
+      withTempDir { checkpointDir =>
+        val writer = data.writeStream
+          .format("parquet")
+          .option("checkpointLocation", checkpointDir.getCanonicalPath)
+        partitionColumns.map(cols => writer.partitionBy(cols: _*)).getOrElse(writer)
+          .toTable(tableName)
+      }
+    }
+
+    Seq(
+      "PARTITIONED BY (p)" -> Seq("i"),
+      "PARTITIONED BY (p)" -> Seq("i", "p"),
+      "" -> Seq("p")).foreach { case (partitionSpec, partitionColumns) =>
+      withTable(tableName) {
+        sql(s"CREATE TABLE $tableName (i INT, p INT) USING parquet $partitionSpec")
+        checkError(
+          exception = intercept[AnalysisException] {
+            startQuery(df, Some(partitionColumns))
+          },
+          condition = "PARTITION_COLUMNS_MISMATCH",
+          sqlState = "42P10",
+          parameters = Map(
+            "tableName" -> s"`spark_catalog`.`default`.`$tableName`",
+            "specifiedPartitionColumns" -> partitionColumns.map(c => s"`$c`").mkString(", "),
+            "existingPartitionColumns" -> (if (partitionSpec.isEmpty) "" else "`p`")))
+      }
+    }
+
+    withTable(tableName) {
+      sql(s"CREATE TABLE $tableName (i INT, p INT) USING parquet PARTITIONED BY (p)")
+      checkError(
+        exception = intercept[AnalysisException] {
+          startQuery(df, Some(Seq("x")))
+        },
+        condition = "COLUMN_NOT_DEFINED_IN_TABLE",
+        parameters = Map(
+          "colType" -> "partition",
+          "colName" -> "`x`",
+          "tableName" -> s"`spark_catalog`.`default`.`$tableName`",
+          "tableCols" -> "`i`, `p`"))
+      checkError(
+        exception = intercept[AnalysisException] {
+          startQuery(df.select("i"), None)
+        },
+        condition = "COLUMN_NOT_FOUND_IN_EXISTING_COLUMNS",
+        sqlState = "42703",
+        parameters = Map(
+          "columnType" -> "Partition",
+          "columnName" -> "`p`",
+          "validColumnNames" -> "`i`"))
+    }
+  }
+
+  test("SPARK-60665: partitionBy of an existing table keeps the order of the partition columns") {
+    val tableName = "partition_test"
+    withTable(tableName) {
+      sql(s"CREATE TABLE $tableName (i INT, a INT, b INT) USING parquet PARTITIONED BY (a, b)")
+      withTempDir { checkpointDir =>
+        val input = MemoryStream[Int]
+        val writer = input.toDF().selectExpr("value AS i", "value % 2 AS a", "value % 3 AS b")
+          .writeStream
+          .format("parquet")
+          .option("checkpointLocation", checkpointDir.getCanonicalPath)
+        checkError(
+          exception = intercept[AnalysisException] {
+            writer.partitionBy("b", "a").toTable(tableName)
+          },
+          condition = "PARTITION_COLUMNS_MISMATCH",
+          sqlState = "42P10",
+          parameters = Map(
+            "tableName" -> s"`spark_catalog`.`default`.`$tableName`",
+            "specifiedPartitionColumns" -> "`b`, `a`",
+            "existingPartitionColumns" -> "`a`, `b`"))
+        val query = writer.partitionBy("a", "b").toTable(tableName)
+        try {
+          input.addData(1, 2, 3)
+          query.processAllAvailable()
+        } finally {
+          query.stop()
+        }
+      }
+      checkAnswer(spark.table(tableName), Seq(Row(1, 1, 1), Row(2, 0, 2), Row(3, 1, 0)))
+      assert(spark.table(tableName).inputFiles.map { file =>
+        val dir = new Path(file).getParent
+        s"${dir.getParent.getName}/${dir.getName}"
+      }.toSet === Set("a=1/b=1", "a=0/b=2", "a=1/b=0"))
+    }
+  }
+
+  test("SPARK-60665: do not write to a table in a layout different from its committed files") {
+    val tableName = "layout_test"
+    // Writes to the location of the table with the given partitioning like `toTable` did before.
+    def writeToPath(path: String, partitionColumns: Seq[String]): Unit = {
+      withTempDir { checkpointDir =>
+        val input = MemoryStream[Int]
+        val query = input.toDF().selectExpr("value AS i", "value % 2 AS p")
+          .writeStream
+          .format("parquet")
+          .partitionBy(partitionColumns: _*)
+          .option("checkpointLocation", checkpointDir.getCanonicalPath)
+          .start(path)
+        try {
+          input.addData(1, 2)
+          query.processAllAvailable()
+        } finally {
+          query.stop()
+        }
+      }
+    }
+
+    Seq(
+      ("PARTITIONED BY (p)", Seq.empty[String], "", "p"),
+      ("PARTITIONED BY (p)", Seq("i"), "i", "p"),
+      ("", Seq("p"), "p", "")).foreach {
+      case (partitionSpec, committedColumns, recordedColumns, expectedColumns) =>
+        withTempDir { location =>
+          withTable(tableName) {
+            sql(s"CREATE TABLE $tableName (i INT, p INT) USING parquet $partitionSpec " +
+              s"LOCATION '${location.toURI}'")
+            writeToPath(location.getCanonicalPath, committedColumns)
+            def committedFiles: Set[String] =
+              Utils.recursiveList(location).filter(_.isFile).map(_.getPath).toSet
+            val filesBefore = committedFiles
+
+            withTempDir { checkpointDir =>
+              checkError(
+                exception = intercept[AnalysisException] {
+                  MemoryStream[Int].toDF().selectExpr("value AS i", "value % 2 AS p")
+                    .writeStream
+                    .format("parquet")
+                    .option("checkpointLocation", checkpointDir.getCanonicalPath)
+                    .toTable(tableName)
+                },
+                condition = "STREAMING_FILE_SINK_PARTITIONING_MISMATCH",
+                parameters = Map(
+                  "tableName" -> s"spark_catalog.default.$tableName",
+                  "recordedPartCols" -> recordedColumns,
+                  "expectedPartCols" -> expectedColumns))
+            }
+            assert(committedFiles === filesBefore)
+            if (committedColumns.isEmpty) {
+              checkAnswer(spark.table(tableName), Seq(Row(1, 1), Row(2, 0)))
+            }
+          }
+        }
+    }
+  }
+
+  test("SPARK-60665: append to a table with committed files in the layout of the table") {
+    val tableName = "layout_test"
+    withTable(tableName) {
+      sql(s"CREATE TABLE $tableName (i INT, p INT) USING parquet PARTITIONED BY (p)")
+      withTempDir { checkpointDir =>
+        val input = MemoryStream[Int]
+        // The first run commits no files, which does not record any layout. The others restart
+        // the query from the same checkpoint and append to the files committed by the former.
+        Seq((None, Seq.empty[Int]), (None, Seq(1, 2)), (Some(Seq("P")), Seq(3, 4)))
+          .foreach { case (partitionColumns, values) =>
+            val writer = input.toDF().selectExpr("value AS i", "value % 2 AS p")
+              .writeStream
+              .format("parquet")
+              .option("checkpointLocation", checkpointDir.getCanonicalPath)
+            val query = partitionColumns.map(cols => writer.partitionBy(cols: _*))
+              .getOrElse(writer)
+              .toTable(tableName)
+            try {
+              if (values.nonEmpty) {
+                input.addData(values: _*)
+              }
+              query.processAllAvailable()
+            } finally {
+              query.stop()
+            }
+          }
+      }
+      checkAnswer(spark.table(tableName), Seq(Row(1, 1), Row(2, 0), Row(3, 1), Row(4, 0)))
     }
   }
 

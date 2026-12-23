@@ -17,23 +17,30 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
-import java.time.ZoneOffset
+import java.time.{ZoneId, ZoneOffset}
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
-import org.apache.spark.sql.catalyst.types.ops.TypeApiOps
+import org.apache.spark.sql.catalyst.types.ops.{TypeApiOps, TypeOps}
 import org.apache.spark.sql.catalyst.util.{ArrayData, CharVarcharCodegenUtils, DateFormatter, FractionTimeFormatter, IntervalStringStyles, IntervalUtils, MapData, TimestampFormatter}
 import org.apache.spark.sql.catalyst.util.IntervalStringStyles.ANSI_STYLE
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.BinaryOutputStyle
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.UTF8StringBuilder
-import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
+import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String, VariantVal}
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.SparkStringUtils
 
 trait ToStringBase { self: UnaryExpression with TimeZoneAwareExpression =>
+
+  /**
+   * ISO 6.13 truncation applies only to user-written CAST / TRY_CAST. Implicit and
+   * store-assignment Casts keep the write-side length check. [[ToPrettyString]] is never
+   * a CAST, so it stays false.
+   */
+  protected def truncateCharVarcharOnCast: Boolean = false
 
   private lazy val dateFormatter = DateFormatter()
   private lazy val timeFormatter = new FractionTimeFormatter()
@@ -57,23 +64,41 @@ trait ToStringBase { self: UnaryExpression with TimeZoneAwareExpression =>
 
   // Returns a function to convert a value to pretty string. The function assumes input is not null.
   protected final def castToString(
-      from: DataType, to: StringConstraint = NoConstraint): Any => UTF8String =
-    to match {
-      case FixedLength(length) =>
-        s => CharVarcharCodegenUtils.charTypeWriteSideCheck(castToString(from)(s), length)
-      case MaxLength(length) =>
-        s => CharVarcharCodegenUtils.varcharTypeWriteSideCheck(castToString(from)(s), length)
-      case NoConstraint => castToString(from)
+      from: DataType, to: StringConstraint = NoConstraint): Any => UTF8String = {
+    val toUTF8String = castToString(from)
+    (to, from) match {
+      case (FixedLength(length), _: StringType)
+          if SQLConf.get.charVarcharStandardSemantics && truncateCharVarcharOnCast =>
+        s => CharVarcharCodegenUtils.charTypeCast(toUTF8String(s), length)
+      case (MaxLength(length), _: StringType)
+          if SQLConf.get.charVarcharStandardSemantics && truncateCharVarcharOnCast =>
+        s => CharVarcharCodegenUtils.varcharTypeCast(toUTF8String(s), length)
+      case (FixedLength(length), _) =>
+        s => CharVarcharCodegenUtils.charTypeWriteSideCheck(toUTF8String(s), length)
+      case (MaxLength(length), _) =>
+        s => CharVarcharCodegenUtils.varcharTypeWriteSideCheck(toUTF8String(s), length)
+      case (NoConstraint, _) => toUTF8String
     }
+  }
 
   // The Types Framework is the single integration point for framework types' cast-to-string, via
   // the zone-less formatUTF8. The cast's session zone is threaded into the lookup so TIMESTAMP_LTZ
   // nanos renders in it; zone-independent types (TimeType, TIMESTAMP_NTZ nanos) ignore it
   // (SPARK-57285).
   private def castToString(from: DataType): Any => UTF8String =
-    TypeApiOps(from, zoneId)
+    frameworkOps(from)
       .map(ops => acceptAny[Any](ops.formatUTF8))
       .getOrElse(castToStringDefault(from))
+
+  // The internal value of a type stored as a struct, such as FileType, is an InternalRow, which
+  // only its catalyst-side ops can format. Other framework types use their client-side ops, which
+  // carry the cast's zone.
+  private def frameworkOps(from: DataType): Option[TypeApiOps] =
+    structBackedOps(from).orElse(TypeApiOps(from, zoneId))
+
+  // The catalyst-side ops of a framework type whose row representation is a struct.
+  private def structBackedOps(from: DataType): Option[TypeOps] =
+    TypeOps(from).filter(_.rowRepresentationType.isDefined)
 
   private def castToStringDefault(from: DataType): Any => UTF8String = from match {
     case CalendarIntervalType =>
@@ -85,6 +110,8 @@ trait ToStringBase { self: UnaryExpression with TimeZoneAwareExpression =>
       acceptAny[Long](t => UTF8String.fromString(timestampFormatter.format(t)))
     case TimestampNTZType =>
       acceptAny[Long](t => UTF8String.fromString(timestampNTZFormatter.format(t)))
+    case VariantType =>
+      acceptAny[VariantVal](v => UTF8String.fromString(v.toJson(zoneId)))
     case ArrayType(et, _) =>
       acceptAny[ArrayData](array => {
         val builder = new UTF8StringBuilder
@@ -196,14 +223,22 @@ trait ToStringBase { self: UnaryExpression with TimeZoneAwareExpression =>
     (c, evPrim) => {
       val tmpVar = ctx.freshVariable("tmp", classOf[UTF8String])
       val castToString = castToStringCode(from, ctx)(c, tmpVar)
-      val maintainConstraint = to match {
-        case FixedLength(length) =>
+      val maintainConstraint = (to, from) match {
+        case (FixedLength(length), _: StringType)
+            if SQLConf.get.charVarcharStandardSemantics && truncateCharVarcharOnCast =>
+          code"""$evPrim = org.apache.spark.sql.catalyst.util.CharVarcharCodegenUtils
+                .charTypeCast($tmpVar, $length);""".stripMargin
+        case (MaxLength(length), _: StringType)
+            if SQLConf.get.charVarcharStandardSemantics && truncateCharVarcharOnCast =>
+          code"""$evPrim = org.apache.spark.sql.catalyst.util.CharVarcharCodegenUtils
+                .varcharTypeCast($tmpVar, $length);""".stripMargin
+        case (FixedLength(length), _) =>
           code"""$evPrim = org.apache.spark.sql.catalyst.util.CharVarcharCodegenUtils
                 .charTypeWriteSideCheck($tmpVar, $length);""".stripMargin
-        case MaxLength(length) =>
+        case (MaxLength(length), _) =>
           code"""$evPrim = org.apache.spark.sql.catalyst.util.CharVarcharCodegenUtils
                 .varcharTypeWriteSideCheck($tmpVar, $length);""".stripMargin
-        case NoConstraint => code"$evPrim = $tmpVar;"
+        case (NoConstraint, _) => code"$evPrim = $tmpVar;"
       }
       code"""
             UTF8String $tmpVar;
@@ -215,7 +250,15 @@ trait ToStringBase { self: UnaryExpression with TimeZoneAwareExpression =>
   @scala.annotation.tailrec
   private def castToStringCode(
       from: DataType, ctx: CodegenContext): (ExprValue, ExprValue) => Block = {
+    val structOps = structBackedOps(from)
     from match {
+      case _ if structOps.isDefined =>
+        // A type stored as a struct, such as FileType, is formatted by its catalyst-side ops, as
+        // in `frameworkOps`.
+        val opsRef = JavaCode.global(
+          ctx.addReferenceObj("typeOps", structOps.get, classOf[TypeApiOps].getName),
+          classOf[TypeApiOps])
+        (c, evPrim) => code"$evPrim = $opsRef.formatUTF8($c);"
       case BinaryType =>
         // Pass the public BinaryFormatter trait as the reference's cast type.
         // `binaryFormatter` is a lambda (UTF8String.fromBytes); its runtime class is a
@@ -245,6 +288,11 @@ trait ToStringBase { self: UnaryExpression with TimeZoneAwareExpression =>
           ctx.addReferenceObj("timestampNTZFormatter", timestampNTZFormatter),
           timestampNTZFormatter.getClass)
         (c, evPrim) => code"$evPrim = UTF8String.fromString($tf.format($c));"
+      case VariantType =>
+        val zid = JavaCode.global(
+          ctx.addReferenceObj("zoneId", zoneId, classOf[ZoneId].getName),
+          classOf[ZoneId])
+        (c, evPrim) => code"$evPrim = UTF8String.fromString($c.toJson($zid));"
       case _: AnyTimestampNanoType =>
         // Route nanosecond timestamp cast-to-string through the Types Framework: emit a runtime
         // call into the ops reference object. The cast's session zone is threaded into the lookup

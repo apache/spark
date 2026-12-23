@@ -18,19 +18,21 @@
 package org.apache.spark.sql.jdbc
 
 import java.sql.SQLException
+import java.time.Instant
 import java.util.Locale
 
 import scala.util.control.NonFatal
 
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.catalyst.analysis.NonEmptyNamespaceException
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.Identifier
-import org.apache.spark.sql.connector.expressions.{Expression, NullOrdering, SortDirection}
+import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression, NamedReference, NullOrdering, SortDirection}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.datasources.jdbc.JDBCOptions
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.jdbc.MsSqlServerDialect.{GEOGRAPHY, GEOMETRY}
+import org.apache.spark.sql.jdbc.MsSqlServerDialect.{GEOGRAPHY, GEOMETRY, JSON}
 import org.apache.spark.sql.types._
 
 
@@ -50,6 +52,9 @@ private case class MsSqlServerDialect() extends JdbcDialect with NoLegacyJDBCErr
   override def compileValue(value: Any): Any = value match {
     case booleanValue: Boolean => if (booleanValue) 1 else 0
     case binaryValue: Array[Byte] => binaryValue.map("%02X".format(_)).mkString("0x", "", "")
+    // datetimeoffset reads zoneless text as UTC and datetime2 as JVM wall clock; the literal
+    // cannot tell them apart, so keep the session-zone text.
+    case instantValue: Instant => compileInstantInSessionZone(instantValue)
     case other => super.compileValue(other)
   }
 
@@ -58,15 +63,25 @@ private case class MsSqlServerDialect() extends JdbcDialect with NoLegacyJDBCErr
   // scalastyle:on line.size.limit
   private val supportedAggregateFunctions = Set("MAX", "MIN", "SUM", "COUNT", "AVG",
     "VAR_POP", "VAR_SAMP", "STDDEV_POP", "STDDEV_SAMP")
-  private val supportedStringFunctions = Set("RPAD", "LPAD")
+  private val supportedStringFunctions =
+    Set("RPAD", "LPAD", CharVarcharUtils.V2_CHAR_READ_SIDE_PADDING)
   private val supportedFunctions = supportedAggregateFunctions ++ supportedStringFunctions
 
   override def isSupportedFunction(funcName: String): Boolean =
     supportedFunctions.contains(funcName)
 
+  // SQL Server rounds MONEY and SMALLMONEY (read as DECIMAL) when casting to an integral type, but
+  // truncates FLOAT and REAL. ROUND with a nonzero third argument truncates instead.
+  override def truncateFractionalValue(expr: String, from: NumericType): Option[String] =
+    from match {
+      case _: DecimalType => Some(s"ROUND($expr, 0, 1)")
+      case _ => Some(expr)
+    }
+
   class MsSqlServerSQLBuilder extends JDBCSQLBuilder {
     override protected def predicateToIntSQL(input: String): String =
       "IIF(" + input + ", 1, 0)"
+
     override def visitSortOrder(
         sortKey: String, sortDirection: SortDirection, nullOrdering: NullOrdering): String = {
       (sortDirection, nullOrdering) match {
@@ -88,6 +103,42 @@ private case class MsSqlServerDialect() extends JdbcDialect with NoLegacyJDBCErr
       case "STDDEV_SAMP" => "STDEV"
       case _ => super.dialectFunctionName(funcName)
     }
+
+    // MsSqlServer converts a value to NVARCHAR the way Spark's CAST(x AS STRING) does only for
+    // integral, DATE and string sources, and for decimal columns with a scale from 0 to 6. Others
+    // render differently, for example FLOAT and REAL with at most 6 significant digits
+    // (123.456789 -> '123.457', 1234567.0 -> '1.23457e+006'), BIT as '1' or '0', DATETIME as
+    // 'Jan  1 2024 12:00AM' and VARBINARY bytes as UTF-16 text, so a pushed cast from them would
+    // compare different strings than Spark.
+    // TODO: some expressions over a refused cast do not depend on its rendering and could still
+    // be pushed: IS [NOT] NULL as the null check on the cast's input, COUNT as COUNT of the
+    // input, and a BOOLEAN-to-STRING cast used as a grouping or sort key as
+    // CASE WHEN b = 1 THEN 'true' WHEN b = 0 THEN 'false' END. Comparisons must stay refused.
+    override def visitCast(expr: String, exprDataType: DataType, dataType: DataType): String = {
+      (exprDataType, dataType) match {
+        // A decimal is cast to Spark's DECIMAL(p, s) first, because MONEY and SMALLMONEY columns,
+        // which Spark reads as decimals, would otherwise be printed with 2 fractional digits.
+        case (d: DecimalType, _: StringType) if rendersDecimalAsSpark(d) =>
+          super.visitCast(s"CAST($expr AS DECIMAL(${d.precision},${d.scale}))", d, dataType)
+        case (_, _: StringType) if !rendersCastToStringAsSpark(exprDataType) =>
+          throw new UnsupportedOperationException(
+            s"Cannot push down CAST from ${exprDataType.sql} to ${dataType.sql}")
+        case _ => super.visitCast(expr, exprDataType, dataType)
+      }
+    }
+
+    private def rendersCastToStringAsSpark(from: DataType): Boolean = from match {
+      case ByteType | ShortType | IntegerType | LongType | DateType => true
+      case _: StringType => true
+      case _ => false
+    }
+
+    // With ANSI mode off, Spark can print decimals with a scale above 6 in exponent notation,
+    // such as a DECIMAL(20,10) zero as '0E-10', and the V2 Cast does not say which mode Spark
+    // uses, so they are not pushed.
+    // TODO: carry the cast's eval mode into the V2 Cast, so that ANSI-mode casts from these
+    // decimals can be pushed again.
+    private def rendersDecimalAsSpark(d: DecimalType): Boolean = d.scale >= 0 && d.scale <= 6
 
     override def visitSQLFunction(funcName: String, inputs: Array[String]): String =
       funcName match {
@@ -133,6 +184,13 @@ private case class MsSqlServerDialect() extends JdbcDialect with NoLegacyJDBCErr
             visitCaseWhen(stringArray) + " = 1"
           case _ => super.build(expr)
         }
+        // MsSqlServer types decimal arithmetic by its own precision and scale rules, so the
+        // text of a computed decimal can differ from Spark's (3 + 0.5 over DECIMAL(38,0) and
+        // DECIMAL(38,6) prints '4'). Only decimal columns are cast to a string remotely.
+        case c: V2Cast if c.dataType().isInstanceOf[StringType] &&
+            c.expressionDataType().isInstanceOf[DecimalType] &&
+            !c.expression().isInstanceOf[NamedReference] =>
+          visitUnexpectedExpr(expr)
         case _ => super.build(expr)
       }
     }
@@ -166,6 +224,7 @@ private case class MsSqlServerDialect() extends JdbcDialect with NoLegacyJDBCErr
       case java.sql.Types.REAL if !SQLConf.get.legacyMsSqlServerNumericMappingEnabled =>
         Some(FloatType)
       case GEOMETRY | GEOGRAPHY => Some(BinaryType)
+      case JSON => Some(StringType)
       case _ => None
     }
   }
@@ -210,8 +269,13 @@ private case class MsSqlServerDialect() extends JdbcDialect with NoLegacyJDBCErr
       columnName: String,
       newName: String,
       dbMajorVersion: Int): String = {
-    s"EXEC sp_rename '$tableName.${quoteIdentifier(columnName)}'," +
-      s" ${quoteIdentifier(newName)}, 'COLUMN'"
+    // sp_rename takes @objname as a string value rather than at identifier position, so the
+    // qualified "table.column" name needs both layers: quoteIdentifier for the identifier that
+    // sp_rename itself parses out of the string, and escapeSql for the string literal carrying
+    // it. escapeSql only doubles the single quote, so the generated text is unchanged for any
+    // name that does not contain one.
+    val objName = escapeSql(s"$tableName.${quoteIdentifier(columnName)}")
+    s"EXEC sp_rename '$objName', ${quoteIdentifier(newName)}, 'COLUMN'"
   }
 
   // scalastyle:off line.size.limit
@@ -299,7 +363,8 @@ private case class MsSqlServerDialect() extends JdbcDialect with NoLegacyJDBCErr
 
 private object MsSqlServerDialect {
   // Special JDBC types in Microsoft SQL Server.
-  // https://github.com/microsoft/mssql-jdbc/blob/v9.4.1/src/main/java/microsoft/sql/Types.java
+  // https://github.com/microsoft/mssql-jdbc/blob/v13.2.1/src/main/java/microsoft/sql/Types.java
   final val GEOMETRY = -157
   final val GEOGRAPHY = -158
+  final val JSON = -159
 }

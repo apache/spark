@@ -19,8 +19,9 @@
 A collections of builtin protobuf functions
 """
 
-from typing import Dict, Optional, TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Dict, Optional, cast
 
+from pyspark.errors import PySparkRuntimeError
 from pyspark.sql.column import Column
 from pyspark.sql.utils import get_active_spark_context, try_remote_protobuf_functions
 from pyspark.util import _print_missing_jar
@@ -138,6 +139,7 @@ def from_protobuf(
     +------------------+
     """
     from py4j.java_gateway import JVMView
+
     from pyspark.sql.classic.column import _to_java_column
 
     sc = get_active_spark_context()
@@ -260,6 +262,7 @@ def to_protobuf(
     +----------------------------+
     """
     from py4j.java_gateway import JVMView
+
     from pyspark.sql.classic.column import _to_java_column
 
     sc = get_active_spark_context()
@@ -286,14 +289,25 @@ def to_protobuf(
 
 
 def _read_descriptor_set_file(filePath: str) -> bytes:
-    # TODO(SPARK-43847): Throw structured errors like "PROTOBUF_DESCRIPTOR_FILE_NOT_FOUND" etc.
-    with open(filePath, "rb") as f:
-        return f.read()
+    try:
+        with open(filePath, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        raise PySparkRuntimeError(
+            errorClass="PROTOBUF_DESCRIPTOR_FILE_NOT_FOUND",
+            messageParameters={"filePath": filePath},
+        )
+    except OSError as e:
+        raise PySparkRuntimeError(
+            errorClass="PROTOBUF_DESCRIPTOR_FILE_READ_FAILED",
+            messageParameters={"filePath": filePath, "error": str(e)},
+        )
 
 
 def _test() -> None:
     import os
     import sys
+
     from pyspark.testing.sqlutils import search_jar
 
     protobuf_jar = search_jar("connector/protobuf", "spark-protobuf-assembly-", "spark-protobuf")
@@ -311,8 +325,9 @@ def _test() -> None:
         os.environ["PYSPARK_SUBMIT_ARGS"] = " ".join([jars_args, existing_args])
 
     import doctest
-    from pyspark.sql import SparkSession
+
     import pyspark.sql.protobuf.functions
+    from pyspark.sql import SparkSession
 
     globs = pyspark.sql.protobuf.functions.__dict__.copy()
     spark = (

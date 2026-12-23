@@ -20,7 +20,7 @@ package org.apache.spark
 import java.io.File
 import java.net.{MalformedURLException, URI}
 import java.nio.file.Files
-import java.util.concurrent.{CountDownLatch, Semaphore, TimeUnit}
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, Semaphore, TimeUnit}
 
 import scala.concurrent.duration._
 import scala.io.Source
@@ -32,21 +32,30 @@ import org.apache.hadoop.ipc.{CallerContext => HadoopCallerContext}
 import org.apache.hadoop.mapred.TextInputFormat
 import org.apache.hadoop.mapreduce.lib.input.{TextInputFormat => NewTextInputFormat}
 import org.apache.logging.log4j.{Level, LogManager}
+import org.apache.logging.log4j.core.config.Configurator
 import org.json4s.{DefaultFormats, Extraction}
+import org.mockito.ArgumentMatchers.{any, eq => meq}
+import org.mockito.Mockito.{mock, verify, when}
 import org.scalatest.concurrent.Eventually
 import org.scalatest.matchers.must.Matchers._
 
 import org.apache.spark.TestUtils._
+import org.apache.spark.deploy.LocalSparkCluster
 import org.apache.spark.executor.ExecutorExitCode
 import org.apache.spark.internal.config._
 import org.apache.spark.internal.config.Tests._
 import org.apache.spark.internal.config.UI._
 import org.apache.spark.launcher.SparkLauncher
+import org.apache.spark.network.TransportContext
+import org.apache.spark.network.netty.SparkTransportConf
+import org.apache.spark.network.shuffle.ExternalBlockHandler
 import org.apache.spark.resource.ResourceAllocation
 import org.apache.spark.resource.ResourceUtils._
 import org.apache.spark.resource.TestResourceIDs._
-import org.apache.spark.scheduler.{LiveListenerBus, SparkListener, SparkListenerExecutorMetricsUpdate, SparkListenerJobStart, SparkListenerTaskEnd, SparkListenerTaskStart}
+import org.apache.spark.scheduler.{LiveListenerBus, SparkListener, SparkListenerExecutorMetricsUpdate, SparkListenerJobStart, SparkListenerStageSubmitted, SparkListenerTaskEnd, SparkListenerTaskStart}
+import org.apache.spark.scheduler.cluster.CoarseGrainedSchedulerBackend
 import org.apache.spark.shuffle.FetchFailedException
+import org.apache.spark.storage.StorageLevel
 import org.apache.spark.util.{ThreadUtils, Utils}
 import org.apache.spark.util.ArrayImplicits._
 
@@ -630,15 +639,44 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
   }
 
   test("SPARK-43782: conf to override log level") {
-    sc = new SparkContext(new SparkConf().setAppName("test").setMaster("local")
-      .set(SPARK_LOG_LEVEL, "ERROR"))
-    assert(LogManager.getRootLogger().getLevel === Level.ERROR)
-    sc.stop()
+    val rootLevel = LogManager.getRootLogger().getLevel
+    try {
+      sc = new SparkContext(new SparkConf().setAppName("test").setMaster("local")
+        .set(SPARK_LOG_LEVEL, "ERROR"))
+      assert(LogManager.getRootLogger().getLevel === Level.ERROR)
+      sc.stop()
 
-    sc = new SparkContext(new SparkConf().setAppName("test").setMaster("local")
-      .set(SPARK_LOG_LEVEL, "TRACE"))
-    assert(LogManager.getRootLogger().getLevel === Level.TRACE)
-    sc.stop()
+      sc = new SparkContext(new SparkConf().setAppName("test").setMaster("local")
+        .set(SPARK_LOG_LEVEL, "TRACE"))
+      assert(LogManager.getRootLogger().getLevel === Level.TRACE)
+      sc.stop()
+    } finally {
+      Utils.setLogLevel(rootLevel)
+    }
+  }
+
+  test("SPARK-59059: conf to override log level of a specific logger") {
+    val logger = "org.apache.spark.SparkContextSuite.testLogger"
+    val rootLevel = LogManager.getRootLogger().getLevel
+
+    try {
+      sc = new SparkContext(new SparkConf().setAppName("test").setMaster("local")
+        .set(SPARK_LOG_LEVEL, "ERROR")
+        .set(SPARK_LOG_LEVEL_PREFIX + logger, "DEBUG"))
+      assert(LogManager.getLogger(logger).getLevel === Level.DEBUG)
+      assert(LogManager.getRootLogger().getLevel === Level.ERROR)
+    } finally {
+      Configurator.setLevel(logger, rootLevel)
+      Utils.setLogLevel(rootLevel)
+    }
+  }
+
+  test("SPARK-59059: invalid per-logger log level is rejected") {
+    val e = intercept[IllegalArgumentException] {
+      Utils.setLoggerLevels(
+        new SparkConf().set(SPARK_LOG_LEVEL_PREFIX + "org.apache.spark", "NOT_A_LEVEL"))
+    }
+    assert(e.getMessage.contains("spark.log.level.org.apache.spark"))
   }
 
   test("register and deregister Spark listener from SparkContext") {
@@ -1419,7 +1457,7 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
     // should be counted as network failure, and thus the job should not throw SparkException.
 
     val conf = new SparkConf().set(TASK_MAX_FAILURES, 1)
-    val sc = new SparkContext("local-cluster[1, 1, 1024]", "test-exit-code-heartbeat", conf)
+    sc = new SparkContext("local-cluster[1, 1, 1024]", "test-exit-code-heartbeat", conf)
     val result = sc.parallelize(1 to 10, 1).map { x =>
       val context = org.apache.spark.TaskContext.get()
       if (context.taskAttemptId() == 0) {
@@ -1432,18 +1470,18 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
     sc.stop()
   }
 
-  test("SPARK-39957: ExitCode HEARTBEAT_FAILURE will be counted as task failure when" +
+  test("SPARK-39957: ExitCode HEARTBEAT_FAILURE will be counted as task failure when " +
     "EXECUTOR_REMOVE_DELAY is disabled") {
     // If the executor is removed by onDisconnected, the executor loss will be considered as a task
     // failure. Spark will throw a SparkException because TASK_MAX_FAILURES is 1.
 
     val conf = new SparkConf().set(TASK_MAX_FAILURES, 1).set(EXECUTOR_REMOVE_DELAY.key, "0s")
-    val sc = new SparkContext("local-cluster[1, 1, 1024]", "test-exit-code-heartbeat", conf)
+    sc = new SparkContext("local-cluster[1, 1, 1024]", "test-exit-code-heartbeat", conf)
     eventually(timeout(30.seconds), interval(1.seconds)) {
       val e = intercept[SparkException] {
         sc.parallelize(1 to 10, 1).map { x =>
           val context = org.apache.spark.TaskContext.get()
-          if (context.taskAttemptId() == 0) {
+          if (context.attemptNumber() == 0) {
             System.exit(ExecutorExitCode.HEARTBEAT_FAILURE)
           } else {
             x
@@ -1466,7 +1504,7 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
   test("SPARK-50247: BLOCK_MANAGER_REREGISTRATION_FAILED should be counted as network failure") {
     // This test case follows the test structure of HEARTBEAT_FAILURE error code (SPARK-39957)
     val conf = new SparkConf().set(TASK_MAX_FAILURES, 1)
-    val sc = new SparkContext("local-cluster[1, 1, 1024]", "test-exit-code", conf)
+    sc = new SparkContext("local-cluster[1, 1, 1024]", "test-exit-code", conf)
     val result = sc.parallelize(1 to 10, 1).map { x =>
       val context = org.apache.spark.TaskContext.get()
       if (context.taskAttemptId() == 0) {
@@ -1483,12 +1521,12 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
     "EXECUTOR_REMOVE_DELAY is disabled") {
     // This test case follows the test structure of HEARTBEAT_FAILURE error code (SPARK-39957)
     val conf = new SparkConf().set(TASK_MAX_FAILURES, 1).set(EXECUTOR_REMOVE_DELAY.key, "0s")
-    val sc = new SparkContext("local-cluster[1, 1, 1024]", "test-exit-code", conf)
+    sc = new SparkContext("local-cluster[1, 1, 1024]", "test-exit-code", conf)
     eventually(timeout(30.seconds), interval(1.seconds)) {
       val e = intercept[SparkException] {
         sc.parallelize(1 to 10, 1).map { x =>
           val context = org.apache.spark.TaskContext.get()
-          if (context.taskAttemptId() == 0) {
+          if (context.attemptNumber() == 0) {
             System.exit(ExecutorExitCode.BLOCK_MANAGER_REREGISTRATION_FAILED)
           } else {
             x
@@ -1554,6 +1592,10 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
       .set(MEMORY_OFFHEAP_SIZE, 5L * 1024 * 1024)
     sc = new SparkContext(conf)
     assert(sc.env.memoryManager.maxOffHeapStorageMemory === 0)
+    sc.listenerBus.waitUntilEmpty()
+    val metrics = sc.statusStore.executorSummary(SparkContext.DRIVER_IDENTIFIER)
+      .memoryMetrics.get
+    assert(metrics.totalOffHeapStorageMemory === 0)
   }
 
   test("SPARK-57867: Driver should reserve off-heap memory in local mode") {
@@ -1564,6 +1606,40 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
       .set(MEMORY_OFFHEAP_SIZE, 5L * 1024 * 1024)
     sc = new SparkContext(conf)
     assert(sc.env.memoryManager.maxOffHeapStorageMemory > 0)
+  }
+
+  test("SPARK-62374: Driver reports its off-heap storage memory in local mode") {
+    val conf = new SparkConf()
+      .setAppName("test")
+      .setMaster("local")
+      .set(MEMORY_OFFHEAP_ENABLED, true)
+      .set(MEMORY_OFFHEAP_SIZE, 5L * 1024 * 1024)
+    sc = new SparkContext(conf)
+    // In local mode, tasks run in the driver and can store off-heap blocks there.
+    val rdd = sc.parallelize(1 to 10, 1).persist(StorageLevel.OFF_HEAP)
+    rdd.count()
+    sc.listenerBus.waitUntilEmpty()
+    val metrics = sc.statusStore.executorSummary(SparkContext.DRIVER_IDENTIFIER)
+      .memoryMetrics.get
+    assert(metrics.totalOffHeapStorageMemory > 0)
+    assert(metrics.totalOffHeapStorageMemory === sc.env.memoryManager.maxOffHeapStorageMemory)
+    assert(metrics.usedOffHeapStorageMemory > 0)
+    assert(metrics.usedOffHeapStorageMemory <= metrics.totalOffHeapStorageMemory)
+    rdd.unpersist(blocking = true)
+  }
+
+  test("SPARK-62647: Stop the local cluster when the driver memory manager fails to initialize") {
+    val conf = new SparkConf()
+      .setAppName("test")
+      .setMaster("local-cluster[1,1,1024]")
+      .set(EXECUTOR_MEMORY.key, "100m")
+      // Tests skip the minimum memory check unless the reserved memory is set.
+      .set(TEST_RESERVED_MEMORY, 300L * 1024 * 1024)
+    val e = intercept[SparkIllegalArgumentException] {
+      new SparkContext(conf)
+    }
+    assert(e.getCondition === "INVALID_EXECUTOR_MEMORY.CONFIG_MEMORY")
+    assert(LocalSparkCluster.get.isEmpty)
   }
 
   test("SPARK-41246: fail-fast on RDD id overflow") {
@@ -1577,6 +1653,149 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
     }
     assert(err.getMessage.contains("Int.MaxValue"))
     assert(err.getMessage.contains("overflowed"))
+  }
+
+  test("SPARK-58828: holdExecutors and resumeExecutors are unsupported by the local scheduler") {
+    sc = new SparkContext(new SparkConf().setAppName("test").setMaster("local"))
+    assert(!sc.executorHoldSupported)
+    assert(!sc.holdExecutors())
+    assert(!sc.resumeExecutors())
+  }
+
+  test("SPARK-58828: holdExecutors requires external shuffle service and decommission support") {
+    sc = new SparkContext(
+      new SparkConf().setAppName("test").setMaster("local-cluster[1,1,1024]"))
+    assert(!sc.executorHoldSupported)
+    val err = intercept[IllegalArgumentException] {
+      sc.holdExecutors()
+    }
+    assert(err.getMessage.contains(SHUFFLE_SERVICE_ENABLED.key))
+    assert(err.getMessage.contains(DECOMMISSION_ENABLED.key))
+  }
+
+  private def withExternalShuffleServer(conf: SparkConf)(body: => Unit): Unit = {
+    // The executors register with the external shuffle service on startup, so run one
+    val transportConf = SparkTransportConf.fromSparkConf(conf, "shuffle", numUsableCores = 2)
+    val rpcHandler = new ExternalBlockHandler(transportConf, null)
+    val transportContext = new TransportContext(transportConf, rpcHandler)
+    val server = transportContext.createServer()
+    try {
+      conf.set(SHUFFLE_SERVICE_PORT, server.getPort)
+      body
+    } finally {
+      Utils.tryLogNonFatalError(server.close())
+      Utils.tryLogNonFatalError(rpcHandler.close())
+      Utils.tryLogNonFatalError(transportContext.close())
+    }
+  }
+
+  private def verifyHoldAndResumeExecutors(conf: SparkConf): Unit = {
+    withExternalShuffleServer(conf) {
+      sc = new SparkContext(conf)
+      TestUtils.waitUntilExecutorsUp(sc, 1, 60000)
+      assert(sc.executorHoldSupported)
+      assert(!sc.executorsHeld)
+
+      // Shuffle output written before the hold must survive the drain
+      val shuffled = sc.parallelize(1 to 100, 4).map(i => (i % 8, i)).reduceByKey(_ + _)
+      assert(shuffled.count() === 8)
+      val shuffleId =
+        shuffled.dependencies.head.asInstanceOf[ShuffleDependency[_, _, _]].shuffleId
+      val tracker = sc.env.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
+      assert(tracker.getNumAvailableOutputs(shuffleId) === 4)
+
+      assert(sc.holdExecutors())
+      assert(sc.executorsHeld)
+      // The executor finishes decommissioning and exits, and no new one replaces it
+      eventually(timeout(60.seconds)) {
+        assert(sc.getExecutorIds().isEmpty)
+      }
+      // And stays drained: a transiently empty poll would also pass the check above under a
+      // register-and-drain churn, so verify the zero requirement actually settled
+      Thread.sleep(2000)
+      assert(sc.getExecutorIds().isEmpty)
+
+      assert(sc.resumeExecutors())
+      assert(!sc.executorsHeld)
+      // The restored requirement brings an executor back
+      eventually(timeout(60.seconds)) {
+        assert(sc.getExecutorIds().nonEmpty)
+      }
+
+      // The map output survived the drain: only the reduce stage re-runs when the shuffle is
+      // read again. Asserted after the job, since the executor removal is processed
+      // asynchronously on the DAGScheduler event loop.
+      val submitted = new ConcurrentLinkedQueue[Int]()
+      sc.addSparkListener(new SparkListener {
+        override def onStageSubmitted(e: SparkListenerStageSubmitted): Unit =
+          submitted.add(e.stageInfo.stageId)
+      })
+      assert(shuffled.collect().length === 8)
+      sc.listenerBus.waitUntilEmpty()
+      assert(submitted.size() === 1, s"expected only the reduce stage, got $submitted")
+      assert(tracker.getNumAvailableOutputs(shuffleId) === 4)
+    }
+  }
+
+  test("SPARK-58828: holdExecutors drains the executors and resumeExecutors brings them back") {
+    verifyHoldAndResumeExecutors(
+      new SparkConf().setAppName("test").setMaster("local-cluster[1,1,1024]")
+        .set(SHUFFLE_SERVICE_ENABLED, true)
+        .set(DECOMMISSION_ENABLED, true))
+  }
+
+  test("SPARK-58828: hold and resume the executors with dynamic allocation") {
+    verifyHoldAndResumeExecutors(
+      new SparkConf().setAppName("test").setMaster("local-cluster[1,1,1024]")
+        .set(SHUFFLE_SERVICE_ENABLED, true)
+        .set(DECOMMISSION_ENABLED, true)
+        .set(DYN_ALLOCATION_ENABLED, true)
+        .set(DYN_ALLOCATION_INITIAL_EXECUTORS, 1)
+        .set(DYN_ALLOCATION_MIN_EXECUTORS, 1))
+  }
+
+  test("SPARK-58828: a task running at the hold finishes and a pending one runs after resume") {
+    val conf = new SparkConf().setAppName("test").setMaster("local-cluster[1,1,1024]")
+      .set(SHUFFLE_SERVICE_ENABLED, true)
+      .set(DECOMMISSION_ENABLED, true)
+    withExternalShuffleServer(conf) {
+      sc = new SparkContext(conf)
+      TestUtils.waitUntilExecutorsUp(sc, 1, 60000)
+      val taskStarted = new Semaphore(0)
+      sc.addSparkListener(new SparkListener {
+        override def onTaskStart(taskStart: SparkListenerTaskStart): Unit = taskStarted.release()
+      })
+      // Two tasks on one core: the second is still pending when the hold starts
+      val result = sc.parallelize(1 to 2, 2).map { i => Thread.sleep(2000); i * 10 }.collectAsync()
+      assert(taskStarted.tryAcquire(1, 60, TimeUnit.SECONDS))
+      assert(sc.holdExecutors())
+      // The running task finishes before the executor exits
+      eventually(timeout(60.seconds)) {
+        assert(sc.getExecutorIds().isEmpty)
+      }
+      assert(sc.resumeExecutors())
+      // The pending task runs after the resume and the job completes with no lost work
+      assert(ThreadUtils.awaitResult(result, 2.minutes).sorted === Seq(10, 20))
+    }
+  }
+
+  test("SPARK-58828: restoring the hold invariant pushes a zero requirement and drains") {
+    sc = new SparkContext(new SparkConf().setAppName("test").setMaster("local"))
+    val backend = mock(classOf[CoarseGrainedSchedulerBackend])
+    when(backend.republishRequestedTotals()).thenReturn(true)
+    when(backend.getExecutorIds()).thenReturn(Seq("1", "2"))
+    when(backend.decommissionExecutors(any(), any(), any())).thenReturn(Seq("1", "2"))
+    assert(sc.zeroExecutorRequirementAndDrain(backend))
+    verify(backend).republishRequestedTotals()
+    verify(backend).decommissionExecutors(any(), meq(false), meq(false))
+
+    // A failed publish must not abort the drain
+    val failing = mock(classOf[CoarseGrainedSchedulerBackend])
+    when(failing.republishRequestedTotals()).thenThrow(new RuntimeException("boom"))
+    when(failing.getExecutorIds()).thenReturn(Seq("3"))
+    when(failing.decommissionExecutors(any(), any(), any())).thenReturn(Seq("3"))
+    assert(!sc.zeroExecutorRequirementAndDrain(failing))
+    verify(failing).decommissionExecutors(any(), meq(false), meq(false))
   }
 }
 

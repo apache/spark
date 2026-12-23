@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.catalyst.trees
 
+import java.lang.invoke.MethodHandles
 import java.util.{IdentityHashMap, UUID}
 
 import scala.annotation.nowarn
@@ -49,12 +50,57 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.storage.StorageLevel
-import org.apache.spark.util.{BestEffortLazyVal, Utils}
 import org.apache.spark.util.ArrayImplicits._
+import org.apache.spark.util.Utils
 import org.apache.spark.util.collection.BitSet
 
 /** Used by [[TreeNode.getNodeNumbered]] when traversing the tree for a given number */
 private class MutableInt(var i: Int)
+
+/** The state of a tree string being generated, see [[TreeNode.printInnerChildrenOnce]]. */
+private class TreeStringState {
+  // The number of lines of the tree string generated so far.
+  var numLines: Int = 0
+  // The shared inner children shown so far, each with the line it started with and the number of
+  // that line once generated.
+  val shownInnerChildren = new IdentityHashMap[TreeNode[_], (String, Int)]()
+  // The shared inner child being shown whose first line is not generated yet, or null.
+  var startingInnerChild: TreeNode[_] = null
+
+  /** Wraps `append` so that the lines of the tree string are counted. */
+  def countingLines(append: String => Unit): String => Unit = { str =>
+    var i = str.indexOf('\n')
+    while (i >= 0) {
+      numLines += 1
+      i = str.indexOf('\n', i + 1)
+    }
+    append(str)
+  }
+}
+
+private object TreeNode {
+  // Volatile fields provide safe publication but need compare-and-set to ensure concurrent readers
+  // return the same cached instance. VarHandles avoid allocating an atomic wrapper for every node.
+  // Cache computations must not return null because null marks an uninitialized cache.
+  private val lookup = MethodHandles.privateLookupIn(classOf[TreeNode[_]], MethodHandles.lookup())
+
+  val treePatternBitsCache =
+    lookup.findVarHandle(classOf[TreeNode[_]], "treePatternBitsCacheValue", classOf[BitSet])
+  val containsChildCache =
+    lookup.findVarHandle(classOf[TreeNode[_]], "containsChildCacheValue", classOf[Set[_]])
+  val heightCache =
+    lookup.findVarHandle(classOf[TreeNode[_]], "heightCacheValue", classOf[Integer])
+  val hashCodeCache =
+    lookup.findVarHandle(classOf[TreeNode[_]], "hashCodeCacheValue", classOf[Integer])
+  val allChildrenCache = lookup.findVarHandle(
+    classOf[TreeNode[_]], "allChildrenCacheValue", classOf[IdentityHashMap[_, _]])
+
+  // The state of the tree string this thread is generating, or null outside of one.
+  val treeStringState = new ThreadLocal[TreeStringState]
+
+  def newIdentitySet(): java.util.Set[TreeNode[_]] =
+    java.util.Collections.newSetFromMap(new IdentityHashMap[TreeNode[_], java.lang.Boolean]())
+}
 
 // A tag of a `TreeNode`, which defines name and type
 // Note: In general, if developers only care about its tagging capabilities,
@@ -118,8 +164,19 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
    * A BitSet of tree patterns for this TreeNode and its subtree. If this TreeNode and its
    * subtree contains a pattern `P`, the corresponding bit for `P.id` is set in this BitSet.
    */
-  private val _treePatternBits = new BestEffortLazyVal[BitSet](() => getDefaultTreePatternBits)
-  override def treePatternBits: BitSet = _treePatternBits()
+  @volatile private var treePatternBitsCacheValue: BitSet = _
+  override def treePatternBits: BitSet = {
+    var value = treePatternBitsCacheValue
+    if (value eq null) {
+      val computed = getDefaultTreePatternBits
+      if (TreeNode.treePatternBitsCache.compareAndSet(this, null, computed)) {
+        value = computed
+      } else {
+        value = treePatternBitsCacheValue
+      }
+    }
+    value
+  }
 
   /**
    * A BitSet of rule ids to record ineffective rules for this TreeNode and its subtree.
@@ -220,15 +277,47 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
    */
   def children: Seq[BaseType]
 
-  private val _containsChild = new BestEffortLazyVal[Set[TreeNode[_]]](() => children.toSet)
-  def containsChild: Set[TreeNode[_]] = _containsChild()
+  @volatile private var containsChildCacheValue: Set[TreeNode[_]] = _
+  def containsChild: Set[TreeNode[_]] = {
+    var value = containsChildCacheValue
+    if (value eq null) {
+      val computed = children.iterator.map(child => child: TreeNode[_]).toSet
+      if (TreeNode.containsChildCache.compareAndSet(this, null, computed)) {
+        value = computed
+      } else {
+        value = containsChildCacheValue
+      }
+    }
+    value
+  }
 
-  private val _height = new BestEffortLazyVal[Integer](() =>
-    children.map(_.height).reduceOption(_ max _).getOrElse(0) + 1)
-  def height: Int = _height()
+  @volatile private var heightCacheValue: Integer = _
+  def height: Int = {
+    var value = heightCacheValue
+    if (value eq null) {
+      val computed = Integer.valueOf(children.map(_.height).reduceOption(_ max _).getOrElse(0) + 1)
+      if (TreeNode.heightCache.compareAndSet(this, null, computed)) {
+        value = computed
+      } else {
+        value = heightCacheValue
+      }
+    }
+    value
+  }
 
-  private val _hashCode = new BestEffortLazyVal[Integer](() => MurmurHash3.caseClassHash(this))
-  override def hashCode(): Int = _hashCode()
+  @volatile private var hashCodeCacheValue: Integer = _
+  override def hashCode(): Int = {
+    var value = hashCodeCacheValue
+    if (value eq null) {
+      val computed = Integer.valueOf(MurmurHash3.caseClassHash(this))
+      if (TreeNode.hashCodeCache.compareAndSet(this, null, computed)) {
+        value = computed
+      } else {
+        value = hashCodeCacheValue
+      }
+    }
+    value
+  }
 
   /**
    * Faster version of equality which short-circuits when two treeNodes are the same instance.
@@ -471,6 +560,33 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
     transformDownWithPruning(AlwaysProcess.fn, UnknownRuleId)(rule)
   }
 
+  // Avoid allocating CurrentOrigin.withOrigin's by-name closure at every node.
+  private def applyRule(
+      node: BaseType,
+      rule: PartialFunction[BaseType, BaseType]): BaseType = {
+    val previousOrigin = CurrentOrigin.get
+    CurrentOrigin.set(origin)
+    try {
+      rule.applyOrElse(node, identity[BaseType])
+    } finally {
+      CurrentOrigin.set(previousOrigin)
+    }
+  }
+
+  /**
+   * A variant of [[transformDown]] that retains structurally equal replacement nodes.
+   */
+  private[sql] def transformDownWithReferenceEquality(
+      rule: PartialFunction[BaseType, BaseType]): BaseType = {
+    val afterRule = applyRule(this, rule)
+    if (this eq afterRule) {
+      mapChildrenWithReferenceEquality(_.transformDownWithReferenceEquality(rule))
+    } else {
+      afterRule.copyTagsFrom(this)
+      afterRule.mapChildrenWithReferenceEquality(_.transformDownWithReferenceEquality(rule))
+    }
+  }
+
   /**
    * Returns a copy of this node where `rule` has been recursively applied to it and all of its
    * children (pre-order). When `rule` does not apply to a given node it is left unchanged.
@@ -491,9 +607,7 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
     if (!cond.apply(this) || isRuleIneffective(ruleId)) {
       return this
     }
-    val afterRule = CurrentOrigin.withOrigin(origin) {
-      rule.applyOrElse(this, identity[BaseType])
-    }
+    val afterRule = applyRule(this, rule)
 
     // Check if unchanged and then possibly return old copy to avoid gc churn.
     if (this fastEquals afterRule) {
@@ -544,15 +658,8 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
       return this
     }
     val afterRuleOnChildren = mapChildren(_.transformUpWithPruning(cond, ruleId)(rule))
-    val newNode = if (this fastEquals afterRuleOnChildren) {
-      CurrentOrigin.withOrigin(origin) {
-        rule.applyOrElse(this, identity[BaseType])
-      }
-    } else {
-      CurrentOrigin.withOrigin(origin) {
-        rule.applyOrElse(afterRuleOnChildren, identity[BaseType])
-      }
-    }
+    val ruleInput = if (this fastEquals afterRuleOnChildren) this else afterRuleOnChildren
+    val newNode = applyRule(ruleInput, rule)
     if (this eq newNode) {
       markRuleAsIneffective(ruleId)
       this
@@ -729,10 +836,69 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
    * Returns a copy of this node where `f` has been applied to all the nodes in `children`.
    */
   def mapChildren(f: BaseType => BaseType): BaseType = {
-    if (containsChild.nonEmpty) {
-      withNewChildren(children.map(f))
-    } else {
+    val oldChildren = children
+    if (oldChildren.isEmpty) return this
+
+    // Invoke `f` once per child and defer allocating the replacement array until `f` returns a
+    // distinct instance. Backfill the reference-equal prefix when that first happens. `changed`
+    // records whether any change was material (`!fastEquals`). If no child changed materially we
+    // return `this` and drop the array -- an equal-but-distinct replacement alone does not require
+    // rebuilding the parent.
+    var newChildren: Array[BaseType] = null
+    var changed = false
+    var index = 0
+    val childIterator = oldChildren.iterator
+    while (childIterator.hasNext) {
+      val oldChild = childIterator.next()
+      val newChild = f(oldChild)
+      if (oldChild ne newChild) {
+        if (newChildren eq null) {
+          // First distinct replacement: allocate the result array and backfill the
+          // reference-equal prefix.
+          newChildren = new Array[TreeNode[_]](oldChildren.size).asInstanceOf[Array[BaseType]]
+          val originalIterator = oldChildren.iterator
+          var priorIndex = 0
+          while (priorIndex < index) {
+            newChildren(priorIndex) = originalIterator.next()
+            priorIndex += 1
+          }
+        }
+        if (!changed && !oldChild.fastEquals(newChild)) changed = true
+        newChildren(index) = newChild
+      } else if (newChildren ne null) {
+        newChildren(index) = oldChild
+      }
+      index += 1
+    }
+    if (!changed) {
+      // Every distinct replacement was only equal-but-distinct, so the parent is unchanged --
+      // matching `withNewChildren(children.map(f))`, which also returns `this` here.
       this
+    } else {
+      // A child changed materially; rebuild. Call `withNewChildrenInternal` directly (as the
+      // arity traits do) rather than `withNewChildren`, whose size-assert and `childrenFastEquals`
+      // recheck are redundant here.
+      CurrentOrigin.withOrigin(origin) {
+        val res = withNewChildrenInternal(newChildren.toImmutableArraySeq)
+        res.copyTagsFrom(this)
+        res
+      }
+    }
+  }
+
+  private[sql] final def mapChildrenWithReferenceEquality(
+      f: BaseType => BaseType): BaseType = {
+    val newChildren = children.map(f)
+    if (children.iterator.zip(newChildren.iterator).forall { case (oldChild, newChild) =>
+        oldChild eq newChild
+      }) {
+      this
+    } else {
+      CurrentOrigin.withOrigin(origin) {
+        val res = withNewChildrenInternal(asIndexedSeq(newChildren))
+        res.copyTagsFrom(this)
+        res
+      }
     }
   }
 
@@ -866,14 +1032,22 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
    */
   protected def stringArgs: Iterator[Any] = productIterator
 
-  private val _allChildren = new BestEffortLazyVal[IdentityHashMap[TreeNode[_], Any]](() => {
-    val set = new IdentityHashMap[TreeNode[_], Any]()
-    (children ++ innerChildren).foreach {
-      set.put(_, null)
+  @volatile private var allChildrenCacheValue: IdentityHashMap[TreeNode[_], Any] = _
+  private def allChildren: IdentityHashMap[TreeNode[_], Any] = {
+    var value = allChildrenCacheValue
+    if (value eq null) {
+      val computed = new IdentityHashMap[TreeNode[_], Any]()
+      (children ++ innerChildren).foreach {
+        computed.put(_, null)
+      }
+      if (TreeNode.allChildrenCache.compareAndSet(this, null, computed)) {
+        value = computed
+      } else {
+        value = allChildrenCacheValue
+      }
     }
-    set
-  })
-  private def allChildren = _allChildren()
+    value
+  }
 
   private def redactMapString[K, V](map: Map[K, V], maxFields: Int): List[String] = {
     // For security reason, redact the map value if the key is in certain patterns
@@ -981,8 +1155,17 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
       maxFields: Int,
       printOperatorId: Boolean,
       printOutputColumns: Boolean): Unit = {
-    generateTreeString(0, new java.util.ArrayList(), append, verbose, "", addSuffix, maxFields,
-      printOperatorId, printOutputColumns, 0)
+    // A node may print a tree string of its own while this one is generated, so restore the
+    // enclosing scope afterwards.
+    val enclosingState = TreeNode.treeStringState.get()
+    val state = new TreeStringState
+    TreeNode.treeStringState.set(state)
+    try {
+      generateTreeString(0, new java.util.ArrayList(), state.countingLines(append), verbose, "",
+        addSuffix, maxFields, printOperatorId, printOutputColumns, 0)
+    } finally {
+      TreeNode.treeStringState.set(enclosingState)
+    }
   }
 
   /**
@@ -1003,7 +1186,8 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
    * physical plan for innerChildren, e.g. in-memory relation logical plan node has a reference
    * to the physical plan node it is referencing.
    */
-  def apply(number: Int): TreeNode[_] = getNodeNumbered(new MutableInt(number)).orNull
+  def apply(number: Int): TreeNode[_] =
+    getNodeNumbered(new MutableInt(number), TreeNode.newIdentitySet()).orNull
 
   /**
    * Returns the tree node at the specified number, used primarily for interactive debugging.
@@ -1013,7 +1197,9 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
    */
   def p(number: Int): BaseType = apply(number).asInstanceOf[BaseType]
 
-  private def getNodeNumbered(number: MutableInt): Option[TreeNode[_]] = {
+  private def getNodeNumbered(
+      number: MutableInt,
+      printed: java.util.Set[TreeNode[_]]): Option[TreeNode[_]] = {
     if (number.i < 0) {
       None
     } else if (number.i == 0) {
@@ -1021,8 +1207,20 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
     } else {
       number.i -= 1
       // Note that this traversal order must be the same as numberedTreeString.
-      innerChildren.map(_.getNodeNumbered(number)).find(_ != None).getOrElse {
-        children.map(_.getNodeNumbered(number)).find(_ != None).flatten
+      innerChildren.map { innerChild =>
+        if (printInnerChildrenOnce && !printed.add(innerChild)) {
+          // An inner child printed before is shown as a single line.
+          if (number.i == 0) {
+            Some(innerChild)
+          } else {
+            if (number.i > 0) number.i -= 1
+            None
+          }
+        } else {
+          innerChild.getNodeNumbered(number, printed)
+        }
+      }.find(_ != None).getOrElse {
+        children.map(_.getNodeNumbered(number, printed)).find(_ != None).flatten
       }
     }
   }
@@ -1032,6 +1230,21 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
    * For example, this can be used to show sub-queries.
    */
   def innerChildren: Seq[TreeNode[_]] = Seq.empty
+
+  /**
+   * Whether the inner children of this node may also be inner children of other nodes of the same
+   * tree, e.g. a cached plan that is read more than once. A tree string then shows each of them in
+   * full only once and later occurrences as a single line, so that a plan whose shared inner
+   * children nest does not print an exponential number of copies of them.
+   *
+   * That line repeats the first line generated while the inner child was shown in full, which is
+   * usually its own line but can be a descendant's, e.g. the first operator under a whole-stage
+   * codegen node. Without operator ids it also says how many lines above it that line is, since
+   * e.g. every adaptive cached plan starts with the same line. The count is relative so that it
+   * stays correct wherever the tree string is embedded. An inner child that generates no line is
+   * repeated by its simple string.
+   */
+  protected def printInnerChildrenOnce: Boolean = false
 
   def nodeWithOutputColumnsString(maxColumns: Int): String = simpleString(maxColumns)
 
@@ -1055,46 +1268,59 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
       printNodeId: Boolean,
       printOutputColumns: Boolean,
       indent: Int = 0): Unit = {
-    (0 until indent).foreach(_ => append("   "))
-    if (depth > 0) {
-      val iter = lastChildren.iterator
-      (0 until lastChildren.size - 1).foreach { i =>
-        val isLast = iter.next
-        append(if (isLast) "   " else ":  ")
-      }
-      append(if (lastChildren.get(lastChildren.size() - 1)) "+- " else ":- ")
-    }
-
-    val str = if (verbose) {
-      if (addSuffix) verboseStringWithSuffix(maxFields) else verboseString(maxFields)
-    } else if (printNodeId) {
-      simpleStringWithNodeId()
-    } else if (printOutputColumns) {
-      nodeWithOutputColumnsString(maxFields)
-    } else {
-      simpleString(maxFields)
-    }
-    append(prefix)
-    append(str)
-    append("\n")
+    generateNodeString(depth, lastChildren, append, verbose, prefix, addSuffix, maxFields,
+      printNodeId, printOutputColumns, indent)
 
     val innerChildrenLocal = innerChildren
     if (innerChildrenLocal.nonEmpty) {
+      val state = if (printInnerChildrenOnce) TreeNode.treeStringState.get() else null
+      def generateInnerChildTreeString(innerChild: TreeNode[_]): Unit = {
+        if (state != null && state.shownInnerChildren.containsKey(innerChild)) {
+          // Repeat the line the inner child started with, e.g. the one of the first operator
+          // under a whole-stage codegen node, which identifies it better than its own string.
+          generateTreePrefix(depth + 2, lastChildren, append, indent)
+          state.shownInnerChildren.get(innerChild) match {
+            case (line, _) if printNodeId =>
+              // The operator id in the line identifies the inner child.
+              append(line)
+              append(" (already shown above)\n")
+            case (line, lineNumber) =>
+              // Count back from this line rather than from the start of the tree string, which
+              // is usually embedded in a longer string, e.g. after the header of an explain.
+              val linesAbove = state.numLines - lineNumber
+              append(line)
+              append(s" (already shown $linesAbove ${if (linesAbove == 1) "line" else "lines"} " +
+                "above)\n")
+            case null =>
+              append(innerChild.simpleString(maxFields))
+              append(" (already shown above)\n")
+          }
+        } else {
+          if (state != null) {
+            state.shownInnerChildren.put(innerChild, null)
+            state.startingInnerChild = innerChild
+          }
+          innerChild.generateTreeString(
+            depth + 2, lastChildren, append, verbose,
+            addSuffix = addSuffix, maxFields = maxFields, printNodeId = printNodeId,
+            printOutputColumns = printOutputColumns, indent = indent)
+          // An inner child that generates no line, e.g. a subquery in formatted mode, must not be
+          // repeated by a line generated after it.
+          if (state != null && (state.startingInnerChild eq innerChild)) {
+            state.startingInnerChild = null
+          }
+        }
+      }
+
       lastChildren.add(children.isEmpty)
       lastChildren.add(false)
-      innerChildrenLocal.init.foreach(_.generateTreeString(
-        depth + 2, lastChildren, append, verbose,
-        addSuffix = addSuffix, maxFields = maxFields, printNodeId = printNodeId,
-        printOutputColumns = printOutputColumns, indent = indent))
+      innerChildrenLocal.init.foreach(generateInnerChildTreeString)
       lastChildren.remove(lastChildren.size() - 1)
       lastChildren.remove(lastChildren.size() - 1)
 
       lastChildren.add(children.isEmpty)
       lastChildren.add(true)
-      innerChildrenLocal.last.generateTreeString(
-        depth + 2, lastChildren, append, verbose,
-        addSuffix = addSuffix, maxFields = maxFields, printNodeId = printNodeId,
-        printOutputColumns = printOutputColumns, indent = indent)
+      generateInnerChildTreeString(innerChildrenLocal.last)
       lastChildren.remove(lastChildren.size() - 1)
       lastChildren.remove(lastChildren.size() - 1)
     }
@@ -1114,6 +1340,59 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
         addSuffix, maxFields, printNodeId = printNodeId, printOutputColumns = printOutputColumns,
         indent = indent)
       lastChildren.remove(lastChildren.size() - 1)
+    }
+  }
+
+  /** Appends the line of this node alone, without its inner children and children. */
+  private def generateNodeString(
+      depth: Int,
+      lastChildren: java.util.ArrayList[Boolean],
+      append: String => Unit,
+      verbose: Boolean,
+      prefix: String,
+      addSuffix: Boolean,
+      maxFields: Int,
+      printNodeId: Boolean,
+      printOutputColumns: Boolean,
+      indent: Int): Unit = {
+    val state = TreeNode.treeStringState.get()
+    val lineNumber = if (state != null) state.numLines else -1
+    generateTreePrefix(depth, lastChildren, append, indent)
+
+    val str = if (verbose) {
+      if (addSuffix) verboseStringWithSuffix(maxFields) else verboseString(maxFields)
+    } else if (printNodeId) {
+      simpleStringWithNodeId()
+    } else if (printOutputColumns) {
+      nodeWithOutputColumnsString(maxFields)
+    } else {
+      simpleString(maxFields)
+    }
+    append(prefix)
+    append(str)
+    append("\n")
+
+    if (state != null && state.startingInnerChild != null) {
+      // This line starts the shared inner child being shown.
+      state.shownInnerChildren.put(state.startingInnerChild, (prefix + str, lineNumber))
+      state.startingInnerChild = null
+    }
+  }
+
+  /** Appends the indentation and tree branches that start the line of a node. */
+  private def generateTreePrefix(
+      depth: Int,
+      lastChildren: java.util.ArrayList[Boolean],
+      append: String => Unit,
+      indent: Int): Unit = {
+    (0 until indent).foreach(_ => append("   "))
+    if (depth > 0) {
+      val iter = lastChildren.iterator
+      (0 until lastChildren.size - 1).foreach { i =>
+        val isLast = iter.next
+        append(if (isLast) "   " else ":  ")
+      }
+      append(if (lastChildren.get(lastChildren.size() - 1)) "+- " else ":- ")
     }
   }
 
@@ -1246,8 +1525,9 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
     case broadcast: BroadcastMode => true
     case table: CatalogTableType => true
     case storage: CatalogStorageFormat => true
-    // Write out product that contains TreeNode, since there are some Tuples such as cteRelations
-    // in With, branches in CaseWhen which are essential to understand the plan.
+    // Write out product that contains TreeNode, since there are some products such as
+    // UnresolvedCTERelation in UnresolvedWith, branches in CaseWhen which are essential to
+    // understand the plan.
     case p if p.productIterator.exists(_.isInstanceOf[TreeNode[_]]) => true
     case _ => false
   }

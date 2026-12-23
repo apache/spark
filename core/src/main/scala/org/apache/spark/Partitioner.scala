@@ -19,7 +19,6 @@ package org.apache.spark
 
 import java.io.{IOException, ObjectInputStream, ObjectOutputStream}
 
-import scala.collection.immutable.ArraySeq
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 import scala.math.log10
@@ -144,16 +143,16 @@ private[spark] class PartitionIdPassthrough(override val numPartitions: Int) ext
  * The `valueMap` is a map that contains tuples of (partition value, partition id). It is generated
  * by [[org.apache.spark.sql.catalyst.plans.physical.KeyedPartitioning]], used to partition
  * the other side of a join to make sure records with same partition value are in the same
- * partition.
+ * partition. Keys are looked up with `equals`/`hashCode`, so the caller must supply the map keys
+ * and the per-record lookup keys in a single representation that compares partition values
+ * consistently (the caller uses the partitioning's own `InternalRowComparableWrapper`s). Keys
+ * absent from the map fall back to a partition derived from the key's hash code.
  */
 private[spark] class KeyGroupedPartitioner(
-    valueMap: mutable.Map[Seq[Any], Int],
+    valueMap: Map[Any, Int],
     override val numPartitions: Int) extends Partitioner {
   override def getPartition(key: Any): Int = {
-    val keys = key.asInstanceOf[Seq[Any]]
-    val normalizedKeys = ArraySeq.from(keys)
-    valueMap.getOrElseUpdate(normalizedKeys,
-      Utils.nonNegativeMod(normalizedKeys.hashCode, numPartitions))
+    valueMap.getOrElse(key, Utils.nonNegativeMod(key.hashCode, numPartitions))
   }
 }
 
@@ -204,7 +203,10 @@ class RangePartitioner[K : Ordering : ClassTag, V](
       val sampleSize = math.min(samplePointsPerPartitionHint.toDouble * partitions, 1e6)
       // Assume the input partitions are roughly balanced and over-sample a little bit.
       val sampleSizePerPartition = math.ceil(3.0 * sampleSize / rdd.partitions.length).toInt
-      val (numItems, sketched) = RangePartitioner.sketch(rdd.map(_._1), sampleSizePerPartition)
+      // Keep range bounds stable across executions of the same input.
+      val legacyRddIdSeed = rdd.sparkContext.conf.get(config.LEGACY_RANGE_PARTITIONER_RDD_ID_SEED)
+      val (numItems, sketched) =
+        RangePartitioner.sketch(rdd.map(_._1), sampleSizePerPartition, legacyRddIdSeed)
       if (numItems == 0L) {
         Array.empty
       } else {
@@ -227,7 +229,8 @@ class RangePartitioner[K : Ordering : ClassTag, V](
         if (imbalancedPartitions.nonEmpty) {
           // Re-sample imbalanced partitions with the desired sampling probability.
           val imbalanced = new PartitionPruningRDD(rdd.map(_._1), imbalancedPartitions.contains)
-          val seed = byteswap32(-rdd.id - 1)
+          val seedShift = if (legacyRddIdSeed) rdd.id else 0
+          val seed = byteswap32(-seedShift - 1)
           val reSampled = imbalanced.sample(withReplacement = false, fraction, seed).collect()
           val weight = (1.0 / fraction).toFloat
           candidates ++= reSampled.map(x => (x, weight))
@@ -269,7 +272,10 @@ class RangePartitioner[K : Ordering : ClassTag, V](
 
   override def equals(other: Any): Boolean = other match {
     case r: RangePartitioner[_, _] =>
-      r.rangeBounds.sameElements(rangeBounds) && r.ascending == ascending
+      // Nonempty bounds can route differently under distinct orderings; empty bounds always route
+      // every key to partition 0.
+      r.rangeBounds.sameElements(rangeBounds) && r.ascending == ascending &&
+        (rangeBounds.isEmpty || r.ordering == ordering)
     case _ =>
       false
   }
@@ -330,12 +336,14 @@ private[spark] object RangePartitioner {
    *
    * @param rdd the input RDD to sketch
    * @param sampleSizePerPartition max sample size per partition
+   * @param legacyRddIdSeed whether to mix the RDD id into the per-partition seeds
    * @return (total number of items, an array of (partitionId, number of items, sample))
    */
   def sketch[K : ClassTag](
       rdd: RDD[K],
-      sampleSizePerPartition: Int): (Long, Array[(Int, Long, Array[K])]) = {
-    val shift = rdd.id
+      sampleSizePerPartition: Int,
+      legacyRddIdSeed: Boolean = false): (Long, Array[(Int, Long, Array[K])]) = {
+    val shift = if (legacyRddIdSeed) rdd.id else 0
     // val classTagK = classTag[K] // to avoid serializing the entire partitioner object
     val sketched = rdd.mapPartitionsWithIndex { (idx, iter) =>
       val seed = byteswap32(idx ^ (shift << 16))

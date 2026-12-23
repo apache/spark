@@ -15,13 +15,178 @@
 # limitations under the License.
 #
 
-from functools import total_ordering
 import itertools
 import os
 import re
-from pathlib import Path
+from collections.abc import Sequence
+from dataclasses import dataclass
+from enum import Enum
+from functools import total_ordering
+from pathlib import Path, PurePath
 
 all_modules = []
+
+# These are `pathlib.PurePath` glob-style patterns with some customization:
+#   - Bare patterns match a file name at any depth.
+#   - Leading slashes anchor at the repository root.
+#   - A trailing slash denotes an ignored directory subtree.
+# See: https://docs.python.org/3/library/pathlib.html#pathlib.PurePath.match
+#
+# Rejected alternatives:
+# - Regexes present a footgun in that `.` needs to be carefully escaped but
+#   often isn't.
+# - `.gitignore`-style patterns would be ideal but don't have support in the
+#   standard library.
+ignored_file_patterns = (
+    # Contributor docs.
+    # Keep the agent doc patterns in sync with lint_agent_docs below and with NAMES /
+    # is_detail_file in dev/lint/agent_docs/agent_docs_lint.py.
+    ".agents/*.md",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "CONTRIBUTING.md",
+    "PULL_REQUEST_TEMPLATE",
+    "README.md",
+    "SECURITY.md",
+    # License and NOTICE files, including bundled third-party licenses.
+    "/LICENSE-binary",
+    "/LICENSE",
+    "/licenses-binary/",
+    "/licenses/",
+    "/NOTICE-binary",
+    "/NOTICE",
+    # Git and ASF metadata.
+    ".asf.yaml",
+    ".gitattributes",
+    ".gitignore",
+    ".ignore",
+    # GitHub Pages.
+    ".nojekyll",
+    # GitHub metadata and workflow assets not checked by lint-workflows.
+    "/.github/labeler.yml",
+    "/.github/workflows/images/",
+    # Linters, formatters, and their configs. These are typically triggered by
+    # the `precondition` job regardless of modifications to these files.
+    ".pre-commit-config.yaml",
+    "/dev/.rat-excludes",
+    "/dev/.scalafmt.conf",
+    "/dev/check-license",
+    "/dev/check-protos.py",
+    "/dev/connect-jvm-client-mima-check",
+    "/dev/lint-scala",
+    "/dev/mima",
+    "/dev/reformat-python",
+    "/dev/scalafmt",
+    "/dev/scalastyle",
+    "/dev/structured_logging_style.py",
+    "/scalastyle-config.xml",
+    # Maintainer tools.
+    "/dev/*gen-protos.sh",
+    "/dev/change-scala-version.sh",
+    "/dev/create_jira_and_branch.py",
+    "/dev/create_spark_jira.py",
+    "/dev/create-release/",
+    "/dev/generate_srs_registry.py",
+    "/dev/make-distribution.sh",
+    "/dev/merge_spark_pr.py",
+    "/dev/next_version_candidates.py",
+    "/dev/pr_merge_status.py",
+    "/dev/prmerge/",
+    "/dev/protobuf-breaking-changes-check.sh",
+    "/dev/py-cleanup",
+    "/dev/requirements.txt",  # legacy, replaced in CI by pyproject.toml
+    "/dev/spark_jira_utils.py",
+    "/dev/spark_merge_footer.py",
+    "/dev/spark-test-image/connect-gen-protos/",
+    # Always run by the `precondition` job in build_and_test.yml.
+    "/dev/sparktestsupport/tests/",
+    "/sql/create-docs.sh",
+    # CLI wrappers and other user executables.
+    "/bin/beeline*",
+    "/bin/spark-connect-shell",
+    "/bin/spark-pipelines",
+    # Default config templates. Some CI jobs copy log4j2.properties.template
+    # only to reduce log noise; they do not test these templates.
+    "/conf/",
+    # Binder infra. CI does not test this.
+    "/binder/",
+)
+
+
+def _matches_ignore_pattern(path: PurePath, pattern: str) -> bool:
+    """Return whether a root-anchored PurePath matches a single ignore pattern."""
+    # TODO: When Python 3.13 becomes the minimum supported version, migrate
+    # to `PurePath.full_match` and use `**` patterns instead of this custom
+    # trailing slash behavior.
+    if pattern.endswith("/"):
+        ignored_directory = PurePath(pattern)
+        return path == ignored_directory or ignored_directory in path.parents
+    return path.match(pattern)
+
+
+def is_ignored_file(filename: str) -> bool:
+    """
+    Return whether a repository-relative path is ignored by default when
+    selecting test modules. Ignored files trigger no modules (not even `root`),
+    unless a module opts in via `match_ignored_files=True`.
+
+    Bare patterns match a file name at any depth:
+    >>> is_ignored_file("python/README.md")
+    True
+
+    Leading slashes anchor at the repository root:
+    >>> is_ignored_file("LICENSE")
+    True
+    >>> is_ignored_file("docs/LICENSE")
+    False
+
+    A trailing slash ignores a directory subtree:
+    >>> is_ignored_file("dev/create-release/spark-rm/Dockerfile")
+    True
+    """
+    path = PurePath("/") / filename
+    return any(_matches_ignore_pattern(path, pattern) for pattern in ignored_file_patterns)
+
+
+class TestStage(Enum):
+    """
+    When a shell script test goal runs in dev/run-tests.py.
+    """
+
+    # Before the Spark build.
+    PRE_BUILD = "pre_build"
+
+
+@dataclass(frozen=True)
+class ShellScriptTestGoal:
+    """
+    Describe a shell script test goal.
+
+    >>> goal = ShellScriptTestGoal("dev/example")
+    >>> goal.stage.value
+    'pre_build'
+
+    The stage must be a `TestStage`, not its string value. The path may be supplied
+    as a `str` or `Path` and is normalized to a `Path`. It must be non-blank,
+    repository-relative, and must not contain `..` path components.
+    """
+
+    path: Path
+    stage: TestStage
+
+    def __init__(self, path: str | Path, stage: TestStage = TestStage.PRE_BUILD) -> None:
+        if not isinstance(stage, TestStage):
+            raise TypeError(f"Unsupported test stage: {stage!r}")
+        original_path = path
+        # `Path` rejects non-path types and normalizes spellings like "./dev//x".
+        path = Path(path)
+        if not str(path).strip() or path == Path() or path.is_absolute() or ".." in path.parts:
+            raise ValueError(
+                f"Shell script path must be relative to repo root: {str(original_path)!r}"
+            )
+        # We have to call `object.__setattr__` because the class is frozen.
+        object.__setattr__(self, "path", path)
+        object.__setattr__(self, "stage", stage)
 
 
 @total_ordering
@@ -42,15 +207,16 @@ class Module(object):
         environ=None,
         sbt_test_goals=(),
         python_test_goals=(),
+        shell_script_test_goals: Sequence[ShellScriptTestGoal] = (),
         excluded_python_implementations=(),
         test_tags=(),
-        should_run_r_tests=False,
-        should_run_build_tests=False,
+        match_ignored_files=False,
     ):
         """
         Define a new module.
 
         :param name: A short module name, for display in logging and error messages.
+            Must be unique across modules.
         :param dependencies: A set of dependencies for this module. This should only include direct
             dependencies; transitive dependencies are resolved automatically.
         :param source_file_regexes: a set of regexes that match source files belonging to this
@@ -62,14 +228,27 @@ class Module(object):
             module are changed.
         :param sbt_test_goals: A set of SBT test goals for testing this module.
         :param python_test_goals: A set of Python test goals for testing this module.
+        :param shell_script_test_goals: A sequence (e.g. a list or tuple) of shell script test
+            goals for testing this module.
         :param excluded_python_implementations: A set of Python implementations that are not
             supported by this module's Python components. The values in this set should match
             strings returned by Python's `platform.python_implementation()`.
         :param test_tags A set of tags that will be excluded when running unit tests if the module
             is not explicitly changed.
-        :param should_run_r_tests: If true, changes in this module will trigger all R tests.
-        :param should_run_build_tests: If true, changes in this module will trigger build tests.
+        :param match_ignored_files: If true, this module's source file patterns are also matched
+            against files in `ignored_file_patterns`. Other modules never see ignored files, and
+            an ignored file that no opt-in module matches selects no module, not even `root`.
         """
+        if any(module.name == name for module in all_modules):
+            raise ValueError(f"module name {name!r} is already in use")
+        if isinstance(shell_script_test_goals, (str, bytes)) or not isinstance(
+            shell_script_test_goals, Sequence
+        ):
+            raise TypeError(f"{name}: shell_script_test_goals must be a sequence")
+        for goal in shell_script_test_goals:
+            if not isinstance(goal, ShellScriptTestGoal):
+                raise TypeError(f"{name}: expected ShellScriptTestGoal, got {goal!r}")
+
         self.name = name
         self.dependencies = dependencies
         self.source_file_prefixes = source_file_regexes
@@ -77,10 +256,10 @@ class Module(object):
         self.build_profile_flags = build_profile_flags
         self.environ = environ or {}
         self.python_test_goals = python_test_goals
+        self.shell_script_test_goals = shell_script_test_goals
         self.excluded_python_implementations = excluded_python_implementations
         self.test_tags = test_tags
-        self.should_run_r_tests = should_run_r_tests
-        self.should_run_build_tests = should_run_build_tests
+        self.match_ignored_files = match_ignored_files
 
         self.dependent_modules = set()
         for dep in dependencies:
@@ -98,7 +277,9 @@ class Module(object):
         """
         path = Path(filename)
         last_part = path.parts[-1]
-        if not re.match(r"test_.*\.py", last_part):
+        # Anchored: only Python modules are test files, not the files that merely
+        # start with a module name (e.g. a `test_x.py.out` golden file).
+        if not re.match(r"test_.*\.py$", last_part):
             return False
         module_path = ".".join(path.parts)[:-3]  # Remove the ".py" suffix
         return not any(module_path.endswith(test) for test in self.python_test_goals)
@@ -127,6 +308,17 @@ tags = Module(
     ],
 )
 
+config = Module(
+    name="config",
+    dependencies=[tags],
+    source_file_regexes=[
+        "common/config/",
+    ],
+    sbt_test_goals=[
+        "config/test",
+    ],
+)
+
 utils_java = Module(
     name="utils-java",
     dependencies=[tags],
@@ -140,7 +332,7 @@ utils_java = Module(
 
 utils = Module(
     name="utils",
-    dependencies=[tags, utils_java],
+    dependencies=[tags, utils_java, config],
     source_file_regexes=[
         "common/utils/",
     ],
@@ -230,12 +422,13 @@ udf_worker = Module(
     ],
     sbt_test_goals=[
         "udf-worker-core/test",
+        "udf-worker-grpc/test",
     ],
 )
 
 core = Module(
     name="core",
-    dependencies=[kvstore, network_common, network_shuffle, unsafe, launcher, utils],
+    dependencies=[kvstore, network_common, network_shuffle, unsafe, launcher, utils, udf_worker],
     source_file_regexes=[
         "core/",
     ],
@@ -257,7 +450,7 @@ api = Module(
 
 catalyst = Module(
     name="catalyst",
-    dependencies=[tags, sketch, variant, core, api],
+    dependencies=[tags, sketch, variant, core, api, udf_worker],
     source_file_regexes=[
         "sql/catalyst/",
     ],
@@ -271,7 +464,7 @@ catalyst = Module(
 
 sql = Module(
     name="sql",
-    dependencies=[catalyst],
+    dependencies=[catalyst, udf_worker],
     source_file_regexes=[
         "sql/core/",
         "python/pyspark/sql/worker/",  # analyze_udtf is invoked and tested in JVM
@@ -415,6 +608,7 @@ credential_aws = Module(
     dependencies=[tags, core],
     source_file_regexes=[
         "connector/credential-aws/",
+        "connector/credential-aws-integration-tests/",
     ],
     build_profile_flags=[
         "-Pcredential-aws",
@@ -462,6 +656,17 @@ mllib = Module(
     ],
 )
 
+graph = Module(
+    name="graph",
+    dependencies=[sql, graphx],
+    source_file_regexes=[
+        "graph/",
+    ],
+    sbt_test_goals=[
+        "graph/test",
+    ],
+)
+
 pipelines = Module(
     name="pipelines",
     dependencies=[sql],
@@ -486,18 +691,29 @@ connect = Module(
 
 examples = Module(
     name="examples",
-    dependencies=[graphx, mllib, streaming, hive],
+    dependencies=[graph, graphx, mllib, streaming, hive],
     source_file_regexes=[
-        "examples/",
+        # The Rust examples are tested by the rust-sdk module instead.
+        "examples/(?!src/main/rust/)",
     ],
     sbt_test_goals=[
         "examples/test",
     ],
 )
 
+# Shared Python test environment.
+pyspark_base = Module(
+    name="pyspark-base",
+    dependencies=[],
+    source_file_regexes=[
+        "dev/spark-test-image/python-.*/",
+        "pyproject.toml",
+    ],
+)
+
 pyspark_core = Module(
     name="pyspark-core",
-    dependencies=[core],
+    dependencies=[core, pyspark_base],
     source_file_regexes=["python/(?!pyspark/(ml|mllib|sql|streaming|pandas|resource|testing))"],
     python_test_goals=[
         # doctests
@@ -510,9 +726,11 @@ pyspark_core = Module(
         "pyspark.serializers",
         "pyspark.profiler",
         "pyspark.shuffle",
+        "pyspark.storagelevel",
         "pyspark.taskcontext",
         "pyspark.util",
         # unittests
+        "pyspark.tests.test_accumulators",
         "pyspark.tests.test_appsubmit",
         "pyspark.tests.test_broadcast",
         "pyspark.tests.test_conf",
@@ -530,23 +748,12 @@ pyspark_core = Module(
         "pyspark.tests.test_shuffle",
         "pyspark.tests.test_spark_message_receiver",
         "pyspark.tests.test_statcounter",
+        "pyspark.tests.test_storagelevel",
         "pyspark.tests.test_taskcontext",
         "pyspark.tests.test_util",
         "pyspark.tests.test_worker",
         "pyspark.tests.test_stage_sched",
         "pyspark.tests.test_zero_copy_byte_stream",
-        # unittests for upstream projects
-        "pyspark.tests.upstream.pyarrow.test_pyarrow_array_cast",
-        "pyspark.tests.upstream.pyarrow.test_pyarrow_array_from_pandas_default",
-        "pyspark.tests.upstream.pyarrow.test_pyarrow_array_from_pandas_non_default",
-        "pyspark.tests.upstream.pyarrow.test_pyarrow_array_type_inference",
-        "pyspark.tests.upstream.pyarrow.test_pyarrow_arrow_to_pandas_default",
-        "pyspark.tests.upstream.pyarrow.test_pyarrow_arrow_to_pandas_non_default",
-        "pyspark.tests.upstream.pyarrow.test_pyarrow_ignore_timezone",
-        "pyspark.tests.upstream.pyarrow.test_pyarrow_scalar_type_coercion",
-        "pyspark.tests.upstream.pyarrow.test_pyarrow_scalar_type_inference",
-        "pyspark.tests.upstream.pyarrow.test_pyarrow_table_to_pandas",
-        "pyspark.tests.upstream.pyarrow.test_pyarrow_type_coercion",
     ],
 )
 
@@ -585,6 +792,13 @@ pyspark_sql = Module(
         "pyspark.sql.observation",
         "pyspark.sql.tvf",
         # unittests
+        "pyspark.eval_handlers.tests.test_arrow_eval_type_handlers",
+        "pyspark.eval_handlers.tests.test_base_eval_type_handlers",
+        "pyspark.eval_handlers.tests.test_elementwise_eval_type_handlers",
+        "pyspark.eval_handlers.tests.test_pandas_eval_type_handlers",
+        "pyspark.eval_handlers.tests.test_stateful_eval_type_handlers",
+        "pyspark.eval_handlers.tests.test_udtf_eval_type_handlers",
+        "pyspark.eval_handlers.tests.test_vanilla_eval_type_handlers",
         "pyspark.sql.tests.test_artifact",
         "pyspark.sql.tests.test_catalog",
         "pyspark.sql.tests.test_column",
@@ -592,8 +806,9 @@ pyspark_sql = Module(
         "pyspark.sql.tests.test_context",
         "pyspark.sql.tests.test_sql_context",
         "pyspark.sql.tests.test_dataframe",
+        "pyspark.sql.tests.test_pipelined_shuffle",
         "pyspark.sql.tests.test_collection",
-        "pyspark.sql.tests.test_creation",
+        "pyspark.sql.tests.test_dataframe_creation",
         "pyspark.sql.tests.test_conversion",
         "pyspark.sql.tests.test_dataframe_query_context",
         "pyspark.sql.tests.test_listener",
@@ -641,8 +856,11 @@ pyspark_sql = Module(
         "pyspark.sql.tests.test_zip",
         "pyspark.sql.tests.test_subquery",
         "pyspark.sql.tests.test_types",
+        "pyspark.sql.tests.test_geo_utils",
         "pyspark.sql.tests.test_geographytype",
+        "pyspark.sql.tests.test_filetype",
         "pyspark.sql.tests.test_geometrytype",
+        "pyspark.sql.tests.test_python_worker_env",
         "pyspark.sql.tests.test_udf",
         "pyspark.sql.tests.test_udf_combinations",
         "pyspark.sql.tests.test_udf_in_higher_order_function",
@@ -662,7 +880,7 @@ pyspark_sql = Module(
         "pyspark.sql.tests.coercion.test_python_udf_input_type",
         "pyspark.sql.tests.coercion.test_pandas_udf_return_type",
         "pyspark.sql.tests.coercion.test_python_udf_return_type",
-        "pyspark.sql.tests.df_golden.test_df_golden",
+        "pyspark.sql.tests.df_golden.inputs.test_group_by",
         "pyspark.sql.tests.df_golden.test_df_golden_framework",
     ],
 )
@@ -724,6 +942,8 @@ pyspark_structured_streaming = Module(
         "python/pyspark/sql/streaming",
         "python/pyspark/sql/pandas",
         "python/pyspark/sql/worker",
+        # Tested by pyspark.sql.tests.test_python_datasource_lookup.
+        "examples/src/main/python/sql/streaming/structured_python_lookup_join.py",
     ],
     python_test_goals=[
         # doctests
@@ -732,12 +952,14 @@ pyspark_structured_streaming = Module(
         "pyspark.sql.streaming.listener",
         # unittests
         "pyspark.sql.tests.test_python_streaming_datasource",
+        "pyspark.sql.tests.test_python_datasource_lookup",
         "pyspark.sql.tests.streaming.test_streaming",
         "pyspark.sql.tests.streaming.test_streaming_foreach",
         "pyspark.sql.tests.streaming.test_streaming_foreach_batch",
         "pyspark.sql.tests.streaming.test_streaming_kafka_rtm",
         "pyspark.sql.tests.streaming.test_streaming_listener",
         "pyspark.sql.tests.streaming.test_streaming_offline_state_repartition",
+        "pyspark.sql.tests.streaming.test_streaming_query_validation",
         "pyspark.sql.tests.pandas.test_pandas_grouped_map_with_state",
         "pyspark.sql.tests.pandas.streaming.test_pandas_transform_with_state",
         "pyspark.sql.tests.pandas.streaming.test_pandas_transform_with_state_checkpoint_v2",
@@ -844,20 +1066,35 @@ pyspark_ml = Module(
     ],
 )
 
-pyspark_install = Module(
-    name="pyspark-install",
-    dependencies=[],
+pyspark_periodic = Module(
+    name="pyspark-periodic",
+    dependencies=[pyspark_base],
     source_file_regexes=[
-        # Python package tests will be triggered with this module
+        # This module contains tests that are not sensitive to pyspark code changes.
+        # We run these on scheduled CIs and pre-merge CIs, not post-merge CIs.
         # Any changes in python/ should trigger this module
-        # This module won't be executed for post-commit CIs so it's cheap
         "python/",
-        "python/pyspark/install.py",
-        "python/pyspark/tests/test_install_spark.py",
     ],
     python_test_goals=[
         "pyspark.tests.test_import_spark",
         "pyspark.tests.test_install_spark",
+        # unittests for upstream projects
+        "pyspark.tests.upstream.numpy.test_numpy_ufunc_type_coercion",
+        "pyspark.tests.upstream.pandas.test_pandas_api_types",
+        "pyspark.tests.upstream.pandas.test_pandas_series_astype",
+        "pyspark.tests.upstream.pyarrow.test_pyarrow_array_cast",
+        "pyspark.tests.upstream.pyarrow.test_pyarrow_array_from_pandas_default",
+        "pyspark.tests.upstream.pyarrow.test_pyarrow_array_from_pandas_non_default",
+        "pyspark.tests.upstream.pyarrow.test_pyarrow_array_type_inference",
+        "pyspark.tests.upstream.pyarrow.test_pyarrow_arrow_to_pandas_default",
+        "pyspark.tests.upstream.pyarrow.test_pyarrow_arrow_to_pandas_non_default",
+        "pyspark.tests.upstream.pyarrow.test_pyarrow_dataframe_from_pandas",
+        "pyspark.tests.upstream.pyarrow.test_pyarrow_ignore_timezone",
+        "pyspark.tests.upstream.pyarrow.test_pyarrow_scalar_type_coercion",
+        "pyspark.tests.upstream.pyarrow.test_pyarrow_scalar_type_inference",
+        "pyspark.tests.upstream.pyarrow.test_pyarrow_table_cast",
+        "pyspark.tests.upstream.pyarrow.test_pyarrow_table_to_pandas",
+        "pyspark.tests.upstream.pyarrow.test_pyarrow_type_coercion",
     ],
 )
 
@@ -1168,6 +1405,7 @@ pyspark_connect = Module(
     dependencies=[pyspark_sql, connect],
     source_file_regexes=[
         "python/pyspark/sql/connect",
+        "sbin/start-connect-server.sh",
     ],
     python_test_goals=[
         # sql doctests
@@ -1194,11 +1432,12 @@ pyspark_connect = Module(
         "pyspark.sql.tests.connect.test_connect_dataframe_property",
         "pyspark.sql.tests.connect.test_connect_channel",
         "pyspark.sql.tests.connect.test_connect_clone_session",
+        "pyspark.sql.tests.connect.test_parity_python_worker_env",
         "pyspark.sql.tests.connect.test_connect_error",
         "pyspark.sql.tests.connect.test_connect_function",
         "pyspark.sql.tests.connect.test_connect_collection",
         "pyspark.sql.tests.connect.test_connect_column",
-        "pyspark.sql.tests.connect.test_connect_creation",
+        "pyspark.sql.tests.connect.test_connect_dataframe_creation",
         "pyspark.sql.tests.connect.test_connect_readwriter",
         "pyspark.sql.tests.connect.test_connect_retry",
         "pyspark.sql.tests.connect.test_connect_session",
@@ -1206,6 +1445,7 @@ pyspark_connect = Module(
         "pyspark.sql.tests.connect.test_connect_local_server_pool",
         "pyspark.sql.tests.connect.test_connect_stat",
         "pyspark.sql.tests.connect.test_parity_geographytype",
+        "pyspark.sql.tests.connect.test_parity_filetype",
         "pyspark.sql.tests.connect.test_parity_geometrytype",
         "pyspark.sql.tests.connect.test_parity_datasources",
         "pyspark.sql.tests.connect.test_parity_errors",
@@ -1221,7 +1461,7 @@ pyspark_connect = Module(
         "pyspark.sql.tests.connect.test_parity_dataframe",
         "pyspark.sql.tests.connect.test_parity_dataframe_query_context",
         "pyspark.sql.tests.connect.test_parity_collection",
-        "pyspark.sql.tests.connect.test_parity_creation",
+        "pyspark.sql.tests.connect.test_parity_dataframe_creation",
         "pyspark.sql.tests.connect.test_parity_observation",
         "pyspark.sql.tests.connect.test_parity_repartition",
         "pyspark.sql.tests.connect.test_parity_stat",
@@ -1284,6 +1524,8 @@ pyspark_structured_streaming_connect = Module(
     python_test_goals=[
         # unittests
         "pyspark.sql.tests.connect.test_parity_python_streaming_datasource",
+        "pyspark.sql.tests.connect.test_parity_python_datasource_lookup",
+        "pyspark.sql.tests.connect.streaming.test_listener",
         "pyspark.sql.tests.connect.streaming.test_parity_streaming",
         "pyspark.sql.tests.connect.streaming.test_parity_listener",
         "pyspark.sql.tests.connect.streaming.test_parity_foreach",
@@ -1626,7 +1868,7 @@ pyspark_errors = Module(
 
 pyspark_logger = Module(
     name="pyspark-logger",
-    dependencies=[],
+    dependencies=[pyspark_base],
     source_file_regexes=["python/pyspark/logger"],
     python_test_goals=[
         # doctests
@@ -1653,17 +1895,6 @@ pyspark_pipelines = Module(
     ],
 )
 
-sparkr = Module(
-    name="sparkr",
-    dependencies=[hive, mllib],
-    source_file_regexes=[
-        "R/",
-        "dev/spark-test-image/sparkr/",
-    ],
-    should_run_r_tests=True,
-)
-
-
 docs = Module(
     name="docs",
     dependencies=[],
@@ -1673,14 +1904,152 @@ docs = Module(
     ],
 )
 
+# The Rust SDK of native data sources, a Cargo workspace that neither Maven nor SBT builds. The
+# rust-sdk job of build_and_test.yml tests it with its examples, against the C header it binds.
+rust_sdk = Module(
+    name="rust-sdk",
+    dependencies=[],
+    source_file_regexes=[
+        "sql/native/rust/",
+        "examples/src/main/rust/",
+        r"sql/core/src/main/resources/org/apache/spark/sql/datasource/spark_datasource\.h",
+        r"dev/test-rust-sdk$",
+    ],
+    shell_script_test_goals=[ShellScriptTestGoal("dev/test-rust-sdk")],
+)
+
 build = Module(
     name="build",
     dependencies=[],
     source_file_regexes=[
-        ".*pom.xml",
-        "dev/test-dependencies.sh",
+        "build/",
+        "dev/deps/",
+        "project/",
+        "tools/",
+        r".*pom\.xml$",
+        r"\.mvn/",
+        r"\.sbtopts$",
+        r"dev/test-dependencies\.sh$",
+        # The test infrastructure itself. A bug here can break or silently skip tests in
+        # every job, and only a full run exercises it. These are listed explicitly because
+        # lint-python also claims the .py files, so they would no longer fall through to root.
+        # dev/sparktestsupport/tests/ is ignored above, so it selects only lint-python.
+        r"dev/run-tests\.py$",
+        r"dev/is-changed\.py$",
+        "dev/sparktestsupport/",
+        # Core PR CI workflows and composite actions affect every job.
+        r"\.github/workflows/build_and_test\.yml$",
+        r"\.github/workflows/build_main\.yml$",
+        r"\.github/actions/",
     ],
-    should_run_build_tests=True,
+    shell_script_test_goals=[ShellScriptTestGoal("dev/test-dependencies.sh")],
+)
+
+lint_js = Module(
+    name="lint-js",
+    dependencies=[],
+    source_file_regexes=[
+        # Keep in sync with LINT_TARGET_FILES in dev/lint-js. In the future we should expand
+        # dev/lint-js to lint all JavaScript in the repo, at which point these can become one rule
+        # for all `.js`.
+        r"core/src/main/resources/org/apache/spark/ui/static/.*\.js$",
+        r"docs/js/.*\.js$",
+        r"dev/lint-js$",
+        r"dev/eslint\.js$",
+        r"dev/package(-lock)?\.json$",
+        r"ui-test/tests/.*\.js$",
+        r"dev/spark-test-image/lint/",
+    ],
+    shell_script_test_goals=[ShellScriptTestGoal("dev/lint-js")],
+)
+
+lint_python = Module(
+    name="lint-python",
+    dependencies=[],
+    source_file_regexes=[
+        # Every Python file, including ones that root also claims.
+        r".*\.pyi?$",
+        # YAML inputs to the mypy typing tests that dev/lint-python runs through pytest.
+        r".*/tests/typing/",
+        r"pyproject\.toml$",
+        r"python/mypy\.ini$",
+        r"dev/lint-python$",
+        r"dev/spark-test-image/lint/",
+    ],
+    shell_script_test_goals=[ShellScriptTestGoal("dev/lint-python")],
+    # Ignored Python files (such as maintainer tools under dev/ and sparktestsupport tests)
+    # stay ignored so they don't select other modules or break PySpark smart test selection,
+    # while still running the Python linter.
+    match_ignored_files=True,
+)
+
+lint_java = Module(
+    name="lint-java",
+    dependencies=[],
+    source_file_regexes=[
+        # This rule is broader than what the linter checks so that a `.java` path in any other
+        # directory still selects a module instead of being unclaimed.
+        r".*\.java$",
+        # `dev/lint-java` runs Maven `checkstyle:check`, whose default resource includes also feed
+        # each module's resource `.properties` files to `dev/checkstyle.xml`. This rule is broader
+        # than that, so that we don't have to track which directories checkstyle reads.
+        r".*\.properties$",
+        r"dev/checkstyle\.xml$",
+        r"dev/checkstyle-suppressions\.xml$",
+        r"dev/java-file-header$",
+        r"dev/lint-java$",
+        # Only the root pom.xml drives this linter's behavior.
+        r"pom\.xml$",
+        # The image `dev/lint-java` runs in, which `build/mvn` needs `curl` or `wget` in.
+        r"dev/spark-test-image/lint/",
+    ],
+    shell_script_test_goals=[ShellScriptTestGoal("dev/lint-java")],
+)
+
+lint_workflows = Module(
+    name="lint-workflows",
+    dependencies=[],
+    source_file_regexes=[
+        # Broader than the lint targets so workflow docs, scripts, and tests do not fall through
+        # to the root module. README.md and images/ stay ignored above. actionlint only checks
+        # composite actions through the workflows that call them.
+        r"\.github/workflows/",
+        r"\.github/actions/",
+        r"dev/lint-workflows$",
+        # The image `dev/lint-workflows` runs in, which provides `actionlint` and `node`.
+        r"dev/spark-test-image/lint/",
+    ],
+    shell_script_test_goals=[ShellScriptTestGoal("dev/lint-workflows")],
+)
+
+lint_agent_docs = Module(
+    name="lint-agent-docs",
+    dependencies=[],
+    source_file_regexes=[
+        # Keep in sync with NAMES and is_detail_file in dev/lint/agent_docs/agent_docs_lint.py.
+        r"(.*/)?(AGENTS(\.override)?|CLAUDE)\.md$",
+        r"(.*/)?\.agents/[^/]*\.md$",
+        r"dev/lint-agent-docs$",
+        "dev/lint/agent_docs/",
+        "dev/spark-test-image/lint/",
+    ],
+    shell_script_test_goals=[ShellScriptTestGoal("dev/lint-agent-docs")],
+    # Agent docs are ignored so that editing one doesn't select the modules that own its
+    # directory. Only this module needs to see them.
+    match_ignored_files=True,
+)
+
+ui_test = Module(
+    name="ui-test",
+    dependencies=[],
+    source_file_regexes=[
+        r"ui-test/",
+        r"core/src/main/resources/org/apache/spark/ui/static/",
+        # csp-compliance.test.js scans every CSS file and every Scala file outside `src/test/`.
+        r".*\.css$",
+        r"(?!(.*/)?src/test/).*\.scala$",
+    ],
+    shell_script_test_goals=[ShellScriptTestGoal("ui-test/run-tests")],
 )
 
 yarn = Module(
@@ -1735,52 +2104,19 @@ docker_integration_tests = Module(
     test_tags=["org.apache.spark.tags.DockerTest"],
 )
 
-
-# dev_tools is a pseudo module that contains all the dev related files that
-# won't impact the CI build and tests (except for CI which is forced to
-# run anyway).
-# This module is created so modifying files in this module won't trigger any
-# tests to run.
-dev_tools = Module(
-    name="dev-tools",
-    dependencies=[],
-    source_file_regexes=[
-        ".*README.md",
-        ".*AGENTS.md",
-        r".*\.gitignore",
-        "CONTRIBUTING.md",
-        ".asf.yaml",
-        "SECURITY.md",
-        "NOTICE-binary",
-        "LICENSE-binary",
-        "ui-test/package.json",
-        "ui-test/package-lock.json",
-        "scalastyle-config.xml",
-        "dev/checkstyle.xml",
-        "dev/checkstyle-suppressions.xml",
-        "dev/create_jira_and_branch.py",
-        "dev/create_spark_jira.py",
-        "dev/spark-test-image/lint/Dockerfile",
-        "dev/lint-python",
-        "dev/lint-scala",
-        "dev/reformat-python",
-        "dev/structured_logging_style.py",
-        "dev/make-distribution.sh",
-        "dev/merge_spark_pr.py",
-        "dev/requirements.txt",
-        "dev/pr_merge_status.py",
-        "dev/spark_merge_footer.py",
-        "dev/create_spark_jira.py",
-        "dev/create-release/",
-    ],
-)
-
 # The root module is a dummy module which is used to run all of the tests.
 # No other modules should directly depend on this module.
 root = Module(
     name="root",
     dependencies=[build, core],  # Changes to build should trigger all tests.
-    source_file_regexes=[],
+    source_file_regexes=[
+        # These belong to a PySpark packaging module and to docs respectively. They stay on
+        # root, as they were before lint-python claimed every .py file, until a module owns
+        # them. Files that no module claims also select root, so this list only matters for
+        # files another module claims too, such as the .py files that lint-python claims.
+        r"dev/pip-sanity-check\.py$",
+        r"sql/gen-sql-[^/]*\.py$",
+    ],
     # In order to run all of the tests, enable every test profile:
     build_profile_flags=list(
         set(itertools.chain.from_iterable(m.build_profile_flags for m in all_modules))
@@ -1789,6 +2125,28 @@ root = Module(
         "test",
     ],
     python_test_goals=list(itertools.chain.from_iterable(m.python_test_goals for m in all_modules)),
-    should_run_r_tests=True,
-    should_run_build_tests=True,
+    shell_script_test_goals=list(
+        itertools.chain.from_iterable(m.shell_script_test_goals for m in all_modules)
+    ),
 )
+
+
+def transitive_dependencies(module: Module) -> set[Module]:
+    """
+    Return all modules that `module` depends on, directly or transitively.
+    The module itself is not included.
+
+    `utils-java` is an indirect dependency of `unsafe`:
+
+    >>> sorted(dependency.name for dependency in transitive_dependencies(unsafe))
+    ['config', 'tags', 'utils', 'utils-java']
+    """
+    seen = set()
+    pending = list(module.dependencies)
+    while pending:
+        dependency = pending.pop()
+        if dependency in seen or dependency is module:
+            continue
+        seen.add(dependency)
+        pending.extend(dependency.dependencies)
+    return seen

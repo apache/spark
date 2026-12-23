@@ -40,7 +40,7 @@ private[catalyst] object ScalaSubtypeLock
  * A default version of ScalaReflection that uses the runtime universe.
  */
 object ScalaReflection extends ScalaReflection {
-  val universe: scala.reflect.runtime.universe.type = scala.reflect.runtime.universe
+  lazy val universe: scala.reflect.runtime.universe.type = scala.reflect.runtime.universe
   // Since we are creating a runtime mirror using the class loader of current thread,
   // we need to use def at here. So, every time we call mirror, it is using the
   // class loader of the current thread.
@@ -218,7 +218,7 @@ object ScalaReflection extends ScalaReflection {
   }
 
   def encodeFieldNameToIdentifier(fieldName: String): String = {
-    TermName(fieldName).encodedName.toString
+    scala.reflect.NameTransformer.encode(fieldName)
   }
 
   /**
@@ -317,6 +317,18 @@ object ScalaReflection extends ScalaReflection {
 
       // Leaf encoders
       case t if isSubtype(t, localTypeOf[String]) => StringEncoder
+      // Unlike JavaTypeInference, this does not check spark.sql.uuidType.enabled: a Java bean
+      // field of type UUID keeps its bean inference while the conf is off, whereas UuidTypeOps
+      // rejects a Scala UUID encoder when its serializer or deserializer is created. This case
+      // steps aside when a UDT is registered for java.util.UUID through UDTRegistration, so the
+      // UDT case below keeps its encoding in both conf states.
+      // TODO(SPARK-62609): The Spark Connect Scala client shares this inference but its Arrow
+      // serializer and deserializer have no UUID case yet, and there is no public
+      // spark.implicits UUID encoder. Add both before UUID graduates from preview.
+      case t
+          if isSubtype(t, localTypeOf[java.util.UUID]) &&
+            !UDTRegistration.exists(getClassNameFromType(t)) =>
+        UuidEncoder
       case t if isSubtype(t, localTypeOf[Decimal]) => DEFAULT_SPARK_DECIMAL_ENCODER
       case t if isSubtype(t, localTypeOf[BigDecimal]) => DEFAULT_SCALA_DECIMAL_ENCODER
       case t if isSubtype(t, localTypeOf[java.math.BigDecimal]) => DEFAULT_JAVA_DECIMAL_ENCODER
@@ -330,8 +342,9 @@ object ScalaReflection extends ScalaReflection {
       case t if isSubtype(t, localTypeOf[java.sql.Timestamp]) => STRICT_TIMESTAMP_ENCODER
       case t if isSubtype(t, localTypeOf[java.time.Instant]) => STRICT_INSTANT_ENCODER
       case t if isSubtype(t, localTypeOf[java.time.LocalDateTime]) => LocalDateTimeEncoder
-      case t if isSubtype(t, localTypeOf[java.time.LocalTime]) => LocalTimeEncoder
+      case t if isSubtype(t, localTypeOf[java.time.LocalTime]) => DEFAULT_LOCAL_TIME_ENCODER
       case t if isSubtype(t, localTypeOf[VariantVal]) => VariantEncoder
+      case t if isSubtype(t, localTypeOf[FileRef]) => FileRefEncoder()
       case t if isSubtype(t, localTypeOf[Geography]) =>
         DEFAULT_GEOGRAPHY_ENCODER
       case t if isSubtype(t, localTypeOf[Geometry]) =>

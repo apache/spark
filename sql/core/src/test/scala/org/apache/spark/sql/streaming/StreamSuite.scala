@@ -21,6 +21,7 @@ import java.io.{File, InterruptedIOException, UncheckedIOException}
 import java.nio.channels.ClosedByInterruptException
 import java.time.ZoneId
 import java.util.concurrent.{CountDownLatch, ExecutionException, TimeUnit}
+import java.util.concurrent.atomic.AtomicReference
 
 import scala.concurrent.TimeoutException
 import scala.reflect.ClassTag
@@ -33,6 +34,7 @@ import org.scalatest.time.SpanSugar._
 import org.apache.spark.{SparkConf, SparkContext, TaskContext, TestUtils}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.{AnalysisException, Encoders, Row, SQLContext, TestStrategy}
+import org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation
 import org.apache.spark.sql.catalyst.plans.logical.Range
 import org.apache.spark.sql.catalyst.streaming.{InternalOutputModes, StreamingRelationV2}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
@@ -42,7 +44,7 @@ import org.apache.spark.sql.classic.ClassicConversions._
 import org.apache.spark.sql.execution.{LocalLimitExec, SimpleMode, SparkPlan}
 import org.apache.spark.sql.execution.command.ExplainCommand
 import org.apache.spark.sql.execution.streaming._
-import org.apache.spark.sql.execution.streaming.operators.stateful.StreamingLocalLimitExec
+import org.apache.spark.sql.execution.streaming.operators.stateful.{StreamingGlobalLimitExec, StreamingLocalLimitExec}
 import org.apache.spark.sql.execution.streaming.runtime.{LongOffset, MemoryStream, StreamExecution, StreamingExecutionRelation, StreamingQueryWrapper, StreamingRelation}
 import org.apache.spark.sql.execution.streaming.sources.{ContinuousMemoryStream, ForeachBatchUserFuncException, MemorySink}
 import org.apache.spark.sql.execution.streaming.state.{KeyStateEncoderSpec, StateSchemaProvider, StateStore, StateStoreConf, StateStoreId, StateStoreProvider}
@@ -50,6 +52,7 @@ import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.StreamSourceProvider
+import org.apache.spark.sql.streaming.StreamingQueryListener.{QueryProgressEvent, QueryStartedEvent, QueryTerminatedEvent}
 import org.apache.spark.sql.streaming.util.{BlockOnStopSourceProvider, StreamManualClock}
 import org.apache.spark.sql.types.{IntegerType, LongType, StructField, StructType}
 import org.apache.spark.tags.SlowSQLTest
@@ -444,6 +447,75 @@ class StreamSuite extends StreamTest {
         ExpectFailure(isFatalError = true)(ClassTag(e.getClass))
       )
     }
+  }
+
+  /** Also returns the error, if any, rethrown to the query thread's `UncaughtExceptionHandler`. */
+  private def failWhileBuildingQueryException(
+      buildFailure: Throwable): (StreamingQueryException, Option[Throwable]) = {
+    val source = new Source {
+      @volatile private var failed = false
+
+      override def getOffset: Option[Offset] = Some(LongOffset(0))
+
+      override def getBatch(start: Option[Offset], end: Offset): DataFrame = {
+        failed = true
+        throw new IllegalStateException("getBatch failed")
+      }
+
+      override def schema: StructType = StructType(Array(StructField("value", IntegerType)))
+
+      override def stop(): Unit = {}
+
+      // The query debug string embeds the source, so this fails building the detailed exception.
+      override def toString: String = if (failed) throw buildFailure else "FailingSource"
+    }
+    val df = Dataset[Int](
+      sqlContext.sparkSession,
+      StreamingExecutionRelation(source, sqlContext.sparkSession))
+    val uncaught = new AtomicReference[Throwable]()
+    // Installed on the stream thread before `start()` returns, so an early fatal error reaches it.
+    val listener = new StreamingQueryListener {
+      override def onQueryStarted(event: QueryStartedEvent): Unit =
+        Thread.currentThread.setUncaughtExceptionHandler(
+          (_: Thread, e: Throwable) => uncaught.set(e))
+      override def onQueryProgress(event: QueryProgressEvent): Unit = {}
+      override def onQueryTerminated(event: QueryTerminatedEvent): Unit = {}
+    }
+    spark.streams.addListener(listener)
+    try {
+      val query = df.writeStream.format("noop").start()
+      val queryThread =
+        query.asInstanceOf[StreamingQueryWrapper].streamingQuery.queryExecutionThread
+      try {
+        val e = intercept[StreamingQueryException] {
+          query.awaitTermination(streamingTimeout.toMillis)
+        }
+        queryThread.join(streamingTimeout.toMillis)
+        assert(!queryThread.isAlive)
+        assert(query.exception.contains(e))
+        assert(e.cause.getMessage == "getBatch failed")
+        assert(e.getSuppressed.toSeq == Seq(buildFailure))
+        assert(e.getCondition == "STREAM_FAILED")
+        (e, Option(uncaught.get()))
+      } finally {
+        query.stop()
+      }
+    } finally {
+      spark.streams.removeListener(listener)
+    }
+  }
+
+  test("SPARK-60091: query failure is reported when building the detailed exception fails") {
+    val (_, uncaught) =
+      failWhileBuildingQueryException(new IllegalStateException("source toString failed"))
+    assert(uncaught.isEmpty)
+  }
+
+  test("SPARK-60091: query failure is reported when building the detailed exception fails " +
+      "fatally") {
+    val buildFailure = new StackOverflowError("source toString failed")
+    val (_, uncaught) = failWhileBuildingQueryException(buildFailure)
+    assert(uncaught.contains(buildFailure))
   }
 
   test("output mode API in Scala") {
@@ -1084,6 +1156,129 @@ class StreamSuite extends StreamTest {
         false))
   }
 
+  private def assertNumStreamingLimits(expected: Int): AssertOnQuery = AssertOnQuery { q =>
+    val plan = q.lastExecution.executedPlan
+    assert(plan.collect { case l: StreamingGlobalLimitExec => l }.size == expected, plan)
+    true
+  }
+
+  test("SPARK-63143: streaming limit in a union input in a micro-batch without its data") {
+    val static = Seq(1, 2, 3, 4).toDF("value")
+    // Without data, the input is an empty relation. ConvertToLocalRelation, which runs first and
+    // which the tests exclude by default, evaluates the limit over the relation itself.
+    // EliminateLimits removes it over the relation, and over a join with the relation.
+    for {
+      f <- Seq[DataFrame => DataFrame](identity, _.join(static, "value"))
+      excludedRules <- Seq(ConvertToLocalRelation.ruleName, "")
+    } {
+      val input1 = MemoryStream[Int]
+      val input2 = MemoryStream[Int]
+      val query = f(input1.toDF()).limit(2).union(input2.toDF())
+      val batchAnswer = f(Seq(1, 2, 3).toDF()).limit(2).union(Seq(10, 11, 12).toDF()).collect()
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+          SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> excludedRules) {
+        testStream(query)(
+          MultiAddData(input1, 1)(input2, 10),
+          CheckNewAnswer(1, 10),
+          assertNumStreamingLimits(1),
+          // input1 has no data.
+          AddData(input2, 11),
+          CheckNewAnswer(11),
+          assertNumStreamingLimits(1),
+          MultiAddData(input1, 2)(input2, 12),
+          CheckNewAnswer(2, 12),
+          assertNumStreamingLimits(1),
+          // The limit is reached, so the next row of input1 is dropped.
+          AddData(input1, 3),
+          CheckNewAnswer(),
+          CheckAnswer(batchAnswer.toSeq: _*))
+      }
+    }
+  }
+
+  test("SPARK-63143: streaming limit below an aggregation in Complete mode") {
+    // In Complete mode, a limit below a streaming aggregation keeps state too.
+    for (excludedRules <- Seq(ConvertToLocalRelation.ruleName, "")) {
+      val input1 = MemoryStream[Int]
+      val input2 = MemoryStream[Int]
+      val query = input1.toDF().limit(2).union(input2.toDF()).groupBy().count()
+      val batchAnswer =
+        Seq(1, 2, 3).toDF().limit(2).union(Seq(10, 11, 12).toDF()).groupBy().count().collect()
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+          SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> excludedRules) {
+        testStream(query, OutputMode.Complete())(
+          MultiAddData(input1, 1)(input2, 10),
+          CheckLastBatch(2L),
+          assertNumStreamingLimits(1),
+          // input1 has no data.
+          AddData(input2, 11),
+          CheckLastBatch(3L),
+          assertNumStreamingLimits(1),
+          MultiAddData(input1, 2)(input2, 12),
+          CheckLastBatch(5L),
+          assertNumStreamingLimits(1),
+          // The limit is reached, so the next row of input1 is dropped.
+          AddData(input1, 3),
+          CheckLastBatch(batchAnswer.toSeq: _*))
+      }
+    }
+  }
+
+  test("SPARK-63143: two streaming limits in a union, one over an input without data") {
+    // Without the fix, the limit on input1 is removed in a micro-batch in which input1 has no
+    // data, so the limit on input2 takes over its operator ID and reads its count: no error, but
+    // rows of input2 are lost.
+    for (excludedRules <- Seq(ConvertToLocalRelation.ruleName, "")) {
+      val input1 = MemoryStream[Int]
+      val input2 = MemoryStream[Int]
+      val query = input1.toDF().limit(2).union(input2.toDF().limit(4))
+      val batchAnswer =
+        Seq(1, 2).toDF().limit(2).union(Seq(10, 11, 12, 13).toDF().limit(4)).collect()
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+          SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> excludedRules) {
+        testStream(query)(
+          MultiAddData(input1, 1, 2)(input2, 10),
+          CheckNewAnswer(1, 2, 10),
+          assertNumStreamingLimits(2),
+          // input1 has no data.
+          AddData(input2, 11, 12, 13),
+          CheckNewAnswer(11, 12, 13),
+          assertNumStreamingLimits(2),
+          CheckAnswer(batchAnswer.toSeq: _*))
+      }
+    }
+  }
+
+  test("SPARK-63143: a checkpoint without the conf keeps removing the streaming limit") {
+    val key = SQLConf.CAN_REMOVE_STREAMING_LIMIT.key
+    withTempDir { checkpointDir =>
+      val input1 = MemoryStream[Int]
+      val input2 = MemoryStream[Int]
+      val query = input1.toDF().limit(2).union(input2.toDF())
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+        // Write the checkpoint as earlier versions do: input1 has no data, so the limit is
+        // removed in every micro-batch.
+        testStream(query)(
+          StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
+            additionalConfs = Map(key -> "true")),
+          AddData(input2, 10),
+          CheckNewAnswer(10),
+          assertNumStreamingLimits(0),
+          StopStream)
+
+        // Remove the conf from the offset log, as in a checkpoint written before it existed.
+        removeConfFromOffsetLog(checkpointDir, key, "true")
+
+        // The legacy value applies, so the plan has no limit, which would find no state.
+        testStream(query)(
+          StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+          AddData(input2, 11),
+          CheckNewAnswer(11),
+          assertNumStreamingLimits(0))
+      }
+    }
+  }
+
   test("SPARK-30657: streaming limit should not apply on limits on state subplans") {
     val streamData = MemoryStream[Int]
     val streamingDF = streamData.toDF().toDF("value")
@@ -1383,6 +1578,44 @@ class StreamSuite extends StreamTest {
       assert(StreamExecution.isInterruptionException(febError3, spark.sparkContext))
     } finally {
       spark.sparkContext.setLocalProperty("spark.jobGroup.id", prevJobId)
+    }
+  }
+
+  /** A Py4J error whose message, a Python traceback over 1 MB long, ends in `exceptionName`. */
+  private def longPy4JException(exceptionName: String): py4j.Py4JException = {
+    val traceback = "  File \"/python/pyspark/sql/utils.py\", line 174, in call\r\n" * 20000
+    new py4j.Py4JException(
+      "py4j.protocol.Py4JJavaError: An error occurred while calling o44.call.\n" + traceback +
+        s": $exceptionName")
+  }
+
+  Seq(classOf[InterruptedException] -> true, classOf[RuntimeException] -> false).foreach {
+    case (exceptionClass, expected) =>
+      test("SPARK-62932: isInterruptionException doesn't overflow on a long py4j message " +
+          s"ending in ${exceptionClass.getSimpleName}") {
+        val e = longPy4JException(exceptionClass.getName)
+        assert(StreamExecution.isInterruptionException(
+          ForeachBatchUserFuncException(e), spark.sparkContext) === expected)
+      }
+  }
+
+  test("SPARK-62932: isInterruptionException checks py4j messages across line terminators") {
+    val prefix = "py4j.protocol.Py4JJavaError: An error occurred while calling"
+    // NEL (U+0085), LINE SEPARATOR (U+2028) and PARAGRAPH SEPARATOR (U+2029).
+    val otherLineTerminators = Seq(0x85, 0x2028, 0x2029).map(_.toChar)
+    (Seq(
+      s"$prefix o1.call.\r\n: java.lang.InterruptedException" -> true,
+      s"$prefix o1.call.\r: java.io.InterruptedIOException" -> true,
+      s"$prefix o1.call.\n: java.nio.channels.ClosedByInterruptException" -> true,
+      s"before\r\n$prefix\r\n\r\n: java.lang.InterruptedException after" -> true,
+      s"$prefix o1.call.\n: java.lang.RuntimeException" -> false,
+      ": java.lang.InterruptedException" -> false,
+      s": java.lang.InterruptedException\n$prefix o1.call." -> false
+    ) ++ otherLineTerminators.map { c =>
+      s"$prefix o1.call.$c: java.lang.InterruptedException" -> true
+    }).foreach { case (message, expected) =>
+      assert(StreamExecution.isInterruptionException(
+        new py4j.Py4JException(message), spark.sparkContext) === expected, message)
     }
   }
 }

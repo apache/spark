@@ -2,7 +2,6 @@
 layout: global
 title: SQL Reference
 redirect_from: /sql-reference
-displayTitle: SQL Reference
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -24,6 +23,7 @@ Spark SQL is Apache Spark's module for working with structured data. This guide 
 
  * [ANSI Compliance](sql-ref-ansi-compliance.html)
  * [Data Types](sql-ref-datatypes.html)
+   * [Character String Types (Preview)](sql-ref-character-string-types.html)
  * [Geospatial (Geometry/Geography) Types](sql-ref-geospatial-types.html)
  * [Datetime Pattern](sql-ref-datetime-pattern.html)
  * [Number Pattern](sql-ref-number-pattern.html)

@@ -36,6 +36,7 @@ import org.apache.spark.sql.errors.DataTypeErrors.{toSQLId, toSQLType}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.types.StringTypeWithCollation
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.Platform
 import org.apache.spark.unsafe.types.{ByteArray, UTF8String}
 import org.apache.spark.util.BoundedPriorityQueue
 
@@ -79,9 +80,9 @@ abstract class Collect[T <: Growable[Any] with Iterable[Any]] extends TypedImper
 
   protected val bufferElementType: DataType
 
-  private lazy val projection = UnsafeProjection.create(
+  protected lazy val projection = UnsafeProjection.create(
     Array[DataType](ArrayType(elementType = bufferElementType, containsNull = bufferContainsNull)))
-  private lazy val row = new UnsafeRow(1)
+  protected lazy val row = new UnsafeRow(1)
 
   override def serialize(obj: T): Array[Byte] = {
     val array = new GenericArrayData(obj.toArray)
@@ -124,7 +125,8 @@ case class CollectList(
     mutableAggBufferOffset: Int = 0,
     inputAggBufferOffset: Int = 0,
     ignoreNulls: Boolean = true) extends Collect[mutable.ArrayBuffer[Any]]
-  with UnaryLike[Expression] {
+  with UnaryLike[Expression]
+  with BufferSizeAccountedAggregate {
 
   def this(child: Expression) = this(child, 0, 0, true)
 
@@ -140,12 +142,36 @@ case class CollectList(
       input: InternalRow): mutable.ArrayBuffer[Any] = {
     val value = child.eval(input)
     if (value != null) {
-      buffer += convertToBufferElement(value)
+      val element = convertToBufferElement(value)
+      buffer += element
+      if (bufferSizer != null) accountAppended(element, buffer.size)
     } else if (!ignoreNulls) {
       // RESPECT NULLS: preserve null values in result
       buffer += null
+      if (bufferSizer != null) accountAppended(null, buffer.size)
     }
     buffer
+  }
+
+  // Out of line, so that `update` stays as small as without accounting.
+  private def accountAppended(element: Any, newSize: Int): Unit =
+    addAccountedBufferBytes(bufferSizer.listAppendedBytes(element, newSize))
+
+  override protected def accountedValueType: DataType = bufferElementType
+
+  override protected def accountedValuesMayBeShared: Boolean =
+    BufferValueSharing.mayShareValues(child)
+
+  override def merge(
+      buffer: mutable.ArrayBuffer[Any],
+      other: mutable.ArrayBuffer[Any]): mutable.ArrayBuffer[Any] = {
+    val sizer = bufferSizer
+    if (sizer != null) {
+      // In Final mode `other` is a deserialized partial: its values are views into the partial's
+      // bytes, which the sizer counts once.
+      addAccountedBufferBytes(sizer.listElementsBytes(other, buffer.size))
+    }
+    super.merge(buffer, other)
   }
 
   override def withNewMutableAggBufferOffset(newMutableAggBufferOffset: Int): ImperativeAggregate =
@@ -200,13 +226,13 @@ case class CollectList(
   """,
   group = "agg_funcs",
   since = "2.0.0")
-// TODO: Make CollectSet collation aware
 case class CollectSet(
     child: Expression,
     mutableAggBufferOffset: Int = 0,
     inputAggBufferOffset: Int = 0,
     ignoreNulls: Boolean = true)
-  extends Collect[mutable.HashSet[Any]] with QueryErrorsBase with UnaryLike[Expression] {
+  extends Collect[mutable.HashSet[Any]] with QueryErrorsBase with UnaryLike[Expression]
+  with BufferSizeAccountedAggregate {
 
   def this(child: Expression) = this(child, 0, 0, true)
 
@@ -214,7 +240,7 @@ case class CollectSet(
   override protected def bufferContainsNull: Boolean = !ignoreNulls
 
   override lazy val bufferElementType = child.dataType match {
-    case BinaryType => ArrayType(ByteType)
+    case BinaryType | UuidType => ArrayType(ByteType)
     // Float/double are keyed by their bit pattern (see convertToBufferElement), so the
     // buffer holds the integral bits; eval() converts them back to float/double.
     case DoubleType => LongType
@@ -227,12 +253,93 @@ case class CollectSet(
       input: InternalRow): mutable.HashSet[Any] = {
     val value = child.eval(input)
     if (value != null) {
-      buffer += convertToBufferElement(value)
+      val sizer = bufferSizer
+      val element = convertToBufferElement(value)
+      val sizeBefore = if (sizer != null) buffer.size else 0
+      buffer += element
+      if (sizer != null && buffer.size > sizeBefore) {
+        addAccountedBufferBytes(sizer.setAddedBytes(element, buffer.size))
+      }
     } else if (!ignoreNulls) {
       // RESPECT NULLS: preserve null value in result
-      buffer += null
+      val sizer = bufferSizer
+      if (sizer == null) {
+        buffer += null
+      } else if (buffer.add(null)) {
+        addAccountedBufferBytes(sizer.setAddedBytes(null, buffer.size))
+      }
     }
     buffer
+  }
+
+  // With collation keys, the buffer keeps CollationKeyedElement wrappers.
+  override protected def accountedValueType: DataType =
+    if (needsCollationKey) null else bufferElementType
+
+  // A double or float is kept as a new box of its bits (convertToBufferElement), whatever its
+  // input shares.
+  override protected def accountedValuesMayBeShared: Boolean = child.dataType match {
+    case DoubleType | FloatType => false
+    case _ => BufferValueSharing.mayShareValues(child)
+  }
+
+  override def merge(
+      buffer: mutable.HashSet[Any],
+      other: mutable.HashSet[Any]): mutable.HashSet[Any] = {
+    val sizer = bufferSizer
+    if (sizer == null) super.merge(buffer, other) else accountedMerge(buffer, other, sizer)
+  }
+
+  // Out of line, so that `merge` stays as small as without accounting. Into an empty buffer (a
+  // group's first partial) every value of `other` is new: `++=` adds them all, reusing the hash
+  // codes `other` keeps, and one pass counts them in the order the loop below would. Into a
+  // non-empty buffer, element by element, so that each value the set adds is counted: the same
+  // lookups and inserts as `++=`, which on Scala 2.13 reuses `other`'s hash codes (`add` computes
+  // them again) but doesn't grow the table as it adds, so its chains grow instead.
+  private def accountedMerge(
+      buffer: mutable.HashSet[Any],
+      other: mutable.HashSet[Any],
+      sizer: BufferElementSizer): mutable.HashSet[Any] = {
+    val values = other.iterator
+    if (buffer.isEmpty) {
+      buffer ++= other
+      var newSize = 0
+      while (values.hasNext) {
+        newSize += 1
+        addAccountedBufferBytes(sizer.setMergedBytes(values.next(), newSize))
+      }
+    } else {
+      while (values.hasNext) {
+        val value = values.next()
+        if (buffer.add(value)) {
+          addAccountedBufferBytes(sizer.setMergedBytes(value, buffer.size))
+        }
+      }
+    }
+    buffer
+  }
+
+  // Non-binary collated inputs (a collated string, or one nested in a struct/array) cannot dedup
+  // on the raw value's binary form: e.g. 'foo' and 'FOO' are equal under UTF8_LCASE but binary
+  // distinct. For those we store a wrapper in the HashSet keyed on a collation-aware key while
+  // keeping the original first-seen value for output. Binary-stable inputs stay on the fast path.
+  @transient private lazy val needsCollationKey: Boolean =
+    !UnsafeRowUtils.isBinaryStable(child.dataType)
+
+  // Projects a value to its collation- and float-normalized dedup key bytes. injectCollationKey
+  // handles collated strings nested at any depth; NormalizeFloatingNumbers folds them in too.
+  // Each key gets an array of its own: the projection reuses its buffer, which getBytes returns
+  // as it is when the key fills it, and a later key would then overwrite a stored wrapper's key.
+  @transient private lazy val collationKeyBytes: Any => Array[Byte] = {
+    val ref = BoundReference(0, child.dataType, nullable = true)
+    val proj = UnsafeProjection.create(
+      Seq(CollationKey.injectCollationKey(NormalizeFloatingNumbers.normalize(ref))))
+    (value: Any) => {
+      val row = proj(InternalRow(value))
+      val key = new Array[Byte](row.getSizeInBytes)
+      row.writeToMemory(key, Platform.BYTE_ARRAY_OFFSET)
+      key
+    }
   }
 
   @transient private lazy val complexNormalizer: Any => Any = {
@@ -241,13 +348,20 @@ case class CollectSet(
     (value: Any) => InternalRow.copyValue(proj(InternalRow(value)).get(0, child.dataType))
   }
 
-  override def convertToBufferElement(value: Any): Any = child.dataType match {
+  override def convertToBufferElement(value: Any): Any = if (needsCollationKey) {
+    // Store the float-normalized value (not the raw one) so the emitted representative is
+    // canonical, matching the complex path below (e.g. -0.0 surfaces as 0.0). normalize is a
+    // no-op for pure collated strings, so this only affects nested floats. The dedup key already
+    // folds in the same normalization.
+    new CollationKeyedElement(collationKeyBytes(value), complexNormalizer(value))
+  } else child.dataType match {
     /*
-     * collect_set() of BinaryType should not return duplicate elements,
+     * collect_set() of binary-backed types should not return duplicate elements,
      * Java byte arrays use referential equality and identity hash codes
      * so we need to use a different catalyst value for arrays
      */
-    case BinaryType => UnsafeArrayData.fromPrimitiveArray(value.asInstanceOf[Array[Byte]])
+    case BinaryType | UuidType =>
+      UnsafeArrayData.fromPrimitiveArray(value.asInstanceOf[Array[Byte]])
     // mutable.HashSet[Any] compares boxed Double/Float with IEEE equality, where NaN != NaN,
     // so normalizing the value alone wouldn't collapse NaNs - keying on doubleToLongBits/
     // floatToIntBits does (and the NORMALIZER step keeps -0.0/0.0 deduped). Complex types
@@ -264,7 +378,7 @@ case class CollectSet(
 
   override def eval(buffer: mutable.HashSet[Any]): Any = {
     val array = child.dataType match {
-      case BinaryType =>
+      case BinaryType | UuidType =>
         buffer.iterator.map {
           case null => null
           case v => v.asInstanceOf[ArrayData].toByteArray()
@@ -279,21 +393,51 @@ case class CollectSet(
           case null => null
           case v => java.lang.Float.intBitsToFloat(v.asInstanceOf[Int])
         }.toArray[Any]
+      case _ if needsCollationKey =>
+        buffer.iterator.map {
+          case null => null
+          case v => v.asInstanceOf[CollationKeyedElement].value
+        }.toArray[Any]
       case _ => buffer.toArray
     }
     new GenericArrayData(array)
   }
 
+  // For the collation-key case the buffer holds wrappers, so serialize the original values (typed
+  // as bufferElementType) and re-wrap on deserialize. Recomputing the key on deserialize keeps
+  // post-merge dedup collation-aware. Binary-stable inputs use the base implementations unchanged.
+  override def serialize(obj: mutable.HashSet[Any]): Array[Byte] = if (!needsCollationKey) {
+    super.serialize(obj)
+  } else {
+    val values = obj.iterator.map {
+      case null => null
+      case v => v.asInstanceOf[CollationKeyedElement].value
+    }
+    val array = new GenericArrayData(values.toArray)
+    projection.apply(InternalRow.apply(array)).getBytes()
+  }
+
+  override def deserialize(bytes: Array[Byte]): mutable.HashSet[Any] = if (!needsCollationKey) {
+    super.deserialize(bytes)
+  } else {
+    val buffer = createAggregationBuffer()
+    row.pointTo(bytes, bytes.length)
+    row.getArray(0).foreach(bufferElementType, (_, x: Any) =>
+      buffer += (if (x == null) null else convertToBufferElement(x)))
+    buffer
+  }
+
   override def checkInputDataTypes(): TypeCheckResult = {
-    if (!child.dataType.existsRecursively(_.isInstanceOf[MapType]) &&
-        UnsafeRowUtils.isBinaryStable(child.dataType)) {
+    if (FileTypeDeduplicatingAggregates.rejects(child.dataType)) {
+      FileTypeDeduplicatingAggregates.mismatch(prettyName, child.dataType)
+    } else if (!child.dataType.existsRecursively(_.isInstanceOf[MapType])) {
       TypeCheckResult.TypeCheckSuccess
     } else {
       DataTypeMismatch(
         errorSubClass = "UNSUPPORTED_INPUT_TYPE",
         messageParameters = Map(
           "functionName" -> toSQLId(prettyName),
-          "dataType" -> (s"${toSQLType(MapType)} " + "or \"COLLATED STRING\"")
+          "dataType" -> toSQLType(MapType)
         )
       )
     }
@@ -322,6 +466,20 @@ case class CollectSet(
 
   override protected def withNewChildInternal(newChild: Expression): CollectSet =
     copy(child = newChild)
+}
+
+/**
+ * A collect_set buffer element for non-binary collated inputs. Equality and hashing use the
+ * collation-aware key bytes, so collation-equal values (e.g. 'foo' and 'FOO' under UTF8_LCASE)
+ * dedup to a single entry, while [[value]] retains the original first-seen value for output.
+ */
+private[aggregate] class CollationKeyedElement(val key: Array[Byte], val value: Any) {
+  override def hashCode(): Int = java.util.Arrays.hashCode(key)
+
+  override def equals(other: Any): Boolean = other match {
+    case that: CollationKeyedElement => java.util.Arrays.equals(key, that.key)
+    case _ => false
+  }
 }
 
 /**
@@ -383,7 +541,7 @@ case class CollectUnion(
   // The buffer stores distinct elements. Mirror CollectSet's keying so equality is correct
   // for float/double (bit pattern) and binary (byte array) element types.
   override lazy val bufferElementType: DataType = elementType match {
-    case BinaryType => ArrayType(ByteType)
+    case BinaryType | UuidType => ArrayType(ByteType)
     case DoubleType => LongType
     case FloatType => IntegerType
     case other => other
@@ -397,7 +555,8 @@ case class CollectUnion(
 
   override def convertToBufferElement(value: Any): Any = elementType match {
     // See CollectSet.convertToBufferElement for why binary/float/double are keyed specially.
-    case BinaryType => UnsafeArrayData.fromPrimitiveArray(value.asInstanceOf[Array[Byte]])
+    case BinaryType | UuidType =>
+      UnsafeArrayData.fromPrimitiveArray(value.asInstanceOf[Array[Byte]])
     case DoubleType =>
       java.lang.Double.doubleToLongBits(
         NormalizeFloatingNumbers.DOUBLE_NORMALIZER(value).asInstanceOf[Double])
@@ -428,7 +587,7 @@ case class CollectUnion(
 
   override def eval(buffer: mutable.HashSet[Any]): Any = {
     val array = elementType match {
-      case BinaryType =>
+      case BinaryType | UuidType =>
         buffer.iterator.map {
           case null => null
           case v => v.asInstanceOf[ArrayData].toByteArray()
@@ -449,6 +608,8 @@ case class CollectUnion(
   }
 
   override def checkInputDataTypes(): TypeCheckResult = child.dataType match {
+    case ArrayType(et, _) if FileTypeDeduplicatingAggregates.rejects(et) =>
+      FileTypeDeduplicatingAggregates.mismatch(prettyName, child.dataType)
     case ArrayType(et, _)
         if !et.existsRecursively(_.isInstanceOf[MapType]) && UnsafeRowUtils.isBinaryStable(et) =>
       TypeCheckResult.TypeCheckSuccess
@@ -991,6 +1152,45 @@ case class ListAgg(
   private[this] def orderValuesField: Seq[StructField] = {
     orderExpressions.zipWithIndex.map {
       case (order, i) => StructField(s"sortOrderValue[$i]", order.dataType)
+    }
+  }
+}
+
+/**
+ * FILE defines no equality, so the aggregates that deduplicate their input by value (collect_set,
+ * collect_union, mode, pandas_mode, the aggregate behind `df.stat.freqItems` and any DISTINCT
+ * aggregate) and the ones that hash it (approx_count_distinct) reject it. Deduplicating a FILE by
+ * value would compare its whole physical row (uri, offset, size, content_type, checksum and
+ * inline), so two references to the same file could count as different values. Hashing a non-null
+ * FILE already fails at run time with UNSUPPORTED_DATATYPE, so where the plan hashes the value, as
+ * approx_count_distinct does and a DISTINCT aggregate does when it shuffles by the value, the
+ * check moves that failure to analysis and also rejects all-null input, over which these
+ * aggregates used to run (approx_count_distinct returned 0).
+ */
+private[sql] object FileTypeDeduplicatingAggregates {
+  def rejects(inputType: DataType): Boolean =
+    inputType.existsRecursively(_.isInstanceOf[FileType])
+
+  /** The error these aggregates raise for a FILE input. */
+  def mismatch(prettyName: String, inputType: DataType): DataTypeMismatch =
+    DataTypeMismatch(
+      errorSubClass = "UNSUPPORTED_INPUT_TYPE",
+      messageParameters = Map(
+        "functionName" -> toSQLId(prettyName),
+        "dataType" -> toSQLType(inputType)))
+
+  /**
+   * Matches a DISTINCT aggregate with an input that holds a FILE and returns its error. Both the
+   * fixed-point (CheckAnalysis) and the single-pass (AggregateExpressionResolver) analyzer reject
+   * the aggregate with it.
+   */
+  object RejectedDistinct {
+    def unapply(expression: Expression): Option[DataTypeMismatch] = expression match {
+      case aggregate: AggregateExpression if aggregate.isDistinct =>
+        aggregate.aggregateFunction.children.find(child => rejects(child.dataType)).map {
+          fileInput => mismatch(aggregate.aggregateFunction.prettyName, fileInput.dataType)
+        }
+      case _ => None
     }
   }
 }

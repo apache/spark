@@ -16,18 +16,24 @@
 #
 
 import sys
-from typing import Any, Dict, Optional, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from pyspark import keyword_only, since
-from pyspark.sql import DataFrame
+from pyspark.ml.param.shared import (
+    HasIntermediateStorageLevel,
+    HasPredictionCol,
+    Param,
+    Params,
+    TypeConverters,
+)
 from pyspark.ml.util import (
-    JavaMLWritable,
     JavaMLReadable,
-    try_remote_attribute_relation,
+    JavaMLWritable,
     invoke_helper_relation,
+    try_remote_attribute_relation,
 )
 from pyspark.ml.wrapper import JavaEstimator, JavaModel, JavaParams
-from pyspark.ml.param.shared import HasPredictionCol, Param, TypeConverters, Params
+from pyspark.sql import DataFrame
 
 if TYPE_CHECKING:
     from py4j.java_gateway import JavaObject
@@ -35,7 +41,7 @@ if TYPE_CHECKING:
 __all__ = ["FPGrowth", "FPGrowthModel", "PrefixSpan"]
 
 
-class _FPGrowthParams(HasPredictionCol):
+class _FPGrowthParams(HasPredictionCol, HasIntermediateStorageLevel):
     """
     Params for :py:class:`FPGrowth` and :py:class:`FPGrowthModel`.
 
@@ -252,10 +258,12 @@ class FPGrowth(
         itemsCol: str = "items",
         predictionCol: str = "prediction",
         numPartitions: Optional[int] = None,
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ):
         """
         __init__(self, \\*, minSupport=0.3, minConfidence=0.8, itemsCol="items", \
-                 predictionCol="prediction", numPartitions=None)
+                 predictionCol="prediction", numPartitions=None, \
+                 intermediateStorageLevel="MEMORY_AND_DISK")
         """
         super().__init__()
         self._java_obj = self._new_java_obj("org.apache.spark.ml.fpm.FPGrowth", self.uid)
@@ -272,10 +280,12 @@ class FPGrowth(
         itemsCol: str = "items",
         predictionCol: str = "prediction",
         numPartitions: Optional[int] = None,
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ) -> "FPGrowth":
         """
         setParams(self, \\*, minSupport=0.3, minConfidence=0.8, itemsCol="items", \
-                  predictionCol="prediction", numPartitions=None)
+                  predictionCol="prediction", numPartitions=None, \
+                  intermediateStorageLevel="MEMORY_AND_DISK")
         """
         kwargs = self._input_kwargs
         return self._set(**kwargs)
@@ -309,6 +319,13 @@ class FPGrowth(
         Sets the value of :py:attr:`predictionCol`.
         """
         return self._set(predictionCol=value)
+
+    @since("4.5.0")
+    def setIntermediateStorageLevel(self, value: str) -> "FPGrowth":
+        """
+        Sets the value of :py:attr:`intermediateStorageLevel`.
+        """
+        return self._set(intermediateStorageLevel=value)
 
     def _create_model(self, java_model: "JavaObject") -> FPGrowthModel:
         return FPGrowthModel(java_model)
@@ -533,6 +550,7 @@ class PrefixSpan(JavaParams):
 
 if __name__ == "__main__":
     import doctest
+
     import pyspark.ml.fpm
     from pyspark.sql import SparkSession
 

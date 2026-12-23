@@ -17,12 +17,15 @@
 
 package org.apache.spark.sql.catalyst.catalog
 
+import java.lang.reflect.InvocationTargetException
 import java.net.URI
+import java.time.Duration
 import java.util.Locale
-import java.util.concurrent.{Callable, ExecutionException, TimeUnit}
+import java.util.concurrent.{Callable, ExecutionException}
 import javax.annotation.concurrent.GuardedBy
 
 import scala.collection.mutable
+import scala.util.control.NonFatal
 
 import com.google.common.cache.{Cache, CacheBuilder}
 import com.google.common.util.concurrent.UncheckedExecutionException
@@ -40,6 +43,7 @@ import org.apache.spark.sql.catalyst.catalog.SQLFunction.{padArgumentsWithDefaul
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, Cast, Expression, ExpressionInfo, LateralSubquery, NamedArgumentExpression, NamedExpression, OuterReference, ScalarSubquery, UpCast}
 import org.apache.spark.sql.catalyst.expressions.NamedLambdaVariable
 import org.apache.spark.sql.catalyst.expressions.UnresolvedNamedLambdaVariable
+import org.apache.spark.sql.catalyst.expressions.V2ExpressionUtils
 import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParserInterface}
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{FunctionSignature, InputParameter, LateralJoin, LogicalPlan, NamedParametersSupport, OneRowRelation, Project, SubqueryAlias, View}
@@ -47,6 +51,7 @@ import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, StringUtils}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
+import org.apache.spark.sql.connector.catalog.functions.UnboundFunction
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.StaticSQLConf.GLOBAL_TEMP_DATABASE
@@ -92,12 +97,21 @@ class SessionCatalog(
     hadoopConf: Configuration,
     val parser: ParserInterface,
     functionResourceLoader: FunctionResourceLoader,
-    functionExpressionBuilder: FunctionExpressionBuilder,
+    private[sql] val functionExpressionBuilder: FunctionExpressionBuilder,
     cacheSize: Int = SQLConf.get.tableRelationCacheSize,
     cacheTTL: Long = SQLConf.get.metadataCacheTTL,
     defaultDatabase: String = SQLConf.get.defaultDatabase) extends SQLConfHelper with Logging {
   import SessionCatalog._
   import CatalogTypes.TablePartitionSpec
+
+  /**
+   * The session catalog this catalog is a per-call copy of (see parse_sql ANALYZE), or None for
+   * the session's own catalog. A copy hands its persistent function loads to the session catalog,
+   * after qualifying the name with its own current database. The builders are then created and
+   * registered by the session, under its lock, so the copy registers nothing in the registries it
+   * shares with the session.
+   */
+  @volatile private[sql] var sessionCatalog: Option[SessionCatalog] = None
 
   private val SESSION_NAMESPACE_TEMPLATE = FunctionIdentifier(
     funcName = "",
@@ -376,7 +390,7 @@ class SessionCatalog(
       .maximumSize(cacheSize)
 
     if (cacheTTL > 0) {
-      builder = builder.expireAfterWrite(cacheTTL, TimeUnit.SECONDS)
+      builder = builder.expireAfterWrite(Duration.ofSeconds(cacheTTL))
     }
 
     builder.build[QualifiedTableName, LogicalPlan]()
@@ -401,6 +415,23 @@ class SessionCatalog(
   /** This method provides a way to cache a plan. */
   def cacheTable(t: QualifiedTableName, l: LogicalPlan): Unit = {
     tableRelationCache.put(t, l)
+  }
+
+  /**
+   * Replaces the cached plan of `t` by `replacement`, a plan derived from `expected`, if the entry
+   * is still `expected`, compared by reference, and the cache has no time-to-live
+   * (`spark.sql.metadataCacheTTLSeconds`): a write restarts the expiry of the entry, which bounds
+   * how long its plan, such as a file listing, is reused.
+   */
+  def replaceCachedTable(
+      t: QualifiedTableName,
+      expected: LogicalPlan,
+      replacement: LogicalPlan): Unit = {
+    if (cacheTTL <= 0) {
+      tableRelationCache.asMap().computeIfPresent(t,
+        (_: QualifiedTableName, cached: LogicalPlan) =>
+          if (cached eq expected) replacement else cached)
+    }
   }
 
   /** This method provides a way to invalidate a cached plan. */
@@ -680,7 +711,8 @@ class SessionCatalog(
     val nonExistentColumnNames =
       oldDataSchema.map(_.name).filterNot(columnNameResolved(resolver, newDataSchema, _))
     if (nonExistentColumnNames.nonEmpty) {
-      throw QueryCompilationErrors.dropNonExistentColumnsNotSupportedError(nonExistentColumnNames)
+      throw QueryCompilationErrors.dropNonExistentColumnsNotSupportedError(
+        qualifiedIdent, nonExistentColumnNames)
     }
 
     externalCatalog.alterTableDataSchema(db, table, newDataSchema)
@@ -1158,7 +1190,10 @@ class SessionCatalog(
       )
     ) {
       CurrentOrigin.withOrigin(origin) {
-        MetricViewPlanner.planRead(metadata, viewDefinition, parser, metadata.schema)
+        val placeholder =
+          MetricViewPlanner.planRead(metadata, viewDefinition, parser, metadata.schema)
+        SuppliedRelationRegistry.markCatalogOnly(placeholder)
+        placeholder
       }
     }
   }
@@ -1197,7 +1232,8 @@ class SessionCatalog(
       ** For legacy behavior, we cast the column to the expected type using safe cast only.
       ** For schema compensation, we cast the column to the expected type using any cast
       *  in ansi mode.
-      ** For schema (type) evolution, we take the column as is.
+      ** For schema (type) evolution, we take the column as is. Its CHAR/VARCHAR type replaces
+      *  the stored one once it is resolved, see `ViewResolution.withQueryCharVarcharTypes`.
       */
       case SchemaBinding => UpCast(col, toField.dataType)
       case SchemaUnsupported => if (conf.viewSchemaCompensation) {
@@ -1209,6 +1245,12 @@ class SessionCatalog(
       case SchemaTypeEvolution => col
       case other => throw SparkException.internalError("Unexpected ViewSchemaMode")
     }
+    // TODO: views stored before SPARK-60876 can lack the CHAR/VARCHAR type of an outer column
+    // returned by a subquery, and views stored before SPARK-62512 can lack the CHAR/VARCHAR type
+    // of a column that has a comment in the CREATE VIEW column list. The stored metadata wins here
+    // until their schemas are migrated, except in TYPE EVOLUTION:
+    // `ViewResolution.withQueryCharVarcharTypes` takes the CHAR/VARCHAR type from the resolved
+    // query column and keeps the rest of the stored metadata.
     Alias(cast, toField.name)(explicitMetadata = Some(toField.metadata))
   }
   private def fromCatalogTable(metadata: CatalogTable, isTempView: Boolean): View = {
@@ -1898,6 +1940,16 @@ class SessionCatalog(
       function = function,
       applySessionOverrides = false,
       alwaysSetAnsiValue = true)
+    // Except that, like for the body of a view or a SQL table function, an explicit setting of the
+    // caller decides whether the body may have optional references (`x?`), since their resolution
+    // does not check the config, and how its colon paths decode escapes, since they record the
+    // Variant path mode when they are parsed.
+    val callerConf = SQLConf.get
+    if (callerConf.getConf(SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION)) {
+      Seq(SQLConf.OPTIONAL_REFERENCES_ENABLED, SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL)
+        .filter(entry => callerConf.contains(entry.key))
+        .foreach(entry => conf.setConf(entry, callerConf.getConf(entry)))
+    }
     SQLConf.withExistingConf(conf) {
       val inputParam = function.inputParam
       val returnType = function.getScalarFuncReturnType
@@ -2073,17 +2125,69 @@ class SessionCatalog(
   }
 
   /**
-   * Constructs a [[FunctionBuilder]] based on the provided function metadata.
+   * Constructs a [[FunctionBuilder]] and the [[ExpressionInfo]] based on the provided function
+   * metadata.
    */
-  private def makeFunctionBuilder(func: CatalogFunction): FunctionBuilder = {
+  private def makeFunctionBuilderAndInfo(
+      func: CatalogFunction): (FunctionBuilder, ExpressionInfo) = {
+    val clazz = loadFunctionClass(func)
+    val name = func.identifier.unquotedString
+    if (isV2FunctionClass(clazz)) {
+      // A V2 function: bind it to the arguments at each call site. An aggregate function is
+      // returned as a bare `V2Aggregator`, which the caller wraps into an `AggregateExpression`
+      // carrying DISTINCT / FILTER. This check goes first so that a class also implementing a
+      // Hive UDF interface, for other engines sharing the metastore, runs as a V2 function in
+      // Spark. The alias makes errors and column names use the function name, like the Hive UDF
+      // wrappers do.
+      val unbound = newV2FunctionInstance(clazz, func.identifier)
+      val builder = (input: Seq[Expression]) => {
+        val expr = V2ExpressionUtils.bindFunction(
+          unbound, input, displayName = Some(func.identifier))
+        expr.setTagValue(FunctionRegistry.FUNC_ALIAS, name)
+        expr
+      }
+      (builder, makeExprInfoForV2Function(func, unbound))
+    } else {
+      val builder = (input: Seq[Expression]) =>
+        functionExpressionBuilder.makeExpression(name, clazz, input)
+      (builder, makeExprInfoForHiveFunction(func))
+    }
+  }
+
+  /**
+   * Loads the class a class-based function (`CREATE FUNCTION ... AS 'class'`) refers to.
+   */
+  private def loadFunctionClass(func: CatalogFunction): Class[_] = {
     val className = func.className
     if (!Utils.classIsLoadable(className)) {
       throw QueryCompilationErrors.cannotLoadClassWhenRegisteringFunctionError(
         className, func.identifier)
     }
-    val clazz = Utils.classForName(className)
-    val name = func.identifier.unquotedString
-    (input: Seq[Expression]) => functionExpressionBuilder.makeExpression(name, clazz, input)
+    Utils.classForName(className)
+  }
+
+  private def isV2FunctionClass(clazz: Class[_]): Boolean = {
+    classOf[UnboundFunction].isAssignableFrom(clazz)
+  }
+
+  private def newV2FunctionInstance(
+      clazz: Class[_],
+      ident: FunctionIdentifier): UnboundFunction = {
+    try {
+      clazz.getDeclaredConstructor().newInstance().asInstanceOf[UnboundFunction]
+    } catch {
+      case e: InvocationTargetException =>
+        val cause = e.getCause
+        if (NonFatal(cause) || cause.isInstanceOf[LinkageError]) {
+          throw QueryCompilationErrors.cannotInstantiateFunctionClassError(
+            clazz.getName, ident, cause)
+        } else {
+          throw cause
+        }
+      case NonFatal(e) =>
+        throw QueryCompilationErrors.cannotInstantiateFunctionClassError(
+          clazz.getName, ident, e)
+    }
   }
 
   private def makeUserDefinedScalarFuncBuilder(func: UserDefinedFunction): FunctionBuilder = {
@@ -2119,8 +2223,13 @@ class SessionCatalog(
       funcDefinition: CatalogFunction,
       overrideIfExists: Boolean,
       functionBuilder: Option[FunctionBuilder] = None): Unit = {
-    val builder = functionBuilder.getOrElse(makeFunctionBuilder(funcDefinition))
-    registerFunction(funcDefinition, overrideIfExists, functionRegistry, builder, info = None)
+    functionBuilder match {
+      case Some(builder) =>
+        registerFunction(funcDefinition, overrideIfExists, functionRegistry, builder, info = None)
+      case None =>
+        val (builder, info) = makeFunctionBuilderAndInfo(funcDefinition)
+        registerFunction(funcDefinition, overrideIfExists, functionRegistry, builder, Some(info))
+    }
   }
 
   private def registerFunction[T](
@@ -2171,6 +2280,28 @@ class SessionCatalog(
       }
     }
     registry.registerFunction(identToRegister, resolvedInfo, functionBuilder)
+  }
+
+  private def makeExprInfoForV2Function(
+      func: CatalogFunction,
+      unbound: UnboundFunction): ExpressionInfo = {
+    val description = try {
+      unbound.description()
+    } catch {
+      case NonFatal(_) | _: LinkageError => null
+    }
+    new ExpressionInfo(
+      func.className,
+      func.identifier.database.orNull,
+      func.identifier.funcName,
+      description,
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "v2_function")
   }
 
   private def makeExprInfoForHiveFunction(func: CatalogFunction): ExpressionInfo = {
@@ -2353,6 +2484,55 @@ class SessionCatalog(
   }
 
   /**
+   * Returns whether a temporary SCALAR function with this name exists (ignoring table functions).
+   * The scalar builtin star-handling probe must mirror `resolveScalarFunctionByIdentifier`, which
+   * consults only the scalar registry, so a temp table function of the same name is not a scalar
+   * shadow (its separate effect on ownership is probed via [[isTemporaryTableFunctionVisible]]).
+   */
+  private def isTemporaryScalarFunction(name: FunctionIdentifier): Boolean = {
+    if (name.database.isEmpty) {
+      functionRegistry.functionExists(tempFunctionIdentifier(name.funcName))
+    } else {
+      isTempFunctionIdentifier(name) && functionRegistry.functionExists(name)
+    }
+  }
+
+  /** Counterpart of [[isTemporaryScalarFunction]] for the table-function registry. */
+  private def isTemporaryTableFunction(name: FunctionIdentifier): Boolean = {
+    if (name.database.isEmpty) {
+      tableFunctionRegistry.functionExists(tempFunctionIdentifier(name.funcName))
+    } else {
+      isTempFunctionIdentifier(name) && tableFunctionRegistry.functionExists(name)
+    }
+  }
+
+  /**
+   * Whether a temp function of the given name is visible in the current resolution context,
+   * applying the same stored-view filtering as actual resolution ([[handleViewContext]]) but
+   * WITHOUT its side effect of recording the name as a referred temp function. Inside a stored view
+   * a temp function is visible only if the view captured it.
+   */
+  private def isTempFunctionVisibleInContext(name: FunctionIdentifier): Boolean =
+    AnalysisContext.get.catalogAndNamespace.isEmpty ||
+      AnalysisContext.get.referredTempFunctionNames.contains(name.funcName)
+
+  /**
+   * Whether a temporary scalar function is visible in the current context. Scalar builtin-ownership
+   * probes use this so they agree with `resolveScalarFunctionByIdentifier` on which routine owns a
+   * name.
+   */
+  def isTemporaryScalarFunctionVisible(name: FunctionIdentifier): Boolean =
+    isTemporaryScalarFunction(name) && isTempFunctionVisibleInContext(name)
+
+  /**
+   * Whether a temporary table function is visible in the current context. Builtin-ownership probes
+   * use this to detect that scalar resolution would terminate at this PATH entry with
+   * NOT_A_SCALAR_FUNCTION (a table-only match), so the name never reaches `system.builtin`.
+   */
+  def isTemporaryTableFunctionVisible(name: FunctionIdentifier): Boolean =
+    isTemporaryTableFunction(name) && isTempFunctionVisibleInContext(name)
+
+  /**
    * Return whether this function has been registered in the function registry of the current
    * session. If not existed, return false.
    */
@@ -2399,6 +2579,23 @@ class SessionCatalog(
       TableFunctionRegistry.builtin.functionExists(FunctionIdentifier(name))
   }
 
+  /**
+   * Returns whether `system.builtin.<name>` still resolves to Spark's stock built-in, i.e. it has
+   * not been replaced by `SparkSessionExtensions.injectFunction`. The session `functionRegistry` is
+   * a clone of [[FunctionRegistry.builtin]] that shares each builder by reference, while
+   * `injectFunction` installs a fresh builder under the same identifier -- so builder identity
+   * tells them apart. Built-in-only syntax handling (e.g. the routed SQL/JSON direct-star
+   * rejection) must consult this, since resolution routes to the replacement when present.
+   */
+  def isStockBuiltinFunction(name: String): Boolean = {
+    val ident = FunctionRegistry.builtinFunctionIdentifier(name)
+    (functionRegistry.lookupFunctionBuilder(ident),
+        FunctionRegistry.builtin.lookupFunctionBuilder(ident)) match {
+      case (Some(sessionBuilder), Some(stockBuilder)) => sessionBuilder eq stockBuilder
+      case _ => false
+    }
+  }
+
   protected[sql] def failFunctionLookup(name: FunctionIdentifier): Nothing = {
     throw new NoSuchFunctionException(
       db = name.database.getOrElse(getCurrentDatabase), func = name.funcName)
@@ -2432,6 +2629,12 @@ class SessionCatalog(
         true
       }
     }
+
+  // Records a temp function that resolution builds. See `AnalysisContext.boundTempFunctionNames`.
+  private def recordBoundTempFunction[T](name: String, result: Option[T]): Option[T] = {
+    if (result.isDefined) AnalysisContext.get.boundTempFunctionNames += name
+    result
+  }
 
   /** Resolves the function identifier for the given kind and unqualified name. */
   private def functionIdentifierForKind(
@@ -2536,7 +2739,9 @@ class SessionCatalog(
       None
     } else if (isTempFunctionIdentifier(ident)) {
       synchronized {
-        handleViewContext(ident.funcName, Option(functionRegistry.lookupFunction(ident, arguments)))
+        recordBoundTempFunction(ident.funcName, handleViewContext(
+          ident.funcName,
+          Option(functionRegistry.lookupFunction(ident, arguments))))
       }
     } else {
       Some(functionRegistry.lookupFunction(ident, arguments))
@@ -2554,9 +2759,9 @@ class SessionCatalog(
       None
     } else if (isTempFunctionIdentifier(ident)) {
       synchronized {
-        handleViewContext(
+        recordBoundTempFunction(ident.funcName, handleViewContext(
           ident.funcName,
-          Option(tableFunctionRegistry.lookupFunction(ident, arguments)))
+          Option(tableFunctionRegistry.lookupFunction(ident, arguments))))
       }
     } else {
       Some(tableFunctionRegistry.lookupFunction(ident, arguments))
@@ -2641,7 +2846,14 @@ class SessionCatalog(
    */
   def loadPersistentScalarFunction(name: FunctionIdentifier): V1Function = {
     val qualifiedIdent = qualifyIdentifier(name)
+    sessionCatalog match {
+      case Some(session) => session.loadPersistentScalarFunction(qualifiedIdent)
+      case None => loadQualifiedPersistentScalarFunction(qualifiedIdent)
+    }
+  }
 
+  private def loadQualifiedPersistentScalarFunction(
+      qualifiedIdent: FunctionIdentifier): V1Function = {
     // Check cache first (no synchronization needed for reads)
     functionRegistry.lookupFunctionEntry(qualifiedIdent) match {
       case Some((cachedInfo, cachedBuilder)) =>
@@ -2670,12 +2882,7 @@ class SessionCatalog(
                 makeUserDefinedScalarFuncBuilder(udf))
             } else {
               loadFunctionResources(funcMetadata.resources)
-              registerFunction(
-                funcMetadata,
-                overrideIfExists = false,
-                functionRegistry,
-                makeFunctionBuilder(funcMetadata),
-                info = None)
+              registerFunction(funcMetadata, overrideIfExists = false)
             }
             functionRegistry.lookupFunctionBuilder(qualifiedIdent).get
           }
@@ -2689,6 +2896,14 @@ class SessionCatalog(
    * Look up a persistent table function by name and resolves it to a LogicalPlan.
    */
   def resolvePersistentTableFunction(
+      name: FunctionIdentifier,
+      arguments: Seq[Expression]): LogicalPlan = sessionCatalog match {
+    case Some(session) =>
+      session.resolvePersistentTableFunction(qualifyIdentifier(name), arguments)
+    case None => resolveOwnPersistentTableFunction(name, arguments)
+  }
+
+  private def resolveOwnPersistentTableFunction(
       name: FunctionIdentifier,
       arguments: Seq[Expression]): LogicalPlan = synchronized {
     val qualifiedIdent = qualifyIdentifier(name)

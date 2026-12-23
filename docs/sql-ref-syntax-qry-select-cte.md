@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Common Table Expression (CTE)
-displayTitle: Common Table Expression (CTE)
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -31,7 +30,7 @@ WITH common_table_expression [ , ... ]
 
 While `common_table_expression` is defined as
 ```sql
-expression_name [ ( column_name [ , ... ] ) ] [ AS ] ( query )
+expression_name [ ( column_name [ , ... ] ) ] [ AS ] [ [ NOT ] MATERIALIZED ] ( query )
 ```
 
 ### Parameters
@@ -39,6 +38,31 @@ expression_name [ ( column_name [ , ... ] ) ] [ AS ] ( query )
 * **expression_name**
 
     Specifies a name for the common table expression.
+
+* **MATERIALIZED**, **NOT MATERIALIZED**
+
+    Optionally specifies how the common table expression is evaluated. `MATERIALIZED` forces it
+    to be evaluated once and shared by all references. `NOT MATERIALIZED` forces it to be inlined,
+    so that each reference is planned and evaluated independently, and non-deterministic
+    expressions such as `rand()` may yield different values per reference. A `MATERIALIZED`
+    common table expression cannot reference columns of an outer query. `MATERIALIZED` is not
+    supported in a statement whose common table expressions are always inlined, such as a
+    multi-insert statement, nor in a subquery whose WITH clause or query references columns of
+    an outer query. `NOT MATERIALIZED` is supported in both. Omit both to let Spark decide
+    whether to inline the common table expression into its references or to evaluate it once and
+    share the result.
+
+    The scalar subquery of the `TIMESTAMP AS OF` clause of a time travel is evaluated on its
+    own, apart from the rest of the query: each time the statement is analyzed, and once for
+    each copy of the time travel in the statement, e.g. a multi-insert statement has its FROM
+    clause once for each INSERT clause. A common table expression of an enclosing query that the
+    subquery reads is therefore evaluated for it apart from its other references. If a scalar
+    subquery of the timestamp references a common table expression of an enclosing query that
+    the statement does not inline, the scalar subqueries of the timestamp cannot evaluate a
+    `MATERIALIZED` common table expression, wherever it is defined and whether or not the rest
+    of the query reads it too. Otherwise, a `MATERIALIZED` common table expression that a scalar
+    subquery of the timestamp evaluates is evaluated for that subquery, apart from the rest of
+    the statement.
 
 * **query**
 
@@ -67,6 +91,15 @@ SELECT * FROM t;
 +---+
 |  1|
 +---+
+
+-- CTE evaluated once and shared by all references
+WITH t AS MATERIALIZED (SELECT 1 AS x)
+SELECT * FROM t JOIN t AS t2 ON t.x = t2.x;
++---+---+
+|  x|  x|
++---+---+
+|  1|  1|
++---+---+
 
 -- CTE in subquery
 SELECT max(c) FROM (

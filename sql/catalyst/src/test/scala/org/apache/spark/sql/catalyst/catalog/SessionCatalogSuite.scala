@@ -707,8 +707,27 @@ abstract class SessionCatalogSuite extends AnalysisTest with Eventually {
           sessionCatalog.alterTableDataSchema(
             TableIdentifier("t1", Some("default")), StructType(oldTab.dataSchema.drop(1)))
         },
-        condition = "_LEGACY_ERROR_TEMP_1071",
-        parameters = Map("nonExistentColumnNames" -> "[col1]"))
+        condition = "UNSUPPORTED_FEATURE.DROP_COLUMNS_FROM_DATA_SCHEMA",
+        sqlState = "0A000",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`t1`",
+          "columnNames" -> "`col1`"))
+
+      val t2 = newTable("t2", "default")
+      sessionCatalog.createTable(
+        t2.copy(schema = StructType(StructField("x.y", IntegerType) +: t2.schema.fields)),
+        ignoreIfExists = false)
+      val oldTab2 = sessionCatalog.externalCatalog.getTable("default", "t2")
+      checkError(
+        exception = intercept[AnalysisException] {
+          sessionCatalog.alterTableDataSchema(
+            TableIdentifier("t2", Some("default")), StructType(oldTab2.dataSchema.drop(1)))
+        },
+        condition = "UNSUPPORTED_FEATURE.DROP_COLUMNS_FROM_DATA_SCHEMA",
+        sqlState = "0A000",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`t2`",
+          "columnNames" -> "`x.y`"))
     }
   }
 
@@ -820,20 +839,30 @@ abstract class SessionCatalogSuite extends AnalysisTest with Eventually {
 
   test("get tables by name when tables belong to different databases") {
     withBasicCatalog { catalog =>
-      intercept[AnalysisException](catalog.getTablesByName(
-        Seq(
-          TableIdentifier("tbl1", Some("db1")),
-          TableIdentifier("tbl2", Some("db2"))
-        )
-      ))
+      checkError(
+        exception = intercept[AnalysisException](catalog.getTablesByName(
+          Seq(
+            TableIdentifier("tbl1", Some("db1")),
+            TableIdentifier("tbl2", Some("db2"))
+          )
+        )),
+        condition = "TABLES_OR_VIEWS_NOT_IN_SAME_DATABASE",
+        parameters = Map(
+          "qualifiedTableNames" ->
+            "List(spark_catalog.db1.tbl1, spark_catalog.db2.tbl2)"))
       // Get table without explicitly specifying database
       catalog.setCurrentDatabase("db2")
-      intercept[AnalysisException](catalog.getTablesByName(
-        Seq(
-          TableIdentifier("tbl1", Some("db1")),
-          TableIdentifier("tbl2")
-        )
-      ))
+      checkError(
+        exception = intercept[AnalysisException](catalog.getTablesByName(
+          Seq(
+            TableIdentifier("tbl1", Some("db1")),
+            TableIdentifier("tbl2")
+          )
+        )),
+        condition = "TABLES_OR_VIEWS_NOT_IN_SAME_DATABASE",
+        parameters = Map(
+          "qualifiedTableNames" ->
+            "List(spark_catalog.db1.tbl1, spark_catalog.db2.tbl2)"))
     }
   }
 
@@ -1774,6 +1803,77 @@ abstract class SessionCatalogSuite extends AnalysisTest with Eventually {
     }
   }
 
+  test("isTemporaryScalarFunctionVisible honors stored-view captured temp functions") {
+    withBasicCatalog { catalog =>
+      val tempFunc = (e: Seq[Expression]) => e.head
+      catalog.registerFunction(
+        newFunc("temp_json", None), overrideIfExists = false, functionBuilder = Some(tempFunc))
+
+      // A view descriptor whose frozen catalog/namespace is non-empty (so we are resolving a view)
+      // and that captured the given temp function names.
+      def viewDesc(captured: Seq[String]): CatalogTable = {
+        val tempFnProp = if (captured.isEmpty) {
+          Map.empty[String, String]
+        } else {
+          Map(CatalogTable.VIEW_REFERRED_TEMP_FUNCTION_NAMES ->
+            captured.map(n => s""""$n"""").mkString("[", ",", "]"))
+        }
+        CatalogTable(
+          TableIdentifier("v", Some("default")),
+          CatalogTableType.VIEW,
+          CatalogStorageFormat.empty,
+          StructType(Seq(StructField("a", IntegerType))),
+          viewText = Some("SELECT 1"),
+          properties =
+            CatalogTable.catalogAndNamespaceToProps(SESSION_CATALOG_NAME, Seq("default")) ++
+              tempFnProp)
+      }
+
+      // Outside any view context, a registered temp scalar function is visible.
+      assert(catalog.isTemporaryScalarFunctionVisible(FunctionIdentifier("temp_json")))
+      assert(!catalog.isTemporaryTableFunctionVisible(FunctionIdentifier("temp_json")))
+
+      // Inside a view that did NOT capture it (e.g. an unrelated temp created after the view), it
+      // is hidden, matching handleViewContext used by actual resolution -- so the builtin-ownership
+      // probe won't be fooled into skipping builtin-only syntax handling.
+      AnalysisContext.withAnalysisContext(viewDesc(captured = Nil)) {
+        assert(!catalog.isTemporaryScalarFunctionVisible(FunctionIdentifier("temp_json")))
+      }
+      // Inside a view that captured it, it stays visible.
+      AnalysisContext.withAnalysisContext(viewDesc(captured = Seq("temp_json"))) {
+        assert(catalog.isTemporaryScalarFunctionVisible(FunctionIdentifier("temp_json")))
+      }
+    }
+  }
+
+  test("temp table function is visible to the table probe, not the scalar probe") {
+    // Scalar and table temp functions are probed separately. The scalar probe mirrors the
+    // scalar-only resolveScalarFunctionByIdentifier, so a same-named temp *table* function is not
+    // visible to it; its effect (making scalar resolution terminal) is reported by the table probe.
+    val extCatalog = newEmptyCatalog()
+    extCatalog.createDatabase(newDb("default"), ignoreIfExists = true)
+    val scalarRegistry = new SimpleFunctionRegistry()
+    val tableRegistry = new SimpleTableFunctionRegistry()
+    val catalog = new SessionCatalog(extCatalog, scalarRegistry, tableRegistry)
+    try {
+      val ident = FunctionIdentifier(
+        "count", Some(CatalogManager.SESSION_NAMESPACE), Some(CatalogManager.SYSTEM_CATALOG_NAME))
+      val info = new ExpressionInfo(
+        "test.Example", CatalogManager.SESSION_NAMESPACE, "count", "usage", "arguments",
+        "\n    Examples:\n", "\n    \n  ", "table_funcs", "1.0.0", "", "sql_udf")
+      tableRegistry.registerFunction(ident, info, (_: Seq[Expression]) => Range(1, 1, 1, 1))
+
+      assert(catalog.isTemporaryFunction(FunctionIdentifier("count")),
+        "a temp table function should count as a temporary function")
+      assert(!catalog.isTemporaryScalarFunctionVisible(FunctionIdentifier("count")),
+        "a temp table function must not be visible to the scalar ownership probe")
+      assert(catalog.isTemporaryTableFunctionVisible(FunctionIdentifier("count")),
+        "a temp table function must be visible to the table ownership probe")
+    } finally {
+      catalog.reset()
+    }
+  }
+
   test("isRegisteredFunction") {
     withBasicCatalog { catalog =>
       // Returns false when the function does not register
@@ -2035,6 +2135,53 @@ abstract class SessionCatalogSuite extends AnalysisTest with Eventually {
         // And the cache is gone.
         assert(catalog.getCachedTable(table) === null)
       }
+    }
+  }
+
+  test("SPARK-62940: replaceCachedTable replaces the cached plan only while it is the expected " +
+    "plan and the table relation cache has no TTL") {
+    val stale = Range(1, 10, 1, 10)
+    val derived = Range(2, 10, 1, 10)
+    val other = Range(3, 10, 1, 10)
+
+    val noTTL = new SQLConf()
+    noTTL.setConf(StaticSQLConf.METADATA_CACHE_TTL_SECONDS, -1L)
+    withConfAndEmptyCatalog(noTTL) { catalog =>
+      val table = QualifiedTableName(
+        CatalogManager.SESSION_CATALOG_NAME, catalog.getCurrentDatabase, "test")
+      catalog.cacheTable(table, stale)
+
+      // The entry is the expected plan, so it is replaced.
+      catalog.replaceCachedTable(table, stale, derived)
+      assert(catalog.getCachedTable(table) eq derived)
+
+      // The entry is another plan, so it is kept.
+      catalog.replaceCachedTable(table, stale, other)
+      assert(catalog.getCachedTable(table) eq derived)
+
+      // The entry is compared with the expected plan by reference: a plan equal to the entry
+      // does not match it.
+      val equalToDerived = derived.copy()
+      assert(equalToDerived == derived && !(equalToDerived eq derived))
+      catalog.replaceCachedTable(table, equalToDerived, other)
+      assert(catalog.getCachedTable(table) eq derived)
+
+      // The entry was invalidated, so no entry is inserted.
+      catalog.invalidateCachedTable(table)
+      catalog.replaceCachedTable(table, derived, other)
+      assert(catalog.getCachedTable(table) === null)
+    }
+
+    // With a TTL, a write would restart the expiry of the entry, so the entry is kept. The TTL
+    // is long enough for the entry not to expire during the test.
+    val withTTL = new SQLConf()
+    withTTL.setConf(StaticSQLConf.METADATA_CACHE_TTL_SECONDS, 3600L)
+    withConfAndEmptyCatalog(withTTL) { catalog =>
+      val table = QualifiedTableName(
+        CatalogManager.SESSION_CATALOG_NAME, catalog.getCurrentDatabase, "test")
+      catalog.cacheTable(table, stale)
+      catalog.replaceCachedTable(table, stale, derived)
+      assert(catalog.getCachedTable(table) eq stale)
     }
   }
 

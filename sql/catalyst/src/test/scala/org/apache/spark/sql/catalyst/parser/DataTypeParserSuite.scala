@@ -17,9 +17,13 @@
 
 package org.apache.spark.sql.catalyst.parser
 
+import org.antlr.v4.runtime.{CharStreams, CommonToken, CommonTokenStream, ParserRuleContext}
+import org.antlr.v4.runtime.tree.TerminalNodeImpl
+
 import org.apache.spark.{SparkArithmeticException, SparkException, SparkFunSuite, SparkIllegalArgumentException}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
+import org.apache.spark.sql.errors.DataTypeErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.TimestampTypes
 import org.apache.spark.sql.types._
@@ -85,6 +89,15 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
   checkDataType("cHaR(27)", CharType(27))
   checkDataType("BINARY", BinaryType)
   checkDataType("void", NullType)
+  checkDataType("FILE EXTERNAL", FileType.external)
+  checkDataType("file external", FileType.external)
+  // A bare FILE has the UNKNOWN mode.
+  checkDataType("FILE", FileType())
+  checkDataType("array<FILE EXTERNAL>", ArrayType(FileType.external))
+  checkDataType("map<string, FILE EXTERNAL>", MapType(StringType, FileType.external))
+  checkDataType(
+    "struct<f: FILE EXTERNAL, file: int>",
+    StructType(Seq(StructField("f", FileType.external), StructField("file", IntegerType))))
   checkDataType("interval", CalendarIntervalType)
   checkDataType("INTERVAL YEAR TO MONTH", YearMonthIntervalType())
   checkDataType("interval day to second", DayTimeIntervalType())
@@ -150,6 +163,7 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
   )
 
   unsupported("it is not a data type")
+  unsupported("object<a: int>")
   unsupported("struct<x+y: int, 1.1:timestamp>")
   unsupported("struct<x: int")
 
@@ -615,5 +629,250 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
       },
       condition = "DATATYPE_PARAMETER_VALUE_OUT_OF_RANGE",
       parameters = Map("parameter" -> "scale", "value" -> tooLarge, "type" -> "DECIMAL"))
+  }
+
+  test("SPARK-59545: PostProcessor leaves a context its parent no longer holds alone") {
+    // The state ANTLR's finally-driven exitRule presents after an error interrupted the identifier
+    // rewrite halfway: the context still holds its token, but the parent, which held the context
+    // as its last child, has had it removed and nothing put back. A second run of the listener
+    // used to remove the parent's last child regardless and fail with an IndexOutOfBoundsException
+    // that replaced the original error.
+    val parent = new ParserRuleContext()
+    val ctx = new SqlBaseParser.QuotedIdentifierContext(parent, 0)
+    val token = new CommonToken(SqlBaseParser.BACKQUOTED_IDENTIFIER, "`a`")
+    ctx.addChild(new TerminalNodeImpl(token))
+    // Attach and remove, so the parent's child list is empty rather than never created: that is
+    // what a second exitRule finds, and the only state in which the old code threw.
+    parent.addChild(ctx)
+    parent.removeLastChild()
+    PostProcessor.exitQuotedIdentifier(ctx)
+    assert(parent.getChildCount === 0)
+    assert(ctx.getChild(0).getPayload == token)
+  }
+
+  test("SPARK-59545: PostProcessor leaves a context that matched no token alone") {
+    // The other state an unwinding error can present: the context is attached to its parent but
+    // the error struck before its token was consumed. The listener used to detach it and then fail
+    // with a NullPointerException reading the token that is not there.
+    val parent = new ParserRuleContext()
+    val ctx = new SqlBaseParser.NonReservedContext(parent, 0)
+    parent.addChild(ctx)
+    PostProcessor.exitNonReserved(ctx)
+    assert(parent.getChildCount === 1)
+    assert(parent.getChild(0) == ctx)
+    assert(ctx.getChildCount === 0)
+  }
+
+  test("SPARK-59545: the identifier rewrite does not replace the overflow that interrupted it") {
+    // A type nested deeply enough to exhaust a small stack, written with backquoted identifiers so
+    // that PostProcessor's identifier rewrite is on the unwinding path. Where the overflow lands
+    // moves with the JIT's frame layouts and cannot be forced from here, so this states the
+    // property a caller relies on rather than reproducing the failure: however the parse
+    // overflows, cold or warm, what comes out is the StackOverflowError itself. The two tests
+    // above pin the exact states that broke.
+    val deep = "struct<`>`:" * 1000 + "int" + ">" * 1000
+    (1 to 2).foreach { attempt =>
+      @volatile var thrown: Throwable = null
+      val runnable: Runnable = () => {
+        try CatalystSqlParser.parseDataType(deep) catch { case e: Throwable => thrown = e }
+      }
+      val t = new Thread(null, runnable, s"spark-59545-deep-type-$attempt", 256 * 1024)
+      t.start()
+      t.join()
+      if (!thrown.isInstanceOf[StackOverflowError]) {
+        fail(s"attempt $attempt: expected the StackOverflowError itself, got $thrown", thrown)
+      }
+    }
+  }
+
+  test("enabled VECTOR DDL accepts aliases and nesting and round-trips through SQL") {
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      Seq(
+        "VECTOR(768, FLOAT)" -> VectorDataType(FloatType, 768),
+        "VECTOR(1, FLOAT)" -> VectorDataType(FloatType, 1),
+        "VECTOR(16384, DOUBLE)" -> VectorDataType(DoubleType, 16384),
+        "vector(4, real)" -> VectorDataType(FloatType, 4),
+        "Vector(3, Double)" -> VectorDataType(DoubleType, 3),
+        "VECTOR(4, DOUBLE)" -> VectorDataType(DoubleType, 4),
+        "STRUCT<v: VECTOR(3, FLOAT)>" -> new StructType().add("v", VectorDataType(FloatType, 3)),
+        "ARRAY<VECTOR(3, FLOAT)>" -> ArrayType(VectorDataType(FloatType, 3)),
+        "MAP<STRING, VECTOR(3, FLOAT)>" -> MapType(StringType, VectorDataType(FloatType, 3))
+      ).foreach { case (ddl, expected) =>
+        assert(CatalystSqlParser.parseDataType(ddl) === expected, ddl)
+      }
+      VectorDataType.SUPPORTED_ELEMENT_TYPES.foreach { elementType =>
+        val vector = VectorDataType(elementType, 5)
+        assert(DataType.fromDDL(vector.sql) === vector)
+      }
+    }
+  }
+
+  test("VECTOR DDL with a zero or an out-of-range dimension fails with DIMENSION") {
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      Seq("0", "16385", "99999999999").foreach { dimension =>
+        val declaration = s"VECTOR($dimension, FLOAT)"
+        val ddl = s"STRUCT<first: VECTOR(1, DOUBLE), second: ARRAY<$declaration>>"
+        val start = ddl.indexOf(declaration)
+        checkError(
+          exception = intercept[SparkIllegalArgumentException] {
+            CatalystSqlParser.parseDataType(ddl)
+          },
+          condition = "INVALID_VECTOR_TYPE.DIMENSION",
+          sqlState = "22023",
+          parameters = Map("dimension" -> dimension, "maxDimension" -> "16384"),
+          context = ExpectedContext(fragment = declaration, start = start,
+            stop = start + declaration.length - 1))
+      }
+    }
+  }
+
+  test("VECTOR DDL with a parameter marker as the dimension fails with DIMENSION") {
+    withSQLConf(
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "true",
+        SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "false") {
+      Seq("?", ":d").foreach { marker =>
+        val declaration = s"VECTOR($marker, FLOAT)"
+        val ddl = s"STRUCT<v: $declaration>"
+        val start = ddl.indexOf(declaration)
+        checkError(
+          exception = intercept[SparkIllegalArgumentException] {
+            CatalystSqlParser.parseDataType(ddl)
+          },
+          condition = "INVALID_VECTOR_TYPE.DIMENSION",
+          sqlState = "22023",
+          parameters = Map("dimension" -> marker, "maxDimension" -> "16384"),
+          context = ExpectedContext(fragment = declaration, start = start,
+            stop = start + declaration.length - 1))
+      }
+    }
+  }
+
+  test("VECTOR DDL with an unsupported coordinate type fails with COORDINATE_TYPE") {
+    val supportedTypes =
+      VectorDataType.SUPPORTED_ELEMENT_TYPES.map(t => DataTypeErrors.toSQLType(t)).mkString(", ")
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      Seq(
+        "INT" -> IntegerType,
+        "INTEGER" -> IntegerType,
+        "BIGINT" -> LongType,
+        "LONG" -> LongType,
+        "STRING" -> StringType,
+        "VECTOR(2, FLOAT)" -> VectorDataType(FloatType, 2)).foreach {
+        case (ddl, elementType) =>
+          checkError(
+            exception = intercept[SparkIllegalArgumentException] {
+              CatalystSqlParser.parseDataType(s"VECTOR(3, $ddl)")
+            },
+            condition = "INVALID_VECTOR_TYPE.COORDINATE_TYPE",
+            sqlState = "22023",
+            parameters = Map(
+              "coordinateType" -> DataTypeErrors.toSQLType(elementType),
+              "supportedTypes" -> supportedTypes))
+      }
+    }
+  }
+
+  test("VECTOR DDL with misplaced or missing parameters is a syntax error") {
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      // The dimension precedes the coordinate type. It can be an unsigned integer literal
+      // or a parameter marker unless spark.sql.legacy.parameterSubstitution.constantsOnly is true.
+      Seq("VECTOR(-1, FLOAT)", "VECTOR(FLOAT, 3)", "VECTOR()").foreach { ddl =>
+        checkVectorSyntaxError(ddl, "'('")
+      }
+    }
+  }
+
+  test("VECTOR without both parameters is an unsupported type name") {
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      // Without both parameters, VECTOR is not the vector type, so it is an unknown type name.
+      Seq("VECTOR(3)", "VECTOR").foreach { ddl =>
+        checkError(
+          exception = intercept(ddl),
+          condition = "UNSUPPORTED_DATATYPE",
+          sqlState = "0A000",
+          parameters = Map("typeName" -> DataTypeErrors.toSQLType(ddl)))
+      }
+    }
+  }
+
+  test("the grammar rejects VECTOR declarations when disabled, before checking dimensions") {
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      val declarations = Seq("VECTOR(3, FLOAT)", "VECTOR(0, DOUBLE)", "VECTOR(16385, FLOAT)",
+        "VECTOR(99999999999, FLOAT)", "ARRAY<VECTOR(3, FLOAT)>", "STRUCT<v: VECTOR(3, FLOAT)>")
+      declarations.foreach { ddl =>
+        checkError(
+          exception = intercept[ParseException](DataType.fromDDL(ddl)),
+          condition = "PARSE_SYNTAX_ERROR",
+          sqlState = "42601",
+          parameters = Map("error" -> "'VECTOR'", "hint" -> ""))
+      }
+    }
+  }
+
+  test("a configured parser keeps its VECTOR setting when the session setting changes") {
+    val ddl = "VECTOR(3, FLOAT)"
+    val tokens = new CommonTokenStream(new SqlBaseLexer(CharStreams.fromString(ddl)))
+    val parser = new SqlBaseParser(tokens)
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      AbstractParser.configureParser(parser, ddl, tokens, SQLConf.get)
+    }
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      val parsed = CatalystSqlParser.astBuilder.visitSingleDataType(parser.singleDataType())
+      assert(parsed === VectorDataType(FloatType, 3))
+    }
+  }
+
+  test("each parse reads the current VECTOR setting") {
+    Seq(false, true, false).foreach { enabled =>
+      withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> enabled.toString) {
+        if (enabled) {
+          assert(DataType.fromDDL("VECTOR(3, FLOAT)") === VectorDataType(FloatType, 3))
+        } else {
+          checkError(
+            exception = intercept[ParseException](DataType.fromDDL("VECTOR(3, FLOAT)")),
+            condition = "PARSE_SYNTAX_ERROR",
+            sqlState = "42601",
+            parameters = Map("error" -> "'VECTOR'", "hint" -> ""))
+        }
+      }
+    }
+  }
+
+  private def checkVectorSyntaxError(ddl: String, error: String): Unit = {
+    checkError(
+      exception = intercept(ddl),
+      condition = "PARSE_SYNTAX_ERROR",
+      sqlState = "42601",
+      parameters = Map("error" -> error, "hint" -> ""))
+  }
+
+  test("vector is still a valid identifier") {
+    Seq("true", "false").foreach { enabled =>
+      withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> enabled) {
+        assert(CatalystSqlParser.parseTableSchema("vector INT, v2 ARRAY<FLOAT>") ===
+          StructType(Seq(
+            StructField("vector", IntegerType),
+            StructField("v2", ArrayType(FloatType)))))
+        CatalystSqlParser.parsePlan("SELECT vector, vector(1, col) FROM vector")
+      }
+    }
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      assert(CatalystSqlParser.parseTableSchema("vector VECTOR(3, FLOAT)") ===
+        StructType(Seq(StructField("vector", VectorDataType(FloatType, 3)))))
+    }
+  }
+
+  test("FILE is a non-reserved keyword and can still be used as an identifier") {
+    assert(CatalystSqlParser.parseTableSchema("file INT, file2 FILE EXTERNAL") ===
+      StructType(Seq(StructField("file", IntegerType), StructField("file2", FileType.external))))
+    assert(CatalystSqlParser.parseExpression("file").sql === "file")
+  }
+
+  test("FILE is not recognized when the FILE type is disabled") {
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "false") {
+      Seq("FILE", "FILE EXTERNAL", "array<FILE EXTERNAL>").foreach { ddl =>
+        intercept(ddl)
+      }
+    }
   }
 }

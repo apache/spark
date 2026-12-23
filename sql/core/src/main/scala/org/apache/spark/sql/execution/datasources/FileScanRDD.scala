@@ -89,9 +89,10 @@ class FileScanRDD(
 
   private val ignoreCorruptFiles = options.ignoreCorruptFiles
   private val ignoreMissingFiles = options.ignoreMissingFiles
+  private val ignoreCorruptFilesSkipsUpgradeErrors = options.ignoreCorruptFilesSkipsUpgradeErrors
 
   /** Whether this reader fails instead of silently skipping missing or corrupt input files. */
-  private[sql] def hasStrictFileReads: Boolean = !ignoreCorruptFiles && !ignoreMissingFiles
+  private[sql] val hasStrictFileReads: Boolean = options.hasStrictFileReads
 
   // Evaluated on the driver (sparkSession is @transient) and serialized to executors so the
   // `compute` iterator below can pass it through to ColumnVectorUtils.populate.
@@ -281,8 +282,8 @@ class FileScanRDD(
                   // Throw FileNotFoundException even if `ignoreCorruptFiles` is true
                   case e: FileNotFoundException if !ignoreMissingFiles => throw e
                   case e @ (_ : AccessControlException | _ : BlockMissingException) => throw e
-                  case e if ignoreCorruptFiles &&
-                      DataSourceUtils.shouldIgnoreCorruptFileException(e) =>
+                  case e if ignoreCorruptFiles && DataSourceUtils.shouldIgnoreCorruptFileException(
+                      e, ignoreCorruptFilesSkipsUpgradeErrors) =>
                     logWarning(log"Skipped the rest of the content in the corrupted file: " +
                       log"${MDC(PATH, currentFile)}", e)
                     finished = true

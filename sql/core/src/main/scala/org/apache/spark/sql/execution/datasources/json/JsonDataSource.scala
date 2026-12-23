@@ -37,7 +37,7 @@ import org.apache.spark.rdd.{BinaryFileRDD, RDD}
 import org.apache.spark.sql.{Dataset, Encoders, SparkSession}
 import org.apache.spark.sql.catalyst.{FileSourceOptions, InternalRow}
 import org.apache.spark.sql.catalyst.json.{CreateJacksonParser, JacksonParser, JsonInferSchema, JSONOptions}
-import org.apache.spark.sql.catalyst.util.FailureSafeParser
+import org.apache.spark.sql.catalyst.util.{CompressionCodecs, FailureSafeParser}
 import org.apache.spark.sql.classic.ClassicConversions.castToImpl
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.SQLExecution
@@ -74,14 +74,14 @@ abstract class JsonDataSource extends Serializable with Logging with SupportsArc
     schema: StructType): Iterator[InternalRow]
 
   /**
-   * Streams a tar archive (`.tar`/`.tar.gz`/`.tgz`) entry by entry through the JSON parser without
-   * unpacking it to disk. The whole archive is a single split (see `JsonFileFormat.isSplitable`);
-   * each entry's bytes are parsed exactly like a standalone JSON file via [[readStream]], so this
-   * is mode-agnostic (line-delimited and multi-line both flow through `readStream`). Each entry is
-   * parsed with its own parser -- matching the per-file parser of a non-archive read -- and unlike
-   * CSV there is no per-entry header to rebuild. Kept apart from [[readFile]] because only the V1
-   * `JsonFileFormat` read path supports archives; the V2 data source calls [[readFile]] directly
-   * and is intentionally left untouched.
+   * Streams an archive entry by entry through the JSON parser without unpacking it to disk. The
+   * whole archive is a single split (see `JsonFileFormat.isSplitable`); each entry's bytes are
+   * parsed exactly like a standalone JSON file via [[readStream]], so this is mode-agnostic
+   * (line-delimited and multi-line both flow through `readStream`). Each entry is parsed with its
+   * own parser -- matching the per-file parser of a non-archive read -- and unlike CSV there is no
+   * per-entry header to rebuild. Kept apart from [[readFile]] because only the V1 `JsonFileFormat`
+   * read path supports archives; the V2 data source calls [[readFile]] directly and is
+   * intentionally left untouched.
    *
    * @param parser builds a fresh JSON parser for each entry.
    * @param archivePathFilter optional glob matched against the entry's full path
@@ -100,18 +100,11 @@ abstract class JsonDataSource extends Serializable with Logging with SupportsArc
   final def inferSchema(
       sparkSession: SparkSession,
       inputPaths: Seq[FileStatus],
-      parsedOptions: JSONOptions,
-      supportsArchiveScan: Boolean): Option[StructType] = {
+      parsedOptions: JSONOptions): Option[StructType] = {
     parsedOptions.singleVariantColumn.orElse(parsedOptions.explodeEmbeddedArray) match {
       case Some(columnName) => Some(StructType(Array(StructField(columnName, VariantType))))
       case None =>
-        val hasArchive = parsedOptions.archiveFormatEnabled &&
-          inputPaths.exists(f => SupportsArchiveFormat.isArchivePath(f.getPath))
-        if (hasArchive && !supportsArchiveScan) {
-          // The caller's scan cannot read archives (e.g. DSv2), so refuse rather than let it
-          // mis-read raw archive bytes as JSON.
-          None
-        } else if (inputPaths.nonEmpty) {
+        if (inputPaths.nonEmpty) {
           Some(infer(sparkSession, inputPaths, parsedOptions))
         } else {
           None
@@ -148,6 +141,9 @@ object JsonDataSource {
     val job = Job.getInstance(sparkSession.sessionState.newHadoopConfWithOptions(
       parsedOptions.parameters))
     val conf = job.getConfiguration
+    // Honor the `decompression` option during multiLine schema inference too, so the codec is
+    // forced rather than inferred from the file name extension.
+    CompressionCodecs.setReadCodecConfiguration(conf, parsedOptions.decompressionCodec)
     val name = paths.mkString(",")
     FileInputFormat.setInputPaths(job, paths: _*)
     new BinaryFileRDD(
@@ -181,7 +177,8 @@ object TextInputJsonDataSource extends JsonDataSource {
     val sampled: Dataset[String] = JsonUtils.sample(json, parsedOptions)
     val rdd: RDD[InternalRow] = sampled.queryExecution.toRdd
     val rowParser = parsedOptions.encoding.map { enc =>
-      CreateJacksonParser.internalRow(enc, _: JsonFactory, _: InternalRow)
+      CreateJacksonParser.internalRow(enc, parsedOptions.legacyJavaCharsets,
+        parsedOptions.legacyCodingErrorAction, _: JsonFactory, _: InternalRow)
     }.getOrElse(CreateJacksonParser.internalRow(_: JsonFactory, _: InternalRow))
 
     SQLExecution.withSQLConfPropagated(json.sparkSession) {
@@ -213,7 +210,8 @@ object TextInputJsonDataSource extends JsonDataSource {
     )
     Option(TaskContext.get()).foreach(_.addTaskCompletionListener[Unit](_ => linesReader.close()))
     val textParser = parser.options.encoding
-      .map(enc => CreateJacksonParser.text(enc, _: JsonFactory, _: Text))
+      .map(enc => CreateJacksonParser.text(enc, parser.options.legacyJavaCharsets,
+        parser.options.legacyCodingErrorAction, _: JsonFactory, _: Text))
       .getOrElse(CreateJacksonParser.text(_: JsonFactory, _: Text))
 
     val safeParser = new FailureSafeParser[Text](
@@ -229,7 +227,8 @@ object TextInputJsonDataSource extends JsonDataSource {
       parser: JacksonParser,
       schema: StructType): Iterator[InternalRow] = {
     val textParser = parser.options.encoding
-      .map(enc => CreateJacksonParser.text(enc, _: JsonFactory, _: Text))
+      .map(enc => CreateJacksonParser.text(enc, parser.options.legacyJavaCharsets,
+        parser.options.legacyCodingErrorAction, _: JsonFactory, _: Text))
       .getOrElse(CreateJacksonParser.text(_: JsonFactory, _: Text))
 
     val safeParser = new FailureSafeParser[Text](
@@ -286,20 +285,20 @@ object MultiLineJsonDataSource extends JsonDataSource {
       sparkSession: SparkSession,
       inputPaths: Seq[FileStatus],
       parsedOptions: JSONOptions): StructType = {
+    SupportsArchiveFormat.checkNoDecompressionCodecForArchives(
+      inputPaths, parsedOptions.decompressionCodec)
     val baseRdd = JsonDataSource.createBaseRdd(sparkSession, inputPaths, parsedOptions)
-    // Inference must see the same entries the scan reads, so it honors archivePathFilter too.
-    // Capture the glob string: the compiled GlobPattern is not serializable, so each task
-    // compiles it once when the archive branch is taken.
+    // Capture the glob string: the compiled GlobPattern is not serializable.
     val archivePathFilterGlob = parsedOptions.archivePathFilter
     val encoding = parsedOptions.encoding
     val ignoreCorruptFiles = parsedOptions.ignoreCorruptFiles
     val ignoreMissingFiles = parsedOptions.ignoreMissingFiles
 
-    // An archive entry's stream is only valid until the shared cursor advances, so each document
-    // must be consumed before the next is pulled; `JsonInferSchema.infer` does.
+    // An entry's stream is only valid until the archive moves on: tar and 7z share one cursor, and
+    // zip closes the stream when the next entry is opened. So each document must be consumed
+    // before the next is pulled; `JsonInferSchema.infer` does.
     val docs: RDD[InputStream] = baseRdd.mapPartitions { streams =>
-      // Compile at most once per partition: lazy so a partition of only loose files never
-      // compiles, while a partition with archives reuses one matcher across all of them.
+      // Lazy, so the glob is compiled at most once per partition and only if it has an archive.
       lazy val archivePathFilter =
         archivePathFilterGlob.map(FileSourceOptions.compileArchivePathFilter)
       streams.flatMap { stream =>
@@ -330,10 +329,12 @@ object MultiLineJsonDataSource extends JsonDataSource {
 
   /**
    * Builds one input's document iterator, catching a missing/corrupt error when the ignore flags
-   * are set. `readArchiveEntries` advances to later entries lazily, so a corrupt later entry throws
-   * on `hasNext`, not at construction; the returned iterator catches both. A construction failure
-   * skips the whole input; a mid-advance failure keeps the entries already yielded and skips only
-   * the remainder of the archive.
+   * are set. `readArchiveEntries` advances to later entries lazily, so a failure while advancing
+   * the archive cursor (e.g. a corrupt tar header) throws on `hasNext`, not at construction; the
+   * returned iterator catches both. A construction failure skips the whole input; a mid-advance
+   * failure keeps the entries already yielded and skips only the remainder of the archive. A zip
+   * entry is read only when its document is parsed, so a corrupt one fails there instead, and
+   * `JsonInferSchema` skips just that document under `ignoreCorruptFiles`.
    */
   private def skipInputOnError(
       inputPath: String,
@@ -363,8 +364,8 @@ object MultiLineJsonDataSource extends JsonDataSource {
         try delegate.hasNext
         catch {
           case NonFatal(e) =>
-            // A mid-advance throw reaches neither exhaustion nor close, so close the failed
-            // iterator here to release its archive stream promptly rather than at task completion.
+            // Close the failed iterator now to release its archive stream, rather than at task
+            // completion.
             delegate match {
               case c: Closeable => try c.close() catch { case NonFatal(_) => }
               case _ =>
@@ -395,7 +396,7 @@ object MultiLineJsonDataSource extends JsonDataSource {
       file: PartitionedFile,
       parser: JacksonParser,
       schema: StructType): Iterator[InternalRow] = {
-    def partitionedFileString(ignored: Any): UTF8String = {
+    lazy val fileLiteral: UTF8String = {
       Utils.tryWithResource {
         Utils.createResourceUninterruptiblyIfInTaskThread {
           CodecStreams.createInputStreamWithCloseResource(conf, file.toPath)
@@ -404,6 +405,7 @@ object MultiLineJsonDataSource extends JsonDataSource {
         UTF8String.fromBytes(inputStream.readAllBytes())
       }
     }
+    def partitionedFileString(ignored: Any): UTF8String = fileLiteral
     val streamParser = parser.options.encoding
       .map(enc => CreateJacksonParser.inputStream(enc, _: JsonFactory, _: InputStream))
       .getOrElse(CreateJacksonParser.inputStream(_: JsonFactory, _: InputStream))
@@ -414,27 +416,41 @@ object MultiLineJsonDataSource extends JsonDataSource {
       schema,
       parser.options.columnNameOfCorruptRecord)
 
-    safeParser.parse(
-      CodecStreams.createInputStreamWithCloseResource(conf, file.toPath))
+    val input = CodecStreams.createInputStreamWithCloseResource(conf, file.toPath)
+    if (parser.options.streamMultilineTopLevelArray) {
+      safeParser.parseIterator(
+        input,
+        input => parser.parseIterator[InputStream](input, streamParser, partitionedFileString))
+    } else {
+      safeParser.parse(input)
+    }
   }
 
   override protected def readStream(
       in: InputStream,
       parser: JacksonParser,
       schema: StructType): Iterator[InternalRow] = {
-    // The entry is a single JSON document. Buffer its bytes so the corrupt-record column can echo
-    // the whole document on a parse failure, mirroring `readFile`'s `partitionedFileString`.
+    // Buffer the entry so the corrupt-record column can echo the whole document on a parse failure.
     val bytes = in.readAllBytes()
+    lazy val documentLiteral: UTF8String = UTF8String.fromBytes(bytes)
     val streamParser = parser.options.encoding
       .map(enc => CreateJacksonParser.inputStream(enc, _: JsonFactory, _: InputStream))
       .getOrElse(CreateJacksonParser.inputStream(_: JsonFactory, _: InputStream))
 
     val safeParser = new FailureSafeParser[InputStream](
-      input => parser.parse[InputStream](input, streamParser, _ => UTF8String.fromBytes(bytes)),
+      input => parser.parse[InputStream](input, streamParser, _ => documentLiteral),
       parser.options.parseMode,
       schema,
       parser.options.columnNameOfCorruptRecord)
 
-    safeParser.parse(new ByteArrayInputStream(bytes))
+    val input = new ByteArrayInputStream(bytes)
+    if (parser.options.streamMultilineTopLevelArray) {
+      safeParser.parseIterator(
+        input,
+        input => parser.parseIterator[InputStream](
+          input, streamParser, _ => documentLiteral))
+    } else {
+      safeParser.parse(input)
+    }
   }
 }

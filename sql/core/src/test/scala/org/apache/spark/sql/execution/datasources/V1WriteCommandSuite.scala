@@ -161,6 +161,24 @@ class V1WriteCommandSuite extends SharedSparkSession with V1WriteCommandSuiteBas
     }
   }
 
+  test("v1 write with CHAR/VARCHAR partition columns applies empty2null") {
+    withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+      // The partition values must vary, otherwise the sort on a foldable key is pruned and
+      // there is no output ordering left to match.
+      Seq("CHAR(5)", "VARCHAR(5)").foreach { typ =>
+        withPlannedWrite { enabled =>
+          withTable("t") {
+            sql(s"CREATE TABLE t(i INT) USING PARQUET PARTITIONED BY (p $typ)")
+            executeAndCheckOrdering(
+              hasLogicalSort = enabled, orderingMatched = enabled, hasEmpty2Null = enabled) {
+              sql("INSERT INTO t SELECT i, k FROM t0")
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("v1 write with partition, bucketed and sort columns") {
     withPlannedWrite { enabled =>
       withTable("t") {
@@ -204,6 +222,23 @@ class V1WriteCommandSuite extends SharedSparkSession with V1WriteCommandSuiteBas
         executeAndCheckOrdering(
           hasLogicalSort = true, orderingMatched = true, hasEmpty2Null = enabled) {
           sql("INSERT INTO t SELECT * FROM t0 ORDER BY k")
+        }
+      }
+    }
+  }
+
+  test("SPARK-62801: v1 write with already sorted plan - NOT NULL string partition column") {
+    withSQLConf(
+      SQLConf.STORE_ASSIGNMENT_POLICY.key -> SQLConf.StoreAssignmentPolicy.ANSI.toString) {
+      withPlannedWrite { _ =>
+        withTable("t") {
+          sql("CREATE TABLE t(i INT, j INT, k STRING NOT NULL) USING PARQUET PARTITIONED BY (k)")
+          executeAndCheckOrderingAndCustomValidate(
+            hasLogicalSort = true, orderingMatched = Some(true)) {
+            sql("INSERT INTO t SELECT i, j, coalesce(k, '') AS k FROM t0 ORDER BY k")
+          } { optimizedPlan =>
+            assert(optimizedPlan.collect { case s: Sort => s }.length == 1)
+          }
         }
       }
     }
@@ -492,6 +527,24 @@ class V1WriteCommandSuite extends SharedSparkSession with V1WriteCommandSuiteBas
           "Concurrent writer should fall back to the sort-based writer when ordering " +
             "does not match.")
         checkAnswer(spark.table("t"), expected)
+      }
+    }
+  }
+
+  test("SPARK-62949: v1 write with already sorted plan - " +
+    "nullable input to NOT NULL partition column") {
+    withSQLConf(
+      SQLConf.STORE_ASSIGNMENT_POLICY.key -> SQLConf.StoreAssignmentPolicy.ANSI.toString) {
+      withPlannedWrite { _ =>
+        withTable("t") {
+          sql("CREATE TABLE t(i INT, j INT, k STRING NOT NULL) USING PARQUET PARTITIONED BY (k)")
+          executeAndCheckOrderingAndCustomValidate(
+            hasLogicalSort = true, orderingMatched = Some(true)) {
+            sql("INSERT INTO t SELECT * FROM t0 ORDER BY k")
+          } { optimizedPlan =>
+            assert(optimizedPlan.collect { case s: Sort => s }.length == 1, optimizedPlan)
+          }
+        }
       }
     }
   }

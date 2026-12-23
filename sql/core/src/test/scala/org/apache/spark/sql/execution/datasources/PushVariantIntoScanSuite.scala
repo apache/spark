@@ -17,15 +17,20 @@
 
 package org.apache.spark.sql.execution.datasources
 
-import org.apache.spark.SparkConf
-import org.apache.spark.sql.QueryTest
+import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException}
+import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.variant._
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
+import org.apache.spark.sql.classic.Dataset
+import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation}
+import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetTable
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.apache.spark.tags.DataSourceV2Test
 
 trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
   override def sparkConf: SparkConf =
@@ -153,6 +158,20 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
     assert(outputs.length == 1,
       s"Expected exactly one scan relation but found ${outputs.length}:\n$plan")
     outputs.head
+  }
+
+  gridTest("Variant path escapes in pushed scans")(Seq(false, true)) { legacy =>
+    withSQLConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key -> legacy.toString) {
+      withVariantParquetData(
+        "v variant",
+        """(parse_json(r'{"a\nb":1,"a\\nb":2}'))""") {
+        val pushed = sql("""select variant_get(v, r'$["a\nb"]', 'int') from T""")
+        withSQLConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key -> (!legacy).toString) {
+          assertShreddedStruct(scanColumnType(pushed.queryExecution.optimizedPlan, "v"))
+          checkAnswer(pushed, Row(if (legacy) 2 else 1))
+        }
+      }
+    }
   }
 
   test("aggregate function argument variant_get is hoisted below the aggregate and shredded") {
@@ -917,6 +936,147 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
       assertShreddedStruct(scanColumnType(sql(query).queryExecution.optimizedPlan, "data"))
     }
   }
+
+  test("variant_get with a [*] path is evaluated above the scan") {
+    val shreddingConfs = Seq(
+      Nil,
+      Seq(
+        SQLConf.VARIANT_WRITE_SHREDDING_ENABLED.key -> "true",
+        SQLConf.VARIANT_FORCE_SHREDDING_SCHEMA_FOR_TEST.key ->
+          "a array<struct<b: int>>, x int"))
+    for (confs <- shreddingConfs; vectorized <- Seq("true", "false")) {
+      withSQLConf(confs: _*) {
+        withVariantParquetData("id int, v variant",
+            """(1, parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}], "x": 7}'))""",
+            """(2, parse_json('{"a": 5, "x": 8}'))""",
+            """(3, parse_json('{"x": 9}'))""") {
+          withSQLConf(
+              SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized,
+              SQLConf.PUSH_VARIANT_INTO_SCAN_PULL_OUT_EXTRACTIONS.key -> "true") {
+            def rows(query: String): Seq[Seq[Any]] =
+              sql(query).collect().toSeq.map(_.toSeq)
+            assert(rows(
+              """select id, to_json(variant_get(v, '$.a[*].b')),
+                |  variant_get(v, '$.a[*].b', 'array<int>'), v:a[*]::string
+                |from T order by id""".stripMargin) ==
+              Seq(
+                Seq(1, "[1,3]", Seq(1, 3), """[{"b":1},{"c":2},{"b":3}]"""),
+                Seq(2, null, null, null),
+                Seq(3, null, null, null)))
+
+            // A `[*]` path is not pushed, while an integer extraction of the same column is.
+            val mixed = sql(
+              "select variant_get(v, '$.x', 'int'), variant_get(v, '$.a[*].b', 'array<int>') " +
+                "from T where id = 1")
+            assert(mixed.collect().toSeq.map(_.toSeq) == Seq(Seq(7, Seq(1, 3))))
+            val scanned = assertShreddedStruct(
+              scanColumnType(mixed.queryExecution.optimizedPlan, "v"),
+              expectFullVariantSlot = true)
+            assert(scanned.fields.exists(_.dataType == IntegerType), scanned)
+            assert(!scanned.existsRecursively(_.isInstanceOf[ArrayType]), scanned)
+
+            // Not hoisted out of an aggregate function either.
+            val aggregate = sql(
+              "select count(variant_get(v, '$.a[*].b', 'array<int>')) from T")
+            assert(aggregate.collect().toSeq.map(_.toSeq) == Seq(Seq(1L)))
+            val plan = aggregate.queryExecution.optimizedPlan
+            scanColumnType(plan, "v") match {
+              case VariantType =>
+              case other =>
+                assert(assertShreddedStruct(other, expectFullVariantSlot = true).length == 1, plan)
+            }
+            assert(!plan.exists(_.expressions.exists(_.exists {
+              case a: Alias => a.name.startsWith("_ve")
+              case _ => false
+            })), plan)
+          }
+        }
+      }
+    }
+  }
+
+  test("a requested variant field path with [*] fails the read") {
+    val sourceListConf: Seq[(String, String)] =
+      if (useV2) Seq(SQLConf.USE_V1_SOURCE_LIST.key -> "") else Nil
+    for (vectorized <- Seq("true", "false")) {
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        sql("""select parse_json('{"a": [{"b": 1}, {"b": 3}], "[*]": 5}') as v""")
+          .write.parquet(path)
+        def read(dataType: DataType, variantPath: String): DataFrame = {
+          val v = StructField("v", StructType(Seq(field(0, dataType, variantPath))))
+          spark.read.schema(StructType(Seq(v))).parquet(path)
+        }
+        withSQLConf(sourceListConf ++ Seq(
+            SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized,
+            SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> vectorized): _*) {
+          val e = intercept[SparkException] {
+            read(ArrayType(IntegerType), "$.a[*].b").collect()
+          }
+          val internalError = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+            .collectFirst { case s: SparkException if s.getCondition == "INTERNAL_ERROR" => s }
+          assert(internalError.exists(_.getMessage.contains("$.a[*].b")), e)
+          // A quoted key named `[*]` is not a wildcard.
+          checkAnswer(read(IntegerType, "$['[*]']"), Row(Row(5)))
+        }
+      }
+    }
+  }
+
+  test("casts of a variant column to FILE are evaluated above the scan") {
+    // The Parquet variant readers cannot produce a FILE, so a cast or variant_get to a type that
+    // contains a FILE reads the whole variant and converts it in `VariantGet.cast` above the
+    // scan, while the other extractions of the same column are still pushed into the scan.
+    val file = new FileRef("s3://bucket/a.txt", null, 5L, null, null)
+    val obj = """{"uri": "s3://bucket/a.txt", "size": 5}"""
+    val noUri = """{"size": 1}"""
+    val shreddingConfs = Seq(
+      Nil,
+      Seq(
+        SQLConf.VARIANT_WRITE_SHREDDING_ENABLED.key -> "true",
+        SQLConf.VARIANT_FORCE_SHREDDING_SCHEMA_FOR_TEST.key ->
+          "uri string, size bigint, x int, f struct<uri: string, size: bigint>"))
+    for (confs <- shreddingConfs; vectorized <- Seq("true", "false")) {
+      withSQLConf(confs: _*) {
+        withVariantParquetData("id int, v variant",
+            s"""(1, parse_json('{"uri": "s3://bucket/a.txt", "size": 5, "x": 7}'))""",
+            s"""(2, parse_json('{"f": $obj, "x": 8}'))""",
+            s"""(3, parse_json('$noUri'))""") {
+          withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized) {
+            def rows(query: String): Seq[Seq[Any]] =
+              sql(query).collect().toSeq.map(_.toSeq)
+            assert(rows("select id, try_cast(v as file) from T order by id") ==
+              Seq(Seq(1, file), Seq(2, null), Seq(3, null)))
+            assert(rows(
+              "select try_variant_get(v, '$', 'file') from T where id = 1") == Seq(Seq(file)))
+            assert(rows("select cast(v as file) from T where id = 1") == Seq(Seq(file)))
+            assert(rows("select variant_get(v, '$.f', 'file') from T where id = 2") ==
+              Seq(Seq(file)))
+            val nested = rows("select cast(v as struct<f: file>), " +
+              "cast(parse_json(concat('[', to_json(v:f), ']')) as array<file>) " +
+              "from T where id = 2")
+            assert(nested == Seq(Seq(Row(file), Seq(file))))
+            checkError(
+              exception = intercept[SparkRuntimeException](
+                sql("select cast(v as file) from T where id = 3").collect()),
+              condition = "CAST_TO_FILE_TYPE.NULL_URI",
+              sqlState = Some("22023"),
+              parameters = Map("sourceType" -> "\"VARIANT\""))
+
+            // A FILE target is not pushed, while an integer extraction of the same column is.
+            val mixed = sql(
+              "select variant_get(v, '$.x', 'int'), try_cast(v as file) from T where id = 1")
+            assert(mixed.collect().toSeq.map(_.toSeq) == Seq(Seq(7, file)))
+            val scanned = assertShreddedStruct(
+              scanColumnType(mixed.queryExecution.optimizedPlan, "v"),
+              expectFullVariantSlot = true)
+            assert(scanned.fields.exists(_.dataType == IntegerType), scanned)
+            assert(!scanned.existsRecursively(_.isInstanceOf[FileType]), scanned)
+          }
+        }
+      }
+    }
+  }
 }
 
 // V1 DataSource tests with parameterized reader type
@@ -1604,6 +1764,49 @@ abstract class PushVariantIntoScanV2SuiteBase extends QueryTest with PushVariant
               s"Expected s to remain StringType, but got ${byName("s")}")
           case other =>
             fail(s"Unexpected plan shape: ${other.getClass.getName}\n$other")
+        }
+      }
+    }
+  }
+
+  test(s"V2 test - a collated CHAR sibling of a pushed extraction ($readerName)") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      sql("""SELECT parse_json('{"a":7}') AS v, 'x' AS c""").write.partitionBy("c").parquet(path)
+      // The file index discovers c from the directory name and reports a nullable plain STRING.
+      val table = new ParquetTable("t", spark, CaseInsensitiveStringMap.empty(), Seq(path),
+          None, classOf[ParquetFileFormat]) {
+        override lazy val schema: StructType =
+          StructType.fromDDL("v VARIANT, c CHAR(5) COLLATE UTF8_LCASE NOT NULL")
+      }
+      for {
+        (standard, preserve) <- Seq((false, false), (false, true), (true, false))
+        inScan <- Seq(false, true)
+      } {
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standard.toString,
+            SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+            SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+            SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> preserve.toString,
+            SQLConf.PLAN_CHANGE_VALIDATION.key -> "true") {
+          val relation = DataSourceV2Relation.create(table, None, None)
+          val df = Dataset.ofRows(spark, relation)
+            .selectExpr("c", "collation(c)", "try_variant_get(v, '$.a', 'int')")
+          val plan = df.queryExecution.optimizedPlan
+          val scan = findScanRelation(plan)
+          assert(scan.scan.readSchema()("c") == StructField("c", StringType))
+          assertShreddedStruct(scan.scan.readSchema()("v").dataType)
+          val c = scan.output.find(_.name == "c").get
+          val declared = scan.relation.output.find(_.name == "c").get
+          val char = CharType(5, "UTF8_LCASE")
+          val expectedType = if (standard || preserve) char else char.toStringType
+          assert(declared.dataType == expectedType && !declared.nullable)
+          assert(plan.output.head.dataType == expectedType)
+          // A projection that extracts a variant is not a direct read. The scan returns its
+          // stored STRING and the projection restores the declared CHAR representation.
+          assert(!c.sameRef(declared) && c.dataType == StringType)
+          checkAnswer(df, Row("x    ", "SYSTEM.BUILTIN.UTF8_LCASE", 7))
         }
       }
     }
@@ -2719,12 +2922,14 @@ abstract class PushVariantIntoScanV2SuiteBase extends QueryTest with PushVariant
 }
 
 // V2 DataSource tests - Row-based reader
+@DataSourceV2Test
 class PushVariantIntoScanV2Suite extends PushVariantIntoScanV2SuiteBase {
   override protected def vectorizedReaderEnabled: Boolean = false
   override protected def readerName: String = "row-based reader"
 }
 
 // V2 DataSource tests - Vectorized reader
+@DataSourceV2Test
 class PushVariantIntoScanV2VectorizedSuite extends PushVariantIntoScanV2SuiteBase {
   override protected def vectorizedReaderEnabled: Boolean = true
   override protected def readerName: String = "vectorized reader"
