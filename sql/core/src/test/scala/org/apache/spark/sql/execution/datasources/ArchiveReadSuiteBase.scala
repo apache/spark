@@ -589,6 +589,27 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
     }
   }
 
+  Seq(true, false).foreach { ignoreCorrupt =>
+    test("archivePathFilter skips a nested archive under another key=value directory " +
+        s"(ignoreCorruptFiles=$ignoreCorrupt)") {
+      // `=` matches only itself in a glob, so the glob's literal prefix runs to the first `*` and
+      // rules out date=2024-01-02/. Opening old, which is not a readable archive, would fail the
+      // read or, with ignoreCorruptFiles, skip the rest of the top archive along with a.
+      withArchiveFile() { archive =>
+        writeArchive(archive, Seq(
+          s"date=2024-01-02/old.$corruptArchiveExtension" -> corruptArchiveBytes(),
+          s"date=2024-01-01/a.$fileExtension" -> encodeFile(sampleDf((1, "a")))))
+        withSQLConf(SQLConf.IGNORE_CORRUPT_FILES.key -> ignoreCorrupt.toString) {
+          checkAnswer(
+            read(archive.getCanonicalPath,
+              Map("archivePathFilter" -> s"date=2024-01-01/*.$fileExtension"))
+              .select("id", "name"),
+            Seq(Row(1, "a")))
+        }
+      }
+    }
+  }
+
   test("archivePathFilter skips a too deeply nested archive the glob cannot match beneath") {
     val ext = archiveExtensions.head
     withArchiveFile() { archive =>

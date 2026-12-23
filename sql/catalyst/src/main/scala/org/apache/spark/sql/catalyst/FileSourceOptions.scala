@@ -190,10 +190,10 @@ object FileSourceOptions {
 class ArchivePathFilter(glob: String) {
   private val pattern = new GlobPattern(glob)
 
-  // Characters that match only themselves outside a character class. The leading run stops
-  // at every other character, including the [ that opens a class, so it never enters one.
+  // Outside a character class or group, Hadoop's glob gives special meaning only to a
+  // backslash, *, ?, [ and {, so the run before the first of them matches only itself.
   private val literalPrefix =
-    glob.takeWhile(c => c.isLetterOrDigit || "/._-:!".indexOf(c.toInt) >= 0)
+    glob.takeWhile(c => "\\*?[{".indexOf(c.toInt) < 0)
 
   /** Whether `path`, an entry's full path within its archive, matches the glob. */
   def matches(path: String): Boolean = pattern.matches(path)

@@ -17,9 +17,10 @@
 
 package org.apache.spark.sql.execution.datasources
 
-import java.io.{File, FileOutputStream}
+import java.io.{ByteArrayOutputStream, File, FileOutputStream}
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.util.zip.CRC32
 
 import org.apache.commons.compress.archivers.zip.{ZipArchiveEntry, ZipArchiveOutputStream}
 
@@ -64,4 +65,44 @@ trait ZipArchiveTestUtils {
   protected def writeArchiveFailingAfterFirstEntry(
       dest: File, firstEntry: (String, Array[Byte])): Unit =
     throw new UnsupportedOperationException("zip cannot force a throw while advancing to an entry")
+}
+
+object ZipArchiveTestUtils {
+
+  /**
+   * Bytes of a zip whose single STORED entry sets the encryption flag (general-purpose bit 0), so
+   * `ZipFile#canReadEntryData` returns false. Assembled by hand: no writer we depend on emits an
+   * encryption-flagged entry (commons-compress's `ZipArchiveOutputStream` cannot). The bytes are
+   * not actually encrypted -- only the flag is set, which alone drives the read path under test.
+   * ZIP is a sequence of little-endian records, each led by a 4-byte signature.
+   */
+  def encryptedEntryZip(name: String, body: String): Array[Byte] = {
+    val nameBytes = name.getBytes(StandardCharsets.UTF_8)
+    val data = body.getBytes(StandardCharsets.UTF_8)
+    val crc = { val c = new CRC32(); c.update(data); c.getValue }
+    val out = new ByteArrayOutputStream()
+    def u16(v: Int): Unit = { out.write(v & 0xFF); out.write((v >>> 8) & 0xFF) }
+    def u32(v: Long): Unit = {
+      out.write((v & 0xFF).toInt); out.write(((v >>> 8) & 0xFF).toInt)
+      out.write(((v >>> 16) & 0xFF).toInt); out.write(((v >>> 24) & 0xFF).toInt)
+    }
+    val size = data.length.toLong
+    // Local file header: GP flags = 0x0001 (bit 0 = encrypted), STORED method.
+    val localHeaderOffset = out.size()
+    u32(0x04034b50L); u16(10); u16(0x0001); u16(0); u16(0); u16(0)
+    u32(crc); u32(size); u32(size)
+    u16(nameBytes.length); u16(0)
+    out.write(nameBytes); out.write(data)
+    // Central directory, with the same encrypted flag.
+    val cdOffset = out.size()
+    u32(0x02014b50L); u16(20); u16(10); u16(0x0001); u16(0); u16(0); u16(0)
+    u32(crc); u32(size); u32(size)
+    u16(nameBytes.length); u16(0); u16(0); u16(0); u16(0); u32(0); u32(localHeaderOffset.toLong)
+    out.write(nameBytes)
+    val cdSize = out.size() - cdOffset
+    // End of central directory.
+    u32(0x06054b50L); u16(0); u16(0); u16(1); u16(1)
+    u32(cdSize.toLong); u32(cdOffset.toLong); u16(0)
+    out.toByteArray
+  }
 }

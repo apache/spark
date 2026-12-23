@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.datasources
 
-import java.io.{ByteArrayOutputStream, Closeable, File, FileOutputStream, InputStream, OutputStream}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, Closeable, File, FileOutputStream, InputStream, OutputStream}
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.Properties
@@ -141,44 +141,9 @@ class SupportsArchiveFormatSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  /**
-   * Writes a zip whose single STORED entry sets the encryption flag (general-purpose bit 0), so
-   * `ZipFile#canReadEntryData` returns false. Assembled by hand: no writer we depend on emits an
-   * encryption-flagged entry (commons-compress's `ZipArchiveOutputStream` cannot). The bytes are
-   * not actually encrypted -- only the flag is set, which alone drives the read path under test.
-   * ZIP is a sequence of little-endian records, each led by a 4-byte signature.
-   */
-  private def writeEncryptedEntry(file: File, name: String, body: String): Unit = {
-    val nameBytes = name.getBytes(StandardCharsets.UTF_8)
-    val data = body.getBytes(StandardCharsets.UTF_8)
-    val crc = { val c = new java.util.zip.CRC32(); c.update(data); c.getValue }
-    val out = new ByteArrayOutputStream()
-    def u16(v: Int): Unit = this.u16(out, v)
-    def u32(v: Long): Unit = this.u32(out, v)
-    val size = data.length.toLong
-    // Local file header: GP flags = 0x0001 (bit 0 = encrypted), STORED method.
-    val localHeaderOffset = out.size()
-    u32(0x04034b50L); u16(10); u16(0x0001); u16(0); u16(0); u16(0)
-    u32(crc); u32(size); u32(size)
-    u16(nameBytes.length); u16(0)
-    out.write(nameBytes); out.write(data)
-    // Central directory, with the same encrypted flag.
-    val cdOffset = out.size()
-    u32(0x02014b50L); u16(20); u16(10); u16(0x0001); u16(0); u16(0); u16(0)
-    u32(crc); u32(size); u32(size)
-    u16(nameBytes.length); u16(0); u16(0); u16(0); u16(0); u32(0); u32(localHeaderOffset.toLong)
-    out.write(nameBytes)
-    val cdSize = out.size() - cdOffset
-    // End of central directory.
-    u32(0x06054b50L); u16(0); u16(0); u16(1); u16(1)
-    u32(cdSize.toLong); u32(cdOffset.toLong); u16(0)
-    val fos = new FileOutputStream(file)
-    try {
-      fos.write(out.toByteArray)
-    } finally {
-      fos.close()
-    }
-  }
+  /** Writes a zip whose single entry is flagged as encrypted (see [[ZipArchiveTestUtils]]). */
+  private def writeEncryptedEntry(file: File, name: String, body: String): Unit =
+    Files.write(file.toPath, ZipArchiveTestUtils.encryptedEntryZip(name, body))
 
   /** Write a 7z archive, used to verify the `.7z` archive path. */
   private def writeSevenZ(file: File, entries: Seq[Entry]): Unit = {
@@ -731,7 +696,11 @@ class SupportsArchiveFormatSuite extends QueryTest with SharedSparkSession {
       ("a{b,c}/*", "ad.zip!/", true),
       ("dat?/*.csv", "data/new.zip!/", true),
       ("[d]ata/*.csv", "data/new.zip!/", true),
-      ("data/new\\.zip!/*.csv", "data/new.zip!/", true)
+      ("data/new\\.zip!/*.csv", "data/new.zip!/", true),
+      // Characters such as `=` and a space match only themselves, so they stay in the prefix.
+      ("date=2024-01-01/*.csv", "date=2024-01-02/old.zip!/", false),
+      ("date=2024-01-01/*.csv", "date=2024-01-01/new.zip!/", true),
+      ("a b/*.csv", "a c.zip!/", false)
     ).foreach { case (glob, prefix, expected) =>
       assert(FileSourceOptions.compileArchivePathFilter(glob).mayMatchUnder(prefix) == expected,
         s"glob $glob under $prefix")
@@ -837,8 +806,9 @@ class SupportsArchiveFormatSuite extends QueryTest with SharedSparkSession {
 
   test("readArchiveEntries: a nested tar too short for a tar header fails the read") {
     withTempDir { dir =>
-      // An error body saved under a tar name, and a gzip whose content is a short CSV: both hold
-      // fewer than 512 bytes, which TarArchiveInputStream would read as an empty archive.
+      // An error body saved under a tar name, 511 bytes just short of a tar header, and a gzip
+      // whose content is a short CSV: each holds fewer than 512 bytes, which
+      // TarArchiveInputStream would read as an empty archive.
       val body = "{\"error\": \"not found\"}"
       val csv = "id,name\n1,a\n"
       val gzippedCsv = {
@@ -850,6 +820,7 @@ class SupportsArchiveFormatSuite extends QueryTest with SharedSparkSession {
       }
       Seq(
         Entry("status.tar", body.getBytes(StandardCharsets.UTF_8)) -> body.length,
+        Entry("page.tar", Array.fill[Byte](511)('x'.toByte)) -> 511,
         Entry("short.tgz", gzippedCsv) -> csv.length
       ).foreach { case (bad, size) =>
         val outer = new File(dir, s"outer-${bad.name}.tar")
@@ -995,6 +966,36 @@ class SupportsArchiveFormatSuite extends QueryTest with SharedSparkSession {
             s"in ${outer.getName}")
         }
     }
+  }
+
+  test("ReadAheadAvailableInputStream reports a byte available until its source is exhausted") {
+    // The multi-member .tar.gz test passes on JDKs whose GZIPInputStream reads past a member's end
+    // anyway, so this checks the wrapper directly, over a source that, like a zip or 7z entry
+    // stream, always reports 0 bytes available.
+    val bytes = (0 until 10).map(_.toByte).toArray
+    def source(): InputStream = new ByteArrayInputStream(bytes) {
+      override def available(): Int = 0
+    }
+    val single = new ReadAheadAvailableInputStream(source())
+    bytes.foreach { b =>
+      assert(single.available() == 1)
+      assert(single.read() == b)
+    }
+    assert(single.available() == 0)
+    assert(single.read() == -1)
+
+    val arrays = new ReadAheadAvailableInputStream(source())
+    val read = new ByteArrayOutputStream()
+    val buf = new Array[Byte](3)
+    while (read.size() < bytes.length) {
+      assert(arrays.available() == 1)
+      val n = arrays.read(buf)
+      assert(n > 0)
+      read.write(buf, 0, n)
+    }
+    assert(read.toByteArray.sameElements(bytes))
+    assert(arrays.available() == 0)
+    assert(arrays.read(buf) == -1)
   }
 
   test("readArchiveEntries: nested archives add no task-completion listeners") {

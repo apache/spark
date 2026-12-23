@@ -48,7 +48,7 @@ import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.util.{quoteIdentifier, CaseInsensitiveMap, CharVarcharUtils}
 import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, Count, CountStar, Max, Min}
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.execution.datasources.{AggregatePushDownUtils, SchemaMergeUtils, SupportsArchiveFormat}
+import org.apache.spark.sql.execution.datasources.{AggregatePushDownUtils, DataSourceUtils, SchemaMergeUtils, SupportsArchiveFormat}
 import org.apache.spark.sql.execution.datasources.orc.types.ops.OrcTypeOps
 import org.apache.spark.sql.execution.datasources.v2.V2ColumnUtils
 import org.apache.spark.sql.internal.SQLConf
@@ -275,6 +275,16 @@ object OrcUtils extends Logging {
       case e: Exception if ignoreMissingFiles &&
           ExceptionUtils.getThrowables(e).exists(_.isInstanceOf[FileNotFoundException]) =>
         logWarning(log"Skipped missing archive during inference: ${MDC(PATH, archive.getPath)}", e)
+        Seq.empty
+      // Under ignoreCorruptFiles, skip what the shared corrupt-file predicate skips, as the other
+      // formats' archive inference does: some unreadable archives and nested entries fail without
+      // an IOException at their root, such as CANNOT_READ_NESTED_TAR_ARCHIVE,
+      // CANNOT_READ_ZIP_ENTRY, or a tar header that fails to parse with an
+      // IllegalArgumentException. The predicate never skips MAX_ARCHIVE_DEPTH_EXCEEDED.
+      case e: Exception if ignoreCorruptFiles &&
+          DataSourceUtils.shouldIgnoreCorruptFileException(e, skipUpgradeErrors = true) =>
+        logWarning(log"Skipped the corrupt archive during inference: " +
+          log"${MDC(PATH, archive.getPath)}", e)
         Seq.empty
       case e: Exception if {
             val root = Utils.getRootCause(e)
