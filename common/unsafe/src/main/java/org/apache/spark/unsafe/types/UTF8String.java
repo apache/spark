@@ -727,13 +727,8 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
       return true;
     }
 
-    byte first = substring.getByte(0);
-    for (int i = 0; i <= numBytes - substring.numBytes; i++) {
-      if (getByte(i) == first && matchAt(substring, i)) {
-        return true;
-      }
-    }
-    return false;
+    return ByteArrayMethods.indexOf(
+        base, offset, numBytes, substring.base, substring.offset, substring.numBytes, 0) >= 0;
   }
 
   /**
