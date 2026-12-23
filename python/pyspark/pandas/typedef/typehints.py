@@ -421,7 +421,7 @@ def infer_pd_series_spark_type(
             except (pa.ArrowInvalid, pa.ArrowTypeError) as e:
                 type_names = sorted({type(value).__name__ for value in notnull})
                 if len(type_names) == 1:
-                    # Not caused by mixing types, e.g. inconsistent values nested in lists.
+                    # Keep the Arrow error when all non-null values have the same Python type.
                     raise
                 raise PySparkTypeError(
                     errorClass="CANNOT_INFER_TYPE_FOR_MIXED_VALUES",

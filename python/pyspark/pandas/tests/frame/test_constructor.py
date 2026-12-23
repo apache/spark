@@ -491,8 +491,7 @@ class FrameConstructorMixin:
             ps.DataFrame(data=psdf, index=pdf.index)
 
     def test_creation_mixed_types(self):
-        # SPARK-63117: values that cannot share a Spark type are rejected with a clear error,
-        # regardless of their order.
+        # SPARK-63117: mixed Python types that Arrow fails to convert raise a clear error.
         for data, type_names in [
             ([True, 0], "bool, int"),
             ([0, True], "bool, int"),
@@ -522,7 +521,7 @@ class FrameConstructorMixin:
                         },
                     )
 
-        # Object columns whose values do share a Spark type are still supported.
+        # Object columns that Arrow can convert are still supported.
         for data in [[True, False], [True, None], [1, 2.5]]:
             with self.subTest(data=data):
                 psser = ps.Series(pd.Series(data, dtype="object"))
@@ -536,7 +535,7 @@ class FrameConstructorMixin:
         self.assertEqual(values, [0.5, 1.0])
         self.assertEqual([type(value) for value in values], [float, float])
 
-        # Failures that are not caused by mixing types keep the original error.
+        # The Arrow error is kept when all non-null values have the same Python type.
         with self.assertRaises(pa.ArrowInvalid):
             ps.Series([[1, "a"], [2, "b"]])
 
