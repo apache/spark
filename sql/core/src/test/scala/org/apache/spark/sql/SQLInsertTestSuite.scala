@@ -666,6 +666,17 @@ trait SQLInsertTestSuite extends QueryTest with AdaptiveSparkPlanHelper {
     }
   }
 
+  test("multi-insert rejects a clause that reads an earlier clause's target when EXECUTE " +
+      "IMMEDIATE runs it") {
+    withMultiInsertTables {
+      // EXECUTE IMMEDIATE checks the analysis of the statement before it runs it.
+      checkMultiInsertReadsEarlierTarget(
+        "EXECUTE IMMEDIATE 'FROM t1 INSERT INTO t1 SELECT i INSERT INTO t3 SELECT i'",
+        readingClause = 2,
+        writingClause = 1)
+    }
+  }
+
   test("multi-insert rejects a clause that reads a table an earlier dynamic overwrite writes") {
     withSQLConf(SQLConf.PARTITION_OVERWRITE_MODE.key -> "dynamic") {
       withTable("p", "snap") {
@@ -999,6 +1010,23 @@ class FileSourceSQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSe
     }
   }
 
+  test("multi-insert rejects an insertable relation clause that reads an earlier clause's target " +
+      "through a chain of CTEs of a WITH RECURSIVE clause") {
+    withMultiInsertTables {
+      withInsertableSink {
+        // The second clause references b, whose definition reads t1 only through a.
+        checkMultiInsertReadsEarlierTarget(
+          """WITH RECURSIVE a AS (SELECT i FROM t1), b AS (SELECT i FROM a)
+            |FROM b
+            |INSERT INTO t1 SELECT i
+            |INSERT INTO sink SELECT i
+            |""".stripMargin,
+          readingClause = 2,
+          writingClause = 1)
+      }
+    }
+  }
+
   test("multi-insert allows an insertable relation clause to read through a CTE of a WITH " +
       "RECURSIVE clause a table that no earlier clause writes") {
     withMultiInsertTables {
@@ -1249,9 +1277,11 @@ class FileSourceSQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSe
 
   test("multi-insert read-after-write error advises reordering the clauses, not splitting them") {
     withMultiInsertTables {
+      // The text of the error only: getMessage also has the plan, whose paths, such as those under
+      // the warehouse directory, can contain any word.
       val message = intercept[AnalysisException] {
         sql("FROM t1 INSERT INTO t1 SELECT i INSERT INTO t3 SELECT i")
-      }.getMessage
+      }.getSimpleMessage
       // Moving a clause ahead of another clause that writes the same table can change the result,
       // as when an INSERT INTO moves ahead of an INSERT OVERWRITE.
       assert(message.contains("Reorder the INSERT clauses so that each clause that reads a table " +
