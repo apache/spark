@@ -21,7 +21,9 @@ import org.apache.spark.sql.Row
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions
 import org.apache.spark.sql.pipelines.autocdc.{
+  ChangeArgs,
   ColumnSelection,
+  ScdType,
   UnqualifiedColumnName
 }
 import org.apache.spark.sql.pipelines.utils.{ExecutionTest, TestGraphRegistrationContext}
@@ -234,5 +236,51 @@ class AutoCdcScd1FullRefreshSuite
       spark.table(s"$catalog.$namespace.t_b"),
       Seq(Row(1, 10L, cdcMeta(None, Some(10L))))
     )
+  }
+
+  test("a full refresh of a target whose format does not support row-level operations " +
+    "leaves its rows and schema") {
+    // A Parquet table that an append flow wrote before. It cannot be merged into and already
+    // holds a row.
+    val catalog = TestGraphRegistrationContext.DEFAULT_CATALOG
+    val database = TestGraphRegistrationContext.DEFAULT_DATABASE
+    val target = s"$catalog.$database.refreshed_target_no_merge"
+    spark.sql(s"CREATE TABLE $target (id INT, version BIGINT) USING parquet")
+    spark.sql(s"INSERT INTO $target VALUES (1, 1)")
+
+    val stream = MemoryStream[(Int, Long)]
+    stream.addData((2, 2L))
+    val ctx = new TestGraphRegistrationContext(spark) {
+      registerTable("refreshed_target_no_merge")
+      registerFlow(AutoCdcFlow(
+        identifier = fullyQualifiedIdentifier("auto_cdc_flow"),
+        destinationIdentifier = fullyQualifiedIdentifier("refreshed_target_no_merge"),
+        func = dfFlowFunc(stream.toDF().toDF("id", "version")),
+        queryContext = QueryContext(
+          currentCatalog = Some(catalog),
+          currentDatabase = Some(database)
+        ),
+        origin = QueryOrigin.empty,
+        changeArgs = ChangeArgs(
+          keys = Seq(UnqualifiedColumnName("id")),
+          sequencing = functions.col("version"),
+          storedAsScdType = ScdType.Type1
+        )
+      ))
+    }
+
+    val ex = intercept[RuntimeException] { runPipeline(ctx, fullRefreshTables = AllTables) }
+    checkErrorInPipelineFailure(
+      failure = ex,
+      condition = "AUTOCDC_TARGET_DOES_NOT_SUPPORT_MERGE",
+      sqlState = Some("0A000"),
+      parameters = Map(
+        "tableName" -> s"`$catalog`.`$database`.`refreshed_target_no_merge`",
+        "format" -> "parquet"
+      )
+    )
+    // Neither truncated nor given the metadata column.
+    checkAnswer(spark.table(target), Row(1, 1L))
+    assert(spark.table(target).columns.toSeq === Seq("id", "version"))
   }
 }
