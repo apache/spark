@@ -417,7 +417,7 @@ class HiveOrcQuerySuite extends OrcQueryTest with TestHiveSingleton {
     try query.processAllAvailable() finally query.stop()
   }
 
-  test("SPARK-44677: native ORC cannot append to a Hive ORC table with encryption or masking") {
+  test("SPARK-44677: native ORC cannot append to a Hive ORC table with encryption") {
     def batchAppend(): Unit =
       spark.range(2).write.format("orc").mode("append").saveAsTable("t")
     def startStream(options: (String, String)*): Unit =
@@ -432,35 +432,34 @@ class HiveOrcQuerySuite extends OrcQueryTest with TestHiveSingleton {
       try f finally hadoopConf.unset(key)
     }
 
-    Seq("orc.encrypt" -> "pii:id", "orc.mask" -> "nullify:id").foreach { case (key, value) =>
-      withSQLConf(SQLConf.ORC_IMPLEMENTATION.key -> "native") {
-        withTable("t") {
-          sql("CREATE TABLE t (id BIGINT) USING org.apache.spark.sql.hive.orc")
-          checkHiveOrcMismatch("orc")(startStream(key -> value))
-          withSQLConf(key -> value) {
-            checkHiveOrcMismatch("orc")(batchAppend())
-            checkHiveOrcMismatch("orc")(startStream())
-          }
-          withHadoopConf(key, value) {
-            checkHiveOrcMismatch("orc")(batchAppend())
-            checkHiveOrcMismatch("orc")(startStream())
-          }
-          batchAppend()
-          checkAnswer(spark.table("t"), Seq(Row(0L), Row(1L)))
-        }
-        withTable("t") {
-          sql("CREATE TABLE t (id BIGINT) USING org.apache.spark.sql.hive.orc " +
-            s"OPTIONS ('$key' '$value')")
+    val (key, value) = ("orc.encrypt", "pii:id")
+    withSQLConf(SQLConf.ORC_IMPLEMENTATION.key -> "native") {
+      withTable("t") {
+        sql("CREATE TABLE t (id BIGINT) USING org.apache.spark.sql.hive.orc")
+        checkHiveOrcMismatch("orc")(startStream(key -> value))
+        withSQLConf(key -> value) {
           checkHiveOrcMismatch("orc")(batchAppend())
+          checkHiveOrcMismatch("orc")(startStream())
         }
+        withHadoopConf(key, value) {
+          checkHiveOrcMismatch("orc")(batchAppend())
+          checkHiveOrcMismatch("orc")(startStream())
+        }
+        batchAppend()
+        checkAnswer(spark.table("t"), Seq(Row(0L), Row(1L)))
       }
-      withSQLConf(SQLConf.ORC_IMPLEMENTATION.key -> "hive") {
-        withTable("t") {
-          sql("CREATE TABLE t (id BIGINT) USING org.apache.spark.sql.hive.orc")
-          checkHiveOrcMismatch("orc")(startStream(key -> value))
-          withSQLConf(key -> value) {
-            checkHiveOrcMismatch("orc")(startStream())
-          }
+      withTable("t") {
+        sql("CREATE TABLE t (id BIGINT) USING org.apache.spark.sql.hive.orc " +
+          s"OPTIONS ('$key' '$value')")
+        checkHiveOrcMismatch("orc")(batchAppend())
+      }
+    }
+    withSQLConf(SQLConf.ORC_IMPLEMENTATION.key -> "hive") {
+      withTable("t") {
+        sql("CREATE TABLE t (id BIGINT) USING org.apache.spark.sql.hive.orc")
+        checkHiveOrcMismatch("orc")(startStream(key -> value))
+        withSQLConf(key -> value) {
+          checkHiveOrcMismatch("orc")(startStream())
         }
       }
     }
@@ -494,6 +493,20 @@ class HiveOrcQuerySuite extends OrcQueryTest with TestHiveSingleton {
           // The position of the partition column, the case of names, and nullability do not matter.
           streamAppend(p, "value AS ID", "named_struct('A', 1, 'b', 'x') AS s", c)
           checkAnswer(sql("SELECT id, s.a, s.b, c, p FROM t"), Row(1L, 1, "x", "y  ", 2))
+        }
+        // Collations, and CHAR/VARCHAR with their lengths, do not matter either.
+        withTable("t") {
+          sql("CREATE TABLE t (a STRING COLLATE UTF8_LCASE, b STRING) " +
+            "USING org.apache.spark.sql.hive.orc")
+          streamAppend("'A' AS a", "'B' COLLATE UTF8_LCASE AS b")
+          checkAnswer(spark.table("t"), Row("A", "B"))
+        }
+        withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+          withTable("t") {
+            sql("CREATE TABLE t (a CHAR(3), b STRING) USING org.apache.spark.sql.hive.orc")
+            streamAppend("'abc' AS a", "CAST('de' AS VARCHAR(5)) AS b")
+            checkAnswer(spark.table("t"), Row("abc", "de"))
+          }
         }
       }
     }

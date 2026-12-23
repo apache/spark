@@ -735,7 +735,7 @@ object DataSource extends Logging {
    * SPARK-44677: whether a write that specifies the native ORC format can append to a table
    * created with a Hive ORC data source name, for a seamless migration from the deprecated Hive
    * ORC implementation. The append still writes with the table's format, so the caller should also
-   * check [[hasNativeOnlyOrcSettings]] and [[hasCaseInsensitiveDuplicateColumns]].
+   * check [[hasOrcEncryption]] and [[hasCaseInsensitiveDuplicateColumns]].
    */
   private[sql] def isHiveOrcMigrationAppend(
       tableProvider: String, writeFormat: Class[_]): Boolean =
@@ -751,13 +751,11 @@ object DataSource extends Logging {
   }
 
   /**
-   * Whether the conf has ORC column encryption or masking. Only the native ORC writer applies
-   * them. The Hive ORC writer ignores them and writes the data in plain text.
+   * Whether the conf has ORC column encryption. Only the native ORC writer applies it. The Hive
+   * ORC writer ignores it and writes the data in plain text.
    */
-  private[sql] def hasNativeOnlyOrcSettings(hadoopConf: Configuration): Boolean =
-    Seq(OrcConf.ENCRYPTION, OrcConf.DATA_MASK).exists { c =>
-      Option(hadoopConf.get(c.getAttribute)).exists(_.nonEmpty)
-    }
+  private[sql] def hasOrcEncryption(hadoopConf: Configuration): Boolean =
+    Option(hadoopConf.get(OrcConf.ENCRYPTION.getAttribute)).exists(_.nonEmpty)
 
   /** Given a provider name, look up the data source class definition. */
   def lookupDataSource(provider: String, conf: SQLConf): Class[_] = {
