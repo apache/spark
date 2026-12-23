@@ -17,21 +17,25 @@
 
 package org.apache.spark.sql.execution.datasources.text
 
-import java.io.{File, FileOutputStream, InputStream}
+import java.io.{File, FileOutputStream, InputStream, OutputStream}
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 
+import scala.jdk.CollectionConverters._
+
 import org.apache.hadoop.fs.Path
 import org.apache.hadoop.io.SequenceFile.CompressionType
-import org.apache.hadoop.io.compress.{CompressionCodec, CompressionCodecFactory, CompressionInputStream, Decompressor, DefaultCodec, GzipCodec}
+import org.apache.hadoop.io.compress.{CompressionCodec, CompressionCodecFactory, CompressionInputStream, CompressionOutputStream, Decompressor, DefaultCodec, GzipCodec}
+import org.apache.hadoop.mapreduce.Job
 
-import org.apache.spark.{SparkConf, SparkIllegalArgumentException, SparkUnsupportedOperationException, TestUtils}
+import org.apache.spark.{SparkConf, SparkException, SparkIllegalArgumentException, SparkUnsupportedOperationException, TestUtils}
 import org.apache.spark.io.{HadoopCodecStreams, ZStdCompressionCodec}
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SaveMode}
 import org.apache.spark.sql.catalyst.util.HadoopCompressionCodec
 import org.apache.spark.sql.catalyst.util.HadoopCompressionCodec.{BZIP2, DEFLATE, GZIP, LZ4, NONE, SNAPPY, UNCOMPRESSED}
 import org.apache.spark.sql.catalyst.util.QuotingUtils.toSQLConf
-import org.apache.spark.sql.execution.datasources.CommonFileDataSourceSuite
+import org.apache.spark.sql.execution.datasources.{CodecStreams, CommonFileDataSourceSuite}
+import org.apache.spark.sql.execution.datasources.parquet.{AbortableFileSystem, CloseFailingFileSystem, OutputStreamTrackingFileSystem}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2ScanRelation, FileScan}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -160,6 +164,60 @@ abstract class TextSuite extends SharedSparkSession with CommonFileDataSourceSui
       val compressedFiles = new File(tempDirPath).listFiles()
       assert(compressedFiles.exists(!_.getName.endsWith(".txt.gz")))
       verifyFrame(spark.read.options(extraOptions).text(tempDirPath))
+    }
+  }
+
+  test("SPARK-63189: Close and then delete the output file when a compression codec fails") {
+    Seq(true, false).foreach { closeFails =>
+      withSQLConf(
+        "fs.file.impl" -> classOf[CloseFailingFileSystem].getName,
+        "fs.file.impl.disable.cache" -> "true",
+        CloseFailingFileSystem.FAILING_PATH_KEY -> (if (closeFails) "/part-" else "/none-"),
+        // With this committer, the default of `abfs` and `gs`, a task writes to the final path.
+        "mapreduce.outputcommitter.factory.scheme.file" ->
+          "org.apache.hadoop.mapreduce.lib.output.committer.manifest.ManifestCommitterFactory") {
+        withTempDir { dir =>
+          val e = intercept[SparkException] {
+            Seq("a").toDF().write.option("compression", classOf[FailingCompressionCodec].getName)
+              .mode(SaveMode.Append).text(dir.getCanonicalPath)
+          }
+          assert(e.getCause.isInstanceOf[LinkageError])
+          val streams = OutputStreamTrackingFileSystem.closedByPath.asScala
+            .filter(_._1.toUri.getPath.startsWith(dir.getCanonicalPath))
+          assert(streams.nonEmpty)
+          assert(streams.filterNot(_._2).isEmpty)
+          assert(dir.list().exists(_.startsWith("part-")) == closeFails)
+        }
+      }
+    }
+  }
+
+  test("SPARK-63189: Abort an abortable output stream when a compression codec fails") {
+    withSQLConf(
+      "fs.file.impl" -> classOf[AbortableFileSystem].getName,
+      "fs.file.impl.disable.cache" -> "true") {
+      withTempPath { dir =>
+        val e = intercept[SparkException] {
+          Seq("a").toDF().write.option("compression", classOf[FailingCompressionCodec].getName)
+            .text(dir.getCanonicalPath)
+        }
+        assert(e.getCause.isInstanceOf[LinkageError])
+        val streams = AbortableFileSystem.endByPath.asScala
+          .filter(_._1.toUri.getPath.startsWith(dir.getCanonicalPath))
+        assert(streams.nonEmpty)
+        assert(streams.values.forall(_ == "abort"))
+      }
+    }
+  }
+
+  test("SPARK-63189: Do not create an output file when a compression codec is not found") {
+    withTempPath { file =>
+      val hadoopConf = spark.sessionState.newHadoopConf()
+      hadoopConf.set("io.compression.codecs", "no.such.Codec")
+      intercept[IllegalArgumentException] {
+        CodecStreams.createOutputStream(Job.getInstance(hadoopConf), new Path(file.toURI))
+      }
+      assert(!file.exists())
     }
   }
 
@@ -661,4 +719,9 @@ class UnconstructibleDecompressionCodec extends DefaultCodec {
 
 object UnconstructibleDecompressionCodec {
   val message = "Cannot create an UnconstructibleDecompressionCodec"
+}
+
+/** A codec that fails to create an output stream because its native library is missing. */
+class FailingCompressionCodec extends DefaultCodec {
+  @native override def createOutputStream(out: OutputStream): CompressionOutputStream
 }
