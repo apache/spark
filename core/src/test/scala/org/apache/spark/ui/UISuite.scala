@@ -17,15 +17,20 @@
 
 package org.apache.spark.ui
 
+import java.lang.management.ManagementFactory
 import java.net.{BindException, ServerSocket}
 import java.net.{URI, URL}
+import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.io.Source
+import scala.jdk.CollectionConverters._
 
 import jakarta.servlet._
 import jakarta.servlet.http.{HttpServlet, HttpServletRequest, HttpServletResponse}
 import org.eclipse.jetty.ee10.servlet.{ServletContextHandler, ServletHolder}
+import org.eclipse.jetty.server.handler.ContextHandlerCollection
 import org.eclipse.jetty.util.thread.QueuedThreadPool
 import org.mockito.Mockito.{mock, when}
 import org.scalatest.concurrent.Eventually._
@@ -198,6 +203,26 @@ class UISuite extends SparkFunSuite {
       val splitUIAddress = ui.webUrl.split(':')
       val boundPort = ui.boundPort
       assert(splitUIAddress(splitUIAddress.length - 1).toInt == boundPort)
+    }
+  }
+
+  test("SPARK-59613: /static/sql resources are served by the core static handler") {
+    withSpark(newSparkContext()) { sc =>
+      val ui = sc.ui.get
+      Seq(
+        "allexecutionspage.js",
+        "executionpage.js",
+        "spark-sql-viz.css",
+        "spark-sql-viz.js",
+        "sql-table-utils.js").foreach { name =>
+        val url = new URI(s"${ui.webUrl}/static/sql/$name").toURL
+        val content = Utils.tryWithResource(Source.fromURL(url, "UTF-8"))(_.mkString)
+        val expected = Utils.tryWithResource(
+          getClass.getResourceAsStream(s"/${SparkUI.STATIC_RESOURCE_DIR}/sql/$name")) { in =>
+          new String(in.readAllBytes(), StandardCharsets.UTF_8)
+        }
+        assert(content === expected, s"$url did not return the bundled file")
+      }
     }
   }
 
@@ -467,6 +492,41 @@ class UISuite extends SparkFunSuite {
     }
   }
 
+  test("SPARK-62535: attachAllHandlers does not run while a web UI filter is being added") {
+    val conf = new SparkConf()
+      .setMaster("local")
+      .setAppName("test")
+      .set(UI.UI_ENABLED, false)
+
+    withSpark(new SparkContext(conf)) { sc =>
+      val sparkUI = SparkUI.create(Some(sc), sc.statusStore, sc.conf, sc.env.securityManager,
+        sc.appName, "", sc.startTime)
+      sparkUI.bind()
+      val attacher = new Thread(() => sparkUI.attachAllHandlers(), "attach-all-handlers")
+      try {
+        // YarnSchedulerBackend.addWebUIFilter holds the UI lock while it adds a filter to the
+        // handlers. If the handlers are attached at the same time, Jetty can lose the filter
+        // but keep its mapping, so attachAllHandlers has to wait for the lock.
+        sparkUI.synchronized {
+          attacher.start()
+          // Wait until the attacher is blocked on this UI's monitor, not on some other lock.
+          eventually(timeout(10.seconds), interval(10.milliseconds)) {
+            val lock = Option(ManagementFactory.getThreadMXBean.getThreadInfo(attacher.threadId))
+              .flatMap(info => Option(info.getLockInfo))
+            assert(lock.map(_.getIdentityHashCode) === Some(System.identityHashCode(sparkUI)))
+          }
+        }
+        attacher.join(10000)
+        assert(!attacher.isAlive)
+        val url = new URI(sparkUI.webUrl + "/jobs").toURL
+        assert(TestUtils.httpResponseMessage(url).contains(sc.appName))
+      } finally {
+        attacher.join(10000)
+        sparkUI.stop()
+      }
+    }
+  }
+
   test("SPARK-54563: Jetty sanitizes newlines in CSP frame-ancestors header") {
     val valueWithNewlines = "example.com\nmalicious\nheader"
     val (conf, securityMgr, sslOptions) = sslDisabledConf()
@@ -567,6 +627,52 @@ class UISuite extends SparkFunSuite {
       stopServer(targetServer)
     }
   }
+
+  test("actions via GET follow the cluster manager unless set explicitly") {
+    // The YARN ResourceManager/AM proxy does not forward POST (SPARK-6846), so GET is
+    // accepted there and refused everywhere else.
+    assert(SparkUI.actionsViaGetEnabled(new SparkConf().set("spark.master", "yarn")))
+    assert(!SparkUI.actionsViaGetEnabled(new SparkConf().set("spark.master", "local[*]")))
+    assert(!SparkUI.actionsViaGetEnabled(new SparkConf()))
+
+    // An explicit setting wins in both directions.
+    assert(!SparkUI.actionsViaGetEnabled(
+      new SparkConf().set("spark.master", "yarn").set(UI.UI_ACTIONS_VIA_GET_ENABLED, false)))
+    assert(SparkUI.actionsViaGetEnabled(
+      new SparkConf().set("spark.master", "local[*]").set(UI.UI_ACTIONS_VIA_GET_ENABLED, true)))
+  }
+
+  test("SPARK-63036: ServerInfo.stop stops handlers added via addHandler") {
+    val (conf, securityMgr, sslOptions) = sslDisabledConf()
+    conf.set(UI.UI_FILTERS, Seq(classOf[DestroyCountingFilter].getName))
+    DestroyCountingFilter.destroyed.set(0)
+    val serverInfo = JettyUtils.startJettyServer("0.0.0.0", 0, sslOptions, conf)
+    val (_, ctx) = newContext("/test")
+    try {
+      serverInfo.addHandler(ctx, securityMgr)
+      assert(ctx.isStarted)
+      assert(DestroyCountingFilter.destroyed.get() === 0)
+    } finally {
+      stopServer(serverInfo)
+    }
+    assert(ctx.isStopped)
+    assert(DestroyCountingFilter.destroyed.get() === 1)
+  }
+
+  test("SPARK-63036: ServerInfo.stop stops HTTPS redirect handler") {
+    val (conf, _, sslOptions) = sslEnabledConf()
+    val serverInfo = JettyUtils.startJettyServer("0.0.0.0", 0, sslOptions, conf)
+    val redirector = try {
+      val handlers = serverInfo.server.getHandler
+        .asInstanceOf[ContextHandlerCollection].getHandlers.asScala
+      assert(handlers.size === 1)
+      assert(handlers.head.isStarted)
+      handlers.head
+    } finally {
+      stopServer(serverInfo)
+    }
+    assert(redirector.isStopped)
+  }
 }
 
 // Filter for testing; returns a configurable code for every request.
@@ -588,4 +694,17 @@ private[spark] class TestFilter extends Filter {
     }
   }
 
+}
+
+private[spark] object DestroyCountingFilter {
+  val destroyed = new AtomicInteger(0)
+}
+
+private[spark] class DestroyCountingFilter extends Filter {
+
+  override def destroy(): Unit = DestroyCountingFilter.destroyed.incrementAndGet()
+
+  override def doFilter(req: ServletRequest, res: ServletResponse, chain: FilterChain): Unit = {
+    chain.doFilter(req, res)
+  }
 }

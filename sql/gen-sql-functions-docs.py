@@ -35,7 +35,7 @@ groups = {
     "xml_funcs", "lambda_funcs", "collection_funcs",
     "url_funcs", "hash_funcs", "struct_funcs",
     "table_funcs", "variant_funcs", "protobuf_funcs", "sketch_funcs",
-    "st_funcs"
+    "st_funcs", "vector_funcs"
 }
 
 
@@ -240,6 +240,8 @@ def generate_functions_examples_html(jvm, jspark, html_output_dir):
     jspark.sql("SET spark.sql.timeType.enabled = true")
     print("Enabling parse_sql function")
     jspark.sql("SET spark.sql.function.parseSql.enabled = true")
+    print("Enabling INTERPOLATE window functions")
+    jspark.sql("SET spark.sql.interpolateFunctions.enabled = true")
     print("Running SQL examples to generate formatted output.")
     for key, infos in _list_grouped_function_infos(jvm):
         examples = _make_pretty_examples(jspark, infos)

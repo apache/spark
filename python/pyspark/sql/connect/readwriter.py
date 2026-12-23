@@ -111,6 +111,11 @@ class DataFrameReader(OptionUtils):
     schema.__doc__ = PySparkDataFrameReader.schema.__doc__
 
     def option(self, key: str, value: "OptionalPrimitiveType") -> "DataFrameReader":
+        # Remove case-insensitive matches so the latest spelling and value win.
+        normalized_key = key.lower()
+        for existing_key in list(self._options):
+            if existing_key.lower() == normalized_key:
+                del self._options[existing_key]
         self._options[key] = cast(str, to_str(value))
         return self
 
@@ -165,8 +170,7 @@ class DataFrameReader(OptionUtils):
     def changes(self, tableName: str) -> "DataFrame":
         if self._schema:
             raise AnalysisException(
-                "User specified schema not supported with `changes`.",
-                errorClass="_LEGACY_ERROR_TEMP_1189",
+                errorClass="USER_SPECIFIED_SCHEMA_NOT_SUPPORTED",
                 messageParameters={"operation": "changes"},
             )
         return self._df(RelationChanges(tableName, self._options))

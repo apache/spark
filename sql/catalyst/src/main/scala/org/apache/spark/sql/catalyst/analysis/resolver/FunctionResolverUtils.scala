@@ -20,7 +20,9 @@ package org.apache.spark.sql.catalyst.analysis.resolver
 import org.apache.spark.sql.catalyst.analysis.{
   FunctionResolution,
   ResolvedStar,
+  RoutedSqlJsonStarOwner,
   Star,
+  UnresolvedDataFrameStar,
   UnresolvedFunction,
   UnresolvedStar
 }
@@ -56,35 +58,45 @@ trait FunctionResolverUtils {
    */
   protected def handleStarInArguments(
       unresolvedFunction: UnresolvedFunction): UnresolvedFunction = {
-    val functionContainsDirectStarInArguments = unresolvedFunction.arguments.exists {
-      case _: Star => true
-      case _ => false
-    }
+    val functionContainsDirectStarInArguments =
+      unresolvedFunction.arguments.exists(ExpressionResolver.isStarLike)
 
-    // Whether the call resolves to the builtin `count` (distinct-agnostic). This owner probe can
-    // hit an external FunctionCatalog.functionExists lookup on a persistent-first SQL PATH, so
-    // compute it once and reuse it for both the count(*) normalization and the count(tbl.*) guard.
-    // Lazy so the non-star and SQL/JSON direct-star paths never pay for it.
+    // Distinct-agnostic probe for the builtin `count`. Lazy so only the count(*)/count(tbl.*) paths
+    // pay for the (possibly external) lookup; reused by the rewrite and the single-table guard.
     lazy val resolvesToCountBuiltin =
       functionResolution.functionNameResolvesToBuiltin(unresolvedFunction.nameParts, "count")
 
-    if (functionContainsDirectStarInArguments &&
-        functionResolution.resolvesToStarDisallowedSqlJsonFunction(unresolvedFunction.nameParts)) {
-      // A direct star argument -- a bare `*` or a qualified `t.*` -- is rejected in a routed
-      // SQL/JSON function; a star nested in another expression (json_array(array(*))) is expanded
-      // there and count(*) is rewritten to count(1), so both stay valid arguments.
-      throw QueryCompilationErrors.invalidStarUsageError(
-        s"expression `${unresolvedFunction.prettyName}`", extractStar(unresolvedFunction.arguments))
-    } else if (!functionContainsDirectStarInArguments) {
+    if (!functionContainsDirectStarInArguments) {
       unresolvedFunction
-    } else if (!unresolvedFunction.isDistinct && resolvesToCountBuiltin &&
-        hasSingleSimpleStarArgument(unresolvedFunction)) {
-      normalizeCountExpression(unresolvedFunction)
     } else {
-      assertSingleTableStarNotInCountFunction(unresolvedFunction, resolvesToCountBuiltin)
-      unresolvedFunction.copy(
-        arguments = expressionResolver.expandStarExpressions(unresolvedFunction.arguments)
-      )
+      // Resolve the routed SQL/JSON owner once and mirror the fixed-point analyzer.
+      functionResolution.selectRoutedSqlJsonDirectStarOwner(unresolvedFunction.nameParts) match {
+        case RoutedSqlJsonStarOwner.RejectStockBuiltin =>
+          throw QueryCompilationErrors.invalidStarUsageError(
+            s"expression `${unresolvedFunction.prettyName}`",
+            extractStar(unresolvedFunction.arguments))
+        case RoutedSqlJsonStarOwner.BindShadowOwner(candidate) =>
+          unresolvedFunction.copy(
+            arguments = expressionResolver.expandStarExpressions(unresolvedFunction.arguments),
+            boundOwner = Some(candidate))
+        case RoutedSqlJsonStarOwner.NoBinding =>
+          if (!unresolvedFunction.isDistinct && resolvesToCountBuiltin &&
+              hasSingleSimpleStarArgument(unresolvedFunction)) {
+            // Resolve `df("*")` by plan id first, so an unknown or ambiguous plan id fails like in
+            // the fixed-point Analyzer instead of being replaced with `count(1)`.
+            unresolvedFunction.arguments match {
+              case Seq(unresolvedDataFrameStar: UnresolvedDataFrameStar) =>
+                scopes.current.planIdTargetRegistry.resolveStar(unresolvedDataFrameStar)
+              case _ =>
+            }
+            normalizeCountExpression(unresolvedFunction)
+          } else {
+            assertSingleTableStarNotInCountFunction(unresolvedFunction, resolvesToCountBuiltin)
+            unresolvedFunction.copy(
+              arguments = expressionResolver.expandStarExpressions(unresolvedFunction.arguments)
+            )
+          }
+      }
     }
   }
 
@@ -92,7 +104,8 @@ trait FunctionResolverUtils {
    * Check if the given unresolved function has one `*` as argument. Usually used to detect cases
    * where `count(*)` should be replaced with `count(1)`.
    *
-   * Returns True for [[ResolvedStar]] and [[UnresolvedStar]] without specified target.
+   * Returns True for [[ResolvedStar]], [[UnresolvedStar]] without specified target, and
+   * [[UnresolvedDataFrameStar]] (`df("*")`).
    *
    * Note that it's False even for other implementation of [[Star]] trait, for example
    * [[UnresolvedStarExceptOrReplace]] (`* except ...`) or [[UnresolvedStar]] with specified
@@ -102,11 +115,12 @@ trait FunctionResolverUtils {
     unresolvedFunction.arguments match {
       case Seq(UnresolvedStar(None)) => true
       case Seq(_: ResolvedStar) => true
+      case Seq(_: UnresolvedDataFrameStar) => true
       case _ => false
     }
 
   private def extractStar(expressions: Seq[Expression]): Seq[Star] =
-    expressions.collect { case s: Star => s }
+    expressions.filter(ExpressionResolver.isStarLike).map(ExpressionResolver.asStarForError)
 
   /**
    * Method used to replace the `count(*)` function with `count(1)` function. Resolution of the

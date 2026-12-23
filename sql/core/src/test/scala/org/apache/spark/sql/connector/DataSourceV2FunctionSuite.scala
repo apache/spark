@@ -27,12 +27,15 @@ import test.org.apache.spark.sql.connector.catalog.functions.JavaStrLen._
 import org.apache.spark.SparkUnsupportedOperationException
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{BoundReference, TransformExpression}
 import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode.{FALLBACK, NO_CODEGEN}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, V2Aggregator}
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, Identifier, InMemoryCatalog, SupportsNamespaces}
 import org.apache.spark.sql.connector.catalog.functions.{AggregateFunction, _}
 import org.apache.spark.sql.execution.ProjectExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
+import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.unsafe.types.UTF8String
 
 object IntAverage extends AggregateFunction[(Int, Int), Int] {
@@ -115,6 +118,62 @@ object IntegralAverage extends UnboundFunction {
       |  iavg(bigint) -> bigint""".stripMargin
 }
 
+// `IntegralAverage`, but its bound function says it is not deterministic, as a sampling aggregate
+// may.
+object NondeterministicIntegralAverage extends UnboundFunction {
+  override def name(): String = "nondeterministic_iavg"
+
+  override def bind(inputType: StructType): BoundFunction = NondeterministicAggregate(
+    IntegralAverage.bind(inputType).asInstanceOf[AggregateFunction[java.io.Serializable, Any]])
+
+  override def description(): String = s"$name: iavg, but not deterministic"
+}
+
+// A case class, so that both analyzers of a dual run bind equal functions.
+case class NondeterministicAggregate(f: AggregateFunction[java.io.Serializable, Any])
+  extends AggregateFunction[java.io.Serializable, Any] {
+  override def name(): String = f.name()
+  override def canonicalName(): String = f.canonicalName()
+  override def inputTypes(): Array[DataType] = f.inputTypes()
+  override def resultType(): DataType = f.resultType()
+  override def isDeterministic(): Boolean = false
+
+  override def newAggregationState(): java.io.Serializable = f.newAggregationState()
+
+  override def update(state: java.io.Serializable, input: InternalRow): java.io.Serializable =
+    f.update(state, input)
+
+  override def merge(
+      leftState: java.io.Serializable,
+      rightState: java.io.Serializable): java.io.Serializable = f.merge(leftState, rightState)
+
+  override def produceResult(state: java.io.Serializable): Any = f.produceResult(state)
+}
+
+object CountInputs extends UnboundFunction {
+  override def name(): String = "count_inputs"
+
+  override def bind(inputType: StructType): BoundFunction = BoundCountInputs
+
+  override def description(): String =
+    "count_inputs: counts its input rows, including those with a NULL input"
+}
+
+object BoundCountInputs extends AggregateFunction[java.lang.Long, Long] {
+  override def name(): String = "count_inputs"
+  override def inputTypes(): Array[DataType] = Array(IntegerType)
+  override def resultType(): DataType = LongType
+
+  override def newAggregationState(): java.lang.Long = 0L
+
+  override def update(state: java.lang.Long, input: InternalRow): java.lang.Long = state + 1
+
+  override def merge(leftState: java.lang.Long, rightState: java.lang.Long): java.lang.Long =
+    leftState + rightState
+
+  override def produceResult(state: java.lang.Long): Long = state
+}
+
 case class StrLen(impl: BoundFunction) extends UnboundFunction {
   override def name(): String = "strlen"
 
@@ -133,6 +192,26 @@ case class StrLen(impl: BoundFunction) extends UnboundFunction {
     "strlen: returns the length of the input string  strlen(string) -> int"
 }
 
+// Binds any arguments and returns `result`, so that a test can shadow a built-in of any arity.
+case class ConstantStringOfAnyArity(result: String) extends UnboundFunction {
+  override def name(): String = "constant_string_of_any_arity"
+
+  override def bind(inputType: StructType): BoundFunction =
+    BoundConstantString(inputType.fields.map(_.dataType).toSeq, result)
+
+  override def description(): String = s"$name: returns '$result' for any arguments"
+}
+
+// A case class, so that both analyzers of a dual run bind equal functions.
+case class BoundConstantString(argTypes: Seq[DataType], result: String)
+  extends ScalarFunction[UTF8String] {
+  override def inputTypes(): Array[DataType] = argTypes.toArray
+  override def resultType(): DataType = StringType
+  override def name(): String = "constant_string"
+  override def produceResult(input: InternalRow): UTF8String = UTF8String.fromString(result)
+}
+
+@DataSourceV2Test
 class DataSourceV2FunctionSuite extends DatasourceV2SQLBase {
   private val emptyProps: java.util.Map[String, String] = Collections.emptyMap[String, String]
 
@@ -489,6 +568,30 @@ class DataSourceV2FunctionSuite extends DatasourceV2SQLBase {
     )
   }
 
+  test("SPARK-60027: a partition transform over a UDT is refused where a static invoke cannot " +
+      "take it") {
+    // A user-defined type goes as its `sqlType`, and `resolveScalarFunction` finds the static
+    // magic `invoke(long, long)` from the declared types. `StaticInvoke` looks it up again from the
+    // arguments' classes, a user-defined type's being `Object`, so the transform is refused. With
+    // `BIGINT` arguments, or a function that reads the row with `produceResult`, it is taken.
+    class LongUDT extends UserDefinedType[java.lang.Long] {
+      override def sqlType: DataType = LongType
+      override def serialize(obj: java.lang.Long): Any = obj
+      override def deserialize(datum: Any): java.lang.Long = datum.asInstanceOf[java.lang.Long]
+      override def userClass: Class[java.lang.Long] = classOf[java.lang.Long]
+    }
+    def transform(fn: BoundFunction, argumentType: DataType): TransformExpression =
+      TransformExpression(fn, Seq(BoundReference(0, argumentType, nullable = true),
+        BoundReference(1, argumentType, nullable = true)))
+    val staticMagic = new JavaLongAddStaticMagic(false)
+    assert(transform(staticMagic, new LongUDT).evaluableFunction.isEmpty, "UDT, static invoke")
+    Seq(transform(staticMagic, LongType), transform(new JavaLongAddDefault(false), new LongUDT))
+      .foreach { t =>
+        assert(t.evaluableFunction.isDefined, t)
+        assert(t.eval(InternalRow(42L, 58L)) == 100L, t)
+      }
+  }
+
   test("SPARK-35390: scalar function w/ type coercion") {
     catalog("testcat").asInstanceOf[SupportsNamespaces].createNamespace(Array("ns"), emptyProps)
     addFunction(Identifier.of(Array("ns"), "add"), new JavaLongAdd(new JavaLongAddDefault(false)))
@@ -645,6 +748,70 @@ class DataSourceV2FunctionSuite extends DatasourceV2SQLBase {
           stop = 23
         )
       )
+    }
+  }
+
+  test("SPARK-62803: V2 functions do not support ORDER BY") {
+    import testImplicits._
+    val t = "testcat.ns.t"
+    withTable(t) {
+      addFunction(Identifier.of(Array("ns"), "avg"), IntegralAverage)
+      addFunction(Identifier.of(Array("ns"), "strlen"), StrLen(StrLenDefault))
+
+      (1 to 100).toDF("i").write.saveAsTable(t)
+      def checkUnsupported(call: String, funcName: String, syntax: String): Unit = {
+        checkError(
+          exception = intercept[AnalysisException](sql(s"SELECT $call FROM $t")),
+          condition = "INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX",
+          parameters = Map("prettyName" -> s"`$funcName`", "syntax" -> syntax),
+          context = ExpectedContext(fragment = call, start = 7, stop = 6 + call.length))
+      }
+      val avgWithinGroup = "testcat.ns.avg(i) WITHIN GROUP (ORDER BY i)"
+      val strlenWithinGroup = "testcat.ns.strlen('abc') WITHIN GROUP (ORDER BY i)"
+
+      withSQLConf(SQLConf.LEGACY_V2_FUNCTIONS_IGNORE_ORDERING.key -> "false") {
+        checkUnsupported(avgWithinGroup, "iavg", "WITHIN GROUP (ORDER BY ...)")
+        checkUnsupported(strlenWithinGroup, "strlen", "WITHIN GROUP (ORDER BY ...)")
+      }
+      // The legacy setting ignores WITHIN GROUP, as before Spark 4.5.
+      withSQLConf(SQLConf.LEGACY_V2_FUNCTIONS_IGNORE_ORDERING.key -> "true") {
+        checkAnswer(sql(s"SELECT $avgWithinGroup FROM $t"), Row(50) :: Nil)
+        checkAnswer(sql(s"SELECT $strlenWithinGroup FROM $t"), Seq.fill(100)(Row(3)))
+      }
+      // ORDER BY in the argument list, which earlier versions did not parse, always fails.
+      Seq("false", "true").foreach { ignoreOrdering =>
+        withSQLConf(SQLConf.LEGACY_V2_FUNCTIONS_IGNORE_ORDERING.key -> ignoreOrdering) {
+          checkUnsupported("testcat.ns.avg(i ORDER BY i)", "iavg", "ORDER BY IN THE ARGUMENT LIST")
+          checkUnsupported(
+            "testcat.ns.strlen('abc' ORDER BY i)", "strlen", "ORDER BY IN THE ARGUMENT LIST")
+        }
+      }
+    }
+  }
+
+  test("SPARK-62803: a V2 aggregate sees only the rows of its pivot value") {
+    import testImplicits._
+    val t = "testcat.ns.t"
+    withTable(t) {
+      addFunction(Identifier.of(Array("ns"), "count_inputs"), CountInputs)
+      Seq((1, 10), (1, 20), (2, 30)).toDF("k", "i").write.saveAsTable(t)
+      // sort_array(collect_list(i)) returns an array, so that PIVOT wraps the aggregate inputs.
+      def pivoted(): DataFrame = sql(s"SELECT * FROM $t PIVOT (testcat.ns.count_inputs(i) AS n, " +
+        "sort_array(collect_list(i)) AS l FOR k IN (1, 2))")
+      def v2AggregateFilters(): Seq[Boolean] =
+        pivoted().queryExecution.analyzed.flatMap(_.expressions.flatMap(_.collect {
+          case a @ AggregateExpression(_: V2Aggregator[_, _], _, _, _, _) => a.filter.isDefined
+        }))
+
+      withSQLConf(SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES.key -> "false") {
+        checkAnswer(pivoted(), Row(2L, Seq(10, 20), 1L, Seq(30)) :: Nil)
+        assert(v2AggregateFilters() == Seq(true, true))
+      }
+      withSQLConf(SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES.key -> "true") {
+        // Each pivot value also counts the NULL input of each row of the other one.
+        checkAnswer(pivoted(), Row(3L, Seq(10, 20), 3L, Seq(30)) :: Nil)
+        assert(v2AggregateFilters() == Seq(false, false))
+      }
     }
   }
 

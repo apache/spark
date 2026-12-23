@@ -244,24 +244,40 @@ trait HigherOrderFunction extends Expression with ExpectsInputTypes {
 
   override lazy val canonicalized: Expression = {
     var currExprId = -1
-    // Number the lambda variables of this higher-order function, but only those not already
-    // canonicalized. A canonical `NamedLambdaVariable` carries `value = null` (see the rename
-    // below); an original one carries an `AtomicReference`. When this HOF is nested inside another,
-    // the enclosing HOF's `canonicalized` renames every variable in the whole subtree first, then
-    // canonicalizes the children - which re-enters this method on the nested HOF. Re-numbering the
-    // already-renamed variables here would give a reference to an *enclosing* lambda's variable a
-    // different id than its binding, leaking it into `references`; skipping them keeps a variable
-    // and its references in agreement across nesting levels.
+    // Number the lambda variables bound in this higher-order function: the arguments of its lambda
+    // functions, including those of nested higher-order functions. A free variable, bound by an
+    // enclosing lambda function, keeps its exprId. Otherwise `filter(ys, y -> y > x1)` and
+    // `filter(ys, y -> y > x2)` would be semantically equal whenever `x1` and `x2` have the same
+    // data type and nullability.
+    //
+    // Only variables not already renamed are numbered or renamed. A renamed `NamedLambdaVariable`
+    // carries `value = null` (see the rename below); any other one carries an `AtomicReference`.
+    // When this HOF is nested inside another, the enclosing HOF's `canonicalized` renames the
+    // variables bound in its whole subtree first, then canonicalizes the children - which re-enters
+    // this method on the nested HOF. Its variables are then already numbered uniquely across the
+    // nesting levels, and numbering them again here could make them collide with the variables of
+    // the enclosing lambda functions.
+    val boundExprIds = functions.flatMap(_.collect {
+      case f: LambdaFunction => f.arguments.collect {
+        case l: NamedLambdaVariable if l.value != null => l.exprId
+      }
+    }.flatten).toSet
     val argumentMap = functions.flatMap(_.collect {
-      case l: NamedLambdaVariable if l.value != null =>
+      case l: NamedLambdaVariable if l.value != null && boundExprIds.contains(l.exprId) =>
         currExprId += 1
         l.exprId -> currExprId
     }).toMap
 
     val cleaned = this.transformUp {
-      case l: NamedLambdaVariable if argumentMap.contains(l.exprId) =>
+      case l: NamedLambdaVariable if l.value != null && argumentMap.contains(l.exprId) =>
         val newExprId = argumentMap(l.exprId)
         NamedLambdaVariable("none", l.dataType, l.nullable, exprId = ExprId(newExprId), null)
+      // A free variable gets one shared value in place of its own. The optimizer works on a fresh
+      // copy of the plan, where every occurrence of a lambda variable has its own value, and the
+      // value takes part in the equality. The shared value is not null, so a free variable never
+      // equals a renamed bound variable.
+      case l: NamedLambdaVariable if l.value != null =>
+        l.copy(value = HigherOrderFunction.FreeVariableValue)
     }
     val canonicalizedChildren = cleaned.children.map(_.canonicalized)
     withNewChildren(canonicalizedChildren)
@@ -293,7 +309,7 @@ trait HigherOrderFunction extends Expression with ExpectsInputTypes {
       elementVar: NamedLambdaVariable,
       index: String): String = {
     val elementType = elementVar.dataType
-    val elementAtomic = ctx.addReferenceObj(elementVar.name, elementVar.value)
+    val elementAtomic = ctx.addReferenceObj("lambdaElement", elementVar.value)
     val extractElement = CodeGenerator.getValue(arrayName, elementType, index)
     val atomicAssign = assignAtomic(elementAtomic, elementCode.value,
       elementCode.isNull, elementVar.nullable)
@@ -317,12 +333,17 @@ trait HigherOrderFunction extends Expression with ExpectsInputTypes {
       indexCode: ExprCode,
       indexVar: NamedLambdaVariable,
       index: String): String = {
-    val indexAtomic = ctx.addReferenceObj(indexVar.name, indexVar.value)
+    val indexAtomic = ctx.addReferenceObj("lambdaIndex", indexVar.value)
     s"""
       ${indexCode.value} = $index;
       ${assignAtomic(indexAtomic, indexCode.value)}
     """
   }
+}
+
+object HigherOrderFunction {
+  // The value of every free lambda variable in a canonicalized higher-order function.
+  private val FreeVariableValue = new AtomicReference[Any]()
 }
 
 /**
@@ -710,7 +731,7 @@ object ArraySort {
 case class MapFilter(
     argument: Expression,
     function: Expression)
-  extends MapBasedSimpleHigherOrderFunction with CodegenFallback with ResultTypeFromArgument {
+  extends MapBasedSimpleHigherOrderFunction with ResultTypeFromArgument {
 
   @transient lazy val (keyVar, valueVar) = {
     val args = function.asInstanceOf[LambdaFunction].arguments
@@ -738,6 +759,76 @@ case class MapFilter(
       }
     })
     ArrayBasedMapData(retKeys.toArray, retValues.toArray)
+  }
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    ctx.withLambdaVars(Seq(keyVar, valueVar), { case Seq(keyCode, valueCode) =>
+      nullSafeCodeGen(ctx, ev, arg => {
+        val keyArray = ctx.freshName("keyArray")
+        val valueArray = ctx.freshName("valueArray")
+        val numElements = ctx.freshName("numElements")
+        val count = ctx.freshName("count")
+        val entryTracker = ctx.freshName("entryTracker")
+        val resultKeys = ctx.freshName("resultKeys")
+        val resultValues = ctx.freshName("resultValues")
+        val keep = ctx.freshName("keep")
+        val i = ctx.freshName("i")
+        val j = ctx.freshName("j")
+
+        val trackerInit = CodeGenerator.createArrayData(
+          entryTracker, BooleanType, numElements, s" $prettyName failed.")
+        val keysInit = CodeGenerator.createArrayData(
+          resultKeys, keyType, count, s" $prettyName failed.")
+        val valuesInit = CodeGenerator.createArrayData(
+          resultValues, valueType, count, s" $prettyName failed.")
+
+        val functionCode = functionForEval.genCode(ctx)
+
+        val keyAssignment = assignArrayElement(ctx, keyArray, keyCode, keyVar, i)
+        val valueAssignment = assignArrayElement(ctx, valueArray, valueCode, valueVar, i)
+        val trackerAssignment =
+          CodeGenerator.setArrayElement(entryTracker, BooleanType, i, keep, isNull = None)
+
+        val getTrackerValue = CodeGenerator.getValue(entryTracker, BooleanType, i)
+        val copyKey = CodeGenerator.createArrayAssignment(
+          resultKeys, keyType, keyArray, j, i, needNullCheck = false)
+        val copyValue = CodeGenerator.createArrayAssignment(
+          resultValues, valueType, valueArray, j, i, needNullCheck = valueContainsNull)
+        val mapClass = classOf[ArrayBasedMapData].getName
+
+        // Two passes so the predicate is evaluated once per entry: the first records each
+        // entry's result in `entryTracker` and counts the kept entries; the second copies the
+        // kept keys and values into result arrays of that size.
+        s"""
+            |final ArrayData $keyArray = $arg.keyArray();
+            |final ArrayData $valueArray = $arg.valueArray();
+            |final int $numElements = $arg.numElements();
+            |$trackerInit
+            |int $count = 0;
+            |for (int $i = 0; $i < $numElements; $i++) {
+            |  $keyAssignment
+            |  $valueAssignment
+            |  ${functionCode.code}
+            |  boolean $keep = !${functionCode.isNull} && ${functionCode.value};
+            |  $trackerAssignment
+            |  if ($keep) {
+            |    $count++;
+            |  }
+            |}
+            |$keysInit
+            |$valuesInit
+            |int $j = 0;
+            |for (int $i = 0; $i < $numElements; $i++) {
+            |  if ($getTrackerValue) {
+            |    $copyKey
+            |    $copyValue
+            |    $j++;
+            |  }
+            |}
+            |${ev.value} = new $mapClass($resultKeys, $resultValues);
+          """.stripMargin
+      })
+    })
   }
 
   override def functionType: AbstractDataType = BooleanType
@@ -1322,10 +1413,8 @@ case class ArrayAggregate(
         val finishCode = finishForCodegen.genCode(ctx)
 
         val elementAssignment = assignArrayElement(ctx, arg, elementCode, elementVar, i)
-        val mergeAtomic = ctx.addReferenceObj(accForMergeVar.name,
-          accForMergeVar.value)
-        val finishAtomic = ctx.addReferenceObj(accForFinishVar.name,
-          accForFinishVar.value)
+        val mergeAtomic = ctx.addReferenceObj("lambdaAccForMerge", accForMergeVar.value)
+        val finishAtomic = ctx.addReferenceObj("lambdaAccForFinish", accForFinishVar.value)
 
         val mergeJavaType = CodeGenerator.javaType(accForMergeVar.dataType)
         val finishJavaType = CodeGenerator.javaType(accForFinishVar.dataType)

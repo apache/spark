@@ -103,36 +103,40 @@ case class PivotFirst(
     case _ => value
   }
 
-  private val (pivotIndex, slotOfValue, slotValues) = {
+  // The slot of a null pivot value, or -1 when no pivot value is null, is kept apart from
+  // pivotIndex: when pivotIndex is a TreeMap, its comparison-based insertion and lookup throw NPE
+  // on a null key.
+  private val (pivotIndex, nullSlot, slotOfValue, slotValues) = {
     val slots = new Array[Int](pivotColumnValues.length)
     val values = mutable.ArrayBuffer.empty[Any]
     var index: Map[Any, Int] = if (usesTreeMap) {
-      val ordering = TypeUtils.getInterpretedOrdering(pivotColumn.dataType)
-      val nullSafeOrdering: Ordering[Any] = (x: Any, y: Any) =>
-        if (x == null) {
-          if (y == null) 0 else -1
-        } else if (y == null) {
-          1
-        } else {
-          ordering.compare(x, y)
-        }
-      TreeMap.empty[Any, Int](nullSafeOrdering)
+      TreeMap.empty[Any, Int](TypeUtils.getInterpretedOrdering(pivotColumn.dataType))
     } else {
       HashMap.empty[Any, Int]
     }
+    var nullSlot = -1
     pivotColumnValues.zipWithIndex.foreach { case (value, i) =>
       val key = indexKey(value)
-      index.get(key) match {
-        case Some(existingSlot) =>
-          slots(i) = existingSlot
+      val existingSlot = if (value == null) Some(nullSlot).filter(_ >= 0) else index.get(key)
+      existingSlot match {
+        case Some(slot) =>
+          slots(i) = slot
         case None =>
           slots(i) = values.length
-          index = index.updated(key, values.length)
+          if (value == null) {
+            nullSlot = values.length
+          } else {
+            index = index.updated(key, values.length)
+          }
           values += value
       }
     }
-    (index, slots, values.toSeq)
+    (index, nullSlot, slots, values.toSeq)
   }
+
+  // A null pivot column value goes to the slot of the null pivot value, if there is one.
+  private def findPivotIndex(key: Any): Int =
+    if (key == null) nullSlot else pivotIndex.getOrElse(indexKey(key), -1)
 
   // Values that compare as equal share a slot, so this counts distinct slots; the output has one
   // element per entry in slotOfValue.
@@ -143,7 +147,7 @@ case class PivotFirst(
   override def update(mutableAggBuffer: InternalRow, inputRow: InternalRow): Unit = {
     val pivotColValue = pivotColumn.eval(inputRow)
     // We ignore rows whose pivot column value is not in the list of pivot column values.
-    val index = pivotIndex.getOrElse(indexKey(pivotColValue), -1)
+    val index = findPivotIndex(pivotColValue)
     if (index >= 0) {
       val value = valueColumn.eval(inputRow)
       if (value != null) {

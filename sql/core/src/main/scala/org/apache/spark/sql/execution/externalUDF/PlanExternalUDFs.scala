@@ -55,8 +55,16 @@ private[sql] object PlanExternalUDFs
       preparedPlan = extractExternalUDFFromAggregate(preparedPlan)
       preparedPlan = extractGroupingExternalUDFFromAggregate(preparedPlan)
       preparedPlan.transformUpWithPruning(_.containsPattern(EXTERNAL_UDF)) {
+        // An UPDATE or a MERGE that is not rewritten as a row-level operation does not run. The
+        // planner rejects it, and it names the table only when the table is the command's child.
+        case u: UpdateTable => u
+        case m: MergeIntoTable => m
         // These nodes already own their external UDF expressions.
         case udfPlan: ExternalUDF => udfPlan
+        case d: DeleteFromTable => d
+        // A row-level write never evaluates its condition. The planner plans only its query, which
+        // evaluates the condition itself.
+        case w: RowLevelWrite => w
         case other => extract(other)
       }
   }
@@ -235,6 +243,11 @@ private[sql] object PlanExternalUDFs
     collectEvaluableUDF(plan) match {
       case None => plan
       case Some(udf) =>
+        // TODO(SPARK-59745): Preserve named argument metadata in unified Python UDF execution.
+        if (udf.children.exists(_.isInstanceOf[NamedArgumentExpression])) {
+          throw QueryCompilationErrors.namedArgumentsNotSupported(
+            udf.name.getOrElse(udf.prettyName))
+        }
         val childIndex = plan.children.indexWhere { child =>
           udf.references.subsetOf(child.outputSet)
         }
@@ -242,10 +255,17 @@ private[sql] object PlanExternalUDFs
           throw QueryCompilationErrors.externalUDFWithMultipleChildrenUnsupportedError(udf)
         }
 
-        val resultAttr = AttributeReference("externalUDF", udf.dataType, udf.nullable)()
+        val resultAttr = AttributeReference("externalUDF", udf.dataType)()
+        // Evaluate the UDF only for the rows that need it (see `EvalOnlyWhen`).
+        val evalCondition = EvalOnlyWhen.udfConditions(
+          plan.expressions,
+          _.isInstanceOf[ExternalUserDefinedFunction],
+          _.asInstanceOf[ExternalUserDefinedFunction].resultId)
+          .getOrElse(udf.resultId, None)
+          .filter(_.references.subsetOf(plan.children(childIndex).outputSet))
         val newChildren = plan.children.zipWithIndex.map { case (child, index) =>
           if (index == childIndex) {
-            ExecuteExternalUDF(udf, resultAttr, child)
+            ExecuteExternalUDF(udf, resultAttr, child, evalCondition)
           } else {
             child
           }

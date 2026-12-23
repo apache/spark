@@ -647,7 +647,8 @@ object ContainsExpressionBuilder extends StringBinaryPredicateExpressionBuilderB
   }
 }
 
-case class Contains(left: Expression, right: Expression) extends StringPredicate {
+case class Contains(left: Expression, right: Expression)
+  extends StringPredicate with NoThrow {
   override def compare(l: UTF8String, r: UTF8String): Boolean = {
     CollationSupport.Contains.exec(l, r, collationId)
   }
@@ -698,7 +699,8 @@ object StartsWithExpressionBuilder extends StringBinaryPredicateExpressionBuilde
   }
 }
 
-case class StartsWith(left: Expression, right: Expression) extends StringPredicate {
+case class StartsWith(left: Expression, right: Expression)
+  extends StringPredicate with NoThrow {
   override def compare(l: UTF8String, r: UTF8String): Boolean = {
     CollationSupport.StartsWith.exec(l, r, collationId)
   }
@@ -754,7 +756,8 @@ object EndsWithExpressionBuilder extends StringBinaryPredicateExpressionBuilderB
   }
 }
 
-case class EndsWith(left: Expression, right: Expression) extends StringPredicate {
+case class EndsWith(left: Expression, right: Expression)
+  extends StringPredicate with NoThrow {
   override def compare(l: UTF8String, r: UTF8String): Boolean = {
     CollationSupport.EndsWith.exec(l, r, collationId)
   }
@@ -1103,14 +1106,6 @@ object Overlay {
   private def clamp(value: Long): Int =
     math.max(Int.MinValue.toLong, math.min(Int.MaxValue.toLong, value)).toInt
 
-  // The tail of the result starts at `pos + length`. `substringSQL` derives its end offset from
-  // `start + Int.MaxValue`, which still reaches the end of the input for every position down to
-  // `Int.MinValue + 1` but falls one character short at `Int.MinValue` itself. Both denote the
-  // same tail, the whole input, so raise the floor by one rather than reading the input length,
-  // which would cost an O(n) scan on every call to spare the one extreme position.
-  private def clampTail(value: Long): Int =
-    math.max(Int.MinValue.toLong + 1, math.min(Int.MaxValue.toLong, value)).toInt
-
   def calculate(input: UTF8String, replace: UTF8String, pos: Int, len: Int): UTF8String = {
     val builder = new UTF8StringBuilder
     builder.append(input.substringSQL(1, clamp(pos.toLong - 1)))
@@ -1123,7 +1118,7 @@ object Overlay {
     } else {
       replace.numChars
     }
-    val tail = clampTail(pos.toLong + length)
+    val tail = clamp(pos.toLong + length)
     builder.append(input.substringSQL(tail, Int.MaxValue))
     builder.build()
   }
@@ -1137,7 +1132,7 @@ object Overlay {
     } else {
       replace.length
     }
-    val tail = clampTail(pos.toLong + length)
+    val tail = clamp(pos.toLong + length)
     ByteArray.concat(ByteArray.subStringSQL(input, 1, clamp(pos.toLong - 1)),
       replace, ByteArray.subStringSQL(input, tail, Int.MaxValue))
   }
@@ -1490,11 +1485,11 @@ trait String2TrimExpression extends Expression with ImplicitCastInputTypes {
     if (evals.length == 1) {
       val stringTrimCode: String = this match {
         case _: StringTrim =>
-          CollationSupport.StringTrim.genCode(srcString.value)
+          CollationSupport.StringTrim.genCode(srcString.value, collationId)
         case _: StringTrimLeft =>
-          CollationSupport.StringTrimLeft.genCode(srcString.value)
+          CollationSupport.StringTrimLeft.genCode(srcString.value, collationId)
         case _: StringTrimRight =>
-          CollationSupport.StringTrimRight.genCode(srcString.value)
+          CollationSupport.StringTrimRight.genCode(srcString.value, collationId)
       }
       ev.copy(code = code"""
          |${srcString.code}
@@ -1622,7 +1617,7 @@ case class StringTrim(srcStr: Expression, trimStr: Option[Expression] = None)
   override protected def direction: String = "BOTH"
 
   override def doEval(srcString: UTF8String): UTF8String =
-    CollationSupport.StringTrim.exec(srcString)
+    CollationSupport.StringTrim.exec(srcString, collationId)
 
   override def doEval(srcString: UTF8String, trimString: UTF8String): UTF8String =
     CollationSupport.StringTrim.exec(srcString, trimString, collationId)
@@ -1739,7 +1734,7 @@ case class StringTrimLeft(srcStr: Expression, trimStr: Option[Expression] = None
   override protected def direction: String = "LEADING"
 
   override def doEval(srcString: UTF8String): UTF8String =
-    CollationSupport.StringTrimLeft.exec(srcString)
+    CollationSupport.StringTrimLeft.exec(srcString, collationId)
 
   override def doEval(srcString: UTF8String, trimString: UTF8String): UTF8String =
     CollationSupport.StringTrimLeft.exec(srcString, trimString, collationId)
@@ -1807,7 +1802,7 @@ case class StringTrimRight(srcStr: Expression, trimStr: Option[Expression] = Non
   override protected def direction: String = "TRAILING"
 
   override def doEval(srcString: UTF8String): UTF8String =
-    CollationSupport.StringTrimRight.exec(srcString)
+    CollationSupport.StringTrimRight.exec(srcString, collationId)
 
   override def doEval(srcString: UTF8String, trimString: UTF8String): UTF8String =
     CollationSupport.StringTrimRight.exec(srcString, trimString, collationId)
@@ -2397,7 +2392,16 @@ case class FormatString(children: Expression*) extends Expression with ImplicitC
           toSQLId(prettyName), Seq("> 0"), children.length
       )
     } else {
-      super.checkInputDataTypes()
+      // java.util.Formatter would render a UUID's 16-byte array as the array's JVM identity, so
+      // reject UUID in any argument until format_string can render it as text.
+      children.tail.map(_.dataType).find(_.existsRecursively(_.isInstanceOf[UuidType])) match {
+        case Some(dt) => DataTypeMismatch(
+          errorSubClass = "UNSUPPORTED_INPUT_TYPE",
+          messageParameters = Map(
+            "functionName" -> toSQLId(prettyName),
+            "dataType" -> toSQLType(dt)))
+        case None => super.checkInputDataTypes()
+      }
     }
   }
 
@@ -2668,7 +2672,7 @@ case class StringSpace(child: Expression)
   group = "string_funcs")
 // scalastyle:on line.size.limit
 case class Substring(str: Expression, pos: Expression, len: Expression)
-  extends TernaryExpression with ImplicitCastInputTypes {
+  extends TernaryExpression with ImplicitCastInputTypes with NoThrow {
   override def nullIntolerant: Boolean = true
 
   def this(str: Expression, pos: Expression) = {
@@ -2744,15 +2748,23 @@ case class Right(str: Expression, len: Expression) extends RuntimeReplaceable
   // Substring then returns STRING, so the If branches match.
   private lazy val resultType: DataType = str.dataType
 
-  override lazy val replacement: Expression = If(
-    IsNull(str),
-    Literal(null, resultType),
+  override lazy val replacement: Expression = if (str.deterministic && len.deterministic) {
     If(
-      LessThanOrEqual(len, Literal(0)),
-      Literal(UTF8String.EMPTY_UTF8, resultType),
-      new Substring(str, UnaryMinus(len, failOnError = false))
+      IsNull(str),
+      Literal(null, resultType),
+      If(
+        LessThanOrEqual(len, Literal(0)),
+        Literal(UTF8String.EMPTY_UTF8, resultType),
+        new Substring(str, UnaryMinus(len, failOnError = false))
+      )
     )
-  )
+  } else {
+    // The `If` above reads each argument twice, and two reads of a nondeterministic argument can
+    // disagree. A `With` would read it once, but `RewriteWithExpression` computes it in a project
+    // below the operator: out of any lambda or short-circuiting parent, and with the other
+    // conjuncts of a filter no longer pushed below it.
+    RightOnce(str, len)
+  }
 
   override def inputTypes: Seq[AbstractDataType] =
     Seq(
@@ -2765,6 +2777,39 @@ case class Right(str: Expression, len: Expression) extends RuntimeReplaceable
       newLeft: Expression, newRight: Expression): Expression = {
     copy(str = newLeft, len = newRight)
   }
+}
+
+/**
+ * [[Right]] computed from one read of each argument. [[Right]] uses it for nondeterministic
+ * arguments, which its `If` form would read twice. As in that form, `len` is not read when `str`
+ * is null.
+ */
+private case class RightOnce(str: Expression, len: Expression)
+  extends BinaryExpression {
+  override def nullIntolerant: Boolean = true
+  override def left: Expression = str
+  override def right: Expression = len
+  override def dataType: DataType = str.dataType
+  // The `If` form is nullable for any arguments, through its null branch.
+  override def nullable: Boolean = true
+  override def prettyName: String = "right"
+
+  override protected def nullSafeEval(s: Any, l: Any): Any = {
+    val n = l.asInstanceOf[Int]
+    if (n <= 0) {
+      UTF8String.EMPTY_UTF8
+    } else {
+      s.asInstanceOf[UTF8String].substringSQL(-n, Int.MaxValue)
+    }
+  }
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
+    defineCodeGen(ctx, ev, (s, l) =>
+      s"$l <= 0 ? UTF8String.EMPTY_UTF8 : $s.substringSQL(-($l), Integer.MAX_VALUE)")
+
+  override protected def withNewChildrenInternal(
+      newLeft: Expression, newRight: Expression): RightOnce =
+    copy(str = newLeft, len = newRight)
 }
 
 /**
@@ -2839,7 +2884,7 @@ case class Left(str: Expression, len: Expression) extends RuntimeReplaceable
   group = "string_funcs")
 // scalastyle:on line.size.limit
 case class Length(child: Expression)
-  extends UnaryExpression with ImplicitCastInputTypes {
+  extends UnaryExpression with ImplicitCastInputTypes with NoThrow {
   override def nullIntolerant: Boolean = true
   override def dataType: DataType = IntegerType
   override def inputTypes: Seq[AbstractDataType] =
@@ -2936,7 +2981,7 @@ case class BitLength(child: Expression)
   since = "2.3.0",
   group = "string_funcs")
 case class OctetLength(child: Expression)
-  extends UnaryExpression with ImplicitCastInputTypes {
+  extends UnaryExpression with ImplicitCastInputTypes with NoThrow {
   override def nullIntolerant: Boolean = true
   override def dataType: DataType = IntegerType
   override def inputTypes: Seq[AbstractDataType] =
@@ -3366,9 +3411,16 @@ object Base64 {
   """,
   since = "1.5.0",
   group = "string_funcs")
-case class UnBase64(child: Expression, failOnError: Boolean = false)
+case class UnBase64(
+    child: Expression,
+    failOnError: Boolean = false,
+    nullOnInvalidInput: Boolean = false)
   extends UnaryExpression with ImplicitCastInputTypes {
   override def nullIntolerant: Boolean = true
+
+  // `nullOnInvalidInput`, for `try_to_binary`, gives NULL for a string that is not valid base 64,
+  // where `failOnError` raises an error.
+  override def nullable: Boolean = nullOnInvalidInput || child.nullable
 
   override def dataType: DataType = BinaryType
   override def inputTypes: Seq[AbstractDataType] =
@@ -3378,43 +3430,59 @@ case class UnBase64(child: Expression, failOnError: Boolean = false)
   def this(expr: Expression) = this(expr, false)
 
   protected override def nullSafeEval(string: Any): Any = {
-    if (failOnError && !UnBase64.isValidBase64(string.asInstanceOf[UTF8String])) {
-      // The failOnError is set only from `ToBinary` function - hence we might safely set `hint`
-      // parameter to `try_to_binary`.
-      throw QueryExecutionErrors.invalidInputInConversionError(
-        BinaryType,
-        string.asInstanceOf[UTF8String],
-        UTF8String.fromString("BASE64"),
-        "try_to_binary")
+    val str = string.asInstanceOf[UTF8String]
+    if ((failOnError || nullOnInvalidInput) && !UnBase64.isValidBase64(str)) {
+      if (nullOnInvalidInput) {
+        null
+      } else {
+        // The failOnError is set only from `ToBinary` function - hence we might safely set `hint`
+        // parameter to `try_to_binary`.
+        throw QueryExecutionErrors.invalidInputInConversionError(
+          BinaryType,
+          str,
+          UTF8String.fromString("BASE64"),
+          "try_to_binary")
+      }
+    } else {
+      JBase64.getMimeDecoder.decode(str.toString)
     }
-    JBase64.getMimeDecoder.decode(string.asInstanceOf[UTF8String].toString)
   }
 
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     nullSafeCodeGen(ctx, ev, child => {
-      val maybeValidateInputCode = if (failOnError) {
+      val decode =
+        s"${ev.value} = ${classOf[JBase64].getName}.getMimeDecoder().decode($child.toString());"
+      if (failOnError || nullOnInvalidInput) {
         val unbase64 = UnBase64.getClass.getName.stripSuffix("$")
-        val binaryType = ctx.addReferenceObj("to", BinaryType, BinaryType.getClass.getName)
+        val onInvalidInput = if (nullOnInvalidInput) {
+          s"${ev.isNull} = true;"
+        } else {
+          val binaryType = ctx.addReferenceObj("to", BinaryType, BinaryType.getClass.getName)
+          s"""
+             |throw QueryExecutionErrors.invalidInputInConversionError(
+             |  $binaryType,
+             |  $child,
+             |  UTF8String.fromString("BASE64"),
+             |  "try_to_binary");
+             |""".stripMargin
+        }
         s"""
-           |if (!$unbase64.isValidBase64($child)) {
-           |  throw QueryExecutionErrors.invalidInputInConversionError(
-           |    $binaryType,
-           |    $child,
-           |    UTF8String.fromString("BASE64"),
-           |    "try_to_binary");
+           |if ($unbase64.isValidBase64($child)) {
+           |  $decode
+           |} else {
+           |  $onInvalidInput
            |}
-       """.stripMargin
+           |""".stripMargin
       } else {
-        ""
+        decode
       }
-      s"""
-         $maybeValidateInputCode
-         ${ev.value} = ${classOf[JBase64].getName}.getMimeDecoder().decode($child.toString());
-       """})
+    })
   }
 
+  override protected def stringArgs: Iterator[Any] = Iterator(child, failOnError)
+
   override protected def withNewChildInternal(newChild: Expression): UnBase64 =
-    copy(child = newChild, failOnError)
+    copy(child = newChild)
 }
 
 object UnBase64 {
@@ -3809,7 +3877,8 @@ object Encode {
 case class ToBinary(
     expr: Expression,
     format: Option[Expression],
-    nullOnInvalidFormat: Boolean = false) extends RuntimeReplaceable
+    nullOnInvalidFormat: Boolean = false,
+    nullOnInvalidInput: Boolean = false) extends RuntimeReplaceable
     with ImplicitCastInputTypes {
 
   @transient lazy val fmt: String = format.map { f =>
@@ -3824,10 +3893,13 @@ case class ToBinary(
   override lazy val replacement: Expression = if (fmt == null) {
     Literal(null, BinaryType)
   } else {
+    // With `nullOnInvalidInput`, for `try_to_binary`, a string that is not valid in the format
+    // gives NULL.
     fmt match {
-      case "hex" => Unhex(expr, failOnError = true)
+      case "hex" => Unhex(expr, failOnError = !nullOnInvalidInput)
       case "utf-8" | "utf8" => Encode(expr, Literal("UTF-8"))
-      case "base64" => UnBase64(expr, failOnError = true)
+      case "base64" =>
+        UnBase64(expr, failOnError = !nullOnInvalidInput, nullOnInvalidInput = nullOnInvalidInput)
       case _ => Literal(null, BinaryType)
     }
   }
@@ -3838,6 +3910,8 @@ case class ToBinary(
     this(expr, Some(format), false)
 
   override def prettyName: String = "to_binary"
+
+  override protected def stringArgs: Iterator[Any] = Iterator(expr, format, nullOnInvalidFormat)
 
   override def children: Seq[Expression] = expr +: format.toSeq
 

@@ -26,9 +26,12 @@ import org.apache.hadoop.io.{LongWritable, Text}
 import org.apache.hadoop.mapreduce.lib.input.{TextInputFormat => NewTextInputFormat}
 import org.scalatest.matchers.should.Matchers._
 
-import org.apache.spark.{SparkException, SparkRuntimeException}
+import org.apache.spark.{SparkArithmeticException, SparkException, SparkRuntimeException}
+import org.apache.spark.sql.IntegratedUDFTestUtils.{registerTestUDF, shouldTestPythonUDFs, TestPythonUDF}
 import org.apache.spark.sql.UpdateFieldsBenchmark._
-import org.apache.spark.sql.catalyst.expressions.{InSet, Literal, NamedExpression, With}
+import org.apache.spark.sql.catalyst.expressions.{CaseWhen, GetStructField, InSet, Literal, NamedExpression,
+  UpdateFields, With, WithField}
+import org.apache.spark.sql.catalyst.trees.TreePattern.WITH_EXPRESSION
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{outstandingTimezonesIds, outstandingZoneIds}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
@@ -445,6 +448,493 @@ class ColumnExpressionSuite extends SharedSparkSession {
       SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY")(f)
   }
 
+  test("withField should evaluate a nondeterministic struct expression once") {
+    onEachEvalPath {
+      val counter = new java.util.concurrent.atomic.AtomicLong()
+      val nextStruct = udf(() => {
+        val value = counter.getAndIncrement()
+        (value, value)
+      }).asNondeterministic()
+      val structExpr = nextStruct()
+      val df = spark.range(0, 10, 1, 1)
+      df.select(structExpr.withField("copy", structExpr)).collect().foreach { row =>
+        val result = row.getStruct(0)
+        val copy = result.getStruct(2)
+        assert(result.getLong(0) == result.getLong(1))
+        assert(copy.getLong(0) == copy.getLong(1))
+        assert(result.getLong(0) != copy.getLong(0))
+      }
+    }
+  }
+
+  test("withField should evaluate a reused nondeterministic value separately") {
+    onEachEvalPath {
+      val counter = new java.util.concurrent.atomic.AtomicLong()
+      val nextStruct = udf(() => {
+        val value = counter.getAndIncrement()
+        (value, value)
+      }).asNondeterministic()
+      val structExpr = nextStruct().expr
+      val updated = Column(UpdateFields(structExpr,
+        Seq(WithField("copy", GetStructField(structExpr, 0)))))
+      val df = spark.range(0, 10, 1, 1)
+      df.select(updated).collect().foreach { row =>
+        val result = row.getStruct(0)
+        assert(result.getLong(0) == result.getLong(1))
+        assert(result.getLong(0) != result.getLong(2))
+      }
+    }
+  }
+
+  test("withField should evaluate a reused nested update separately") {
+    onEachEvalPath {
+      val counter = new java.util.concurrent.atomic.AtomicLong()
+      val nextStruct = udf(() => {
+        val value = counter.getAndIncrement()
+        (value, value)
+      }).asNondeterministic()
+      val structExpr = nextStruct().expr
+      val nestedUpdate = UpdateFields(structExpr, Seq(WithField("extra", Literal(1))))
+      val updated = Column(UpdateFields(structExpr,
+        Seq(WithField("copy", GetStructField(nestedUpdate, 0)))))
+      val df = spark.range(0, 10, 1, 1)
+      df.select(updated).collect().foreach { row =>
+        val result = row.getStruct(0)
+        assert(result.getLong(0) == result.getLong(1))
+        assert(result.getLong(0) != result.getLong(2))
+      }
+    }
+  }
+
+  test("nested field updates should share their struct input with other columns") {
+    onEachEvalPath {
+      withSQLConf(SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true") {
+        Seq(false, true).foreach { drop =>
+          val calls = spark.sparkContext.longAccumulator
+          val source = udf((id: Long) => {
+            calls.add(1)
+            ((id, id), id)
+          }).asNonNullable()($"id")
+          val updated = if (drop) source.dropFields("_1._2")
+            else source.withField("_1.extra", lit(9L))
+          val rows = spark.range(0, 10, 1, 1)
+            .select(updated, source.getField("_2")).collect()
+          rows.zipWithIndex.foreach { case (row, index) =>
+            val value = index.toLong
+            val nested = if (drop) Row(value) else Row(value, value, 9L)
+            assert(row == Row(Row(nested, value), value))
+          }
+          assert(calls.value == 10, s"drop=$drop calls=${calls.value}")
+        }
+      }
+    }
+  }
+
+  test("nested field updates should share always-evaluated values from a With body") {
+    onEachEvalPath {
+      withSQLConf(SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true") {
+        val innerType = StructType(Seq(StructField("x", LongType, nullable = false)))
+        val structType = StructType(Seq(
+          StructField("a", innerType, nullable = false),
+          StructField("b", LongType, nullable = false)))
+        val schema = StructType(Seq(
+          StructField("s", structType, nullable = false),
+          StructField("id", LongType, nullable = false)))
+        val input = (0L until 10L).map(value => Row(Row(Row(value), value), value))
+        val df = spark.createDataFrame(sparkContext.parallelize(input, 1), schema)
+        val calls = spark.sparkContext.longAccumulator
+        val value = udf((id: Long) => {
+          calls.add(1)
+          id + 1
+        }).apply($"id")
+        val updated = col("s").withField("a.first", value).withField("a.second", value)
+        val rows = df.select(updated, value).collect()
+        rows.zipWithIndex.foreach { case (row, index) =>
+          val original = index.toLong
+          assert(row == Row(Row(Row(original, original + 1, original + 1), original),
+            original + 1))
+        }
+        assert(calls.value == 10)
+      }
+    }
+  }
+
+  test("field updates should preserve shared value subexpression elimination") {
+    withSQLConf(SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true",
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
+      for {
+        nested <- Seq(false, true)
+        external <- Seq(false, true)
+        opaque <- Seq(false, true)
+      } {
+        val calls = spark.sparkContext.longAccumulator
+        val sourceCalls = spark.sparkContext.longAccumulator
+        val value = udf((id: Long) => {
+          calls.add(1)
+          id + 1
+        }).apply($"id")
+        val source = if (opaque) {
+          udf((id: Long) => {
+            sourceCalls.add(1)
+            ((id, id), id)
+          }).asNonNullable().asNondeterministic()($"id")
+        } else {
+          struct(struct($"id", $"id").as("_1"), $"id".as("_2"))
+        }
+        val prefix = if (nested) "_1." else ""
+        val updated = source.withField(s"${prefix}first", value)
+          .withField(s"${prefix}second", value)
+        val columns = if (external) Seq(updated, value) else Seq(updated)
+        val rows = spark.range(0, 10, 1, 1).select(columns: _*).collect()
+        rows.zipWithIndex.foreach { case (row, index) =>
+          val result = if (nested) row.getStruct(0).getStruct(0) else row.getStruct(0)
+          assert(result.getLong(2) == index + 1L)
+          assert(result.getLong(3) == index + 1L)
+          if (external) assert(row.getLong(1) == index + 1L)
+        }
+        val expectedCalls = if (nested && opaque) 10 * (if (external) 3 else 2) else 10
+        assert(calls.value == expectedCalls,
+          s"nested=$nested external=$external opaque=$opaque calls=${calls.value}")
+        if (opaque) assert(sourceCalls.value == 10)
+      }
+    }
+  }
+
+  test("field updates should not hoist guarded shared values") {
+    onEachEvalPath {
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true") {
+        val schema = StructType(Seq(StructField("a", IntegerType, nullable = false)))
+        val source = when($"id" === 0, lit(null).cast(schema))
+          .otherwise(struct(lit(1).as("a")))
+        val shared = lit(1L) / $"id"
+        checkAnswer(
+          spark.range(0, 2, 1, 1).select(
+            source.withField("b", shared).withField("c", shared)),
+          Seq(Row(null), Row(Row(1, 1.0, 1.0))))
+        val throwingSource = udf((id: Long) => {
+          if (id >= 0) throw new IllegalStateException(s"evaluated for $id") else (id, id)
+        }).asNonNullable()
+        checkAnswer(
+          spark.range(1).select(
+            throwingSource($"id").withField("_1", lit(1L)).withField("_2", lit(2L))),
+          Row(Row(1L, 2L)))
+      }
+    }
+  }
+
+  test("nested field updates on unresolved columns should remain linear") {
+    val df = Seq((((1, 2), 3), 0)).toDF("s", "z")
+    Seq(4, 8, 12).foreach { count =>
+      val updated = (0 until count).foldLeft(col("s")) { (column, index) =>
+        column.withField(s"_1.x$index", lit(index))
+      }
+      val query = df.select(updated).queryExecution
+      Seq(query.analyzed, query.optimizedPlan).foreach { plan =>
+        val nodes = plan.flatMap(_.expressions).map(_.collect { case _ => 1 }.size).sum
+        assert(nodes < 30 * count, s"$count updates produced $nodes expression nodes")
+      }
+      checkAnswer(df.select(updated.dropFields((0 until count).map(i => s"_1.x$i"): _*)),
+        Row(Row(Row(1, 2), 3)))
+    }
+  }
+
+  test("nested field updates should prune dropped and overwritten values") {
+    onEachEvalPath {
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        val df = Seq((((1, 2), 3), 0)).toDF("s", "z")
+        val updated = col("s").withField("_1.d", lit(1) / col("z"))
+        checkAnswer(df.select(updated.dropFields("_1")), Row(Row(3)))
+        checkAnswer(df.select(updated.withField("_1.d", lit(4))),
+          Row(Row(Row(1, 2, 4), 3)))
+        checkAnswer(df.select(updated.getField("_2")), Row(3))
+        val projected = df.select(
+          col("s").withField("x", lit(1) / col("z")).as("t"))
+        checkAnswer(projected.select(col("t").withField("y", lit(2)).getField("_2")), Row(3))
+      }
+    }
+  }
+
+  test("struct field updates should prune discarded aggregate expressions") {
+    onEachEvalPath {
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        val df = Seq((1L, 0L)).toDF("x", "z")
+        val source = struct(sum($"x").as("a"), sum($"x" / $"z").as("b"))
+        checkAnswer(df.agg(source.dropFields("b")), Row(Row(1L)))
+        checkAnswer(df.agg(source.withField("b", lit(2))), Row(Row(1L, 2)))
+        checkAnswer(df.agg(source.as("s")).select(col("s").dropFields("b")),
+          Row(Row(1L)))
+        val nested = struct(source.as("inner"), sum($"x").as("c"))
+        checkAnswer(df.agg(nested.withField("inner.d", lit(2)).dropFields("inner.b")),
+          Row(Row(Row(1L, 2), 1L)))
+      }
+    }
+  }
+
+  test("extracting a re-updated nested struct should prune unrelated updates") {
+    onEachEvalPath {
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        val nestedType = StructType(Seq(StructField("x", IntegerType)))
+        val structType = StructType(Seq(StructField("a", nestedType)))
+        Seq(false, true).foreach { nullable =>
+          val schema = StructType(Seq(
+            StructField("s", structType, nullable),
+            StructField("z", IntegerType, nullable = false)))
+          val rows = Seq(Row(Row(Row(1)), 0), Row(Row(null), 0)) ++
+            (if (nullable) Seq(Row(null, 0)) else Nil)
+          val df = spark.createDataFrame(sparkContext.parallelize(rows), schema)
+          val input = if (nullable) {
+            col("s").getField("a").withField("x", lit(1) / col("z"))
+          } else {
+            col("s").withField("a.x", lit(1) / col("z")).getField("a")
+          }
+          val updated = input.withField("y", lit(2)).getField("y")
+          checkAnswer(df.select(updated), Seq(Row(2), Row(null)) ++
+            (if (nullable) Seq(Row(null)) else Nil))
+          val projected = df.select(input.as("t"))
+          checkAnswer(projected.select(col("t").withField("y", lit(2)).getField("y")),
+            Seq(Row(2), Row(null)) ++ (if (nullable) Seq(Row(null)) else Nil))
+        }
+      }
+    }
+  }
+
+  test("nested field updates should retain resolved parents when case sensitivity changes") {
+    val childType = StructType(Seq(
+      StructField("x", IntegerType), StructField("y", IntegerType)))
+    Seq(false, true).foreach { caseSensitive =>
+      val parents = if (caseSensitive) Seq("a", "A") else Seq("a")
+      val schema = StructType(Seq(StructField("s",
+        StructType(parents.map(StructField(_, childType))))))
+      val row = Row(Row.fromSeq(parents.indices.map(index => Row(index + 1, index + 2))))
+      val source = spark.createDataFrame(sparkContext.parallelize(Seq(row)), schema)
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive.toString) {
+        Seq(false, true).foreach { drop =>
+          val column = if (drop) col("s").dropFields("A.x")
+            else col("s").withField("A.x", lit(9))
+          val updated = source.select(column.as("s"))
+          val analyzedSchema = updated.schema
+          val changedIndex = if (caseSensitive) 1 else 0
+          val expected = Row(Row.fromSeq(parents.indices.map { index =>
+            if (index != changedIndex) Row(index + 1, index + 2)
+            else if (drop) Row(index + 2) else Row(9, index + 2)
+          }))
+          withTempView("nested_update_resolution") {
+            updated.createOrReplaceTempView("nested_update_resolution")
+            withSQLConf(SQLConf.CASE_SENSITIVE.key -> (!caseSensitive).toString) {
+              checkAnswer(updated, expected)
+              assert(updated.queryExecution.optimizedPlan.schema == analyzedSchema)
+              val view = spark.table("nested_update_resolution")
+              checkAnswer(view, expected)
+              assert(view.schema == analyzedSchema)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("three-part nested updates should evaluate their input once on every evaluation path") {
+    onEachEvalPath {
+      withSQLConf(SQLConf.CODEGEN_METHOD_SPLIT_THRESHOLD.key -> "1") {
+        val counter = new java.util.concurrent.atomic.AtomicLong()
+        val nextStruct = udf((id: Long) => {
+          val value = counter.getAndIncrement()
+          if (id == 0) null else (((value, value), value), value)
+        }).asNondeterministic()
+        val updated = nextStruct($"id").withField("_1._1.extra", lit(9L))
+          .dropFields("_1._1._2")
+        checkAnswer(spark.range(0, 10, 1, 1).select(updated),
+          Row(null) +: (1L until 10L).map(value => Row(Row(Row(Row(value, 9L), value), value))))
+      }
+    }
+  }
+
+  test("chained nested field updates should use compact generated column names") {
+    val df = Seq((((1, 2, 3), (4, 5, 6)), 0)).toDF("s", "z")
+    val updated = df.select(
+      col("s").withField("_1.x", lit(1)).withField("_1.y", lit(2)),
+      col("s").withField("_1.x", lit(1)).withField("_2.y", lit(2)),
+      col("s").withField("extra", lit(1)).withField("_1.x", lit(2)),
+      col("s").withField("_1.x", lit(1)).withField("_1.x", lit(2)),
+      col("s").dropFields("_1._1", "_1._2"))
+    assert(updated.columns.toSeq == Seq(
+      "update_fields(s, WithField(update_fields(s._1, WithField(1), WithField(2))))",
+      "update_fields(s, WithField(update_fields(s._1, WithField(1))), " +
+        "WithField(update_fields(s._2, WithField(2))))",
+      "update_fields(s, WithField(1), WithField(update_fields(s._1, WithField(2))))",
+      "update_fields(s, WithField(update_fields(s._1, WithField(2))))",
+      "update_fields(s, WithField(update_fields(s._1, dropfield(), dropfield())))"))
+  }
+
+  test("nested field updates should preserve generated column names") {
+    val df = Seq((((1, 2), (3, 4)), 0)).toDF("s", "z")
+    val added = df.select(
+      col("s").withField("_1.x", lit(1)),
+      col("s").withField("_2.x", lit(1)))
+    assert(added.columns.toSeq == Seq(
+      "update_fields(s, WithField(update_fields(s._1, WithField(1))))",
+      "update_fields(s, WithField(update_fields(s._2, WithField(1))))"))
+    val dropped = df.select(col("s").dropFields("_1._2"), col("s").dropFields("_2._2"))
+    assert(dropped.columns.toSeq == Seq(
+      "update_fields(s, WithField(update_fields(s._1, dropfield())))",
+      "update_fields(s, WithField(update_fields(s._2, dropfield())))"))
+  }
+
+  test("nested field updates should share an unresolved nondeterministic input") {
+    onEachEvalPath {
+      val counter = new java.util.concurrent.atomic.AtomicLong()
+      val nextStruct = udf((id: Long) => {
+        val value = counter.getAndIncrement() + id
+        ((value, value), value)
+      }).asNondeterministic()
+      val updated = nextStruct(col("id")).withField("_1.copy", lit(1))
+        .withField("_1.extra", lit(2)).withField("extra", lit(3))
+      spark.range(10).select(updated).collect().foreach { row =>
+        val result = row.getStruct(0)
+        val nested = result.getStruct(0)
+        assert(nested.getLong(0) == nested.getLong(1))
+        assert(nested.getLong(0) == result.getLong(1))
+      }
+    }
+  }
+
+  test("nested field updates should discard paths overwritten before resolution") {
+    val df = Seq((1, 2)).toDF("a", "b").select(struct(col("a"), col("b")).as("s"))
+    checkAnswer(df.select(col("s").withField("a.x", lit(3)).withField("a", lit(4))),
+      Row(Row(4, 2)))
+    checkAnswer(df.select(col("s").withField("missing.x", lit(3))
+      .withField("missing", lit(4))), Row(Row(1, 2, 4)))
+  }
+
+  test("withField should copy TIME fields from vectorized Parquet structs") {
+    withSQLConf(
+      SQLConf.TIME_TYPE_ENABLED.key -> "true",
+      SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
+      SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "true",
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
+      withTempPath { path =>
+        spark.sql("SELECT named_struct('t', TIME '12:34:56', 'a', 1) AS s")
+          .write.parquet(path.getCanonicalPath)
+        val df = spark.read.parquet(path.getCanonicalPath)
+        checkAnswer(df.select(col("s").withField("b", lit(2))),
+          spark.sql("SELECT named_struct('t', TIME '12:34:56', 'a', 1, 'b', 2)"))
+      }
+    }
+  }
+
+  test("withField should copy geospatial fields from vectorized Parquet structs") {
+    val point = "010100000000000000000031400000000000001C40"
+      .grouped(2).map(Integer.parseInt(_, 16).toByte).toArray
+    Seq(
+      GeometryType(4326) -> Geometry.fromWKB(point, 4326),
+      GeographyType(4326) -> Geography.fromWKB(point, 4326)).foreach { case (dataType, value) =>
+      withSQLConf(
+        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
+        SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "true",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
+        withTempPath { path =>
+          val schema = StructType(Seq(StructField("s", StructType(Seq(
+            StructField("g", dataType), StructField("a", IntegerType))))))
+          spark.createDataFrame(
+            sparkContext.parallelize(Seq(Row(Row(value, 1)))), schema)
+            .write.parquet(path.getCanonicalPath)
+          val df = spark.read.parquet(path.getCanonicalPath)
+          checkAnswer(df.select(col("s").withField("b", lit(2))), Row(Row(value, 1, 2)))
+        }
+      }
+    }
+  }
+
+  test("withField should reuse an updated struct for a nested path") {
+    onEachEvalPath {
+      val counter = new java.util.concurrent.atomic.AtomicLong()
+      val nextStruct = udf(() => {
+        val value = counter.getAndIncrement()
+        ((value, value), value)
+      }).asNondeterministic()
+      val structExpr = nextStruct().expr
+      val baseUpdate = UpdateFields(structExpr, Seq(WithField("extra", Literal(1))))
+      val updated = Column(UpdateFields(baseUpdate, "_1.copy", Literal(1)))
+      val df = spark.range(0, 10, 1, 1)
+      df.select(updated).collect().foreach { row =>
+        val result = row.getStruct(0)
+        val nested = result.getStruct(0)
+        assert(nested.getLong(0) == nested.getLong(1))
+        assert(nested.getLong(0) == result.getLong(1))
+      }
+    }
+  }
+
+  test("withField should preserve a nested path through a later update") {
+    onEachEvalPath {
+      val counter = new java.util.concurrent.atomic.AtomicLong()
+      val nextStruct = udf(() => {
+        val value = counter.getAndIncrement()
+        ((value, value), value)
+      }).asNondeterministic()
+      val structExpr = nextStruct().expr
+      val nestedUpdate = UpdateFields(structExpr, "_1.copy", Literal(1))
+      val updated = Column(UpdateFields(nestedUpdate, Seq(WithField("extra", Literal(1)))))
+      val df = spark.range(0, 10, 1, 1)
+      df.select(updated).collect().foreach { row =>
+        val result = row.getStruct(0)
+        val nested = result.getStruct(0)
+        assert(nested.getLong(0) == nested.getLong(1))
+        assert(nested.getLong(0) == result.getLong(1))
+      }
+    }
+  }
+
+  test("withField should not evaluate a value expression for null structs") {
+    onEachEvalPath {
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        val structType = StructType(Seq(StructField("a", IntegerType, nullable = false)))
+        val df = spark.range(0, 3, 1, 1).select(
+          $"id",
+          when($"id" < 2, lit(null).cast(structType))
+            .otherwise(struct(lit(1)).cast(structType)).as("s"))
+        checkAnswer(
+          df.select($"s".withField("b", lit(1.0) / ($"id" - 1))),
+          Seq(Row(null), Row(null), Row(Row(1, 1.0))))
+      }
+    }
+  }
+
+  test("withField should remain inside a short-circuited branch") {
+    onEachEvalPath {
+      val throwingStruct = udf((id: Long) => {
+        if (id >= 0) throw new IllegalStateException(s"evaluated for $id") else ((id, id), id)
+      })
+      val updated = throwingStruct($"id").withField("_1.extra", lit(1))
+      checkAnswer(
+        Seq((false, 0L), (false, 1L)).toDF("keep", "id")
+          .filter($"keep" && updated.isNotNull).select($"id"),
+        Seq.empty)
+    }
+  }
+
+  test("dropFields should not evaluate omitted CreateNamedStruct fields") {
+    onEachEvalPath {
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        val source = struct((lit(1) / $"id").as("dropped"), lit(1).as("kept"))
+        checkAnswer(spark.range(1).select(source.dropFields("dropped")), Row(Row(1)))
+      }
+    }
+  }
+
+  test("withField should discard unused aggregate inputs behind casts") {
+    onEachEvalPath {
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        val df = Seq((1, 0)).toDF("x", "z")
+        val source = struct(sum($"x" / $"z").as("a")).cast("struct<a:string>")
+        checkAnswer(df.agg(source.withField("a", lit(1))), Row(Row(1)))
+        val nested = struct(source.as("nested")).cast("struct<nested:struct<a:string>>")
+        checkAnswer(df.agg(nested.withField("nested.a", lit(1))), Row(Row(Row(1))))
+      }
+    }
+  }
+
   test("SPARK-58902: BETWEEN on a nondeterministic input inside a conditional branch") {
     onEachEvalPath {
       // `BETWEEN` reads its input twice. Inlining the common expression into a branch gave each
@@ -641,6 +1131,210 @@ class ColumnExpressionSuite extends SharedSparkSession {
         checkAnswer(
           spark.sql(query),
           Seq(Row(0L, 0L), Row(1L, 2L), Row(2L, 6L), Row(3L, 12L)))
+      }
+    }
+  }
+
+  test("SPARK-59954: a With in a DECLARE VARIABLE default is evaluated once") {
+    // `CreateVariableExec` evaluates the default on the driver, so the accumulator needs no job to
+    // read. `plus_one_counted` is deterministic but not cheap, so its definition is worth
+    // memoizing, and the NULLIF and BETWEEN defaults below each read it twice. The conf block pins
+    // the `With` form of `NullIf` and `Between`, so a suite-level override cannot switch this test
+    // to the inlined form.
+    val calls = sparkContext.longAccumulator("calls")
+    withUserDefinedFunction("plus_one_counted" -> true) {
+      spark.udf.register("plus_one_counted", (i: Int) => { calls.add(1); i + 1 })
+      withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+        withSessionVariable("v1", "v2", "v3") {
+          sql("DECLARE OR REPLACE VARIABLE v1 INT DEFAULT nullif(plus_one_counted(1), 3)")
+          assert(calls.value == 1, s"the NULLIF default called the UDF ${calls.value} times")
+          checkAnswer(sql("SELECT v1"), Row(2))
+
+          calls.reset()
+          sql("DECLARE OR REPLACE VARIABLE v2 BOOLEAN DEFAULT plus_one_counted(1) BETWEEN 1 AND 3")
+          assert(calls.value == 1, s"the BETWEEN default called the UDF ${calls.value} times")
+          checkAnswer(sql("SELECT v2"), Row(true))
+
+          // A seeded form of the SPARK-59954 repro. This checks that the command is planned and the
+          // `Rand` inside the definition is initialized, not the value: every copy of `rand(5)`
+          // would draw the same first number.
+          sql("DECLARE OR REPLACE VARIABLE v3 DOUBLE DEFAULT nullif(rand(5), 0.5)")
+          checkAnswer(sql("SELECT v3 IS NULL OR (v3 >= 0 AND v3 < 1)"), Row(true))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62715: simple CASE reads a nondeterministic operand once") {
+    // Pins the memoizing default against a suite-level override, and ANSI mode, so that reading the
+    // operand on the b = 0 row below would fail.
+    withSQLConf(
+        SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true") {
+      val caseOverRand =
+        "CASE CAST(rand(0) * 3 AS INT) WHEN 0 THEN 'a' WHEN 1 THEN 'b' WHEN 2 THEN 'c' END"
+      onEachEvalPath {
+        // The operand is always 0, 1 or 2, so read once it matches a WHEN on every row. Read again
+        // at each WHEN, it can miss all three and give NULL.
+        val df = spark.range(0, 1000, 1, 1).selectExpr(s"$caseOverRand AS v")
+        checkAnswer(df.where("v IS NULL"), Nil)
+
+        // The same for an operand that the optimizer replaces, as `nvl` is replaced by `coalesce`.
+        val replaced = spark.range(0, 1000, 1, 1).selectExpr(
+          "CASE nvl(CAST(rand(0) * 3 AS INT), 0) WHEN 0 THEN 'a' WHEN 1 THEN 'b' WHEN 2 THEN 'c' " +
+            "END AS v")
+        checkAnswer(replaced.where("v IS NULL"), Nil)
+
+        // The optimizer copies the inner CASE into each condition of the outer one, and those
+        // copies read the inner operand once between them.
+        val nested = spark.range(0, 1000, 1, 1).selectExpr(
+          s"CASE ($caseOverRand) WHEN 'a' THEN 1 WHEN 'b' THEN 2 WHEN 'c' THEN 3 END AS v")
+        checkAnswer(nested.where("v IS NULL"), Nil)
+
+        // The operand is still read where the CASE is: the AND never lets the row with b = 0
+        // reach the CASE, so its division does not run.
+        checkAnswer(
+          sql("SELECT a FROM VALUES (1, 0), (2, 1) AS t(a, b) WHERE b <> 0 AND " +
+            "CASE (CAST(rand(0) * 2 AS INT) + a) DIV b WHEN 0 THEN false WHEN 1 THEN false " +
+            "ELSE true END"),
+          Row(2))
+
+        // A CASE in a lambda function reads its operand per element, even when the CASE around
+        // the call cannot find its own operand: `reduce` is an alias, whose node carries a tag of
+        // its own. A sum of 50 bits read per element is neither 0 nor 50.
+        val sums = spark.range(0, 20, 1, 1).selectExpr(
+          "CASE reduce(sequence(1, 50), 0, (acc, x) -> acc + CASE CAST(rand(0) * 2 AS INT) " +
+            "WHEN 0 THEN 0 WHEN 1 THEN 1 END) WHEN 0 THEN 'zero' WHEN 50 THEN 'all' " +
+            "ELSE 'mixed' END AS v")
+        checkAnswer(sums.where("v <> 'mixed'"), Nil)
+      }
+
+      // A deterministic operand reads the same value at every WHEN, so it is left as it is, even
+      // next to a nondeterministic WHEN value.
+      val plan = spark.range(3)
+        .selectExpr("CASE id % 3 WHEN CAST(rand(0) * 3 AS INT) THEN 'a' WHEN 1 THEN 'b' END")
+        .queryExecution.optimizedPlan
+      assert(!plan.containsPattern(WITH_EXPRESSION), s"expected no With in $plan")
+
+      // The other optimizer rules still see the CASE as written: the comparison is pushed into
+      // its branches, which a `With` around the CASE would have hidden from them.
+      val pushed = spark.range(3).where(s"($caseOverRand) = 'a'")
+        .queryExecution.optimizedPlan.collect {
+          case p => p.expressions.flatMap(_.collect { case c: CaseWhen => c.dataType })
+        }.flatten
+      assert(pushed == Seq(BooleanType), s"expected the comparison in the branches, got $pushed")
+    }
+  }
+
+  test("SPARK-62715: nested simple CASE reads the inner operand once when only some outer WHEN " +
+      "values are literals") {
+    withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+      val inner =
+        "CASE CAST(rand(0) * 3 AS INT) WHEN 0 THEN 'a' WHEN 1 THEN 'b' WHEN 2 THEN 'c' END"
+      // `s1` and `s` hold 'a' and 'b' but are not foldable: a comparison with one of them keeps
+      // the inner CASE whole, while one with a literal is pushed into a copy of the inner CASE.
+      val df = spark.range(0, 1000, 1, 1).selectExpr(
+        "concat('a', substr(CAST(id AS STRING), 1, 0)) AS s1",
+        "concat('b', substr(CAST(id AS STRING), 1, 0)) AS s")
+      onEachEvalPath {
+        // The copies of the inner operand in the whole inner CASE are read with those in the
+        // copies that the literals were pushed into.
+        checkAnswer(
+          df.selectExpr(s"CASE ($inner) WHEN 'a' THEN 1 WHEN s THEN 2 WHEN 'c' THEN 3 END AS v")
+            .where("v IS NULL"),
+          Nil)
+
+        // The whole inner CASE, read once as the outer operand, reads the inner operand that the
+        // copy the literal was pushed into reads.
+        checkAnswer(
+          df.selectExpr(s"CASE ($inner) WHEN s1 THEN 1 WHEN s THEN 2 WHEN 'c' THEN 3 END AS v")
+            .where("v IS NULL"),
+          Nil)
+      }
+    }
+  }
+
+  test("SPARK-62715: nested simple CASE reads the inner operand in a Python UDF around it") {
+    assume(shouldTestPythonUDFs)
+    withUserDefinedFunction("pyudf" -> true) {
+      registerTestUDF(TestPythonUDF(name = "pyudf"), spark)
+      withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+        val inner =
+          "CASE CAST(rand(0) * 3 AS INT) WHEN 0 THEN 'a' WHEN 1 THEN 'b' WHEN 2 THEN 'c' END"
+        val df = spark.range(0, 1000, 1, 1)
+          .selectExpr("concat('b', substr(CAST(id AS STRING), 1, 0)) AS s")
+        onEachEvalPath {
+          // The UDF call is the outer operand, and holds every copy of the inner operand, so the
+          // inner operand is read in the call, which `ExtractPythonUDFs` moves out of the CASE.
+          val v = df.selectExpr(
+            s"CASE pyudf($inner) WHEN 'a' THEN 1 WHEN s THEN 2 WHEN 'c' THEN 3 END AS v")
+          checkAnswer(v.where("v IS NULL"), Nil)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62715: nested simple CASE reads the inner operand in a Python UDF around it when " +
+      "the outer operand loses its mark") {
+    assume(shouldTestPythonUDFs)
+    withUserDefinedFunction("pyudf" -> true) {
+      registerTestUDF(TestPythonUDF(name = "pyudf"), spark)
+      withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+        val inner =
+          "CASE CAST(rand(0) * 3 AS INT) WHEN 0 THEN 'a' WHEN 1 THEN 'b' WHEN 2 THEN 'c' END"
+        // `ifnull` is registered as an alias, so the outer operand loses its mark, and each copy
+        // of it holds a UDF call that `ExtractPythonUDFs` moves out of the outer CASE.
+        val operand = s"ifnull(pyudf($inner), 'z')"
+        onEachEvalPath {
+          val v = spark.range(0, 1000, 1, 1).selectExpr(
+            s"CASE $operand WHEN 'a' THEN 1 WHEN 'b' THEN 2 WHEN 'c' THEN 3 END AS v")
+          checkAnswer(v.where("v IS NULL"), Nil)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62715: simple CASE in a recursive CTE reads its operand only where the CASE is") {
+    withSQLConf(
+        SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true") {
+      onEachEvalPath {
+        // `UnionLoopExec` optimizes the recursive step again, and the AND still keeps the rows with
+        // a % 3 = 0 from the division in the operand.
+        checkAnswer(
+          sql(
+            """WITH RECURSIVE r(a) AS (
+              |  SELECT id FROM range(0, 300, 1, 1)
+              |  UNION ALL
+              |  SELECT a + 1000 FROM r WHERE a < 1000 AND a % 3 <> 0 AND
+              |    CASE (CAST(rand(0) * 2 AS INT) + a) DIV (a % 3)
+              |      WHEN 0 THEN false WHEN 1 THEN true WHEN 2 THEN true END)
+              |SELECT count(*) FROM r
+              |""".stripMargin),
+          Row(302))
+      }
+    }
+  }
+
+  test("SPARK-62715: simple CASE in a lambda function in a recursive CTE reads its operand per " +
+      "element") {
+    withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+      // `UnionLoopExec` optimizes the anchor and the recursive step again. The lambda function is
+      // in the first condition of the CASE around it, which is always evaluated, and still reads
+      // the operand per element there, so a sum of 50 bits is neither 0 nor 50.
+      val lambdaCase = "CASE reduce(sequence(1, 50), 0, (acc, x) -> acc + CASE " +
+        "CAST(rand(0) * 2 AS INT) WHEN 0 THEN 0 WHEN 1 THEN 1 END) WHEN 0 THEN 'zero' " +
+        "WHEN 50 THEN 'all' ELSE 'mixed' END"
+      onEachEvalPath {
+        checkAnswer(
+          sql(
+            s"""WITH RECURSIVE r(a, v) AS (
+               |  SELECT id, $lambdaCase FROM range(0, 20, 1, 1)
+               |  UNION ALL
+               |  SELECT a + 1000, $lambdaCase FROM r WHERE a < 1000)
+               |SELECT * FROM r WHERE v <> 'mixed'
+               |""".stripMargin),
+          Nil)
       }
     }
   }
@@ -1267,6 +1961,37 @@ class ColumnExpressionSuite extends SharedSparkSession {
           StructField("a", structType, nullable = false))),
           nullable = false))),
         nullable = false))))
+
+  test("nested updates should report type errors through non-struct inputs") {
+    val cases = Seq(
+      (testData, "key", "a.b", "key", "a"),
+      (structLevel1, "a", "b.x.y", "a.b", "x"))
+    cases.foreach { case (df, column, path, input, parent) =>
+      Seq("withField", "dropFields").foreach { operation =>
+        val value = if (operation == "withField") "WithField(2)" else "dropfield()"
+        checkError(
+          exception = intercept[AnalysisException] {
+            val updated = if (operation == "withField") {
+              col(column).withField(path, lit(2))
+            } else {
+              col(column).dropFields(path)
+            }
+            df.select(updated)
+          },
+          condition = "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+          parameters = Map(
+            "sqlExpr" ->
+              s""""update_fields($input, WithField(update_fields($input.$parent, $value)))"""",
+            "paramIndex" -> "first",
+            "inputSql" -> s""""$input"""",
+            "inputType" -> "\"INT\"",
+            "requiredType" -> "\"STRUCT\""),
+          context = ExpectedContext(
+            fragment = operation,
+            callSitePattern = getCurrentClassCallSitePattern))
+      }
+    }
+  }
 
   test("withField should throw an exception if called on a non-StructType column") {
     checkError(
@@ -3213,14 +3938,17 @@ class ColumnExpressionSuite extends SharedSparkSession {
         }
       }
 
-      val e = intercept[SparkException] {
-        Seq((LocalDate.ofEpochDay(0), LocalDate.of(500000, 1, 1)))
-          .toDF("start", "end")
-          .select($"end" - $"start")
-          .collect()
-      }.getCause
-      assert(e.isInstanceOf[ArithmeticException])
-      assert(e.getMessage == null || e.getMessage.contains("overflow"))
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          Seq((LocalDate.ofEpochDay(0), LocalDate.of(500000, 1, 1)))
+            .toDF("start", "end")
+            .select($"end" - $"start")
+            .collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "subtract DATE '1970-01-01' from DATE '+500000-01-01'"),
+        context = ExpectedContext(
+          fragment = "minus", callSitePattern = getCurrentClassCallSitePattern))
     }
   }
 

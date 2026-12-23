@@ -18,6 +18,7 @@
 package org.apache.spark.rdd
 
 import java.io.FileNotFoundException
+import java.time.Duration
 import java.util.concurrent.TimeUnit
 
 import scala.reflect.ClassTag
@@ -74,7 +75,7 @@ private[spark] class ReliableCheckpointRDD[T: ClassTag](
     // listStatus can throw exception if path does not exist.
     val inputFiles = fs.listStatus(cpath)
       .map(_.getPath)
-      .filter(_.getName.startsWith("part-"))
+      .filter(path => ReliableCheckpointRDD.isCheckpointFile(path.getName))
       .sortBy(_.getName.stripPrefix("part-").toInt)
     // Fail fast if input files are invalid
     inputFiles.zipWithIndex.foreach { case (path, i) =>
@@ -89,8 +90,10 @@ private[spark] class ReliableCheckpointRDD[T: ClassTag](
   // Cache of preferred locations of checkpointed files.
   @transient private[spark] lazy val cachedPreferredLocations = CacheBuilder.newBuilder()
     .expireAfterWrite(
-      SparkEnv.get.conf.get(CACHE_CHECKPOINT_PREFERRED_LOCS_EXPIRE_TIME).get,
-      TimeUnit.MINUTES)
+      // TimeUnit.toNanos saturates at Long.MaxValue instead of throwing on overflow, matching
+      // the behavior of the old expireAfterWrite(duration, unit) overload.
+      Duration.ofNanos(TimeUnit.MINUTES.toNanos(
+        SparkEnv.get.conf.get(CACHE_CHECKPOINT_PREFERRED_LOCS_EXPIRE_TIME).get)))
     .build(
       new CacheLoader[Partition, Seq[String]]() {
         override def load(split: Partition): Seq[String] = {
@@ -131,6 +134,12 @@ private[spark] class ReliableCheckpointRDD[T: ClassTag](
 }
 
 private[spark] object ReliableCheckpointRDD extends Logging {
+
+  private def isCheckpointFile(fileName: String): Boolean = {
+    val partitionId = fileName.stripPrefix("part-")
+    fileName.startsWith("part-") && partitionId.nonEmpty &&
+      partitionId.forall(c => c >= '0' && c <= '9')
+  }
 
   /**
    * Return the checkpoint file name for the given partition.
