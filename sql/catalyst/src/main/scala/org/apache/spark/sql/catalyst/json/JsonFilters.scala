@@ -122,14 +122,14 @@ class JsonFilters(pushedFilters: Seq[sources.Filter], schema: StructType)
     // be invoked for any index due to unpredictable order of JSON fields in JSON records.
     // TODO: A pushed down filter that refers to no column, such as the `AlwaysTrue` that a boolean
     // scalar subquery can become on the V1 JSON scan, is put in the group of every field below as
-    // one predicate with one reference, unless another pushed down filter refers to every field of
-    // the schema: `withLiterals` is keyed by the set of references, so it then keeps only one of
-    // the two predicates, depending on the iteration order of the map, and skipRow() does not
-    // apply the other one (Spark still applies both after the scan). When the filter without
-    // references is kept, a true one drives its reference counter below zero at the second
-    // distinct field that skipRow() counts in a row, which needs no repeated key, and fails the
-    // assertion in skipRow(). The parser then treats the row as malformed, and on the
-    // partial-result path the AssertionError fails the task.
+    // one predicate with one reference. So a true one drives its reference counter below zero at
+    // the second distinct field that skipRow() counts in a row, which needs no repeated key, and
+    // fails the assertion in skipRow(). The parser then treats the row as malformed, and on the
+    // partial-result path the AssertionError fails the task. If another pushed down filter refers
+    // to every field of the schema, `withLiterals`, which is keyed by the set of references, keeps
+    // only one of the two predicates, depending on the iteration order of the map, and skipRow()
+    // does not apply the other one (Spark still applies both after the scan); the assertion then
+    // fails only if the filter without references is the one kept.
     val withLiterals: Map[Set[String], JsonPredicate] = groupedByRefSet.map {
       case (refSet, pred) if refSet.isEmpty =>
         (schema.fields.map(_.name).toSet, pred.copy(totalRefs = 1))
