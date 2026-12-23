@@ -446,6 +446,21 @@ trait GeneratePredicateHelper extends PredicateHelper {
     // itself and of the earlier ones, and the subexpressions they contain, whose states they
     // evaluate first.
     val evaluatedSubExprs = mutable.HashSet.empty[ExpressionEquals]
+    // Marks `subExpr` and, recursively, the subexpressions whose states its state evaluates first:
+    // those its expression contains, as `commonSubexpressionEliminationForWholeStageCodegen` finds
+    // the children of a state, so the closure is the one `evaluateSubExprEliminationState` walks.
+    // One hop is not enough: a state can hold the state of a subexpression through a copy of it
+    // that lacks a subexpression the latter holds, e.g. `(a + c) + b` for `(a + b) + c` under the
+    // canonicalization of a commutative operator.
+    def markEvaluated(subExpr: ExpressionEquals): Unit = {
+      if (evaluatedSubExprs.add(subExpr)) {
+        subExprStates.keys.foreach { dep =>
+          if (dep != subExpr && subExpr.e.exists(e => ExpressionEquals(e) == dep)) {
+            markEvaluated(dep)
+          }
+        }
+      }
+    }
 
     /** Generates code with `states` as the common subexpressions that it reads. */
     def withSubExprStates(states: Map[ExpressionEquals, SubExprEliminationState])(
@@ -516,10 +531,7 @@ trait GeneratePredicateHelper extends PredicateHelper {
         val subExprsCode = if (firstUses.isEmpty) "" else {
           ctx.evaluateSubExprEliminationState(firstUses.map(subExprStates)) + "\n"
         }
-        evaluatedSubExprs ++= firstUses
-        evaluatedSubExprs ++= subExprStates.keys.filter { dep =>
-          firstUses.exists(_.e.exists(e => ExpressionEquals(e) == dep))
-        }
+        firstUses.foreach(markEvaluated)
 
         // Here we use *this* operator's output with this output's nullability since we already
         // enforced them with the IsNotNull checks above.

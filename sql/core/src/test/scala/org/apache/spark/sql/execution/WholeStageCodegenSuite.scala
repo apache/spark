@@ -4639,10 +4639,15 @@ class WholeStageCodegenSuite extends SharedSparkSession
           SQLConf.ANSI_ENABLED.key -> "true",
           SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true",
           SQLConf.SUBEXPRESSION_ELIMINATION_FILTER_EXEC_ENABLED.key -> "true") { _ =>
-        checkAnswer(
-          sql("SELECT a FROM t WHERE (CASE WHEN a > 0 THEN y + 1 ELSE 0 END) > 0 AND " +
-            "y + 1 > 0 AND y + 1 > -1"),
-          Row(1))
+        val query = "SELECT a FROM t WHERE (CASE WHEN a > 0 THEN y + 1 ELSE 0 END) > 0 AND " +
+          "y + 1 > 0 AND y + 1 > -1"
+        checkAnswer(sql(query), Row(1))
+        // With a split threshold of 1, the states of whole-stage codegen become fields, so a
+        // conjunct that read a state evaluated only after it would read the previous row's value
+        // instead of failing to compile, and the second row would be dropped.
+        withSQLConf(SQLConf.CODEGEN_METHOD_SPLIT_THRESHOLD.key -> "1") {
+          checkAnswer(sql(query), Row(1))
+        }
         val df = sql("SELECT a FROM t WHERE (CASE WHEN a > 0 THEN y + 1 ELSE -y END) > 0 AND " +
           "y + 1 > 0 AND y + 1 > -1 AND (CASE WHEN a > 0 THEN y + 1 ELSE -y END) < 100")
         val caseWhens = df.queryExecution.optimizedPlan.collect { case f: Filter =>
@@ -4710,6 +4715,51 @@ class WholeStageCodegenSuite extends SharedSparkSession
                 sql("SELECT a FROM t2 WHERE exists(filter(arr, x -> x > 5), x -> x > y + 1) " +
                   "AND y + 1 > 0 AND y + 1 > -1"),
                 Seq.empty)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-60774: a filter reads the states of nested common subexpressions that a state " +
+      "evaluates, also through a reordered copy") {
+    withTable("p") {
+      sql("CREATE TABLE p USING parquet AS " +
+        "SELECT id, cast(id AS string) AS s, 1 AS b, 2 AS c, 3 AS d FROM range(10)")
+      val calls = spark.sparkContext.longAccumulator("g")
+      withUserDefinedFunction("g" -> true) {
+        spark.udf.register("g", (s: String) => { calls.add(1); s.toInt })
+        // `g(s) + b`, `(g(s) + b) + c` and `((g(s) + b) + c) + d` are common subexpressions, each
+        // first held by the right side of an OR, which does not always evaluate it, so their
+        // occurrences there are evaluated where they are, calling `g` three times a row. The
+        // fourth conjunct is the first that always evaluates the outer one, through a reordered
+        // copy, equal to it under the canonicalization of `+`, that holds neither inner one. The
+        // state of the outer one is that of its first copy, `((g(s) + c) + b) + d`, which holds
+        // `(g(s) + c) + b`, a copy of `(g(s) + b) + c` without `g(s) + b`. Evaluating that state
+        // evaluates the state of `(g(s) + b) + c`, and that one the state of `g(s) + b`, so `g` is
+        // called once more, and the CASE WHEN of the last conjunct reads the state of `g(s) + b`
+        // instead of calling `g` again on the five rows that take its branch. `g(s)` itself is
+        // held only by the first copy of `g(s) + b`, so it is not common. With a split threshold
+        // of 1 the states are fields, so a conjunct that read a state evaluated after it would
+        // read the previous row's value.
+        val condition = "(id > 100 OR (g(s) + b) + c > -1) AND " +
+          "(id > 100 OR ((g(s) + c) + b) + d > -1) AND " +
+          "(id > 100 OR g(s) + b > -1) AND " +
+          "((g(s) + d) + c) + b > 0 AND " +
+          "(CASE WHEN id > 4 THEN g(s) + b ELSE -1 END) < 100"
+        for (codegen <- Seq(true, false); threshold <- Seq("1024", "1")) {
+          withSQLConf(
+              SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false",
+              SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true",
+              SQLConf.SUBEXPRESSION_ELIMINATION_FILTER_EXEC_ENABLED.key -> "true",
+              SQLConf.CODEGEN_METHOD_SPLIT_THRESHOLD.key -> threshold,
+              SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
+            withClue(s"wholeStage=$codegen, methodSplitThreshold=$threshold: ") {
+              calls.reset()
+              val ids = sql(s"SELECT id FROM p WHERE $condition").collect().map(_.getLong(0))
+              assert(ids.sorted === (0L until 10L))
+              assert(calls.value === 40)
             }
           }
         }

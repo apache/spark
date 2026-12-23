@@ -253,12 +253,13 @@ class CodegenSubexpressionEliminationSuite extends SparkFunSuite with SQLHelper 
     // and `Not(leaf)` to the second and the third. The function of `s` would read the state of
     // `Not(leaf)`, which would then be evaluated before the first conjunct, so `Not(leaf)` is not
     // eliminated: the FALSE first conjunct stops the evaluation without evaluating `leaf`, as
-    // `And.eval` does. The same with an empty IN, which does not evaluate its value unless the
-    // legacy behavior is on.
+    // `And.eval` does. The same with an empty IN or INSET, which does not evaluate its value
+    // unless the legacy behavior is on.
     withSQLConf(SQLConf.LEGACY_NULL_IN_EMPTY_LIST_BEHAVIOR.key -> "false") {
       Seq(
         "IF" -> ((c: Expression, e: Expression) => If(c, e, Literal(false))),
-        "IN" -> ((_: Expression, e: Expression) => In(e, Nil))).foreach {
+        "IN" -> ((_: Expression, e: Expression) => In(e, Nil)),
+        "INSET" -> ((_: Expression, e: Expression) => InSet(e, Set.empty))).foreach {
         case (name, holder) =>
           val leaf = ExprWithEvaluatedState(id = 1)
           val s = holder(ExprWithEvaluatedState(id = 2), Not(leaf))

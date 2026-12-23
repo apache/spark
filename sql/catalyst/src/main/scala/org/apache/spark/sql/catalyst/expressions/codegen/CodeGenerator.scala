@@ -2433,11 +2433,14 @@ class CodegenContext extends Logging {
    * An occurrence in a conditionally evaluated part of an expression, such as one branch of CASE
    * WHEN or the right side of OR, does not count: evaluating the subexpression before such an
    * expression could raise an error on a row where the expression does not evaluate it
-   * (SPARK-60774). An occurrence that every branch of a branch group holds counts, since whichever
-   * branch is taken evaluates it: with `IF(c, e, e)` as the first expression, the result for `e`
-   * is 0. The state of the subexpression is not evaluated yet before the returned
-   * expression, so the code of the expressions before it must not read the state: they evaluate
-   * their occurrences of the subexpression themselves.
+   * (SPARK-60774). An occurrence in a branch group counts when every branch of the group always
+   * evaluates the subexpression, since whichever branch is taken evaluates it: with `IF(c, e, e)`
+   * as the first expression, the result for `e` is 0. A branch that holds it only conditionally,
+   * such as `IF(c2, e, 0)`, does not count, so neither does its group. The code of the
+   * expressions before the returned one must not read the state of the subexpression for this
+   * reason: they evaluate their occurrences of it themselves, unless the state of an eliminated
+   * subexpression that always evaluates it is evaluated before them, which evaluates its state
+   * first.
    */
   def firstReferencingExpression(expressions: Seq[Expression], subexpr: ExpressionEquals): Int = {
     expressions.indexWhere(evaluatesUnconditionally(_, subexpr))
@@ -2453,7 +2456,8 @@ class CodegenContext extends Logging {
    * `branchGroups` always evaluates (`commonChildrenToRecurse` there), the left side of AND and OR,
    * which short-circuit, the value of IN, which stops at the first element of its list that matches
    * and, with `spark.sql.legacy.nullInEmptyListBehavior` off, does not evaluate the value for an
-   * empty list, and the always evaluated arguments of a higher-order function. The children of a
+   * empty list, the value of INSET, which does not evaluate it for an empty set in the same way,
+   * and the always evaluated arguments of a higher-order function. The children of a
    * `CodegenFallback`, of a `With` and of a `TryEval`, which catches the error of its child, are
    * not followed, as the generated code does not read a state there or may not reach it.
    */
@@ -2464,6 +2468,7 @@ class CodegenContext extends Logging {
       case and: And => Seq(and.left)
       case or: Or => Seq(or.left)
       case in: In => if (in.list.isEmpty) Nil else Seq(in.value)
+      case inSet: InSet => if (inSet.hset.isEmpty) Nil else Seq(inSet.child)
       case h: HigherOrderFunction => h.alwaysEvaluatedArguments
       case other => other.children
     }).exists(evaluatesUnconditionally(_, subexpr)) || (expr match {
@@ -2534,17 +2539,17 @@ class CodegenContext extends Logging {
    * conjunct, as `And.eval` does.
    *
    * The common subexpressions are found in the whole predicate, as `generateExpressions` finds
-   * them, so that the same subexpressions are eliminated: none inside a task for a predicate that
-   * holds a plan expression, and only those of the first conjunct with
-   * `spark.sql.subexpressionElimination.skipForShortcutExpr`. The predicate is then split into
+   * them, so that none is eliminated that it would not eliminate: none inside a task for a
+   * predicate that holds a plan expression, and only those of the first conjunct with
+   * `spark.sql.subexpressionElimination.skipForShortcutExpr`. Of those, only the ones that
+   * `conjunctSubexpressionsToEliminate` keeps are eliminated. The predicate is then split into
    * its conjuncts, keeping an AND of the top-level chain that is itself a common subexpression as
    * one conjunct, which reads the state of the subexpression. The common subexpressions that a
    * conjunct contains are evaluated by functions called just before the first conjunct that
    * always evaluates them, see `firstReferencingExpression`, instead of before the whole
    * predicate (SPARK-60332). A conjunct reads the states of only the subexpressions called before
    * it, and evaluates the others itself, such as one that only a branch of its CASE WHEN holds
-   * (SPARK-60774). The subexpressions to eliminate are those of
-   * `conjunctSubexpressionsToEliminate`. The other ANDs of the chain are not generated themselves;
+   * (SPARK-60774). The other ANDs of the chain are not generated themselves;
    * only the conjuncts they join are, one by one. Returns, per conjunct, the code of the calls to
    * put before it and the code of the conjunct, or None, generating nothing, when no
    * subexpression is eliminated: the caller then generates the predicate as a whole.
