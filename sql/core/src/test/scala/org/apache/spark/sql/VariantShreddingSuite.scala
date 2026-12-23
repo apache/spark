@@ -108,6 +108,18 @@ class VariantShreddingSuite extends SharedSparkSession with ParquetTest {
       || ex.getCause.getCause.getMessage.contains(msg))
   }
 
+  // Read `variantPath` as a string in the scan, as a requested variant field. A path with several
+  // `[*]` is not pushed into the scan, so this is how the readers see one.
+  def checkScanField(path: File, variantPath: String, expected: String*): Unit =
+    withAllParquetReaders {
+      val field = StructField("0", StringType,
+        metadata = VariantMetadata(variantPath, failOnError = true, "UTC").toMetadata)
+      val schema = StructType(Seq(StructField("v", StructType(Seq(field)))))
+      checkAnswer(
+        spark.read.schema(schema).parquet(path.getAbsolutePath).selectExpr("v.`0`"),
+        expected.map(Row(_)))
+    }
+
   // Whether the scan reads a map out of the variant for `expr`, as it does when the extraction to a
   // map is pushed into it.
   def readsMapInScan(path: File, expr: String): Boolean =
@@ -382,6 +394,8 @@ class VariantShreddingSuite extends SharedSparkSession with ParquetTest {
     checkJson("variant_get(v, '$[*].a.x')", "[]", "[]", "[]", null)
     checkJson("variant_get(v, '$[*][0]')", "[]", "[8]", "[]", null)
     checkJson("variant_get(v, '$[*][*]')", "[]", "[8]", "[]", null)
+    checkScanField(path, "$[*].b[*]", "[7]", "[]", "[]", null)
+    checkScanField(path, "$[*][*]", "[]", "[8]", "[]", null)
     // No array at the first `[*]`.
     checkJson("variant_get(v, '$[1][*]')", null, null, null, null)
     checkJson("variant_get(v, '$[4][*]')", null, "[8]", null, null)
@@ -406,6 +420,7 @@ class VariantShreddingSuite extends SharedSparkSession with ParquetTest {
     checkJson("variant_get(v, '$[*]')", "[1,[2,3]]", null)
     checkJson("variant_get(v, '$[*][*]')", "[2,3]", null)
     checkExpr(path, "variant_get(v, '$[*][1]', 'array<int>')", Seq(3), null)
+    checkScanField(path, "$[*][*]", "[2,3]", null)
   }
 
   testWithTempPath("extract with [*] from shredded arrays in a shredded object") { path =>
@@ -444,6 +459,7 @@ class VariantShreddingSuite extends SharedSparkSession with ParquetTest {
     checkJson("variant_get(v, '$.a[*].b')", "[[1,2],[3],[]]", """[7,["s",8]]""", null, null, null)
     // Several `[*]` give one flat array, and a `b` that is not an array is skipped.
     checkJson("variant_get(v, '$.a[*].b[*]')", "[1,2,3]", """["s",8]""", null, null, null)
+    checkScanField(path, "$.a[*].b[*]", "[1,2,3]", """["s",8]""", null, null, null)
     checkJson("variant_get(v, '$.a[*].b[0]')", "[1,3]", """["s"]""", null, null, null)
     checkJson("variant_get(v, '$.a[*].b[1]')", "[2]", "[8]", null, null, null)
     checkJson("variant_get(v, '$.a[0].b[*]')", "[1,2]", null, null, null, null)

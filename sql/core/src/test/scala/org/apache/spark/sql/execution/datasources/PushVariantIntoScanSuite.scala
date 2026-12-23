@@ -949,7 +949,6 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
     val severalPath = "$.a[*].b[*]"
     val one = s"variant_get(v, '$onePath', 'array<int>')"
     val several = s"variant_get(v, '$severalPath', 'array<int>')"
-    val matches = ArrayType(IntegerType)
     def rows(query: String): Seq[Seq[Any]] = sql(query).collect().toSeq.map(_.toSeq)
     def scanned(query: String): DataType =
       scanColumnType(sql(query).queryExecution.optimizedPlan, "v")
@@ -962,9 +961,13 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
         case a: Alias => a.name.startsWith("_ve")
         case _ => false
       }))
-    def deferringCastErrors(body: => Unit): Unit =
-      withSQLConf(SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> "true")(body)
-    for (confs <- shreddingConfs) {
+    val query = s"select variant_get(v, '$$.x', 'int'), $one, $several from T where id = 1"
+    // In an aggregate function, a sort key and a projection above a join.
+    def hoistingQueries(extraction: String, size: Int): Seq[(String, Seq[Seq[Any]])] = Seq(
+      s"select count($extraction) from T" -> Seq(Seq(1L)),
+      s"select id from T order by size($extraction) desc, id" -> Seq(Seq(1), Seq(2), Seq(3)),
+      s"select size($extraction) from T join (values (1), (4)) d(k) on id = k" -> Seq(Seq(size)))
+    for (confs <- shreddingConfs; deferCastErrors <- Seq("false", "true")) {
       withSQLConf(confs: _*) {
         withVariantParquetData("id int, v variant",
             """(1, parse_json('{"a": [{"b": [1, 2]}, {"c": 2}, {"b": [3]}], "x": 7}'))""",
@@ -972,7 +975,7 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
             """(3, parse_json('{"x": 9}'))""") {
           withSQLConf(
               SQLConf.PUSH_VARIANT_INTO_SCAN_PULL_OUT_EXTRACTIONS.key -> "true",
-              SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> "false") {
+              SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> deferCastErrors) {
             assert(rows(
               s"""select id, to_json(variant_get(v, '$$.a[*].b')), $one, $several, v:a[*]::string
                  |from T order by id""".stripMargin) ==
@@ -982,45 +985,23 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
                 Seq(2, null, null, null, null),
                 Seq(3, null, null, null, null)))
 
-            val query = s"select variant_get(v, '$$.x', 'int'), $one, $several from T where id = 1"
-            val expected = Seq(Seq(7, Seq(1, 3), Seq(1, 2, 3)))
-            assert(rows(query) == expected)
-            assert(scanned(query) == StructType(Array(
-              field(0, IntegerType, "$.x"), field(1, matches, onePath),
-              field(2, matches, severalPath))))
-            // The path with several `[*]` is not pushed down when cast errors are deferred.
-            deferringCastErrors {
-              assert(rows(query) == expected)
-              assert(scannedPaths(query, expectFullVariantSlot = true) ==
-                Seq("$.x", onePath, "$"))
-            }
+            // The path with one `[*]` is pushed down. The path with several reads the variant.
+            assert(rows(query) == Seq(Seq(7, Seq(1, 3), Seq(1, 2, 3))))
+            assert(scannedPaths(query, expectFullVariantSlot = true) == Seq("$.x", onePath, "$"))
 
-            // In an aggregate function, a sort key and a projection above a join.
-            def hoistingQueries(extraction: String, size: Int): Seq[(String, Seq[Seq[Any]])] = Seq(
-              s"select count($extraction) from T" -> Seq(Seq(1L)),
-              s"select id from T order by size($extraction) desc, id" ->
-                Seq(Seq(1), Seq(2), Seq(3)),
-              s"select size($extraction) from T join (values (1), (4)) d(k) on id = k" ->
-                Seq(Seq(size)))
-            for ((path, extraction, size) <- Seq((onePath, one, 2), (severalPath, several, 3));
-                (hoistingQuery, expected) <- hoistingQueries(extraction, size)) {
+            for ((hoistingQuery, expected) <- hoistingQueries(one, 2)) {
               assert(rows(hoistingQuery) == expected, hoistingQuery)
               assert(isHoisted(hoistingQuery), hoistingQuery)
-              assert(scanned(hoistingQuery) == StructType(Array(field(0, matches, path))))
-              deferringCastErrors {
-                assert(rows(hoistingQuery) == expected, hoistingQuery)
-                if (path == onePath) {
-                  assert(isHoisted(hoistingQuery), hoistingQuery)
-                  assert(scannedPaths(hoistingQuery, expectFullVariantSlot = false) == Seq(path))
-                } else {
-                  // Not hoisted, as it is not pushed down.
-                  assert(!isHoisted(hoistingQuery), hoistingQuery)
-                  scanned(hoistingQuery) match {
-                    case VariantType =>
-                    case _ =>
-                      assert(scannedPaths(hoistingQuery, expectFullVariantSlot = true) == Seq("$"))
-                  }
-                }
+              assert(scannedPaths(hoistingQuery, expectFullVariantSlot = false) == Seq(onePath))
+            }
+            // Not hoisted, as it is not pushed down.
+            for ((hoistingQuery, expected) <- hoistingQueries(several, 3)) {
+              assert(rows(hoistingQuery) == expected, hoistingQuery)
+              assert(!isHoisted(hoistingQuery), hoistingQuery)
+              scanned(hoistingQuery) match {
+                case VariantType =>
+                case _ =>
+                  assert(scannedPaths(hoistingQuery, expectFullVariantSlot = true) == Seq("$"))
               }
             }
           }
@@ -1029,7 +1010,7 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
     }
   }
 
-  test("variant_get with a [*] path whose matches exceed the variant size limit") {
+  test("a requested variant field path with [*] whose matches exceed the variant size limit") {
     val sourceListConf: Seq[(String, String)] =
       if (useV2) Seq(SQLConf.USE_V1_SOURCE_LIST.key -> "") else Nil
     withTempPath { dir =>
@@ -1039,15 +1020,16 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
       spark.range(1)
         .selectExpr(s"parse_json(concat('[', array_join(array_repeat($array, 60000), ','), ']')) v")
         .write.parquet(path)
-      for (push <- Seq(true, false); name <- Seq("variant_get", "try_variant_get")) {
-        withSQLConf(sourceListConf ++ Seq(
-            SQLConf.PUSH_VARIANT_INTO_SCAN.key -> push.toString,
-            SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> "false"): _*) {
+      for (failOnError <- Seq(true, false)) {
+        withSQLConf(sourceListConf: _*) {
+          val v = StructField("v", StructType(Seq(
+            field(0, ArrayType(IntegerType), "$[*][*]", failOnError))))
           val e = intercept[Exception] {
-            spark.read.parquet(path).selectExpr(s"$name(v, '$$[*][*]', 'array<int>')").collect()
+            spark.read.schema(StructType(Seq(v))).parquet(path).collect()
           }
           val sizeLimitError = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
             .collectFirst { case s: SparkRuntimeException => s }
+          val name = if (failOnError) "variant_get" else "try_variant_get"
           checkError(
             exception = sizeLimitError.get,
             condition = "VARIANT_SIZE_LIMIT",
@@ -1064,13 +1046,16 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
       Nil,
       Seq(
         SQLConf.VARIANT_WRITE_SHREDDING_ENABLED.key -> "true",
-        SQLConf.VARIANT_FORCE_SHREDDING_SCHEMA_FOR_TEST.key -> "a array<struct<b: int>>"))
+        SQLConf.VARIANT_FORCE_SHREDDING_SCHEMA_FOR_TEST.key ->
+          "a array<struct<b: int>>, n array<array<int>>"))
     for (confs <- shreddingConfs) {
       withTempPath { dir =>
         val path = dir.getCanonicalPath
         withSQLConf(confs: _*) {
-          sql("""select parse_json('{"a": [{"b": 1}, {"b": "x"}, {"c": 2}], "[*]": 5}') as v""")
-            .write.parquet(path)
+          sql(
+            """select parse_json(
+              |  '{"a": [{"b": 1}, {"b": "x"}, {"c": 2}], "n": [[1, 2], 3, [4]], "[*]": 5}') as v
+              |""".stripMargin).write.parquet(path)
         }
         def read(dataType: DataType, variantPath: String, failOnError: Boolean): DataFrame = {
           val v = StructField("v", StructType(Seq(field(0, dataType, variantPath, failOnError))))
@@ -1089,6 +1074,9 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
             read(ArrayType(IntegerType), "$.a[*].b", failOnError = true).collect()
           }
           assert(hasCastCondition(e), e)
+          // Several `[*]`.
+          checkAnswer(
+            read(ArrayType(IntegerType), "$.n[*][*]", failOnError = true), Row(Row(Seq(1, 2, 4))))
           // A quoted key named `[*]` is not a wildcard.
           checkAnswer(read(IntegerType, "$['[*]']", failOnError = true), Row(Row(5)))
         }

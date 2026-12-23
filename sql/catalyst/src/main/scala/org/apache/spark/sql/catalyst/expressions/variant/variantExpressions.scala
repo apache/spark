@@ -636,7 +636,7 @@ case class VariantGet(
   def hasWildcardPath: Boolean = wildcardCount > 0
 
   // Several `[*]` flatten nested arrays into one array, which can exceed the variant size limit
-  // when the input does not. One `[*]` cannot: its matches come from a single array.
+  // when the input does not.
   def hasSeveralWildcards: Boolean = wildcardCount > 1
 
   final override def nodePatternsInternal(): Seq[TreePattern] = Seq(VARIANT_GET)
