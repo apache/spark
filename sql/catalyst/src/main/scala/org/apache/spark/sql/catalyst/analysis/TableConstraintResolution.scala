@@ -63,9 +63,26 @@ private[sql] class TableConstraintResolution(
     // that comparison. Comparing it exactly needs the constraint to be stored again.
     Option(c.predicate()).flatMap(V2ExpressionUtils.toCatalyst) match {
       case Some(expr) => resolveCondition(toCheckInvariant(c, expr), input)
-      case None if SQLConf.get.getConf(SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_CHECK_CONSTRAINT) =>
-        resolveCondition(toCheckInvariant(c, parseCondition(c)), input)
-      case None => readCheckInvariant(c, input)
+      case None =>
+        val useCurrentConfigs =
+          SQLConf.get.getConf(SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_CHECK_CONSTRAINT)
+        val resolved = if (useCurrentConfigs) {
+          resolveCondition(toCheckInvariant(c, parseCondition(c)), input)
+        } else {
+          readCheckInvariant(c, input)
+        }
+        // A name in the SQL text can resolve to a function like current_user or a variable.
+        // Keep only row values for the error, before binding turns columns into BoundReferences.
+        resolved match {
+          case check: CheckInvariant =>
+            val columns = check.columnExtractors.filter(_._2.references.nonEmpty)
+            if (columns.size == check.columnExtractors.size) {
+              check
+            } else {
+              check.copy(columnExtractors = columns)
+            }
+          case other => other
+        }
     }
   }
 
