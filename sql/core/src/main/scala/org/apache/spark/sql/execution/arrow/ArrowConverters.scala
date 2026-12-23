@@ -38,6 +38,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.classic.{DataFrame, Dataset, SparkSession}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -591,9 +592,12 @@ private[sql] object ArrowConverters extends Logging {
       arrowBatches: Iterator[Array[Byte]],
       schemaString: String,
       session: SparkSession): DataFrame = {
+    val schema = DataType.fromJson(schemaString).asInstanceOf[StructType]
+    // A FILE in Python local data needs the same flag as in a query.
+    TypeUtils.failIfFileTypeDisabled(schema, session.sessionState.conf)
     toDataFrame(
       arrowBatches,
-      DataType.fromJson(schemaString).asInstanceOf[StructType],
+      schema,
       session,
       session.sessionState.conf.sessionLocalTimeZone,
       false,

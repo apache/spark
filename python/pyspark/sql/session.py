@@ -55,7 +55,10 @@ from pyspark.sql.sql_formatter import SQLStringFormatter
 from pyspark.sql.streaming import DataStreamReader
 from pyspark.sql.types import (
     AtomicType,
+    BinaryType,
     DataType,
+    FileRef,
+    StringType,
     StructType,
     VariantVal,
     _create_converter,
@@ -96,6 +99,33 @@ if TYPE_CHECKING:
 
 
 __all__ = ["SparkSession"]
+
+
+def _local_input_stats(rows: List[Tuple], schema: StructType) -> Tuple[int, ...]:
+    """Report row count, measured columns and their padded UnsafeRow payload bytes."""
+    columns = payload_bytes = 0
+    for i, field in enumerate(schema.fields):
+        if not isinstance(field.dataType, (StringType, BinaryType)):
+            continue
+        is_string = isinstance(field.dataType, StringType)
+        expected_type = str if is_string else bytes
+        for row in rows:
+            if row is None or i >= len(row):
+                return ()
+            value = row[i]
+            if value is None:
+                continue
+            if type(value) is not expected_type:
+                return ()
+            if is_string and not value.isascii():
+                try:
+                    value = value.encode("utf-8")
+                except UnicodeEncodeError:
+                    return ()
+            # UnsafeRow aligns each variable-width value to an eight-byte boundary.
+            payload_bytes += (len(value) + 7) // 8 * 8
+        columns += 1
+    return len(rows), columns, payload_bytes
 
 
 def _monkey_patch_RDD(sparkSession: "SparkSession") -> None:
@@ -1261,17 +1291,20 @@ class SparkSession(SparkConversionMixin):
 
     def _createFromLocal(
         self, data: Iterable[Any], schema: Optional[Union[DataType, List[str]]]
-    ) -> Tuple["RDD[Tuple]", StructType]:
-        """
-        Create an RDD for DataFrame from a list or pandas.DataFrame, returns
-        the RDD and schema.
-        """
+    ) -> Tuple["RDD[Tuple]", StructType, Tuple[int, ...]]:
+        """Build the local RDD and optionally measure its input for query planning."""
         # make sure data could consumed multiple times
         if not isinstance(data, list):
             data = list(data)
 
-        if any(isinstance(d, VariantVal) for d in data):
-            raise PySparkValueError("Rows cannot be of type VariantVal")
+        has_file_ref = False
+        for d in data:
+            if isinstance(d, VariantVal):
+                raise PySparkValueError("Rows cannot be of type VariantVal")
+            if isinstance(d, FileRef):
+                has_file_ref = True
+        if has_file_ref:
+            raise PySparkValueError("Rows cannot be of type FileRef")
 
         tupled_data: Iterable[Tuple]
         if schema is None or isinstance(schema, (list, tuple)):
@@ -1300,7 +1333,13 @@ class SparkSession(SparkConversionMixin):
 
         # convert python objects to sql data
         internal_data = [struct.toInternal(row) for row in tupled_data]
-        return self._sc.parallelize(internal_data), struct
+        rdd = self._sc.parallelize(internal_data)
+        stats = (
+            _local_input_stats(internal_data, struct)
+            if self._jconf.pysparkLocalDataFrameStatsEnabled()
+            else ()
+        )
+        return rdd, struct, stats
 
     @staticmethod
     def _create_shell_session() -> "SparkSession":
@@ -1719,16 +1758,18 @@ class SparkSession(SparkConversionMixin):
 
         if not is_remote_only():
             from pyspark.core.rdd import RDD
+
+        stats_args: Tuple[int, ...] = ()
         if not is_remote_only() and isinstance(data, RDD):
             rdd, struct = self._createFromRDD(data.map(prepare), schema, samplingRatio)
         else:
-            rdd, struct = self._createFromLocal(
+            rdd, struct, stats_args = self._createFromLocal(
                 map(prepare, data),  # type: ignore[arg-type]
                 schema,
             )
         assert self._jvm is not None
-        jrdd = self._jvm.SerDeUtil.toJavaArray(rdd._to_java_object_rdd())
-        jdf = self._jsparkSession.applySchemaToPythonRDD(jrdd.rdd(), struct.json())
+        jrdd = self._jvm.SerDeUtil.toJavaArray(rdd._to_java_object_rdd()).rdd()
+        jdf = self._jsparkSession.applySchemaToPythonRDD(jrdd, struct.json(), *stats_args)
         df = DataFrame(jdf, self)
         df._schema = struct
         return df

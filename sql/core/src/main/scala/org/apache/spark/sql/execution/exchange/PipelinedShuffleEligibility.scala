@@ -28,17 +28,22 @@ import org.apache.spark.sql.execution.{CoalesceExec, CollectLimitExec, CollectTa
 import org.apache.spark.sql.execution.adaptive.QueryStageExec
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.joins.CartesianProductExec
+import org.apache.spark.sql.execution.python.AttachDistributedSequenceExec
 import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Shared environment gate for the two pipelined-shuffle enabling rules
  * ([[EnablePipelinedShuffle]] non-AQE and `AQEEnablePipelinedShuffle` under AQE). This is a
- * CORRECTNESS gate, not cosmetics: flipping an exchange to pipelined while the incremental manager
- * is still the RPC streaming one would route it to an untested transport that reports
- * `requiresDetachedRecords = false`, so the SQL layer would skip the row copy and silently corrupt
- * rows shared across the writer/reader threads. Both rules must apply the identical gate, so it
+ * correctness requirement for laptop mode. Both rules rely on the in-process channel's support
+ * for partial reads. It passes row references between threads and requests detached records so
+ * SQL copies a producer's reusable row before enqueueing it. `StreamingShuffleWriter.write`
+ * serializes each record into its Netty `ByteBuf` (`SerializationStream.writeValue` and `flush`)
+ * before advancing the input iterator, so `StreamingShuffleManager`'s
+ * `requiresDetachedRecords = false` is safe even when upstream operators reuse an `UnsafeRow`.
+ * The opt-in flag alone cannot select the channel manager. The check for the active manager
  * lives here rather than being copy-pasted into each `apply` (where the two could drift and split
  * AQE vs non-AQE behavior). Each rule keeps only its own plan-shape logic.
+ * Distributed batch shares the capacity check and exchange rewrite and checks for RPC separately.
  */
 private[sql] object PipelinedShuffleEligibility extends Logging {
 
@@ -46,10 +51,16 @@ private[sql] object PipelinedShuffleEligibility extends Logging {
   // every query planned in the session.
   private val mismatchWarned = new AtomicBoolean(false)
 
-  /** Operators whose consumers cannot safely drain a bounded, single-reader channel. */
+  /**
+   * Operators that cannot safely consume a bounded, single-reader channel, including those
+   * that can persist a channel reader.
+   */
   def isUnsupportedConsumer(plan: SparkPlan): Boolean = plan match {
     case _: CoalesceExec | _: CartesianProductExec | _: DeserializeToObjectExec |
         _: CollectLimitExec | _: CollectTailExec | _: TakeOrderedAndProjectExec => true
+    // Caching can persist a shuffle reader before zipWithIndex submits its counting job.
+    // Use cache intent so eligibility does not depend on a mutable pandas-on-Spark setting.
+    case a: AttachDistributedSequenceExec if a.cache => true
     case _ => false
   }
 
@@ -65,15 +76,36 @@ private[sql] object PipelinedShuffleEligibility extends Logging {
     }.groupBy(_.id).values.map(_.head).toSeq
     val widths = plan.outputPartitioning.numPartitions +:
       exchanges.map(_.child.outputPartitioning.numPartitions)
+    fitsCapacity(plan, widths)
+  }
+
+  def capacityRejectionReason(plan: SparkPlan, widths: Seq[Int]): Option[String] = {
     val sc = plan.session.sparkContext
     val slots = sc.maxNumConcurrentTasks(sc.resourceProfileManager.defaultResourceProfile)
     val demand = widths.map(_.toLong).sum
-    val fits = widths.forall(_ > 0) && demand <= slots
-    if (!fits) {
-      logDebug(s"Pipelined shuffle: estimated stage widths ${widths.mkString(",")} cannot " +
-        s"fit $slots local task slots; retaining regular shuffles.")
+    if (!widths.forall(_ > 0)) {
+      Some(s"non-positive stage width in [${widths.mkString(", ")}]")
+    } else if (demand > slots) {
+      Some(s"estimated stage widths [${widths.mkString(", ")}] ($demand tasks) exceed " +
+        s"$slots task slots")
+    } else {
+      None
     }
-    fits
+  }
+
+  def fitsCapacity(plan: SparkPlan, widths: Seq[Int]): Boolean = {
+    val rejected = capacityRejectionReason(plan, widths)
+    rejected.foreach { reason =>
+      logDebug(s"Pipelined shuffle: $reason; retaining regular shuffles.")
+    }
+    rejected.isEmpty
+  }
+
+  /** Visit original node IDs before rebuilding nested exchanges. */
+  def markExchanges(plan: SparkPlan)(selected: ShuffleExchangeExec => Boolean): SparkPlan = {
+    plan.transformDown {
+      case s: ShuffleExchangeExec if !s.pipelined && selected(s) => s.withPipelinedShuffle
+    }
   }
 
   /**

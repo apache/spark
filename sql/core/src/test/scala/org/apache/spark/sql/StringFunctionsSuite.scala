@@ -18,8 +18,8 @@
 package org.apache.spark.sql
 
 import org.apache.spark.{SparkIllegalArgumentException, SparkRuntimeException}
+import org.apache.spark.sql.catalyst.expressions.{Contains, IsNotNull, RLike}
 import org.apache.spark.sql.catalyst.expressions.Cast._
-import org.apache.spark.sql.catalyst.expressions.IsNotNull
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, FormattedMode, WholeStageCodegenExec}
 import org.apache.spark.sql.functions._
@@ -178,6 +178,62 @@ class StringFunctionsSuite extends SharedSparkSession {
       Row(false, false, false) :: Row(true, true, true) :: Nil)
   }
 
+  // scalastyle:off nonascii
+  test("rlike simplification preserves literal alternation results") {
+    val df = Seq[String](
+      "a foo b", "a bar b", "baz", "", null, "foo\nbar", "\u03b1\u03b2").toDF("value")
+    val testCases = Seq(
+      ".*(foo|bar).*" -> Seq[Any](true, true, false, false, null, true, false),
+      "foo" -> Seq[Any](true, false, false, false, null, true, false),
+      "bar|baz" -> Seq[Any](false, true, true, false, null, true, false),
+      "\u03b1|\u03b2" -> Seq[Any](false, false, false, false, null, false, true))
+
+    withSQLConf(
+        SQLConf.RLIKE_SIMPLIFICATION_ENABLED.key -> "true",
+        SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY") {
+      val query = df.filter(rlike($"value", lit(".*(foo|bar).*")))
+      val optimizedExpressions = query.queryExecution.optimizedPlan.expressions
+      assert(optimizedExpressions.exists(_.exists(_.isInstanceOf[Contains])))
+      assert(!optimizedExpressions.exists(_.exists(_.isInstanceOf[RLike])))
+
+      testCases.foreach { case (pattern, expected) =>
+        checkAnswer(df.select(rlike($"value", lit(pattern))), expected.map(Row(_)))
+      }
+    }
+  }
+
+  // scalastyle:on nonascii
+
+  test("SPARK-60844: RLIKE alternation preserves nullability under IS NOT NULL") {
+    val df = Seq[String]("foo", "bar", "baz", null).toDF("value")
+    Seq(false, true).foreach { simplificationEnabled =>
+      withSQLConf(
+          SQLConf.RLIKE_SIMPLIFICATION_ENABLED.key -> simplificationEnabled.toString,
+          SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "2",
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "true") {
+        val filtered = df.filter(rlike($"value", lit("foo|bar")).isNotNull)
+        val optimizedExpressions = filtered.queryExecution.optimizedPlan.expressions
+
+        // Prove that the enabled path exercises the OR rewrite rather than passing through RLIKE.
+        if (simplificationEnabled) {
+          assert(optimizedExpressions.exists(_.exists(_.isInstanceOf[Contains])))
+          assert(!optimizedExpressions.exists(_.exists(_.isInstanceOf[RLike])))
+        } else {
+          assert(optimizedExpressions.exists(_.exists(_.isInstanceOf[RLike])))
+        }
+
+        val filter = filtered.queryExecution.executedPlan.collectFirst {
+          case f: FilterExec => f
+        }.getOrElse(fail(s"FilterExec not found in ${filtered.queryExecution.executedPlan}"))
+
+        // False matches are also non-null, so "baz" survives with a non-nullable input.
+        assert(filter.output.find(_.name == "value").exists(!_.nullable),
+          s"Nullable FilterExec output with simplification=$simplificationEnabled")
+        checkAnswer(filtered, Seq(Row("foo"), Row("bar"), Row("baz")))
+      }
+    }
+  }
+
   test("string regexp_count") {
     val df = Seq(
       ("1a 2b 14m", "\\d+"),
@@ -219,6 +275,28 @@ class StringFunctionsSuite extends SharedSparkSession {
         "regexp_replace(a, b, c)",
         "regexp_extract(a, b, 1)"),
       Row("300", "100") :: Row("400", "100") :: Row("400-400", "100") :: Nil)
+  }
+
+  test("regexp_replace keeps invalid UTF-8 bytes outside the matches") {
+    // Two distinct values whose results differ only in invalid UTF-8 bytes outside the matches.
+    checkAnswer(
+      sql("""
+        |SELECT count(DISTINCT regexp_replace(s, '\\s+', ' '))
+        |FROM VALUES
+        |  (CAST(X'4A6F73E9202050E972657A' AS STRING)),
+        |  (CAST(X'4A6F73E82050E872657A' AS STRING)) AS t(s)
+        |""".stripMargin),
+      Row(2))
+    checkAnswer(
+      sql("SELECT hex(regexp_replace(CAST(X'4A6F73E9' AS STRING), 'x', 'y'))"),
+      Row("4A6F73E9"))
+    // regexp_replace returns the same bytes as replace.
+    checkAnswer(
+      sql("""
+        |SELECT hex(replace(s, '-', ' ')), hex(regexp_replace(s, '[-]', ' '))
+        |FROM VALUES (CAST(X'E92DE8' AS STRING)) AS t(s)
+        |""".stripMargin),
+      Row("E920E8", "E920E8"))
   }
 
   test("non-matching optional group") {
@@ -365,6 +443,34 @@ class StringFunctionsSuite extends SharedSparkSession {
   test("string substring function using columns") {
     val df = Seq(("Spark", 2, 3)).toDF("a", "b", "c")
     checkAnswer(df.select(substring($"a", $"b", $"c")), Row("par"))
+  }
+
+  test("SPARK-62933: substring without a length from -2147483648 returns the whole input") {
+    val df = Seq(("abc", Array[Byte](1, 2, 3)), ("", Array.empty[Byte])).toDF("a", "b")
+    checkAnswer(
+      df.selectExpr("substring(a, -2147483648)", "substring(b, -2147483648)"),
+      Seq(Row("abc", Array[Byte](1, 2, 3)), Row("", Array.empty[Byte])))
+    checkAnswer(df.select(substring($"a", Int.MinValue, Int.MaxValue)), Seq(Row("abc"), Row("")))
+    checkAnswer(sql("SELECT substring('abc', -2147483648), hex(substring(X'010203', -2147483648))"),
+      Row("abc", "010203"))
+    // A neighbouring position is unaffected.
+    checkAnswer(df.selectExpr("substring(a, -2147483647)"), Seq(Row("abc"), Row("")))
+  }
+
+  test("SPARK-62933: substring of a string ending in a truncated multi-byte sequence") {
+    // The cast wraps the bytes without validating them, so the last character of each value
+    // is a lead byte that claims more bytes than remain.
+    checkAnswer(
+      sql("SELECT hex(substring(CAST(X'41E0' AS STRING), -2147483648)), " +
+        "hex(substring(CAST(X'41F0' AS STRING), 1, 5))"),
+      Row("41E0", "41F0"))
+    val df = Seq(Array[Byte](0x41, 0xE0.toByte)).toDF("a")
+    checkAnswer(
+      df.selectExpr(
+        "hex(substring(CAST(a AS STRING), -2147483648))",
+        "hex(substring(CAST(a AS STRING), -2147483647))",
+        "hex(substring(CAST(a AS STRING), 2))"),
+      Row("41E0", "41E0", "E0"))
   }
 
   test("string encode/decode function") {

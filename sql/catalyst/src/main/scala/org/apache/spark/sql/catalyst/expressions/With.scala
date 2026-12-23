@@ -33,7 +33,7 @@ import org.apache.spark.sql.types.DataType
  * mutable slots and nothing else.
  *
  * [[With]] clears it on entry, which is per entry rather than per row: one `With` object can sit at
- * two positions of a tree, and `GenerateOrdering` enters one twice, once per comparison side.
+ * two positions of a tree.
  */
 class CommonExpressionCell extends Serializable {
   @transient private var computed: Boolean = false
@@ -191,12 +191,6 @@ case class With(child: Expression, defs: Seq[CommonExpressionDef])
    * for a plan whose expressions hold the offending `CodegenFallback`. No builder in the tree
    * reaches it today -- `Between` and `NullIf` put their references under nodes that generate code
    * -- so this is for the next builder and for the nested case.
-   *
-   * One object is registered however many times this is generated, so a stateful definition
-   * advances across the two keys `GenerateOrdering` generates. That predates this expression: a
-   * stateful `CodegenFallback` sort key behaves the same way with no `With` in the tree, since
-   * `freshCopyIfContainsStatefulExpression` does not reach a stateful leaf that leaves
-   * `LeafLike`'s default `withNewChildrenInternal` in place.
    */
   override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     if (refUnderCodegenFallback) {
@@ -360,7 +354,21 @@ case class CommonExpressionDef(child: Expression, id: CommonExpressionId = new C
  */
 case class CommonExpressionRef(id: CommonExpressionId, dataType: DataType, nullable: Boolean)
   extends LeafExpression {
-  def this(exprDef: CommonExpressionDef) = this(exprDef.id, exprDef.dataType, exprDef.nullable)
+  def this(exprDef: CommonExpressionDef) = {
+    this(exprDef.id, exprDef.dataType, exprDef.nullable)
+    createdFrom = exprDef.child
+  }
+
+  /**
+   * The definition this reference was created from, kept only so that an error message or a
+   * generated name shows the user's expression instead of the reference (see
+   * `usePrettyExpression`). Like the binding below, it is left out of the case class parameters,
+   * so equality, hashing and canonicalization are unchanged. It is not that binding, which is
+   * empty outside `With.eval`. A copy or a deserialized reference does not have it.
+   */
+  @transient private var createdFrom: Expression = _
+
+  private[sql] def definitionCreatedFrom: Option[Expression] = Option(createdFrom)
 
   /**
    * The definition this reference names, and the cell holding its value for the current row. Both

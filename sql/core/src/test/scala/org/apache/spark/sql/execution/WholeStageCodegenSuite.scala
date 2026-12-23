@@ -4777,7 +4777,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
   test("SPARK-60760: Lambda variable names are not in the generated code") {
     val name = "lambdaName*/b"
     withTempView("t") {
-      spark.range(3).selectExpr("array(id, id + 1) AS a").createOrReplaceTempView("t")
+      spark.range(3).selectExpr("array(id, id + 1) AS a", "map('x', id, 'y', id + 1) AS m")
+        .createOrReplaceTempView("t")
       Seq(
         s"transform(a, (e, `$name`) -> e + `$name`)" ->
           Seq(Row(Seq(0, 2)), Row(Seq(1, 3)), Row(Seq(2, 4))),
@@ -4786,7 +4787,9 @@ class WholeStageCodegenSuite extends SharedSparkSession
         s"aggregate(a, 0L, (`$name`, e) -> `$name` + e, acc -> acc)" ->
           Seq(Row(1), Row(3), Row(5)),
         s"aggregate(a, 0L, (acc, e) -> acc + e, `$name` -> `$name`)" ->
-          Seq(Row(1), Row(3), Row(5))
+          Seq(Row(1), Row(3), Row(5)),
+        s"map_filter(m, (`$name`, v) -> v > 0)" ->
+          Seq(Row(Map("y" -> 1)), Row(Map("x" -> 1, "y" -> 2)), Row(Map("x" -> 2, "y" -> 3)))
       ).foreach { case (expr, expected) =>
         val df = sql(s"SELECT $expr AS r FROM t")
         genCode(df).foreach(code => assert(!code.body.contains("lambdaName")))

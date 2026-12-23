@@ -619,6 +619,39 @@
     ],
     "sqlState": "54000"
   },
+  "MALFORMED_FILE_REF": {
+    "message": [
+      "FileType value is malformed."
+    ],
+    "sub_class": {
+      "MISSING_URI_KEY": {
+        "message": [
+          "The dict is missing the required 'uri' key."
+        ]
+      },
+      "UNKNOWN_FIELD": {
+        "message": [
+          "The dict has unknown keys: <fields>. The FILE fields are: <expected>."
+        ]
+      },
+      "URI_NOT_STRING": {
+        "message": [
+          "The 'uri' field must be a string, but got <actualType>."
+        ]
+      },
+      "WRONG_ARITY": {
+        "message": [
+          "Expected <expected> fields, but got <actual>."
+        ]
+      },
+      "WRONG_TYPE": {
+        "message": [
+          "Expected <expected>, but got <actualType>."
+        ]
+      }
+    },
+    "sqlState": "22023"
+  },
   "MALFORMED_GEOGRAPHY": {
     "message": [
       "Geography binary is malformed. Please check the data source is valid."
@@ -851,6 +884,18 @@
     "message": [
       "Column <col_name> must be one of <valid_types> for plotting, got <col_type>."
     ]
+  },
+  "PROTOBUF_DESCRIPTOR_FILE_NOT_FOUND": {
+    "message": [
+      "Error reading Protobuf descriptor file at path: <filePath>."
+    ],
+    "sqlState": "42K0G"
+  },
+  "PROTOBUF_DESCRIPTOR_FILE_READ_FAILED": {
+    "message": [
+      "Failed to read Protobuf descriptor file at path: <filePath>. <error>"
+    ],
+    "sqlState": "42K0G"
   },
   "PROTOCOL_ERROR": {
     "message": [
@@ -1257,6 +1302,12 @@
       "Unsupported signature: <signature>."
     ]
   },
+  "USER_SPECIFIED_SCHEMA_NOT_SUPPORTED": {
+    "message": [
+      "`<operation>` does not support a user-specified schema. Remove the call of schema() from the reader."
+    ],
+    "sqlState": "0A000"
+  },
   "VALUE_ALLOWED": {
     "message": [
       "Value for `<arg_name>` does not allow <disallowed_value>."
@@ -1275,6 +1326,11 @@
   "VALUE_NOT_BETWEEN": {
     "message": [
       "Value for `<arg_name>` must be between <min> and <max>."
+    ]
+  },
+  "VALUE_NOT_FINITE": {
+    "message": [
+      "Value for `<arg_name>` must be finite, got '<arg_value>'."
     ]
   },
   "VALUE_NOT_NON_EMPTY_STR": {
