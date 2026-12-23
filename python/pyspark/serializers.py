@@ -262,10 +262,11 @@ class AutoBatchedSerializer(BatchedSerializer):
 
             bytes = self.serializer.dumps(vs)
             size = len(bytes)
+            fitted_batch_size = None
             if size > self._MAX_FRAME_SIZE:
                 # Release the oversized payload before serializing smaller batches.
                 del bytes
-                self._write_split_batch(vs, stream)
+                fitted_batch_size = self._write_split_batch(vs, stream)
             else:
                 write_int(size, stream)
                 stream.write(bytes)
@@ -274,6 +275,9 @@ class AutoBatchedSerializer(BatchedSerializer):
                 batch *= 2
             elif size > best * 10 and batch > 1:
                 batch //= 2
+            if fitted_batch_size is not None:
+                # Avoid another oversized batch when the next records are similar.
+                batch = min(batch, fitted_batch_size)
 
     def _write_split_batch(self, values, stream):
         if len(values) == 1:
@@ -288,11 +292,13 @@ class AutoBatchedSerializer(BatchedSerializer):
                 del bytes
                 if end - offset == 1:
                     raise ValueError("can not serialize object larger than 2G")
-                batch_size //= 2
+                # A short tail may contain fewer records than the nominal chunk size.
+                batch_size = (end - offset) // 2
             else:
                 write_int(size, stream)
                 stream.write(bytes)
                 offset = end
+        return batch_size
 
     def __repr__(self):
         return "AutoBatchedSerializer(%s)" % self.serializer
