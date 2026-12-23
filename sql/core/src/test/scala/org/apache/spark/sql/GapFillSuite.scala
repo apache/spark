@@ -1903,6 +1903,11 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 1 MICROSECOND RANGE BETWEEN " +
         "TIMESTAMP_NTZ '2026-01-01 00:00:00' - INTERVAL 1500 SECONDS AND " +
         "TIMESTAMP_NTZ '2026-01-01 00:00:00' + INTERVAL 1000 SECONDS)", 2499999999L)
+      // MAX GAP skips only a gap longer than itself, so a gap of 50 minutes still adds too many
+      // rows with MAX GAP 1 HOUR.
+      checkTooManyRows("SELECT * FROM VALUES (TIMESTAMP_NTZ '2026-01-01 00:00:00'), " +
+        "(TIMESTAMP_NTZ '2026-01-01 00:50:00') AS t(ts) GAP FILL (ORDER BY ts " +
+        "BIN WIDTH INTERVAL 1 MICROSECOND MAX GAP INTERVAL 1 HOUR)", 2999999999L)
       // A bin start after the year 9999 is checked first.
       checkOverflow("SELECT * FROM VALUES (TIMESTAMP_NTZ '9999-12-31 00:00:00'), " +
         "(TIMESTAMP_NTZ '9999-12-31 00:00:00' + INTERVAL 2 DAYS) AS t(ts) " +

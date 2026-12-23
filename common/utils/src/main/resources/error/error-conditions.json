@@ -3478,7 +3478,7 @@
   },
   "GAP_FILL_DATETIME_OVERFLOW" : {
     "message" : [
-      "GAP FILL cannot compute a bin start because it is outside the range of supported datetime values."
+      "GAP FILL cannot compute a bin start because the computation overflows the range of supported datetime values."
     ],
     "sqlState" : "22008"
   },
@@ -3550,7 +3550,7 @@
   },
   "GAP_FILL_TOO_MANY_ROWS" : {
     "message" : [
-      "GAP FILL would add <numRows> rows for one input row, more than the limit of <limit>. Use a wider BIN WIDTH, a shorter RANGE BETWEEN, or add a MAX GAP."
+      "One input row would add <numRows> rows, over the GAP FILL limit of <limit>. Use a wider BIN WIDTH, a shorter RANGE BETWEEN, or add or shorten MAX GAP."
     ],
     "sqlState" : "54000"
   },

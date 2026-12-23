@@ -83,7 +83,7 @@ class GapFillBins(
       } else if (exactBins && binWidth >= MICROS_PER_DAY) {
         // On an exact grid a day is 24 hours, so the bin is the one of the linear grid, which
         // the calendar search of TIME_BUCKET would also find. The start of the next bin is
-        // computed as that search computes it, so GAP FILL fails on the same times.
+        // computed as that search computes it, so GAP FILL fails on the same times as that search.
         val index = Math.floorDiv(Math.subtractExact(time, origin), width)
         Math.addExact(origin, Math.multiplyExact(Math.addExact(index, 1L), width))
         (index, Math.addExact(origin, Math.multiplyExact(index, width)))
