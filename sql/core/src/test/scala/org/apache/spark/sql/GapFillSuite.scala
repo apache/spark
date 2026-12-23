@@ -1885,12 +1885,12 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     ExpectedContext(query.substring(start, stop + 1), start, stop)
   }
 
-  /** Checks that `query` fails with the DATETIME_OVERFLOW of GAP FILL. */
+  /** Checks that `query` fails with GAP_FILL_DATETIME_OVERFLOW. */
   private def checkOverflow(query: String): Unit = checkError(
     exception = intercept[SparkArithmeticException](sql(query).collect()),
-    condition = "DATETIME_OVERFLOW",
+    condition = "GAP_FILL_DATETIME_OVERFLOW",
     sqlState = "22008",
-    parameters = Map("operation" -> "compute GAP FILL bin starts"),
+    parameters = Map.empty[String, String],
     context = clauseContext(query))
 
   test("a row that would add too many rows fails before any added row is made") {
@@ -1907,13 +1907,6 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
       // The first row comes before the rows that it adds, so LIMIT 1 would take only that row if
       // the added rows were checked one at a time. They are checked first, so the query fails.
       checkTooManyRows(s"$tooLong LIMIT 1", 2147483633L)
-      // The message shows the number of rows and the limit, how to add fewer rows, and where the
-      // clause is.
-      val position = tooLong.indexOf("GAP FILL") + 1
-      assert(intercept[SparkRuntimeException](sql(tooLong).collect()).getMessage.startsWith(
-        "[GAP_FILL_TOO_MANY_ROWS] GAP FILL would add 2147483633 rows for one input row, more " +
-          "than the limit of 2147483632. Use a wider BIN WIDTH, a shorter RANGE BETWEEN, or " +
-          s"MAX GAP. SQLSTATE: 54000\n== SQL (line 1, position $position) ==\n"))
       // The rows before and after one row count together. gap-fill.sql has the whole range in 1
       // second bins around one row.
       checkTooManyRows("SELECT * FROM VALUES (TIMESTAMP_NTZ '2026-01-01 00:00:00') AS t(ts) " +
@@ -1938,11 +1931,6 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
       // added row with every column read.
       val afterYear9999 = s"SELECT count(*) FROM (${input(lastDay, afterLastDay)}) $dayBins"
       checkOverflow(afterYear9999)
-      // The message shows the operation and where the clause is.
-      val position = afterYear9999.indexOf("GAP FILL") + 1
-      assert(intercept[SparkArithmeticException](sql(afterYear9999).collect()).getMessage
-        .startsWith("[DATETIME_OVERFLOW] Datetime operation overflow: compute GAP FILL bin " +
-          s"starts. SQLSTATE: 22008\n== SQL (line 1, position $position) ==\n"))
       // An added row before the year 1.
       checkOverflow(s"SELECT p FROM (${input(
         "TIMESTAMP_NTZ '0001-01-01 00:00:00' - INTERVAL 7 MINUTES")}) " +

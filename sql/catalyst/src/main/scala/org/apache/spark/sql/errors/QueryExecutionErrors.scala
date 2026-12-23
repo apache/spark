@@ -4084,8 +4084,8 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
 
   def gapFillOverflowError(context: QueryContext): SparkArithmeticException = {
     new SparkArithmeticException(
-      errorClass = "DATETIME_OVERFLOW",
-      messageParameters = Map("operation" -> "compute GAP FILL bin starts"),
+      errorClass = "GAP_FILL_DATETIME_OVERFLOW",
+      messageParameters = Map.empty,
       context = getQueryContext(context),
       summary = getSummary(context))
   }

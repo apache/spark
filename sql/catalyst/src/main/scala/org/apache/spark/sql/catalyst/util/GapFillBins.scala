@@ -71,7 +71,7 @@ class GapFillBins(
   // its bin number times the width does not fit in a long. With TIMESTAMP or TIMESTAMP_NTZ bins of
   // a day or more, `binOf` also computes the start of the next bin from its number, as the search
   // of TIME_BUCKET does, so ALIGN TO plus that number times the width must fit in a long, or
-  // DATETIME_OVERFLOW is raised.
+  // GAP_FILL_DATETIME_OVERFLOW is raised.
   private val exactBins = isDate || binWidth < MICROS_PER_DAY || zone.getRules.isFixedOffset
 
   /** Returns the number and the start of the bin that holds `time`. */
@@ -83,7 +83,7 @@ class GapFillBins(
       } else if (exactBins && binWidth >= MICROS_PER_DAY) {
         // On an exact grid a day is 24 hours, so the bin is the one of the linear grid, which
         // the calendar search of TIME_BUCKET would also find. The start of the next bin is
-        // computed as that search computes it, so the same times raise DATETIME_OVERFLOW.
+        // computed as that search computes it, so GAP FILL fails on the same times.
         val index = Math.floorDiv(Math.subtractExact(time, origin), width)
         Math.addExact(origin, Math.multiplyExact(Math.addExact(index, 1L), width))
         (index, Math.addExact(origin, Math.multiplyExact(index, width)))
