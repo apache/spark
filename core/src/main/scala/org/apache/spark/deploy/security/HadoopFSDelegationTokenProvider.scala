@@ -182,7 +182,7 @@ private[deploy] class HadoopFSDelegationTokenProvider
   }
 }
 
-private[deploy] object HadoopFSDelegationTokenProvider {
+private[deploy] object HadoopFSDelegationTokenProvider extends Logging {
   def hadoopFSsToAccess(
       sparkConf: SparkConf,
       hadoopConf: Configuration): Set[FileSystem] = {
@@ -191,8 +191,17 @@ private[deploy] object HadoopFSDelegationTokenProvider {
     // scalastyle:on FileSystemGet
 
     val filesystemsToAccess = sparkConf.get(KERBEROS_FILESYSTEMS_TO_ACCESS)
-      .map(new Path(_).getFileSystem(hadoopConf))
-      .toSet
+      .flatMap { uri =>
+        try {
+          Some(new Path(uri).getFileSystem(hadoopConf))
+        } catch {
+          case e: NonFatal =>
+            logWarning(
+              s"Failed to get filesystem for URI $uri, skipping delegation" +
+                s" token acquisition for this filesystem: ${e.getMessage}")
+            None
+        }
+      }.toSet
 
     val master = sparkConf.get("spark.master", null)
     val stagingFS = if (master != null && master.contains("yarn")) {
