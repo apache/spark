@@ -32,7 +32,7 @@ import org.apache.spark.sql.execution.CommandExecutionMode
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, InMemoryFileIndex, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.internal.SQLConf.V2_SESSION_CATALOG_IMPLEMENTATION
+import org.apache.spark.sql.internal.SQLConf.{LEGACY_ALLOW_MULTI_INSERT_READ_AFTER_WRITE, V2_SESSION_CATALOG_IMPLEMENTATION}
 import org.apache.spark.sql.internal.StaticSQLConf.SPARK_SESSION_EXTENSIONS
 import org.apache.spark.sql.sources.BaseRelation
 import org.apache.spark.sql.test.SharedSparkSession
@@ -89,9 +89,32 @@ class MultiInsertSessionCatalogSuite extends QueryTest with SharedSparkSession {
 
   // Analyzes the statement without running it, as the relations of DeltaShapedReads cannot be
   // scanned.
-  private def analyze(query: String): Unit = {
-    spark.sessionState.executePlan(
-      spark.sessionState.sqlParser.parsePlan(query), CommandExecutionMode.SKIP).assertAnalyzed()
+  private def analyzedPlan(query: String): LogicalPlan = {
+    val qe = spark.sessionState.executePlan(
+      spark.sessionState.sqlParser.parsePlan(query), CommandExecutionMode.SKIP)
+    qe.assertAnalyzed()
+    qe.analyzed
+  }
+
+  private def analyze(query: String): Unit = analyzedPlan(query)
+
+  // Asserts that the clauses of the statement read events only with relations that `isV1Read`
+  // accepts, and with no DSv2 relation, so that the check relates a V1 read to the V2 write. The
+  // statement is analyzed under the legacy conf, which skips the check, so that its plan has the
+  // reads that the check rejects.
+  private def checkReadsOfEvents(query: String)(isV1Read: LogicalRelation => Boolean): Unit = {
+    val reads = withSQLConf(LEGACY_ALLOW_MULTI_INSERT_READ_AFTER_WRITE.key -> "true") {
+      analyzedPlan(query).collectWithSubqueries {
+        case r: LogicalRelation => r
+        case r: DataSourceV2Relation => r
+      }
+    }
+    assert(!reads.exists(_.isInstanceOf[DataSourceV2Relation]),
+      s"A read of events is a DSv2 relation:\n${reads.mkString("\n")}")
+    assert(reads.nonEmpty && reads.forall {
+      case r: LogicalRelation => isV1Read(r)
+      case _ => false
+    }, s"A read of events is not the expected V1 relation:\n${reads.mkString("\n")}")
   }
 
   test("multi-insert rejects archiving rows of a session catalog table that an earlier clause " +
@@ -112,6 +135,11 @@ class MultiInsertSessionCatalogSuite extends QueryTest with SharedSparkSession {
   test("multi-insert rejects a clause that reads with a V1 relation by name a session catalog " +
       "table that an earlier V2 write prunes") {
     withEventTables(s"TBLPROPERTIES ('${DeltaShapedReads.READ_AS}' = 'name')") {
+      checkReadsOfEvents(archiveAndPrune()) {
+        case LogicalRelation(_: AnalysisOnlyRelation, _, Some(table), _, _, _) =>
+          table.identifier.table == "events"
+        case _ => false
+      }
       checkArchiveRejected(
         intercept[AnalysisException](analyze(archiveAndPrune())),
         "`spark_catalog`.`default`.`events`")
@@ -124,6 +152,11 @@ class MultiInsertSessionCatalogSuite extends QueryTest with SharedSparkSession {
     withTempDir { dir =>
       withEventTables(
           s"LOCATION '${dir.toURI}' TBLPROPERTIES ('${DeltaShapedReads.READ_AS}' = 'path')") {
+        // A read by path has no catalog table, so only the location relates it to the V2 write.
+        checkReadsOfEvents(archiveAndPrune()) {
+          case LogicalRelation(_: HadoopFsRelation, _, None, _, _, _) => true
+          case _ => false
+        }
         checkArchiveRejected(
           intercept[AnalysisException](analyze(archiveAndPrune())),
           "`spark_catalog`.`default`.`events`")

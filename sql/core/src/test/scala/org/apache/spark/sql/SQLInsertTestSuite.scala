@@ -29,11 +29,12 @@ import org.apache.spark.sql.connector.{LookupOnlyTableCatalogOptionsSource, Writ
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, Identifier, InMemoryPartitionTableCatalog, TableCatalog}
 import org.apache.spark.sql.execution.{CommandExecutionMode, CommandResultExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.datasources.InsertIntoDataSourceCommand
 import org.apache.spark.sql.execution.datasources.v2.ExternalLookupRelation
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.sources.{InsertableFileSource, PlainInsertableSource, SimpleInsert, SimpleInsertSource}
+import org.apache.spark.sql.sources.{InsertableFileRelation, InsertableFileSource, PlainInsertableSource, SimpleInsert, SimpleInsertSource}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{DataType, IntegerType, SQLUserDefinedType, UserDefinedType}
 import org.apache.spark.tags.DataSourceV2Test
@@ -643,6 +644,28 @@ trait SQLInsertTestSuite extends QueryTest with AdaptiveSparkPlanHelper {
     }
   }
 
+  test("multi-insert rejects a clause that reads an earlier clause's target through a CTE of a " +
+      "WITH clause without RECURSIVE") {
+    withMultiInsertTables {
+      // Without RECURSIVE, the analyzer puts the query of the CTE into each clause that reads it.
+      checkMultiInsertReadsEarlierTarget(
+        "WITH c AS (SELECT i FROM t1) FROM t2 INSERT INTO t1 SELECT i " +
+          "INSERT INTO t3 SELECT i WHERE i NOT IN (SELECT i FROM c)",
+        readingClause = 2,
+        writingClause = 1)
+    }
+  }
+
+  test("multi-insert rejects a clause whose scalar subquery reads a table an earlier clause " +
+      "writes") {
+    withMultiInsertTables {
+      checkMultiInsertReadsEarlierTarget(
+        "FROM t2 INSERT INTO t1 SELECT i INSERT INTO t3 SELECT i + (SELECT max(i) FROM t1)",
+        readingClause = 2,
+        writingClause = 1)
+    }
+  }
+
   test("multi-insert rejects a clause that reads a table an earlier dynamic overwrite writes") {
     withSQLConf(SQLConf.PARTITION_OVERWRITE_MODE.key -> "dynamic") {
       withTable("p", "snap") {
@@ -881,6 +904,20 @@ class FileSourceSQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSe
     }
   }
 
+  test("multi-insert rejects a clause that reads an earlier clause's target through a " +
+      "persistent view") {
+    withMultiInsertTables {
+      withView("pv") {
+        sql("CREATE VIEW pv AS SELECT i FROM t1")
+        checkMultiInsertReadsEarlierTarget(
+          "FROM t2 INSERT INTO t1 SELECT i " +
+            "INSERT INTO t3 SELECT i WHERE EXISTS (SELECT 1 FROM pv)",
+          readingClause = 2,
+          writingClause = 1)
+      }
+    }
+  }
+
   // An INSERT into a relation of a V1 source that is not a file source plans an
   // InsertIntoDataSourceCommand, and INSERT OVERWRITE DIRECTORY with a data source plans an
   // InsertIntoDataSourceDirCommand. Both hold their query outside of their children. A DSv2
@@ -1097,6 +1134,8 @@ class FileSourceSQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSe
                 "readingClause" -> "2",
                 "writingClause" -> "1"))
             checkAnswer(spark.table("v"), Seq(Row(1), Row(2)))
+            // t4 holds the files of v, and the second statement did not append to it.
+            checkAnswer(spark.table("t4"), Seq(Row(1), Row(2)))
             checkAnswer(spark.table("t3"), Nil)
           }
         }
@@ -1144,6 +1183,66 @@ class FileSourceSQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSe
             "readingClause" -> "2",
             "writingClause" -> "1"))
         checkAnswer(spark.table("t3"), Nil)
+      }
+    }
+  }
+
+  test("multi-insert rejects a clause that reads a data source table that an earlier insertable " +
+      "relation clause writes") {
+    withMultiInsertTables {
+      withTable("sink_t") {
+        sql(s"CREATE TABLE sink_t (i INT) USING ${classOf[SimpleInsertSource].getName}")
+        // An INSERT into the table plans an InsertIntoDataSourceCommand of a relation that has
+        // the table, which names the target.
+        val insert = spark.sessionState.executePlan(
+          spark.sessionState.sqlParser.parsePlan("INSERT INTO sink_t SELECT i FROM t2"),
+          CommandExecutionMode.SKIP).analyzed
+        assert(insert.exists {
+          case c: InsertIntoDataSourceCommand => c.logicalRelation.catalogTable.isDefined
+          case _ => false
+        }, insert.treeString)
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("FROM t2 INSERT INTO sink_t SELECT i " +
+              "INSERT INTO t3 SELECT i WHERE EXISTS (SELECT 1 FROM sink_t)")
+          },
+          condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+          sqlState = Some("42809"),
+          parameters = Map(
+            "relation" -> "`spark_catalog`.`default`.`sink_t`",
+            "readingClause" -> "2",
+            "writingClause" -> "1"))
+        checkAnswer(spark.table("t3"), Nil)
+      }
+    }
+  }
+
+  test("multi-insert names an insertable file relation with several paths by its class") {
+    withMultiInsertTables {
+      withTempPath { dir1 =>
+        withTempPath { dir2 =>
+          Seq(dir1, dir2).foreach { dir =>
+            spark.range(1, 2).selectExpr("CAST(id AS INT) AS i").write.parquet(dir.toURI.toString)
+          }
+          withTempView("v") {
+            // An INSERT into v plans an InsertIntoDataSourceCommand of a file source relation
+            // with two root paths, and a read of its second path relates to it by that path.
+            sql(s"CREATE TEMPORARY VIEW v USING ${classOf[InsertableFileSource].getName} " +
+              s"OPTIONS (paths '${dir1.toURI},${dir2.toURI}')")
+            checkError(
+              exception = intercept[AnalysisException] {
+                sql("FROM t2 INSERT INTO v SELECT i INSERT INTO t3 SELECT i " +
+                  s"WHERE i NOT IN (SELECT i FROM parquet.`${dir2.toURI}`)")
+              },
+              condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+              sqlState = Some("42809"),
+              parameters = Map(
+                "relation" -> classOf[InsertableFileRelation].getName,
+                "readingClause" -> "2",
+                "writingClause" -> "1"))
+            checkAnswer(spark.table("t3"), Nil)
+          }
+        }
       }
     }
   }
@@ -1229,6 +1328,49 @@ class DSV2SQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSession 
           |""".stripMargin)
       checkAnswer(spark.table("events"), Row(2, "2026-06-01"))
       checkAnswer(spark.table("events_archive"), Row(1, "2026-01-01"))
+    }
+  }
+
+  test("multi-insert rejects a clause that reads a table an earlier INSERT INTO REPLACE WHERE " +
+      "writes") {
+    withMultiInsertTables {
+      // An INSERT INTO ... REPLACE WHERE is a V2 overwrite by a condition.
+      checkMultiInsertReadsEarlierTarget(
+        "FROM t2 INSERT INTO t1 REPLACE WHERE i = 3 SELECT i " +
+          "INSERT INTO t3 SELECT i WHERE i NOT IN (SELECT i FROM t1)",
+        readingClause = 2,
+        writingClause = 1)
+    }
+  }
+
+  test("multi-insert compares table names with regard to case if spark.sql.caseSensitive is true") {
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      withMultiInsertTables {
+        withTable("T1") {
+          // The in-memory catalog keeps a name as it is spelled, so t1 and T1 are two tables.
+          createTable("T1", Seq("i"), Seq("int"))
+          // The second clause reads t1, which no clause writes.
+          sql("FROM t2 INSERT INTO T1 SELECT i " +
+            "INSERT INTO t3 SELECT i WHERE i NOT IN (SELECT i FROM t1)")
+          checkAnswer(spark.table("T1"), Row(3))
+          checkAnswer(spark.table("t3"), Row(3))
+
+          checkError(
+            exception = intercept[AnalysisException] {
+              sql("FROM t2 INSERT INTO T1 SELECT i " +
+                "INSERT INTO t3 SELECT i WHERE i NOT IN (SELECT i FROM T1)")
+            },
+            condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+            sqlState = Some("42809"),
+            parameters = Map(
+              "relation" -> "`testcat`.`T1`",
+              "readingClause" -> "2",
+              "writingClause" -> "1"))
+          checkAnswer(spark.table("t1"), Seq(Row(1), Row(2)))
+          checkAnswer(spark.table("T1"), Row(3))
+          checkAnswer(spark.table("t3"), Row(3))
+        }
+      }
     }
   }
 

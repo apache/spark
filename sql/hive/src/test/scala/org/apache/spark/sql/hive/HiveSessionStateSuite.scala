@@ -18,6 +18,8 @@
 package org.apache.spark.sql.hive
 
 import org.apache.spark.sql._
+import org.apache.spark.sql.catalyst.analysis.Analyzer
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.execution.datasources.HiveOnlyCheck
 import org.apache.spark.sql.hive.test.TestHiveSingleton
 import org.apache.spark.sql.internal.SessionStateBuilder
@@ -43,12 +45,19 @@ class HiveSessionStateSuite extends SessionStateSuite with TestHiveSingleton {
     // `HiveSessionStateBuilder` builds its own analyzer, so a check rule added to
     // `BaseSessionStateBuilder` is silently skipped in Hive sessions unless it is added there too.
     val session = hiveContext.sparkSession
-    val inMemoryRules = new SessionStateBuilder(session, None).build().analyzer.extendedCheckRules
-    val hiveRules = session.sessionState.analyzer.extendedCheckRules.map(_.getClass)
-    // `HiveOnlyCheck` rejects Hive tables, which a Hive session supports.
-    val missing = inMemoryRules.filterNot(_ == HiveOnlyCheck).map(_.getClass)
-      .filterNot(hiveRules.contains)
-    assert(missing.isEmpty, s"Check rules missing in the Hive analyzer: ${missing.mkString(", ")}")
+    val inMemoryAnalyzer = new SessionStateBuilder(session, None).build().analyzer
+    val hiveAnalyzer = session.sessionState.analyzer
+    Seq[(String, Analyzer => Seq[LogicalPlan => Unit])](
+      "extendedCheckRules" -> (_.extendedCheckRules),
+      "extendedCheckRulesBeforeCTEInlining" -> (_.extendedCheckRulesBeforeCTEInlining)
+    ).foreach { case (list, rulesOf) =>
+      val hiveRules = rulesOf(hiveAnalyzer).map(_.getClass)
+      // `HiveOnlyCheck` rejects Hive tables, which a Hive session supports.
+      val missing = rulesOf(inMemoryAnalyzer).filterNot(_ == HiveOnlyCheck).map(_.getClass)
+        .filterNot(hiveRules.contains)
+      assert(missing.isEmpty,
+        s"Check rules of $list missing in the Hive analyzer: ${missing.mkString(", ")}")
+    }
   }
 
   test("Clone then newSession") {

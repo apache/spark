@@ -19,35 +19,40 @@ package org.apache.spark.sql.sources
 
 import org.apache.hadoop.fs.Path
 
-import org.apache.spark.sql.{DataFrame, SaveMode, SQLContext}
+import org.apache.spark.sql.{DataFrame, SaveMode, SparkSession, SQLContext}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, InMemoryFileIndex}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.types.StructType
 
 /**
  * A test source whose relation is both a file source relation and an [[InsertableRelation]]. It
- * reads the Parquet files of column `i INT` under the `path` option, and an insert into it writes
- * Parquet files there. An INSERT into such a relation plans an InsertIntoDataSourceCommand, while
- * a read of it plans a file source scan.
+ * reads the Parquet files of column `i INT` under the `path` option, or under each path of the
+ * comma-separated `paths` option, and an insert into it writes Parquet files under its path. An
+ * INSERT into such a relation plans an InsertIntoDataSourceCommand, while a read of it plans a
+ * file source scan.
  */
 class InsertableFileSource extends RelationProvider {
   override def createRelation(
       sqlContext: SQLContext,
       parameters: Map[String, String]): BaseRelation = {
-    val spark = sqlContext.sparkSession
-    val path = new Path(parameters("path"))
-    new HadoopFsRelation(
-      location = new InMemoryFileIndex(spark, Seq(path), Map.empty, None),
-      partitionSchema = new StructType(),
-      dataSchema = new StructType().add("i", "int"),
-      bucketSpec = None,
-      fileFormat = new ParquetFileFormat,
-      options = Map.empty)(spark) with InsertableRelation {
-      override def insert(data: DataFrame, overwrite: Boolean): Unit = {
-        data.write.mode(if (overwrite) SaveMode.Overwrite else SaveMode.Append)
-          .parquet(path.toString)
-      }
-    }
+    val paths = parameters.get("paths").map(_.split(",").toSeq).getOrElse(Seq(parameters("path")))
+    new InsertableFileRelation(sqlContext.sparkSession, paths.map(new Path(_)))
+  }
+}
+
+/** The relation of [[InsertableFileSource]]. Only a relation with one path can be written. */
+class InsertableFileRelation(spark: SparkSession, paths: Seq[Path])
+  extends HadoopFsRelation(
+    location = new InMemoryFileIndex(spark, paths, Map.empty, None),
+    partitionSchema = new StructType(),
+    dataSchema = new StructType().add("i", "int"),
+    bucketSpec = None,
+    fileFormat = new ParquetFileFormat,
+    options = Map.empty)(spark) with InsertableRelation {
+  override def insert(data: DataFrame, overwrite: Boolean): Unit = {
+    require(paths.length == 1, s"Cannot insert into the paths ${paths.mkString(", ")}")
+    data.write.mode(if (overwrite) SaveMode.Overwrite else SaveMode.Append)
+      .parquet(paths.head.toString)
   }
 }
 

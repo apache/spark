@@ -1150,6 +1150,34 @@ class InsertSuite extends QueryTest with TestHiveSingleton with BeforeAndAfter {
     }
   }
 
+  test("multi-insert rejects a clause that reads a Hive text table that an earlier dynamic " +
+      "partition overwrite writes") {
+    withSQLConf("hive.exec.dynamic.partition.mode" -> "nonstrict") {
+      withTable("p", "snap") {
+        sql("CREATE TABLE p (id INT) PARTITIONED BY (d STRING) STORED AS TEXTFILE")
+        sql("CREATE TABLE snap (id INT, d STRING) STORED AS TEXTFILE")
+        sql("INSERT INTO p VALUES (1, 'a'), (2, 'b')")
+        // The overwrite of p is an InsertIntoHiveTable with a dynamic partition.
+        val overwrite = spark.sessionState.executePlan(
+          spark.sessionState.sqlParser.parsePlan(
+            "INSERT OVERWRITE TABLE p PARTITION (d) SELECT id, d FROM snap"),
+          CommandExecutionMode.SKIP).analyzed
+        assert(overwrite.exists {
+          case i: InsertIntoHiveTable => i.partition == Map("d" -> None)
+          case _ => false
+        }, overwrite.treeString)
+        checkMultiInsertReadAfterWrite(
+          "FROM p INSERT OVERWRITE TABLE p PARTITION (d) SELECT id * 10, d " +
+            "INSERT INTO snap SELECT id, d",
+          "`spark_catalog`.`default`.`p`",
+          readingClause = 2,
+          writingClause = 1)
+        checkAnswer(spark.table("p"), Seq(Row(1, "a"), Row(2, "b")))
+        checkAnswer(spark.table("snap"), Nil)
+      }
+    }
+  }
+
   test("insert overwrite to dir from non-existent table") {
     withTempDir { dir =>
       val path = dir.toURI.getPath
