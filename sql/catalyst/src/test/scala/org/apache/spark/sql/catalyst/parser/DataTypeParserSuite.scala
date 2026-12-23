@@ -266,15 +266,41 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
   }
 
   test("SPARK-62156: OBJECT attribute names must be non-empty and unique") {
-    def checkDuplicate(sql: String, name: String, objectType: String): Unit = checkError(
-      exception = intercept[AnalysisException](parse(sql)),
-      condition = "OBJECT_DUPLICATE_ATTRIBUTE",
-      parameters = Map("attributeName" -> s"`$name`", "objectType" -> ("\"" + objectType + "\"")))
-    def checkEmpty(f: => Any, position: Int, objectType: String): Unit = checkError(
-      exception = intercept[AnalysisException](f),
-      condition = "OBJECT_EMPTY_ATTRIBUTE_NAME",
-      parameters = Map(
-        "attributePosition" -> position.toString, "objectType" -> ("\"" + objectType + "\"")))
+    // `fragment` is the OBJECT that the error points at, by default the whole input.
+    def checkInvalid(
+        sql: String,
+        fragment: String,
+        condition: String,
+        sqlState: String,
+        parameters: Map[String, String],
+        parser: String => DataType): Unit = {
+      val expected = Option(fragment).getOrElse(sql)
+      val start = sql.indexOf(expected)
+      checkError(
+        exception = intercept[AnalysisException](parser(sql)),
+        condition = condition,
+        sqlState = sqlState,
+        parameters = parameters,
+        context = ExpectedContext(
+          fragment = expected, start = start, stop = start + expected.length - 1))
+    }
+    def checkDuplicate(
+        sql: String,
+        name: String,
+        objectType: String,
+        fragment: String = null,
+        parser: String => DataType = parse): Unit = checkInvalid(
+      sql, fragment, "OBJECT_DUPLICATE_ATTRIBUTE", "42711",
+      Map("attributeName" -> s"`$name`", "objectType" -> ("\"" + objectType + "\"")), parser)
+    def checkEmpty(
+        sql: String,
+        position: Int,
+        objectType: String,
+        fragment: String = null,
+        parser: String => DataType = parse): Unit = checkInvalid(
+      sql, fragment, "OBJECT_EMPTY_ATTRIBUTE_NAME", "42602",
+      Map("attributePosition" -> position.toString, "objectType" -> ("\"" + objectType + "\"")),
+      parser)
     val dupType = "OBJECT<a: INT, A: STRING>"
     withSQLConf(
         SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
@@ -283,25 +309,24 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
       checkDuplicate("object<a int, A string>", "A", dupType)
       checkDuplicate("OBJECT<a: INT, A: STRING>", "A", dupType)
       checkDuplicate("object<a int, b int, a: int>", "a", "OBJECT<a: INT, b: INT, a: INT>")
-      checkDuplicate("object<o: object<a int, A string>>", "A", dupType)
+      checkDuplicate("object<o: object<a int, A string>>", "A", dupType,
+        fragment = "object<a int, A string>")
       checkDuplicate("object<o object<x int>, O object<y int>>", "O",
         "OBJECT<o: OBJECT<x: INT>, O: OBJECT<y: INT>>")
-      checkDuplicate("struct<s: array<object<a int, A string>>>", "A", dupType)
-      checkDuplicate("map<string, object<a: int, A: string>>", "A", dupType)
-      checkError(
-        exception = intercept[AnalysisException](DataType.fromDDL("object<a int, A string>")),
-        condition = "OBJECT_DUPLICATE_ATTRIBUTE",
-        parameters = Map("attributeName" -> "`A`", "objectType" -> ("\"" + dupType + "\"")))
-      checkError(
-        exception = intercept[AnalysisException](
-          StructType.fromDDL("o object<a: int, A: string>")),
-        condition = "OBJECT_DUPLICATE_ATTRIBUTE",
-        parameters = Map("attributeName" -> "`A`", "objectType" -> ("\"" + dupType + "\"")))
+      checkDuplicate("struct<s: array<object<a int, A string>>>", "A", dupType,
+        fragment = "object<a int, A string>")
+      checkDuplicate("map<string, object<a: int, A: string>>", "A", dupType,
+        fragment = "object<a: int, A: string>")
+      checkDuplicate("object<a int, A string>", "A", dupType, parser = DataType.fromDDL)
+      checkDuplicate("o object<a: int, A: string>", "A", dupType,
+        fragment = "object<a: int, A: string>", parser = StructType.fromDDL)
       // Quoted empty identifiers, in both spellings.
-      checkEmpty(parse("object<`` int>"), 1, "OBJECT<``: INT>")
-      checkEmpty(parse("object<a: int, ``: string>"), 2, "OBJECT<a: INT, ``: STRING>")
-      checkEmpty(parse("object<o: object<``: int>>"), 1, "OBJECT<``: INT>")
-      checkEmpty(DataType.fromDDL("object<a int, `` int>"), 2, "OBJECT<a: INT, ``: INT>")
+      checkEmpty("object<`` int>", 1, "OBJECT<``: INT>")
+      checkEmpty("object<a: int, ``: string>", 2, "OBJECT<a: INT, ``: STRING>")
+      checkEmpty("object<o: object<``: int>>", 1, "OBJECT<``: INT>",
+        fragment = "object<``: int>")
+      checkEmpty("object<a int, `` int>", 2, "OBJECT<a: INT, ``: INT>",
+        parser = DataType.fromDDL)
       // OBJECT<> is allowed.
       assert(parse("object<>") === SqlObjectType(Array.empty))
       assert(parse("object<o: object<>, p object<>>") === SqlObjectType(Array(
@@ -318,7 +343,7 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
         StructField("a", IntegerType), StructField("A", StringType))))
       assert(DataType.fromDDL("object<o: object<a int, A int>>").isInstanceOf[SqlObjectType])
       checkDuplicate("object<A: int, A string>", "A", "OBJECT<A: INT, A: STRING>")
-      checkEmpty(parse("object<``: int>"), 1, "OBJECT<``: INT>")
+      checkEmpty("object<``: int>", 1, "OBJECT<``: INT>")
     }
     // The feature flag is checked before the attribute names.
     withSQLConf(

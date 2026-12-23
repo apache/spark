@@ -33,19 +33,35 @@ import org.apache.spark.util.SparkStringUtils
 @Unstable
 case class SqlObjectType(fields: Array[StructField]) extends DataType {
 
-  // Checked in the constructor so that every path (parser, JSON, copy, file readers) validates
-  // attribute names under the session's resolver.
+  // Only rules that hold in every session are checked here: catalogs and files rebuild persisted
+  // schemas through this constructor, possibly in a session with another case sensitivity.
   {
-    // Same semantics as caseSensitiveResolution / caseInsensitiveResolution.
-    val resolver: (String, String) => Boolean =
-      if (SqlApiConf.get.caseSensitiveAnalysis) _ == _ else _.equalsIgnoreCase(_)
+    val names = new java.util.HashSet[String]()
     fields.indices.foreach { i =>
       val name = fields(i).name
       if (name.isEmpty) {
         throw DataTypeErrors.objectEmptyAttributeNameError(i + 1, this)
       }
-      if ((0 until i).exists(j => resolver(fields(j).name, name))) {
+      if (!names.add(name)) {
         throw DataTypeErrors.objectDuplicateAttributeError(name, this)
+      }
+    }
+  }
+
+  /**
+   * Checks that the attribute names are unique under the given case sensitivity. Call this where
+   * a user introduces the type, not when restoring a persisted schema. Nested types are not
+   * checked.
+   */
+  private[sql] def checkAttributeNames(caseSensitive: Boolean): Unit = {
+    // The constructor already rejects exact duplicates.
+    if (!caseSensitive) {
+      // Same semantics as caseInsensitiveResolution, which uses equalsIgnoreCase.
+      val names = new java.util.TreeSet[String](String.CASE_INSENSITIVE_ORDER)
+      fields.foreach { field =>
+        if (!names.add(field.name)) {
+          throw DataTypeErrors.objectDuplicateAttributeError(field.name, this)
+        }
       }
     }
   }

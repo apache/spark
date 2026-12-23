@@ -3640,6 +3640,29 @@ class HiveDDLSuite
     }
   }
 
+  test("SPARK-62156: Hive views with case-sensitive OBJECT attributes stay accessible") {
+    withView("v_object_case") {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "true") {
+        sql(
+          """CREATE VIEW v_object_case AS
+            |SELECT CAST(NULL AS STRUCT<o: OBJECT<a: INT, A: INT>>) AS s""".stripMargin)
+      }
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "false") {
+        val columns = sql("DESCRIBE TABLE v_object_case").collect()
+          .map(r => r.getString(0) -> r.getString(1)).toMap
+        assert(columns("s") == "struct<o:object<a:int,A:int>>")
+        // The view body is analyzed with the case sensitivity captured when it was created.
+        checkAnswer(sql("SELECT s IS NULL FROM v_object_case"), Row(true))
+        sql("DROP VIEW v_object_case")
+        assert(!spark.sessionState.catalog.tableExists(TableIdentifier("v_object_case")))
+      }
+    }
+  }
+
   test("SPARK-62609: Hive serde tables reject UUID partitions before creation") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       withTable("t_uuid") {

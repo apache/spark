@@ -19,7 +19,14 @@ org.apache.spark.sql.catalyst.parser.ParseException
   "messageParameters" : {
     "attributeName" : "`a`",
     "objectType" : "\"OBJECT<a: INT, a: INT>\""
-  }
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 28,
+    "stopIndex" : 47,
+    "fragment" : "OBJECT<a INT, a INT>"
+  } ]
 }
 
 
@@ -35,7 +42,14 @@ org.apache.spark.sql.catalyst.parser.ParseException
   "messageParameters" : {
     "attributeName" : "`a`",
     "objectType" : "\"OBJECT<A: INT, a: INT>\""
-  }
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 28,
+    "stopIndex" : 47,
+    "fragment" : "OBJECT<A INT, a INT>"
+  } ]
 }
 
 
@@ -51,7 +65,14 @@ org.apache.spark.sql.catalyst.parser.ParseException
   "messageParameters" : {
     "attributeName" : "`a`",
     "objectType" : "\"OBJECT<A: INT, a: INT>\""
-  }
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 34,
+    "stopIndex" : 53,
+    "fragment" : "OBJECT<A INT, a INT>"
+  } ]
 }
 
 
@@ -67,7 +88,14 @@ org.apache.spark.sql.catalyst.parser.ParseException
   "messageParameters" : {
     "attributePosition" : "1",
     "objectType" : "\"OBJECT<``: INT>\""
-  }
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 28,
+    "stopIndex" : 41,
+    "fragment" : "OBJECT<`` INT>"
+  } ]
 }
 
 
@@ -107,7 +135,14 @@ org.apache.spark.sql.catalyst.parser.ParseException
   "messageParameters" : {
     "attributeName" : "`a`",
     "objectType" : "\"OBJECT<a: INT, a: INT>\""
-  }
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 28,
+    "stopIndex" : 47,
+    "fragment" : "OBJECT<a INT, a INT>"
+  } ]
 }
 
 
@@ -123,7 +158,14 @@ org.apache.spark.sql.catalyst.parser.ParseException
   "messageParameters" : {
     "attributePosition" : "1",
     "objectType" : "\"OBJECT<``: INT>\""
-  }
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 28,
+    "stopIndex" : 41,
+    "fragment" : "OBJECT<`` INT>"
+  } ]
 }
 
 

@@ -414,15 +414,16 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
       errorClass = "OBJECT_DUPLICATE_ATTRIBUTE",
       messageParameters = Map(
         "attributeName" -> toSQLId(Seq(attributeName)),
-        "objectType" -> toSQLType(objectType)))
+        "objectType" -> toSQLType(objectType)),
+      origin = CurrentOrigin.get)
   }
 
   def objectEmptyAttributeNameError(position: Int, objectType: DataType): Throwable = {
     new AnalysisException(
       errorClass = "OBJECT_EMPTY_ATTRIBUTE_NAME",
-      messageParameters = Map(
-        "attributePosition" -> position.toString,
-        "objectType" -> toSQLType(objectType)))
+      messageParameters =
+        Map("attributePosition" -> position.toString, "objectType" -> toSQLType(objectType)),
+      origin = CurrentOrigin.get)
   }
 
 }
