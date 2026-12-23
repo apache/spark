@@ -75,6 +75,22 @@ class SQLFunctionSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62156: load a SQL function under a captured conf with a removed config") {
+    withUserDefinedFunction("removed_conf_f" -> false) {
+      sql("CREATE FUNCTION removed_conf_f(x INT) RETURNS INT RETURN x")
+      val function = spark.sessionState.catalog.externalCatalog
+        .getFunction("default", "removed_conf_f")
+      // Views and SQL functions restore the configs captured by older versions unvalidated.
+      val capturedConf = new SQLConf()
+      capturedConf.settings.put(
+        "spark.sql.streaming.statefulOperator.checkCorrectness.enabled", "false")
+      SQLConf.withExistingConf(capturedConf) {
+        val loaded = SQLFunction.fromCatalogFunction(function, spark.sessionState.sqlParser)
+        assert(loaded.inputParam.get.fieldNames.toSeq === Seq("x"))
+      }
+    }
+  }
+
   test("SPARK-59970: a SQL function does not inherit the IDENTIFIER-clause variables of the " +
     "functions it calls") {
     withUserDefinedFunction("ident_callee" -> false, "ident_caller" -> false) {
