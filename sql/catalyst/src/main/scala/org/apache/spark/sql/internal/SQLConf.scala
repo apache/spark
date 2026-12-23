@@ -472,6 +472,26 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED =
+    buildConf("spark.sql.analyzer.updateOuterReferencesAboveAggregate.enabled")
+      .internal()
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .doc(
+        "When true, the analyzer resolves the outer references of a correlated subquery in a " +
+        "filter above an Aggregate in two more cases. First, when operators sit between the " +
+        "filter and the Aggregate, such as the Projects of a HAVING clause over a SELECT list " +
+        "that references a lateral column alias, it points the outer references that those " +
+        "operators cannot evaluate, such as aggregates of the outer query and renamed grouping " +
+        "columns, at the outputs of the operators that carry them. Second, for a filter directly " +
+        "over the Aggregate whose subquery reads a column that the Aggregate does not output, it " +
+        "compares no expression that holds an aggregate of the subquery itself with the outputs " +
+        "of the Aggregate. In both cases, a subquery whose outer references change records them " +
+        "as its outer attributes. When false, the analyzer handles these subqueries as in " +
+        "earlier releases.")
+      .booleanConf
+      .createWithDefault(true)
+
   val BLOCK_CREATE_TEMP_TABLE_USING_PROVIDER =
     buildConf("spark.sql.legacy.blockCreateTempTableUsingProvider")
       .doc("If enabled, we fail legacy CREATE TEMPORARY TABLE ... USING provider during parsing.")
@@ -7791,23 +7811,6 @@ object SQLConf {
       .doc("Handle correlation over nested data extract expressions by pulling out the " +
         "expression into the outer plan. This enables correlation on map attributes for example.")
       .version("4.0.0")
-      .booleanConf
-      .createWithDefault(true)
-
-  val UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED =
-    buildConf("spark.sql.analyzer.updateOuterReferencesOverProjects.enabled")
-      .internal()
-      .doc("When true, the analyzer also points the outer references of a correlated subquery " +
-        "in a filter over Projects, and the Generates of the generators they select, that end " +
-        "at an Aggregate, such as the HAVING filter of a query whose SELECT list references a " +
-        "lateral column alias, at the outputs of those Projects when the Projects cannot " +
-        "evaluate them as written, such as aggregates of the outer query and renamed grouping " +
-        "columns. It also records the updated outer references as the outer attributes of the " +
-        "subquery, which it does for a filter directly over an Aggregate when those attributes " +
-        "read a column that the Aggregate does not output. When false, the analyzer handles " +
-        "these subqueries as in earlier releases.")
-      .version("4.5.0")
-      .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(true)
 

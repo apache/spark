@@ -333,7 +333,7 @@ class SQLFunctionSuite extends SharedSparkSession {
     // same query with its function calls written out.
     withUserDefinedFunction("plus_one" -> true) {
       sql("CREATE TEMPORARY FUNCTION plus_one(x INT) RETURNS INT RETURN x + 1")
-      withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
+      withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> "true") {
         val data = "VALUES (1, 10), (1, 20), (2, 30), (3, 40), (3, 50) AS data(k, v)"
         val exists = "EXISTS (SELECT 1 FROM VALUES (15), (35) AS s(x) WHERE s.x > max(data.v))"
         // The outer aggregate reads only the grouping column, which the SELECT list outputs.
@@ -387,22 +387,33 @@ class SQLFunctionSuite extends SharedSparkSession {
           }
         }
         // Written out, the query next to the outer aggregate has its HAVING Filter directly over
-        // the Aggregate, which outputs both outer attributes of the subquery, k and max(v). So for
-        // backward compatibility the subquery is updated in the legacy way: `count(1) + outer(k)`
-        // is pointed at ck, the outer attributes are kept, and the query returns its row. The outer
-        // aggregate keeps the subquery above the Aggregate: with the grouping column k as its only
-        // outer attribute, the optimizer could push the subquery below the Aggregate, where ck is
-        // not available. Pin the fixed-point analyzer, whose legacy update this checks; the
-        // single-pass analyzer rejects this form with INVALID_WHERE_CONDITION.
+        // the Aggregate, which outputs both outer attributes of the subquery, k and max(v). So the
+        // subquery is updated in the legacy way, as before: `count(1) + outer(k)` is pointed at
+        // ck, the outer attributes are kept, and the query returns a row. That answers the
+        // subquery's own count(*) with the count of the outer group, a known issue of the legacy
+        // way, which the analyzer keeps so that this query, which analyzes already, does not
+        // change. So this checks that the plan and the row are the same with the configuration on
+        // and off, not that the row is right. The outer aggregate keeps the subquery above the
+        // Aggregate: with the grouping column k as its only outer attribute, the optimizer could
+        // push the subquery below the Aggregate, where ck is not available. Pin the fixed-point
+        // analyzer, whose legacy update this checks; the single-pass analyzer rejects this form
+        // with INVALID_WHERE_CONDITION.
         withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
-          val writtenOut = sql(s"SELECT k, count(*) + k AS ck, k + 1 AS pk FROM $data " +
+          val writtenOutQuery = s"SELECT k, count(*) + k AS ck, k + 1 AS pk FROM $data " +
             "GROUP BY k HAVING EXISTS (SELECT 1 FROM VALUES (4) AS s(x) " +
-            s"WHERE $nextToOuterAggregate)")
+            s"WHERE $nextToOuterAggregate)"
+          val writtenOut = sql(writtenOutQuery)
           checkAnswer(writtenOut, Row(3, 5, 4))
           val writtenOutSubquery =
             writtenOut.queryExecution.analyzed.collectFirst { case Filter(e: Exists, _) => e }.get
           assert(writtenOutSubquery.outerAttrs.map(_.asInstanceOf[Attribute].name) ===
             Seq("k", "max(v)"))
+          withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> "false") {
+            val legacy = sql(writtenOutQuery)
+            checkAnswer(legacy, Row(3, 5, 4))
+            comparePlans(legacy.queryExecution.analyzed, writtenOut.queryExecution.analyzed,
+              checkAnalysis = false)
+          }
         }
       }
     }
@@ -423,7 +434,7 @@ class SQLFunctionSuite extends SharedSparkSession {
       // analyzer does not support SQL functions yet.
       withSQLConf(
         SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-        SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
+        SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> "true") {
         Seq(
           // (the key in the SELECT list, its name, the outer attribute of the subquery)
           ("k", "k", "k"),

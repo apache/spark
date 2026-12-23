@@ -797,7 +797,7 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
       // analyzer does not resolve these lateral alias queries yet.
       withSQLConf(
         SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-        SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
+        SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> "true") {
         checkAnswer(sql(query(selectList)), expected)
       }
     }
@@ -839,7 +839,7 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
     // of the lateral alias rewrite carry. An outer aggregate in a HAVING subquery must still be
     // pointed at the output of that Aggregate, so that every query returns the rows of its
     // written-out form, also for the grand total row, where k is null. The subqueries reference
-    // no grouping column of the outer query.
+    // no grouping column of the outer query; the queries that still fail include ones that do.
     withTempView("sales", "thresholds") {
       sql("CREATE TEMPORARY VIEW sales AS SELECT * FROM VALUES ('a', 1), ('a', 5), ('b', 2), " +
         "('b', 3), ('c', 7) AS sales(k, v)")
@@ -882,7 +882,7 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
         // analyzer does not resolve these lateral alias queries yet.
         withSQLConf(
           SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-          SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
+          SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> "true") {
           checkAnswer(sql(query(selectList)), expected)
         }
       }
@@ -933,15 +933,15 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
         // analyzer does not resolve these lateral alias queries yet.
         withSQLConf(
           SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-          SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
+          SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> "true") {
           checkAnswer(sql(query(selectList)), expected)
         }
       }
     }
   }
 
-  test("Outer aggregates in a HAVING subquery with the outer reference updates over Projects " +
-    "disabled") {
+  test("Outer aggregates in a HAVING subquery with the outer reference updates above an " +
+    "Aggregate disabled") {
     // With the configuration off, the analyzer handles HAVING subqueries as in earlier releases:
     // the lateral alias query keeps max(outer(sales.v)), the written-out GROUP BY dept * 10
     // query keeps the outer attribute dept, which the Aggregate does not output, and a HAVING
@@ -963,12 +963,12 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
       // configuration on and off; the single-pass analyzer does not resolve the first two queries.
       withSQLConf(
         SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-        SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
+        SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> "true") {
         checkAnswer(sql(lateralAlias),
           Row("a", 2, true) :: Row("b", 2, true) :: Row("c", 1, false) :: Nil)
         checkAnswer(sql(writtenOut), Row(10, 2) :: Row(20, 1) :: Nil)
         val directPlan = sql(direct).queryExecution.analyzed
-        withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "false") {
+        withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> "false") {
           val lateralAliasError = intercept[AnalysisException](sql(lateralAlias))
           assert(lateralAliasError.getCondition === "INVALID_WHERE_CONDITION")
           assert(lateralAliasError.getMessageParameters.get("expressionList") ===
@@ -1040,11 +1040,13 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
       assert(outerAttrNames(dfOverCnt) === Seq("dept"))
       assert(joinInputs(dfOverCnt) === Seq("dept"))
     }
-    // The written-out form, whose HAVING Filter is directly over the Aggregate, keeps dept as its
-    // outer attribute when the Aggregate also outputs dept, as before, so the plan of this query,
-    // which analyzes already, does not change. Its enclosing query selects d10, which the
-    // subquery reads. Pin the fixed-point analyzer, whose legacy update this checks; the
-    // single-pass analyzer also resolves this form.
+    // The written-out form, whose HAVING Filter is directly over the Aggregate, is updated in the
+    // legacy way when the Aggregate also outputs dept, as before, so the plan of this query, which
+    // analyzes already, does not change: its plan points `outer(dept) * 10` at d10, and it keeps
+    // dept as its outer attribute. That outer attribute does not match the plan, a known issue of
+    // the legacy way, which is why the enclosing query selects d10: without it, column pruning
+    // drops d10, which the subquery reads. Pin the fixed-point analyzer, whose legacy update this
+    // checks; the single-pass analyzer also resolves this form.
     withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
       val writtenOut = sql(s"SELECT dept, d10, cnt FROM (SELECT dept, dept * 10 AS d10, " +
         s"count(*) AS cnt, count(*) > 1 AS multi FROM $testTable GROUP BY dept, dept * 10 " +
@@ -1054,6 +1056,8 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
         case f: Filter => f.condition.collect { case e: Exists => e }
       }.flatten.head
       assert(subquery.outerAttrs.map(_.asInstanceOf[Attribute].name) === Seq("dept"))
+      assert(SubExprUtils.getOuterReferences(subquery.plan)
+        .map(_.asInstanceOf[Attribute].name) === Seq("d10"))
     }
     // The reference also stays as written in a subquery whose only aggregate is in a nested
     // scalar subquery and reads no outer column. Pin the fixed-point analyzer, whose
@@ -1072,7 +1076,7 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
     // checks; the single-pass analyzer does not resolve this form.
     withSQLConf(
       SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-      SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
+      SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> "true") {
       val nextToOuterAggregate = sql(s"SELECT dept, dept * 10 AS d10, count(*) AS cnt, " +
         s"cnt > 1 AS multi FROM $testTable GROUP BY dept, dept * 10 HAVING EXISTS (SELECT 1 " +
         s"FROM VALUES (10, 1200), (20, 1200) AS s(x, y) WHERE s.x = $testTable.dept * 10 AND " +
@@ -1087,7 +1091,7 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
     // UpdateOuterReferences these check; the single-pass analyzer does not resolve these forms.
     withSQLConf(
       SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-      SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
+      SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> "true") {
       Seq("cnt > 1", "count(*) > 1").foreach { multi =>
         val overUncarried = sql(s"SELECT cnt FROM (SELECT dept * 10 AS d10, count(*) AS cnt, " +
           s"$multi AS multi FROM $testTable GROUP BY dept * 10 HAVING cnt > 100 OR $exists)")
@@ -1121,7 +1125,7 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
     // checks; the single-pass analyzer also resolves the renamed form.
     withSQLConf(
       SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-      SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
+      SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> "true") {
       def renamed(select: String, item: String, having: String): String =
         s"SELECT $select FROM (SELECT dept AS d, dept * 10 AS d10, count(*) AS cnt, $item AS r " +
           s"FROM $testTable GROUP BY dept, dept * 10 HAVING $having)"
@@ -1136,6 +1140,94 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
       checkAnswer(renamedOverCnt, Row(1) :: Row(2) :: Nil)
       assert(outerAttrNames(renamedOverCnt) === Seq("d"))
       assert(joinInputs(renamedOverCnt) === Seq("dept"))
+    }
+  }
+
+  test("Outer aggregates in a HAVING subquery with lateral column aliases - queries that still " +
+    "fail") {
+    withTempView("sales", "thresholds") {
+      sql("CREATE TEMPORARY VIEW sales AS SELECT * FROM VALUES ('a', 1), ('a', 5), ('b', 2), " +
+        "('b', 3), ('c', 7) AS sales(k, v)")
+      sql("CREATE TEMPORARY VIEW thresholds AS " +
+        "SELECT * FROM VALUES (4), (2), (6) AS thresholds(th)")
+      def condition(query: String): String = intercept[AnalysisException](sql(query)).getCondition
+      // Pin the fixed-point analyzer, whose UpdateOuterReferences this checks; the single-pass
+      // analyzer does not resolve these lateral alias queries yet.
+      withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> "true") {
+        // Under ROLLUP or GROUPING SETS, a reference to the grouping column k stays on the k
+        // under the Expand, which no output of the Aggregate carries. Next to an outer aggregate,
+        // which the rule points at its output, the subquery records that k as an outer attribute,
+        // so the query fails at analysis instead of returning rows that read the wrong k.
+        Seq("ROLLUP(k)", "GROUPING SETS ((k), ())").foreach { groupBy =>
+          Seq(
+            // (the key in the SELECT list, the error)
+            ("k", "MISSING_ATTRIBUTES.RESOLVED_ATTRIBUTE_APPEAR_IN_OPERATION"),
+            ("k AS kk", "MISSING_ATTRIBUTES.RESOLVED_ATTRIBUTE_MISSING_FROM_INPUT")
+          ).foreach { case (key, error) =>
+            assert(condition(s"SELECT $key, count(*) AS cnt, cnt > 1 AS multi FROM sales " +
+              s"GROUP BY $groupBy HAVING EXISTS (SELECT 1 FROM thresholds " +
+              "WHERE thresholds.th <= max(sales.v) AND sales.k = 'a')") === error)
+          }
+        }
+        // An outer aggregate outside the WHERE clause of the subquery fails with the error of the
+        // written-out form.
+        val correlatedReference = "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.CORRELATED_REFERENCE"
+        Seq(
+          "(SELECT max(sales.v) FROM thresholds) > 3",
+          "5 IN (SELECT max(sales.v) FROM thresholds)",
+          "EXISTS (SELECT th FROM thresholds ORDER BY th + max(sales.v) LIMIT 1)"
+        ).foreach { having =>
+          Seq("cnt > 1", "count(*) > 1").foreach { multi =>
+            assert(condition(s"SELECT k, count(*) AS cnt, $multi AS multi FROM sales GROUP BY k " +
+              s"HAVING $having") === correlatedReference)
+          }
+        }
+      }
+    }
+  }
+
+  test("Outer reference updates of a HAVING subquery directly over the Aggregate are " +
+    "idempotent") {
+    // Under GROUP BY k, dept * 10, the outer attribute dept of the subquery is not an output of
+    // the Aggregate, so the rule points `outer(dept) * 10` at d10 and does not compare
+    // `count(1) + outer(k)`, which holds an aggregate of the subquery itself, with ck. With k and
+    // d10, which are both outputs of the Aggregate, as its outer attributes, a second run of the
+    // rule, which Spark's tests make for every batch that runs once, would update the subquery
+    // in the legacy way and point `count(1) + outer(k)` at ck. So the rule keeps its outer
+    // attributes, and the query fails with the error of its subquery, in tests as elsewhere.
+    withTempView("t") {
+      sql("CREATE TEMPORARY VIEW t AS SELECT * FROM VALUES (1, 1), (1, 2), (2, 3) AS t(k, dept)")
+      val select = "SELECT k, dept * 10 AS d10, count(*) + k AS ck FROM t GROUP BY k, dept * 10"
+      val local = s"$select HAVING EXISTS (SELECT 1 FROM VALUES (10), (20), (30) AS s(x) " +
+        "WHERE s.x < count(*) + t.k AND s.x = t.dept * 10)"
+      // Pin the fixed-point analyzer, whose UpdateOuterReferences this checks; the single-pass
+      // analyzer does not resolve these queries.
+      withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> "true") {
+        val e = intercept[AnalysisException](sql(local))
+        assert(e.getCondition === "INVALID_WHERE_CONDITION")
+        assert(e.getMessageParameters.get("expressionList") === "count(1)")
+        val scalar = intercept[AnalysisException] {
+          sql(s"$select HAVING (SELECT count(*) + t.k FROM VALUES (10), (20), (30) AS s(x) " +
+            "WHERE s.x = t.dept * 10) > 0")
+        }
+        assert(scalar.getCondition ===
+          "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.CORRELATED_REFERENCE")
+        // Without the aggregate of the subquery, the subquery records d10 and the query returns
+        // rows.
+        val df = sql(s"$select HAVING EXISTS (SELECT 1 FROM VALUES (10), (20), (30) AS s(x) " +
+          "WHERE s.x = t.dept * 10)")
+        checkAnswer(df, Row(1, 10, 2) :: Row(1, 20, 2) :: Row(2, 30, 3) :: Nil)
+        val subquery = df.queryExecution.analyzed.collectFirst { case Filter(e: Exists, _) => e }
+        assert(subquery.get.outerAttrs.map(_.asInstanceOf[Attribute].name) === Seq("d10"))
+        withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> "false") {
+          assert(intercept[AnalysisException](sql(local)).getCondition ===
+            "MISSING_ATTRIBUTES.RESOLVED_ATTRIBUTE_MISSING_FROM_INPUT")
+        }
+      }
     }
   }
 

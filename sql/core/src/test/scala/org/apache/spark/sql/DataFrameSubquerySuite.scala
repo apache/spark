@@ -255,7 +255,7 @@ class DataFrameSubquerySuite extends SharedSparkSession {
     val s = Seq(2, 3).toDF("x")
     val agg = data.groupBy($"dept").agg(max($"dept").as("md"))
     def exists: Column = s.where($"x" > max($"dept".outer())).exists()
-    withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
+    withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> "true") {
       // Pin the fixed-point analyzer, whose UpdateOuterReferences this checks; the single-pass
       // analyzer does not resolve this DataFrame query yet. The filter directly over the
       // aggregation is only a row reference.
@@ -286,9 +286,9 @@ class DataFrameSubquerySuite extends SharedSparkSession {
       assert(subquery.outerAttrs === SubExprUtils.getOuterReferences(subquery.plan))
       subquery.outerAttrs.map(_.asInstanceOf[Attribute].name)
     }
-    withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
-      val filteredFirst =
-        agg.select($"dept", $"md").where(exists).select($"dept", $"md", generator)
+    withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> "true") {
+      // The filter directly over the aggregation, which the rule handles without a chain.
+      val filteredFirst = agg.where(exists).select($"dept", $"md", generator)
       // Pin the fixed-point analyzer, whose UpdateOuterReferences these assertions check; the
       // single-pass analyzer does not resolve these DataFrame queries yet. filteredFirst is only
       // a row reference.
@@ -312,7 +312,7 @@ class DataFrameSubquerySuite extends SharedSparkSession {
     // off.
     withSQLConf(
       SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-      SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "false") {
+      SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> "false") {
       val e = intercept[AnalysisException] {
         agg.select($"dept", $"md", generator).where(exists)
       }
@@ -326,8 +326,8 @@ class DataFrameSubquerySuite extends SharedSparkSession {
     // The select drops md, the column that the aggregation computes as `max(dept)`, so no output
     // of the select carries the outer aggregate `max(dept.outer())`. It stays in the condition of
     // the subquery, which fails as in earlier releases, with or without a generator in the
-    // select, whether the outer reference updates over Projects are on or off. With md selected,
-    // the filter returns rows.
+    // select, whether the outer reference updates above an Aggregate are on or off. With md
+    // selected, the filter returns rows.
     val data = Seq((1, 10), (1, 20), (2, 30), (3, 40)).toDF("dept", "v")
     val s = Seq(2, 3).toDF("x")
     val agg = data.groupBy($"dept").agg(max($"dept").as("md"))
@@ -337,7 +337,7 @@ class DataFrameSubquerySuite extends SharedSparkSession {
     Seq("true", "false").foreach { enabled =>
       withSQLConf(
         SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-        SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> enabled) {
+        SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> enabled) {
         Seq(
           agg.select($"dept"),
           agg.select($"dept", explode(array(lit(1), lit(2))).as("e"))
@@ -353,7 +353,7 @@ class DataFrameSubquerySuite extends SharedSparkSession {
     }
     withSQLConf(
       SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-      SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
+      SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> "true") {
       checkAnswer(agg.select($"dept", $"md").where(exists), Row(1, 1) :: Row(2, 2) :: Nil)
     }
   }
@@ -361,19 +361,76 @@ class DataFrameSubquerySuite extends SharedSparkSession {
   test("EXISTS predicate subquery over a select of an aggregation that carries an outer " +
     "aggregate") {
     // count(*) without outer columns is an aggregate of the subquery, which its condition cannot
-    // hold, even though the select carries the same expression from the aggregation as ck.
+    // hold, even though the select carries the same expression from the aggregation as ck. The
+    // outer aggregate `max(dept.outer())` next to it makes the rule update the subquery, which it
+    // points at md, so count(1) is the only invalid expression.
     val data = Seq((1, 10), (1, 20), (2, 30), (3, 40)).toDF("dept", "v")
     val s = Seq(3).toDF("x")
     // Pin the fixed-point analyzer, whose UpdateOuterReferences must not point count(*) at ck;
     // the single-pass analyzer does not resolve this DataFrame query yet.
-    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> "true") {
       val e = intercept[AnalysisException] {
-        data.groupBy($"dept").agg((count("*") + $"dept").as("ck"))
-          .select($"dept", $"ck")
-          .where(s.where($"x" < count("*") + $"dept".outer()).exists())
+        data.groupBy($"dept").agg((count("*") + $"dept").as("ck"), max($"dept").as("md"))
+          .select($"dept", $"ck", $"md")
+          .where(s.where($"x" < count("*") + $"dept".outer() &&
+            $"x" < max($"dept".outer())).exists())
       }
       assert(e.getCondition === "INVALID_WHERE_CONDITION")
       assert(e.getMessageParameters.get("expressionList") === "count(1)")
+    }
+  }
+
+  test("EXISTS predicate subquery over operators that keep the columns of an aggregation") {
+    // A where, orderBy, limit, dropDuplicates or hint over an aggregation keeps the columns of its
+    // rows, so `max(dept.outer())` is pointed at md, which they pass through, as for a select. An
+    // alias is a barrier, as a derived table is for a SQL WHERE clause.
+    val data = Seq((1, 10), (1, 20), (2, 30), (3, 40)).toDF("dept", "v")
+    val s = Seq(2, 3).toDF("x")
+    val agg = data.groupBy($"dept").agg(max($"dept").as("md"))
+    def exists: Column = s.where($"x" > max($"dept".outer())).exists()
+    def outerAttrNames(df: DataFrame): Seq[String] = {
+      val subquery = df.queryExecution.analyzed.collectFirst { case Filter(e: Exists, _) => e }.get
+      assert(subquery.outerAttrs === SubExprUtils.getOuterReferences(subquery.plan))
+      subquery.outerAttrs.map(_.asInstanceOf[Attribute].name)
+    }
+    // (the query, which a DataFrame analyzes when it is built, its result)
+    val queries: Seq[(() => DataFrame, Seq[Row])] = Seq(
+      (() => agg.where($"md" > 0).where(exists), Row(1, 1) :: Row(2, 2) :: Nil),
+      (() => agg.orderBy($"dept").where(exists), Row(1, 1) :: Row(2, 2) :: Nil),
+      // The filter is over the first row of the aggregation, so it returns only that row.
+      (() => agg.orderBy($"dept").limit(1).where(exists), Row(1, 1) :: Nil),
+      (() => agg.dropDuplicates().where(exists), Row(1, 1) :: Row(2, 2) :: Nil),
+      (() => agg.hint("broadcast").where(exists), Row(1, 1) :: Row(2, 2) :: Nil),
+      (() => agg.select($"dept", $"md").where($"md" > 0).where(exists),
+        Row(1, 1) :: Row(2, 2) :: Nil))
+    // Pin the fixed-point analyzer, whose UpdateOuterReferences this checks with the configuration
+    // on and off; the single-pass analyzer does not resolve these DataFrame queries yet.
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> "true") {
+      checkAnswer(agg.where(exists), Row(1, 1) :: Row(2, 2) :: Nil)
+      queries.foreach { case (query, expected) =>
+        val df = query()
+        checkAnswer(df, expected)
+        assert(outerAttrNames(df) === Seq("md"))
+      }
+      checkError(
+        exception = intercept[AnalysisException](agg.as("a").where(exists)),
+        condition = "INVALID_WHERE_CONDITION",
+        parameters = Map(
+          "condition" -> "\"(x > max(outer(a.dept)))\"",
+          "expressionList" -> "max(outer(a.dept))"))
+    }
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED.key -> "false") {
+      queries.foreach { case (query, _) =>
+        val e = intercept[AnalysisException](query())
+        assert(e.getCondition === "INVALID_WHERE_CONDITION")
+        assert(e.getMessageParameters.get("expressionList") === "max(outer(dept))")
+      }
     }
   }
 
