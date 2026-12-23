@@ -53,7 +53,7 @@ Project [00112233-4455-6677-8899-aabbccddeeff AS UUID '00112233-4455-6677-8899-a
 
 
 -- !query
-SELECT UUID '00112233-4455-6677-8899-AABBCCDDEEFF' =
+SELECT UUID ' 00112233-4455-6677-8899-AABBCCDDEEFF ' =
        UUID '00112233445566778899aabbccddeeff'
 -- !query analysis
 Project [(00112233-4455-6677-8899-aabbccddeeff = 00112233-4455-6677-8899-aabbccddeeff) AS (UUID '00112233-4455-6677-8899-aabbccddeeff' = UUID '00112233-4455-6677-8899-aabbccddeeff')#x]
@@ -112,14 +112,14 @@ org.apache.spark.sql.catalyst.parser.ParseException
 
 
 -- !query
-SELECT UUID '550e8400-e29b-41d4-a716-446655440000 '
+SELECT UUID '550e8400-e29b-41d4-a716-44665544 0000'
 -- !query analysis
 org.apache.spark.sql.catalyst.parser.ParseException
 {
   "errorClass" : "INVALID_TYPED_LITERAL",
   "sqlState" : "42604",
   "messageParameters" : {
-    "value" : "'550e8400-e29b-41d4-a716-446655440000 '",
+    "value" : "'550e8400-e29b-41d4-a716-44665544 0000'",
     "valueType" : "\"UUID\""
   },
   "queryContext" : [ {
@@ -127,7 +127,7 @@ org.apache.spark.sql.catalyst.parser.ParseException
     "objectName" : "",
     "startIndex" : 8,
     "stopIndex" : 51,
-    "fragment" : "UUID '550e8400-e29b-41d4-a716-446655440000 '"
+    "fragment" : "UUID '550e8400-e29b-41d4-a716-44665544 0000'"
   } ]
 }
 

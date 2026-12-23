@@ -75,7 +75,7 @@ SELECT CAST(CAST('00112233445566778899AABBCCDDEEFF' AS CHAR(40)) AS UUID) AS pad
 -- !query schema
 struct<padded:uuid,unpadded:uuid,extra_space:uuid>
 -- !query output
-00112233-4455-6677-8899-aabbccddeeff	00112233-4455-6677-8899-aabbccddeeff	NULL
+00112233-4455-6677-8899-aabbccddeeff	00112233-4455-6677-8899-aabbccddeeff	00112233-4455-6677-8899-aabbccddeeff
 
 
 -- !query
@@ -120,7 +120,7 @@ spark.sql.charVarchar.standardSemantics.enabled	false
 
 
 -- !query
-SELECT CAST('00112233445566778899AABBCCDDEEFF ' AS UUID)
+SELECT CAST('00112233 445566778899AABBCCDDEEFF' AS UUID)
 -- !query schema
 struct<>
 -- !query output
@@ -130,7 +130,7 @@ org.apache.spark.SparkRuntimeException
   "sqlState" : "22018",
   "messageParameters" : {
     "ansiConfig" : "\"spark.sql.ansi.enabled\"",
-    "expression" : "'00112233445566778899AABBCCDDEEFF '",
+    "expression" : "'00112233 445566778899AABBCCDDEEFF'",
     "sourceType" : "\"STRING\"",
     "targetType" : "\"UUID\""
   },
@@ -139,7 +139,7 @@ org.apache.spark.SparkRuntimeException
     "objectName" : "",
     "startIndex" : 8,
     "stopIndex" : 56,
-    "fragment" : "CAST('00112233445566778899AABBCCDDEEFF ' AS UUID)"
+    "fragment" : "CAST('00112233 445566778899AABBCCDDEEFF' AS UUID)"
   } ]
 }
 

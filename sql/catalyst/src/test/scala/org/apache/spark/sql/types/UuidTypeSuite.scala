@@ -90,13 +90,16 @@ class UuidTypeSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
-  test("SPARK-62609: malformed UUID literals fail at parse time in both ANSI modes") {
+  test("SPARK-62609: UUID literals ignore only surrounding whitespace in both ANSI modes") {
     val uuid = "550e8400-e29b-41d4-a716-446655440000"
     val invalid = Seq("", uuid.dropRight(1), uuid + "0", uuid.dropRight(1) + "g",
-      s"$uuid ", s" $uuid", s"{$uuid}", s"urn:uuid:$uuid", "550e8400-e29b41d4-a716446655440000",
+      "   ", uuid.updated(7, ' '), uuid + 0xa0.toChar, s"{$uuid}", s"urn:uuid:$uuid",
+      "550e8400-e29b41d4-a716446655440000",
       "550e-8400-e29b-41d4-a716-4466-5544-0000", "0011223344556677-8899aabbccddeeff")
     for (ansi <- Seq("true", "false")) {
       withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi, SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+        val padded = CatalystSqlParser.parseExpression(s"UUID ' $uuid '")
+        assert(padded == CatalystSqlParser.parseExpression(s"UUID '${uuid.replace("-", "")}'"))
         invalid.foreach { value =>
           val sql = s"UUID '$value'"
           checkError(

@@ -172,15 +172,13 @@ using UUID literals or casts. The `uuid()` function still returns a string.
 
 Use exactly 32 hexadecimal digits (`0`-`9`, `a`-`f`, `A`-`F`), either without separators
 or in groups of `8-4-4-4-12` separated by hyphens. All bit patterns are valid, including
-the all-zero UUID. Whitespace, braces, and `urn:uuid:` prefixes are not accepted.
+the all-zero UUID. Spark ignores leading and trailing ASCII whitespace and control
+characters. Internal whitespace, braces, and `urn:uuid:` prefixes are not accepted.
 Malformed literals fail before execution, even when ANSI mode is off.
 
 For a column or parameter, use `CAST(expr AS UUID)` or `TRY_CAST(expr AS UUID)`.
-Both accept the same spelling as a UUID literal. `STRING` and `VARCHAR` are parsed
-as supplied. Spark removes trailing spaces (U+0020) from `CHAR(n)` input when
-`spark.sql.charVarchar.standardSemantics.enabled` or `spark.sql.preserveCharVarcharTypeInfo`
-is `true`. By default, Spark reads a `CHAR(n)` column as a space-padded `STRING`.
-Use `CAST(rtrim(c) AS UUID)` to remove that padding before parsing column `c`.
+Both follow the same rules as UUID literals, ignoring surrounding ASCII whitespace
+and control characters in `STRING`, `VARCHAR`, and `CHAR` input.
 Malformed input raises `CAST_INVALID_INPUT` in ANSI mode and returns `NULL` otherwise.
 `TRY_CAST` returns `NULL` for malformed input in either mode.
 

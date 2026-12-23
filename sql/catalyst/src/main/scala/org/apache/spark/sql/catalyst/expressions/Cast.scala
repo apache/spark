@@ -365,8 +365,13 @@ object Cast extends QueryErrorsBase {
   private[catalyst] val BY_VARIABLE_ASSIGNMENT = TreeNodeTag[Unit]("by_variable_assignment")
 
   /**
-   * Every implicit conversion to a declared type (table insertion, DECLARE, SET, FETCH INTO
-   * and SQL function binding) must reject these conversions, including inside complex types.
+   * Whether casting `from` to `to` converts a UUID: true for a cast from UUID to any other type
+   * or from a character type (STRING, CHAR or VARCHAR) to UUID, at any nesting level inside
+   * arrays, maps and structs, and for a cast from a type containing UUID to a type of another
+   * shape. It reports no other conversion to UUID: the cast predicates allow NULL to UUID and
+   * reject the rest, such as INT or BINARY to UUID. Every implicit conversion to a declared type
+   * (table insertion, DECLARE, SET, FETCH INTO and SQL function binding) must reject the casts
+   * this method reports.
    */
   private[sql] def convertsUuid(from: DataType, to: DataType): Boolean = (from, to) match {
     case (UuidType, t) => t != UuidType

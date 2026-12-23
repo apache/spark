@@ -27,11 +27,13 @@ private[spark] object UuidUtils {
 
   /**
    * Parses 32 ASCII hex digits, optionally hyphenated as 8-4-4-4-12, into a fresh byte array.
-   * Returns null for null or malformed input. No trimming or version/variant checks.
+   * Ignores leading and trailing ASCII whitespace and control characters. Returns null for null
+   * or malformed input. Does not check the UUID version or variant.
    */
   def parse(input: UTF8String): Array[Byte] = {
     if (input == null) return null
-    val length = input.numBytes()
+    val text = input.trimAll()
+    val length = text.numBytes()
     if (length != 32 && length != 36) return null
 
     val bytes = new Array[Byte](16)
@@ -39,12 +41,12 @@ private[spark] object UuidUtils {
     var i = 0
     while (i < bytes.length) {
       if (length == 36 && (i == 4 || i == 6 || i == 8 || i == 10)) {
-        if (input.getByte(pos) != '-') return null
+        if (text.getByte(pos) != '-') return null
         pos += 1
       }
       // Signed UTF-8 bytes outside ASCII are negative, so digit rejects them.
-      val high = Character.digit(input.getByte(pos).toInt, 16)
-      val low = Character.digit(input.getByte(pos + 1).toInt, 16)
+      val high = Character.digit(text.getByte(pos).toInt, 16)
+      val low = Character.digit(text.getByte(pos + 1).toInt, 16)
       if (high < 0 || low < 0) return null
       bytes(i) = ((high << 4) | low).toByte
       pos += 2

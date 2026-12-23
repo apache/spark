@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.util
 
 import org.apache.spark.QueryContext
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.types.{BooleanType, ByteType, CharType, DataType, IntegerType, LongType, ShortType, StringType, UuidType}
+import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, IntegerType, LongType, ShortType, StringType, UuidType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -46,16 +46,13 @@ object UTF8StringUtils {
       s, StringType, BooleanType, context)
   }
 
-  /**
-   * Removes trailing spaces (U+0020) only from padded CHAR input. Keep the original type
-   * and text for CAST_INVALID_INPUT.
-   */
+  /** Parse like a UUID literal, retaining the original type and text for CAST_INVALID_INPUT. */
   def toUuid(
       s: UTF8String,
       from: DataType,
       failOnError: Boolean,
       context: QueryContext): Array[Byte] = {
-    val bytes = UuidUtils.parse(if (from.isInstanceOf[CharType]) s.trimRight() else s)
+    val bytes = UuidUtils.parse(s)
     if (bytes == null && failOnError) {
       throw QueryExecutionErrors.invalidInputSyntaxForCastError(s, from, UuidType, context)
     }

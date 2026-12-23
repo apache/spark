@@ -75,9 +75,10 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
     }
   }
 
-  test("UUID parser checks every digit and separator without trimming or decoding Unicode") {
+  test("UUID parser checks every digit and separator after trimming surrounding whitespace") {
     val canonical = "00112233-4455-6677-8899-aabbccddeeff"
     val compact = canonical.replace("-", "")
+    val expected = UuidUtils.toBytes(UUID.fromString(canonical))
     def reject(text: String): Unit = {
       assert(UuidUtils.parse(UTF8String.fromString(text)) == null, text)
     }
@@ -87,9 +88,12 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
       }
       reject(text.dropRight(1))
       reject(text + "0")
-      reject("\t" + text)
-      reject(text + "\n")
+      assert(UuidUtils.parse(UTF8String.fromString(s" \t$text\n\r")) === expected)
+      assert(UuidUtils.parse(UTF8String.fromString("\b" + text + 0x7f.toChar)) === expected)
+      reject(text + 0xa0.toChar)
+      reject(text.updated(5, ' '))
     }
+    reject(" \t\n")
     reject("0011223-34455-6677-8899-aabbccddeeff")
     reject("00112233--455-6677-8899-aabbccddeeff")
     reject("1-1-1-1-1")
@@ -339,7 +343,7 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
     }
   }
 
-  test("UUID casts parse character columns and strip only CHAR space padding") {
+  test("UUID casts ignore surrounding whitespace in all character columns") {
     withSQLConf(
         SQLConf.UUID_TYPE_ENABLED.key -> "true",
         SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
@@ -354,11 +358,11 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
           val cast = Cast(ref, UuidType, evalMode = mode)
           assert(cast.resolved)
           checkEvaluation(cast, null, InternalRow(null))
-          Seq(text, compact).foreach { s =>
+          Seq(text, compact, " " + text, text + "\t", text + "\n", s" $compact ").foreach { s =>
             checkEvaluation(cast, bytes, row(if (padded) s.padTo(40, ' ') else s))
           }
           if (mode == EvalMode.ANSI) {
-            val bad = "bad".padTo(40, ' ')
+            val bad = " bad".padTo(40, ' ')
             def checkInvalidInput(eval: => Any): Unit = {
               checkError(
                 exception = intercept[SparkRuntimeException](eval),
@@ -376,12 +380,11 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
               checkInvalidInput(evaluateWithUnsafeProjection(cast, row(bad)))
             }
           } else {
-            val invalid = Seq(" " + text, text + "\t", text + "\n", text + 0xa0.toChar,
+            val invalid = Seq(" \t\n", text + 0xa0.toChar, s"{$text}", s"urn:uuid:$text",
               text.updated(5, ' '), "not-a-uuid", "")
             invalid.foreach { s =>
               checkEvaluation(cast, null, row(if (padded) s.padTo(40, ' ') else s))
             }
-            if (!padded) checkEvaluation(cast, null, row(text + " "))
           }
         }
       }

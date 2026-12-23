@@ -129,7 +129,7 @@ class UuidDatasetSuite extends StreamTest {
     }
   }
 
-  test("SPARK-62609: UUID casts distinguish CHAR padding from a padded STRING") {
+  test("SPARK-62609: UUID casts ignore CHAR padding even when read as STRING") {
     withSQLConf(
         SQLConf.UUID_TYPE_ENABLED.key -> "true",
         SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
@@ -138,19 +138,16 @@ class UuidDatasetSuite extends StreamTest {
       withTable("uuid_char_input") {
         sql("CREATE TABLE uuid_char_input (c CHAR(40)) USING parquet")
         sql(s"INSERT INTO uuid_char_input VALUES ('$value')")
-        checkAnswer(sql("SELECT typeof(c), length(c), TRY_CAST(c AS UUID), " +
-          "CAST(rtrim(c) AS UUID) FROM uuid_char_input"), Row("string", 40, null, value))
-        val query = "SELECT CAST(c AS UUID) FROM uuid_char_input"
-        val error = intercept[SparkRuntimeException] { sql(query).collect() }
-        assert(error.getCondition == "CAST_INVALID_INPUT")
+        checkAnswer(sql("SELECT typeof(c), length(c) FROM uuid_char_input"), Row("string", 40))
+        val query = "SELECT CAST(c AS UUID), TRY_CAST(c AS UUID) FROM uuid_char_input"
+        checkAnswer(sql(query), Row(value, value))
         withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
-          checkAnswer(sql(query), Row(null))
+          checkAnswer(sql(query), Row(value, value))
         }
         for (setting <- Seq(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS,
             SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO)) {
           withSQLConf(setting.key -> "true") {
-            checkAnswer(sql("SELECT CAST(c AS UUID), TRY_CAST(c AS UUID) FROM uuid_char_input"),
-              Row(value, value))
+            checkAnswer(sql(query), Row(value, value))
             checkAnswer(sql(s"SELECT TRY_CAST(UUID '$value' AS VARCHAR(35)), " +
               s"length(CAST(UUID '$value' AS CHAR(40)))"), Row(null, 40))
           }

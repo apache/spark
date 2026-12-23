@@ -8,7 +8,7 @@ SELECT CAST('00112233-4455-6677-8899-AABBCCDDEEFF' AS UUID) AS id,
 SELECT typeof(CAST(NULL AS UUID)), CAST(CAST(NULL AS UUID) AS STRING),
        CAST(UUID 'ffffffffffffffffffffffffffffffff' AS UUID) AS identity_value;
 
--- Only fixed-length CHAR input loses its trailing ASCII spaces.
+-- Both CHAR padding and surrounding whitespace in VARCHAR input are ignored.
 SET spark.sql.charVarchar.standardSemantics.enabled=true;
 SELECT CAST(CAST('00112233445566778899AABBCCDDEEFF' AS CHAR(40)) AS UUID) AS padded,
        CAST(CAST('00112233445566778899AABBCCDDEEFF' AS VARCHAR(40)) AS UUID) AS unpadded,
@@ -20,7 +20,7 @@ SELECT CAST(UUID '00112233445566778899AABBCCDDEEFF' AS VARCHAR(35));
 SELECT TRY_CAST(UUID '00112233445566778899AABBCCDDEEFF' AS CHAR(35));
 SET spark.sql.charVarchar.standardSemantics.enabled=false;
 
-SELECT CAST('00112233445566778899AABBCCDDEEFF ' AS UUID);
+SELECT CAST('00112233 445566778899AABBCCDDEEFF' AS UUID);
 SELECT TRY_CAST('not-a-uuid' AS UUID);
 SET spark.sql.ansi.enabled=false;
 SELECT CAST('not-a-uuid' AS UUID), TRY_CAST('not-a-uuid' AS UUID);
