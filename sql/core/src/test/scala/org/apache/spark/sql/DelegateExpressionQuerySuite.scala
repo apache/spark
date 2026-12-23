@@ -311,6 +311,33 @@ class DelegateExpressionQuerySuite
         "inputType" -> "\"ARRAY<INT>\""),
       queryContext = Array(ExpectedContext(
         fragment = "right(array(1), 1)", start = 7, stop = 24)))
+
+    // A column argument is not constant, so `right` binds it in a `With`, whose body
+    // `CheckAnalysis` reaches before its definitions. The marker still reports the error against
+    // the call.
+    checkError(
+      exception = intercept[AnalysisException](
+        spark.sql("SELECT right(a, 1) FROM VALUES (array(1)) AS t(a)")),
+      condition = "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+      parameters = Map(
+        "sqlExpr" -> "\"right(a, 1)\"",
+        "paramIndex" -> "first",
+        "requiredType" -> "\"STRING\"",
+        "inputSql" -> "\"a\"",
+        "inputType" -> "\"ARRAY<INT>\""),
+      queryContext = Array(ExpectedContext(fragment = "right(a, 1)", start = 7, stop = 17)))
+
+    checkError(
+      exception = intercept[AnalysisException](
+        spark.sql("SELECT right(s, a) FROM VALUES ('abc', array(1)) AS t(s, a)")),
+      condition = "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+      parameters = Map(
+        "sqlExpr" -> "\"right(s, a)\"",
+        "paramIndex" -> "second",
+        "requiredType" -> "\"INT\"",
+        "inputSql" -> "\"a\"",
+        "inputType" -> "\"ARRAY<INT>\""),
+      queryContext = Array(ExpectedContext(fragment = "right(s, a)", start = 7, stop = 17)))
   }
 
   test("a constant right() folds in a column DEFAULT value") {
@@ -424,4 +451,5 @@ class DelegateExpressionQuerySuite
       }
     }
   }
+
 }
