@@ -59,6 +59,8 @@ private[execution] class OrderedGatherIterator(
   // The readers of the map outputs in flight, by map index, in map index order. The first one is
   // being returned.
   private val inFlight = new mutable.Queue[(Int, Iterator[InternalRow])]
+  // The reader being returned, the first in `inFlight`, or null when none is left.
+  private var head: Iterator[InternalRow] = null
   // The size of the map outputs in flight after the first one.
   private var bytesAhead = 0L
   // The map index of the next map output to open, or past the last one.
@@ -89,18 +91,20 @@ private[execution] class OrderedGatherIterator(
   }
 
   override def hasNext: Boolean = headHasRow || {
-    if (inFlight.isEmpty) {
+    if (head == null && inFlight.isEmpty) {
       openAhead()
+      head = if (inFlight.nonEmpty) inFlight.head._2 else null
     }
-    while (inFlight.nonEmpty && !inFlight.head._2.hasNext) {
+    while (head != null && !head.hasNext) {
       inFlight.dequeue()
       // The next map output is now the one being returned, so it is no longer ahead.
       if (inFlight.nonEmpty) {
         bytesAhead -= mapSizes(inFlight.head._1)
       }
       openAhead()
+      head = if (inFlight.nonEmpty) inFlight.head._2 else null
     }
-    headHasRow = inFlight.nonEmpty
+    headHasRow = head != null
     headHasRow
   }
 
@@ -109,6 +113,6 @@ private[execution] class OrderedGatherIterator(
       throw QueryExecutionErrors.endOfStreamError()
     }
     headHasRow = false
-    inFlight.head._2.next()
+    head.next()
   }
 }

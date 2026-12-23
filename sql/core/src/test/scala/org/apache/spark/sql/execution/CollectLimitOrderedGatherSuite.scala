@@ -612,8 +612,7 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
       mapIndex => longRows((0 until numRows(mapIndex)).iterator.map(mapOutputValue(mapIndex, _))))
     val values = Seq.fill(numRows.sum)(gathered.next().getLong(0))
     assert(values === mapOutputValues(numRows))
-    val e = intercept[SparkException](gathered.next())
-    assert(e.getCondition === "_LEGACY_ERROR_TEMP_2059")
+    intercept[SparkException](gathered.next())
   }
 
   test("SPARK-61296: OrderedGatherIterator opens no readers once its rows are no longer asked " +

@@ -40,7 +40,10 @@ import org.apache.spark.sql.internal.SQLConf
  *
  * This rule inserts an extra local sort before LIMIT/OFFSET to preserve the data ordering.
  * TODO: read the shuffle of GlobalLimitExec in map index order, as the ordered gather of
- * CollectLimitExec does (SPARK-61296), instead of relying on this best-effort sort.
+ * CollectLimitExec does (SPARK-61296), and keep this sort as the fallback for when that read is
+ * unavailable: the shuffle is read in arrival order when
+ * `spark.sql.execution.collectLimit.orderedGather.enabled` is false or the blocking shuffle
+ * manager is not a `SortShuffleManager`.
  */
 object InsertSortForLimitAndOffset extends Rule[SparkPlan] {
   override def apply(plan: SparkPlan): SparkPlan = {

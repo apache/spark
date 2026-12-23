@@ -20,27 +20,33 @@ package org.apache.spark.sql.execution
 import java.util.concurrent.atomic.AtomicInteger
 
 import org.apache.spark.{SparkConf, SparkEnv, SparkException, TaskContext}
+import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.internal.config.{REDUCER_MAX_REQS_IN_FLIGHT, REDUCER_MAX_SIZE_IN_FLIGHT,
   SHUFFLE_MANAGER}
 import org.apache.spark.shuffle.{BaseShuffleHandle, BlockStoreShuffleReader, ShuffleHandle,
   ShuffleReader, ShuffleReadMetricsReporter}
 import org.apache.spark.shuffle.sort.SortShuffleManager
+import org.apache.spark.sql.IntegratedUDFTestUtils._
 import org.apache.spark.sql.QueryTest
 import org.apache.spark.sql.catalyst.expressions.{Descending, SortOrder}
 import org.apache.spark.sql.catalyst.plans.physical.{RoundRobinPartitioning, SinglePartition}
 import org.apache.spark.sql.classic.DataFrame
-import org.apache.spark.sql.execution.adaptive.{CoalesceShufflePartitions, OptimizeShuffleWithLocalRead, OptimizeSkewInRebalancePartitions}
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper,
+  CoalesceShufflePartitions, OptimizeShuffleWithLocalRead, OptimizeSkewInRebalancePartitions}
 import org.apache.spark.sql.execution.exchange.{ORDERED_LIMIT, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.python.EvalPythonUDTFExec
 import org.apache.spark.sql.functions.{array, col, explode}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.StructType
 
 /**
  * Runs the `CollectLimitExec` gather with a shuffle reader that returns the map outputs in reverse
  * map index order. In local mode, the map outputs otherwise arrive in map index order, so the
  * unordered gather would return the same rows as the ordered one.
  */
-class CollectLimitOrderedGatherReversedReadSuite extends QueryTest with SharedSparkSession {
+class CollectLimitOrderedGatherReversedReadSuite extends QueryTest with SharedSparkSession
+    with AdaptiveSparkPlanHelper {
   import CollectLimitOrderedGatherSuite.{collectViaExecute, executedCollectLimit, gatherRDD,
     isOrderedGather, localIteratorCollect}
 
@@ -255,6 +261,53 @@ class CollectLimitOrderedGatherReversedReadSuite extends QueryTest with SharedSp
         val expected = (0L until 80L).reverse.flatMap(id => Seq(id, id)).drop(5)
         assert(collectViaExecute(df) === expected)
         assert(isOrderedGather(gatherRDD(df.queryExecution.executedPlan.execute())))
+      }
+    }
+  }
+
+  for (aqe <- Seq(false, true)) {
+    test("SPARK-61296: root ordered gather over a LATERAL Python UDTF ignores the legacy " +
+      s"generator flag (AQE = $aqe)") {
+      assume(shouldTestPythonUDFs)
+      val udtfScript =
+        """
+          |class PlusMinusUDTF:
+          |    def eval(self, v: int):
+          |        yield v,
+          |        yield -v,
+          |""".stripMargin
+      val evalTypes = Seq(PythonEvalType.SQL_TABLE_UDF) ++
+        (if (shouldTestPandasUDFs) Seq(PythonEvalType.SQL_ARROW_TABLE_UDF) else Nil)
+      withSQLConf(
+        SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> "true",
+        SQLConf.LEGACY_ORDERING_AWARE_LIMIT_OFFSET_IGNORE_GENERATE.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "8") {
+        for (evalType <- evalTypes) {
+          val name = s"rootPlusMinusUDTF$evalType"
+          spark.udtf.registerPython(name, createUserDefinedPythonTableFunction(
+            "PlusMinusUDTF", udtfScript, Some(StructType.fromDDL("e bigint")),
+            evalType = evalType))
+          // Replan for each flag value, as a plan keeps some of the conf it ran with.
+          def query: DataFrame = sql(
+            s"SELECT u.e FROM (SELECT id FROM range(0, 80, 1, 8) ORDER BY id DESC) s, " +
+              s"LATERAL $name(s.id) u OFFSET 19")
+          val df = query
+          val expected = (0L until 80L).reverse.flatMap(id => Seq(id, -id)).drop(19)
+          assert(df.collect().toSeq.map(_.getLong(0)) === expected)
+          val plan = executedCollectLimit(df)
+          val udtfs = collect(plan.child) { case u: EvalPythonUDTFExec => u }
+          assert(udtfs.nonEmpty)
+          assert(udtfs.exists(u => collect(u.child) {
+            case s: SortExec if s.global => s
+          }.nonEmpty))
+          assert(isOrderedGather(gatherRDD(df.queryExecution.executedPlan.execute())))
+          assert(collectViaExecute(df) === expected)
+          withSQLConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> "false") {
+            assert(collectViaExecute(query) !== expected)
+          }
+        }
       }
     }
   }
