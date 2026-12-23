@@ -25,14 +25,17 @@ import org.apache.spark.sql.catalyst.expressions.{
   BinaryComparison,
   Expression,
   ExprUtils,
+  GroupedRowField,
   In,
+  InSubquery,
+  ListQuery,
   Literal,
   NamedExpression,
   Or,
   OuterReference
 }
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
-import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, IN_SUBQUERY}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.createStringRPad
 import org.apache.spark.sql.types.{CharType, DataType, Metadata, StringType, VarcharType}
@@ -48,6 +51,18 @@ object ApplyCharTypePaddingHelper {
     def unapply(e: Expression): Option[Attribute] = e match {
       case a: Attribute => Some(a)
       case OuterReference(a: Attribute) => Some(a)
+      case _ => None
+    }
+  }
+
+  /**
+   * The column or the constant that a field of a row value an aggregate groups by stands for,
+   * which ROLLUP, CUBE and GROUPING SETS read from the grouping expression too.
+   */
+  private object GroupedRowFieldOperand {
+    def unapply(e: Expression): Option[Expression] = e match {
+      case GroupedRowField(a: Attribute, _) => Some(a)
+      case GroupedRowField(constant, _) if constant.foldable => Some(constant)
       case _ => None
     }
   }
@@ -74,9 +89,11 @@ object ApplyCharTypePaddingHelper {
   private[sql] def paddingForStringComparison(
       plan: LogicalPlan,
       padCharCol: Boolean): LogicalPlan = {
-    plan.resolveOperatorsUpWithSubqueriesAndPruning(_.containsAnyPattern(BINARY_COMPARISON, IN)) {
+    plan.resolveOperatorsUpWithSubqueriesAndPruning(
+        _.containsAnyPattern(BINARY_COMPARISON, IN, IN_SUBQUERY)) {
       case operator =>
-        operator.transformExpressionsUpWithPruning(_.containsAnyPattern(BINARY_COMPARISON, IN)) {
+        operator.transformExpressionsUpWithPruning(
+            _.containsAnyPattern(BINARY_COMPARISON, IN, IN_SUBQUERY)) {
           case e if !e.childrenResolved => e
           case withChildrenResolved =>
             singleNodePaddingForStringComparison(withChildrenResolved, padCharCol)
@@ -103,6 +120,26 @@ object ApplyCharTypePaddingHelper {
             b.withNewChildren(newChildren.reverse)
           }
           .getOrElse(b)
+
+      // A field of a row value that an aggregate groups by, which reads its column or constant
+      // from the grouping expression (see `GroupedRowField`), is padded as a comparison of the
+      // column or constant is.
+      case b @ BinaryComparison(left, right)
+          if Seq(left, right).exists(GroupedRowFieldOperand.unapply(_).isDefined) =>
+        val operands = Seq(left, right).map {
+          case GroupedRowFieldOperand(operand) => operand
+          case other => other
+        }
+        val unpadded = b.withNewChildren(operands)
+        singleNodePaddingForStringComparison(unpadded, padCharCol) match {
+          case padded: BinaryComparison if !padded.fastEquals(unpadded) =>
+            padded.withNewChildren(padded.children.zip(Seq(left, right)).map {
+              case (child, field @ GroupedRowFieldOperand(operand)) =>
+                child.transformUp { case e if e.semanticEquals(operand) => field }
+              case (child, _) => child
+            })
+          case _ => b
+        }
 
       // `value IN (e1, e2, ...)` returns what `value = e1 OR value = e2 OR ...` returns, and each
       // of these comparisons pads its sides on its own. The two `In` cases below pad the value
@@ -152,6 +189,12 @@ object ApplyCharTypePaddingHelper {
 
       case i @ In(AttrOrOuterRef(_), list) if list.forall(_.isInstanceOf[Attribute]) =>
         padInWithColumns(i, padCharCol)
+
+      // `(v1, v2, ...) IN (SELECT c1, c2, ...)` matches a row of the subquery whose columns each
+      // equal the value at their position, so pad each column value and the column at its
+      // position as `v = c` pads them.
+      case i @ InSubquery(_, query: ListQuery) if i.resolved =>
+        padInSubqueryWithColumns(i, query, padCharCol)
 
       case other => other
     }
@@ -208,6 +251,55 @@ object ApplyCharTypePaddingHelper {
     case _ => i
   }
 
+  /**
+   * Pads each value of `values IN (query)` that is a column, or an outer reference to one, and the
+   * column that the subquery returns at the same position, as the comparison of the two columns
+   * pads them: wherever both hold a CHAR type, as top-level columns or as fields or elements of
+   * struct and array columns, their CHAR values are padded to the common length. A column of the
+   * subquery is padded in a projection over its plan, which keeps the name and the position of
+   * every column. The other values and columns are left as they are.
+   *
+   * TODO: A literal value compared with a CHAR column of the subquery is not padded, as a literal
+   * value with an IN list of CHAR columns is not. A CHAR column compared with a scalar subquery
+   * that returns a CHAR column, such as `c = (SELECT c8 FROM t LIMIT 1)`, is not padded either.
+   */
+  private def padInSubqueryWithColumns(
+      i: InSubquery,
+      query: ListQuery,
+      padCharCol: Boolean): Expression = {
+    val outputs = query.childOutputs
+    val paddedPairs = i.values.zip(outputs).map {
+      case (e @ AttrOrOuterRef(attr), output) if !attr.semanticEquals(output) =>
+        val Seq(newValue, newOutput) =
+          CharVarcharUtils.addPaddingInStringComparison(Seq(attr, output), padCharCol)
+        val value = if (newValue eq attr) {
+          e
+        } else if (e.isInstanceOf[OuterReference]) {
+          newValue.transform { case a: Attribute if a.semanticEquals(attr) => OuterReference(a) }
+        } else {
+          newValue
+        }
+        value -> newOutput
+      case (value, output) => value -> output
+    }
+    val (newValues, newOutputs) = paddedPairs.unzip
+    val outputsPadded = newOutputs.zip(outputs).exists { case (n, o) => n ne o }
+    if (!outputsPadded && newValues.zip(i.values).forall { case (n, v) => n eq v }) {
+      i
+    } else {
+      val newQuery = if (outputsPadded) {
+        val projectList = newOutputs.zip(outputs).map {
+          case (output: Attribute, _) => output
+          case (padded, output) => Alias(padded, output.name)()
+        } ++ query.plan.output.drop(outputs.length)
+        query.withNewPlan(Project(projectList, query.plan))
+      } else {
+        query
+      }
+      i.copy(values = newValues, query = newQuery)
+    }
+  }
+
   // How an element of `value IN (list)` is padded in its comparison with the value.
   private sealed trait InElementPadding
   private case object NotPadded extends InElementPadding
@@ -231,8 +323,8 @@ object ApplyCharTypePaddingHelper {
           }
           .getOrElse(NotPadded)
       // TODO: Pad outer references used as list elements the way their equalities with the value
-      // pad them. They are compared unpadded for now. IN subqueries, and a literal value with a
-      // list of CHAR columns, are not padded either.
+      // pad them. They are compared unpadded for now. A literal value with a list of CHAR
+      // columns is not padded either.
       case _ => NotPadded
     }
 

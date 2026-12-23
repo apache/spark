@@ -404,7 +404,7 @@ object RandomDataGenerator {
             Utils.toMap(keys, values)
           }
         }
-      case StructType(fields) =>
+      case StructLike(fields) =>
         val maybeFieldGenerators: Seq[Option[() => Any]] = fields.map { field =>
           forType(field.dataType, nullable = field.nullable, rand)
         }.toImmutableArraySeq
@@ -515,7 +515,7 @@ object RandomDataGenerator {
             arr.toSeq
           }
           fields += data
-        case StructType(children) =>
+        case StructLike(children) =>
           fields += randomRow(rand, StructType(children))
         case _ =>
           val generator = RandomDataGenerator.forType(f.dataType, f.nullable, rand)
