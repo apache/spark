@@ -192,7 +192,7 @@ run() {
   if [[ ! "$all_opts" =~ sbt\.repository\.config ]]; then
     if [[ -n "$MAVEN_MIRROR_URL" ]]; then
       # Keep sbt_repo_config non-local so the EXIT trap can still read it after run() returns.
-      sbt_repo_config="$(mktemp "${TMPDIR:-/tmp}/sbt-repositories.XXXXXX")"
+      sbt_repo_config="$(mktemp "${TMPDIR:-/tmp}/sbt-repositories.XXXXXX")" || exit 1
       trap 'rm -f "$sbt_repo_config"' EXIT
       cat > "$sbt_repo_config" <<EOF
 [repositories]
