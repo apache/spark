@@ -21,7 +21,6 @@ Tests of merge_pr: the squash merge into the target branch and its push.
 
 import io
 import subprocess
-import sys
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import Mock, patch
