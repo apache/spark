@@ -3967,48 +3967,25 @@ abstract class JsonSuite
   }
 
   test("filters push down with a repeated key whose later value is a partial result") {
-    // The second value of `s` cannot be parsed fully, so the parser sets a partial result for it
-    // and the record is malformed. The repeated key must not fail the task, and the filter
-    // pushdown must not change the result.
-    val record = """{"s": {"x": 1}, "s": {"x": "bad"}}"""
-    withTempPath { path =>
-      Seq(record).toDF("data").repartition(1).write.text(path.getAbsolutePath)
-      Seq(true, false).foreach { filterPushdown =>
-        withSQLConf(
-            SQLConf.JSON_ENABLE_PARTIAL_RESULTS.key -> "true",
-            SQLConf.JSON_FILTER_PUSHDOWN_ENABLED.key -> filterPushdown.toString) {
-          def read(mode: String, schema: String = "s STRUCT<x: INT>"): DataFrame = spark.read
-            .option("mode", mode)
-            .schema(schema)
-            .json(path.getAbsolutePath)
-            .where($"s".isNotNull)
-          withClue(s"mode = PERMISSIVE, filterPushdown = $filterPushdown: ") {
-            checkAnswer(read("PERMISSIVE"), Row(Row(null)))
-          }
-          withClue("mode = PERMISSIVE with _corrupt_record, " +
-            s"filterPushdown = $filterPushdown: ") {
-            checkAnswer(
-              read("PERMISSIVE", "s STRUCT<x: INT>, _corrupt_record STRING"),
-              Row(Row(null), record))
-          }
-          withClue(s"mode = DROPMALFORMED, filterPushdown = $filterPushdown: ") {
-            checkAnswer(read("DROPMALFORMED"), Seq.empty)
-          }
-          withClue(s"mode = FAILFAST, filterPushdown = $filterPushdown: ") {
-            val e = intercept[SparkException](read("FAILFAST").collect())
-            val causes = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).toSeq
-            assert(!causes.exists(_.isInstanceOf[AssertionError]), causes)
-            checkErrorMatchPVals(
-              exception = e,
-              condition = "FAILED_READ_FILE.NO_HINT",
-              parameters = Map("path" -> s".*${path.getName}.*"))
-            checkError(
-              exception = e.getCause.asInstanceOf[SparkException],
-              condition = "MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION",
-              parameters = Map("badRecord" -> "[[null]]", "failFastMode" -> "FAILFAST"))
-          }
-        }
-      }
+    withSQLConf(SQLConf.JSON_ENABLE_PARTIAL_RESULTS.key -> "true") {
+      // The second value of `s` cannot be parsed fully, so the parser sets a partial result for
+      // it and the record is malformed. The repeated key must not fail the task, and the filter
+      // pushdown must not change the result.
+      checkFilterPushdownWithMalformedRecord(
+        """{"s": {"x": 1}, "s": {"x": "bad"}}""",
+        "s STRUCT<x: INT>",
+        $"s".isNotNull,
+        expected = Seq(Row(Row(null))),
+        badRecord = "[[null]]")
+      // The partial result counts as a repeat of `s`, so the pushed down predicates are not
+      // applied to the rest of the record: `id` = 1 does not skip the record when `id` is 0,
+      // and the last value of `id` decides, as with the filter pushdown disabled.
+      checkFilterPushdownWithMalformedRecord(
+        """{"s": {"x": 1}, "s": {"x": "bad"}, "id": 0, "id": 1}""",
+        "s STRUCT<x: INT>, id INT",
+        $"s".isNotNull && $"id" === 1,
+        expected = Seq(Row(Row(null), 1)),
+        badRecord = "[[null],1]")
     }
   }
 
