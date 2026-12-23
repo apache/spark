@@ -230,8 +230,8 @@ object LinearInterpolation {
     }
   }
 
-  // The value strictly between two values of which at least one is NaN or infinite, by the rules
-  // of the doc comment of this object.
+  // The value at a time strictly between the times of two rows, at least one of whose values is
+  // NaN or infinite, by the rules of the doc comment of this object.
   private def betweenNonFiniteValues(earlierValue: Double, laterValue: Double): Double = {
     if (earlierValue.isNaN || laterValue.isNaN) {
       Double.NaN
