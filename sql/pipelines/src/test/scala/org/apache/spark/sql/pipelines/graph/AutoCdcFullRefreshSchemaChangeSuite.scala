@@ -164,7 +164,7 @@ class AutoCdcFullRefreshSchemaChangeSuite
     ("the SCD type from 1 to 2", scd1, scd2, restrictedCatalog),
     ("the SCD type from 2 to 1", scd2, scd1, restrictedCatalog),
     // The metadata column is found by the resolver of the session. It is declared NOT NULL, and
-    // RestrictedAlterTableCatalog adds no NOT NULL column.
+    // RestrictedAlterTableCatalog refuses to add a NOT NULL column.
     ("the sequencing type of an SCD type 1 flow whose declared schema spells the metadata column " +
       "in upper case",
       scd1DeclaredInUpperCase.copy(sequencingType = StringType), scd1DeclaredInUpperCase,
@@ -175,7 +175,7 @@ class AutoCdcFullRefreshSchemaChangeSuite
     ("the sequencing type of an SCD type 2 flow to a wider type, on a catalog that drops no column",
       scd2.copy(sequencingType = IntegerType), scd2, classOf[NoDropColumnCatalog])
   ).foreach { case (change, before, after, catalogClass) =>
-    test(s"a full refresh rebuilds the target after a change of $change") {
+    test(s"SPARK-63199: a full refresh rebuilds the target after a change of $change") {
       // A declared schema that spells a reserved column in another case resolves to the column
       // of the flow only when names are not case sensitive.
       withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {

@@ -825,7 +825,7 @@ object DatasetManager extends Logging {
       logInfo(
         log"Dropping and adding back columns " +
         log"${MDC(LogKeys.COLUMN_NAMES, replacedColumns.mkString(", "))} of table " +
-        log"${MDC(LogKeys.TABLE_NAME, tableIdentifier)}, whose types changed."
+        log"${MDC(LogKeys.TABLE_NAME, tableIdentifier)}, whose types or nested fields changed."
       )
     }
     // A comment change can remove a comment that was set directly on the table, which the

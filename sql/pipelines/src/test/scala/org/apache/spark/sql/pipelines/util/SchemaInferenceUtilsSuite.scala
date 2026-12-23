@@ -906,7 +906,7 @@ class SchemaInferenceUtilsSuite extends QueryTest with SharedSparkSession {
       sequencesType(LongType, LongType), true)
   ).foreach { case (change, currentType, targetType, isReplaced) =>
     val outcome = if (isReplaced) "dropped and added back" else "changed in place"
-    test(s"diffSchemas - a replaceable column that $change is $outcome") {
+    test(s"SPARK-63199: diffSchemas - a replaceable column that $change is $outcome") {
       val currentSchema = new StructType().add("other", StringType).add("meta", currentType)
       Seq(true, false).foreach { targetNullable =>
         val targetSchema = new StructType()

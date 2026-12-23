@@ -238,8 +238,8 @@ class AutoCdcScd1FullRefreshSuite
     )
   }
 
-  test("a full refresh of a target whose format does not support row-level operations " +
-    "leaves its rows and schema") {
+  test("SPARK-63199: a full refresh of a target whose format does not support row-level " +
+    "operations leaves its rows and schema") {
     // A Parquet table that an append flow wrote before. It cannot be merged into and already
     // holds a row.
     val catalog = TestGraphRegistrationContext.DEFAULT_CATALOG
