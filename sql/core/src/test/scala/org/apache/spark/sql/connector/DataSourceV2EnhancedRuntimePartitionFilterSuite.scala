@@ -293,6 +293,31 @@ class DataSourceV2EnhancedRuntimePartitionFilterSuite
     }
   }
 
+  test("case 3b: scalar subquery that reads a file -> runtime filter on a STRING partition") {
+    withTempDir { dir =>
+      val file = new java.io.File(dir, "part.txt")
+      java.nio.file.Files.write(file.toPath, "b".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+      val tbl = s"$catalogName.tbl"
+      val dim = s"$catalogName.dim"
+      withTable(tbl, dim) {
+        sql(s"CREATE TABLE $tbl (id INT, part STRING) USING $v2Source PARTITIONED BY (part)")
+        sql(s"INSERT INTO $tbl VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+        sql(s"CREATE TABLE $dim (uri STRING) USING $v2Source")
+        sql(s"INSERT INTO $dim VALUES ('${file.toURI}')")
+
+        // The subquery runs its own plan, so its read does not keep the filter from the scan.
+        val read = "CAST(CAST(named_struct('uri', uri, 'offset', CAST(NULL AS BIGINT), " +
+          "'size', CAST(NULL AS BIGINT), 'content_type', CAST(NULL AS STRING), " +
+          "'checksum', CAST(NULL AS STRING)) AS FILE) AS STRING)"
+        val df = sql(s"SELECT * FROM $tbl WHERE part = (SELECT max($read) FROM $dim)")
+        checkAnswer(df, Row(2, "b"))
+
+        assertScalarSubqueryRuntimeFilters(df)
+        assertScanReturnsPartitionKeys(df, Set("b"))
+      }
+    }
+  }
+
   test("case 4a: scalar subquery untranslatable (complex expr) -> PartitionPredicate") {
     val tbl = s"$catalogName.tbl_complex"
     val dim = s"$catalogName.dim_complex"

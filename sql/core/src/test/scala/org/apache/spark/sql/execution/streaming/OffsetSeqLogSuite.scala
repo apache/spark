@@ -184,6 +184,21 @@ class OffsetSeqLogSuite extends SharedSparkSession {
       SQLConf.PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN.key).contains("false"))
   }
 
+  test("SPARK-63142: old checkpoints keep pushing stateful joins through streaming aggregates") {
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    val entry = SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE
+    assert(!metadata.conf.contains(entry.key))
+    assert(OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+  }
+
+  test("SPARK-63142: new checkpoints keep stateful joins above streaming aggregates") {
+    val metadata = OffsetSeqMetadata(
+      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
+    assert(metadata.conf.get(
+      SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE.key).contains("false"))
+  }
+
   test("SPARK-62478: old checkpoints keep pushing stateful joins through streaming unions") {
     val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsetSeq.metadataOpt.get
@@ -212,6 +227,21 @@ class OffsetSeqLogSuite extends SharedSparkSession {
       batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
     assert(metadata.conf.get(
       SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key).contains("false"))
+  }
+
+  test("SPARK-63143: old checkpoints keep removing streaming limits") {
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    val entry = SQLConf.CAN_REMOVE_STREAMING_LIMIT
+    assert(!metadata.conf.contains(entry.key))
+    assert(OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+  }
+
+  test("SPARK-63143: new checkpoints keep streaming limits") {
+    val metadata = OffsetSeqMetadata(
+      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
+    assert(metadata.conf.get(
+      SQLConf.CAN_REMOVE_STREAMING_LIMIT.key).contains("false"))
   }
 
   test("SPARK-62246: old checkpoints keep both key columns of a DataFrame ASOF join") {
@@ -291,6 +321,19 @@ class OffsetSeqLogSuite extends SharedSparkSession {
     sessionConf.setConfString(key.key, "true")
     OffsetSeqMetadata.setSessionConf(metadata, sessionConf)
     assert(sessionConf.getConfString(key.key) === "true")
+  }
+
+  test("SPARK-60338: old checkpoints keep comparing Variants by their stored bytes") {
+    val entry = SQLConf.INSERT_VARIANT_CANONICALIZATION_ENABLED
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    assert(!metadata.conf.contains(entry.key))
+    assert(OffsetSeqMetadata.readValue(metadata, entry) === "false")
+
+    val sessionConf = new SQLConf
+    sessionConf.setConfString(entry.key, "true")
+    OffsetSeqMetadata.setSessionConf(metadata, sessionConf)
+    assert(sessionConf.getConfString(entry.key) === "false")
   }
 
   test("SPARK-60905: Python UDFs are expensive only for checkpoints that record it") {
