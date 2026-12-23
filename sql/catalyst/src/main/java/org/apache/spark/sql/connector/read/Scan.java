@@ -40,21 +40,11 @@ import org.apache.spark.sql.connector.catalog.TableCapability;
  * returns {@link TableCapability#BATCH_READ} support in its {@link Table#capabilities()}.
  * </p>
  * <p>
- * Spark compares scans with {@code equals}, and compares the {@link Batch} that
- * {@link #toBatch()} returns in the same way. It uses the comparison to find the parts of a query
- * that read the same data, and can then read the data once for all of them, for example by
- * reusing an exchange or a subquery. Two scans may therefore compare equal only when they return
- * the same rows. This includes the effect of the filters and of the other operations, such as
- * column pruning, that were pushed to the {@link ScanBuilder} of each scan: two scans that return
- * different rows because different filters were pushed to them must not compare equal. The same
- * rule applies to two batches. {@code hashCode} must agree with {@code equals}. An implementation
- * that keeps the identity comparison of {@link Object} follows the rule.
- * </p>
- * <p>
- * The rule does not cover runtime filters, which Spark pushes to a scan after the scan is built,
- * see {@link SupportsRuntimeV2Filtering}. Spark compares the runtime filters of two scans itself.
- * A scan, or a {@link Batch} that the scan returned before, therefore does not have to change
- * what it is equal to when Spark pushes runtime filters to the scan.
+ * Spark can use one scan in place of another one that compares equal to it, for example when it
+ * merges subplans. Two scans may therefore compare equal only when they return the same rows
+ * with the same {@link #readSchema()}. This includes the effect of the filters and the other
+ * operations that were pushed to the {@link ScanBuilder} of each scan. Otherwise a query can
+ * return wrong results.
  * </p>
  *
  * @since 3.0.0
