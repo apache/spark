@@ -17,8 +17,12 @@
 package org.apache.spark.sql.execution.datasources.v2.python
 
 import scala.jdk.CollectionConverters._
+import scala.util.Try
 
-import org.apache.spark.{JobArtifactSet, SparkEnv}
+import org.json4s.JString
+import org.json4s.jackson.JsonMethods.parse
+
+import org.apache.spark.{JobArtifactSet, SparkEnv, SparkUnsupportedOperationException}
 import org.apache.spark.api.python.PythonFunction
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.connector.read.{InputPartition, PartitionReaderFactory}
@@ -186,6 +190,19 @@ class PythonMicroBatchStreamWithAdmissionControl(
 
   override def getDefaultReadLimit: ReadLimit = {
     val readLimitJson = runner.getDefaultReadLimit()
+    if (runner.isRealTimeMode) {
+      // Real-time mode reads all available data and ignores read limits, so reject any other
+      // limit instead of silently ignoring it.
+      val readLimitType = Try(parse(readLimitJson) \ "_type").toOption match {
+        case Some(JString(name)) => name
+        case _ => "unknown"
+      }
+      if (readLimitType != "ReadAllAvailable") {
+        throw new SparkUnsupportedOperationException(
+          errorClass = "STREAMING_REAL_TIME_MODE.READ_LIMIT_NOT_SUPPORTED",
+          messageParameters = Map("sourceName" -> shortName, "readLimit" -> readLimitType))
+      }
+    }
     PythonStreamingSourceReadLimit(readLimitJson)
   }
 

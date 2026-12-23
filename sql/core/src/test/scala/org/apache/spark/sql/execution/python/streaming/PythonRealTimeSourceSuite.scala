@@ -30,7 +30,7 @@ import scala.util.control.NonFatal
 import org.json4s.jackson.JsonMethods.parse
 import org.mockito.Mockito._
 
-import org.apache.spark.{SparkException, SparkThrowable, TaskContext}
+import org.apache.spark.{SparkException, SparkThrowable, SparkUnsupportedOperationException, TaskContext}
 import org.apache.spark.api.python.{PythonFunction, PythonWorker, PythonWorkerFactory}
 import org.apache.spark.sql.{DataFrame, ForeachWriter, Row}
 import org.apache.spark.sql.IntegratedUDFTestUtils.{createUserDefinedPythonDataSource, shouldTestPandasUDFs, TestPythonUDF}
@@ -48,7 +48,7 @@ import org.apache.spark.sql.internal.connector.PartitionOffsetWithIndex
 import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, StreamingQueryListener, StreamingQueryProgress, Trigger}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
-import org.apache.spark.util.{Clock, ManualClock, SystemClock, UninterruptibleThread}
+import org.apache.spark.util.{Clock, CollectionAccumulator, ManualClock, SystemClock, UninterruptibleThread}
 
 private object PythonRealTimeSinkGate {
   @volatile var firstRow = new CountDownLatch(1)
@@ -2108,5 +2108,258 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         assert(parse(runner.mergeOffsets(Array.empty)) == parse("""{"0":3}"""))
       } finally runner.stop()
     }
+  }
+
+  private val admissionSourceName = "AdmissionPythonSource"
+  // The option `limit` selects the default read limit, `kind` the reader's capabilities, and
+  // `markerdir` a directory where real-time planning and polling leave marker files.
+  private val admissionSourceScript = s"""
+    |import os
+    |from dataclasses import dataclass
+    |from pyspark.sql.datasource import DataSource, DataSourceStreamReader, InputPartition
+    |from pyspark.sql.streaming.datasource import (
+    |    ReadAllAvailable, ReadLimit, ReadMaxBytes, ReadMaxFiles, ReadMaxRows, ReadMinRows,
+    |    SupportsRealTimeMode, SupportsTriggerAvailableNow)
+    |
+    |@dataclass
+    |class CustomLimit(ReadLimit):
+    |    n: int
+    |
+    |@dataclass
+    |class MyAll(ReadAllAvailable):
+    |    pass
+    |
+    |END = 3
+    |LIMITS = {
+    |    "minrows1": lambda: ReadMinRows(1),
+    |    "maxrows1": lambda: ReadMaxRows(1),
+    |    "maxfiles1": lambda: ReadMaxFiles(1),
+    |    "maxbytes1": lambda: ReadMaxBytes(1),
+    |    "minrows0": lambda: ReadMinRows(0),
+    |    "maxrowsmax": lambda: ReadMaxRows(9223372036854775807),
+    |    "custom": lambda: CustomLimit(1),
+    |    "myall": lambda: MyAll(),
+    |}
+    |
+    |def mark(options, name):
+    |    directory = options.get("markerdir")
+    |    if directory:
+    |        open(os.path.join(directory, name), "a").close()
+    |
+    |class Reader(DataSourceStreamReader, SupportsRealTimeMode):
+    |    def __init__(self, options):
+    |        self.options = options
+    |        self.limit_calls = 0
+    |    def initialOffset(self):
+    |        return {"0": 0}
+    |    def latestOffset(self, start, limit):
+    |        if isinstance(limit, ReadMaxRows):
+    |            return {"0": min(start["0"] + limit.max_rows, END)}
+    |        return {"0": END}
+    |    def getDefaultReadLimit(self):
+    |        self.limit_calls += 1
+    |        name = self.options.get("limit", "default")
+    |        if name == "default":
+    |            return super().getDefaultReadLimit()
+    |        if name == "dynamic":
+    |            return ReadMaxRows(1) if self.limit_calls == 1 else ReadAllAvailable()
+    |        return LIMITS[name]()
+    |    def partitions(self, start, end):
+    |        return [InputPartition([start["0"], end["0"]])]
+    |    def read(self, partition):
+    |        start, end = partition.value
+    |        return iter([(i,) for i in range(start + 1, end + 1)])
+    |    def planInputPartitions(self, start):
+    |        mark(self.options, "planned")
+    |        if start["0"] >= END:
+    |            return []
+    |        return [InputPartition(start["0"])]
+    |    def open(self, partition):
+    |        self.start = partition.value
+    |        self.polled = False
+    |    def poll(self, timeout):
+    |        mark(self.options, "polled")
+    |        if self.polled:
+    |            return iter([]), END
+    |        self.polled = True
+    |        return iter([(i,) for i in range(self.start + 1, END + 1)]), END
+    |
+    |class AvailableNowReader(Reader, SupportsTriggerAvailableNow):
+    |    def prepareForTriggerAvailableNow(self):
+    |        pass
+    |
+    |class NoAdmissionReader(Reader):
+    |    def latestOffset(self):
+    |        return {"0": END}
+    |
+    |READERS = {
+    |    "admission": Reader,
+    |    "availablenow": AvailableNowReader,
+    |    "noadmission": NoAdmissionReader,
+    |}
+    |
+    |class $admissionSourceName(DataSource):
+    |    def schema(self):
+    |        return "id INT"
+    |    def streamReader(self, schema):
+    |        return READERS[self.options.get("kind", "admission")](self.options)
+    |""".stripMargin
+
+  private def registerAdmissionSource(): Unit = {
+    assume(shouldTestPandasUDFs)
+    spark.dataSource.registerPython(admissionSourceName,
+      createUserDefinedPythonDataSource(admissionSourceName, admissionSourceScript))
+  }
+
+  private def startAdmissionRealTimeQuery(
+      options: Map[String, String],
+      checkpoint: String,
+      seen: CollectionAccumulator[java.lang.Integer]): StreamingQuery = {
+    spark.readStream.format(admissionSourceName).options(options).load()
+      .writeStream.outputMode("update").option("checkpointLocation", checkpoint)
+      .option("mode", "atLeastOnce")
+      .foreach(new ForeachWriter[Row] {
+        override def open(partitionId: Long, epochId: Long): Boolean = true
+        override def process(row: Row): Unit = seen.add(row.getInt(0))
+        override def close(errorOrNull: Throwable): Unit = {}
+      }).trigger(RealTimeTrigger("1 second")).start()
+  }
+
+  private def latestBatchIds(checkpoint: String): (Option[Long], Option[Long]) = (
+    new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath)
+      .getLatest().map(_._1),
+    new CommitLog(spark, new File(checkpoint, "commits").getCanonicalPath).getLatest().map(_._1))
+
+  /** Runs a real-time query until its rows reach the sink and a batch commits. */
+  private def assertRealTimeQueryCommits(options: Map[String, String], checkpoint: String)
+      : Unit = {
+    withSQLConf(SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms") {
+      val seen = spark.sparkContext.collectionAccumulator[java.lang.Integer]
+      val query = startAdmissionRealTimeQuery(options, checkpoint, seen)
+      try {
+        eventually(timeout(60.seconds)) {
+          query.exception.foreach(e => throw e)
+          assert(seen.value.asScala.map(_.intValue).sorted == Seq(1, 2, 3))
+          assert(latestBatchIds(checkpoint)._2.isDefined)
+        }
+        assert(query.exception.isEmpty)
+      } finally query.stop()
+    }
+  }
+
+  /** Starts a real-time query and checks that it fails at start with the read limit error. */
+  private def assertReadLimitRejected(
+      options: Map[String, String],
+      checkpoint: String,
+      readLimit: String): Unit = {
+    withSQLConf(SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms") {
+      val seen = spark.sparkContext.collectionAccumulator[java.lang.Integer]
+      val query = startAdmissionRealTimeQuery(options, checkpoint, seen)
+      val failure = try {
+        intercept[StreamingQueryException](query.awaitTermination(60000))
+      } finally query.stop()
+      val error = Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null)
+        .collectFirst { case e: SparkUnsupportedOperationException => e }
+        .getOrElse(fail("No SparkUnsupportedOperationException in the cause chain", failure))
+      checkError(
+        exception = error,
+        condition = "STREAMING_REAL_TIME_MODE.READ_LIMIT_NOT_SUPPORTED",
+        sqlState = Some("0A000"),
+        parameters = Map("sourceName" -> admissionSourceName, "readLimit" -> readLimit))
+      assert(seen.value.isEmpty)
+    }
+  }
+
+  Seq("admission", "availablenow").foreach { kind =>
+    test(s"RTM accepts the default read limit of an admission-control reader - $kind") {
+      registerAdmissionSource()
+      withTempDir { dir =>
+        assertRealTimeQueryCommits(Map("kind" -> kind), new File(dir, "cp").getCanonicalPath)
+      }
+    }
+  }
+
+  Seq(
+    "minrows1" -> "ReadMinRows",
+    "maxrows1" -> "ReadMaxRows",
+    "maxfiles1" -> "ReadMaxFiles",
+    "maxbytes1" -> "ReadMaxBytes",
+    "minrows0" -> "ReadMinRows",
+    "maxrowsmax" -> "ReadMaxRows",
+    "custom" -> "CustomLimit",
+    "myall" -> "MyAll"
+  ).foreach { case (limit, readLimit) =>
+    test(s"RTM rejects the read limit $readLimit at start - $limit") {
+      registerAdmissionSource()
+      withTempDir { dir =>
+        val checkpoint = new File(dir, "cp").getCanonicalPath
+        val markers = new File(dir, "markers")
+        assert(markers.mkdir())
+        assertReadLimitRejected(
+          Map("limit" -> limit, "markerdir" -> markers.getCanonicalPath), checkpoint, readLimit)
+        assert(markers.list().isEmpty, "Python planned or polled before the read limit failed")
+        assert(latestBatchIds(checkpoint) == ((None, None)))
+      }
+    }
+  }
+
+  test("RTM rejects the read limit of an AvailableNow-capable reader") {
+    registerAdmissionSource()
+    withTempDir { dir =>
+      val checkpoint = new File(dir, "cp").getCanonicalPath
+      val markers = new File(dir, "markers")
+      assert(markers.mkdir())
+      assertReadLimitRejected(
+        Map(
+          "kind" -> "availablenow",
+          "limit" -> "maxrows1",
+          "markerdir" -> markers.getCanonicalPath),
+        checkpoint,
+        "ReadMaxRows")
+      assert(markers.list().isEmpty, "Python planned or polled before the read limit failed")
+      assert(latestBatchIds(checkpoint) == ((None, None)))
+    }
+  }
+
+  test("RTM checks the read limit that the engine caches at start") {
+    registerAdmissionSource()
+    withTempDir { dir =>
+      assertReadLimitRejected(
+        Map("limit" -> "dynamic"), new File(dir, "cp").getCanonicalPath, "ReadMaxRows")
+    }
+  }
+
+  test("RTM rejects a read limit added on restart without changing the checkpoint") {
+    registerAdmissionSource()
+    withTempDir { dir =>
+      val checkpoint = new File(dir, "cp").getCanonicalPath
+      assertRealTimeQueryCommits(Map.empty, checkpoint)
+      val before = latestBatchIds(checkpoint)
+      assert(before._2.isDefined)
+      assertReadLimitRejected(Map("limit" -> "maxrows1"), checkpoint, "ReadMaxRows")
+      assert(latestBatchIds(checkpoint) == before)
+    }
+  }
+
+  test("RTM runs a reader without admission control") {
+    registerAdmissionSource()
+    withTempDir { dir =>
+      assertRealTimeQueryCommits(
+        Map("kind" -> "noadmission"), new File(dir, "cp").getCanonicalPath)
+    }
+  }
+
+  test("micro-batch queries keep applying the read limit of a real-time capable reader") {
+    registerAdmissionSource()
+    val query = spark.readStream.format(admissionSourceName).option("limit", "maxrows1").load()
+      .writeStream.format("memory").queryName("admission_micro_batch")
+      .trigger(Trigger.ProcessingTime(0)).start()
+    try {
+      query.processAllAvailable()
+      assert(query.exception.isEmpty)
+      checkAnswer(spark.table("admission_micro_batch"), Seq(Row(1), Row(2), Row(3)))
+      val rowsPerBatch = query.recentProgress.map(_.numInputRows).filter(_ > 0)
+      assert(rowsPerBatch.toSeq == Seq(1L, 1L, 1L))
+    } finally query.stop()
   }
 }
