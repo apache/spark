@@ -15,11 +15,13 @@
 # limitations under the License.
 #
 
-from pyspark.sql.tests.test_py_builtin_functions import PyBuiltinFunctionsTestsMixin
+from pyspark.sql.tests.test_py_builtin_functions import ColumnPyBuiltinFunctionsTestsMixin
 from pyspark.testing.connectutils import ReusedConnectTestCase
 
 
-class PyBuiltinFunctionsParityTests(PyBuiltinFunctionsTestsMixin, ReusedConnectTestCase):
+class ColumnPyBuiltinFunctionsParityTests(
+    ColumnPyBuiltinFunctionsTestsMixin, ReusedConnectTestCase
+):
     pass
 
 

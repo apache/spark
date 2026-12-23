@@ -23,7 +23,7 @@ from pyspark.sql import functions as sf
 from pyspark.testing.utils import PySparkErrorTestUtils, ReusedPySparkTestCase
 
 
-class PyBuiltinFunctionsTestsMixin:
+class ColumnPyBuiltinFunctionsTestsMixin:
     def setUp(self):
         super().setUp()
         self.column = sf.col("value")
@@ -235,8 +235,8 @@ class PyBuiltinFunctionsTestsMixin:
         self.assertTrue(isinstance(self.column, Column))
 
 
-class PyBuiltinFunctionsTests(
-    PyBuiltinFunctionsTestsMixin, ReusedPySparkTestCase, PySparkErrorTestUtils
+class ColumnPyBuiltinFunctionsTests(
+    ColumnPyBuiltinFunctionsTestsMixin, ReusedPySparkTestCase, PySparkErrorTestUtils
 ):
     pass
 
