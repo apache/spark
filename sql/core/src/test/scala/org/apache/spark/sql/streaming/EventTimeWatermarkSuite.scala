@@ -27,12 +27,16 @@ import org.scalatest.BeforeAndAfter
 import org.scalatest.matchers.must.Matchers
 import org.scalatest.matchers.should.Matchers._
 
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{AnalysisException, DataFrame, Dataset}
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.UTC
-import org.apache.spark.sql.execution.streaming.operators.stateful.{EventTimeStats, StateStoreSaveExec, WatermarkSupport}
+import org.apache.spark.sql.execution.LocalTableScanExec
+import org.apache.spark.sql.execution.streaming.operators.stateful.{EventTimeStats, StateStoreSaveExec, UpdateEventTimeColumnExec, WatermarkSupport}
 import org.apache.spark.sql.execution.streaming.runtime._
 import org.apache.spark.sql.execution.streaming.sources.MemorySink
 import org.apache.spark.sql.functions.{count, expr, struct, timestamp_seconds, to_timestamp, when, window}
@@ -40,6 +44,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.OutputMode._
 import org.apache.spark.sql.types.{DateType, StringType, StructField, StructType, TimestampNTZType, TimestampType}
 import org.apache.spark.tags.SlowSQLTest
+import org.apache.spark.unsafe.types.CalendarInterval
 import org.apache.spark.util.Utils
 
 @SlowSQLTest
@@ -916,30 +921,27 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
   }
 
   test("SPARK-62479: the end of a window struct is its first field named end") {
-    def ordinal(fieldNames: String*): Int = WatermarkSupport.windowEndOrdinal(
-      StructType(fieldNames.map(StructField(_, TimestampType))))
-    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
-      assert(ordinal("start", "end") === 1)
-      assert(ordinal("end", "start") === 0)
-      assert(ordinal("end") === 0)
-      // A struct set as the event time column by transformWithState need not have an end field.
-      assert(ordinal("from", "until") === 1)
-      Seq(DateType, TimestampNTZType, StringType).foreach { endType =>
-        val window = StructType(Seq(
-          StructField("end", endType),
-          StructField("time", TimestampType)))
-        assert(WatermarkSupport.windowEndOrdinal(window) === 1)
-      }
+    def ordinal(readWindowEnd: Boolean, fieldNames: String*): Int =
+      WatermarkSupport.windowEndOrdinal(
+        StructType(fieldNames.map(StructField(_, TimestampType))), readWindowEnd)
+    assert(ordinal(readWindowEnd = true, "start", "end") === 1)
+    assert(ordinal(readWindowEnd = true, "end", "start") === 0)
+    assert(ordinal(readWindowEnd = true, "end") === 0)
+    // A struct set as the event time column by transformWithState need not have an end field.
+    assert(ordinal(readWindowEnd = true, "from", "until") === 1)
+    Seq(DateType, TimestampNTZType, StringType).foreach { endType =>
       val window = StructType(Seq(
-        StructField("time", TimestampType),
-        StructField("other", TimestampType),
-        StructField("end", StringType)))
-      assert(WatermarkSupport.windowEndOrdinal(window) === 1)
+        StructField("end", endType),
+        StructField("time", TimestampType)))
+      assert(WatermarkSupport.windowEndOrdinal(window, readWindowEnd = true) === 1)
     }
-    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "false") {
-      assert(ordinal("end", "start") === 1)
-      assert(ordinal("start", "end") === 1)
-    }
+    val window = StructType(Seq(
+      StructField("time", TimestampType),
+      StructField("other", TimestampType),
+      StructField("end", StringType)))
+    assert(WatermarkSupport.windowEndOrdinal(window, readWindowEnd = true) === 1)
+    assert(ordinal(readWindowEnd = false, "end", "start") === 1)
+    assert(ordinal(readWindowEnd = false, "start", "end") === 1)
   }
 
   test("SPARK-62479: stateful eviction uses an end-first window struct") {
@@ -995,6 +997,66 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
         CheckNewAnswer(100020L),
         assertEventStats(min = 100020, max = 100020, avg = 100020, wtrmark = 100000))
     }
+  }
+
+  test("SPARK-63077: tasks read the window end with the readWindowEnd value of the plan") {
+    val key = SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key
+    // The end comes first, so the old read takes the start as the event time.
+    val w = AttributeReference("w", StructType(Seq(
+      StructField("end", TimestampType), StructField("start", TimestampType))))()
+    // Window [0, 100) seconds, against a watermark at 50 seconds: only its start is late.
+    val rows = Seq(InternalRow(InternalRow(100 * MICROS_PER_SECOND, 0L)))
+    def run(planValue: Boolean): Unit = {
+      val plan = withSQLConf(key -> planValue.toString) {
+        UpdateEventTimeColumnExec(w, new CalendarInterval(0, 0, 0), Some(50000L),
+          LocalTableScanExec(Seq(w), rows, None))
+      }
+      // The job runs without the conf of the session, and its tasks get the other value.
+      val sc = spark.sparkContext
+      val previous = sc.getLocalProperty(key)
+      sc.setLocalProperty(key, (!planValue).toString)
+      try {
+        plan.execute().count()
+      } finally {
+        sc.setLocalProperty(key, previous)
+      }
+    }
+    // The end is not late.
+    run(planValue = true)
+    // The start is late.
+    checkError(
+      exception = intercept[SparkRuntimeException] {
+        run(planValue = false)
+      },
+      condition = "EMITTING_ROWS_OLDER_THAN_WATERMARK_NOT_ALLOWED",
+      // The old read reports the struct read as a timestamp.
+      parameters = Map("currentWatermark" -> "50000", "emittedRowEventTime" -> "\\d+"),
+      matchPVals = true)
+  }
+
+  test("SPARK-63077: foreachBatch that runs a batch in a job of another session keeps the " +
+      "readWindowEnd value of the query") {
+    val key = SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key
+    val input = MemoryStream[Int]
+    // The end comes first, so the old read takes the start as the event time.
+    val counts = input.toDF()
+      .select(window(timestamp_seconds($"value"), "10 seconds").as("rawWindow"))
+      .select(struct($"rawWindow.end".as("end"), $"rawWindow.start".as("start")).as("w"))
+      .withWatermark("w", "15 seconds")
+      .groupBy($"w")
+      .agg(count("*").as("count"))
+      .select($"w.start".cast("long"), $"count")
+    // A new query records true in its checkpoint, and the tasks of each batch get false.
+    val output = outputOfForeachBatchInAnotherSession(
+        counts, key, queryValue = "true", sessionValue = "false") { query =>
+      Seq(100001, 100002, 100012, 100003, 100022).foreach { time =>
+        input.addData(time)
+        query.processAllAvailable()
+      }
+    }.map(row => (row.getLong(0), row.getLong(1)))
+    // The batch at 100012 moves the watermark to 100005, before the end of window
+    // [100000, 100010), so the row at 100003 is counted, and the batch at 100022 emits it.
+    assert(output === Seq((100000L, 3L)))
   }
 
   test("test no-data flag") {

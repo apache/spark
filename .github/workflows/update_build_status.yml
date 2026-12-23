@@ -22,13 +22,9 @@
 # workflow only reports their results. Running on a schedule avoids
 # `pull_request_target` and needs no maintainer approval for fork PRs.
 #
-# Each pass synchronizes existing `Build` checks with their fork runs. Missing
-# checks are linked to the PR head's fork build, unless no run exists, the run was
-# skipped, or the PR is from fork master. Those cases get `action_required` guidance
-# after the registration grace period. Fork master is reserved for syncing upstream;
-# PR builds should use other branches. Existing run-linked checks remain supported,
-# including older master-branch builds. GitHub may delay or drop scheduled runs, so
-# neither the initial check nor result updates are immediate.
+# GitHub may delay or drop scheduled runs, so neither the initial check nor
+# result updates are immediate. See update_build_status/README.md for
+# invariants, lookups, and design notes.
 
 name: Build Status
 
@@ -62,7 +58,7 @@ jobs:
       - name: Checkout build status script
         uses: actions/checkout@v7
         with:
-          sparse-checkout: .github/workflows/update_build_status.js
+          sparse-checkout: .github/workflows/update_build_status/update_build_status.js
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Sync status updates
@@ -75,4 +71,5 @@ jobs:
           retries: 3
           script: |
             await require(process.env.GITHUB_WORKSPACE
-              + '/.github/workflows/update_build_status.js')({github, context, core})
+              + '/.github/workflows/update_build_status/update_build_status.js')(
+                {github, context, core})

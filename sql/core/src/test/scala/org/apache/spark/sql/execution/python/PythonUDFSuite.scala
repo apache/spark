@@ -188,6 +188,20 @@ class PythonUDFSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-63031: Python UDFs on both join sides that read a UDF with no input give the " +
+    "right rows") {
+    assume(shouldTestPythonUDFs)
+    val l = Seq((1, 10), (2, 20), (3, 30)).toDF("id", "v")
+    val r = Seq((1, 20), (2, 20), (3, 5)).toDF("id", "v")
+    val one = pythonTestUDF(lit(1))
+    val condition = l("id") === r("id") &&
+      pythonTestUDF(one + l("v")) > 15 && pythonTestUDF(one + r("v")) > 15
+    // Only id 2 passes both checks: id 1 fails the left check and id 3 the right check.
+    checkAnswer(
+      l.join(r, condition, "full_outer").select(l("id"), r("id")),
+      Seq(Row(2, 2), Row(1, null), Row(3, null), Row(null, 1), Row(null, 3)))
+  }
+
   test("SPARK-53311: Nondeterministic Python UDF pull out in aggregate with grouping") {
     assume(shouldTestPythonUDFs)
 
