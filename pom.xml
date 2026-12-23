@@ -157,7 +157,7 @@
     <avro.version>1.11.5</avro.version>
     <aws.kinesis.client.version>1.15.1</aws.kinesis.client.version>
     <!-- Should be consistent with Kinesis client dependency -->
-    <aws.java.sdk.version>1.12.681</aws.java.sdk.version>
+    <aws.java.sdk.version>1.12.647</aws.java.sdk.version>
     <!-- the producer is used in tests -->
     <aws.kinesis.producer.version>0.12.8</aws.kinesis.producer.version>
     <gcs-connector.version>hadoop3-2.2.14</gcs-connector.version>
@@ -183,7 +183,7 @@
     <codehaus.jackson.version>1.9.13</codehaus.jackson.version>
     <fasterxml.jackson.version>2.18.11</fasterxml.jackson.version>
     <fasterxml.jackson.databind.version>2.18.11</fasterxml.jackson.databind.version>
-    <snappy.version>1.1.10.9</snappy.version>
+    <snappy.version>1.1.10.12</snappy.version>
     <netlib.ludovic.dev.version>3.0.3</netlib.ludovic.dev.version>
     <commons-codec.version>1.16.1</commons-codec.version>
     <commons-compress.version>1.26.0</commons-compress.version>
@@ -191,7 +191,7 @@
     <!-- org.apache.commons/commons-lang/-->
     <commons-lang2.version>2.6</commons-lang2.version>
     <!-- org.apache.commons/commons-lang3/-->
-    <commons-lang3.version>3.18.0</commons-lang3.version>
+    <commons-lang3.version>3.19.0</commons-lang3.version>
     <!-- org.apache.commons/commons-pool2/-->
     <commons-pool2.version>2.11.1</commons-pool2.version>
     <datanucleus-core.version>4.1.17</datanucleus-core.version>
@@ -1261,7 +1261,7 @@
       <dependency>
         <groupId>com.ibm.db2</groupId>
         <artifactId>jcc</artifactId>
-        <version>11.5.8.0</version>
+        <version>12.1.4.0</version>
         <scope>test</scope>
       </dependency>
       <dependency>
