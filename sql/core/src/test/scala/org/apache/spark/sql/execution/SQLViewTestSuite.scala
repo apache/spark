@@ -21,19 +21,21 @@ import java.util
 
 import scala.jdk.CollectionConverters._
 
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, TableIdentifier}
 import org.apache.spark.sql.catalyst.catalog.CatalogFunction
 import org.apache.spark.sql.catalyst.catalog.CatalogTable._
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.plans.logical.Repartition
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.withDefaultTimeZone
 import org.apache.spark.sql.connector.catalog._
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.errors.DataTypeErrors.toSQLId
 import org.apache.spark.sql.internal.SQLConf._
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
+import org.apache.spark.sql.types.{CharType, IntegerType, StructField, StructType, VarcharType}
 import org.apache.spark.util.ArrayImplicits._
 
 /**
@@ -478,6 +480,69 @@ abstract class SQLViewTestSuite extends QueryTest {
       assert(df.schema == dfFromView.schema)
     }
   }
+
+  test("SPARK-62512: view column with a comment keeps the CHAR/VARCHAR type") {
+    withSQLConf(
+        LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        CHAR_AS_VARCHAR.key -> "false",
+        PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+      withTable("t") {
+        sql("CREATE TABLE t(c CHAR(5), v VARCHAR(3)) USING parquet")
+        sql("INSERT INTO t VALUES ('ab', 'xy')")
+        val viewName = createView("v1", "SELECT c, v FROM t",
+          Seq("k COMMENT 'char column'", "w COMMENT 'varchar column'"))
+        withView(viewName) {
+          Seq("true", "false").foreach { readSidePadding =>
+            withSQLConf(READ_SIDE_CHAR_PADDING.key -> readSidePadding) {
+              checkAnswer(sql(s"SELECT k FROM $viewName WHERE k = 'ab'"), Row("ab   "))
+            }
+          }
+          val schema = spark.table(viewName).schema
+          assert(CharVarcharUtils.getRawType(schema(0).metadata) === Some(CharType(5)))
+          assert(CharVarcharUtils.getRawType(schema(1).metadata) === Some(VarcharType(3)))
+          assert(schema(0).getComment() === Some("char column"))
+          assert(schema(1).getComment() === Some("varchar column"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62512: CTAS from a view column with a comment keeps the CHAR/VARCHAR type") {
+    withSQLConf(
+        LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        CHAR_AS_VARCHAR.key -> "false",
+        PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+      withTable("t", "ct", "ct_save", "ct_str") {
+        sql("CREATE TABLE t(c CHAR(5), v VARCHAR(3)) USING parquet")
+        sql("INSERT INTO t VALUES ('ab', 'xy')")
+        val viewName = createView("v1", "SELECT c, v FROM t",
+          Seq("k COMMENT 'char column'", "w COMMENT 'varchar column'"))
+        val strViewName = createView("v2", "SELECT CAST(c AS STRING) AS c FROM t",
+          Seq("k COMMENT 'string column'"))
+        withView(viewName, strViewName) {
+          sql(s"CREATE TABLE ct USING parquet AS SELECT k, w FROM $viewName")
+          spark.table(viewName).write.format("parquet").saveAsTable("ct_save")
+          Seq("ct", "ct_save").foreach { table =>
+            val schema = spark.table(table).schema
+            assert(CharVarcharUtils.getRawType(schema(0).metadata) === Some(CharType(5)))
+            assert(CharVarcharUtils.getRawType(schema(1).metadata) === Some(VarcharType(3)))
+            checkAnswer(sql(s"SELECT k FROM $table WHERE k = 'ab'"), Row("ab   "))
+            checkError(
+              exception = intercept[SparkRuntimeException] {
+                sql(s"INSERT INTO $table VALUES ('abcdefgh', 'xy')")
+              },
+              condition = "EXCEED_LIMIT_LENGTH",
+              parameters = Map("limit" -> "5"))
+          }
+          // A cast in the view query keeps STRING.
+          sql(s"CREATE TABLE ct_str USING parquet AS SELECT k FROM $strViewName")
+          assert(CharVarcharUtils.getRawType(spark.table("ct_str").schema.head.metadata).isEmpty)
+        }
+      }
+    }
+  }
 }
 
 abstract class TempViewTestSuite extends SQLViewTestSuite {
@@ -624,6 +689,54 @@ class PersistedViewTestSuite extends SQLViewTestSuite with SharedSparkSession {
       )
       sql("CREATE VIEW v AS SELECT * FROM (SELECT a + b AS col FROM VALUES (1, 2) t(a, b))")
       checkAnswer(sql("SELECT * FROM v"), Seq(Row(3)))
+    }
+  }
+
+  test("SPARK-60876: allow an explicit alias over an outer auto gen alias column") {
+    withView("v") {
+      sql("CREATE VIEW v AS SELECT l.x FROM (SELECT count(*) FROM VALUES (1), (2) t(a)) a, " +
+        "LATERAL (SELECT a.`count(1)` AS x) l")
+      checkAnswer(sql("SELECT * FROM v"), Seq(Row(2)))
+    }
+  }
+
+  test("SPARK-60876: view over an outer CHAR/VARCHAR column keeps the CHAR/VARCHAR type") {
+    withTable("t") {
+      withView("v") {
+        sql("CREATE TABLE t(c CHAR(5), v VARCHAR(3)) USING parquet")
+        sql("INSERT INTO t VALUES ('ab', 'xy')")
+        sql("CREATE VIEW v AS SELECT l.k, l.w FROM t, LATERAL (SELECT t.c AS k, t.v AS w) l")
+        val schema = spark.table("v").schema
+        assert(CharVarcharUtils.getRawType(schema(0).metadata) === Some(CharType(5)))
+        assert(CharVarcharUtils.getRawType(schema(1).metadata) === Some(VarcharType(3)))
+        checkAnswer(sql("SELECT k FROM v WHERE k = 'ab'"), Row("ab   "))
+      }
+    }
+  }
+
+  test("SPARK-62512: a CHAR column with a comment follows CHAR_AS_VARCHAR with first-class " +
+      "CHAR/VARCHAR types") {
+    Seq(PRESERVE_CHAR_VARCHAR_TYPE_INFO.key, CHAR_VARCHAR_STANDARD_SEMANTICS.key).foreach {
+      firstClassKey =>
+        val firstClassConfs = Map(
+          PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+          CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") + (firstClassKey -> "true")
+        withSQLConf((Seq(
+            LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+            CHAR_AS_VARCHAR.key -> "false") ++ firstClassConfs): _*) {
+          withTable("t") {
+            withView("v") {
+              sql("CREATE TABLE t(c CHAR(5)) USING parquet")
+              withSQLConf(CHAR_AS_VARCHAR.key -> "true") {
+                sql("CREATE VIEW v (k COMMENT 'char column', n) AS SELECT c, c AS c2 FROM t")
+              }
+              val stored = spark.sessionState.catalog.externalCatalog.getTable(db, "v").schema
+              assert(stored.map(_.dataType) === Seq(VarcharType(5), VarcharType(5)),
+                firstClassKey)
+              assert(stored(0).getComment() === Some("char column"))
+            }
+          }
+        }
     }
   }
 
@@ -833,7 +946,7 @@ class PersistedViewTestSuite extends SQLViewTestSuite with SharedSparkSession {
       condition = "INVALID_TEMP_OBJ_REFERENCE",
       parameters = Map(
         "obj" -> "VIEW",
-        "objName" -> "`unknown`",
+        "objName" -> "`spark_catalog`.`default`.`v_table_3`",
         "tempObj" -> "VARIABLE",
         "tempObjName" -> "`table_name`"
       )
@@ -848,7 +961,7 @@ class PersistedViewTestSuite extends SQLViewTestSuite with SharedSparkSession {
       condition = "INVALID_TEMP_OBJ_REFERENCE",
       parameters = Map(
         "obj" -> "VIEW",
-        "objName" -> "`unknown`",
+        "objName" -> "`v_table_4`",
         "tempObj" -> "VARIABLE",
         "tempObjName" -> "`table_name`"
       )

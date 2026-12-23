@@ -32,6 +32,12 @@ import org.apache.spark.sql.types.Metadata;
  * <p>
  * For example, if a query contains `variant_get(v, '$.a', 'int')`, this would be represented
  * as a VariantExtraction with columnName=["v"], path="$.a", and expectedDataType=IntegerType.
+ * <p>
+ * When the expected data type holds a map whose key collation lacks binary equality, such as
+ * {@code MAP<STRING COLLATE UTF8_LCASE, INT>}, two field names of an object can be equal under
+ * that collation, so Spark applies {@code spark.sql.mapKeyDedupPolicy} to them itself and does
+ * not push such an extraction down, unless {@code spark.sql.legacy.castMapAllowDuplicateKeys} is
+ * true, in which case the extraction keeps every field.
  *
  * @since 4.1.0
  */
@@ -58,6 +64,9 @@ public interface VariantExtraction extends Serializable {
    * - "failOnError": whether the extraction to expected data type should throw an exception
    *                  or return null if the cast fails.
    * - "timeZoneId": a string identifier of a time zone. It is required by timestamp-related casts.
+   * - "legacyPathBackslashAsLiteral": whether backslashes in bracket-quoted keys are literal.
+   *   If false, decodes \\, \/, \b, \f, \n, \r, \t, Unicode and enclosing-quote escapes.
+   *   Unknown escapes and unpaired surrogate escapes stay literal. Dot-notation keys are unchanged.
    *
    */
   Metadata metadata();

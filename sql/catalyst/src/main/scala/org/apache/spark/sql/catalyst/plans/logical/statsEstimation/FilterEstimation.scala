@@ -25,11 +25,22 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLiteral}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils._
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types._
 
-case class FilterEstimation(plan: Filter) extends Logging {
+object FilterEstimation {
+  def apply(plan: Filter): FilterEstimation = {
+    new FilterEstimation(
+      plan.condition, plan.child.stats, plan.output, plan.child.isInstanceOf[LeafNode])
+  }
+}
 
-  private val childStats = plan.child.stats
+case class FilterEstimation(
+    condition: Expression,
+    childStats: Statistics,
+    output: Seq[Attribute],
+    childIsLeaf: Boolean) extends Logging with PredicateHelper {
 
   private val colStatsMap = ColumnStatsMap(childStats.attributeStats)
 
@@ -48,7 +59,7 @@ case class FilterEstimation(plan: Filter) extends Logging {
     // Estimate selectivity of this filter predicate, and update column stats if needed.
     // For not-supported condition, set filter selectivity to a conservative estimate 100%
     val filterSelectivity =
-      calculateFilterSelectivity(plan.condition).map(boundProbability).getOrElse(1.0)
+      calculateFilterSelectivity(condition).map(boundProbability).getOrElse(1.0)
 
     val childRowCount = childStats.rowCount.get
     val filteredRowCount: BigInt =
@@ -60,7 +71,7 @@ case class FilterEstimation(plan: Filter) extends Logging {
       colStatsMap.outputColumnStats(rowsBeforeFilter = childRowCount,
         rowsAfterFilter = filteredRowCount)
     }
-    val sizeByOutputAttrs = getOutputSize(plan.output, filteredRowCount, newColStats)
+    val sizeByOutputAttrs = getOutputSize(output, filteredRowCount, newColStats)
     val sizeByChildScaling = if (childRowCount > 0 && filteredRowCount > 0) {
       ceil(
         BigDecimal(childStats.sizeInBytes) * BigDecimal(filteredRowCount) /
@@ -73,6 +84,137 @@ case class FilterEstimation(plan: Filter) extends Logging {
 
     Some(childStats.copy(sizeInBytes = filteredSizeInBytes, rowCount = Some(filteredRowCount),
       attributeStats = newColStats))
+  }
+
+  /**
+   * Estimates connected groups of original and inferred predicates without double counting.
+   * Shared predicates, or overlapping column paths on the same side, connect their groups.
+   * Unrelated predicates and independent groups compound, with each comparison using the same
+   * input and separate column statistics.
+   */
+  def estimateWithInferredFilters(
+      inferredFilters: Seq[InferredFilter],
+      hasResidualFilters: Boolean = true): Option[Statistics] = {
+    if (childStats.rowCount.isEmpty) return None
+
+    val originals = ExpressionSet(splitConjunctivePredicates(condition)
+      .filterNot(_ == TrueLiteral))
+    val outputTypes = AttributeMap(output.map(a => a -> a.dataType))
+
+    type InputPath = (ExprId, Seq[String])
+    def columnPath(expression: Expression): Option[InputPath] = expression match {
+      case attr: Attribute => Some(attr.exprId -> Seq.empty)
+      case field: GetStructField =>
+        columnPath(field.child).map { case (id, path) =>
+          id -> (path :+ field.childSchema(field.ordinal).name)
+        }
+      case _ => None
+    }
+    def inputPaths(expression: Expression): Set[InputPath] = {
+      columnPath(expression).map(Set(_))
+        .getOrElse(expression.children.flatMap(inputPaths).toSet)
+    }
+    def overlap(left: Set[InputPath], right: Set[InputPath]): Boolean = {
+      // A whole-struct reference overlaps its fields; sibling field paths stay separate.
+      left.exists { case (id, path) =>
+        right.exists { case (otherId, otherPath) =>
+          id == otherId && (path.startsWith(otherPath) || otherPath.startsWith(path))
+        }
+      }
+    }
+
+    val matchedInferred = ExpressionSet(inferredFilters.filter { filter =>
+      filter.originalFilters.flatMap(splitConjunctivePredicates).forall(originals.contains)
+    }.flatMap(filter => splitConjunctivePredicates(filter.child)))
+    val unmatchedInferred = mutable.ArrayBuffer.empty[Expression]
+    var pending = inferredFilters.flatMap { filter =>
+      val sources = ExpressionSet(filter.originalFilters.flatMap(splitConjunctivePredicates))
+      // Check each implication before grouping so an unmatched original does not discard an
+      // alternative proof of the same inferred predicate.
+      val missing = sources -- originals
+      val missingInputsPruned = missing.forall(_.references.exists { attr =>
+        !outputTypes.get(attr).contains(attr.dataType)
+      })
+      val predicates = ExpressionSet(splitConjunctivePredicates(filter.child))
+      // A matched proof suffices; unmatched alternatives must not connect unrelated inputs.
+      val inferred = if (!hasResidualFilters && missing.nonEmpty) {
+        predicates -- matchedInferred
+      } else {
+        predicates
+      }
+      if (inferred.isEmpty) {
+        None
+      } else if (!hasResidualFilters || originals.isEmpty || missingInputsPruned) {
+        Some(sources -> inferred)
+      } else {
+        unmatchedInferred ++= inferred
+        None
+      }
+    }
+    // Keep an unmapped range bound with mapped predicates on the same input.
+    val mappedSources = pending.foldLeft(ExpressionSet(Nil))(_ ++ _._1)
+    pending = pending ++ (originals -- mappedSources).toSeq
+      .map(original => ExpressionSet(Seq(original)) -> ExpressionSet(Nil))
+    val groups = mutable.ArrayBuffer.empty[(ExpressionSet, ExpressionSet)]
+    while (pending.nonEmpty) {
+      var sources = pending.head._1
+      var inferred = pending.head._2
+      pending = pending.tail
+      var expanded = true
+      while (expanded) {
+        // Leaf estimates also connect pushed predicates to originals left as residuals.
+        val sourceInputs = sources.toSeq
+          .filter(source => !hasResidualFilters || originals.contains(source))
+          .flatMap(inputPaths).toSet
+        val inferredInputs = inferred.toSeq.flatMap(inputPaths).toSet
+        val (connected, rest) = pending.partition { case (moreSources, moreInferred) =>
+          moreSources.exists(sources.contains) || moreInferred.exists(inferred.contains) ||
+            moreSources.exists(inferred.contains) || moreInferred.exists(sources.contains) ||
+            moreSources.exists(source => (!hasResidualFilters || originals.contains(source)) &&
+              overlap(inputPaths(source), sourceInputs)) ||
+            moreInferred.exists(predicate => overlap(inputPaths(predicate), inferredInputs))
+        }
+        connected.foreach { case (moreSources, moreInferred) =>
+          sources ++= moreSources
+          inferred ++= moreInferred
+        }
+        pending = rest
+        expanded = connected.nonEmpty
+      }
+      if (inferred.nonEmpty) {
+        groups += (((sources ++ inferred).intersect(originals), inferred))
+      }
+    }
+
+    def strongestInferredCondition(inferred: ExpressionSet): Expression = {
+      // Derived columns may encode the same restriction, such as day and year for a timestamp.
+      // Combine ranges on the same inputs, then use the strongest estimate across input sets.
+      val byInputs = inferred.toSeq.groupBy(inputPaths)
+      inferred.iterator.map(inputPaths).toSeq.distinct
+        .map(byInputs(_).reduceLeft(And)).minBy { candidate =>
+          copy(condition = candidate).estimate.get.rowCount.get
+        }
+    }
+
+    val groupedOriginals = groups.foldLeft(ExpressionSet(Nil))(_ ++ _._1)
+    val selected = groups.map { case (sources, inferred) =>
+      val originalCondition = sources.toSeq.reduceLeftOption(And).getOrElse(TrueLiteral)
+      Seq(originalCondition, strongestInferredCondition(inferred)).minBy { candidate =>
+        copy(condition = candidate).estimate.get.rowCount.get
+      }
+    }
+    val conditions = (originals -- groupedOriginals).toSeq ++ selected
+    val groupedEstimate =
+      copy(condition = conditions.reduceLeftOption(And).getOrElse(TrueLiteral)).estimate.get
+    if (unmatchedInferred.isEmpty) {
+      Some(groupedEstimate)
+    } else {
+      // An unrecognized original prevents comparison, but the scan still guarantees its inferred
+      // predicate. Use it as a bound without compounding it with potentially related filters.
+      val inferredEstimate = copy(condition =
+        strongestInferredCondition(ExpressionSet(unmatchedInferred))).estimate.get
+      Some(Seq(groupedEstimate, inferredEstimate).minBy(_.rowCount.get))
+    }
   }
 
   /**
@@ -93,6 +235,8 @@ case class FilterEstimation(plan: Filter) extends Logging {
    */
   def calculateFilterSelectivity(condition: Expression, update: Boolean = true): Option[Double] = {
     condition match {
+      case InferredFilter(child, _) => calculateFilterSelectivity(child, update)
+
       case And(cond1, cond2) =>
         val percent1 = calculateFilterSelectivity(cond1, update).getOrElse(1.0)
         val percent2 = calculateFilterSelectivity(cond2, update).getOrElse(1.0)
@@ -134,7 +278,10 @@ case class FilterEstimation(plan: Filter) extends Logging {
   /**
    * Returns a percentage of rows meeting a single condition in Filter node.
    * Currently we only support binary predicates where one side is a column,
-   * and the other is a literal.
+   * and the other is a literal. A side may also be a column under the read-side padding or check
+   * that a scan wraps a CHAR or VARCHAR column in, which a predicate pushed below the read-side
+   * Project compares, or under a cast to STRING (see `unwrapCharVarcharRead`). It is estimated as
+   * the column itself, as `EstimationUtils.getAliasStats` does above the read-side Project.
    *
    * @param condition a single logical expression
    * @param update a boolean flag to specify if we need to update ColumnStat of a column
@@ -143,7 +290,8 @@ case class FilterEstimation(plan: Filter) extends Logging {
    *         It returns None if the condition is not supported.
    */
   def calculateSingleCondition(condition: Expression, update: Boolean): Option[Double] = {
-    condition match {
+    val unpadded = condition.mapChildren(unwrapCharVarcharRead)
+    unpadded match {
       case l: Literal =>
         evaluateLiteral(l)
 
@@ -193,10 +341,10 @@ case class FilterEstimation(plan: Filter) extends Logging {
       // So for IsNull and IsNotNull predicates, we only estimate them when the child is a leaf
       // node, whose `nullCount` is accurate.
       // This is a limitation due to lack of advanced stats. We should remove it in the future.
-      case IsNull(ar: Attribute) if plan.child.isInstanceOf[LeafNode] =>
+      case IsNull(ar: Attribute) if childIsLeaf =>
         evaluateNullCheck(ar, isNull = true, update)
 
-      case IsNotNull(ar: Attribute) if plan.child.isInstanceOf[LeafNode] =>
+      case IsNotNull(ar: Attribute) if childIsLeaf =>
         evaluateNullCheck(ar, isNull = false, update)
 
       case op @ Equality(attrLeft: Attribute, attrRight: Attribute) =>
@@ -220,6 +368,20 @@ case class FilterEstimation(plan: Filter) extends Logging {
         // | EndsWith(_, _) are not supported yet
         logDebug("[CBO] Unsupported filter condition: " + condition)
         None
+    }
+  }
+
+  /**
+   * Returns the column under the read-side padding or check that a scan wraps a CHAR or VARCHAR
+   * column in, and under the cast to STRING that a comparison adds when CHAR and VARCHAR are
+   * first-class types (see `CharVarcharUtils.stripCastToPlainString`). The column's distinct
+   * count is used as it is, as `EstimationUtils.getAliasStats` keeps it.
+   */
+  private def unwrapCharVarcharRead(e: Expression): Expression = {
+    CharVarcharUtils.stripCastToPlainString(e) match {
+      case CharVarcharUtils.ReadSidePaddingOrCheck(attr: Attribute, _, _) => attr
+      case attr: Attribute => attr
+      case _ => e
     }
   }
 
@@ -291,12 +453,12 @@ case class FilterEstimation(plan: Filter) extends Logging {
     }
 
     attr.dataType match {
-      case _: NumericType | DateType | TimestampType | BooleanType =>
+      case dt if canConvertToDouble(dt) =>
         evaluateBinaryForNumeric(op, attr, literal, update)
-      case _: StringType | BinaryType =>
+      case _ =>
         // TODO: It is difficult to support other binary comparisons for String/Binary
         // type without min/max and advanced statistics like histogram.
-        logDebug("[CBO] No range comparison statistics for String/Binary type " + attr)
+        logDebug("[CBO] No range comparison statistics for " + attr)
         None
     }
   }
@@ -339,7 +501,8 @@ case class FilterEstimation(plan: Filter) extends Logging {
 
     if (!valueInRange) return Some(0.0)
 
-    val percent = if (colStat.histogram.isDefined) {
+    val useHistogram = colStat.histogram.isDefined && canEstimateWithHistogram(attr.dataType)
+    val percent = if (useHistogram) {
       if (colStat.hasMinMaxStats) {
         Some(computeEqualityPossibilityByHistogram(literal, colStat))
       } else {
@@ -413,7 +576,7 @@ case class FilterEstimation(plan: Filter) extends Logging {
 
     // use [min, max] to filter the original hSet
     dataType match {
-      case _: NumericType | BooleanType | DateType | TimestampType =>
+      case _ if canConvertToDouble(dataType) =>
         if (ndv.toDouble == 0) {
           return Some(0.0)
         }
@@ -443,7 +606,7 @@ case class FilterEstimation(plan: Filter) extends Logging {
         }
 
       // We assume the whole set since there is no min/max information for String/Binary type
-      case _: StringType | BinaryType =>
+      case _ =>
         if (ndv.toDouble == 0)  {
           return Some(0.0)
         }
@@ -686,10 +849,10 @@ case class FilterEstimation(plan: Filter) extends Logging {
     }
 
     attrLeft.dataType match {
-      case _: StringType | BinaryType =>
+      case dt if !canConvertToDouble(dt) =>
         // TODO: It is difficult to support other binary comparisons for String/Binary
         // type without min/max and advanced statistics like histogram.
-        logDebug("[CBO] No range comparison statistics for String/Binary type " + attrLeft)
+        logDebug("[CBO] No range comparison statistics for " + attrLeft)
         return None
       case _ =>
         if (!colStatsMap.hasMinMaxStats(attrLeft)) {

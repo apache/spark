@@ -80,6 +80,21 @@ org.apache.spark.SparkDateTimeException
 
 
 -- !query
+SELECT make_timestamp_ntz(1, 1, 1, 1, 1, 4324.967296)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkDateTimeException
+{
+  "errorClass" : "DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION",
+  "sqlState" : "22023",
+  "messageParameters" : {
+    "rangeMessage" : "Invalid value for SecondOfMinute (valid values 0 - 59): 4324"
+  }
+}
+
+
+-- !query
 SELECT make_timestamp_ntz(make_date(2021, 07, 11), make_time(6, 30, 45.678))
 -- !query schema
 struct<make_timestamp_ntz(make_date(2021, 7, 11), make_time(6, 30, 45.678)):timestamp_ntz>
@@ -158,7 +173,7 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 -- !query
 SELECT try_make_timestamp_ntz(make_date(2025, 6, 27), make_time(16, 08, 45.123456))
 -- !query schema
-struct<try_make_timestamp_ntz(make_timestamp_ntz(make_date(2025, 6, 27), make_time(16, 8, 45.123456))):timestamp_ntz>
+struct<try_make_timestamp_ntz(make_date(2025, 6, 27), make_time(16, 8, 45.123456)):timestamp_ntz>
 -- !query output
 2025-06-27 16:08:45.123456
 
@@ -166,7 +181,7 @@ struct<try_make_timestamp_ntz(make_timestamp_ntz(make_date(2025, 6, 27), make_ti
 -- !query
 SELECT try_make_timestamp_ntz(NULL, TIME'23:59:59.00001')
 -- !query schema
-struct<try_make_timestamp_ntz(make_timestamp_ntz(NULL, TIME '23:59:59.00001')):timestamp_ntz>
+struct<try_make_timestamp_ntz(NULL, TIME '23:59:59.00001'):timestamp_ntz>
 -- !query output
 NULL
 
@@ -174,7 +189,7 @@ NULL
 -- !query
 SELECT try_make_timestamp_ntz(DATE'0001-01-01', NULL)
 -- !query schema
-struct<try_make_timestamp_ntz(make_timestamp_ntz(DATE '0001-01-01', NULL)):timestamp_ntz>
+struct<try_make_timestamp_ntz(DATE '0001-01-01', NULL):timestamp_ntz>
 -- !query output
 NULL
 
@@ -193,7 +208,7 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "inputType" : "\"STRING\"",
     "paramIndex" : "first",
     "requiredType" : "\"DATE\"",
-    "sqlExpr" : "\"make_timestamp_ntz(2018-11-17 13:33:33, TIME '00:00:00')\""
+    "sqlExpr" : "\"try_make_timestamp_ntz(2018-11-17 13:33:33, TIME '00:00:00')\""
   },
   "queryContext" : [ {
     "objectType" : "",
@@ -219,7 +234,7 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "inputType" : "\"DOUBLE\"",
     "paramIndex" : "second",
     "requiredType" : "\"TIME\"",
-    "sqlExpr" : "\"make_timestamp_ntz(DATE '2025-06-20', 10.0)\""
+    "sqlExpr" : "\"try_make_timestamp_ntz(DATE '2025-06-20', 10.0)\""
   },
   "queryContext" : [ {
     "objectType" : "",

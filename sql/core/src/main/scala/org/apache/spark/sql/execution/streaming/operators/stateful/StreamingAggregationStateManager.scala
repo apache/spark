@@ -64,11 +64,12 @@ sealed trait StreamingAggregationStateManager extends Serializable {
 
   /**
    * Return an iterator over the rows of the target state store whose event time is older than
-   * `evictionTimestamp`, removing each row as it is returned. See [[EvictionIterator]].
+   * `evictionTimestamp`, removing each row when `next()` returns it. See [[EvictionIterator]].
    */
   def evictionIterator(
       store: StateStore,
       evictionTimestamp: Option[Long],
+      readWindowEnd: Boolean,
       allowMultipleEventTimeColumns: Boolean = false): EvictionIterator
 }
 
@@ -109,13 +110,15 @@ abstract class StreamingAggregationStateManagerBaseImpl(
   override def evictionIterator(
       store: StateStore,
       evictionTimestamp: Option[Long],
+      readWindowEnd: Boolean,
       allowMultipleEventTimeColumns: Boolean = false): EvictionIterator = {
     EvictionIterator(
       store,
       iterator(store),
       keyExpressions,
       allowMultipleEventTimeColumns,
-      evictionTimestamp)
+      evictionTimestamp,
+      readWindowEnd)
   }
 }
 

@@ -80,6 +80,7 @@ object AnsiTypeCoercion extends TypeCoercionBase {
     ProcedureArgumentCoercion ::
     DefaultValueExpressionCoercion ::
     new AnsiCombinedTypeCoercionRule(
+      FileCastCoercionRule ::
       CollationTypeCasts ::
       InConversion ::
       PromoteStrings ::
@@ -176,6 +177,9 @@ object AnsiTypeCoercion extends TypeCoercionBase {
       // If the expected type equals the input type, no need to cast.
       case _ if expectedType.acceptsType(inType) => Some(inType)
 
+      case (UuidType, target) if !target.isInstanceOf[TypeCollection] => None
+      case (source, UuidType) if source != NullType => None
+
       // If input is a numeric type but not decimal, and we expect a decimal type,
       // cast the input to decimal.
       case (n: NumericType, DecimalType) => Some(DecimalType.forType(n))
@@ -204,9 +208,12 @@ object AnsiTypeCoercion extends TypeCoercionBase {
 
       // When the target type is `TypeCollection`, there is another branch to find the
       // "closet convertible data type" below.
+      // Unlike store assignment, a nanos timestamp, also nested, is never implicitly narrowed to
+      // TIME.
       case (_, target) if !target.isInstanceOf[TypeCollection] =>
         val concreteType = target.defaultConcreteType
-        if (Cast.canANSIStoreAssign(inType, concreteType)) {
+        if (Cast.canANSIStoreAssign(inType, concreteType) &&
+            !isNanosNarrowing(inType, concreteType)) {
           Some(concreteType)
         } else {
           None
@@ -215,7 +222,7 @@ object AnsiTypeCoercion extends TypeCoercionBase {
       // When we reach here, input type is not acceptable for any types in this type collection,
       // try to find the first one we can implicitly cast.
       case (_, TypeCollection(types)) =>
-        types.flatMap(implicitCast(inType, _)).headOption
+        pickTypeCollectionCast(inType, types.flatMap(implicitCast(inType, _)))
 
       case _ => None
     }
