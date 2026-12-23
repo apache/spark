@@ -200,6 +200,47 @@ trait CharVarcharDDLTestBase extends QueryTest {
     }
   }
 
+  test("DESCRIBE COLUMN with nested CHAR/VARCHAR and quoted field names") {
+    Seq("false", "true").foreach { preserve =>
+      withSQLConf(
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.CHAR_AS_VARCHAR.key -> "false",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> preserve) {
+        withTable("t", "t2") {
+          sql(s"CREATE TABLE t (details STRUCT<`a.b`: CHAR(5)>) USING $format")
+          checkAnswer(sql("DESCRIBE TABLE t details"), Seq(
+            Row("col_name", "details"),
+            Row("data_type", "struct<a.b:char(5)>"),
+            Row("comment", "NULL")))
+          // Hive SerDe cannot store a comma in a struct field name.
+          sql("CREATE TABLE t2 (items ARRAY<MAP<STRING, STRUCT<`x,y`: VARCHAR(7)>>>) " +
+            "USING parquet")
+          checkAnswer(sql("DESCRIBE TABLE t2 items"), Seq(
+            Row("col_name", "items"),
+            Row("data_type", "array<map<string,struct<x,y:varchar(7)>>>"),
+            Row("comment", "NULL")))
+        }
+      }
+    }
+  }
+
+  test("DESCRIBE COLUMN with nested VARCHAR preserves TIMESTAMP_LTZ under TIMESTAMP_NTZ") {
+    withSQLConf(
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.TIMESTAMP_TYPE.key -> "TIMESTAMP_NTZ") {
+      withTable("t") {
+        sql(s"CREATE TABLE t (s STRUCT<ts: TIMESTAMP_LTZ, c: VARCHAR(3)>) USING $format")
+        checkAnswer(sql("DESCRIBE TABLE t s"), Seq(
+          Row("col_name", "s"),
+          Row("data_type", "struct<ts:timestamp,c:varchar(3)>"),
+          Row("comment", "NULL")))
+      }
+    }
+  }
+
   test("SPARK-33892: SHOW CREATE TABLE w/ char/varchar") {
     withTable("t") {
       sql(s"CREATE TABLE t(v VARCHAR(3), c CHAR(5)) USING $format")

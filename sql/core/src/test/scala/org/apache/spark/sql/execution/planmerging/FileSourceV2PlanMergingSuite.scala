@@ -18,15 +18,19 @@
 package org.apache.spark.sql.execution.planmerging
 
 import org.apache.spark.SparkConf
+import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
+import org.apache.spark.sql.catalyst.expressions.{And, EqualTo, GreaterThan, In, Literal, Or, PythonUDF}
+import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.connector.catalog.TableCapability
 import org.apache.spark.sql.execution.{ReusedSubqueryExec, SubqueryExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.LogicalRelation
-import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, FileScan, FileTable}
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation, FileScan, FileTable, V2ScanRelationPushDown}
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetScan
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.IntegerType
 import org.apache.spark.tags.DataSourceV2Test
 
 /**
@@ -441,6 +445,43 @@ class FileSourceV2PlanMergingSuite extends QueryTest with SharedSparkSession
             s"scans with different partition filters must not be fused:\n" +
               df.queryExecution.optimizedPlan)
         }
+      }
+    }
+  }
+
+  test("SPARK-62881: a partition filter derived from a data filter with a Python UDF keeps the " +
+      "scan mergeable") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      writePartitioned(path)
+      withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
+        val relation = spark.read.parquet(path).queryExecution.analyzed.collectFirst {
+          case r: DataSourceV2Relation => r
+        }.getOrElse(fail("expected the V2 file source path"))
+        val a = relation.output.find(_.name == "a").get
+        val p = relation.output.find(_.name == "p").get
+        // Never evaluated: the test only plans the scan.
+        val udf = PythonUDF("udf", null, IntegerType, Seq(p), PythonEvalType.SQL_BATCHED_UDF,
+          udfDeterministic = true)
+        val partitionFilter = In(p, Seq(Literal(1), Literal(2)))
+        // The scan builder derives the partition filter `udf(p) = 1 OR p = 2` from this data
+        // filter, and cannot evaluate it. It returns the data filter, which implies the derived
+        // one, so the derived one is not a filter that Spark has to evaluate too.
+        val dataFilter = Or(
+          And(EqualTo(udf, Literal(1)), GreaterThan(a, Literal(5L))),
+          And(EqualTo(p, Literal(2)), GreaterThan(a, Literal(1L))))
+
+        val pushed = V2ScanRelationPushDown(Filter(And(partitionFilter, dataFilter), relation))
+        val scan = pushed.collectFirst { case s: DataSourceV2ScanRelation => s }
+          .getOrElse(fail(s"expected a DSv2 scan:\n$pushed"))
+        assert(scan.pushedFilters.size == 1 &&
+          scan.pushedFilters.head.semanticEquals(partitionFilter),
+          s"the partition filter should be fully pushed; got ${scan.pushedFilters}")
+        assert(scan.mergeableScan, s"the scan should stay mergeable:\n$pushed")
+        val evaluated = pushed.collect { case Filter(condition, _) => condition }
+          .flatMap(splitConjunctivePredicates)
+        assert(evaluated.exists(_.semanticEquals(dataFilter)),
+          s"the data filter should be evaluated after the scan:\n$pushed")
       }
     }
   }

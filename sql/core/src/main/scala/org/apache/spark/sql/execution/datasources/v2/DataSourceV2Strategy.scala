@@ -17,8 +17,6 @@
 
 package org.apache.spark.sql.execution.datasources.v2
 
-import scala.collection.mutable
-
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.{SparkException, SparkIllegalArgumentException}
@@ -26,22 +24,21 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.EXPR
 import org.apache.spark.sql.catalyst.analysis.{NamedRelation, ResolvedIdentifier, ResolvedNamespace, ResolvedPartitionSpec, ResolvedPersistentView, ResolvedTable, ResolvedTempView}
 import org.apache.spark.sql.catalyst.catalog.CatalogUtils
-import org.apache.spark.sql.catalyst.expressions
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeReference, AttributeSet, BloomFilterMightContain, Cast, DynamicPruning, DynamicPruningSubquery, Expression, InSet, NamedExpression, Not, Or, PredicateHelper, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeReference, AttributeSet, BloomFilterMightContain, Cast, DynamicPruning, DynamicPruningSubquery, Expression, ExpressionSet, InSet, NamedExpression, Not, Or, PredicateHelper, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.optimizer.{PerPartitionRuntimeFilterSubquery, UnwrapCastInBinaryComparison}
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreePattern.SCALAR_SUBQUERY
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.{quoteIfNeeded, toPrettySQL, CharVarcharReadNormalization, CharVarcharUtils, GeneratedColumn, IdentityColumn, MetadataColumnHelper, ResolveDefaultColumns, ResolveTableConstraints, V2ExpressionBuilder, WriteDistributionAndOrdering}
+import org.apache.spark.sql.catalyst.util.{quoteIfNeeded, CharVarcharReadNormalization, CharVarcharUtils, GeneratedColumn, IdentityColumn, MetadataColumnHelper, ResolveDefaultColumns, ResolveTableConstraints, V2ExpressionBuilder, WriteDistributionAndOrdering}
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Dependency, DependencyList, Identifier, StagingTableCatalog, SupportsDeleteV2, SupportsNamespaces, SupportsPartitionManagement, SupportsWrite, TableCapability, TableCatalog, TableSummary, TruncatableTable, V1Table, V1View, ViewCatalog}
 import org.apache.spark.sql.connector.catalog.TableChange
 import org.apache.spark.sql.connector.catalog.index.SupportsIndex
 import org.apache.spark.sql.connector.expressions.{FieldReference, LiteralValue}
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, And => V2And, Not => V2Not, Or => V2Or, Predicate}
-import org.apache.spark.sql.connector.read.LocalScan
+import org.apache.spark.sql.connector.read.{LocalScan, SupportsReportStatistics}
 import org.apache.spark.sql.connector.read.streaming.{ContinuousStream, MicroBatchStream, SupportsRealTimeMode}
 import org.apache.spark.sql.connector.write.{V1Write, Write}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
@@ -156,8 +153,37 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       AttributeSet(dataColumns), _.isInstanceOf[BloomFilterMightContain])
   }
 
+  /**
+   * `filters` without the filters that were fully pushed down to the scan of `relation`, for a
+   * scan whose statistics do not reflect them. `V2ScanRelationPushDown` adds such a filter back
+   * above the scan so that statistics account for it. The scan returns only rows for which the
+   * filter is true, so evaluating it again cannot drop a row. The logical plan keeps these
+   * filters, and only the physical plan leaves them out.
+   *
+   * This is best effort. A filter is left out only if it is semantically equal to a fully pushed
+   * filter. One that an optimizer rule rewrote after the pushdown, for example by factoring it
+   * with another predicate, is evaluated. A filter that a rule adds after the pushdown is
+   * evaluated unless it is equal to a fully pushed filter, even when a fully pushed filter
+   * implies it.
+   */
+  private def removeFullyPushedFilters(
+      relation: DataSourceV2ScanRelation,
+      filters: Seq[Expression]): Seq[Expression] = {
+    val fullyPushedFilters = relation.scan match {
+      case s: SupportsReportStatistics if !s.reflectsFullyPushedDownFilters() =>
+        relation.outputBoundPushedFilters
+      case _ => Nil
+    }
+    if (fullyPushedFilters.isEmpty) {
+      filters
+    } else {
+      val redundant = ExpressionSet(fullyPushedFilters)
+      filters.filterNot(f => f.deterministic && redundant.contains(f))
+    }
+  }
+
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
-    case PhysicalOperation(project, filters, ExtractV2ScanInfo(
+    case PhysicalOperation(project, filters, relation @ ExtractV2ScanInfo(
       v2Relation, V1ScanWrapper(scan, pushed, pushedDownOperators, prunedRowFirstClassTypes),
       output)) =>
       val v1Relation = scan.toV1TableScan[BaseRelation with TableScan](session.sqlContext)
@@ -189,16 +215,18 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         None,
         tableIdentifier,
         normalization)
-      DataSourceV2Strategy.withProjectAndFilter(
-        project, filters, dsScan, needsUnsafeConversion = false) :: Nil
+      DataSourceV2Strategy.withProjectAndFilter(project,
+        removeFullyPushedFilters(relation, filters), dsScan,
+        needsUnsafeConversion = false) :: Nil
 
     case PhysicalOperation(project, filters,
-        ExtractV2ScanInfo(v2Relation, scan: LocalScan, output)) =>
+        relation @ ExtractV2ScanInfo(v2Relation, scan: LocalScan, output)) =>
       val normalization = DataSourceV2Strategy.readModeNormalization(v2Relation, output, project)
       val localScanExec = LocalTableScanExec(output, scan.rows().toImmutableArraySeq, None,
         normalization = normalization)
-      DataSourceV2Strategy.withProjectAndFilter(
-        project, filters, localScanExec, needsUnsafeConversion = false) :: Nil
+      DataSourceV2Strategy.withProjectAndFilter(project,
+        removeFullyPushedFilters(relation, filters), localScanExec,
+        needsUnsafeConversion = false) :: Nil
 
     case PhysicalOperation(project, filters, relation: DataSourceV2ScanRelation) =>
       // projection and filters were already pushed down in the optimizer.
@@ -217,10 +245,13 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
 
       val placeholders = filters.collect { case p: PerPartitionRuntimeFilterSubquery => p }
       val scanFilters = filters.filterNot(_.isInstanceOf[PerPartitionRuntimeFilterSubquery])
-      val (dynamicFilters, postScanFilters) = scanFilters.partition {
+      val (dynamicFilters, staticFilters) = scanFilters.partition {
         case _: DynamicPruning => true
         case _ => false
       }
+      // The scan already guarantees its fully pushed filters, which Spark may add back above
+      // it for statistics.
+      val postScanFilters = removeFullyPushedFilters(relation, staticFilters)
 
       // Extract scalar subquery filters on runtime-filterable columns for runtime pushdown. These
       // filters stay in postScanFilters for correctness (FilterExec above scan), but are also
@@ -777,8 +808,8 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         case c: Attribute =>
           DescribeColumnExec(output, c, isExtended, r.table) :: Nil
         case nested =>
-          throw QueryCompilationErrors.commandNotSupportNestedColumnError(
-            "DESC TABLE COLUMN", toPrettySQL(nested))
+          throw QueryCompilationErrors.describeNestedColumnNotSupportedError(
+            DescribeColumn.nestedColumnNameParts(nested))
       }
 
     case DropTable(r: ResolvedIdentifier, ifExists, purge) =>
@@ -791,7 +822,8 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
 
     case RenameTable(r @ ResolvedTable(catalog, oldIdent, _, _), newIdent, isView) =>
       if (isView) {
-        throw QueryCompilationErrors.cannotRenameTableWithAlterViewError()
+        throw QueryCompilationErrors.cannotAlterTableWithAlterViewError(
+          tableName = (catalog.name +: oldIdent.asMultipartIdentifier).quoted)
       }
       RenameTableExec(
         catalog,
@@ -1050,35 +1082,11 @@ private object AddCheckConstraintTarget {
 
 private[sql] object DataSourceV2Strategy extends Logging {
 
-  private def translateLeafNodeFilterV2(predicate: Expression): Option[Predicate] = {
-    predicate match {
-      case PushablePredicate(expr) => Some(expr)
-      case _ => None
-    }
-  }
-
   /**
-   * Tries to translate a Catalyst [[Expression]] into data source [[Filter]].
-   *
-   * @return a `Some[Filter]` if the input [[Expression]] is convertible, otherwise a `None`.
+   * Translates a Catalyst [[Expression]] to a data source V2 [[Predicate]] if the entire
+   * expression can be translated.
    */
   protected[sql] def translateFilterV2(predicate: Expression): Option[Predicate] = {
-    translateFilterV2WithMapping(predicate, None)
-  }
-
-  /**
-   * Tries to translate a Catalyst [[Expression]] into data source [[Filter]].
-   *
-   * @param predicate The input [[Expression]] to be translated as [[Filter]]
-   * @param translatedFilterToExpr An optional map from leaf node filter expressions to its
-   *                               translated [[Filter]]. The map is used for rebuilding
-   *                               [[Expression]] from [[Filter]].
-   * @return a `Some[Filter]` if the input [[Expression]] is convertible, otherwise a `None`.
-   */
-  protected[sql] def translateFilterV2WithMapping(
-      predicate: Expression,
-      translatedFilterToExpr: Option[mutable.HashMap[Predicate, Expression]])
-  : Option[Predicate] = {
     predicate match {
       case And(left, right) =>
         // See SPARK-12218 for detailed discussion
@@ -1091,46 +1099,21 @@ private[sql] object DataSourceV2Strategy extends Logging {
         // Pushing one leg of AND down is only safe to do at the top level.
         // You can see ParquetFilters' createFilter for more details.
         for {
-          leftFilter <- translateFilterV2WithMapping(left, translatedFilterToExpr)
-          rightFilter <- translateFilterV2WithMapping(right, translatedFilterToExpr)
+          leftFilter <- translateFilterV2(left)
+          rightFilter <- translateFilterV2(right)
         } yield new V2And(leftFilter, rightFilter)
 
       case Or(left, right) =>
         for {
-          leftFilter <- translateFilterV2WithMapping(left, translatedFilterToExpr)
-          rightFilter <- translateFilterV2WithMapping(right, translatedFilterToExpr)
+          leftFilter <- translateFilterV2(left)
+          rightFilter <- translateFilterV2(right)
         } yield new V2Or(leftFilter, rightFilter)
 
       case Not(child) =>
-        translateFilterV2WithMapping(child, translatedFilterToExpr).map(new V2Not(_))
+        translateFilterV2(child).map(new V2Not(_))
 
-      case other =>
-        val filter = translateLeafNodeFilterV2(other)
-        if (filter.isDefined && translatedFilterToExpr.isDefined) {
-          translatedFilterToExpr.get(filter.get) = predicate
-        }
-        filter
-    }
-  }
-
-  protected[sql] def rebuildExpressionFromFilter(
-      predicate: Predicate,
-      translatedFilterToExpr: mutable.HashMap[Predicate, Expression]): Expression = {
-    predicate match {
-      case and: V2And =>
-        expressions.And(
-          rebuildExpressionFromFilter(and.left(), translatedFilterToExpr),
-          rebuildExpressionFromFilter(and.right(), translatedFilterToExpr))
-      case or: V2Or =>
-        expressions.Or(
-          rebuildExpressionFromFilter(or.left(), translatedFilterToExpr),
-          rebuildExpressionFromFilter(or.right(), translatedFilterToExpr))
-      case not: V2Not =>
-        expressions.Not(rebuildExpressionFromFilter(not.child(), translatedFilterToExpr))
-      case _ =>
-        translatedFilterToExpr.getOrElse(predicate,
-          throw SparkException.internalError(
-            "Failed to rebuild Expression for filter: " + predicate))
+      case PushablePredicate(expr) => Some(expr)
+      case _ => None
     }
   }
 

@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
+import scala.collection.mutable
+
 import org.apache.spark.SparkException
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.AnalysisException
@@ -28,6 +30,7 @@ import org.apache.spark.sql.catalyst.catalog.{
 }
 import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, SubqueryAlias}
 import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.{
   CatalogManager,
   CatalogPlugin,
@@ -50,6 +53,7 @@ import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.errors.{DataTypeErrorsBase, QueryCompilationErrors}
 import org.apache.spark.sql.execution.datasources.v2.{ChangelogTable, DataSourceV2Relation}
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
+import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
 
@@ -65,6 +69,9 @@ class RelationResolution(
 
   private def relationCache = AnalysisContext.get.relationCache
   private def tableCache = AnalysisContext.get.tableCache
+  private def tableTypingCache = AnalysisContext.get.tableTypingCache
+  private def plainStringPins = AnalysisContext.get.plainStringPins
+  private def v2ViewCache = AnalysisContext.get.v2ViewCache
   private def changelogCache = AnalysisContext.get.changelogCache
 
   /**
@@ -387,7 +394,7 @@ class RelationResolution(
       isTimeTravel: Boolean): Option[LogicalPlan] = {
     lookupSuppliedRelation(identity) {
       if (isStreaming) {
-        throw QueryCompilationErrors.readNonStreamingTempViewError(identifier.quoted)
+        throw QueryCompilationErrors.readNonStreamingTempViewError(identifier)
       }
       if (isTimeTravel) {
         throw QueryCompilationErrors.timeTravelUnsupportedError(toSQLId(identifier))
@@ -436,6 +443,8 @@ class RelationResolution(
         val finalOptions = u.clearWritePrivileges.options
         rejectTimeTravelForWrite(u, catalog, ident, finalTimeTravelSpec)
         val key = toCacheKey(catalog, ident, finalTimeTravelSpec, finalOptions)
+        val relationKey = typedRelationCacheKey(key)
+        lazy val tableKey = toTableCacheKey(catalog, ident, finalTimeTravelSpec, finalOptions)
         // A reference that requires write privileges is never served from the per-query relation
         // cache. The catalog authorizes the write during the uncached `loadTable` below, and a
         // cache hit would skip that call entirely. The hit happens whenever the write target is
@@ -445,17 +454,40 @@ class RelationResolution(
         //
         // The cache key includes the options, so a hit means the options already match and each
         // reference's own bag is honored without re-applying it here.
-        val cached = if (writePrivileges == null) relationCache.get(key) else None
+        //
+        // A v2 view loaded for a batch read keeps its raw CatalogTable in `v2ViewCache` so a later
+        // reference resolving under other first-class CHAR/VARCHAR settings or another value of
+        // `spark.sql.legacy.keepCharVarcharTypesInV2Views` gets its own typing without reloading
+        // the view from its catalog. A streaming reference to a view without CHAR/VARCHAR columns
+        // does not use the entry: it finds the view in the relation cache or loads it.
+        val cached = if (writePrivileges == null) {
+          v2ViewCache.get(key).filter(e => e.hasCharVarchar || !u.isStreaming).map { entry =>
+            if (u.isStreaming) {
+              createDataSourceV1Scan(ident, entry.rawView, finalOptions, isStreaming = true)
+            } else {
+              entry.getOrElseUpdate(
+                conf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS),
+                conf.charVarcharFirstClassTypes) {
+                val schema = typeV2ViewSchema(entry.rawView.schema)
+                val typed =
+                  if (schema eq entry.rawView.schema) entry.rawView
+                  else entry.rawView.copy(schema = schema)
+                createDataSourceV1Scan(ident, typed, finalOptions, isStreaming = false)
+              }
+            }
+          }.orElse(relationCache.get(relationKey))
+        } else {
+          None
+        }
         cached
-          .map(adaptCachedRelation(_, planId))
+          .map(adaptCachedRelation(_, planId, recordedColumnTypes(catalog, ident, tableKey)))
           .orElse {
-            lazy val tableKey =
-              toTableCacheKey(catalog, ident, finalTimeTravelSpec, finalOptions)
-            val pinnedTable = if (writePrivileges == null && catalog.isInstanceOf[TableCatalog]) {
-              tableCache.get(tableKey)
+            val pinned = if (writePrivileges == null && catalog.isInstanceOf[TableCatalog]) {
+              tableCache.get(tableKey).map(typedPinnedTable(catalog, tableKey, _))
             } else {
               None
             }
+            val pinnedTable = pinned.map(_.table)
 
             // When this lookup through a `RelationCatalog` has no table-state options, time travel,
             // or write privileges, the single-RPC `loadRelation` answers both "is there a table?"
@@ -526,11 +558,17 @@ class RelationResolution(
             } yield {
               val updatedRelation = cached.copy(options = finalOptions)
               updatedRelation.copyTagsFrom(cached)
+              // The entry may type CHAR/VARCHAR otherwise than this read. The read keeps the
+              // cached table, with the column types of `t`, loaded under the configs of this read.
+              val typedRelation = DataSourceV2Relation.newInstanceForRead(updatedRelation, Some(t))
+              typedRelation.copyTagsFrom(cached)
               val nameParts = ident.toQualifiedNameParts(catalog)
-              val aliasedRelation = SubqueryAlias(nameParts, updatedRelation)
-              tableCache.update(tableKey, cached.table)
-              relationCache.update(key, aliasedRelation)
-              adaptCachedRelation(aliasedRelation, planId)
+              val aliasedRelation = SubqueryAlias(nameParts, typedRelation)
+              pinCachedTable(tableKey, cached.table, t)
+              relationCache.update(relationKey, aliasedRelation)
+              // This reference takes the column types of `t` too, as the later references that
+              // find the relation stored here do: a read in the scan builds it from the table.
+              adaptCachedRelation(aliasedRelation, planId, _ => Some(t))
             }
 
             sharedRelationCacheMatch.orElse {
@@ -540,14 +578,16 @@ class RelationResolution(
                 relation,
                 finalOptions,
                 u.isStreaming,
-                finalTimeTravelSpec)
+                finalTimeTravelSpec,
+                key,
+                pinned.flatMap(_.columnTypes))
               // A write target skips cache lookup above so authorization always runs, but its
               // freshly loaded Table is still published for subsequent reads, matching the
               // relation cache behavior below.
               if (pinnedTable.isEmpty) {
-                table.foreach(tableCache.update(tableKey, _))
+                table.foreach(pinTable(tableKey, _))
               }
-              loaded.foreach(relationCache.update(key, _))
+              loaded.foreach(relationCache.update(relationKey, _))
               loaded.map(cloneWithPlanId(_, planId))
             }
           }
@@ -634,11 +674,15 @@ class RelationResolution(
       sharedRelationCache, catalog, ident, table, stateOptions)
   }
 
-  private def adaptCachedRelation(cached: LogicalPlan, planId: Option[Long]): LogicalPlan = {
+  private def adaptCachedRelation(
+      cached: LogicalPlan,
+      planId: Option[Long],
+      columnTypes: DataSourceV2Relation => Option[Table]): LogicalPlan = {
     val plan = cached transform {
       case multi: MultiInstanceRelation =>
         val newRelation = multi match {
-          case r: DataSourceV2Relation => DataSourceV2Relation.newInstanceForRead(r)
+          case r: DataSourceV2Relation =>
+            DataSourceV2Relation.newInstanceForRead(r, columnTypes(r))
           case _ => multi.newInstance()
         }
         newRelation.copyTagsFrom(multi)
@@ -647,34 +691,64 @@ class RelationResolution(
     cloneWithPlanId(plan, planId)
   }
 
+  private def typeV2ViewSchema(rawSchema: StructType): StructType = {
+    if (!CharVarcharUtils.hasCharVarchar(rawSchema) ||
+        conf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS)) {
+      rawSchema
+    } else {
+      // Unless CHAR/VARCHAR are first-class types (`spark.sql.preserveCharVarcharTypeInfo`
+      // or `spark.sql.charVarchar.standardSemantics.enabled`), the query engine does not
+      // support them, so expose such view columns as "annotated" strings, as
+      // `SessionCatalog.getTableMetadata` does for a v1 view.
+      CharVarcharUtils.replaceCharVarcharWithStringInSchema(rawSchema)
+    }
+  }
+
+  private def createDataSourceV1Scan(
+      ident: Identifier,
+      v1Table: CatalogTable,
+      options: CaseInsensitiveStringMap,
+      isStreaming: Boolean): LogicalPlan = {
+    if (isStreaming) {
+      if (v1Table.isViewLike) {
+        throw QueryCompilationErrors.permanentViewNotSupportedByStreamingReadingAPIError(
+          v1Table.fullIdent
+        )
+      }
+      SubqueryAlias(
+        v1Table.fullIdent,
+        UnresolvedCatalogRelation(v1Table, options, isStreaming = true)
+      )
+    } else {
+      v1SessionCatalog.getRelation(v1Table, options)
+    }
+  }
+
   private def createRelation(
       catalog: CatalogPlugin,
       ident: Identifier,
       relation: Option[Relation],
       options: CaseInsensitiveStringMap,
       isStreaming: Boolean,
-      timeTravelSpec: Option[TimeTravelSpec]): Option[LogicalPlan] = {
-    def createDataSourceV1Scan(v1Table: CatalogTable): LogicalPlan = {
-      if (isStreaming) {
-        if (v1Table.isViewLike) {
-          throw QueryCompilationErrors.permanentViewNotSupportedByStreamingReadingAPIError(
-            ident.quoted
-          )
-        }
-        SubqueryAlias(
-          v1Table.fullIdent,
-          UnresolvedCatalogRelation(v1Table, options, isStreaming = true)
-        )
-      } else {
-        v1SessionCatalog.getRelation(v1Table, options)
-      }
-    }
-
+      timeTravelSpec: Option[TimeTravelSpec],
+      cacheKey: RelationCacheKey,
+      columnTypes: Option[Table]): Option[LogicalPlan] = {
     relation.map {
       // A view is interpreted via v1: project it to a `CatalogTable` and run the v1 scan path,
       // which expands the view text.
       case v: View =>
-        createDataSourceV1Scan(V1Table.toCatalogTable(catalog, ident, v))
+        val viewTable = V1Table.toCatalogTable(catalog, ident, v)
+        val schema = typeV2ViewSchema(viewTable.schema)
+        val typed = if (schema eq viewTable.schema) viewTable else viewTable.copy(schema = schema)
+        val plan = createDataSourceV1Scan(ident, typed, options, isStreaming)
+        if (!isStreaming) {
+          val entry = new CachedV2View(viewTable)
+          entry.getOrElseUpdate(
+            conf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS),
+            conf.charVarcharFirstClassTypes)(plan)
+          v2ViewCache.update(cacheKey, entry)
+        }
+        plan
 
       // To utilize this code path to execute V1 commands, e.g. INSERT,
       // either it must be session catalog, or tracksPartitionsInCatalog
@@ -685,13 +759,14 @@ class RelationResolution(
       case v1Table: V1Table
           if CatalogV2Util.isSessionCatalog(catalog)
           || !v1Table.catalogTable.tracksPartitionsInCatalog =>
-        createDataSourceV1Scan(v1Table.v1Table)
+        createDataSourceV1Scan(ident, v1Table.v1Table, options, isStreaming)
 
       // DelegatingTable is a sentinel meaning "interpret via v1", so unlike the V1Table
       // case above we apply no session-catalog / tracksPartitionsInCatalog guard -- any catalog
       // returning DelegatingTable has opted into v1 read semantics.
       case t: DelegatingTable =>
-        createDataSourceV1Scan(V1Table.toCatalogTable(catalog, ident, t))
+        createDataSourceV1Scan(
+          ident, V1Table.toCatalogTable(catalog, ident, t), options, isStreaming)
 
       case table: Table =>
         if (isStreaming) {
@@ -715,10 +790,13 @@ class RelationResolution(
             )
           )
         } else {
-          SubqueryAlias(
-            catalog.name +: ident.asMultipartIdentifier,
+          val read = columnTypes.fold(
             DataSourceV2Relation.create(table, Some(catalog), Some(ident), options, timeTravelSpec)
-          )
+          ) { typed =>
+            DataSourceV2Relation.createTypedAs(
+              table, typed, Some(catalog), Some(ident), options, timeTravelSpec)
+          }
+          SubqueryAlias(catalog.name +: ident.asMultipartIdentifier, read)
         }
     }
   }
@@ -730,7 +808,7 @@ class RelationResolution(
     lookupTempView(identifier).map { v =>
       val tempViewPlan = v1SessionCatalog.getTempViewRelation(v)
       if (isStreaming && !tempViewPlan.isStreaming) {
-        throw QueryCompilationErrors.readNonStreamingTempViewError(identifier.quoted)
+        throw QueryCompilationErrors.readNonStreamingTempViewError(identifier)
       }
       if (isTimeTravel) {
         throw QueryCompilationErrors.timeTravelUnsupportedError(toSQLId(identifier))
@@ -770,7 +848,7 @@ class RelationResolution(
   }
 
   private def getOrLoadRelation(ref: V2TableReference): LogicalPlan = {
-    val key = toCacheKey(ref.catalog, ref.identifier, None, ref.options)
+    val key = typedRelationCacheKey(toCacheKey(ref.catalog, ref.identifier, None, ref.options))
     relationCache.get(key) match {
       case Some(cached) =>
         adaptCachedRelation(cached, ref)
@@ -790,10 +868,10 @@ class RelationResolution(
             }
             sharedCacheMatch match {
               case Some(cached) =>
-                tableCache.update(tableKey, cached.table)
+                pinCachedTable(tableKey, cached.table, table)
                 adaptCachedRelation(cached, ref)
               case None =>
-                tableCache.update(tableKey, table)
+                pinTable(tableKey, table)
                 createRelation(ref, catalog, table)
             }
         }
@@ -862,6 +940,132 @@ class RelationResolution(
     RelationCacheKey(nameParts, timeTravelSpec, options)
   }
 
+  private def typedRelationCacheKey(key: RelationCacheKey): RelationCacheKey =
+    key.copy(charVarcharFirstClassTypes = Some(conf.charVarcharFirstClassTypes))
+
+  /**
+   * Pins `table`, loaded under the configs of the current reference, for the references of this
+   * query. A table loaded while spark.sql.legacy.charVarcharAsString typed CHAR/VARCHAR as STRING
+   * may report them as plain STRING, as JDBC does, so the pin records that it was.
+   */
+  private def pinTable(tableKey: TableCacheKey, table: Table): Unit = {
+    tableCache.update(tableKey, table)
+    recordTableTyping(tableKey, table)
+    if (conf.charVarcharAsString && !conf.charVarcharFirstClassTypes) {
+      plainStringPins += tableKey
+    } else {
+      plainStringPins -= tableKey
+    }
+  }
+
+  /**
+   * Pins `cachedTable`, the table of a CACHE TABLE entry, for the references of this query, with
+   * `loaded`, a load under the configs of the current reference, as its load under the current
+   * CHAR/VARCHAR typing. The entry may have been made while spark.sql.legacy.charVarcharAsString
+   * typed CHAR/VARCHAR as STRING, which its columns cannot show, so the pin records that it may
+   * have been.
+   */
+  private def pinCachedTable(tableKey: TableCacheKey, cachedTable: Table, loaded: Table): Unit = {
+    tableCache.update(tableKey, cachedTable)
+    recordTableTyping(tableKey, loaded)
+    plainStringPins += tableKey
+  }
+
+  /** Records `table` as a load of the pinned table under the current CHAR/VARCHAR typing. */
+  private def recordTableTyping(tableKey: TableCacheKey, table: Table): Unit =
+    tableTypingCache.update((tableKey, conf.charVarcharFirstClassTypes), table)
+
+  /**
+   * The load of the table of `r`, a relation of the per-query relation cache, under the current
+   * CHAR/VARCHAR typing: the one this query recorded, or else, when the cached relation was stored
+   * by a temp view's table reference that found the table already pinned and recorded no typing,
+   * the one `typedPinnedTable` gives. The cached relation may read a table pinned under other
+   * CHAR/VARCHAR typing, whose column types it then takes from that load.
+   */
+  private def recordedColumnTypes(
+      catalog: CatalogPlugin,
+      ident: Identifier,
+      tableKey: => TableCacheKey)(r: DataSourceV2Relation): Option[Table] = {
+    if (r.catalog.contains(catalog) && r.identifier.contains(ident)) {
+      tableTypingCache.get((tableKey, conf.charVarcharFirstClassTypes)).orElse {
+        tableCache.get(tableKey).flatMap(typedPinnedTable(catalog, tableKey, _).columnTypes)
+      }
+    } else {
+      None
+    }
+  }
+
+  /**
+   * A table pinned by the per-query table cache, for a reference under the current CHAR/VARCHAR
+   * typing: the reference's relation is built from `table`, and a DSv2 relation of it takes its
+   * column types from `columnTypes`, if set, a load of the same table under that typing.
+   */
+  private case class TypedPinnedTable(table: Table, columnTypes: Option[Table])
+
+  /**
+   * Gives a reference to the pinned `table` the column types of a load under its CHAR/VARCHAR
+   * typing: a DSv2 relation reads the pinned table with those types, and a v1 read is built from
+   * the metadata of that load. A table may type its CHAR/VARCHAR columns by the configs of the
+   * session that loaded it, as a session-catalog [[V1Table]] and JDBC do, and a reference under
+   * other typing than the one the table was pinned under, such as one in a persisted view body,
+   * must get the types of a fresh read. The load for each typing is recorded once per query. A
+   * [[V1Table]] or DSv2 table pinned under first-class typing shows which columns are declared
+   * CHAR/VARCHAR, so it is typed as STRING without a load, except a [[DelegatingTable]] with
+   * CHAR/VARCHAR columns: its v1 read takes its types from the columns as its catalog reports
+   * them, so it is loaded again for a reference under STRING typing. Under first-class typing, a
+   * STRING column with CHAR/VARCHAR metadata of a table pinned under STRING typing may be either
+   * a CHAR/VARCHAR column typed by the session or a column that the catalog schema stores so,
+   * which only a load under that typing tells apart, and a table pinned while
+   * spark.sql.legacy.charVarcharAsString was on, or from a CACHE TABLE entry that may have been
+   * made so, may report a CHAR/VARCHAR column as plain STRING, so it is loaded again too.
+   */
+  private def typedPinnedTable(
+      catalog: CatalogPlugin,
+      tableKey: TableCacheKey,
+      table: Table): TypedPinnedTable = {
+    val firstClassTypes = conf.charVarcharFirstClassTypes
+    val typed = tableTypingCache.getOrElseUpdate((tableKey, firstClassTypes), {
+      if (!firstClassTypes) {
+        table match {
+          case v1: V1Table =>
+            val schema = CharVarcharUtils.charVarcharSchema(v1.v1Table.schema, false)
+            if (schema == v1.v1Table.schema) v1 else V1Table(v1.v1Table.copy(schema = schema))
+          // A v1 read takes its types from the columns as they are.
+          case t: DelegatingTable if CharVarcharUtils.hasCharVarchar(t.columns.asSchema) =>
+            loadWithTypingOf(catalog, tableKey, t)
+          // A DSv2 relation types CHAR/VARCHAR columns as STRING under STRING typing.
+          case other => other
+        }
+      } else if (plainStringPins.contains(tableKey) || table.columns.asSchema.exists { f =>
+          CharVarcharUtils.getRawTypeString(f.metadata).isDefined &&
+            !CharVarcharUtils.hasCharVarchar(f.dataType)
+        }) {
+        loadWithTypingOf(catalog, tableKey, table)
+      } else {
+        table
+      }
+    })
+    table match {
+      case _ if typed eq table => TypedPinnedTable(table, None)
+      // A v1 read is built from the table's metadata.
+      case _: V1Table | _: DelegatingTable => TypedPinnedTable(typed, None)
+      case _ => TypedPinnedTable(table, Some(typed))
+    }
+  }
+
+  /** Loads the pinned `table` again, under the configs of the current reference. */
+  private def loadWithTypingOf(
+      catalog: CatalogPlugin,
+      tableKey: TableCacheKey,
+      table: Table): Table = table match {
+    case v1: V1Table if CatalogV2Util.isSessionCatalog(catalog) =>
+      V1Table(v1SessionCatalog.getTableMetadata(v1.v1Table.identifier))
+    case _ =>
+      CatalogV2Util.loadTableWithStateOptions(
+        catalog, tableKey.identifier, tableKey.stateOptions, tableKey.timeTravelSpec)
+        .getOrElse(table)
+  }
+
   private def toTableCacheKey(
       catalog: CatalogPlugin,
       ident: Identifier,
@@ -895,5 +1099,27 @@ class RelationResolution(
       case None =>
         plan
     }
+  }
+}
+
+/**
+ * Per-query cache entry for a v2 view loaded for a batch read. Retains the raw [[CatalogTable]]
+ * loaded from the catalog and caches the unexpanded view plan per CHAR/VARCHAR typing mode so
+ * later references under different settings are re-typed without reloading from the catalog.
+ */
+private[analysis] final class CachedV2View(val rawView: CatalogTable) {
+  private val byMode = mutable.Map.empty[(Boolean, Boolean), LogicalPlan]
+  val hasCharVarchar: Boolean = CharVarcharUtils.hasCharVarchar(rawView.schema)
+
+  def getOrElseUpdate(
+      keepV2Types: Boolean,
+      firstClassTypes: Boolean)(build: => LogicalPlan): LogicalPlan = {
+    // When keepV2Types is true, the raw schema is kept regardless of firstClassTypes. A view
+    // without CHAR/VARCHAR columns keeps its schema either way, but its plan is still built per
+    // first-class setting: under spark.sql.legacy.useCurrentConfigsForView, the view text is
+    // parsed under the configs of the referencing context, which type a CAST to CHAR/VARCHAR.
+    val keep = keepV2Types && hasCharVarchar
+    val mode = (keep, !keep && firstClassTypes)
+    byMode.getOrElseUpdate(mode, build)
   }
 }

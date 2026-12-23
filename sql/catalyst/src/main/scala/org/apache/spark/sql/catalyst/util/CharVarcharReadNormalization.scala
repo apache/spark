@@ -63,8 +63,9 @@ private[sql] object CharVarcharReadMode {
 
 /**
  * How an analyzed V2 table read would handle CHAR/VARCHAR, even if it has no such columns yet.
- * A flag-off relation cache hit keeps the input types of the cached leaf (`tableFirstClassTypes`),
- * while its read projection uses the current setting (`firstClassTypes`). `trustNestedNotNull`
+ * `firstClassTypes` records whether the analysis, and so the relation's input, types CHAR/VARCHAR
+ * as first-class types: a relation cache hit under other CHAR/VARCHAR typing is built again, with
+ * the column types of a load of the table under the typing of the read. `trustNestedNotNull`
  * records [[CharVarcharUtils.trustsNestedNotNull]] at analysis, which decides whether the read
  * keeps the nested NOT NULL of a column and so whether a scan can own the read.
  */
@@ -72,17 +73,14 @@ private[sql] case class CharVarcharReadPolicy(
     mode: Option[CharVarcharReadMode],
     inScan: Boolean,
     firstClassTypes: Boolean,
-    tableFirstClassTypes: Boolean,
     trustNestedNotNull: Boolean)
 
 private[sql] object CharVarcharReadPolicy {
   def fromConf(conf: SQLConf): CharVarcharReadPolicy = {
-    val firstClassTypes = conf.charVarcharFirstClassTypes
     CharVarcharReadPolicy(
       CharVarcharReadMode.fromConf(conf),
       conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED),
-      firstClassTypes,
-      tableFirstClassTypes = firstClassTypes,
+      conf.charVarcharFirstClassTypes,
       trustNestedNotNull = CharVarcharUtils.trustsNestedNotNull(conf))
   }
 }
@@ -119,7 +117,8 @@ private[sql] case class NormalizedColumn(ordinal: Int, rawType: DataType)
  *    columns. A filter may run first if it uses only safe predicates on unnormalized scalars.
  *  - PrepareV2ScanRead admits unfiltered whole rows of strings, binary values and JVM primitives
  *    in source order. Local scans and V1 fallback can pad; only native row-only batch scans run
- *    length checks in the scan.
+ *    length checks in the scan. In padding mode, V2 batch readers may be offered filters with
+ *    explicit padding on top-level CHAR columns analyzed without first-class CHAR/VARCHAR types.
  *
  * Hive and V2 restore the projection before optimization for other query shapes, excluded rules,
  * or optimizer and planner extensions. This preserves which values are decoded and checked.
@@ -262,7 +261,7 @@ private[sql] object CharVarcharReadNormalization {
       trustNestedNotNull: Boolean = CharVarcharUtils.trustsNestedNotNull(SQLConf.get))
       : Option[CharVarcharReadNormalization] = {
     val columns = output.zipWithIndex.flatMap { case (attr, ordinal) =>
-      CharVarcharUtils.getRawType(attr.metadata)
+      CharVarcharUtils.getRawType(attr.dataType, attr.metadata)
         .map(pruneRawType(_, attr.dataType))
         .filter(needsNormalization(_, mode))
         .map(NormalizedColumn(ordinal, _))

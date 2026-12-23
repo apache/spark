@@ -24,7 +24,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
 import org.apache.spark.sql.catalyst.analysis.ResolveWithCTE.checkIfSelfReferenceIsPlacedCorrectly
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, FileTypeDeduplicatingAggregates, ListAgg, Measure}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, CollectWithOrdering, FileTypeDeduplicatingAggregates, Measure}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.streaming.WriteToStream
@@ -156,6 +156,21 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
         r.partitionExpressions.find(e => hasVariantType(e.dataType))
       case _ => None
     }
+
+  // The FILE grouping key of a stateful processor (transformWithState in Scala, Java and
+  // Python, transformWithStateInPandas, applyInPandasWithState, and mapGroupsWithState and
+  // flatMapGroupsWithState in Scala and Java), if any.
+  protected def fileTransformWithStateKey(plan: LogicalPlan): Option[Attribute] = plan match {
+    case t: TransformWithState =>
+      t.groupingAttributes.find(a => hasFileType(a.dataType))
+    case t: TransformWithStateInPySpark =>
+      t.child.output.take(t.groupingAttributesLen).find(a => hasFileType(a.dataType))
+    case f: FlatMapGroupsInPandasWithState =>
+      f.groupingAttributes.find(a => hasFileType(a.dataType))
+    case f: FlatMapGroupsWithState =>
+      f.groupingAttributes.find(a => hasFileType(a.dataType))
+    case _ => None
+  }
 
   // Covers both REPARTITION / DISTRIBUTE BY and the REBALANCE hint.
   protected def fileExprInPartitionExpression(plan: LogicalPlan): Option[Expression] =
@@ -713,9 +728,9 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               errorClass = "WINDOW_FUNCTION_WITHOUT_OVER_CLAUSE",
               messageParameters = Map("funcName" -> toSQLExpr(w)))
 
-          case agg @ AggregateExpression(listAgg: ListAgg, _, _, _, _)
-            if agg.isDistinct && listAgg.hasDistinctOrderAmbiguity =>
-              listAgg.throwDistinctOrderError()
+          case agg @ AggregateExpression(collect: CollectWithOrdering, _, _, _, _)
+            if agg.isDistinct && collect.hasDistinctOrderAmbiguity =>
+              collect.throwDistinctOrderError()
 
           case expr @ FileTypeDeduplicatingAggregates.RejectedDistinct(mismatch) =>
             expr.dataTypeMismatch(expr, mismatch)
@@ -1109,7 +1124,7 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               case rowLevelWrite: RowLevelWrite => rowLevelWrite.checkProjectionOrdinals()
               case _ =>
             }
-            write.query.schema.foreach(f => TypeUtils.failWithIntervalType(f.dataType))
+            write.query.schema.foreach(f => TypeUtils.failWithIntervalType(Seq(f.name), f.dataType))
             // A table that accepts any schema skips the check that the query matches the table,
             // so a FILE without a qualifier in the query would reach the connector, which may
             // evolve its schema from the data and store it.
@@ -1174,6 +1189,26 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
                 c.dataTypeMismatch("CALL", mismatch)
               case _ =>
                 throw SparkException.internalError("Invalid input for procedure")
+            }
+            // Reject a subquery in an argument: pass the value directly instead. Whether such an
+            // argument could be invoked would otherwise depend on the optimizer rewriting it, e.g.
+            // folding a one-row scalar subquery into a literal. `InvokeProcedures` leaves such a
+            // `Call` for this check, so it fails before the procedure runs and also when it would
+            // not run, as for `EXPLAIN CALL`. The checks of the subquery itself run before it.
+            // The legacy config keeps accepting such an argument.
+            c.procedure match {
+              case ResolvedBoundProcedure(_, _, procedure)
+                  if !SQLConf.get.getConf(SQLConf.LEGACY_ALLOW_SUBQUERY_IN_CALL_ARGUMENTS) =>
+                c.args.iterator
+                  .filter(_.containsPattern(PLAN_EXPRESSION))
+                  .flatMap(_.collectFirst { case s: SubqueryExpression => s })
+                  .nextOption()
+                  .foreach { subquery =>
+                    throw QueryCompilationErrors.subqueryInCallError(
+                      procedure.name, subquery.origin)
+                  }
+              // The legacy config is set. An unbound procedure has failed the analysis above.
+              case _ =>
             }
 
           case _ => // Falls back to the following checks
@@ -1288,6 +1323,16 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
                 "expr" -> toSQLExpr(variantExpr),
                 "dataType" -> toSQLType(variantExpr.dataType)))
 
+          // FILE has no defined equality, so, as in GROUP BY, it cannot be the grouping key of
+          // a stateful processor.
+          case t if fileTransformWithStateKey(t).isDefined =>
+            val key = fileTransformWithStateKey(t).get
+            t.failAnalysis(
+              errorClass = "GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE",
+              messageParameters = Map(
+                "sqlExpr" -> toSQLExpr(key),
+                "dataType" -> toSQLType(key.dataType)))
+
           // FILE is not comparable, so it cannot be a partitioning/DISTRIBUTE BY key.
           case o if fileExprInPartitionExpression(o).isDefined =>
             val fileExpr = fileExprInPartitionExpression(o).get
@@ -1358,6 +1403,7 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
     }
     checkCollectedMetrics(plan)
     checkFileTypeInUserDefinedRoutines(plan)
+    checkFileTypeInPythonFunctions(plan)
     extendedCheckRules.foreach(_(plan))
     plan.foreachUp {
       case o if !o.resolved =>
@@ -1379,11 +1425,40 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
    * routine is registered. This covers routines whose signature is not checked when they are
    * created, such as UDFs that are not registered and UDAF classes registered with
    * `CREATE FUNCTION ... AS`. SQL functions are checked by `CREATE FUNCTION`. V2 catalog functions
-   * are covered only when they are bound as an [[ApplyFunctionExpression]]. A non-scalar Python
+   * are checked when they are bound, whichever way they are invoked; an
+   * [[ApplyFunctionExpression]] is checked here too. A non-scalar Python
    * UDF is skipped, as its data type is the schema of the rows it returns. As in
    * `checkAnalysis0`, sub-plans that are already analyzed are skipped, as they were checked when
    * they were analyzed.
    */
+  /**
+   * Fails with UNSUPPORTED_FILE_TYPE while the FILE type is disabled when a Python function in
+   * the query declares a FILE: in the return type of a Python UDF or UDAF, which for a map or
+   * grouped function is the schema of the rows it returns, in the buffer schema of a Python
+   * aggregator, or in the element schema of a Python UDTF. The check runs during analysis, not
+   * when the function call is built, so it reads the configuration of the session that analyzes
+   * the query, whichever thread built the function. As in `checkAnalysis0`, sub-plans that are
+   * already analyzed are skipped.
+   */
+  private def checkFileTypeInPythonFunctions(plan: LogicalPlan): Unit = {
+    val conf = SQLConf.get
+    def check(operator: LogicalPlan): Unit = if (!operator.analyzed) {
+      operator.expressions.foreach(_.foreach {
+        case udf: PythonUDF => TypeUtils.failIfFileTypeDisabled(udf.dataType, conf)
+        case udaf: PythonUDAF => TypeUtils.failIfFileTypeDisabled(udaf.dataType, conf)
+        case agg: PythonAggregate =>
+          TypeUtils.failIfFileTypeDisabled(agg.dataType, conf)
+          TypeUtils.failIfFileTypeDisabled(agg.bufferSchema, conf)
+        case udtf: PythonUDTF => TypeUtils.failIfFileTypeDisabled(udtf.elementSchema, conf)
+        case _ =>
+      })
+      operator.children.foreach(check)
+    }
+    if (!conf.isFileTypeEnabled) {
+      check(plan)
+    }
+  }
+
   private def checkFileTypeInUserDefinedRoutines(plan: LogicalPlan): Unit = {
     def check(operator: LogicalPlan): Unit = if (!operator.analyzed) {
       operator.expressions.foreach(_.foreach {
