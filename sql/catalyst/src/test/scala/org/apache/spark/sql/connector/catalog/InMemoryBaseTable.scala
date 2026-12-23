@@ -298,6 +298,10 @@ abstract class InMemoryBaseTable(
         (value, schema(index).dataType) match {
           case (row: InternalRow, nestedSchema: StructType) =>
             extractor(fieldNames.drop(1), nestedSchema, row)
+          case (null, nestedSchema: StructType) =>
+            // every field nested in a null struct is null
+            val nestedField = nestedSchema.findNestedField(fieldNames.drop(1).toImmutableArraySeq)
+            (null, nestedField.get._2.dataType)
           case (_, dataType) =>
             throw new IllegalArgumentException(s"Unsupported type, ${dataType.simpleString}")
         }

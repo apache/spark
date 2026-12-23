@@ -63,8 +63,13 @@ class RowLevelOperationRuntimeGroupFiltering(optimizeSubqueries: Rule[LogicalPla
 
     case DeltaBasedRowLevelOperation(writeDelta, _, Some(cond),
         r: DataSourceV2ScanRelation)
-        if canInjectGroupFilters(cond, r) && nonNullableFilterAttrs(r).nonEmpty =>
-      injectGroupFilters(writeDelta, cond, r.scan, nonNullableFilterAttrs(r))
+        if canInjectGroupFilters(cond, r) =>
+      val filterAttrs = nonNullableFilterAttrs(r)
+      if (filterAttrs.nonEmpty) {
+        injectGroupFilters(writeDelta, cond, r.scan, filterAttrs)
+      } else {
+        writeDelta
+      }
   }
 
   private def canInjectGroupFilters(
@@ -89,7 +94,7 @@ class RowLevelOperationRuntimeGroupFiltering(optimizeSubqueries: Rule[LogicalPla
   private def nonNullableFilterAttrs(
       scanRelation: DataSourceV2ScanRelation): Array[NamedReference] = {
     scanRelation.declaredRuntimeFilterAttrs.filterNot { ref =>
-      V2ExpressionUtils.resolveRefs[NamedExpression](Seq(ref), scanRelation).head.nullable
+      V2ExpressionUtils.resolveRef[NamedExpression](ref, scanRelation).nullable
     }
   }
 

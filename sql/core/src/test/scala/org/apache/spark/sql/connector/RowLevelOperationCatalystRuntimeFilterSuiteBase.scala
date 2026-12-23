@@ -161,7 +161,7 @@ abstract class RowLevelOperationCatalystRuntimeFilterSuiteBase
   }
 
   test("non-identity partition transform does not enable runtime group filtering") {
-    val schema = "pk INT NOT NULL, id INT, salary INT, dep STRING"
+    val schema = "pk INT NOT NULL, id INT, salary INT, dep STRING NOT NULL"
     createTable(schema, Array[Transform](bucket(4, "dep")))
     append(schema,
       """{ "pk": 1, "id": 1, "salary": 100, "dep": "hr" }

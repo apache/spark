@@ -175,6 +175,38 @@ class DeltaBasedRowLevelOperationCatalystRuntimeFilterSuite
     }
   }
 
+  test("SPARK-62140: do not prune by a required field of a nullable struct") {
+    withTempView("source") {
+      // dep.name is required, but dep is nullable, so dep.name is null wherever dep is null
+      val schema = "pk INT NOT NULL, id INT, salary INT, " +
+        "dep STRUCT<name: STRING NOT NULL, region: STRING>"
+      createTable(schema, Array[Transform](identity(reference(Seq("dep", "name")))))
+      append(schema,
+        """{"pk":1,"id":1,"salary":100,"dep":{"name":"hr","region":"west"}}
+          |{"pk":2,"id":2,"salary":200,"dep":{"name":"software","region":"west"}}
+          |{"pk":3,"id":3,"salary":300,"dep":null}
+          |""".stripMargin)
+      Seq(1, 3).toDF("pk").createOrReplaceTempView("source")
+
+      val executedPlan = executeAndKeepPlan {
+        sql(
+          s"""MERGE INTO $tableNameAsString t
+             |USING source s
+             |ON t.pk = s.pk
+             |WHEN MATCHED THEN
+             | UPDATE SET t.salary = t.salary + 1
+             |""".stripMargin)
+      }
+      // pruning by dep.name would never read the group of the null dep, leaving pk 3 unchanged
+      checkAnswer(
+        sql(s"SELECT * FROM $tableNameAsString"),
+        Row(1, 1, 101, Row("hr", "west")) ::
+          Row(2, 2, 200, Row("software", "west")) ::
+          Row(3, 3, 301, null) :: Nil)
+      assertNoRuntimeGroupFilter(executedPlan)
+    }
+  }
+
   private def assertNoRuntimeGroupFilter(executedPlan: SparkPlan): Unit = {
     val batchScans = collect(executedPlan) { case s: BatchScanExec => s }
     assert(batchScans.nonEmpty, "expected a batch scan for the row-level operation")
