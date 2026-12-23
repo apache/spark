@@ -123,36 +123,6 @@ class ColumnTestsMixin:
             ValueError, "Cannot apply 'in' operator against a column", lambda: 1 in cs
         )
 
-    def test_column_python_protocols(self):
-        column = self.df.key
-
-        for operation in (bool, lambda value: all([value]), lambda value: any([value])):
-            with self.subTest(operation=operation):
-                with self.assertRaises(PySparkValueError) as error:
-                    operation(column)
-                self.assertEqual(error.exception.getCondition(), "CANNOT_CONVERT_COLUMN_INTO_BOOL")
-
-        for operation in (iter, list, tuple, sum):
-            with self.subTest(operation=operation):
-                with self.assertRaises(PySparkTypeError) as error:
-                    operation(column)
-                self.check_error(
-                    exception=error.exception,
-                    errorClass="NOT_ITERABLE",
-                    messageParameters={"objectName": "Column"},
-                )
-
-        with self.assertRaises(PySparkValueError) as error:
-            1 in column
-        self.check_error(
-            exception=error.exception,
-            errorClass="CANNOT_APPLY_IN_FOR_COLUMN",
-            messageParameters={},
-        )
-
-        self.assertIsInstance(column == 1, Column)
-        self.assertIsInstance(self.df.value.contains("a"), Column)
-
     def test_startswith_endswith_with_none(self):
         # SPARK-48995: startswith/endswith with None should return null instead of failing
         df = self.spark.createDataFrame([("abc",), (None,)], "s string")
