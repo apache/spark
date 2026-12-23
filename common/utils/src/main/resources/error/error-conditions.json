@@ -11170,7 +11170,7 @@
     "subClass" : {
       "MULTI_INSERT_READ_AFTER_WRITE" : {
         "message" : [
-          "INSERT clause <readingClause> of the multi-insert statement reads the data of <relationId>, which the earlier INSERT clause <writingClause> writes. The clauses run one after another, so clause <readingClause> can read the data that clause <writingClause> wrote instead of the data at the start of the statement. Reorder the INSERT clauses so that each clause that reads a table comes before every clause that writes it. If no order works, combine the clauses that read and write the same table into one INSERT statement, or read the data from a copy that you make before the statement."
+          "INSERT clause <readingClause> of the multi-insert statement reads the data of <relation>, which the earlier INSERT clause <writingClause> writes. The clauses run one after another, so clause <readingClause> can read the data that clause <writingClause> wrote instead of the data at the start of the statement. Reorder the INSERT clauses so that each clause that reads a table comes before every other clause that writes it, without changing the order of the clauses that write the same table. If no such order exists, combine the clauses that write that table into one INSERT statement, or read the data from a copy that you make before the statement."
         ]
       },
       "MULTI_PATH" : {

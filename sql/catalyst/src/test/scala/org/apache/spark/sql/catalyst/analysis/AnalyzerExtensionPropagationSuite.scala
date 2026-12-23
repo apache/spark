@@ -65,7 +65,7 @@ class AnalyzerExtensionPropagationSuite extends SparkFunSuite {
     // a field was added to or removed from Analyzer. If the change is a new extension point,
     // add it to Analyzer.withCatalogManager, add an assertion in the clone checks below,
     // and update EXPECTED_FIELD_COUNT.
-    val EXPECTED_FIELD_COUNT = 12
+    val EXPECTED_FIELD_COUNT = 13
     val analyzerFields = classOf[Analyzer].getDeclaredFields
       .filterNot(f => f.isSynthetic || f.getName.contains("$"))
     assert(analyzerFields.length == EXPECTED_FIELD_COUNT,
@@ -80,6 +80,8 @@ class AnalyzerExtensionPropagationSuite extends SparkFunSuite {
       override val extendedResolutionRules: Seq[Rule[LogicalPlan]] = Seq(dummyRule)
       override val postHocResolutionRules: Seq[Rule[LogicalPlan]] = Seq(dummyRule)
       override val extendedCheckRules: Seq[LogicalPlan => Unit] = Seq(dummyCheck)
+      override val extendedCheckRulesBeforeCTEInlining: Seq[LogicalPlan => Unit] =
+        Seq(dummyCheck)
       override val singlePassResolverExtensions: Seq[ResolverExtension] = Seq(dummyExtension)
       override val singlePassMetadataResolverExtensions: Seq[ResolverExtension] =
         Seq(dummyExtension)
@@ -96,6 +98,8 @@ class AnalyzerExtensionPropagationSuite extends SparkFunSuite {
     assert(clone.extendedResolutionRules eq analyzer.extendedResolutionRules)
     assert(clone.postHocResolutionRules eq analyzer.postHocResolutionRules)
     assert(clone.extendedCheckRules eq analyzer.extendedCheckRules)
+    assert(clone.extendedCheckRulesBeforeCTEInlining eq
+      analyzer.extendedCheckRulesBeforeCTEInlining)
     assert(clone.singlePassResolverExtensions eq analyzer.singlePassResolverExtensions)
     assert(clone.singlePassMetadataResolverExtensions eq
       analyzer.singlePassMetadataResolverExtensions)
@@ -118,6 +122,7 @@ class AnalyzerExtensionPropagationSuite extends SparkFunSuite {
       "extendedResolutionRules",
       "postHocResolutionRules",
       "extendedCheckRules",
+      "extendedCheckRulesBeforeCTEInlining",
       "singlePassResolverExtensions",
       "singlePassMetadataResolverExtensions",
       "singlePassHintResolutionRules",

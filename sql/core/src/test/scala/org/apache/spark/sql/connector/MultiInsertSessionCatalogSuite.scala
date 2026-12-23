@@ -76,13 +76,13 @@ class MultiInsertSessionCatalogSuite extends QueryTest with SharedSparkSession {
       |INSERT OVERWRITE events SELECT * WHERE d >= '2026-03-01'
       |""".stripMargin
 
-  private def checkArchiveRejected(e: AnalysisException, relationId: String): Unit = {
+  private def checkArchiveRejected(e: AnalysisException, relation: String): Unit = {
     checkError(
       exception = e,
       condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
       sqlState = Some("42809"),
       parameters = Map(
-        "relationId" -> relationId,
+        "relation" -> relation,
         "readingClause" -> "2",
         "writingClause" -> "1"))
   }

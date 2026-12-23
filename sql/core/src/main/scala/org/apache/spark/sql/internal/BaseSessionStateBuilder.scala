@@ -271,9 +271,13 @@ abstract class BaseSessionStateBuilder(
         CheckExternalLookupJoin +:
         CommandCheck +:
         CheckViewReferences +:
-        new MultiInsertReadAfterWriteCheck(session) +:
         ViewSyncSchemaToMetaStore +:
         customCheckRules
+
+    // The check follows the CTE references of every clause, including those in a query that a
+    // V1 insert command holds outside of its children, so it needs the CTE definitions.
+    override val extendedCheckRulesBeforeCTEInlining: Seq[LogicalPlan => Unit] =
+      Seq(new MultiInsertReadAfterWriteCheck(session))
   }
 
   /**

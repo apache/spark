@@ -166,9 +166,13 @@ class HiveSessionStateBuilder(
         CheckExternalLookupJoin +:
         CommandCheck +:
         CheckViewReferences +:
-        new MultiInsertReadAfterWriteCheck(session, { case i: InsertIntoHiveTable => i.table }) +:
         ViewSyncSchemaToMetaStore +:
         customCheckRules
+
+    // The check follows the CTE references of every clause, including those in a query that a
+    // V1 insert command holds outside of its children, so it needs the CTE definitions.
+    override val extendedCheckRulesBeforeCTEInlining: Seq[LogicalPlan => Unit] =
+      Seq(new MultiInsertReadAfterWriteCheck(session, { case i: InsertIntoHiveTable => i.table }))
   }
 
   override def customEarlyScanPushDownRules: Seq[Rule[LogicalPlan]] =

@@ -3609,14 +3609,19 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map("table" -> toSQLId(tableIdent.nameParts)))
   }
 
+  /**
+   * @param relation the relation that the earlier clause writes, as the error names it: a table
+   *                 as a quoted identifier (`toSQLId`), a path as it is, or another relation by
+   *                 the name of its class.
+   */
   def multiInsertReadAfterWriteError(
-      relationNameParts: Seq[String],
+      relation: String,
       readingClause: Int,
       writingClause: Int): Throwable = {
     new AnalysisException(
       errorClass = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
       messageParameters = Map(
-        "relationId" -> toSQLId(relationNameParts),
+        "relation" -> relation,
         "readingClause" -> readingClause.toString,
         "writingClause" -> writingClause.toString))
   }

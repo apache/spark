@@ -50,3 +50,22 @@ class InsertableFileSource extends RelationProvider {
     }
   }
 }
+
+/**
+ * A test source whose relation is an [[InsertableRelation]] that is not a file source relation.
+ * An insert into it keeps no data. The relation does not override `toString`, so its string is
+ * its class name and an object hash, which changes from run to run.
+ */
+class PlainInsertableSource extends SchemaRelationProvider {
+  override def createRelation(
+      sqlContext: SQLContext,
+      parameters: Map[String, String],
+      schema: StructType): BaseRelation = new PlainInsertableRelation(schema, sqlContext)
+}
+
+class PlainInsertableRelation(
+    override val schema: StructType,
+    @transient override val sqlContext: SQLContext)
+  extends BaseRelation with InsertableRelation {
+  override def insert(data: DataFrame, overwrite: Boolean): Unit = {}
+}

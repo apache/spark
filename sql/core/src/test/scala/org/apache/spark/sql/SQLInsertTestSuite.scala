@@ -17,18 +17,23 @@
 
 package org.apache.spark.sql
 
+import java.time.Instant
+
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.{SparkConf, SparkNumberFormatException, SparkThrowable}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.Hex
 import org.apache.spark.sql.catalyst.parser.ParseException
+import org.apache.spark.sql.connector.{LookupOnlyTableCatalogOptionsSource, WritableLookupOnlyTableCatalog}
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, Identifier, InMemoryPartitionTableCatalog, TableCatalog}
-import org.apache.spark.sql.execution.CommandResultExec
+import org.apache.spark.sql.execution.{CommandExecutionMode, CommandResultExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.datasources.v2.ExternalLookupRelation
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
+import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.sources.{InsertableFileSource, SimpleInsertSource}
+import org.apache.spark.sql.sources.{InsertableFileSource, PlainInsertableSource, SimpleInsert, SimpleInsertSource}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{DataType, IntegerType, SQLUserDefinedType, UserDefinedType}
 import org.apache.spark.tags.DataSourceV2Test
@@ -582,7 +587,7 @@ trait SQLInsertTestSuite extends QueryTest with AdaptiveSparkPlanHelper {
       condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
       sqlState = Some("42809"),
       parameters = Map(
-        "relationId" -> ".*`t1`",
+        "relation" -> ".*`t1`",
         "readingClause" -> readingClause.toString,
         "writingClause" -> writingClause.toString),
       matchPVals = true)
@@ -626,8 +631,7 @@ trait SQLInsertTestSuite extends QueryTest with AdaptiveSparkPlanHelper {
 
   test("multi-insert rejects a clause that reads an earlier clause's target through a CTE") {
     withMultiInsertTables {
-      // The check gets the plan after CheckAnalysis inlined the recursive CTE into each clause, so
-      // the second clause reads t1 in the anchor of the inlined UnionLoop.
+      // Each clause references the recursive CTE, whose definition reads t1 in its anchor.
       checkMultiInsertReadsEarlierTarget(
         """WITH RECURSIVE r(i) AS (SELECT i FROM t1 UNION ALL SELECT i + 10 FROM r WHERE i < 10)
           |FROM r
@@ -653,7 +657,7 @@ trait SQLInsertTestSuite extends QueryTest with AdaptiveSparkPlanHelper {
           condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
           sqlState = Some("42809"),
           parameters = Map(
-            "relationId" -> ".*`p`",
+            "relation" -> ".*`p`",
             "readingClause" -> "2",
             "writingClause" -> "1"),
           matchPVals = true)
@@ -912,14 +916,66 @@ class FileSourceSQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSe
     }
   }
 
-  // CheckAnalysis inlines the recursive CTE into the first clause and drops its definition, while
-  // the second clause, whose query is outside of its children, keeps a reference to it.
+  // The second clause, whose query is outside of its children, references the recursive CTE.
   private def recursiveCteMultiInsert(secondClause: String): String =
     s"""WITH RECURSIVE r(i) AS (SELECT i FROM t1 UNION ALL SELECT i + 10 FROM r WHERE i < 10)
        |FROM r
        |INSERT INTO t1 SELECT i
        |$secondClause
        |""".stripMargin
+
+  // With RECURSIVE, the CTEs of a multi-insert stay definitions and references, also a CTE that
+  // does not reference itself. CheckAnalysis inlines such a CTE into the first clause, and drops
+  // its definition, in the copy of the plan that most checks get. It does not reach the reference
+  // in the query of the second clause, which is outside of its children, so in that copy the
+  // reference has no body.
+  private def recursiveWithMultiInsert(source: String, secondClause: String): String =
+    s"""WITH RECURSIVE c AS (SELECT i FROM $source)
+       |FROM c
+       |INSERT INTO t1 SELECT i
+       |$secondClause
+       |""".stripMargin
+
+  test("multi-insert rejects an insertable relation clause that reads an earlier clause's target " +
+      "through a CTE of a WITH RECURSIVE clause") {
+    withMultiInsertTables {
+      withInsertableSink {
+        checkMultiInsertReadsEarlierTarget(
+          recursiveWithMultiInsert("t1", "INSERT INTO sink SELECT i"),
+          readingClause = 2,
+          writingClause = 1)
+      }
+    }
+  }
+
+  test("multi-insert rejects a directory clause that reads an earlier clause's target through a " +
+      "CTE of a WITH RECURSIVE clause") {
+    withMultiInsertTables {
+      withTempPath { dir =>
+        checkMultiInsertReadsEarlierTarget(
+          recursiveWithMultiInsert(
+            "t1", s"INSERT OVERWRITE DIRECTORY '${dir.toURI}' USING parquet SELECT i"),
+          readingClause = 2,
+          writingClause = 1)
+        assert(!dir.exists())
+      }
+    }
+  }
+
+  test("multi-insert allows an insertable relation clause to read through a CTE of a WITH " +
+      "RECURSIVE clause a table that no earlier clause writes") {
+    withMultiInsertTables {
+      withInsertableSink {
+        // Only the analysis is checked. The run fails in the second clause, after the first clause
+        // wrote, as the query of the second clause has a CTE reference without its definition
+        // when it is planned, with or without this check.
+        spark.sessionState.executePlan(
+          spark.sessionState.sqlParser.parsePlan(
+            recursiveWithMultiInsert("t2", "INSERT INTO sink SELECT i")),
+          CommandExecutionMode.SKIP).assertAnalyzed()
+      }
+    }
+  }
 
   test("multi-insert rejects an insertable relation clause that reads an earlier clause's target " +
       "through a recursive CTE") {
@@ -964,7 +1020,7 @@ class FileSourceSQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSe
             condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
             sqlState = Some("42809"),
             parameters = Map(
-              "relationId" -> s"`${new Path(dir.toURI.toString)}`",
+              "relation" -> new Path(dir.toURI.toString).toString,
               "readingClause" -> "2",
               "writingClause" -> "1"))
           checkAnswer(spark.table("pv"), Row(5))
@@ -992,7 +1048,7 @@ class FileSourceSQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSe
             sqlState = Some("42809"),
             // A file source relation without a table is named by its root path.
             parameters = Map(
-              "relationId" -> s"`${new Path(dir.toURI.toString)}`",
+              "relation" -> new Path(dir.toURI.toString).toString,
               "readingClause" -> "2",
               "writingClause" -> "1"))
           checkAnswer(spark.table("v"), Seq(Row(1), Row(2)))
@@ -1026,7 +1082,7 @@ class FileSourceSQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSe
               condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
               sqlState = Some("42809"),
               parameters = Map(
-                "relationId" -> s"`$path`",
+                "relation" -> path.toString,
                 "readingClause" -> "2",
                 "writingClause" -> "1"))
             checkError(
@@ -1037,7 +1093,7 @@ class FileSourceSQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSe
               condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
               sqlState = Some("42809"),
               parameters = Map(
-                "relationId" -> "`spark_catalog`.`default`.`t4`",
+                "relation" -> "`spark_catalog`.`default`.`t4`",
                 "readingClause" -> "2",
                 "writingClause" -> "1"))
             checkAnswer(spark.table("v"), Seq(Row(1), Row(2)))
@@ -1052,7 +1108,8 @@ class FileSourceSQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSe
       "writes") {
     withMultiInsertTables {
       withInsertableSink {
-        // The view has no table, so only the relation relates the write to the read.
+        // The view has no table, so only the relation relates the write to the read. The error
+        // names the relation by its class, not by its string.
         checkError(
           exception = intercept[AnalysisException] {
             sql("FROM t2 INSERT INTO sink SELECT i " +
@@ -1061,10 +1118,31 @@ class FileSourceSQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSe
           condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
           sqlState = Some("42809"),
           parameters = Map(
-            "relationId" -> "`SimpleInsert.*`",
+            "relation" -> classOf[SimpleInsert].getName,
             "readingClause" -> "2",
-            "writingClause" -> "1"),
-          matchPVals = true)
+            "writingClause" -> "1"))
+        checkAnswer(spark.table("t3"), Nil)
+      }
+    }
+  }
+
+  test("multi-insert names a relation without a table and without a path by its class") {
+    withMultiInsertTables {
+      withTempView("plain_sink") {
+        // The string of the relation is its class name and an object hash.
+        sql("CREATE TEMPORARY VIEW plain_sink (i INT) " +
+          s"USING ${classOf[PlainInsertableSource].getName}")
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("FROM t2 INSERT INTO plain_sink SELECT i " +
+              "INSERT INTO t3 SELECT i WHERE EXISTS (SELECT 1 FROM plain_sink)")
+          },
+          condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+          sqlState = Some("42809"),
+          parameters = Map(
+            "relation" -> "org.apache.spark.sql.sources.PlainInsertableRelation",
+            "readingClause" -> "2",
+            "writingClause" -> "1"))
         checkAnswer(spark.table("t3"), Nil)
       }
     }
@@ -1075,11 +1153,14 @@ class FileSourceSQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSe
       val message = intercept[AnalysisException] {
         sql("FROM t1 INSERT INTO t1 SELECT i INSERT INTO t3 SELECT i")
       }.getMessage
+      // Moving a clause ahead of another clause that writes the same table can change the result,
+      // as when an INSERT INTO moves ahead of an INSERT OVERWRITE.
       assert(message.contains("Reorder the INSERT clauses so that each clause that reads a table " +
-        "comes before every clause that writes it."))
-      assert(message.contains("If no order works, combine the clauses that read and write the " +
-        "same table into one INSERT statement, or read the data from a copy that you make before " +
-        "the statement."))
+        "comes before every other clause that writes it, without changing the order of the " +
+        "clauses that write the same table."))
+      assert(message.contains("If no such order exists, combine the clauses that write that " +
+        "table into one INSERT statement, or read the data from a copy that you make before the " +
+        "statement."))
       assert(!message.contains("split"))
     }
   }
@@ -1134,7 +1215,7 @@ class DSV2SQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSession 
         condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
         sqlState = Some("42809"),
         parameters = Map(
-          "relationId" -> "`testcat`.`events`",
+          "relation" -> "`testcat`.`events`",
           "readingClause" -> "2",
           "writingClause" -> "1"))
       checkAnswer(spark.table("events"), Seq(Row(1, "2026-01-01"), Row(2, "2026-06-01")))
@@ -1151,24 +1232,72 @@ class DSV2SQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSession 
     }
   }
 
-  test("multi-insert allows a clause to read with time travel a table an earlier clause writes") {
-    // The in-memory catalog keeps version v1 of events as a copy named eventsv1.
-    withTable("events", "eventsv1", "events_archive") {
+  // Creates events = (1, 2026-01-01), (2, 2026-06-01) and an empty events_archive, keeps these rows
+  // of events as the given version, and adds (3, 2026-02-01) to events. The in-memory catalog
+  // keeps a version as a copy of the table, named by the table name and the version, which a time
+  // travel to the version reads: the string of a VERSION AS OF, or the microseconds since the
+  // epoch of a TIMESTAMP AS OF.
+  private def withVersionedEvents(version: String)(f: => Unit): Unit = {
+    withTable("events", s"events$version", "events_archive") {
       sql("CREATE TABLE events (id INT, d STRING) USING foo")
       sql("CREATE TABLE events_archive (id INT, d STRING) USING foo")
       sql("INSERT INTO events VALUES (1, '2026-01-01'), (2, '2026-06-01')")
       spark.sessionState.catalogManager.catalog("testcat").asInstanceOf[BasicInMemoryTableCatalog]
-        .pinTable(Identifier.of(Array.empty, "events"), "v1")
+        .pinTable(Identifier.of(Array.empty, "events"), version)
       sql("INSERT INTO events VALUES (3, '2026-02-01')")
+      f
+    }
+  }
 
-      // The overwrite does not change version v1, so the archiving clause reads its old rows.
-      sql(
-        """FROM events VERSION AS OF 'v1'
-          |INSERT OVERWRITE events SELECT * WHERE d >= '2026-03-01'
-          |INSERT INTO events_archive SELECT * WHERE d < '2026-03-01'
-          |""".stripMargin)
-      checkAnswer(spark.table("events"), Row(2, "2026-06-01"))
-      checkAnswer(spark.table("events_archive"), Row(1, "2026-01-01"))
+  private def archiveAndPruneWithTimeTravel(timeTravel: String, ctes: String = ""): String =
+    s"""$ctes
+       |FROM events $timeTravel
+       |INSERT OVERWRITE events SELECT * WHERE d >= '2026-03-01'
+       |INSERT INTO events_archive SELECT * WHERE d < '2026-03-01'
+       |""".stripMargin
+
+  // The in-memory catalog loads a copy for a time travel, which the overwrite does not change, but
+  // the check cannot tell whether a connector does so. A subquery in the timestamp is evaluated
+  // during the analysis, also when it reads a CTE that the statement keeps, as with RECURSIVE.
+  private val march1Micros = Instant.parse("2026-03-01T00:00:00Z").getEpochSecond * 1000000L
+  Seq(
+    ("VERSION AS OF", "v1", "", "VERSION AS OF 'v1'"),
+    ("TIMESTAMP AS OF", march1Micros.toString, "", "TIMESTAMP AS OF '2026-03-01 00:00:00'"),
+    ("TIMESTAMP AS OF a subquery that reads a CTE of a WITH RECURSIVE clause",
+      march1Micros.toString, "WITH RECURSIVE cutoff AS (SELECT TIMESTAMP '2026-03-01' AS ts)",
+      "TIMESTAMP AS OF (SELECT ts FROM cutoff)")
+  ).foreach { case (kind, version, ctes, timeTravel) =>
+    test(s"multi-insert rejects a clause that reads a table an earlier clause writes with $kind") {
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        withVersionedEvents(version) {
+          checkError(
+            exception = intercept[AnalysisException] {
+              sql(archiveAndPruneWithTimeTravel(timeTravel, ctes))
+            },
+            condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+            sqlState = Some("42809"),
+            parameters = Map(
+              "relation" -> "`testcat`.`events`",
+              "readingClause" -> "2",
+              "writingClause" -> "1"))
+          checkAnswer(spark.table("events"),
+            Seq(Row(1, "2026-01-01"), Row(2, "2026-06-01"), Row(3, "2026-02-01")))
+          checkAnswer(spark.table("events_archive"), Nil)
+        }
+      }
+    }
+  }
+
+  test("multi-insert runs a clause that reads with time travel a table an earlier clause writes " +
+      "under the legacy conf") {
+    withSQLConf(SQLConf.LEGACY_ALLOW_MULTI_INSERT_READ_AFTER_WRITE.key -> "true") {
+      withVersionedEvents("v1") {
+        // The overwrite does not change the copy that the in-memory catalog keeps of version v1,
+        // so the archiving clause reads the old rows.
+        sql(archiveAndPruneWithTimeTravel("VERSION AS OF 'v1'"))
+        checkAnswer(spark.table("events"), Row(2, "2026-06-01"))
+        checkAnswer(spark.table("events_archive"), Row(1, "2026-01-01"))
+      }
     }
   }
 
@@ -1196,6 +1325,48 @@ class DSV2SQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSession 
             |""".stripMargin)
         checkAnswer(spark.table("events"), Row(2, "2026-06-01"))
         checkAnswer(spark.table("events_archive"), Row(1, "2026-01-01"))
+      }
+    }
+  }
+
+  test("multi-insert rejects a clause whose external lookup join reads a table that an earlier " +
+      "clause writes") {
+    import testImplicits._
+    withSQLConf(
+        SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key -> "true",
+        s"spark.sql.catalog.${WritableLookupOnlyTableCatalog.NAME}" ->
+          classOf[WritableLookupOnlyTableCatalog].getName) {
+      // A DataFrame read of a lookup-only table is an ExternalLookupRelation, which holds the DSv2
+      // relation of the table outside of its children.
+      val dim = spark.read.format(classOf[LookupOnlyTableCatalogOptionsSource].getName).load()
+      assert(dim.queryExecution.analyzed.isInstanceOf[ExternalLookupRelation])
+      // An external lookup join needs a streaming left side. A batch statement over a stream
+      // fails before its first clause runs, so the check makes such a statement fail analysis
+      // instead.
+      val facts = MemoryStream[Int]
+      facts.addData(1, 2)
+      withTempView("dim_v", "facts") {
+        dim.createOrReplaceTempView("dim_v")
+        facts.toDF().toDF("id").createOrReplaceTempView("facts")
+        withTable("dim_archive") {
+          sql("CREATE TABLE dim_archive (id INT, department STRING) USING foo")
+          checkError(
+            exception = intercept[AnalysisException] {
+              sql(
+                s"""FROM facts f JOIN dim_v d ON f.id = d.id
+                   |INSERT INTO ${WritableLookupOnlyTableCatalog.NAME}.ns.dim
+                   |  SELECT f.id, d.department
+                   |INSERT INTO dim_archive SELECT f.id, d.department
+                   |""".stripMargin)
+            },
+            condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+            sqlState = Some("42809"),
+            parameters = Map(
+              "relation" -> s"`${WritableLookupOnlyTableCatalog.NAME}`.`ns`.`dim`",
+              "readingClause" -> "2",
+              "writingClause" -> "1"))
+          checkAnswer(spark.table("dim_archive"), Nil)
+        }
       }
     }
   }

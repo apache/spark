@@ -980,7 +980,7 @@ class InsertSuite extends QueryTest with TestHiveSingleton with BeforeAndAfter {
         condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
         sqlState = Some("42809"),
         parameters = Map(
-          "relationId" -> "`spark_catalog`.`default`.`events`",
+          "relation" -> "`spark_catalog`.`default`.`events`",
           "readingClause" -> "2",
           "writingClause" -> "1"))
       checkAnswer(spark.table("events"), Seq(Row(1, "2026-01-01"), Row(2, "2026-06-01")))
@@ -998,7 +998,7 @@ class InsertSuite extends QueryTest with TestHiveSingleton with BeforeAndAfter {
 
   private def checkMultiInsertReadAfterWrite(
       query: String,
-      relationId: String,
+      relation: String,
       readingClause: Int,
       writingClause: Int): Unit = {
     checkError(
@@ -1006,7 +1006,7 @@ class InsertSuite extends QueryTest with TestHiveSingleton with BeforeAndAfter {
       condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
       sqlState = Some("42809"),
       parameters = Map(
-        "relationId" -> relationId,
+        "relation" -> relation,
         "readingClause" -> readingClause.toString,
         "writingClause" -> writingClause.toString))
   }

@@ -25,14 +25,13 @@ import scala.util.control.NonFatal
 
 import org.apache.hadoop.fs.Path
 
-import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, HiveTableRelation}
-import org.apache.spark.sql.catalyst.plans.logical.{Command, CTERelationDef, CTERelationRef, LogicalPlan, Union, UnionLoop, V2WriteCommand}
+import org.apache.spark.sql.catalyst.plans.logical.{Command, CTERelationDef, CTERelationRef, LogicalPlan, Union, V2WriteCommand}
 import org.apache.spark.sql.catalyst.trees.TreePattern.UNION
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.{CatalogManager, TableCatalog}
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExternalLookupRelation}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.{BaseRelation, InsertableRelation}
 
@@ -53,12 +52,16 @@ import org.apache.spark.sql.sources.{BaseRelation, InsertableRelation}
  *    relation, the output path of a file source insert, the location of a Hive table, or the
  *    location in the properties of a DSv2 table that a clause writes;
  *  - the relation of a V1 data source, if it is an [[InsertableRelation]].
- * A read that Spark plans as a DSv2 scan has only the name key, and none if it uses time travel:
- * it then reads a version that is fixed at analysis, so an earlier clause cannot change what it
- * reads. A connector that plans a read with time travel another way, as a V1 relation, can still
- * make the statement fail. The check compares tables, not partitions or the data that a scan
- * sees, so it also rejects a clause that reads only partitions that the earlier clauses do not
- * write, or a scan that is fixed when the plan is built.
+ * A read that Spark plans as a DSv2 scan, also the lookup side of an external lookup join, has
+ * only the name key. A read with time travel (VERSION AS OF or TIMESTAMP AS OF) has it too:
+ * whether such a read can see what an earlier clause wrote depends on how the connector loads the
+ * version, which the check cannot tell. The check compares tables, not partitions or the data
+ * that a scan sees, so it also rejects a clause that reads only partitions that the earlier
+ * clauses do not write, or a scan that is fixed when the plan is built.
+ *
+ * CheckAnalysis runs the check on the analyzed plan itself, not on the copy with the CTEs inlined
+ * that most checks get, so that the definition of every CTE that a clause references is in the
+ * plan (see `CheckAnalysis.extendedCheckRulesBeforeCTEInlining`).
  *
  * @param session the session whose Hadoop configuration qualifies a path that has no scheme.
  * @param extraWriteTargets the table that an insert command unknown to this module writes, such as
@@ -74,17 +77,14 @@ class MultiInsertReadAfterWriteCheck(
   override def apply(plan: LogicalPlan): Unit = {
     if (plan.containsPattern(UNION) &&
         !SQLConf.get.getConf(SQLConf.LEGACY_ALLOW_MULTI_INSERT_READ_AFTER_WRITE)) {
-      // CheckAnalysis inlines the CTEs before this check runs. A CTE reference is left only in a
-      // query that a command holds outside of its children, such as the query of
-      // InsertIntoDataSourceCommand, and inlining drops the definition of a CTE whose body it puts
-      // into another clause. So find the body by the CTE id: in the definition, or in the
-      // UnionLoop of a recursive CTE that inlining put into another clause. The inlined body of a
-      // CTE that is not recursive has no id, so a reference to it adds no table.
+      // The plan has all of its CTE definitions: CheckAnalysis does not inline its CTEs for this
+      // check. A clause references a CTE by its id, also in a query that a command holds outside
+      // of its children, such as the query of InsertIntoDataSourceCommand, which the inlining
+      // would not reach. So find the body of each CTE by its id in its definition.
       lazy val cteBodies: Map[Long, LogicalPlan] = {
         val bodies = mutable.HashMap.empty[Long, LogicalPlan]
         foreachNestedPlan(plan) {
           case cteDef: CTERelationDef => bodies(cteDef.id) = cteDef.child
-          case loop: UnionLoop => bodies.getOrElseUpdate(loop.id, loop)
           case _ =>
         }
         bodies.toMap
@@ -123,7 +123,7 @@ class MultiInsertReadAfterWriteCheck(
       tablesRead(clause, cteBody).foreach { key =>
         firstWriters.get(normalize(key)).foreach { case (writingIndex, target) =>
           throw QueryCompilationErrors.multiInsertReadAfterWriteError(
-            target.nameParts, readingClause = index + 1, writingClause = writingIndex + 1)
+            target.relation, readingClause = index + 1, writingClause = writingIndex + 1)
         }
       }
       // A clause that reads the table it writes is not checked against its own write.
@@ -139,27 +139,29 @@ class MultiInsertReadAfterWriteCheck(
   // an insert command that a connector plans itself.
   private def writeTarget(clause: LogicalPlan): Option[WriteTarget] = clause match {
     case i: InsertIntoHadoopFsRelationCommand =>
-      val nameParts = i.catalogTable.map(t => catalogTableNameParts(t.identifier))
+      val nameParts = i.catalogTable.map(catalogTableNameParts)
       Some(WriteTarget(
-        nameParts.getOrElse(Seq(i.outputPath.toString)),
+        nameParts.map(tableName).getOrElse(i.outputPath.toString),
         nameParts.map(nameKey).toSeq :+ PathKey(i.outputPath)))
     case i: InsertIntoDataSourceCommand =>
       val relation = i.logicalRelation
       // A relation without a table is named by its path if it is a file source relation with one
-      // root path, as a file source insert without a table is, and else by the relation.
-      val nameParts = relation.catalogTable.map(t => catalogTableNameParts(t.identifier))
+      // root path, as a file source insert without a table is, and else by its class: the string
+      // of a relation can be an object identity that changes from run to run.
+      val name = relation.catalogTable.map(t => tableName(catalogTableNameParts(t)))
         .getOrElse(relation.relation match {
           case fs: HadoopFsRelation if fs.location.rootPaths.length == 1 =>
-            Seq(fs.location.rootPaths.head.toString)
-          case other => Seq(other.toString)
+            fs.location.rootPaths.head.toString
+          case other => other.getClass.getName
         })
-      Some(WriteTarget(nameParts, logicalRelationKeys(relation)))
+      Some(WriteTarget(name, logicalRelationKeys(relation)))
     case w: V2WriteCommand => w.table match {
-      case r: DataSourceV2Relation => v2RelationNameParts(r).map(WriteTarget(_, v2WriteKeys(r)))
+      case r: DataSourceV2Relation =>
+        v2RelationNameParts(r).map(parts => WriteTarget(tableName(parts), v2WriteKeys(r)))
       case _ => None
     }
     case other => extraWriteTargets.lift(other).map { table =>
-      WriteTarget(catalogTableNameParts(table.identifier), catalogTableKeys(table))
+      WriteTarget(tableName(catalogTableNameParts(table)), catalogTableKeys(table))
     }
   }
 
@@ -182,10 +184,15 @@ class MultiInsertReadAfterWriteCheck(
       // A DSv2 read adds only the name of the table. A DSv2 catalog can report one location for
       // identifiers that read other data (a branch, a tag, a snapshot, a metadata table or a
       // copy), and a DSv2 scan is built before any clause runs, unless a command plans its query
-      // when it runs, as InsertIntoDataSourceCommand does. A read with time travel reads a version
-      // that is fixed at analysis, so it adds no key.
-      case r: DataSourceV2Relation if r.timeTravelSpec.isEmpty =>
+      // when it runs, as InsertIntoDataSourceCommand does. A read with time travel (VERSION AS OF
+      // or TIMESTAMP AS OF) adds the name too: whether it can read what an earlier clause wrote
+      // depends on how the connector loads the version.
+      case r: DataSourceV2Relation =>
         keys ++= v2RelationNameParts(r).map(nameKey)
+      // The lookup side of an external lookup join that a DataFrame read of a lookup-only table
+      // builds. It holds the DSv2 relation of the table outside of its children.
+      case l: ExternalLookupRelation =>
+        keys ++= v2RelationNameParts(l.relation).map(nameKey)
       case _ =>
     }
     visit(clause)
@@ -204,14 +211,13 @@ class MultiInsertReadAfterWriteCheck(
       case _: InsertableRelation => Some(RelationKey(l.relation))
       case _ => None
     }
-    l.catalogTable.map(t => nameKey(catalogTableNameParts(t.identifier))).toSeq ++ pathKeys ++
-      relationKey
+    l.catalogTable.map(t => nameKey(catalogTableNameParts(t))).toSeq ++ pathKeys ++ relationKey
   }
 
   // The keys of a table that the session catalog describes, such as a Hive table, the same whether
   // a clause reads or writes it.
   private def catalogTableKeys(table: CatalogTable): Seq[TableKey] =
-    nameKey(catalogTableNameParts(table.identifier)) +:
+    nameKey(catalogTableNameParts(table)) +:
       table.storage.locationUri.map(uri => PathKey(new Path(uri))).toSeq
 
   // The keys of a DSv2 table that a clause writes: its name, and the location in its properties,
@@ -233,9 +239,19 @@ class MultiInsertReadAfterWriteCheck(
     (innerPlans ++ subqueries ++ plan.children).foreach(foreachNestedPlan(_)(f))
   }
 
-  private def catalogTableNameParts(ident: TableIdentifier): Seq[String] =
-    Seq(ident.catalog.getOrElse(CatalogManager.SESSION_CATALOG_NAME)) ++
-      ident.database.toSeq :+ ident.table
+  // The name of a table with its catalog. The identifier of the metadata of a table that a V2
+  // catalog describes with a DelegatingTable keeps only the last part of a namespace with several
+  // parts, so its name is the multipart identifier, which starts with the catalog.
+  private def catalogTableNameParts(table: CatalogTable): Seq[String] =
+    table.multipartIdentifier.getOrElse {
+      val ident = table.identifier
+      Seq(ident.catalog.getOrElse(CatalogManager.SESSION_CATALOG_NAME)) ++
+        ident.database.toSeq :+ ident.table
+    }
+
+  // A table as the error names it, a quoted identifier. The error names a path as it is, and
+  // another relation by its class.
+  private def tableName(nameParts: Seq[String]): String = QueryCompilationErrors.toSQLId(nameParts)
 
   private def v2RelationNameParts(r: DataSourceV2Relation): Option[Seq[String]] =
     (r.catalog, r.identifier) match {
@@ -258,6 +274,6 @@ object MultiInsertReadAfterWriteCheck {
   private case class PathKey(path: Path) extends TableKey
   private case class RelationKey(relation: BaseRelation) extends TableKey
 
-  // The table an INSERT clause writes, and the name of the table in the error.
-  private case class WriteTarget(nameParts: Seq[String], keys: Seq[TableKey])
+  // The table an INSERT clause writes, as the error names it, and its keys.
+  private case class WriteTarget(relation: String, keys: Seq[TableKey])
 }
