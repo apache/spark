@@ -57,12 +57,14 @@ class PythonExternalLookup(
     plan: PythonDataSourceLookupPlan,
     readSchema: StructType) extends ExternalLookup {
   // Captured on the driver, as `PythonBatch` does, for the Python workers on the executors. A
-  // streaming query plans its micro-batches before `SQLExecution` sets the job artifact state of
-  // its session, and the lookup is planned then, unlike the batch of a scan. The artifacts of the
-  // active session, the session of the micro-batch jobs, then give the same state, so that
+  // streaming query plans its micro-batches on the stream thread before `SQLExecution` sets the
+  // job artifact state of its session, and the lookup is planned then, unlike the batch of a
+  // scan. The stream thread has the artifact state of the stream's session then, except when
+  // spark.sql.streaming.propagateArtifactState.enabled is false; the artifacts of the active
+  // session, the session of the micro-batch jobs, then give the same state, so that
   // `SparkFiles.get` finds the files of a Spark Connect session.
-  // TODO(SPARK-61959): apache/spark#60657 fixes this where a micro-batch is planned, for every
-  // Python operator planned there. Remove this fallback to the active session once it lands.
+  // TODO(SPARK-61959): Remove this fallback to the active session together with
+  // spark.sql.streaming.propagateArtifactState.enabled.
   private val jobArtifactUUID = JobArtifactSet.getCurrentJobArtifactState
     .orElse(SparkSession.getActiveSession.flatMap(session => Option(session.artifactManager.state)))
     .map(_.uuid)

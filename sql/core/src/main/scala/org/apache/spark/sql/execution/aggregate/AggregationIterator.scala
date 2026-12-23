@@ -175,9 +175,10 @@ abstract class AggregationIterator(
             }
           case (agg: AggregateFunction, _) => Seq.fill(agg.aggBufferAttributes.length)(NoOp)
         }
-      // Initialize predicates for aggregate functions if necessary
-      val predicateOptions = expressions.map {
-        case AggregateExpression(_, mode, _, Some(filter), _) =>
+      // Initialize predicates for imperative aggregate functions with a filter. A declarative
+      // one applies its filter in its update expressions above.
+      val predicateOptions = expressions.zip(functions).map {
+        case (AggregateExpression(_, mode, _, Some(filter), _), _: ImperativeAggregate) =>
           mode match {
             case Partial | Complete =>
               val predicate = Predicate.create(filter, inputAttributes)
@@ -191,11 +192,13 @@ abstract class AggregationIterator(
         case (ae: ImperativeAggregate, i) =>
           expressions(i).mode match {
             case Partial | Complete =>
-              if (predicateOptions(i).isDefined) {
-                (buffer: InternalRow, row: InternalRow) =>
-                  if (predicateOptions(i).get.eval(row)) { ae.update(buffer, row) }
-              } else {
-                (buffer: InternalRow, row: InternalRow) => ae.update(buffer, row)
+              // Look up the predicate here, not on each row: `predicateOptions` can be a List.
+              predicateOptions(i) match {
+                case Some(predicate) =>
+                  (buffer: InternalRow, row: InternalRow) =>
+                    if (predicate.eval(row)) { ae.update(buffer, row) }
+                case None =>
+                  (buffer: InternalRow, row: InternalRow) => ae.update(buffer, row)
               }
             case PartialMerge | Final =>
               (buffer: InternalRow, row: InternalRow) => ae.merge(buffer, row)

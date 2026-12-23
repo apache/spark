@@ -80,17 +80,23 @@ object TypeUtils extends QueryErrorsBase {
     }
   }
 
+  private def isValidMapKeyType(keyType: DataType): Boolean = {
+    !keyType.existsRecursively {
+      case _: MapType | _: VariantType | _: FileType | _: VectorDataType => true
+      case _ => false
+    }
+  }
+
   def checkForMapKeyType(keyType: DataType): TypeCheckResult = {
-    if (keyType.existsRecursively(dt => dt.isInstanceOf[MapType] || dt.isInstanceOf[VariantType] ||
-      dt.isInstanceOf[FileType])) {
+    if (isValidMapKeyType(keyType)) {
+      TypeCheckResult.TypeCheckSuccess
+    } else {
       DataTypeMismatch(
         errorSubClass = "INVALID_MAP_KEY_TYPE",
         messageParameters = Map(
           "keyType" -> toSQLType(keyType)
         )
       )
-    } else {
-      TypeCheckResult.TypeCheckSuccess
     }
   }
 
@@ -130,15 +136,15 @@ object TypeUtils extends QueryErrorsBase {
    * as sets or maps.
    */
   def typeWithProperEquals(dataType: DataType): Boolean = dataType match {
-    case BinaryType => false
+    case BinaryType | UuidType => false
     case s: StringType => s.supportsBinaryEquality
     case _: AtomicType => true
     case _ => false
   }
 
-  def failWithIntervalType(dataType: DataType): Unit = {
+  def failWithIntervalType(columnName: Seq[String], dataType: DataType): Unit = {
     invokeOnceForInterval(dataType, forbidAnsiIntervals = false) {
-      throw QueryCompilationErrors.cannotUseIntervalTypeInTableSchemaError()
+      throw QueryCompilationErrors.cannotUseIntervalTypeInTableSchemaError(columnName, dataType)
     }
   }
 
@@ -158,6 +164,18 @@ object TypeUtils extends QueryErrorsBase {
     }
   }
 
+  /**
+   * Fails with UNSUPPORTED_FILE_TYPE when `dataType` holds a FILE and the FILE type is disabled.
+   * Checks only FILE, for the places where data or a function from a client enters a plan, such
+   * as the local data and the Python functions of PySpark, where the other preview types are not
+   * checked.
+   */
+  def failIfFileTypeDisabled(dataType: DataType, conf: SQLConf): Unit = {
+    if (!conf.isFileTypeEnabled && dataType.existsRecursively(_.isInstanceOf[FileType])) {
+      throw QueryCompilationErrors.unsupportedFileTypeError()
+    }
+  }
+
   def failUnsupportedDataType(dataType: DataType, conf: SQLConf): Unit = {
     if (!conf.isTimeTypeEnabled && dataType.existsRecursively(_.isInstanceOf[TimeType])) {
       throw QueryCompilationErrors.unsupportedTimeTypeError()
@@ -165,8 +183,26 @@ object TypeUtils extends QueryErrorsBase {
     if (!conf.timestampNanosTypesEnabled && containsTimestampNanosType(dataType)) {
       throw DataTypeErrors.timestampNanosTypesNotEnabledError()
     }
-    if (!conf.isFileTypeEnabled && dataType.existsRecursively(_.isInstanceOf[FileType])) {
-      throw QueryCompilationErrors.unsupportedFileTypeError()
+    val fileTypeDisabled = !conf.isFileTypeEnabled
+    // When FILE is disabled, reuse its traversal for VECTOR and UUID so ordinary schemas
+    // need neither an extra traversal nor a lookup of the other two settings.
+    def isDisabledPreviewType(t: DataType): Boolean = t match {
+      case _: FileType => fileTypeDisabled
+      case _: VectorDataType => !conf.isVectorTypeEnabled
+      case _: UuidType => !conf.isUuidTypeEnabled
+      case _ => false
+    }
+    if ((fileTypeDisabled || !conf.isVectorTypeEnabled || !conf.isUuidTypeEnabled) &&
+        dataType.existsRecursively(isDisabledPreviewType)) {
+      // Preserve error precedence regardless of the order of fields in the schema.
+      if (fileTypeDisabled && dataType.existsRecursively(_.isInstanceOf[FileType])) {
+        throw QueryCompilationErrors.unsupportedFileTypeError()
+      }
+      if (!conf.isVectorTypeEnabled &&
+          dataType.existsRecursively(_.isInstanceOf[VectorDataType])) {
+        throw DataTypeErrors.vectorTypeNotEnabledError()
+      }
+      throw QueryCompilationErrors.unsupportedUuidTypeError()
     }
     if (!conf.geospatialEnabled && dataType.existsRecursively(isGeoSpatialType)) {
       throw new org.apache.spark.sql.AnalysisException(

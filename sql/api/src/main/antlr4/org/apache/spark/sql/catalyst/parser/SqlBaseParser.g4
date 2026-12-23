@@ -66,6 +66,11 @@ options { tokenVocab = SqlBaseLexer; }
   public boolean file_type_enabled = false;
 
   /**
+   * When true, the parser recognizes VECTOR in SQL type declarations.
+   */
+  public boolean vector_type_enabled = false;
+
+  /**
    * When true, optional references (`x?`) are enabled: the parser gets a
    * QUESTION_WITH_OPTIONAL_REFERENCES token for a `?` that directly follows a name, see
    * `AbstractParser.markOptionalReferenceMarkers`.
@@ -1703,6 +1708,11 @@ functionArgument
     | namedArgumentExpression
     ;
 
+// Kept out of `primaryExpression` so its generated method stays under the JIT size limit.
+functionArgumentOrder
+    : ORDER BY sortItem (COMMA sortItem)*
+    ;
+
 expressionSeq
     : expression (COMMA expression)*
     ;
@@ -1796,7 +1806,7 @@ primaryExpression
     | LEFT_PAREN namedExpression (COMMA namedExpression)+ RIGHT_PAREN                          #rowConstructor
     | LEFT_PAREN query RIGHT_PAREN                                                             #subqueryExpression
     | functionName LEFT_PAREN (setQuantifier? argument+=functionArgument
-       (COMMA argument+=functionArgument)*)? RIGHT_PAREN
+       (COMMA argument+=functionArgument)* functionArgumentOrder?)? RIGHT_PAREN
        (WITHIN GROUP LEFT_PAREN ORDER BY sortItem (COMMA sortItem)* RIGHT_PAREN)?
        (FILTER LEFT_PAREN WHERE where=booleanExpression RIGHT_PAREN)?
        (nullsOption=(IGNORE | RESPECT) NULLS)? ( OVER windowSpec)?                             #functionCall
@@ -1951,12 +1961,14 @@ jsonPathFirstPart
     : jsonPathIdentifier
     | jsonPathBracketedIdentifier
     | LEFT_BRACKET integerValue RIGHT_BRACKET
+    | LEFT_BRACKET ASTERISK RIGHT_BRACKET
     ;
 
 jsonPathParts
     : DOT jsonPathIdentifier
     | jsonPathBracketedIdentifier
     | LEFT_BRACKET integerValue RIGHT_BRACKET
+    | LEFT_BRACKET ASTERISK RIGHT_BRACKET
     | LEFT_BRACKET identifier RIGHT_BRACKET
     ;
 
@@ -2077,6 +2089,7 @@ trivialPrimitiveType
     | BINARY
     | VOID
     | VARIANT
+    | UUID
     ;
 
 withLocalTimeZone
@@ -2097,6 +2110,8 @@ dataType
     : complex=ARRAY (LT dataType GT)?                           #complexDataType
     | complex=MAP (LT dataType COMMA dataType GT)?              #complexDataType
     | complex=STRUCT ((LT complexColTypeList? GT) | NEQ {((SqlBaseLexer) getTokenStream().getTokenSource()).decComplexTypeLevelCounter();})?       #complexDataType
+    | {vector_type_enabled}? VECTOR LEFT_PAREN dimension=integerValue COMMA
+        elementType=dataType RIGHT_PAREN                        #vectorDataType
     | primitiveType                                             #primitiveDataType
     ;
 
@@ -2893,12 +2908,14 @@ ansiNonReserved
     | UPDATE
     | UPDATES
     | USE
+    | UUID
     | VALUE
     | VALUES
     | VARCHAR
     | VAR
     | VARIABLE
     | VARIANT
+    | VECTOR
     | VERSION
     | VIEW
     | VIEWS
@@ -3384,12 +3401,14 @@ nonReserved
     | UPDATES
     | USE
     | USER
+    | UUID
     | VALUE
     | VALUES
     | VARCHAR
     | VAR
     | VARIABLE
     | VARIANT
+    | VECTOR
     | VERSION
     | VIEW
     | VIEWS

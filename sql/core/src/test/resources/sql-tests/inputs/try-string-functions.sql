@@ -46,3 +46,22 @@ select try_to_binary(null, cast(null as string));
 -- invalid format
 select try_to_binary('abc', 1);
 select try_to_binary('abc', 'invalidFormat');
+-- An error raised by an argument surfaces, and only an invalid input or format gives NULL.
+select try_to_binary(element_at(array('a'), 5), 'utf-8');
+select try_to_binary(element_at(array('a'), 5));
+select try_to_binary(element_at(array('a'), 5), 'base64');
+select try_to_binary(element_at(array(s), 5), 'base64') from (select string(id) as s from range(1));
+select try_to_binary(s, 'base64'), try_to_binary(s, 'hex'), try_to_binary(s, 'invalidFormat')
+from (select string(id) || '!' as s from range(1));
+
+-- try_aes_decrypt
+select try_aes_decrypt(unhex('6E7CA17BBB468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210'), '0000111122223333', 'GCM');
+select try_aes_decrypt(unhex('6E7CA17BBB468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210'), '0000111122223334', 'GCM');
+select try_aes_decrypt(unhex('6E7CA17BBB468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210'), '00001111', 'GCM');
+select try_aes_decrypt(unhex('6E7CA17BBB468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210'), '0000111122223333', 'XTS');
+select try_aes_decrypt(cast(element_at(array('a'), 5) as binary), '0000111122223333');
+select try_aes_decrypt(unhex('6E7CA17BBB468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210'), element_at(array('0000111122223333'), 5), 'GCM');
+select try_aes_decrypt(cast(s as binary), '0000111122223333'), try_aes_decrypt(unhex(s), s)
+from (select string(id) || 'x' as s from range(1));
+select try_aes_decrypt(cast(element_at(array(s), 5) as binary), '0000111122223333')
+from (select string(id) as s from range(1));
