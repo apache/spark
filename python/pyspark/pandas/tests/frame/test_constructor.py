@@ -22,12 +22,14 @@ import pandas as pd
 import pyarrow as pa
 
 from pyspark import pandas as ps
+from pyspark.errors import PySparkTypeError
 from pyspark.pandas.typedef.typehints import (
     extension_dtypes_available,
     extension_float_dtypes_available,
     extension_object_dtypes_available,
 )
 from pyspark.pandas.utils import is_testing
+from pyspark.sql.types import DoubleType
 from pyspark.testing.pandasutils import PandasOnSparkTestCase
 
 
@@ -500,21 +502,39 @@ class FrameConstructorMixin:
             (["a", 1], "int, str"),
         ]:
             with self.subTest(data=data):
-                error = "mixed types: %s\\." % type_names
-                with self.assertRaisesRegex(TypeError, "column 'c0'.*" + error):
-                    ps.DataFrame({"c0": data})
-                with self.assertRaisesRegex(TypeError, error):
-                    ps.Series(data)
-                with self.assertRaisesRegex(TypeError, error):
-                    ps.Index(data)
-                with self.assertRaisesRegex(TypeError, error):
-                    ps.from_pandas(pd.DataFrame({"a": range(len(data))}, index=data))
+                for column_name, create in [
+                    ("c0", lambda: ps.DataFrame({"c0": data})),
+                    ("c0", lambda: ps.Series(data, name="c0")),
+                    ("__index_level_0__", lambda: ps.Index(data)),
+                    (
+                        "__index_level_0__",
+                        lambda: ps.from_pandas(pd.DataFrame({"a": range(len(data))}, index=data)),
+                    ),
+                ]:
+                    with self.assertRaises(PySparkTypeError) as pe:
+                        create()
+                    self.check_error(
+                        exception=pe.exception,
+                        errorClass="CANNOT_INFER_TYPE_FOR_MIXED_VALUES",
+                        messageParameters={
+                            "column_name": column_name,
+                            "data_types": type_names,
+                        },
+                    )
 
         # Object columns whose values do share a Spark type are still supported.
         for data in [[True, False], [True, None], [1, 2.5]]:
             with self.subTest(data=data):
                 psser = ps.Series(pd.Series(data, dtype="object"))
                 self.assertEqual(psser.to_pandas().tolist(), data)
+
+        # A boolean after a float is still converted to float. Check the types as well, because
+        # 1.0 == True in Python.
+        psser = ps.Series([0.5, True])
+        self.assertEqual(psser.spark.data_type, DoubleType())
+        values = psser.to_pandas().tolist()
+        self.assertEqual(values, [0.5, 1.0])
+        self.assertEqual([type(value) for value in values], [float, float])
 
         # Failures that are not caused by mixing types keep the original error.
         with self.assertRaises(pa.ArrowInvalid):
