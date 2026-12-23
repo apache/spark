@@ -233,7 +233,8 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
         // Rejected by the parser; the exact error class is not part of the contract.
         intercept(s)
       }
-      // OBJECT has no bare form, unlike STRUCT.
+      // A bare OBJECT, like a bare STRUCT, is not a valid type: a bare STRUCT is rejected as an
+      // incomplete type, and a bare OBJECT as an unsupported type.
       intercept("object")
       intercept[Exception](DataType.fromDDL("object"))
     }
