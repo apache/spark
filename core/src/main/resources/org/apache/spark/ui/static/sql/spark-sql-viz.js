@@ -104,20 +104,22 @@ function renderPlanViz(mode) {
   preprocessGraphLayout(g, classic);
 
   var renderer = new dagreD3.render();
-  var clusterMinWidths = measureClusterLabelWidths(g, svg);
-  var savedNodeWidths = new Map();
-  if (clusterMinWidths.size > 0) {
-    var origCreateNodes = renderer.createNodes();
-    renderer.createNodes(function () {
-      var nodesSelection = origCreateNodes.apply(this, arguments);
-      savedNodeWidths = reserveClusterLabelWidths(g, clusterMinWidths);
-      return nodesSelection;
-    });
-    var origCreateEdgePaths = renderer.createEdgePaths();
-    renderer.createEdgePaths(function () {
-      restoreNodeWidths(g, savedNodeWidths);
-      return origCreateEdgePaths.apply(this, arguments);
-    });
+  if (classic) {
+    var clusterMinWidths = measureClusterLabelWidths(g, svg);
+    if (clusterMinWidths.size > 0) {
+      var savedNodeWidths = new Map();
+      var origCreateNodes = renderer.createNodes();
+      renderer.createNodes(function () {
+        var nodesSelection = origCreateNodes.apply(this, arguments);
+        savedNodeWidths = reserveClusterLabelWidths(g, clusterMinWidths);
+        return nodesSelection;
+      });
+      var origCreateEdgePaths = renderer.createEdgePaths();
+      renderer.createEdgePaths(function () {
+        restoreNodeWidths(g, savedNodeWidths);
+        return origCreateEdgePaths.apply(this, arguments);
+      });
+    }
   }
   renderer(graph, g);
 
@@ -865,13 +867,7 @@ function applyPlanVizModeUI(mode) {
     content.setAttribute("data-viz-mode", mode);
   }
   if (mode === "classic") {
-    var detailsCol = document.getElementById("plan-viz-details-col");
-    var graphCol = document.getElementById("plan-viz-graph-col");
-    if (detailsCol && graphCol) {
-      detailsCol.classList.add("d-none");
-      graphCol.classList.remove("col-8");
-      graphCol.classList.add("col-12");
-    }
+    hideDetailsPanel();
     selectedNodeId = null;
   }
 }
@@ -1394,10 +1390,19 @@ document.addEventListener("DOMContentLoaded", function () {
 // Panel show/hide
 $(function() {
   $("#plan-viz-panel-close").on("click", function() {
-    $("#plan-viz-details-col").addClass("d-none");
-    $("#plan-viz-graph-col").removeClass("col-8").addClass("col-12");
+    hideDetailsPanel();
   });
 });
+
+function hideDetailsPanel() {
+  var col = document.getElementById("plan-viz-details-col");
+  var graphCol = document.getElementById("plan-viz-graph-col");
+  if (col && graphCol) {
+    col.classList.add("d-none");
+    graphCol.classList.remove("col-8");
+    graphCol.classList.add("col-12");
+  }
+}
 
 function showDetailsPanel() {
   var col = document.getElementById("plan-viz-details-col");

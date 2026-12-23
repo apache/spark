@@ -45,6 +45,7 @@ const {
   reserveClusterLabelWidths,
   restoreNodeWidths,
   setupLayoutForSparkPlanCluster,
+  setupSelectionForSparkPlanNode,
   setupTooltipForSparkPlanNode,
   stripStageAndTaskMetrics,
   updatePlanVizModeButtons
@@ -53,8 +54,8 @@ const {
   '\nreturn { applyModeNodeLabels, buildMetricsTable, filterMetricRows,' +
   ' formatClassicClusterLabel, formatClassicNodeLabel, getPlanVizMode,' +
   ' postprocessForAdditionalMetrics, preprocessGraphLayout, reserveClusterLabelWidths,' +
-  ' restoreNodeWidths, setupLayoutForSparkPlanCluster, setupTooltipForSparkPlanNode,' +
-  ' stripStageAndTaskMetrics, updatePlanVizModeButtons };')();
+  ' restoreNodeWidths, setupLayoutForSparkPlanCluster, setupSelectionForSparkPlanNode,' +
+  ' setupTooltipForSparkPlanNode, stripStageAndTaskMetrics, updatePlanVizModeButtons };')();
 
 // A size metric renders a nested Total/Min/Med/Max stat sub-table inside its value cell.
 const SIZE_VALUE =
@@ -924,3 +925,106 @@ test('pending search debounce does not highlight or dim Classic mode after switc
     window.localStorage.clear();
   }
 });
+
+test('setupSelectionForSparkPlanNode toggles details panel only when openDetailsPanel is true',
+  function () {
+    const setupDom = () => {
+      document.body.innerHTML =
+        '<div id="plan-viz-graph-col" class="col-12">' +
+          '<div id="plan-viz-graph">' +
+            '<input type="checkbox" id="stageId-and-taskId-checkbox">' +
+            '<svg>' +
+              '<g class="cluster" id="cluster0"><rect></rect></g>' +
+              '<g class="node" id="node1"><rect></rect></g>' +
+              '<g class="node" id="node2"><rect></rect></g>' +
+              '<g class="edgePath">' +
+                '<path class="path"></path>' +
+                '<defs><marker id="arrow1"><path></path></marker></defs>' +
+              '</g>' +
+            '</svg>' +
+          '</div>' +
+        '</div>' +
+        '<div id="plan-viz-details-col" class="col-4 d-none">' +
+          '<span id="plan-viz-details-title">Details</span>' +
+          '<div id="plan-viz-details-body"></div>' +
+        '</div>';
+    };
+
+    const makeSel = (els) => ({
+      node: () => els[0] || null,
+      attr: (name) => els[0] ? els[0].getAttribute(name) : null,
+      each: (fn) => els.forEach((e) => fn.call(e)),
+      select: (sub) => {
+        const found = els[0] && els[0].querySelector(sub);
+        return makeSel(found ? [found] : []);
+      },
+      selectAll: (sub) => makeSel(els[0] ? [...els[0].querySelectorAll(sub)] : []),
+      classed: (cls, val) => {
+        els.forEach((e) => e.classList.toggle(cls, val));
+        return makeSel(els);
+      },
+      on: (type, handler) => {
+        els.forEach((e) => e.addEventListener(type, handler));
+        return makeSel(els);
+      }
+    });
+    window.d3 = {
+      select: (sel) => {
+        if (typeof sel === 'string') {
+          const found = document.querySelector(sel);
+          return makeSel(found ? [found] : []);
+        }
+        return makeSel(sel ? [sel] : []);
+      }
+    };
+
+    const nodeDetails = {
+      cluster0: { name: 'WholeStageCodegen (1)', desc: '', metrics: [], children: ['node1'] },
+      node1: { name: 'Scan', desc: '', metrics: [{ name: 'rows', value: '10' }] },
+      node2: { name: 'Project', desc: '', metrics: [] }
+    };
+    const fakeGraph = {
+      edges: () => [{ v: '1', w: '2' }],
+      edge: () => ({ arrowheadId: 'arrow1' }),
+      node: (v) => v === '1' ? { id: 'node1' } : { id: 'node2' }
+    };
+
+    try {
+      // Classic mode (openDetailsPanel = false): highlights linked nodes/edges, keeps panel hidden.
+      setupDom();
+      setupSelectionForSparkPlanNode(fakeGraph, false, nodeDetails);
+      document.getElementById('node1').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      expect(document.querySelector('#node1 rect').classList.contains('selected')).toBe(true);
+      expect(document.querySelector('#node2 rect').classList.contains('linked')).toBe(true);
+      expect(document.querySelector('#arrow1 path').classList.contains('linked')).toBe(true);
+      expect(document.querySelector('g.edgePath > path').classList.contains('linked')).toBe(true);
+      expect(document.getElementById('plan-viz-details-col').classList.contains('d-none'))
+        .toBe(true);
+      expect(document.getElementById('plan-viz-graph-col').classList.contains('col-12'))
+        .toBe(true);
+
+      // Cluster clicks in Classic mode must also leave the side panel closed.
+      document.getElementById('cluster0').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      expect(document.getElementById('plan-viz-details-col').classList.contains('d-none'))
+        .toBe(true);
+
+      // Compact/Detailed mode (openDetailsPanel = true): highlights and opens side panel.
+      setupDom();
+      setupSelectionForSparkPlanNode(fakeGraph, true, nodeDetails);
+      document.getElementById('node1').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      expect(document.querySelector('#node1 rect').classList.contains('selected')).toBe(true);
+      expect(document.querySelector('#node2 rect').classList.contains('linked')).toBe(true);
+      expect(document.getElementById('plan-viz-details-col').classList.contains('d-none'))
+        .toBe(false);
+      expect(document.getElementById('plan-viz-graph-col').classList.contains('col-8')).toBe(true);
+      expect(document.getElementById('plan-viz-details-title').textContent).toBe('Scan');
+
+      // Cluster clicks in Compact/Detailed mode open cluster details.
+      document.getElementById('cluster0').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      expect(document.querySelector('#cluster0 > rect').classList.contains('selected')).toBe(true);
+      expect(document.getElementById('plan-viz-details-title').textContent)
+        .toBe('WholeStageCodegen (1)');
+    } finally {
+      delete window.d3;
+    }
+  });
