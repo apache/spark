@@ -750,6 +750,14 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
       parameters = Map(
         "ambiguousAttrs" -> all("v").expr.toString,
         "config" -> SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key))
+    // The same applies when a join root has no Dataset id, as `Dataset.join` still turns
+    // `b("v") === b("v")` into an equality of the left and the right column.
+    var untaggedB: DataFrame = null
+    withSQLConf(SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key -> "false") {
+      untaggedB = b.filter(lit(true))
+    }
+    assertAmbiguousSelfJoin(
+      left.join(untaggedB, po("x") === b("k") && b("v") === b("v"), "left"))
 
     // `b("k")` identifies two columns of the right side.
     assertAmbiguousSelfJoin(left.join(b.crossJoin(b), po("x") === b("k"), "left"))

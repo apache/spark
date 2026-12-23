@@ -242,13 +242,15 @@ object DetectAmbiguousSelfJoin extends Rule[LogicalPlan] {
     }
     plan match {
       case join @ Join(left, right, _, Some(condition), _) =>
-        val isExempt: Expression => Boolean = join match {
+        // `Dataset.join` rewrites an equality of a column with itself to compare the left and the
+        // right column (SPARK-6231) even if a join root has no Dataset id.
+        val sameDatasets = join match {
           case Join(LogicalPlanWithDatasetId(_, leftId), LogicalPlanWithDatasetId(_, rightId),
               _, _, _) =>
-            val sameDatasets = leftId == rightId
-            isExemptEquality(_, sameDatasets)
-          case _ => _ => false
+            leftId == rightId
+          case _ => false
         }
+        val isExempt: Expression => Boolean = isExemptEquality(_, sameDatasets)
         if (!join.resolved) {
           return decline("the join is not resolved")
         }
