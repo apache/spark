@@ -3489,11 +3489,16 @@ class SparkConnectPlanner private (
       this.synchronized {
         try {
           // A reference is the root of the DataFrame of its temporary view, so a CALL there runs.
+          // A command that builds the DataFrame is deferred like one of the root, so it runs once.
+          // Registering the view is not a command of the SQL, so it is not deferred.
           asRootRelations {
             query.getReferencesList.asScala.foreach { ref =>
-              Dataset
-                .ofRows(session, transformRelation(ref.getSubqueryAlias.getInput))
-                .createOrReplaceTempView(ref.getSubqueryAlias.getAlias)
+              val reference = deferCommands {
+                Dataset.ofRows(session, transformRelation(ref.getSubqueryAlias.getInput))
+              }
+              CallAnalysis.allowingCommands {
+                reference.createOrReplaceTempView(ref.getSubqueryAlias.getAlias)
+              }
             }
           }
           // A CALL at the root of the SQL of a relation that is the input of another relation is

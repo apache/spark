@@ -55,6 +55,7 @@ import org.apache.spark.sql.connect.dsl.expressions._
 import org.apache.spark.sql.connect.dsl.plans._
 import org.apache.spark.sql.connect.plugin.SparkConnectPluginRegistry
 import org.apache.spark.sql.connect.service.{ExecuteHolder, ExecuteKey, ExecuteStatus, SessionStatus, SparkConnectAnalyzeHandler, SparkConnectService, SparkListenerConnectOperationStarted}
+import org.apache.spark.sql.connect.service.SessionHolder
 import org.apache.spark.sql.connect.service.SharedSparkConnectSession
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryCatalog, InMemoryPartitionTableCatalog}
 import org.apache.spark.sql.connector.catalog.procedures.{BoundProcedure, ProcedureParameter, UnboundProcedure}
@@ -990,7 +991,9 @@ class SparkConnectServiceSuite
       .setSql(proto.SQL.newBuilder().setQuery(query).build())
       .build()
 
-  private def analyzeSchema(relation: proto.Relation): StructType = {
+  private def analyzeSchema(
+      relation: proto.Relation,
+      holder: SessionHolder = sparkSessionHolder): StructType = {
     val request = proto.AnalyzePlanRequest
       .newBuilder()
       .setSchema(
@@ -999,7 +1002,7 @@ class SparkConnectServiceSuite
           .setPlan(proto.Plan.newBuilder().setRoot(relation).build())
           .build())
       .build()
-    val response = new SparkConnectAnalyzeHandler(null).process(request, sparkSessionHolder)
+    val response = new SparkConnectAnalyzeHandler(null).process(request, holder)
     DataTypeProtoConverter
       .toCatalystType(response.getSchema.getSchema)
       .asInstanceOf[StructType]
@@ -2196,6 +2199,109 @@ class SparkConnectServiceSuite
           }
         }
       }
+    }
+  }
+
+  test("EXPLAIN, SCHEMA and PERSIST of SQL with references do what its execution does") {
+    // What a request did: procedure invocations, rows written and the condition it failed with.
+    case class Outcome(
+        invocations: Int,
+        sink: Seq[Row],
+        refSink: Seq[Row],
+        ctasSink: Option[Seq[Row]],
+        error: Option[String])
+    val read = "SELECT count(*) FROM source"
+    val unexecutedCall = "UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL"
+    val roots = Seq(
+      "query" -> s"$read AS n",
+      "call" -> countingCallSql,
+      "dynamic call" -> s"EXECUTE IMMEDIATE '$countingCallSql'",
+      "insert" -> s"INSERT INTO sink $read",
+      "ctas" -> s"CREATE TABLE ctas_sink USING parquet AS $read AS n",
+      "script" -> s"BEGIN INSERT INTO sink $read; END",
+      "script with call" -> s"BEGIN $countingCallSql; INSERT INTO sink $read; END")
+    val references = Seq(
+      "query" -> sqlRelation("SELECT 1 AS x"),
+      "call" -> sqlRelation(countingCallSql),
+      "command" -> sqlRelation("INSERT INTO ref_sink VALUES (1)"),
+      "nested" -> withSqlReference(
+        sqlRelation("INSERT INTO ref_sink SELECT x FROM source"),
+        sqlRelation("SELECT 1 AS x")))
+    val commandRoots = Set("insert", "ctas", "script", "script with call")
+    val callRoots = Set("call", "dynamic call", "script with call")
+    val commandReferences = Set("command", "nested")
+
+    // Runs `request` on `relation` with new tables and a new session holder, so with an empty
+    // plan cache.
+    def outcome(relation: proto.Relation)(request: SessionHolder => Unit): Outcome = {
+      var result: Outcome = null
+      withTable("sink", "ref_sink", "ctas_sink") {
+        spark.sql("CREATE TABLE sink (n BIGINT) USING parquet")
+        spark.sql("CREATE TABLE ref_sink (x INT) USING parquet")
+        CountingProcedure.invocations.set(0)
+        val error =
+          try {
+            request(sparkSessionHolder)
+            None
+          } catch {
+            case e: AnalysisException => Some(e.getCondition)
+          } finally {
+            spark.catalog.clearCache()
+          }
+        def rows(table: String) = spark.table(table).collect().toSeq
+        result = Outcome(
+          CountingProcedure.invocations.get(),
+          rows("sink"),
+          rows("ref_sink"),
+          if (spark.catalog.tableExists("ctas_sink")) Some(rows("ctas_sink")) else None,
+          error)
+      }
+      result
+    }
+
+    withCountingProcedure(spark) {
+      val handler = new SparkConnectAnalyzeHandler(null)
+      for ((rootKind, root) <- roots; (referenceKind, reference) <- references) {
+        val relation = withSqlReference(sqlRelation(root), reference)
+        withClue(s"root: $rootKind, reference: $referenceKind:") {
+          val executed = outcome(relation) { holder =>
+            val plan = new SparkConnectPlanner(holder).transformRelation(relation)
+            Dataset.ofRows(spark, plan).collect()
+          }
+          assert(executed.error.isEmpty)
+          // EXPLAIN runs nothing, unless a command or SQL script runs: then it runs the relation
+          // as its execution does, CALLs included.
+          val explained =
+            outcome(relation)(handler.process(explainRequest(relation), _))
+          if (commandRoots(rootKind) || commandReferences(referenceKind)) {
+            assert(explained == executed)
+          } else {
+            assert(explained == Outcome(0, Nil, Nil, None, None))
+          }
+          // SCHEMA runs the relation, as before.
+          assert(outcome(relation)(holder => analyzeSchema(relation, holder)) == executed)
+          // PERSIST rejects a CALL before it runs, and before what follows it runs.
+          val persisted = outcome(relation)(handler.process(persistRequest(relation), _))
+          if (referenceKind == "call") {
+            assert(persisted == Outcome(0, Nil, Nil, None, Some(unexecutedCall)))
+          } else if (callRoots(rootKind)) {
+            assert(
+              persisted == executed
+                .copy(invocations = 0, sink = Nil, ctasSink = None, error = Some(unexecutedCall)))
+          } else {
+            assert(persisted == executed)
+          }
+        }
+      }
+      // A query that reads a column of a CALL reference cannot be explained, as the staged CALL
+      // has no columns. Clients execute a CALL before they reference its result.
+      val readsColumn =
+        withSqlReference(sqlRelation("SELECT arg FROM source"), sqlRelation(countingCallSql))
+      val e = intercept[AnalysisException] {
+        handler.process(explainRequest(readsColumn), sparkSessionHolder)
+      }
+      assert(e.getCondition.startsWith("UNRESOLVED_COLUMN"), e.getMessage)
+      assert(CountingProcedure.invocations.get() == 0)
     }
   }
 

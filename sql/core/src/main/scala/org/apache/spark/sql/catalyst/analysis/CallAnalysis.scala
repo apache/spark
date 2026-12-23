@@ -32,7 +32,8 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.{CALL, PLAN_EXPRESSION, U
  *
  * @param executionSuppressed Set by [[CallAnalysis.withoutExecution]]: no CALL runs, and command
  *                            execution stages a CALL instead.
- * @param rejectsCalls Set by [[CallAnalysis.rejectingCalls]]: staging a CALL fails.
+ * @param rejectsCalls Set by [[CallAnalysis.rejectingCalls]], always with `executionSuppressed`:
+ *                     staging a CALL fails.
  * @param nestedInput Set by [[CallAnalysis.asNestedInput]]: a CALL at the root of a DataFrame
  *                    fails with NESTED_CALL.
  * @param defersCommands Set by [[CallAnalysis.stagingUnlessCommandRuns]]: a command or a SQL
@@ -76,7 +77,7 @@ object CallAnalysis {
    * Run `f`, which builds a DataFrame of the plan of an input of another plan, to compute that
    * other plan: a CALL that the command execution of the DataFrame would run as its root is
    * nested under the other plan, so it fails with NESTED_CALL instead, as a CALL under another
-   * operator does.
+   * operator does. Spark Connect relation transforms are the code that builds such DataFrames.
    */
   private[sql] def asNestedInput[T](f: => T): T = withContext(_.copy(nestedInput = true))(f)
 
@@ -159,6 +160,14 @@ object CallAnalysis {
   private[sql] def beforeCommandRuns(): Unit = {
     if (context.get().defersCommands) throw new DeferredCommandSignal
   }
+
+  /**
+   * Run `f`, a command that the code deferring commands runs for itself rather than for the
+   * statement it runs, such as registering the temporary view of a reference of SQL with
+   * references: it runs even where commands are deferred.
+   */
+  private[sql] def allowingCommands[T](f: => T): T =
+    withContext(_.copy(defersCommands = false))(f)
 
   /**
    * Run `f` as [[withoutExecution]] does, but fail where a CALL would be staged. So nothing that

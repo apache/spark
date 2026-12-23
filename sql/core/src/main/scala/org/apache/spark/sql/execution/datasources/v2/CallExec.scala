@@ -102,10 +102,9 @@ private[sql] case class CallExec(
         s"Only local scans are temporarily supported as procedure output: ${scan.getClass.getName}")
   }
 
-  private def toInternalRow(args: Seq[Expression]): InternalRow = {
-    CallExec.checkFoldable(procedure, args)
+  // The planner checked that the arguments fold (`checkFoldable`) before it built this node.
+  private def toInternalRow(args: Seq[Expression]): InternalRow =
     new GenericInternalRow(args.map(_.eval()).toArray)
-  }
 }
 
 private[sql] object CallExec {
