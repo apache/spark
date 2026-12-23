@@ -1168,13 +1168,20 @@ private[sql] object DataSourceV2Strategy extends Logging {
   /**
    * Literalizes scalar subqueries in the given expression and translates the result to a V2
    * [[Predicate]]. Used at runtime in [[BatchScanExec]] after scalar subqueries have been
-   * evaluated.
+   * evaluated. A subquery that returned NULL can leave a comparison with a NULL literal, and
+   * some sources fail on it. [[replaceNullPredicates]] replaces such a predicate.
    */
   protected[sql] def translateScalarSubqueryFilterV2(
       expr: Expression): Option[Predicate] = {
     translateFilterV2(ExecScalarSubquery.replaceWithLiterals(expr)).map(replaceNullPredicates(_))
   }
 
+  /**
+   * Replaces each predicate that is NULL for every row with a constant, and folds the constants
+   * out of AND, OR and NOT. The result is used as a filter, where NULL drops a row just like
+   * FALSE. So such a predicate becomes FALSE, or TRUE under an odd number of NOTs. The rewrite
+   * would be wrong where a NULL result keeps the row, as in a CHECK constraint.
+   */
   private def replaceNullPredicates(p: Predicate, negated: Boolean = false): Predicate = p match {
     case and: V2And =>
       (replaceNullPredicates(and.left, negated), replaceNullPredicates(and.right, negated)) match {
@@ -1204,6 +1211,10 @@ private[sql] object DataSourceV2Strategy extends Logging {
     case _ => p
   }
 
+  // Whether `e` is NULL for every row: a NULL literal, a cast of one, or a function that Catalyst
+  // marks null-intolerant with such an input. The function is checked on a copy whose other
+  // inputs are an empty column name. So only the functions that `V2ExpressionUtils.toCatalyst`
+  // converts are looked into.
   private def isAlwaysNullV2(e: V2Expression): Boolean = e match {
     case l: LiteralValue[_] => l.value == null
     case c: V2Cast => isAlwaysNullV2(c.expression)

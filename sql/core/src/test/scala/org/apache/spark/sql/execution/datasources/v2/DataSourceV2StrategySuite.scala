@@ -3216,6 +3216,29 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62922: NULL comparisons keep the rows of the original filter") {
+    val nullInt = Literal(null, IntegerType)
+    val nullCmp = EqualTo($"cint".int, nullInt)
+    val three = EqualTo($"cint".int, Literal(3))
+    def rewrite(e: Expression): Option[Predicate] =
+      DataSourceV2Strategy.translateScalarSubqueryFilterV2(e)
+    def translate(e: Expression): Option[Predicate] =
+      DataSourceV2Strategy.translateFilterV2(e)
+    // a NULL under a NULL-tolerant expression does not make the predicate NULL
+    Seq(
+      EqualNullSafe($"cint".int, nullInt),
+      IsNull(nullCmp),
+      GreaterThan(Coalesce(Seq($"cint".int, nullInt)), Literal(5)),
+      In($"cint".int, Seq(nullInt, Literal(3)))).foreach { e =>
+      assert(rewrite(e) == translate(e), e)
+    }
+    // the constants are folded out of AND, OR and NOT
+    assert(rewrite(Or(And(nullCmp, three), three)) == translate(three))
+    assert(rewrite(Not(And(nullCmp, three))) == translate(Not(three)))
+    assert(rewrite(Not(Or(nullCmp, three))).contains(new AlwaysFalse()))
+    assert(rewrite(Not(Not(nullCmp))).contains(new AlwaysFalse()))
+  }
+
   test("SPARK-59301: translate runtime IN filter on a cast column") {
     // the values are converted to the column type, values out of its range are dropped and
     // nulls are kept, the same as `UnwrapCastInBinaryComparison` does for `InSet`

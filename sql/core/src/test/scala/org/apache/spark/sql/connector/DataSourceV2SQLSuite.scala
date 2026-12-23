@@ -6782,6 +6782,25 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("SPARK-62922: NULL scalar subquery in a string runtime filter on a partition column") {
+    val tbl = s"${catalogAndNamespace}tbl"
+    val dim = s"${catalogAndNamespace}dim"
+    withTable(tbl, dim) {
+      sql(s"CREATE TABLE $tbl (part STRING, data STRING) USING $v2Format PARTITIONED BY (part)")
+      sql(s"INSERT INTO $tbl VALUES ('abc', 'abc'), ('xyz', 'xyz')")
+      sql(s"CREATE TABLE $dim (pat STRING) USING $v2Format")
+      sql(s"INSERT INTO $dim VALUES ('ab')")
+      checkAnswer(
+        sql(s"SELECT * FROM $tbl WHERE startswith(part, " +
+          s"(SELECT max(pat) FROM $dim WHERE pat = 'missing'))"),
+        Seq.empty)
+      checkAnswer(
+        sql(s"SELECT * FROM $tbl WHERE startswith(part, " +
+          s"CAST(TRY_CAST((SELECT max(pat) FROM $dim) AS DATE) AS STRING))"),
+        Seq.empty)
+    }
+  }
+
   private def testNotSupportedV2Command(
       sqlCommand: String,
       sqlParams: String,
@@ -6875,25 +6894,6 @@ class DataSourceV2SQLSuiteV1Filter
     val tableDef =
       s"REPLACE TABLE testcat.$tblName(a INT, b INT GENERATED ALWAYS AS ($expr)) USING foo"
     checkUnresolvedRoutineException(tblName, tableDef, expr, routineName, createFirst = true)
-  }
-
-  test("SPARK-62922: NULL scalar subquery in a string runtime filter on a partition column") {
-    val tbl = s"${catalogAndNamespace}tbl"
-    val dim = s"${catalogAndNamespace}dim"
-    withTable(tbl, dim) {
-      sql(s"CREATE TABLE $tbl (part STRING, data STRING) USING $v2Format PARTITIONED BY (part)")
-      sql(s"INSERT INTO $tbl VALUES ('abc', 'abc'), ('xyz', 'xyz')")
-      sql(s"CREATE TABLE $dim (pat STRING) USING $v2Format")
-      sql(s"INSERT INTO $dim VALUES ('ab')")
-      checkAnswer(
-        sql(s"SELECT * FROM $tbl WHERE startswith(part, " +
-          s"(SELECT max(pat) FROM $dim WHERE pat = 'missing'))"),
-        Seq.empty)
-      checkAnswer(
-        sql(s"SELECT * FROM $tbl WHERE startswith(part, " +
-          s"CAST(TRY_CAST((SELECT max(pat) FROM $dim) AS DATE) AS STRING))"),
-        Seq.empty)
-    }
   }
 }
 
