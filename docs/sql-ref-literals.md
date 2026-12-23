@@ -166,9 +166,8 @@ SELECT X'123456' AS col;
 
 ### UUID Literal
 
-With the UUID preview enabled (`spark.sql.uuidType.enabled=true`, off by default),
-`UUID 'text'` specifies a non-null 128-bit UUID constant. The `uuid()` function still
-returns a string.
+With the UUID preview enabled, `UUID 'text'` specifies a non-null 128-bit UUID constant.
+The preview is off by default. The `uuid()` function still returns a string.
 
 Use exactly 32 hexadecimal digits (`0`-`9`, `a`-`f`, `A`-`F`), either without separators
 or in groups of `8-4-4-4-12` separated by hyphens. All bit patterns are valid, including

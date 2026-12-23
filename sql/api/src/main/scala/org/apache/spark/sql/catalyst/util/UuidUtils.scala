@@ -53,6 +53,9 @@ private[spark] object UuidUtils {
     bytes
   }
 
+  /** Option-based adapter for SQL typed literals. */
+  def parseOptional(input: UTF8String): Option[Array[Byte]] = Option(parse(input))
+
   def toBytes(value: UUID): Array[Byte] = {
     ByteBuffer
       .allocate(16)

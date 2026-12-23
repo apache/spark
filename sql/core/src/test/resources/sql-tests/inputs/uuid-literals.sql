@@ -1,5 +1,5 @@
--- UUID remains a non-reserved identifier and uuid() still returns STRING.
---SET spark.sql.uuidType.enabled=false
+-- With the preview off (the default), uuid remains an identifier and uuid() returns STRING.
+SET spark.sql.uuidType.enabled=false;
 SELECT uuid, typeof(uuid()) FROM VALUES (1) AS t(uuid);
 SELECT UUID '00112233-4455-6677-8899-aabbccddeeff';
 
@@ -22,3 +22,4 @@ SELECT IF(false, UUID '550e8400-e29b-41d4-a716-44665544000g', NULL);
 SELECT UUID '550e8400-e29b-41d4-a716-446655440000 ';
 SELECT UUID '0011223344556677-8899aabbccddeeff';
 SELECT UUID '';
+SET spark.sql.uuidType.enabled=false;

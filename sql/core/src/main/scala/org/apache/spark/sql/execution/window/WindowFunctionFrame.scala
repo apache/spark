@@ -82,6 +82,13 @@ object WindowFunctionFrame {
   def getNextOrNull(iterator: Iterator[UnsafeRow]): UnsafeRow = {
     if (iterator.hasNext) iterator.next() else null
   }
+
+  // A frame may stop before exhausting its spill readers. Clearing the partition buffer
+  // invalidates the iterator but does not close those readers.
+  private[window] def closeIterator(iterator: Iterator[UnsafeRow]): Unit = iterator match {
+    case closeable: Closeable => closeable.close()
+    case _ => // First partition or an in-memory iterator.
+  }
 }
 
 /**
@@ -167,6 +174,7 @@ abstract class OffsetWindowFunctionFrameBase(
 
   // Reset the states by the data of the new partition.
   protected def resetStates(rows: ExternalAppendOnlyUnsafeRowArray): Unit = {
+    WindowFunctionFrame.closeIterator(inputIterator)
     input = rows
     inputIterator = input.generateIterator()
     inputIndex = 0
@@ -449,7 +457,7 @@ final class SlidingWindowFunctionFrame(
     processor: AggregateProcessor,
     lbound: BoundOrdering,
     ubound: BoundOrdering)
-  extends WindowFunctionFrame {
+  extends WindowFunctionFrame with AutoCloseable {
 
   /** Rows of the partition currently being processed. */
   private[this] var input: ExternalAppendOnlyUnsafeRowArray = null
@@ -477,8 +485,14 @@ final class SlidingWindowFunctionFrame(
    */
   private[this] var upperBound = 0
 
+  override def close(): Unit = {
+    WindowFunctionFrame.closeIterator(inputIterator)
+    inputIterator = null
+  }
+
   /** Prepare the frame for calculating a new partition. Reset all variables. */
   override def prepare(rows: ExternalAppendOnlyUnsafeRowArray): Unit = {
+    close()
     input = rows
     inputIterator = input.generateIterator()
     nextRow = WindowFunctionFrame.getNextOrNull(inputIterator)
@@ -619,6 +633,7 @@ final class UnboundedPrecedingWindowFunctionFrame(
 
   /** Prepare the frame for calculating a new partition. */
   override def prepare(rows: ExternalAppendOnlyUnsafeRowArray): Unit = {
+    WindowFunctionFrame.closeIterator(inputIterator)
     input = rows
     inputIndex = 0
     inputIterator = input.generateIterator()
@@ -705,26 +720,30 @@ final class UnboundedFollowingWindowFunctionFrame(
     // the output row lower bound.
     val iterator = input.generateIterator(startIndex = inputIndex)
 
-    var nextRow = WindowFunctionFrame.getNextOrNull(iterator)
-    while (nextRow != null && lbound.compare(nextRow, inputIndex, current, index) < 0) {
-      inputIndex += 1
-      bufferUpdated = true
-      nextRow = WindowFunctionFrame.getNextOrNull(iterator)
-    }
+    try {
+      var nextRow = WindowFunctionFrame.getNextOrNull(iterator)
+      while (nextRow != null && lbound.compare(nextRow, inputIndex, current, index) < 0) {
+        inputIndex += 1
+        bufferUpdated = true
+        nextRow = WindowFunctionFrame.getNextOrNull(iterator)
+      }
 
-    // Only recalculate and update when the buffer changes.
-    if (processor != null && bufferUpdated) {
-      // The window driver rejects partitions larger than Int.MaxValue rows before any frame runs
-      // (see WindowEvaluatorFactoryBase.checkPartitionSizeLimit); toIntExact is a defensive
-      // backstop that fails loudly rather than silently truncating if that guard is bypassed.
-      processor.initialize(Math.toIntExact(input.length))
-      if (nextRow != null) {
-        processor.update(nextRow)
+      // Only recalculate and update when the buffer changes.
+      if (processor != null && bufferUpdated) {
+        // The window driver rejects partitions larger than Int.MaxValue rows before any frame runs
+        // (see WindowEvaluatorFactoryBase.checkPartitionSizeLimit); toIntExact is a defensive
+        // backstop that fails loudly rather than silently truncating if that guard is bypassed.
+        processor.initialize(Math.toIntExact(input.length))
+        if (nextRow != null) {
+          processor.update(nextRow)
+        }
+        while (iterator.hasNext) {
+          processor.update(iterator.next())
+        }
+        processor.evaluate(target)
       }
-      while (iterator.hasNext) {
-        processor.update(iterator.next())
-      }
-      processor.evaluate(target)
+    } finally {
+      WindowFunctionFrame.closeIterator(iterator)
     }
   }
 
