@@ -422,13 +422,18 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
   private def isSimpleExpression(e: Expression): Boolean = {
     !e.containsAnyPattern(PYTHON_UDF, SCALA_UDF, JSON_TO_STRUCT, LIKE_FAMLIY,
       REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, EXTERNAL_UDF, LOAD_FILE_CONTENT) &&
-      // The shared get_json_object parse is an `Invoke` of its evaluator, which costs per row what
-      // the get_json_object calls it replaces cost. Any other `Invoke` keeps `e` not simple.
-      !(e.containsPattern(INVOKE) && e.exists {
-        case i: Invoke => !MultiGetJsonObject.isEvaluatorCall(i)
-        case _ => false
-      })
+      !hasNonSharedJsonInvoke(e)
   }
+
+  // Whether `e`, or the plan of a subquery in it, has an `Invoke` other than the shared
+  // get_json_object parse, which is an `Invoke` of its evaluator that costs per row what the
+  // get_json_object calls it replaces cost. Like the tree pattern bits, it sees subquery plans.
+  private def hasNonSharedJsonInvoke(e: Expression): Boolean =
+    e.containsPattern(INVOKE) && e.exists {
+      case i: Invoke => !MultiGetJsonObject.isEvaluatorCall(i)
+      case s: SubqueryExpression => s.plan.exists(_.expressions.exists(hasNonSharedJsonInvoke))
+      case _ => false
+    }
 
   // A broadcast hash join can build only a side that its join type allows, and a hint can rule it
   // out. A join without equi-join keys is not a hash join, so its join type does not matter here.

@@ -32,7 +32,7 @@ import org.apache.spark.unsafe.types.UTF8String
  */
 class DelegateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
 
-  // ---- transparency: every behavior delegates to `definition` ----
+  // ---- transparency: the forwarded behaviors delegate to `definition` ----
 
   test("delegates eval and codegen to its definition (foldable)") {
     val expr = DelegateExpression("inc", Seq(Literal(10)), Add(Literal(10), Literal(1)))

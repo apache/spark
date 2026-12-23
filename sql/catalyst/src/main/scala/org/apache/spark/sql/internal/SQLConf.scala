@@ -796,8 +796,10 @@ object SQLConf {
       .internal()
       .doc("When true, the optimizer keeps the name of a function such as right() in the " +
         "optimized logical plan, wrapping its implementation in a DelegateExpression that is " +
-        "removed before physical planning, and an optimizer rule that shares get_json_object " +
-        "parsing builds its shared expression the same way. When false, such a function is " +
+        "removed from the plan's expressions before physical planning (filters that scan " +
+        "pushdown hands to a source during optimization keep it), and an optimizer rule that " +
+        "shares get_json_object parsing builds its shared expression the same way. When false, " +
+        "such a function is " +
         "replaced by its implementation, as any other runtime-replaceable function is, and the " +
         "shared expression is its implementation alone.")
       .version("4.5.0")
