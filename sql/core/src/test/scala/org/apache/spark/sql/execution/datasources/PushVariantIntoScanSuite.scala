@@ -944,7 +944,6 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
         SQLConf.VARIANT_WRITE_SHREDDING_ENABLED.key -> "true",
         SQLConf.VARIANT_FORCE_SHREDDING_SCHEMA_FOR_TEST.key ->
           "a array<struct<b: array<int>>>, x int"))
-    // A path with one `[*]` and a path with several.
     val onePath = "$.a[*].b[0]"
     val severalPath = "$.a[*].b[*]"
     val one = s"variant_get(v, '$onePath', 'array<int>')"

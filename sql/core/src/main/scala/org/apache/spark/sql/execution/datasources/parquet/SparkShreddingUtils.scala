@@ -898,8 +898,7 @@ case object SparkShreddingUtils {
   }
 
   // Extract a field whose path has its first `[*]` at `pathIdx`, where `row` has an array
-  // `typed_value`. Not inlined, so that the closure does not capture the loop variables of
-  // `extractField`.
+  // `typed_value`.
   private def extractWildcardMatches(
       row: InternalRow,
       topLevelMetadata: Array[Byte],

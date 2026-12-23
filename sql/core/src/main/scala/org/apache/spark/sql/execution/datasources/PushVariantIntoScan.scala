@@ -321,9 +321,8 @@ class VariantInRelation(forDataSourceV2: Boolean = false) {
           case _ => false
         })
 
-  // An extraction with several `[*]` stays above the scan. It can fail with VARIANT_SIZE_LIMIT
-  // (see `VariantGet.hasSeveralWildcards`), and in the scan that error would also fail rows that
-  // the query does not extract from.
+  // An extraction with several `[*]` stays above the scan. It can fail with VARIANT_SIZE_LIMIT,
+  // and in the scan that error would also fail rows that the query does not extract from.
   private def isPushable(v: VariantGet): Boolean =
     v.path.foldable && !v.hasSeveralWildcards && isPushableTarget(v.dataType, v.failOnError)
 

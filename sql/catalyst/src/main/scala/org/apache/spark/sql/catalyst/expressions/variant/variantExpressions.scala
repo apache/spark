@@ -614,30 +614,20 @@ case class VariantGet(
     }
   }
 
-  // The number of `[*]` segments in a constant `path`. A quoted key named `[*]`, as in
-  // `$['[*]']`, does not count. A constant path that fails to evaluate counts as 0, and whichever
-  // code evaluates it next raises its error.
-  @transient private lazy val wildcardCount: Int = if (path.foldable) {
+  // Whether a constant `path` has several `[*]` segments. They flatten nested arrays into one
+  // array, which can exceed the variant size limit when the input does not. A quoted key named
+  // `[*]`, as in `$['[*]']`, does not count. False for a constant path that fails to evaluate:
+  // whichever code evaluates it next raises its error.
+  @transient lazy val hasSeveralWildcards: Boolean = path.foldable && {
     try {
       val p = path.eval()
-      if (p != null && p.toString.contains("[*]")) {
-        VariantPathParser.parse(p.toString, legacyPathBackslashAsLiteral)
-          .map(_.count(_ == ArrayWildcardExtraction)).getOrElse(0)
-      } else {
-        0
-      }
+      p != null && p.toString.contains("[*]") && VariantPathParser
+        .parse(p.toString, legacyPathBackslashAsLiteral)
+        .exists(_.count(_ == ArrayWildcardExtraction) > 1)
     } catch {
-      case NonFatal(_) => 0
+      case NonFatal(_) => false
     }
-  } else {
-    0
   }
-
-  def hasWildcardPath: Boolean = wildcardCount > 0
-
-  // Several `[*]` flatten nested arrays into one array, which can exceed the variant size limit
-  // when the input does not.
-  def hasSeveralWildcards: Boolean = wildcardCount > 1
 
   final override def nodePatternsInternal(): Seq[TreePattern] = Seq(VARIANT_GET)
 
@@ -810,7 +800,6 @@ case object VariantGet {
     VariantGet.cast(v, dataType, castArgs)
   }
 
-  // Not inlined, so that the closure does not capture the loop variables of `variantGet`.
   private def wildcardMatches(
       v: Variant,
       parsedPath: Array[VariantPathSegment],
