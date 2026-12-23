@@ -433,10 +433,20 @@ private[spark] class SparkSubmit extends Logging {
           val resolvedUris = Utils.stringToSeq(uris).map(Utils.resolveURI)
           val (avoidDownloads, toDownloads) =
             resolvedUris.partition(uri => avoidDownload(uri.getScheme))
-          val localResources = downloadFileList(
-            toDownloads.map(
-              Utils.getUriBuilder(_).fragment(null).build().toString).mkString(","),
-            targetDir, sparkConf, hadoopConf)
+          // The resources may already have been downloaded into targetDir by the client-mode
+          // download above, e.g. when the driver runs SparkSubmit inside the Kubernetes driver
+          // pod (spark.kubernetes.submitInDriver=true). Reuse those local files instead of
+          // downloading them a second time.
+          val localResources = toDownloads.map { uri =>
+            val localFile = new File(targetDir, new Path(uri.getPath).getName)
+            if (localFile.isFile) {
+              localFile.toURI.toString
+            } else {
+              downloadFile(
+                Utils.getUriBuilder(uri).fragment(null).build().toString,
+                targetDir, sparkConf, hadoopConf)
+            }
+          }.mkString(",")
           (Utils.stringToSeq(localResources).map(Utils.resolveURI).zip(toDownloads).map {
             case (localResources, resolvedUri) =>
               val source = new File(localResources.getPath).getCanonicalFile
