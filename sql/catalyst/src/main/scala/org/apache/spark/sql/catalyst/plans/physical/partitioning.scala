@@ -1394,8 +1394,10 @@ object KeyedPartitioning {
    * types for the JVM, so a scan whose key sort reaches one fails once that list's ordering was
    * built without generated code, e.g. under `NO_CODEGEN`, whatever the mode of later queries. The
    * hash cannot handle e.g. a `GEOMETRY` or a `FILE`, and neither can handle a `VARIANT`, so a scan
-   * never reports a layout over one, even with a single split, whose one key would be neither
-   * compared nor hashed: the check reads types only.
+   * never reports a layout over one, even with a single split: the check reads types only. A
+   * scan's own planning neither compares nor hashes a single split's one key, but a dynamic
+   * partition pruning filter regroups the splits by their keys at execution
+   * (`PushDownUtils.replanWithRuntimeFilters`), which hashes even that one.
    */
   private def canSortKeys(dataType: DataType): Boolean = dataType match {
     case CalendarIntervalType => true

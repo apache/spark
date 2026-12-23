@@ -3002,7 +3002,8 @@ class KeyGroupedPartitioningSuite
 
   test("SPARK-63144: a single-split scan over a VARIANT key reports no partitioning") {
     // The check reads types only, so one split, whose one key the key sort would neither compare
-    // nor hash, is refused too, and the aggregate shuffles.
+    // nor hash while planning, is refused too, and the aggregate shuffles. A dynamic partition
+    // pruning filter does hash that key; see the next test.
     val cols = Array(Column.create("id", IntegerType), Column.create("v", VariantType))
     createTable("one_variant", cols, Array(identity("id"), identity("v")))
     sql("INSERT INTO testcat.ns.one_variant VALUES (1, parse_json('1'))")
@@ -3012,6 +3013,45 @@ class KeyGroupedPartitioningSuite
         val df = sql("SELECT id, count(*) FROM testcat.ns.one_variant GROUP BY id")
         checkAnswer(df, Seq(Row(1, 1L)))
         assert(collectAllShuffles(df.queryExecution.executedPlan).size == 1, s"AQE $aqe")
+      }
+    }
+  }
+
+  test("SPARK-63144: dynamic partition pruning of a single-split unorderable key runs") {
+    // With one split, planning sorts and groups one key, which compares and hashes nothing, but a
+    // dynamic partition pruning filter regroups the splits by their full-width keys at execution
+    // (`PushDownUtils.replanWithRuntimeFilters`), which hashes the one `VARIANT` or `GEOMETRY` key
+    // even where the query does not read it, so master fails the join. The default broadcast
+    // threshold and pruning confs make it a broadcast join whose filter is applied.
+    val vcols = Array(Column.create("id", IntegerType), Column.create("v", VariantType))
+    createTable("varianted_dpp", vcols, Array(identity("id"), identity("v")))
+    sql("INSERT INTO testcat.ns.varianted_dpp VALUES (1, parse_json('1'))")
+    val gcols = Array(Column.create("id", IntegerType), Column.create("g", GeometryType(4326)))
+    createTable("geo_dpp", gcols, Array(identity("id"), identity("g")))
+    sql("INSERT INTO testcat.ns.geo_dpp VALUES " +
+      "(1, ST_GeomFromWKB(X'0101000000000000000000f03f0000000000000040', 4326))")
+    createTable("dim_dpp",
+      Array(Column.create("id", IntegerType), Column.create("x", IntegerType)), Array.empty)
+    sql("INSERT INTO testcat.ns.dim_dpp VALUES (1, 10), (2, 20)")
+    Seq("false", "true").foreach { aqe =>
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key ->
+            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.defaultValueString,
+          SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+          SQLConf.CODEGEN_FACTORY_MODE.key -> "FALLBACK") {
+        Seq("varianted_dpp", "geo_dpp").foreach { t =>
+          val df = sql(s"SELECT f.id, d.x FROM testcat.ns.$t f JOIN testcat.ns.dim_dpp d " +
+            "ON f.id = d.id WHERE d.x = 10")
+          checkAnswer(df, Row(1, 10))
+          assert(collectAllShuffles(df.queryExecution.executedPlan).isEmpty, s"$t AQE $aqe")
+          val scans = collect(df.queryExecution.executedPlan) { case s: BatchScanExec => s }
+          // A real pruning filter, not the literal `true` that stands for a skipped one.
+          assert(scans.exists(_.runtimeFilters.exists {
+            case DynamicPruningExpression(e) => e != Literal.TrueLiteral
+            case _ => false
+          }), s"$t AQE $aqe")
+        }
       }
     }
   }
