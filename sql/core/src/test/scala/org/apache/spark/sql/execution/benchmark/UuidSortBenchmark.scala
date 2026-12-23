@@ -27,7 +27,17 @@ import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Compare UUID and BINARY sorts of the same 16-byte keys in a single partition.
- * Run with build/sbt "sql/Test/runMain org.apache.spark.sql.execution.benchmark.UuidSortBenchmark"
+ * To run this benchmark:
+ * {{{
+ *   1. without sbt:
+ *      bin/spark-submit --class <this class> \
+ *        --jars <spark core test jar>,<spark catalyst test jar> <spark sql test jar>
+ *   2. build/sbt "sql/Test/runMain <this class>"
+ *   3. generate results:
+ *      SPARK_GENERATE_BENCHMARK_FILES=1 build/sbt "sql/Test/runMain <this class>"
+ *      Results will be written to "benchmarks/UuidSortBenchmark-results.txt" on JDK 21
+ *      and "benchmarks/UuidSortBenchmark-jdk25-results.txt" on JDK 25.
+ * }}}
  */
 object UuidSortBenchmark extends SqlBasedBenchmark {
   override def runBenchmarkSuite(mainArgs: Array[String]): Unit = {
