@@ -121,7 +121,7 @@ class JacksonGeneratorSuite extends SparkFunSuite with SQLHelper {
     assert(writer.toString === """[{"a":1},{"b":2}]""")
   }
 
-  test("read string map keys with the typed getter, with or without sortKeys") {
+  test("SPARK-63172: read string map keys with the typed getter, with or without sortKeys") {
     for (keyType <- Seq(StringType, StringType("UTF8_LCASE")); sort <- Seq(false, true)) {
       var reads = 0
       val keys = new GenericArrayData(Array[Any](
