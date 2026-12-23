@@ -186,9 +186,12 @@ With `spark.sql.charVarchar.standardSemantics.enabled=true`, `VARCHAR(n)` and
 spaces. If the result does not fit, `CAST` raises `EXCEED_LIMIT_LENGTH` and
 `TRY_CAST` returns `NULL`. Neither truncates the UUID.
 
-Conversions between UUID and character types require an explicit cast, including
-in comparisons and table assignments. Neither `CAST` nor `TRY_CAST` converts
-between UUID and `BINARY` or numeric types.
+Comparisons and table assignments between UUID and character types require an
+explicit cast. Neither `CAST` nor `TRY_CAST` converts between UUID and `BINARY`
+or numeric types.
+
+In `JSON_TABLE`, declaring a value column as `UUID` converts the extracted text
+using the same rules as `CAST(... AS UUID)`, including ANSI error handling.
 
 #### Examples
 

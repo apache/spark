@@ -361,7 +361,7 @@ object Cast extends QueryErrorsBase {
    */
   val BY_TABLE_INSERTION = TreeNodeTag[Unit]("by_table_insertion")
 
-  // DECLARE and SET insert casts too, but do not have table-specific FILE semantics.
+  /** Marks casts inserted by DECLARE and SET, which do not have table-specific FILE semantics. */
   private[catalyst] val BY_VARIABLE_ASSIGNMENT = TreeNodeTag[Unit]("by_variable_assignment")
 
   /** UUID conversions require an explicit cast, including inside complex types. */
@@ -381,6 +381,10 @@ object Cast extends QueryErrorsBase {
    * Such a cast also turns a FILE of any mode into the FILE EXTERNAL of the column, which an
    * explicit cast does not: the value does not change, and the file becomes external to the
    * table that stores it.
+   *
+   * Table resolvers must tag inserted casts with BY_TABLE_INSERTION. `checkInputDataTypes`
+   * uses that tag to reject implicit UUID conversions before calling this method, even in
+   * LEGACY mode.
    */
   private def canCastForTableInsertion(
       from: DataType,

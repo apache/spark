@@ -46,12 +46,15 @@ object UTF8StringUtils {
       s, StringType, BooleanType, context)
   }
 
+  /**
+   * Removes trailing spaces (U+0020) only from padded CHAR input. Keep the original type
+   * and text for CAST_INVALID_INPUT.
+   */
   def toUuid(
       s: UTF8String,
       from: DataType,
       failOnError: Boolean,
       context: QueryContext): Array[Byte] = {
-    // Only CHAR is space-padded. UTF8String.trimRight removes exactly U+0020.
     val bytes = UuidUtils.parse(if (from.isInstanceOf[CharType]) s.trimRight() else s)
     if (bytes == null && failOnError) {
       throw QueryExecutionErrors.invalidInputSyntaxForCastError(s, from, UuidType, context)
