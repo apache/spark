@@ -171,8 +171,8 @@ class JsonFilters(pushedFilters: Seq[sources.Filter], schema: StructType)
    *
    * @param row The row with fully or partially set values.
    * @param index The index of already set value.
-   * @return `true` if at least one of applicable predicates (all dependent row values are set)
-   *         return `false`. It returns `false` if all predicates return `true`.
+   * @return `true` if a predicate that this call applies returns `false`, and `false` otherwise,
+   *         including for the calls above that return `false` at once.
    */
   def skipRow(row: InternalRow, index: Int): Boolean = {
     assert(0 <= index && index < schema.fields.length,
