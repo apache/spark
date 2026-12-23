@@ -19,6 +19,7 @@ package org.apache.spark.sql.execution.python.streaming
 
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.TimeUnit
 
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration._
@@ -55,7 +56,14 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
     |        self.calls = 0
     |    def poll(self, timeout):
     |        self.calls += 1
-    |        if (self.options["mode"] == "block" or
+    |        if self.options["mode"] in ("empty_sleep", "empty_default"):
+    |            with open(self.options["path"] + ".calls", "a") as f:
+    |                f.write("x")
+    |            if self.calls == 1:
+    |                with open(self.options["path"], "w") as f:
+    |                    f.write(str(os.getpid()))
+    |            return iter(()), 17
+    |        if (self.options["mode"] in ("block", "block_long") or
     |                self.options["mode"] == "block_in_later_poll" and self.calls == 2):
     |            with open(self.options["path"], "w") as f:
     |                f.write(str(os.getpid()))
@@ -104,10 +112,15 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
       driver.init()
       driver.prepareForRealTimeMode()
       val pair = driver.planRealTimePartitions(driver.initialOffset()).head
+      val batchDelayNs = mode match {
+        case "block_in_later_poll" => 1000000000L
+        case "empty_sleep" | "block_long" => 60000000000L
+        case "empty_default" => 10000000L
+        case _ => 0L
+      }
       val factory = new PythonRealTimePartitionReaderFactory(
         function, schema, if (mode == "block_in_later_poll") 2 else 1,
-        if (mode == "block_in_later_poll") 1000000000L else 0L, function.envVars.asScala.toMap,
-        None)
+        batchDelayNs, function.envVars.asScala.toMap, None)
       (factory, PythonRealTimeInputPartition(0, pair))
     } finally driver.stop()
   }
@@ -278,5 +291,89 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
         }
       }
     }
+  }
+
+  private case class CancellationTiming(
+      callsAtStart: Long,
+      callsAfterOneSecond: Long,
+      pollsInOneSecond: Int,
+      cancelToExceptionMs: Long,
+      cancelToExitMs: Long)
+
+  /**
+   * Starts one real-time read with a 120 second deadline, waits until `poll` writes the PID of
+   * its Python worker, counts the polls during the next second, then cancels the job and
+   * measures how long the job takes to fail and the worker to exit.
+   */
+  private def cancelRealTimeRead(mode: String): CancellationTiming = {
+    var timing: CancellationTiming = null
+    withTempDir { directory =>
+      val marker = new File(directory, "pid")
+      val calls = new File(directory, "pid.calls")
+      val (factory, partition) = input(mode, marker.getCanonicalPath)
+      val sc = spark.sparkContext
+      val group = s"cancel-python-real-time-$mode"
+      implicit val ec: ExecutionContext = ExecutionContext.global
+      val job = Future {
+        sc.setJobGroup(group, group, interruptOnCancel = true)
+        try {
+          sc.parallelize(Seq(partition), 1).map { p =>
+            val reader = factory.createReader(p).asInstanceOf[SupportsRealTimeBatchRead]
+            val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
+            val wrapper = new RealTimeBatchReaderWrap(
+              reader, LowLatencyClock.getTimeMillis() + 120000L, reports)
+            try wrapper.next() finally wrapper.close()
+          }.collect()
+        } finally sc.clearJobGroup()
+      }
+      try {
+        eventually(timeout(30.seconds)) { assert(marker.exists() && marker.length() > 0) }
+        val file = scala.io.Source.fromFile(marker)
+        val pid = try file.mkString.toLong finally file.close()
+        val before = calls.length()
+        Thread.sleep(1000)
+        val after = calls.length()
+        val pollsInOneSecond = (after - before).toInt
+        assert(!job.isCompleted)
+        val running = ProcessHandle.of(pid)
+        assert(running.isPresent && running.get().isAlive)
+        val cancelled = System.nanoTime()
+        sc.cancelJobGroup(group)
+        intercept[SparkException] { ThreadUtils.awaitResult(job, 30.seconds) }
+        val failed = System.nanoTime()
+        eventually(timeout(30.seconds), interval(10.milliseconds)) {
+          val process = ProcessHandle.of(pid)
+          assert(!process.isPresent || !process.get().isAlive)
+        }
+        val exited = System.nanoTime()
+        timing = CancellationTiming(
+          before,
+          after,
+          pollsInOneSecond,
+          TimeUnit.NANOSECONDS.toMillis(failed - cancelled),
+          TimeUnit.NANOSECONDS.toMillis(exited - cancelled))
+      } finally {
+        sc.cancelJobGroup(group)
+      }
+    }
+    timing
+  }
+
+  test("task cancellation stops a Python worker that paces an empty poll - long delay") {
+    // A source that returns no rows at once makes the worker sleep for the rest of a 60 second
+    // window. Compare its cancellation with a worker blocked inside poll in the same window.
+    val sleeping = cancelRealTimeRead("empty_sleep")
+    val blocked = cancelRealTimeRead("block_long")
+    info(s"empty poll: $sleeping; blocked poll: $blocked")
+    // Each poll appends one byte to the counter file, so both readings must be the first poll.
+    assert(sleeping.callsAtStart == 1 && sleeping.callsAfterOneSecond == 1,
+      "The worker polled again instead of sleeping")
+  }
+
+  test("an empty source is polled about once per window with the default delay") {
+    val timing = cancelRealTimeRead("empty_default")
+    info(s"empty poll with the default delay: $timing")
+    assert(timing.pollsInOneSecond > 0 && timing.pollsInOneSecond <= 200,
+      s"${timing.pollsInOneSecond} polls in one second")
   }
 }

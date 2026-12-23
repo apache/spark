@@ -19,6 +19,7 @@ import io
 import json
 import os
 import sys
+import time
 import unittest
 from array import array
 from unittest.mock import patch
@@ -59,7 +60,11 @@ class RealTimeSourceTests(unittest.TestCase):
 
         def poll(self, timeout):
             self.calls.append(timeout)
-            return next(self.results)
+            try:
+                return next(self.results)
+            except StopIteration:
+                # An extra poll is a test failure, not an error from the exhausted script.
+                raise AssertionError(f"unexpected poll {len(self.calls)}") from None
 
         def close(self):
             self.closed = True
@@ -169,14 +174,25 @@ class RealTimeSourceTests(unittest.TestCase):
     class Clock:
         """A fake monotonic clock that tests move forward explicitly."""
 
-        def __init__(self, now=0.0):
+        def __init__(self, now=0.0, sleep_scale=1.0):
             self.now = now
+            self.sleeps = []
+            # The fraction of a requested sleep that passes, to model an early wake-up.
+            self.sleep_scale = sleep_scale
 
         def __call__(self):
             return self.now
 
+        def sleep(self, seconds):
+            self.sleeps.append(seconds)
+            self.now += seconds * self.sleep_scale
+
     def _patch_clock(self, clock):
-        return patch("pyspark.sql.streaming.real_time_source.time.monotonic", clock)
+        # A plain function clock keeps the real sleep; its tests never poll an empty iterator.
+        sleep = getattr(clock, "sleep", time.sleep)
+        return patch.multiple(
+            "pyspark.sql.streaming.real_time_source.time", monotonic=clock, sleep=sleep
+        )
 
     @staticmethod
     def _then(records, clock, now):
@@ -263,8 +279,8 @@ class RealTimeSourceTests(unittest.TestCase):
         self.assertEqual(len(reader.calls), 2)
         self.assertAlmostEqual(reader.calls[1], 0.0005, places=9)
 
-    def test_repeated_empty_polls_shrink_the_timeout_until_the_deadline(self):
-        # P-W5.
+    def test_empty_poll_waits_for_the_rest_of_the_window_and_ends_it(self):
+        # P-W5: an empty poll is not repeated inside its window.
         clock = self.Clock()
         results = [
             (self._then(iter([]), clock, (index + 1) * 0.001), index + 1) for index in range(6)
@@ -272,10 +288,193 @@ class RealTimeSourceTests(unittest.TestCase):
         reader = self.Reader(results)
         helper = _RealTimePartitionReader(reader, InputPartition(0), 5_000_000)
         self.assertEqual(self._poll_window(helper, clock, 1000), [])
-        self.assertEqual(len(reader.calls), 5)
-        for actual, expected in zip(reader.calls, [0.005, 0.004, 0.003, 0.002, 0.001]):
-            self.assertAlmostEqual(actual, expected, places=9)
-        self.assertEqual(helper.offset, 5)
+        self.assertEqual(len(reader.calls), 1)
+        self.assertAlmostEqual(reader.calls[0], 0.005, places=9)
+        self.assertEqual(len(clock.sleeps), 1)
+        self.assertAlmostEqual(clock.sleeps[0], 0.004, places=9)
+        self.assertEqual(helper.offset, 1)
+
+    def test_immediately_empty_source_is_polled_once_per_window(self):
+        # PC-1.
+        clock = self.Clock()
+        reader = self.Reader([(iter([]), index) for index in range(3)])
+        helper = _RealTimePartitionReader(reader, InputPartition(0))
+        for index in range(3):
+            self.assertEqual(self._poll_window(helper, clock, 1000), [])
+            self.assertEqual(helper.offset, index)
+        self.assertEqual(len(reader.calls), 3)
+        self.assertEqual(len(clock.sleeps), 3)
+        for actual in clock.sleeps:
+            self.assertAlmostEqual(actual, 0.01, places=9)
+
+    def test_empty_poll_waits_only_for_the_unused_time(self):
+        # PC-2 and PC-3: the time inside poll and its iterator counts against the window.
+        for elapsed, expected in ((0.0002, [0.0098]), (0.006, [0.004]), (0.008, [0.002])) + (
+            (0.010, []),
+            (0.015, []),
+        ):
+            with self.subTest(elapsed=elapsed):
+                clock = self.Clock()
+                reader = self.Reader([(self._then(iter([]), clock, elapsed), 1), (iter([(2,)]), 2)])
+                helper = _RealTimePartitionReader(reader, InputPartition(0))
+                self.assertEqual(self._poll_window(helper, clock, 1000), [])
+                self.assertEqual(len(reader.calls), 1)
+                self.assertEqual(len(clock.sleeps), len(expected))
+                for actual, wait in zip(clock.sleeps, expected):
+                    self.assertAlmostEqual(actual, wait, places=9)
+                self.assertEqual(helper.offset, 1)
+
+    def test_non_empty_polls_never_wait(self):
+        # PC-4.
+        clock = self.Clock()
+        reader = self.Reader(
+            [
+                (self._then(iter([(1,)]), clock, 0.004), 1),
+                (self._then(iter([(2,)]), clock, 0.010), 2),
+            ]
+        )
+        helper = _RealTimePartitionReader(reader, InputPartition(0))
+        self.assertEqual(self._poll_window(helper, clock, 1000), [(1,), (2,)])
+        self.assertEqual(clock.sleeps, [])
+
+    def test_empty_poll_keeps_its_offset(self):
+        # PC-5.
+        for offset in (7, None):
+            with self.subTest(offset=offset):
+                clock = self.Clock()
+                reader = self.Reader([(iter([]), offset)])
+                helper = _RealTimePartitionReader(reader, InputPartition(0))
+                helper.offset = "previous"
+                self.assertEqual(self._poll_window(helper, clock, 1000), [])
+                self.assertTrue(helper.polled)
+                self.assertEqual(helper.offset, offset)
+
+    def test_early_wake_up_still_ends_the_window(self):
+        # PC-6.
+        clock = self.Clock(sleep_scale=0.5)
+        reader = self.Reader([(iter([]), 1), (self._then(iter([(2,)]), clock, 0.02), 2)])
+        helper = _RealTimePartitionReader(reader, InputPartition(0))
+        self.assertEqual(self._poll_window(helper, clock, 1000), [])
+        self.assertEqual(len(reader.calls), 1)
+        self.assertEqual(len(clock.sleeps), 1)
+        self.assertLess(clock.now, 0.01)
+
+    def test_zero_delay_never_waits(self):
+        # PC-7.
+        for records in ([], [(1,)]):
+            with self.subTest(records=records):
+                clock = self.Clock()
+                reader = self.Reader([(iter(records), 1), (iter([(2,)]), 2)])
+                helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
+                self.assertEqual(self._poll_window(helper, clock, 1000), records)
+                self.assertEqual(len(reader.calls), 1)
+                self.assertEqual(clock.sleeps, [])
+
+    def test_empty_poll_after_records_waits_after_delivering_them(self):
+        # PC-8.
+        clock = self.Clock()
+        reader = self.Reader(
+            [
+                (self._then(iter([(1,)]), clock, 0.001), 1),
+                (self._then(iter([]), clock, 0.003), 2),
+                (iter([(3,)]), 3),
+            ]
+        )
+        helper = _RealTimePartitionReader(reader, InputPartition(0))
+        deadline = self._window(helper, clock, 1000)
+        with self._patch_clock(clock):
+            records = helper.pollBatch(deadline)
+            self.assertEqual(next(records), (1,))
+            self.assertEqual(clock.sleeps, [])
+            self.assertEqual(list(records), [])
+        self.assertEqual(len(reader.calls), 2)
+        self.assertEqual(len(clock.sleeps), 1)
+        self.assertAlmostEqual(clock.sleeps[0], 0.007, places=9)
+        self.assertEqual(helper.offset, 2)
+
+    def test_failures_and_close_do_not_wait(self):
+        # PC-9.
+        def failing_records():
+            raise ValueError("iterator failed")
+            yield
+
+        for case in ("poll", "iterator", "close"):
+            with self.subTest(case=case):
+                clock = self.Clock()
+                if case == "poll":
+
+                    class FailingPoll(self.Reader):
+                        def poll(self, timeout):
+                            raise ValueError("poll failed")
+
+                    reader = FailingPoll([])
+                    error = ValueError
+                elif case == "iterator":
+                    reader = self.Reader([(failing_records(), 1)])
+                    error = ValueError
+                else:
+                    reader = self.Reader([(iter([(1,), (2,)]), 1)])
+                helper = _RealTimePartitionReader(reader, InputPartition(0))
+                deadline = self._window(helper, clock, 1000)
+                with self._patch_clock(clock):
+                    records = helper.pollBatch(deadline)
+                    if case == "close":
+                        self.assertEqual(next(records), (1,))
+                        records.close()
+                    else:
+                        with self.assertRaises(error):
+                            list(records)
+                self.assertEqual(clock.sleeps, [])
+                self.assertFalse(helper.polled)
+                self.assertIsNone(helper.offset)
+
+    def test_first_record_close_and_throw_close_the_reader_iterator(self):
+        # PC-9: at the first record the worker closes the reader's iterator itself; later
+        # records are delegated by yield from, which forwards throw() to the iterator.
+        for action, index in (("close", 1), ("throw", 1), ("close", 2), ("throw", 2)):
+            with self.subTest(action=action, record=index):
+                seen = []
+
+                def records():
+                    try:
+                        yield (1,)
+                        yield (2,)
+                    except BaseException as e:
+                        seen.append(type(e))
+                        raise
+
+                clock = self.Clock()
+                reader = self.Reader([(records(), 1)])
+                helper = _RealTimePartitionReader(reader, InputPartition(0))
+                deadline = self._window(helper, clock, 1000)
+                error = ValueError("stop")
+                with self._patch_clock(clock):
+                    batch = helper.pollBatch(deadline)
+                    for _ in range(index):
+                        next(batch)
+                    if action == "close":
+                        batch.close()
+                    else:
+                        with self.assertRaises(ValueError) as raised:
+                            batch.throw(error)
+                        self.assertIs(raised.exception, error)
+                forwarded = ValueError if action == "throw" and index == 2 else GeneratorExit
+                self.assertEqual(seen, [forwarded])
+                self.assertEqual(clock.sleeps, [])
+                self.assertFalse(helper.polled)
+                self.assertIsNone(helper.offset)
+
+    def test_zero_row_arrow_batch_is_not_an_empty_poll(self):
+        # PC-10.
+        import pyarrow as pa
+
+        batch = pa.RecordBatch.from_pydict({"id": pa.array([], type=pa.int64())})
+        clock = self.Clock()
+        reader = self.Reader([(iter([batch]), 1), (self._then(iter([]), clock, 0.010), 2)])
+        helper = _RealTimePartitionReader(reader, InputPartition(0))
+        self.assertEqual(self._poll_window(helper, clock, 1000), [batch])
+        self.assertEqual(len(reader.calls), 2)
+        self.assertEqual(clock.sleeps, [])
 
     def test_delay_after_receipt_counts_against_the_window(self):
         # P-W6: the deadline is fixed at receipt and never rebased.
@@ -606,7 +805,8 @@ class RealTimeSourceTests(unittest.TestCase):
 
         for mode, batch_size in (
             ("tuple", 10000),
-            ("empty-tuple", 2),
+            # A tuple poll without rows yields no element and ends the window, so it cannot
+            # precede a second poll here; see test_empty_poll_waits_for_the_rest_of_the_window.
             ("empty-native", 2),
             ("zero-column", 2),
         ):
@@ -690,7 +890,8 @@ class RealTimeSourceTests(unittest.TestCase):
             (False, True),
             (True, False),
         ):
-            for first_count in (0, 3):
+            # A first tuple poll without rows ends the window, so it has no second poll.
+            for first_count in (0, 3) if first_native else (3,):
                 with self.subTest(formats=(first_native, second_native), first=first_count):
                     response = Output()
                     second_count = 5
@@ -776,7 +977,8 @@ class RealTimeSourceTests(unittest.TestCase):
                 clock.now = 0.02
 
         for first_native in (False, True):
-            for first_count in (0, 3):
+            # A first tuple poll without rows ends the window, so it has no second poll.
+            for first_count in (0, 3) if first_native else (3,):
                 with self.subTest(first_native=first_native, first_count=first_count):
                     clock = self.Clock()
                     reader = self.Reader(
@@ -900,6 +1102,56 @@ class RealTimeSourceTests(unittest.TestCase):
                 self.assertEqual(read_int(response), 0)
                 self.assertEqual(json.loads(response.read(read_int(response))), position)
                 self.assertEqual(response.read(), b"")
+
+    def test_empty_tuple_poll_with_a_delay_writes_one_empty_window(self):
+        # The protocol view of an empty tuple poll with a positive delay: one call, one wait for
+        # the rest of the window, an empty response with the poll's offset. The next window
+        # starts clean and can deliver another format.
+        import pyarrow as pa
+
+        clock = self.Clock()
+        batch = pa.RecordBatch.from_pydict({"id": pa.array([5], type=pa.int64())})
+        reader = self.Reader(
+            [
+                (self._then(iter([]), clock, 0.003), {"p": 1}),
+                # The second window starts at 0.010 after the wait; this poll uses all of it.
+                (self._then(iter([batch]), clock, 0.020), {"p": 2}),
+            ]
+        )
+        helper = _RealTimePartitionReader(reader, InputPartition(0))
+        schema = StructType([StructField("id", LongType())])
+        request, response = self._request(1000), io.BytesIO()
+        with self._patch_clock(clock):
+            poll_func(helper, DataSource({}), schema, 2, request, response)
+        self.assertEqual(len(reader.calls), 1)
+        self.assertEqual(len(clock.sleeps), 1)
+        self.assertAlmostEqual(clock.sleeps[0], 0.007, places=9)
+        response.seek(0)
+        self.assertEqual(read_int(response), worker.POLL_RESULT)
+        arrow_data = self._read_arrow_frames(response)
+        self.assertEqual(read_int(arrow_data), worker.EMPTY_PYARROW_RECORD_BATCHES)
+        self.assertEqual(arrow_data.read(), b"")
+        self.assertEqual(read_int(response), worker.POLL_COMPLETED)
+        self.assertEqual(json.loads(response.read(read_int(response))), {"p": 1})
+        self.assertEqual(response.read(), b"")
+
+        request, response = self._request(1000), io.BytesIO()
+        with self._patch_clock(clock):
+            poll_func(helper, DataSource({}), schema, 2, request, response)
+        self.assertEqual(len(reader.calls), 2)
+        self.assertEqual(len(clock.sleeps), 1)
+        response.seek(0)
+        self.assertEqual(read_int(response), worker.POLL_RESULT)
+        arrow_data = self._read_arrow_frames(response)
+        self.assertEqual(read_int(arrow_data), worker.NON_EMPTY_PYARROW_RECORD_BATCHES)
+        self.assertEqual(read_int(arrow_data), SpecialLengths.START_ARROW_STREAM)
+        self.assertEqual(
+            [b.to_pydict() for b in ArrowStreamSerializer().load_stream(arrow_data)],
+            [{"id": [5]}],
+        )
+        self.assertEqual(read_int(response), worker.POLL_COMPLETED)
+        self.assertEqual(json.loads(response.read(read_int(response))), {"p": 2})
+        self.assertEqual(response.read(), b"")
 
     def test_empty_schema_batches_preserve_rows_and_incremental_delivery(self):
         for count, expected in [(1024, [1024]), (2049, [1024, 1024, 1])]:

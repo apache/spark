@@ -25,6 +25,9 @@ if TYPE_CHECKING:
     from pyspark.sql.datasource import InputPartition
     from pyspark.sql.streaming.datasource import SupportsRealTimeMode
 
+# Marks a poll whose iterator yields no element.
+_NO_RECORD = object()
+
 
 class _RealTimePartitionReader:
     def __init__(
@@ -76,6 +79,11 @@ class _RealTimePartitionReader:
         admitted poll's records are always drained, even after the deadline. The JVM's later
         stop and deadline decisions are not seen inside the window.
 
+        A poll whose iterator yields no element ends the window: with a positive batch delay,
+        the worker first sleeps for the time left until the deadline, measured after the
+        iterator is consumed. A source that returns at once without data is then called once
+        per window instead of in a busy loop. The empty poll's offset is still kept.
+
         After the records are drained, ``polled`` tells whether any poll ran. The offset is
         updated only when one did.
         """
@@ -89,10 +97,27 @@ class _RealTimePartitionReader:
                 if remaining <= 0 and (polled or self.batch_delay_seconds > 0):
                     break
                 poll_records, offset = self.poll(max(remaining, 0.0) * 1000.0)
-                yield from poll_records
+                first = next(poll_records, _NO_RECORD)
+                if first is not _NO_RECORD:
+                    # Unlike yield from, close() or throw() at the first record closes the
+                    # reader's iterator instead of forwarding to it, then re-raises the same
+                    # exception. Later records are delegated by yield from.
+                    try:
+                        yield first
+                    except BaseException:
+                        close = getattr(poll_records, "close", None)
+                        if close is not None:
+                            close()
+                        raise
+                    yield from poll_records
                 latest_offset = offset
                 polled = True
                 if remaining <= 0:
+                    break
+                if first is _NO_RECORD and self.batch_delay_seconds > 0:
+                    wait = deadline - time.monotonic()
+                    if wait > 0:
+                        time.sleep(wait)
                     break
             if polled:
                 self.offset = latest_offset
