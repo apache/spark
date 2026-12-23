@@ -183,9 +183,9 @@ run() {
   set -- "${residual_args[@]}"
   argumentCount=$#
 
-  # Configure -Dsbt.repository.config so the SBT launcher resolves SBT and Scala through
-  # MAVEN_MIRROR_URL (mirror-only) or build/sbt-repositories (Google's Maven Central mirror
-  # ahead of maven-central) by default, unless the user already configured it.
+  # Route SBT boot resolution through MAVEN_MIRROR_URL (mirror-only, for air-gapped setups)
+  # or build/sbt-repositories (Google's Maven Central mirror first) instead of repo1.maven.org.
+  # Pass -Dsbt.repository.config explicitly to override this under a custom sbt.global.base.
   # Keep the option in its own quoted array so paths with whitespace aren't word-split.
   local -a repo_config_args=()
   local all_opts="$SBT_OPTS $java_opts $JAVA_TOOL_OPTIONS $JDK_JAVA_OPTIONS ${java_args[*]}"
