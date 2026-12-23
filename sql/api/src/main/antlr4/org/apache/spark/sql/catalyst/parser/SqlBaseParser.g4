@@ -608,6 +608,11 @@ statement
         (RETURNS (dataType | TABLE LEFT_PAREN returnParams=colTypeList RIGHT_PAREN))?
         routineCharacteristics
         RETURN (query | expression)                                    #createUserDefinedFunction
+    | CREATE (OR REPLACE)? PROCEDURE (IF errorCapturingNot EXISTS)?
+        identifierReference LEFT_PAREN parameters=procedureParamList? RIGHT_PAREN
+        routineCharacteristics
+        (AS)? body=beginEndCompoundBlock                               #createProcedure
+    | DROP PROCEDURE (IF EXISTS)? identifierReference                  #dropProcedure
     | DROP TEMPORARY? FUNCTION (IF EXISTS)? identifierReference        #dropFunction
     | DECLARE (OR REPLACE)? variable?
         identifierReferences+=identifierReference
@@ -2251,6 +2256,21 @@ rightsClause
     | SQL SECURITY DEFINER
    ;
 
+procedureParamList
+    : procedureParam (COMMA procedureParam)*
+    ;
+
+procedureParam
+    : procedureParamMode? paramName=errorCapturingIdentifier dataType
+        (errorCapturingNot NULL)? defaultExpression? commentSpec?
+    ;
+
+procedureParamMode
+    : IN
+    | INOUT
+    | OUT
+    ;
+
 whenClause
     : WHEN condition=expression THEN result=expression
     ;
@@ -2697,6 +2717,7 @@ ansiNonReserved
     | INCREMENT
     | INDEX
     | INDEXES
+    | INOUT
     | INPATH
     | INPUT
     | INPUTFORMAT
@@ -3164,6 +3185,7 @@ nonReserved
     | INCREMENT
     | INDEX
     | INDEXES
+    | INOUT
     | INPATH
     | INPUT
     | INPUTFORMAT

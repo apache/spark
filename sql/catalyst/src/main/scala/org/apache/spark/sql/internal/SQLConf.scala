@@ -7380,6 +7380,18 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val SQL_STORED_PROCEDURE_ENABLED =
+    buildConf("spark.sql.sqlStoredProcedure.enabled")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .doc("When true, CREATE PROCEDURE and DROP PROCEDURE are parsed into logical plans; " +
+        "CREATE PROCEDURE also requires spark.sql.scripting.enabled. Running either " +
+        "statement fails because executing the plans is not implemented yet. When false, " +
+        "both statements fail with an error that SQL stored procedures are not supported.")
+      .version("4.5.0")
+      .booleanConf
+      .createWithDefault(false)
+
   val CONCAT_BINARY_AS_STRING = buildConf("spark.sql.function.concatBinaryAsString")
     .doc("When this option is set to false and all inputs are binary, `functions.concat` returns " +
       "an output as binary. Otherwise, it returns as a string.")
