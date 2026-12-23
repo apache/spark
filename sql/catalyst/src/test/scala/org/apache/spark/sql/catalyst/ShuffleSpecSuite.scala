@@ -600,9 +600,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     val y = $"y".int
     val bucketD = bucketTransform(TestBucketFunction, 4, d)
     val bucketY = bucketTransform(TestBucketFunction, 4, y)
-    // One identity-form position (`b` is the cluster key) and one reference-form position. `b` is
-    // an attribute so that dropping it leaves a cluster key uncovered: an expression over several
-    // columns covers none even before a projection (see `meetsCoPartitionKeyRequirement`).
+    // Dropping the identity position leaves `b` uncovered. The reference position covers only `d`.
     val left = KeyedShuffleSpec(
       KeyedPartitioning(Seq(b, bucketD), Seq(InternalRow(1, 0), InternalRow(2, 1))),
       ClusteredDistribution(Seq(b, d)))
@@ -760,6 +758,131 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       val pair = left.pairedProjections(right)
       assert(pair.map { case (l, r) => (l.joinKeyPositions, r.joinKeyPositions) } ===
         Some((Some(1 to 9), None)))
+    }
+  }
+
+  test("SPARK-62614: createShuffleSpec keeps an identity-form position") {
+    val a = $"a".int
+    val b = $"b".int
+    val d = $"d".int
+    val x = $"x".int
+    val key = a + b
+    val bucketD = bucketTransform(TestBucketFunction, 4, d)
+    val bucketX = bucketTransform(TestBucketFunction, 4, x)
+    val clustered = ClusteredDistribution(Seq(key, d))
+    // `a + b` is its own cluster key, which `keyPositions` maps to nothing, while `bucket(4, d)`
+    // maps through its reference. Deriving the projection from `keyPositions` alone dropped the
+    // identity-form position and left a layout that neither keeps the keyed side's arity nor
+    // pairs.
+    val member = KeyedPartitioning(Seq(key, bucketD), Seq(InternalRow(2, 0), InternalRow(3, 1)))
+    // A position covering no cluster key is still projected away. White-box: the fixture pins
+    // `project` and `joinKeyPositions` directly.
+    val withExtra = KeyedPartitioning(Seq(key, bucketX, bucketD),
+      Seq(InternalRow(2, 0, 0), InternalRow(3, 1, 1)))
+    assert(member.isGrouped && withExtra.isGrouped, "test setup")
+
+    withSQLConf(SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      val spec = member.createShuffleSpec(clustered)
+      assert(spec.joinKeyPositions.isEmpty, "both positions cover a cluster key")
+      assert(spec.partitioning == member, s"the identity-form position is not projected, got $spec")
+
+      val narrowed = withExtra.createShuffleSpec(clustered)
+      assert(narrowed.joinKeyPositions.contains(Seq(0, 2)),
+        s"only the uncovered position goes, got $narrowed")
+      assert(narrowed.partitioning.expressions == Seq(key, bucketD))
+    }
+  }
+
+  test("SPARK-62614: an identity-form layout serves as a template") {
+    // `bucket(4, a)` clustered on itself, a shape only a hand-built distribution produces, since a
+    // query cannot name a transform as its cluster key; a scan bucketed by the join key `a` is
+    // clustered on `a`, the reference form. Only the identity form places this layout, and it lays
+    // another child out on that child's key at the position. The transform is never rebuilt, so a
+    // function Spark cannot evaluate is no obstacle, and the requirement is met by the expression
+    // *being* the cluster key.
+    val a = $"a".int
+    val k = $"k".int
+    val identityKey = bucketTransform(NonScalarBucketFunction, 4, a)
+    val spec = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(identityKey), Seq(InternalRow(1), InternalRow(2))),
+      ClusteredDistribution(Seq(identityKey)))
+
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+      assert(spec.canCreatePartitioning, "the identity form places it")
+      assert(spec.canEvaluatePartitioning, "nothing is rebuilt, so nothing is evaluated")
+      val built = spec.createPartitioning(Seq(k)).asInstanceOf[KeyedPartitioning]
+      assert(built.expressions == Seq(k), "the other side's key, as it stands")
+    }
+  }
+
+  test("SPARK-62614: a transform-argument layout serves as a template") {
+    // `bucket(4, a + b)` clustered on `a + b` is a transform applied to the cluster key itself.
+    // Only the transform-argument form places it: the expression is not a cluster key, and it has
+    // two references, so neither the identity nor the reference form matches. The template applies
+    // the same function to the other child's key at that position.
+    val a = $"a".int
+    val b = $"b".int
+    val k = $"k".int
+    val compositeKey = a + b
+    val bucket4 = bucketTransform(TestBucketFunction, 4, compositeKey)
+    def spec(transform: TransformExpression): KeyedShuffleSpec = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(transform), Seq(InternalRow(0), InternalRow(1))),
+      ClusteredDistribution(Seq(compositeKey)))
+    val member = spec(bucket4)
+
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+      assert(member.canCreatePartitioning, "the transform-argument form places it")
+      assert(member.canEvaluatePartitioning, "the rebuilt transform applies the same function")
+      val built = member.createPartitioning(Seq(k)).asInstanceOf[KeyedPartitioning]
+      // The bucket count is a child too, so it has to be kept next to the new argument.
+      assert(built.expressions == Seq(bucketTransform(TestBucketFunction, 4, k)),
+        "the same function applied to the other side's key")
+
+      // The rebuilt transform is evaluated, unlike the identity template's key expression.
+      val nonEvaluable =
+        spec(bucketTransform(NonScalarBucketFunction, 4, compositeKey))
+      assert(nonEvaluable.canCreatePartitioning, "the form still places it")
+      assert(!nonEvaluable.canEvaluatePartitioning, "the rebuilt transform is evaluated")
+    }
+
+    withSQLConf(SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      val bucketX = bucketTransform(TestBucketFunction, 4, $"x".int)
+      val withExtra = KeyedPartitioning(Seq(bucket4, bucketX),
+        Seq(InternalRow(0, 0), InternalRow(1, 1)))
+      val narrowed = withExtra.createShuffleSpec(ClusteredDistribution(Seq(compositeKey)))
+      assert(narrowed.joinKeyPositions.contains(Seq(0)),
+        s"the transform-argument position stays and the uncovered one goes, got $narrowed")
+      assert(narrowed.partitioning.expressions == Seq(bucket4))
+      val kept = KeyedPartitioning(Seq(bucket4), Seq(InternalRow(0), InternalRow(1)))
+        .createShuffleSpec(ClusteredDistribution(Seq(compositeKey)))
+      assert(kept.joinKeyPositions.isEmpty && kept.partitioning.expressions == Seq(bucket4),
+        s"the transform-argument position is a template position, got $kept")
+    }
+  }
+
+  test("SPARK-62614: a transform template checks the argument type, not its reference type") {
+    val a = $"a".int
+    val key = a.cast(LongType)
+    val transform = bucketTransform(new FakeBucket, 4, key)
+    val layout = KeyedPartitioning(Seq(transform), Seq(InternalRow(1L)))
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+      val spec = KeyedShuffleSpec(layout, ClusteredDistribution(Seq(key)))
+      assert(spec.canCreatePartitioning && spec.canEvaluatePartitioning)
+      val error = intercept[SparkException](spec.createPartitioning(Seq($"other".int)))
+      assert(error.getCondition == "STORAGE_PARTITION_JOIN_KEY_TYPE_MISMATCH")
+      assert(error.getMessageParameters.get("columnType") == "\"BIGINT\"")
+      assert(error.getMessageParameters.get("keyType") == "\"INT\"")
+
+      // Replacing the argument when only `a` is a key would lose the cast.
+      val unplaced = KeyedShuffleSpec(layout, ClusteredDistribution(Seq(a)))
+      assert(!unplaced.canCreatePartitioning)
+      assert(!unplaced.canEvaluatePartitioning)
     }
   }
 

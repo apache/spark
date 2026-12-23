@@ -569,11 +569,12 @@ AdaptiveSparkPlan (3)
 Output [2]: [key#x, val#x]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/explain_temp1]
+PushedFilters: [IsNotNull(key)]
 ReadSchema: struct<key:int,val:int>
 
 (2) Filter
 Input [2]: [key#x, val#x]
-Condition : ((key#x = Subquery subquery#x, [id=#x]) OR (cast(key#x as double) = Subquery subquery#x, [id=#x]))
+Condition : (isnotnull(key#x) AND ((key#x = Subquery subquery#x, [id=#x]) OR (cast(key#x as double) = Subquery subquery#x, [id=#x])))
 
 (3) AdaptiveSparkPlan
 Output [2]: [key#x, val#x]

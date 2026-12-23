@@ -67,6 +67,37 @@ class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryEr
     }
   }
 
+  test("a VECTOR map key can be declared when VECTOR is enabled") {
+    val schema = new StructType().add("m", MapType(VectorDataType(FloatType, 768), IntegerType))
+    def frame: DataFrame = spark.createDataFrame(Collections.emptyList[Row](), schema)
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      checkVectorDisabled(frame)
+    }
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      assert(StructType.fromDDL("m MAP<VECTOR(768, FLOAT), INT>") === schema)
+      assert(frame.schema === schema)
+    }
+  }
+
+  test("map expressions accept VECTOR values but reject VECTOR keys") {
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      val vector = VectorDataType(FloatType, 3)
+      val coords = ArrayType(FloatType)
+      val schema = new StructType().add("v", vector).add("coords", coords)
+      val data = spark.createDataFrame(Collections.emptyList[Row](), schema)
+      val result = data.selectExpr("map(coords, v) AS m")
+      assert(result.schema("m").dataType === MapType(coords, vector))
+      checkError(
+        exception = intercept[AnalysisException] {
+          data.selectExpr("map(v, 1)").queryExecution.analyzed
+        },
+        condition = "DATATYPE_MISMATCH.INVALID_MAP_KEY_TYPE",
+        sqlState = "42K09",
+        parameters = Map("sqlExpr" -> "\"map(v, 1)\"", "keyType" -> "\"VECTOR(3, FLOAT)\""),
+        context = ExpectedContext(fragment = "map(v, 1)", start = 0, stop = 8))
+    }
+  }
+
   test("local rows cannot supply non-null VECTOR values, including in nested types") {
     val vector = VectorDataType(FloatType, 3)
     val value = Array(1f, 2f, 3f, 4f, 5f)
