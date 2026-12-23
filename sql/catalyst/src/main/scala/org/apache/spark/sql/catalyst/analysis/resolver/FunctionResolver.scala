@@ -22,7 +22,6 @@ import scala.util.Random
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.analysis.{
   FunctionResolution,
-  RemoveInputTypeMarkers,
   SQLFunctionExpression,
   UnresolvedFunction,
   UnresolvedSeed
@@ -31,7 +30,6 @@ import org.apache.spark.sql.catalyst.expressions.{
   BinaryArithmetic,
   Collate,
   CreateNamedStruct,
-  DelegateExpression,
   Expression,
   ExpressionInfo,
   ExpressionWithRandomSeed,
@@ -311,21 +309,6 @@ class FunctionResolver(
         val coercedChildren = createNamedStruct.children.map(
           coerceExpressionTypes(_, traversals.current))
         createNamedStruct.withNewChildren(coercedChildren)
-      case delegateExpression: DelegateExpression =>
-        // `DelegateFunction.build` produces a freshly-built `definition` subtree -- like
-        // `InheritAnalysisRules`' `replacement` above -- so resolve its children recursively;
-        // this reaches the analysis-only input-type markers ([[ImplicitCastInput]] /
-        // [[TypeCheckInput]]) buried inside and lets coercion cast their children. The fixed-point
-        // analyzer then strips the markers in `RemoveInputTypeMarkers`, but single-pass has no such
-        // batch, so strip them here once coercion has run.
-        val resolvedDelegateExpression =
-          withResolvedChildren(delegateExpression, expressionResolver.resolve _)
-        RemoveInputTypeMarkers.removeMarkers(
-          coerceExpressionTypes(
-            expression = resolvedDelegateExpression,
-            expressionTreeTraversal = traversals.current
-          )
-        )
       case other =>
         coerceExpressionTypes(expression = other, expressionTreeTraversal = traversals.current)
     }

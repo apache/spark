@@ -1084,16 +1084,21 @@ class JsonExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(jsonTuple.stateful)
     assert(jsonTuple.freshCopyIfContainsStatefulExpression() ne jsonTuple)
 
-    val multiGetJsonObject = MultiGetJsonObject(Literal("{}"), Seq("$.a", "$.b"))
-    assert(multiGetJsonObject.stateful)
-    val freshMultiGetJsonObject =
-      multiGetJsonObject.freshCopyIfContainsStatefulExpression().asInstanceOf[DelegateExpression]
-    assert(freshMultiGetJsonObject ne multiGetJsonObject)
-    val evaluator = multiGetJsonObject.definition.asInstanceOf[Invoke]
-      .targetObject.eval().asInstanceOf[AnyRef]
-    val freshEvaluator = freshMultiGetJsonObject.definition.asInstanceOf[Invoke]
-      .targetObject.eval().asInstanceOf[AnyRef]
-    assert(freshEvaluator ne evaluator)
+    // Without delegates the shared expression is the bare `Invoke` of its evaluator.
+    Seq(true, false).foreach { delegates =>
+      withSQLConf(SQLConf.DELEGATE_EXPRESSION_ENABLED.key -> delegates.toString) {
+        val multiGetJsonObject = MultiGetJsonObject(Literal("{}"), Seq("$.a", "$.b"))
+        assert(multiGetJsonObject.stateful)
+        val freshMultiGetJsonObject = multiGetJsonObject.freshCopyIfContainsStatefulExpression()
+        assert(freshMultiGetJsonObject ne multiGetJsonObject)
+        def evaluatorOf(e: Expression): AnyRef = e match {
+          case d: DelegateExpression => evaluatorOf(d.definition)
+          case i: Invoke => i.targetObject.eval().asInstanceOf[AnyRef]
+          case other => fail(s"unexpected multi_get_json_object: $other")
+        }
+        assert(evaluatorOf(freshMultiGetJsonObject) ne evaluatorOf(multiGetJsonObject))
+      }
+    }
 
     // JsonValue reuses a mutable row to cast the extracted scalar, so it must be stateful.
     val jsonValue = JsonValue(

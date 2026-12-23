@@ -199,7 +199,7 @@ object GetJsonObject {
 object MultiGetJsonObject {
   val name: String = "multi_get_json_object"
 
-  def apply(json: Expression, fallbackPaths: Seq[String]): DelegateExpression = {
+  def apply(json: Expression, fallbackPaths: Seq[String]): Expression = {
     // OptimizeCsvJsonExprs caps shared path depth to keep evaluator recursion stack-safe.
     require(fallbackPaths.nonEmpty)
     val resultType = StructType(fallbackPaths.indices.map { index =>
@@ -222,10 +222,13 @@ object MultiGetJsonObject {
       returnNullable = true)
     // `inputs` keeps the high-level call visible: the json plus one string literal per path.
     val pathInputs = utf8Paths.map(Literal(_, StringType))
-    DelegateExpression(name, json +: pathInputs, definition)
+    DelegateExpression.wrap(name, json +: pathInputs, definition)
   }
 
-  /** Recovers `(json, fallbackPaths)` from a delegate produced by `apply`. */
+  /**
+   * Recovers `(json, fallbackPaths)` from a delegate produced by `apply`. The bare `Invoke` that
+   * `apply` returns with `spark.sql.optimizer.delegateExpression.enabled` off does not match.
+   */
   def unapply(e: Expression): Option[(Expression, Seq[String])] = e match {
     case d: DelegateExpression if d.name == name =>
       val paths = d.inputs.tail.map {

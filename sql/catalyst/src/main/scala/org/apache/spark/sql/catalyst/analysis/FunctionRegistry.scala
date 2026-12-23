@@ -581,7 +581,7 @@ object FunctionRegistry {
     expression[Substring]("substr", true),
     expression[Substring]("substring"),
     expression[Left]("left"),
-    expressionBuilder("right", Right),
+    expression[Right]("right"),
     expression[SubstringIndex]("substring_index"),
     expression[StringTranslate]("translate"),
     expression[StringTrim]("trim"),

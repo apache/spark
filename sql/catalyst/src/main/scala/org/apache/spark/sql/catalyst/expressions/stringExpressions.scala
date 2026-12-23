@@ -2741,57 +2741,75 @@ case class Substring(str: Expression, pos: Expression, len: Expression)
   since = "2.3.0",
   group = "string_funcs")
 // scalastyle:on line.size.limit
-object Right extends DelegateFunction {
-  override val name: String = "right"
+case class Right(str: Expression, len: Expression) extends DelegateReplaceable
+  with ImplicitCastInputTypes with BinaryLike[Expression] {
+
+  // Type the literal branches after ImplicitTypeCasts promotes CHAR/VARCHAR to STRING.
+  // Substring then returns STRING, so the If branches match.
+  private lazy val resultType: DataType = str.dataType
+
+  override lazy val definition: Expression = if (str.deterministic && len.deterministic) {
+    If(
+      IsNull(str),
+      Literal(null, resultType),
+      If(
+        LessThanOrEqual(len, Literal(0)),
+        Literal(UTF8String.EMPTY_UTF8, resultType),
+        new Substring(str, UnaryMinus(len, failOnError = false))
+      )
+    )
+  } else {
+    // The `If` above reads each argument twice, and two reads of a nondeterministic argument can
+    // disagree. A `With` would read it once, but `RewriteWithExpression` computes it in a project
+    // below the operator: out of any lambda or short-circuiting parent, and with the other
+    // conjuncts of a filter no longer pushed below it.
+    RightOnce(str, len)
+  }
 
   override def inputTypes: Seq[AbstractDataType] =
-    Seq(StringTypeWithCollation(supportsTrimCollation = true), IntegerType)
+    Seq(
+      StringTypeWithCollation(supportsTrimCollation = true),
+      IntegerType
+    )
+  override def left: Expression = str
+  override def right: Expression = len
+  override protected def withNewChildrenInternal(
+      newLeft: Expression, newRight: Expression): Expression = {
+    copy(str = newLeft, len = newRight)
+  }
+}
 
-  // At build time `str` is the not-yet-coerced argument (wrapped in an `ImplicitCastInput` marker
-  // that delegates `dataType` to its child), so `str.dataType` is the *input* type, which is not
-  // necessarily a string yet -- e.g. `right(12345, 2)` has an `IntegerType` child the implicit cast
-  // will turn into a string. Use it for the null/empty branch literals only when it is already a
-  // string-family type, so a CHAR(N)/VARCHAR(N) result (under
-  // `spark.sql.preserveCharVarcharTypeInfo`) or a non-default collation is preserved through the
-  // `If` branch unification; otherwise fall back to plain `StringType`, the type the implicit cast
-  // produces. Typing a UTF8String literal with a non-string type would be invalid. Under
-  // `spark.sql.charVarchar.standardSemantics.enabled`, `ImplicitTypeCasts` promotes a CHAR(N) or
-  // VARCHAR(N) argument to STRING, so the literals take the promoted type, as `Substring` does.
-  override def lower(args: Seq[Expression]): Expression = {
-    val str = args(0)
-    val len = args(1)
-    val resultType = if (SQLConf.get.charVarcharStandardSemantics) {
-      StringHelper.plainStringType(str.dataType)
+/**
+ * [[Right]] computed from one read of each argument. [[Right]] uses it for nondeterministic
+ * arguments, which its `If` form would read twice. As in that form, `len` is not read when `str`
+ * is null.
+ */
+private case class RightOnce(str: Expression, len: Expression)
+  extends BinaryExpression {
+  override def nullIntolerant: Boolean = true
+  override def left: Expression = str
+  override def right: Expression = len
+  override def dataType: DataType = str.dataType
+  // The `If` form is nullable for any arguments, through its null branch.
+  override def nullable: Boolean = true
+  override def prettyName: String = "right"
+
+  override protected def nullSafeEval(s: Any, l: Any): Any = {
+    val n = l.asInstanceOf[Int]
+    if (n <= 0) {
+      UTF8String.EMPTY_UTF8
     } else {
-      str.dataType
-    }
-    // Bind each argument in a `With` so it is read once, as one value: while the analyzer extracts
-    // window expressions, and when it runs, for a nondeterministic or costly argument. A constant
-    // argument needs neither, and a `With` would keep a constant call from folding, so a column
-    // DEFAULT value could not call it. Use a constant argument directly, as `right` did before it
-    // became a delegate. The length is bound inside the non-null branch so right's null
-    // short-circuit is preserved.
-    def bind(arg: Expression)(body: Expression => Expression): Expression =
-      if (isConstant(arg)) body(arg) else With(arg) { case Seq(ref) => body(ref) }
-    bind(str) { strArg =>
-      If(
-        IsNull(strArg),
-        Literal(null, resultType),
-        bind(len) { lenArg =>
-          If(
-            LessThanOrEqual(lenArg, Literal(0)),
-            Literal(UTF8String.EMPTY_UTF8, resultType),
-            new Substring(strArg, UnaryMinus(lenArg, failOnError = false)))
-        })
+      s.asInstanceOf[UTF8String].substringSQL(-n, Int.MaxValue)
     }
   }
 
-  // The argument a marker wraps is constant, though the marker is not foldable until type coercion
-  // has cast that argument to the type it expects.
-  private def isConstant(arg: Expression): Boolean = arg match {
-    case marker: InputTypeMarker => marker.child.foldable
-    case other => other.foldable
-  }
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
+    defineCodeGen(ctx, ev, (s, l) =>
+      s"$l <= 0 ? UTF8String.EMPTY_UTF8 : $s.substringSQL(-($l), Integer.MAX_VALUE)")
+
+  override protected def withNewChildrenInternal(
+      newLeft: Expression, newRight: Expression): RightOnce =
+    copy(str = newLeft, len = newRight)
 }
 
 /**

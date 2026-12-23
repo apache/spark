@@ -791,6 +791,20 @@ object SQLConf {
         "for using switch statements in InSet must be non-negative and less than or equal to 600")
       .createWithDefault(400)
 
+  val DELEGATE_EXPRESSION_ENABLED =
+    buildConf("spark.sql.optimizer.delegateExpression.enabled")
+      .internal()
+      .doc("When true, the optimizer keeps the name of a function such as right() in the " +
+        "optimized logical plan, wrapping its implementation in a DelegateExpression that is " +
+        "removed before physical planning, and an optimizer rule that shares get_json_object " +
+        "parsing builds its shared expression the same way. When false, such a function is " +
+        "replaced by its implementation, as any other runtime-replaceable function is, and the " +
+        "shared expression is its implementation alone.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(true)
+
   private val VALID_LOG_LEVELS: Array[String] = Level.values.map(_.toString)
 
   val PLAN_CHANGE_LOG_LEVEL = buildConf("spark.sql.planChangeLog.level")

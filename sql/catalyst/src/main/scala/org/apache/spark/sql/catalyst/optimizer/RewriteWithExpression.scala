@@ -485,15 +485,6 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
       // could fail the MERGE on a row that never selects the clause.
       case i: MergeRows.Instruction => inlineWithsThatGainNothing(i)
 
-      // A delegate can be nested under an expression that conditionally evaluates its children,
-      // even when that parent is not a ConditionalExpression (for example, a higher-order
-      // function or a null-intolerant binary expression). Pulling the delegate's common
-      // expressions into a child Project would cross that evaluation boundary. So its `With`s are
-      // treated as ones in a conditional branch: they stay within the delegate definition and
-      // memoize the definitions worth it, such as a nondeterministic argument of `right` that it
-      // reads twice, and the rest are inlined.
-      case d: DelegateExpression => inlineWithsThatGainNothing(d)
-
       case other => other.mapChildren(
         rewriteWithExprAndInputPlans(
           _, inputPlans, commonExprsPerChild, isNestedWith)

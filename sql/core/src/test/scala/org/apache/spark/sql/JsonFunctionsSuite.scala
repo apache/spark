@@ -47,6 +47,16 @@ import org.apache.spark.unsafe.types.UTF8String
 class JsonFunctionsSuite extends SharedSparkSession {
   import testImplicits._
 
+  // Whether `e` holds a MultiGetJsonObject, the shared extraction of get_json_object paths. Its
+  // definition is an `Invoke` of `MultiGetJsonObjectEvaluator`, which is what remains of it when
+  // the optimizer builds it without its delegate wrapper and once the wrapper is lowered before
+  // execution.
+  private def isSharedJsonExtraction(e: Expression): Boolean = e.exists {
+    case i: Invoke if i.functionName == "evaluate" =>
+      i.targetObject.dataType == ObjectType(classOf[MultiGetJsonObjectEvaluator])
+    case _ => false
+  }
+
   test("function get_json_object") {
     val df: DataFrame = Seq(("""{"name": "alice", "age": 5}""", "")).toDF("a", "b")
     checkAnswer(
@@ -152,7 +162,7 @@ class JsonFunctionsSuite extends SharedSparkSession {
           get_json_object($"json", "$.d"))
         if (jsonOptimization && sharedParsing) {
           assert(query.queryExecution.optimizedPlan.exists { plan =>
-            plan.expressions.exists(_.exists(MultiGetJsonObject.isInstance(_)))
+            plan.expressions.exists(isSharedJsonExtraction)
           })
         }
         rows = query.collect().toSeq
@@ -206,7 +216,7 @@ class JsonFunctionsSuite extends SharedSparkSession {
           get_json_object($"json", "$.matrix[0][1]"),
           get_json_object($"json", "$.items[9].name"))
         val hasSharedParsing = query.queryExecution.optimizedPlan.exists { plan =>
-          plan.expressions.exists(_.exists(MultiGetJsonObject.isInstance(_)))
+          plan.expressions.exists(isSharedJsonExtraction)
         }
         if (jsonOptimization) {
           assert(hasSharedParsing == sharedParsing)
@@ -254,7 +264,7 @@ class JsonFunctionsSuite extends SharedSparkSession {
             get_json_object($"json", "$.nested[0].name"),
             get_json_object($"json", "$[0].nested[0].name")))
         val hasSharedParsing = query.queryExecution.optimizedPlan.exists { plan =>
-          plan.expressions.exists(_.exists(MultiGetJsonObject.isInstance(_)))
+          plan.expressions.exists(isSharedJsonExtraction)
         }
         assert(hasSharedParsing == sharedParsing)
         rows = query.collect().toSeq
@@ -379,7 +389,7 @@ class JsonFunctionsSuite extends SharedSparkSession {
 
         if (sharedParsingEnabled) {
           assert(query.queryExecution.optimizedPlan.exists { plan =>
-            plan.expressions.exists(_.exists(MultiGetJsonObject.isInstance(_)))
+            plan.expressions.exists(isSharedJsonExtraction)
           })
         }
         rows = query.collect().toSeq
@@ -405,7 +415,7 @@ class JsonFunctionsSuite extends SharedSparkSession {
           get_json_object($"json", "$.b"))
         if (jsonOptimization) {
           assert(query.queryExecution.optimizedPlan.exists { plan =>
-            plan.expressions.exists(_.exists(MultiGetJsonObject.isInstance(_)))
+            plan.expressions.exists(isSharedJsonExtraction)
           })
         }
         rows = query.collect().toSeq
@@ -458,16 +468,9 @@ class JsonFunctionsSuite extends SharedSparkSession {
         get_json_object($"json", "$.a.y"))
 
       checkAnswer(df, Row("1", "2"))
-      // The shared MultiGetJsonObject delegate is lowered before execution, so in the executed plan
-      // the shared extraction is its definition: an Invoke of MultiGetJsonObjectEvaluator.
-      def isSharedEval(e: Expression): Boolean = e.exists {
-        case i: Invoke if i.functionName == "evaluate" =>
-          i.targetObject.dataType == ObjectType(classOf[MultiGetJsonObjectEvaluator])
-        case _ => false
-      }
       def containsSharedExtraction(plan: SparkPlan): Boolean = plan match {
         case _: InputAdapter => false
-        case other if other.expressions.exists(isSharedEval) => true
+        case other if other.expressions.exists(isSharedJsonExtraction) => true
         case other => other.children.exists(containsSharedExtraction)
       }
       assert(df.queryExecution.executedPlan.exists {

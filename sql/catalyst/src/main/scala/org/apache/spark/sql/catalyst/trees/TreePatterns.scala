@@ -64,7 +64,6 @@ object TreePattern extends Enumeration  {
   val IN_SUBQUERY: Value = Value
   val INFERRED_FILTER: Value = Value
   val INSET: Value = Value
-  val INPUT_TYPE_MARKER: Value = Value
   val INVOKE: Value = Value
   val JSON_TO_STRUCT: Value = Value
   val LAMBDA_FUNCTION: Value = Value

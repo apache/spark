@@ -32,16 +32,21 @@ class OptimizeJsonExprsSuite extends PlanTest with ExpressionEvalHelper {
 
   private var jsonExpressionOptimizeEnabled: Boolean = _
   private var getJsonObjectSharedParsingEnabled: Boolean = _
+  private var delegateExpressionEnabled: Boolean = _
   protected override def beforeAll(): Unit = {
     jsonExpressionOptimizeEnabled = SQLConf.get.jsonExpressionOptimization
     getJsonObjectSharedParsingEnabled = SQLConf.get.getJsonObjectSharedParsingEnabled
+    delegateExpressionEnabled = SQLConf.get.getConf(SQLConf.DELEGATE_EXPRESSION_ENABLED)
     SQLConf.get.setConf(SQLConf.GET_JSON_OBJECT_SHARED_PARSING_ENABLED, true)
+    // The tests read the shared paths off the multi_get_json_object delegate.
+    SQLConf.get.setConf(SQLConf.DELEGATE_EXPRESSION_ENABLED, true)
   }
 
   protected override def afterAll(): Unit = {
     SQLConf.get.setConf(SQLConf.JSON_EXPRESSION_OPTIMIZATION, jsonExpressionOptimizeEnabled)
     SQLConf.get.setConf(
       SQLConf.GET_JSON_OBJECT_SHARED_PARSING_ENABLED, getJsonObjectSharedParsingEnabled)
+    SQLConf.get.setConf(SQLConf.DELEGATE_EXPRESSION_ENABLED, delegateExpressionEnabled)
   }
 
   object Optimizer extends RuleExecutor[LogicalPlan] {
