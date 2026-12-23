@@ -299,13 +299,40 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
     }
   }
 
-  test("the maximum size is a positive number that is at most the largest byte array") {
-    Seq("0", "-1", (Int.MaxValue - 14L).toString).foreach { value =>
-      intercept[IllegalArgumentException] {
-        spark.conf.set(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key, value)
+  test("the maximum size accepts any value: a larger one is capped, 0 or below fails the read") {
+    withTempDir { dir =>
+      val uri = writeFile(dir, "a.txt", digits)
+      val empty = writeFile(dir, "empty.txt", Array.empty[Byte])
+      val maxBound = Int.MaxValue - 15L
+      withFilesView((1, ref(uri)), (2, ref(empty)), (3, ref(uri, 0L, maxBound + 1))) {
+        def tooLarge(id: Int, path: String, size: Long, maxBytes: Long): Unit = {
+          checkLoadError("LOAD_FILE_ERROR.CONTENT_TOO_LARGE",
+            Map("path" -> path, "size" -> size.toString, "maxBytes" -> maxBytes.toString)) {
+            sql(s"SELECT CAST(f AS BINARY) FROM files WHERE id = $id").collect()
+          }
+          checkAnswer(sql(s"SELECT TRY_CAST(f AS BINARY) FROM files WHERE id = $id"), Row(null))
+        }
+        // A value above the largest byte array is kept, and the read caps it to that array.
+        withSQLConf(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key -> (maxBound + 1).toString) {
+          assert(spark.conf.get(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ) === maxBound + 1)
+          checkAnswer(sql("SELECT CAST(f AS BINARY) FROM files WHERE id = 1"), Row(digits))
+          tooLarge(3, uri, maxBound + 1, maxBound)
+        }
+        // With 0 only an empty file is read.
+        withSQLConf(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key -> "0") {
+          assert(spark.conf.get(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ) === 0L)
+          tooLarge(1, uri, 10L, 0L)
+          checkAnswer(sql("SELECT CAST(f AS BINARY) FROM files WHERE id = 2"),
+            Row(Array.empty[Byte]))
+        }
+        // A negative value fails every read of a file, also of an empty one.
+        withSQLConf(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key -> "-1") {
+          assert(spark.conf.get(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ) === -1L)
+          tooLarge(1, uri, 10L, -1L)
+          tooLarge(2, empty, 0L, -1L)
+        }
       }
     }
-    assert(spark.conf.get(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ) === (Int.MaxValue - 15).toLong)
   }
 
   test("only the rows that are selected are read") {
@@ -741,26 +768,48 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
     }
   }
 
-  test("crosstab over a FILE column fails at analysis without reading a file") {
+  test("crosstab over a FILE column reads the files") {
+    withTempDir { dir =>
+      val x = writeFile(dir, "x.txt", utf8("x"))
+      val y = writeFile(dir, "y.txt", utf8("y"))
+      withFilesView(1 -> ref(x), 2 -> ref(y), 3 -> ref(x), 4 -> null) {
+        val df = spark.table("files").withColumn("label", lit("a"))
+        // crosstab casts its columns to STRING as `Column.cast` does, so a FILE column is counted
+        // by the content of its files, whichever of the two columns it is.
+        checkAnswer(df.stat.crosstab("f", "label"),
+          Seq(Row("x", 2L), Row("y", 1L), Row("null", 1L)))
+        checkAnswer(df.stat.crosstab("label", "f"), Row("a", 1L, 2L, 1L))
+        // The other columns of a DataFrame that holds a FILE column are counted as before.
+        checkAnswer(df.stat.crosstab("id", "label"),
+          Seq(Row("1", 1L), Row("2", 1L), Row("3", 1L), Row("4", 1L)))
+      }
+    }
+  }
+
+  test("crosstab over a FILE column fails on a file that it cannot read, whatever ANSI is") {
     withTempDir { dir =>
       val missing = new File(dir, "missing.txt").toURI.toString
-      val x = writeFile(dir, "x.txt", utf8("x"))
-      withFilesView(1 -> ref(missing)) {
+      withFilesView(1 -> ref(missing), 2 -> null) {
         val df = spark.table("files").withColumn("label", lit("a"))
-        // crosstab casts its columns itself, so a FILE column fails as on a type without a cast
-        // to STRING, whichever of the two columns it is.
-        Seq(("f", "label"), ("label", "f")).foreach { case (c1, c2) =>
-          val e = intercept[AnalysisException](df.stat.crosstab(c1, c2).collect())
-          assert(e.getCondition === "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", s"$c1, $c2")
+        // The cast of crosstab fails on the read as CAST does, so the missing file is not counted
+        // under "null" with the NULL FILE, nor under a second "null" column.
+        Seq("true", "false").foreach { ansi =>
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+            Seq(("f", "label"), ("label", "f")).foreach { case (c1, c2) =>
+              withClue(s"ansi=$ansi, $c1, $c2: ") {
+                checkLoadError("LOAD_FILE_ERROR.FILE_NOT_EXISTS", Map("path" -> missing)) {
+                  df.stat.crosstab(c1, c2).collect()
+                }
+              }
+            }
+          }
         }
-        // The other columns of a DataFrame that holds a FILE column are counted as before.
-        checkAnswer(df.stat.crosstab("id", "label"), Row("1", 1L))
-      }
-      // A cast that the caller writes reads the file, also in crosstab.
-      withFilesView(1 -> ref(x)) {
-        val df = spark.table("files")
-          .withColumn("s", col("f").cast("string")).withColumn("label", lit("a"))
-        checkAnswer(df.stat.crosstab("s", "label"), Row("x", 1L))
+        // Without the missing file, the NULL FILE is counted under "null".
+        val nulls = df.where("id = 2")
+        checkAnswer(nulls.stat.crosstab("f", "label"), Row("null", 1L))
+        val byLabel = nulls.stat.crosstab("label", "f")
+        assert(byLabel.columns.toSeq === Seq("label_f", "null"))
+        checkAnswer(byLabel, Row("a", 1L))
       }
     }
   }
