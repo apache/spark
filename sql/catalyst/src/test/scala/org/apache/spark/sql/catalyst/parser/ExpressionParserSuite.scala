@@ -439,7 +439,8 @@ class ExpressionParserSuite extends AnalysisTest {
       hasShiftRight("object <=> 1 or 2 >> 1 = 1")
       hasShiftRight("object << 1 or 2 >> 1 = 1")
       hasShiftRight("object < 1 and x > 2 or 3 >> 1 = 1")
-      // A '<' in or after a comment that follows OBJECT is not the token after OBJECT.
+      // A '<' inside a comment after OBJECT, or one with other tokens between it and OBJECT, is
+      // not the token after OBJECT.
       Seq(
         "select object /* a /* b */ < c */ , 2 >> 1 from t",
         "select object -- c \\\n<- arrow\n, 2 >> 1 from t",
