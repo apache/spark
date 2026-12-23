@@ -30,6 +30,7 @@ import org.apache.spark.sql.catalyst.expressions.{Cast, Expression, ExpressionIn
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, OneRowRelation, Project}
 import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataType, ExplicitUTF8BinaryStringType, StructType}
 
 /**
@@ -279,10 +280,17 @@ object SQLFunction {
       parser: ParserInterface): SQLFunction = {
     val isTableFunc = props(IS_TABLE_FUNC).toBoolean
     val collation = props.get(COLLATION)
-    val returnType = parseReturnTypeText(props(RETURN_TYPE), isTableFunc, parser, collation)
+    // The signature was checked when the function was created. Parse it case-sensitively, so that
+    // OBJECT attributes that differ only in case are accepted whatever the current session uses.
+    val signatureConf = SQLConf.get.clone()
+    signatureConf.setConf(SQLConf.CASE_SENSITIVE, true)
+    val (returnType, inputParam) = SQLConf.withExistingConf(signatureConf) {
+      (parseReturnTypeText(props(RETURN_TYPE), isTableFunc, parser, collation),
+        props.get(INPUT_PARAM).map(parseRoutineParam(_, parser, collation)))
+    }
     SQLFunction(
       name = identifier,
-      inputParam = props.get(INPUT_PARAM).map(parseRoutineParam(_, parser, collation)),
+      inputParam = inputParam,
       returnType = returnType.get,
       exprText = props.get(EXPRESSION),
       queryText = props.get(QUERY),

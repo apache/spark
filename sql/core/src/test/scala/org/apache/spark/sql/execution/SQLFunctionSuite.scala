@@ -40,6 +40,41 @@ class SQLFunctionSuite extends SharedSparkSession {
     Seq((0, 1), (1, 2)).toDF("a", "b").createOrReplaceTempView("t")
   }
 
+  test("SPARK-62156: signatures with case-sensitive OBJECT attributes stay accessible") {
+    val objectType = "OBJECT<a: INT, A: INT>"
+    val createScalar = s"CREATE FUNCTION object_f(x $objectType) RETURNS $objectType RETURN x"
+    withUserDefinedFunction("object_f" -> false, "object_tf" -> false) {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "true") {
+        sql(createScalar)
+        sql(s"CREATE FUNCTION object_tf() RETURNS TABLE(o $objectType) " +
+          s"RETURN SELECT CAST(NULL AS $objectType)")
+      }
+      // A new session, so that the signatures are loaded from the catalog.
+      val session = spark.newSession()
+      session.conf.set(SQLConf.OBJECT_TYPE_ENABLED.key, "true")
+      session.conf.set(SQLConf.CASE_SENSITIVE.key, "false")
+      assert(session.sql("DESCRIBE FUNCTION object_f").collect()
+        .exists(_.getString(0).contains("OBJECT<a: INT, A: INT>")))
+      checkAnswer(session.sql("SELECT object_f(NULL) IS NULL"), Row(true))
+      checkAnswer(session.sql("SELECT o IS NULL FROM object_tf()"), Row(true))
+      session.sql("DROP FUNCTION object_f")
+      session.sql("DROP FUNCTION object_tf")
+      // A new signature is still checked.
+      checkError(
+        exception = intercept[AnalysisException](session.sql(createScalar)),
+        condition = "OBJECT_DUPLICATE_ATTRIBUTE",
+        sqlState = "42711",
+        parameters = Map(
+          "attributeName" -> "`A`", "objectType" -> "\"OBJECT<a: INT, A: INT>\""),
+        context = ExpectedContext(
+          fragment = objectType,
+          start = createScalar.indexOf(objectType),
+          stop = createScalar.indexOf(objectType) + objectType.length - 1))
+    }
+  }
+
   test("SPARK-59970: a SQL function does not inherit the IDENTIFIER-clause variables of the " +
     "functions it calls") {
     withUserDefinedFunction("ident_callee" -> false, "ident_caller" -> false) {
