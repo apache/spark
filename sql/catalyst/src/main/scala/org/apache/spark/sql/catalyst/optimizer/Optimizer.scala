@@ -2553,23 +2553,24 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     // it is in-lined, except that a later rule could simplify, e.g., `u = u` to `true` once the
     // column is known not to be NULL, so that the filter would read it once and be in-lined with
     // the check); that conjunct evaluates the column on every row it is evaluated on (see
-    // `evaluatesOnEveryRow`); the column is the only expensive one of the `Project`, which does not
-    // build a struct with it (`CollapseProject` would in-line one into a filter on a cheap field of
-    // it with the check too), no other projection is below the `Project` with only filters and
-    // hints between them (the planner would collapse it with the `Project`),
-    // `spark.sql.optimizer.collapseProjectAlwaysInline` is off (with which the filter is in-lined
-    // with the check too), and its other columns cannot fail and are not nested, so that the
-    // `Project` cannot fail on, or spend much on, the rows the filter removes, and nested schema
-    // pruning still applies; no relation below has partition, bucket or file metadata columns (see
-    // `ExposesPruningColumns`), over which the in-lined filter, or another one that the planner
-    // collects with it, also one that a later rule puts above it, could prune partitions, buckets
-    // or files; and every other conjunct goes below the `Project` with
-    // `PushPredicateThroughNonJoin` (a non-deterministic `Project` is not in-lined either), which
-    // pushes the ones before the conjunct on an expensive column (it runs before this rule, so
-    // those are already below unless it is excluded) and the ones after it that are not `throwable`
-    // (ANSI arithmetic errors do not count), so that the in-lined filter would not take them into a
-    // scan, which can hand them to the source, e.g. a `CatalystScan`. No conjunct may hold a
-    // subquery, which can stop that rule from pushing any of them. Nor is any added with
+    // `evaluatesOnEveryRow`); the column is the only expensive one of the `Project`, and is not a
+    // struct that the `Project` builds, which the planner, by the test of `CollapseProject`,
+    // in-lines into a filter on a cheap field of it with the check too, no other projection is
+    // below the `Project` with only filters and hints between them (the planner would collapse it
+    // with the `Project`), `spark.sql.optimizer.collapseProjectAlwaysInline` is off (with which the
+    // filter is in-lined with the check too), and its other columns cannot fail and are not nested,
+    // so that the `Project` cannot fail on, or spend much on, the rows the filter removes, and
+    // nested schema pruning still applies; no relation below, a `LogicalRelation` over files or a
+    // `HiveTableRelation` (see `ExposesPruningColumns`; a DSv2 file scan does not prune partitions
+    // by such a filter), has partition, bucket or file metadata columns, over which the in-lined
+    // filter, or another one that the planner collects with it, also one that a later rule puts
+    // above it, could prune partitions, buckets or files; and every other conjunct goes below the
+    // `Project` with `PushPredicateThroughNonJoin` (a non-deterministic `Project` is not in-lined
+    // either), which pushes the ones before the conjunct on an expensive column (it runs before
+    // this rule, so those are already below unless it is excluded) and the ones after it that are
+    // not `throwable` (ANSI arithmetic errors do not count), so that the in-lined filter would not
+    // take them into a scan, which can hand them to the source, e.g. a `CatalystScan`. No conjunct
+    // may hold a subquery, which can stop that rule from pushing any of them. Nor is any added with
     // `spark.sql.legacy.inferFailableFiltersFromConstraints`, with which a filter that this rule
     // infers above, e.g. from a join, can be `throwable` and be combined with this one later.
     case filter @ Filter(condition, child) =>
@@ -2772,8 +2773,8 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   }
 
   /**
-   * Whether `e` builds a struct, which `CollapseProject` in-lines into a consumer that reads only
-   * cheap fields of it, so that a filter on such a field is in-lined with the check too. An array
+   * Whether `e` builds a struct, which the planner, by the test of `CollapseProject`, in-lines into
+   * a filter that reads only cheap fields of it, also with the check. An array
    * or a map that `e` builds would never be NULL, and `evaluatesOnEveryRow` does not count an
    * element of one, so that no check is inferred over it anyway.
    */

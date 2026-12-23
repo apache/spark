@@ -1590,8 +1590,8 @@ class UDFSuite extends SharedSparkSession {
           bucketedScans.head.optionalBucketSet.exists(_.cardinality() == 2),
           bucketed.queryExecution)
       }
-      // A cheap field of a struct that the projection builds over the UDF, which is in-lined with
-      // the check too: without subexpression elimination in the filter, the check would make
+      // A cheap field of a struct that the projection builds over the UDF, which would be in-lined
+      // with the check too: without subexpression elimination in the filter, the check would make
       // it evaluate the UDF once more (28 calls instead of 18).
       withTempPath { dir =>
         val path = dir.getCanonicalPath
