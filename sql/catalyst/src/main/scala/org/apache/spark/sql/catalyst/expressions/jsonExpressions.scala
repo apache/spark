@@ -216,6 +216,11 @@ object MultiGetJsonObject {
     }
     val evaluator = MultiGetJsonObjectEvaluatorHolder(utf8Paths, simplePaths)
     // `propagateNull = true` reproduces the old null-intolerant behavior: null json -> null result.
+    // Generated code reads the evaluator from a field that the holder registers once and calls
+    // `evaluate` on it directly. Interpreted evaluation, such as the fallback when generated code
+    // fails to compile, reaches `evaluate` through `Invoke`'s reflective `Method.invoke` on each
+    // row instead. That is a small cost beside the row's JSON parse, accepted to keep the
+    // definition a plain `Invoke` rather than a hand-written expression.
     val definition = Invoke(
       evaluator,
       "evaluate",

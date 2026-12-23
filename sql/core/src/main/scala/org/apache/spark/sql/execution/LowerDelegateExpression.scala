@@ -33,8 +33,11 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.{DELEGATE_EXPRESSION, DYN
  *
  * The rule does not reach a delegate that logical-phase scan pushdown already handed on as a raw
  * Catalyst filter: the filters a V2 `FileScan` keeps, the partition predicates of V2 connectors, V1
- * data source filter translation, catalog partition listing in `PruneFileSourcePartitions` and
- * streaming V2 source pushdown. The [[DelegateExpression]] doc describes these cases.
+ * data source filter translation, catalog partition listing in `PruneFileSourcePartitions` and in
+ * `PruneHiveTablePartitions` for Hive tables, partition listing in `OptimizeMetadataOnlyQuery` for
+ * metadata-only queries, through the catalog for a Hive table and the table's file index for a file
+ * source table, and streaming V2 source pushdown. The [[DelegateExpression]] doc describes these
+ * cases.
  *
  * The build keys of a [[DynamicPruningSubquery]], and the keys and value of the broadcast it may
  * reuse instead, are not its children, so the traversal does not reach them. They are lowered here

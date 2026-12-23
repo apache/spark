@@ -20,8 +20,8 @@ package org.apache.spark.sql
 import java.util.Locale
 
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, BroadcastValueProjection, Cast, DelegateExpression, DynamicPruningSubquery, Literal, MultiGetJsonObject, Right, Upper}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, OneRowRelation, Project}
+import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, BroadcastValueProjection, Cast, DelegateExpression, DynamicPruningSubquery, Expression, Literal, MultiGetJsonObject, Right, Substring, Upper}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, LocalRelation, LogicalPlan, OneRowRelation, Project}
 import org.apache.spark.sql.execution.{LowerDelegateExpression, SubqueryBroadcastExec, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.internal.SQLConf
@@ -105,6 +105,52 @@ class DelegateExpressionQuerySuite
       comparePlans(LowerDelegateExpression(withWrapper), withoutWrapper, checkAnalysis = false)
       assert(rowsWithWrapper == rowsWithoutWrapper)
       assert(rowsWithWrapper.map(_.get(0)) == Seq("bc", null, "", null, ""))
+    }
+  }
+
+  test("a right() filter on an equi-join key infers the filter on the other side as without " +
+    "delegates") {
+    // `InferFiltersFromConstraints` infers only a filter that cannot fail, so the wrapper, which
+    // is total, must leave that judgment to its definition. Over a non-nullable key, the definition
+    // of `right(code, 2)` is a total `Substring`; over a nullable one it is an `If`, which is not.
+    Seq(false, true).foreach { nullableKey =>
+      val key = if (nullableKey) {
+        "IF(id % 7 = 0, CAST(NULL AS STRING), CAST(id AS STRING))"
+      } else {
+        "CAST(id AS STRING)"
+      }
+      withTempView("fact", "dim") {
+        spark.range(0, 2000, 1, 2).selectExpr(s"$key AS code", "id AS v")
+          .createOrReplaceTempView("fact")
+        spark.range(0, 1000, 1, 1).selectExpr(s"$key AS code", "id AS w")
+          .createOrReplaceTempView("dim")
+        val query =
+          "SELECT f.v, d.w FROM fact f JOIN dim d ON f.code = d.code WHERE right(d.code, 2) = '01'"
+        val expected = (1 until 10).map(_ * 100L + 1)
+          .filter(id => !nullableKey || id % 7 != 0).map(id => Row(id, id))
+        val Seq(withWrapper, withoutWrapper) = Seq(true, false).map { enabled =>
+          withSQLConf(
+            SQLConf.DELEGATE_EXPRESSION_ENABLED.key -> enabled.toString,
+            SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "true",
+            SQLConf.LEGACY_INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "false") {
+            val df = sql(query)
+            checkAnswer(df, expected)
+            df.queryExecution.optimizedPlan
+          }
+        }
+        assert(hasDelegate(withWrapper), withWrapper)
+        def factFilters(plan: LogicalPlan): Seq[Expression] = plan.collect {
+          case j: Join => j.left.collect { case f: Filter => f.condition }
+        }.flatten
+        // Without delegates, the fact side gets the inferred `right()` filter only over the
+        // non-nullable key.
+        val inferred = factFilters(withoutWrapper)
+        assert(inferred.exists(_.exists(_.isInstanceOf[Substring])) == !nullableKey,
+          withoutWrapper)
+        // With them, it gets the same filters once they are lowered. The dim side's own filter
+        // over the nullable key keeps another shape, which the `DelegateExpression` doc describes.
+        assert(factFilters(LowerDelegateExpression(withWrapper)) == inferred, withWrapper)
+      }
     }
   }
 
@@ -244,8 +290,8 @@ class DelegateExpressionQuerySuite
           .storage.properties
         assert(options.get("k").contains("c") && options.get("n").contains("45"), options)
       }
-      // A PIVOT value must be foldable during analysis, which no `RuntimeReplaceable` is, so
-      // `right()` is rejected there as it was before it had a delegate.
+      // A PIVOT value must be foldable during analysis, and `right()` is not, since `Right` does
+      // not override `foldable`, so it is rejected there as it was before it had a delegate.
       checkError(
         exception = intercept[AnalysisException](
           sql("SELECT * FROM VALUES ('c', 1), ('d', 2) AS t(k, v) PIVOT (sum(v) FOR k IN " +

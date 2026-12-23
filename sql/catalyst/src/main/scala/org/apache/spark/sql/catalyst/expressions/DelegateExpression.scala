@@ -33,7 +33,9 @@ import org.apache.spark.sql.types.DataType
  * `multi_get_json_object`), without hand-written `eval`/`doGenCode`. `definition` is a real child,
  * fully visible to the optimizer, and the wrapper forwards to it `dataType`, `nullable`,
  * `foldable`, `stateful`, `nullIntolerant`, `deterministic`, `canonicalized`, `eval` and
- * `doGenCode`. It does not forward `isTotal` or `contextIndependentFoldable`, which report false.
+ * `doGenCode`. It declares itself total ([[NoThrow]]), as it only returns its definition's value,
+ * so checks that walk an expression node by node, such as `ExprUtils.canEvaluateUnconditionally`,
+ * judge the definition. It does not forward `contextIndependentFoldable`, which reports false.
  * It is created in two ways:
  *   - `ReplaceExpressions` replaces a [[DelegateReplaceable]] function with one, at the start of
  *     optimization, where other [[RuntimeReplaceable]] functions become their replacement. The
@@ -61,8 +63,10 @@ import org.apache.spark.sql.types.DataType
  *   - logical-phase scan pushdown hands to a source as a raw Catalyst filter: to a
  *     `SupportsPushDownCatalystFilters` builder such as `FileScanBuilder`, which keeps it in the
  *     `FileScan` of the physical scan, to the partition predicates of V2 connectors, to V1 data
- *     source filter translation, to catalog partition listing in `PruneFileSourcePartitions`, and
- *     to streaming V2 source pushdown.
+ *     source filter translation, to catalog partition listing in `PruneFileSourcePartitions` and in
+ *     `PruneHiveTablePartitions` for Hive tables, to partition listing in
+ *     `OptimizeMetadataOnlyQuery` for metadata-only queries, through the catalog for a Hive table
+ *     and the table's file index for a file source table, and to streaming V2 source pushdown.
  * Such a delegate still evaluates through its definition but renders from its display inputs, and
  * V1 filter translation and catalog filter conversion do not look through it. No current delegate
  * loses a pushdown this way, because those translators understand neither definition of `right`
@@ -73,17 +77,27 @@ import org.apache.spark.sql.types.DataType
  * through the wrapper to its `definition`: e.g. `ExtractEquiJoinKeys`, `PartitionPruning`,
  * `InjectRuntimeFilter` and `StreamingJoinHelper` all run before `createSparkPlan` and match a bare
  * `EqualTo`/`And`/..., so a delegate whose `definition` is a join equality would not be recognized
- * as an equi-join key (losing DPP / runtime filters / equi-key stats) until it is lowered. Today no
- * delegate produces a boolean/predicate `definition` used as a join condition (`right` returns a
- * string; `multi_get_json_object` returns a struct), so this is latent, not an active gap; a future
- * predicate-shaped delegate meant to participate in such rewrites must either lower earlier or
- * teach those consumers to look through the wrapper.
+ * as an equi-join key (losing DPP / runtime filters / equi-key stats) until it is lowered. No
+ * current delegate produces a boolean/predicate `definition` used as a join condition (`right`
+ * returns a string; `multi_get_json_object` returns a struct); a future predicate-shaped delegate
+ * meant to participate in such rewrites must either lower earlier or teach those consumers to look
+ * through the wrapper. Nor do rules that rewrite a parent over the root of a `definition` reach
+ * through the wrapper, e.g. `PushFoldableIntoBranches`, which pushes, among others, a comparison
+ * with a constant or a null test into the branches of an `If`, the root of the definition of
+ * `right` over a nullable string. For such a `right` with a constant length of 0 or less, such a
+ * comparison or null test of it is therefore no longer reduced to a null check of the string or to
+ * `false`: e.g. `right(s, 0) = ''` and `right(s, 0) IS NULL` no longer give the scan `IsNotNull(s)`
+ * or `IsNull(s)` as a pushed filter, which a Parquet reader can use to skip row groups, and
+ * `right(s, 0) = 'x'` no longer replaces the scan with an empty relation; the filter evaluates the
+ * definition on every row instead. With a positive constant or a non-constant length, the filter
+ * keeps its rows and its pushed filters and only changes its shape. The design accepts this cost,
+ * to keep the definition under one wrapper that is lowered at the planner entry.
  */
 case class DelegateExpression(
     name: String,
     inputs: Seq[Expression],
     definition: Expression)
-  extends Expression with UnaryLike[Expression] {
+  extends Expression with UnaryLike[Expression] with NoThrow {
 
   override def child: Expression = definition
   override def dataType: DataType = definition.dataType
@@ -95,7 +109,6 @@ case class DelegateExpression(
   // fires while the wrapper is in the logical plan (e.g. for the `multi_get_json_object` delegate,
   // whose `Invoke` definition is null-intolerant).
   override def nullIntolerant: Boolean = definition.nullIntolerant
-  override lazy val deterministic: Boolean = definition.deterministic
   override lazy val canonicalized: Expression = definition.canonicalized
 
   override def eval(input: InternalRow): Any = definition.eval(input)

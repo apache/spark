@@ -66,6 +66,24 @@ class DelegateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(!DelegateExpression("g", Seq(Literal(1)), Literal(1)).nullIntolerant)
   }
 
+  test("a delegate can be evaluated unconditionally exactly when its definition can") {
+    // The wrapper declares itself total, so the check, which walks the tree node by node, judges
+    // the definition under it, as it judges the bare definition.
+    val nonNullable = AttributeReference("s", StringType, nullable = false)()
+    val nullable = AttributeReference("t", StringType)()
+    val total = Substring(nonNullable, Literal(-2), Literal(Int.MaxValue))
+    val conditional = If(IsNull(nullable), Literal(null, StringType),
+      Substring(nullable, Literal(-2), Literal(Int.MaxValue)))
+    val invoke = Invoke(Literal("x"), "toString", StringType)
+    Seq(total -> true, conditional -> false, invoke -> false).foreach {
+      case (definition, expected) =>
+        assert(ExprUtils.canEvaluateUnconditionally(definition) == expected, definition)
+        val delegate = DelegateExpression("f", Seq(nonNullable, Literal(2)), definition)
+        assert(ExprUtils.canEvaluateUnconditionally(delegate) == expected, delegate)
+        assert(ExprUtils.canEvaluateUnconditionally(EqualTo(delegate, Literal("01"))) == expected)
+    }
+  }
+
   // ---- definition is a real child (the safety property the whole design rests on) ----
 
   test("transform reaches into the definition and withNewChildren replaces it") {
