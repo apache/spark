@@ -21,7 +21,7 @@ from pyspark.sql import functions as sf
 from pyspark.testing.utils import PySparkErrorTestUtils, ReusedPySparkTestCase
 
 
-class ColumnPyBuiltinTestsMixin:
+class PyBuiltinFunctionsTestsMixin:
     def setUp(self):
         super().setUp()
         self.column = sf.col("value")
@@ -137,7 +137,9 @@ class ColumnPyBuiltinTestsMixin:
         self.assertIsInstance(self.column == 1, Column)
 
 
-class ColumnPyBuiltinTests(ColumnPyBuiltinTestsMixin, ReusedPySparkTestCase, PySparkErrorTestUtils):
+class PyBuiltinFunctionsTests(
+    PyBuiltinFunctionsTestsMixin, ReusedPySparkTestCase, PySparkErrorTestUtils
+):
     pass
 
 
