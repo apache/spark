@@ -37,6 +37,9 @@ object JacksonUtils extends QueryErrorsBase {
 
   def verifyType(name: String, dataType: DataType): TypeCheckResult = {
     dataType match {
+      // The JSON writer cannot render a UUID value yet, so reject it before the other atomics.
+      case _: UuidType => cannotConvertToJson(name, dataType)
+
       case NullType | _: AtomicType | CalendarIntervalType => TypeCheckSuccess
 
       case st: StructType =>
@@ -46,17 +49,24 @@ object JacksonUtils extends QueryErrorsBase {
 
       case at: ArrayType => verifyType(name, at.elementType)
 
-      // Map keys become JSON field names, so only the values need to be valid for JSON.
+      // Map keys become JSON field names, so only the values need to be valid for JSON. Keys must
+      // not contain UUID, though: a key is written by its `toString`, which for a UUID's 16-byte
+      // array is the array's JVM identity.
+      case mt: MapType if mt.keyType.existsRecursively(_.isInstanceOf[UuidType]) =>
+        cannotConvertToJson(name, dataType)
       case mt: MapType => verifyType(name, mt.valueType)
 
       case udt: UserDefinedType[_] => verifyType(name, udt.sqlType)
 
-      case _ =>
-        DataTypeMismatch(
-          errorSubClass = "CANNOT_CONVERT_TO_JSON",
-          messageParameters = Map(
-            "name" -> toSQLId(name),
-            "type" -> toSQLType(dataType)))
+      case _ => cannotConvertToJson(name, dataType)
     }
+  }
+
+  private def cannotConvertToJson(name: String, dataType: DataType): TypeCheckResult = {
+    DataTypeMismatch(
+      errorSubClass = "CANNOT_CONVERT_TO_JSON",
+      messageParameters = Map(
+        "name" -> toSQLId(name),
+        "type" -> toSQLType(dataType)))
   }
 }

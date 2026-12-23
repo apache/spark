@@ -1808,11 +1808,14 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
             }
           }
         }
-        // Checks can fail, so their guards still end at the first read of a checked value.
+        // Checks can fail, so their guards still end at the first read of a checked value. The
+        // table is read with c as CHAR(5) here, and a comparison with CHAR(5) does not pad a
+        // shorter literal, so compare c with one that fills the length.
         withSQLConf(standardOn, scanOn) {
-          val guards = scanOf(sql(query)).preNormalizationFilters
+          val standardQuery = "SELECT c FROM t WHERE c = 'x    ' AND k = 1"
+          val guards = scanOf(sql(standardQuery)).preNormalizationFilters
           assert(!guards.exists(isGuardOnK1), guards)
-          checkAnswer(sql(query), Row("x    "))
+          checkAnswer(sql(standardQuery), Row("x    "))
         }
       }
     }
@@ -2490,8 +2493,6 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
-  // A DSv2 table keeps the padding projection, and the file tables of a write read like those of
-  // a query, so that a write that reads a cached table hits its cache entry.
   private def withDsv2Table(name: String, schema: String)(f: => Unit): Unit = {
     sql(s"CREATE TABLE testcat.$name ($schema) USING foo")
     try f finally sql(s"DROP TABLE testcat.$name")

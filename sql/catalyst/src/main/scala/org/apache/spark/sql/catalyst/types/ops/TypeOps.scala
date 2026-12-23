@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.WalkedTypePath
 import org.apache.spark.sql.catalyst.expressions.{Expression, Literal, MutableValue}
 import org.apache.spark.sql.catalyst.types.{PhysicalArrayType, PhysicalBooleanType, PhysicalByteType, PhysicalDataType, PhysicalFloatType, PhysicalIntegerType, PhysicalMapType, PhysicalShortType, PhysicalStructType}
 import org.apache.spark.sql.execution.arrow.ArrowFieldWriter
-import org.apache.spark.sql.types.{ArrayType, DataType, FileType, MapType, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimeType}
+import org.apache.spark.sql.types.{ArrayType, DataType, FileType, MapType, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimeType, UuidType}
 
 /**
  * Server-side (catalyst) type operations for the Types Framework.
@@ -62,7 +62,7 @@ import org.apache.spark.sql.types.{ArrayType, DataType, FileType, MapType, Struc
  *     through getPhysicalType.
  *   - Sites that dispatch on the logical type (code generation for equality, comparison,
  *     copies, safe and unsafe projections, InternalRow.getWriter and InterpretedSafeProjection)
- *     handle a struct-, array- or map-backed type only through rowRepresentationType.
+ *     handle a type with a built-in row representation through rowRepresentationType.
  * Logical conversion (raw value <-> external type) happens at boundaries via toScala/toCatalyst.
  *
  * IMPLEMENTATION - to add a new type to the framework:
@@ -175,7 +175,11 @@ trait TypeOps extends TypeApiOps {
    * projection, comparison, etc.) can handle them through existing code paths via
    * self-recursion - no per-physical-type matching needed at call sites.
    *
-   * Every other type returns None, and the logical-type sites then see the type itself: a
+   * Other types return None by default. A binary-backed type may override this to return
+   * Some(BinaryType) to reuse row copying and unsigned comparison. This does not imply SQL
+   * castability to or from BINARY.
+   *
+   * Without a representation, the logical-type sites see the type itself: a
    * primitive-backed type such as TimeType goes through their existing primitive handling, and
    * a type that is neither primitive- nor complex-backed, such as the nanosecond timestamp
    * types, needs handling of its own there, as those types have.
@@ -184,12 +188,13 @@ trait TypeOps extends TypeApiOps {
    * expressions, proto serialization, and error messages. This is solely a dispatch
    * hint for row infrastructure internals.
    *
-   * Derived from [[getPhysicalType]]: PhysicalStructType(fields) is StructType(fields), and
+   * By default this is derived from [[getPhysicalType]]: PhysicalStructType(fields) is
+   * StructType(fields), and
    * PhysicalArrayType and PhysicalMapType are the matching ArrayType and MapType. The result is
    * always a built-in DataType, never another framework type, as some sites look the
    * representation up only once.
    *
-   * @return Some(DataType) for struct-, array- and map-backed types, None for every other type
+   * @return Some(DataType) for a built-in row representation, None otherwise
    */
   def rowRepresentationType: Option[DataType] = getPhysicalType match {
     case PhysicalStructType(fields) => Some(StructType(fields))
@@ -326,6 +331,7 @@ object TypeOps {
    *   Some(TypeOps) if supported, None otherwise
    */
   def apply(dt: DataType): Option[TypeOps] = dt match {
+    case UuidType => Some(UuidTypeOps)
     case tt: TimeType => Some(TimeTypeOps(tt))
     case t: TimestampNTZNanosType => Some(TimestampNTZNanosTypeOps(t))
     case t: TimestampLTZNanosType => Some(TimestampLTZNanosTypeOps(t))

@@ -29,7 +29,7 @@ import org.apache.spark.{SparkContext, SparkException}
 import org.apache.spark.graph.{GraphFrame, GraphFrameTestBase}
 import org.apache.spark.graph.GraphFrame.{DST, ID, SRC}
 import org.apache.spark.graph.lib.connectivity.ConnectedComponents.{ALGO_RANDOMIZED_CONTRACTION, ALGO_TWO_PHASE}
-import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerBlockUpdated, SparkListenerJobStart}
 import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.execution.{LogicalRDD, QueryExecution}
 import org.apache.spark.sql.functions.{col, lit, raise_error, when}
@@ -679,6 +679,12 @@ class ConnectedComponentsSuite extends QueryTest with GraphFrameTestBase {
     // A star forest does not change.
     val stars = Seq((1L, 2L), (1L, 3L), (5L, 6L)).toDF(SRC, DST)
     checkAnswer(TwoPhase.starSteps(stars, TwoPhase.minNeighbors(stars)), stars.collect().toSeq)
+    // A star around the largest vertex 4: every large-star row has SRC 4, and the one to the
+    // minimum 0 becomes the edge from 0 to 4.
+    val reversed = Seq((0L, 4L), (1L, 4L), (2L, 4L), (3L, 4L)).toDF(SRC, DST)
+    checkAnswer(
+      TwoPhase.starSteps(reversed, TwoPhase.minNeighbors(reversed)),
+      Seq(Row(0L, 1L), Row(0L, 2L), Row(0L, 3L), Row(0L, 4L)))
   }
 
   test("two_phase: the leaves are pruned once and get the component of their neighbor") {
@@ -726,14 +732,24 @@ class ConnectedComponentsSuite extends QueryTest with GraphFrameTestBase {
   }
 
   test("two_phase: a prepared graph skips the preparation") {
-    // Ordered edges with duplicates: allowed in a prepared graph.
-    val prepared =
-      GraphFrame(Seq(1, 2, 3, 4, 5).toDF(ID), Seq((1, 2), (2, 3), (2, 3), (4, 5)).toDF(SRC, DST))
+    // Ordered edges with a duplicate, allowed in a prepared graph. With the duplicate, vertex 2
+    // has two edges, so one iteration runs; the preparation removes the duplicate and leaves a
+    // star, which needs no iteration.
+    val g = GraphFrame(Seq(1, 2, 3).toDF(ID), Seq((1, 2), (1, 2), (1, 3)).toDF(SRC, DST))
     StaticDataMode.values.foreach { mode =>
       withSQLConf(GraphConf.STATIC_DATA_MODE.key -> mode.toString) {
-        withComponents(twoPhase(prepared).setIsGraphPrepared(true)) { components =>
-          checkAnswer(components, Seq(Row(1, 1L), Row(2, 1L), Row(3, 1L), Row(4, 4L), Row(5, 4L)))
+        val prepared = jobDescriptions {
+          withComponents(twoPhase(g).setIsGraphPrepared(true)) { components =>
+            checkAnswer(components, Seq(Row(1, 1L), Row(2, 1L), Row(3, 1L)))
+          }
         }
+        assert(prepared.contains("ConnectedComponents: iteration 1"), prepared)
+        val notPrepared = jobDescriptions {
+          withComponents(twoPhase(g)) { components =>
+            checkAnswer(components, Seq(Row(1, 1L), Row(2, 1L), Row(3, 1L)))
+          }
+        }
+        assert(!notPrepared.exists(_.contains("iteration")), notPrepared)
       }
     }
   }
@@ -795,35 +811,92 @@ class ConnectedComponentsSuite extends QueryTest with GraphFrameTestBase {
     }
   }
 
-  test("two_phase: the lineage is cut every checkpoint interval in the MEMORY mode") {
-    withSQLConf(GraphConf.STATIC_DATA_MODE.key -> StaticDataMode.MEMORY.toString) {
-      // The number of iterations and of local checkpoints of a run. The chain needs 3 iterations:
-      // without cuts, the plans grow exponentially with the number of iterations.
-      def iterationsAndCuts(interval: Int): (Int, Int) = {
-        val actions = mutable.ArrayBuffer.empty[String]
-        val listener = new QueryExecutionListener {
-          override def onSuccess(funcName: String, qe: QueryExecution, durationNs: Long): Unit =
-            actions.synchronized(actions += funcName)
-          override def onFailure(funcName: String, qe: QueryExecution, e: Exception): Unit = ()
-        }
-        spark.listenerManager.register(listener)
-        val descriptions =
-          try {
-            jobDescriptions {
-              withComponents(twoPhase(chain(12L)).setCheckpointInterval(interval))(_ => ())
-            }
-          } finally {
-            spark.listenerManager.unregister(listener)
-          }
-        val iterations = descriptions.filter(_.contains(": iteration ")).distinct.length
-        (iterations, actions.synchronized(actions.count(_ == "localCheckpoint")))
-      }
-      // Without lineage cuts: the result and the pruned leaves.
-      val (iterations, others) = iterationsAndCuts(0)
-      assert(iterations === 3)
-      assert(iterationsAndCuts(1) === ((iterations, others + iterations)))
-      assert(iterationsAndCuts(2) === ((iterations, others + iterations / 2)))
+  // The number of iterations, of local checkpoints and of reliable checkpoints of a run.
+  private def iterationsAndCheckpoints(cc: => ConnectedComponents): (Int, Int, Int) = {
+    val actions = mutable.ArrayBuffer.empty[String]
+    val listener = new QueryExecutionListener {
+      override def onSuccess(funcName: String, qe: QueryExecution, durationNs: Long): Unit =
+        actions.synchronized(actions += funcName)
+      override def onFailure(funcName: String, qe: QueryExecution, e: Exception): Unit = ()
     }
+    spark.listenerManager.register(listener)
+    val descriptions =
+      try {
+        jobDescriptions(withComponents(cc)(_ => ()))
+      } finally {
+        spark.listenerManager.unregister(listener)
+      }
+    // AQE runs several jobs with the same description in every iteration.
+    val iterations = descriptions.filter(_.contains(": iteration ")).distinct.length
+    actions.synchronized {
+      (iterations, actions.count(_ == "localCheckpoint"), actions.count(_ == "checkpoint"))
+    }
+  }
+
+  test("two_phase: the lineage is cut every checkpoint interval in the MEMORY mode") {
+    withSQLConf(
+      GraphConf.STATIC_DATA_MODE.key -> StaticDataMode.MEMORY.toString,
+      GraphConf.CHECKPOINT_MODE.key -> GraphConf.CheckpointMode.LOCAL.toString) {
+      // The chain needs 3 iterations: without cuts, the plans grow exponentially with the number
+      // of iterations.
+      def run(interval: Int): (Int, Int, Int) =
+        iterationsAndCheckpoints(twoPhase(chain(12L)).setCheckpointInterval(interval))
+      // Without lineage cuts, only the pruned leaves and the result are checkpoints: leaves
+      // stored with a persist would fail this.
+      assert(run(0) === ((3, 2, 0)))
+      assert(run(1) === ((3, 2 + 3, 0)))
+      assert(run(2) === ((3, 2 + 1, 0)))
+    }
+  }
+
+  test("two_phase: setUseLocalCheckpoints sets the type of the checkpoints in the MEMORY mode") {
+    withSQLConf(GraphConf.STATIC_DATA_MODE.key -> StaticDataMode.MEMORY.toString) {
+      // 3 lineage cuts, the pruned leaves and the result.
+      def run(useLocalCheckpoints: Boolean): (Int, Int, Int) = iterationsAndCheckpoints {
+        twoPhase(chain(12L)).setCheckpointInterval(1).setUseLocalCheckpoints(useLocalCheckpoints)
+      }
+      withSQLConf(GraphConf.CHECKPOINT_MODE.key -> GraphConf.CheckpointMode.LOCAL.toString) {
+        assert(run(useLocalCheckpoints = false) === ((3, 0, 5)))
+      }
+      withSQLConf(GraphConf.CHECKPOINT_MODE.key -> GraphConf.CheckpointMode.RELIABLE.toString) {
+        assert(run(useLocalCheckpoints = true) === ((3, 5, 0)))
+      }
+    }
+  }
+
+  test("two_phase: setIntermediateStorageLevel sets the storage level of all the stored data") {
+    // The storage levels of all the RDD blocks stored during the runs: the persisted edges,
+    // minimal neighbors and long IDs, the lineage cuts, the leaves and the result.
+    val levels = mutable.ArrayBuffer.empty[StorageLevel]
+    val listener = new SparkListener {
+      override def onBlockUpdated(event: SparkListenerBlockUpdated): Unit = {
+        val info = event.blockUpdatedInfo
+        if (info.blockId.isRDD && info.storageLevel.isValid) {
+          levels.synchronized(levels += info.storageLevel)
+        }
+      }
+    }
+    withSQLConf(
+      GraphConf.STATIC_DATA_MODE.key -> StaticDataMode.MEMORY.toString,
+      GraphConf.STORAGE_LEVEL.key -> "MEMORY_AND_DISK",
+      GraphConf.CHECKPOINT_MODE.key -> GraphConf.CheckpointMode.LOCAL.toString) {
+      spark.sparkContext.addSparkListener(listener)
+      try {
+        // Integral IDs with lineage cuts and pruned leaves, and string IDs with long IDs.
+        withComponents(
+          twoPhase(chain(12L))
+            .setCheckpointInterval(2)
+            .setIntermediateStorageLevel(StorageLevel.DISK_ONLY))(_ => ())
+        withComponents(
+          twoPhase(friends).setIntermediateStorageLevel(StorageLevel.DISK_ONLY))(_ => ())
+        spark.sparkContext.listenerBus.waitUntilEmpty()
+      } finally {
+        spark.sparkContext.removeSparkListener(listener)
+      }
+    }
+    val stored = levels.synchronized(levels.toSeq)
+    assert(stored.nonEmpty)
+    assert(!stored.exists(_.useMemory), stored.distinct)
   }
 
   test("two_phase: a long lineage in the MEMORY mode logs a warning") {
@@ -834,7 +907,11 @@ class ConnectedComponentsSuite extends QueryTest with GraphFrameTestBase {
           withComponents(twoPhase(chain(5L)).setCheckpointInterval(interval))(_ => ())
         }
       }
-      appender.loggingEvents.count(_.getMessage.getFormattedMessage.contains("lineage cut"))
+      // The advice must fit a non-positive interval too: a smaller one keeps the cuts disabled.
+      appender.loggingEvents.count { event =>
+        val message = event.getMessage.getFormattedMessage
+        message.contains("lineage cut") && message.contains("Set a positive interval of at most")
+      }
     }
     assert(warnings(StaticDataMode.MEMORY, 4) === 0)
     assert(warnings(StaticDataMode.MEMORY, 5) === 1)

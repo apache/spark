@@ -639,15 +639,20 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
   }
 
   test("SPARK-43782: conf to override log level") {
-    sc = new SparkContext(new SparkConf().setAppName("test").setMaster("local")
-      .set(SPARK_LOG_LEVEL, "ERROR"))
-    assert(LogManager.getRootLogger().getLevel === Level.ERROR)
-    sc.stop()
+    val rootLevel = LogManager.getRootLogger().getLevel
+    try {
+      sc = new SparkContext(new SparkConf().setAppName("test").setMaster("local")
+        .set(SPARK_LOG_LEVEL, "ERROR"))
+      assert(LogManager.getRootLogger().getLevel === Level.ERROR)
+      sc.stop()
 
-    sc = new SparkContext(new SparkConf().setAppName("test").setMaster("local")
-      .set(SPARK_LOG_LEVEL, "TRACE"))
-    assert(LogManager.getRootLogger().getLevel === Level.TRACE)
-    sc.stop()
+      sc = new SparkContext(new SparkConf().setAppName("test").setMaster("local")
+        .set(SPARK_LOG_LEVEL, "TRACE"))
+      assert(LogManager.getRootLogger().getLevel === Level.TRACE)
+      sc.stop()
+    } finally {
+      Utils.setLogLevel(rootLevel)
+    }
   }
 
   test("SPARK-59059: conf to override log level of a specific logger") {

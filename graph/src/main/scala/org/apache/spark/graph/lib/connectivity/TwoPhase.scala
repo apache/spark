@@ -25,7 +25,7 @@ import org.apache.spark.graph.IndexedGraph.{LONG_DST, LONG_ID, LONG_SRC}
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.expressions.Window
-import org.apache.spark.sql.functions.{array, coalesce, col, count, count_if, greatest, inline, least, lit, min, struct}
+import org.apache.spark.sql.functions.{array, coalesce, col, count, count_if, greatest, inline, least, lit, min, struct, when}
 import org.apache.spark.sql.graph.{GraphCheckpointer, GraphConf, ParquetCheckpointer, PersistCheckpointer}
 import org.apache.spark.storage.StorageLevel
 
@@ -50,9 +50,10 @@ import org.apache.spark.storage.StorageLevel
  * their neighbor at the end. The pruned graph has the same minimal vertex in every component.
  *
  * Differences from GraphFrames:
- *   - No broadcast of the hubs: AQE splits skewed join partitions. The edges are not stored
- *     partitioned by vertex, because the stars put all the edges of a component into one
- *     partition.
+ *   - No broadcast of the hubs: AQE splits skewed join partitions, but the large star's
+ *     `distinct` and the small star's window still process each vertex's rows in one task. The
+ *     edges are not stored partitioned by vertex, because the stars put all the edges of a
+ *     component into one partition.
  *   - The exact convergence check above instead of comparing the sum of the minimal neighbors
  *     between iterations, which costs one more iteration and can stop too early after the leaves
  *     are removed with negative vertex IDs.
@@ -60,9 +61,9 @@ import org.apache.spark.storage.StorageLevel
  *     free: GraphFrames checked them once, against all vertices, with an extra Spark job.
  *   - Only the edges to the leaves are joined back, without a `distinct` of all the edges.
  *   - The small star is a window over the large star instead of an aggregation joined back, so
- *     the large star is neither stored nor recomputed. An iteration shuffles its edges and their
- *     minimal neighbors for the join, the large star once, and the result once for its
- *     `distinct`.
+ *     the large star is neither stored nor recomputed. The star steps shuffle the large star
+ *     once, the result once for its `distinct` and, unless the join broadcasts one side, the
+ *     edges and their minimal neighbors for the join.
  *
  * Storage, by "spark.graph.staticDataMode": in the DISK mode, the edges, the minimal neighbors,
  * the leaves and, for non-integral vertex IDs, the long IDs are Parquet files in the working
@@ -168,10 +169,12 @@ private[connectivity] object TwoPhase extends Logging {
   }
 
   /**
-   * The minimal vertex among every vertex and its neighbors, and its number of neighbors.
+   * The minimal vertex among every vertex and its neighbors, and the number of its edges, which
+   * is its number of neighbors when the edges have no duplicates.
    *
    * @param edges
-   *   the `SRC` and `DST` columns, without duplicates and self-loops
+   *   the `SRC` and `DST` columns, without self-loops; only the edges of a prepared graph can have
+   *   duplicates, until the first star step removes them
    * @return
    *   the `SRC`, `MIN_NBR` and `CNT` columns, one row per vertex of `edges`
    */
@@ -206,28 +209,27 @@ private[connectivity] object TwoPhase extends Logging {
       .distinct()
     // Small star: every vertex and its smaller neighbors to the minimal of them. SRC < DST. A
     // window reads the large star once: with an aggregation joined back, the optimizer rewrites
-    // the three reads differently, and each one recomputes the large star.
+    // the three reads differently, and each one recomputes the large star. Each large-star row
+    // becomes one edge: the large star has no duplicates, so exactly one row of a vertex links
+    // it to the minimum, and that row gives the edge from the minimum to the vertex itself.
     large
       .withColumn(MIN_NBR, min(col(DST)).over(Window.partitionBy(col(SRC))))
       .select(
-        inline(
-          array(
-            struct(col(MIN_NBR).as(SRC), col(DST)),
-            struct(col(MIN_NBR).as(SRC), col(SRC).as(DST)))))
-      .filter(col(SRC) =!= col(DST))
+        col(MIN_NBR).as(SRC),
+        when(col(DST) === col(MIN_NBR), col(SRC)).otherwise(col(DST)).as(DST))
       .distinct()
   }
 
   /**
-   * The counts that decide the next step, from one Spark job over the minimal neighbors.
+   * The counts that decide the next step, from one Spark action over the minimal neighbors.
    *
    * @param numVertices
    *   the number of vertices that have edges
    * @param numLeaves
-   *   the number of vertices whose only neighbor is smaller
+   *   the number of vertices with one edge, to a smaller vertex
    * @param numUnfinished
-   *   the number of vertices with a smaller neighbor and more than one neighbor; 0 if the edges
-   *   are a star forest
+   *   the number of vertices with a smaller neighbor and more than one edge; 0 exactly when the
+   *   edges are a star forest without duplicates
    */
   private case class Counts(numVertices: Long, numLeaves: Long, numUnfinished: Long)
 
@@ -438,8 +440,8 @@ private[connectivity] object TwoPhase extends Logging {
           log"${MDC(LogKeys.NUM_ITERATIONS, MAX_ITERATIONS_WITHOUT_CHECKPOINT)} iterations " +
           log"can run without a lineage cut. Every iteration reads the edges of the previous " +
           log"one twice, so the query plans grow exponentially between the cuts, which can " +
-          log"exhaust the driver. Set a smaller interval with setCheckpointInterval or " +
-          log"spark.graph.checkpointInterval.")
+          log"exhaust the driver. Set a positive interval of at most that number with " +
+          log"setCheckpointInterval or spark.graph.checkpointInterval.")
     }
   }
 }

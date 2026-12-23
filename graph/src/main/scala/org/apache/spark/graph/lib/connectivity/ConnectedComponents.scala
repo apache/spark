@@ -63,24 +63,27 @@ import org.apache.spark.storage.StorageLevel
  *   - "two_phase": alternating large-star and small-star steps, from Kiveris, Lattanzi, Mirrokni,
  *     Rastogi and Vassilvitskii, "Connected Components in MapReduce and Beyond", SoCC 2014. Every
  *     iteration links the vertices to the minimal vertices of their neighborhoods, until every
- *     component is a star around its minimal vertex. The component ID is the minimal long ID of
- *     the component: the minimal vertex ID for integral vertex IDs. When more than half of the
- *     vertices that have edges are leaves, linked to a smaller vertex only, they are removed once
- *     and get the component of their neighbor at the end. Each iteration runs three Spark jobs
- *     and shuffles the edges four times; skewed joins rely on adaptive query execution
- *     ("spark.sql.adaptive.skewJoin.enabled"). In practice, the number of iterations grows
- *     logarithmically with the number of vertices. The intermediate data is stored as
- *     "spark.graph.staticDataMode" says. In the DISK mode, the default, it is Parquet files in
- *     the working directory (see `setWorkDir`), and every iteration cuts the lineage. In the
- *     MEMORY mode it is persisted with `getIntermediateStorageLevel`, and the lineage is cut
+ *     component is a star around its minimal vertex. The component ID is the minimal long ID of the
+ *     component: the minimal vertex ID for integral vertex IDs. When more than half of the vertices
+ *     that have edges are leaves, linked to a smaller vertex only, they are removed once and get
+ *     the component of their neighbor at the end. Each iteration runs three Spark actions and
+ *     shuffles the edges up to four times; skewed joins rely on adaptive query execution
+ *     ("spark.sql.adaptive.skewJoin.enabled"). The large star's deduplication and the small star's
+ *     window, though, process all the large-star rows of a vertex, one per smaller neighbor in the
+ *     first iteration, in one task, which adaptive query execution does not split. In practice, the
+ *     number of iterations grows logarithmically with the number of vertices. The intermediate data
+ *     is stored as "spark.graph.staticDataMode" says. In the DISK mode, the default, it is Parquet
+ *     files in the working directory (see `setWorkDir`), and every iteration cuts the lineage. In
+ *     the MEMORY mode it is persisted with `getIntermediateStorageLevel`, and the lineage is cut
  *     every `getCheckpointInterval` iterations, with local or reliable checkpoints as
- *     `getUseLocalCheckpoints` says: with local checkpoints, the run needs no directory at all.
- *     The intermediate data is released before `run()` returns.
+ *     `getUseLocalCheckpoints` says: with local checkpoints, the run needs no directory at all. The
+ *     intermediate data is released before `run()` returns.
  *
  * Choosing an algorithm: "randomized_contraction" is a good default. Every iteration removes the
  * merged vertices and the edges between them, so the iterations get cheaper as the run goes on.
- * "two_phase" keeps every vertex that has edges until the end, so on sparse graphs every
- * iteration processes about as many edges as the input. Consider "two_phase":
+ * "two_phase" keeps every vertex that has edges until the end, except the leaves that it removes
+ * once when they are more than half of those vertices, so on sparse graphs every iteration
+ * before that processes about as many edges as the input. Consider "two_phase":
  *   - when no directory is available: in the MEMORY mode of "spark.graph.staticDataMode" with
  *     local checkpoints, it needs neither a working directory nor the checkpoint directory of the
  *     `SparkContext`, while "randomized_contraction" always needs a working directory;
@@ -157,7 +160,10 @@ class ConnectedComponents private[graph] (private val graph: GraphFrame) {
   /**
    * Sets whether the vertex IDs are the labels of the components (default: false). With true,
    * "component" is the minimal vertex ID of the component, with the type of the vertex IDs,
-   * instead of a pseudo-random `LongType` component ID. It costs one more aggregation and join.
+   * instead of the `LongType` component ID of the algorithm. For "randomized_contraction", and
+   * for "two_phase" with non-integral vertex IDs, it costs one more aggregation and join; for
+   * "two_phase" with integral vertex IDs, whose component ID already is the minimal vertex ID, it
+   * costs only a cast. See the class documentation for the component IDs of each algorithm.
    *
    * @param value
    *   true for the minimal vertex ID

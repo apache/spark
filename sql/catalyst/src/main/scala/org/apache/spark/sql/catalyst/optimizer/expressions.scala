@@ -49,8 +49,7 @@ import org.apache.spark.util.Utils
  * equivalent [[Literal]] values.
  */
 object ConstantFolding extends Rule[LogicalPlan] {
-  // This tag is for avoid repeatedly evaluating expression inside conditional expression
-  // which has already failed to evaluate before.
+  // Avoid retrying failed constant folds in conditional expressions and MERGE instructions.
   private[sql] val FAILED_TO_EVALUATE = TreeNodeTag[Unit]("FAILED_TO_EVALUATE")
 
   private def hasNoSideEffect(e: Expression): Boolean = e match {
@@ -86,9 +85,7 @@ object ConstantFolding extends Rule[LogicalPlan] {
       evalToLiteral(expr)
     } catch {
       case NonFatal(_) if isConditionalBranch =>
-        // When doing constant folding inside conditional expressions, we should not fail
-        // during expression evaluation, as the branch we are evaluating may not be reached at
-        // runtime, and we shouldn't fail the query, to match the original behavior.
+        // Defer failures in expressions that may not be evaluated at runtime.
         if (failed == null) expr.setTagValue(FAILED_TO_EVALUATE, ()) else failed.add(expr)
         expr
     }
@@ -106,6 +103,10 @@ object ConstantFolding extends Rule[LogicalPlan] {
       failed: java.util.Set[Expression] = null): Expression = e match {
     case c: ConditionalExpression if !c.foldable =>
       c.mapChildren(constantFolding(_, isConditionalBranch = true, failed))
+
+    case i: MergeRows.Instruction =>
+      // MERGE evaluates one instruction list per row and stops at the first match.
+      i.mapChildren(constantFolding(_, isConditionalBranch = true, failed))
 
     // Skip redundant folding of literals. This rule is technically not necessary. Placing this
     // here avoids running the next rule for Literal values, which would create a new Literal
@@ -540,7 +541,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * `spark.sql.optimizer.excludedRules` does not exclude, and does not fold if that excludes
    * [[ConstantFolding]].
    */
-  private def simplify(e: Expression): Option[(Expression, Boolean)] = {
+  private[optimizer] def simplify(e: Expression): Option[(Expression, Boolean)] = {
     val excluded = excludedRules
     if (excluded(ConstantFolding.ruleName)) return Some((e, false))
     def included(rules: Seq[Rule[LogicalPlan]]) = rules.filterNot(r => excluded(r.ruleName))
@@ -596,6 +597,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
   private val SIMPLIFY_RULES_AFTER_FOLDING: Seq[Rule[LogicalPlan]] = Seq(
     ReorderAssociativeOperator,
     LikeSimplification,
+    RLikeSimplification,
     BooleanSimplification,
     SimplifyConditionals,
     PushFoldableIntoBranches,
@@ -1777,6 +1779,116 @@ object LikeSimplification extends Rule[LogicalPlan] with PredicateHelper {
       simplifyMultiLike(child, patterns, l)
     case l @ NotLikeAny(child, patterns) if CollapseProject.isCheap(child) =>
       simplifyMultiLike(child, patterns, l)
+  }
+}
+
+
+/**
+ * Rewrites RLIKE's unanchored `find()` search for a literal alternation into `Contains`
+ * predicates, avoiding regular-expression backtracking.
+ *
+ * The rewrite is opt-in through `spark.sql.optimizer.rlikeSimplification.enabled` and requires
+ * `spark.sql.optimizer.regexPatternCostEstimateVersion` 2 or later. Versions 0 and 1 keep RLIKE,
+ * so a streaming query restarted from a checkpoint that predates the rewrite keeps its plan.
+ * Any pattern is rewritten only for UTF8_BINARY inputs. Patterns over 4096 UTF-16 code units or
+ * with over 64 alternatives stay RLIKE to bound expression and generated-code growth. A leading
+ * or trailing `.*`, including on one alternative, and a plain
+ * outer group are removed. Anchors, escapes, empty alternatives, an internal `.*`, and all
+ * other regex constructs are left unchanged. Null patterns are not rewritten by this rule.
+ * Multiple alternatives require a deterministic input that is cheap to
+ * duplicate, such as an attribute or lambda variable, because the replacement reads it once per
+ * alternative.
+ */
+object RLikeSimplification extends Rule[LogicalPlan] with PredicateHelper {
+  private val MAX_PATTERN_LENGTH = 4096
+  private val MAX_ALTERNATIVES = 64
+
+  private def isLiteralChar(c: Char): Boolean =
+    c != '.' && c != '*' && c != '+' && c != '?' && c != '{' && c != '}' &&
+    c != '[' && c != ']' && c != '(' && c != ')' && c != '|' && c != '^' &&
+    c != '$' && c != '\\' &&
+    // U+FFFD is not a regex metacharacter, but RLIKE can produce it by replacing malformed
+    // UTF-8, whereas Contains searches the original bytes, so alternatives containing it
+    // must remain on RLIKE.
+    c != 0xFFFD.toChar
+
+  // find() lets a leading or trailing `.*` match empty, so removing it keeps the match.
+  // An internal `.*` is left in place.
+  private def stripEdgeDotStar(pattern: String): String = {
+    var s = pattern
+    var stripped = true
+    while (stripped && s.nonEmpty) {
+      stripped = false
+      if (s.startsWith(".*")) {
+        s = s.substring(2)
+        stripped = true
+      }
+      if (s.endsWith(".*")) {
+        s = s.substring(0, s.length - 2)
+        stripped = true
+      }
+    }
+    s
+  }
+
+  private def simplifyRLike(input: Expression, pattern: String): Option[Expression] = {
+    if (pattern.length > MAX_PATTERN_LENGTH) return None
+
+    // Other collations can give Contains different case-matching semantics from Java regex.
+    val inputType = input.dataType.asInstanceOf[StringType]
+    if (!inputType.isUTF8BinaryCollation) return None
+
+    // Escapes are unsupported; this also avoids interpreting escaped wrapper characters.
+    if (pattern.contains('\\')) return None
+
+    // Remove redundant outer wrappers. A leftover group character fails the literal check.
+    var s = pattern
+    var progressed = true
+    while (progressed && s.nonEmpty) {
+      progressed = false
+      val stripped = stripEdgeDotStar(s)
+      if (stripped != s) {
+        s = stripped
+        progressed = true
+      }
+      val n = s.length
+      if (n >= 2 && s.charAt(0) == '(' && s.charAt(n - 1) == ')') {
+        s = s.substring(1, n - 1)
+        progressed = true
+      }
+    }
+
+    // `foo.*|bar` keeps its `.*` off the edge of the whole pattern, so strip each side.
+    val alternatives = s.split("\\|", -1).toSeq.map(stripEdgeDotStar)
+
+    // Empty alternatives, including a `.*` that strips to nothing, match every string.
+    // Repeating an input can change a nondeterministic value or duplicate costly evaluation.
+    // Lambda variables are cheap reads, although CollapseProject.isCheap rejects them.
+    val canRepeatInput = input.deterministic &&
+      (CollapseProject.isCheap(input) || input.isInstanceOf[NamedLambdaVariable])
+    if (alternatives.size > MAX_ALTERNATIVES ||
+        alternatives.exists(a => a.isEmpty || !a.forall(isLiteralChar)) ||
+        (alternatives.size > 1 && !canRepeatInput)) {
+      None
+    } else {
+      // Preserve the collation without applying the input's CHAR/VARCHAR limits to the pattern.
+      val patternType = StringHelper.plainStringType(inputType)
+      val contains = alternatives.map(a => Contains(input, Literal.create(a, patternType)))
+      Some(if (contains.size == 1) contains.head else buildBalancedPredicate(contains, Or))
+    }
+  }
+
+  def apply(plan: LogicalPlan): LogicalPlan = {
+    // Versions 0 and 1 predate this rewrite, so streaming queries pinned to them keep RLIKE.
+    if (conf.getConf(SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION) < 2 ||
+        !conf.getConf(SQLConf.RLIKE_SIMPLIFICATION_ENABLED)) {
+      return plan
+    }
+
+    plan.transformAllExpressionsWithPruning(_.containsPattern(RLIKE), ruleId) {
+      case r @ RLike(input, Literal(pattern, _: StringType)) if pattern != null =>
+        simplifyRLike(input, pattern.toString).getOrElse(r)
+    }
   }
 }
 

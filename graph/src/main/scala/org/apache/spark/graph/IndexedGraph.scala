@@ -188,8 +188,10 @@ private[graph] object IndexedGraph {
    *   the graph
    * @param checkpointer
    *   the checkpointer of the run, which owns the mapping. It must not be closed before
-   *   everything derived from the result is materialized. A Parquet one is expected: a
-   *   persist-based one keeps the long IDs only while no block of the mapping is lost.
+   *   everything derived from the result is materialized. A Parquet one keeps the mapping in
+   *   files that survive the loss of executors; a persist-based one recomputes a lost or
+   *   released block of the mapping from the vertices, which gives the same long IDs only when
+   *   the vertices are deterministic.
    * @param numPartitions
    *   the number of partitions of the mapping. The long IDs depend on it
    * @return

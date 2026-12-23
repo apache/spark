@@ -1181,7 +1181,7 @@ case class MapObjects private(
     val lambdaSqlType = UserDefinedType.sqlType(lambdaFunction.dataType)
     val genFunctionValue: String = TypeOps(lambdaSqlType)
         .flatMap(_.rowRepresentationType).getOrElse(lambdaSqlType) match {
-      case StructType(_) => makeCopyIfInstanceOf(classOf[UnsafeRow], genFunction.value)
+      case StructLike(_) => makeCopyIfInstanceOf(classOf[UnsafeRow], genFunction.value)
       case ArrayType(_, _) => makeCopyIfInstanceOf(classOf[UnsafeArrayData], genFunction.value)
       case MapType(_, _, _) => makeCopyIfInstanceOf(classOf[UnsafeMapData], genFunction.value)
       case _ => genFunction.value
@@ -1453,7 +1453,7 @@ case class CatalystToExternalMap private(
       val lambdaSqlType = UserDefinedType.sqlType(lambdaFunction.dataType)
       TypeOps(lambdaSqlType)
         .flatMap(_.rowRepresentationType).getOrElse(lambdaSqlType) match {
-        case StructType(_) => makeCopyIfInstanceOf(classOf[UnsafeRow], genFunction.value)
+        case StructLike(_) => makeCopyIfInstanceOf(classOf[UnsafeRow], genFunction.value)
         case ArrayType(_, _) => makeCopyIfInstanceOf(classOf[UnsafeArrayData], genFunction.value)
         case MapType(_, _, _) => makeCopyIfInstanceOf(classOf[UnsafeMapData], genFunction.value)
         case _ => genFunction.value
