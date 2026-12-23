@@ -1049,7 +1049,10 @@ final class GapFillNeighborsWindowFunctionFrame(
     newMutableProjection(function.timeColumn +: function.valueColumns, inputSchema)
   private[this] val aheadTime = newMutableProjection(Seq(function.timeColumn), inputSchema)
   // Only BFILL and LINEAR columns read rows ahead, so only they get a scan, which finds the first
-  // non-NULL value after the current row and its time.
+  // non-NULL value after the current row and its time. Each such column has its own scan, so
+  // when the partition has spilled, each scan reads the spilled rows again and holds its own
+  // spill reader open. One scan for all columns would have to keep the values found for each
+  // column until the current row reaches them, so each column keeps its own scan.
   private[this] val scans = function.valueColumns.zip(methods).zipWithIndex.map {
     case ((value, GapFillMethod.BackwardFill | GapFillMethod.Linear), column) =>
       new ForwardSourceScan(newMutableProjection(Seq(function.timeColumn, value), inputSchema),
@@ -1061,7 +1064,6 @@ final class GapFillNeighborsWindowFunctionFrame(
       throw SparkException.internalError(s"The GAP FILL frame has no $method column.")
   }.toArray
 
-  private[this] var input: ExternalAppendOnlyUnsafeRowArray = _
   private[this] var ahead: Iterator[UnsafeRow] = _
   private[this] var previousTimeIsNull = true
   // The index of the row that `write` gets next. The frame counts the rows itself.
@@ -1075,7 +1077,6 @@ final class GapFillNeighborsWindowFunctionFrame(
     // The last row of the previous partition closed the iterator one row ahead, unless the
     // partition was left before its last row was written.
     closeAhead()
-    input = rows
     ahead = rows.generateIterator()
     if (ahead.hasNext) {
       ahead.next()

@@ -319,9 +319,9 @@ class WindowFunctionFrameSuite extends SparkFunSuite with LocalSparkContext {
           .collect().head
         assert(fills.forall(_ == firstValue), method)
         // Each partition spills into several files. The frame leaves each partition in its
-        // middle, where its iterator one row ahead, and the BFILL scan, still hold a spill file
-        // open, so only the next partition can close them. Readers left open would keep spill
-        // files of every partition open until the task ended.
+        // middle, where its iterator one row ahead, and for BFILL or LINEAR the scan of the
+        // column, still hold a spill file open, so only the next partition can close them.
+        // Readers left open would keep spill files of every partition open until the task ended.
         assert(openedFiles <= 0, s"$method: the frame left $openedFiles more spill files open")
     }
   }
