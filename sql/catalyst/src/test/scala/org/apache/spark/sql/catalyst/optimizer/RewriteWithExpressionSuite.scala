@@ -1071,4 +1071,27 @@ class RewriteWithExpressionSuite extends PlanTest {
     // excludes too, and fail the query on a row whose JSON is invalid.
     assert(RewriteWithExpression(plan) === plan)
   }
+
+  test("a With in a KeepWithInPlace stays where it is, also when rebuilt or optimized again") {
+    val a = testRelation.output.head
+    // Read twice and not cheap, so the definition gains from being shared.
+    val definition = rand(0) + a
+    val w = With(definition) { case Seq(ref) => ref * ref }
+    val plan = testRelation.select(KeepWithInPlace(w).as("col"))
+    // Without the marker, the definition would be hoisted into a projection below.
+    assert(RewriteWithExpression(testRelation.select(w.as("col"))).children.head
+      .isInstanceOf[Project])
+    assert(RewriteWithExpression(plan) === plan)
+    assert(RewriteWithExpression(RewriteWithExpression(plan)) === plan)
+    // A rule that rebuilds the With keeps the marker, which is a node of the tree.
+    val rebuilt = plan.transformAllExpressions { case w: With => w.copy(child = w.child) }
+    assert(RewriteWithExpression(rebuilt) === rebuilt)
+  }
+
+  test("a KeepWithInPlace is dropped once no With is left in it") {
+    val Seq(a, b) = testRelation.output
+    val w = With(a + b) { case Seq(ref) => ref + 1 }
+    val plan = testRelation.select(KeepWithInPlace(w).as("col"))
+    comparePlans(RewriteWithExpression(plan), testRelation.select(((a + b) + 1).as("col")))
+  }
 }

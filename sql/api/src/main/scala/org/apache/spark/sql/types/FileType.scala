@@ -83,8 +83,16 @@ import org.apache.spark.annotation.Unstable
  * system rejects with an access-denied error, or a directory. Other I/O failures fail the task so
  * it can be retried, including an existing file that fails to open as not found, as the local
  * file system reports a file that the process may not read. The cast to STRING does not check
- * that the bytes are UTF-8, as the cast of a BINARY does not. A FILE inside an array, struct or
- * map does not cast to BINARY or STRING yet. The files are read with the Hadoop configuration of
+ * that the bytes are UTF-8, as the cast of a BINARY does not. A cast that the user writes
+ * also reads a FILE at any depth in an array element, a struct field or a map value, when
+ * its place in the target type is BINARY or STRING, or when an array, struct or map that
+ * holds it is cast to STRING, which renders the read bytes as it renders a BINARY in the
+ * same place. Each such read has its own `spark.sql.fileType.maxBytesToRead` limit, and a
+ * `TRY_CAST` that gives NULL for a read makes only that element, field or value NULL. Any
+ * other target type for such a FILE is accepted or rejected at analysis as for a FILE on its
+ * own. When the place of such a FILE in the target type is BINARY or STRING and cannot hold
+ * NULL, such as a NOT NULL struct field, the cast fails at analysis, as the result of a read
+ * is always nullable. The files are read with the Hadoop configuration of
  * the session at the time of the analysis, so a Dataset that was analyzed before a setting
  * changed keeps the old one. Plans that differ only in that configuration count as the same plan
  * for the reuse of exchanges and subqueries and for cached data, so a query that combines such

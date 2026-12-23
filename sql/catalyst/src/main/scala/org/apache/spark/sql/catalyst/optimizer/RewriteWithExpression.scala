@@ -312,11 +312,19 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
     counts.filter(_._2 > 1).keys.toSet
   }
 
-  /** `e` with `inlineDefsThatGainNothing` applied to every `With`, bottom-up for nested ones. */
+  /**
+   * `e` with `inlineDefsThatGainNothing` applied to every `With`, bottom-up for nested ones, and
+   * without the [[KeepWithInPlace]] markers that no `With` is left in.
+   */
   private def inlineWithsThatGainNothing(e: Expression): Expression =
     e.transformUpWithPruning(_.containsPattern(WITH_EXPRESSION)) {
       case w: With => inlineDefsThatGainNothing(w)
+      case inPlace: KeepWithInPlace => dropEmptyMarker(inPlace)
     }
+
+  /** The child of `inPlace` once no `With` is left in it, which a marker then only hides. */
+  private def dropEmptyMarker(inPlace: KeepWithInPlace): Expression =
+    if (inPlace.child.containsPattern(WITH_EXPRESSION)) inPlace else inPlace.child
 
   /**
    * The `condition` and `groupFilterCondition` of a row-level write rewritten as `apply` explains,
@@ -341,6 +349,7 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
       case w: With =>
         lazy val multiplyReferenced = multiplyReferencedIds(w.child, w.defs)
         inlineDefs(w)(d => canSubstitute(d.child, d.id, multiplyReferenced, requireCheap = false))
+      case inPlace: KeepWithInPlace => dropEmptyMarker(inPlace)
     }
 
   /**
@@ -392,9 +401,8 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
       // consumer may be a filtered aggregate or a lambda that evaluates it only for some rows.
       case canonicalized: KnownVariantCanonicalized => inlineWithsThatGainNothing(canonicalized)
 
-      case w: With if w.getTagValue(MemoizeSimpleCaseOperand.READ_IN_PLACE).isDefined ||
-          w.getTagValue(With.READ_IN_PLACE).isDefined =>
-        inlineWithsThatGainNothing(w)
+      // The `With`s under this marker stay where they are, as the marker documents.
+      case inPlace: KeepWithInPlace => inlineWithsThatGainNothing(inPlace)
       // Do not handle nested With in one pass. Leave it to the next rule executor batch.
       case w: With if !isNestedWith =>
         // Rewrite nested With expressions first

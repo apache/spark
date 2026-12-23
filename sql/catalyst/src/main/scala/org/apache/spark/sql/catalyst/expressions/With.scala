@@ -24,7 +24,6 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodegenFallback, ExprCode}
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
-import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMON_EXPR_REF, TreePattern, WITH_EXPRESSION}
 import org.apache.spark.sql.types.DataType
 
@@ -271,10 +270,21 @@ case class With(child: Expression, defs: Seq[CommonExpressionDef])
   )
 }
 
-object With {
-  // Keep a scoped expression at its evaluation site instead of hoisting it into a projection.
-  val READ_IN_PLACE = TreeNodeTag[Unit]("with_read_in_place")
+/**
+ * Marks the [[With]]s in `child` as evaluated where they are: the optimizer inlines the
+ * definitions that gain nothing from being shared, but never hoists one into a projection, and
+ * drops this marker once no `With` is left in `child`. A builder of a `With` whose definition must
+ * be evaluated once per evaluation of the `With`, such as a nondeterministic value that a lambda
+ * function reads, or that is read only for some rows, wraps it in this. As a node of the tree,
+ * unlike a tag, it is kept by a rule that rebuilds the `With`. Its data type, nullability and
+ * evaluation are those of `child`.
+ */
+case class KeepWithInPlace(child: Expression) extends TaggingExpression {
+  override protected def withNewChildInternal(newChild: Expression): KeepWithInPlace =
+    copy(child = newChild)
+}
 
+object With {
   /**
    * Helper function to create a [[With]] statement with an arbitrary number of common expressions.
    * Note that the number of arguments in `commonExprs` should be the same as the number of

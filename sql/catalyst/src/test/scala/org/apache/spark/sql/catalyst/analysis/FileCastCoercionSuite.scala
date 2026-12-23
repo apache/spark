@@ -18,7 +18,7 @@ package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, InternalRow}
-import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayTransform, AttributeReference, Cast, EvalMode, Expression, FileTypeCastUtils, GenericInternalRow, LeafExpression, Literal, TransformValues, With}
+import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayTransform, AttributeReference, Cast, CreateNamedStruct, EvalMode, Expression, FileTypeCastUtils, GenericInternalRow, GreaterThan, If, KeepWithInPlace, LambdaFunction, LeafExpression, Literal, NamedLambdaVariable, Rand, TransformValues, With}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.optimizer.RewriteWithExpression
@@ -117,7 +117,7 @@ class FileCastCoercionSuite extends AnalysisTest {
       val array = AttributeReference("a", ArrayType(FileType.external))()
       val struct = AttributeReference("s", new StructType().add("x", FileType.external))()
       val map = AttributeReference("m", MapType(StringType, FileType.external))()
-      Seq(array -> classOf[ArrayTransform], struct -> classOf[With],
+      Seq(array -> classOf[ArrayTransform], struct -> classOf[KeepWithInPlace],
         map -> classOf[TransformValues]).foreach { case (attr, expected) =>
         Seq(EvalMode.ANSI, EvalMode.LEGACY, EvalMode.TRY).foreach { mode =>
           val cast = FileCastCoercion(userCast(attr, StringType, mode)).asInstanceOf[Cast]
@@ -184,6 +184,89 @@ class FileCastCoercionSuite extends AnalysisTest {
     assert(second.getInt(1) === 2)
     assert(source.count === 2)
     assert(FileTypeCastUtils.rewriteFiles(source, source.dataType, failOnError = true).isEmpty)
+  }
+
+  test("the struct rewrite keeps the nullability that the source declares") {
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+      val fileAndInt = new StructType().add("f", FileType.external).add("n", IntegerType, false)
+      val stringAndInt = new StructType().add("f", StringType).add("n", IntegerType, false)
+      // A nullable source keeps its NOT NULL field NOT NULL, under the null check.
+      val nullable = AttributeReference("s", fileAndInt, nullable = true)()
+      val nullableCast = FileCastCoercion(userCast(nullable, stringAndInt)).asInstanceOf[Cast]
+      assert(nullableCast.child.dataType === new StructType()
+        .add("f", BinaryType).add("n", IntegerType, false))
+      assert(nullableCast.child.nullable)
+      assert(nullableCast.checkInputDataTypes().isSuccess)
+      // A source that cannot be NULL gets no null check, so the struct cannot be NULL either.
+      val nonNull = AttributeReference("s", fileAndInt, nullable = false)()
+      val nonNullCast = FileCastCoercion(userCast(nonNull, stringAndInt)).asInstanceOf[Cast]
+      assert(!nonNullCast.child.nullable)
+      assert(nonNullCast.collectFirst { case i: If => i }.isEmpty)
+      // So a non-null element and a NOT NULL nested struct stay so.
+      val array = AttributeReference("a", ArrayType(fileAndInt, containsNull = false))()
+      val arrayCast = FileCastCoercion(userCast(array, ArrayType(stringAndInt, false)))
+        .asInstanceOf[Cast]
+      assert(arrayCast.child.dataType === ArrayType(new StructType()
+        .add("f", BinaryType).add("n", IntegerType, false), containsNull = false))
+      assert(arrayCast.checkInputDataTypes().isSuccess)
+      val nested = AttributeReference("s",
+        new StructType().add("a", fileAndInt, nullable = false), nullable = true)()
+      val nestedCast = FileCastCoercion(
+        userCast(nested, new StructType().add("a", stringAndInt, nullable = false)))
+        .asInstanceOf[Cast]
+      assert(nestedCast.checkInputDataTypes().isSuccess)
+      // The read itself is always nullable, so a NOT NULL target for it stays rejected.
+      val notNullRead = userCast(nonNull,
+        new StructType().add("f", StringType, false).add("n", IntegerType, false))
+      assert(FileCastCoercion(notNullRead) eq notNullRead)
+    }
+  }
+
+  test("a rewritten cast that still fails its type check is left as written") {
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+      val twoFiles = new StructType().add("a", FileType.external).add("b", FileType.external)
+      val struct = AttributeReference("s", twoFiles)()
+      val target = new StructType().add("a", StringType).add("b", IntegerType)
+      Seq[(AttributeReference, DataType)](
+        struct -> target,
+        AttributeReference("as", ArrayType(twoFiles))() -> ArrayType(target),
+        AttributeReference("ms", MapType(StringType, twoFiles))() -> MapType(StringType, target)
+      ).foreach { case (attr, to) =>
+        val cast = userCast(attr, to)
+        assert(FileCastCoercion(cast) eq cast)
+        assertAnalysisErrorCondition(
+          project(cast, attr),
+          "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+          Map(
+            "sqlExpr" -> s"\"${attr.name}\"",
+            "srcType" -> s"\"${attr.dataType.sql}\"",
+            "targetType" -> s"\"${to.sql}\""))
+      }
+    }
+  }
+
+  test("the struct rewrite keeps its With in place when a rule rebuilds the With") {
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+      val files = AttributeReference("fs", ArrayType(FileType.external))()
+      val x = NamedLambdaVariable("x", FileType.external, nullable = true)
+      // A nondeterministic source that reads the lambda variable, so that the main path of the
+      // With rewrite could only inline it, once at the null check and once at the field read.
+      val struct = CreateNamedStruct(Seq(Literal("f"), x))
+      val source = If(GreaterThan(Rand(Literal(0L)), Literal(0.5)),
+        struct, Literal(null, struct.dataType))
+      val rewritten = FileTypeCastUtils.rewriteFiles(
+        source, new StructType().add("f", StringType), failOnError = true).get
+      // A rule that rebuilds the With with `copy` drops any tree node tag on it.
+      val rebuilt = rewritten.transform { case w: With => w.copy(child = w.child) }
+      val plan = Project(
+        Seq(Alias(ArrayTransform(files, LambdaFunction(rebuilt, Seq(x))), "c")()),
+        LocalRelation(files))
+      val optimized = RewriteWithExpression(plan)
+      val withs = optimized.expressions.flatMap(_.collect { case w: With => w })
+      assert(withs.size === 1)
+      assert(withs.head.defs.map(_.child) === Seq(source))
+      assert(optimized.expressions.exists(_.exists(_.isInstanceOf[KeepWithInPlace])))
+    }
   }
 
   test("casts of other types are unchanged") {

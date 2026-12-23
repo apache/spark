@@ -901,7 +901,7 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 -- !query
 SELECT TRY_CAST(array(f, CAST(NULL AS FILE)) AS ARRAY<STRING>) FROM files WHERE id = 1
 -- !query analysis
-Project [try_cast(transform(array(f#x, cast(null as file)), lambdafunction(loadfilecontent(lambda x#x), lambda x#x, false)) as array<string>) AS TRY_CAST(array(f, CAST(NULL AS FILE)) AS ARRAY<STRING>)#x]
+Project [try_cast(transform(array(f#x, cast(null as file)), lambdafunction(loadfilecontent(lambda x#x), lambda x#x, false)) as array<string>) AS array(f, CAST(NULL AS FILE))#x]
 +- Filter (id#x = 1)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -962,7 +962,7 @@ Project [try_cast(transform(array(f#x), lambdafunction(loadfilecontent(lambda x#
 SELECT TRY_CAST(named_struct('x', f, 'i', 5) AS STRUCT<x: BINARY, i: INT>)
 FROM files WHERE id = 1
 -- !query analysis
-Project [try_cast(with(if (isnull(commonexpressionref(CommonExpressionId(x,false), StructField(x,FileType(UNKNOWN),true), StructField(i,IntegerType,false), false))) null else named_struct(x, loadfilecontent(commonexpressionref(CommonExpressionId(x,false), StructField(x,FileType(UNKNOWN),true), StructField(i,IntegerType,false), false).x), i, commonexpressionref(CommonExpressionId(x,false), StructField(x,FileType(UNKNOWN),true), StructField(i,IntegerType,false), false).i), commonexpressiondef(named_struct(x, f#x, i, 5), CommonExpressionId(x,false))) as struct<x:binary,i:int>) AS TRY_CAST(named_struct(x, f, i, 5) AS STRUCT<x: BINARY, i: INT>)#x]
+Project [try_cast(keepwithinplace(with(named_struct(x, loadfilecontent(commonexpressionref(CommonExpressionId(x,false), StructField(x,FileType(UNKNOWN),true), StructField(i,IntegerType,false), false).x), i, commonexpressionref(CommonExpressionId(x,false), StructField(x,FileType(UNKNOWN),true), StructField(i,IntegerType,false), false).i), commonexpressiondef(named_struct(x, f#x, i, 5), CommonExpressionId(x,false)))) as struct<x:binary,i:int>) AS named_struct(x, f, i, 5)#x]
 +- Filter (id#x = 1)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -992,7 +992,7 @@ Project [try_cast(with(if (isnull(commonexpressionref(CommonExpressionId(x,false
 -- !query
 SELECT TRY_CAST(map('k', f) AS MAP<STRING, STRING>) FROM files WHERE id = 1
 -- !query analysis
-Project [try_cast(transform_values(map(k, f#x), lambdafunction(loadfilecontent(lambda v#x), lambda k#x, lambda v#x, false)) as map<string,string>) AS TRY_CAST(map(k, f) AS MAP<STRING, STRING>)#x]
+Project [try_cast(transform_values(map(k, f#x), lambdafunction(loadfilecontent(lambda v#x), lambda k#x, lambda v#x, false)) as map<string,string>) AS map(k, f)#x]
 +- Filter (id#x = 1)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -1022,7 +1022,7 @@ Project [try_cast(transform_values(map(k, f#x), lambdafunction(loadfilecontent(l
 -- !query
 SELECT CAST(array(f) AS ARRAY<STRING>) FROM files WHERE id = 1
 -- !query analysis
-Project [cast(transform(array(f#x), lambdafunction(loadfilecontent(lambda x#x), lambda x#x, false)) as array<string>) AS CAST(array(f) AS ARRAY<STRING>)#x]
+Project [cast(transform(array(f#x), lambdafunction(loadfilecontent(lambda x#x), lambda x#x, false)) as array<string>) AS array(f)#x]
 +- Filter (id#x = 1)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -1082,7 +1082,7 @@ Project [cast(transform(array(f#x), lambdafunction(loadfilecontent(lambda x#x), 
 -- !query
 SELECT CAST(named_struct('x', f) AS STRUCT<x: BINARY>) FROM files WHERE id = 5
 -- !query analysis
-Project [cast(with(if (isnull(commonexpressionref(CommonExpressionId(x,false), StructField(x,FileType(UNKNOWN),true), false))) null else named_struct(x, loadfilecontent(commonexpressionref(CommonExpressionId(x,false), StructField(x,FileType(UNKNOWN),true), false).x)), commonexpressiondef(named_struct(x, f#x), CommonExpressionId(x,false))) as struct<x:binary>) AS CAST(named_struct(x, f) AS STRUCT<x: BINARY>)#x]
+Project [cast(keepwithinplace(with(named_struct(x, loadfilecontent(commonexpressionref(CommonExpressionId(x,false), StructField(x,FileType(UNKNOWN),true), false).x)), commonexpressiondef(named_struct(x, f#x), CommonExpressionId(x,false)))) as struct<x:binary>) AS named_struct(x, f)#x]
 +- Filter (id#x = 5)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])

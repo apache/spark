@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.{CodegenObjectFactoryMode, Literal}
 import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.plans.Inner
-import org.apache.spark.sql.catalyst.plans.logical.{Join, LocalRelation, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
 import org.apache.spark.sql.execution.{ExtendedMode, FileSourceScanExec, FilterExec, SparkPlan, TakeOrderedAndProjectExec}
@@ -1157,13 +1157,110 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
                     assert(named.columns.toSeq === Seq("a", "upper(CAST(a AS STRING))"))
                     checkRows(named, Row(Seq("ab"), "[AB]"))
                     val expressionName = sql("SELECT CAST(array(f) AS ARRAY<STRING>) FROM files")
-                    assert(expressionName.columns.toSeq ===
-                      Seq("CAST(array(f) AS ARRAY<STRING>)"))
+                    assert(expressionName.columns.toSeq === Seq("array(f)"))
                     checkRows(expressionName, Row(Seq("ab")))
                     checkRows(sql("SELECT string(array(f)) FROM files"), Row("[ab]"))
                     intercept[AnalysisException] {
                       sql("SELECT CAST(array(f) AS ARRAY<INT>) FROM files")
                     }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("nested FILE casts are named and type checked like the same casts of a BINARY") {
+    def checkRows(df: DataFrame, expected: Row): Unit = {
+      // checkAnswer creates a Dataset operator unsupported by the single-pass analyzer.
+      RowComparisonUtils.sameRows(Seq(expected), df.collect().toSeq).foreach(fail(_))
+    }
+    withTempDir { dir =>
+      val uri = writeFile(dir, "a.txt", utf8("ab"))
+      withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+        withLiteralFilesView((1, uri, None, None)) {
+          withTempView("binaries") {
+            // The same column name, holding the bytes of the file as a BINARY.
+            sql("CREATE TEMPORARY VIEW binaries AS SELECT 1 AS id, CAST('ab' AS BINARY) AS f")
+            Seq("false", "true").foreach { singlePass =>
+              withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+                  SQLConf.ANSI_ENABLED.key -> "true",
+                  SQLConf.STABLE_DERIVED_COLUMN_ALIAS_ENABLED.key -> "false") {
+                withClue(s"single-pass=$singlePass: ") {
+                  def columns(select: String, view: String): Seq[String] =
+                    sql(s"SELECT $select FROM $view").columns.toSeq
+                  Seq(
+                    "CAST(array(f) AS ARRAY<STRING>)" -> "array(f)",
+                    "TRY_CAST(map('k', f) AS MAP<STRING, STRING>)" -> "map(k, f)",
+                    "CAST(named_struct('x', f) AS STRUCT<x: BINARY>)" -> "named_struct(x, f)",
+                    "TRY_CAST(named_struct('x', f) AS STRUCT<x: STRING>)" -> "named_struct(x, f)",
+                    "CAST(array(f) AS STRING)" -> "CAST(array(f) AS STRING)",
+                    "upper(string(f))" -> "upper(f)",
+                    "string(array(f))" -> "array(f)",
+                    "concat(string(f), 'x' COLLATE UTF8_LCASE)" -> null,
+                    "concat(string(array(f)), 'x' COLLATE UTF8_LCASE)" -> null,
+                    "array_contains(CAST(array(f) AS ARRAY<STRING>), 'ab' COLLATE UTF8_LCASE)" ->
+                      null
+                  ).foreach { case (select, expected) =>
+                    val name = columns(select, "files")
+                    assert(name === columns(select, "binaries"), select)
+                    if (expected != null) assert(name === Seq(expected), select)
+                    assert(!name.head.contains("lambdafunction"), select)
+                  }
+                  assert(columns("concat(string(f), 'x' COLLATE UTF8_LCASE)", "files") ===
+                    Seq("concat(f, collate(x, UTF8_LCASE))"))
+
+                  // A hidden aggregate of HAVING and ORDER BY is named after the cast as written.
+                  Seq(
+                    "SELECT count(*) FROM files GROUP BY id HAVING max(CAST(f AS STRING)) > ''",
+                    "SELECT id FROM files GROUP BY id ORDER BY max(CAST(array(f) AS STRING))"
+                  ).foreach { query =>
+                    val names = sql(query).queryExecution.analyzed.collect {
+                      case a: Aggregate => a.aggregateExpressions.map(_.name)
+                    }.flatten
+                    assert(names.exists(_.startsWith("max(CAST(")), s"$query: $names")
+                    assert(!names.exists(_.contains("tempresolvedcolumn")), s"$query: $names")
+                  }
+
+                  // A cast that keeps a NOT NULL field or a non-null element passes analysis.
+                  checkRows(sql("SELECT CAST(IF(id = 1, named_struct('content', f, 'n', 1), " +
+                    "NULL) AS STRUCT<content: STRING, n: INT NOT NULL>), " +
+                    "CAST(named_struct('a', named_struct('b', f)) AS " +
+                    "STRUCT<a: STRUCT<b: STRING> NOT NULL>) FROM files"),
+                    Row(Row("ab", 1), Row(Row("ab"))))
+                  val nonNullElements = ArrayType(new StructType().add("f", StringType),
+                    containsNull = false)
+                  checkRows(spark.table("files").select(
+                    functions.array(functions.struct(col("f"))).cast(nonNullElements)),
+                    Row(Seq(Row("ab"))))
+
+                  // A cast that stays invalid after the reads reports the value as written. The
+                  // FILE values of the view cannot be NULL.
+                  Seq(
+                    "named_struct('a', f, 'b', f)" ->
+                      ("named_struct(a, f, b, f)", "STRUCT<a: FILE NOT NULL, b: FILE NOT NULL>",
+                        "STRUCT<a: STRING, b: INT>"),
+                    "array(named_struct('a', f, 'b', f))" ->
+                      ("array(named_struct(a, f, b, f))",
+                        "ARRAY<STRUCT<a: FILE NOT NULL, b: FILE NOT NULL>>",
+                        "ARRAY<STRUCT<a: STRING, b: INT>>"),
+                    "map('k', named_struct('a', f, 'b', f))" ->
+                      ("map(k, named_struct(a, f, b, f))",
+                        "MAP<STRING, STRUCT<a: FILE NOT NULL, b: FILE NOT NULL>>",
+                        "MAP<STRING, STRUCT<a: STRING, b: INT>>")
+                  ).foreach { case (value, (valueSql, srcType, targetType)) =>
+                    val e = intercept[AnalysisException] {
+                      sql(s"SELECT CAST($value AS $targetType) FROM files").collect()
+                    }
+                    assert(e.getCondition === "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
+                    def quoted(s: String): String = "\"" + s + "\""
+                    assert(e.getMessageParameters.asScala === Map(
+                      "sqlExpr" -> quoted(valueSql),
+                      "srcType" -> quoted(srcType),
+                      "targetType" -> quoted(targetType)), value)
                   }
                 }
               }

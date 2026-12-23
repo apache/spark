@@ -81,9 +81,12 @@ object FileTypeCastUtils {
         // The source may be nondeterministic, so evaluate it once for the null check and fields.
         val definition = CommonExpressionDef(expr)
         val source = new CommonExpressionRef(definition)
+        // Under the null check the source is not NULL, so each field read keeps the nullability
+        // that the source declares for it, as `Project.reconcileColumnType` does.
+        val nonNullSource = if (expr.nullable) KnownNotNull(source) else source
         val fields = srcFields.zip(tgtFields).zipWithIndex.map {
           case ((srcField, tgtField), idx) =>
-            val field = GetStructField(source, idx, Some(srcField.name))
+            val field = GetStructField(nonNullSource, idx, Some(srcField.name))
             val rewritten = rewriteFiles(field, tgtField.dataType, failOnError)
             (srcField.name, field, rewritten)
         }
@@ -94,11 +97,14 @@ object FileTypeCastUtils {
             Seq(Literal(name), rewritten.getOrElse(field))
           }
           val rebuilt = CreateNamedStruct(pairs.toSeq)
-          val result = With(If(IsNull(source), Literal.create(null, rebuilt.dataType), rebuilt),
-            Seq(definition))
-          // A struct may be inside a lambda or conditional branch.
-          result.setTagValue(With.READ_IN_PLACE, ())
-          Some(result)
+          val value = if (expr.nullable) {
+            If(IsNull(source), Literal.create(null, rebuilt.dataType), rebuilt)
+          } else {
+            rebuilt
+          }
+          // The struct may be inside a lambda function, which reads the source per element, or
+          // under a filtered aggregate, so the source must not be hoisted into a projection.
+          Some(KeepWithInPlace(With(value, Seq(definition))))
         }
 
       case (ArrayType(srcElem, containsNull), ArrayType(tgtElem, _)) =>

@@ -38,11 +38,18 @@ import org.apache.spark.sql.types.FileType
  * [[org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent]]. The cast to STRING
  * then decodes the bytes as a cast of a BINARY does, so it does not check that they are UTF-8.
  *
- * FILE values inside arrays, structs and map values are rewritten recursively. Each read is
- * bounded independently, and a failed TRY_CAST read makes only that value NULL.
+ * A FILE at any depth in an array element, a struct field or a map value is read in the same
+ * way when its place in the target type is BINARY or STRING, or when a value that holds it is cast
+ * to STRING. Each read has its own size limit, and a failed TRY_CAST read makes only that element,
+ * field or value NULL. The rewrite is kept only when the rewritten cast passes its type check, so
+ * that a cast that stays invalid reports the value as written, with its FILE type.
  */
 object FileCastCoercion {
 
+  /**
+   * The child of a rewritten cast as the user wrote it, which names the cast, as the rewritten
+   * child holds the reads and, for a nested FILE, the lambda functions and struct rebuilds.
+   */
   val ORIGINAL_CHILD = TreeNodeTag[Expression]("file_cast_original_child")
 
   def apply(expression: Expression): Expression = expression match {
@@ -55,7 +62,7 @@ object FileCastCoercion {
           rewritten.copyTagsFrom(cast)
           rewritten.setTagValue(ORIGINAL_CHILD, child)
           rewritten
-        }.getOrElse(cast)
+        }.filter(_.checkInputDataTypes().isSuccess).getOrElse(cast)
       }
     case other => other
   }

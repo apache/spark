@@ -599,7 +599,7 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 -- !query
 SELECT TRY_CAST(array(f, CAST(NULL AS FILE)) AS ARRAY<STRING>) FROM files WHERE id = 1
 -- !query schema
-struct<TRY_CAST(array(f, CAST(NULL AS FILE)) AS ARRAY<STRING>):array<string>>
+struct<array(f, CAST(NULL AS FILE)):array<string>>
 -- !query output
 [null,null]
 
@@ -616,7 +616,7 @@ struct<TRY_CAST(array(f) AS STRING):string>
 SELECT TRY_CAST(named_struct('x', f, 'i', 5) AS STRUCT<x: BINARY, i: INT>)
 FROM files WHERE id = 1
 -- !query schema
-struct<TRY_CAST(named_struct(x, f, i, 5) AS STRUCT<x: BINARY, i: INT>):struct<x:binary,i:int>>
+struct<named_struct(x, f, i, 5):struct<x:binary,i:int>>
 -- !query output
 {"x":null,"i":5}
 
@@ -624,7 +624,7 @@ struct<TRY_CAST(named_struct(x, f, i, 5) AS STRUCT<x: BINARY, i: INT>):struct<x:
 -- !query
 SELECT TRY_CAST(map('k', f) AS MAP<STRING, STRING>) FROM files WHERE id = 1
 -- !query schema
-struct<TRY_CAST(map(k, f) AS MAP<STRING, STRING>):map<string,string>>
+struct<map(k, f):map<string,string>>
 -- !query output
 {"k":null}
 
@@ -655,7 +655,7 @@ struct<CAST(array(f) AS STRING):string>
 -- !query
 SELECT CAST(named_struct('x', f) AS STRUCT<x: BINARY>) FROM files WHERE id = 5
 -- !query schema
-struct<CAST(named_struct(x, f) AS STRUCT<x: BINARY>):struct<x:binary>>
+struct<named_struct(x, f):struct<x:binary>>
 -- !query output
 {"x":null}
 

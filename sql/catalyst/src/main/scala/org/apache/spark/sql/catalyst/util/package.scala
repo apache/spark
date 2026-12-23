@@ -99,15 +99,19 @@ package object util extends Logging {
       } else {
         PrettyAttribute(sql)
       }
-    // Render the original cast, including complex targets that Cast.sql normally omits.
+    // A cast of a value that holds a FILE is named as the same cast of the value as written,
+    // before FileCastCoercion rewrote it to read the files: after the value alone for a cast that
+    // is not user-specified, such as `string(f)`, and otherwise as `Cast.sql` renders it, which
+    // is the value alone for an ARRAY, MAP or STRUCT target.
     case c: Cast if c.getTagValue(FileCastCoercion.ORIGINAL_CHILD).isDefined =>
+      val original = c.getTagValue(FileCastCoercion.ORIGINAL_CHILD).get
       val child = usePrettyExpression(
-        c.getTagValue(FileCastCoercion.ORIGINAL_CHILD).get, shouldTrimTempResolvedColumn)
-      if (c.containsTag(Cast.FUNCTION_CAST)) {
-        PrettyAttribute(child.sql, c.dataType)
+        if (shouldTrimTempResolvedColumn) trimTempResolvedColumn(original) else original,
+        shouldTrimTempResolvedColumn)
+      if (c.containsTag(Cast.USER_SPECIFIED_CAST)) {
+        PrettyAttribute(c.copy(child = child).sql, c.dataType)
       } else {
-        val name = if (c.isTryCast) "TRY_CAST" else "CAST"
-        PrettyAttribute(s"$name(${child.sql} AS ${c.dataType.sql})", c.dataType)
+        PrettyAttribute(child.sql, c.dataType)
       }
     // A read of a file is an implementation detail of a cast of a FILE, so that a name shows the
     // cast as written, such as `upper(CAST(f AS STRING))`. Plans still show the read.

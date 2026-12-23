@@ -127,24 +127,34 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("a FILE nested in another type does not cast to STRING") {
-    val df = Seq(FileRecord(1, f2, Seq(f2))).toDF()
+  test("a FILE nested in another type casts to STRING by reading the file") {
+    // A directory that does not exist on any host, so that the result does not depend on one.
+    val missing = new FileRef("file:///no/such/dir/b.txt", null, null, null, null)
+    val df = Seq(FileRecord(1, missing, Seq(missing))).toDF()
     Seq("true", "false").foreach { ansi =>
       withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
-        Seq(
-          ("files", "files", "\"ARRAY<FILE>\""),
-          ("named_struct('f', file)", "named_struct(f, file)", "\"STRUCT<f: FILE>\"")
-        ).foreach { case (expr, exprSql, srcType) =>
-          val cast = s"CAST($expr AS STRING)"
+        // FileTypeContentSuite reads files that exist.
+        Seq("files", "named_struct('f', file)").foreach { expr =>
           checkError(
-            exception = intercept[AnalysisException](df.selectExpr(cast).collect()),
-            condition = "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-            parameters = Map(
-              "sqlExpr" -> s"\"CAST($exprSql AS STRING)\"",
-              "srcType" -> srcType,
-              "targetType" -> "\"STRING\""),
-            context = ExpectedContext(fragment = cast, start = 0, stop = cast.length - 1))
+            exception = intercept[SparkRuntimeException](
+              df.selectExpr(s"CAST($expr AS STRING)").collect()),
+            condition = "LOAD_FILE_ERROR.FILE_NOT_EXISTS",
+            sqlState = Some("22KD1"),
+            parameters = Map("path" -> missing.uri))
         }
+        checkAnswer(
+          df.selectExpr("TRY_CAST(files AS STRING)", "TRY_CAST(named_struct('f', file) AS STRING)"),
+          Row("[null]", "{null}"))
+        // A nested FILE still casts to no other type than FILE, BINARY and STRING.
+        val cast = "CAST(files AS ARRAY<INT>)"
+        checkError(
+          exception = intercept[AnalysisException](df.selectExpr(cast).collect()),
+          condition = "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+          parameters = Map(
+            "sqlExpr" -> "\"files\"",
+            "srcType" -> "\"ARRAY<FILE>\"",
+            "targetType" -> "\"ARRAY<INT>\""),
+          context = ExpectedContext(fragment = cast, start = 0, stop = cast.length - 1))
       }
     }
   }
