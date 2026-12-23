@@ -2274,7 +2274,9 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
             checkAnswer(df, expected)
             // Any other `Invoke`, here the one is_valid_utf8 is replaced with, still keeps the
             // creation side from getting a bloom filter, in its filter or in the plan of a
-            // subquery that the filter reads. The same subquery without it does not.
+            // subquery that the filter reads. The same subquery without it does not. The plans
+            // hold a scalar subquery that is not a bloom filter's, which `getNumBloomFilters`
+            // does not expect, so this counts the bloom filters' `might_contain` calls.
             val subquery = "SELECT max(length(j)) FROM rf_json_dim"
             Seq(
               " AND is_valid_utf8(d.j)" -> 0,
@@ -2282,8 +2284,11 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
               s" AND length(d.v) < ($subquery)" -> 1).foreach { case (otherFilter, numFilters) =>
               val withOtherFilter = query(otherFilter)
               val otherPlan = withOtherFilter.queryExecution.optimizedPlan
-              assert(getNumBloomFilters(otherPlan) == numFilters,
-                s"sharedParsing=$sharedParsing delegates=$delegates:\n$otherPlan")
+              val mightContains = otherPlan.flatMap(_.expressions.flatMap(_.collect {
+                case b: BloomFilterMightContain => b
+              }))
+              assert(mightContains.size == numFilters,
+                s"$otherFilter sharedParsing=$sharedParsing delegates=$delegates:\n$otherPlan")
               checkAnswer(withOtherFilter, expected)
             }
           }
