@@ -17,9 +17,11 @@
 
 package org.apache.spark.sql.metricview.logical
 
+import org.apache.spark.sql.catalyst.analysis.UnresolvedUnaryNode
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Expression}
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnaryCommand, UnaryNode}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Expression, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.aggregate.Measure
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project, UnaryCommand, UnaryNode}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{METRIC_VIEW_PLACEHOLDER, RESOLVED_METRIC_VIEW, TreePattern}
 import org.apache.spark.sql.types.Metadata
 
@@ -44,7 +46,8 @@ case class DimensionInputColumn(
 case class MeasureInputColumn(
     name: String,
     expr: Expression,
-    metadata: Metadata) extends InputColumn
+    metadata: Metadata,
+    tempFunctions: Seq[String] = Nil) extends InputColumn
 
 /**
  * Logical plan for `CREATE VIEW ... WITH METRICS`. This is the v1/v2-agnostic representation
@@ -71,12 +74,17 @@ case class CreateMetricView(
   }
 }
 
+/**
+ * @param sourceColumns the columns of the source of a metric view that is read, except for those
+ *                      that a dimension hides. The resolved measures read them, and the dimensions.
+ */
 case class MetricViewPlaceholder(
     metadata: CatalogTable,
     inputColumns: Seq[InputColumn],
     outputMetrics: Seq[Attribute],
     child: LogicalPlan,
-    isCreate: Boolean = false) extends UnaryNode {
+    isCreate: Boolean = false,
+    sourceColumns: Seq[Attribute] = Nil) extends UnaryNode {
   final override val nodePatterns: Seq[TreePattern] = Seq(METRIC_VIEW_PLACEHOLDER)
   override protected def withNewChildInternal(newChild: LogicalPlan): LogicalPlan = {
     copy(child = newChild)
@@ -86,7 +94,43 @@ case class MetricViewPlaceholder(
   override def simpleString(maxFields: Int): String =
     s"$nodeName ${output.mkString("[", ", ", "]")}".trim
 
-  override def producedAttributes: AttributeSet = AttributeSet(outputMetrics)
+  override def producedAttributes: AttributeSet = AttributeSet(outputMetrics ++ sourceColumns)
+}
+
+object MetricViewPlaceholder {
+  /** Returns the measures of a metric view in `plan` whose definition satisfies `predicate`. */
+  private def measures(plan: LogicalPlan)(predicate: Expression => Boolean): AttributeSet =
+    AttributeSet(plan.collect { case m: MetricViewPlaceholder =>
+      m.outputMetrics.zip(m.inputColumns).collect {
+        case (a, column: MeasureInputColumn) if predicate(column.expr) => a
+      }
+    }.flatten)
+
+  /** Returns `plan` without the measures of a metric view, which only `measure()` can read. */
+  def withoutMeasures(plan: LogicalPlan): LogicalPlan = {
+    val hidden = measures(plan)(_ => true)
+    if (hidden.isEmpty) plan else Project(plan.output.filterNot(hidden.contains), plan)
+  }
+
+  /** Whether `aggregate` reads a measure that has a window function. */
+  def readsWindowFunction(aggregate: Aggregate): Boolean = {
+    val windowMeasures = measures(aggregate.child)(WindowExpression.hasWindowExpression)
+    aggregate.aggregateExpressions.exists(_.exists {
+      case Measure(a: Attribute) => windowMeasures.contains(a)
+      case _ => false
+    })
+  }
+}
+
+/**
+ * Holds the measures of a metric view while they are resolved over `child`, the columns that they
+ * can read. Unlike in an [[Aggregate]], no rule moves a part of them, e.g. a window function, to
+ * another operator.
+ */
+case class MetricViewMeasures(measures: Seq[Expression], child: LogicalPlan)
+  extends UnresolvedUnaryNode {
+  override protected def withNewChildInternal(newChild: LogicalPlan): MetricViewMeasures =
+    copy(child = newChild)
 }
 
 /**

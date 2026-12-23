@@ -59,7 +59,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.{ChangelogTable, DataSourceV2Relation, ExtractV2Table}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
-import org.apache.spark.sql.metricview.logical.MetricViewPlaceholder
+import org.apache.spark.sql.metricview.logical.{MetricViewMeasures, MetricViewPlaceholder}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
@@ -456,6 +456,24 @@ object AnalysisContext {
     context.setSinglePassResolverBridgeState(originContext.getSinglePassResolverBridgeState)
     set(context)
     try f finally { set(originContext) }
+  }
+
+  /**
+   * Runs `f` without recording the temporary functions that it refers to in this context, and
+   * returns the ones that it built with its result.
+   */
+  def withOwnTempFunctions[A](f: => A): (A, Seq[String]) = {
+    val originContext = value.get()
+    val context = originContext.copy(
+      referredTempFunctionNames = originContext.referredTempFunctionNames.clone(),
+      boundTempFunctionNames = mutable.LinkedHashSet.empty)
+    context.setSinglePassResolverBridgeState(originContext.getSinglePassResolverBridgeState)
+    set(context)
+    try {
+      (f, context.boundTempFunctionNames.toSeq)
+    } finally {
+      set(originContext)
+    }
   }
 
   /**
@@ -1303,11 +1321,11 @@ class Analyzer(
         case a: AttributeReference => attrMap.getOrElse(a, a)
       }
 
+      val filter = UnresolvedHaving.toFilter(h, newCond, newChild)
       if (extraAggExprs.isEmpty) {
-        Filter(newCond, newChild)
+        filter
       } else {
-        Project(newChild.output.dropRight(extraAggExprs.length),
-          Filter(newCond, newChild))
+        Project(newChild.output.dropRight(extraAggExprs.length), filter)
       }
     }
 
@@ -1583,7 +1601,7 @@ class Analyzer(
         view.copy(child = resolveTableReferencesInTempView(view.child))
       case p @ SubqueryAlias(_, view: View) =>
         p.copy(child = resolveViews(view, options))
-      case mv: MetricViewPlaceholder if !mv.isCreate && !mv.child.resolved =>
+      case mv: MetricViewPlaceholder if !mv.isCreate =>
         ViewResolution.resolveMetricView(
           mv, resolveChild = executeSameContext, checkAnalysis = checkAnalysis)
       case _ => plan
@@ -1951,6 +1969,8 @@ class Analyzer(
         }
       case c: CollectMetrics if containsStar(c.metrics) =>
         c.copy(metrics = buildExpandedProjectList(c.metrics, c.child))
+      case m: MetricViewMeasures if containsStar(m.measures) =>
+        m.copy(measures = m.measures.map(expandStarExpression(_, m.child)))
       case g: Generate if containsStar(g.generator.children) =>
         throw QueryCompilationErrors.invalidStarUsageError("explode/json_tuple/UDTF",
           extractStar(g.generator.children))
@@ -2220,6 +2240,7 @@ class Analyzer(
         } else {
           // Add missing attributes and then project them away.
           val newFilter = Filter(resolvedFinal, newChild)
+          newFilter.copyTagsFrom(f)
           Project(child.output, newFilter)
         }
 
@@ -3312,7 +3333,7 @@ class Analyzer(
         // resolved by ResolveAggregateFunctions or ResolveGroupingAnalytics, because rewriting SQL
         // functions in aggregate can add an additional project on top of the aggregate
         // which breaks the pattern matching in those rules.
-        f.copy(child = a.copy(child = rewrite(a.child)))
+        f.withNewChildren(Seq(a.copy(child = rewrite(a.child))))
 
       case h @ UnresolvedHaving(_, a: Aggregate) =>
         // Similarly UnresolvedHaving should be resolved by ResolveAggregateFunctions first
@@ -3377,7 +3398,9 @@ class Analyzer(
         val projectList = ArrayBuffer.empty[NamedExpression]
         val newCond = rewriteSQLFunctions(f.condition, projectList)
         if (newCond != f.condition) {
-          Project(f.output, Filter(newCond, Project(newChild.output ++ projectList, newChild)))
+          val newFilter = Filter(newCond, Project(newChild.output ++ projectList, newChild))
+          newFilter.copyTagsFrom(f)
+          Project(f.output, newFilter)
         } else {
           assert(projectList.isEmpty)
           f.copy(child = newChild)
@@ -3571,11 +3594,11 @@ class Analyzer(
 
     def doApply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsUpWithPruning(
       _.containsPattern(AGGREGATE), ruleId) {
-      case UnresolvedHaving(cond, agg: Aggregate) if agg.resolved && cond.resolved =>
+      case h @ UnresolvedHaving(cond, agg: Aggregate) if agg.resolved && cond.resolved =>
         resolveOperatorWithAggregate(Seq(cond), agg, (newExprs, newChild) => {
           val newCond = newExprs.head
           if (newCond.resolved) {
-            Filter(newCond, newChild)
+            UnresolvedHaving.toFilter(h, newCond, newChild)
           } else {
             // The condition can be unresolved after the resolution, as we may mark
             // `TempResolvedColumn` as unresolved if it's not aggregate function inputs or grouping
@@ -3586,9 +3609,11 @@ class Analyzer(
           }
         })
 
-      case Filter(cond, agg: Aggregate) if agg.resolved && cond.resolved =>
+      case f @ Filter(cond, agg: Aggregate) if agg.resolved && cond.resolved =>
         resolveOperatorWithAggregate(Seq(cond), agg, (newExprs, newChild) => {
-          Filter(newExprs.head, newChild)
+          val newFilter = Filter(newExprs.head, newChild)
+          newFilter.copyTagsFrom(f)
+          newFilter
         })
 
       case s @ Sort(_, _, agg: Aggregate, _) if agg.resolved && s.order.forall(_.resolved) =>
@@ -3605,7 +3630,7 @@ class Analyzer(
           val newSortOrder = s.order.zip(newExprs).map {
             case (sortOrder, expr) => sortOrder.copy(child = expr)
           }
-          s.copy(order = newSortOrder, child = f.copy(child = newChild))
+          s.copy(order = newSortOrder, child = f.withNewChildren(Seq(newChild)))
         })
     }
 
@@ -4422,7 +4447,7 @@ class Analyzer(
         // Create an Aggregate operator to evaluate aggregation functions.
         val withAggregate = Aggregate(groupingExprs, aggregateExpressions, child)
         // Add a Filter operator for conditions in the Having clause.
-        val withFilter = Filter(condition, withAggregate)
+        val withFilter = UnresolvedHaving.toFilter(f, condition, withAggregate)
         val withWindow = addWindow(windowExpressions, withFilter)
 
         // Finally, generate output columns according to the original projectList.
@@ -4900,8 +4925,9 @@ class Analyzer(
         candidateAttrs: AttributeSet,
         plan: LogicalPlan): (Expression, LogicalPlan) = plan match {
       case agg: Aggregate =>
-        val resolved = resolveExpressionByPlanChildren(cond, agg)
-        val subqueryResolved = resolveConditionSubqueries(resolved, agg.child)
+        val input = MetricViewPlaceholder.withoutMeasures(agg.child)
+        val resolved = resolveExpressionByPlanChildren(cond, agg.copy(child = input))
+        val subqueryResolved = resolveConditionSubqueries(resolved, input)
         val extraAggExprs = mutable.ArrayBuffer.empty[NamedExpression]
         val newCond = subqueryResolved.transform {
           case grouping if grouping.resolved &&
@@ -4952,7 +4978,7 @@ class Analyzer(
 
       case f: Filter =>
         val (newCond, newChild) = resolveQualifyCondition(cond, candidateAttrs, f.child)
-        (newCond, f.copy(child = newChild))
+        (newCond, f.withNewChildren(Seq(newChild)))
 
       case other =>
         // Base case (SubqueryAlias, View, etc.): try resolving the condition
@@ -5018,11 +5044,15 @@ class Analyzer(
         }
     }
 
-    /** Check if the resolved child plan already contains a Window node (from SELECT list). */
+    /**
+     * Check if the resolved child plan already contains a Window node (from SELECT list), or will
+     * once `ResolveMetricView` replaces the measures that it reads.
+     */
     private def hasWindowInPlan(plan: LogicalPlan): Boolean = plan match {
       case _: Window => true
       case p: Project => hasWindowInPlan(p.child)
       case f: Filter => hasWindowInPlan(f.child)
+      case a: Aggregate => MetricViewPlaceholder.readsWindowFunction(a)
       case _ => false
     }
   }

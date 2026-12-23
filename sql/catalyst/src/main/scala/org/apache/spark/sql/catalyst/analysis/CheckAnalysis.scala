@@ -415,7 +415,6 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
   }
 
   def checkAnalysis0(plan: LogicalPlan): Unit = {
-    val waitingAggregates = CheckAnalysis.waitingMetricViewAggregates(plan)
     // The target table is not a child plan of the insert command. We should report errors for table
     // not found first, instead of errors in the input query of the insert command, by doing a
     // top-down traversal.
@@ -717,9 +716,10 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               errorClass = "UNSUPPORTED_GROUPING_EXPRESSION", messageParameters = Map.empty))
           // `ResolveMetricView` replaces each `measure()` that reads a measure of a metric view, so
           // a remaining one cannot be evaluated. Like `Grouping`, it has a lower priority.
-          // An aggregate that still reads a metric view waits for a HAVING or ORDER BY clause
-          // above it that failed to resolve, so the error of that clause is reported instead.
-          case m: Measure if !waitingAggregates.exists(_ eq operator) =>
+          // The ones in a waiting aggregate remain because a HAVING or ORDER BY clause above it
+          // failed to resolve, so the error of that clause is reported instead.
+          case m: Measure
+              if !CheckAnalysis.waitingMetricViewAggregates(plan).exists(_ eq operator) =>
             if (stagedError.isEmpty) stagedError = Some(() => m.failAnalysis(
               errorClass = "INVALID_MEASURE_FUNCTION_USAGE",
               messageParameters = Map("sqlExpr" -> toSQLExpr(m))))
@@ -1557,27 +1557,25 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
 
 object CheckAnalysis {
   /**
-   * Returns each aggregate over a metric view that has a HAVING clause, which is a `Filter` when
-   * the aggregate has a window function, or an ORDER BY clause that `ResolveAggregateFunctions`
-   * has not resolved with the aggregate yet. Such a clause resolves its columns with the output
-   * of the metric view, and its aggregate functions, e.g. `measure()`, are added to the
-   * aggregate. So `ResolveMetricView` keeps such an aggregate on the metric view until then, and
-   * `CheckAnalysis` reports the error of such a clause that fails to resolve, instead of the
-   * error of a `measure()` in the aggregate.
+   * Returns each aggregate that `ResolveMetricView` keeps on its metric view until
+   * `ResolveAggregateFunctions` has resolved the HAVING clause, which is a `Filter` when the
+   * aggregate has a window function, or the ORDER BY clause above it. Such a clause resolves its
+   * columns with the output of the metric view, and its aggregate functions, e.g. `measure()`, are
+   * added to the aggregate. The lateral column aliases of an aggregate with a HAVING clause must be
+   * resolved as well, because `ResolveMetricView` may move the clause.
    */
   def waitingMetricViewAggregates(plan: LogicalPlan): Seq[Aggregate] = {
     def isPending(e: Expression): Boolean =
       !e.resolved || AggregateExpression.containsAggregate(e)
-    if (plan.containsPattern(METRIC_VIEW_PLACEHOLDER)) {
-      plan.collect {
-        case UnresolvedHaving(_, a: Aggregate) => a
-        case Filter(cond, a: Aggregate) if isPending(cond) => a
-        case Sort(order, _, a: Aggregate, _) if order.exists(isPending) => a
-        case Sort(order, _, Filter(_, a: Aggregate), _) if order.exists(isPending) => a
-      }.filter(_.containsPattern(METRIC_VIEW_PLACEHOLDER))
-    } else {
-      Nil
-    }
+    plan.collect {
+      case UnresolvedHaving(_, a: Aggregate) => a
+      case Filter(cond, a: Aggregate) if isPending(cond) => a
+      case Sort(order, _, a: Aggregate, _) if order.exists(isPending) => a
+      case Sort(order, _, Filter(_, a: Aggregate), _) if order.exists(isPending) => a
+      case f: Filter if UnresolvedHaving.isHaving(f) &&
+          f.containsPattern(LATERAL_COLUMN_ALIAS_REFERENCE) => f
+    }.flatMap(_.collectFirst { case a: Aggregate => a })
+      .filter(_.containsPattern(METRIC_VIEW_PLACEHOLDER))
   }
 }
 

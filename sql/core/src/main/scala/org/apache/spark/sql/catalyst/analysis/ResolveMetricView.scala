@@ -25,9 +25,10 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Measure}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.TreePattern.METRIC_VIEW_PLACEHOLDER
+import org.apache.spark.sql.catalyst.trees.TreePattern.{METRIC_VIEW_PLACEHOLDER, RESOLVED_METRIC_VIEW}
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.metricview.logical.{DimensionInputColumn, InputColumn, MeasureInputColumn, MetricViewPlaceholder, ResolvedMetricView}
-import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.types.{DataType, MetadataBuilder}
 
 /**
  * Analysis rule for resolving metric view operations (CREATE and SELECT).
@@ -117,7 +118,8 @@ import org.apache.spark.sql.types.DataType
  *    - Includes non-conflicting source columns for measure aggregate functions to reference
  *    - Result: The metric view now exposes dimensions as queryable columns
  * 4. Locate [[Aggregate]] nodes containing MEASURE() function calls
- * 5. Substitute each MEASURE() call with its corresponding aggregate expression:
+ * 5. Substitute each MEASURE() call with its corresponding aggregate expression, which
+ *    [[ViewResolution]] has resolved over the source columns and the dimensions:
  *    {{{
  *      Before substitution:
  *        Aggregate(
@@ -162,7 +164,7 @@ import org.apache.spark.sql.types.DataType
  * The rule operates on unresolved plans and transforms [[MetricViewPlaceholder]] nodes
  * into resolved logical plans that can be further optimized and executed.
  */
-case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
+case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] with AliasHelper {
   override def apply(plan: LogicalPlan): LogicalPlan = {
     if (!plan.containsPattern(METRIC_VIEW_PLACEHOLDER)) {
       return plan
@@ -197,24 +199,26 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
 
         // step 2: build the Project node containing the dimensions
         val dimensionExprs = dimensions.map(_.namedExpr)
-        // Drop the source columns if it conflicts with dimensions
-        val sourceOutput = metricView.child.output
-        // 1. hide the column conflict with dimensions
-        // 2. add an alias to the source column so they are stable with DeduplicateRelation
-        // 3. metric view output should use the same exprId
-        val dimensionAttrs = metricView.outputMetrics.filter(a =>
-          dimensions.exists(_.exprId == a.exprId)
-        )
-        val sourceProjList = sourceOutput.filterNot { attr =>
-          // conflict with dimensions
-          dimensionAttrs
-            .resolve(Seq(attr.name), session.sessionState.conf.resolver)
-            .nonEmpty
-        }.map { attr =>
-          // add an alias to the source column so they are stable with DeduplicateRelation
-          Alias(attr, attr.name)()
+        // Alias the source columns that no dimension hides to the attributes that the measures
+        // read. `DeduplicateRelations` can renew the ids of the source, but it keeps the names and
+        // their order.
+        val sourceNames = metricView.sourceColumns.map(_.name).toSet
+        val sourceProjList = metricView.child.output.filter(a => sourceNames.contains(a.name))
+          .zip(metricView.sourceColumns).map { case (attr, column) =>
+            Alias(attr, attr.name)(exprId = column.exprId)
+          }
+        val measureIds = measures.map(_.exprId).toSet
+        def isMeasure(e: NamedExpression): Boolean = measureIds.contains(e.exprId)
+        val viewColumns = metricView.sourceColumns ++ metricView.outputMetrics.filterNot(isMeasure)
+        // A name in the query means one of its own columns first, e.g. a dimension that it renamed.
+        def missingColumns(output: Seq[Attribute]): Seq[Attribute] = {
+          val ids = output.map(_.exprId).toSet
+          viewColumns.filterNot(a => ids.contains(a.exprId)).map { a =>
+            a.withMetadata(new MetadataBuilder()
+              .withMetadata(a.metadata).putNull("__is_duplicate").build())
+          }
         }
-        val withDimensions = node.transformDownWithPruning(
+        val withDimensions = node.transformUpWithPruning(
           _.containsPattern(METRIC_VIEW_PLACEHOLDER)) {
           case mv: MetricViewPlaceholder
             if mv.metadata.identifier == metricView.metadata.identifier =>
@@ -222,21 +226,9 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
               mv.metadata.fullIdent,
               Project(sourceProjList ++ dimensionExprs, mv.child)
             )
-        }
-        // A Project or an Expand between the Aggregate node and the metric view, e.g. the ones of
-        // GROUP BY ROLLUP, outputs the measure columns, which the metric view no longer produces.
-        // Output the source columns and the dimensions instead, as the measures read them.
-        val measureIds = measures.map(_.exprId).toSet
-        def isMeasure(e: Expression): Boolean = e match {
-          case a: Attribute => measureIds.contains(a.exprId)
-          case _ => false
-        }
-        val viewColumns = sourceProjList.map(_.toAttribute) ++ dimensionAttrs
-        def missingColumns(output: Seq[Attribute]): Seq[Attribute] = {
-          val ids = output.map(_.exprId).toSet
-          viewColumns.filterNot(a => ids.contains(a.exprId))
-        }
-        val withSourceColumns = withDimensions.transformUp {
+          // A Project or an Expand between the Aggregate node and the metric view, e.g. the ones of
+          // GROUP BY ROLLUP, outputs the measure columns, which the metric view no longer produces.
+          // Output the source columns and the dimensions instead, as the measures read them.
           case p: Project if p.projectList.exists(isMeasure) =>
             val kept = p.projectList.filterNot(isMeasure)
             p.copy(projectList = kept ++ missingColumns(kept.map(_.toAttribute)))
@@ -247,13 +239,14 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
               projections = e.projections.map(p => kept.map(p) ++ added),
               output = kept.map(e.output) ++ added)
         }
+        // For a measure that `ViewResolution` cannot resolve, e.g. one that reads `_metadata`.
+        val view = LocalRelation(viewColumns)
         val boundMeasures = measures.map { m =>
-          m.copy(expr = session.sessionState.analyzer.resolveExpressionByPlanOutput(
-            m.expr, LocalRelation(viewColumns)))
+          m.copy(expr = session.sessionState.analyzer.resolveExpressionByPlanOutput(m.expr, view))
         }
 
         // step 3: resolve the measure references in Aggregate node
-        withSourceColumns match {
+        withDimensions match {
           case aggregate: Aggregate => transformAggregateWithMeasures(
             aggregate,
             boundMeasures
@@ -261,8 +254,41 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
           case other =>
             throw SparkException.internalError("ran into unexpected node: " + other)
         }
+
+      // A window function of a measure is evaluated after HAVING, like one in the query.
+      case f: Filter if UnresolvedHaving.isHaving(f) && f.containsPattern(RESOLVED_METRIC_VIEW) =>
+        toUnresolvedHaving(f.condition, f.child).getOrElse(f)
     }
   }
+
+  /**
+   * Puts `condition`, a HAVING clause above `plan`, directly above the aggregate as an
+   * [[UnresolvedHaving]], from which `ExtractWindowExpressions` builds a plan in the right order.
+   * Returns None if the aggregate has no window function.
+   */
+  private def toUnresolvedHaving(condition: Expression, plan: LogicalPlan): Option[LogicalPlan] =
+    plan match {
+      case a: Aggregate =>
+        val windowExprs = a.aggregateExpressions.filter(WindowExpression.hasWindowExpression)
+        // The references of a `grouping()` are not resolved.
+        val references = condition.references.filter(_.resolved)
+        if (windowExprs.exists(e => references.exists(_.exprId == e.exprId))) {
+          throw QueryCompilationErrors.windowFunctionNotAllowedError("HAVING")
+        }
+        Option.when(windowExprs.nonEmpty)(UnresolvedHaving(condition, a))
+      case p: Project =>
+        val (newCondition, aliases) = replaceAliasWhileTracking(condition, getAliasMap(p))
+        toUnresolvedHaving(newCondition, p.child).map { child =>
+          // An alias can be neither evaluated twice nor replaced in a subquery.
+          aliases.values.find(a => !a.deterministic || SubqueryExpression.hasSubquery(condition))
+            .foreach { a =>
+              throw QueryCompilationErrors
+                .lateralColumnAliasInAggWithWindowAndHavingUnsupportedError(Seq(a.name))
+            }
+          p.copy(child = child)
+        }
+      case _ => None
+    }
 
   /**
    * Builds the named expressions used by the CREATE-time aggregate (so the analyzer can
@@ -297,7 +323,8 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
         case c: DimensionInputColumn =>
           dimensions.append(MetricViewDimension(attr.name, c.expr, attr.exprId, attr.dataType))
         case c: MeasureInputColumn =>
-          measures.append(MetricViewMeasure(attr.name, c.expr, attr.exprId, attr.dataType))
+          measures.append(MetricViewMeasure(
+            attr.name, c.expr, attr.exprId, attr.dataType, c.tempFunctions))
       }
     }
     (dimensions.toSeq, measures.toSeq)
@@ -307,16 +334,67 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
       aggregate: Aggregate,
       measures: Seq[MetricViewMeasure]): LogicalPlan = {
     val measuresMap = measures.map(m => m.exprId -> m).toMap
+    // The grouping expressions of the query, with what they read from the metric view.
+    val groupings =
+      aggregate.groupingExpressions.map(g => g -> toViewExpression(g, aggregate.child))
     val newAggExprs = aggregate.aggregateExpressions.map { expr =>
       expr.transform {
         // A `measure()` of a column that is not a measure, e.g. a dimension, is kept, so that
         // `CheckAnalysis` reports it with INVALID_MEASURE_FUNCTION_USAGE.
         case AggregateExpression(Measure(a: AttributeReference), _, _, _, _)
           if measuresMap.contains(a.exprId) =>
-          measuresMap(a.exprId).expr
+          val measure = measuresMap(a.exprId)
+          AnalysisContext.get.referredTempFunctionNames ++= measure.tempFunctions
+          AnalysisContext.get.boundTempFunctionNames ++= measure.tempFunctions
+          if (measure.expr.resolved) readGroupings(measure.expr, groupings) else measure.expr
       }.asInstanceOf[NamedExpression]
     }
     aggregate.copy(aggregateExpressions = newAggExprs)
+  }
+
+  /**
+   * Returns what `expr`, an expression over the output of `plan`, reads from the metric view below
+   * `plan`. An `Expand` outputs a grouping column as NULL in the grouping sets without it.
+   */
+  @scala.annotation.tailrec
+  private def toViewExpression(expr: Expression, plan: LogicalPlan): Expression = plan match {
+    case _: ResolvedMetricView => expr
+    case p: Project => toViewExpression(replaceAlias(expr, getAliasMap(p)), p.child)
+    case e: Expand =>
+      val input = expr.transform { case a: Attribute =>
+        val i = e.output.indexWhere(_.exprId == a.exprId)
+        e.projections.flatMap(_.lift(i)).filterNot(isNullLiteral).distinct match {
+          case Seq(column: Attribute) => column
+          case _ => a
+        }
+      }
+      toViewExpression(input, e.child)
+    case _ => toViewExpression(expr, plan.children.head)
+  }
+
+  private def isNullLiteral(e: Expression): Boolean = e match {
+    case Literal(null, _) => true
+    case _ => false
+  }
+
+  /**
+   * Makes a measure read `groupings` outside aggregate functions, where only the grouping
+   * expressions of the query are available.
+   */
+  private def readGroupings(
+      expr: Expression,
+      groupings: Seq[(Expression, Expression)]): Expression = {
+    groupings.collectFirst { case (g, viewExpr) if viewExpr.semanticEquals(expr) => g }
+      .getOrElse(expr match {
+        case _: AggregateExpression => expr
+        case s: SubqueryExpression =>
+          val newPlan = s.plan.transformAllExpressionsWithSubqueries {
+            case OuterReference(a) =>
+              OuterReference(readGroupings(a, groupings).asInstanceOf[NamedExpression])
+          }
+          s.withNewPlan(newPlan).mapChildren(readGroupings(_, groupings))
+        case _ => expr.mapChildren(readGroupings(_, groupings))
+      })
   }
 }
 
@@ -363,4 +441,5 @@ case class MetricViewMeasure(
     name: String,
     expr: Expression,
     exprId: ExprId,
-    dataType: DataType) extends MetricViewColumn
+    dataType: DataType,
+    tempFunctions: Seq[String]) extends MetricViewColumn

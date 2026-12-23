@@ -23,8 +23,8 @@ import org.apache.spark.sql.catalyst.{FunctionIdentifier, InternalRow, TableIden
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
-import org.apache.spark.sql.catalyst.plans.logical.{DeduplicateKeySpec, LeafNode, LogicalPlan, SupportsSubquery, UnaryNode}
-import org.apache.spark.sql.catalyst.trees.CurrentOrigin
+import org.apache.spark.sql.catalyst.plans.logical.{DeduplicateKeySpec, Filter, LeafNode, LogicalPlan, SupportsSubquery, UnaryNode}
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, TreeNodeTag}
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.TypeUtils.{toSQLId, toSQLType}
@@ -1296,6 +1296,25 @@ case class UnresolvedHaving(
   override protected def withNewChildInternal(newChild: LogicalPlan): UnresolvedHaving =
     copy(child = newChild)
   final override val nodePatterns: Seq[TreePattern] = Seq(UNRESOLVED_HAVING)
+}
+
+object UnresolvedHaving {
+  private val HAVING_TAG = TreeNodeTag[Unit]("having")
+
+  /** Builds the [[Filter]] that replaces `having`, see `isHaving`. */
+  def toFilter(having: UnresolvedHaving, condition: Expression, child: LogicalPlan): Filter = {
+    val filter = Filter(condition, child)
+    filter.copyTagsFrom(having)
+    filter.setTagValue(HAVING_TAG, ())
+    filter
+  }
+
+  /**
+   * Whether `filter` is a HAVING clause, which is evaluated before the window functions of the
+   * aggregate below it, unlike another filter of its result, e.g. of a DataFrame. A rule that
+   * rebuilds such a `Filter` must keep its tags, e.g. with `withNewChildren`.
+   */
+  def isHaving(filter: Filter): Boolean = filter.containsTag(HAVING_TAG)
 }
 
 /**
