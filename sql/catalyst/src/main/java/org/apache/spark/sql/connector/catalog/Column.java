@@ -203,6 +203,14 @@ public interface Column {
 
   /**
    * Returns the identity column specification of this table column. Null means no identity column.
+   * <p>
+   * By default, for a table that accepts any schema ({@link TableCapability#ACCEPT_ANY_SCHEMA})
+   * and reports such a column in {@link Table#columns()}, Spark omits the column from an INSERT
+   * whose VALUES or SELECT list gives DEFAULT for it in every row and gives another column, so
+   * that the write does not contain the column and the data source must generate its values, as
+   * for an INSERT that leaves the column out. Where an INSERT cannot omit the column for a DEFAULT
+   * that may stand for it, and in an UPDATE that sets the column to DEFAULT, the statement fails
+   * at analysis with IDENTITY_COLUMNS_DEFAULT_PLACEMENT_INVALID.
    */
   @Nullable
   IdentityColumnSpec identityColumnSpec();

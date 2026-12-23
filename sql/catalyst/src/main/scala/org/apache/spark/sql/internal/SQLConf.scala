@@ -7842,14 +7842,14 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
-  val LEGACY_IDENTITY_COLUMN_DEFAULT_AS_NULL =
-    buildConf("spark.sql.legacy.identityColumnDefaultAsNull")
+  val LEGACY_RESOLVE_IDENTITY_COLUMN_DEFAULT_TO_NULL =
+    buildConf("spark.sql.legacy.resolveIdentityColumnDefaultToNull")
       .internal()
       .doc("When true, INSERT and UPDATE resolve the DEFAULT keyword for an identity column of a " +
         "table that accepts any schema as for a column without a default value: to NULL, or to " +
         "an error for a NOT NULL column. When false, an INSERT omits such an identity column " +
-        "given as DEFAULT, so that the data source generates its values, and other DEFAULTs for " +
-        "the column fail with IDENTITY_COLUMNS_DEFAULT_PLACEMENT_INVALID.")
+        "given as DEFAULT, so that the data source generates its values, and other DEFAULTs that " +
+        "may give the column fail with IDENTITY_COLUMNS_DEFAULT_PLACEMENT_INVALID.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

@@ -62,7 +62,7 @@ class ResolveReferencesInUpdate(val catalogManager: CatalogManager)
               case (key: AttributeReference, value: UnresolvedAttribute)
                   if isExplicitDefaultColumn(value) =>
                 identityColumns.find(conf.resolver(_, key.name)).foreach { name =>
-                  throw QueryCompilationErrors.identityColumnDefaultPlacementInvalidError(name)
+                  throw QueryCompilationErrors.identityColumnDefaultInUpdateError(name)
                 }
               case _ =>
             }

@@ -3809,9 +3809,21 @@
   },
   "IDENTITY_COLUMNS_DEFAULT_PLACEMENT_INVALID" : {
     "message" : [
-      "The DEFAULT keyword for the identity column <colName> is only supported in an INSERT without BY NAME that can have a column list, in every row of a VALUES list without an alias, or in a SELECT list without ORDER BY, LIMIT or OFFSET, that is the input of the INSERT. The VALUES rows or the SELECT list must have one item for each column of the column list of the INSERT, if it has one, and give at least one other column. A static PARTITION value does not count as another column.",
-      "Leave <colName> out of the statement instead. The data source generates the values of <colName> for an INSERT that omits it, for example one that lists only the other columns, partition columns included, in its column list."
+      "The DEFAULT keyword cannot give a value for the identity column <colName>, whose values the data source generates."
     ],
+    "subClass" : {
+      "INSERT" : {
+        "message" : [
+          "An INSERT omits <colName> where it gives DEFAULT for it only if all of the following hold: the INSERT can have a column list, which one with BY NAME, REPLACE ON or REPLACE USING cannot; its VALUES list or SELECT list is its input itself, not a VALUES list with an alias or under a SELECT, and not a list under ORDER BY, SORT BY, LIMIT or OFFSET; and every row gives DEFAULT for <colName> and at least one other column. A static PARTITION value does not count as another column. In a VALUES list under GROUP BY or under a SELECT other than SELECT *, every DEFAULT counts as one for <colName>, as Spark cannot tell which column it gives.",
+          "Leave <colName> out of the INSERT instead, for example by listing only the other columns in its column list, and the data source generates its values. If a static PARTITION value would be the only other column, list the partition column in the column list and give its value in the rows instead."
+        ]
+      },
+      "UPDATE" : {
+        "message" : [
+          "An UPDATE cannot set <colName> to DEFAULT, because Spark has no value to write for it. Leave <colName> out of the SET clause to keep its values."
+        ]
+      }
+    },
     "sqlState" : "42608"
   },
   "IDENTITY_COLUMNS_DUPLICATED_SEQUENCE_GENERATOR_OPTION" : {

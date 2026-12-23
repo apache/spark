@@ -4481,11 +4481,17 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   // A DEFAULT for an identity column whose values the data source generates, where an INSERT cannot
-  // omit the column, or in an UPDATE. `colName` is the name of a top-level column, so it is quoted
-  // as one name part.
-  def identityColumnDefaultPlacementInvalidError(colName: String): Throwable = {
+  // omit the column. `colName` is the name of a top-level column, so it is quoted as one name part.
+  def identityColumnDefaultInInsertError(colName: String): Throwable = {
     new AnalysisException(
-      errorClass = "IDENTITY_COLUMNS_DEFAULT_PLACEMENT_INVALID",
+      errorClass = "IDENTITY_COLUMNS_DEFAULT_PLACEMENT_INVALID.INSERT",
+      messageParameters = Map("colName" -> toSQLId(Seq(colName))))
+  }
+
+  // An UPDATE sets an identity column whose values the data source generates to DEFAULT.
+  def identityColumnDefaultInUpdateError(colName: String): Throwable = {
+    new AnalysisException(
+      errorClass = "IDENTITY_COLUMNS_DEFAULT_PLACEMENT_INVALID.UPDATE",
       messageParameters = Map("colName" -> toSQLId(Seq(colName))))
   }
 
