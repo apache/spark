@@ -40,10 +40,12 @@ import org.apache.spark.sql.sources.{BaseRelation, InsertableRelation}
  * reads a table that an earlier INSERT clause of the same statement writes.
  *
  * Such a statement analyzes to a [[Union]] of insert commands, which run one after another, each
- * to completion. A clause whose scan lists the data of a table only when the clause runs, as file
- * and Hive table scans do, can read what the earlier clauses wrote: an archiving clause after
- * an INSERT OVERWRITE that prunes the table finds nothing to archive. A clause may still read the
- * table it writes itself, which a single INSERT handles, and several clauses may write one table.
+ * to completion. A clause can read what the earlier clauses wrote if its scan lists the files of a
+ * table when the clause runs, as a Hive table scan does, or if it reads through the file index that
+ * the file source insert of an earlier clause refreshes after it writes, as a read of a file source
+ * table or of a temporary view over a path can: an archiving clause after an INSERT OVERWRITE that
+ * prunes the table finds nothing to archive. A clause may still read the table it writes itself,
+ * which a single INSERT handles, and several clauses may write one table.
  *
  * A read and a write are of the same table when they have a key in common:
  *  - the name of the table, compared without regard to case unless `spark.sql.caseSensitive` is
@@ -57,7 +59,8 @@ import org.apache.spark.sql.sources.{BaseRelation, InsertableRelation}
  * whether such a read can see what an earlier clause wrote depends on how the connector loads the
  * version, which the check cannot tell. The check compares tables, not partitions or the data
  * that a scan sees, so it also rejects a clause that reads only partitions that the earlier
- * clauses do not write, or a scan that is fixed when the plan is built.
+ * clauses do not write, a scan that is fixed when the plan is built, or a read with SQL on files,
+ * whose file index lists the files when the statement is analyzed.
  *
  * CheckAnalysis runs the check on the analyzed plan itself, not on the copy with the CTEs inlined
  * that most checks get, so that the definition of every CTE that a clause references is in the
