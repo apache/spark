@@ -1390,10 +1390,12 @@ object KeyedPartitioning {
    * the hash their wrappers are grouped by, can handle values of `dataType`. The ordering compares
    * a map entry by entry and, in generated code, a `CALENDAR INTERVAL` by its fields, and the hash
    * reads both, though `RowOrdering.isOrderable`, the rule of `ORDER BY`, refuses both. The
-   * interpreted ordering (`NO_CODEGEN`) cannot compare an interval, so there a scan whose key sort
-   * reaches one fails. The hash cannot handle e.g. a `GEOMETRY` or a `FILE`, and neither can handle
-   * a `VARIANT`, so a scan never reports a layout over one, even with a single split, whose one key
-   * would be neither compared nor hashed: the check reads types only.
+   * interpreted ordering cannot compare an interval, and the ordering is cached per list of key
+   * types for the JVM, so a scan whose key sort reaches one fails once that list's ordering was
+   * built without generated code, e.g. under `NO_CODEGEN`, whatever the mode of later queries. The
+   * hash cannot handle e.g. a `GEOMETRY` or a `FILE`, and neither can handle a `VARIANT`, so a scan
+   * never reports a layout over one, even with a single split, whose one key would be neither
+   * compared nor hashed: the check reads types only.
    */
   private def canSortKeys(dataType: DataType): Boolean = dataType match {
     case CalendarIntervalType => true
