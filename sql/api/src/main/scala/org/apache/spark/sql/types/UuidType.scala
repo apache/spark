@@ -24,7 +24,8 @@ import org.apache.spark.annotation.Unstable
  *
  * The external JVM value is `java.util.UUID`. Internally, all 128 bits are stored as 16
  * big-endian bytes. This default-off preview supports schemas, JVM values, SQL typed literals and
- * explicit casts to and from character types. Use the singleton `DataTypes.UuidType`.
+ * explicit casts to and from character types. Built-in file sources cannot write UUID columns
+ * yet. Use the singleton `DataTypes.UuidType`.
  *
  * @since 4.5.0
  */

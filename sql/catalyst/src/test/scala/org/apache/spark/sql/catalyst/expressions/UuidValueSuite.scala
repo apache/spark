@@ -358,8 +358,23 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
             checkEvaluation(cast, bytes, row(if (padded) s.padTo(40, ' ') else s))
           }
           if (mode == EvalMode.ANSI) {
-            checkExceptionInExpression[SparkRuntimeException](
-              cast, row("bad"), "CAST_INVALID_INPUT")
+            val bad = "bad".padTo(40, ' ')
+            def checkInvalidInput(eval: => Any): Unit = {
+              checkError(
+                exception = intercept[SparkRuntimeException](eval),
+                condition = "CAST_INVALID_INPUT",
+                parameters = Map(
+                  "expression" -> s"'$bad'",
+                  "sourceType" -> toSQLType(source),
+                  "targetType" -> toSQLType(UuidType),
+                  "ansiConfig" -> "\"spark.sql.ansi.enabled\""),
+                queryContext = Array(ExpectedContext(fragment = "", start = -1, stop = -1)))
+            }
+            checkInvalidInput(evaluateWithoutCodegen(cast, row(bad)))
+            withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY") {
+              checkInvalidInput(evaluateWithMutableProjection(cast, row(bad)))
+              checkInvalidInput(evaluateWithUnsafeProjection(cast, row(bad)))
+            }
           } else {
             val invalid = Seq(" " + text, text + "\t", text + "\n", text + 0xa0.toChar,
               text.updated(5, ' '), "not-a-uuid", "")

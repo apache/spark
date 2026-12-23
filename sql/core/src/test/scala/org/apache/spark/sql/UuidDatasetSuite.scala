@@ -151,8 +151,37 @@ class UuidDatasetSuite extends StreamTest {
           withSQLConf(setting.key -> "true") {
             checkAnswer(sql("SELECT CAST(c AS UUID), TRY_CAST(c AS UUID) FROM uuid_char_input"),
               Row(value, value))
+            checkAnswer(sql(s"SELECT TRY_CAST(UUID '$value' AS VARCHAR(35)), " +
+              s"length(CAST(UUID '$value' AS CHAR(40)))"), Row(null, 40))
           }
         }
+      }
+    }
+  }
+
+  testWithWholeStageCodegenOnAndOff(
+      "SPARK-62609: malformed CHAR to UUID reports the original value and cast") { codegen =>
+    val mode = if (codegen.toBoolean) "CODEGEN_ONLY" else "NO_CODEGEN"
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+        SQLConf.CODEGEN_FACTORY_MODE.key -> mode) {
+      withTable("uuid_bad_char") {
+        sql("CREATE TABLE uuid_bad_char (c CHAR(40)) USING parquet")
+        sql("INSERT INTO uuid_bad_char VALUES ('bad')")
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            sql("SELECT CAST(c AS UUID) FROM uuid_bad_char").collect()
+          },
+          condition = "CAST_INVALID_INPUT",
+          parameters = Map(
+            "expression" -> s"'${"bad".padTo(40, ' ')}'",
+            "sourceType" -> "\"CHAR(40)\"",
+            "targetType" -> "\"UUID\"",
+            "ansiConfig" -> "\"spark.sql.ansi.enabled\""),
+          context = ExpectedContext(fragment = "CAST(c AS UUID)", start = 7, stop = 21))
       }
     }
   }

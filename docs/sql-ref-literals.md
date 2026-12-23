@@ -185,10 +185,10 @@ Malformed input raises `CAST_INVALID_INPUT` in ANSI mode and returns `NULL` othe
 `TRY_CAST` returns `NULL` for malformed input in either mode.
 
 Casting a UUID to `STRING` produces 36 lowercase characters including the hyphens.
-With `spark.sql.charVarchar.standardSemantics.enabled=true`, `VARCHAR(n)` and
-`CHAR(n)` must have room for all 36 characters. `CHAR(n)` pads the result with
-spaces. If the result does not fit, `CAST` raises `EXCEED_LIMIT_LENGTH` and
-`TRY_CAST` returns `NULL`. Neither truncates the UUID.
+When `spark.sql.charVarchar.standardSemantics.enabled` or `spark.sql.preserveCharVarcharTypeInfo`
+is `true`, `VARCHAR(n)` and `CHAR(n)` must have room for all 36 characters. `CHAR(n)` pads
+the result with spaces. If the result does not fit, `CAST` raises `EXCEED_LIMIT_LENGTH`
+and `TRY_CAST` returns `NULL`. Neither truncates the UUID.
 
 Conversions between UUID and character types require an explicit cast in comparisons,
 table and variable assignments (including `FETCH ... INTO`), and SQL function arguments,

@@ -19,7 +19,7 @@ package org.apache.spark.sql.jdbc
 
 import java.lang.reflect.Proxy
 import java.sql.{Connection, DatabaseMetaData, DriverManager}
-import java.util.{HexFormat, Properties, TimeZone}
+import java.util.{HexFormat, Properties, TimeZone, UUID}
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -291,6 +291,43 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
           val filters = pushed.pushedPredicates.map(_.toString)
           assert(filters.contains("k = 1"))
           assert(!filters.exists(_.contains("CAST(")))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: JDBC must not interpret bare UUID literals as subtraction") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTable("h2.test.uuid_literals") {
+        sql("CREATE TABLE h2.test.uuid_literals (k INT, j INT)")
+        sql("INSERT INTO h2.test.uuid_literals VALUES (1, 1), (2, 2)")
+        // These UUIDs are distinct but evaluate to the same number if treated as arithmetic.
+        val a = "10000000-0000-0000-0000-000000000001"
+        val b = "10000000-0000-0000-0001-000000000000"
+        val c = "20000000-0000-0000-0000-000000000000"
+        val d = "30000000-0000-0000-0000-000000000000"
+        val hex = "00112233-4455-6677-8899-aabbccddeeff"
+        def filter(left: String, right: String): String =
+          s"IF(k = 1, UUID '$left', UUID '$c') = IF(j = 1, UUID '$right', UUID '$d')"
+
+        for (ansi <- Seq("true", "false")) {
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+            val query = "SELECT k FROM h2.test.uuid_literals WHERE "
+            val df = sql(query + filter(a, b))
+            checkAnswer(df, Seq.empty[Row])
+            checkFiltersRemoved(df, removed = false)
+            checkAnswer(sql(query + filter(hex, hex)), Row(1))
+            val partial = sql(query + filter(a, b) + " AND j > 0")
+            checkAnswer(partial, Seq.empty[Row])
+            val pushed = scanOf(partial).scan.asInstanceOf[V1ScanWrapper].pushedDownOperators
+            val filters = pushed.pushedPredicates.map(_.toString)
+            assert(filters.contains("j > 0"))
+            assert(filters.forall(f => f == "j > 0" || f == "j IS NOT NULL"))
+
+            val lhs = when($"k" === 1, lit(UUID.fromString(a))).otherwise(lit(UUID.fromString(c)))
+            val rhs = when($"j" === 1, lit(UUID.fromString(b))).otherwise(lit(UUID.fromString(d)))
+            checkAnswer(spark.table("h2.test.uuid_literals").filter(lhs === rhs), Seq.empty[Row])
+          }
         }
       }
     }
