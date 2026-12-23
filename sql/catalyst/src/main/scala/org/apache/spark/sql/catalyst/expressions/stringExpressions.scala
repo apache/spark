@@ -2765,19 +2765,32 @@ object Right extends DelegateFunction {
     } else {
       str.dataType
     }
-    // Keep both arguments single-use while the analyzer extracts window expressions. The length
-    // is bound inside the non-null branch so right's null short-circuit is preserved.
-    With(str) { case Seq(strRef) =>
+    // Bind each argument in a `With` so it is read once, as one value: while the analyzer extracts
+    // window expressions, and when it runs, for a nondeterministic or costly argument. A constant
+    // argument needs neither, and a `With` would keep a constant call from folding, so a column
+    // DEFAULT value could not call it. Use a constant argument directly, as `right` did before it
+    // became a delegate. The length is bound inside the non-null branch so right's null
+    // short-circuit is preserved.
+    def bind(arg: Expression)(body: Expression => Expression): Expression =
+      if (isConstant(arg)) body(arg) else With(arg) { case Seq(ref) => body(ref) }
+    bind(str) { strArg =>
       If(
-        IsNull(strRef),
+        IsNull(strArg),
         Literal(null, resultType),
-        With(len) { case Seq(lenRef) =>
+        bind(len) { lenArg =>
           If(
-            LessThanOrEqual(lenRef, Literal(0)),
+            LessThanOrEqual(lenArg, Literal(0)),
             Literal(UTF8String.EMPTY_UTF8, resultType),
-            new Substring(strRef, UnaryMinus(lenRef, failOnError = false)))
+            new Substring(strArg, UnaryMinus(lenArg, failOnError = false)))
         })
     }
+  }
+
+  // The argument a marker wraps is constant, though the marker is not foldable until type coercion
+  // has cast that argument to the type it expects.
+  private def isConstant(arg: Expression): Boolean = arg match {
+    case marker: InputTypeMarker => marker.child.foldable
+    case other => other.foldable
   }
 }
 

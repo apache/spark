@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql
 
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.resolver.ResolverRunner
 import org.apache.spark.sql.catalyst.expressions.{Alias, Cast, DelegateExpression, ImplicitCastInput, Literal, MultiGetJsonObject, TypeCheckInput}
 import org.apache.spark.sql.catalyst.plans.logical.{OneRowRelation, Project}
@@ -308,5 +309,34 @@ class DelegateExpressionQuerySuite
         "inputType" -> "\"ARRAY<INT>\""),
       queryContext = Array(ExpectedContext(
         fragment = "right(array(1), 1)", start = 7, stop = 24)))
+  }
+
+  test("a constant right() folds in a column DEFAULT value") {
+    // `ResolveSessionCatalog` and `ResolveDefaultColumns` accept a default only when it folds after
+    // analysis, without running the optimizer's `With` rewrite, so a constant `right()` must not
+    // bind its arguments in a `With`.
+    withTable("t") {
+      sql("CREATE TABLE t (i INT, c STRING DEFAULT right('abc', 1), " +
+        "d STRING DEFAULT concat('x', right('abc', 1))) USING parquet")
+      sql("ALTER TABLE t ADD COLUMNS (e STRING DEFAULT right(12345, 2))")
+      // The omitted columns are filled from the stored defaults, which are analyzed again.
+      sql("INSERT INTO t (i) VALUES (1)")
+      checkAnswer(spark.table("t"), Row(1, "c", "xc", "45"))
+    }
+  }
+
+  test("a constant right() evaluates in table OPTIONS and PIVOT values") {
+    // Both are evaluated during analysis, before the input-type markers are removed, so a resolved
+    // marker must fold and evaluate through its child.
+    withTable("t") {
+      sql("CREATE TABLE t (i INT) USING parquet OPTIONS (k = right('abc', 1), n = right(12345, 2))")
+      val options = spark.sessionState.catalog.getTableMetadata(TableIdentifier("t"))
+        .storage.properties
+      assert(options.get("k").contains("c") && options.get("n").contains("45"), options)
+    }
+    checkAnswer(
+      sql("SELECT * FROM VALUES ('c', 1), ('d', 2) AS t(k, v) PIVOT (sum(v) FOR k IN " +
+        "(right('abc', 1) AS c, right('xyzd', 1) AS d))"),
+      Row(1, 2))
   }
 }

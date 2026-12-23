@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCo
 import org.apache.spark.sql.catalyst.trees.TreePattern.{DELEGATE_EXPRESSION, INPUT_TYPE_MARKER, TreePattern}
 import org.apache.spark.sql.catalyst.trees.UnaryLike
 import org.apache.spark.sql.catalyst.util.toPrettySQL
-import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.types.{AbstractDataType, AnyDataType, DataType}
 
 /**
@@ -111,12 +111,18 @@ case class DelegateExpression(
  *
  * `funcName`/`argIndex`/`callSql` are supplied by [[DelegateFunction.build]]. They default to empty
  * for direct construction (e.g. tests), where the marker never reaches error reporting.
+ *
+ * A resolved marker is the identity on its child, so it folds and evaluates through it. Constant
+ * consumers that run during analysis, before the markers are removed, such as table `OPTIONS`
+ * and `PIVOT` values, therefore accept a constant delegate call as they accepted the function it
+ * replaced. A failed marker is unresolved: it is not foldable and does not evaluate, and
+ * `CheckAnalysis` rejects the plan.
  */
 // A pure self-typed trait (not extending `UnaryExpression`/`ExpectsInputTypes` itself) so it can be
 // mixed in LAST in the linearization -- that is what makes its `checkInputDataTypes` override win
 // over the `ExpectsInputTypes` one. If it extended those directly, the concrete-type mix-in order
 // needed to win the override would violate the superclass constraint.
-trait InputTypeMarker extends Unevaluable {
+trait InputTypeMarker extends Expression {
   self: UnaryExpression with ExpectsInputTypes =>
   def child: Expression
   def expectedType: AbstractDataType
@@ -134,8 +140,21 @@ trait InputTypeMarker extends Unevaluable {
     expectedType.defaultConcreteType
   }
   override def nullable: Boolean = child.nullable
+  override def foldable: Boolean = resolved && child.foldable
   override lazy val canonicalized: Expression = child.canonicalized
   final override val nodePatterns: Seq[TreePattern] = Seq(INPUT_TYPE_MARKER)
+
+  override def eval(input: InternalRow): Any = if (resolved) {
+    child.eval(input)
+  } else {
+    throw QueryExecutionErrors.cannotEvaluateExpressionError(this)
+  }
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = if (resolved) {
+    child.genCode(ctx)
+  } else {
+    throw QueryExecutionErrors.cannotGenerateCodeForExpressionError(this)
+  }
 
   override def checkInputDataTypes(): TypeCheckResult = {
     ExpectsInputTypes.checkInputDataTypes(children, inputTypes) match {
@@ -154,8 +173,7 @@ trait InputTypeMarker extends Unevaluable {
 /**
  * Analysis-only marker that requests an implicit cast of `child` to `expectedType`: it declares the
  * expected type so the standard `TypeCoercion` rule casts the child, then is removed at the end of
- * analysis. It never reaches execution, hence [[Unevaluable]]. Modeled on
- * [[org.apache.spark.sql.catalyst.analysis.TempResolvedColumn]].
+ * analysis. Modeled on [[org.apache.spark.sql.catalyst.analysis.TempResolvedColumn]].
  */
 case class ImplicitCastInput(
     child: Expression,
