@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.execution.adaptive
 
+import scala.collection.immutable.BitSet
 import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.rdd.RDD
@@ -3690,13 +3691,14 @@ class PushDownShuffleExchangeThroughUnionSuite extends QueryTest with SharedSpar
       }
       // An evaluable identity-form key is a target: the union's other child is laid out on it.
       val used = pushDown(parent(
-        TransformExpression(BucketFunction, Seq(Literal(2), a), fromBucketTransform = true)))
+        TransformExpression(
+          BucketFunction, Seq(Literal(2), a), BitSet(0), fromBucketTransform = true)))
       assert(used.children.head.isInstanceOf[GroupPartitionsExec],
         s"a target Spark can evaluate is used:\n$used")
       assert(ValidateRequirements.validate(used))
       // One it cannot evaluate is declined, although `EnsureRequirements` takes it as a template.
       val declined = parent(TransformExpression(
-        NonScalarBucketFunction, Seq(Literal(4), a), fromBucketTransform = true))
+        NonScalarBucketFunction, Seq(Literal(4), a), BitSet(0), fromBucketTransform = true))
       val planned = pushDown(declined)
       assert(planned.fastEquals(declined),
         s"a target Spark cannot evaluate is not used:\n$planned")
@@ -3829,7 +3831,7 @@ class PushDownShuffleExchangeThroughUnionSuite extends QueryTest with SharedSpar
       val a = attr("id")
       val b = attr("id")
       def truncate(width: Int, id: Attribute): TransformExpression =
-        TransformExpression(IntegerTruncateFunction, Seq(id, Literal(width)))
+        TransformExpression(IntegerTruncateFunction, Seq(id, Literal(width)), BitSet(1))
       def parentOver(leftWidth: Int, rightWidth: Int): (UnionExec, SparkPlan) = {
         val union = UnionExec(Seq(
           leaf(a, KeyedPartitioning(Seq(truncate(leftWidth, a)),
@@ -3866,7 +3868,8 @@ class PushDownShuffleExchangeThroughUnionSuite extends QueryTest with SharedSpar
       val a = attr("id")
       val b = attr("id")
       def bucket(id: Attribute): TransformExpression =
-        TransformExpression(BucketFunction, Seq(Literal(2), id), fromBucketTransform = true)
+        TransformExpression(
+          BucketFunction, Seq(Literal(2), id), BitSet(0), fromBucketTransform = true)
       val left = leaf(a,
         KeyedPartitioning(Seq(bucket(a)), Seq(InternalRow(0), InternalRow(1))))
       val right = leaf(b,
@@ -4487,7 +4490,7 @@ class PushDownShuffleExchangeThroughUnionSuite extends QueryTest with SharedSpar
           required = Seq(clustered(a)), output = Seq(a))
       def bucket(argument: Expression): KeyedPartitioning =
         KeyedPartitioning(Seq(TransformExpression(
-          BucketFunction, Seq(Literal(2), argument), fromBucketTransform = true)),
+          BucketFunction, Seq(Literal(2), argument), BitSet(0), fromBucketTransform = true)),
           Seq(InternalRow(0), InternalRow(1)))
       // A transform over a bare column is a template `EnsureRequirements` shuffles onto.
       val plain = parent(bucket(a))

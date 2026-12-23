@@ -19,6 +19,7 @@ package org.apache.spark.sql.catalyst.expressions
 
 import java.util.concurrent.ConcurrentHashMap
 
+import scala.collection.immutable.BitSet
 import scala.jdk.CollectionConverters._
 import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
@@ -124,9 +125,14 @@ object TransformFunctionId {
 case class TransformExpression(
     function: BoundFunction,
     children: Seq[Expression],
+    parameterPositions: BitSet,
     reducedWith: Option[TransformFunctionId] = None,
     fromBucketTransform: Boolean = false,
     storedKey: Boolean = false) extends Expression {
+
+  // Catches a rebuild that loses or moves a parameter, e.g. `copy(children = Seq(key))`.
+  require(parameterPositions.forall(i => i < children.length && children(i).isInstanceOf[Literal]),
+    s"The parameter positions $parameterPositions must hold literals in $children")
 
   override def nullable: Boolean = true
 
@@ -148,7 +154,7 @@ case class TransformExpression(
    * transforms -- see [[functionId]] and [[TransformFunctionId.argumentShapes]].
    */
   private[sql] lazy val literalChildren: Seq[Literal] =
-    children.collect { case l: Literal => l }
+    parameterPositions.toSeq.map(children(_).asInstanceOf[Literal])
 
   /**
    * Whether every literal parameter has a type that `Literal` equality compares exactly. The one
@@ -188,9 +194,9 @@ case class TransformExpression(
    * reduced transform's partner follows the new argument's shape, as for any other rewrite.
    */
   def rewriteColumnSlots(rewriteColumn: Expression => Expression): TransformExpression =
-    withNewChildren(children.map {
-      case l: Literal => l
-      case c => rewriteColumn(c) match {
+    withNewChildren(children.zipWithIndex.map {
+      case (parameter, i) if parameterPositions(i) => parameter
+      case (column, _) => rewriteColumn(column) match {
         // A literal would read as a parameter from then on, so the transform would lose its column.
         case k if !TransformExpression.canRebuildOver(k) => throw SparkException.internalError(
           s"Cannot rebuild $this over the literal $k: its column arguments must stay columns")
@@ -198,8 +204,9 @@ case class TransformExpression(
       }
     }).asInstanceOf[TransformExpression]
 
-  /** The non-literal arguments. */
-  lazy val columnSlots: Seq[Expression] = children.filterNot(_.isInstanceOf[Literal])
+  /** The arguments at positions other than [[parameterPositions]]. */
+  lazy val columnSlots: Seq[Expression] =
+    children.indices.filterNot(parameterPositions).map(children)
 
   /**
    * This transform's identity, or None if some argument references more than one column or is not
@@ -211,10 +218,10 @@ case class TransformExpression(
    */
   lazy val functionId: Option[TransformFunctionId] = if (!literalsCompareExactly) None else {
     import TransformFunctionId.ArgumentShape
-    val shapes = children.map {
-      case l: Literal => Some(ArgumentShape.Param(l))
-      case t: TransformExpression => t.functionId.map(ArgumentShape.Nested(_))
-      case e => TransformExpression.columnShape(e)
+    val shapes = children.zipWithIndex.map {
+      case (l: Literal, i) if parameterPositions(i) => Some(ArgumentShape.Param(l))
+      case (t: TransformExpression, _) => t.functionId.map(ArgumentShape.Nested(_))
+      case (e, _) => TransformExpression.columnShape(e)
     }
     if (shapes.forall(_.isDefined)) {
       Some(TransformFunctionId(function.canonicalName(), shapes.flatten))
@@ -334,26 +341,31 @@ case class TransformExpression(
     // Connector code: if it throws or returns null, the literals cannot be checked, so the
     // generalized reducer is not asked, as when a literal's type differs.
     val declaredTypes = TransformExpression.orElse(function.inputTypes(), null)
-    declaredTypes != null && children.zipWithIndex.forall {
-      case (l: Literal, i) => i >= declaredTypes.length || l.dataType == declaredTypes(i)
-      case _ => true
+    declaredTypes != null && parameterPositions.forall { i =>
+      i >= declaredTypes.length || children(i).dataType == declaredTypes(i)
     }
   }
 
   /**
-   * Whether each position holds a literal on both sides, a bare column on both sides, the same
+   * Whether each position holds a parameter on both sides, a bare column on both sides, the same
    * nested transform on both sides, or the same expression of one column on both sides (e.g.
    * `b + 1` and `c + 1`, or `s.a` and `t.a`). These are the shapes [[functionId]] tells apart, and
    * a nested transform is compared as it does, by identity, so two instances of one function bound
-   * for two scans line up. A pair this admits differs at most in literal values and arity, which
-   * the connector reducer decides.
+   * for two scans line up. Positions past the shorter side's arity are not compared, so a pair
+   * this admits differs at most in parameter values and arity, which the connector reducer
+   * decides.
    */
   private def sameArgumentLayout(other: TransformExpression): Boolean =
-    children.zip(other.children).forall {
-      case (_: Literal, _: Literal) => true
-      case (_: Attribute, _: Attribute) => true
-      case (t1: TransformExpression, t2: TransformExpression) => t1.isSameFunction(t2)
-      case (c1, c2) => TransformExpression.sameShape(c1, c2)
+    children.zip(other.children).zipWithIndex.forall { case ((c1, c2), i) =>
+      (parameterPositions(i), other.parameterPositions(i)) match {
+        case (true, true) => true
+        case (false, false) => (c1, c2) match {
+          case (_: Attribute, _: Attribute) => true
+          case (t1: TransformExpression, t2: TransformExpression) => t1.isSameFunction(t2)
+          case _ => TransformExpression.sameShape(c1, c2)
+        }
+        case _ => false
+      }
     }
 
   /**

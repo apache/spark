@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import scala.collection.immutable.BitSet
+
 import org.apache.logging.log4j.Level
 
 import org.apache.spark.{SparkArithmeticException, SparkException, SparkFunSuite, SparkThrowable}
@@ -60,7 +62,7 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
   private val b = AttributeReference("b", IntegerType)()
 
   private def bucket(function: BoundFunction, child: Expression, numBuckets: Int = 4) =
-    TransformExpression(function, Seq(Literal(numBuckets), child))
+    TransformExpression(function, Seq(Literal(numBuckets), child), BitSet(0))
 
   test("SPARK-50593: a scan reports a layout over keys the key ordering can compare") {
     // The scan sorts the reported keys with `groupedKeyRowOrdering`, which compares a map entry by
@@ -126,10 +128,12 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       doubleKeys, point, lcaseUdt, floats)
     columns.foreach { column =>
       val withParameter = TransformExpression(new NamedFunction("test.param"), Seq(column,
-        Literal(1)))
-      val bucketed = TransformExpression(new NamedFunction("bucket"), Seq(Literal(4), column),
+        Literal(1)), BitSet(1))
+      val bucketed = TransformExpression(
+        new NamedFunction("bucket"), Seq(Literal(4), column), BitSet(0),
         fromBucketTransform = true)
-      val parameterless = TransformExpression(new NamedFunction("test.plain"), Seq(column))
+      val parameterless = TransformExpression(
+        new NamedFunction("test.plain"), Seq(column), BitSet.empty)
       assert(!KeyedPartitioning.supportsExpressions(Seq(withParameter)), withParameter)
       assert(KeyedPartitioning.supportsExpressions(Seq(bucketed)), bucketed)
       assert(KeyedPartitioning.supportsExpressions(Seq(parameterless)), parameterless)
@@ -142,7 +146,8 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       override def userClass: Class[Integer] = classOf[Integer]
     }
     val intUdt = AttributeReference("iu", new IntUDT)()
-    val overIntUdt = TransformExpression(new NamedFunction("test.param"), Seq(intUdt, Literal(1)))
+    val overIntUdt = TransformExpression(
+      new NamedFunction("test.param"), Seq(intUdt, Literal(1)), BitSet(1))
     assert(KeyedPartitioning.supportsExpressions(Seq(overIntUdt)), overIntUdt)
   }
 
@@ -218,15 +223,15 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     // transform with such a parameter is not the same as any other, itself included.
     val fn = new NamedFunction("test.scale")
     def t(p: Any, dataType: DataType): TransformExpression =
-      TransformExpression(fn, Seq(a, Literal(p, dataType)))
+      TransformExpression(fn, Seq(a, Literal(p, dataType)), BitSet(1))
     assert(t(0.0, DoubleType).functionId.isEmpty && t(0.0f, FloatType).functionId.isEmpty)
     assert(t(1.5, DoubleType).functionId.isEmpty, "the type decides, not the value")
     val nested = Literal.create(Seq(0.0), ArrayType(DoubleType))
-    assert(TransformExpression(fn, Seq(a, nested)).functionId.isEmpty)
+    assert(TransformExpression(fn, Seq(a, nested), BitSet(1)).functionId.isEmpty)
     // Also behind a UDT, whose values are stored as its underlying type.
     val point = new ExamplePointUDT
     val udtParam = Literal.create(point.serialize(new ExamplePoint(0.0, 1.0)), point)
-    assert(TransformExpression(fn, Seq(a, udtParam)).functionId.isEmpty)
+    assert(TransformExpression(fn, Seq(a, udtParam), BitSet(1)).functionId.isEmpty)
     // A scan asks the same of its transform without the identity, which calls the connector's
     // canonicalName(), so both refuse each of these. A floating point column is not a
     // parameter, but a transform with parameters over one is not reported either, since it may
@@ -235,22 +240,24 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     val mapKeyParam = Literal.create(Map(0.0 -> 1), MapType(DoubleType, IntegerType))
     val structParam = Literal.create(InternalRow(0.0),
       StructType(Seq(StructField("d", DoubleType))))
-    Seq(t(0.0, DoubleType), t(0.0f, FloatType), TransformExpression(fn, Seq(a, nested)),
-        TransformExpression(fn, Seq(a, udtParam)), TransformExpression(fn, Seq(a, mapParam)),
-        TransformExpression(fn, Seq(a, mapKeyParam)), TransformExpression(fn, Seq(a, structParam)),
-        TransformExpression(fn, Seq(a, Literal(2), Literal(0.0)))).foreach { p =>
+    Seq(t(0.0, DoubleType), t(0.0f, FloatType), TransformExpression(fn, Seq(a, nested), BitSet(1)),
+        TransformExpression(fn, Seq(a, udtParam), BitSet(1)),
+        TransformExpression(fn, Seq(a, mapParam), BitSet(1)),
+        TransformExpression(fn, Seq(a, mapKeyParam), BitSet(1)),
+        TransformExpression(fn, Seq(a, structParam), BitSet(1)),
+        TransformExpression(fn, Seq(a, Literal(2), Literal(0.0)), BitSet(1, 2))).foreach { p =>
       assert(p.functionId.isEmpty, p)
       assert(!KeyedPartitioning.supportsExpressions(Seq(p)), p)
     }
     // So is a nested transform's own parameter, and a transform with no column or two, which no
     // scan reports.
-    val twoColumns = TransformExpression(fn, Seq(a, b, Literal(0.0)))
-    Seq(TransformExpression(fn, Seq(Literal(4), t(0.0, DoubleType))),
-        TransformExpression(fn, Seq(Literal(0.0))), twoColumns).foreach { p =>
+    val twoColumns = TransformExpression(fn, Seq(a, b, Literal(0.0)), BitSet(2))
+    Seq(TransformExpression(fn, Seq(Literal(4), t(0.0, DoubleType)), BitSet(0)),
+        TransformExpression(fn, Seq(Literal(0.0)), BitSet(0)), twoColumns).foreach { p =>
       assert(p.functionId.isEmpty, p)
     }
     val d = AttributeReference("d", DoubleType)()
-    val overDouble = TransformExpression(fn, Seq(d, Literal(2)))
+    val overDouble = TransformExpression(fn, Seq(d, Literal(2)), BitSet(1))
     assert(!KeyedPartitioning.supportsExpressions(Seq(overDouble)), overDouble)
     // An exact fractional type is a parameter like any other.
     val decimal = t(Decimal(BigDecimal("1.50"), 10, 2), DecimalType(10, 2))
@@ -272,9 +279,32 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
           : Reducer[Int, Int] = { asked += 1; null }
     }
     def r(p: Double): TransformExpression =
-      TransformExpression(reducible, Seq(a, Literal(p, DoubleType)))
+      TransformExpression(reducible, Seq(a, Literal(p, DoubleType)), BitSet(1))
     assert(r(0.0).pairReducers(r(-0.0)) == ((None, None)) && r(0.0).reducers(r(-0.0)).isEmpty)
     assert(asked == 0)
+  }
+
+  test("SPARK-50593: parameter positions, not literals, say which arguments are parameters") {
+    // `bucket(8, id)` over a literal key has the key in its column's place. Only the count is a
+    // parameter, and a literal column gives the transform no identity of its own.
+    val fn = new NamedFunction("test.bucket")
+    val overLiteral = TransformExpression(fn, Seq(Literal(8), Literal(8)), BitSet(0))
+    assert(overLiteral.literalChildren == Seq(Literal(8)))
+    assert(overLiteral.columnSlots == Seq(Literal(8)))
+    assert(overLiteral.functionId.isEmpty)
+    assert(overLiteral != TransformExpression(fn, Seq(Literal(8), Literal(8)), BitSet(0, 1)))
+    // A parameterless transform over a literal input, e.g. `days` of a literal timestamp, has no
+    // parameter.
+    val ofLiteral = TransformExpression(fn, Seq(Literal(1L)), BitSet.empty)
+    assert(ofLiteral.literalChildren.isEmpty && ofLiteral.columnSlots == Seq(Literal(1L)))
+  }
+
+  test("SPARK-50593: a parameter position has to hold a literal") {
+    // So a rebuild that drops or moves a parameter, e.g. `copy(children = Seq(key))`, fails.
+    val transform = bucket(new NamedFunction("test.bucket"), a)
+    intercept[IllegalArgumentException](transform.copy(children = Seq(a)))
+    intercept[IllegalArgumentException](transform.copy(children = Seq(b, a)))
+    intercept[IllegalArgumentException](transform.copy(parameterPositions = BitSet(2)))
   }
 
   test("SPARK-50593: a transform is not rebuilt over a literal") {
@@ -328,8 +358,8 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     // because it only executes inside `reducerOutcome`. The pair would then be treated as lined up
     // as it stands and joined with no reduce, pairing partitions that do not hold the same rows.
     val fn = new NamedFunction("test.truncate")
-    val colThenLit = TransformExpression(fn, Seq(a, Literal(2)))
-    val litThenCol = TransformExpression(fn, Seq(Literal(2), b))
+    val colThenLit = TransformExpression(fn, Seq(a, Literal(2)), BitSet(1))
+    val litThenCol = TransformExpression(fn, Seq(Literal(2), b), BitSet(0))
 
     assert(colThenLit.functionId != litThenCol.functionId,
       "a literal in a different argument position is a different identity")
@@ -341,21 +371,23 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
 
     // Same layout, different column: still the same function -- column identity is reconciled
     // separately, through `keyPositions`.
-    assert(colThenLit.isSameFunction(TransformExpression(fn, Seq(b, Literal(2)))))
+    assert(colThenLit.isSameFunction(TransformExpression(fn, Seq(b, Literal(2)), BitSet(1))))
     // Same layout, different literal: still distinguished.
-    assert(!colThenLit.isSameFunction(TransformExpression(fn, Seq(a, Literal(3)))))
+    assert(!colThenLit.isSameFunction(TransformExpression(fn, Seq(a, Literal(3)), BitSet(1))))
     // A zero-argument transform is unaffected.
     val days = new NamedFunction("test.days")
-    assert(TransformExpression(days, Seq(a)).isSameFunction(TransformExpression(days, Seq(b))))
+    assert(TransformExpression(days, Seq(a), BitSet.empty).isSameFunction(
+      TransformExpression(days, Seq(b), BitSet.empty)))
 
     // Nested transforms are compared recursively: the same outer function and literal over a
     // different inner transform is not the same function, although both literal lists are [4].
     val years = new NamedFunction("test.years")
     val outer = new NamedFunction("test.bucket")
-    val overYears = bucket(outer, TransformExpression(years, Seq(a)))
-    val overDays = bucket(outer, TransformExpression(days, Seq(a)))
+    val overYears = bucket(outer, TransformExpression(years, Seq(a), BitSet.empty))
+    val overDays = bucket(outer, TransformExpression(days, Seq(a), BitSet.empty))
     assert(!overYears.isSameFunction(overDays), "nested transforms must be compared recursively")
-    assert(overYears.isSameFunction(bucket(outer, TransformExpression(years, Seq(b)))),
+    assert(
+      overYears.isSameFunction(bucket(outer, TransformExpression(years, Seq(b), BitSet.empty))),
       "the same nested function over a different column is still the same function")
 
     // An expression argument is compared by its shape: `a + 1` and `b + 1` are the same function of
@@ -372,8 +404,8 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     val years = new NamedFunction("test.years")
     val days = new NamedFunction("test.days")
     val partner = bucket(outer, a, 8)
-    val overYears = bucket(outer, TransformExpression(years, Seq(a)))
-    val overDays = bucket(outer, TransformExpression(days, Seq(a)))
+    val overYears = bucket(outer, TransformExpression(years, Seq(a), BitSet.empty))
+    val overDays = bucket(outer, TransformExpression(days, Seq(a), BitSet.empty))
 
     assert(!overYears.isSameFunction(overDays))
     assert(!overYears.reducedTogetherWith(partner)
@@ -381,7 +413,8 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       "a different nested transform is a different reduced key space")
     assert(overYears.reducedTogetherWith(partner)
       .hasSameReducedKeys(
-        bucket(outer, TransformExpression(years, Seq(b))).reducedTogetherWith(partner)),
+        bucket(outer, TransformExpression(years, Seq(b), BitSet.empty)).reducedTogetherWith(
+          partner)),
       "the same nested transform over another column is the same key space")
   }
 
@@ -391,7 +424,7 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(plusOne.functionId.isEmpty)
     assert(!plusOne.isSameFunction(plusOne), "never the same, not even as itself")
     // Nesting one inside a transform takes the identity away from the outer one too.
-    val nested = bucket(fn, TransformExpression(fn, Seq(Add(a, b))))
+    val nested = bucket(fn, TransformExpression(fn, Seq(Add(a, b)), BitSet.empty))
     assert(nested.functionId.isEmpty)
     // One column, however wrapped, has an identity.
     assert(bucket(fn, Add(a, a)).functionId.isDefined)
@@ -416,13 +449,14 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     val s = AttributeReference("s", StructType(Seq(StructField("f", IntegerType))))()
     val shapes: Seq[TransformExpression] = Seq(
       bucket(bucketFn, a, 4), bucket(bucketFn, b, 4), bucket(bucketFn, a, 8),
-      TransformExpression(truncFn, Seq(a, Literal(2))),
-      TransformExpression(truncFn, Seq(Literal(2), b)),
-      TransformExpression(truncFn, Seq(a, Literal(3))),
+      TransformExpression(truncFn, Seq(a, Literal(2)), BitSet(1)),
+      TransformExpression(truncFn, Seq(Literal(2), b), BitSet(0)),
+      TransformExpression(truncFn, Seq(a, Literal(3)), BitSet(1)),
       bucket(bucketFn, GetStructField(s, 0)),
-      bucket(bucketFn, TransformExpression(years, Seq(a))),
-      bucket(bucketFn, TransformExpression(days, Seq(b))),
-      TransformExpression(years, Seq(a)), TransformExpression(days, Seq(a)))
+      bucket(bucketFn, TransformExpression(years, Seq(a), BitSet.empty)),
+      bucket(bucketFn, TransformExpression(days, Seq(b), BitSet.empty)),
+      TransformExpression(years, Seq(a), BitSet.empty),
+        TransformExpression(days, Seq(a), BitSet.empty))
     assert(shapes.forall(_.functionId.isDefined), "the fixture needs identities throughout")
     val partner = bucket(bucketFn, a, 16)
     for (x <- shapes; y <- shapes) {
@@ -474,8 +508,8 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     Seq(
       bucket(intBucket, Literal(7L)),
       bucket(longBucket, Literal("7")),
-      TransformExpression(longBucket, Seq(Literal(7L))),
-      TransformExpression(longBucket, Seq(Literal(4), Literal(7L), Literal(7L)))
+      TransformExpression(longBucket, Seq(Literal(7L)), BitSet(0)),
+      TransformExpression(longBucket, Seq(Literal(4), Literal(7L), Literal(7L)), BitSet(0, 1, 2))
     ).foreach { transform =>
       assert(transform.evaluableFunction.isEmpty, transform)
       intercept[SparkException](transform.eval(InternalRow.empty))
@@ -643,7 +677,7 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
         override def name(): String = "years"
         override def canonicalName(): String = "test.years"
         override def produceResult(input: InternalRow): Int = 0
-      }, Seq(BoundReference(0, from, nullable = true))).evaluableFunction.isDefined
+      }, Seq(BoundReference(0, from, nullable = true)), BitSet.empty).evaluableFunction.isDefined
     val takenPairs = for (from <- types; to <- types if from != to && taken(from, to))
       yield (from, to)
     takenPairs.foreach { case (from, to) =>
@@ -1087,7 +1121,7 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     withLogAppender(appender, loggerNames = transformLogger, level = Some(Level.DEBUG)) {
       assert(TransformExpression(withInvoke, Seq(Literal(4),
         BoundReference(0, ShortType, nullable = true),
-        BoundReference(1, udt, nullable = true))).evaluableFunction.isEmpty)
+        BoundReference(1, udt, nullable = true)), BitSet(0)).evaluableFunction.isEmpty)
     }
     val info = appender.loggingEvents.filter(_.getLevel == Level.INFO)
       .map(_.getMessage.getFormattedMessage)

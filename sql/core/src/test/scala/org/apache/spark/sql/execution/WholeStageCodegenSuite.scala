@@ -22,6 +22,7 @@ import java.math.{BigDecimal => JBigDecimal}
 import java.time.Duration
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 
+import scala.collection.immutable.BitSet
 import scala.collection.mutable
 import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
@@ -4818,8 +4819,9 @@ class WholeStageCodegenSuite extends SharedSparkSession
       .queryExecution.analyzed
     val Seq(id, ts) = base.output
     Seq(
-      TransformExpression(YearsFunction, Seq(ts)) -> true,
-      TransformExpression(BucketFunction, Seq(Literal(4), id), fromBucketTransform = true) -> false
+      TransformExpression(YearsFunction, Seq(ts), BitSet.empty) -> true,
+      TransformExpression(
+        BucketFunction, Seq(Literal(4), id), BitSet(0), fromBucketTransform = true) -> false
     ).foreach { case (transform, wholeStage) =>
       val df = classic.Dataset.ofRows(spark, Project(Seq(Alias(transform, "key")()), base))
       val inWholeStage = df.queryExecution.executedPlan.collect {

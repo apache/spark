@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.execution
 
+import scala.collection.immutable.BitSet
+
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Ascending, Attribute,
@@ -632,7 +634,7 @@ class ProjectedOrderingAndPartitioningSuite
     // KP([bucket(32, id)], keys1d) through Project(id as pk) should produce
     // KP([bucket(32, pk)], keys1d): the alias is pushed into the bucket's column argument.
     val id = AttributeReference("id", IntegerType)()
-    val bucketExpr = TransformExpression(BucketFunction, Seq(Literal(32), id))
+    val bucketExpr = TransformExpression(BucketFunction, Seq(Literal(32), id), BitSet(0))
     val keys1d = Seq(InternalRow(0), InternalRow(1), InternalRow(2))
     val child = DummyLeafExecWithPartitioning(
       output = Seq(id),
@@ -664,8 +666,8 @@ class ProjectedOrderingAndPartitioningSuite
     // Result: KP([bucket(32, id)], keys1d, isCollapsed=true, isGrouped=false).
     val id = AttributeReference("id", IntegerType)()
     val ts = AttributeReference("ts", IntegerType)()
-    val bucketExpr = TransformExpression(BucketFunction, Seq(Literal(32), id))
-    val yearsExpr = TransformExpression(YearsFunction, Seq(ts))
+    val bucketExpr = TransformExpression(BucketFunction, Seq(Literal(32), id), BitSet(0))
+    val yearsExpr = TransformExpression(YearsFunction, Seq(ts), BitSet.empty)
     // Projected to position [0] (bucket): (0),(1),(0) -- bucket value 0 appears twice.
     val keys2d = Seq(InternalRow(0, 2020), InternalRow(1, 2020), InternalRow(0, 2021))
     val child = DummyLeafExecWithPartitioning(
@@ -694,8 +696,8 @@ class ProjectedOrderingAndPartitioningSuite
     // Result: KP([bucket(32, id), years(ts_alias)], keys2d), nothing collapsed.
     val id = AttributeReference("id", IntegerType)()
     val ts = AttributeReference("ts", IntegerType)()
-    val bucketExpr = TransformExpression(BucketFunction, Seq(Literal(32), id))
-    val yearsExpr = TransformExpression(YearsFunction, Seq(ts))
+    val bucketExpr = TransformExpression(BucketFunction, Seq(Literal(32), id), BitSet(0))
+    val yearsExpr = TransformExpression(YearsFunction, Seq(ts), BitSet.empty)
     val keys2d = Seq(InternalRow(0, 2020), InternalRow(1, 2020), InternalRow(0, 2021))
     val child = DummyLeafExecWithPartitioning(
       output = Seq(id, ts),
@@ -749,9 +751,9 @@ class ProjectedOrderingAndPartitioningSuite
     // that drops that position leaves a partitioning whose expressions describe their keys again.
     val id = AttributeReference("id", IntegerType)()
     val ts = AttributeReference("ts", IntegerType)()
-    val reducedExpr = TransformExpression(BucketFunction, Seq(Literal(32), id))
-      .reducedTogetherWith(TransformExpression(BucketFunction, Seq(Literal(24), id)))
-    val yearsExpr = TransformExpression(YearsFunction, Seq(ts))
+    val reducedExpr = TransformExpression(BucketFunction, Seq(Literal(32), id), BitSet(0))
+      .reducedTogetherWith(TransformExpression(BucketFunction, Seq(Literal(24), id), BitSet(0)))
+    val yearsExpr = TransformExpression(YearsFunction, Seq(ts), BitSet.empty)
     val keys2d = Seq(InternalRow(0, 2020), InternalRow(1, 2021))
     val child = DummyLeafExecWithPartitioning(
       output = Seq(id, ts),
@@ -986,7 +988,7 @@ class ProjectedOrderingAndPartitioningSuite
     // Literal has no children, so the `containsChild.nonEmpty` fallback does not re-offer it: the
     // substitution would be unconditional, turning bucket(32, id) into bucket(w, pk).
     val id = AttributeReference("id", IntegerType)()
-    val bucketExpr = TransformExpression(BucketFunction, Seq(Literal(32), id))
+    val bucketExpr = TransformExpression(BucketFunction, Seq(Literal(32), id), BitSet(0))
     val keys1d = Seq(InternalRow(0), InternalRow(1), InternalRow(2))
     val child = DummyLeafExecWithPartitioning(
       output = Seq(id),
@@ -1020,7 +1022,7 @@ class ProjectedOrderingAndPartitioningSuite
     // ordering over one still goes through the same alias projection as the partitioning. Projected
     // through `32 AS w`, both must keep the literal, or the two stop matching.
     val id = AttributeReference("id", IntegerType)()
-    val bucketExpr = TransformExpression(BucketFunction, Seq(Literal(32), id))
+    val bucketExpr = TransformExpression(BucketFunction, Seq(Literal(32), id), BitSet(0))
     val child = DummyLeafExecWithPartitioning(
       output = Seq(id),
       partitioning = KeyedPartitioning(Seq(bucketExpr), Seq(InternalRow(0), InternalRow(1))),
@@ -1043,7 +1045,8 @@ class ProjectedOrderingAndPartitioningSuite
   test("SPARK-50593: alias projection keeps literals of nested transforms") {
     val id = AttributeReference("id", IntegerType)()
     val nested = TransformExpression(BucketFunction,
-      Seq(Literal(4), TransformExpression(BucketFunction, Seq(Literal(32), id))))
+      Seq(Literal(4), TransformExpression(BucketFunction, Seq(Literal(32), id), BitSet(0))),
+        BitSet(0))
     val child = DummyLeafExecWithPartitioning(Seq(id), UnknownPartitioning(2),
       Seq(SortOrder(nested, Ascending)))
     val project = ProjectExec(Seq(Alias(id, "pk")(), Alias(Literal(32), "w")()), child)

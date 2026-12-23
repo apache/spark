@@ -19,13 +19,18 @@ package org.apache.spark.sql.catalyst.expressions
 
 import java.time.LocalDate
 
+import scala.collection.immutable.BitSet
+
 import org.apache.spark.{SparkFunSuite, SparkIllegalArgumentException}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
+import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryCatalog}
+import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, ScalarFunction, UnboundFunction}
 import org.apache.spark.sql.connector.expressions.{Expression => V2Expression, Literal => _, _}
 import org.apache.spark.sql.connector.expressions.filter.{Predicate => V2Predicate}
 import org.apache.spark.sql.connector.util.V2ExpressionSQLBuilder
-import org.apache.spark.sql.types.{BooleanType, DateType, Decimal, DecimalType, IntegerType, LongType, StringType, StructType}
+import org.apache.spark.sql.types.{BooleanType, DataType, DateType, Decimal, DecimalType, IntegerType, LongType, StringType, StructType}
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.unsafe.types.UTF8String
 
 class V2ExpressionUtilsSuite extends SparkFunSuite {
@@ -170,6 +175,32 @@ class V2ExpressionUtilsSuite extends SparkFunSuite {
       },
       condition = "AMBIGUOUS_REFERENCE",
       parameters = Map("name" -> "`a`", "referenceNames" -> "[`a`, `a`]"))
+  }
+
+  test("SPARK-50593: a transform's parameters are the arguments the connector gave as literals") {
+    val catalog = new InMemoryCatalog
+    catalog.initialize("test", CaseInsensitiveStringMap.empty())
+    catalog.createFunction(Identifier.of(Array.empty, "f"), new UnboundFunction {
+      override def bind(inputType: StructType): BoundFunction = new ScalarFunction[Int] {
+        override def inputTypes(): Array[DataType] = inputType.fields.map(_.dataType)
+        override def resultType(): DataType = IntegerType
+        override def name(): String = "f"
+      }
+      override def description(): String = "f"
+      override def name(): String = "f"
+    })
+    val query = LocalRelation(AttributeReference("a", StringType)(),
+      AttributeReference("b", IntegerType)())
+    def positions(args: V2Expression*): BitSet = V2ExpressionUtils
+      .toCatalystTransformOpt(LogicalExpressions.apply("f", args: _*), query, Some(catalog))
+      .get.asInstanceOf[TransformExpression].parameterPositions
+    val (a, b) = (FieldReference("a"), FieldReference("b"))
+    val three = LogicalExpressions.literal(3)
+
+    assert(positions(a) == BitSet.empty)
+    assert(positions(three, b) == BitSet(0))
+    assert(positions(a, three) == BitSet(1))
+    assert(positions(three, three, b) == BitSet(0, 1))
   }
 
   test("SPARK-50593: a bucket over a nested transform is not taken for a sorted bucket") {

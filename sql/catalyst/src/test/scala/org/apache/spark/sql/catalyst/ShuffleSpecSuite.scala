@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst
 
+import scala.collection.immutable.BitSet
+
 import org.apache.logging.log4j.Level
 
 import org.apache.spark.{SparkException, SparkFunSuite, SparkUnsupportedOperationException}
@@ -84,7 +86,8 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       fn: BoundFunction,
       numBuckets: Int,
       argument: Expression): TransformExpression =
-    TransformExpression(fn, Seq(Literal(numBuckets), argument), fromBucketTransform = true)
+    TransformExpression(
+      fn, Seq(Literal(numBuckets), argument), BitSet(0), fromBucketTransform = true)
 
   /**
    * A non-bucket reducible function: it implements only the one-argument overload, as `days` does.
@@ -104,7 +107,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
   test("SPARK-62742: a bucket transform has no reducer onto a plain function") {
     val a = $"a".long
     val bucket = bucketTransform(new FakeBucket, 4, a)
-    val days = TransformExpression(new FakeDays, Seq(a))
+    val days = TransformExpression(new FakeDays, Seq(a), BitSet.empty)
     // One side carries a bucket count and the other does not, so the arguments do not line up
     // and the dispatch asks neither function; neither direction finds a reducer.
     assert(!bucket.isCompatible(days))
@@ -123,7 +126,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
 
     // The same function on both sides with no count on either side: a lookup in one direction
     // asks the one-argument overload, which the bucket function does not implement.
-    val unbucketed = TransformExpression(new FakeBucket, Seq(a))
+    val unbucketed = TransformExpression(new FakeBucket, Seq(a), BitSet.empty)
     assert(unbucketed.reducers(unbucketed).isEmpty)
   }
 
@@ -223,8 +226,8 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       }
 
       // The same through the one-argument overload, for functions without a bucket count.
-      val hours = TransformExpression(new FakeHours, Seq(a))
-      val noReducer = TransformExpression(new FakeNoReducer, Seq(a))
+      val hours = TransformExpression(new FakeHours, Seq(a), BitSet.empty)
+      val noReducer = TransformExpression(new FakeNoReducer, Seq(a), BitSet.empty)
       assert(hours.reducers(noReducer).isDefined, "test setup: the hours side has a reducer")
       Seq((hours, noReducer), (noReducer, hours)).foreach { case (left, right) =>
         assert(!left.isCompatible(right), s"$left vs $right")
@@ -233,7 +236,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
         assert(spec(left).reducersBothWays(spec(right)) == ((None, None)), s"$left vs $right")
       }
       // Positive control for the one-argument overload: `FakeDays` returns `null`.
-      val days = TransformExpression(new FakeDays, Seq(a))
+      val days = TransformExpression(new FakeDays, Seq(a), BitSet.empty)
       assert(hours.isCompatible(days))
       val (hoursReducer, daysReducer) = hours.pairReducers(days)
       assert(hoursReducer.isDefined && daysReducer.isEmpty)
@@ -486,7 +489,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     // test uses, since each line is logged once per JVM.
     val a = $"a".long
     def ranked(rank: Int, name: String): TransformExpression =
-      TransformExpression(new RankedFunction(rank, name), Seq(a))
+      TransformExpression(new RankedFunction(rank, name), Seq(a), BitSet.empty)
     val (hours, days, months) =
       (ranked(1, "test.rankedHours"), ranked(2, "test.rankedDays"), ranked(3, "test.rankedMonths"))
     val appender = new LogAppender("an unused reducer of one class under several names")
@@ -494,8 +497,10 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     withLogAppender(appender, loggerNames = Seq(logger), level = Some(Level.INFO)) {
       assert(hours.pairReducers(days) == ((None, None)))
       assert(days.pairReducers(months) == ((None, None)))
-      val otherHours = TransformExpression(new OtherRankedFunction(1, "test.rankedHours"), Seq(a))
-      val otherDays = TransformExpression(new OtherRankedFunction(2, "test.rankedDays"), Seq(a))
+      val otherHours = TransformExpression(
+        new OtherRankedFunction(1, "test.rankedHours"), Seq(a), BitSet.empty)
+      val otherDays = TransformExpression(
+        new OtherRankedFunction(2, "test.rankedDays"), Seq(a), BitSet.empty)
       assert(otherHours.pairReducers(otherDays) == ((None, None)))
     }
     val lines = appender.loggingEvents.filter(_.getLevel == Level.INFO)
@@ -1625,7 +1630,8 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     ).foreach { case (columnType, declared, evaluable) =>
       val name = s"$columnType against $declared"
       val column = AttributeReference("c", columnType)()
-      val years = spec(TransformExpression(bucketFunction(declared), Seq(column)), InternalRow(1))
+      val years = spec(
+        TransformExpression(bucketFunction(declared), Seq(column), BitSet.empty), InternalRow(1))
       val identity = spec(column, InternalRow(1))
       withSQLConf(
           SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
@@ -1985,7 +1991,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       KeyedShuffleSpec(
         KeyedPartitioning(Seq(expression), Seq(InternalRow(0L), InternalRow(1L))), distribution)
     val identity = spec(a)
-    val flip = spec(TransformExpression(FlipLowBitFunction, Seq(a)))
+    val flip = spec(TransformExpression(FlipLowBitFunction, Seq(a), BitSet.empty))
     assert(identity.partitioning.layout.describesSameKeys(flip.partitioning.layout),
       "test setup: both sides report the same key rows at the same type, so a refusal below can " +
         "only come from the key spaces differing")

@@ -19,6 +19,7 @@ package org.apache.spark.sql.catalyst.expressions
 
 import java.lang.reflect.{Method, Modifier}
 
+import scala.collection.immutable.BitSet
 import scala.util.Try
 
 import org.apache.spark.internal.Logging
@@ -215,10 +216,19 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
       val catalystArgs = args.map(toCatalyst(_, query, funCatalogOpt))
       funCatalogOpt.flatMap { catalog =>
         loadV2FunctionOpt(catalog, name, catalystArgs).map { bound =>
-          TransformExpression(bound, catalystArgs, fromBucketTransform = isBucketTransform(trans))
+          TransformExpression(bound, catalystArgs, parameterPositions(args),
+            fromBucketTransform = isBucketTransform(trans))
         }
       }
   }
+
+  /**
+   * The positions of a transform's arguments that are its parameters: those the connector gave as
+   * literals. Recorded here, once, so that a rewrite that puts a literal key in a column's place
+   * does not turn that column into a parameter. See `TransformExpression.parameterPositions`.
+   */
+  private def parameterPositions(args: Seq[V2Expression]): BitSet =
+    BitSet(args.zipWithIndex.collect { case (_: V2Literal[_], i) => i }: _*)
 
   /**
    * Whether `trans` is a V2 `bucket(numBuckets, col)`: an integer count, then one column. See

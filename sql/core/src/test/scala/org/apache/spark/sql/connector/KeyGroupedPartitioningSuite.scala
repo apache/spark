@@ -19,6 +19,8 @@ package org.apache.spark.sql.connector
 import java.sql.Timestamp
 import java.util.Collections
 
+import scala.collection.immutable.BitSet
+
 import org.apache.logging.log4j.Level
 import org.apache.logging.log4j.core.LogEvent
 
@@ -1915,7 +1917,7 @@ class KeyGroupedPartitioningSuite
 
     var df = sql(s"SELECT count(*) FROM testcat.ns.$table GROUP BY ts")
     val catalystDistribution = physical.ClusteredDistribution(
-      Seq(TransformExpression(YearsFunction, Seq(attr("ts")))))
+      Seq(TransformExpression(YearsFunction, Seq(attr("ts")), BitSet.empty)))
     val partitionKeys = Seq(50, 51, 52).map(v => InternalRow.fromSeq(Seq(v)))
 
     checkQueryPlan(df, catalystDistribution,
@@ -2021,7 +2023,7 @@ class KeyGroupedPartitioningSuite
 
     val df = sql(s"SELECT * FROM testcat.ns.$table")
     val distribution = physical.ClusteredDistribution(
-      Seq(TransformExpression(TruncateFunction, Seq(attr("data"), Literal(2)))))
+      Seq(TransformExpression(TruncateFunction, Seq(attr("data"), Literal(2)), BitSet(1))))
 
     // With truncate transform support, KeyedPartitioning works
     val partitionKeys = Seq("aa", "bb", "cc").map(v =>
@@ -2079,7 +2081,8 @@ class KeyGroupedPartitioningSuite
       fn: BoundFunction,
       numBuckets: Int,
       argument: org.apache.spark.sql.catalyst.expressions.Expression): TransformExpression =
-    TransformExpression(fn, Seq(Literal(numBuckets), argument), fromBucketTransform = true)
+    TransformExpression(
+      fn, Seq(Literal(numBuckets), argument), BitSet(0), fromBucketTransform = true)
 
   /**
    * The events `TransformExpression` logs while `body` runs, DEBUG included: a WARN is logged once
@@ -3254,7 +3257,7 @@ class KeyGroupedPartitioningSuite
       val idSpec = physical.KeyedShuffleSpec(physical.KeyedPartitioning(Seq(id), Seq.empty), dist)
       val arraySpec = physical.KeyedShuffleSpec(physical.KeyedPartitioning(
         Seq(TransformExpression(ArrayParamFunction,
-          Seq(Literal.create(Seq(1, 2), ArrayType(IntegerType)), id))), Seq.empty), dist)
+          Seq(Literal.create(Seq(1, 2), ArrayType(IntegerType)), id), BitSet(0))), Seq.empty), dist)
       assert(!idSpec.areKeysCompatible(arraySpec, allowReduce = true))
       assert(!arraySpec.areKeysCompatible(idSpec, allowReduce = true))
     }
@@ -11715,11 +11718,11 @@ class KeyGroupedPartitioningSuite
     // 65536 and 65537 are coprime, so their common grid does not fit an int; wrapping it would
     // hand Spark a negative width.
     val a = attr("id")
-    val wide = TransformExpression(IntegerTruncateFunction, Seq(a, Literal(65536)))
-    val wider = TransformExpression(IntegerTruncateFunction, Seq(a, Literal(65537)))
+    val wide = TransformExpression(IntegerTruncateFunction, Seq(a, Literal(65536)), BitSet(1))
+    val wider = TransformExpression(IntegerTruncateFunction, Seq(a, Literal(65537)), BitSet(1))
     assert(wide.pairReducers(wider) == ((None, None)))
-    val narrow = TransformExpression(IntegerTruncateFunction, Seq(a, Literal(4)))
-    val narrower = TransformExpression(IntegerTruncateFunction, Seq(a, Literal(6)))
+    val narrow = TransformExpression(IntegerTruncateFunction, Seq(a, Literal(4)), BitSet(1))
+    val narrower = TransformExpression(IntegerTruncateFunction, Seq(a, Literal(6)), BitSet(1))
     assert(narrow.pairReducers(narrower) == ((Some(IntTruncateReducer(12, 4)),
       Some(IntTruncateReducer(12, 6)))))
   }
@@ -11728,14 +11731,14 @@ class KeyGroupedPartitioningSuite
     // A one-side shuffle onto a truncate layout evaluates the function on every row of the
     // shuffled side, and an outer join before it gives those rows null keys.
     val nullKey = TransformExpression(TruncateFunction,
-      Seq(Literal(null, StringType), Literal(3)))
+      Seq(Literal(null, StringType), Literal(3)), BitSet(0, 1))
     assert(nullKey.eval(InternalRow.empty) == null)
     assert(TruncateReducer(2).reduce(null) == null)
     // The integer one is called with one reused row, so a null right after a value must not read
     // as that value.
     val intTruncate = TransformExpression(IntegerTruncateFunction,
       Seq(org.apache.spark.sql.catalyst.expressions.BoundReference(0, IntegerType, nullable = true),
-        Literal(4)))
+        Literal(4)), BitSet(1))
     assert(intTruncate.eval(InternalRow(7)) == 4)
     assert(intTruncate.eval(InternalRow(null)) == null)
     assert(IntTruncateReducer(4, 2).reduce(null) == null)
@@ -11891,8 +11894,10 @@ class KeyGroupedPartitioningSuite
     val b = attr("b")
     def bucket(n: Int, e: Expression): TransformExpression =
       bucketTransform(BucketFunction, n, e)
-    def years(e: Expression): TransformExpression = TransformExpression(YearsFunction, Seq(e))
-    def days(e: Expression): TransformExpression = TransformExpression(DaysFunction, Seq(e))
+    def years(e: Expression): TransformExpression = TransformExpression(
+      YearsFunction, Seq(e), BitSet.empty)
+    def days(e: Expression): TransformExpression = TransformExpression(
+      DaysFunction, Seq(e), BitSet.empty)
 
     // Column identity is ignored -- it is reconciled separately, via keyPositions.
     assert(bucket(4, a).isSameFunction(bucket(4, b)))
@@ -11931,7 +11936,7 @@ class KeyGroupedPartitioningSuite
     val a = attr("a")
     import org.apache.spark.sql.catalyst.expressions.Expression
     def truncate(e: Expression, width: Int): TransformExpression =
-      TransformExpression(TruncateFunction, Seq(e, Literal(width)))
+      TransformExpression(TruncateFunction, Seq(e, Literal(width)), BitSet(1))
     def bucket(n: Int, e: Expression): TransformExpression =
       bucketTransform(BucketFunction, n, e)
 
@@ -11942,8 +11947,8 @@ class KeyGroupedPartitioningSuite
     // Bucket counts and function names are still distinguished, and the column is still ignored.
     assert(bucket(4, a).isSameFunction(bucket(4, attr("b"))), "bucket count equal, column ignored")
     assert(!bucket(4, a).isSameFunction(bucket(8, a)), "bucket count differs")
-    assert(!TransformExpression(DaysFunction, Seq(a)).isSameFunction(
-      TransformExpression(YearsFunction, Seq(a))), "different function name")
+    assert(!TransformExpression(DaysFunction, Seq(a), BitSet.empty).isSameFunction(
+      TransformExpression(YearsFunction, Seq(a), BitSet.empty)), "different function name")
   }
 
   test("SPARK-50593: supportsExpressions admits flat parameterized transforms, " +
@@ -11962,7 +11967,7 @@ class KeyGroupedPartitioningSuite
     // Nested transform -> rejected: the non-literal child is a transform, not a column reference.
     // SPJ reasons about a transform via its function and literal params alone, which is unsound
     // when the remaining argument is itself a transform.
-    val nested = bucket(4, TransformExpression(YearsFunction, Seq(a)))
+    val nested = bucket(4, TransformExpression(YearsFunction, Seq(a), BitSet.empty))
     assert(!physical.KeyedPartitioning.supportsExpressions(Seq(nested)))
 
     // Value-changing slot (a + 1) -> rejected: not a plain column reference.
@@ -11971,7 +11976,7 @@ class KeyGroupedPartitioningSuite
     // Two non-literal column references -> rejected: a partition expression must map to exactly one
     // clustering column (the positional keyPositions model needs a single column per transform).
     assert(!physical.KeyedPartitioning.supportsExpressions(
-      Seq(TransformExpression(BucketFunction, Seq(Literal(4), a, b)))))
+      Seq(TransformExpression(BucketFunction, Seq(Literal(4), a, b), BitSet(0)))))
 
     // The shape is asked before the type, so a refused shape does not call `resultType()`, and a
     // function whose result type cannot be read does not fail a scan it does not partition.
@@ -11982,7 +11987,7 @@ class KeyGroupedPartitioningSuite
       override def canonicalName(): String = name()
     }
     assert(!physical.KeyedPartitioning.supportsExpressions(
-      Seq(TransformExpression(unreadable, Seq(Literal(4), a, b)))))
+      Seq(TransformExpression(unreadable, Seq(Literal(4), a, b), BitSet(0)))))
   }
 
   test("SPARK-50593: integer truncate is reducible via lcm (generalized reducer, non-bucket)") {
@@ -11992,7 +11997,7 @@ class KeyGroupedPartitioningSuite
     import org.apache.spark.sql.catalyst.expressions.Expression
     val id = attr("id")
     def itrunc(e: Expression, w: Int): TransformExpression =
-      TransformExpression(IntegerTruncateFunction, Seq(e, Literal(w)))
+      TransformExpression(IntegerTruncateFunction, Seq(e, Literal(w)), BitSet(1))
 
     // Same width -> same function (no reduction needed).
     assert(itrunc(id, 4).isSameFunction(itrunc(id, 4)))
@@ -12049,7 +12054,8 @@ class KeyGroupedPartitioningSuite
     // is a bucket; the argument layout cannot tell `bucket(n, c)` from `truncate(w, c)`.
     val id = attr("id")
     def truncate(args: org.apache.spark.sql.catalyst.expressions.Expression*): TransformExpression =
-      TransformExpression(BucketLogicTruncateFunction, args)
+      TransformExpression(BucketLogicTruncateFunction, args,
+        BitSet(args.indices.filter(args(_).isInstanceOf[Literal]): _*))
     assert(truncate(id, Literal(4)).reducers(truncate(id, Literal(2))).isEmpty)
     assert(truncate(Literal(8), id).reducers(truncate(Literal(4), id)).isEmpty)
     assert(!truncate(Literal(8), id).isCompatible(truncate(Literal(4), id)))
@@ -12106,8 +12112,8 @@ class KeyGroupedPartitioningSuite
         if (gcd > 1 && gcd != thisWidth) BucketReducer(gcd) else null
       }
     }
-    val t6 = TransformExpression(truncateLike, Seq(Literal(6), attr("id")))
-    val t3 = TransformExpression(truncateLike, Seq(Literal(3), attr("id")))
+    val t6 = TransformExpression(truncateLike, Seq(Literal(6), attr("id")), BitSet(0))
+    val t3 = TransformExpression(truncateLike, Seq(Literal(3), attr("id")), BitSet(0))
     val logs = transformExpressionLogs {
       assert(t6.pairReducers(t3) == ((None, None)))
       assert(!t6.isCompatible(t3))
@@ -12150,8 +12156,9 @@ class KeyGroupedPartitioningSuite
 
   test("SPARK-50593: truncate over a string and over an int are different transforms") {
     // The two partition data differently, so they must not share a canonical name.
-    val strTrunc = TransformExpression(TruncateFunction, Seq(attr("data"), Literal(3)))
-    val intTrunc = TransformExpression(IntegerTruncateFunction, Seq(attr("id"), Literal(3)))
+    val strTrunc = TransformExpression(TruncateFunction, Seq(attr("data"), Literal(3)), BitSet(1))
+    val intTrunc = TransformExpression(
+      IntegerTruncateFunction, Seq(attr("id"), Literal(3)), BitSet(1))
     assert(!strTrunc.isSameFunction(intTrunc) && !intTrunc.isSameFunction(strTrunc))
   }
 
@@ -12162,9 +12169,11 @@ class KeyGroupedPartitioningSuite
     // bucket-style int param and routed to the deprecated reducer(int, ...). LegacyBucketFunction
     // overrides ONLY that deprecated method, so with a DateType param it must be unreachable,
     // leaving the pair not reducible (rather than producing a bogus GCD reducer over epoch-days).
-    val l = TransformExpression(LegacyBucketFunction, Seq(Literal(8, DateType), attr("id")),
+    val l = TransformExpression(
+      LegacyBucketFunction, Seq(Literal(8, DateType), attr("id")), BitSet(0),
       fromBucketTransform = true)
-    val r = TransformExpression(LegacyBucketFunction, Seq(Literal(4, DateType), attr("id")),
+    val r = TransformExpression(
+      LegacyBucketFunction, Seq(Literal(4, DateType), attr("id")), BitSet(0),
       fromBucketTransform = true)
     assert(!l.isSameFunction(r))
     assert(!l.isCompatible(r), "a DateType param must not reach the deprecated int reducer")
@@ -12185,7 +12194,8 @@ class KeyGroupedPartitioningSuite
     val c = AttributeReference("c", TimestampType)()
     val d = AttributeReference("d", TimestampType)()
     def over(n: Int, inner: ScalarFunction[Int], col: AttributeReference): TransformExpression =
-      TransformExpression(BucketFunction, Seq(Literal(n), TransformExpression(inner, Seq(col))))
+      TransformExpression(BucketFunction,
+        Seq(Literal(n), TransformExpression(inner, Seq(col), BitSet.empty)), BitSet(0))
     assert(over(8, nested("years"), c).reducers(over(4, nested("years"), d)).isDefined)
     assert(over(8, nested("years"), c).reducers(over(4, nested("days"), d)).isEmpty)
   }
@@ -12212,15 +12222,17 @@ class KeyGroupedPartitioningSuite
     // (lit, col). The reducer only sees the literal positions ([2] vs [4]), so without an
     // argument-layout check it would wrongly reduce these and co-locate non-matching rows.
     // IntegerTruncateFunction has two same-typed (Int) args, which makes this layout reachable.
-    val l = TransformExpression(IntegerTruncateFunction, Seq(attr("id"), Literal(2)))
-    val r = TransformExpression(IntegerTruncateFunction, Seq(Literal(4), attr("store_id")))
+    val l = TransformExpression(IntegerTruncateFunction, Seq(attr("id"), Literal(2)), BitSet(1))
+    val r = TransformExpression(
+      IntegerTruncateFunction, Seq(Literal(4), attr("store_id")), BitSet(0))
     assert(!l.isSameFunction(r))
     assert(!l.isCompatible(r), "swapped column/literal layout must not be reducible")
     assert(l.reducers(r).isEmpty && r.reducers(l).isEmpty)
 
     // Control: same layout (col, lit) on both sides remains reducible via lcm(2, 4).
-    val a = TransformExpression(IntegerTruncateFunction, Seq(attr("id"), Literal(2)))
-    val b = TransformExpression(IntegerTruncateFunction, Seq(attr("store_id"), Literal(4)))
+    val a = TransformExpression(IntegerTruncateFunction, Seq(attr("id"), Literal(2)), BitSet(1))
+    val b = TransformExpression(
+      IntegerTruncateFunction, Seq(attr("store_id"), Literal(4)), BitSet(1))
     assert(a.isCompatible(b), "aligned (col, lit) layout must remain reducible")
   }
 
@@ -12255,9 +12267,9 @@ class KeyGroupedPartitioningSuite
     // guard must refuse the ArrayData-backed literal param first. Different array values keep
     // isSameFunction false, forcing the reducer path where the guard applies.
     val l = TransformExpression(ArrayParamFunction,
-      Seq(Literal.create(Array(1, 2, 3), ArrayType(IntegerType)), attr("id")))
+      Seq(Literal.create(Array(1, 2, 3), ArrayType(IntegerType)), attr("id")), BitSet(0))
     val r = TransformExpression(ArrayParamFunction,
-      Seq(Literal.create(Array(4, 5, 6), ArrayType(IntegerType)), attr("store_id")))
+      Seq(Literal.create(Array(4, 5, 6), ArrayType(IntegerType)), attr("store_id")), BitSet(0))
     assert(!l.isSameFunction(r))
     assert(!l.isCompatible(r), "a complex literal param must not be reducible")
     assert(l.reducers(r).isEmpty && r.reducers(l).isEmpty)
@@ -12270,9 +12282,9 @@ class KeyGroupedPartitioningSuite
     // so reaching its reducer is the leak (here a StructBackedUDT, whose value is an InternalRow).
     val udt = new StructBackedUDT
     val l = TransformExpression(UdtParamFunction,
-      Seq(Literal(udt.serialize(new StructBacked(1)), udt), attr("id")))
+      Seq(Literal(udt.serialize(new StructBacked(1)), udt), attr("id")), BitSet(0))
     val r = TransformExpression(UdtParamFunction,
-      Seq(Literal(udt.serialize(new StructBacked(2)), udt), attr("store_id")))
+      Seq(Literal(udt.serialize(new StructBacked(2)), udt), attr("store_id")), BitSet(0))
     assert(!l.isSameFunction(r))
     assert(!l.isCompatible(r), "a UDT-typed literal param must not be reducible")
     assert(l.reducers(r).isEmpty && r.reducers(l).isEmpty)
@@ -12296,12 +12308,12 @@ class KeyGroupedPartitioningSuite
     // parameterless pair to the parameterless one. If that default delegated back, this would
     // recurse until StackOverflowError, which `Try` does not catch.
     val a = attr("a")
-    val l = TransformExpression(GeneralizedShimFunction, Seq(a))
-    val r = TransformExpression(DaysFunction, Seq(a))
+    val l = TransformExpression(GeneralizedShimFunction, Seq(a), BitSet.empty)
+    val r = TransformExpression(DaysFunction, Seq(a), BitSet.empty)
     assert(l.reducers(r).isEmpty)
     // A function implementing only the parameterless overload still reduces through the fallback.
-    val days = TransformExpression(DaysFunction, Seq(a))
-    val years = TransformExpression(YearsFunction, Seq(a))
+    val days = TransformExpression(DaysFunction, Seq(a), BitSet.empty)
+    val years = TransformExpression(YearsFunction, Seq(a), BitSet.empty)
     assert(days.reducers(years).isDefined)
   }
 
@@ -12413,7 +12425,7 @@ class KeyGroupedPartitioningSuite
     def messages(l: TransformExpression, r: TransformExpression): Seq[String] =
       transformExpressionLogs(l.pairReducers(r)).map(_.getMessage.getFormattedMessage)
     def transform(width: Int, column: String): TransformExpression =
-      TransformExpression(LiteralFirstIntFunction, Seq(Literal(width), attr(column)))
+      TransformExpression(LiteralFirstIntFunction, Seq(Literal(width), attr(column)), BitSet(0))
     assert(transform(4, "id").isSameFunction(transform(4, "store_id")), "test setup")
     assert(!messages(transform(4, "id"), transform(4, "store_id"))
       .exists(_.contains("implements no reducer")))
@@ -12424,9 +12436,9 @@ class KeyGroupedPartitioningSuite
   test("SPARK-50593: a literal type mismatch is reported against the side that has it") {
     // Only the truncate side carries a literal, a SMALLINT width against its declared INT, so the
     // message must name truncate, whichever side asks.
-    val days = TransformExpression(DaysFunction, Seq(attr("ts")))
+    val days = TransformExpression(DaysFunction, Seq(attr("ts")), BitSet.empty)
     val truncate = TransformExpression(TruncateFunction,
-      Seq(attr("ts"), Literal(3.toShort, ShortType)))
+      Seq(attr("ts"), Literal(3.toShort, ShortType)), BitSet(1))
     val differ = transformExpressionLogs {
       assert(days.pairReducers(truncate) == ((None, None)))
     }.map(_.getMessage.getFormattedMessage)
@@ -12454,7 +12466,7 @@ class KeyGroupedPartitioningSuite
       }
     val id = AttributeReference("id", LongType)()
     def b(f: ScalarFunction[Int], n: Int): TransformExpression =
-      TransformExpression(f, Seq(Literal(n), id), fromBucketTransform = true)
+      TransformExpression(f, Seq(Literal(n), id), BitSet(0), fromBucketTransform = true)
     val careless = b(bucketLike("bucket", reduce = true), 8)
     val silent = b(bucketLike("other.bucket", reduce = false), 12)
     assert(careless.reducers(silent).isDefined, "test setup: one direction alone reduces")
@@ -12547,8 +12559,8 @@ class KeyGroupedPartitioningSuite
       override def reducer(otherFunc: ReducibleFunction[_, _]): Reducer[Int, Int] =
         if (otherFunc == YearsFunction) DaysToYearsReducer() else null
     }
-    val days = TransformExpression(noInputTypes, Seq(attr("ts")))
-    val years = TransformExpression(YearsFunction, Seq(attr("ts")))
+    val days = TransformExpression(noInputTypes, Seq(attr("ts")), BitSet.empty)
+    val years = TransformExpression(YearsFunction, Seq(attr("ts")), BitSet.empty)
     assert(days.literalParamsMatchInputTypes)
     assert(days.pairReducers(years)._1.isDefined, "days still reduces onto years")
   }
@@ -12564,8 +12576,10 @@ class KeyGroupedPartitioningSuite
     }
     // A pair is decided once per expression, so each check builds the transforms afresh, as a
     // later planning pass does.
-    def b8: TransformExpression = TransformExpression(defaultName, Seq(Literal(8), attr("id")))
-    def b4: TransformExpression = TransformExpression(defaultName, Seq(Literal(4), attr("id")))
+    def b8: TransformExpression = TransformExpression(
+      defaultName, Seq(Literal(8), attr("id")), BitSet(0))
+    def b4: TransformExpression = TransformExpression(
+      defaultName, Seq(Literal(4), attr("id")), BitSet(0))
     val logs = transformExpressionLogs {
       (1 to 5).foreach(_ => assert(!b8.isCompatible(b4)))
     }
@@ -12605,9 +12619,11 @@ class KeyGroupedPartitioningSuite
     // typed-null parameter would reach it as null.asInstanceOf[Int], a fabricated 0, so Spark
     // refuses null parameters before asking any overload.
     val col = AttributeReference("id", IntegerType)()
-    val l = TransformExpression(LegacyIntReducerFunction, Seq(Literal(null, IntegerType), col),
+    val l = TransformExpression(
+      LegacyIntReducerFunction, Seq(Literal(null, IntegerType), col), BitSet(0),
       fromBucketTransform = true)
-    val r = TransformExpression(LegacyIntReducerFunction, Seq(Literal(null, IntegerType), col),
+    val r = TransformExpression(
+      LegacyIntReducerFunction, Seq(Literal(null, IntegerType), col), BitSet(0),
       fromBucketTransform = true)
     assert(l.reducers(r).isEmpty,
       "a typed-null int param must not reach the deprecated int fallback")
@@ -12617,7 +12633,8 @@ class KeyGroupedPartitioningSuite
     // BucketFunction implements the generalized overload and reads its parameter with
     // `value().asInstanceOf[Int]`, which turns null into 0; gcd(0, 4) would then give a reducer.
     val col = AttributeReference("id", IntegerType)()
-    val nullBucket = TransformExpression(BucketFunction, Seq(Literal(null, IntegerType), col),
+    val nullBucket = TransformExpression(
+      BucketFunction, Seq(Literal(null, IntegerType), col), BitSet(0),
       fromBucketTransform = true)
     val bucket4 = bucketTransform(BucketFunction, 4, col)
     assert(nullBucket.reducers(bucket4).isEmpty && bucket4.reducers(nullBucket).isEmpty)
@@ -12633,7 +12650,7 @@ class KeyGroupedPartitioningSuite
     val b = AttributeReference("b", LongType)()
     val identity = physical.KeyedPartitioning(Seq(a), Seq.empty)
     val truncated = physical.KeyedPartitioning(
-      Seq(TransformExpression(IntegerTruncateFunction, Seq(b, Literal(4)))), Seq.empty)
+      Seq(TransformExpression(IntegerTruncateFunction, Seq(b, Literal(4)), BitSet(1))), Seq.empty)
     val idSpec = physical.KeyedShuffleSpec(identity, physical.ClusteredDistribution(Seq(a)))
     val trSpec = physical.KeyedShuffleSpec(truncated, physical.ClusteredDistribution(Seq(b)))
     withReducingJoinConfs {
@@ -12651,7 +12668,7 @@ class KeyGroupedPartitioningSuite
     val col = AttributeReference("id", IntegerType)()
     val identity = physical.KeyedPartitioning(Seq(col), Seq.empty)
     val arityFlexible = physical.KeyedPartitioning(
-      Seq(TransformExpression(ZeroOrOneParamFunction, Seq(col, Literal(2)))), Seq.empty)
+      Seq(TransformExpression(ZeroOrOneParamFunction, Seq(col, Literal(2)), BitSet(1))), Seq.empty)
     val idSpec = physical.KeyedShuffleSpec(identity, physical.ClusteredDistribution(Seq(col)))
     val afSpec = physical.KeyedShuffleSpec(arityFlexible, physical.ClusteredDistribution(Seq(col)))
     withReducingJoinConfs {
@@ -12665,8 +12682,9 @@ class KeyGroupedPartitioningSuite
     // before the reducer: ZeroOrOneParamFunction is reducible across the 0-vs-1-parameter shape, so
     // the pair must reach it (the column slots align under zip; the extra parameter is reconciled
     // by the reducer).
-    val raw = TransformExpression(ZeroOrOneParamFunction, Seq(attr("id")))
-    val withParam = TransformExpression(ZeroOrOneParamFunction, Seq(attr("id"), Literal(2)))
+    val raw = TransformExpression(ZeroOrOneParamFunction, Seq(attr("id")), BitSet.empty)
+    val withParam = TransformExpression(
+      ZeroOrOneParamFunction, Seq(attr("id"), Literal(2)), BitSet(1))
     assert(!raw.isSameFunction(withParam)) // different arity -> not the "same" transform
     assert(raw.isCompatible(withParam),
       "zero-param vs one-param must reach the connector reducer, not be blocked by arity")
@@ -12678,8 +12696,9 @@ class KeyGroupedPartitioningSuite
     // transform cannot be offered one whose literal comes first: `raw(id)` against
     // `withParam(2, id)` puts the column against the literal. ZeroOrOneParamFunction would reduce
     // any pair whose parameter counts differ, so a None here comes from Spark, not the connector.
-    val raw = TransformExpression(ZeroOrOneParamFunction, Seq(attr("id")))
-    val literalFirst = TransformExpression(ZeroOrOneParamFunction, Seq(Literal(2), attr("id")))
+    val raw = TransformExpression(ZeroOrOneParamFunction, Seq(attr("id")), BitSet.empty)
+    val literalFirst = TransformExpression(
+      ZeroOrOneParamFunction, Seq(Literal(2), attr("id")), BitSet(0))
     assert(!raw.isCompatible(literalFirst))
     assert(raw.reducers(literalFirst).isEmpty && literalFirst.reducers(raw).isEmpty)
   }
@@ -12689,9 +12708,9 @@ class KeyGroupedPartitioningSuite
     // rejected as a complex container before the reducer is consulted. IntervalParamFunction is
     // reducible; differing interval params keep isSameFunction false, forcing the reducer path.
     val l = TransformExpression(IntervalParamFunction,
-      Seq(attr("id"), Literal(new CalendarInterval(1, 0, 0), CalendarIntervalType)))
+      Seq(attr("id"), Literal(new CalendarInterval(1, 0, 0), CalendarIntervalType)), BitSet(1))
     val r = TransformExpression(IntervalParamFunction,
-      Seq(attr("id"), Literal(new CalendarInterval(2, 0, 0), CalendarIntervalType)))
+      Seq(attr("id"), Literal(new CalendarInterval(2, 0, 0), CalendarIntervalType)), BitSet(1))
     assert(!l.isSameFunction(r))
     assert(l.isCompatible(r), "a CalendarIntervalType param must reach the connector reducer")
     assert(l.reducers(r).isDefined)
@@ -12711,7 +12730,7 @@ class KeyGroupedPartitioningSuite
     val data = AttributeReference("data", StringType)()
     val identity = physical.KeyedPartitioning(Seq(data), Seq.empty)
     val truncated = physical.KeyedPartitioning(
-      Seq(TransformExpression(TruncateFunction, Seq(data, width))), Seq.empty)
+      Seq(TransformExpression(TruncateFunction, Seq(data, width), BitSet(1))), Seq.empty)
     val dist = physical.ClusteredDistribution(Seq(data))
     (physical.KeyedShuffleSpec(identity, dist), physical.KeyedShuffleSpec(truncated, dist))
   }
@@ -12749,14 +12768,14 @@ class KeyGroupedPartitioningSuite
     // IntegerType remain reducible (control).
     val data = AttributeReference("data", StringType)()
     def trunc(w: Short): TransformExpression =
-      TransformExpression(TypeTolerantTruncateFunction, Seq(data, Literal(w, ShortType)))
+      TransformExpression(TypeTolerantTruncateFunction, Seq(data, Literal(w, ShortType)), BitSet(1))
     assert(trunc(4).reducers(trunc(3)).isEmpty,
       "mismatched-type (Short) width params must not be reducible")
     assert(trunc(3).reducers(trunc(4)).isEmpty)
 
     // Control: IntegerType widths (matching the declared input type) still reduce.
     def itrunc(w: Int): TransformExpression =
-      TransformExpression(TypeTolerantTruncateFunction, Seq(data, Literal(w)))
+      TransformExpression(TypeTolerantTruncateFunction, Seq(data, Literal(w)), BitSet(1))
     val reduced = itrunc(4).reducers(itrunc(3))
     assert(reduced.isDefined, "IntegerType widths must remain reducible")
     assert(reduced.get.asInstanceOf[Reducer[Any, Any]]

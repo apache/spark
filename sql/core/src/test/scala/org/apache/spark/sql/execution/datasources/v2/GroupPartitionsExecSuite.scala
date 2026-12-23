@@ -19,6 +19,8 @@ package org.apache.spark.sql.execution.datasources.v2
 
 import java.util.concurrent.atomic.AtomicInteger
 
+import scala.collection.immutable.BitSet
+
 import org.apache.spark.{Partition, SparkConf, SparkContext, SparkException, TaskContext}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.scheduler.ExecutorCacheTaskLocation
@@ -130,8 +132,8 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     // This node re-reports the child's expressions, projected to `joinKeyPositions`. A reduce that
     // happened below it has to survive that, or a further join above reads the reported transform
     // as if it still described the keys.
-    val reducedExpr = TransformExpression(BucketFunction, Seq(Literal(12), exprA))
-      .reducedTogetherWith(TransformExpression(BucketFunction, Seq(Literal(8), exprA)))
+    val reducedExpr = TransformExpression(BucketFunction, Seq(Literal(12), exprA), BitSet(0))
+      .reducedTogetherWith(TransformExpression(BucketFunction, Seq(Literal(8), exprA), BitSet(0)))
     val child = DummySparkPlan(outputPartitioning =
       KeyedPartitioning(Seq(reducedExpr, exprB), Seq(row(1, 10), row(2, 20), row(1, 30))))
     val gpe = GroupPartitionsExec(child, joinKeyPositions = Some(Seq(0)))
@@ -147,7 +149,8 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     // Same for a node that reduces the other position. The position it does not reduce passes
     // through, marker and all.
     val reducingGpe = GroupPartitionsExec(child, reducers = Some(Seq(None, Some(
-      KeyReducer(BucketReducer(2), TransformExpression(BucketFunction, Seq(Literal(2), exprB)))))))
+      KeyReducer(BucketReducer(2),
+        TransformExpression(BucketFunction, Seq(Literal(2), exprB), BitSet(0)))))))
     reducingGpe.outputPartitioning match {
       case kp: KeyedPartitioning =>
         assert(kp.expressions.head === reducedExpr, "the unreduced position keeps its marker")
@@ -163,7 +166,7 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     val id = AttributeReference("id", IntegerType)()
     val y = AttributeReference("y", IntegerType)()
     def bucket(n: Int, arg: Expression): TransformExpression =
-      TransformExpression(BucketFunction, Seq(Literal(n), arg))
+      TransformExpression(BucketFunction, Seq(Literal(n), arg), BitSet(0))
     def side(n: Int, col: Attribute, other: Int, otherCol: Attribute): GroupPartitionsExec = {
       val columnMember = KeyedPartitioning(Seq(bucket(n, col)), Seq(row(0), row(1)))
       val exprMember = columnMember.copy(expressions = Seq(bucket(n, Add(col, Literal(1)))))
@@ -192,7 +195,7 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     val literalMember = kp.copy(expressions = Seq(exprC, Literal(1)))
     val child =
       DummySparkPlan(outputPartitioning = PartitioningCollection(Seq(kp, literalMember)))
-    val reduced = TransformExpression(BucketFunction, Seq(Literal(2), exprB))
+    val reduced = TransformExpression(BucketFunction, Seq(Literal(2), exprB), BitSet(0))
     val gpe = GroupPartitionsExec(child, joinKeyPositions = Some(Seq(1, 0)),
       reducers = Some(Seq(Some(KeyReducer(BucketReducer(2), reduced)), None)))
     val members = PartitioningCollection.flatten(gpe.outputPartitioning)
@@ -213,8 +216,10 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     // key row left there is nothing to read the type off, and the layout has to carry it.
     // `EnsureRequirements` compares the two sides' key types, and a side whose partitions were all
     // pruned is exactly the case that used to need an exception there (SPARK-59176).
-    val daysExpr = TransformExpression(DaysFunctionWithToYearsReducerWithLongResult, Seq(exprA))
-    val yearsExpr = TransformExpression(YearsFunctionWithToYearsReducerWithLongResult, Seq(exprA))
+    val daysExpr = TransformExpression(
+      DaysFunctionWithToYearsReducerWithLongResult, Seq(exprA), BitSet.empty)
+    val yearsExpr = TransformExpression(
+      YearsFunctionWithToYearsReducerWithLongResult, Seq(exprA), BitSet.empty)
     val markedExpr = daysExpr.reducedTogetherWith(yearsExpr)
     val child = DummySparkPlan(outputPartitioning =
       KeyedPartitioning(Seq(daysExpr), Seq(row(1), row(2))))
@@ -592,7 +597,8 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
       override def resultType(): DataType = IntegerType
       override def displayName(): String = "mod2"
     }
-    val reducer = KeyReducer(mod2, TransformExpression(BucketFunction, Seq(Literal(2), exprA)))
+    val reducer = KeyReducer(
+      mod2, TransformExpression(BucketFunction, Seq(Literal(2), exprA), BitSet(0)))
     val partitionKeys = Seq(row(1), row(2), row(3))
     val child = DummySparkPlan(
       outputPartitioning = KeyedPartitioning(Seq(exprA), partitionKeys)
