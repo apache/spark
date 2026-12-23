@@ -835,12 +835,13 @@ class LocIndexer(LocIndexerLike):
     - An alignable boolean pandas Series to the column axis being sliced.
       The index of the key will be aligned before masking.
 
+    - A ``callable`` function with one argument (the calling Series or
+      DataFrame) and that returns valid output for indexing (one of the above)
+
     Not allowed inputs which pandas allows are:
 
     - A boolean array of the same length as the row axis being sliced,
       e.g. ``[True, False, True]``.
-    - A ``callable`` function with one argument (the calling Series, DataFrame
-      or Panel) and that returns valid output for indexing (one of the above)
 
     .. note:: MultiIndex is not supported yet.
 
@@ -930,6 +931,12 @@ class LocIndexer(LocIndexerLike):
                 max_speed
     sidewinder          7
 
+    Callable that returns a boolean Series
+
+    >>> df.loc[lambda df: df['shield'] == 8]
+                max_speed  shield
+    sidewinder          7       8
+
     A boolean array of the same length as the column axis being sliced.
 
     >>> df.loc[:, [False, True]]
@@ -1015,6 +1022,24 @@ class LocIndexer(LocIndexerLike):
     8          4       5
     9          7       8
     """
+
+    def __getitem__(self, key: Any) -> Union["Series", "DataFrame"]:
+        return super().__getitem__(self._apply_if_callable(key))
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        super().__setitem__(self._apply_if_callable(key), value)
+
+    def _apply_if_callable(self, key: Any) -> Any:
+        """
+        Resolve callable indexers as pandas does: call them with the calling DataFrame or
+        Series and use the result as the indexer. In a tuple key, resolve each item.
+        """
+        if isinstance(key, tuple):
+            return tuple(k(self._psdf_or_psser) if callable(k) else k for k in key)
+        elif callable(key):
+            return key(self._psdf_or_psser)
+        else:
+            return key
 
     @staticmethod
     def _NotImplemented(description: str) -> SparkPandasNotImplementedError:
