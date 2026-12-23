@@ -23,6 +23,10 @@ import org.apache.spark.annotation.Evolving;
  * A physical representation of a data source scan for batch queries. This interface is used to
  * provide physical information, like how many partitions the scanned data has, and how to read
  * records from the partitions.
+ * <p>
+ * Spark can use one batch in place of another one that compares equal to it, for example when
+ * it reuses an exchange or a subquery. Two batches may therefore compare equal only when they
+ * return the same rows with the same read schema, see {@link Scan}.
  *
  * @since 3.0.0
  */
