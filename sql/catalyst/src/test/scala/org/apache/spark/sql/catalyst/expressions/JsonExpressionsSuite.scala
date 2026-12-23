@@ -1071,7 +1071,7 @@ class JsonExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("JsonToStructs, GetJsonObject, JsonTuple, MultiGetJsonObject, JsonValue, JsonObjectExpr " +
-      "are stateful and produce fresh copies") {
+      "are or contain stateful expressions and produce fresh copies") {
     val schema = StructType(StructField("a", IntegerType) :: Nil)
     val jsonToStructs = JsonToStructs(schema, Map.empty, Literal("{}"), UTC_OPT)
     assert(jsonToStructs.stateful)
@@ -1085,11 +1085,12 @@ class JsonExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(jsonTuple.stateful)
     assert(jsonTuple.freshCopyIfContainsStatefulExpression() ne jsonTuple)
 
-    // Without delegates the shared expression is the bare `Invoke` of its evaluator.
+    // The shared expression contains the stateful `Invoke` of its evaluator: under a delegate
+    // with delegates on, and as the bare `Invoke` without them.
     Seq(true, false).foreach { delegates =>
       withSQLConf(SQLConf.DELEGATE_EXPRESSION_ENABLED.key -> delegates.toString) {
         val multiGetJsonObject = MultiGetJsonObject(Literal("{}"), Seq("$.a", "$.b"))
-        assert(multiGetJsonObject.stateful)
+        assert(multiGetJsonObject.exists(_.stateful))
         val freshMultiGetJsonObject = multiGetJsonObject.freshCopyIfContainsStatefulExpression()
         assert(freshMultiGetJsonObject ne multiGetJsonObject)
         def evaluatorOf(e: Expression): AnyRef = e match {

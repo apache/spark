@@ -21,6 +21,8 @@ import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.objects.Invoke
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
+import org.apache.spark.sql.catalyst.plans.NormalizePlan
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, Project}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{IntegerType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
@@ -184,6 +186,40 @@ class DelegateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       assert(e.dataType == StructType(Seq(
         StructField("_0", StringType), StructField("_1", StringType))))
       assert(MultiGetJsonObject.unapply(e).map(_._2).contains(Seq("$.a", "$.b")))
+      assert(MultiGetJsonObject.isInstance(e))
+      assert(MultiGetJsonObject.pathsOf(e) == Seq("$.a", "$.b"))
+    }
+  }
+
+  test("MultiGetJsonObject recovers the json its evaluator call reads, not its display input") {
+    withSQLConf(SQLConf.DELEGATE_EXPRESSION_ENABLED.key -> "true") {
+      val json = AttributeReference("json", StringType)()
+      val replacement = AttributeReference("other", StringType)()
+      val e = MultiGetJsonObject(json, Seq("$.b", "$.a"))
+      // A rule that remaps the attribute rewrites the definition, a child, but not the inputs.
+      val rewritten = e.transform { case a: AttributeReference if a == json => replacement }
+      assert(rewritten.asInstanceOf[DelegateExpression].inputs.head == json, rewritten)
+      assert(MultiGetJsonObject.unapply(rewritten) == Some((replacement, Seq("$.b", "$.a"))))
+      assert(MultiGetJsonObject.pathsOf(rewritten) == Seq("$.b", "$.a"))
+    }
+  }
+
+  test("MultiGetJsonObject matches a delegate whose display inputs were cleared") {
+    withSQLConf(SQLConf.DELEGATE_EXPRESSION_ENABLED.key -> "true") {
+      val json = AttributeReference("json", StringType)()
+      val plan = Project(
+        Seq(Alias(MultiGetJsonObject(json, Seq("$.a", "$.b")), "s")()), LocalRelation(json))
+      // NormalizePlan clears a delegate's display-only inputs before it compares plans.
+      val delegates = NormalizePlan.normalizeExpressions(plan).expressions.flatMap(_.collect {
+        case d: DelegateExpression => d
+      })
+      assert(delegates.map(_.inputs) == Seq(Nil), delegates)
+      assert(delegates.map(MultiGetJsonObject.unapply(_)) ==
+        Seq(Some((json, Seq("$.a", "$.b")))))
+      // A delegate of that name over another definition does not match.
+      val other = DelegateExpression(MultiGetJsonObject.name, Seq(json, Literal("$.a")), json)
+      assert(MultiGetJsonObject.unapply(other).isEmpty)
+      assert(!MultiGetJsonObject.isInstance(other))
     }
   }
 
@@ -191,6 +227,7 @@ class DelegateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     withSQLConf(SQLConf.DELEGATE_EXPRESSION_ENABLED.key -> "false") {
       val e = MultiGetJsonObject(Literal("""{"a":1,"b":2}"""), Seq("$.a", "$.b"))
       assert(e.isInstanceOf[Invoke], e)
+      assert(MultiGetJsonObject.unapply(e).isEmpty)
       assert(!MultiGetJsonObject.isInstance(e))
       val row = e.eval(null).asInstanceOf[InternalRow]
       assert(row.getUTF8String(0) == UTF8String.fromString("1"))

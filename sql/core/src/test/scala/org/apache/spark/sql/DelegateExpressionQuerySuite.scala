@@ -55,7 +55,9 @@ class DelegateExpressionQuerySuite
     plan.exists(_.expressions.exists(_.exists(_.isInstanceOf[DelegateExpression])))
 
   test("right() is a DelegateExpression in the optimized plan, lowered before execution") {
-    withDelegates(enabled = true) {
+    withSQLConf(
+        SQLConf.DELEGATE_EXPRESSION_ENABLED.key -> "true",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
       val df = spark.range(0, 3).selectExpr("right(concat('row', cast(id as string)), 1) as r")
       checkAnswer(df, Seq(Row("0"), Row("1"), Row("2")))
 
@@ -220,7 +222,8 @@ class DelegateExpressionQuerySuite
       withSQLConf(
         SQLConf.JSON_EXPRESSION_OPTIMIZATION.key -> "true",
         SQLConf.GET_JSON_OBJECT_SHARED_PARSING_ENABLED.key -> "true",
-        SQLConf.DELEGATE_EXPRESSION_ENABLED.key -> enabled.toString) {
+        SQLConf.DELEGATE_EXPRESSION_ENABLED.key -> enabled.toString,
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
         val df = Seq("""{"a":1,"b":2}""").toDF("j")
           .selectExpr("get_json_object(j, '$.a') as a", "get_json_object(j, '$.b') as b")
         checkAnswer(df, Row("1", "2"))

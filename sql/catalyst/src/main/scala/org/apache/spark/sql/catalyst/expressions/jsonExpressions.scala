@@ -234,16 +234,19 @@ object MultiGetJsonObject {
   }
 
   /**
-   * Recovers `(json, fallbackPaths)` from a delegate produced by `apply`. The bare `Invoke` that
-   * `apply` returns with `spark.sql.optimizer.delegateExpression.enabled` off does not match.
+   * Recovers `(json, fallbackPaths)` from a delegate produced by `apply`: the json that the
+   * delegate's evaluator call reads and the paths its evaluator holds, rather than the delegate's
+   * display-only `inputs`, which later rules do not rewrite. Any other expression does not match,
+   * including the bare `Invoke` that `apply` returns with
+   * `spark.sql.optimizer.delegateExpression.enabled` off.
    */
   def unapply(e: Expression): Option[(Expression, Seq[String])] = e match {
-    case d: DelegateExpression if d.name == name =>
-      val paths = d.inputs.tail.map {
-        case Literal(p: UTF8String, _: StringType) => p.toString
-        case other => throw new IllegalStateException(s"Unexpected path input: $other")
+    case DelegateExpression(`name`, _, call: Invoke) if isEvaluatorCall(call) =>
+      (call.targetObject, call.arguments) match {
+        case (holder: MultiGetJsonObjectEvaluatorHolder, Seq(json)) =>
+          Some((json, holder.paths.map(_.toString)))
+        case _ => None
       }
-      Some((d.inputs.head, paths))
     case _ => None
   }
 

@@ -32,10 +32,12 @@ import org.apache.spark.sql.types.DataType
  * optimized logical plan, and lets optimizer rules introduce such nodes (e.g.
  * `multi_get_json_object`), without hand-written `eval`/`doGenCode`. `definition` is a real child,
  * fully visible to the optimizer, and the wrapper forwards to it `dataType`, `nullable`,
- * `foldable`, `stateful`, `nullIntolerant`, `deterministic`, `canonicalized`, `eval` and
- * `doGenCode`. It declares itself total ([[NoThrow]]), as it only returns its definition's value,
- * so checks that walk an expression node by node, such as `ExprUtils.canEvaluateUnconditionally`,
- * judge the definition. It does not forward `contextIndependentFoldable`, which reports false.
+ * `foldable`, `nullIntolerant`, `deterministic`, `canonicalized`, `eval` and `doGenCode`. It
+ * declares itself total ([[NoThrow]]), as it only returns its definition's value, so checks that
+ * walk an expression node by node, such as `ExprUtils.canEvaluateUnconditionally`, judge the
+ * definition. It does not forward `contextIndependentFoldable`, which reports false. It does not
+ * forward `stateful`: a fresh copy of an expression whose definition holds a stateful expression
+ * still copies the wrapper, because the definition's copy is a new instance.
  * It is created in two ways:
  *   - `ReplaceExpressions` replaces a [[DelegateReplaceable]] function with one, at the start of
  *     optimization, where other [[RuntimeReplaceable]] functions become their replacement. The
@@ -104,7 +106,6 @@ case class DelegateExpression(
   override def dataType: DataType = definition.dataType
   override def nullable: Boolean = definition.nullable
   override def foldable: Boolean = definition.foldable
-  override def stateful: Boolean = definition.stateful
   // Delegate `nullIntolerant` too (it is not derived from children, unlike `throwable`), so that
   // `IsNotNull`-constraint inference in `QueryPlanConstraints.scanNullIntolerantAttribute` still
   // fires while the wrapper is in the logical plan (e.g. for the `multi_get_json_object` delegate,
