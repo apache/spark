@@ -195,7 +195,7 @@ private[deploy] object HadoopFSDelegationTokenProvider extends Logging {
         try {
           Some(new Path(uri).getFileSystem(hadoopConf))
         } catch {
-          case e: NonFatal =>
+          case NonFatal(e) =>
             logWarning(
               s"Failed to get filesystem for URI $uri, skipping delegation" +
                 s" token acquisition for this filesystem: ${e.getMessage}")
