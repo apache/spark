@@ -696,14 +696,16 @@ object SQLConf {
     .internal()
     .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
     .doc(s"How ${AVOID_DOUBLE_FILTER_EVAL.key} decides whether a LIKE or RLIKE expression is " +
-      "expensive. 0: every LIKE and RLIKE expression is expensive, as in 4.2.0 for a subject " +
-      "that is not a literal. 1: only one whose pattern is likely to be expensive to match. A " +
-      "streaming query keeps the version recorded in its checkpoint, and one restarted from a " +
-      "checkpoint without it uses 0.")
+      "expensive, and whether RLIKE literal simplification is allowed. 0: every LIKE and RLIKE " +
+      "expression is expensive, as in 4.2.0 for a subject that is not a literal. 1: only one " +
+      "whose pattern is likely to be expensive to match. 2: as 1, and RLIKE literal " +
+      "simplification is allowed when its own enablement setting is true. A streaming query " +
+      "keeps the version recorded in its checkpoint, and one restarted from a checkpoint " +
+      "without it uses 0.")
     .version("4.2.2")
     .intConf
     .checkValue(_ >= 0, "The version of the regex pattern cost estimate must be nonnegative.")
-    .createWithDefault(1)
+    .createWithDefault(2)
 
   val AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF =
     buildConf("spark.sql.optimizer.avoidDoubleFilterEvalForPythonUDF")
@@ -716,6 +718,29 @@ object SQLConf {
     .version("4.4.0")
     .booleanConf
     .createWithDefault(true)
+
+  val RLIKE_SIMPLIFICATION_ENABLED =
+    buildConf("spark.sql.optimizer.rlikeSimplification.enabled")
+    .doc("When true, Spark rewrites a non-null constant RLIKE pattern on a " +
+      "UTF8_BINARY value into containment checks. A leading or trailing .* " +
+      "on the pattern or on one alternative, and a plain outer group of " +
+      "parentheses, are removed, and | separates literal alternatives. " +
+      "Escapes, anchors, empty alternatives, and other constructs stay " +
+      "regular expressions, as does a non-null pattern on any other " +
+      "collation. Null patterns are not converted to containment checks. " +
+      "Patterns over 4096 UTF-16 code units or with more than " +
+      "64 alternatives stay regular expressions to bound expression and " +
+      "generated-code growth. Several alternatives read " +
+      "the value again, so only deterministic inputs that are cheap to " +
+      "duplicate are rewritten. The rewrite also " +
+      "requires spark.sql.optimizer.regexPatternCostEstimateVersion to be at " +
+      "least 2, so a streaming query restarted from a checkpoint with an " +
+      "earlier version keeps RLIKE. When false (default), RLIKE literal " +
+      "simplification is disabled.")
+    .version("4.5.0")
+    .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+    .booleanConf
+    .createWithDefault(false)
 
   val ATTEMPT_TRANSPILATION_OF_PYTHON_UDFS =
     buildConf("spark.sql.experimental.optimizer.transpilePyUDFs")
@@ -981,7 +1006,11 @@ object SQLConf {
   val OBJECT_TYPE_ENABLED =
     buildConf("spark.sql.objectType.enabled")
       .internal()
-      .doc("When true, enables creation of OBJECT values.")
+      .doc("When true, enables OBJECT in SQL type declarations, CAST targets and schema strings " +
+        "written as DDL or JSON. This setting does not affect reading a stored schema from its " +
+        "JSON form. While it is on, the lexer treats a '<' after OBJECT as opening a type list, " +
+        "so SQL that compares an identifier named object with '<' and later uses a shift '>>' " +
+        "or '>>>', with no '>' comparison in between, fails to parse.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -990,10 +1019,9 @@ object SQLConf {
   val UUID_TYPE_ENABLED =
     buildConf("spark.sql.uuidType.enabled")
       .internal()
-      .doc("When true, enables preview UUID schema definitions. Only schema definitions and " +
-        "metadata round trips are supported; UUID values, SQL operations, and data source " +
-        "read/write support are not yet implemented. Schema JSON can always be decoded, " +
-        "regardless of this setting.")
+      .doc("When true, enables preview UUID schemas and JVM values. Data source read/write " +
+        "support and SQL text input are not yet implemented. Schema JSON can always be " +
+        "decoded, regardless of this setting.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -5542,6 +5570,48 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_V2_FUNCTIONS_IGNORE_ORDERING =
+    buildConf("spark.sql.legacy.v2Functions.ignoreOrdering")
+      .internal()
+      .doc("When true, a scalar or aggregate function of a DataSource V2 function catalog " +
+        "ignores WITHIN GROUP (ORDER BY ...), as before Spark 4.5. When false, such a call " +
+        "fails with INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX, because these " +
+        "functions cannot order their input; removing the clause gives the previous result. An " +
+        "ORDER BY in the argument list, which earlier versions did not parse, always fails.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_IDENTIFIER_CLAUSE_IGNORE_WITHIN_GROUP =
+    buildConf("spark.sql.legacy.identifierClause.ignoreWithinGroup")
+      .internal()
+      .doc("When true, IDENTIFIER(expr) followed only by WITHIN GROUP (ORDER BY ...) is read " +
+        "as an identifier clause and the WITHIN GROUP clause is ignored, as before Spark 4.5. " +
+        "When false, it is a call of a function named IDENTIFIER, which fails with " +
+        "UNRESOLVED_ROUTINE, as with DISTINCT, FILTER, IGNORE NULLS, RESPECT NULLS or OVER; " +
+        "removing the clause gives the previous result.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES =
+    buildConf("spark.sql.legacy.pivot.keepNullsOfOtherPivotValues")
+      .internal()
+      .doc("When true, array_agg, collect_list and collect_set with RESPECT NULLS and " +
+        "without an ordering, any_value without IGNORE NULLS, and user-defined and DataSource " +
+        "V2 aggregate functions see a NULL for each row of another pivot value in a PIVOT " +
+        "clause or Dataset.groupBy(...).pivot(...) that wraps the aggregate inputs in IF, as " +
+        "before Spark 4.5. PIVOT does so when some aggregate returns a value that is not " +
+        "numeric or boolean; when every aggregate returns a numeric or boolean value, PIVOT " +
+        "first aggregates by pivot value and the setting has no effect. When false, they see " +
+        "only the values of the rows of their pivot value.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val ALLOW_NON_EMPTY_LOCATION_IN_CTAS =
     buildConf("spark.sql.legacy.allowNonEmptyLocationInCTAS")
       .internal()
@@ -7307,6 +7377,18 @@ object SQLConf {
       .doc("SQL Scripting CURSOR feature enables declarative cursors with " +
         "DECLARE CURSOR, OPEN, FETCH, and CLOSE statements.")
       .version("4.2.0")
+      .booleanConf
+      .createWithDefault(false)
+
+  val SQL_STORED_PROCEDURE_ENABLED =
+    buildConf("spark.sql.sqlStoredProcedure.enabled")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .doc("When true, CREATE PROCEDURE and DROP PROCEDURE are parsed into logical plans; " +
+        "CREATE PROCEDURE also requires spark.sql.scripting.enabled. Running either " +
+        "statement fails because executing the plans is not implemented yet. When false, " +
+        "both statements fail with an error that SQL stored procedures are not supported.")
+      .version("4.5.0")
       .booleanConf
       .createWithDefault(false)
 
@@ -11341,6 +11423,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def timestampNanosTypesEnabled: Boolean = getConf(TIMESTAMP_NANOS_TYPES_ENABLED)
 
   override def isVectorTypeEnabled: Boolean = getConf(VECTOR_TYPE_ENABLED)
+
+  override def objectTypeEnabled: Boolean = getConf(OBJECT_TYPE_ENABLED)
 
   override def isFileTypeEnabled: Boolean = getConf(FILE_TYPE_ENABLED)
 
