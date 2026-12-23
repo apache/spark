@@ -1425,6 +1425,12 @@ class UDFSuite extends SharedSparkSession {
               }
               check(scan.select($"id", h($"id").as("u")).where(upper($"u") === "5"), 1, 10)
               check(scan.select($"id", h($"id").as("u")).where($"u".rlike("^5")), 1, 10)
+              // `LIKE` with a pattern that the optimizer does not rewrite into `startswith` and
+              // the like, `substring` and `length`, which go through their own cases.
+              check(scan.select($"id", h($"id").as("u")).where($"u".like("_")), 10, 10)
+              check(scan.select($"id", h($"id").as("u")).where(substring($"u", 1, 1) === "5"),
+                1, 10)
+              check(scan.select($"id", h($"id").as("u")).where(length($"u") === 1), 10, 10)
               // A filter above an outer join: the check over `u` would be pushed alone into the
               // left input and in-lined there, calling `f` twice per row.
               val right = scan.select(($"id" * 2).as("rid"), lit(-5L).as("y"))
