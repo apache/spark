@@ -5626,6 +5626,18 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val VIEW_SCHEMA_EVOLUTION_DROPS_COLUMN_LIST =
+    buildConf("spark.sql.legacy.viewSchemaModeChange.dropColumnListOnEvolution")
+      .internal()
+      .doc("When true, ALTER VIEW ... WITH SCHEMA EVOLUTION stores EVOLUTION and drops the " +
+        "stored query column names on every view, as in Spark 4.3 and earlier, so a view " +
+        "defined with a column list is then read without it. When false, it stores TYPE " +
+        "EVOLUTION for a view defined with a column list, as CREATE VIEW does.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val STORE_ANALYZED_PLAN_FOR_VIEW =
     buildConf("spark.sql.legacy.storeAnalyzedPlanForView")
       .internal()
@@ -8021,6 +8033,21 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val CAN_REMOVE_STREAMING_LIMIT =
+    buildConf("spark.sql.optimizer.canRemoveStreamingLimit")
+      .internal()
+      .doc("Allow EliminateLimits to remove a limit over a streaming plan whose maximum number " +
+        "of rows in a micro-batch is at most the limit, and ConvertToLocalRelation to evaluate " +
+        "a limit over a streaming LocalRelation, such as the empty relation of a source " +
+        "without data. The limit is a stateful operator, so the stateful operators of the " +
+        "query can then change from one micro-batch to the next. This flag restores the prior " +
+        "behavior: a streaming query restarted from a checkpoint written before this flag " +
+        "existed reads it as true.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN =
     buildConf("spark.sql.optimizer.propagateEmptyRelationCanPruneStreamingUnionChildren")
       .internal()
@@ -8028,6 +8055,20 @@ object SQLConf {
         "such as a source without data in a micro-batch. This flag is to restore prior " +
         "behavior for streaming queries whose checkpoint was written with it.")
       .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE =
+    buildConf("spark.sql.optimizer.canPushStatefulJoinThroughStreamingAggregate")
+      .internal()
+      .doc("Allow PushDownLeftSemiAntiJoin to push a stream-stream join below a streaming " +
+        "Aggregate when the join can be planned as a broadcast join. That depends on the size " +
+        "of the right input in each micro-batch, so the stateful operators of the query can " +
+        "change from one micro-batch to the next. This flag restores the prior behavior: a " +
+        "streaming query restarted from a checkpoint written before this flag existed reads " +
+        "it as true.")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
