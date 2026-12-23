@@ -731,7 +731,7 @@ object ArraySort {
 case class MapFilter(
     argument: Expression,
     function: Expression)
-  extends MapBasedSimpleHigherOrderFunction with CodegenFallback with ResultTypeFromArgument {
+  extends MapBasedSimpleHigherOrderFunction with ResultTypeFromArgument {
 
   @transient lazy val (keyVar, valueVar) = {
     val args = function.asInstanceOf[LambdaFunction].arguments
@@ -759,6 +759,76 @@ case class MapFilter(
       }
     })
     ArrayBasedMapData(retKeys.toArray, retValues.toArray)
+  }
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    ctx.withLambdaVars(Seq(keyVar, valueVar), { case Seq(keyCode, valueCode) =>
+      nullSafeCodeGen(ctx, ev, arg => {
+        val keyArray = ctx.freshName("keyArray")
+        val valueArray = ctx.freshName("valueArray")
+        val numElements = ctx.freshName("numElements")
+        val count = ctx.freshName("count")
+        val entryTracker = ctx.freshName("entryTracker")
+        val resultKeys = ctx.freshName("resultKeys")
+        val resultValues = ctx.freshName("resultValues")
+        val keep = ctx.freshName("keep")
+        val i = ctx.freshName("i")
+        val j = ctx.freshName("j")
+
+        val trackerInit = CodeGenerator.createArrayData(
+          entryTracker, BooleanType, numElements, s" $prettyName failed.")
+        val keysInit = CodeGenerator.createArrayData(
+          resultKeys, keyType, count, s" $prettyName failed.")
+        val valuesInit = CodeGenerator.createArrayData(
+          resultValues, valueType, count, s" $prettyName failed.")
+
+        val functionCode = functionForEval.genCode(ctx)
+
+        val keyAssignment = assignArrayElement(ctx, keyArray, keyCode, keyVar, i)
+        val valueAssignment = assignArrayElement(ctx, valueArray, valueCode, valueVar, i)
+        val trackerAssignment =
+          CodeGenerator.setArrayElement(entryTracker, BooleanType, i, keep, isNull = None)
+
+        val getTrackerValue = CodeGenerator.getValue(entryTracker, BooleanType, i)
+        val copyKey = CodeGenerator.createArrayAssignment(
+          resultKeys, keyType, keyArray, j, i, needNullCheck = false)
+        val copyValue = CodeGenerator.createArrayAssignment(
+          resultValues, valueType, valueArray, j, i, needNullCheck = valueContainsNull)
+        val mapClass = classOf[ArrayBasedMapData].getName
+
+        // Two passes so the predicate is evaluated once per entry: the first records each
+        // entry's result in `entryTracker` and counts the kept entries; the second copies the
+        // kept keys and values into result arrays of that size.
+        s"""
+            |final ArrayData $keyArray = $arg.keyArray();
+            |final ArrayData $valueArray = $arg.valueArray();
+            |final int $numElements = $arg.numElements();
+            |$trackerInit
+            |int $count = 0;
+            |for (int $i = 0; $i < $numElements; $i++) {
+            |  $keyAssignment
+            |  $valueAssignment
+            |  ${functionCode.code}
+            |  boolean $keep = !${functionCode.isNull} && ${functionCode.value};
+            |  $trackerAssignment
+            |  if ($keep) {
+            |    $count++;
+            |  }
+            |}
+            |$keysInit
+            |$valuesInit
+            |int $j = 0;
+            |for (int $i = 0; $i < $numElements; $i++) {
+            |  if ($getTrackerValue) {
+            |    $copyKey
+            |    $copyValue
+            |    $j++;
+            |  }
+            |}
+            |${ev.value} = new $mapClass($resultKeys, $resultValues);
+          """.stripMargin
+      })
+    })
   }
 
   override def functionType: AbstractDataType = BooleanType
