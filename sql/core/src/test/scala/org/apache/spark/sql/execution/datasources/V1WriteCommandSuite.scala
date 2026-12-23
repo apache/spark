@@ -19,14 +19,17 @@ package org.apache.spark.sql.execution.datasources
 
 import org.apache.spark.sql.{QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, NullsFirst, SortOrder}
+import org.apache.spark.sql.catalyst.optimizer.RemoveRedundantSorts
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Offset, Sort}
 import org.apache.spark.sql.execution.{QueryExecution, SortExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
+import org.apache.spark.sql.expressions.Window
+import org.apache.spark.sql.functions.row_number
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{IntegerType, StringType}
+import org.apache.spark.sql.types.{IntegerType, LongType, StringType}
 import org.apache.spark.sql.util.QueryExecutionListener
 import org.apache.spark.tags.SlowSQLTest
 
@@ -433,6 +436,104 @@ class V1WriteCommandSuite extends SharedSparkSession with V1WriteCommandSuiteBas
           }
         } finally {
           sql("UNCACHE TABLE IF EXISTS c")
+        }
+      }
+    }
+  }
+
+  // The OFFSET reads a local sort by p and c of a global sort by p. RemoveRedundantSorts turns the
+  // global sort into a range repartition by p, so that the rows of one p share a partition and
+  // the OFFSET reports the ordering by p and c. Without the rule, the global sort keeps the range
+  // partitioning by p and q of its child, the rows of one p are in several partitions, and the
+  // planned write must sort the rows by p above the OFFSET.
+  Seq(true, false).foreach { excluded =>
+    Seq(true, false).foreach { aqe =>
+      test("v1 write of an OFFSET of a local sort over a global sort - " +
+          s"RemoveRedundantSorts excluded $excluded, AQE $aqe") {
+        withSQLConf(
+            SQLConf.OPTIMIZER_EXCLUDED_RULES.key ->
+              (if (excluded) RemoveRedundantSorts.ruleName else ""),
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+            SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+            SQLConf.PLANNED_WRITE_ENABLED.key -> "true",
+            SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS.key -> "0") {
+          withTable("t") {
+            withTempView("v") {
+              spark.range(0, 40, 1, 4)
+                .select(($"id" % 3).as("q"), $"id".as("c"), ($"id" % 5).as("p"))
+                .repartitionByRange(4, $"p", $"q").orderBy($"p").sortWithinPartitions($"p", $"c")
+                .offset(1).createOrReplaceTempView("v")
+              sql("CREATE TABLE t(q BIGINT, c BIGINT, p BIGINT) USING PARQUET PARTITIONED BY (p)")
+              executeAndCheckOrderingAndCustomValidate(
+                  hasLogicalSort = true, orderingMatched = None) {
+                sql("INSERT INTO t SELECT q, c, p FROM v")
+              } { optimizedPlan =>
+                if (excluded) {
+                  val sortsByPAboveOffset = optimizedPlan match {
+                    case Sort(Seq(SortOrder(AttributeReference("p", LongType, _, _),
+                        Ascending, NullsFirst, _)), false, child, _) =>
+                      child.exists(_.isInstanceOf[Offset])
+                    case _ => false
+                  }
+                  assert(sortsByPAboveOffset,
+                    s"The planned write must sort by p above the OFFSET:\n$optimizedPlan")
+                } else {
+                  val sortsAboveOffset = optimizedPlan.exists {
+                    case s: Sort => s.child.exists(_.isInstanceOf[Offset])
+                    case _ => false
+                  }
+                  assert(!sortsAboveOffset,
+                    s"Expected no sort above the OFFSET:\n$optimizedPlan")
+                }
+              }
+              if (excluded) {
+                assert(FileFormatWriter.outputOrderingMatched,
+                  "The rows must reach the writer sorted by the partition column.")
+              }
+              checkAnswer(sql("SELECT count(*), count(DISTINCT c) FROM t"), Row(39L, 39L))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("v1 write from a cached OFFSET over a window without partition keys does not sort again") {
+    // The window reads all the rows as one partition, so the local sort by k above it sorts them
+    // all, and the OFFSET reports that ordering, which the cache records. Neither a local sort by
+    // k of the cached rows nor a planned write of them partitioned by k sorts them again. The scan
+    // of the cache reports no physical ordering, as the root of the cached plan is a
+    // CollectLimitExec, so the writer does not see the order. It writes every row with one writer
+    // that opens a file per value of k, which a second run of rows of a value would collide with.
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+          SQLConf.PLANNED_WRITE_ENABLED.key -> "true",
+          SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS.key -> "0") {
+        val cached = spark.range(0, 400, 1, 4).select($"id".as("ts"), ($"id" % 7).as("k"))
+          .withColumn("rn", row_number().over(Window.orderBy($"ts")))
+          .sortWithinPartitions($"k").offset(10).select($"ts", $"rn", $"k").cache()
+        try {
+          assert(cached.count() == 390L)
+          val sorted = cached.sortWithinPartitions($"k")
+          val keys = sorted.collect().toSeq.map(_.getAs[Long]("k"))
+          assert(keys.length == 390 && keys == keys.sorted, s"Expected the rows sorted by k: $keys")
+          val plan = sorted.queryExecution.executedPlan
+          assert(collect(plan) { case s: SortExec => s }.isEmpty,
+            s"Expected no sort over the scan of the cache:\n$plan")
+          withTable("t") {
+            withTempView("c") {
+              cached.createOrReplaceTempView("c")
+              sql("CREATE TABLE t(ts BIGINT, rn INT, k BIGINT) USING PARQUET PARTITIONED BY (k)")
+              executeAndCheckOrderingAndCustomValidate(
+                  hasLogicalSort = false, orderingMatched = None) {
+                sql("INSERT INTO t SELECT ts, rn, k FROM c")
+              }(_ => ())
+              checkAnswer(sql("SELECT count(*), count(DISTINCT ts) FROM t"), Row(390L, 390L))
+            }
+          }
+        } finally {
+          cached.unpersist(blocking = true)
         }
       }
     }

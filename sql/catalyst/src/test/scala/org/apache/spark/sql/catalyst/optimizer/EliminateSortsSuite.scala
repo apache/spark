@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
-import org.apache.spark.sql.internal.SQLConf.{CASE_SENSITIVE, LEGACY_OFFSET_INHERITS_LOCAL_ORDERING, ORDER_BY_ORDINAL}
+import org.apache.spark.sql.internal.SQLConf.{CASE_SENSITIVE, LEGACY_OFFSET_INHERITS_LOCAL_ORDERING, OPTIMIZER_EXCLUDED_RULES, ORDER_BY_ORDINAL}
 import org.apache.spark.sql.types.IntegerType
 
 class EliminateSortsSuite extends AnalysisTest {
@@ -41,6 +41,18 @@ class EliminateSortsSuite extends AnalysisTest {
       Batch("Eliminate Sorts", Once,
         EliminateSorts,
         RemoveRedundantSorts) ::
+      Batch("Collapse Project", Once,
+        CollapseProject) :: Nil
+  }
+
+  // The batches of Optimize, as the optimizer runs them while RemoveRedundantSorts is excluded.
+  object OptimizeWithoutRemoveRedundantSorts extends RuleExecutor[LogicalPlan] {
+    val batches =
+      Batch("Default", FixedPoint(10),
+        FoldablePropagation,
+        LimitPushDown) ::
+      Batch("Eliminate Sorts", Once,
+        EliminateSorts) ::
       Batch("Collapse Project", Once,
         CollapseProject) :: Nil
   }
@@ -464,6 +476,13 @@ class EliminateSortsSuite extends AnalysisTest {
   private val rangeByA = RepartitionByExpression(Seq($"a".asc), testRelation, None)
   private val rangeByAB = RepartitionByExpression(Seq($"a".asc, $"b".asc), testRelation, None)
   private val explodeBC = Explode(CreateArray(Seq($"b", $"c")))
+  // A window of the running count of `b` in the order of `b`, partitioned by `partitionSpec`.
+  private def windowOf(partitionSpec: Seq[Expression]): LogicalPlan = testRelation.window(
+    windowExpr(count($"b"), windowSpec(partitionSpec, Seq($"b".asc), UnspecifiedFrame))
+      .as("w") :: Nil, partitionSpec, Seq($"b".asc))
+  private val keylessWindow = windowOf(Nil)
+  private val windowByA = windowOf(Seq($"a"))
+  private val keylessAggregate = testRelation.groupBy()(count(Literal(1)).as("cnt"))
 
   // Inputs whose ordering holds across partitions, with the ordering of a sort above an offset of
   // them that this ordering satisfies.
@@ -519,8 +538,14 @@ class EliminateSortsSuite extends AnalysisTest {
     testRelation.coalesce(1).generate(explodeBC, outputNames = Seq("e"))
       .sortBy($"e".asc) -> Seq($"e".asc),
     Range(0, 12, 1, 1).select(($"id" % 3).as("p")).sortBy($"p".asc) -> Seq($"p".asc),
-    // An offset returns one partition.
-    testRelation.offset(2).sortBy($"b".asc) -> Seq($"b".asc))
+    // An offset of a positive number of rows returns one partition. An offset of 0 rows is
+    // planned as its child, here one partition.
+    testRelation.offset(2).sortBy($"b".asc) -> Seq($"b".asc),
+    testRelation.coalesce(1).offset(0).sortBy($"b".asc) -> Seq($"b".asc),
+    // An aggregate without grouping keys and a window without partition keys read all the rows
+    // of their child as one partition.
+    keylessAggregate.sortBy($"cnt".asc) -> Seq($"cnt".asc),
+    keylessWindow.sortBy($"c".asc) -> Seq($"c".asc))
 
   // Inputs whose ordering holds only within each partition, with the ordering of a sort above an
   // offset of them that this ordering satisfies.
@@ -540,6 +565,9 @@ class EliminateSortsSuite extends AnalysisTest {
     testRelation.orderBy($"a".asc).sortBy($"b".asc) -> Seq($"b".asc),
     // Extends range keys of which a Project does not output the last one.
     rangeByAB.select($"a", $"c").sortBy($"a".asc, $"c".asc) -> Seq($"a".asc, $"c".asc),
+    // Holds across the partitions only by its first key, a prefix of the range keys. The offset
+    // reports no ordering rather than that leading part, so a sort by it above the offset stays.
+    rangeByAB.sortBy($"a".asc, $"c".asc) -> Seq($"a".asc),
     // Extends the keys of a global sort that is not directly under the local sort. The global
     // sort can keep rows range partitioned by longer keys, so the rows that are equal by its keys
     // can be in several partitions.
@@ -561,7 +589,11 @@ class EliminateSortsSuite extends AnalysisTest {
       .sortBy($"a".asc, $"e".asc) -> Seq($"a".asc, $"e".asc),
     // A limit returns one partition, but AQE can remove it at run time, when it keeps every row.
     testRelation.limit(5).sortBy($"a".asc) -> Seq($"a".asc),
-    testRelation.sortBy($"a".asc).offset(2) -> Seq($"a".asc))
+    testRelation.sortBy($"a".asc).offset(2) -> Seq($"a".asc),
+    // An offset of 0 rows is planned as its child, here several partitions.
+    testRelation.repartition(4).offset(0).sortBy($"a".asc) -> Seq($"a".asc),
+    // A window with partition keys reads its child clustered by them.
+    windowByA.sortBy($"c".asc) -> Seq($"c".asc))
 
   // LocalLimit is an OrderPreservingUnaryNode, as Offset was, so it reports what Offset did.
   private def inheritedOrdering(child: LogicalPlan): Seq[SortOrder] =
@@ -605,13 +637,18 @@ class EliminateSortsSuite extends AnalysisTest {
     assert(layoutOf(rangeByAB.generate(explodeBC, unrequiredChildIndex = Seq(0),
       outputNames = Seq("e"))).isEmpty)
 
-    // One partition, also through the operators that keep the rows in it.
+    // One partition, also through the operators that keep the rows in it. An offset of a positive
+    // number of rows, an aggregate without grouping keys and a window without partition keys
+    // return one partition.
     Seq(
       testRelation.coalesce(1),
       testRelation.repartition(1),
       testRelation.distribute($"a")(1),
       RepartitionByExpression(Seq($"a".asc), testRelation, Some(1)),
       testRelation.offset(2),
+      testRelation.repartition(4).offset(2),
+      keylessAggregate,
+      keylessWindow,
       testRelation.coalesce(1).select($"b").where($"b" > 0).sortBy($"b".asc),
       testRelation.coalesce(1).generate(explodeBC, outputNames = Seq("e")),
       CollectMetrics("m", Seq(count(Literal(1)).as("cnt")), testRelation.coalesce(1), 0L)
@@ -619,13 +656,22 @@ class EliminateSortsSuite extends AnalysisTest {
       assert(layoutOf(plan).contains(OnePartition), plan)
     }
 
-    // Unknown: several partitions, a limit, which adaptive execution can remove at run time, and
-    // operators that move rows between partitions.
+    // An offset of 0 rows is planned as its child, so it has the layout of its child, and so has
+    // an offset whose number of rows is not a literal yet.
+    assert(keysOf(rangeByAB.offset(0)).contains((Seq(a, b), true)))
+    assert(keysOf(testRelation.orderBy($"a".asc).offset(0)).contains((Seq(a), false)))
+    assert(layoutOf(testRelation.coalesce(1).offset(0)).contains(OnePartition))
+    assert(keysOf(Offset(Literal(1) + Literal(1), rangeByAB)).contains((Seq(a, b), true)))
+
+    // Unknown: several partitions, also behind an offset of 0 rows, a limit, which adaptive
+    // execution can remove at run time, and operators that move rows between partitions.
     Seq(
       testRelation.repartition(4),
+      testRelation.repartition(4).offset(0),
       testRelation.distribute($"a")(4),
       testRelation.limit(5),
       testRelation.groupBy($"a")(count(Literal(1)).as("cnt")),
+      windowByA,
       rangeByAB.union(rangeByAB)
     ).foreach { plan =>
       assert(layoutOf(plan).isEmpty, plan)
@@ -667,6 +713,62 @@ class EliminateSortsSuite extends AnalysisTest {
         comparePlans(
           Optimize.execute(child.offset(1).sortBy(order: _*).analyze),
           Optimize.execute(child.offset(1).analyze))
+      }
+    }
+  }
+
+  private def withRemoveRedundantSortsExcluded[T](excluded: Boolean)(f: => T): T =
+    withSQLConf(OPTIMIZER_EXCLUDED_RULES.key ->
+      (if (excluded) RemoveRedundantSorts.ruleName else ""))(f)
+
+  test("A global sort under a local sort that extends it has exact keys only with " +
+      "RemoveRedundantSorts") {
+    // Local sorts that extend the keys of a global sort directly under them. RemoveRedundantSorts
+    // turns the global sort into a range repartition by exactly its keys.
+    Seq(
+      testRelation.orderBy($"a".asc).sortBy($"a".asc, $"b".asc) -> Seq($"a".asc, $"b".asc),
+      rangeByAB.orderBy($"a".asc).sortBy($"a".asc, $"c".asc) -> Seq($"a".asc, $"c".asc)
+    ).foreach { case (child, order) =>
+      val analyzed = child.analyze
+      val a = analyzed.output.head
+      def keysOf(plan: LogicalPlan): Option[(Seq[Expression], Boolean)] =
+        Offset.layout(plan).collect { case Offset.RangeKeys(keys, exact) =>
+          (keys.map(_.child), exact)
+        }
+      val withSortAbove = child.offset(1).sortBy(order: _*).analyze
+      withRemoveRedundantSortsExcluded(excluded = true) {
+        // Without the rule, the global sort keeps the partitions of its child, which can be range
+        // partitioned by longer keys, so the rows that are equal by its keys can be in several
+        // partitions, and the local sort sorts each partition only.
+        assert(keysOf(analyzed).contains((Seq(a), false)), analyzed)
+        assert(analyzed.offset(1).outputOrdering.isEmpty, analyzed)
+        // The batches of this suite without the rule keep the global sort and the sort above the
+        // offset.
+        comparePlans(OptimizeWithoutRemoveRedundantSorts.execute(withSortAbove), withSortAbove)
+        withSQLConf(LEGACY_OFFSET_INHERITS_LOCAL_ORDERING.key -> "true") {
+          assert(analyzed.offset(1).outputOrdering == inheritedOrdering(analyzed), analyzed)
+        }
+      }
+      withRemoveRedundantSortsExcluded(excluded = false) {
+        assert(keysOf(analyzed).contains((Seq(a), true)), analyzed)
+        assert(inheritedOrdering(analyzed).nonEmpty &&
+          analyzed.offset(1).outputOrdering == inheritedOrdering(analyzed), analyzed)
+        comparePlans(Optimize.execute(withSortAbove), Optimize.execute(child.offset(1).analyze))
+      }
+    }
+  }
+
+  test("The ordering of an Offset follows the excluded rules of each run over the same plan") {
+    // The optimizer can run over the same plan again after the excluded rules change, so the
+    // layout that an offset memoizes for one value must not answer for the other.
+    val child = testRelation.orderBy($"a".asc).sortBy($"a".asc, $"b".asc).analyze
+    Seq(Seq(true, false, true), Seq(false, true, false)).foreach { runs =>
+      val offset = Offset(Literal(1), child)
+      runs.foreach { excluded =>
+        val ordering = withRemoveRedundantSortsExcluded(excluded)(offset.outputOrdering)
+        val expected = if (excluded) Nil else child.outputOrdering
+        assert(ordering == expected,
+          s"Expected $expected with RemoveRedundantSorts excluded=$excluded in the runs $runs")
       }
     }
   }

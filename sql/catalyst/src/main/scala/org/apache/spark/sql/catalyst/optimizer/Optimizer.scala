@@ -591,8 +591,7 @@ abstract class Optimizer(catalogManager: CatalogManager)
    * if necessary, instead of this method.
    */
   final override def batches: Seq[Batch] = {
-    val excludedRulesConf =
-      conf.optimizerExcludedRules.toSeq.flatMap(Utils.stringToSeq)
+    val excludedRulesConf = Optimizer.excludedRuleNames(conf)
     val excludedRules = excludedRulesConf.filter { ruleName =>
       val nonExcludable = nonExcludableRules.contains(ruleName)
       if (nonExcludable) {
@@ -625,6 +624,15 @@ abstract class Optimizer(catalogManager: CatalogManager)
       }
     }
   }
+}
+
+object Optimizer {
+  /**
+   * The names of the rules that the SQL config "excludedRules" lists. The optimizer runs none of
+   * them except the non-excludable ones, see `batches`.
+   */
+  private[sql] def excludedRuleNames(conf: SQLConf): Seq[String] =
+    conf.optimizerExcludedRules.toSeq.flatMap(Utils.stringToSeq)
 }
 
 /**

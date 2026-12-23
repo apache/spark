@@ -19,6 +19,8 @@ package org.apache.spark.sql
 
 import org.apache.spark.SparkConf
 import org.apache.spark.internal.config.SHUFFLE_MANAGER
+import org.apache.spark.sql.catalyst.expressions.IntegerLiteral
+import org.apache.spark.sql.catalyst.optimizer.{EliminateOffsets, RemoveRedundantSorts}
 import org.apache.spark.sql.catalyst.plans.logical.{Offset, Project, Sort}
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.execution.ReverseMapOrderShuffleManager
@@ -305,6 +307,100 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest {
     checkSortKeptAboveOffset(twoKeys.repartitionByRange(4, $"a", $"b").orderBy($"a")
       .observe("m", count(lit(1))).sortWithinPartitions($"a", $"c").offset(1)
       .sortWithinPartitions($"a", $"c"))
+  }
+
+  test("a sort by the first key above an offset of a local sort that holds across partitions " +
+      "only by that key stays") {
+    // The rows are range partitioned by `a` and `b`, so the local sort by `a` and `c` holds across
+    // the partitions only by `a`. The OFFSET reports no ordering rather than that leading part,
+    // so the sort by `a` above it stays and sorts the rows.
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+        val df = twoKeys.repartitionByRange(4, $"a", $"b").sortWithinPartitions($"a", $"c")
+          .offset(1).sortWithinPartitions($"a")
+        val rows = df.collect().toSeq.map(r => (r.getAs[Long]("a"), r.getAs[Long]("c")))
+        assert(rows.length == numRows - 1 && rows.distinct.length == rows.length &&
+          rows.forall { case (a, c) => a == -c % 2 },
+          s"Expected 39 distinct rows of the input: $rows")
+        val keys = rows.map(_._1)
+        assert(keys == keys.sorted, s"Expected the rows sorted by a: $keys")
+        val plan = df.queryExecution.optimizedPlan
+        assert(plan match {
+          case Sort(_, false, _: Offset, _) => true
+          case _ => false
+        }, s"The sort above the offset must stay:\n$plan")
+      }
+    }
+  }
+
+  test("a sort above an offset of a local sort over an offset of 0 rows stays") {
+    // Without EliminateOffsets, the offset of 0 rows stays in the plan. It is planned as its
+    // child, which keeps the four partitions of the repartition, so the local sort below the
+    // upper OFFSET sorts each partition only.
+    withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> EliminateOffsets.ruleName) {
+      Seq(true, false).foreach { aqe =>
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+          val df = input.repartition(4).offset(0).sortWithinPartitions($"a").offset(1)
+            .sortWithinPartitions($"a")
+          val keys = df.collect().toSeq.map(_.getAs[Long]("a"))
+          assert(keys.length == numRows - 1 && keys.distinct.length == keys.length &&
+            keys.forall(a => a >= 0 && a < numRows),
+            s"Expected 39 distinct rows of the input: $keys")
+          assert(keys == keys.sorted, s"Expected the rows sorted by a: $keys")
+          val plan = df.queryExecution.optimizedPlan
+          assert(plan match {
+            case Sort(_, false, Offset(_, Sort(_, false, Offset(IntegerLiteral(0), _), _)), _) =>
+              true
+            case _ => false
+          }, s"The sort above the offset and the offset of 0 rows must stay:\n$plan")
+        }
+      }
+    }
+  }
+
+  test("a partitioned insert of an offset of a local sort that extends a global sort writes " +
+      "every row with and without RemoveRedundantSorts") {
+    // With one writer that opens a file per value of `p`, a second run of rows of a value would
+    // collide with its first file, so the rows must reach the writer sorted by `p`.
+    // Without the rule, the global sort by `p` keeps the range partitioning by `p` and `q` of its
+    // child, so the rows of one `p` are in several partitions, and the local sort by `p` and `c`
+    // sorts each partition only. The OFFSET reports no ordering, and the planned write sorts the
+    // rows by `p` above it.
+    // With the rule, which turns the global sort into a range repartition by `p`, the OFFSET
+    // reports the ordering by `p` and `c`, and the planned write does not sort the rows. The
+    // OFFSET reads them through a single-partition shuffle. InsertSortForLimitAndOffset, which
+    // runs before the physical RemoveRedundantSorts could remove the local sort below that
+    // shuffle, adds the position of each row there and sorts the rows by it after the shuffle.
+    val keyed = spark.range(0, numRows, 1, 4)
+      .select(($"id" % 3).as("q"), $"id".as("c"), ($"id" % 5).as("p"))
+    for (excluded <- Seq(true, false); aqe <- Seq(true, false)) {
+      withClue(s"RemoveRedundantSorts excluded $excluded, AQE $aqe: ") {
+        withSQLConf(
+            SQLConf.OPTIMIZER_EXCLUDED_RULES.key ->
+              (if (excluded) RemoveRedundantSorts.ruleName else ""),
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+            SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+            SQLConf.PLANNED_WRITE_ENABLED.key -> "true",
+            SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS.key -> "0") {
+          withTempView("v") {
+            keyed.repartitionByRange(4, $"p", $"q").orderBy($"p").sortWithinPartitions($"p", $"c")
+              .offset(1).createOrReplaceTempView("v")
+            withTempDir { dir =>
+              sql("CREATE TABLE offset_of_extended_sort(q BIGINT, c BIGINT, p BIGINT) " +
+                s"USING PARQUET PARTITIONED BY (p) LOCATION '${dir.toURI}'")
+              try {
+                sql("INSERT INTO offset_of_extended_sort SELECT q, c, p FROM v")
+                checkAnswer(
+                  sql("SELECT count(*), count(DISTINCT c) FROM offset_of_extended_sort"),
+                  Row(numRows - 1, numRows - 1))
+              } finally {
+                sql("DROP TABLE IF EXISTS offset_of_extended_sort")
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
   test("a filter over a sort above an offset of a range returns the rows in order") {
