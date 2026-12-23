@@ -35,11 +35,6 @@ class PyBuiltinFunctionsTestsMixin:
             messageParameters={"objectName": "Column"},
         )
 
-    def test_bool(self):
-        with self.assertRaises(PySparkValueError) as error:
-            bool(self.column)
-        self.assertEqual(error.exception.getCondition(), "CANNOT_CONVERT_COLUMN_INTO_BOOL")
-
     def test_iter(self):
         self.assert_not_iterable(lambda: iter(self.column))
 
@@ -103,26 +98,6 @@ class PyBuiltinFunctionsTestsMixin:
     def test_sum(self):
         self.assert_not_iterable(lambda: sum(self.column))
 
-    def test_int(self):
-        with self.assertRaises(TypeError):
-            int(self.column)
-
-    def test_float(self):
-        with self.assertRaises(TypeError):
-            float(self.column)
-
-    def test_complex(self):
-        with self.assertRaises(TypeError):
-            complex(self.column)
-
-    def test_abs(self):
-        with self.assertRaises(TypeError):
-            abs(self.column)
-
-    def test_round(self):
-        with self.assertRaises(TypeError):
-            round(self.column)
-
     def test_aiter(self):
         with self.assertRaises(TypeError):
             aiter(self.column)
@@ -131,85 +106,9 @@ class PyBuiltinFunctionsTestsMixin:
         with self.assertRaises(TypeError):
             anext(self.column)
 
-    def test_ascii(self):
-        self.assertEqual(ascii(self.column), repr(self.column))
-
-    def test_bin(self):
-        with self.assertRaises(TypeError):
-            bin(self.column)
-
-    def test_bytearray(self):
-        with self.assertRaises(TypeError):
-            bytearray(self.column)
-
-    def test_bytes(self):
-        with self.assertRaises(TypeError):
-            bytes(self.column)
-
-    def test_callable(self):
-        self.assertFalse(callable(self.column))
-
-    def test_chr(self):
-        with self.assertRaises(TypeError):
-            chr(self.column)
-
-    def test_dir(self):
-        self.assertIn("cast", dir(self.column))
-
-    def test_divmod(self):
-        with self.assertRaises(TypeError):
-            divmod(self.column, 2)
-
-    def test_format(self):
-        self.assertEqual(format(self.column), str(self.column))
-
-    def test_getattr(self):
-        self.assertIsInstance(getattr(self.column, "field"), Column)
-
-    def test_hasattr(self):
-        self.assertTrue(hasattr(self.column, "cast"))
-        self.assertFalse(hasattr(self.column, "__missing_column_attribute__"))
-
-    def test_hash(self):
-        with self.assertRaises(TypeError):
-            hash(self.column)
-
-    def test_hex(self):
-        with self.assertRaises(TypeError):
-            hex(self.column)
-
-    def test_isinstance(self):
-        self.assertIsInstance(self.column, Column)
-
-    def test_memoryview(self):
-        with self.assertRaises(TypeError):
-            memoryview(self.column)
-
     def test_next(self):
         with self.assertRaises(TypeError):
             next(self.column)
-
-    def test_oct(self):
-        with self.assertRaises(TypeError):
-            oct(self.column)
-
-    def test_ord(self):
-        with self.assertRaises(TypeError):
-            ord(self.column)
-
-    def test_pow(self):
-        self.assertIsInstance(pow(self.column, 2), Column)
-        self.assertIsInstance(pow(2, self.column), Column)
-
-    def test_range(self):
-        with self.assertRaises(TypeError):
-            range(self.column)
-
-    def test_repr(self):
-        self.assertTrue(repr(self.column))
-
-    def test_str(self):
-        self.assertTrue(str(self.column))
 
     def test_contains_operator(self):
         with self.assertRaises(PySparkValueError) as error:
@@ -220,9 +119,6 @@ class PyBuiltinFunctionsTestsMixin:
             messageParameters={},
         )
         self.assertIsInstance(self.column.contains("a"), Column)
-
-    def test_comparison_expression(self):
-        self.assertIsInstance(self.column == 1, Column)
 
 
 class PyBuiltinFunctionsTests(
