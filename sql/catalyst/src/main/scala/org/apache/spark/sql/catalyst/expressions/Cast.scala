@@ -225,26 +225,26 @@ object Cast extends QueryErrorsBase {
   // If the target data type is a complex type which can't have Null values, we should guarantee
   // that the casting between the element types won't produce Null results.
   def canTryCast(from: DataType, to: DataType): Boolean =
-    !tryCastPutsFileInNotNullSlot(from, to) && canTryCastInternal(from, to)
+    !tryCastPutsNullInNotNullSlot(from, to, nullable = true) && canTryCastInternal(from, to)
 
-  // Under TRY, a struct without a uri casts to a NULL FILE, so a FILE cast from a struct cannot
-  // fill a slot that is not nullable, at any depth. `forceNullable` does not say so, as the other
-  // modes fail on such a struct instead of returning NULL. A map key cannot be a FILE in any
-  // mode, see `castsToFile`.
-  private def tryCastPutsFileInNotNullSlot(from: DataType, to: DataType): Boolean = {
-    def structToFile(from: DataType, to: DataType): Boolean =
-      from.isInstanceOf[StructType] && to.isInstanceOf[FileType]
+  // A missing FILE uri or a UUID that doesn't fit its target throws in ordinary casts, so
+  // forceNullable must not count it. Only TRY can put NULL into a nested slot in these cases.
+  private def tryCastPutsNullInNotNullSlot(
+      from: DataType,
+      to: DataType,
+      nullable: Boolean): Boolean = {
     (from, to) match {
+      case (_: StructType, _: FileType) => !nullable
+      case (UuidType, c: CharType) => !nullable && c.length < 36
+      case (UuidType, v: VarcharType) => !nullable && v.length < 36
       case (ArrayType(fromType, _), ArrayType(toType, toNull)) =>
-        (!toNull && structToFile(fromType, toType)) ||
-          tryCastPutsFileInNotNullSlot(fromType, toType)
-      case (MapType(_, fromValue, _), MapType(_, toValue, toNull)) =>
-        (!toNull && structToFile(fromValue, toValue)) ||
-          tryCastPutsFileInNotNullSlot(fromValue, toValue)
+        tryCastPutsNullInNotNullSlot(fromType, toType, toNull)
+      case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, toNull)) =>
+        tryCastPutsNullInNotNullSlot(fromKey, toKey, nullable = false) ||
+          tryCastPutsNullInNotNullSlot(fromValue, toValue, toNull)
       case (StructType(fromFields), StructType(toFields)) if fromFields.length == toFields.length =>
         fromFields.zip(toFields).exists { case (fromField, toField) =>
-          (!toField.nullable && structToFile(fromField.dataType, toField.dataType)) ||
-            tryCastPutsFileInNotNullSlot(fromField.dataType, toField.dataType)
+          tryCastPutsNullInNotNullSlot(fromField.dataType, toField.dataType, toField.nullable)
         }
       case _ => false
     }
@@ -361,11 +361,14 @@ object Cast extends QueryErrorsBase {
    */
   val BY_TABLE_INSERTION = TreeNodeTag[Unit]("by_table_insertion")
 
-  /** Marks casts inserted by DECLARE and SET, which do not have table-specific FILE semantics. */
+  /** Marks DECLARE, SET and SQL function bindings, without table-specific FILE semantics. */
   private[catalyst] val BY_VARIABLE_ASSIGNMENT = TreeNodeTag[Unit]("by_variable_assignment")
 
-  /** UUID conversions require an explicit cast, including inside complex types. */
-  private[catalyst] def convertsUuid(from: DataType, to: DataType): Boolean = (from, to) match {
+  /**
+   * Every implicit conversion to a declared type (table insertion, DECLARE, SET, FETCH INTO
+   * and SQL function binding) must reject these conversions, including inside complex types.
+   */
+  private[sql] def convertsUuid(from: DataType, to: DataType): Boolean = (from, to) match {
     case (UuidType, t) => t != UuidType
     case (_: StringType, UuidType) => true
     case (ArrayType(s, _), ArrayType(t, _)) => convertsUuid(s, t)
@@ -780,9 +783,6 @@ object Cast extends QueryErrorsBase {
 
     case (_: StringType, BinaryType | _: StringType) => false
     case (_: StringType, _) => true
-    // TRY_CAST returns null instead of truncating a UUID, including in nested casts.
-    case (UuidType, c: CharType) => c.length < 36
-    case (UuidType, v: VarcharType) => v.length < 36
     case (_, _: StringType) => false
 
     case (TimestampType, ByteType | ShortType | IntegerType) => true
@@ -1263,7 +1263,7 @@ case class Cast(
     case _ => castWithoutSuggestion
   }
 
-  private def castWithoutSuggestion: DataTypeMismatch =
+  private[sql] def castWithoutSuggestion: DataTypeMismatch =
     DataTypeMismatch(
       errorSubClass = "CAST_WITHOUT_SUGGESTION",
       messageParameters = Map(

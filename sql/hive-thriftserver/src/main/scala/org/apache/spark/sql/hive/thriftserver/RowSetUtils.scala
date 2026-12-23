@@ -137,23 +137,18 @@ object RowSetUtils {
         var i = 0
         val rowSize = rows.length
         val values = new java.util.ArrayList[String](rowSize)
+        // Preserve the historical nested rendering except for standalone values that
+        // toHiveString would otherwise quote, including strings with non-default collations.
+        val nested = typ match {
+          case _: GeometryType | _: GeographyType => false
+          case _: StringType | UuidType => false
+          case _ => true
+        }
         rows.foreach { row =>
           nulls.set(i, row.isNullAt(ordinal))
           val value = if (row.isNullAt(ordinal)) {
             ""
           } else {
-            // In this code path, `nested` was historically set to true for all types by default,
-            // but ideally it should be false in general. This was never a problem because other
-            // types that reach this branch do not use the `nested` flag in `toHiveString`. Now,
-            // Geospatial types use it for wrapping EWKT in quotes when nested = true, so we need
-            // to set `nested` here to false to avoid spurious quotes for standalone geo values.
-            // UUID and string types other than the default-collation StringType singleton
-            // also land here and would otherwise be rendered as "value" instead of value.
-            val nested = typ match {
-              case _: GeometryType | _: GeographyType => false
-              case _: StringType | UuidType => false
-              case _ => true
-            }
             toHiveString((row.get(ordinal), typ), nested, timeFormatters, binaryFormatter)
           }
           values.add(value)

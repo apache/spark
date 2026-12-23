@@ -273,6 +273,29 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     super.afterAll()
   }
 
+  test("SPARK-62609: UUID casts stay in Spark while unrelated filters push down") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true", SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("h2.test.uuid_filter") {
+        val id = "00112233-4455-6677-8899-aabbccddeeff"
+        val other = "00000000-0000-0000-0000-000000000000"
+        sql("CREATE TABLE h2.test.uuid_filter (k INT, s STRING)")
+        sql(s"INSERT INTO h2.test.uuid_filter VALUES (1, '$id'), (2, '$id'), " +
+          s"(1, NULL), (1, '$other')")
+        for ((predicate, expected) <- Seq(
+            s"CAST(s AS UUID) = UUID '$id'" -> Seq(Row(id)),
+            "CAST(s AS UUID) IS NOT NULL" -> Seq(Row(id), Row(other)))) {
+          val df = sql(s"SELECT s FROM h2.test.uuid_filter WHERE k = 1 AND $predicate")
+          checkAnswer(df, expected)
+          checkFiltersRemoved(df, removed = false)
+          val pushed = scanOf(df).scan.asInstanceOf[V1ScanWrapper].pushedDownOperators
+          val filters = pushed.pushedPredicates.map(_.toString)
+          assert(filters.contains("k = 1"))
+          assert(!filters.exists(_.contains("CAST(")))
+        }
+      }
+    }
+  }
+
   test("COALESCE with Boolean cast pushes down") {
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
       withTable("h2.test.boolean_cast_coalesce") {

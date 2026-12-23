@@ -412,6 +412,14 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
     for (short <- Seq(CharType(35), VarcharType(35))) {
       assert(!Cast.canTryCast(key(UuidType), key(short)))
       assert(!Cast.canTryCast(elements(UuidType), elements(short)))
+      assert(!Cast.canTryCast(ArrayType(key(UuidType)), ArrayType(key(short))))
+      assert(!Cast.canTryCast(key(elements(UuidType)), key(elements(short))))
+      assert(Cast.canCast(key(UuidType), key(short)))
+      assert(Cast.canAnsiCast(key(UuidType), key(short)))
+      val id = BoundReference(0, UuidType, nullable = false)
+      assert(!Cast(id, short, evalMode = EvalMode.LEGACY).nullable)
+      assert(!Cast(id, short, evalMode = EvalMode.ANSI).nullable)
+      assert(Cast(id, short, evalMode = EvalMode.TRY).nullable)
     }
     assert(Cast.canTryCast(key(UuidType), key(VarcharType(36))))
   }
