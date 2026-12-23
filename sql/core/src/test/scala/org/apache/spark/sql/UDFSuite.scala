@@ -1425,8 +1425,9 @@ class UDFSuite extends SharedSparkSession {
               }
               check(scan.select($"id", h($"id").as("u")).where(upper($"u") === "5"), 1, 10)
               check(scan.select($"id", h($"id").as("u")).where($"u".rlike("^5")), 1, 10)
-              // `LIKE` with a pattern that the optimizer does not rewrite into `startswith` and
-              // the like, `substring` and `length`, which go through their own cases.
+              // `LIKE`, both with a pattern that the optimizer rewrites into `startswith` and with
+              // one it does not, `substring` and `length` each go through their own case.
+              check(scan.select($"id", h($"id").as("u")).where($"u".like("5%")), 1, 10)
               check(scan.select($"id", h($"id").as("u")).where($"u".like("_")), 10, 10)
               check(scan.select($"id", h($"id").as("u")).where(substring($"u", 1, 1) === "5"),
                 1, 10)

@@ -2241,12 +2241,13 @@ object SQLConf {
         "query does not evaluate the expression on, so the query can raise an error that it " +
         "does not raise without the filter. When false, only a filter that `ExprUtils." +
         "canEvaluateUnconditionally` accepts is inferred, which also leaves out some " +
-        "expressions that cannot fail, such as `upper(s) = 'A'`. Either way, no filter is " +
-        "inferred over a column that a projection computes with an expression that can fail or " +
-        "with a user-defined function, except, when false, an IS NOT NULL check that keeps a " +
-        "filter over a scan above the projection so that it evaluates such a function once. So " +
-        "when true, a user-defined function in a filter over a scan, e.g. `u >= 0` for " +
-        "`u = f(id)`, can be evaluated twice for each row that passes it.")
+        "expressions that cannot fail, such as `upper(s) = 'A'`. Either way, from the condition " +
+        "of a filter right above a projection, nothing is inferred over a column that the " +
+        "projection computes with an expression that can fail or with a user-defined function, " +
+        "except, when false, an `isnotnull` check in some cases, which keeps the filter above " +
+        "the projection so that the projection evaluates such a function only once. So when " +
+        "true, a filter such as `u >= 0` on `f(id) AS u` over a scan evaluates the " +
+        "user-defined function `f` twice for each row that passes it.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
