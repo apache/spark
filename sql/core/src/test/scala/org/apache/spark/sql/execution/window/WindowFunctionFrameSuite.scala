@@ -18,13 +18,10 @@
 package org.apache.spark.sql.execution.window
 
 import java.io.{Closeable, File}
-import java.lang.management.ManagementFactory
 import java.nio.file.Files
 import java.time.Duration
 
 import scala.util.Try
-
-import com.sun.management.UnixOperatingSystemMXBean
 
 import org.apache.spark.{LocalSparkContext, SparkConf, SparkContext, SparkException, SparkFunSuite}
 import org.apache.spark.internal.config.UNSAFE_SORTER_SPILL_READ_AHEAD_ENABLED
@@ -267,33 +264,42 @@ class WindowFunctionFrameSuite extends SparkFunSuite with LocalSparkContext {
   }
 
   test("an INTERPOLATE frame closes its spill readers when the last row is written") {
-    assume(openFileCount().isDefined, "needs a JVM that counts its open files")
+    assume(openSpillFileCount().isDefined, "needs /proc/self/fd to list the open files")
     // Without read-ahead, each spill reader holds one open file and no extra thread.
     sc = new SparkContext("local", "WindowFunctionFrameSuite",
       new SparkConf(false).set(UNSAFE_SORTER_SPILL_READ_AHEAD_ENABLED, false))
     // One task, since a task closes the spill readers that are still open only when it ends.
-    val openedFiles = sc.parallelize(Seq(0), 1)
+    val (openedWhileScanning, openedFiles) = sc.parallelize(Seq(0), 1)
       .mapPartitions(_ => Iterator.single(bfillWithoutNextPartition()))
       .collect().head
-    // The partition spills into about 20 files, and the BFILL scan stops in the first one. The
-    // frame must release its readers after the last row, before any next partition is prepared.
-    assert(openedFiles < 5, s"the frame left $openedFiles more files open")
+    // The partition spills into 19 files. An iterator opens the spill file that holds its start
+    // row when it is created, and later files only when it reaches them, so each BFILL scan, which
+    // starts and stops in the first file, holds one open file. The count sees them while the scans
+    // are open.
+    assert(openedWhileScanning >= bfillFunctions, s"only $openedWhileScanning spill files open")
+    // The frame must release the readers of all its functions after the last row, before any next
+    // partition is prepared, so a close that skips any of the 10 functions fails too.
+    assert(openedFiles <= 0, s"the frame left $openedFiles more spill files open")
   }
 
   test("an INTERPOLATE frame closes the spill readers of a partition it leaves early") {
-    assume(openFileCount().isDefined, "needs a JVM that counts its open files")
+    assume(openSpillFileCount().isDefined, "needs /proc/self/fd to list the open files")
     // Without read-ahead, each spill reader holds one open file and no extra thread.
     sc = new SparkContext("local", "WindowFunctionFrameSuite",
       new SparkConf(false).set(UNSAFE_SORTER_SPILL_READ_AHEAD_ENABLED, false))
     // One task, since a task closes the spill readers that are still open only when it ends.
-    val (fills, openedFiles) = sc.parallelize(Seq(0), 1)
+    val (fills, openedWhileLeaving, openedFiles) = sc.parallelize(Seq(0), 1)
       .mapPartitions(_ => Iterator.single(spilledBFill()))
       .collect().head
     // The only NULL value of each partition, in its first row, gets the value of the second row.
-    assert(fills.forall(_ == (1 +: (1 until spilledRows))))
-    // Each partition spills into several files, and the BFILL scan stops in the first one. Readers
-    // left open would keep those files open until the task ended.
-    assert(openedFiles < spilledPartitions, s"the frame left $openedFiles more files open")
+    // The frame leaves each partition before its last row.
+    assert(fills.forall(_ == (1 +: (1 until spilledRows - 1))))
+    // Each partition spills into several files, and the BFILL scan holds the first one open. The
+    // count sees it when the frame leaves the first partition.
+    assert(openedWhileLeaving >= 1, s"only $openedWhileLeaving spill files open")
+    // Since no last row is written, only the next partition can close the scan's reader. Readers
+    // left open would keep one spill file of every partition open until the task ended.
+    assert(openedFiles <= 0, s"the frame left $openedFiles more spill files open")
   }
 
   test("a GAP FILL frame closes the spill reader of a partition it leaves early") {
@@ -318,6 +324,7 @@ class WindowFunctionFrameSuite extends SparkFunSuite with LocalSparkContext {
 object WindowFunctionFrameSuite {
   val spilledPartitions = 20
   val spilledRows = 50
+  val bfillFunctions = 10
   val minute: Long = Duration.ofMinutes(1).toNanos / 1000
 
   /**
@@ -387,18 +394,18 @@ object WindowFunctionFrameSuite {
     }
   }
 
-  def openFileCount(): Option[Long] = ManagementFactory.getOperatingSystemMXBean match {
-    case unix: UnixOperatingSystemMXBean => Some(unix.getOpenFileDescriptorCount)
-    case _ => None
-  }
-
   /**
    * Fills `spilledPartitions` partitions of `spilledRows` rows with an INTERPOLATE_BFILL frame,
    * in one buffer that spills every 10 rows. Only the first row of each partition has a NULL
-   * value. Returns the result of each partition, and how many more files the JVM has open after
-   * the frame moved past the last partition than before the first one, while the task still runs.
+   * value. The frame leaves each partition before its last row, so only the close in `prepare`
+   * can release the readers. The window operators write every row of a partition before they
+   * prepare the next one, so that close guards a caller that leaves a partition early. The rows
+   * are read with an iterator that is closed before the next partition, so only the readers of
+   * the frame count. Returns the result of each partition, how many more spill files the JVM has
+   * open when the frame leaves the first partition, and how many after the frame moved past the
+   * last partition, each compared with before the first one, while the task still runs.
    */
-  def spilledBFill(): (Seq[Seq[Int]], Long) = {
+  def spilledBFill(): (Seq[Seq[Int]], Int, Int) = {
     val v = AttributeReference("v", IntegerType)()
     val t = AttributeReference("t", IntegerType)()
     val result = new SpecificInternalRow(Seq(IntegerType))
@@ -407,7 +414,8 @@ object WindowFunctionFrameSuite {
       (expressions, schema) => MutableProjection.create(expressions, schema))
     val rows = new ExternalAppendOnlyUnsafeRowArray(1, Long.MaxValue, 10, Long.MaxValue)
     val toUnsafeRow = UnsafeProjection.create(Array[DataType](IntegerType, IntegerType))
-    val before = openFileCount().get
+    val before = openSpillFileCount().get
+    var openedWhileLeaving = -1
     try {
       val fills = (0 until spilledPartitions).map { _ =>
         rows.clear()
@@ -420,37 +428,48 @@ object WindowFunctionFrameSuite {
         assert(rows.spillSize > spilledBefore, "a partition did not spill")
         frame.prepare(rows)
         val iterator = rows.generateIterator()
-        (0 until spilledRows).map { i =>
-          frame.write(i, iterator.next())
-          result.getInt(0)
+        val partitionFills = try {
+          (0 until spilledRows - 1).map { i =>
+            frame.write(i, iterator.next())
+            result.getInt(0)
+          }
+        } finally {
+          iterator match {
+            case closeable: Closeable => closeable.close()
+            case _ =>
+          }
         }
+        if (openedWhileLeaving < 0) openedWhileLeaving = openSpillFileCount().get - before
+        partitionFills
       }
       // Move the frame past the last partition, as the window operator does for the next one.
       rows.clear()
       frame.prepare(rows)
-      (fills, openFileCount().get - before)
+      (fills, openedWhileLeaving, openSpillFileCount().get - before)
     } finally {
       rows.clear()
     }
   }
 
   /**
-   * Fills one partition of 200 rows with an INTERPOLATE_BFILL frame, in a buffer that spills
-   * every 10 rows. Only the first row has a NULL value. Returns how many more files the JVM has
-   * open after the last row is written than before the partition was buffered, while the task
-   * still runs and before any next partition is prepared.
+   * Fills one partition of 200 rows with a frame of `bfillFunctions` INTERPOLATE_BFILL functions,
+   * in a buffer that spills every 10 rows. Only the first row has a NULL value, so each function
+   * starts its own scan there. Returns how many more spill files the JVM has open after the first
+   * row is written, while the scans are open, and after the last row is written, each compared
+   * with before the partition was buffered, while the task still runs and before any next
+   * partition is prepared.
    */
-  def bfillWithoutNextPartition(): Long = {
+  def bfillWithoutNextPartition(): (Int, Int) = {
     val v = AttributeReference("v", IntegerType)()
     val t = AttributeReference("t", IntegerType)()
-    val result = new SpecificInternalRow(Seq(IntegerType))
+    val result = new SpecificInternalRow(Seq.fill(bfillFunctions)(IntegerType))
     val frame = new InterpolateWindowFunctionFrame(result, 0,
-      Array[InterpolateFunction](InterpolateBFill(v, Seq(t))), Seq(v, t),
+      Array.fill[InterpolateFunction](bfillFunctions)(InterpolateBFill(v, Seq(t))), Seq(v, t),
       (expressions, schema) => MutableProjection.create(expressions, schema))
     val rows = new ExternalAppendOnlyUnsafeRowArray(1, Long.MaxValue, 10, Long.MaxValue)
     val toUnsafeRow = UnsafeProjection.create(Array[DataType](IntegerType, IntegerType))
     val numRows = 200
-    val before = openFileCount().get
+    val before = openSpillFileCount().get
     try {
       (0 until numRows).foreach { i =>
         val value = if (i == 0) null else Integer.valueOf(i)
@@ -459,11 +478,15 @@ object WindowFunctionFrameSuite {
       assert(rows.spillSize > 0, "the partition did not spill")
       frame.prepare(rows)
       val iterator = rows.generateIterator()
+      var openedWhileScanning = -1
       (0 until numRows).foreach { i =>
         frame.write(i, iterator.next())
-        assert(result.getInt(0) == (if (i == 0) 1 else i), s"row $i")
+        (0 until bfillFunctions).foreach { f =>
+          assert(result.getInt(f) == (if (i == 0) 1 else i), s"row $i, function $f")
+        }
+        if (i == 0) openedWhileScanning = openSpillFileCount().get - before
       }
-      openFileCount().get - before
+      (openedWhileScanning, openSpillFileCount().get - before)
     } finally {
       rows.clear()
     }
