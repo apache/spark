@@ -587,7 +587,7 @@ object WholeStageCodegenExec {
   val PIPELINE_DURATION_METRIC = "duration"
 
   private def numOfNestedFields(dataType: DataType): Int = dataType match {
-    case dt: StructType => dt.fields.map(f => numOfNestedFields(f.dataType)).sum
+    case StructLike(fields) => fields.map(f => numOfNestedFields(f.dataType)).sum
     case m: MapType => numOfNestedFields(m.keyType) + numOfNestedFields(m.valueType)
     case a: ArrayType => numOfNestedFields(a.elementType)
     case u: UserDefinedType[_] => numOfNestedFields(u.sqlType)

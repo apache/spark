@@ -330,7 +330,7 @@ private object RowToColumnConverter {
       case _: TimestampNTZNanosType => TimestampNTZNanosConverter
       case _: TimestampLTZNanosType => TimestampLTZNanosConverter
       case at: ArrayType => ArrayConverter(getConverterForType(at.elementType, at.containsNull))
-      case st: StructType => new StructConverter(st.fields.map(
+      case StructLike(fields) => new StructConverter(fields.map(
         (f) => getConverterForType(f.dataType, f.nullable)))
       case dt: DecimalType => new DecimalConverter(dt)
       case NullType => NullConverter
@@ -350,7 +350,7 @@ private object RowToColumnConverter {
         case CalendarIntervalType | VariantType => new StructNullableTypeConverter(core)
         case _: AnyTimestampNanoType =>
           new StructNullableTypeConverter(core)
-        case st: StructType => new StructNullableTypeConverter(core)
+        case StructLike(_) => new StructNullableTypeConverter(core)
         case _ => new BasicNullableTypeConverter(core)
       }
     } else {
