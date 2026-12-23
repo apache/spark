@@ -171,9 +171,11 @@ sealed trait ShuffleOrigin
 // Spark is free to optimize it as long as the requirements are still ensured.
 case object ENSURE_REQUIREMENTS extends ShuffleOrigin
 
-// A single-partition LIMIT/OFFSET shuffle of input in total partition-by-partition order. Its
-// map outputs are read in map index order. The planner does not produce it yet; GlobalLimitExec
-// is a follow-up.
+// A single-partition LIMIT/OFFSET shuffle of input in total partition-by-partition order. When
+// spark.sql.execution.collectLimit.orderedGather.enabled is true and the blocking shuffle manager
+// is a SortShuffleManager, its map outputs are read in map index order; otherwise they are read
+// in arrival order (see ShuffledRowRDD.gather). The planner does not produce it yet;
+// GlobalLimitExec is a follow-up.
 case object ORDERED_LIMIT extends ShuffleOrigin
 
 // Indicates that the shuffle operator was added by the user-specified repartition operator. Spark
@@ -288,17 +290,11 @@ case class ShuffleExchangeExec(
 
   /** Builds the ordered read or the ordinary arrival-order fallback. */
   private def orderedShuffleRDD(): ShuffledRowRDD = {
-    val enabled = conf.getConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED)
-    val shuffleManager = SparkEnv.get.blockingShuffleManager
-    if (enabled && ShuffledRowRDD.supportsOrderedGather(shuffleManager)) {
-      ShuffledRowRDD.orderedGather(shuffleDependency, readMetrics,
-        conf.getConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_MAX_MAP_OUTPUTS_IN_FLIGHT))
-    } else {
-      if (enabled) {
-        ShuffledRowRDD.logArrivalOrderGather(shuffleManager)
-      }
-      new ShuffledRowRDD(shuffleDependency, readMetrics)
-    }
+    ShuffledRowRDD.gather(
+      shuffleDependency,
+      readMetrics,
+      conf.getConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_MAX_MAP_OUTPUTS_IN_FLIGHT),
+      ordered = conf.getConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED))
   }
 
   override def runtimeStatistics: Statistics = {

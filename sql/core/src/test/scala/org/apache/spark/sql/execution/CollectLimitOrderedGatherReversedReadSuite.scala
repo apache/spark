@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{RoundRobinPartitioning, Sin
 import org.apache.spark.sql.classic.DataFrame
 import org.apache.spark.sql.execution.adaptive.{CoalesceShufflePartitions, OptimizeShuffleWithLocalRead, OptimizeSkewInRebalancePartitions}
 import org.apache.spark.sql.execution.exchange.{ORDERED_LIMIT, ShuffleExchangeExec}
-import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.functions.{array, col, explode}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 
@@ -222,6 +222,40 @@ class CollectLimitOrderedGatherReversedReadSuite extends QueryTest with SharedSp
       assert(RemoveRedundantSorts(ordered).children.head.isInstanceOf[SortExec])
       val ordinary = ShuffleExchangeExec(SinglePartition, sort)
       assert(!RemoveRedundantSorts(ordinary).children.head.isInstanceOf[SortExec])
+    }
+  }
+
+  for (aqe <- Seq(false, true)) {
+    test(s"SPARK-61296: ordered gather skips empty map outputs with reversed reads (AQE = $aqe)") {
+      withSQLConf(
+        SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "8") {
+        // The filter empties the first 4 of the 8 map outputs, which get no reader.
+        val df = spark.range(0, 80, 1, 8).toDF().filter(col("id") >= 40).offset(5)
+        ReversedBlockOrderShuffleManager.numReaders.set(0)
+        assert(collectViaExecute(df) === (45L until 80L))
+        assert(ReversedBlockOrderShuffleManager.numReaders.get === 4)
+      }
+    }
+  }
+
+  for (aqe <- Seq(false, true)) {
+    test("SPARK-61296: root ordered gather over a generator ignores the legacy generator flag " +
+      s"(AQE = $aqe)") {
+      withSQLConf(
+        SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> "true",
+        SQLConf.LEGACY_ORDERING_AWARE_LIMIT_OFFSET_IGNORE_GENERATE.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "8") {
+        val df = spark.range(0, 80, 1, 8).toDF().orderBy(col("id").desc)
+          .select(explode(array(col("id"), col("id")))).offset(5)
+        val expected = (0L until 80L).reverse.flatMap(id => Seq(id, id)).drop(5)
+        assert(collectViaExecute(df) === expected)
+        assert(isOrderedGather(gatherRDD(df.queryExecution.executedPlan.execute())))
+      }
     }
   }
 

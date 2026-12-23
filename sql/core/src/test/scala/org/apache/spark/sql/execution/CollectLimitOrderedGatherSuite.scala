@@ -25,7 +25,7 @@ import scala.jdk.CollectionConverters._
 
 import org.scalatest.Assertions
 
-import org.apache.spark.{ShuffleDependency, TaskContext}
+import org.apache.spark.{ShuffleDependency, SparkException, TaskContext}
 import org.apache.spark.internal.config
 import org.apache.spark.rdd.RDD
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
@@ -352,7 +352,7 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
   }
 
   for (aqe <- Seq(false, true); ignoreGenerate <- Seq(false, true)) {
-    test(s"SPARK-61296: root ordered gather respects the generator legacy flag " +
+    test(s"SPARK-61296: root ordered gather ignores the generator legacy flag " +
       s"(AQE = $aqe, ignore = $ignoreGenerate)") {
       withOrderedGather(
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
@@ -363,11 +363,27 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
         val df = spark.range(0, 80, 1, 8).toDF().orderBy(col("id").desc)
           .select(explode(array(col("id"), col("id")))).offset(5)
         val rdd = df.queryExecution.executedPlan.execute()
-        assert(isOrderedGather(gatherRDD(rdd)) === !ignoreGenerate)
-        if (!ignoreGenerate) {
-          val expected = (0L until 80L).reverse.flatMap(id => Seq(id, id)).drop(5)
-          assert(rdd.map(_.getLong(0)).collect().toSeq === expected)
-        }
+        assert(isOrderedGather(gatherRDD(rdd)))
+        val expected = (0L until 80L).reverse.flatMap(id => Seq(id, id)).drop(5)
+        assert(rdd.map(_.getLong(0)).collect().toSeq === expected)
+        assert(df.collect().map(_.getLong(0)).toSeq === expected)
+      }
+    }
+  }
+
+  for (aqe <- Seq(false, true)) {
+    test(s"SPARK-61296: ordered gather skips empty map outputs (AQE = $aqe)") {
+      withOrderedGather(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "8") {
+        // The filter empties the first 4 of the 8 map outputs.
+        val df = spark.range(0, 80, 1, 8).toDF().filter(col("id") >= 40).offset(5)
+        val rdd = df.queryExecution.executedPlan.execute()
+        assert(isOrderedGather(gatherRDD(rdd)))
+        assert(rdd.map(_.getLong(0)).collect().toSeq === (45L until 80L))
+        val metric = executedCollectLimit(df).metrics("numMapOutputsFetchedInOrder")
+        assert(metric.value === 4L)
       }
     }
   }
@@ -558,6 +574,46 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
     assert(values === mapOutputValues(numRows))
     // Each map output is fetched while the one before it is returned.
     assert(opened === Seq((0, 0), (1, 0), (2, 1)))
+  }
+
+  /** Returns an iterator over `n` rows, and the counter of its `hasNext` calls. */
+  private def countingReader(mapIndex: Int, n: Int): (Iterator[InternalRow], AtomicLong) = {
+    val calls = new AtomicLong
+    val rows = longRows((0 until n).iterator.map(mapOutputValue(mapIndex, _)))
+    val reader = new Iterator[InternalRow] {
+      override def hasNext: Boolean = {
+        calls.incrementAndGet()
+        rows.hasNext
+      }
+      override def next(): InternalRow = rows.next()
+    }
+    (reader, calls)
+  }
+
+  test("SPARK-61296: OrderedGatherIterator asks each reader hasNext once per row") {
+    val numRows = Seq(3, 2, 4)
+    val readers = numRows.zipWithIndex.map { case (n, m) => countingReader(m, n) }
+    val gathered = new OrderedGatherIterator(Array.fill(3)(10L), 1000L, 100,
+      mapIndex => readers(mapIndex)._1)
+    val values = mutable.ArrayBuffer.empty[Long]
+    while (gathered.hasNext) {
+      // A repeated hasNext does not ask the reader again.
+      assert(gathered.hasNext)
+      values += gathered.next().getLong(0)
+    }
+    assert(values.toSeq === mapOutputValues(numRows))
+    // One call per row, and one when the reader is exhausted.
+    assert(readers.map(_._2.get) === numRows.map(_ + 1L))
+  }
+
+  test("SPARK-61296: OrderedGatherIterator returns the rows when only next is called") {
+    val numRows = Seq(3, 2, 4)
+    val gathered = new OrderedGatherIterator(Array.fill(3)(10L), 1000L, 100,
+      mapIndex => longRows((0 until numRows(mapIndex)).iterator.map(mapOutputValue(mapIndex, _))))
+    val values = Seq.fill(numRows.sum)(gathered.next().getLong(0))
+    assert(values === mapOutputValues(numRows))
+    val e = intercept[SparkException](gathered.next())
+    assert(e.getCondition === "_LEGACY_ERROR_TEMP_2059")
   }
 
   test("SPARK-61296: OrderedGatherIterator opens no readers once its rows are no longer asked " +

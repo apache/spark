@@ -303,9 +303,6 @@ class ShuffledRowRDD(
         val shuffleManager = SparkEnv.get.shuffleManagerFor(dependency)
         new OrderedGatherIterator(mapSizes, maxBytesInFlight, maxInFlight, mapIndex => {
           metrics.get(ShuffledRowRDD.NUM_MAP_OUTPUTS_FETCHED_IN_ORDER).foreach(_ += 1)
-          // TODO: each getReader call looks up its map output in
-          // MapOutputTracker.convertMapStatuses, which steps through the map statuses from the
-          // first one, so the gather's lookups are quadratic in the number of map outputs.
           shuffleManager
             .getReader[Int, InternalRow](
               dependency.shuffleHandle, mapIndex, mapIndex + 1, 0, 1, context, sqlMetricsReporter)
@@ -348,6 +345,29 @@ private[execution] object ShuffledRowRDD extends Logging {
    */
   def supportsOrderedGather(shuffleManager: ShuffleManager): Boolean =
     shuffleManager.isInstanceOf[SortShuffleManager]
+
+  /**
+   * Builds the single-partition shuffle read. When `ordered` is true and the blocking shuffle
+   * manager supports it (see `supportsOrderedGather`), it reads the map outputs in map index
+   * order, with `orderedGather`. Otherwise it reads them in arrival order, and when `ordered`
+   * was wanted, logs that it is unsupported (see `logArrivalOrderGather`). `metrics` is passed to
+   * the read as is.
+   */
+  def gather(
+      dependency: ShuffleDependency[Int, InternalRow, InternalRow],
+      metrics: Map[String, SQLMetric],
+      maxMapOutputsInFlight: Int,
+      ordered: Boolean): ShuffledRowRDD = {
+    val shuffleManager = SparkEnv.get.blockingShuffleManager
+    if (ordered && supportsOrderedGather(shuffleManager)) {
+      orderedGather(dependency, metrics, maxMapOutputsInFlight)
+    } else {
+      if (ordered) {
+        logArrivalOrderGather(shuffleManager)
+      }
+      new ShuffledRowRDD(dependency, metrics)
+    }
+  }
 
   // Whether `logArrivalOrderGather` has logged. The shuffle manager is the same for every query of
   // the JVM, so its warning says the same each time.

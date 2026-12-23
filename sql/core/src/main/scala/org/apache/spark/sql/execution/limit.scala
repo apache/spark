@@ -90,7 +90,7 @@ case class CollectLimitExec(
    */
   private lazy val childOrderedForGather: Boolean =
     conf.getConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED) &&
-      InsertSortForLimitAndOffset.readsSortedInput(child)
+      InsertSortForLimitAndOffset.readsSortedInput(child, applyGenerateFlag = false)
 
   private lazy val orderedGather: Boolean = childOrderedForGather &&
     ShuffledRowRDD.supportsOrderedGather(SparkEnv.get.blockingShuffleManager)
@@ -114,17 +114,18 @@ case class CollectLimitExec(
           SinglePartition,
           serializer,
           writeMetrics)
-        if (childOrderedForGather && !orderedGather) {
-          ShuffledRowRDD.logArrivalOrderGather(SparkEnv.get.blockingShuffleManager)
-        }
-        if (orderedGather) {
-          ShuffledRowRDD.orderedGather(dependency,
+        // The ordered read counts the map outputs it fetches in order; the arrival-order read
+        // does not, and then the metric is not registered either (see `metrics`).
+        ShuffledRowRDD.gather(
+          dependency,
+          if (orderedGather) {
             readMetrics +
-              (ShuffledRowRDD.NUM_MAP_OUTPUTS_FETCHED_IN_ORDER -> numMapOutputsFetchedInOrder),
-            conf.getConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_MAX_MAP_OUTPUTS_IN_FLIGHT))
-        } else {
-          new ShuffledRowRDD(dependency, readMetrics)
-        }
+              (ShuffledRowRDD.NUM_MAP_OUTPUTS_FETCHED_IN_ORDER -> numMapOutputsFetchedInOrder)
+          } else {
+            readMetrics
+          },
+          conf.getConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_MAX_MAP_OUTPUTS_IN_FLIGHT),
+          ordered = childOrderedForGather)
       }
       if (limit >= 0) {
         if (offset > 0) {

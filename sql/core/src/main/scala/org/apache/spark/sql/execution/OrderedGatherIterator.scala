@@ -63,6 +63,8 @@ private[execution] class OrderedGatherIterator(
   private var bytesAhead = 0L
   // The map index of the next map output to open, or past the last one.
   private var nextToOpen = 0
+  // Whether `hasNext` found that the head reader has a row, which `next` has not returned yet.
+  private var headHasRow = false
 
   /** Moves `nextToOpen` past the map outputs of size 0, which are not read. */
   private def skipEmptyMapOutputs(): Unit = {
@@ -86,7 +88,7 @@ private[execution] class OrderedGatherIterator(
     }
   }
 
-  override def hasNext: Boolean = {
+  override def hasNext: Boolean = headHasRow || {
     if (inFlight.isEmpty) {
       openAhead()
     }
@@ -98,13 +100,15 @@ private[execution] class OrderedGatherIterator(
       }
       openAhead()
     }
-    inFlight.nonEmpty
+    headHasRow = inFlight.nonEmpty
+    headHasRow
   }
 
   override def next(): InternalRow = {
     if (!hasNext) {
       throw QueryExecutionErrors.endOfStreamError()
     }
+    headHasRow = false
     inFlight.head._2.next()
   }
 }
