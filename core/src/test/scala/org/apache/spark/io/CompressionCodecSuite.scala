@@ -208,6 +208,30 @@ class CompressionCodecSuite extends SparkFunSuite {
     assert(closeCalls === 2)
   }
 
+  Seq("flush", "close").foreach { failAt =>
+    test(s"SPARK-62048: parallel lzf retries a failure in its final sink $failAt") {
+      val failure = new IOException(s"sink $failAt failed")
+      var sinkCloseCalls = 0
+      // Fail in PLZFOutputStream's finally, after it has shut down its compression executor.
+      val sink = new ByteArrayOutputStream() {
+        override def flush(): Unit = {
+          if (failAt == "flush") throw failure
+        }
+        override def close(): Unit = {
+          sinkCloseCalls += 1
+          if (failAt == "close") throw failure
+        }
+      }
+      val codec = new LZFCompressionCodec(conf.clone.set(IO_COMPRESSION_LZF_PARALLEL, true))
+      val out = codec.compressedOutputStream(sink)
+      out.write(1)
+      assert(intercept[IOException](out.close()) eq failure)
+      out.close()
+      out.close()
+      assert(sinkCloseCalls === 1, failAt)
+    }
+  }
+
   test("SPARK-62048: parallel lzf output stream does not retry an interrupted close") {
     val failure = new RuntimeException(new InterruptedException("close interrupted"))
     var closeCalls = 0

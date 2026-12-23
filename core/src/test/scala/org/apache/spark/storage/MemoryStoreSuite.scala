@@ -20,6 +20,7 @@ package org.apache.spark.storage
 import java.io.{FilterOutputStream, IOException, NotSerializableException, OutputStream}
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.Checksum
 
 import scala.language.implicitConversions
 import scala.reflect.ClassTag
@@ -33,7 +34,7 @@ import org.scalatest._
 import org.apache.spark._
 import org.apache.spark.internal.config._
 import org.apache.spark.internal.config.Tests.TEST_USE_COMPRESSED_OOPS_KEY
-import org.apache.spark.io.ZStdCompressionCodec
+import org.apache.spark.io.{FailureGuardedLZFOutputStream, ZStdCompressionCodec}
 import org.apache.spark.memory.{MemoryMode, UnifiedMemoryManager}
 import org.apache.spark.serializer.{JavaSerializer, KryoSerializer, Serializer, SerializerManager}
 import org.apache.spark.storage.memory.{BlockEvictionHandler, MemoryStore, PartiallySerializedBlock, PartiallyUnrolledIterator}
@@ -684,6 +685,93 @@ class MemoryStoreSuite
       Thread.sleep(500)
     }
     assert(allocator.getAllocatedMemory == 0)
+  }
+
+  Seq(false, true).foreach { interrupted =>
+    test(s"SPARK-62048: MemoryStore retries parallel lzf close, interrupted=$interrupted") {
+      val failure = if (interrupted) {
+        new RuntimeException(new InterruptedException("buffer pool interrupted"))
+      } else {
+        new IOException("writer failed")
+      }
+      var codecCloseCalls = 0
+      var sinkCloseCalls = 0
+      val compressionConf = conf.clone
+        .set(IO_COMPRESSION_CODEC, "lzf")
+        .set(IO_COMPRESSION_LZF_PARALLEL, true)
+        .set(RDD_COMPRESS, true)
+      val manager = new SerializerManager(new JavaSerializer(compressionConf), compressionConf) {
+        override def wrapForCompression(blockId: BlockId, sink: OutputStream): OutputStream = {
+          val trackedSink = new FilterOutputStream(sink) {
+            override def close(): Unit = {
+              sinkCloseCalls += 1
+              out.close()
+            }
+          }
+          // Stand in for PLZFOutputStream failing before it reaches its final sink flush.
+          val codec = new FilterOutputStream(trackedSink) {
+            private var closed = false
+            override def close(): Unit = {
+              codecCloseCalls += 1
+              if (codecCloseCalls == 1) throw failure
+              if (!closed) {
+                closed = true
+                out.close()
+              }
+            }
+          }
+          new FailureGuardedLZFOutputStream(codec, trackedSink)
+        }
+      }
+      val (memoryStore, _) = makeMemoryStore(12000, manager)
+      val thrown = intercept[Exception] {
+        memoryStore.putIteratorAsBytes(
+          rdd(0, 0), Iterator[Any](1), ClassTag.Any, MemoryMode.ON_HEAP)
+      }
+      assert(thrown eq failure)
+      assert(sinkCloseCalls === 1, s"interrupted=$interrupted")
+      if (interrupted) {
+        assert(codecCloseCalls === 1)
+      } else {
+        assert(codecCloseCalls >= 2)
+      }
+    }
+  }
+
+  Seq("flush", "close").foreach { failAt =>
+    test(s"SPARK-62048: MemoryStore retries parallel lzf after final sink $failAt failure") {
+      val failure = new IOException(s"sink $failAt failed")
+      var sinkCloseCalls = 0
+      val compressionConf = conf.clone
+        .set(IO_COMPRESSION_CODEC, "lzf")
+        .set(IO_COMPRESSION_LZF_PARALLEL, true)
+        .set(RDD_COMPRESS, true)
+      val manager = new SerializerManager(new JavaSerializer(compressionConf), compressionConf) {
+        override def wrapForChecksum(checksum: Option[Checksum], sink: OutputStream)
+            : OutputStream = {
+          // Inject a sink failure inside the real PLZFOutputStream's final flush or close.
+          new FilterOutputStream(sink) {
+            override def flush(): Unit = {
+              if (failAt == "flush") throw failure
+              out.flush()
+            }
+            override def close(): Unit = {
+              sinkCloseCalls += 1
+              if (failAt == "close") throw failure
+              out.close()
+            }
+          }
+        }
+      }
+      val (memoryStore, _) = makeMemoryStore(12000, manager)
+      val thrown = intercept[IOException] {
+        memoryStore.putIteratorAsBytes(
+          rdd(0, 0), Iterator[Any](1), ClassTag.Any, MemoryMode.ON_HEAP)
+      }
+      assert(thrown eq failure)
+      assert(thrown.getSuppressed.isEmpty)
+      assert(sinkCloseCalls === 1, failAt)
+    }
   }
 
   test("SPARK-62048: putIteratorAsBytes closes the compression stream when the input iterator " +

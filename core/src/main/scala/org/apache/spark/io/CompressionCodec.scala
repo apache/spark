@@ -191,18 +191,20 @@ class LZFCompressionCodec(conf: SparkConf) extends CompressionCodec {
  * Stops using a parallel LZF stream if a buffer-pool operation is interrupted or a fatal error
  * occurs. If a write is interrupted while waiting for a free buffer, compress-lzf 1.2.1 keeps the
  * buffer it has already submitted as its current buffer, so a later write() or close() can submit
- * it again and block forever. After such a failure, write() and flush() throw, and the codec is
- * left to the garbage collector. Other failures still allow close() to release the codec's
- * resources.
+ * it again and block forever. After such a failure, write() and flush() throw and the codec is
+ * not used again; its executor threads may remain live. Other failures still allow close() to
+ * release the codec's resources.
  *
- * Only a close() made after the failure closes `sink`, the stream that `out` writes to, and it
- * closes it once. A buffer-pool interrupt that lands inside close(), or a serializer close() whose
- * initial flush now throws, leaves `sink` open. Closing `sink` earlier would be wrong: for the HDFS
- * state store, the sink wraps a CancellableFSDataOutputStream, and closing it commits a partial
- * delta file. When `sink` is a [[PLZFSinkGate]], the failed close() waits for a write that is in
- * flight before it closes the stream behind the gate.
+ * A close() made after such a failure closes `sink`, the stream that `out` writes to, once. A
+ * buffer-pool interrupt that lands inside close(), or a serializer close() whose initial flush
+ * now throws, leaves `sink` open until a later close. Closing `sink` earlier would be wrong: for
+ * the HDFS state store, the sink wraps a CancellableFSDataOutputStream, and closing it commits a
+ * partial delta file. When `sink` is a [[PLZFSinkGate]], the failed close() waits for a write that
+ * is in flight before it closes the stream behind the gate. A later close also closes the gate
+ * directly if the codec has already entered its final flush or close, rather than retrying the
+ * codec after it has shut down its executors.
  */
-private[io] class FailureGuardedLZFOutputStream(out: OutputStream, sink: OutputStream)
+private[spark] class FailureGuardedLZFOutputStream(out: OutputStream, sink: OutputStream)
   extends OutputStream {
   private var failed = false
   private var sinkClosed = false
@@ -227,7 +229,11 @@ private[io] class FailureGuardedLZFOutputStream(out: OutputStream, sink: OutputS
   override def flush(): Unit = guard(out.flush())
 
   override def close(): Unit = {
-    if (!failed) {
+    val codecClosingSink = sink match {
+      case gate: PLZFSinkGate => gate.closeStarted
+      case _ => false
+    }
+    if (!failed && !codecClosingSink) {
       guard(out.close())
     } else if (!sinkClosed) {
       sinkClosed = true
@@ -248,6 +254,10 @@ private[io] class FailureGuardedLZFOutputStream(out: OutputStream, sink: OutputS
  */
 private[io] class PLZFSinkGate(sink: OutputStream) extends OutputStream {
   private var closed = false
+  private var closing = false
+
+  // PLZFOutputStream.flush() does not flush its sink; only its close() does so.
+  def closeStarted: Boolean = synchronized { closing }
 
   private def checkNotClosed(): Unit = {
     if (closed) {
@@ -271,11 +281,13 @@ private[io] class PLZFSinkGate(sink: OutputStream) extends OutputStream {
   }
 
   override def flush(): Unit = synchronized {
+    closing = true
     checkNotClosed()
     sink.flush()
   }
 
   override def close(): Unit = synchronized {
+    closing = true
     if (!closed) {
       closed = true
       sink.close()

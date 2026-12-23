@@ -32,6 +32,7 @@ import org.apache.spark.{SparkConf, SparkException, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.internal.config.{STORAGE_UNROLL_MEMORY_THRESHOLD, UNROLL_MEMORY_CHECK_PERIOD, UNROLL_MEMORY_GROWTH_FACTOR}
+import org.apache.spark.io.FailureGuardedLZFOutputStream
 import org.apache.spark.memory.{MemoryManager, MemoryMode}
 import org.apache.spark.serializer.{SerializationStream, SerializerManager}
 import org.apache.spark.storage._
@@ -767,8 +768,11 @@ private class SerializedValuesHolder[T](
     // Optionally fold a content checksum over the serialized+compressed plaintext (composed above
     // the sink, below compression).
     val sink = serializerManager.wrapForChecksum(checksum, redirectableStream)
-    compressedStream = new CloseOnceOutputStream(
-      serializerManager.wrapForCompression(blockId, sink))
+    compressedStream = serializerManager.wrapForCompression(blockId, sink) match {
+      // The parallel LZF guard needs a retry to clean up after a failing close.
+      case stream: FailureGuardedLZFOutputStream => stream
+      case stream => new CloseOnceOutputStream(stream)
+    }
     Utils.tryWithSafeFailureCallback {
       ser.serializeStream(compressedStream)
     } {
@@ -904,7 +908,8 @@ private[storage] class PartiallyUnrolledIterator[T](
 
 /**
  * An [[OutputStream]] which closes the stream it wraps at most once. A close that fails part way
- * might already have closed the wrapped stream, so a later close must not close it again.
+ * might already have closed the wrapped stream, so a later close must not close it again. Parallel
+ * LZF is not wrapped because its failure guard handles retries itself.
  */
 private class CloseOnceOutputStream(out: OutputStream) extends FilterOutputStream(out) {
   private[this] var closed = false
