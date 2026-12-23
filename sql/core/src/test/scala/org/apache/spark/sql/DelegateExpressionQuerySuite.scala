@@ -19,9 +19,9 @@ package org.apache.spark.sql
 
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.resolver.ResolverRunner
-import org.apache.spark.sql.catalyst.expressions.{Alias, Cast, DelegateExpression, ImplicitCastInput, Literal, MultiGetJsonObject, TypeCheckInput}
-import org.apache.spark.sql.catalyst.plans.logical.{OneRowRelation, Project}
-import org.apache.spark.sql.execution.{LowerDelegateExpression, WholeStageCodegenExec}
+import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, BroadcastValueProjection, Cast, DelegateExpression, DynamicPruningSubquery, ImplicitCastInput, Literal, MultiGetJsonObject, TypeCheckInput, Upper}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, OneRowRelation, Project}
+import org.apache.spark.sql.execution.{LowerDelegateExpression, SubqueryBroadcastExec, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.window.WindowExec
 import org.apache.spark.sql.internal.SQLConf
@@ -338,5 +338,61 @@ class DelegateExpressionQuerySuite
       sql("SELECT * FROM VALUES ('c', 1), ('d', 2) AS t(k, v) PIVOT (sum(v) FOR k IN " +
         "(right('abc', 1) AS c, right('xyzd', 1) AS d))"),
       Row(1, 2))
+  }
+
+  test("right() in a dynamic partition pruning build key is lowered in the subquery broadcast") {
+    // `DynamicPruningSubquery.buildKeys` are not children, so the strip before planning has to
+    // reach them on its own: the subquery broadcast and its broadcast mode are built from them.
+    Seq("true", "false").foreach { aqe =>
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+        SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+        SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "true",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "10MB") {
+        withTable("fact", "dim") {
+          spark.range(20).selectExpr("id", "CAST(id % 4 AS STRING) AS part")
+            .write.partitionBy("part").format("parquet").saveAsTable("fact")
+          spark.range(4)
+            .selectExpr(
+              "concat('code-', CAST(id AS STRING)) AS code", "IF(id = 1, 'x', 'y') AS flag")
+            .write.format("parquet").saveAsTable("dim")
+          val df = sql(
+            "SELECT f.id FROM fact f JOIN dim d ON f.part = right(d.code, 1) WHERE d.flag = 'x'")
+          checkAnswer(df, (0 until 20).filter(_ % 4 == 1).map(i => Row(i.toLong)))
+
+          val plan = df.queryExecution.executedPlan
+          assert(collectWithSubqueries(plan) { case s: SubqueryBroadcastExec => s }.nonEmpty,
+            s"expected dynamic partition pruning with AQE $aqe:\n$plan")
+          val withDelegate = collectWithSubqueries(plan) {
+            case p if p.expressions.exists(_.exists(_.isInstanceOf[DelegateExpression])) => p
+          }
+          assert(withDelegate.isEmpty,
+            s"DelegateExpression reached a physical plan with AQE $aqe:\n${withDelegate.mkString}")
+        }
+      }
+    }
+  }
+
+  test("LowerDelegateExpression lowers the keys and value of a reused broadcast in DPP") {
+    // A `DynamicPruningSubquery` can carry a projection of an existing broadcast, whose keys and
+    // value the planner uses in place of the build keys. They are not children either.
+    val key = AttributeReference("k", StringType)()
+    val partition = AttributeReference("p", StringType)()
+    val source = LocalRelation(key)
+    val delegate = DelegateExpression("wrap", Seq(key), Upper(key))
+    val pruning = DynamicPruningSubquery(
+      pruningKey = partition,
+      buildQuery = source,
+      buildKeys = Seq(delegate),
+      broadcastKeyIndices = Seq(0),
+      onlyInBroadcast = true)(
+      Some(BroadcastValueProjection(source, Seq(delegate), delegate)))
+    val plan = LowerDelegateExpression(Filter(pruning, LocalRelation(partition)))
+    val lowered = plan.expressions.flatMap(_.collect { case d: DynamicPruningSubquery => d })
+    assert(lowered.size == 1, plan)
+    val projection = lowered.head.broadcastValueProjection.get
+    val fields = lowered.head.buildKeys ++ projection.sourceHashKeys :+ projection.valueExpression
+    assert(fields == Seq.fill(3)(Upper(key)), fields)
   }
 }

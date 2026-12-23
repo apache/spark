@@ -17,10 +17,10 @@
 
 package org.apache.spark.sql.execution
 
-import org.apache.spark.sql.catalyst.expressions.{DelegateExpression, Expression}
+import org.apache.spark.sql.catalyst.expressions.{DelegateExpression, DynamicPruningSubquery, Expression}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.TreePattern.DELEGATE_EXPRESSION
+import org.apache.spark.sql.catalyst.trees.TreePattern.{DELEGATE_EXPRESSION, DYNAMIC_PRUNING_SUBQUERY}
 
 /**
  * Strips every [[DelegateExpression]] down to its `definition`. Run on the optimized logical plan
@@ -30,10 +30,35 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.DELEGATE_EXPRESSION
  * expression rather than the informational wrapper. Data source V2 pushdown runs earlier, in the
  * logical optimizer, so it unfolds the wrapper separately in `V2ExpressionBuilder`. The wrapper
  * remains in the optimized logical plan for EXPLAIN.
+ *
+ * The build keys of a [[DynamicPruningSubquery]], and the keys and value of the broadcast it may
+ * reuse instead, are not its children, so the traversal does not reach them. They are lowered here
+ * explicitly, as the planner builds the subquery broadcast and its broadcast mode from them. The
+ * build query and the reused broadcast's plan are lowered when they are planned on their own.
  */
 object LowerDelegateExpression extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan =
-    plan.transformAllExpressionsWithPruning(_.containsPattern(DELEGATE_EXPRESSION)) {
+    plan.transformAllExpressionsWithPruning(
+      _.containsAnyPattern(DELEGATE_EXPRESSION, DYNAMIC_PRUNING_SUBQUERY)) {
+      case d: DelegateExpression => lower(d)
+      case dpp: DynamicPruningSubquery if hasDelegateInFields(dpp) =>
+        val projection = dpp.broadcastValueProjection.map { p =>
+          p.copy(
+            sourceHashKeys = p.sourceHashKeys.map(lowerAll),
+            valueExpression = lowerAll(p.valueExpression))
+        }
+        dpp.copy(buildKeys = dpp.buildKeys.map(lowerAll))(projection)
+    }
+
+  private def hasDelegateInFields(dpp: DynamicPruningSubquery): Boolean = {
+    val projectionExpressions = dpp.broadcastValueProjection.toSeq.flatMap { p =>
+      p.valueExpression +: p.sourceHashKeys
+    }
+    (dpp.buildKeys ++ projectionExpressions).exists(_.containsPattern(DELEGATE_EXPRESSION))
+  }
+
+  private def lowerAll(expression: Expression): Expression =
+    expression.transformDownWithPruning(_.containsPattern(DELEGATE_EXPRESSION)) {
       case d: DelegateExpression => lower(d)
     }
 
