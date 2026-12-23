@@ -97,6 +97,7 @@ jobs:
           pyspark_periodic=`./dev/is-changed.py -m pyspark-periodic`
           pyspark_connect_old_client="$pyspark"
           lint_agent_docs=`./dev/is-changed.py -m lint-agent-docs`
+          lint_python=`./dev/is-changed.py -m lint-python`
           lint_workflows=`./dev/is-changed.py -m lint-workflows`
           if [[ "${{ github.repository }}" != 'apache/spark' ]]; then
             yarn=`./dev/is-changed.py -m yarn`
@@ -173,6 +174,7 @@ jobs:
               \"docker-integration-tests\": \"$docker\",
               \"lint\" : \"true\",
               \"lint-agent-docs\" : \"$lint_agent_docs\",
+              \"lint-python\" : \"$lint_python\",
               \"lint-workflows\" : \"$lint_workflows\",
               \"java17\" : \"$java17\",
               \"java25\" : \"$java25\",
@@ -1072,16 +1074,20 @@ jobs:
       run: ./dev/run-tests --modules lint-java
     - name: Spark connect jvm client mima check
       run: ./dev/connect-jvm-client-mima-check
+    # The callers that pass `jobs` without `lint-python`, e.g. scheduled builds, run these steps.
     - name: List Python packages
-      shell: 'script -q -e -c "bash {0}"'
+      if: fromJson(needs.precondition.outputs.required).lint-python != 'false'
       run: |
         lsb_release -a
         python3.12 --version
         python3.12 -m pip list
     - name: Python linter
-      shell: 'script -q -e -c "bash {0}"'
-      run: |
-        PYTHON_EXECUTABLE=python3.12 ./dev/lint-python
+      if: fromJson(needs.precondition.outputs.required).lint-python != 'false'
+      env:
+        SKIP_SCALA_BUILD: true
+        SKIP_MIMA: true
+        PYTHON_EXECUTABLE: python3.12
+      run: ./dev/run-tests --modules lint-python
     - name: JS linter
       env:
         SKIP_SCALA_BUILD: true
