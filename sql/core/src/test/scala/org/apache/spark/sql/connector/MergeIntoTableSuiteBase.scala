@@ -121,7 +121,7 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
 
   test("self merge with transactional checks") {
     // create table
-    createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+    createAndInitTable("pk INT NOT NULL, salary INT, dep STRING NOT NULL",
       """{ "pk": 1, "salary": 100, "dep": "hr" }
         |{ "pk": 2, "salary": 200, "dep": "software" }
         |{ "pk": 3, "salary": 300, "dep": "hr" }
@@ -205,7 +205,7 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
     withView("temp_view") {
       // create target table
       createAndInitTable(
-        "pk INT NOT NULL, salary INT, dep STRING",
+        "pk INT NOT NULL, salary INT, dep STRING NOT NULL",
         """{ "pk": 1, "salary": 100, "dep": "hr" }
           |{ "pk": 2, "salary": 200, "dep": "software" }
           |{ "pk": 3, "salary": 300, "dep": "hr" }
@@ -281,7 +281,7 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
       withTable(sourceNameAsString) {
         // create target table
         createAndInitTable(
-          "pk INT NOT NULL, salary INT, dep STRING",
+          "pk INT NOT NULL, salary INT, dep STRING NOT NULL",
           """{ "pk": 1, "salary": 100, "dep": "hr" }
             |{ "pk": 2, "salary": 200, "dep": "software" }
             |{ "pk": 3, "salary": 300, "dep": "hr" }
@@ -1298,7 +1298,7 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
     withTable(sourceNameAsString) {
       // create target table
       createAndInitTable(
-        "pk INT NOT NULL, salary INT, dep STRING",
+        "pk INT NOT NULL, salary INT, dep STRING NOT NULL",
         """{ "pk": 1, "salary": 100, "dep": "hr" }
           |{ "pk": 2, "salary": 200, "dep": "software" }
           |{ "pk": 3, "salary": 300, "dep": "hr" }

@@ -54,7 +54,7 @@ abstract class RowLevelOperationCatalystRuntimeFilterSuiteBase
   test("update runtime group filtering with SupportsRuntimeCatalystFiltering") {
     withTempView("updated_id") {
       // the table is partitioned by dep, so hr and software are the two groups
-      createAndInitTable("pk INT NOT NULL, id INT, salary INT, dep STRING",
+      createAndInitTable("pk INT NOT NULL, id INT, salary INT, dep STRING NOT NULL",
         """{ "pk": 1, "id": 1, "salary": 300, "dep": "hr" }
           |{ "pk": 2, "id": 2, "salary": 150, "dep": "software" }
           |{ "pk": 3, "id": 3, "salary": 120, "dep": "hr" }
@@ -82,7 +82,7 @@ abstract class RowLevelOperationCatalystRuntimeFilterSuiteBase
 
   test("merge runtime group filtering with SupportsRuntimeCatalystFiltering") {
     withTempView("source") {
-      createAndInitTable("pk INT NOT NULL, id INT, salary INT, dep STRING",
+      createAndInitTable("pk INT NOT NULL, id INT, salary INT, dep STRING NOT NULL",
         """{ "pk": 1, "id": 1, "salary": 100, "dep": "hr" }
           |{ "pk": 2, "id": 2, "salary": 200, "dep": "hr" }
           |{ "pk": 3, "id": 3, "salary": 300, "dep": "hr" }
@@ -127,7 +127,7 @@ abstract class RowLevelOperationCatalystRuntimeFilterSuiteBase
   test("merge runtime group filtering by a nested attribute") {
     withTempView("source") {
       val schema = "pk INT NOT NULL, id INT, salary INT, " +
-        "dep STRUCT<name: STRING, region: STRING>"
+        "dep STRUCT<name: STRING NOT NULL, region: STRING> NOT NULL"
       createTable(schema, Array[Transform](identity(reference(Seq("dep", "name")))))
       append(schema,
         """{"pk":1,"id":1,"salary":100,"dep":{"name":"hr","region":"west"}}

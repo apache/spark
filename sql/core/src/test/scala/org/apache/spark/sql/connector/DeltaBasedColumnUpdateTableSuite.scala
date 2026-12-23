@@ -583,7 +583,8 @@ class DeltaBasedColumnUpdateTableSuite extends DeltaBasedUpdateTableSuiteBase
 
   test("column-update: runtime group filtering on a narrow delta write") {
     withTempView("matched_ids") {
-      createAndInitTableWithProps(reqAttrsTableProps("pk,dep,salary"))
+      // dep must not be nullable, or a delta-based write cannot prune by it
+      createAndInitTableWithProps(reqAttrsTableProps("pk,dep,salary"), depType = "STRING NOT NULL")
       import testImplicits._
       Seq(1, 100).toDF().createOrReplaceTempView("matched_ids")
 

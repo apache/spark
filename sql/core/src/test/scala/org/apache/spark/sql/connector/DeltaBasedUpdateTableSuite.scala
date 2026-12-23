@@ -226,7 +226,7 @@ class DeltaBasedUpdateTableSuite extends DeltaBasedUpdateTableSuiteBase {
   gridTest("SPARK-62532: a local row-level read filters on the stored CHAR group key")(
       Seq(false, true)) { inScan =>
     withCharReadPadding(inScan) {
-      sql(s"""CREATE TABLE $tableNameAsString (pk INT NOT NULL, id INT, dep CHAR(3))
+      sql(s"""CREATE TABLE $tableNameAsString (pk INT NOT NULL, id INT, dep CHAR(3) NOT NULL)
              |PARTITIONED BY (dep)
              |TBLPROPERTIES ('supports-deltas'='true', 'use-local-row-level-scan'='true')
              |""".stripMargin)
@@ -266,7 +266,7 @@ class DeltaBasedUpdateTableSuite extends DeltaBasedUpdateTableSuiteBase {
   private def checkUpdateRuntimeGroupFiltering(): Unit = {
     withTable(tableNameAsString) {
       withTempView("deleted_id") {
-        createAndInitTable("pk INT NOT NULL, id INT, salary INT, dep STRING",
+        createAndInitTable("pk INT NOT NULL, id INT, salary INT, dep STRING NOT NULL",
           """{ "pk": 1, "id": 1, "salary": 300, "dep": "hr" }
             |{ "pk": 2, "id": 2, "salary": 150, "dep": "software" }
             |{ "pk": 3, "id": 3, "salary": 120, "dep": "hr" }
