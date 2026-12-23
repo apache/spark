@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   BinaryComparison,
   Expression,
   ExprUtils,
+  GroupedRowField,
   In,
   InSubquery,
   ListQuery,
@@ -58,6 +59,18 @@ object ApplyCharTypePaddingHelper {
     def unapply(e: Expression): Option[Attribute] = e match {
       case a: Attribute => Some(a)
       case OuterReference(a: Attribute) => Some(a)
+      case _ => None
+    }
+  }
+
+  /**
+   * The column or the constant that a field of a row value an aggregate groups by stands for,
+   * which ROLLUP, CUBE and GROUPING SETS read from the grouping expression too.
+   */
+  private object GroupedRowFieldOperand {
+    def unapply(e: Expression): Option[Expression] = e match {
+      case GroupedRowField(a: Attribute, _) => Some(a)
+      case GroupedRowField(constant, _) if constant.foldable => Some(constant)
       case _ => None
     }
   }
@@ -182,6 +195,26 @@ object ApplyCharTypePaddingHelper {
             b.withNewChildren(newChildren.reverse)
           }
           .getOrElse(b)
+
+      // A field of a row value that an aggregate groups by, which reads its column or constant
+      // from the grouping expression (see `GroupedRowField`), is padded as a comparison of the
+      // column or constant is.
+      case b @ BinaryComparison(left, right)
+          if Seq(left, right).exists(GroupedRowFieldOperand.unapply(_).isDefined) =>
+        val operands = Seq(left, right).map {
+          case GroupedRowFieldOperand(operand) => operand
+          case other => other
+        }
+        val unpadded = b.withNewChildren(operands)
+        singleNodePaddingForStringComparison(unpadded, padCharCol) match {
+          case padded: BinaryComparison if !padded.fastEquals(unpadded) =>
+            padded.withNewChildren(padded.children.zip(Seq(left, right)).map {
+              case (child, field @ GroupedRowFieldOperand(operand)) =>
+                child.transformUp { case e if e.semanticEquals(operand) => field }
+              case (child, _) => child
+            })
+          case _ => b
+        }
 
       // `value IN (e1, e2, ...)` returns what `value = e1 OR value = e2 OR ...` returns, and each
       // of these comparisons pads its sides on its own. The two `In` cases below pad the value

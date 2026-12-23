@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Add, ArrayRepeat, AttributeReference, BoundReference, Cast, Coalesce, Concat, CreateArray, CreateMap, CreateNamedStruct, Expression, GenericInternalRow, GetStructField, KnownNotNull, Literal, NamedLambdaVariable, UnaryExpression, UnsafeArrayData, UnsafeMapData, UnsafeProjection, UnsafeRow, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AccountedSize, BufferElementSizer, BufferSizeAccountedAggregate, BufferValueSharing, CollectList, CollectSet, TypedImperativeAggregate}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData, UuidUtils}
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.{BinaryView, CalendarInterval, TimestampNanosVal, UTF8String, VariantVal}
 import org.apache.spark.util.{SizeEstimator, Utils}
@@ -596,6 +596,7 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
       Decimal(BigDecimal(unscaled, d.scale), d.precision, d.scale)
     case _: StringType => UTF8String.fromString(f"$i%06d-$pad")
     case BinaryType => f"$i%06d-$pad".getBytes
+    case UuidType => UuidUtils.toBytes(new java.util.UUID(0L, i.toLong))
     case CalendarIntervalType => new CalendarInterval(i, i, 1000L * i)
     case _: TimestampNTZNanosType | _: TimestampLTZNanosType =>
       TimestampNanosVal.fromParts(1000000L * (i + 1), (i % 1000).toShort)
@@ -606,7 +607,7 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
     case MapType(keyType, valueType, _) => new ArrayBasedMapData(
       new GenericArrayData(Array(valueOf(keyType, i))),
       new GenericArrayData(Array(valueOf(valueType, i))))
-    case StructType(fields) => new GenericInternalRow(fields.indices.map(j =>
+    case StructLike(fields) => new GenericInternalRow(fields.indices.map(j =>
       valueOf(fields(j).dataType, fields.length * i + j)).toArray)
     case udt: UserDefinedType[_] => valueOf(udt.sqlType, i)
     case _: FileType => valueOf(FileType.asStruct, i)
@@ -748,6 +749,7 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
       "CharType" -> Sized(Seq(CharType(80)), stringFloor),
       "VarcharType" -> Sized(Seq(VarcharType(80)), stringFloor),
       "BinaryType" -> Sized(Seq(BinaryType), stringFloor),
+      "UuidType" -> Sized(Seq(UuidType), stringFloor),
       "VariantType" -> Sized(Seq(VariantType), stringFloor),
       "GeometryType" -> Sized(Seq(GeometryType(4326)), stringFloor),
       "GeographyType" -> Sized(Seq(GeographyType(4326)), stringFloor),
@@ -758,15 +760,15 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
       "StructType" -> Sized(Seq(StructType(Seq(StructField("s", StringType),
         StructField("n", TimestampNTZNanosType()), StructField("d", DecimalType(38, 0))))),
         primitiveFloor),
+      "SqlObjectType" -> Sized(Seq(SqlObjectType(Array(StructField("s", StringType),
+        StructField("n", TimestampNTZNanosType()), StructField("d", DecimalType(38, 0))))),
+        primitiveFloor),
       // A struct of its fields.
       "FileType" -> Sized(Seq(FileType()), stringFloor),
       // VECTOR currently has a schema descriptor but no runtime value representation.
       "VectorDataType" -> NotAnInput,
       // Internal types that no column or expression gives an aggregate.
-      "ObjectType" -> NotAnInput,
-      // collect_list and collect_set fail when they serialize a buffer of OBJECT values.
-      // Revisit this decision once OBJECT values can be aggregated.
-      "SqlObjectType" -> NotAnInput)
+      "ObjectType" -> NotAnInput)
     val discovered = concreteDataTypeClasses()
     assert(discovered.contains("UserDefinedType") && discovered.contains("StringType") &&
       discovered.contains("DecimalType"), discovered)

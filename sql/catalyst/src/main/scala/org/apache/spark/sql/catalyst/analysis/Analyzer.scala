@@ -982,6 +982,9 @@ class Analyzer(
       ExtractGenerator ::
       ResolveGenerate ::
       ResolveFunctions ::
+      // Right after ResolveFunctions, which builds the row value predicates that it replaces, so
+      // that the rules below see the predicates of their fields.
+      ResolveRowValuePredicates ::
       ResolveProcedures ::
       BindProcedures ::
       ResolveTableSpec ::
@@ -1193,7 +1196,14 @@ class Analyzer(
         groupByExprs: Seq[Expression],
         aggregationExprs: Seq[NamedExpression],
         child: LogicalPlan): LogicalPlan = {
-      val aggregationExprsNoAlias = aggregationExprs.map(trimNonTopLevelAliases)
+      // A row value comparison or null test of a row the aggregate groups by reads the row from
+      // its grouping expression, which the expansion replaces with its column below, also where
+      // the grouping is resolved only after `ResolveRowValuePredicates` ran.
+      val aggregationExprsNoAlias = aggregationExprs.map { e =>
+        trimNonTopLevelAliases(
+          ResolveRowValuePredicates.readGroupedRows(e, groupByExprs, groupingSets = true)
+            .asInstanceOf[NamedExpression])
+      }
 
       if (groupByExprs.size > GroupingID.dataType.defaultSize * 8) {
         throw QueryCompilationErrors.groupingSizeTooLargeError(GroupingID.dataType.defaultSize * 8)
@@ -1237,9 +1247,12 @@ class Analyzer(
       // and subqueries of UnresolvedHaving so that the rewrite works in most cases.
       // TODO: mark Aggregate as resolved even if it has GROUPING SETS. We can expand it at the end
       //       of the analysis phase.
+      // A row value predicate is built here too: unlike the struct comparison it replaces, it is
+      // a function, which would otherwise resolve only after the aggregate is expanded below,
+      // too late to read a row the aggregate groups by from the grouping expression.
       val colResolved = h.mapExpressions { e =>
-        resolveExpressionByPlanOutput(
-          resolveColWithAgg(e, aggForResolving), aggForResolving, includeLastResort = true)
+        ResolveRowValuePredicates.buildFunctions(resolveExpressionByPlanOutput(
+          resolveColWithAgg(e, aggForResolving), aggForResolving, includeLastResort = true))
       }
       val cond = if (SubqueryExpression.hasSubquery(colResolved.havingCondition)) {
         val fake = Project(Alias(colResolved.havingCondition, "fake")() :: Nil, aggregate.child)
@@ -1251,10 +1264,14 @@ class Analyzer(
       // `ResolveAggregateFunctions` rule if needed.
       if (!cond.resolved) return colResolved
 
+      // A row value comparison or null test of a row the aggregate groups by as a whole reads
+      // the row from its grouping expression (see `ResolveRowValuePredicates`).
+      val readCond =
+        ResolveRowValuePredicates.readGroupedRows(cond, groupByExprs, groupingSets = true)
       // Try resolving the condition of the filter as though it is in the aggregate clause
       val triedColumns = ResolveAggregateFunctions.newColumnIdentitySet()
       val (extraAggExprs, Seq(resolvedHavingCond)) = ResolveAggregateFunctions
-        .resolveExprsWithAggregate(Seq(cond), aggForResolving, triedColumns)
+        .resolveExprsWithAggregate(Seq(readCond), aggForResolving, triedColumns)
       // If a column that the condition marks as tried can be re-resolved, e.g. to a SELECT alias,
       // the type coercion and the extractions done for the input column's type must be redone.
       // Leave such a condition to `ResolveAggregateFunctions`, which goes back to it before type
@@ -1269,9 +1286,9 @@ class Analyzer(
       //   subquery has the outer attributes it references as children.
       if (!keepInputColumnCoercionOnReResolution &&
           triedColumns.asScala.exists(ResolveAggregateFunctions.canReResolve(_, aggForResolving)) &&
-          !cond.exists(e => groupByExprs.exists(_.semanticEquals(e)))) {
+          !readCond.exists(e => groupByExprs.exists(_.semanticEquals(e)))) {
         // Keep the subqueries that the attempt resolved, so that they are not analyzed again.
-        return colResolved.copy(havingCondition = cond)
+        return colResolved.copy(havingCondition = readCond)
       }
 
       // Push the aggregate expressions into the aggregate (if any).
