@@ -3017,12 +3017,14 @@ class KeyGroupedPartitioningSuite
             case s: ShuffleExchangeLike => s
           }.size
         }
+        def laidOutOn(df: DataFrame): Seq[KeyedPartitioning] =
+          collect(stripAQEPlan(df.queryExecution.executedPlan)) {
+            case s: ShuffleExchangeLike => s.outputPartitioning
+          }.collect { case k: KeyedPartitioning => k }
         val literal = asOf("i.id = 1")
         checkAnswer(literal, Seq(Row(1, "aa", 42.0), Row(1, "ab", 19.5), Row(2, "bb", null)))
         assert(shuffles(literal) == 1, "purchases is shuffled onto the bucket layout")
-        val layout = collect(stripAQEPlan(literal.queryExecution.executedPlan)) {
-          case s: ShuffleExchangeLike => s.outputPartitioning
-        }.collect { case k: KeyedPartitioning => k.expressions }.flatten
+        val layout = laidOutOn(literal).flatMap(_.expressions)
         assert(layout.map { case t: TransformExpression => t.columnSlots }
           .forall(_.forall(_.isInstanceOf[Literal])) && layout.size == 1, layout)
         // A position that also has a key reading a column is rebuilt over that one, so only
@@ -3030,12 +3032,17 @@ class KeyGroupedPartitioningSuite
         val both = asOf("i.id = p.item_id AND i.id = 1")
         checkAnswer(both, Seq(Row(1, "aa", 42.0), Row(1, "ab", 42.0), Row(2, "bb", null)))
         assert(shuffles(both) == 1, "purchases is shuffled onto the bucket layout")
+        val bothLayout = laidOutOn(both).flatMap(_.expressions)
+        assert(bothLayout.nonEmpty && bothLayout.forall(_.references.nonEmpty), bothLayout)
         // With the literal first, the position is still rebuilt over the key that reads a column.
         val reversed = asOf("i.id = 1 AND i.id = p.item_id")
         checkAnswer(reversed, Seq(Row(1, "aa", 42.0), Row(1, "ab", 42.0), Row(2, "bb", null)))
         assert(shuffles(reversed) == 1, "purchases is shuffled onto the bucket layout")
-        // A key that reads no column without being a literal, a scalar subquery, is a column
-        // argument, so `purchases` is shuffled onto `bucket(8, <subquery>)`.
+        val reversedLayout = laidOutOn(reversed).flatMap(_.expressions)
+        assert(reversedLayout.nonEmpty && reversedLayout.forall(_.references.nonEmpty),
+          reversedLayout)
+        // A scalar subquery key, which reads no column either, is a column argument too, so
+        // `purchases` is shuffled onto `bucket(8, <subquery>)`.
         val subquery = asOf(s"i.id = (SELECT min(item_id) FROM testcat.ns.$purchases)")
         checkAnswer(subquery, Seq(Row(1, "aa", 42.0), Row(1, "ab", 19.5), Row(2, "bb", null)))
         assert(shuffles(subquery) == 1, "purchases is shuffled onto the bucket layout")
@@ -3044,8 +3051,8 @@ class KeyGroupedPartitioningSuite
   }
 
   test("SPARK-50593: a scalar subquery as-of key shuffles a side onto a transform layout") {
-    // The subquery reads no column, but it is not a literal, so it is the column argument of the
-    // transform rebuilt over it, and only `rr` is shuffled, onto `ll`'s layout.
+    // The subquery reads no column, and it is the column argument of the transform rebuilt over
+    // it, as a literal key would be, so only `rr` is shuffled, onto `ll`'s layout.
     // `flip_low_bit(id)` takes no literal parameter, so its rebuilt form has none at all.
     withFunction(FlipLowBitFunction) {
       val cols = Array(Column.create("id", LongType), Column.create("ts", TimestampType))
@@ -3088,8 +3095,8 @@ class KeyGroupedPartitioningSuite
             s"AQE $aqe:\n${both.queryExecution.executedPlan}")
         }
       }
-      // A foldable key that is not a `Literal`, here with constant folding off, is a column
-      // argument too, so `rr` is shuffled onto `ll`'s layout.
+      // A foldable key, here `1 + 0` with constant folding off, is a column argument too, so `rr`
+      // is shuffled onto `ll`'s layout.
       Seq("false", "true").foreach { aqe =>
         withSQLConf(
             SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
@@ -3175,6 +3182,50 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-50593: a transform-argument layout takes the key that reads a column") {
+    // `tb2` is shuffled onto `ta2`'s `bucket(12, k)` through `x + y`, so the join reports
+    // `bucket(12, x + y)`, and the as-of join lays `q2` out on it through the transform-argument
+    // template. That position takes the key that reads a column, whichever order the keys come
+    // in, not the literal, which would put every row that reaches the exchange in one partition.
+    createTable("ta2", Array(Column.create("k", LongType), Column.create("ts", TimestampType)),
+      Array(bucket(12, "k")))
+    sql("INSERT INTO testcat.ns.ta2 VALUES (1, timestamp'2020-01-02 00:00:00'), " +
+      "(2, timestamp'2020-01-02 00:00:00'), (3, timestamp'2020-01-03 00:00:00'), " +
+      "(4, timestamp'2020-01-04 00:00:00')")
+    createTable("tb2", Array(Column.create("x", LongType), Column.create("y", LongType),
+      Column.create("ts", TimestampType)), Array.empty)
+    sql("INSERT INTO testcat.ns.tb2 VALUES (0, 1, timestamp'2020-01-05 00:00:00'), " +
+      "(1, 1, timestamp'2020-01-05 00:00:00'), (2, 2, timestamp'2020-01-05 00:00:00'), " +
+      "(1, 0, timestamp'2020-01-05 00:00:00'), (3, 0, timestamp'2020-01-05 00:00:00')")
+    createTable("q2", Array(Column.create("id", LongType), Column.create("ts", TimestampType)),
+      Array.empty)
+    sql("INSERT INTO testcat.ns.q2 VALUES (1, timestamp'2020-01-01 00:00:00'), " +
+      "(2, timestamp'2020-01-01 00:00:00'), (4, timestamp'2020-01-01 00:00:00')")
+    Seq("false", "true").foreach { aqe =>
+      withSQLConf(
+          SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+        Seq("l.x + l.y = 1 AND l.x + l.y = q.id", "l.x + l.y = q.id AND l.x + l.y = 1").foreach {
+          on =>
+            val df = sql(
+              s"""SELECT l.x, l.y, q.id FROM (
+                 |  SELECT b.x, b.y, b.ts FROM testcat.ns.ta2 a
+                 |  JOIN testcat.ns.tb2 b ON a.k = b.x + b.y) l
+                 |LEFT ASOF JOIN testcat.ns.q2 q MATCH_CONDITION (l.ts >= q.ts)
+                 |  ON $on""".stripMargin)
+            checkAnswer(df, Seq(Row(0L, 1L, 1L), Row(1L, 0L, 1L), Row(1L, 1L, null),
+              Row(2L, 2L, null), Row(3L, 0L, null)))
+            val laidOut = collect(stripAQEPlan(df.queryExecution.executedPlan)) {
+              case s: ShuffleExchangeLike => s.outputPartitioning
+            }.collect { case k: KeyedPartitioning => k.expressions }.flatten
+            assert(laidOut.size == 2 && laidOut.forall(_.references.nonEmpty),
+              s"AQE $aqe ON $on: $laidOut")
+        }
+      }
+    }
+  }
+
   test("SPARK-50593: a reducing join keeps a member laid out on a literal") {
     // The inner as-of join lays `purchases` out on the literal of `ON i.id = 1`, and the join with
     // `b4` above reduces both sides onto `bucket(4, _)`, rebuilding the reduced transform over the
@@ -3222,8 +3273,8 @@ class KeyGroupedPartitioningSuite
 
   test("SPARK-50593: a reducing join keeps a member laid out on a scalar subquery") {
     // The inner as-of join lays `purchases` out on `bucket(8, <subquery>)`, and the join with
-    // `b4` above reduces both sides onto `bucket(4, _)`. The subquery is not a literal, so the
-    // reduced transform is rebuilt over it, and the reduced node keeps that member, which the
+    // `b4` above reduces both sides onto `bucket(4, _)`. The reduced transform is rebuilt over the
+    // subquery, the column argument there, and the reduced node keeps that member, which the
     // aggregate keyed on the subquery's value uses instead of a shuffle of its own.
     createTable(items, itemsColumns, Array(bucket(8, "id")))
     sql(s"INSERT INTO testcat.ns.$items VALUES " +
@@ -12007,12 +12058,12 @@ class KeyGroupedPartitioningSuite
     def bucket(n: Int, e: Expression): TransformExpression =
       bucketTransform(BucketFunction, n, e)
 
-    // Flat parameterized transform over a bare column -> admitted (one non-literal child = column).
+    // Flat parameterized transform over a bare column -> admitted (one column argument, a column).
     assert(physical.KeyedPartitioning.supportsExpressions(Seq(bucket(4, a))))
     // Bare identity column -> admitted.
     assert(physical.KeyedPartitioning.supportsExpressions(Seq(a)))
 
-    // Nested transform -> rejected: the non-literal child is a transform, not a column reference.
+    // Nested transform -> rejected: the column argument is a transform, not a column reference.
     // SPJ reasons about a transform via its function and literal params alone, which is unsound
     // when the remaining argument is itself a transform.
     val nested = bucket(4, TransformExpression(YearsFunction, Seq(a), BitSet.empty))
@@ -12021,7 +12072,7 @@ class KeyGroupedPartitioningSuite
     // Value-changing slot (a + 1) -> rejected: not a plain column reference.
     assert(!physical.KeyedPartitioning.supportsExpressions(Seq(bucket(4, Add(a, Literal(1))))))
 
-    // Two non-literal column references -> rejected: a partition expression must map to exactly one
+    // Two column arguments -> rejected: a partition expression must map to exactly one
     // clustering column (the positional keyPositions model needs a single column per transform).
     assert(!physical.KeyedPartitioning.supportsExpressions(
       Seq(TransformExpression(BucketFunction, Seq(Literal(4), a, b), BitSet(0)))))
@@ -12265,10 +12316,11 @@ class KeyGroupedPartitioningSuite
   }
 
   test("SPARK-50593: mismatched column/literal argument layout is not reducible") {
-    // Both transforms pass the strict gate (one column-reference non-literal child), but the column
-    // and literal sit in swapped positions: truncate(id, 2) is (col, lit) while truncate(4, sid) is
-    // (lit, col). The reducer only sees the literal positions ([2] vs [4]), so without an
-    // argument-layout check it would wrongly reduce these and co-locate non-matching rows.
+    // Both transforms pass the strict gate (one column argument, a column reference), but the
+    // column and literal sit in swapped positions: truncate(id, 2) is (col, lit) while
+    // truncate(4, sid) is (lit, col). The reducer only sees the literal positions ([2] vs [4]), so
+    // without an argument-layout check it would wrongly reduce these and co-locate non-matching
+    // rows.
     // IntegerTruncateFunction has two same-typed (Int) args, which makes this layout reachable.
     val l = TransformExpression(IntegerTruncateFunction, Seq(attr("id"), Literal(2)), BitSet(1))
     val r = TransformExpression(

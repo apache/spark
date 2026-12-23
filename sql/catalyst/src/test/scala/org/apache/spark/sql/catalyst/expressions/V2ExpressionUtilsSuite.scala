@@ -203,6 +203,29 @@ class V2ExpressionUtilsSuite extends SparkFunSuite {
     assert(positions(three, three, b) == BitSet(0, 1))
   }
 
+  test("SPARK-50593: only a bucket with an INT count is marked a bucket transform") {
+    val catalog = new InMemoryCatalog
+    catalog.initialize("test", CaseInsensitiveStringMap.empty())
+    catalog.createFunction(Identifier.of(Array.empty, "bucket"), new UnboundFunction {
+      override def bind(inputType: StructType): BoundFunction = new ScalarFunction[Int] {
+        override def inputTypes(): Array[DataType] = inputType.fields.map(_.dataType)
+        override def resultType(): DataType = IntegerType
+        override def name(): String = "bucket"
+      }
+      override def description(): String = "bucket"
+      override def name(): String = "bucket"
+    })
+    val query = LocalRelation(AttributeReference("s", StringType)())
+    def marked(count: V2Expression): Boolean = V2ExpressionUtils
+      .toCatalystTransformOpt(LogicalExpressions.apply("bucket", count, FieldReference("s")),
+        query, Some(catalog))
+      .get.asInstanceOf[TransformExpression].fromBucketTransform
+    assert(marked(LiteralValue(4, IntegerType)))
+    // A count of another type is not the bucket master resolves, so it keeps the column check
+    // that `KeyedPartitioning.supportsExpressions` exempts a bucket transform from.
+    assert(!marked(LiteralValue(4L, LongType)))
+  }
+
   test("SPARK-50593: a bucket over a nested transform is not taken for a sorted bucket") {
     // Only a `sorted_bucket` with no sort columns is rewritten to `bucket`. Reading a `bucket`
     // through the bucket extractor would cast its nested argument to a column reference.

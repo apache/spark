@@ -93,7 +93,7 @@ trait AliasAwareOutputExpression extends SQLConfHelper {
     } else {
       val params = java.util.Collections.newSetFromMap(
         new java.util.IdentityHashMap[Expression, java.lang.Boolean])
-      transforms.foreach(_.literalChildren.foreach(params.add))
+      transforms.foreach(_.literalParameters.foreach(params.add))
       params
     }
   }

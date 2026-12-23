@@ -289,14 +289,14 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     // parameter, and a literal column gives the transform no identity of its own.
     val fn = new NamedFunction("test.bucket")
     val overLiteral = TransformExpression(fn, Seq(Literal(8), Literal(8)), BitSet(0))
-    assert(overLiteral.literalChildren == Seq(Literal(8)))
+    assert(overLiteral.literalParameters == Seq(Literal(8)))
     assert(overLiteral.columnSlots == Seq(Literal(8)))
     assert(overLiteral.functionId.isEmpty)
     assert(overLiteral != TransformExpression(fn, Seq(Literal(8), Literal(8)), BitSet(0, 1)))
     // A parameterless transform over a literal input, e.g. `days` of a literal timestamp, has no
     // parameter.
     val ofLiteral = TransformExpression(fn, Seq(Literal(1L)), BitSet.empty)
-    assert(ofLiteral.literalChildren.isEmpty && ofLiteral.columnSlots == Seq(Literal(1L)))
+    assert(ofLiteral.literalParameters.isEmpty && ofLiteral.columnSlots == Seq(Literal(1L)))
   }
 
   test("SPARK-50593: a parameter position has to hold a literal") {
@@ -313,7 +313,7 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     val overLiteral = bucket(new NamedFunction("test.bucket"), a, numBuckets = 8)
       .rewriteColumnSlots(_ => Literal(8))
     assert(overLiteral.children == Seq(Literal(8), Literal(8)))
-    assert(overLiteral.literalChildren == Seq(Literal(8)))
+    assert(overLiteral.literalParameters == Seq(Literal(8)))
     assert(overLiteral.rewriteColumnSlots(_ => b).children == Seq(Literal(8), b))
   }
 

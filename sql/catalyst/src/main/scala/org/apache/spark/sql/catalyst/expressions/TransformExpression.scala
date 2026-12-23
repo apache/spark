@@ -143,22 +143,25 @@ case class TransformExpression(
 
   /**
    * The function and the children, then `reducedWith` and `storedKey` only when they are set, so
-   * the ordinary form is unchanged, while two transforms that resolve their call or compare
-   * differently print differently. `fromBucketTransform` is not printed: it decides which reducer
-   * overload Spark asks and gives [[numBucketsOpt]], neither of which the plan string shows.
+   * the ordinary form is unchanged, while a reduced key space and a key that goes to the function
+   * by storage show in the plan. `parameterPositions` is not printed, so a literal in a column's
+   * place, as in a transform rebuilt over a literal join key, prints like a parameter.
+   * `fromBucketTransform` is not printed: it decides which reducer overload Spark asks and gives
+   * [[numBucketsOpt]], neither of which the plan string shows.
    */
   override protected def stringArgs: Iterator[Any] =
     Iterator(function, children) ++ Iterator(reducedWith).filter(_.isDefined) ++
       Iterator("storedKey").filter(_ => storedKey)
 
   /**
-   * Extract literal children (constant parameters) from this transform. These are constant
-   * arguments like the bucket count in `bucket(n, col)` or the width in `truncate(col, width)`.
-   * Positions are dropped, so this is for handing parameters to a connector reducer, naming them
-   * in a message, or checking their types ([[literalsCompareExactly]]), NOT for comparing two
-   * transforms -- see [[functionId]] and [[TransformFunctionId.argumentShapes]].
+   * The literal parameters, the children at [[parameterPositions]], in order: e.g. the bucket
+   * count in `bucket(n, col)` or the width in `truncate(col, width)`. A literal that a rewrite put
+   * in a column's place is not one. Positions are dropped, so this is for handing parameters to a
+   * connector reducer, naming them in a message, or checking their types
+   * ([[literalsCompareExactly]]), NOT for comparing two transforms -- see [[functionId]] and
+   * [[TransformFunctionId.argumentShapes]].
    */
-  private[sql] lazy val literalChildren: Seq[Literal] =
+  private[sql] lazy val literalParameters: Seq[Literal] =
     parameterPositions.toSeq.map(children(_).asInstanceOf[Literal])
 
   /**
@@ -168,7 +171,7 @@ case class TransformExpression(
    * `canonicalName()`.
    */
   private[sql] lazy val literalsCompareExactly: Boolean =
-    literalChildren.forall(l => TransformExpression.comparesExactly(l.dataType))
+    literalParameters.forall(l => TransformExpression.comparesExactly(l.dataType))
 
   /**
    * The bucket count of a transform resolved from a V2 `bucket(numBuckets, col)`
@@ -209,12 +212,15 @@ case class TransformExpression(
     children.indices.filterNot(parameterPositions).map(children)
 
   /**
-   * This transform's identity, or None if some argument references more than one column or is not
-   * deterministic (e.g. `b + c`), or is a literal whose type `Literal` equality does not compare
-   * exactly: a `FLOAT` or `DOUBLE`, alone or nested, since it equates every NaN with every other,
-   * and a top-level `0.0` with `-0.0`, which a function can tell apart. Such a transform is not the
-   * same as any other, and a scan partitioned by it reports no partitioning
-   * (`KeyedPartitioning.supportsExpressions`).
+   * This transform's identity, or None if some column argument has none: a nested transform with
+   * no identity, or another expression that does not reference exactly one column (e.g. `b + c`,
+   * or a literal or a scalar subquery that a join key put in its place) or is not deterministic.
+   * A nested transform's identity is its own, whatever columns it reads, e.g. the `pair(a, b)` of
+   * `bucket(4, pair(a, b))` has one. It is None too if a literal parameter has a type that
+   * `Literal` equality does not compare exactly: a `FLOAT` or `DOUBLE`, alone or nested, since it
+   * equates every NaN with every other, and a top-level `0.0` with `-0.0`, which a function can
+   * tell apart. Such a transform is not the same as any other, and a scan partitioned by it reports
+   * no partitioning (`KeyedPartitioning.supportsExpressions`).
    */
   lazy val functionId: Option[TransformFunctionId] = if (!literalsCompareExactly) None else {
     import TransformFunctionId.ArgumentShape
@@ -323,7 +329,7 @@ case class TransformExpression(
    *   days(col)             => []  (no literals)
    */
   private lazy val extractParameters: Array[V2Literal[_]] =
-    literalChildren.map(l => LiteralValue(l.value, l.dataType): V2Literal[_]).toArray
+    literalParameters.map(l => LiteralValue(l.value, l.dataType): V2Literal[_]).toArray
 
   /**
    * Whether every literal parameter has the type the bound function declares at its position in
@@ -337,7 +343,7 @@ case class TransformExpression(
    * every argument. A transform with no literal parameter has nothing to check, so the connector's
    * `inputTypes()` is not called for it.
    */
-  lazy val literalParamsMatchInputTypes: Boolean = literalChildren.isEmpty || {
+  lazy val literalParamsMatchInputTypes: Boolean = literalParameters.isEmpty || {
     // Connector code: if it throws or returns null, the literals cannot be checked, so the
     // generalized reducer is not asked, as when a literal's type differs.
     val declaredTypes = TransformExpression.orElse(function.inputTypes(), null)
@@ -373,7 +379,7 @@ case class TransformExpression(
    * passed to a connector reducer. Other scalars, such as intervals, are.
    */
   private[sql] def literalParamsPassable: Boolean =
-    literalChildren.forall(l => l.value != null && (l.dataType match {
+    literalParameters.forall(l => l.value != null && (l.dataType match {
       case _: ArrayType | _: MapType | _: StructType | _: UserDefinedType[_] => false
       case _ => true
     }))
@@ -848,8 +854,9 @@ object TransformExpression extends Logging {
    */
   private def transformText(t: TransformExpression): String = {
     val functionClass = t.function.getClass.getName
-    val params =
-      if (t.literalChildren.isEmpty) "" else t.literalChildren.map(_.sql).mkString("(", ", ", ")")
+    val params = if (t.literalParameters.isEmpty) "" else {
+      t.literalParameters.map(_.sql).mkString("(", ", ", ")")
+    }
     orElse(t.function.name(), functionClass) + params + s" ($functionClass)"
   }
 
@@ -866,8 +873,10 @@ object TransformExpression extends Logging {
 
   /**
    * The shape an identity gives a column argument: `ColumnRef` for a bare column, otherwise its
-   * [[expressionShape]], or `None` when it has none. `functionId` and `withColumnShape` both use
-   * it, so a rebuilt member's identity and its partner's stay comparable.
+   * [[expressionShape]], or `None` when it has none. `withColumnShape` uses it for every column
+   * argument, and `functionId` for every one but a nested transform, which it records by that
+   * transform's own identity (`Nested`), not by its expression shape. No scan or template puts a
+   * transform in a column slot, so a rebuilt member's identity and its partner's stay comparable.
    */
   private[sql] def columnShape(e: Expression): Option[TransformFunctionId.ArgumentShape] =
     e match {

@@ -1440,7 +1440,7 @@ object KeyedPartitioning {
     def isSupportedTransform(transform: TransformExpression): Boolean =
       transform.literalsCompareExactly && (transform.columnSlots match {
         case Seq(col) =>
-          isReference(col) && (transform.literalChildren.isEmpty ||
+          isReference(col) && (transform.literalParameters.isEmpty ||
             transform.fromBucketTransform || equalValuesStoredAlike(col.dataType))
         case _ => false
       })
@@ -2720,7 +2720,9 @@ case class KeyedShuffleSpec(
    * are, for the two rebuilt over that key (`overSharedKey`). The admission check, the check of a
    * pair an earlier reduce produced, and the reduce itself all read a pair through this, so the
    * three compare it the same way. As they are first, so a pair that compares as it is records and
-   * keeps the identities it has.
+   * keeps the identities it has. A pair whose arguments are both bare columns is not rebuilt: over
+   * the key it would have the identities and argument layouts it has, so `read` would give the
+   * same answer, after each rebuilt transform asked its function for its canonical name again.
    */
   private def readOverSharedKey[A](
       left: TransformExpression,
@@ -2728,7 +2730,7 @@ case class KeyedShuffleSpec(
       argumentsAreTheKey: Boolean)(
       read: (TransformExpression, TransformExpression) => Option[A]): Option[A] =
     read(left, right).orElse {
-      if (argumentsAreTheKey) {
+      if (argumentsAreTheKey && !(argumentsAreColumns(left) && argumentsAreColumns(right))) {
         val (l, r) = overSharedKey(left, right)
         read(l, r)
       } else {
@@ -2937,6 +2939,7 @@ case class KeyedShuffleSpec(
   /**
    * Whether every argument of `transform` other than its literal parameters is a bare column.
    * `isTransformExpressionCompatible` asks it of both sides before it compares anything,
+   * `readOverSharedKey` asks it of both sides of a pair it would read again over the shared key,
    * `canPairAsItsKey` asks it of each side of the identity form, `templateFor` asks it of a
    * reference-form template, and `rebuiltOver` asserts it.
    *
@@ -3032,7 +3035,7 @@ case class KeyedShuffleSpec(
         val functionClass = rebuilt.function.getClass.getName
         val name = TransformExpression.orElse(rebuilt.function.name(), functionClass)
         throw QueryExecutionErrors.storagePartitionJoinKeyTypeMismatchError(
-          rebuilt.literalChildren.map(_.sql) match {
+          rebuilt.literalParameters.map(_.sql) match {
             case Seq() => name
             case params => s"$name(${params.mkString(", ")})"
           },
@@ -3045,12 +3048,11 @@ case class KeyedShuffleSpec(
 
   /**
    * `transform`, whose arguments other than its literal parameters are bare columns, with each
-   * replaced by `key`: an identity side's column, where `reducers` reduces an identity side onto
-   * `transform`, or the key [[rebuildKey]] chose, where `createPartitioning` lays a side out on
-   * it, e.g. a column, a literal or a scalar subquery. The literal parameters are kept
+   * replaced by `key`: an identity side's column, where [[reducersBothWays]] reduces an identity
+   * side onto `transform`, or the key [[rebuildKey]] chose, where `createPartitioning` lays a side
+   * out on it, e.g. a column, a literal or a scalar subquery. The literal parameters are kept
    * (`TransformExpression.rewriteColumnSlots`). Any other argument would lose what surrounds its
-   * column, e.g. the `+ 1` of
-   * `bucket(4, b + 1)`.
+   * column, e.g. the `+ 1` of `bucket(4, b + 1)`.
    */
   private def rebuiltOver(transform: TransformExpression, key: Expression)
       : TransformExpression = {
@@ -3136,8 +3138,9 @@ case class KeyedShuffleSpec(
           // and so does a side with no identity, see `pairReducers`. Where both take the shared
           // key as their transform's argument and the pair finds no reducer as it is, it is asked
           // as two functions of that key (`overSharedKey`), as `isTransformExpressionCompatible`
-          // admits it. A both-sides reduce then records that pair, so the reduced keys stay marked
-          // even for a transform with no identity of its own.
+          // admits it, unless both arguments are bare columns, which read over that key as they
+          // read as they are. A both-sides reduce then records the pair it asked, so the reduced
+          // keys stay marked even for a transform with no identity of its own.
           case (e1: TransformExpression, e2: TransformExpression) =>
             // The pair the reduce is asked of, and the reducers it found: as they are, or over the
             // shared key (`readOverSharedKey`). A pair that reads as it stands over the shared key

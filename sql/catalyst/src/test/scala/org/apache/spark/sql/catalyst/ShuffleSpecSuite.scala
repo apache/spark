@@ -876,6 +876,18 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       assert(built.expressions == Seq(bucketTransform(TestBucketFunction, 4, k)),
         "the same function applied to the other side's key")
 
+      // The column argument, not the first child, gives the type a key is compared with: the
+      // count is an `INT`, so reading it would store a `BIGINT` key as it is (`storedKey`).
+      val longBucket = new FakeBucket
+      val (la, lb, lk) = ($"a".long, $"b".long, $"k".long)
+      val longMember = KeyedShuffleSpec(
+        KeyedPartitioning(Seq(bucketTransform(longBucket, 4, la + lb)),
+          Seq(InternalRow(0L), InternalRow(1L))),
+        ClusteredDistribution(Seq(la + lb)))
+      val longBuilt = longMember.createPartitioning(Seq(lk)).asInstanceOf[KeyedPartitioning]
+      assert(longBuilt.expressions == Seq(bucketTransform(longBucket, 4, lk)),
+        s"a key of the argument's type goes to the function as a value, got $longBuilt")
+
       // The rebuilt transform is evaluated, unlike the identity template's key expression.
       val nonEvaluable =
         spec(bucketTransform(NonScalarBucketFunction, 4, compositeKey))
@@ -913,11 +925,49 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       assert(error.getMessageParameters.get("columnType") == "\"BIGINT\"")
       assert(error.getMessageParameters.get("keyType") == "\"INT\"")
 
+      // A key of the argument's type, not of its reference's, goes to the function as a value.
+      val fn = new FakeBucket
+      val castSpec = KeyedShuffleSpec(
+        KeyedPartitioning(Seq(bucketTransform(fn, 4, key)), Seq(InternalRow(1L))),
+        ClusteredDistribution(Seq(key)))
+      val other = $"other".long
+      val built = castSpec.createPartitioning(Seq(other)).asInstanceOf[KeyedPartitioning]
+      assert(built.expressions == Seq(bucketTransform(fn, 4, other)), built)
+
       // Replacing the argument when only `a` is a key would lose the cast.
       val unplaced = KeyedShuffleSpec(layout, ClusteredDistribution(Seq(a)))
       assert(!unplaced.canCreatePartitioning)
       assert(!unplaced.canEvaluatePartitioning)
     }
+  }
+
+  /** A `FakeBucket` that counts the calls of its `canonicalName()`. */
+  private class CountingBucket extends FakeBucket {
+    var canonicalNameCalls = 0
+    override def canonicalName(): String = {
+      canonicalNameCalls += 1
+      super.canonicalName()
+    }
+  }
+
+  test("SPARK-50593: a pair of transforms over bare columns is not read again over the key") {
+    // A pair over two bare columns would read over the shared key as it reads as it is, so it is
+    // not rebuilt over that key, which would ask the function for its canonical name again.
+    val (a, b) = ($"a".long, $"b".long)
+    def canonicalNameCalls(otherNumBuckets: Int): Int = {
+      val fn = new CountingBucket
+      val left = KeyedShuffleSpec(
+        KeyedPartitioning(Seq(bucketTransform(fn, 8, a)), Seq(InternalRow(0L))),
+        ClusteredDistribution(Seq(a)))
+      val right = KeyedShuffleSpec(
+        KeyedPartitioning(Seq(bucketTransform(fn, otherNumBuckets, b)), Seq(InternalRow(0L))),
+        ClusteredDistribution(Seq(b)))
+      left.isCompatibleWith(right)
+      fn.canonicalNameCalls
+    }
+    // A pair that does not compare as it is asks no more often than one that does.
+    assert(canonicalNameCalls(4) == canonicalNameCalls(8),
+      s"${canonicalNameCalls(4)} calls against ${canonicalNameCalls(8)}")
   }
 
   test("SPARK-59671: the specs a side offers are the layouts it reports") {
