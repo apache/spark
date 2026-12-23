@@ -15,6 +15,8 @@
 # limitations under the License.
 #
 
+from io import StringIO
+
 from pyspark.errors import PySparkTypeError, PySparkValueError
 from pyspark.sql import Column
 from pyspark.sql import functions as sf
@@ -47,6 +49,9 @@ class PyBuiltinFunctionsTestsMixin:
 
     def test_tuple(self):
         self.assert_not_iterable(lambda: tuple(self.column))
+
+    def test_slice(self):
+        self.assertIsInstance(self.column[slice(1, 3)], Column)
 
     def test_set(self):
         self.assert_not_iterable(lambda: set(self.column))
@@ -119,6 +124,115 @@ class PyBuiltinFunctionsTestsMixin:
             messageParameters={},
         )
         self.assertIsInstance(self.column.contains("a"), Column)
+
+    def test_bool(self):
+        with self.assertRaises(PySparkValueError) as error:
+            bool(self.column)
+        self.assertEqual(error.exception.getCondition(), "CANNOT_CONVERT_COLUMN_INTO_BOOL")
+
+    def test_int(self):
+        with self.assertRaises(TypeError):
+            int(self.column)
+
+    def test_float(self):
+        with self.assertRaises(TypeError):
+            float(self.column)
+
+    def test_complex(self):
+        with self.assertRaises(TypeError):
+            complex(self.column)
+
+    def test_abs(self):
+        with self.assertRaises(TypeError):
+            abs(self.column)
+
+    def test_round(self):
+        with self.assertRaises(TypeError):
+            round(self.column)
+
+    def test_pow(self):
+        self.assertIsInstance(pow(self.column, 2), Column)
+        self.assertIsInstance(pow(2, self.column), Column)
+
+    def test_divmod(self):
+        with self.assertRaises(TypeError):
+            divmod(self.column, 2)
+
+    def test_bin(self):
+        with self.assertRaises(TypeError):
+            bin(self.column)
+
+    def test_oct(self):
+        with self.assertRaises(TypeError):
+            oct(self.column)
+
+    def test_hex(self):
+        with self.assertRaises(TypeError):
+            hex(self.column)
+
+    def test_range(self):
+        with self.assertRaises(TypeError):
+            range(self.column)
+
+    def test_str(self):
+        self.assertIn("value", str(self.column))
+
+    def test_repr(self):
+        self.assertIn("value", repr(self.column))
+
+    def test_print(self):
+        output = StringIO()
+        print(self.column, file=output)
+        self.assertEqual(output.getvalue(), str(self.column) + "\n")
+
+    def test_ascii(self):
+        self.assertIn("value", ascii(self.column))
+
+    def test_format(self):
+        self.assertEqual(format(self.column), str(self.column))
+
+    def test_chr(self):
+        with self.assertRaises(TypeError):
+            chr(self.column)
+
+    def test_ord(self):
+        with self.assertRaises(TypeError):
+            ord(self.column)
+
+    def test_bytes(self):
+        with self.assertRaises(TypeError):
+            bytes(self.column)
+
+    def test_bytearray(self):
+        with self.assertRaises(TypeError):
+            bytearray(self.column)
+
+    def test_memoryview(self):
+        with self.assertRaises(TypeError):
+            memoryview(self.column)
+
+    def test_comparison_expression(self):
+        self.assertIsInstance(self.column == 1, Column)
+
+    def test_callable(self):
+        self.assertFalse(callable(self.column))
+
+    def test_dir(self):
+        self.assertIn("cast", dir(self.column))
+
+    def test_getattr(self):
+        self.assertIsInstance(getattr(self.column, "field"), Column)
+
+    def test_hasattr(self):
+        self.assertTrue(hasattr(self.column, "cast"))
+        self.assertFalse(hasattr(self.column, "__missing_column_attribute__"))
+
+    def test_hash(self):
+        with self.assertRaises(TypeError):
+            hash(self.column)
+
+    def test_isinstance(self):
+        self.assertTrue(isinstance(self.column, Column))
 
 
 class PyBuiltinFunctionsTests(
