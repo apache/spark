@@ -1037,13 +1037,14 @@ class DataSourceStreamReader(ABC):
             messageParameters={"feature": "partitions"},
         )
 
-    @abstractmethod
     def read(self, partition: InputPartition) -> Union[Iterator[Tuple], Iterator["RecordBatch"]]:
         """
         Generates data for a given partition and returns an iterator of tuples or rows.
 
         This method is invoked once per partition to read the data. Implementing
-        this method is required for stream reader. You can initialize any
+        this method is required for micro-batch reads. A reader that supports only
+        real-time mode through :class:`SupportsRealTimeMode` may omit it; the default
+        raises :class:`PySparkNotImplementedError` when called. You can initialize any
         non-serializable resources required for reading data from the data source
         within this method.
 

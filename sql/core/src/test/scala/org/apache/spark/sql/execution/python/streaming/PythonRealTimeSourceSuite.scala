@@ -712,6 +712,69 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     assert(e.getMessage.contains("FileNotFoundError"), e.getMessage)
   }
 
+  Seq(
+    "DataSourceStreamReader, SupportsRealTimeMode",
+    "SupportsRealTimeMode, DataSourceStreamReader"
+  ).foreach { bases =>
+    test(s"real-time reader without read() runs a query - bases=($bases)") {
+      assume(shouldTestPandasUDFs)
+      val noReadSourceName = "NoReadRealTimeSource"
+      val script = s"""
+        |from pyspark.sql.datasource import DataSource, DataSourceStreamReader, InputPartition
+        |from pyspark.sql.streaming.datasource import SupportsRealTimeMode
+        |
+        |class Reader($bases):
+        |    def initialOffset(self):
+        |        return {"0": 0}
+        |    def planInputPartitions(self, start):
+        |        if start["0"] >= 3:
+        |            return []
+        |        return [InputPartition(start["0"])]
+        |    def open(self, partition):
+        |        self.start = partition.value
+        |        self.polled = False
+        |    def poll(self, timeout):
+        |        if self.polled:
+        |            return iter([]), 3
+        |        self.polled = True
+        |        return iter([(i,) for i in range(self.start + 1, 4)]), 3
+        |
+        |assert Reader.read is DataSourceStreamReader.read
+        |
+        |class $noReadSourceName(DataSource):
+        |    def schema(self):
+        |        return "id INT"
+        |    def streamReader(self, schema):
+        |        return Reader()
+        |""".stripMargin
+      spark.dataSource.registerPython(
+        noReadSourceName, createUserDefinedPythonDataSource(noReadSourceName, script))
+      withSQLConf(SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms") {
+        withTempDir { dir =>
+          val checkpoint = new File(dir, "checkpoint").getCanonicalPath
+          val seen = spark.sparkContext.collectionAccumulator[java.lang.Integer]
+          val query = spark.readStream.format(noReadSourceName).load()
+            .writeStream.outputMode("update").option("checkpointLocation", checkpoint)
+            .option("mode", "atLeastOnce")
+            .foreach(new ForeachWriter[Row] {
+              override def open(partitionId: Long, epochId: Long): Boolean = true
+              override def process(row: Row): Unit = seen.add(row.getInt(0))
+              override def close(errorOrNull: Throwable): Unit = {}
+            }).trigger(RealTimeTrigger("1 second")).start()
+          val commits = new CommitLog(spark, new File(checkpoint, "commits").getCanonicalPath)
+          try {
+            eventually(timeout(60.seconds)) {
+              query.exception.foreach(e => throw e)
+              assert(seen.value.asScala.map(_.intValue).sorted == Seq(1, 2, 3))
+              assert(commits.getLatest().isDefined)
+            }
+            assert(query.exception.isEmpty)
+          } finally query.stop()
+        }
+      }
+    }
+  }
+
   test("union reports source partition ordinals independently of task partition ids") {
     registerSource()
     withSQLConf(

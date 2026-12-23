@@ -23,8 +23,14 @@ import unittest
 from array import array
 from unittest.mock import patch
 
+from pyspark.errors import PySparkNotImplementedError
 from pyspark.serializers import SpecialLengths, read_int, write_int, write_long, write_with_length
-from pyspark.sql.datasource import DataSource, DataSourceStreamReader, InputPartition
+from pyspark.sql.datasource import (
+    DataSource,
+    DataSourceReader,
+    DataSourceStreamReader,
+    InputPartition,
+)
 from pyspark.sql.pandas.serializers import ArrowStreamSerializer
 from pyspark.sql.streaming.datasource import SupportsRealTimeMode
 from pyspark.sql.streaming.real_time_source import _RealTimePartitionReader
@@ -57,6 +63,57 @@ class RealTimeSourceTests(unittest.TestCase):
 
         def close(self):
             self.closed = True
+
+    def test_stream_reader_read_is_optional(self):
+        class BaseFirst(DataSourceStreamReader, SupportsRealTimeMode):
+            def initialOffset(self):
+                return {}
+
+            def planInputPartitions(self, start):
+                return []
+
+            def poll(self, timeout):
+                return iter([]), None
+
+        class MixinFirst(SupportsRealTimeMode, DataSourceStreamReader):
+            def initialOffset(self):
+                return {}
+
+            def planInputPartitions(self, start):
+                return []
+
+            def poll(self, timeout):
+                return iter([]), None
+
+        class MicroBatchOnly(DataSourceStreamReader):
+            def initialOffset(self):
+                return {}
+
+            def latestOffset(self, start, limit):
+                return {}
+
+            def partitions(self, start, end):
+                return [InputPartition(0)]
+
+        for reader_class in (BaseFirst, MixinFirst):
+            with self.subTest(reader_class=reader_class.__name__):
+                self.assertIs(type(reader_class()).read, DataSourceStreamReader.read)
+        with self.assertRaises(PySparkNotImplementedError) as context:
+            MicroBatchOnly().read(InputPartition(0))
+        self.assertEqual(context.exception.getCondition(), "NOT_IMPLEMENTED")
+        self.assertEqual(context.exception.getMessageParameters(), {"feature": "read"})
+
+        class MissingBatchRead(DataSourceReader):
+            pass
+
+        class MissingPoll(DataSourceStreamReader, SupportsRealTimeMode):
+            def planInputPartitions(self, start):
+                return []
+
+        for incomplete, method in ((MissingBatchRead, "read"), (MissingPoll, "poll")):
+            with self.subTest(incomplete=incomplete.__name__):
+                with self.assertRaisesRegex(TypeError, rf"abstract method '?{method}'?"):
+                    incomplete()
 
     def test_public_api_matches_approved_signatures_and_defaults(self):
         import inspect
