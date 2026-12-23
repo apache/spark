@@ -229,7 +229,8 @@ class PairRDDFunctionsSuite extends SparkFunSuite with SharedSparkContext {
     // Therefore, the expected count for key i would be i.
     val stacked = (1 to 100).flatMap(i => (1 to i).map(j => (i, j)))
     val rdd1 = sc.parallelize(stacked)
-    val counted1 = rdd1.countApproxDistinctByKey(p, sp).collect()
+    val counted1 = rdd1.countApproxDistinctByKey(p, sp, new HashPartitioner(4)).collect()
+    assert(counted1.length === 100)
     counted1.foreach { case (k, count) => assert(error(count, k) < relativeSD) }
 
     val rnd = new Random(42)
@@ -243,6 +244,27 @@ class PairRDDFunctionsSuite extends SparkFunSuite with SharedSparkContext {
     val counted2 = rdd2.countApproxDistinctByKey(relativeSD).collect()
     counted2.foreach { case (k, count) =>
       assert(error(count, k) < relativeSD, s"${error(count, k)} < $relativeSD")
+    }
+  }
+
+  test("SPARK-63169: countApproxDistinctByKey rejects invalid p, sp and relativeSD") {
+    val rdd = sc.parallelize((1 to 100).map(i => (i % 10, i)), 4)
+    val partitioner = new HashPartitioner(2)
+    val counted = rdd.countApproxDistinctByKey(16, 25, partitioner).collect().toMap
+    assert(counted === (0 until 10).map(_ -> 10L).toMap)
+    // These calls only build the RDDs, so the accepted limits are checked without
+    // allocating a counter of about 0.7 GB.
+    rdd.countApproxDistinctByKey(30, 0, partitioner)
+    rdd.countApproxDistinctByKey(1.054 / (1 << 15))
+    Seq((16, 26), (16, 32), (26, 26), (31, 0), (32, 0)).foreach { case (p, sp) =>
+      intercept[IllegalArgumentException](rdd.countApproxDistinctByKey(p, sp, partitioner))
+    }
+    val e = intercept[IllegalArgumentException](rdd.countApproxDistinctByKey(16, -1, partitioner))
+    assert(e.getMessage.contains("sp (-1) must be >= 0"))
+    // 0.0000321 needs p = 31. A negative value would give p = 4 if relativeSD were not checked.
+    Seq(-0.01, 0.00002, 0.0000321).foreach { relativeSD =>
+      val e = intercept[IllegalArgumentException](rdd.countApproxDistinctByKey(relativeSD))
+      assert(e.getMessage.contains("accuracy"))
     }
   }
 

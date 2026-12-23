@@ -4897,7 +4897,7 @@ class RDD(Generic[T_co]):
         relativeSD : float, optional
             Relative accuracy. Smaller values create
             counters that require more space.
-            It must be greater than 0.000017.
+            It must be at least 1.054 / 2^15 (about 0.0000322).
 
         Returns
         -------
@@ -4924,8 +4924,8 @@ class RDD(Generic[T_co]):
         >>> 16 < n < 24
         True
         """
-        if relativeSD < 0.000017:
-            raise ValueError("relativeSD should be greater than 0.000017")
+        if not relativeSD >= 1.054 / (1 << 15):
+            raise ValueError("relativeSD should be at least 1.054 / 2^15 (about 0.0000322)")
         # the hash space in Java is 2^32
         hashRDD = self.map(lambda x: portable_hash(x) & 0xFFFFFFFF)
         return hashRDD._to_java_object_rdd().countApproxDistinct(relativeSD)

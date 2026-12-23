@@ -1,6 +1,7 @@
 // Copied from stream-lib v2.9.8 (https://github.com/addthis/stream-lib)
 //   src/main/java/com/clearspring/analytics/stream/cardinality/HyperLogLogPlus.java
-// Changed: the package prefix, and some code that Spark does not use is removed.
+// Changed: the package prefix, some code that Spark does not use is removed, and 5 * m in
+//   cardinality() is computed as a double so that it does not overflow (SPARK-63169).
 
 /*
  * Copyright (C) 2011 Clearspring Technologies, Inc.
@@ -494,7 +495,7 @@ public class HyperLogLogPlus implements ICardinality, Serializable {
 
                 double estimate = alphaMM * (1 / registerSum);
                 double estimatePrime = estimate;
-                if (estimate <= (5 * m)) {
+                if (estimate <= (5.0 * m)) {
                     estimatePrime = estimate - getEstimateBias(estimate, p);
                 }
                 double H;
@@ -504,7 +505,7 @@ public class HyperLogLogPlus implements ICardinality, Serializable {
                     H = estimatePrime;
                 }
                 // when p is large the threshold is just 5*m
-                if (((p <= 18) && (H < thresholdData[p - 4])) || ((p > 18) && (estimate <= (5 * m)))) {
+                if (((p <= 18) && (H < thresholdData[p - 4])) || ((p > 18) && (estimate <= (5.0 * m)))) {
                     return Math.round(H);
                 } else {
                     return Math.round(estimatePrime);
