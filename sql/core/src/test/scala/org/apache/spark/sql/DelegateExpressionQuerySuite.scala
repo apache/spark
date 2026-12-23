@@ -395,4 +395,31 @@ class DelegateExpressionQuerySuite
     val fields = lowered.head.buildKeys ++ projection.sourceHashKeys :+ projection.valueExpression
     assert(fields == Seq.fill(3)(Upper(key)), fields)
   }
+
+  test("right() evaluates the input of a With-producing argument once per row") {
+    // `nullif` reads its first argument twice through a `With`, and `right` reads its string
+    // argument twice. Both `With`s stay in the delegate definition and memoize their values, so the
+    // costly input runs once per row: not hoisted out of the delegate, and not inlined into each
+    // read either.
+    val calls = spark.sparkContext.longAccumulator("calls")
+    withUserDefinedFunction("counted_upper" -> true) {
+      spark.udf.register("counted_upper", (s: String) => {
+        calls.add(1)
+        if (s == null) null else s.toUpperCase
+      })
+      Seq(("NO_CODEGEN", "false"), ("CODEGEN_ONLY", "true")).foreach { case (mode, wholeStage) =>
+        withSQLConf(
+          SQLConf.CODEGEN_FACTORY_MODE.key -> mode,
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
+          calls.reset()
+          val rows = spark.range(0, 4, 1, 1)
+            .selectExpr("CASE id WHEN 0 THEN NULL WHEN 1 THEN 'a' ELSE 'bcd' END AS s")
+            .selectExpr("right(nullif(counted_upper(s), 'A'), 2) AS r")
+            .collect()
+          assert(rows.toSeq == Seq(Row(null), Row(null), Row("CD"), Row("CD")))
+          assert(calls.value == 4, s"expected one call per row with $mode, got ${calls.value}")
+        }
+      }
+    }
+  }
 }
