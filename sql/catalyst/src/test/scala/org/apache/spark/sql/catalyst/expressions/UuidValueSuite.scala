@@ -22,9 +22,9 @@ import java.util.UUID
 import scala.beans.BeanProperty
 import scala.collection.mutable
 
-import org.apache.spark.SparkFunSuite
+import org.apache.spark.{SPARK_DOC_ROOT, SparkFunSuite, SparkUnsupportedOperationException}
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow, JavaTypeInference, ScalaReflection}
+import org.apache.spark.sql.catalyst.{CatalystTypeConverters, DeserializerBuildHelper, InternalRow, JavaTypeInference, ScalaReflection, SerializerBuildHelper}
 import org.apache.spark.sql.catalyst.analysis.{AnsiTypeCoercion, TypeCheckResult, TypeCoercion}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.encoders.{AgnosticEncoders, ExpressionEncoder}
@@ -290,16 +290,20 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
         if (enabled.toBoolean) {
           assert(ScalaReflection.encoderFor[UUID] == AgnosticEncoders.UuidEncoder)
           assert(fieldType(ScalaReflection.encoderFor[UuidHolder].dataType) == UuidType)
+          assert(ScalaReflection.encoderFor[Map[String, UUID]].dataType ==
+            MapType(StringType, UuidType))
           assert(beanField == UuidType)
         } else {
-          checkError(
-            exception = intercept[AnalysisException](ScalaReflection.encoderFor[UUID]),
-            condition = "UNSUPPORTED_UUID_TYPE",
-            parameters = Map.empty)
-          checkError(
-            exception = intercept[AnalysisException](ScalaReflection.encoderFor[UuidHolder]),
-            condition = "UNSUPPORTED_UUID_TYPE",
-            parameters = Map.empty)
+          Seq[() => Any](
+            () => ScalaReflection.encoderFor[UUID],
+            () => ScalaReflection.encoderFor[UuidHolder],
+            () => ScalaReflection.encoderFor[Map[String, UUID]]
+          ).foreach { infer =>
+            checkError(
+              exception = intercept[SparkUnsupportedOperationException](infer()),
+              condition = "ENCODER_NOT_FOUND",
+              parameters = Map("typeName" -> "java.util.UUID", "docroot" -> SPARK_DOC_ROOT))
+          }
           assert(beanField.asInstanceOf[StructType].fieldNames.toSet ==
             Set("leastSignificantBits", "mostSignificantBits"))
         }
@@ -445,7 +449,9 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
   test("UUID JVM boundaries respect the default-off gate") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
       Seq[() => Any](
-        () => ExpressionEncoder[UUID](),
+        () => ExpressionEncoder(AgnosticEncoders.UuidEncoder),
+        () => SerializerBuildHelper.createSerializer(AgnosticEncoders.UuidEncoder),
+        () => DeserializerBuildHelper.createDeserializer(AgnosticEncoders.UuidEncoder),
         () => Literal(values.head),
         () => Literal.create(values.head, UuidType),
         () => CatalystTypeConverters.createToCatalystConverter(UuidType),

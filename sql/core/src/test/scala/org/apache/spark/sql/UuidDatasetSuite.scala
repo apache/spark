@@ -22,7 +22,7 @@ import java.util.UUID
 import scala.jdk.CollectionConverters._
 import scala.util.Try
 
-import org.apache.spark.SparkRuntimeException
+import org.apache.spark.{SPARK_DOC_ROOT, SparkRuntimeException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders
 import org.apache.spark.sql.catalyst.expressions.{UuidAsStringTestUDT, UuidHolder}
 import org.apache.spark.sql.execution.HiveResult
@@ -51,13 +51,26 @@ class UuidDatasetSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("a product encoder probe can fall back to Kryo when the UUID preview is off") {
+  test("a product encoder probe can catch UnsupportedOperationException and use Kryo") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      assert(!UDTRegistration.exists(classOf[UUID].getName))
+      val encoder = try {
+        Encoders.product[UuidHolder]
+      } catch {
+        case _: UnsupportedOperationException => Encoders.kryo[UuidHolder]
+      }
+      val records = Seq(UuidHolder(value), UuidHolder(max))
+      assert(spark.createDataset(records)(encoder).collect().toSeq == records)
+    }
+  }
+
+  test("a Try-based product encoder probe can fall back to Kryo when the UUID preview is off") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
       val probe = Try(Encoders.product[UuidHolder])
       checkError(
-        exception = intercept[AnalysisException](probe.get),
-        condition = "UNSUPPORTED_UUID_TYPE",
-        parameters = Map.empty)
+        exception = intercept[SparkUnsupportedOperationException](probe.get),
+        condition = "ENCODER_NOT_FOUND",
+        parameters = Map("typeName" -> "java.util.UUID", "docroot" -> SPARK_DOC_ROOT))
       val encoder = probe.getOrElse(Encoders.kryo[UuidHolder])
       val records = Seq(UuidHolder(value), UuidHolder(max))
       assert(spark.createDataset(records)(encoder).collect().toSeq == records)
