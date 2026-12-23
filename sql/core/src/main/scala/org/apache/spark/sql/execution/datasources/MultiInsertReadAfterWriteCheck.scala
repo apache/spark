@@ -59,8 +59,12 @@ import org.apache.spark.sql.sources.{BaseRelation, InsertableRelation}
  * whether such a read can see what an earlier clause wrote depends on how the connector loads the
  * version, which the check cannot tell. The check compares tables, not partitions or the data
  * that a scan sees, so it also rejects a clause that reads only partitions that the earlier
- * clauses do not write, a scan that is fixed when the plan is built, or a read with SQL on files,
- * whose file index lists the files when the statement is analyzed.
+ * clauses do not write, a scan that is fixed when the plan is built, or a read with SQL on files
+ * of a path that the earlier clauses only append to, whose file index lists the files when the
+ * statement is analyzed. Keys must be equal, so the check does not relate a write to a read of
+ * the same data under another name or path, such as a path inside the location of the written
+ * table or another table whose location is inside that location, and it does not reject such a
+ * read.
  *
  * CheckAnalysis runs the check on the analyzed plan itself, not on the copy with the CTEs inlined
  * that most checks get, so that the definition of every CTE that a clause references is in the
@@ -83,21 +87,28 @@ class MultiInsertReadAfterWriteCheck(
       // The plan has all of its CTE definitions: CheckAnalysis does not inline its CTEs for this
       // check. A clause references a CTE by its id, also in a query that a command holds outside
       // of its children, such as the query of InsertIntoDataSourceCommand, which the inlining
-      // would not reach. So find the body of each CTE by its id in its definition.
-      lazy val cteBodies: Map[Long, LogicalPlan] = {
-        val bodies = mutable.HashMap.empty[Long, LogicalPlan]
+      // would not reach. So find the bodies of each CTE by its id in its definitions. Two
+      // definitions can have one id: the stored plans of temporary views that CACHE TABLE ... AS
+      // WITH creates when spark.sql.legacy.storeAnalyzedPlanForView is true number their CTEs
+      // from 0. When Spark inlines the CTEs, it gives every reference to such an id the body of
+      // the definition that it meets first, which the check cannot tell, so a reference reads
+      // every definition of its id.
+      lazy val cteBodies: Map[Long, Seq[LogicalPlan]] = {
+        // A view that a statement reads twice repeats its definitions, which count once.
+        val bodies = mutable.LinkedHashMap.empty[Long, mutable.LinkedHashSet[LogicalPlan]]
         foreachNestedPlan(plan) {
-          case cteDef: CTERelationDef => bodies(cteDef.id) = cteDef.child
+          case cteDef: CTERelationDef =>
+            bodies.getOrElseUpdate(cteDef.id, mutable.LinkedHashSet.empty) += cteDef.child
           case _ =>
         }
-        bodies.toMap
+        bodies.map { case (id, idBodies) => id -> idBodies.toSeq }.toMap
       }
       plan.foreach {
         // A multi-insert analyzes to a Union of commands. A Union that has a child that is not a
         // command is not checked, on purpose.
         case Union(clauses, _, _)
             if clauses.length > 1 && clauses.forall(_.isInstanceOf[Command]) =>
-          checkClauses(clauses, id => cteBodies.get(id))
+          checkClauses(clauses, id => cteBodies.getOrElse(id, Nil))
         case _ =>
       }
     }
@@ -105,7 +116,7 @@ class MultiInsertReadAfterWriteCheck(
 
   private def checkClauses(
       clauses: Seq[LogicalPlan],
-      cteBody: Long => Option[LogicalPlan]): Unit = {
+      cteBodies: Long => Seq[LogicalPlan]): Unit = {
     // Built only for the first path that has no scheme.
     lazy val hadoopConf = session.sessionState.newHadoopConf()
     // The same data can be named by a path with or without a scheme, so qualify every path that
@@ -123,13 +134,14 @@ class MultiInsertReadAfterWriteCheck(
     // The first clause that writes each key, which the error names.
     val firstWriters = mutable.HashMap.empty[TableKey, (Int, WriteTarget)]
     clauses.zipWithIndex.foreach { case (clause, index) =>
-      tablesRead(clause, cteBody).foreach { key =>
+      tablesRead(clause, cteBodies).foreach { key =>
         firstWriters.get(normalize(key)).foreach { case (writingIndex, target) =>
           throw QueryCompilationErrors.multiInsertReadAfterWriteError(
             target.relation, readingClause = index + 1, writingClause = writingIndex + 1)
         }
       }
-      // A clause that reads the table it writes is not checked against its own write.
+      // A clause that reads the table it writes is not checked against its own write, which is
+      // added after its reads are checked. It is checked against an earlier write of that table.
       writeTarget(clause).foreach { target =>
         target.keys.foreach(key => firstWriters.getOrElseUpdate(normalize(key), index -> target))
       }
@@ -170,16 +182,16 @@ class MultiInsertReadAfterWriteCheck(
 
   // The keys of the tables a clause reads: in its query, in the subqueries and views it reads, in
   // the queries that commands such as InsertIntoDataSourceCommand hold outside of their children,
-  // and in the bodies of the CTEs it references.
+  // and in the bodies of the CTEs it references: every body of a CTE id that `cteBodies` gives.
   private def tablesRead(
       clause: LogicalPlan,
-      cteBody: Long => Option[LogicalPlan]): Seq[TableKey] = {
+      cteBodies: Long => Seq[LogicalPlan]): Seq[TableKey] = {
     val keys = mutable.ArrayBuffer.empty[TableKey]
     val visitedCtes = mutable.HashSet.empty[Long]
     def visit(plan: LogicalPlan): Unit = foreachNestedPlan(plan) {
       case ref: CTERelationRef =>
         // A clause can reference one CTE several times.
-        if (visitedCtes.add(ref.cteId)) cteBody(ref.cteId).foreach(visit)
+        if (visitedCtes.add(ref.cteId)) cteBodies(ref.cteId).foreach(visit)
       case l: LogicalRelation =>
         keys ++= logicalRelationKeys(l)
       case h: HiveTableRelation =>

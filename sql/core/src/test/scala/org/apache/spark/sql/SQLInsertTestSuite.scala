@@ -25,6 +25,7 @@ import org.apache.spark.{SparkConf, SparkNumberFormatException, SparkThrowable}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.Hex
 import org.apache.spark.sql.catalyst.parser.ParseException
+import org.apache.spark.sql.catalyst.plans.logical.CTERelationDef
 import org.apache.spark.sql.connector.{LookupOnlyTableCatalogOptionsSource, WritableLookupOnlyTableCatalog}
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, Identifier, InMemoryPartitionTableCatalog, TableCatalog}
 import org.apache.spark.sql.execution.{CommandExecutionMode, CommandResultExec}
@@ -583,18 +584,28 @@ trait SQLInsertTestSuite extends QueryTest with AdaptiveSparkPlanHelper {
       query: String,
       readingClause: Int,
       writingClause: Int): Unit = {
+    checkMultiInsertReadAfterWriteError(query, "t1", readingClause, writingClause)
+    checkAnswer(spark.table("t1"), Seq(Row(1), Row(2)))
+    checkAnswer(spark.table("t2"), Row(3))
+    checkAnswer(spark.table("t3"), Nil)
+  }
+
+  // Checks that `query` fails before any clause runs, as its clause `readingClause` reads `table`
+  // after the earlier clause `writingClause` writes it.
+  protected def checkMultiInsertReadAfterWriteError(
+      query: String,
+      table: String,
+      readingClause: Int,
+      writingClause: Int): Unit = {
     checkError(
       exception = intercept[AnalysisException](sql(query)),
       condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
       sqlState = Some("42809"),
       parameters = Map(
-        "relation" -> ".*`t1`",
+        "relation" -> s".*`$table`",
         "readingClause" -> readingClause.toString,
         "writingClause" -> writingClause.toString),
       matchPVals = true)
-    checkAnswer(spark.table("t1"), Seq(Row(1), Row(2)))
-    checkAnswer(spark.table("t2"), Row(3))
-    checkAnswer(spark.table("t3"), Nil)
   }
 
   test("multi-insert rejects a clause that reads the source an earlier clause appends to") {
@@ -656,6 +667,102 @@ trait SQLInsertTestSuite extends QueryTest with AdaptiveSparkPlanHelper {
     }
   }
 
+  // Creates s = (1), ta = (1), tb = (2), empty y and z, and the temporary views a over ta and b
+  // over tb, whose stored plans each have a CTE with the same id: CACHE TABLE ... AS WITH stores
+  // the analyzed plan of its view if spark.sql.legacy.storeAnalyzedPlanForView is true, and the
+  // CTE ids of that plan start from 0.
+  private def withViewsWhoseCtesHaveTheSameId(f: => Unit): Unit = {
+    withSQLConf(SQLConf.STORE_ANALYZED_PLAN_FOR_VIEW.key -> "true") {
+      withTable("s", "y", "z", "ta", "tb") {
+        Seq("s", "y", "z", "ta", "tb").foreach(createTable(_, Seq("i"), Seq("int")))
+        sql("INSERT INTO s VALUES (1)")
+        sql("INSERT INTO ta VALUES (1)")
+        sql("INSERT INTO tb VALUES (2)")
+        withTempView("a", "b") {
+          sql("CACHE TABLE a AS WITH x AS (SELECT i FROM ta) SELECT i FROM x")
+          sql("CACHE TABLE b AS WITH x AS (SELECT i FROM tb) SELECT i FROM x")
+          val cteIds = Seq("a", "b").map { view =>
+            spark.sessionState.catalog.getRawTempView(view).flatMap(_.plan).toSeq
+              .flatMap(_.collectWithSubqueries { case cteDef: CTERelationDef => cteDef.id })
+          }
+          assert(cteIds.head.nonEmpty && cteIds.head == cteIds(1), cteIds)
+          f
+        }
+      }
+    }
+  }
+
+  test("multi-insert rejects a clause that reads a view whose CTE has the id of the CTE of " +
+      "another view that reads an earlier clause's target") {
+    withViewsWhoseCtesHaveTheSameId {
+      // At run time, Spark gives the CTE reference of b the body of the CTE of a, so the second
+      // clause reads ta and, depending on the plan, can read it after the first clause wrote it.
+      checkMultiInsertReadAfterWriteError(
+        """WITH RECURSIVE c AS (SELECT i FROM a)
+          |FROM s
+          |INSERT INTO ta SELECT i
+          |INSERT INTO z SELECT i WHERE i IN (SELECT i FROM b)
+          |""".stripMargin,
+        table = "ta",
+        readingClause = 2,
+        writingClause = 1)
+      checkAnswer(spark.table("ta"), Row(1))
+      checkAnswer(spark.table("z"), Nil)
+    }
+  }
+
+  test("multi-insert rejects a clause that reads through a CTE a view whose CTE has the id of " +
+      "the CTE of another view that reads an earlier clause's target") {
+    withViewsWhoseCtesHaveTheSameId {
+      // The third clause reads b through c. The CTE of b has the id of the CTE of a, which reads
+      // ta, so the check counts the third clause as a read of ta, which the second clause writes.
+      checkMultiInsertReadAfterWriteError(
+        """WITH RECURSIVE c AS (SELECT i FROM b)
+          |FROM s
+          |INSERT INTO y SELECT i WHERE EXISTS (SELECT 1 FROM a)
+          |INSERT INTO ta SELECT i
+          |INSERT INTO z SELECT i WHERE EXISTS (SELECT 1 FROM c)
+          |""".stripMargin,
+        table = "ta",
+        readingClause = 3,
+        writingClause = 2)
+      checkAnswer(spark.table("y"), Nil)
+      checkAnswer(spark.table("ta"), Row(1))
+      checkAnswer(spark.table("z"), Nil)
+    }
+  }
+
+  test("multi-insert rejects a clause that reads an earlier clause's target through a view " +
+      "when another view has a CTE with the same id") {
+    withViewsWhoseCtesHaveTheSameId {
+      checkMultiInsertReadAfterWriteError(
+        "FROM s INSERT INTO tb SELECT i WHERE EXISTS (SELECT 1 FROM a) " +
+          "INSERT INTO z SELECT i WHERE EXISTS (SELECT 1 FROM b)",
+        table = "tb",
+        readingClause = 2,
+        writingClause = 1)
+      checkAnswer(spark.table("tb"), Row(2))
+      checkAnswer(spark.table("z"), Nil)
+    }
+  }
+
+  test("multi-insert rejects a clause that reads an earlier clause's target through a CTE of a " +
+      "WITH RECURSIVE clause that reads a view when another view has a CTE with the same id") {
+    withViewsWhoseCtesHaveTheSameId {
+      checkMultiInsertReadAfterWriteError(
+        """WITH RECURSIVE c AS (SELECT i FROM b)
+          |FROM s
+          |INSERT INTO tb SELECT i WHERE EXISTS (SELECT 1 FROM a)
+          |INSERT INTO z SELECT i WHERE EXISTS (SELECT 1 FROM c)
+          |""".stripMargin,
+        table = "tb",
+        readingClause = 2,
+        writingClause = 1)
+      checkAnswer(spark.table("tb"), Row(2))
+      checkAnswer(spark.table("z"), Nil)
+    }
+  }
+
   test("multi-insert rejects a clause whose scalar subquery reads a table an earlier clause " +
       "writes") {
     withMultiInsertTables {
@@ -707,6 +814,19 @@ trait SQLInsertTestSuite extends QueryTest with AdaptiveSparkPlanHelper {
         "FROM t2 INSERT INTO t1 SELECT i INSERT INTO t1 SELECT i + 1 " +
           "INSERT INTO t3 SELECT i WHERE i NOT IN (SELECT i FROM t1)",
         readingClause = 3,
+        writingClause = 1)
+    }
+  }
+
+  test("multi-insert rejects a clause that reads and writes a table that an earlier clause " +
+      "writes") {
+    withMultiInsertTables {
+      // The second clause writes t1 itself, but it reads t1 after the first clause appended to it.
+      // The first clause appends: a static INSERT OVERWRITE of a file source table whose query
+      // reads the table fails with UNSUPPORTED_OVERWRITE.TABLE before the check runs.
+      checkMultiInsertReadsEarlierTarget(
+        "FROM t1 INSERT INTO t1 SELECT i WHERE i > 1 INSERT INTO t1 SELECT i",
+        readingClause = 2,
         writingClause = 1)
     }
   }
