@@ -295,7 +295,11 @@ class QueryExecution(
   // therefore, refresh captured table versions to reflect latest data
   private val lazyTableVersionsRefreshed = LazyTry {
     if (refreshPhaseEnabled) {
-      V2TableRefreshUtil.refresh(sparkSession, commandExecuted, versionedOnly = true)
+      V2TableRefreshUtil.refresh(
+        sparkSession,
+        commandExecuted,
+        versionedOnly = true,
+        transaction = transactionOpt)
     } else {
       commandExecuted
     }
