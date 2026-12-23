@@ -765,7 +765,8 @@ class ArrowUtilsSuite extends SparkFunSuite {
     assert(field.getChildren.asScala.map(_.getName).toSeq === Seq("i", "s"))
     assert(field.getMetadata.isEmpty)
 
-    // Being stored as a struct is not enough: other struct-backed types stay unsupported.
+    // Being stored as a struct is not enough: a struct-backed framework type that
+    // isSupportedByArrow does not list, such as this test type, stays unsupported.
     val frameworkStruct = TestStructBackedType()
     assert(PhysicalDataType(frameworkStruct).isInstanceOf[PhysicalStructType])
     assert(!ArrowUtils.isSupportedByArrow(frameworkStruct))

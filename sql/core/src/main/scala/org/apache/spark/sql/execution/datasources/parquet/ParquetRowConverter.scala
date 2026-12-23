@@ -1149,8 +1149,8 @@ private[parquet] object ParquetRowConverter {
   }
 
   /**
-   * Builds a [[ParquetRowConverter]] for a struct-shaped value. It is shared by the `StructType`
-   * case of the row converter and by struct-backed framework types (see
+   * Builds a [[ParquetRowConverter]] for a struct-shaped value. It is shared by the struct-like
+   * (STRUCT or OBJECT) case of the row converter and by struct-backed framework types (see
    * `StructBackedParquetTypeOps`), so that both handle nesting in arrays and maps the same way.
    *
    * SPARK-30338: avoid unnecessary InternalRow copying for nested structs. There are two cases:
