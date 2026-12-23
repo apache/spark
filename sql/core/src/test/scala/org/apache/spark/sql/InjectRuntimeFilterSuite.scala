@@ -2260,6 +2260,8 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
             SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "0",
             SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
             SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "false",
+            SQLConf.JSON_EXPRESSION_OPTIMIZATION.key -> "true",
+            SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "true",
             SQLConf.GET_JSON_OBJECT_SHARED_PARSING_ENABLED.key -> sharedParsing.toString,
             SQLConf.DELEGATE_EXPRESSION_ENABLED.key -> delegates.toString) {
             val df = query("")
@@ -2291,6 +2293,30 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
                 s"$otherFilter sharedParsing=$sharedParsing delegates=$delegates:\n$otherPlan")
               checkAnswer(withOtherFilter, expected)
             }
+            // The shared parse in the plan of a subquery that the filter reads does not keep the
+            // creation side from getting a bloom filter. The get_json_object calls of a projection
+            // below the subquery's aggregate are shared, unlike those in the aggregate itself.
+            val sharedSubquery = "SELECT max(length(a) + length(b)) FROM (SELECT " +
+              "get_json_object(j, '$.k') AS a, get_json_object(j, '$.v') AS b FROM rf_json_dim)"
+            val withSharedSubquery = query(s" AND length(d.v) < ($sharedSubquery)")
+            val sharedSubqueryPlan = withSharedSubquery.queryExecution.optimizedPlan
+            def holds(plan: LogicalPlan)(f: Expression => Boolean): Boolean =
+              plan.exists(_.expressions.exists(_.exists(f)))
+            def isBloomFilterAggregate(e: Expression): Boolean = e match {
+              case a: AggregateExpression => a.aggregateFunction.isInstanceOf[BloomFilterAggregate]
+              case _ => false
+            }
+            // The bloom filter's own subquery, whose plan holds the creation side, is left out.
+            val otherSubqueryPlans = sharedSubqueryPlan.flatMap(_.expressions.flatMap(_.collect {
+              case s: ScalarSubquery if !holds(s.plan)(isBloomFilterAggregate) => s.plan
+            }))
+            assert(otherSubqueryPlans.exists(holds(_)(isSharedParse)) == sharedParsing,
+              s"sharedParsing=$sharedParsing delegates=$delegates:\n$sharedSubqueryPlan")
+            val sharedSubqueryMightContains = sharedSubqueryPlan.flatMap(
+              _.expressions.flatMap(_.collect { case b: BloomFilterMightContain => b }))
+            assert(sharedSubqueryMightContains.size == 1,
+              s"sharedParsing=$sharedParsing delegates=$delegates:\n$sharedSubqueryPlan")
+            checkAnswer(withSharedSubquery, expected)
           }
         }
       }

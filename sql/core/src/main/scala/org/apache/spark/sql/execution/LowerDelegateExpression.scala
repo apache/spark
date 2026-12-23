@@ -18,6 +18,7 @@
 package org.apache.spark.sql.execution
 
 import org.apache.spark.sql.catalyst.expressions.{DelegateExpression, DynamicPruningSubquery, Expression}
+import org.apache.spark.sql.catalyst.optimizer.PerPartitionRuntimeFilterSubquery
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{DELEGATE_EXPRESSION, DYNAMIC_PRUNING_SUBQUERY}
@@ -39,31 +40,31 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.{DELEGATE_EXPRESSION, DYN
  * source table, and streaming V2 source pushdown. The [[DelegateExpression]] doc describes these
  * cases.
  *
- * The build keys of a [[DynamicPruningSubquery]], and the keys and value of the broadcast it may
- * reuse instead, are not its children, so the traversal does not reach them. They are lowered here
- * explicitly, as the planner builds the subquery broadcast and its broadcast mode from them. The
- * build query and the reused broadcast's plan are lowered when they are planned on their own.
+ * The build keys of a [[DynamicPruningSubquery]] are not its children, so the traversal does not
+ * reach them. They are lowered here explicitly, as the planner builds the subquery broadcast and
+ * its broadcast mode from them. The keys and value of a broadcast it may reuse instead never hold a
+ * delegate, because `ReusableBroadcastValueProjection` admits only attribute keys and an allowlist
+ * of value expressions. The build query and the reused broadcast's plan are lowered when they are
+ * planned on their own. The plan of a `PerPartitionRuntimeFilterSubquery` is lowered here as well,
+ * because the V2 scan strategy plans the aggregate of that creation side in the same planner pass
+ * rather than through `createSparkPlan`.
  */
 object LowerDelegateExpression extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan =
     plan.transformAllExpressionsWithPruning(
       _.containsAnyPattern(DELEGATE_EXPRESSION, DYNAMIC_PRUNING_SUBQUERY)) {
       case d: DelegateExpression => lower(d)
-      case dpp: DynamicPruningSubquery if hasDelegateInFields(dpp) =>
-        val projection = dpp.broadcastValueProjection.map { p =>
-          p.copy(
-            sourceHashKeys = p.sourceHashKeys.map(lowerAll),
-            valueExpression = lowerAll(p.valueExpression))
-        }
-        dpp.copy(buildKeys = dpp.buildKeys.map(lowerAll))(projection)
+      case dpp: DynamicPruningSubquery
+          if dpp.buildKeys.exists(_.containsPattern(DELEGATE_EXPRESSION)) =>
+        dpp.copy(buildKeys = dpp.buildKeys.map(lowerAll))(dpp.broadcastValueProjection)
+      // A delegate in the build keys of a dynamic partition pruning subquery in the placeholder's
+      // plan sets no DELEGATE_EXPRESSION bit, as those keys are not children, hence the second
+      // pattern.
+      case p: PerPartitionRuntimeFilterSubquery
+          if p.plan.containsAnyPattern(DELEGATE_EXPRESSION, DYNAMIC_PRUNING_SUBQUERY) =>
+        val lowered = apply(p.plan)
+        if (lowered eq p.plan) p else p.withNewPlan(lowered)
     }
-
-  private def hasDelegateInFields(dpp: DynamicPruningSubquery): Boolean = {
-    val projectionExpressions = dpp.broadcastValueProjection.toSeq.flatMap { p =>
-      p.valueExpression +: p.sourceHashKeys
-    }
-    (dpp.buildKeys ++ projectionExpressions).exists(_.containsPattern(DELEGATE_EXPRESSION))
-  }
 
   private def lowerAll(expression: Expression): Expression =
     expression.transformDownWithPruning(_.containsPattern(DELEGATE_EXPRESSION)) {

@@ -48,8 +48,9 @@ import org.apache.spark.sql.types.DataType
  *
  * `name`/`inputs` are purely informational (EXPLAIN/SQL): nothing enforces that `definition`
  * matches what they claim, and later rules rewrite `definition` but not `inputs`.
- * `LowerDelegateExpression` strips the wrapper to `definition` in the plan's expressions and in the
- * build keys of dynamic partition pruning, in `QueryExecution.createSparkPlan` -- the single entry
+ * `LowerDelegateExpression` strips the wrapper to `definition` in the plan's expressions, in the
+ * build keys of dynamic partition pruning and in the creation-side plans of per-partition runtime
+ * bloom filters, in `QueryExecution.createSparkPlan` -- the single entry
  * point to the planner, used by both the main query and AQE re-planning -- so the planner and every
  * physical consumer of those expressions (join-key extraction, data source pushdown during
  * planning, columnar rules, codegen) see the real executed expression. Data source V2 pushdown runs

@@ -1351,9 +1351,9 @@ case class AdaptiveSparkPlanExec(
       logicalPlan.invalidateStatsCache()
       val optimized = optimizer.execute(logicalPlan)
       // Strip DelegateExpression once here and reuse the SAME lowered tree for both planning and
-      // the returned logical plan. `createSparkPlan` is the single place that strips
-      // DelegateExpression before planning; feeding it the already-lowered tree makes its internal
-      // strip a no-op (the same instance is returned when no delegate remains), so the re-planned
+      // the returned logical plan. `createSparkPlan` also strips DelegateExpression before
+      // planning; feeding it the already-lowered tree makes that strip a no-op (the same instance
+      // is returned when no delegate remains), so the re-planned
       // stage sees the real executed expression AND the physical plan's `logicalLink` targets point
       // at `lowered`'s own nodes. Returning the unlowered `optimized` instead would leave those
       // links pointing at lowered copies absent from the returned tree, so

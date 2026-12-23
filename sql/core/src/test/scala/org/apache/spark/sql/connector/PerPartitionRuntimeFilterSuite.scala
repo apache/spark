@@ -24,7 +24,7 @@ import org.apache.spark.rdd.SortedMergeCoalescedRDD
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, BloomFilterMightContain, DynamicPruningExpression, DynamicPruningSubquery, Expression, GetStructField, Literal, PlanExpression, Rand, ScalarSubquery, TransformExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, BloomFilterMightContain, DelegateExpression, DynamicPruningExpression, DynamicPruningSubquery, Expression, GetStructField, Literal, PlanExpression, Rand, ScalarSubquery, TransformExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
 import org.apache.spark.sql.catalyst.optimizer.{CleanupPerPartitionRuntimeFilters, PerPartitionRuntimeFilterSubquery}
 import org.apache.spark.sql.catalyst.plans.Inner
@@ -1839,5 +1839,43 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
     catalog.createFunction(Identifier.of(Array.empty, "bucket"), UnboundIntBucketFunction)
     createTables()
     checkNoRuntimeFilter(join())
+  }
+
+  Seq(true, false).foreach { adaptive =>
+    test(s"SPARK-57512: a delegate on the creation side is lowered in the scan's aggregate " +
+        s"(AQE $adaptive)") {
+      createTables()
+      // right() is a DelegateExpression in the optimized plan. With `d.flag > 0` rather than
+      // `d.flag = 1`, constant propagation does not fold the right() predicate away.
+      def query(): DataFrame = sql(
+        """
+          |SELECT f.id, f.v
+          |FROM testcat.ns.fact f JOIN testcat.ns.dim d ON f.id = d.id
+          |WHERE d.flag > 0 AND right(CAST(d.flag AS STRING), 1) = '1'
+          |""".stripMargin)
+      def hasDelegate(expressions: Seq[Expression]): Boolean =
+        expressions.exists(_.exists(_.isInstanceOf[DelegateExpression]))
+      Seq(true, false).foreach { delegates =>
+        withSQLConf(
+            ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+            DELEGATE_EXPRESSION_ENABLED.key -> delegates.toString) {
+          withoutGlobalBloomFilter("dim") {
+            val df = query()
+            val placeholders = perPartitionFilters(df)
+            assert(placeholders.size == 1, df.queryExecution.optimizedPlan)
+            assert(placeholders.exists(_.plan.exists(p => hasDelegate(p.expressions))) ==
+              delegates, s"delegates $delegates:\n${df.queryExecution.optimizedPlan}")
+            checkAnswer(df, expectedRows)
+            val plan = df.queryExecution.executedPlan
+            val scans = storageFilterScans(plan)
+            assert(scans.map(tableOf) == Seq("fact"), plan)
+            val withDelegate = scans.flatMap(_.bloomFilterAggregate).flatMap { aggregate =>
+              collect(aggregate) { case node if hasDelegate(node.expressions) => node }
+            }
+            assert(withDelegate.isEmpty, s"delegates $delegates:\n$plan")
+          }
+        }
+      }
+    }
   }
 }

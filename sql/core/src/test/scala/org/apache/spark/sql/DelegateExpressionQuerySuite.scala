@@ -20,7 +20,7 @@ package org.apache.spark.sql
 import java.util.Locale
 
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, BroadcastValueProjection, Cast, DelegateExpression, DynamicPruningSubquery, Expression, Literal, MultiGetJsonObject, Right, Substring, Upper}
+import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Cast, DelegateExpression, DynamicPruningSubquery, Expression, Literal, MultiGetJsonObject, Right, Substring, Upper}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, LocalRelation, LogicalPlan, OneRowRelation, Project}
 import org.apache.spark.sql.execution.{LowerDelegateExpression, SubqueryBroadcastExec, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
@@ -218,6 +218,7 @@ class DelegateExpressionQuerySuite
     import testImplicits._
     Seq(true, false).foreach { enabled =>
       withSQLConf(
+        SQLConf.JSON_EXPRESSION_OPTIMIZATION.key -> "true",
         SQLConf.GET_JSON_OBJECT_SHARED_PARSING_ENABLED.key -> "true",
         SQLConf.DELEGATE_EXPRESSION_ENABLED.key -> enabled.toString) {
         val df = Seq("""{"a":1,"b":2}""").toDF("j")
@@ -336,26 +337,22 @@ class DelegateExpressionQuerySuite
     }
   }
 
-  test("LowerDelegateExpression lowers the keys and value of a reused broadcast in DPP") {
-    // A `DynamicPruningSubquery` can carry a projection of an existing broadcast, whose keys and
-    // value the planner uses in place of the build keys. They are not children either.
+  test("LowerDelegateExpression lowers the build keys of a dynamic partition pruning subquery") {
+    // The build keys of a `DynamicPruningSubquery` are not its children, so the rule lowers them
+    // on its own.
     val key = AttributeReference("k", StringType)()
     val partition = AttributeReference("p", StringType)()
-    val source = LocalRelation(key)
     val delegate = DelegateExpression("wrap", Seq(key), Upper(key))
     val pruning = DynamicPruningSubquery(
       pruningKey = partition,
-      buildQuery = source,
+      buildQuery = LocalRelation(key),
       buildKeys = Seq(delegate),
       broadcastKeyIndices = Seq(0),
-      onlyInBroadcast = true)(
-      Some(BroadcastValueProjection(source, Seq(delegate), delegate)))
+      onlyInBroadcast = true)()
     val plan = LowerDelegateExpression(Filter(pruning, LocalRelation(partition)))
     val lowered = plan.expressions.flatMap(_.collect { case d: DynamicPruningSubquery => d })
     assert(lowered.size == 1, plan)
-    val projection = lowered.head.broadcastValueProjection.get
-    val fields = lowered.head.buildKeys ++ projection.sourceHashKeys :+ projection.valueExpression
-    assert(fields == Seq.fill(3)(Upper(key)), fields)
+    assert(lowered.head.buildKeys == Seq(Upper(key)), lowered.head.buildKeys)
   }
 
   test("the delegate does not change how often right() evaluates its argument") {
