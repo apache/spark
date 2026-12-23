@@ -5663,6 +5663,17 @@ def initialize_jira():
         )
 
 
+def _update_checkout_commands() -> str:
+    # Checking out paths alone (`git checkout <ref> -- ...`) leaves HEAD unchanged, so
+    # `git merge-base --is-ancestor` would keep failing on the next run and pathspecs break when
+    # the script is invoked from `dev/`. Updating HEAD to the fetched master tip fixes both and
+    # keeps the script and `dev/prmerge/` in sync.
+    return (
+        f"    git fetch {PUSH_REMOTE_NAME} master && git checkout --detach FETCH_HEAD\n"
+        f"(or `git pull --ff-only {PUSH_REMOTE_NAME} master` if you are on local master)"
+    )
+
+
 def check_script_up_to_date():
     # Running a stale merge script can silently reintroduce already-fixed behavior (e.g. skipping
     # JIRA resolution). Rather than download the whole file, ask GitHub only for the latest commit
@@ -5704,15 +5715,13 @@ def check_script_up_to_date():
 
     fail(
         "Your local %s is out of date: apache/spark master has a newer revision (%s) that is not "
-        "in your local history. Update it before merging, e.g.:\n"
-        "    git fetch %s master && git checkout --no-overlay %s/master -- %s dev/prmerge\n"
+        "in your local history. Update your checkout before merging, e.g.:\n"
+        "%s\n"
         "then re-run. Set SKIP_VERSION_CHECK=1 to bypass (e.g. when changing this script itself)."
         % (
             MERGE_SCRIPT_REPO_PATH,
             latest_sha[:12],
-            PUSH_REMOTE_NAME,
-            PUSH_REMOTE_NAME,
-            MERGE_SCRIPT_REPO_PATH,
+            _update_checkout_commands(),
         )
     )
 
@@ -6005,10 +6014,8 @@ def run_prmerge_tests() -> bool:
     start_dir = os.path.join(script_dir, "prmerge", "tests")
     not_found = "prmerge tests were not found; refusing to merge.\n"
     hint = (
-        "If dev/prmerge/ is behind master, update it with the script:\n"
-        f"    git fetch {PUSH_REMOTE_NAME} master && "
-        f"git checkout --no-overlay {PUSH_REMOTE_NAME}/master -- "
-        "dev/merge_spark_pr.py dev/prmerge\n"
+        "If your checkout is behind master, update it before merging, e.g.:\n"
+        f"{_update_checkout_commands()}\n"
     )
     # discover() raises ImportError when this directory is missing.
     if not os.path.isdir(start_dir):
