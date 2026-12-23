@@ -4466,7 +4466,7 @@
   },
   "INVALID_BUCKET_COLUMN_DATA_TYPE" : {
     "message" : [
-      "Cannot use <type> for bucket column. Collated data types are not supported for bucketing."
+      "Cannot use <type> for bucket column. Collated data types and OBJECT types are not supported for bucketing."
     ],
     "sqlState" : "42601"
   },

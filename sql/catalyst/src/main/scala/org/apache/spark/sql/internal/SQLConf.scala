@@ -1006,7 +1006,11 @@ object SQLConf {
   val OBJECT_TYPE_ENABLED =
     buildConf("spark.sql.objectType.enabled")
       .internal()
-      .doc("When true, enables creation of OBJECT values.")
+      .doc("When true, enables OBJECT in SQL type declarations, CAST targets and schema strings " +
+        "written as DDL or JSON. This setting does not affect reading a stored schema from its " +
+        "JSON form. While it is on, the lexer treats a '<' after OBJECT as opening a type list, " +
+        "so SQL that compares an identifier named object with '<' and later uses a shift '>>' " +
+        "or '>>>', with no '>' comparison in between, fails to parse.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -11407,6 +11411,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def timestampNanosTypesEnabled: Boolean = getConf(TIMESTAMP_NANOS_TYPES_ENABLED)
 
   override def isVectorTypeEnabled: Boolean = getConf(VECTOR_TYPE_ENABLED)
+
+  override def objectTypeEnabled: Boolean = getConf(OBJECT_TYPE_ENABLED)
 
   override def isFileTypeEnabled: Boolean = getConf(FILE_TYPE_ENABLED)
 
