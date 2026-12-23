@@ -297,6 +297,57 @@ class RocksDBCheckpointFailureInjectionSuite extends StreamTest {
   }
 
   /**
+   * The stale file check lists DFS before the upload. If that fails, the local checkpoint of the
+   * snapshot, which hard-links the SST files, must be released.
+   */
+  Seq(false, true).foreach { ifEnableStateStoreCheckpointIds =>
+    Seq(false, true).foreach { forceSnapshot =>
+      test(
+        "SPARK-63174: Failed stale file check releases the snapshot " +
+        s"ifEnableStateStoreCheckpointIds = $ifEnableStateStoreCheckpointIds " +
+        s"forceSnapshot = $forceSnapshot") {
+        val hadoopConf = new Configuration()
+        hadoopConf.set(STREAMING_CHECKPOINT_FILE_MANAGER_CLASS.parent.key, fileManagerClassName)
+        withTempDirAllowFailureInjection { (remoteDir, injectionState) =>
+          withSQLConf(
+            RocksDBConf.ROCKSDB_SQL_CONF_NAME_PREFIX +
+              ".changelogCheckpointing.enabled" -> "true") {
+            val conf = RocksDBConf(StateStoreConf(SQLConf.get)).copy(
+              minDeltasForSnapshot = 0, compactOnCommit = false)
+            withDB(
+              remoteDir.getAbsolutePath,
+              version = 0,
+              conf = conf,
+              hadoopConf = hadoopConf,
+              enableStateStoreCheckpointIds = ifEnableStateStoreCheckpointIds) { db =>
+              def checkpointDirs: Seq[String] = db.localRootDir.list().toSeq
+                .filter(_.startsWith("checkpoint-"))
+
+              db.put("key1", "value1")
+              val checkpointId1 = commitAndGetCheckpointId(db)
+              db.doMaintenance()
+              db.load(1, checkpointId1)
+              db.put("key2", "value2")
+              if (!forceSnapshot) {
+                db.commit()
+                assert(checkpointDirs.size == 1)
+              }
+
+              injectionState.shouldFailExist = true
+              val e = intercept[IOException] {
+                if (forceSnapshot) db.commit(forceSnapshot = true) else db.doMaintenance()
+              }
+              injectionState.shouldFailExist = false
+              assert(e.getMessage.contains("Fake File Exists Failure"))
+              assert(checkpointDirs.isEmpty)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * This test is to simulate the case where
    * 1. A snapshot reuses an SST file which another instance's maintenance has deleted
    * 2. The upload of this snapshot, including the replacement of the SST file, fails

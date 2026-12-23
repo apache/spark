@@ -4296,9 +4296,23 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
     Seq(true, false).foreach { enableStateStoreCheckpointIds =>
       testWithChangelogCheckpointingEnabled(s"SPARK-63174: $testName - " +
         s"with enableStateStoreCheckpointIds = $enableStateStoreCheckpointIds") {
-        testBody(enableStateStoreCheckpointIds)
+        val formatVersion = if (enableStateStoreCheckpointIds) "2" else "1"
+        withSQLConf(SQLConf.STATE_STORE_CHECKPOINT_FORMAT_VERSION.key -> formatVersion) {
+          testBody(enableStateStoreCheckpointIds)
+        }
       }
     }
+  }
+
+  /** The SST files that the snapshot in DFS references. Fails if any of them is missing. */
+  private def sstFilesInSnapshot(
+      remoteDir: String,
+      version: Long,
+      versionToUniqueId: mutable.Map[Long, String]): Set[String] = {
+    val fileManager = new RocksDBFileManager(remoteDir, Utils.createTempDir(), hadoopConf)
+    fileManager.loadCheckpointFromDfs(
+      version, Utils.createTempDir(), new RocksDBFileMapping(), versionToUniqueId.get(version))
+      .immutableFiles.map(_.dfsFileName).filter(_.endsWith(".sst")).toSet
   }
 
   private def listSstFilesInDfs(remoteDir: String): Set[String] = {
@@ -4306,7 +4320,7 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
       .map(_.getName).filter(_.endsWith(".sst")).toSet
   }
 
-  testStaleReusedFiles("unchanged SST file is uploaded only once") { enableCkptIds =>
+  testStaleReusedFiles("unchanged SST file is uploaded once per retention range") { enableCkptIds =>
     Seq(1, 5).foreach { minVersionsToRetain =>
       val conf = staleReusedFilesTestConf(minVersionsToRetain)
       withTempDir { dir =>
@@ -4314,14 +4328,18 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
         val versionToUniqueId = new mutable.HashMap[Long, String]()
         withDB(remoteDir, conf = conf, enableStateStoreCheckpointIds = enableCkptIds,
             versionToUniqueId = versionToUniqueId) { db =>
-          val uploadedSstFiles = (0 until 12).flatMap { version =>
+          val sstFiles = (0 until 12).map { version =>
             db.load(version, versionToUniqueId.get(version))
             if (version == 0) db.put("key", "value")
             db.commit()
             db.doMaintenance()
-            listSstFilesInDfs(remoteDir)
-          }.toSet
-          assert(uploadedSstFiles.size == 1)
+            sstFilesInSnapshot(remoteDir, version + 1, versionToUniqueId)
+          }
+          // A copy uploaded with version v is stale once the latest snapshot in DFS is version
+          // v + minVersionsToRetain, i.e. when the snapshot after that is uploaded.
+          val copies = sstFiles.grouped(minVersionsToRetain + 1).map(_.toSet).toSeq
+          assert(copies.forall(_.size == 1), sstFiles)
+          assert(copies.flatten.flatten.distinct.size == copies.size, sstFiles)
         }
 
         withDB(remoteDir, version = 12, conf = conf,
@@ -4330,6 +4348,82 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
           assert(toStr(db.get("key")) == "value")
         }
       }
+    }
+  }
+
+  testWithChangelogCheckpointingEnabled(
+    "SPARK-63174: replacement is reused even if reporting its upload fails") {
+    val conf = staleReusedFilesTestConf(minVersionsToRetain = 1)
+      .copy(reportSnapshotUploadLag = true)
+    // Fails as if the coordinator did not answer.
+    val eventForwarder = new RocksDBEventForwarder(
+        UUID.randomUUID().toString, StateStoreId("checkpoint", 0, 0)) {
+      override def reportSnapshotUploaded(version: Long): Unit = {
+        if (version == 3) throw new IOException("Fake report failure")
+      }
+    }
+    withTempDir { dir =>
+      val remoteDir = dir.getCanonicalPath
+      val db = new RocksDB(remoteDir, conf = conf, localRootDir = Utils.createTempDir(),
+        hadoopConf = hadoopConf, eventForwarder = Some(eventForwarder))
+      try {
+        val sstFiles = (1 to 4).map { version =>
+          db.load(version - 1)
+          if (version == 1) db.put("key", "value")
+          db.commit()
+          if (version == 3) {
+            // Uploads 3.zip with a new copy of the SST file of version 1.
+            intercept[IOException](db.doMaintenance())
+          } else {
+            db.doMaintenance()
+          }
+          sstFilesInSnapshot(remoteDir, version, mutable.Map.empty)
+        }
+        assert(sstFiles(2).nonEmpty && sstFiles(2) != sstFiles(1))
+        assert(sstFiles(3) == sstFiles(2))
+      } finally {
+        db.close()
+      }
+    }
+  }
+
+  test("SPARK-63174: uploaded replacements in RocksDBFileMapping") {
+    def file(dfsFileName: String): RocksDBImmutableFile =
+      RocksDBImmutableFile("001.sst", dfsFileName, sizeBytes = 10)
+
+    val mapping = new RocksDBFileMapping()
+    // The later version wins, in whichever order the uploads finish.
+    mapping.addUploadedReplacements(5, Map("a.sst" -> file("a5.sst"), "b.sst" -> file("b5.sst")))
+    mapping.addUploadedReplacements(4, Map("a.sst" -> file("a4.sst")))
+    mapping.addUploadedReplacements(6, Map("b.sst" -> file("b6.sst")))
+    assert(mapping.getUploadedReplacement("a.sst") ==
+      Some(RocksDBSnapshotFile(file("a5.sst"), reusedFromVersion = Some(5))))
+    assert(mapping.getUploadedReplacement("b.sst") ==
+      Some(RocksDBSnapshotFile(file("b6.sst"), reusedFromVersion = Some(6))))
+
+    // Loading a version purges the replacements uploaded with the same or a later version.
+    mapping.purgeIncompatibleMappingsForLoad(6)
+    assert(mapping.getUploadedReplacement("a.sst").isDefined)
+    assert(mapping.getUploadedReplacement("b.sst").isEmpty)
+    mapping.purgeIncompatibleMappingsForLoad(5)
+    assert(mapping.getUploadedReplacement("a.sst").isEmpty)
+
+    // Creating a snapshot removes the replacements of files that are not mapped any more.
+    withTempDir { dir =>
+      val fileManager =
+        new RocksDBFileManager(dir.getCanonicalPath, Utils.createTempDir(), hadoopConf)
+      val checkpointDir = Utils.createTempDir()
+      generateFiles(checkpointDir.getCanonicalPath, Seq("001.sst" -> 10, "002.sst" -> 10))
+      val (_, files) = mapping.createSnapshotFileMapping(fileManager, checkpointDir, version = 1)
+      val Seq(name1, name2) =
+        Seq("001.sst", "002.sst").map(files(_).immutableFile.dfsFileName)
+      mapping.snapshotsPendingUpload.clear()
+      mapping.addUploadedReplacements(2, Map(name1 -> file("c2.sst"), name2 -> file("d2.sst")))
+
+      Utils.deleteRecursively(new File(checkpointDir, "002.sst"))
+      mapping.createSnapshotFileMapping(fileManager, checkpointDir, version = 3)
+      assert(mapping.getUploadedReplacement(name1).isDefined)
+      assert(mapping.getUploadedReplacement(name2).isEmpty)
     }
   }
 
@@ -4383,24 +4477,52 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
     }
   }
 
-  testStaleReusedFiles("replaced stale file is reused by later snapshots") { enableCkptIds =>
-    val conf = staleReusedFilesTestConf(minVersionsToRetain = 1)
+  testStaleReusedFiles("replacement is reused until it is stale") { enableCkptIds =>
+    val conf = staleReusedFilesTestConf(minVersionsToRetain = 2)
     withTempDir { dir =>
       val remoteDir = dir.getCanonicalPath
       val versionToUniqueId = new mutable.HashMap[Long, String]()
       withDBReusingStaleFiles(remoteDir, conf, enableCkptIds, versionToUniqueId) { db =>
-        db.commit()
-        db.doMaintenance() // uploads 5.zip with a new copy of the stale file
-        val sstFiles = listSstFilesInDfs(remoteDir)
-
-        (5 until 10).foreach { version =>
-          db.load(version, versionToUniqueId.get(version))
+        // 1.zip is still retained, but its files are stale as 4.zip does not reference them.
+        val sstFiles1 = sstFilesInSnapshot(remoteDir, 1, versionToUniqueId)
+        assert(sstFiles1.nonEmpty)
+        val Seq(sstFiles5, sstFiles6, sstFiles7, sstFiles8) = (5 to 8).map { version =>
+          db.load(version - 1, versionToUniqueId.get(version - 1))
           db.commit()
           db.doMaintenance()
-          assert(listSstFilesInDfs(remoteDir) == sstFiles)
+          sstFilesInSnapshot(remoteDir, version, versionToUniqueId)
+        }
+        assert(sstFiles5.nonEmpty && sstFiles5.intersect(sstFiles1).isEmpty)
+        assert(sstFiles6 == sstFiles5)
+        assert(sstFiles7 == sstFiles5)
+        // The latest snapshot in DFS is version 7, so the files uploaded with version 5 are stale.
+        assert(sstFiles8.size == sstFiles5.size && sstFiles8.intersect(sstFiles5).isEmpty)
+      }
+      checkKeys(remoteDir, 8, conf, enableCkptIds, versionToUniqueId, numKeys = 4)
+    }
+  }
+
+  testStaleReusedFiles("lost SST file is uploaded again once it is stale") { enableCkptIds =>
+    val conf = staleReusedFilesTestConf(minVersionsToRetain = 1)
+    withTempDir { dir =>
+      val remoteDir = dir.getCanonicalPath
+      val versionToUniqueId = new mutable.HashMap[Long, String]()
+      withDB(remoteDir, conf = conf, enableStateStoreCheckpointIds = enableCkptIds,
+          versionToUniqueId = versionToUniqueId) { db =>
+        (0 until 3).foreach { version =>
+          db.load(version, versionToUniqueId.get(version))
+          if (version == 0) db.put("key1", "value1")
+          db.commit()
+          db.doMaintenance()
+          // 2.zip, the latest snapshot in DFS when 3.zip is uploaded, references the lost file.
+          if (version == 1) {
+            val sstFiles = listSstFilesInDfs(remoteDir)
+            assert(sstFiles.size == 1)
+            sstFiles.foreach(f => Utils.deleteRecursively(new File(s"$remoteDir/SSTs/$f")))
+          }
         }
       }
-      checkKeys(remoteDir, 10, conf, enableCkptIds, versionToUniqueId, numKeys = 4)
+      checkKeys(remoteDir, 3, conf, enableCkptIds, versionToUniqueId, numKeys = 1)
     }
   }
 
@@ -4413,36 +4535,35 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
         db.commit(forceSnapshot = true)
         // 5.zip is in DFS already, so this loads from it instead of replaying changelogs.
         checkKeys(remoteDir, 5, conf, enableCkptIds, versionToUniqueId, numKeys = 4)
+        val sstFiles5 = sstFilesInSnapshot(remoteDir, 5, versionToUniqueId)
 
         // The upload in maintenance reuses the files that the forced snapshot uploaded.
-        val sstFiles = listSstFilesInDfs(remoteDir)
         db.load(5, versionToUniqueId.get(5))
         db.commit()
         db.doMaintenance()
-        assert(listSstFilesInDfs(remoteDir).subsetOf(sstFiles))
+        assert(sstFilesInSnapshot(remoteDir, 6, versionToUniqueId) == sstFiles5)
       }
       checkKeys(remoteDir, 6, conf, enableCkptIds, versionToUniqueId, numKeys = 4)
     }
   }
 
-  testStaleReusedFiles("forced snapshot after snapshots uploaded in maintenance") { enableCkptIds =>
-    val conf = staleReusedFilesTestConf(minVersionsToRetain = 1)
-    withTempDir { dir =>
-      val remoteDir = dir.getCanonicalPath
-      val versionToUniqueId = new mutable.HashMap[Long, String]()
-      withDB(remoteDir, conf = conf, enableStateStoreCheckpointIds = enableCkptIds,
-          versionToUniqueId = versionToUniqueId) { db =>
-        (0 until 4).foreach { version =>
-          db.load(version, versionToUniqueId.get(version))
-          if (version == 0) db.put("key1", "value1")
+  testStaleReusedFiles("forced snapshot reuses replacement uploaded in maintenance") {
+    enableCkptIds =>
+      val conf = staleReusedFilesTestConf(minVersionsToRetain = 1)
+      withTempDir { dir =>
+        val remoteDir = dir.getCanonicalPath
+        val versionToUniqueId = new mutable.HashMap[Long, String]()
+        withDBReusingStaleFiles(remoteDir, conf, enableCkptIds, versionToUniqueId) { db =>
           db.commit()
-          db.doMaintenance()
+          db.doMaintenance() // uploads 5.zip with a new copy of the stale file
+          val sstFiles = listSstFilesInDfs(remoteDir)
+
+          db.load(5, versionToUniqueId.get(5))
+          db.commit(forceSnapshot = true)
+          assert(listSstFilesInDfs(remoteDir) == sstFiles)
         }
-        db.load(4, versionToUniqueId.get(4))
-        db.commit(forceSnapshot = true)
+        checkKeys(remoteDir, 6, conf, enableCkptIds, versionToUniqueId, numKeys = 4)
       }
-      checkKeys(remoteDir, 5, conf, enableCkptIds, versionToUniqueId, numKeys = 1)
-    }
   }
 
   testStaleReusedFiles("reload older version after stale file is replaced") { enableCkptIds =>

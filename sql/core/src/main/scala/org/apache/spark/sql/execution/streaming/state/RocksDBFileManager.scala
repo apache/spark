@@ -428,44 +428,20 @@ class RocksDBFileManager(
     }
   }
 
-  /**
-   * Get the (version, uniqueId) of the snapshots of the latest version available in DFS. There
-   * can be several with checkpoint unique ids. If none present, it returns an empty Seq.
-   */
-  def getLatestSnapshots(): Seq[(Long, Option[String])] = {
+  /** Get the latest snapshot version available in DFS. If none present, it returns 0. */
+  def getLatestSnapshotVersion(): Long = {
     val path = new Path(dfsRootDir)
     if (fm.exists(path)) {
-      val snapshots = fm.list(path, onlyZipFiles).toSeq
-        .map(_.getPath.getName.stripSuffix(".zip").split("_"))
-        .map {
-          case Array(version, uniqueId) => (version.toLong, Option(uniqueId))
-          case Array(version) => (version.toLong, None)
-        }
-      val latestVersion = snapshots.map(_._1).foldLeft(0L)(math.max)
-      snapshots.filter(_._1 == latestVersion)
+      val files = fm.list(path).map(_.getPath)
+      files.filter(onlyZipFiles.accept)
+        .map { fileName =>
+          fileName.getName.stripSuffix(".zip").split("_") match {
+            case Array(version, _) => version.toLong
+            case Array(version) => version.toLong
+          }
+        }.foldLeft(0L)(math.max)
     } else {
-      Seq.empty
-    }
-  }
-
-  /**
-   * Get the names of the DFS files that a snapshot present in DFS references. If the snapshot
-   * can't be read, e.g. since it was deleted concurrently, it returns an empty Set.
-   */
-  def getDfsFileNamesInSnapshot(version: Long, checkpointUniqueId: Option[String]): Set[String] = {
-    // Without a unique id, another executor can have overwritten the snapshot that we cached.
-    val cachedFiles = checkpointUniqueId.flatMap { _ =>
-      Option(versionToRocksDBFiles.get((version, checkpointUniqueId)))
-    }
-    try {
-      cachedFiles.getOrElse(getImmutableFilesFromVersionZip(version, checkpointUniqueId))
-        .map(_.dfsFileName).toSet
-    } catch {
-      case NonFatal(e) =>
-        logWarning(log"Error reading the files referenced by the snapshot of version " +
-          log"${MDC(LogKeys.VERSION_NUM, version)} uniqueId: " +
-          log"${MDC(LogKeys.UUID, checkpointUniqueId.getOrElse(""))}", e)
-        Set.empty
+      0
     }
   }
 
@@ -1049,14 +1025,12 @@ class RocksDBFileManager(
   /** Get the SST files required for a version from the version zip file in DFS */
   private def getImmutableFilesFromVersionZip(
       version: Long, checkpointUniqueId: Option[String] = None): Seq[RocksDBImmutableFile] = {
-    // Use a new directory each time, since snapshot upload and cleanup can run concurrently.
-    val unzipDir = Utils.createTempDir(localTempDir.getPath, "snapshot")
-    try {
-      unzipBatchZipFileFromDfs(version, checkpointUniqueId, unzipDir)
-      RocksDBCheckpointMetadata.readFromFile(localMetadataFile(unzipDir)).immutableFiles
-    } finally {
-      Utils.deleteRecursively(unzipDir)
-    }
+    Utils.deleteRecursively(localTempDir)
+    Utils.createDirectory(localTempDir)
+    unzipBatchZipFileFromDfs(version, checkpointUniqueId, localTempDir)
+    val metadataFile = localMetadataFile(localTempDir)
+    val metadata = RocksDBCheckpointMetadata.readFromFile(metadataFile)
+    metadata.immutableFiles
   }
 
   /**
