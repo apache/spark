@@ -458,14 +458,25 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
     }
   }
 
+  test("schema-less UUID conversion preserves external values when the preview is off") {
+    val value = values(2)
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      assert(CatalystTypeConverters.convertToCatalyst(value).asInstanceOf[UUID] eq value)
+      val array = CatalystTypeConverters.convertToCatalyst(Seq(value)).asInstanceOf[ArrayData]
+      assert(array.array.head.asInstanceOf[UUID] eq value)
+    }
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val bytes = CatalystTypeConverters.convertToCatalyst(value).asInstanceOf[Array[Byte]]
+      assert(bytes.sameElements(UuidUtils.toBytes(value)))
+    }
+  }
+
   test("UUID JVM boundaries respect the default-off gate") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
       Seq[() => Any](
         () => ExpressionEncoder[UUID](),
         () => Literal(values.head),
         () => Literal.create(values.head, UuidType),
-        () => CatalystTypeConverters.convertToCatalyst(values.head),
-        () => CatalystTypeConverters.convertToCatalyst(Seq(values.head)),
         () => CatalystTypeConverters.createToCatalystConverter(UuidType),
         () => CatalystTypeConverters.createToCatalystConverter(ArrayType(UuidType))
       ).foreach { action =>

@@ -784,6 +784,13 @@ class ExpressionParserSuite extends AnalysisTest {
         } else {
           assertEqual("c:['*']", Alias(SemiStructuredExtract($"c", "$['*']", legacy), "*")())
         }
+        assertEqual("c:a[*]", Alias(SemiStructuredExtract($"c", "$.a[*]", legacy), "a")())
+        assertEqual("c:a[*].b[0]",
+          Alias(SemiStructuredExtract($"c", "$.a[*].b[0]", legacy), "b")())
+        assertEqual("c:a[*][*]['b']",
+          Alias(SemiStructuredExtract($"c", "$.a[*][*]['b']", legacy), "b")())
+        assertEqual("c:[*]", SemiStructuredExtract($"c", "$[*]", legacy))
+        assertEqual("c:[*].b", Alias(SemiStructuredExtract($"c", "$[*].b", legacy), "b")())
         val spaceAlias = if (legacy) "key" else " key"
         assertEqual("c:[' key']",
           Alias(SemiStructuredExtract($"c", "$[' key']", legacy), spaceAlias)())

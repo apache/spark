@@ -149,10 +149,8 @@ private[window] final class SegmentTreeWindowFunctionFrame(
       numSegmentTreeFallbackFrames.foreach(_ += 1)
       return
     }
-    // Segtree path. Drop any retained fallback so its row-copy buffer from a
-    // prior small partition is GC-eligible; next small partition reallocates
-    // via `newFallback()`.
-    fallback = null
+    // A discarded sliding fallback will not get another prepare() to close its cursor.
+    closeFallback()
     resetSegtreeState()
     fallbackUsed = false
     tree = new WindowSegmentTree(
@@ -333,7 +331,16 @@ private[window] final class SegmentTreeWindowFunctionFrame(
     case _ => // in-memory iterator: no-op
   }
 
+  private def closeFallback(): Unit = {
+    fallback match {
+      case frame: AutoCloseable => frame.close()
+      case _ =>
+    }
+    fallback = null
+  }
+
   override def close(): Unit = {
+    closeFallback()
     if (tree != null) {
       tree.close()
       tree = null

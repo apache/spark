@@ -23,7 +23,12 @@ import java.time.{Duration, Instant, LocalDate, LocalDateTime, LocalTime, Period
 import org.apache.spark.{SparkFunSuite, SparkIllegalArgumentException}
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.UnsafeArrayData
+import org.apache.spark.sql.catalyst.expressions.{
+  BoundReference,
+  GenericInternalRow,
+  InterpretedSafeProjection,
+  UnsafeArrayData}
+import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjection
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeConstants, DateTimeUtils, GenericArrayData, IntervalUtils, STUtils}
 import org.apache.spark.sql.internal.SQLConf
@@ -59,6 +64,54 @@ class CatalystTypeConvertersSuite extends SparkFunSuite with SQLHelper {
   test("null handling for individual values") {
     for (dataType <- simpleTypes) {
       assert(CatalystTypeConverters.createToScalaConverter(dataType)(null) === null)
+    }
+  }
+
+  test("STRUCT and OBJECT use Row converters") {
+    val fields = Array(StructField("i", IntegerType), StructField("s", StringType))
+    val input = Row(1, "a")
+
+    Seq(StructType(fields), SqlObjectType(fields)).foreach { dataType =>
+      val toCatalyst = CatalystTypeConverters.createToCatalystConverter(dataType)
+      val toScala = CatalystTypeConverters.createToScalaConverter(dataType)
+      val catalyst = toCatalyst(input).asInstanceOf[InternalRow]
+
+      assert(catalyst.getInt(0) === 1)
+      assert(catalyst.getUTF8String(1).toString === "a")
+      val result = toScala(catalyst).asInstanceOf[Row]
+      assert(result.toSeq === input.toSeq)
+      assert(result.schema === StructType(fields))
+    }
+  }
+
+  test("interpreted safe projection converts unsafe STRUCT and OBJECT layouts to safe rows") {
+    val fields = Array(StructField("i", IntegerType))
+
+    Seq[DataType](StructType(fields), SqlObjectType(fields)).foreach { dataType =>
+      val unsafeProj = GenerateUnsafeProjection.generate(
+        Seq(BoundReference(0, dataType, nullable = false)))
+      val safeProj = InterpretedSafeProjection.createProjection(
+        Seq(BoundReference(0, dataType, nullable = false)))
+
+      val unsafeInput = unsafeProj(InternalRow(InternalRow(1)))
+      val result = safeProj(unsafeInput).getStruct(0, fields.length)
+      unsafeProj(InternalRow(InternalRow(2)))
+
+      assert(result.isInstanceOf[GenericInternalRow])
+      assert(result.getInt(0) === 1)
+    }
+  }
+
+  test("InternalRow writer copies STRUCT and OBJECT layouts") {
+    val fields = Array(StructField("i", IntegerType))
+
+    Seq(StructType(fields), SqlObjectType(fields)).foreach { dataType =>
+      val nested = new GenericInternalRow(Array[Any](1))
+      val output = new GenericInternalRow(1)
+
+      InternalRow.getWriter(0, dataType)(output, nested)
+      nested.setInt(0, 2)
+      assert(output.getStruct(0, fields.length).getInt(0) === 1)
     }
   }
 
