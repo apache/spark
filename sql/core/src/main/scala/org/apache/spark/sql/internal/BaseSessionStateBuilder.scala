@@ -274,8 +274,9 @@ abstract class BaseSessionStateBuilder(
         ViewSyncSchemaToMetaStore +:
         customCheckRules
 
-    // The check follows the CTE references of every clause, including those in a query that a
-    // V1 insert command holds outside of its children, so it needs the CTE definitions.
+    // The check follows the CTE references of every clause, including those in the query that
+    // InsertIntoDataSourceCommand or InsertIntoDataSourceDirCommand holds outside of its children,
+    // so it needs the CTE definitions.
     override val extendedCheckRulesBeforeCTEInlining: Seq[LogicalPlan => Unit] =
       Seq(new MultiInsertReadAfterWriteCheck(session))
   }

@@ -58,9 +58,11 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
    * Override to provide additional checks for correct analysis that need every CTE definition.
    * The rules above get a copy of the plan in which the CTEs are inlined, and that copy has no
    * definition of a CTE that the inlining put into its references. A reference in a plan that a
-   * node holds outside of its children, such as the query of a V1 insert command, is not inlined,
-   * so in that copy it has no body. These rules get the analyzed plan itself, in which every CTE
-   * definition is in its `WithCTE` node. They are evaluated after all the other checks.
+   * node holds outside of its children, such as the query of InsertIntoDataSourceCommand or
+   * InsertIntoDataSourceDirCommand, is not inlined, so in that copy it has no body when the
+   * inlining put its CTE into another reference and dropped the definition. These rules get the
+   * analyzed plan itself, in which every CTE definition is in its `WithCTE` node. They are
+   * evaluated after all the other checks.
    */
   val extendedCheckRulesBeforeCTEInlining: Seq[LogicalPlan => Unit] = Nil
 

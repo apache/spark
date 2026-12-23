@@ -266,6 +266,10 @@ class MultiInsertReadAfterWriteCheck(
   // A V1 read of `spark_catalog.db.t` and a V2 write of `t` in namespace `db` of `spark_catalog`
   // have the same key. Unless `spark.sql.caseSensitive` is true, names that differ only in case
   // have the same key, also for two tables of a catalog whose names are case-sensitive.
+  // TODO: When `spark.sql.caseSensitive` is true, names are compared as each relation spells
+  // them, so two spellings of one table that the catalog resolves alike get different keys, and a
+  // clause that reads the table under one spelling after an earlier clause writes it under the
+  // other is not rejected, unless another key, such as the path of the table, relates them.
   private def nameKey(nameParts: Seq[String]): TableKey = NameKey(
     if (SQLConf.get.caseSensitiveAnalysis) nameParts else nameParts.map(_.toLowerCase(Locale.ROOT)))
 }
