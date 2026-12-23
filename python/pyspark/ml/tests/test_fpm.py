@@ -18,6 +18,7 @@
 import tempfile
 
 import pyspark.sql.functions as sf
+from pyspark.errors import IllegalArgumentException
 from pyspark.ml.fpm import (
     FPGrowth,
     FPGrowthModel,
@@ -100,6 +101,11 @@ class FPMTestsMixin:
         ps.setIntermediateStorageLevel("DISK_ONLY")
         self.assertEqual(ps.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(ps.copy().getIntermediateStorageLevel(), "DISK_ONLY")
+        # Python accepts any level, so this error verifies forwarding to the JVM.
+        with self.assertRaisesRegex(
+            IllegalArgumentException, "intermediateStorageLevel given invalid value NONE"
+        ):
+            PrefixSpan(intermediateStorageLevel="NONE").findFrequentSequentialPatterns(df).collect()
         ps.setMinSupport(0.5)
         ps.setMaxPatternLength(5)
 
