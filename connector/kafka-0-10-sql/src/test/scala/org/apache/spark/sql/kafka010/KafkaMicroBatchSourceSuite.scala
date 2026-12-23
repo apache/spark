@@ -2718,11 +2718,6 @@ class KafkaSourceStressSuite extends KafkaSourceTest {
 
   import testImplicits._
 
-  // A consumer that still knows about a deleted topic can make the broker create it again. The
-  // query would then read a topic that the test does not expect, and never reach the expected
-  // offset.
-  override val brokerProps = Map("auto.create.topics.enable" -> "false")
-
   val topicId = new AtomicInteger(1)
 
   @volatile var topics: Seq[String] = (1 to 5).map(_ => newStressTopic)
