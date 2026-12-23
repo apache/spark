@@ -696,14 +696,16 @@ object SQLConf {
     .internal()
     .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
     .doc(s"How ${AVOID_DOUBLE_FILTER_EVAL.key} decides whether a LIKE or RLIKE expression is " +
-      "expensive. 0: every LIKE and RLIKE expression is expensive, as in 4.2.0 for a subject " +
-      "that is not a literal. 1: only one whose pattern is likely to be expensive to match. A " +
-      "streaming query keeps the version recorded in its checkpoint, and one restarted from a " +
-      "checkpoint without it uses 0.")
+      "expensive, and whether RLIKE literal simplification is allowed. 0: every LIKE and RLIKE " +
+      "expression is expensive, as in 4.2.0 for a subject that is not a literal. 1: only one " +
+      "whose pattern is likely to be expensive to match. 2: as 1, and RLIKE literal " +
+      "simplification is allowed when its own enablement setting is true. A streaming query " +
+      "keeps the version recorded in its checkpoint, and one restarted from a checkpoint " +
+      "without it uses 0.")
     .version("4.2.2")
     .intConf
     .checkValue(_ >= 0, "The version of the regex pattern cost estimate must be nonnegative.")
-    .createWithDefault(1)
+    .createWithDefault(2)
 
   val AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF =
     buildConf("spark.sql.optimizer.avoidDoubleFilterEvalForPythonUDF")
@@ -716,6 +718,29 @@ object SQLConf {
     .version("4.4.0")
     .booleanConf
     .createWithDefault(true)
+
+  val RLIKE_SIMPLIFICATION_ENABLED =
+    buildConf("spark.sql.optimizer.rlikeSimplification.enabled")
+    .doc("When true, Spark rewrites a non-null constant RLIKE pattern on a " +
+      "UTF8_BINARY value into containment checks. A leading or trailing .* " +
+      "on the pattern or on one alternative, and a plain outer group of " +
+      "parentheses, are removed, and | separates literal alternatives. " +
+      "Escapes, anchors, empty alternatives, and other constructs stay " +
+      "regular expressions, as does a non-null pattern on any other " +
+      "collation. Null patterns are not converted to containment checks. " +
+      "Patterns over 4096 UTF-16 code units or with more than " +
+      "64 alternatives stay regular expressions to bound expression and " +
+      "generated-code growth. Several alternatives read " +
+      "the value again, so only deterministic inputs that are cheap to " +
+      "duplicate are rewritten. The rewrite also " +
+      "requires spark.sql.optimizer.regexPatternCostEstimateVersion to be at " +
+      "least 2, so a streaming query restarted from a checkpoint with an " +
+      "earlier version keeps RLIKE. When false (default), RLIKE literal " +
+      "simplification is disabled.")
+    .version("4.5.0")
+    .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+    .booleanConf
+    .createWithDefault(false)
 
   val ATTEMPT_TRANSPILATION_OF_PYTHON_UDFS =
     buildConf("spark.sql.experimental.optimizer.transpilePyUDFs")
@@ -981,7 +1006,22 @@ object SQLConf {
   val OBJECT_TYPE_ENABLED =
     buildConf("spark.sql.objectType.enabled")
       .internal()
-      .doc("When true, enables creation of OBJECT values.")
+      .doc("When true, enables OBJECT in SQL type declarations, CAST targets and schema strings " +
+        "written as DDL or JSON. This setting does not affect reading a stored schema from its " +
+        "JSON form. While it is on, the lexer treats a '<' after OBJECT as opening a type list, " +
+        "so SQL that compares an identifier named object with '<' and later uses a shift '>>' " +
+        "or '>>>', with no '>' comparison in between, fails to parse.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val UUID_TYPE_ENABLED =
+    buildConf("spark.sql.uuidType.enabled")
+      .internal()
+      .doc("When true, enables preview UUID schemas and JVM values. Data source read/write " +
+        "support and SQL text input are not yet implemented. Schema JSON can always be " +
+        "decoded, regardless of this setting.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -5530,6 +5570,48 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_V2_FUNCTIONS_IGNORE_ORDERING =
+    buildConf("spark.sql.legacy.v2Functions.ignoreOrdering")
+      .internal()
+      .doc("When true, a scalar or aggregate function of a DataSource V2 function catalog " +
+        "ignores WITHIN GROUP (ORDER BY ...), as before Spark 4.5. When false, such a call " +
+        "fails with INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX, because these " +
+        "functions cannot order their input; removing the clause gives the previous result. An " +
+        "ORDER BY in the argument list, which earlier versions did not parse, always fails.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_IDENTIFIER_CLAUSE_IGNORE_WITHIN_GROUP =
+    buildConf("spark.sql.legacy.identifierClause.ignoreWithinGroup")
+      .internal()
+      .doc("When true, IDENTIFIER(expr) followed only by WITHIN GROUP (ORDER BY ...) is read " +
+        "as an identifier clause and the WITHIN GROUP clause is ignored, as before Spark 4.5. " +
+        "When false, it is a call of a function named IDENTIFIER, which fails with " +
+        "UNRESOLVED_ROUTINE, as with DISTINCT, FILTER, IGNORE NULLS, RESPECT NULLS or OVER; " +
+        "removing the clause gives the previous result.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES =
+    buildConf("spark.sql.legacy.pivot.keepNullsOfOtherPivotValues")
+      .internal()
+      .doc("When true, array_agg, collect_list and collect_set with RESPECT NULLS and " +
+        "without an ordering, any_value without IGNORE NULLS, and user-defined and DataSource " +
+        "V2 aggregate functions see a NULL for each row of another pivot value in a PIVOT " +
+        "clause or Dataset.groupBy(...).pivot(...) that wraps the aggregate inputs in IF, as " +
+        "before Spark 4.5. PIVOT does so when some aggregate returns a value that is not " +
+        "numeric or boolean; when every aggregate returns a numeric or boolean value, PIVOT " +
+        "first aggregates by pivot value and the setting has no effect. When false, they see " +
+        "only the values of the rows of their pivot value.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val ALLOW_NON_EMPTY_LOCATION_IN_CTAS =
     buildConf("spark.sql.legacy.allowNonEmptyLocationInCTAS")
       .internal()
@@ -5611,6 +5693,18 @@ object SQLConf {
         "session's. When false, it keeps the stored ones. Views in other catalogs are not " +
         "affected.")
       .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val VIEW_SCHEMA_EVOLUTION_DROPS_COLUMN_LIST =
+    buildConf("spark.sql.legacy.viewSchemaModeChange.dropColumnListOnEvolution")
+      .internal()
+      .doc("When true, ALTER VIEW ... WITH SCHEMA EVOLUTION stores EVOLUTION and drops the " +
+        "stored query column names on every view, as in Spark 4.3 and earlier, so a view " +
+        "defined with a column list is then read without it. When false, it stores TYPE " +
+        "EVOLUTION for a view defined with a column list, as CREATE VIEW does.")
+      .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
@@ -6626,6 +6720,17 @@ object SQLConf {
       .checkValues(Set("perf", "memory"))
       .createOptional
 
+  val PYSPARK_LOCAL_DATAFRAME_STATS_ENABLED =
+    buildConf("spark.sql.pyspark.localDataFrameStats.enabled")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .doc("When enabled before DataFrame creation, Classic PySpark reports the row count " +
+        "and estimated bytes of measurable local inputs. Unmeasurable inputs keep their " +
+        "existing source statistics.")
+      .version("4.5.0")
+      .booleanConf
+      .createWithDefault(false)
+
   val PYTHON_UDF_PROFILER =
     buildConf("spark.sql.pyspark.udf.profiler")
       .doc("Configure the Python/Pandas UDF profiler by enabling or disabling it " +
@@ -7272,6 +7377,18 @@ object SQLConf {
       .doc("SQL Scripting CURSOR feature enables declarative cursors with " +
         "DECLARE CURSOR, OPEN, FETCH, and CLOSE statements.")
       .version("4.2.0")
+      .booleanConf
+      .createWithDefault(false)
+
+  val SQL_STORED_PROCEDURE_ENABLED =
+    buildConf("spark.sql.sqlStoredProcedure.enabled")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .doc("When true, CREATE PROCEDURE and DROP PROCEDURE are parsed into logical plans; " +
+        "CREATE PROCEDURE also requires spark.sql.scripting.enabled. Running either " +
+        "statement fails because executing the plans is not implemented yet. When false, " +
+        "both statements fail with an error that SQL stored procedures are not supported.")
+      .version("4.5.0")
       .booleanConf
       .createWithDefault(false)
 
@@ -7999,6 +8116,21 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val CAN_REMOVE_STREAMING_LIMIT =
+    buildConf("spark.sql.optimizer.canRemoveStreamingLimit")
+      .internal()
+      .doc("Allow EliminateLimits to remove a limit over a streaming plan whose maximum number " +
+        "of rows in a micro-batch is at most the limit, and ConvertToLocalRelation to evaluate " +
+        "a limit over a streaming LocalRelation, such as the empty relation of a source " +
+        "without data. The limit is a stateful operator, so the stateful operators of the " +
+        "query can then change from one micro-batch to the next. This flag restores the prior " +
+        "behavior: a streaming query restarted from a checkpoint written before this flag " +
+        "existed reads it as true.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN =
     buildConf("spark.sql.optimizer.propagateEmptyRelationCanPruneStreamingUnionChildren")
       .internal()
@@ -8006,6 +8138,20 @@ object SQLConf {
         "such as a source without data in a micro-batch. This flag is to restore prior " +
         "behavior for streaming queries whose checkpoint was written with it.")
       .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE =
+    buildConf("spark.sql.optimizer.canPushStatefulJoinThroughStreamingAggregate")
+      .internal()
+      .doc("Allow PushDownLeftSemiAntiJoin to push a stream-stream join below a streaming " +
+        "Aggregate when the join can be planned as a broadcast join. That depends on the size " +
+        "of the right input in each micro-batch, so the stateful operators of the query can " +
+        "change from one micro-batch to the next. This flag restores the prior behavior: a " +
+        "streaming query restarted from a checkpoint written before this flag existed reads " +
+        "it as true.")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
@@ -9383,6 +9529,23 @@ object SQLConf {
       .doc("When true, we use legacy between implementation. This is a flag that fixes a " +
         "problem introduced by a between optimization, see ticket SPARK-49063.")
       .version("4.0.0")
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT =
+    buildConf("spark.sql.legacy.compareRowValuesAsStructs")
+      .internal()
+      .doc("When true, comparisons between row value constructors such as (a, b) < (1, 2), " +
+        "and (a, b) IS [NOT] NULL, treat the row as a struct, so a NULL field compares as a " +
+        "value that sorts first and the row is never NULL. When false, =, <>, <, <=, > and >= " +
+        "between row value constructors of the same degree compare field by field and are " +
+        "NULL when a NULL field decides them, (a, b) IS NULL is true when every field is NULL " +
+        "and (a, b) IS NOT NULL is true when no field is NULL, as in the SQL standard. A star " +
+        "field such as t.* counts as the fields it expands to. The inner fields of nested row " +
+        "values, <=>, IN, BETWEEN, CASE (a, b) WHEN and ASOF JOIN match conditions compare " +
+        "structs either way.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
 
@@ -11292,7 +11455,11 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   override def isVectorTypeEnabled: Boolean = getConf(VECTOR_TYPE_ENABLED)
 
+  override def objectTypeEnabled: Boolean = getConf(OBJECT_TYPE_ENABLED)
+
   override def isFileTypeEnabled: Boolean = getConf(FILE_TYPE_ENABLED)
+
+  override def isUuidTypeEnabled: Boolean = getConf(UUID_TYPE_ENABLED)
 
   override def optionalReferencesEnabled: Boolean = getConf(OPTIONAL_REFERENCES_ENABLED)
 
@@ -12167,6 +12334,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def pysparkJVMStacktraceEnabled: Boolean = getConf(PYSPARK_JVM_STACKTRACE_ENABLED)
 
+  def pysparkLocalDataFrameStatsEnabled: Boolean = getConf(PYSPARK_LOCAL_DATAFRAME_STATS_ENABLED)
+
   def pythonUDFProfiler: Option[String] = getConf(PYTHON_UDF_PROFILER)
 
   def pythonUDFProfilerSamplingInterval: Long = getConf(PYTHON_UDF_PROFILER_SAMPLING_INTERVAL)
@@ -12446,6 +12615,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def legacyDuplicateBetweenInput: Boolean =
     getConf(SQLConf.LEGACY_DUPLICATE_BETWEEN_INPUT)
+
+  def legacyRowValueComparisonAsStruct: Boolean =
+    getConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT)
 
   def legacyPathOptionBehavior: Boolean = getConf(SQLConf.LEGACY_PATH_OPTION_BEHAVIOR)
 

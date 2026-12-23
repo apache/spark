@@ -25,7 +25,9 @@ import org.apache.spark.sql.catalyst.expressions.{
   BinaryComparison,
   Expression,
   ExprUtils,
+  GroupedRowField,
   In,
+  InSet,
   InSubquery,
   ListQuery,
   Literal,
@@ -34,7 +36,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   OuterReference
 }
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
-import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, IN_SUBQUERY}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, IN_SUBQUERY, INSET}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.createStringRPad
 import org.apache.spark.sql.types.{CharType, DataType, Metadata, StringType, VarcharType}
@@ -50,6 +52,18 @@ object ApplyCharTypePaddingHelper {
     def unapply(e: Expression): Option[Attribute] = e match {
       case a: Attribute => Some(a)
       case OuterReference(a: Attribute) => Some(a)
+      case _ => None
+    }
+  }
+
+  /**
+   * The column or the constant that a field of a row value an aggregate groups by stands for,
+   * which ROLLUP, CUBE and GROUPING SETS read from the grouping expression too.
+   */
+  private object GroupedRowFieldOperand {
+    def unapply(e: Expression): Option[Expression] = e match {
+      case GroupedRowField(a: Attribute, _) => Some(a)
+      case GroupedRowField(constant, _) if constant.foldable => Some(constant)
       case _ => None
     }
   }
@@ -77,10 +91,10 @@ object ApplyCharTypePaddingHelper {
       plan: LogicalPlan,
       padCharCol: Boolean): LogicalPlan = {
     plan.resolveOperatorsUpWithSubqueriesAndPruning(
-        _.containsAnyPattern(BINARY_COMPARISON, IN, IN_SUBQUERY)) {
+        _.containsAnyPattern(BINARY_COMPARISON, IN, IN_SUBQUERY, INSET)) {
       case operator =>
         operator.transformExpressionsUpWithPruning(
-            _.containsAnyPattern(BINARY_COMPARISON, IN, IN_SUBQUERY)) {
+            _.containsAnyPattern(BINARY_COMPARISON, IN, IN_SUBQUERY, INSET)) {
           case e if !e.childrenResolved => e
           case withChildrenResolved =>
             singleNodePaddingForStringComparison(withChildrenResolved, padCharCol)
@@ -108,6 +122,26 @@ object ApplyCharTypePaddingHelper {
           }
           .getOrElse(b)
 
+      // A field of a row value that an aggregate groups by, which reads its column or constant
+      // from the grouping expression (see `GroupedRowField`), is padded as a comparison of the
+      // column or constant is.
+      case b @ BinaryComparison(left, right)
+          if Seq(left, right).exists(GroupedRowFieldOperand.unapply(_).isDefined) =>
+        val operands = Seq(left, right).map {
+          case GroupedRowFieldOperand(operand) => operand
+          case other => other
+        }
+        val unpadded = b.withNewChildren(operands)
+        singleNodePaddingForStringComparison(unpadded, padCharCol) match {
+          case padded: BinaryComparison if !padded.fastEquals(unpadded) =>
+            padded.withNewChildren(padded.children.zip(Seq(left, right)).map {
+              case (child, field @ GroupedRowFieldOperand(operand)) =>
+                child.transformUp { case e if e.semanticEquals(operand) => field }
+              case (child, _) => child
+            })
+          case _ => b
+        }
+
       // `value IN (e1, e2, ...)` returns what `value = e1 OR value = e2 OR ...` returns, and each
       // of these comparisons pads its sides on its own. The two `In` cases below pad the value
       // and all the elements to a common length, which is only right if all the elements are
@@ -133,6 +167,11 @@ object ApplyCharTypePaddingHelper {
       case i @ In(AttrOrOuterRef(attr), list)
           if i.resolved && attr.dataType.isInstanceOf[StringType] && list.forall(_.foldable) =>
         padInWithLiterals(i, padCharCol)
+
+      // Such as the guard that PIVOT builds over its listed values.
+      case i @ InSet(AttrOrOuterRef(attr), _)
+          if i.resolved && attr.dataType.isInstanceOf[StringType] =>
+        padInSetWithLiterals(i, padCharCol)
 
       // For char type column or inner field comparison, pad the shorter one to the longer length.
       case b @ BinaryComparison(e1 @ AttrOrOuterRef(left), e2 @ AttrOrOuterRef(right))
@@ -193,6 +232,27 @@ object ApplyCharTypePaddingHelper {
               )
             )
           case _ => None
+        }
+        .getOrElse(i)
+    case _ => i
+  }
+
+  /** Pads `value INSET (values)` whose value is a CHAR column as [[padInWithLiterals]] does. */
+  private def padInSetWithLiterals(i: InSet, padCharCol: Boolean): Expression = i.child match {
+    case e @ AttrOrOuterRef(attr) =>
+      CharVarcharUtils
+        .getRawType(attr.metadata)
+        .collect {
+          case c: CharType =>
+            val lengths = i.hset.toSeq.collect { case s: UTF8String => s.numChars() }
+            val targetLen = (c.length +: lengths).max
+            i.copy(
+              child = addPadding(e, c.length, targetLen, alwaysPad = padCharCol),
+              hset = i.hset.map {
+                case s: UTF8String if s.numChars() < targetLen =>
+                  createStringRPad(Literal(s, e.dataType), Literal(targetLen)).eval()
+                case other => other
+              })
         }
         .getOrElse(i)
     case _ => i
