@@ -133,6 +133,8 @@ private[python] case class DiskRowQueue(
 
   private var in: DataInputStream = _
   private var closed = false
+  // Why closing `out` failed, if it did. The file may then lack rows that were still buffered.
+  private var writeFailure: IOException = _
   private val resultRow = new UnsafeRow(fields)
 
   def add(row: UnsafeRow): Boolean = synchronized {
@@ -151,11 +153,16 @@ private[python] case class DiskRowQueue(
     closeOutputStream()
 
     if (unreadBytes > 0 && !closed) {
+      if (writeFailure != null) {
+        throw new IOException(s"Failed to write the rows of the queue to $file", writeFailure)
+      }
       // Opening is keyed off `in`, not `out`: the output stream may already have been released
       // by `closeOutputStream()` when this queue was completed, and this can still be the first
       // read. Opening it here rather than above also avoids opening a file we never read from.
       // The `closed` guard matters because `close()` also nulls `in`: without it, a read after
-      // close would reopen the file and replay rows that were already returned.
+      // `close()` of a partly read queue would reopen the file. That fails once `close()` has
+      // deleted the file, but when `close()` could not delete it, the read would start again from
+      // the file's first row and replay the rows that were already returned.
       if (in == null) {
         in = new DataInputStream(serMgr.wrapForEncryption(
           new NioBufferedFileInputStream(file)))
@@ -173,8 +180,18 @@ private[python] case class DiskRowQueue(
 
   override def closeOutputStream(): Unit = synchronized {
     if (out != null) {
-      out.close()
+      // Clear `out` first: after a failed close, the queue must not take rows, and closing the
+      // stream again would succeed and hide the failure. Keep the failure for the reader, since
+      // the caller, such as a spill, may carry on after it.
+      val stream = out
       out = null
+      try {
+        stream.close()
+      } catch {
+        case e: IOException =>
+          writeFailure = e
+          throw e
+      }
     }
   }
 

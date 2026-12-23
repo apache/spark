@@ -215,6 +215,8 @@ class RowQueueSuite extends SparkFunSuite with EncryptionFunSuite {
 
   encryptionTest("SPARK-59601: spilling does not hold an output stream per spilled queue") {
     conf =>
+    // Small pages, so that the spill converts several in-memory queues.
+    conf.set(BUFFER_PAGESIZE, smallPageSize)
     val serManager = createSerializerManager(conf)
     val mem = new TestMemoryManager(conf)
     mem.limit(4<<10)
@@ -230,8 +232,8 @@ class RowQueueSuite extends SparkFunSuite with EncryptionFunSuite {
       queue.add(row)
       i += 1
     }
-    assert(queue.numQueues() > 1, "should have more than one queue")
     val spilledQueues = queue.numQueues() - 1
+    assert(spilledQueues > 1, "the spill should convert more than one queue")
     queue.spill(1<<20, null)
     val bytesAfterSpill = dir.listFiles().map(_.length()).sum
     assert(bytesAfterSpill > 0, "spilling should have written queues to disk")
@@ -267,56 +269,99 @@ class RowQueueSuite extends SparkFunSuite with EncryptionFunSuite {
     queue.close()
   }
 
-  encryptionTest("SPARK-59601: a failed stream release during a spill drops no queue") {
-    conf =>
-    // The first close of a spill file's stream fails after the stream has been flushed and
-    // closed, as a close that reports an error late would. The spill must report it without
-    // losing track of any queue.
-    val failNextClose = new AtomicBoolean(true)
-    val ioEncryptionKey = if (conf.get(IO_ENCRYPTION_ENABLED)) {
-      Some(CryptoStreamUtils.createKey(conf))
-    } else {
-      None
-    }
-    val serManager = new SerializerManager(new JavaSerializer(conf), conf, ioEncryptionKey) {
-      override def wrapForEncryption(s: OutputStream): OutputStream = {
-        new FilterOutputStream(super.wrapForEncryption(s)) {
-          override def write(b: Array[Byte], off: Int, len: Int): Unit = out.write(b, off, len)
+  /**
+   * A serializer manager whose next stream for writing, once `failNextWriter` is set, fails when
+   * it is closed. With `loseRows` it also drops what is written to it, as a flush that fails
+   * would; otherwise everything has reached the file, as when a close reports an error late.
+   */
+  private class FailingSerializerManager(
+      conf: SparkConf,
+      key: Option[Array[Byte]],
+      loseRows: Boolean)
+    extends SerializerManager(new JavaSerializer(conf), conf, key) {
+    val failNextWriter = new AtomicBoolean(false)
+
+    override def wrapForEncryption(s: OutputStream): OutputStream = {
+      val stream = super.wrapForEncryption(s)
+      if (failNextWriter.getAndSet(false)) {
+        new FilterOutputStream(stream) {
+          override def write(b: Int): Unit = if (!loseRows) out.write(b)
+          override def write(b: Array[Byte], off: Int, len: Int): Unit =
+            if (!loseRows) out.write(b, off, len)
           override def close(): Unit = {
             super.close()
-            if (failNextClose.getAndSet(false)) {
-              throw new IOException("injected close failure")
-            }
+            throw new IOException("injected close failure")
           }
         }
+      } else {
+        stream
       }
     }
-    val mem = new TestMemoryManager(conf)
-    mem.limit(4<<10)
-    val taskM = new TaskMemoryManager(mem, 0)
-    val queue = HybridRowQueue(taskM, Utils.createTempDir().getCanonicalFile, 1, serManager)
-    val row = new UnsafeRow(1)
-    row.pointTo(new Array[Byte](16), 16)
-    val n = (4<<10) / 16 * 3
-    var i = 0
-    while (i < n) {
-      row.setLong(0, i)
-      queue.add(row)
-      i += 1
-    }
-    assert(queue.numQueues() > 1, "should have more than one queue")
-    val e = intercept[IOException](queue.spill(1<<20, null))
-    assert(e.getMessage === "injected close failure")
+  }
 
-    // Every queue is still in place, so every row comes back, in order.
-    i = 0
-    while (i < n) {
-      val returned = queue.remove()
-      assert(returned != null, "fail to poll")
-      assert(returned.getLong(0) == i, "does not match")
-      i += 1
+  private def failingSerializerManager(
+      conf: SparkConf,
+      loseRows: Boolean): FailingSerializerManager = {
+    val key = if (conf.get(IO_ENCRYPTION_ENABLED)) Some(CryptoStreamUtils.createKey(conf)) else None
+    new FailingSerializerManager(conf, key, loseRows)
+  }
+
+  /** Checks that `read`, of a queue, reports the injected failure to close its stream. */
+  private def checkReadReportsFailure(read: => UnsafeRow): Unit = {
+    val e = intercept[IOException](read)
+    assert(e.getCause != null && e.getCause.getMessage === "injected close failure")
+  }
+
+  Seq(true, false).foreach { loseRows =>
+    encryptionTest("SPARK-59601: a disk queue whose stream failed to close reports it to its " +
+        s"reader (loseRows=$loseRows)") { conf =>
+      val serManager = failingSerializerManager(conf, loseRows)
+      serManager.failNextWriter.set(true)
+      val file = new File(Utils.createTempDir().getCanonicalFile, "buffer")
+      val queue = DiskRowQueue(file, 1, serManager)
+      val row = new UnsafeRow(1)
+      row.pointTo(new Array[Byte](16), 16)
+      assert(queue.add(row))
+
+      val e = intercept[IOException](queue.closeOutputStream())
+      assert(e.getMessage === "injected close failure")
+      // The queue takes no more rows, and there is nothing left to close.
+      assert(!queue.add(row))
+      queue.closeOutputStream()
+      // Every read fails, not only the first.
+      checkReadReportsFailure(queue.remove())
+      checkReadReportsFailure(queue.remove())
+      queue.close()
+      assert(queue.remove() == null)
     }
-    queue.close()
+
+    encryptionTest("SPARK-59601: a failed stream release during a spill drops no queue " +
+        s"(loseRows=$loseRows)") { conf =>
+      val serManager = failingSerializerManager(conf, loseRows)
+      val mem = new TestMemoryManager(conf)
+      mem.limit(4<<10)
+      val taskM = new TaskMemoryManager(mem, 0)
+      val queue = HybridRowQueue(taskM, Utils.createTempDir().getCanonicalFile, 1, serManager)
+      val row = new UnsafeRow(1)
+      row.pointTo(new Array[Byte](16), 16)
+      val n = (4<<10) / 16 * 3
+      var i = 0
+      while (i < n) {
+        row.setLong(0, i)
+        queue.add(row)
+        i += 1
+      }
+      assert(queue.numQueues() > 1, "should have more than one queue")
+      // The next stream is the one of the first queue that the spill converts.
+      serManager.failNextWriter.set(true)
+      val e = intercept[IOException](queue.spill(1<<20, null))
+      assert(e.getMessage === "injected close failure")
+
+      // Every queue is still in place, so the first read reaches the queue whose release failed
+      // and reports that failure. With that queue dropped, it would return a later row.
+      checkReadReportsFailure(queue.remove())
+      queue.close()
+    }
   }
 
   Seq(true, false).foreach { isOffHeap =>
