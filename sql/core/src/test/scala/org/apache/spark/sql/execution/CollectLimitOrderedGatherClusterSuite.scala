@@ -21,6 +21,7 @@ import org.apache.spark.{LocalSparkContext, SparkConf, SparkContext, SparkEnv, S
   TestUtils}
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.classic.SparkSession
+import org.apache.spark.sql.execution.metric.SQLShuffleReadMetricsReporter
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
 
@@ -33,7 +34,7 @@ import org.apache.spark.sql.internal.SQLConf
 class CollectLimitOrderedGatherClusterSuite
     extends SparkFunSuite with LocalSparkContext with SQLConfHelper {
 
-  import CollectLimitOrderedGatherSuite.{gatherRDD, isOrderedGather}
+  import CollectLimitOrderedGatherSuite.{executedCollectLimit, gatherRDD, isOrderedGather}
 
   private val numRows = 20000L
   private val numPartitions = 20
@@ -81,6 +82,14 @@ class CollectLimitOrderedGatherClusterSuite
               .getMapSizesByExecutorId(gather.dependency.shuffleId, 0)
               .map(_._1.executorId).toSet
             assert(executorIds.size === 2, s"Map outputs on executors $executorIds")
+            // Only with remote reads is a network fetch guaranteed: reading the disk of the other
+            // executor on the same host counts as a host-local, not a remote, fetch.
+            if (!readHostLocalDisk) {
+              sc.listenerBus.waitUntilEmpty()
+              val remoteBlocks = executedCollectLimit(df)
+                .metrics(SQLShuffleReadMetricsReporter.REMOTE_BLOCKS_FETCHED).value
+              assert(remoteBlocks > 0, s"Expected a remote fetch, got $remoteBlocks")
+            }
           }
         }
       }

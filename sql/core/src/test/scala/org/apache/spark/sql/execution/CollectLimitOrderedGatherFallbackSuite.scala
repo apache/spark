@@ -19,6 +19,8 @@ package org.apache.spark.sql.execution
 
 import org.apache.spark.{LocalSparkContext, ShuffleDependency, SparkConf, SparkContext,
   SparkFunSuite, TaskContext}
+import org.apache.spark.internal.config
+import org.apache.spark.internal.config.Tests.IS_TESTING
 import org.apache.spark.rdd.RDD
 import org.apache.spark.shuffle.{BlockingShuffleManager, ShuffleBlockResolver, ShuffleHandle,
   ShuffleReader, ShuffleReadMetricsReporter, ShuffleWriteMetricsReporter, ShuffleWriter}
@@ -79,6 +81,11 @@ class CollectLimitOrderedGatherFallbackSuite
     sc = new SparkContext(new SparkConf()
       .setMaster("local[2]")
       .setAppName("test")
+      // Push-based shuffle merging is enabled, so that the ordered exchange check is not vacuous.
+      .set(config.PUSH_BASED_SHUFFLE_ENABLED, true)
+      .set(IS_TESTING, true)
+      .set(config.IO_ENCRYPTION_ENABLED, false)
+      .set(config.SERIALIZER, "org.apache.spark.serializer.KryoSerializer")
       .set("spark.shuffle.manager", classOf[DelegatingSortShuffleManager].getName))
     val spark = new SparkSession(sc)
     spark.withActive {
@@ -86,7 +93,11 @@ class CollectLimitOrderedGatherFallbackSuite
         SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> "true",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
         val child = spark.range(0, 80, 1, 8).queryExecution.executedPlan
+        // A control: the setup allows merging an ordinary exchange, so the ordered one really
+        // disables it.
+        assert(ShuffleExchangeExec(SinglePartition, child).shuffleDependency.shuffleMergeAllowed)
         val exchange = ShuffleExchangeExec(SinglePartition, child, ORDERED_LIMIT)
+        assert(!exchange.shuffleDependency.shuffleMergeAllowed)
         val appender = new LogAppender("ordered exchange fallback")
         ShuffledRowRDD.arrivalOrderGatherLogged.set(false)
         withLogAppender(appender, loggerNames = Seq(classOf[ShuffledRowRDD].getName)) {

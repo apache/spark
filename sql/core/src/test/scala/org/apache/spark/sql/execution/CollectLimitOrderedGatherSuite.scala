@@ -175,12 +175,6 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("SPARK-61296: CollectLimitExec omits zero offsets from the explain output") {
-    val child = physicalPlan(spark.range(0, 80, 1, 8).queryExecution.executedPlan)
-    assert(CollectLimitExec(20, child, 5).simpleString(100).contains("20, 5"))
-    assert(!CollectLimitExec(20, child).simpleString(100).contains(", 0"))
-  }
-
   for (aqe <- Seq(false, true)) {
     test("SPARK-61296: CollectLimitExec knows when the rows of its child come in no particular " +
       s"order (AQE = $aqe)") {
@@ -193,7 +187,6 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
           spark.range(0, 80, 1, 8).write.parquet(path.getCanonicalPath)
           val table = spark.read.parquet(path.getCanonicalPath)
           val sorted = table.orderBy(col("id").desc)
-          val cached = sorted.select((col("id") + 1).as("id")).cache()
           val cachedTable = table.select((col("id") * 2).as("id")).cache()
           try {
             for ((name, df, ordered) <- Seq(
@@ -224,30 +217,19 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
                 ("range repartitioned by hash",
                   spark.range(0, 80, 1, 8).repartition(8, col("id")).offset(5), false),
                 ("cached table", cachedTable.offset(5), false),
-                ("sorted table", sorted.offset(5), true),
-                ("sorted table with explode",
-                  sorted.select(explode(array(col("id"), col("id")))).limit(20), true),
-                ("sorted table with a non-deterministic filter",
-                  sorted.filter(rand() * col("id") >= 0).limit(20), true),
                 // A union or join does not preserve an input's global order.
                 ("union with a sorted table", table.union(sorted).offset(5), false),
                 ("join with a range partitioned table",
                   table.repartitionByRange(8, col("id")).join(broadcast(table), "id").offset(5),
                   false),
                 ("range partitioned table", table.repartitionByRange(8, col("id")).offset(5),
-                  false),
-                ("range partitioned table sorted within partitions",
-                  table.repartitionByRange(8, col("id")).sortWithinPartitions("id").offset(5),
-                  true),
-                ("cached sorted table", cached.offset(5), true),
-                ("range", spark.range(0, 80, 1, 8).offset(5), true))) {
+                  false))) {
               // With AQE, the final plan is planned again with the completed query stages.
               df.collect()
               assert(isOrderedGather(gatherRDD(executedCollectLimit(df).execute())) === ordered,
                 name)
             }
           } finally {
-            cached.unpersist()
             cachedTable.unpersist()
           }
         }

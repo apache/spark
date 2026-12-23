@@ -28,7 +28,7 @@ import scala.concurrent.duration._
 import org.apache.logging.log4j.Level
 import org.scalatest.PrivateMethodTester
 
-import org.apache.spark.SparkException
+import org.apache.spark.{MapOutputStatistics, SparkException}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerJobStart}
 import org.apache.spark.shuffle.sort.SortShuffleManager
@@ -47,7 +47,7 @@ import org.apache.spark.sql.execution.columnar.{InMemoryTableScanExec, InMemoryT
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources.noop.NoopDataSource
 import org.apache.spark.sql.execution.datasources.v2.V2TableWriteExec
-import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS, EnsureRequirements, Exchange, REPARTITION_BY_COL, REPARTITION_BY_NUM, ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike, ShuffleOrigin, ValidateRequirements}
+import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS, EnsureRequirements, Exchange, ORDERED_LIMIT, REPARTITION_BY_COL, REPARTITION_BY_NUM, ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike, ShuffleOrigin, ValidateRequirements}
 import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, BroadcastRangeJoinExec, HashedRelationBroadcastMode, IntervalIndexKind, PointIndexKind, RangeRelationBroadcastMode, ShuffledHashJoinExec, ShuffledJoin, SortMergeJoinExec}
 import org.apache.spark.sql.execution.metric.SQLShuffleReadMetricsReporter
 import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StreamingQueryWrapper}
@@ -2035,6 +2035,21 @@ class AdaptiveQueryExecSuite
         }
       }
     }
+  }
+
+  test("SPARK-61296: skew join handling does not split an ordered limit shuffle") {
+    // The synthetic statistics mark the query stages as materialized: `ShuffleStage` only matches
+    // a stage with map statistics, and the stages here are never run.
+    val child = spark.range(0, 80, 1, 8).queryExecution.executedPlan
+    def stage(shuffleOrigin: ShuffleOrigin): ShuffleQueryStageExec = {
+      val exchange = ShuffleExchangeExec(SinglePartition, child, shuffleOrigin)
+      val queryStage = ShuffleQueryStageExec(0, exchange, exchange.canonicalized)
+      queryStage.resultOption.set(Some(new MapOutputStatistics(0, Array(1L))))
+      queryStage
+    }
+    val shuffleStage = OptimizeSkewedJoin(EnsureRequirements()).ShuffleStage.unapply _
+    assert(shuffleStage(stage(ENSURE_REQUIREMENTS)).isDefined)
+    assert(shuffleStage(stage(ORDERED_LIMIT)).isEmpty)
   }
 
   test("SPARK-60458: keep the layout a union passes through") {
