@@ -19,6 +19,7 @@ from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 
 from pyspark import pandas as ps
 from pyspark.pandas.typedef.typehints import (
@@ -486,6 +487,38 @@ class FrameConstructorMixin:
         with self.assertRaisesRegex(ValueError, err_msg):
             # test ps.DataFrame with pd.MultiIndex
             ps.DataFrame(data=psdf, index=pdf.index)
+
+    def test_creation_mixed_types(self):
+        # SPARK-63117: values that cannot share a Spark type are rejected with a clear error,
+        # regardless of their order.
+        for data, type_names in [
+            ([True, 0], "bool, int"),
+            ([0, True], "bool, int"),
+            ([True, None, 0], "bool, int"),
+            ([True, 0.5], "bool, float"),
+            ([1, "a"], "int, str"),
+            (["a", 1], "int, str"),
+        ]:
+            with self.subTest(data=data):
+                error = "mixed types: %s\\." % type_names
+                with self.assertRaisesRegex(TypeError, "column 'c0'.*" + error):
+                    ps.DataFrame({"c0": data})
+                with self.assertRaisesRegex(TypeError, error):
+                    ps.Series(data)
+                with self.assertRaisesRegex(TypeError, error):
+                    ps.Index(data)
+                with self.assertRaisesRegex(TypeError, error):
+                    ps.from_pandas(pd.DataFrame({"a": range(len(data))}, index=data))
+
+        # Object columns whose values do share a Spark type are still supported.
+        for data in [[True, False], [True, None], [1, 2.5]]:
+            with self.subTest(data=data):
+                psser = ps.Series(pd.Series(data, dtype="object"))
+                self.assertEqual(psser.to_pandas().tolist(), data)
+
+        # Failures that are not caused by mixing types keep the original error.
+        with self.assertRaises(pa.ArrowInvalid):
+            ps.Series([[1, "a"], [2, "b"]])
 
     @unittest.skipIf(not extension_dtypes_available, "pandas extension dtypes are not available")
     def test_extension_dtypes(self):

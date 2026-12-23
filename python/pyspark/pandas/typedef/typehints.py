@@ -415,7 +415,21 @@ def infer_pd_series_spark_type(
         if hasattr(notnull.iloc[0], "__UDT__"):
             return notnull.iloc[0].__UDT__
         else:
-            return from_arrow_type(pa.Array.from_pandas(pser).type, prefer_timestamp_ntz)
+            try:
+                arrow_type = pa.Array.from_pandas(pser).type
+            except (pa.ArrowInvalid, pa.ArrowTypeError) as e:
+                type_names = sorted({type(value).__name__ for value in notnull})
+                if len(type_names) == 1:
+                    # Not caused by mixing types, e.g. inconsistent values nested in lists.
+                    raise
+                raise TypeError(
+                    "Cannot infer a Spark data type for column '%s' because it contains values "
+                    "of mixed types: %s. pandas API on Spark requires all values in a column or "
+                    "an index to be compatible with a single data type; convert them to a common "
+                    "type first, for example with pandas' astype()."
+                    % (pser.name, ", ".join(type_names))
+                ) from e
+            return from_arrow_type(arrow_type, prefer_timestamp_ntz)
     elif isinstance(dtype, CategoricalDtype):
         if isinstance(pser.dtype, CategoricalDtype):
             return as_spark_type(pser.cat.codes.dtype, prefer_timestamp_ntz=prefer_timestamp_ntz)
