@@ -28,7 +28,6 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch,
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.NormalizeFloatingNumbers
 import org.apache.spark.sql.catalyst.trees.UnaryLike
-import org.apache.spark.sql.catalyst.types.PhysicalDataType
 import org.apache.spark.sql.catalyst.util.{ArrayData, GenericArrayData, TypeUtils, UnsafeRowUtils}
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLExpr
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
@@ -98,57 +97,250 @@ abstract class Collect[T <: Growable[Any] with Iterable[Any]] extends TypedImper
 }
 
 /**
+ * A [[Collect]] function whose input values can be ordered with WITHIN GROUP (ORDER BY ...).
+ *
+ * Without an ordering, or if the only order expression is [[child]] itself, the buffer holds the
+ * collected values. Otherwise each buffer element is a struct of the collected value followed by
+ * the values of the order expressions, and [[sortedValues]] drops the order values after sorting.
+ */
+trait CollectWithOrdering
+  extends Collect[mutable.ArrayBuffer[Any]]
+  with SupportsOrderingWithinGroup
+  with AliasHelper {
+
+  def orderExpressions: Seq[SortOrder]
+
+  override def orderingFilled: Boolean = orderExpressions.nonEmpty
+
+  override def isOrderingMandatory: Boolean = false
+
+  override def isDistinctSupported: Boolean = true
+
+  override protected lazy val bufferElementType: DataType = {
+    if (!needSaveOrderValue) {
+      child.dataType
+    } else {
+      StructType(
+        StructField("value", child.dataType)
+        +: orderValuesField
+      )
+    }
+  }
+
+  /** True if the buffer keeps the order values next to each collected value. */
+  lazy val needSaveOrderValue: Boolean = !isOrderCompatible(orderExpressions)
+
+  /**
+   * Returns true if the order value may be ambiguous after DISTINCT deduplication, that is, if
+   * one distinct value of [[child]] may have more than one order value.
+   *
+   * @see [[throwDistinctOrderError]] to throw the appropriate error when this returns true
+   */
+  def hasDistinctOrderAmbiguity: Boolean = needSaveOrderValue
+
+  def throwDistinctOrderError(): Nothing = {
+    throw QueryCompilationErrors.functionAndOrderExpressionMismatchError(
+      prettyName, child, orderExpressions)
+  }
+
+  /**
+   * @param value the collected value, already converted with `convertToBufferElement`
+   * @return the buffer element for `value`, with the order values of `input` if
+   *         [[needSaveOrderValue]]
+   */
+  protected def toOrderedBufferElement(value: Any, input: InternalRow): Any = {
+    if (!needSaveOrderValue) {
+      value
+    } else {
+      val values = new Array[Any](orderKeys.length + 1)
+      values(0) = value
+      var i = 0
+      while (i < orderKeys.length) {
+        values(i + 1) = convertToBufferElement(orderKeys(i).eval(input))
+        i += 1
+      }
+      new GenericInternalRow(values)
+    }
+  }
+
+  @transient private[this] lazy val orderKeys: Array[Expression] =
+    orderExpressions.map(_.child).toArray
+
+  /**
+   * @return the collected values in a new array, sorted by [[orderExpressions]] if there are any
+   */
+  protected def sortedValues(buffer: mutable.ArrayBuffer[Any]): Array[Any] = {
+    val values = buffer.toArray
+    if (orderingFilled) {
+      // A stable sort in place, as `sorted` does.
+      val objects = values.asInstanceOf[Array[AnyRef]]
+      if (!needSaveOrderValue) {
+        val ordering = valueOrdering(orderExpressions.head)
+        java.util.Arrays.sort(objects, ordering.asInstanceOf[Ordering[AnyRef]])
+      } else {
+        // Each element is [childValue, orderValue0, orderValue1, ...]: sort by the order values,
+        // then keep the child values.
+        java.util.Arrays.sort(objects, bufferOrdering.asInstanceOf[Ordering[AnyRef]])
+        var i = 0
+        while (i < values.length) {
+          values(i) = values(i).asInstanceOf[InternalRow].get(0, child.dataType)
+          i += 1
+        }
+      }
+    }
+    values
+  }
+
+  /**
+   * @return Ordering of the collected values by `sortOrder`, which handles NULLs only for
+   *         RESPECT NULLS. A user-defined type is ordered by its SQL type.
+   */
+  private[this] def valueOrdering(sortOrder: SortOrder): Ordering[Any] = {
+    val ascendingOrdering = TypeUtils.getInterpretedOrdering(sortOrder.dataType)
+    val ordering =
+      if (sortOrder.direction == Ascending) ascendingOrdering else ascendingOrdering.reverse
+    if (!bufferContainsNull) {
+      ordering
+    } else {
+      val nullsFirst = sortOrder.nullOrdering == NullsFirst
+      new Ordering[Any] {
+        override def compare(x: Any, y: Any): Int = {
+          if (x == null) {
+            if (y == null) 0 else if (nullsFirst) -1 else 1
+          } else if (y == null) {
+            if (nullsFirst) 1 else -1
+          } else {
+            ordering.compare(x, y)
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * @return Ordering by (orderValue0, orderValue1, ...)
+   *         for InternalRow with format [childValue, orderValue0, orderValue1, ...]
+   */
+  private[this] def bufferOrdering: Ordering[InternalRow] = {
+    val bufferSortOrder = orderExpressions.zipWithIndex.map {
+      case (originalOrder, i) =>
+        originalOrder.copy(
+          // first value is the evaluated child so add +1 for order's values
+          child = BoundReference(i + 1, originalOrder.dataType, originalOrder.child.nullable)
+        )
+    }
+    new InterpretedOrdering(bufferSortOrder)
+  }
+
+  /**
+   * Returns true if `someOrder` is empty or orders only by [[child]] itself, so that the buffer
+   * can keep the values of [[child]] without their order values.
+   *
+   * @see [[QueryCompilationErrors.functionAndOrderExpressionMismatchError]]
+   * @see [[needSaveOrderValue]]
+   */
+  private[this] def isOrderCompatible(someOrder: Seq[SortOrder]): Boolean = {
+    if (someOrder.isEmpty) {
+      return true
+    }
+    if (someOrder.size == 1 &&
+        trimAliases(someOrder.head.child).semanticEquals(trimAliases(child))) {
+      return true
+    }
+    false
+  }
+
+  private[this] def orderValuesField: Seq[StructField] = {
+    orderExpressions.zipWithIndex.map {
+      case (order, i) => StructField(s"sortOrderValue[$i]", order.dataType)
+    }
+  }
+
+  /** @return the WITHIN GROUP clause for [[sql]], or an empty string if there is no ordering */
+  protected def withinGroupSql: String = {
+    if (orderingFilled) {
+      s" WITHIN GROUP (ORDER BY ${orderExpressions.map(_.sql).mkString(", ")})"
+    } else {
+      ""
+    }
+  }
+}
+
+/**
  * Collect a list of elements.
  *
  * @param ignoreNulls when true (IGNORE NULLS), null values are excluded from the result array.
  *                    When false (RESPECT NULLS), null values are included in the result array.
+ * @param orderExpressions the WITHIN GROUP (ORDER BY ...) ordering of the result array, if any.
  */
+// scalastyle:off line.size.limit
 @ExpressionDescription(
-  usage = "_FUNC_(expr) - Collects and returns a list of non-unique elements.",
+  usage = """
+    _FUNC_(expr)[ WITHIN GROUP (ORDER BY key [ASC | DESC] [NULLS FIRST | NULLS LAST] [,...])] - Collects
+    and returns a list of non-unique elements, ordered by key.
+
+    _FUNC_(expr ORDER BY key [ASC | DESC] [NULLS FIRST | NULLS LAST] [,...]) - The same as
+    _FUNC_(expr) WITHIN GROUP (ORDER BY key ...).
+  """,
   arguments = """
     Arguments:
       * expr - An expression of any type whose values are collected into a list.
+      * key - an optional expression for ordering the collected values. Multiple keys can be specified.
+        If none are specified, the order of the elements in the result is non-deterministic.
+        An expression of any orderable type.
   """,
   examples = """
     Examples:
       > SELECT _FUNC_(col) FROM VALUES (1), (2), (1) AS tab(col);
        [1,2,1]
+      > SELECT _FUNC_(col) WITHIN GROUP (ORDER BY col DESC) FROM VALUES (1), (2), (1) AS tab(col);
+       [2,1,1]
+      > SELECT _FUNC_(name) WITHIN GROUP (ORDER BY ts) FROM VALUES ('b', 2), ('c', 3), ('a', 1) AS tab(name, ts);
+       ["a","b","c"]
+      > SELECT _FUNC_(name ORDER BY ts DESC) FROM VALUES ('b', 2), ('c', 3), ('a', 1) AS tab(name, ts);
+       ["c","b","a"]
   """,
   note = """
-    The function is non-deterministic because the order of collected results depends
-    on the order of the rows which may be non-deterministic after a shuffle.
+    * If the order is not specified, the function is non-deterministic because the order of
+    collected results depends on the order of the rows which may be non-deterministic after a
+    shuffle.
+    * If DISTINCT is specified, then expr and key must be the same expression.
   """,
   group = "agg_funcs",
   since = "2.0.0")
+// scalastyle:on line.size.limit
 case class CollectList(
     child: Expression,
     mutableAggBufferOffset: Int = 0,
     inputAggBufferOffset: Int = 0,
-    ignoreNulls: Boolean = true) extends Collect[mutable.ArrayBuffer[Any]]
-  with UnaryLike[Expression]
+    ignoreNulls: Boolean = true,
+    orderExpressions: Seq[SortOrder] = Nil) extends CollectWithOrdering
   with BufferSizeAccountedAggregate {
 
   def this(child: Expression) = this(child, 0, 0, true)
 
+  override def withOrderingWithinGroup(orderingWithinGroup: Seq[SortOrder]): AggregateFunction =
+    copy(orderExpressions = orderingWithinGroup)
+
   // Buffer can contain nulls when ignoreNulls is false (RESPECT NULLS)
   override protected def bufferContainsNull: Boolean = !ignoreNulls
-
-  override lazy val bufferElementType = child.dataType
 
   override def convertToBufferElement(value: Any): Any = InternalRow.copyValue(value)
 
   override def update(
       buffer: mutable.ArrayBuffer[Any],
       input: InternalRow): mutable.ArrayBuffer[Any] = {
+    // Without an ordering, toOrderedBufferElement only checks a cached flag, as in ListAgg.update.
     val value = child.eval(input)
     if (value != null) {
-      val element = convertToBufferElement(value)
+      val element = toOrderedBufferElement(convertToBufferElement(value), input)
       buffer += element
       if (bufferSizer != null) accountAppended(element, buffer.size)
     } else if (!ignoreNulls) {
       // RESPECT NULLS: preserve null values in result
-      buffer += null
-      if (bufferSizer != null) accountAppended(null, buffer.size)
+      val element = toOrderedBufferElement(null, input)
+      buffer += element
+      if (bufferSizer != null) accountAppended(element, buffer.size)
     }
     buffer
   }
@@ -161,6 +353,14 @@ case class CollectList(
 
   override protected def accountedValuesMayBeShared: Boolean =
     BufferValueSharing.mayShareValues(child)
+
+  // With needSaveOrderValue, each element is a row of the child value and the order values.
+  override protected def accountedFieldsMayBeShared: Array[Boolean] =
+    if (!needSaveOrderValue) {
+      null
+    } else {
+      (child +: orderExpressions.map(_.child)).map(BufferValueSharing.mayShareValues).toArray
+    }
 
   override def merge(
       buffer: mutable.ArrayBuffer[Any],
@@ -185,22 +385,32 @@ case class CollectList(
   override def prettyName: String = "collect_list"
 
   override def eval(buffer: mutable.ArrayBuffer[Any]): Any = {
-    new GenericArrayData(buffer.toArray)
+    new GenericArrayData(sortedValues(buffer))
   }
 
   override def toString: String = {
+    val withinGroupStr = if (orderingFilled) {
+      s" within group (order by ${orderExpressions.mkString(", ")})"
+    } else {
+      ""
+    }
     val ignoreNullsStr = if (ignoreNulls) "" else " respect nulls"
-    s"$prettyName($child)$ignoreNullsStr"
+    s"$prettyName($child)$withinGroupStr$ignoreNullsStr"
   }
 
   override def sql(isDistinct: Boolean): String = {
     val distinct = if (isDistinct) "DISTINCT " else ""
     val nullsStr = if (ignoreNulls) "" else " RESPECT NULLS"
-    s"$prettyName($distinct${child.sql})$nullsStr"
+    s"$prettyName($distinct${child.sql})$withinGroupSql$nullsStr"
   }
 
-  override protected def withNewChildInternal(newChild: Expression): CollectList =
-    copy(child = newChild)
+  @transient override lazy val children: Seq[Expression] = child +: orderExpressions
+
+  override protected def withNewChildrenInternal(
+      newChildren: IndexedSeq[Expression]): CollectList =
+    copy(
+      child = newChildren.head,
+      orderExpressions = newChildren.tail.map(_.asInstanceOf[SortOrder]))
 }
 
 /**
@@ -240,7 +450,7 @@ case class CollectSet(
   override protected def bufferContainsNull: Boolean = !ignoreNulls
 
   override lazy val bufferElementType = child.dataType match {
-    case BinaryType => ArrayType(ByteType)
+    case BinaryType | UuidType => ArrayType(ByteType)
     // Float/double are keyed by their bit pattern (see convertToBufferElement), so the
     // buffer holds the integral bits; eval() converts them back to float/double.
     case DoubleType => LongType
@@ -356,11 +566,12 @@ case class CollectSet(
     new CollationKeyedElement(collationKeyBytes(value), complexNormalizer(value))
   } else child.dataType match {
     /*
-     * collect_set() of BinaryType should not return duplicate elements,
+     * collect_set() of binary-backed types should not return duplicate elements,
      * Java byte arrays use referential equality and identity hash codes
      * so we need to use a different catalyst value for arrays
      */
-    case BinaryType => UnsafeArrayData.fromPrimitiveArray(value.asInstanceOf[Array[Byte]])
+    case BinaryType | UuidType =>
+      UnsafeArrayData.fromPrimitiveArray(value.asInstanceOf[Array[Byte]])
     // mutable.HashSet[Any] compares boxed Double/Float with IEEE equality, where NaN != NaN,
     // so normalizing the value alone wouldn't collapse NaNs - keying on doubleToLongBits/
     // floatToIntBits does (and the NORMALIZER step keeps -0.0/0.0 deduped). Complex types
@@ -377,7 +588,7 @@ case class CollectSet(
 
   override def eval(buffer: mutable.HashSet[Any]): Any = {
     val array = child.dataType match {
-      case BinaryType =>
+      case BinaryType | UuidType =>
         buffer.iterator.map {
           case null => null
           case v => v.asInstanceOf[ArrayData].toByteArray()
@@ -540,7 +751,7 @@ case class CollectUnion(
   // The buffer stores distinct elements. Mirror CollectSet's keying so equality is correct
   // for float/double (bit pattern) and binary (byte array) element types.
   override lazy val bufferElementType: DataType = elementType match {
-    case BinaryType => ArrayType(ByteType)
+    case BinaryType | UuidType => ArrayType(ByteType)
     case DoubleType => LongType
     case FloatType => IntegerType
     case other => other
@@ -554,7 +765,8 @@ case class CollectUnion(
 
   override def convertToBufferElement(value: Any): Any = elementType match {
     // See CollectSet.convertToBufferElement for why binary/float/double are keyed specially.
-    case BinaryType => UnsafeArrayData.fromPrimitiveArray(value.asInstanceOf[Array[Byte]])
+    case BinaryType | UuidType =>
+      UnsafeArrayData.fromPrimitiveArray(value.asInstanceOf[Array[Byte]])
     case DoubleType =>
       java.lang.Double.doubleToLongBits(
         NormalizeFloatingNumbers.DOUBLE_NORMALIZER(value).asInstanceOf[Double])
@@ -585,7 +797,7 @@ case class CollectUnion(
 
   override def eval(buffer: mutable.HashSet[Any]): Any = {
     val array = elementType match {
-      case BinaryType =>
+      case BinaryType | UuidType =>
         buffer.iterator.map {
           case null => null
           case v => v.asInstanceOf[ArrayData].toByteArray()
@@ -723,6 +935,9 @@ private[aggregate] object CollectTopK {
     _FUNC_(expr[, delimiter])[ WITHIN GROUP (ORDER BY key [ASC | DESC] [,...])] - Returns
     the concatenation of non-NULL input values, separated by the delimiter ordered by key.
     If all values are NULL, NULL is returned.
+
+    _FUNC_(expr[, delimiter] ORDER BY key [ASC | DESC] [,...]) - The same as
+    _FUNC_(expr[, delimiter]) WITHIN GROUP (ORDER BY key ...).
     """,
   arguments = """
     Arguments:
@@ -741,6 +956,8 @@ private[aggregate] object CollectTopK {
        abc
       > SELECT _FUNC_(col) WITHIN GROUP (ORDER BY col DESC) FROM VALUES ('a'), ('b'), ('c') AS tab(col);
        cba
+      > SELECT _FUNC_(col, ', ' ORDER BY col DESC) FROM VALUES ('a'), ('b'), ('c') AS tab(col);
+       c, b, a
       > SELECT _FUNC_(col) FROM VALUES ('a'), (NULL), ('b') AS tab(col);
        ab
       > SELECT _FUNC_(col) FROM VALUES ('a'), ('a') AS tab(col);
@@ -767,32 +984,11 @@ case class ListAgg(
     orderExpressions: Seq[SortOrder] = Nil,
     mutableAggBufferOffset: Int = 0,
     inputAggBufferOffset: Int = 0)
-  extends Collect[mutable.ArrayBuffer[Any]]
-  with SupportsOrderingWithinGroup
-  with ImplicitCastInputTypes
-  with AliasHelper {
-
-  override def orderingFilled: Boolean = orderExpressions.nonEmpty
-
-  override def isOrderingMandatory: Boolean = false
-
-  override def isDistinctSupported: Boolean = true
+  extends CollectWithOrdering
+  with ImplicitCastInputTypes {
 
   override def withOrderingWithinGroup(orderingWithinGroup: Seq[SortOrder]): AggregateFunction =
     copy(orderExpressions = orderingWithinGroup)
-
-  override protected lazy val bufferElementType: DataType = {
-    if (!needSaveOrderValue) {
-      child.dataType
-    } else {
-      StructType(
-        StructField("value", child.dataType)
-        +: orderValuesField
-      )
-    }
-  }
-  /** Indicates that the result of [[child]] is not enough for evaluation  */
-  lazy val needSaveOrderValue: Boolean = !isOrderCompatible(orderExpressions)
 
   def this(child: Expression) =
     this(child, Literal(null), Nil, 0, 0)
@@ -814,12 +1010,7 @@ case class ListAgg(
 
   override def sql(isDistinct: Boolean): String = {
     val distinct = if (isDistinct) "DISTINCT " else ""
-    val withinGroup = if (orderingFilled) {
-      s" WITHIN GROUP (ORDER BY ${orderExpressions.map(_.sql).mkString(", ")})"
-    } else {
-      ""
-    }
-    s"$prettyName($distinct${child.sql}, ${delimiter.sql})$withinGroup"
+    s"$prettyName($distinct${child.sql}, ${delimiter.sql})$withinGroupSql"
   }
 
   override def inputTypes: Seq[AbstractDataType] =
@@ -857,63 +1048,14 @@ case class ListAgg(
 
   override def eval(buffer: mutable.ArrayBuffer[Any]): Any = {
     if (buffer.nonEmpty) {
-      val sortedBufferWithoutNulls = sortBuffer(buffer)
-      concatSkippingNulls(sortedBufferWithoutNulls)
+      concatSkippingNulls(
+        if (orderingFilled) mutable.ArraySeq.make(sortedValues(buffer)) else buffer)
     } else {
       null
     }
   }
 
-  /**
-   * Sort buffer according orderExpressions.
-   * If orderExpressions is empty then returns buffer as is.
-   * The format of buffer is determined by [[needSaveOrderValue]]
-   * @return sorted buffer containing only child's values
-   */
-  private[this] def sortBuffer(buffer: mutable.ArrayBuffer[Any]): mutable.ArrayBuffer[Any] = {
-    if (!orderingFilled) {
-      // without order return as is.
-      return buffer
-    }
-    if (!needSaveOrderValue) {
-      // Here the buffer has structure [childValue0, childValue1, ...]
-      // and we want to sort it by childValues
-      val sortOrderExpression = orderExpressions.head
-      val ascendingOrdering = PhysicalDataType.ordering(sortOrderExpression.dataType)
-      val ordering =
-        if (sortOrderExpression.direction == Ascending) ascendingOrdering
-        else ascendingOrdering.reverse
-      buffer.sorted(ordering)
-    } else {
-      // Here the buffer has structure
-      // [[childValue, orderValue0, orderValue1, ...],
-      //  [childValue, orderValue0, orderValue1, ...],
-      //  ...]
-      // and we want to sort it by tuples (orderValue0, orderValue1, ...)
-      buffer
-        .asInstanceOf[mutable.ArrayBuffer[InternalRow]]
-        .sorted(bufferOrdering)
-        // drop orderValues after sort
-        .map(_.get(0, child.dataType))
-    }
-  }
-
-  /**
-   * @return Ordering by (orderValue0, orderValue1, ...)
-   *         for InternalRow with format [childValue, orderValue0, orderValue1, ...]
-   */
-  private[this] def bufferOrdering: Ordering[InternalRow] = {
-    val bufferSortOrder = orderExpressions.zipWithIndex.map {
-      case (originalOrder, i) =>
-        originalOrder.copy(
-          // first value is the evaluated child so add +1 for order's values
-          child = BoundReference(i + 1, originalOrder.dataType, originalOrder.child.nullable)
-        )
-    }
-    new InterpretedOrdering(bufferSortOrder)
-  }
-
-  private[this] def concatSkippingNulls(buffer: mutable.ArrayBuffer[Any]): Any = {
+  private[this] def concatSkippingNulls(buffer: collection.Seq[Any]): Any = {
     getDelimiterValue match {
       case Right(delimiterValue: Array[Byte]) =>
         val inputs = buffer.filter(_ != null).map(_.asInstanceOf[Array[Byte]])
@@ -948,40 +1090,14 @@ case class ListAgg(
   override def update(buffer: ArrayBuffer[Any], input: InternalRow): ArrayBuffer[Any] = {
     val value = child.eval(input)
     if (value != null) {
-      val v = if (!needSaveOrderValue) {
-        convertToBufferElement(value)
-      } else {
-        InternalRow.fromSeq(convertToBufferElement(value) +: evalOrderValues(input))
-      }
-      buffer += v
+      buffer += toOrderedBufferElement(convertToBufferElement(value), input)
     }
     buffer
-  }
-
-  private[this] def evalOrderValues(internalRow: InternalRow): Seq[Any] = {
-    orderExpressions.map(order => convertToBufferElement(order.child.eval(internalRow)))
   }
 
   override protected def convertToBufferElement(value: Any): Any = InternalRow.copyValue(value)
 
   override def children: Seq[Expression] = child +: delimiter +: orderExpressions
-
-  /**
-   * Utility func to check if given order is defined and different from [[child]].
-   *
-   * @see [[QueryCompilationErrors.functionAndOrderExpressionMismatchError]]
-   * @see [[needSaveOrderValue]]
-   */
-  private[this] def isOrderCompatible(someOrder: Seq[SortOrder]): Boolean = {
-    if (someOrder.isEmpty) {
-      return true
-    }
-    if (someOrder.size == 1 &&
-        trimAliases(someOrder.head.child).semanticEquals(trimAliases(child))) {
-      return true
-    }
-    false
-  }
 
   /**
    * Returns true if the order value may be ambiguous after DISTINCT deduplication.
@@ -1014,7 +1130,7 @@ case class ListAgg(
    * @return true if ambiguity exists, false if the order value is deterministic
    * @see [[throwDistinctOrderError]] to throw the appropriate error when this returns true
    */
-  def hasDistinctOrderAmbiguity: Boolean = {
+  override def hasDistinctOrderAmbiguity: Boolean = {
     needSaveOrderValue && {
       if (SQLConf.get.listaggAllowDistinctCastWithOrder) {
         checkOrderValueDeterminism match {
@@ -1027,7 +1143,7 @@ case class ListAgg(
     }
   }
 
-  def throwDistinctOrderError(): Nothing = {
+  override def throwDistinctOrderError(): Nothing = {
     if (SQLConf.get.listaggAllowDistinctCastWithOrder) {
       checkOrderValueDeterminism match {
         case OrderDeterminismResult.NonDeterministicMismatch =>
@@ -1146,12 +1262,6 @@ case class ListAgg(
         .drop(2)
         .map(_.asInstanceOf[SortOrder])
     )
-
-  private[this] def orderValuesField: Seq[StructField] = {
-    orderExpressions.zipWithIndex.map {
-      case (order, i) => StructField(s"sortOrderValue[$i]", order.dataType)
-    }
-  }
 }
 
 /**

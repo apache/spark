@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.connector
 
+import java.io.File
+import java.nio.file.Files
 import java.util.Locale
 
 import org.scalatest.BeforeAndAfter
@@ -557,6 +559,34 @@ class DataSourceV2EnhancedPartitionFilterSuite
         val df = sql(s"SELECT * FROM $partFilterTableName WHERE part_col IN (SELECT c FROM subq)")
         checkAnswer(df, Seq(Row("a", "x")))
         assertPushedPartitionPredicates(df, 0)
+      }
+    }
+  }
+
+  test("partition filter that reads a file is not pushed as PartitionPredicate") {
+    // The source would evaluate a PartitionPredicate on the driver while the query is planned,
+    // and the tasks, not the driver, read files.
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+      withTempDir { dir =>
+        val hello = new File(dir, "hello.txt")
+        val bye = new File(dir, "bye.txt")
+        Files.writeString(hello.toPath, "hello")
+        Files.writeString(bye.toPath, "bye")
+        val helloUri = hello.toURI.toString
+        withTable(partFilterTableName) {
+          sql(s"CREATE TABLE $partFilterTableName (part_col string, data string) " +
+            s"USING $v2Source PARTITIONED BY (part_col)")
+          sql(s"INSERT INTO $partFilterTableName VALUES ('$helloUri', 'x'), " +
+            s"('${bye.toURI}', 'y')")
+
+          val read = "CAST(CAST(named_struct('uri', part_col, 'offset', CAST(NULL AS BIGINT), " +
+            "'size', CAST(NULL AS BIGINT), 'content_type', CAST(NULL AS STRING), " +
+            "'checksum', CAST(NULL AS STRING)) AS FILE) AS STRING)"
+          val df = sql(s"SELECT * FROM $partFilterTableName WHERE $read = 'hello'")
+          checkAnswer(df, Seq(Row(helloUri, "x")))
+          assertPushedPartitionPredicates(df, 0)
+          assertScanReturnsPartitionKeys(df, Set(helloUri, bye.toURI.toString))
+        }
       }
     }
   }

@@ -1000,6 +1000,7 @@ public abstract class WritableColumnVector extends ColumnVector {
 
   protected boolean isArray() {
     return type instanceof ArrayType || type instanceof BinaryType || type instanceof StringType ||
+      TypeOps$.MODULE$.rowRepresentationOrSelf(type) instanceof BinaryType ||
       type instanceof GeometryType || type instanceof GeographyType ||
       DecimalType.isByteArrayDecimalType(type);
   }
