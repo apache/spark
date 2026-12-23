@@ -76,11 +76,10 @@ trait StatsEstimationTestBase extends SparkFunSuite {
     val conf = SQLConf.get.clone()
     conf.setConf(if (standardSemantics) SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS
       else SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO, true)
-    SQLConf.withExistingConf(conf)(CharVarcharUtils.addPaddingForScan(attr)) match {
-      case a: Attribute => a.withDataType(
-        CharVarcharUtils.getRawType(a.metadata).getOrElse(fail(s"not CHAR or VARCHAR: $a")))
-      case read => read
-    }
+    // The scan column has the CHAR or VARCHAR type, which the read keeps.
+    val column = attr.withDataType(
+      CharVarcharUtils.getRawType(attr.metadata).getOrElse(fail(s"not CHAR or VARCHAR: $attr")))
+    SQLConf.withExistingConf(conf)(CharVarcharUtils.addPaddingForScan(column))
   }
 
   /** A CHAR or VARCHAR scan column wrapped as standard CHAR/VARCHAR semantics read it. */

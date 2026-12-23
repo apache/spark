@@ -1,0 +1,37 @@
+SET spark.sql.objectType.enabled = true;
+
+DROP TABLE IF EXISTS streaming_sql_golden_object_enabled_source;
+DROP TABLE IF EXISTS streaming_sql_golden_object_enabled_sink;
+
+CREATE TABLE streaming_sql_golden_object_enabled_source (v INT) USING parquet;
+INSERT INTO streaming_sql_golden_object_enabled_source VALUES (1), (2);
+
+CREATE TABLE streaming_sql_golden_object_enabled_sink (v INT) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_enabled_flow AS
+INSERT INTO streaming_sql_golden_object_enabled_sink BY NAME
+SELECT CAST(v AS OBJECT<a INT>) AS v
+FROM STREAM(streaming_sql_golden_object_enabled_source);
+
+REFRESH FLOW streaming_sql_golden_object_enabled_flow;
+
+DROP TABLE streaming_sql_golden_object_enabled_source;
+DROP TABLE streaming_sql_golden_object_enabled_sink;
+
+SET spark.sql.objectType.enabled = false;
+
+DROP TABLE IF EXISTS streaming_sql_golden_object_disabled_source;
+DROP TABLE IF EXISTS streaming_sql_golden_object_disabled_sink;
+
+CREATE TABLE streaming_sql_golden_object_disabled_source (v INT) USING parquet;
+INSERT INTO streaming_sql_golden_object_disabled_source VALUES (1), (2);
+
+CREATE TABLE streaming_sql_golden_object_disabled_sink (v INT) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_disabled_flow AS
+INSERT INTO streaming_sql_golden_object_disabled_sink BY NAME
+SELECT CAST(v AS OBJECT<a INT>) AS v
+FROM STREAM(streaming_sql_golden_object_disabled_source);
+
+DROP TABLE streaming_sql_golden_object_disabled_source;
+DROP TABLE streaming_sql_golden_object_disabled_sink;
