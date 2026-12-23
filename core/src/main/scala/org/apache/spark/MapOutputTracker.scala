@@ -23,7 +23,7 @@ import java.util.concurrent.{ConcurrentHashMap, LinkedBlockingQueue, ThreadPoolE
 import java.util.concurrent.locks.ReentrantReadWriteLock
 
 import scala.collection
-import scala.collection.mutable.{HashMap, ListBuffer, Map, Set}
+import scala.collection.mutable.{ArrayBuilder, HashMap, HashSet, ListBuffer, Map, Set}
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.Duration
 import scala.jdk.CollectionConverters._
@@ -1435,19 +1435,32 @@ private[spark] class MapOutputTrackerMaster(
   def getMapLocation(
       dep: ShuffleDependency[_, _, _],
       startMapIndex: Int,
-      endMapIndex: Int): Seq[String] =
-  {
+      endMapIndex: Int): Seq[String] = {
     if (!shuffleLocalityEnabled) return Nil
 
     val shuffleStatus = shuffleStatuses.get(dep.shuffleId).orNull
     if (shuffleStatus != null) {
       shuffleStatus.withMapStatuses { statuses =>
-        if (startMapIndex < endMapIndex &&
-          (startMapIndex >= 0 && endMapIndex <= statuses.length)) {
-          val statusesPicked = statuses.slice(startMapIndex, endMapIndex).filter(_ != null)
-          statusesPicked.map(_.location.host).distinct.toImmutableArraySeq
-        } else {
+        if (startMapIndex < 0 || endMapIndex > statuses.length || startMapIndex >= endMapIndex) {
           Nil
+        } else if (endMapIndex - startMapIndex == 1) {
+          val status = statuses(startMapIndex)
+          if (status == null) Nil else List(status.location.host)
+        } else {
+          val seen = new HashSet[String]
+          val hosts = new ArrayBuilder.ofRef[String]
+          var i = startMapIndex
+          while (i < endMapIndex) {
+            val status = statuses(i)
+            if (status != null) {
+              val host = status.location.host
+              if (seen.add(host)) {
+                hosts += host
+              }
+            }
+            i += 1
+          }
+          hosts.result().toImmutableArraySeq
         }
       }
     } else {
@@ -2077,8 +2090,10 @@ private[spark] object MapOutputTracker extends Logging {
         }
       }
     } else {
-      val iter = mapStatuses.iterator.zipWithIndex
-      for ((status, mapIndex) <- iter.slice(startMapIndex, endMapIndex)) {
+      // Index the statuses directly, so that the work is proportional to the map index range.
+      // The range is clamped to the bounds of mapStatuses; an empty or reversed range is a no-op.
+      for (mapIndex <- math.max(startMapIndex, 0) until math.min(endMapIndex, mapStatuses.length)) {
+        val status = mapStatuses(mapIndex)
         validateStatus(status, shuffleId, startPartition)
         for (part <- startPartition until endPartition) {
           val size = status.getSizeForBlock(part)

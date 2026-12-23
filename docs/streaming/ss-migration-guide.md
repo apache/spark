@@ -393,6 +393,18 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   the plan rules of the Spark version that wrote them, so a query that failed this way keeps
   failing after the upgrade; start it from a new checkpoint.
 
+- Since Spark 4.5, `array_agg`, `collect_list` and `collect_set` with `RESPECT NULLS`, `any_value`
+  without `IGNORE NULLS`, and user-defined and DataSource V2 aggregate functions see only the rows
+  of their pivot value in a `PIVOT` clause or `Dataset.groupBy(...).pivot(...)` where some
+  aggregate returns a value that is not numeric or boolean. A streaming aggregation restarted from
+  a checkpoint written by an earlier version keeps the `NULL`s of other pivot values that its state
+  already holds and stops adding new ones. So for groups already in its state, `array_agg`,
+  `collect_list`, and user-defined and DataSource V2 aggregate functions that use their `NULL`
+  inputs can return results that match neither the previous nor the new behavior, while
+  `collect_set` and `any_value` return either the previous or the new result. To keep the previous
+  behavior, set `spark.sql.legacy.pivot.keepNullsOfOtherPivotValues` to `true` before analyzing
+  the query on each restart; to drop the old `NULL`s, use a new checkpoint location.
+
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
 - Since Spark 4.4, a comparison of two decimals, or of an integral and a decimal, whose least common type needs more than 38 digits compares the original values exactly instead of rounding one of them to that type (see the [SQL migration guide](../sql-migration-guide.html#upgrading-from-spark-sql-43-to-44)). A stream-stream join whose equality compares such operands, such as `DECIMAL(38, 6)` and `DECIMAL(38, 3)`, or `BIGINT` and `DECIMAL(38, 20)`, keeps its join key, the operand rounded to the common type, so it restarts from a checkpoint written by an earlier version. So does a join whose condition holds an `IN` list with a value from one side and items from the other. After the restart, rows that the join stored before it match only the rows whose values are exactly equal: a stored `1.0005` no longer joins a new `1.001`.
