@@ -246,7 +246,8 @@ final class DataStreamWriter[T] private[sql](ds: Dataset[T]) extends streaming.D
    * Whether the source and the provider of the table are different names of compatible ORC formats:
    * the same format, or native ORC and a Hive ORC table (see
    * [[DataSource.isHiveOrcMigrationAppend]]). A table of the Hive ORC format also needs matching
-   * columns that the Hive ORC reader can tell apart, and no settings that its writer ignores.
+   * columns that the Hive ORC reader can tell apart, and no ORC encryption, which the Hive ORC
+   * writer ignores.
    */
   private def isCompatibleOrcAppend(table: CatalogTable): Boolean = {
     val provider = table.provider.get
@@ -267,7 +268,7 @@ final class DataStreamWriter[T] private[sql](ds: Dataset[T]) extends streaming.D
           DataSource.isHiveOrcMigrationAppend(provider, writeFormat)) &&
           hasSameDataColumns(table) &&
           !DataSource.hasCaseInsensitiveDuplicateColumns(table) &&
-          !DataSource.hasNativeOnlyOrcSettings(hadoopConf)
+          !DataSource.hasOrcEncryption(hadoopConf)
       }
     }
   }
