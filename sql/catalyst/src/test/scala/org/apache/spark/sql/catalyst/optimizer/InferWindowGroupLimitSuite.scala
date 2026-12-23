@@ -21,10 +21,10 @@ import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, CurrentRow, DenseRank, Literal, NthValue, NTile, PercentRank, Rand, Rank, RowFrame, RowNumber, SpecifiedWindowFrame, UnboundedFollowing, UnboundedPreceding}
+import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, CurrentRow, DenseRank, Divide, EvalMode, Literal, NthValue, NTile, PercentRank, Rand, Rank, RowFrame, RowNumber, SpecifiedWindowFrame, UnboundedFollowing, UnboundedPreceding}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Count}
 import org.apache.spark.sql.catalyst.plans.PlanTest
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, Window, WindowGroupLimit, WindowHint}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, Project, Window, WindowGroupLimit, WindowHint}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.catalyst.util.CollationFactory
 import org.apache.spark.sql.internal.SQLConf
@@ -60,6 +60,18 @@ class InferWindowGroupLimitSuite extends PlanTest {
         PushDownPredicates,
         InferWindowGroupLimit,
         LimitPushDownThroughWindow) :: Nil
+  }
+
+  // Mirrors SparkOptimizer's late "Infer window group limit" batch, which runs Once without
+  // CollapseProject, RemoveNoopOperators, or PushDownPredicates.
+  private object OptimizeOnce extends RuleExecutor[LogicalPlan] {
+    val batches =
+      Batch("Infer window group limit", Once,
+        InferWindowGroupLimit,
+        LimitPushDown,
+        LimitPushDownThroughWindow,
+        ConstantFolding,
+        EliminateLimits) :: Nil
   }
 
   private val testRelation = LocalRelation.fromExternalRows(
@@ -397,10 +409,6 @@ class InferWindowGroupLimitSuite extends PlanTest {
 
   test("Eliminate the Window/Filter also fires with an empty partitionSpec when the " +
       "top-k sort fallback is disabled") {
-    // With the default config, limit == 1 and an empty partitionSpec take the Limit+Sort
-    // fallback path instead (see "Insert limit node for top-k computation" above) and never
-    // reach this rule's WindowGroupLimit-based elimination. Disabling the fallback here forces
-    // the WindowGroupLimit path so the elimination branch is exercised with no PARTITION BY.
     withSQLConf(SQLConf.TOP_K_SORT_FALLBACK_THRESHOLD.key -> "0") {
       val originalQuery =
         testRelation
@@ -646,6 +654,165 @@ class InferWindowGroupLimitSuite extends PlanTest {
     comparePlans(
       Optimize.execute(originalQuery.analyze),
       WithoutOptimize.execute(correctAnswer.analyze))
+  }
+
+  test("Eliminate the Window/Filter collapses an enclosing Project in a Once batch") {
+    val rn = windowExpr(
+      RowNumber(), windowSpec(a :: Nil, c.desc :: Nil, windowFrame)).as("rn")
+
+    // Case 1: Outer Project drops rn and prunes columns -> single Project over WindowGroupLimit.
+    val prunedQuery = testRelation
+      .window(Seq(rn), a :: Nil, c.desc :: Nil)
+      .where($"rn" === 1)
+      .select(a, b)
+      .analyze
+    val prunedExpected = testRelation
+      .windowGroupLimit(a :: Nil, c.desc :: Nil, RowNumber(), 1)
+      .select(a, b)
+      .analyze
+    comparePlans(OptimizeOnce.execute(prunedQuery), prunedExpected)
+
+    // Case 2: Outer Project drops rn and keeps all child columns -> no-op Project is removed.
+    val noopQuery = testRelation
+      .window(Seq(rn), a :: Nil, c.desc :: Nil)
+      .where($"rn" === 1)
+      .select(a, b, c)
+      .analyze
+    val noopExpected = testRelation
+      .windowGroupLimit(a :: Nil, c.desc :: Nil, RowNumber(), 1)
+      .analyze
+    comparePlans(OptimizeOnce.execute(noopQuery), noopExpected)
+
+    // Case 3: Outer Project drops rn but alters column metadata -> Project is kept (not no-op).
+    val customMeta = new MetadataBuilder().putString("tag", "keep").build()
+    val metaQuery = testRelation
+      .window(Seq(rn), a :: Nil, c.desc :: Nil)
+      .where($"rn" === 1)
+      .select(a.withMetadata(customMeta), b, c)
+      .analyze
+    val metaOptimized = OptimizeOnce.execute(metaQuery)
+    assert(metaOptimized.isInstanceOf[Project])
+    assert(metaOptimized.output.head.metadata == customMeta)
+    assert(metaOptimized.children.head.isInstanceOf[WindowGroupLimit])
+
+    // Case 4: Outer Project keeps rn as a bare attribute or alias -> single Project with 1 AS rn.
+    val rnMeta = new MetadataBuilder().putString("tag", "pii").build()
+    val rnWithMeta = Alias(
+      windowExpr(RowNumber(), windowSpec(a :: Nil, c.desc :: Nil, windowFrame)), "rn")(
+      qualifier = Seq("t"), explicitMetadata = Some(rnMeta))
+    val keepRnQuery = testRelation
+      .window(Seq(rnWithMeta), a :: Nil, c.desc :: Nil)
+      .where($"rn" === 1)
+      .select(a, $"rn")
+      .analyze
+    val keepRnOptimized = OptimizeOnce.execute(keepRnQuery)
+    assert(keepRnOptimized.collect { case p: Project => p }.size == 1)
+    assert(keepRnOptimized.output.map(_.exprId) == keepRnQuery.output.map(_.exprId))
+    assert(keepRnOptimized.output.last.qualifier == Seq("t"))
+    assert(keepRnOptimized.output.last.metadata == rnMeta)
+
+    val aliasRnQuery = testRelation
+      .window(Seq(rn), a :: Nil, c.desc :: Nil)
+      .where($"rn" === 1)
+      .select(a, $"rn".as("r"))
+      .analyze
+    val aliasRnExpected = testRelation
+      .windowGroupLimit(a :: Nil, c.desc :: Nil, RowNumber(), 1)
+      .select(a, Literal(1).as("r"))
+      .analyze
+    comparePlans(OptimizeOnce.execute(aliasRnQuery), aliasRnExpected)
+
+    // Case 5: Outer Project overrides metadata on rn itself (as withMetadata does) -> preserved.
+    val rnOverrideMeta = new MetadataBuilder().putString("tag", "override").build()
+    val baseAnalyzed = testRelation
+      .window(Seq(rn), a :: Nil, c.desc :: Nil)
+      .where($"rn" === 1)
+      .analyze
+    val rnOverrideQuery = Project(
+      Seq(a, baseAnalyzed.output.last.withMetadata(rnOverrideMeta)), baseAnalyzed)
+    val rnOverrideOptimized = OptimizeOnce.execute(rnOverrideQuery)
+    assert(rnOverrideOptimized.collect { case p: Project => p }.size == 1)
+    assert(rnOverrideOptimized.output.last.metadata == rnOverrideMeta)
+  }
+
+  test("Eliminate the Window/Filter places a non-rn extra conjunct below Project and collapses") {
+    val rn = windowExpr(
+      RowNumber(), windowSpec(a :: Nil, c.desc :: Nil, windowFrame)).as("rn")
+
+    val prunedQuery = testRelation
+      .window(Seq(rn), a :: Nil, c.desc :: Nil)
+      .where($"rn" === 1 && b > 0)
+      .select(a, b)
+      .analyze
+    val prunedExpected = testRelation
+      .windowGroupLimit(a :: Nil, c.desc :: Nil, RowNumber(), 1)
+      .where(b > 0)
+      .select(a, b)
+      .analyze
+    comparePlans(OptimizeOnce.execute(prunedQuery), prunedExpected)
+
+    val noopQuery = testRelation
+      .window(Seq(rn), a :: Nil, c.desc :: Nil)
+      .where($"rn" === 1 && b > 0)
+      .select(a, b, c)
+      .analyze
+    val noopExpected = testRelation
+      .windowGroupLimit(a :: Nil, c.desc :: Nil, RowNumber(), 1)
+      .where(b > 0)
+      .analyze
+    comparePlans(OptimizeOnce.execute(noopQuery), noopExpected)
+  }
+
+  test("Eliminate the Window/Filter does not inline Literal(1) into compound rn expressions " +
+      "where ConstantFolding could throw under ANSI mode") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val rn = windowExpr(
+        RowNumber(), windowSpec(a :: Nil, c.desc :: Nil, windowFrame)).as("rn")
+
+      // Compound rn expression in an enclosing Project.
+      val projQuery = testRelation
+        .window(Seq(rn), a :: Nil, c.desc :: Nil)
+        .where($"rn" <= 1)
+        .select(a, Divide(Literal(10), $"rn" - 1, EvalMode.ANSI).as("d"))
+        .analyze
+      val projOptimized = OptimizeOnce.execute(projQuery)
+      assert(!projOptimized.exists(_.isInstanceOf[Window]))
+      assert(projOptimized.collect { case p: Project => p }.size == 2)
+
+      // Compound rn expression in a remaining Filter conjunct.
+      val filterQuery = testRelation
+        .window(Seq(rn), a :: Nil, c.desc :: Nil)
+        .where($"rn" <= 1 && b > 0 && Divide(Literal(10), $"rn" - 1, EvalMode.ANSI) > 0)
+        .select(a)
+        .analyze
+      val filterOptimized = OptimizeOnce.execute(filterQuery)
+      assert(!filterOptimized.exists(_.isInstanceOf[Window]))
+      assert(filterOptimized.exists(_.isInstanceOf[Filter]))
+    }
+  }
+
+  test("Eliminate the Window/Filter collapses nested top-1 dedups in a single Once pass") {
+    val rn1 = windowExpr(
+      RowNumber(), windowSpec(a :: Nil, c.desc :: Nil, windowFrame)).as("rn1")
+    val rn2 = windowExpr(
+      RowNumber(), windowSpec(b :: Nil, c.asc :: Nil, windowFrame)).as("rn2")
+
+    val nestedQuery = testRelation
+      .window(Seq(rn1), a :: Nil, c.desc :: Nil)
+      .where($"rn1" === 1)
+      .select(a, b, c)
+      .window(Seq(rn2), b :: Nil, c.asc :: Nil)
+      .where($"rn2" === 1)
+      .select(a, b)
+      .analyze
+
+    val nestedExpected = testRelation
+      .windowGroupLimit(a :: Nil, c.desc :: Nil, RowNumber(), 1)
+      .windowGroupLimit(b :: Nil, c.asc :: Nil, RowNumber(), 1)
+      .select(a, b)
+      .analyze
+
+    comparePlans(OptimizeOnce.execute(nestedQuery), nestedExpected)
   }
 
   test("SPARK-46941: Can't Insert window group limit node for top-k computation if contains " +

@@ -54,13 +54,10 @@ import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
  *   ) WHERE 5 >= rn;
  * }}}
  *
- * As a special case, once the `WindowGroupLimit` has truncated every partition group to at
- * most one row (`limit = 1`), a `row_number()` recomputed over that same partition/order spec
- * can only ever produce the literal `1` for the surviving row, making the `Window` and its
- * top-1 `Filter` provably dead computation. When the `Window` computes nothing else and carries
- * no hint, this rule replaces both with a `Project` that aliases the literal `1` onto the
- * original `rn` output, instead of inserting the `WindowGroupLimit` below an otherwise-unchanged
- * `Window`/`Filter`:
+ * When `limit = 1` for a single `row_number()` with no window hint, `WindowGroupLimit` leaves at
+ * most one row per partition group, so the recomputed `row_number()` can only be `1`. This rule
+ * then eliminates the redundant `Window` and top-1 `Filter`, replacing them with a `Project` that
+ * outputs `1 AS rn` (keeping any deterministic extra conjuncts):
  * {{{
  *   Filter(rn = 1 / rn <= 1 / rn < 2)
  *     Window(row_number() AS rn, partitionSpec, orderSpec)
@@ -72,31 +69,13 @@ import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
  *     WindowGroupLimit(partitionSpec, orderSpec, row_number(), limit = 1)
  *       Tab1
  * }}}
- * A deterministic extra conjunct alongside the top-1 predicate (e.g. `rn = 1 AND v > 6`) is kept
- * as a `Filter` over the new `Project` rather than dropped, since it is evaluated on the same
- * single surviving row either way. A nondeterministic one is left in place instead (keeping the
- * `Window`/`Filter` unchanged), as a conservative choice not to move it to another operator.
- * This special case never applies when `partitionSpec` is empty and `limit` is below
- * `spark.sql.execution.topKSortFallbackThreshold` (the default), since that case is instead
- * rewritten straight to a `Limit` on top of the `Window`, with no `WindowGroupLimit` involved.
- * It also never applies when a `partitionSpec` expression is not binary-stable (e.g. a STRING
- * with a non-`UTF8_BINARY` collation): `WindowGroupLimitExec` groups rows by raw `UnsafeRow`
- * byte equality, so collation-equal keys with different bytes land in separate groups and each
- * keeps its own row. The `Window`/`Filter` being eliminated here is what re-merges those rows
- * back into one group today, so dropping them would let the extras leak through as `rn = 1`.
- * FLOAT/DOUBLE partition keys are safe under this same byte-equality grouping only because
- * `NormalizeFloatingNumbers` runs earlier in the optimizer and rewrites `-0.0` to `0.0` and every
- * NaN bit pattern to one canonical NaN before this rule ever sees the plan; `WindowGroupLimit`
- * copies that already-normalized `partitionSpec`, so SQL-equal float keys are also byte-equal by
- * the time grouping happens.
+ * Elimination requires binary-stable `partitionSpec` keys: `WindowGroupLimitExec` groups by raw
+ * `UnsafeRow` bytes, so non-binary-stable keys (e.g. collated strings) still need the kept
+ * `Window`/`Filter` to re-merge equal keys. `FLOAT`/`DOUBLE` keys are safe because
+ * `NormalizeFloatingNumbers` normalizes `-0.0` and NaNs earlier in the optimizer.
  */
 object InferWindowGroupLimit extends Rule[LogicalPlan] with PredicateHelper {
 
-  /**
-   * Extract the limit value from a single predicate of the form `attr <op> literal` or
-   * `literal <op> attr`, e.g. `attr = 5`, `5 = attr`, `attr < 5`, `5 > attr`, `attr <= 5` or
-   * `5 >= attr`. Returns `None` if `condition` is not one of these shapes (e.g. a conjunction).
-   */
   private def extractLimit(condition: Expression, attr: Attribute): Option[Int] = condition match {
     case EqualTo(IntegerLiteral(limit), e) if e.semanticEquals(attr) => Some(limit)
     case EqualTo(e, IntegerLiteral(limit)) if e.semanticEquals(attr) => Some(limit)
@@ -110,19 +89,10 @@ object InferWindowGroupLimit extends Rule[LogicalPlan] with PredicateHelper {
   /**
    * Extract all the limit values from predicates.
    */
-  private def extractLimits(condition: Expression, attr: Attribute): Option[Int] = {
+  def extractLimits(condition: Expression, attr: Attribute): Option[Int] = {
     val limits = splitConjunctivePredicates(condition).flatMap(extractLimit(_, attr))
     if (limits.nonEmpty) Some(limits.min) else None
   }
-
-  /**
-   * Splits a `Filter` condition into its top-1 conjunct(s) for `attr` (see `extractLimit`) and
-   * the rest, e.g. `rn = 1 AND v > 6` -> `(Seq(rn = 1), Seq(v > 6))`. The first element is empty
-   * if `condition` has no top-1 conjunct for `attr`.
-   */
-  private def splitTop1Conjuncts(
-      condition: Expression, attr: Attribute): (Seq[Expression], Seq[Expression]) =
-    splitConjunctivePredicates(condition).partition(c => extractLimit(c, attr).contains(1))
 
   /**
    * All window expressions should use the same expanding window and do not contains
@@ -141,74 +111,146 @@ object InferWindowGroupLimit extends Rule[LogicalPlan] with PredicateHelper {
     case _ => false
   }
 
+  private def selectLimit(
+      condition: Expression,
+      window: Window): Option[(Int, Expression, Alias)] = {
+    if (window.child.isInstanceOf[WindowGroupLimit] ||
+        window.orderSpec.isEmpty ||
+        !window.windowExpressions.forall(isExpandingWindow)) {
+      return None
+    }
+
+    val limits = window.windowExpressions.collect {
+      case alias @ Alias(WindowExpression(rankLikeFunction, _), _) if support(rankLikeFunction) =>
+        extractLimits(condition, alias.toAttribute).map((_, rankLikeFunction, alias))
+    }.flatten
+    if (limits.isEmpty) return None
+
+    val (rowNumberLimits, otherLimits) = limits.partition(_._2.isInstanceOf[RowNumber])
+    // Pick RowNumber first as it's cheaper to evaluate, then the smallest limit.
+    val best @ (limit, _, _) =
+      (if (rowNumberLimits.nonEmpty) rowNumberLimits else otherLimits).minBy(_._1)
+    if (limit <= conf.windowGroupLimitThreshold && window.child.maxRows.forall(_ > limit)) {
+      Some(best)
+    } else {
+      None
+    }
+  }
+
+  private def literalOneAlias(expr: NamedExpression): Alias =
+    Alias(Literal(1), expr.name)(
+      exprId = expr.exprId,
+      qualifier = expr.qualifier,
+      explicitMetadata = if (expr.metadata.isEmpty) None else Some(expr.metadata))
+
+  private def dropNoopProject(project: Project): LogicalPlan = {
+    val child = project.child
+    val isNoop = child.sameOutput(project) &&
+      child.output.zip(project.output).forall { case (a1, a2) =>
+        a1.name == a2.name && a1.metadata == a2.metadata && a1.nullable == a2.nullable
+      }
+    if (isNoop) child else project
+  }
+
+  private def wrapOuter(plan: LogicalPlan, outer: Option[Project]): LogicalPlan =
+    outer.fold(plan)(_.withNewChildren(Seq(plan)))
+
+  /**
+   * Locally merges an enclosing `Project` (since this rule runs after `CollapseProject` and
+   * `RemoveNoopOperators`), avoiding inlining `Literal(1)` into compound `rnAttr` expressions
+   * where `ConstantFolding` could evaluate throwing expressions or UDFs on empty inputs.
+   */
+  private def mergeOuterProject(
+      outer: Project,
+      newChild: LogicalPlan,
+      rnAttr: Attribute): Option[LogicalPlan] = {
+    val newProjectList = outer.projectList.collect {
+      case a: Attribute if a.semanticEquals(rnAttr) => literalOneAlias(a)
+      case al @ Alias(a: Attribute, _) if a.semanticEquals(rnAttr) => literalOneAlias(al)
+      case e if !e.references.contains(rnAttr) => e
+    }
+    if (newProjectList.length != outer.projectList.length) {
+      None
+    } else {
+      Some(dropNoopProject(outer.copy(projectList = newProjectList, child = newChild)))
+    }
+  }
+
+  private def eliminateTop1(
+      windowGroupLimit: WindowGroupLimit,
+      alias: Alias,
+      remainingConjuncts: Seq[Expression],
+      outer: Option[Project]): LogicalPlan = {
+    val rnAttr = alias.toAttribute
+    lazy val rnAlias = literalOneAlias(alias)
+
+    if (remainingConjuncts.exists(_.references.contains(rnAttr))) {
+      // Keep predicates referencing rn above the synthesized Project so ConstantFolding cannot
+      // fold a newly inlined literal inside a short-circuited or throwing expression.
+      val filtered = Filter(
+        remainingConjuncts.reduceLeft(And),
+        Project(windowGroupLimit.output :+ rnAlias, windowGroupLimit))
+      wrapOuter(filtered, outer)
+    } else {
+      // Place non-rn predicates below the Project so rows are filtered before projecting and an
+      // enclosing Project sits directly above it for local collapsing.
+      val base = if (remainingConjuncts.isEmpty) {
+        windowGroupLimit
+      } else {
+        Filter(remainingConjuncts.reduceLeft(And), windowGroupLimit)
+      }
+      outer.flatMap(mergeOuterProject(_, base, rnAttr)).getOrElse {
+        wrapOuter(Project(windowGroupLimit.output :+ rnAlias, base), outer)
+      }
+    }
+  }
+
+  private def rewrite(
+      filter: Filter,
+      window: Window,
+      outer: Option[Project]): Option[LogicalPlan] = {
+    selectLimit(filter.condition, window).map { case (limit, rankLikeFunction, alias) =>
+      if (limit <= 0) {
+        wrapOuter(
+          LocalRelation(filter.output, data = Seq.empty, isStreaming = filter.isStreaming),
+          outer)
+      } else if (rankLikeFunction.isInstanceOf[RowNumber] &&
+          window.partitionSpec.isEmpty && limit < conf.topKSortFallbackThreshold) {
+        // Top n (Limit + Sort) have better performance than WindowGroupLimit if the
+        // window function is RowNumber and Window partitionSpec is empty.
+        wrapOuter(filter.withNewChildren(Seq(Limit(Literal(limit), window))), outer)
+      } else {
+        val windowGroupLimit = WindowGroupLimit(
+          window.partitionSpec, window.orderSpec, rankLikeFunction, limit, window.child)
+        val rnAttr = alias.toAttribute
+        lazy val remainingConjuncts = splitConjunctivePredicates(filter.condition)
+          .filterNot(c => extractLimit(c, rnAttr).contains(1))
+        val canEliminate = limit == 1 &&
+          window.windowExpressions.length == 1 &&
+          window.hint.isEmpty &&
+          rankLikeFunction.isInstanceOf[RowNumber] &&
+          window.partitionSpec.forall(e => UnsafeRowUtils.isBinaryStable(e.dataType)) &&
+          remainingConjuncts.forall(_.deterministic)
+
+        if (canEliminate) {
+          eliminateTop1(windowGroupLimit, alias, remainingConjuncts, outer)
+        } else {
+          wrapOuter(
+            filter.withNewChildren(Seq(window.withNewChildren(Seq(windowGroupLimit)))),
+            outer)
+        }
+      }
+    }
+  }
+
   def apply(plan: LogicalPlan): LogicalPlan = {
     if (conf.windowGroupLimitThreshold == -1) return plan
 
     plan.transformWithPruning(_.containsAllPatterns(FILTER, WINDOW), ruleId) {
-      case filter @ Filter(condition,
-        window @ Window(windowExpressions, partitionSpec, orderSpec, child, _))
-        if !child.isInstanceOf[WindowGroupLimit] && windowExpressions.forall(isExpandingWindow) &&
-          orderSpec.nonEmpty =>
-        val limits = windowExpressions.collect {
-          case alias @ Alias(WindowExpression(rankLikeFunction, _), _)
-            if support(rankLikeFunction) =>
-            extractLimits(condition, alias.toAttribute).map((_, rankLikeFunction, alias))
-        }.flatten
-
-        if (limits.isEmpty) {
-          filter
-        } else {
-          val (rowNumberLimits, otherLimits) = limits.partition(_._2.isInstanceOf[RowNumber])
-          // Pick RowNumber first as it's cheaper to evaluate.
-          val selectedLimits = if (rowNumberLimits.isEmpty) {
-            otherLimits
-          } else {
-            rowNumberLimits
-          }
-          // Pick a rank-like function with the smallest limit
-          selectedLimits.minBy(_._1) match {
-            case (limit, rankLikeFunction, alias) if limit <= conf.windowGroupLimitThreshold &&
-              child.maxRows.forall(_ > limit) =>
-              if (limit > 0) {
-                if (rankLikeFunction.isInstanceOf[RowNumber] &&
-                  partitionSpec.isEmpty && limit < conf.topKSortFallbackThreshold) {
-                  // Top n (Limit + Sort) have better performance than WindowGroupLimit if the
-                  // window function is RowNumber and Window partitionSpec is empty.
-                  filter.withNewChildren(Seq(Limit(Literal(limit), window)))
-                } else {
-                  val windowGroupLimit =
-                    WindowGroupLimit(partitionSpec, orderSpec, rankLikeFunction, limit, child)
-                  lazy val (top1Conjuncts, remainingConjuncts) =
-                    splitTop1Conjuncts(condition, alias.toAttribute)
-                  if (limit == 1 && windowExpressions.length == 1 && window.hint.isEmpty &&
-                    rankLikeFunction.isInstanceOf[RowNumber] &&
-                    partitionSpec.forall(e => UnsafeRowUtils.isBinaryStable(e.dataType)) &&
-                    top1Conjuncts.nonEmpty && remainingConjuncts.forall(_.deterministic)) {
-                    // The surviving row's row_number() can only be 1, so the top-1 conjunct(s)
-                    // are always true and that part of the Filter is dead computation. Keep the
-                    // alias's qualifier/metadata so the output schema is unaffected. See the
-                    // class doc for the binary-stable and determinism requirements above.
-                    val newAlias = Alias(Literal(1), alias.name)(
-                      exprId = alias.exprId,
-                      qualifier = alias.qualifier,
-                      explicitMetadata = Some(alias.metadata))
-                    val project = Project(child.output :+ newAlias, windowGroupLimit)
-                    if (remainingConjuncts.isEmpty) {
-                      project
-                    } else {
-                      Filter(remainingConjuncts.reduceLeft(And), project)
-                    }
-                  } else {
-                    filter.withNewChildren(Seq(window.withNewChildren(Seq(windowGroupLimit))))
-                  }
-                }
-              } else {
-                LocalRelation(filter.output, data = Seq.empty, isStreaming = filter.isStreaming)
-              }
-            case _ =>
-              filter
-          }
-        }
+      case p @ Project(_, filter @ Filter(_, window: Window)) =>
+        rewrite(filter, window, Some(p)).getOrElse(p)
+      case filter @ Filter(_, window: Window) =>
+        rewrite(filter, window, None).getOrElse(filter)
     }
   }
 }
