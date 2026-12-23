@@ -32,12 +32,12 @@ import org.apache.spark.sql.types._
  * zero. It is between the two values, so it fits their type. For FLOAT and DOUBLE values it is
  * `earlierValue + (laterValue - earlierValue) * fraction` in DOUBLE, with
  * `fraction = (double)(rowTime - earlierTime) / (double)(laterTime - earlierTime)`, or
- * `(1 - fraction) * earlierValue + fraction * laterValue` when their difference overflows, and a
- * FLOAT rounds once back. The result stays between the two values: one that rounds past a value
- * is moved to that value. At the time of a row the result is the value of that row. Strictly
- * between the two times, a NaN value gives NaN, one infinite value gives that infinity whichever
- * row is the earlier one, two equal infinite values give that infinity, and two opposite infinite
- * values give NaN.
+ * `(1 - fraction) * earlierValue + fraction * laterValue` when the difference of two finite values
+ * overflows, and a FLOAT rounds once back. The result stays between the two values: one that
+ * rounds past a value is moved to that value. At the time of a row the result is the value of that
+ * row. Strictly between the two times, a NaN value gives NaN, one infinite value gives that
+ * infinity whichever row is the earlier one, two equal infinite values give that infinity, and
+ * two opposite infinite values give NaN.
  */
 object LinearInterpolation {
 
@@ -218,8 +218,11 @@ object LinearInterpolation {
       }
       // Keeps the result between the two values, as the doc comment of this object says, for
       // times more than 2^53 microseconds apart, where `fraction` can round to 1.0 before
-      // `laterTime`. Below 1.0 the line is already between the values, so only that case is
-      // checked. Comparisons, not `Math.min` and `Math.max`, keep 0.0 between two -0.0 values.
+      // `laterTime`. Below 1.0 the line is already between the values: `difference * fraction`
+      // rounds to a smaller size than `difference` by at least the rounding error of
+      // `difference`, and the two terms of the overflow formula have opposite signs, each no
+      // larger than its value. So only that case is checked. Comparisons, not `Math.min` and
+      // `Math.max`, keep 0.0 between two -0.0 values.
       if (fraction == 1.0) {
         val lowest = if (laterValue < earlierValue) laterValue else earlierValue
         val highest = if (earlierValue < laterValue) laterValue else earlierValue
