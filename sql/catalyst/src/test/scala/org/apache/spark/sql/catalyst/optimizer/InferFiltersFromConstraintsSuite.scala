@@ -665,9 +665,14 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         } else {
           Seq(IsNotNull(k), IsNotNull(i), Literal(1) < i, k > 0)
         }).map(_.canonicalized))
-        // None over a struct that the projection builds over the UDF, which `CollapseProject`
-        // in-lines into a filter on a cheap field of it with the check too, whichever field the
-        // filter reads.
+        // None over a struct that the projection builds over the UDF, also by updating a field,
+        // which `CollapseProject` in-lines into a filter on a cheap field of it with the check
+        // too, whichever field the filter reads.
+        val updated = LocalRelation($"s".string, $"t".struct($"x".int, $"y".int))
+          .select(UpdateFields($"t", "x", udf($"s")).as("st"))
+        val ut = updated.analyze.output.head
+        assert(!conjunctsOver(updated, GetStructField(ut, 0) > 1, inOrder)
+          .exists(_.isInstanceOf[IsNotNull]))
         val structs = LocalRelation($"s".string, $"k".int)
           .select(CreateNamedStruct(Seq(Literal("x"), udf($"s"), Literal("y"), $"k")).as("st"))
         val st = structs.analyze.output.head
@@ -728,6 +733,10 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
           val j = plan.analyze.output.head
           assert(!conjunctsOver(plan, j > 1, inOrder).contains(IsNotNull(j).canonicalized), below)
         }
+        val hinted = ResolvedHint(LocalRelation($"s".string).select($"s"), HintInfo())
+          .select(udf($"s").as("i"))
+        val hi = hinted.analyze.output.head
+        assert(!conjunctsOver(hinted, hi > 1, inOrder).contains(IsNotNull(hi).canonicalized))
         // A column that can fail passed through from below another plan, e.g. a sort, is not one
         // the projection computes, so it does not stop the check over `i`, and gets none itself.
         val passed = LocalRelation($"s".string)

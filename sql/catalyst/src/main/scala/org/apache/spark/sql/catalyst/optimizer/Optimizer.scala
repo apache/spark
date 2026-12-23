@@ -2553,8 +2553,8 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     // it is in-lined, except that a later rule could simplify, e.g., `u = u` to `true` once the
     // column is known not to be NULL, so that the filter would read it once and be in-lined with
     // the check); that conjunct evaluates the column on every row it is evaluated on (see
-    // `evaluatesOnEveryRow`); the column is the only expensive one of the `Project`, which builds
-    // no collection with it (`CollapseProject` would in-line one into a filter on a cheap field of
+    // `evaluatesOnEveryRow`); the column is the only expensive one of the `Project`, which does not
+    // build a struct with it (`CollapseProject` would in-line one into a filter on a cheap field of
     // it with the check too), no other projection is below the `Project` with only filters and
     // hints between them (the planner would collapse it with the `Project`),
     // `spark.sql.optimizer.collapseProjectAlwaysInline` is off (with which the filter is in-lined
@@ -2600,7 +2600,7 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
           }
           expensive match {
             case Seq(e: Alias)
-                if othersAllow && !prunable && !buildsCollection(trimAliases(e.child)) =>
+                if othersAllow && !prunable && !buildsStruct(e.child) =>
               Some(e.toAttribute)
             case _ => None
           }
@@ -2772,11 +2772,13 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   }
 
   /**
-   * Whether `e` builds a collection, which `CollapseProject` in-lines into a consumer that reads
-   * only cheap parts of it, so that a filter on such a part is in-lined with the check too.
+   * Whether `e` builds a struct, which `CollapseProject` in-lines into a consumer that reads only
+   * cheap fields of it, so that a filter on such a field is in-lined with the check too. An array
+   * or a map that `e` builds would never be NULL, and `evaluatesOnEveryRow` does not count an
+   * element of one, so that no check is inferred over it anyway.
    */
-  private def buildsCollection(e: Expression): Boolean = e match {
-    case _: CreateNamedStruct | _: UpdateFields | _: CreateArray | _: CreateMap => true
+  private def buildsStruct(e: Expression): Boolean = e match {
+    case _: CreateNamedStruct | _: UpdateFields => true
     case _ => false
   }
 
