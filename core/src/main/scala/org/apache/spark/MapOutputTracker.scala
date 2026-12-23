@@ -2078,7 +2078,7 @@ private[spark] object MapOutputTracker extends Logging {
       }
     } else {
       // Index the statuses directly, so that the work is proportional to the map index range.
-      // Clamp a negative start to 0, as Iterator.slice does.
+      // The range is clamped to the bounds of mapStatuses; an empty or reversed range is a no-op.
       for (mapIndex <- math.max(startMapIndex, 0) until math.min(endMapIndex, mapStatuses.length)) {
         val status = mapStatuses(mapIndex)
         validateStatus(status, shuffleId, startPartition)

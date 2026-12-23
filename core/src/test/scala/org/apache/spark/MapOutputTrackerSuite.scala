@@ -646,7 +646,8 @@ class MapOutputTrackerSuite extends SparkFunSuite with LocalSparkContext {
       MapStatus(BlockManagerId(s"exec${mapIndex % 2}", s"host${mapIndex % 2}", 1000),
         Array(if (mapIndex == 4) 0L else 1000L), 100 + mapIndex)
     }
-    val ranges = Seq((0, numMaps), (3, 7), (8, 20), (numMaps, numMaps + 2), (5, 5), (-1, 3))
+    val ranges =
+      Seq((0, numMaps), (3, 7), (8, 20), (numMaps, numMaps + 2), (5, 5), (7, 3), (-1, 3))
     for ((start, end) <- ranges) {
       val converted = MapOutputTracker.convertMapStatuses(shuffleId, 0, 1, statuses, start, end)
       val expected = (math.max(start, 0) until math.min(end, numMaps))
