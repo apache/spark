@@ -887,8 +887,8 @@ class ConnectedComponentsSuite extends QueryTest with GraphFrameTestBase {
           twoPhase(chain(12L))
             .setCheckpointInterval(2)
             .setIntermediateStorageLevel(StorageLevel.DISK_ONLY))(_ => ())
-        withComponents(
-          twoPhase(friends).setIntermediateStorageLevel(StorageLevel.DISK_ONLY))(_ => ())
+        val stringIds = twoPhase(friends).setIntermediateStorageLevel(StorageLevel.DISK_ONLY)
+        withComponents(stringIds)(_ => ())
         spark.sparkContext.listenerBus.waitUntilEmpty()
       } finally {
         spark.sparkContext.removeSparkListener(listener)

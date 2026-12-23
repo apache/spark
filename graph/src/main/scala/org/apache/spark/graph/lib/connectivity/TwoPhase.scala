@@ -173,8 +173,8 @@ private[connectivity] object TwoPhase extends Logging {
    * is its number of neighbors when the edges have no duplicates.
    *
    * @param edges
-   *   the `SRC` and `DST` columns, without self-loops; only the edges of a prepared graph can have
-   *   duplicates, until the first star step removes them
+   *   the `SRC` and `DST` columns, without self-loops; only the edges of a prepared graph can
+   *   have duplicates, until the first star step removes them
    * @return
    *   the `SRC`, `MIN_NBR` and `CNT` columns, one row per vertex of `edges`
    */
