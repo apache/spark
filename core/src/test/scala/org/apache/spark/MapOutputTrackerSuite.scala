@@ -638,7 +638,7 @@ class MapOutputTrackerSuite extends SparkFunSuite with LocalSparkContext {
     rpcEnv.shutdown()
   }
 
-  test("map status conversion returns the blocks of the map index range") {
+  test("SPARK-63191: map status conversion returns the blocks of the map index range") {
     val shuffleId = 10
     val numMaps = 10
     // Map output 4 is empty for reduce partition 0.
