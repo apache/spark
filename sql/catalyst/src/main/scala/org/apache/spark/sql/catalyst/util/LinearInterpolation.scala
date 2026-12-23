@@ -218,10 +218,15 @@ object LinearInterpolation {
       }
       // Keeps the result between the two values, as the doc comment of this object says, for
       // times more than 2^53 microseconds apart, where `fraction` can round to 1.0 before
-      // `laterTime`. Comparisons, not `Math.min` and `Math.max`, keep 0.0 between two -0.0 values.
-      val lowest = if (laterValue < earlierValue) laterValue else earlierValue
-      val highest = if (earlierValue < laterValue) laterValue else earlierValue
-      if (line < lowest) lowest else if (highest < line) highest else line
+      // `laterTime`. Below 1.0 the line is already between the values, so only that case is
+      // checked. Comparisons, not `Math.min` and `Math.max`, keep 0.0 between two -0.0 values.
+      if (fraction == 1.0) {
+        val lowest = if (laterValue < earlierValue) laterValue else earlierValue
+        val highest = if (earlierValue < laterValue) laterValue else earlierValue
+        if (line < lowest) lowest else if (highest < line) highest else line
+      } else {
+        line
+      }
     }
   }
 
