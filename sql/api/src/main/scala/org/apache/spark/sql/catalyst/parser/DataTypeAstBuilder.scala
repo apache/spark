@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.util.SparkParserUtils.{command, string, wit
 import org.apache.spark.sql.connector.catalog.IdentityColumnSpec
 import org.apache.spark.sql.errors.{DataTypeErrors, DataTypeErrorsBase, QueryParsingErrors}
 import org.apache.spark.sql.internal.SqlApiConf
-import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, CalendarIntervalType, CharType, DataType, DateType, DayTimeIntervalType, DecimalType, DoubleType, FileType, FloatType, GeographyType, GeometryType, IntegerType, LongType, MapType, MetadataBuilder, NullType, ShortType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, VarcharType, VariantType, VectorDataType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, CalendarIntervalType, CharType, DataType, DateType, DayTimeIntervalType, DecimalType, DoubleType, FileType, FloatType, GeographyType, GeometryType, IntegerType, LongType, MapType, MetadataBuilder, NullType, ShortType, SqlObjectType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, UuidType, VarcharType, VariantType, VectorDataType, YearMonthIntervalType}
 
 /**
  * AST builder for parsing data type definitions and table schemas.
@@ -448,6 +448,11 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
         case BINARY => BinaryType
         case VOID => NullType
         case VARIANT => VariantType
+        case UUID =>
+          if (!SqlApiConf.get.isUuidTypeEnabled) {
+            throw QueryParsingErrors.unsupportedUuidTypeError(ctx)
+          }
+          UuidType
       }
     } else {
       val badType = typeCtx.unsupportedType.getText
@@ -579,7 +584,7 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
   }
 
   /**
-   * Create a complex DataType. Arrays, Maps and Structures are supported.
+   * Create a complex DataType. Arrays, Maps, Structures and Objects are supported.
    */
   override def visitComplexDataType(ctx: ComplexDataTypeContext): DataType = withOrigin(ctx) {
     if (ctx.LT() == null && ctx.NEQ() == null) {
@@ -592,6 +597,9 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
         MapType(typedVisit(ctx.dataType(0)), typedVisit(ctx.dataType(1)))
       case SqlBaseParser.STRUCT =>
         StructType(Option(ctx.complexColTypeList).toArray.flatMap(visitComplexColTypeList))
+      case SqlBaseParser.OBJECT =>
+        DataTypeErrors.checkObjectTypeEnabled()
+        SqlObjectType(Option(ctx.complexColTypeList).toArray.flatMap(visitComplexColTypeList))
     }
   }
 

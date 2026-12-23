@@ -39,6 +39,13 @@ import org.apache.spark.sql.connector.catalog.TableCapability;
  * {@link #toBatch()} must be implemented, if the {@link Table} that creates this {@link Scan}
  * returns {@link TableCapability#BATCH_READ} support in its {@link Table#capabilities()}.
  * </p>
+ * <p>
+ * Spark can use one scan in place of another one that compares equal to it, for example when it
+ * merges subplans. Two scans may therefore compare equal only when they return the same rows
+ * with the same {@link #readSchema()}. This includes the effect of the filters and the other
+ * operations that were pushed to the {@link ScanBuilder} of each scan. Otherwise a query can
+ * return wrong results.
+ * </p>
  *
  * @since 3.0.0
  */

@@ -72,3 +72,23 @@ case class KnownVariantCanonicalized(child: Expression) extends TaggingExpressio
   override protected def withNewChildInternal(newChild: Expression): KnownVariantCanonicalized =
     copy(child = newChild)
 }
+
+/**
+ * Holds a `With` through which a row value comparison reads its nondeterministic fields (see
+ * `RowValueComparison`): the `With` that replaces an ordering, or the `With` around the equality of
+ * a pair of `=` and `<>`. `RewriteWithExpression` leaves every `With` in it where it is, so each of
+ * those fields is read at most once, and only when the comparison reaches it. As a node of the
+ * expression tree, the mark stays with the `With` through every rule that keeps the comparison,
+ * also one that rebuilds the `With` without its tree-node tags. Its SQL is that of the ordering or
+ * equality the `With` holds, so that a generated name shows it, with references that show the
+ * fields they read (see `usePrettyExpression`).
+ */
+case class RowValueReadInPlace(child: Expression) extends TaggingExpression {
+  override def sql: String = child match {
+    case w: With => w.child.sql
+    case other => other.sql
+  }
+
+  override protected def withNewChildInternal(newChild: Expression): RowValueReadInPlace =
+    copy(child = newChild)
+}

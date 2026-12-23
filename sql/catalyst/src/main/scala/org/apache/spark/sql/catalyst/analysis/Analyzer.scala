@@ -982,6 +982,9 @@ class Analyzer(
       ExtractGenerator ::
       ResolveGenerate ::
       ResolveFunctions ::
+      // Right after ResolveFunctions, which builds the row value predicates that it replaces, so
+      // that the rules below see the predicates of their fields.
+      ResolveRowValuePredicates ::
       ResolveProcedures ::
       BindProcedures ::
       ResolveTableSpec ::
@@ -1193,7 +1196,14 @@ class Analyzer(
         groupByExprs: Seq[Expression],
         aggregationExprs: Seq[NamedExpression],
         child: LogicalPlan): LogicalPlan = {
-      val aggregationExprsNoAlias = aggregationExprs.map(trimNonTopLevelAliases)
+      // A row value comparison or null test of a row the aggregate groups by reads the row from
+      // its grouping expression, which the expansion replaces with its column below, also where
+      // the grouping is resolved only after `ResolveRowValuePredicates` ran.
+      val aggregationExprsNoAlias = aggregationExprs.map { e =>
+        trimNonTopLevelAliases(
+          ResolveRowValuePredicates.readGroupedRows(e, groupByExprs, groupingSets = true)
+            .asInstanceOf[NamedExpression])
+      }
 
       if (groupByExprs.size > GroupingID.dataType.defaultSize * 8) {
         throw QueryCompilationErrors.groupingSizeTooLargeError(GroupingID.dataType.defaultSize * 8)
@@ -1237,9 +1247,12 @@ class Analyzer(
       // and subqueries of UnresolvedHaving so that the rewrite works in most cases.
       // TODO: mark Aggregate as resolved even if it has GROUPING SETS. We can expand it at the end
       //       of the analysis phase.
+      // A row value predicate is built here too: unlike the struct comparison it replaces, it is
+      // a function, which would otherwise resolve only after the aggregate is expanded below,
+      // too late to read a row the aggregate groups by from the grouping expression.
       val colResolved = h.mapExpressions { e =>
-        resolveExpressionByPlanOutput(
-          resolveColWithAgg(e, aggForResolving), aggForResolving, includeLastResort = true)
+        ResolveRowValuePredicates.buildFunctions(resolveExpressionByPlanOutput(
+          resolveColWithAgg(e, aggForResolving), aggForResolving, includeLastResort = true))
       }
       val cond = if (SubqueryExpression.hasSubquery(colResolved.havingCondition)) {
         val fake = Project(Alias(colResolved.havingCondition, "fake")() :: Nil, aggregate.child)
@@ -1251,10 +1264,14 @@ class Analyzer(
       // `ResolveAggregateFunctions` rule if needed.
       if (!cond.resolved) return colResolved
 
+      // A row value comparison or null test of a row the aggregate groups by as a whole reads
+      // the row from its grouping expression (see `ResolveRowValuePredicates`).
+      val readCond =
+        ResolveRowValuePredicates.readGroupedRows(cond, groupByExprs, groupingSets = true)
       // Try resolving the condition of the filter as though it is in the aggregate clause
       val triedColumns = ResolveAggregateFunctions.newColumnIdentitySet()
       val (extraAggExprs, Seq(resolvedHavingCond)) = ResolveAggregateFunctions
-        .resolveExprsWithAggregate(Seq(cond), aggForResolving, triedColumns)
+        .resolveExprsWithAggregate(Seq(readCond), aggForResolving, triedColumns)
       // If a column that the condition marks as tried can be re-resolved, e.g. to a SELECT alias,
       // the type coercion and the extractions done for the input column's type must be redone.
       // Leave such a condition to `ResolveAggregateFunctions`, which goes back to it before type
@@ -1269,9 +1286,9 @@ class Analyzer(
       //   subquery has the outer attributes it references as children.
       if (!keepInputColumnCoercionOnReResolution &&
           triedColumns.asScala.exists(ResolveAggregateFunctions.canReResolve(_, aggForResolving)) &&
-          !cond.exists(e => groupByExprs.exists(_.semanticEquals(e)))) {
+          !readCond.exists(e => groupByExprs.exists(_.semanticEquals(e)))) {
         // Keep the subqueries that the attempt resolved, so that they are not analyzed again.
-        return colResolved.copy(havingCondition = cond)
+        return colResolved.copy(havingCondition = readCond)
       }
 
       // Push the aggregate expressions into the aggregate (if any).
@@ -2586,7 +2603,7 @@ class Analyzer(
       val externalFunctionNameSet = new mutable.HashSet[Seq[String]]()
 
       plan.resolveExpressionsWithPruning(_.containsAnyPattern(UNRESOLVED_FUNCTION)) {
-        case f @ UnresolvedFunction(nameParts, _, _, _, _, _, _, _) =>
+        case f @ UnresolvedFunction(nameParts, _, _, _, _, _, _, _, _) =>
           // For builtin/temp functions, we can do a quick check without catalog lookup
           val quickCheck = if (nameParts.size == 1 ||
               FunctionResolution.sessionNamespaceKind(nameParts).isDefined) {
@@ -2766,7 +2783,7 @@ class Analyzer(
         q.transformExpressionsUpWithPruning(
           _.containsAnyPattern(UNRESOLVED_FUNCTION, GENERATOR, UNRESOLVED_JSON_CONSTRUCTOR),
           ruleId) {
-          case u @ UnresolvedFunction(_, arguments, _, _, _, _, _, _)
+          case u @ UnresolvedFunction(_, arguments, _, _, _, _, _, _, _)
               if functionResolution.hasLambdaAndResolvedArguments(arguments) =>
             resolveHigherOrderFunction(u)
 
@@ -2955,6 +2972,29 @@ class Analyzer(
         f(newSubqueryPlan, SubExprUtils.getOuterReferences(newSubqueryPlan))
       } else {
         e.withNewPlan(newSubqueryPlan)
+      }
+    }
+
+    /**
+     * Analyzes the resolved plan of the subquery expression `e` of `operator` once more, as
+     * `resolveSubQuery` analyzes an unresolved one. A plan that references a CTE of a query
+     * around it is analyzed on its own while that reference is unresolved. The query around it
+     * then resolves the reference in place, and a resolved plan is not analyzed again, so the
+     * rules that skip an unresolved operator, e.g. `HandleNullInputsForUDF`, may not have applied
+     * to the operators above the reference. A rule that evaluates such a plan apart from the
+     * query around it, see `EvalSubqueriesForTimeTravel`, finishes it with this method. The plans
+     * of the subquery expressions in `e.plan` are resolved too, so they are not analyzed.
+     */
+    def analyzeResolvedSubquery(
+        e: SubqueryExpression,
+        operator: LogicalPlan): SubqueryExpression = {
+      // The outer plan of a lateral subquery is a Project over the left child, see `apply`.
+      val outer = operator match {
+        case j: LateralJoin => Project(Nil, j.left)
+        case _ => operator
+      }
+      resolveSubQuery(e, outer) { (plan, outerAttrs) =>
+        e.withNewPlan(plan).withNewOuterAttrs(outerAttrs)
       }
     }
 
