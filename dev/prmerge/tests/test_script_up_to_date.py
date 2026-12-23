@@ -100,6 +100,9 @@ class CheckScriptUpToDateRecoveryTests(unittest.TestCase):
         try:
             with (
                 redirect_stdout(io.StringIO()),
+                # Isolate `check_script_up_to_date()`'s `git merge-base` subprocess from inherited
+                # GIT_* env vars (e.g. GIT_DIR from a git alias/hook in a linked worktree).
+                patch.dict(os.environ, _clean_git_env(), clear=True),
                 patch.dict(
                     script.check_script_up_to_date.__globals__,
                     urlopen=lambda req: io.BytesIO(response),
