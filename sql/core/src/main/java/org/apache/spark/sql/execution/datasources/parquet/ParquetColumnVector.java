@@ -175,8 +175,8 @@ final class ParquetColumnVector {
   }
 
   /**
-   * Whether a column of `type` is assembled as a struct: a struct, a variant, or a framework type
-   * whose row representation is a struct, such as FILE.
+   * Whether a column of `type` is assembled as a struct: a struct or OBJECT, a variant, or a
+   * framework type whose physical type is a struct, such as FILE.
    */
   private static boolean isStructBacked(DataType type) {
     return type instanceof VariantType ||

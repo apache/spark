@@ -558,6 +558,8 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
           StructField("l", ArrayType(SqlObjectType(Array(StructField("inner", innerStruct)))))))
         val nestedObjectInnerReq = StructType(Seq(
           StructField("l", ArrayType(StructType(Seq(StructField("inner", innerObject)))))))
+        val nestedObjectBothReq = StructType(Seq(
+          StructField("l", ArrayType(SqlObjectType(Array(StructField("inner", innerObject)))))))
         def extractNested(rows: Seq[InternalRow]): Seq[Seq[String]] = rows.map { r =>
           val arr = r.getArray(0)
           (0 until arr.numElements()).map(i => arr.getStruct(i, 1).getStruct(0, 1).getString(0))
@@ -566,6 +568,109 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
         assert(expectedNested === Seq(Seq("x")))
         assert(extractNested(readListRows(nestedPath, nestedObjectOuterReq)) === expectedNested)
         assert(extractNested(readListRows(nestedPath, nestedObjectInnerReq)) === expectedNested)
+        assert(extractNested(readListRows(nestedPath, nestedObjectBothReq)) === expectedNested)
+
+        // OBJECT nested under ARRAY and MAP fields of an OBJECT element in a legacy 2-level list.
+        val arrayInObjSchema =
+          """message root {
+            |  optional group l (LIST) {
+            |    repeated group element {
+            |      optional group inner (LIST) {
+            |        repeated group list {
+            |          optional group element {
+            |            required binary str (UTF8);
+            |          }
+            |        }
+            |      }
+            |      required int32 num;
+            |    }
+            |  }
+            |}
+            |""".stripMargin
+        val arrayInObjPath = new Path(dir.toURI.toString, "legacy-list-array-obj.parquet").toString
+        writeDirect(arrayInObjPath, arrayInObjSchema, { rc =>
+          rc.message {
+            rc.field("l", 0) {
+              rc.group {
+                rc.field("element", 0) {
+                  rc.group {
+                    rc.field("inner", 0) {
+                      rc.group {
+                        rc.field("list", 0) {
+                          rc.group {
+                            rc.field("element", 0) {
+                              rc.group {
+                                rc.field("str", 0) { rc.addBinary(Binary.fromString("x")) }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                    rc.field("num", 1) { rc.addInteger(1) }
+                  }
+                }
+              }
+            }
+          }
+        })
+        val arrayInObjReq = StructType(Seq(StructField(
+          "l", ArrayType(SqlObjectType(Array(StructField("inner", ArrayType(innerObject))))))))
+        val arrayInObjRows = readListRows(arrayInObjPath, arrayInObjReq)
+        assert(arrayInObjRows.head.getArray(0).getStruct(0, 1).getArray(0)
+          .getStruct(0, 1).getString(0) === "x")
+
+        val mapInObjSchema =
+          """message root {
+            |  optional group l (LIST) {
+            |    repeated group element {
+            |      optional group m (MAP) {
+            |        repeated group key_value {
+            |          required binary key (UTF8);
+            |          optional group value {
+            |            required binary str (UTF8);
+            |          }
+            |        }
+            |      }
+            |      required int32 num;
+            |    }
+            |  }
+            |}
+            |""".stripMargin
+        val mapInObjPath = new Path(dir.toURI.toString, "legacy-list-map-obj.parquet").toString
+        writeDirect(mapInObjPath, mapInObjSchema, { rc =>
+          rc.message {
+            rc.field("l", 0) {
+              rc.group {
+                rc.field("element", 0) {
+                  rc.group {
+                    rc.field("m", 0) {
+                      rc.group {
+                        rc.field("key_value", 0) {
+                          rc.group {
+                            rc.field("key", 0) { rc.addBinary(Binary.fromString("k")) }
+                            rc.field("value", 1) {
+                              rc.group {
+                                rc.field("str", 0) { rc.addBinary(Binary.fromString("x")) }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                    rc.field("num", 1) { rc.addInteger(1) }
+                  }
+                }
+              }
+            }
+          }
+        })
+        val mapInObjReq = StructType(Seq(StructField(
+          "l",
+          ArrayType(SqlObjectType(Array(StructField("m", MapType(StringType, innerObject))))))))
+        val mapInObjRows = readListRows(mapInObjPath, mapInObjReq)
+        assert(mapInObjRows.head.getArray(0).getStruct(0, 1).getMap(0)
+          .valueArray().getStruct(0, 1).getString(0) === "x")
       }
     }
   }

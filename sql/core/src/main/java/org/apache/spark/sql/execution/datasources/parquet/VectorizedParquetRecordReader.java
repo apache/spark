@@ -349,14 +349,11 @@ public class VectorizedParquetRecordReader extends SpecificParquetRecordReaderBa
       requestedType = requestedUDT.sqlType();
     }
 
-    if ((readType instanceof StructType || readType instanceof SqlObjectType) &&
-        (requestedType instanceof StructType || requestedType instanceof SqlObjectType)) {
-      StructField[] readFields = readType instanceof StructType
-        ? ((StructType) readType).fields()
-        : ((SqlObjectType) readType).fields();
-      StructField[] requestedFields = requestedType instanceof StructType
-        ? ((StructType) requestedType).fields()
-        : ((SqlObjectType) requestedType).fields();
+    Option<StructField[]> readStructFields = StructLike.unapply(readType);
+    Option<StructField[]> requestedStructFields = StructLike.unapply(requestedType);
+    if (readStructFields.isDefined() && requestedStructFields.isDefined()) {
+      StructField[] readFields = readStructFields.get();
+      StructField[] requestedFields = requestedStructFields.get();
       StructField[] resultFields = new StructField[requestedFields.length];
       for (int i = 0; i < requestedFields.length; i++) {
         StructField readField = readFields[i];

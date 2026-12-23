@@ -217,4 +217,21 @@ class OrcColumnarBatchReaderSuite extends SharedSparkSession {
       }
     }
   }
+
+  test("OrcUtils.requestedColumnIds checks timestamp compatibility inside OBJECT") {
+    val orcSchema = TypeDescription.fromString("struct<o:struct<ts:timestamp>>")
+    val objectDataSchema = StructType(Seq(
+      StructField("o", SqlObjectType(Array(StructField("ts", TimestampNTZType))))))
+    checkError(
+      exception = intercept[org.apache.spark.SparkUnsupportedOperationException] {
+        OrcUtils.requestedColumnIds(
+          isCaseSensitive = true,
+          dataSchema = objectDataSchema,
+          requiredSchema = objectDataSchema,
+          orcSchema = orcSchema,
+          conf = spark.sessionState.newHadoopConf())
+      },
+      condition = "UNSUPPORTED_FEATURE.ORC_TYPE_CAST",
+      parameters = Map("orcType" -> "\"TIMESTAMP\"", "toType" -> "\"TIMESTAMP_NTZ\""))
+  }
 }

@@ -841,11 +841,13 @@ private[parquet] class ParquetRowConverter(
       val column = new ColumnIOFactory().getColumnIO(messageType)
       val guessedElementType = schemaConverter.convertField(column.getChild(0)).sparkType
       val isLegacy = schemaConverter.isElementType(repeatedType, parquetSchema.getName)
-      // Parquet groups convert to StructType, so normalize SqlObjectType to StructType for
-      // layout detection against the guessed element type.
-      val normalizedElementType = elementType.transformRecursively {
-        case SqlObjectType(fields) => StructType(fields)
+      // Parquet groups convert to StructType, so normalize every SqlObjectType, including one
+      // nested in another, to StructType for layout detection against the guessed element type.
+      def toStructLayout(dt: DataType): DataType = dt.transformRecursively {
+        case SqlObjectType(fields) =>
+          StructType(fields.map(f => f.copy(dataType = toStructLayout(f.dataType))))
       }
+      val normalizedElementType = toStructLayout(elementType)
 
       if (DataType.equalsIgnoreCompatibleNullability(guessedElementType, normalizedElementType) ||
           isLegacy) {
