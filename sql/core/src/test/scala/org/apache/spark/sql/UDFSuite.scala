@@ -1415,9 +1415,10 @@ class UDFSuite extends SharedSparkSession {
               // evaluates `k` first. In-lined, the filter calls `g` on the 9 rows where `k` is not
               // NULL and the projection on the 7 it keeps; kept above, it would be 9 calls.
               check(withK.select($"id", $"k", g($"id").as("u")).where($"u" / $"k" > 0), 7, 16)
-              // So does a field of a struct that the projection builds over the UDF.
+              // Not a field of a struct that the projection builds over the UDF, which is in-lined
+              // as on `master`: 10 calls in the filter and 7 in the projection.
               check(scan.select(struct(f($"id").as("x"), $"id".as("y")).as("st"))
-                .where($"st.x" > 1), 7, 10)
+                .where($"st.x" > 1), 7, 17)
               // A string function of the result evaluates it too.
               val h = udf { (i: Long) =>
                 calls.add(1)
@@ -1499,6 +1500,17 @@ class UDFSuite extends SharedSparkSession {
             assert(calls.value == 13, s"codegen=$codegen")
           }
         }
+        // Also with a column that can fail in a projection below, which the planner collapses
+        // with this one: `q` fails on id 3, which `u > 5` removes.
+        def below: DataFrame = spark.read.parquet(path)
+          .select($"id", (lit(10L) / ($"id" - 3)).as("q"), f($"id").as("v"))
+          .where(coalesce($"v", lit(0L)) > -100L).select($"q", f($"id").as("u")).where($"u" > 5)
+        for (codegen <- Seq("true", "false")) {
+          withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen,
+              SQLConf.ANSI_ENABLED.key -> "true") {
+            assert(below.collect().length == 3, s"codegen=$codegen")
+          }
+        }
       }
       // A UDF over partition columns only: in-lined, the filter prunes partitions.
       withTempPath { dir =>
@@ -1509,6 +1521,27 @@ class UDFSuite extends SharedSparkSession {
         assert(df.collect().length == 10)
         val scans = df.queryExecution.executedPlan.collect { case s: FileSourceScanExec => s }
         assert(scans.length == 1 && scans.head.partitionFilters.nonEmpty, df.queryExecution)
+        // Also through an alias of a projection below, which the scan collapses with this one.
+        val h = udf((s: String) => s)
+        val below = spark.read.parquet(path)
+          .select($"a", $"p".cast("string").as("p2"), f($"a").as("v"))
+          .where(coalesce($"v", lit(0L)) > 5L)
+          .select($"a", h($"p2").as("u")).where($"u" > "1")
+        assert(below.collect().length == 17)
+        val belowScans =
+          below.queryExecution.executedPlan.collect { case s: FileSourceScanExec => s }
+        assert(belowScans.length == 1 && belowScans.head.partitionFilters.nonEmpty,
+          below.queryExecution)
+        // Also where the filter below gets no check, which would stop the scan from collecting
+        // the filter above.
+        val stacked = spark.read.parquet(path)
+          .select($"a", $"p".cast("string").as("p2"), f($"a").as("v")).where($"v" > 5L)
+          .select($"a", h($"p2").as("u")).where($"u" > "1")
+        assert(stacked.collect().length == 17)
+        val stackedScans =
+          stacked.queryExecution.executedPlan.collect { case s: FileSourceScanExec => s }
+        assert(stackedScans.length == 1 && stackedScans.head.partitionFilters.nonEmpty,
+          stacked.queryExecution)
       }
       // A UDF over a file metadata column: in-lined, the filter prunes files.
       withTempPath { dir =>
@@ -1521,13 +1554,59 @@ class UDFSuite extends SharedSparkSession {
         assert(df.collect().length == 10)
         val scans = df.queryExecution.executedPlan.collect { case s: FileSourceScanExec => s }
         assert(scans.length == 1 && scans.head.metrics("numFiles").value == 1, df.queryExecution)
-        // But over a data column too, it is kept above the projection, which cannot prune files.
+        // Also through an alias of a projection below, which the scan collapses with this one.
+        val below = spark.read.parquet(path)
+          .select($"id", lower($"_metadata.file_name").as("fn"), f($"id").as("v"))
+          .where(coalesce($"v", lit(0L)) > 5L)
+          .select($"id", h($"fn").as("u")).where($"u" === name)
+        assert(below.collect().length ==
+          spark.read.parquet(path).where($"_metadata.file_name" === name && $"id" > 6).count())
+        val belowScans =
+          below.queryExecution.executedPlan.collect { case s: FileSourceScanExec => s }
+        assert(belowScans.length == 1 && belowScans.head.metrics("numFiles").value == 1,
+          below.queryExecution)
+        // Also over a data column: a scan that reads a file metadata column gets no check.
         val mixed = spark.read.parquet(path)
           .select($"id", h(concat($"_metadata.file_name", $"id".cast("string"))).as("u"))
           .where($"u" === name + "3")
-        assert(mixed.queryExecution.optimizedPlan.collectFirst {
-          case Filter(c, _: Project) => c.exists(_.isInstanceOf[IsNotNull])
-        }.contains(true), mixed.queryExecution)
+        assert(!mixed.queryExecution.optimizedPlan.exists {
+          case Filter(c, _) => c.exists(_.isInstanceOf[IsNotNull])
+          case _ => false
+        }, mixed.queryExecution)
+      }
+      // A bucketed table: a filter below gets no check, which would keep the scan from
+      // collecting the filter above, whose conjunct after the one on `u` prunes buckets.
+      withTable("spark_62394_bucketed") {
+        spark.range(0, 40, 1, 1).select($"id".as("a"), ($"id" % 4).as("b"))
+          .write.bucketBy(4, "b").saveAsTable("spark_62394_bucketed")
+        val bucketed = spark.table("spark_62394_bucketed")
+          .select($"a", $"b", f($"a").as("v")).where($"v" > 5L)
+          .select($"a", $"b", f($"a").as("u"))
+          .where($"u" > 0L && (($"b" === 1 && assert_true($"b" >= 0).isNull) || $"b" === 2))
+        assert(bucketed.collect().length == 16)
+        val bucketedScans =
+          bucketed.queryExecution.executedPlan.collect { case s: FileSourceScanExec => s }
+        assert(bucketedScans.length == 1 &&
+          bucketedScans.head.optionalBucketSet.exists(_.cardinality() == 2),
+          bucketed.queryExecution)
+      }
+      // A cheap field of a struct that the projection builds over the UDF, which is in-lined with
+      // the check too: without subexpression elimination in the filter, the check would make
+      // it evaluate the UDF once more (28 calls instead of 18).
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        spark.range(0, 10, 1, 1).write.parquet(path)
+        val counted = udf { (i: Long) =>
+          calls.add(1)
+          i - 1
+        }
+        withSQLConf(SQLConf.SUBEXPRESSION_ELIMINATION_FILTER_EXEC_ENABLED.key -> "false") {
+          calls.reset()
+          val df = spark.read.parquet(path)
+            .select(struct(counted($"id").as("x"), $"id".as("y")).as("st")).where($"st.y" > 1)
+          assert(df.collect().length == 8)
+          assert(calls.value == 18)
+        }
       }
       // A nested column: in-lined, the filter lets nested schema pruning read only `s.y`.
       withTempPath { dir =>

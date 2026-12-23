@@ -54,10 +54,13 @@ case class LogicalRelation(
   with ExposesPruningColumns
   with NormalizeableRelation {
 
+  // The partition columns, the bucket columns, by which `FileSourceStrategy` prunes buckets, and
+  // the file metadata columns that the plan reads.
   override def pruningAttributes: AttributeSet = relation match {
     case fs: HadoopFsRelation =>
+      val bucketColumns = fs.bucketSpec.map(_.bucketColumnNames).getOrElse(Nil)
       AttributeSet(output.filter { a =>
-        fs.partitionSchema.names.contains(a.name) ||
+        fs.partitionSchema.names.contains(a.name) || bucketColumns.contains(a.name) ||
           FileSourceMetadataAttribute.isValid(a.metadata)
       })
     case _ => AttributeSet.empty

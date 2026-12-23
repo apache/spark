@@ -2551,20 +2551,25 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     // keeping the filter above the `Project` gives up nothing that in-lining it gains: the filter
     // reads the column once (for one that reads it more often, the check would not change whether
     // it is in-lined, except that a later rule could simplify, e.g., `u = u` to `true` once the
-    // column is known not to be NULL, so that the filter would read it once and be in-lined
-    // with the check); that conjunct evaluates the column on every row it is evaluated on (see
-    // `evaluatesOnEveryRow`);
-    // the column is the only expensive one of the `Project`, and its other columns cannot fail and
-    // are not nested, so that the `Project` cannot fail on, or spend much on, the rows the filter
-    // removes, and nested schema pruning still applies; the column does not read only partition
-    // or file metadata columns, over which the in-lined filter can prune partitions or files; and
-    // every other conjunct goes below the `Project` with `PushPredicateThroughNonJoin` (a
-    // non-deterministic `Project` is not in-lined either), which pushes the ones before the
-    // conjunct on an expensive column (it runs before this rule, so those are already below unless
-    // it is excluded) and the ones after it that are not `throwable` (ANSI arithmetic errors do not
-    // count), so that the in-lined filter would not take them into a scan where they prune
-    // partitions or are pushed to the source. No conjunct may hold a subquery, which can stop that
-    // rule from pushing any of them. Nor is any added with
+    // column is known not to be NULL, so that the filter would read it once and be in-lined with
+    // the check); that conjunct evaluates the column on every row it is evaluated on (see
+    // `evaluatesOnEveryRow`); the column is the only expensive one of the `Project`, which builds
+    // no collection with it (`CollapseProject` would in-line one into a filter on a cheap field of
+    // it with the check too), no other projection is below the `Project` with only filters and
+    // hints between them (the planner would collapse it with the `Project`),
+    // `spark.sql.optimizer.collapseProjectAlwaysInline` is off (with which the filter is in-lined
+    // with the check too), and its other columns cannot fail and are not nested, so that the
+    // `Project` cannot fail on, or spend much on, the rows the filter removes, and nested schema
+    // pruning still applies; no relation below has partition, bucket or file metadata columns (see
+    // `ExposesPruningColumns`), over which the in-lined filter, or another one that the planner
+    // collects with it, also one that a later rule puts above it, could prune partitions, buckets
+    // or files; and every other conjunct goes below the `Project` with
+    // `PushPredicateThroughNonJoin` (a non-deterministic `Project` is not in-lined either), which
+    // pushes the ones before the conjunct on an expensive column (it runs before this rule, so
+    // those are already below unless it is excluded) and the ones after it that are not `throwable`
+    // (ANSI arithmetic errors do not count), so that the in-lined filter would not take them into a
+    // scan, which can hand them to the source, e.g. a `CatalystScan`. No conjunct may hold a
+    // subquery, which can stop that rule from pushing any of them. Nor is any added with
     // `spark.sql.legacy.inferFailableFiltersFromConstraints`, with which a filter that this rule
     // infers above, e.g. from a join, can be `throwable` and be combined with this one later.
     case filter @ Filter(condition, child) =>
@@ -2578,8 +2583,9 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
       // reads it, and so an `isnotnull` over it, above `child`, if the other columns allow it (see
       // above).
       lazy val heldColumn: Option[Attribute] = child match {
-        case Project(projectList, _)
-            if conf.avoidDoubleFilterEval && !conf.legacyInferFailableFiltersFromConstraints =>
+        case Project(projectList, grandChild)
+            if conf.avoidDoubleFilterEval && !conf.legacyInferFailableFiltersFromConstraints &&
+              !conf.getConf(SQLConf.COLLAPSE_PROJECT_ALWAYS_INLINE) && noProjectBelow(grandChild) =>
           val (expensive, others) = projectList.partition {
             case a: Alias => PushPredicateThroughNonJoin.isExpensive(a.child)
             case _ => false
@@ -2588,12 +2594,13 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
             case a: Alias => ExprUtils.canEvaluateUnconditionally(a.child)
             case _ => true
           } && !others.exists(_.dataType.existsRecursively(_.isInstanceOf[StructType]))
-          val pruningAttrs = child.collectLeaves().collect {
-            case r: ExposesPruningColumns => r.pruningAttributes
-          }.foldLeft(AttributeSet.empty)(_ ++ _)
+          val prunable = child.collectLeaves().exists {
+            case r: ExposesPruningColumns => r.pruningAttributes.nonEmpty
+            case _ => false
+          }
           expensive match {
-            case Seq(e) if othersAllow &&
-                !(pruningAttrs.nonEmpty && e.references.subsetOf(pruningAttrs)) =>
+            case Seq(e: Alias)
+                if othersAllow && !prunable && !buildsCollection(trimAliases(e.child)) =>
               Some(e.toAttribute)
             case _ => None
           }
@@ -2750,6 +2757,27 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     } else {
       None
     }
+  }
+
+  /**
+   * Whether `plan`, below the `Project` under a filter, reaches no other `Project` through filters
+   * and hints, so that `PhysicalOperation` and `ScanOperation` collapse no other projection with
+   * that `Project`, whose columns are then the ones the planner computes.
+   */
+  private def noProjectBelow(plan: LogicalPlan): Boolean = plan match {
+    case _: Project => false
+    case Filter(_, child) => noProjectBelow(child)
+    case h: ResolvedHint => noProjectBelow(h.child)
+    case _ => true
+  }
+
+  /**
+   * Whether `e` builds a collection, which `CollapseProject` in-lines into a consumer that reads
+   * only cheap parts of it, so that a filter on such a part is in-lined with the check too.
+   */
+  private def buildsCollection(e: Expression): Boolean = e match {
+    case _: CreateNamedStruct | _: UpdateFields | _: CreateArray | _: CreateMap => true
+    case _ => false
   }
 
   /**

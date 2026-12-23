@@ -2243,7 +2243,8 @@ object SQLConf {
         "canEvaluateUnconditionally` accepts is inferred, which also leaves out some " +
         "expressions that cannot fail, such as `upper(s) = 'A'`. Either way, from the condition " +
         "of a filter right above a projection, nothing is inferred over a column that the " +
-        "projection computes with an expression that can fail or with a user-defined function, " +
+        "projection computes with a deterministic expression that can fail or with a " +
+        "deterministic user-defined function, " +
         "except, when false, an `isnotnull` check in some cases, which keeps the filter above " +
         "the projection so that the projection evaluates such a function only once. So when " +
         "true, a filter such as `u >= 0` on `f(id) AS u` over a scan evaluates the " +

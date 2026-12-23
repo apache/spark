@@ -92,21 +92,24 @@ abstract class PrunePartitionSuiteBase extends StatisticsCollectionTestBase {
                  |INSERT OVERWRITE TABLE t PARTITION (p='$part')
                  |SELECT col FROM temp""".stripMargin)
           }
-          spark.udf.register("spark_62394_id", (s: String) => s)
-          // The filter reads the nullable result `u` once. No `isnotnull(u)` is inferred, which
-          // would keep it above the projection, so it is in-lined and prunes partitions.
-          val plan = sql(
-            "SELECT * FROM (SELECT i, spark_62394_id(p) AS u FROM t) WHERE u = '1'")
-            .queryExecution.sparkPlan
-          assert(getScanExecPartitionSize(plan) == 1, plan)
-          // Nor where a conjunct after the one on `u` can throw and reads only partition columns:
-          // kept above the projection, it would not prune partitions.
-          val throwing = sql(
-            """
-              |SELECT * FROM (SELECT i, p, spark_62394_id(CAST(i AS STRING)) AS u FROM t)
-              |WHERE u > '0' AND (assert_true(p >= '0') IS NULL) = (p = '1')""".stripMargin)
-            .queryExecution.sparkPlan
-          assert(getScanExecPartitionSize(throwing) == 1, throwing)
+          withUserDefinedFunction("spark_62394_id" -> true) {
+            spark.udf.register("spark_62394_id", (s: String) => s)
+            // The filter reads the nullable result `u` once. No `isnotnull(u)` is inferred over a
+            // partitioned table, which would keep it above the projection, so it is in-lined and
+            // prunes partitions.
+            val plan = sql(
+              "SELECT * FROM (SELECT i, spark_62394_id(p) AS u FROM t) WHERE u = '1'")
+              .queryExecution.sparkPlan
+            assert(getScanExecPartitionSize(plan) == 1, plan)
+            // Also where `u` reads a data column and a conjunct after the one on `u` can throw and
+            // reads only partition columns: kept above the projection, it would not prune.
+            val throwing = sql(
+              """
+                |SELECT * FROM (SELECT i, p, spark_62394_id(CAST(i AS STRING)) AS u FROM t)
+                |WHERE u > '0' AND (assert_true(p >= '0') IS NULL) = (p = '1')""".stripMargin)
+              .queryExecution.sparkPlan
+            assert(getScanExecPartitionSize(throwing) == 1, throwing)
+          }
         }
       }
     }

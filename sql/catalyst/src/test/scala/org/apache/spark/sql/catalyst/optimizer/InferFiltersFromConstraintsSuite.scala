@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType, HiveTableRelation}
 import org.apache.spark.sql.catalyst.dsl.expressions._
@@ -664,17 +665,21 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         } else {
           Seq(IsNotNull(k), IsNotNull(i), Literal(1) < i, k > 0)
         }).map(_.canonicalized))
-        // A struct field: `isnotnull(st.x)` over a struct `st` that can fail.
-        val structs = LocalRelation($"s".string)
-          .select(CreateNamedStruct(Seq(Literal("x"), udf($"s"))).as("st"))
+        // None over a struct that the projection builds over the UDF, which `CollapseProject`
+        // in-lines into a filter on a cheap field of it with the check too, whichever field the
+        // filter reads.
+        val structs = LocalRelation($"s".string, $"k".int)
+          .select(CreateNamedStruct(Seq(Literal("x"), udf($"s"), Literal("y"), $"k")).as("st"))
         val st = structs.analyze.output.head
-        withSQLConf(SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> inOrder.toString) {
-          val Filter(optimized, _) =
-            InferFiltersFromConstraints(structs.where(GetStructField(st, 0) > 1).analyze)
-          assert(splitConjunctivePredicates(optimized).exists {
-            case IsNotNull(GetStructField(a: Attribute, 0, _)) => a.semanticEquals(st)
-            case _ => false
-          }, optimized)
+        Seq(0, 1).foreach { field =>
+          withSQLConf(SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> inOrder.toString) {
+            val Filter(optimized, _) =
+              InferFiltersFromConstraints(structs.where(GetStructField(st, field) > 1).analyze)
+            assert(!splitConjunctivePredicates(optimized).exists {
+              case IsNotNull(GetStructField(_: Attribute, _, _)) => true
+              case _ => false
+            }, optimized)
+          }
         }
         // No other constraint over `i`, e.g. `i > 0` from `i = k AND k > 0`. Before the same
         // conjunct, the checks over columns that cannot fail come first.
@@ -713,11 +718,21 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
           val (plan, j) = withOther(other)
           assert(conjunctsOver(plan, j > 1, inOrder).contains(IsNotNull(j).canonicalized), other)
         }
-        // A column that can fail passed through from below is not one the projection computes,
-        // so it does not stop the check over `i`, and gets none itself.
+        // Nor if another projection is below, with only filters between them, which the planner
+        // collapses with this one, so that it computes the columns passed through from it, e.g.
+        // one that can fail.
+        Seq(LocalRelation($"s".string)
+            .select(Cast($"s", IntegerType, evalMode = EvalMode.ANSI).as("c"), $"s"),
+          LocalRelation($"s".string).select($"s").where($"s" =!= "a")).foreach { below =>
+          val plan = below.select(udf($"s").as("i"))
+          val j = plan.analyze.output.head
+          assert(!conjunctsOver(plan, j > 1, inOrder).contains(IsNotNull(j).canonicalized), below)
+        }
+        // A column that can fail passed through from below another plan, e.g. a sort, is not one
+        // the projection computes, so it does not stop the check over `i`, and gets none itself.
         val passed = LocalRelation($"s".string)
           .select(Cast($"s", IntegerType, evalMode = EvalMode.ANSI).as("c"), $"s")
-          .select($"c", udf($"s").as("i"))
+          .orderBy($"s".asc).select($"c", udf($"s").as("i"))
         val Seq(pc, pi) = passed.analyze.output
         val passedConjuncts = conjunctsOver(passed, pi > 1 && pc > 0, inOrder)
         assert(passedConjuncts.contains(IsNotNull(pi).canonicalized), passedConjuncts)
@@ -740,7 +755,7 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
           assert(conjuncts(c, inOrder).contains(IsNotNull(i).canonicalized), c)
         }
         // But not if one after it can throw: it stays above the projection, while the in-lined
-        // filter would take it into a scan below, where it could prune partitions. Nor with a
+        // filter would take it into a scan below, which can hand it to the source. Nor with a
         // subquery, with which that rule may push none of them.
         assert(!conjuncts(i > 1 && throws, inOrder).contains(IsNotNull(i).canonicalized))
         // Nor with the legacy flag, with which a filter inferred above, e.g. from a join, may
@@ -750,25 +765,66 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         }
         val subquery = Exists(LocalRelation($"z".int).where($"z" > 0))
         assert(!conjuncts(subquery && i > 1, inOrder).contains(IsNotNull(i).canonicalized))
-        // Nor over partition columns only: in-lined below the projection, the filter prunes
-        // partitions.
-        val table = CatalogTable(
-          identifier = TableIdentifier("t", Some("db")),
-          tableType = CatalogTableType.MANAGED,
-          storage = CatalogStorageFormat.empty,
-          schema = new StructType().add("d", StringType).add("p", StringType),
-          partitionColumnNames = Seq("p"))
-        val hive = HiveTableRelation(table, Seq(AttributeReference("d", StringType)()),
-          Seq(AttributeReference("p", StringType)()))
+        // Nor over a relation with partition columns, whatever the column reads: in-lined into the
+        // scan, the filter, or another one collected with it, e.g. one above it on a UDF of a
+        // partition column, can prune partitions, which the check would stop.
+        def partitioned(parts: Seq[AttributeReference]): HiveTableRelation = HiveTableRelation(
+          CatalogTable(
+            identifier = TableIdentifier("t", Some("db")),
+            tableType = CatalogTableType.MANAGED,
+            storage = CatalogStorageFormat.empty,
+            schema = StructType(Seq(StructField("d", StringType)) ++
+              parts.map(a => StructField(a.name, a.dataType))),
+            partitionColumnNames = parts.map(_.name)),
+          Seq(AttributeReference("d", StringType)()), parts)
+        val hive = partitioned(Seq(AttributeReference("p", StringType)()))
         val Seq(d, p) = Seq(hive.dataCols.head, hive.partitionCols.head)
         def noArgs: Expression = ScalaUDF(() => 1, IntegerType, Nil, Nil)
-        // Neither over no column, which the in-lined filter evaluates as a partition filter too.
-        Seq(udf(p) -> false, noArgs -> false, udf(d) -> true, udf(Concat(Seq(p, d))) -> true)
-          .foreach { case (col, inferred) =>
-            val plan = hive.select(col.as("i"))
-            val j = plan.analyze.output.head
-            assert(conjunctsOver(plan, j > 1, inOrder).contains(IsNotNull(j).canonicalized) ===
-              inferred, col)
+        Seq(udf(p), noArgs, udf(d), udf(Concat(Seq(p, d)))).foreach { col =>
+          val plan = hive.select(col.as("i"))
+          val j = plan.analyze.output.head
+          assert(!conjunctsOver(plan, j > 1, inOrder).contains(IsNotNull(j).canonicalized), col)
+        }
+        val stacked = hive.select(p.as("c2"), udf(d).as("v")).where($"v" > 1)
+          .select(udf($"c2").as("u")).where($"u" > 1)
+        withSQLConf(SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> inOrder.toString) {
+          val optimized = InferFiltersFromConstraints(stacked.analyze)
+          assert(!optimized.exists {
+            case Filter(c, _) => c.exists(_.isInstanceOf[IsNotNull])
+            case _ => false
+          }, optimized)
+        }
+        // But over one without such columns it is, also over no column.
+        val unpartitioned = partitioned(Nil)
+        Seq(udf(unpartitioned.dataCols.head), noArgs).foreach { col =>
+          val plan = unpartitioned.select(col.as("i"))
+          val j = plan.analyze.output.head
+          assert(conjunctsOver(plan, j > 1, inOrder).contains(IsNotNull(j).canonicalized), col)
+        }
+        // Nor with `collapseProjectAlwaysInline`, with which the filter is in-lined anyway.
+        withSQLConf(SQLConf.COLLAPSE_PROJECT_ALWAYS_INLINE.key -> "true") {
+          assert(!conjuncts(i > 1, inOrder).contains(IsNotNull(i).canonicalized))
+        }
+        // An alias is expensive by the test of `PushPredicateThroughNonJoin`: a Python UDF over a
+        // cheap argument only with `avoidDoubleFilterEvalForPythonUDF` on, and every `RLIKE` with
+        // version 0 of the regex pattern cost estimate, also where `expensive` is false.
+        val python = LocalRelation($"n".long).select(PythonUDF("udf", null, LongType, Seq($"n"),
+          PythonEvalType.SQL_BATCHED_UDF, udfDeterministic = true).as("pu"))
+        val pu = python.analyze.output.head
+        Seq("true" -> true, "false" -> false).foreach { case (v, inferred) =>
+          withSQLConf(SQLConf.AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF.key -> v) {
+            assert(conjunctsOver(python, pu > 1L, inOrder).contains(IsNotNull(pu).canonicalized)
+              === inferred, v)
+          }
+        }
+        val regex = LocalRelation($"s".string).select(
+          RLike(Cast(Cast($"s", IntegerType, evalMode = EvalMode.ANSI), StringType), "a").as("r"))
+        val r = regex.analyze.output.head
+        Seq("0" -> true, "1" -> false).foreach { case (version, inferred) =>
+          withSQLConf(SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> version) {
+            assert(conjunctsOver(regex, r === true, inOrder).contains(IsNotNull(r).canonicalized)
+              === inferred, version)
+          }
         }
         // Nor over `i` if the filter is not right above the projection that computes it, or with
         // `avoidDoubleFilterEval` off, which in-lines the filter anyway.
