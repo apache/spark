@@ -494,11 +494,8 @@ class EliminateSortsSuite extends AnalysisTest {
     // A local sort satisfied by the global order, also on a prefix of its keys.
     testRelation.orderBy($"a".asc).sortBy($"a".asc) -> Seq($"a".asc),
     testRelation.orderBy($"a".asc, $"b".asc).sortBy($"a".asc) -> Seq($"a".asc),
-    // A local sort whose keys extend those of a global sort, before and after RemoveRedundantSorts
-    // turns the global sort into a range repartition, also when the global sort reads rows range
-    // partitioned by longer keys, and of a range.
-    testRelation.orderBy($"a".asc).sortBy($"a".asc, $"b".asc) -> Seq($"a".asc, $"b".asc),
-    rangeByAB.orderBy($"a".asc).sortBy($"a".asc, $"c".asc) -> Seq($"a".asc, $"c".asc),
+    // A local sort whose keys extend those of a range repartition, which RemoveRedundantSorts turns
+    // a global sort under such a local sort into, and of a range.
     rangeByA.sortBy($"a".asc, $"b".asc) -> Seq($"a".asc, $"b".asc),
     range.select($"id", ($"id" % 3).as("b")).sortBy($"id".asc, $"b".asc) ->
       Seq($"id".asc, $"b".asc),
@@ -559,9 +556,11 @@ class EliminateSortsSuite extends AnalysisTest {
     testRelation.distribute($"a")(4).sample(0.0, 0.5, withReplacement = false, 1L)
       .sortBy($"a".asc) -> Seq($"a".asc),
     testRelation.repartition(4).sortBy($"a".asc) -> Seq($"a".asc),
-    // Not compatible with the range keys.
+    // Not compatible with the range keys, also by the null ordering only: the range keys put the
+    // nulls first, in the first partitions.
     rangeByA.sortBy($"b".asc) -> Seq($"b".asc),
     rangeByA.sortBy($"a".desc) -> Seq($"a".desc),
+    rangeByA.sortBy($"a".asc_nullsLast) -> Seq($"a".asc_nullsLast),
     testRelation.orderBy($"a".asc).sortBy($"b".asc) -> Seq($"b".asc),
     // Extends range keys of which a Project does not output the last one.
     rangeByAB.select($"a", $"c").sortBy($"a".asc, $"c".asc) -> Seq($"a".asc, $"c".asc),
@@ -595,6 +594,15 @@ class EliminateSortsSuite extends AnalysisTest {
     // A window with partition keys reads its child clustered by them.
     windowByA.sortBy($"c".asc) -> Seq($"c".asc))
 
+  // Local sorts whose keys extend those of a global sort directly under them, also when the global
+  // sort reads rows range partitioned by longer keys, with the ordering of a sort above an offset
+  // of them that this ordering satisfies. The global sort can keep the partitions of its child, so
+  // the ordering holds only within each partition until RemoveRedundantSorts turns the global sort
+  // into a range repartition by exactly its keys.
+  private val localSortsExtendingGlobalSorts: Seq[(LogicalPlan, Seq[SortOrder])] = Seq(
+    testRelation.orderBy($"a".asc).sortBy($"a".asc, $"b".asc) -> Seq($"a".asc, $"b".asc),
+    rangeByAB.orderBy($"a".asc).sortBy($"a".asc, $"c".asc) -> Seq($"a".asc, $"c".asc))
+
   // LocalLimit is an OrderPreservingUnaryNode, as Offset was, so it reports what Offset did.
   private def inheritedOrdering(child: LogicalPlan): Seq[SortOrder] =
     child.localLimit(1).outputOrdering
@@ -616,11 +624,11 @@ class EliminateSortsSuite extends AnalysisTest {
     assert(Range(0, 12, 1, 1).partitionLayout.contains(OnePartition))
     assert(testRelation.partitionLayout.isEmpty && layoutOf(testRelation).isEmpty)
 
-    // A global sort can keep rows range partitioned by longer keys, unless it is directly under
-    // a local sort that it does not satisfy, which turns it into a range repartition.
+    // A global sort can keep rows range partitioned by longer keys, also directly under a local
+    // sort that it does not satisfy, until RemoveRedundantSorts turns it into a range repartition.
     assert(keysOf(testRelation.orderBy($"a".asc)).contains((Seq(a), false)))
     assert(keysOf(testRelation.orderBy($"a".asc).sortBy($"a".asc, $"b".asc))
-      .contains((Seq(a), true)))
+      .contains((Seq(a), false)))
     assert(keysOf(testRelation.orderBy($"a".asc, $"b".asc).sortBy($"a".asc))
       .contains((Seq(a, b), false)))
     assert(keysOf(testRelation.orderBy($"a".asc).select($"a", $"b").sortBy($"a".asc, $"b".asc))
@@ -704,7 +712,9 @@ class EliminateSortsSuite extends AnalysisTest {
 
   test("The legacy flag restores the ordering that Offset inherited from its child") {
     withSQLConf(LEGACY_OFFSET_INHERITS_LOCAL_ORDERING.key -> "true") {
-      (orderedAcrossPartitions ++ orderedWithinPartitions).foreach { case (child, order) =>
+      val inputs =
+        orderedAcrossPartitions ++ orderedWithinPartitions ++ localSortsExtendingGlobalSorts
+      inputs.foreach { case (child, order) =>
         val analyzed = child.analyze
         // That is the output ordering of the child as it is.
         assert(inheritedOrdering(analyzed).nonEmpty &&
@@ -721,56 +731,99 @@ class EliminateSortsSuite extends AnalysisTest {
     withSQLConf(OPTIMIZER_EXCLUDED_RULES.key ->
       (if (excluded) RemoveRedundantSorts.ruleName else ""))(f)
 
-  test("A global sort under a local sort that extends it has exact keys only with " +
-      "RemoveRedundantSorts") {
-    // Local sorts that extend the keys of a global sort directly under them. RemoveRedundantSorts
-    // turns the global sort into a range repartition by exactly its keys.
-    Seq(
-      testRelation.orderBy($"a".asc).sortBy($"a".asc, $"b".asc) -> Seq($"a".asc, $"b".asc),
-      rangeByAB.orderBy($"a".asc).sortBy($"a".asc, $"c".asc) -> Seq($"a".asc, $"c".asc)
-    ).foreach { case (child, order) =>
+  test("An Offset of a local sort that extends a global sort reports its ordering only after " +
+      "RemoveRedundantSorts turns the global sort into a range repartition") {
+    localSortsExtendingGlobalSorts.foreach { case (child, _) =>
       val analyzed = child.analyze
+      val (localOrder, globalOrder, globalChild) = analyzed match {
+        case Sort(local, false, Sort(global, true, grandChild, _), _) =>
+          (local, global, grandChild)
+        case other => fail(s"Expected a local sort directly over a global sort:\n$other")
+      }
+      // The rule keeps the local sort and turns the global sort into a range repartition by
+      // exactly its keys.
+      val rewritten = RemoveRedundantSorts(analyzed)
+      comparePlans(rewritten,
+        Sort(localOrder, false, RepartitionByExpression(globalOrder, globalChild, None)))
       val a = analyzed.output.head
       def keysOf(plan: LogicalPlan): Option[(Seq[Expression], Boolean)] =
         Offset.layout(plan).collect { case Offset.RangeKeys(keys, exact) =>
           (keys.map(_.child), exact)
         }
-      val withSortAbove = child.offset(1).sortBy(order: _*).analyze
-      withRemoveRedundantSortsExcluded(excluded = true) {
-        // Without the rule, the global sort keeps the partitions of its child, which can be range
-        // partitioned by longer keys, so the rows that are equal by its keys can be in several
-        // partitions, and the local sort sorts each partition only.
-        assert(keysOf(analyzed).contains((Seq(a), false)), analyzed)
-        assert(analyzed.offset(1).outputOrdering.isEmpty, analyzed)
-        // The batches of this suite without the rule keep the global sort and the sort above the
-        // offset.
-        comparePlans(OptimizeWithoutRemoveRedundantSorts.execute(withSortAbove), withSortAbove)
-        withSQLConf(LEGACY_OFFSET_INHERITS_LOCAL_ORDERING.key -> "true") {
-          assert(analyzed.offset(1).outputOrdering == inheritedOrdering(analyzed), analyzed)
+      // Each offset answers the same while the rule is excluded and while it is not, also when it
+      // is asked again after the excluded rules change: it describes the plan that it is given.
+      val beforeRewrite = Offset(Literal(1), analyzed)
+      val afterRewrite = Offset(Literal(1), rewritten)
+      Seq(true, false, true).foreach { excluded =>
+        withRemoveRedundantSortsExcluded(excluded) {
+          withClue(s"RemoveRedundantSorts excluded $excluded: ") {
+            // Before the rewrite, the global sort can keep the partitions of its child, which can
+            // be range partitioned by longer keys, so the rows that are equal by its keys can be
+            // in several partitions, and the local sort sorts each partition only.
+            assert(keysOf(analyzed).contains((Seq(a), false)), analyzed)
+            assert(beforeRewrite.outputOrdering.isEmpty, analyzed)
+            // After it, the rows that are equal by the keys share a partition.
+            assert(keysOf(rewritten).contains((Seq(a), true)), rewritten)
+            assert(inheritedOrdering(rewritten).nonEmpty &&
+              afterRewrite.outputOrdering == inheritedOrdering(rewritten), rewritten)
+          }
         }
-      }
-      withRemoveRedundantSortsExcluded(excluded = false) {
-        assert(keysOf(analyzed).contains((Seq(a), true)), analyzed)
-        assert(inheritedOrdering(analyzed).nonEmpty &&
-          analyzed.offset(1).outputOrdering == inheritedOrdering(analyzed), analyzed)
-        comparePlans(Optimize.execute(withSortAbove), Optimize.execute(child.offset(1).analyze))
       }
     }
   }
 
-  test("The ordering of an Offset follows the excluded rules of each run over the same plan") {
-    // The optimizer can run over the same plan again after the excluded rules change, so the
-    // layout that an offset memoizes for one value must not answer for the other.
-    val child = testRelation.orderBy($"a".asc).sortBy($"a".asc, $"b".asc).analyze
-    Seq(Seq(true, false, true), Seq(false, true, false)).foreach { runs =>
-      val offset = Offset(Literal(1), child)
-      runs.foreach { excluded =>
-        val ordering = withRemoveRedundantSortsExcluded(excluded)(offset.outputOrdering)
-        val expected = if (excluded) Nil else child.outputOrdering
-        assert(ordering == expected,
-          s"Expected $expected with RemoveRedundantSorts excluded=$excluded in the runs $runs")
-      }
+  test("RemoveRedundantSorts removes a sort above an Offset of a local sort that extends a " +
+      "global sort in the same run") {
+    localSortsExtendingGlobalSorts.foreach { case (child, order) =>
+      val withSortAbove = child.offset(1).sortBy(order: _*).analyze
+      // The rule turns the global sort into a range repartition before it removes the sorts that
+      // it finds redundant, so in its one run it finds the sort above the offset redundant.
+      val optimized = Optimize.execute(withSortAbove)
+      comparePlans(optimized, Optimize.execute(child.offset(1).analyze))
+      assert(optimized match {
+        case Offset(_, Sort(_, false, _: RepartitionByExpression, _)) => true
+        case _ => false
+      }, s"Expected the offset of a local sort over a range repartition at the root:\n$optimized")
+      // Without the rule, the global sort and the sort above the offset stay.
+      comparePlans(OptimizeWithoutRemoveRedundantSorts.execute(withSortAbove), withSortAbove)
     }
+  }
+
+  test("RemoveRedundantSorts turns a global sort into a range repartition only directly under a " +
+      "local sort that it does not satisfy") {
+    def removeRedundantSorts(plan: LogicalPlan): LogicalPlan = RemoveRedundantSorts(plan.analyze)
+    // A local sort that the global sort below it satisfies is removed, and the global sort stays.
+    comparePlans(
+      removeRedundantSorts(testRelation.orderBy($"a".asc, $"b".asc).sortBy($"a".asc)),
+      testRelation.orderBy($"a".asc, $"b".asc).analyze)
+    // A local sort that the global sort below it does not satisfy stays, and the global sort
+    // becomes a range repartition by its keys.
+    comparePlans(
+      removeRedundantSorts(testRelation.orderBy($"a".asc).sortBy($"a".asc, $"b".asc)),
+      rangeByA.sortBy($"a".asc, $"b".asc).analyze)
+    comparePlans(
+      removeRedundantSorts(testRelation.orderBy($"a".asc).sortBy($"b".asc)),
+      rangeByA.sortBy($"b".asc).analyze)
+    // Nested pairs are decided each on its own.
+    comparePlans(
+      removeRedundantSorts(testRelation.orderBy($"a".asc).sortBy($"a".asc, $"b".asc)
+        .orderBy($"c".asc).sortBy($"c".asc, $"a".asc)),
+      RepartitionByExpression(Seq($"c".asc), rangeByA.sortBy($"a".asc, $"b".asc), None)
+        .sortBy($"c".asc, $"a".asc).analyze)
+    comparePlans(
+      removeRedundantSorts(testRelation.orderBy($"b".asc, $"a".asc).sortBy($"b".asc)
+        .orderBy($"c".asc).sortBy($"c".asc, $"a".asc)),
+      RepartitionByExpression(Seq($"c".asc), testRelation.orderBy($"b".asc, $"a".asc), None)
+        .sortBy($"c".asc, $"a".asc).analyze)
+    // A Project between the sorts keeps the global sort. The local sort stays too, as the Project
+    // reports the ordering of the global sort, which does not satisfy it.
+    val withProject =
+      testRelation.orderBy($"a".asc).select($"a", $"b").sortBy($"a".asc, $"b".asc)
+    comparePlans(removeRedundantSorts(withProject), withProject.analyze)
+    // A local sort above a Project of a global sort that satisfies it is removed.
+    comparePlans(
+      removeRedundantSorts(testRelation.orderBy($"a".asc).select($"a", $"b").sortBy($"a".asc)),
+      testRelation.orderBy($"a".asc).select($"a", $"b").analyze)
   }
 
   test("SPARK-40050: Remove Sort if there is a LocalLimit between Join and Sort") {

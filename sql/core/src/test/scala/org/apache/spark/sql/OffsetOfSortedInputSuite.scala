@@ -19,12 +19,15 @@ package org.apache.spark.sql
 
 import org.apache.spark.SparkConf
 import org.apache.spark.internal.config.SHUFFLE_MANAGER
-import org.apache.spark.sql.catalyst.expressions.IntegerLiteral
+import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, IntegerLiteral, SortOrder}
 import org.apache.spark.sql.catalyst.optimizer.{EliminateOffsets, RemoveRedundantSorts}
-import org.apache.spark.sql.catalyst.plans.logical.{Offset, Project, Sort}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Offset, Project, RepartitionByExpression, Sort}
 import org.apache.spark.sql.classic.SparkSession
-import org.apache.spark.sql.execution.ReverseMapOrderShuffleManager
-import org.apache.spark.sql.functions.{array, count, explode, lit}
+import org.apache.spark.sql.execution.{QueryExecution, ReverseMapOrderShuffleManager, SortExec}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
+import org.apache.spark.sql.execution.datasources.{V1WriteCommand, WriteFiles}
+import org.apache.spark.sql.functions.{array, count, explode, lit, when}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.tags.ExtendedSQLTest
@@ -41,7 +44,7 @@ import org.apache.spark.tags.ExtendedSQLTest
  * input as sorted across partitions, as a range or a cached global sort, it sorts the rows again
  * by their position before the OFFSET skips any of them.
  */
-abstract class OffsetOfSortedInputSuiteBase extends QueryTest {
+abstract class OffsetOfSortedInputSuiteBase extends QueryTest with AdaptiveSparkPlanHelper {
   import testImplicits._
 
   private val numRows = 40L
@@ -80,6 +83,28 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest {
       // The original checkpoint directory can be None, so set the variable directly.
       spark.sparkContext.checkpointDir = originalCheckpointDir
     }
+  }
+
+  // Runs `insert`, an INSERT of a V1 table, and returns the query execution of its write.
+  private def captureWrite(insert: => Unit): QueryExecution = {
+    val writes = QueryTest.withQueryExecutionsCaptured(spark)(insert)
+      .filter(_.optimizedPlan.isInstanceOf[V1WriteCommand])
+    assert(writes.length == 1, s"Expected one write: $writes")
+    writes.head
+  }
+
+  // The query of a planned write, with the sort that the write adds above it, if any.
+  private def plannedWriteQuery(write: QueryExecution): LogicalPlan =
+    write.optimizedPlan.asInstanceOf[V1WriteCommand].query match {
+      case files: WriteFiles => files.child
+      case other => fail(s"Expected a planned write:\n$other")
+    }
+
+  // Whether the query of a planned write sorts the rows by `p` above an OFFSET.
+  private def sortsByPAboveOffset(query: LogicalPlan): Boolean = query match {
+    case Sort(Seq(SortOrder(p: AttributeReference, Ascending, _, _)), false, child, _) =>
+      p.name == "p" && child.exists(_.isInstanceOf[Offset])
+    case _ => false
   }
 
   test("an offset of a cached sorted Dataset keeps the sort order") {
@@ -136,16 +161,42 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest {
   }
 
   test("an offset of a local sort that extends a global sort keeps the sort order") {
-    // The keys `a` have ties, which the local sort orders by `b`.
+    // The keys `a` have ties, which the local sort orders by `b`. RemoveRedundantSorts turns the
+    // global sort by `a` into a range repartition by `a`, so that the rows of one `a` share a
+    // partition, and the OFFSET reports the ordering by `a` and `b`. The rule does so before it
+    // removes the sorts that it finds redundant, so it removes the sort above the OFFSET in the
+    // same run.
     val tied = spark.range(0, numRows, 1, 4)
       .select(($"id" % 10).as("a"), ($"id" * 7 % numRows).as("b"))
     val expected = (0L until numRows).map(id => (id % 10, id * 7 % numRows)).sorted.drop(3)
       .map { case (a, b) => Row(a, b) }
+    def query: DataFrame = tied.orderBy($"a").sortWithinPartitions($"a", $"b").offset(3)
+      .sortWithinPartitions($"a", $"b")
     withRangePartitions {
-      checkOffsetAtRoot(
-        tied.orderBy($"a").sortWithinPartitions($"a", $"b").offset(3)
-          .sortWithinPartitions($"a", $"b"),
-        expected)
+      val df = query
+      checkOffsetAtRoot(df, expected)
+      val plan = df.queryExecution.optimizedPlan
+      assert(plan match {
+        case Offset(_, Sort(_, false, _: RepartitionByExpression, _)) => true
+        case _ => false
+      }, s"The global sort below the local sort should be a range repartition:\n$plan")
+    }
+    // Without the rule, the global sort can keep the partitions of its child, so the OFFSET
+    // reports no ordering, and the sort above it stays and sorts the rows.
+    withRangePartitions {
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> RemoveRedundantSorts.ruleName) {
+        val df = query
+        val rows = df.collect().toSeq
+        assert(rows.length == expected.length && rows.distinct.length == rows.length,
+          s"Expected ${expected.length} distinct rows: $rows")
+        val keys = rows.map(r => (r.getAs[Long]("a"), r.getAs[Long]("b")))
+        assert(keys == keys.sorted, s"Expected the rows sorted by a and then b: $keys")
+        val plan = df.queryExecution.optimizedPlan
+        assert(plan match {
+          case Sort(_, false, _: Offset, _) => true
+          case _ => false
+        }, s"The sort above the offset must stay:\n$plan")
+      }
     }
   }
 
@@ -309,6 +360,42 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest {
       .sortWithinPartitions($"a", $"c"))
   }
 
+  test("a sort above an offset of a cache whose plan keeps a local sort that extends a global " +
+      "sort directly over it stays") {
+    // The Projects between the local sort by `a` and `c` and the global sort by `a` go away only
+    // after RemoveRedundantSorts ran, so the cached plan keeps the global sort. It keeps the range
+    // partitioning by `a` and `b` of its child, which satisfies it, so the rows of one `a` are in
+    // two partitions, and the local sort by `a` and `c` sorts each partition only. The cache
+    // records range keys by `a` that are not exact, and an OFFSET of it reports no ordering.
+    def query: DataFrame = twoKeys.repartitionByRange(4, $"a", $"b").orderBy($"a")
+      .withColumn("d", $"c" * 2).sortWithinPartitions($"d").drop("d")
+      .sortWithinPartitions($"a", $"c")
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+        val plan = query.queryExecution.optimizedPlan
+        assert(plan match {
+          case Sort(_, false, Sort(_, true, _, _), _) => true
+          case _ => false
+        }, s"The plan should keep the local sort directly over the global sort:\n$plan")
+        val cached = query.cache()
+        try {
+          cached.count()
+          val layout = cached.queryExecution.withCachedData.collectFirst {
+            case r: InMemoryRelation => r.partitionLayout
+          }.flatten
+          assert(layout match {
+            case Some(Offset.RangeKeys(Seq(SortOrder(a: AttributeReference, _, _, _)), false)) =>
+              a.name == "a"
+            case _ => false
+          }, s"Expected range keys by a that are not exact: $layout")
+          checkSortKeptAboveOffset(cached.offset(1).sortWithinPartitions($"a", $"c"))
+        } finally {
+          cached.unpersist(blocking = true)
+        }
+      }
+    }
+  }
+
   test("a sort by the first key above an offset of a local sort that holds across partitions " +
       "only by that key stays") {
     // The rows are range partitioned by `a` and `b`, so the local sort by `a` and `c` holds across
@@ -324,6 +411,32 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest {
           s"Expected 39 distinct rows of the input: $rows")
         val keys = rows.map(_._1)
         assert(keys == keys.sorted, s"Expected the rows sorted by a: $keys")
+        val plan = df.queryExecution.optimizedPlan
+        assert(plan match {
+          case Sort(_, false, _: Offset, _) => true
+          case _ => false
+        }, s"The sort above the offset must stay:\n$plan")
+      }
+    }
+  }
+
+  test("a sort with nulls last above an offset of rows range partitioned with nulls first stays") {
+    // The range partitioning by `a` puts the nulls first, in the first partitions, so a local sort
+    // by `a` with nulls last sorts each partition only, and the rows are not sorted with nulls
+    // last across the partitions. The OFFSET reports no ordering, so the sort above it stays.
+    val withNulls = spark.range(0, numRows, 1, 4)
+      .select(when($"id" % 5 === 0, lit(null)).otherwise($"id").as("a"))
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+        val df = withNulls.repartitionByRange(4, $"a").sortWithinPartitions($"a".asc_nulls_last)
+          .offset(1).sortWithinPartitions($"a".asc_nulls_last)
+        val values = df.collect().toSeq.map(r => if (r.isNullAt(0)) None else Some(r.getLong(0)))
+        val nonNull = values.flatten
+        assert(values.length == numRows - 1 && nonNull.distinct.length == nonNull.length &&
+          nonNull.forall(a => a % 5 != 0 && a > 0 && a < numRows),
+          s"Expected 39 rows of the input: $values")
+        assert(values == nonNull.sorted.map(Some(_)) ++ values.filter(_.isEmpty),
+          s"Expected the rows sorted by a with nulls last: $values")
         val plan = df.queryExecution.optimizedPlan
         assert(plan match {
           case Sort(_, false, _: Offset, _) => true
@@ -367,10 +480,12 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest {
     // sorts each partition only. The OFFSET reports no ordering, and the planned write sorts the
     // rows by `p` above it.
     // With the rule, which turns the global sort into a range repartition by `p`, the OFFSET
-    // reports the ordering by `p` and `c`, and the planned write does not sort the rows. The
-    // OFFSET reads them through a single-partition shuffle. InsertSortForLimitAndOffset, which
-    // runs before the physical RemoveRedundantSorts could remove the local sort below that
-    // shuffle, adds the position of each row there and sorts the rows by it after the shuffle.
+    // reports the ordering by `p` and `c`. The planned write reads the ordering of the OFFSET
+    // before the rule runs, so it sorts the rows by `p` above the OFFSET, and the rule removes that
+    // sort again in the same run. The OFFSET reads the rows through a single-partition shuffle.
+    // InsertSortForLimitAndOffset, which runs before the physical RemoveRedundantSorts could
+    // remove the local sort below that shuffle, adds the position of each row there and sorts the
+    // rows by it after the shuffle.
     val keyed = spark.range(0, numRows, 1, 4)
       .select(($"id" % 3).as("q"), $"id".as("c"), ($"id" % 5).as("p"))
     for (excluded <- Seq(true, false); aqe <- Seq(true, false)) {
@@ -389,12 +504,75 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest {
               sql("CREATE TABLE offset_of_extended_sort(q BIGINT, c BIGINT, p BIGINT) " +
                 s"USING PARQUET PARTITIONED BY (p) LOCATION '${dir.toURI}'")
               try {
-                sql("INSERT INTO offset_of_extended_sort SELECT q, c, p FROM v")
+                val write = captureWrite {
+                  sql("INSERT INTO offset_of_extended_sort SELECT q, c, p FROM v")
+                }
+                val query = plannedWriteQuery(write)
+                if (excluded) {
+                  assert(sortsByPAboveOffset(query),
+                    s"The planned write must sort by p above the OFFSET:\n$query")
+                } else {
+                  assert(!query.exists {
+                    case s: Sort => s.child.exists(_.isInstanceOf[Offset])
+                    case _ => false
+                  }, s"Expected no sort above the OFFSET:\n$query")
+                  val rowPositionSorts = collect(write.executedPlan) {
+                    case s: SortExec if s.sortOrder.exists(_.references.exists(
+                      _.name == "row_position")) => s
+                  }
+                  assert(rowPositionSorts.nonEmpty,
+                    s"Expected a sort by row position:\n${write.executedPlan}")
+                }
                 checkAnswer(
                   sql("SELECT count(*), count(DISTINCT c) FROM offset_of_extended_sort"),
                   Row(numRows - 1, numRows - 1))
               } finally {
                 sql("DROP TABLE IF EXISTS offset_of_extended_sort")
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("a partitioned insert of an offset of a local sort over a global sort that " +
+      "RemoveRedundantSorts keeps sorts the rows and writes every row") {
+    // EliminateSorts removes the local sort by `z` directly over the global sort by `p`, as the
+    // local sort by `p` and `c` above it sorts the rows again. The Project between the global sort
+    // and that local sort then keeps RemoveRedundantSorts from turning the global sort into a range
+    // repartition by `p`. So the global sort keeps the range partitioning by `p` and `q` of its
+    // child, the rows of one `p` are in several partitions, and the local sort by `p` and `c` sorts
+    // each partition only. The OFFSET reports no ordering, and the planned write sorts the rows by
+    // `p` above it. With one writer that opens a file per value of `p`, a second run of rows of a
+    // value would collide with its first file.
+    val keyed = spark.range(0, numRows, 1, 4)
+      .select(($"id" % 3).as("q"), $"id".as("c"), ($"id" % 5).as("p"), (-$"id").as("z"))
+    Seq(true, false).foreach { aqe =>
+      withClue(s"AQE $aqe: ") {
+        withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+            SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+            SQLConf.PLANNED_WRITE_ENABLED.key -> "true",
+            SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS.key -> "0") {
+          withTempView("v") {
+            keyed.repartitionByRange(4, $"p", $"q").orderBy($"p").sortWithinPartitions($"z")
+              .select($"q", $"c", $"p").sortWithinPartitions($"p", $"c").offset(1)
+              .createOrReplaceTempView("v")
+            withTempDir { dir =>
+              sql("CREATE TABLE offset_of_unpaired_sort(q BIGINT, c BIGINT, p BIGINT) " +
+                s"USING PARQUET PARTITIONED BY (p) LOCATION '${dir.toURI}'")
+              try {
+                val query = plannedWriteQuery(captureWrite {
+                  sql("INSERT INTO offset_of_unpaired_sort SELECT q, c, p FROM v")
+                })
+                assert(sortsByPAboveOffset(query),
+                  s"The planned write must sort by p above the OFFSET:\n$query")
+                checkAnswer(
+                  sql("SELECT count(*), count(DISTINCT c) FROM offset_of_unpaired_sort"),
+                  Row(numRows - 1, numRows - 1))
+              } finally {
+                sql("DROP TABLE IF EXISTS offset_of_unpaired_sort")
               }
             }
           }
