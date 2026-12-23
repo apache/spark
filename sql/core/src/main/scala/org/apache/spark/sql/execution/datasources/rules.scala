@@ -35,6 +35,7 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, FileTypeColumnUsage}
 import org.apache.spark.sql.catalyst.util.TypeUtils._
 import org.apache.spark.sql.classic.SparkSession
+import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.command.DDLUtils
 import org.apache.spark.sql.execution.datasources.{CreateTable => CreateTableV1}
@@ -660,7 +661,7 @@ case class QualifyLocationWithWarehouse(catalog: SessionCatalog) extends Rule[Lo
 
 /**
  * This rule checks for references to views WITH SCHEMA [TYPE] EVOLUTION and synchronizes the
- * catalog if evolution was detected.
+ * session catalog if evolution was detected.
  * It does so by walking the resolved plan looking for View operators for persisted views.
  */
 object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
@@ -717,7 +718,10 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
           }
           val updatedViewMeta = metaData.copy(schema = newSchema, properties = newProperties)
           try {
-            session.sessionState.catalog.alterTable(updatedViewMeta)
+            if (metaData.multipartIdentifier.isEmpty &&
+                metaData.identifier.catalog.forall(_.equalsIgnoreCase(SESSION_CATALOG_NAME))) {
+              session.sessionState.catalog.alterTable(updatedViewMeta)
+            }
           } catch {
             case NonFatal(e) =>
               throw new SparkException(

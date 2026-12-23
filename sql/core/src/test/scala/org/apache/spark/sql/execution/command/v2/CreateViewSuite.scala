@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.command.v2
 
-import org.apache.spark.{SparkException, SparkRuntimeException}
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.analysis.SchemaUnsupported
 import org.apache.spark.sql.catalyst.expressions.Cast
@@ -378,10 +378,7 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
           sql(s"CREATE OR REPLACE VIEW $view AS " +
             s"SELECT $changed AS c, v, $plain AS plain FROM $src")
           modes.foreach { case (evolution, _) =>
-            val e = intercept[SparkException] {
-              sql(s"SELECT count(*) FROM $view CROSS JOIN $evolution").collect()
-            }
-            assert(e.getCondition === "FAILED_UPDATE_VIEW_SCHEMA")
+            checkAnswer(sql(s"SELECT count(*) FROM $view CROSS JOIN $evolution"), Row(1))
           }
         }
       }
@@ -530,7 +527,7 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
     }
   }
 
-  test("SPARK-62436: V2 TYPE EVOLUTION view over a CHAR column whose type changes fails") {
+  test("SPARK-62436: V2 TYPE EVOLUTION view over a CHAR column takes its new type") {
     val src = "spark_catalog.default.src_char_type_change"
     val view = s"$catalog.$namespace.v2_char_type_change"
     withSQLConf(defaultCharVarcharConfs: _*) {
@@ -539,9 +536,7 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
         sql(s"CREATE VIEW $view WITH SCHEMA TYPE EVOLUTION AS SELECT c FROM $src")
         sql(s"DROP TABLE $src")
         sql(s"CREATE TABLE $src (c INT) USING parquet")
-        // The schema sync cannot alter a view in a v2 catalog.
-        val e = intercept[SparkException](sql(s"SELECT count(*) FROM $view").collect())
-        assert(e.getCondition === "FAILED_UPDATE_VIEW_SCHEMA")
+        assert(spark.table(view).schema === new StructType().add("c", "int"))
       }
     }
   }
@@ -702,9 +697,7 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
         sql(s"DROP TABLE $src")
         sql(s"CREATE TABLE $src (s STRUCT<k: INT COMMENT 'key'>) USING parquet")
         Seq(evoName, teName).foreach { n =>
-          val e = intercept[SparkException](
-            sql(s"SELECT count(*) FROM $catalog.$namespace.$n").collect())
-          assert(e.getCondition === "FAILED_UPDATE_VIEW_SCHEMA", n)
+          checkAnswer(sql(s"SELECT count(*) FROM $catalog.$namespace.$n"), Row(0))
         }
 
         // V2 table with nested NOT NULL field.

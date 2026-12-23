@@ -23,10 +23,12 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Divide}
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.Project
+import org.apache.spark.sql.catalyst.plans.logical.{Project, View}
 import org.apache.spark.sql.catalyst.trees.Origin
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.connector.catalog.{Identifier, V1Table, V1View}
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
+import org.apache.spark.sql.execution.datasources.ViewSyncSchemaToMetaStore
 import org.apache.spark.sql.internal.SQLConf._
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{ArrayType, CharType, LongType, StringType}
@@ -1742,6 +1744,37 @@ abstract class SQLViewSuite extends QueryTest {
     }
   }
 
+  test("SPARK-63197: only the schema sync of a session catalog view can fail") {
+    withSQLConf(VIEW_SCHEMA_BINDING_ENABLED.key -> "true") {
+      withView("v") {
+        sql("CREATE VIEW v WITH SCHEMA EVOLUTION AS SELECT 1 AS c1")
+        val meta = spark.sessionState.catalog.getTableMetadata(TableIdentifier("v"))
+        sql("DROP VIEW v")
+        val query = sql("SELECT 1L AS c1").queryExecution.analyzed
+        def sync(desc: CatalogTable): Unit =
+          ViewSyncSchemaToMetaStore(View(desc, isTempView = false, query))
+
+        // The session catalog no longer has the view, so it cannot take the new schema. The
+        // identifier has no catalog name if `spark.sql.legacy.v1IdentifierNoCatalog` is true.
+        val desc = meta.copy(identifier = meta.identifier.copy(catalog = None))
+        checkError(
+          exception = intercept[SparkException](sync(desc)),
+          condition = "FAILED_UPDATE_VIEW_SCHEMA",
+          parameters = Map(
+            "viewName" -> desc.qualifiedName,
+            "schemaMode" -> "WITH SCHEMA EVOLUTION",
+            "existingSchema" -> meta.schema.treeString,
+            "newSchema" -> query.schema.treeString))
+
+        // Another catalog can return its view as a `V1Table`.
+        sync(desc.copy(identifier = desc.identifier.copy(catalog = Some("other"))))
+        // A catalog plugin for `spark_catalog` can keep its views outside the session catalog.
+        val plugin = spark.sessionState.catalogManager.v2SessionCatalog
+        sync(V1Table.toCatalogTable(plugin, Identifier.of(Array("default"), "v"), new V1View(meta)))
+      }
+    }
+  }
+
   private val defaultCharVarcharConfs = Seq(
     VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
     LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
@@ -1749,6 +1782,23 @@ abstract class SQLViewSuite extends QueryTest {
     PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
     CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
     READ_SIDE_CHAR_PADDING.key -> "true")
+
+  test("SPARK-63197: reading an unchanged EVOLUTION view over a CHAR column does not write it") {
+    withSQLConf(defaultCharVarcharConfs: _*) {
+      withTable("t") {
+        withView("v") {
+          sql("CREATE TABLE t (c CHAR(5)) USING parquet")
+          sql("CREATE VIEW v WITH SCHEMA EVOLUTION AS SELECT c FROM t")
+          setViewQueryColumnNames("v", "c")
+          withSQLConf(PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+            sql("SELECT count(*) FROM v").collect()
+          }
+          // A write would remove the names.
+          assert(viewQueryColumnNames("v") == Seq("c"))
+        }
+      }
+    }
+  }
 
   test("SPARK-62670: TYPE EVOLUTION view takes the CHAR/VARCHAR type of its query") {
     withSQLConf(defaultCharVarcharConfs: _*) {
