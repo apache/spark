@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
-import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, Generator, GeneratorItem, NamedExpression, VariableReference}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, Generator, GeneratorItem, NamedExpression, PipeExpression, VariableReference}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreePattern.UNRESOLVED_ATTRIBUTE
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.{containsExplicitDefaultColumn, getDefaultValueExprOrNullLit, isExplicitDefaultColumn}
@@ -266,12 +266,21 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
     case _ => None
   }
 
-  /** The SELECT item `e` without its alias, if it has one. */
-  private def unaliased(e: Expression): Expression = e match {
-    case Alias(child, _) => child
-    case UnresolvedAlias(child, _) => child
-    case MultiAlias(child, _) => child
-    case _ => e
+  /**
+   * The SELECT item `e` without its alias, if it has one, and without the [[PipeExpression]] that
+   * the parser puts under the alias of an item of a pipe operator, such as `|> SELECT`.
+   */
+  private def unaliased(e: Expression): Expression = {
+    def withoutPipeExpression(child: Expression): Expression = child match {
+      case PipeExpression(expression, _, _) => expression
+      case _ => child
+    }
+    e match {
+      case Alias(child, _) => withoutPipeExpression(child)
+      case UnresolvedAlias(child, _) => withoutPipeExpression(child)
+      case MultiAlias(child, _) => withoutPipeExpression(child)
+      case _ => e
+    }
   }
 
   /** The generator of the SELECT item `e`, if it is a resolved one. */
@@ -296,23 +305,33 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
 
   /**
    * Whether the SELECT list of the query `plan`, under its sort, limits and subquery aliases, has
-   * a DEFAULT and may still change the columns that it gives, as one of its items is a function
-   * call that may turn out to be a generator and that `ResolveFunctions` can resolve on a later
-   * pass: one that refers to no unresolved column, or, in the list of a [[Project]], one after a
-   * resolved generator, whose output it may refer to once `ExtractGenerator` pulls the generator
-   * out of the list. A call that refers to another unresolved column never resolves, and the
-   * INSERT fails as for any other table.
+   * a DEFAULT and may still change the columns that it gives, as one of its items, without its
+   * alias and the [[PipeExpression]] of a pipe operator, may still turn out to be a generator on a
+   * later pass of the analyzer:
+   * 1. A function call that `ResolveFunctions` can resolve: one that refers to no unresolved
+   *    column, or, in the list of a [[Project]] that has a resolved generator, any one, as it may
+   *    refer to the output of the generator, which it resolves against once `ExtractGenerator`
+   *    pulls the generator out of the list. `ExtractGenerator` does so in the same pass, so the
+   *    wait ends. In an aggregation, it does not before the other items are resolved.
+   * 2. A function call through the IDENTIFIER clause whose identifier refers to no unresolved
+   *    column, which `ResolveIdentifierClause` replaces with the call that the identifier names.
+   * Any other item gives the same number of columns once it is resolved: `ResolveReferences`
+   * expands a `*` before it calls this rule. A call or identifier that refers to an unresolved
+   * column that never resolves makes the INSERT fail as for any other table.
    */
   @scala.annotation.tailrec
   private def columnsMayChange(plan: LogicalPlan): Boolean = plan match {
     case _: SubqueryAlias | _: GlobalLimit | _: LocalLimit | _: Offset | _: Sort =>
       columnsMayChange(plan.children.head)
     case _ => selectList(plan).exists { list =>
-      val firstGenerator = list.indexWhere(resolvedGenerator(_).isDefined)
-      list.exists(isDefault) && list.zipWithIndex.exists { case (e, n) =>
+      lazy val waitsForGeneratorOutput =
+        plan.isInstanceOf[Project] && list.exists(resolvedGenerator(_).isDefined)
+      list.exists(isDefault) && list.exists { e =>
         unaliased(e) match {
-          case f: UnresolvedFunction => !f.exists(_.isInstanceOf[UnresolvedAttribute]) ||
-            (plan.isInstanceOf[Project] && firstGenerator >= 0 && firstGenerator < n)
+          case f: UnresolvedFunction =>
+            !f.exists(_.isInstanceOf[UnresolvedAttribute]) || waitsForGeneratorOutput
+          case w: ExpressionWithUnresolvedIdentifier =>
+            !w.identifierExpr.exists(_.isInstanceOf[UnresolvedAttribute])
           case _ => false
         }
       }

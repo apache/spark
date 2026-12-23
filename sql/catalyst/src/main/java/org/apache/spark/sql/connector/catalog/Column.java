@@ -210,7 +210,7 @@ public interface Column {
    * that the write does not contain the column and the data source must generate its values, as
    * for an INSERT that leaves the column out. Where an INSERT cannot omit the column for a DEFAULT
    * that may stand for it, and in an UPDATE that sets the column to DEFAULT, the statement fails
-   * at analysis with IDENTITY_COLUMNS_DEFAULT_PLACEMENT_INVALID.
+   * at analysis, with IDENTITY_COLUMNS_DEFAULT_PLACEMENT_INVALID where Spark resolves the DEFAULT.
    */
   @Nullable
   IdentityColumnSpec identityColumnSpec();

@@ -3814,8 +3814,8 @@
     "subClass" : {
       "INSERT" : {
         "message" : [
-          "An INSERT omits <colName> where it gives DEFAULT for it only if all of the following hold: the INSERT can have a column list, which one with BY NAME, REPLACE ON or REPLACE USING cannot; its VALUES list or SELECT list is its input itself, not a VALUES list with an alias or under a SELECT, and not a list under ORDER BY, SORT BY, LIMIT or OFFSET; and every row gives DEFAULT for <colName> and at least one other column. A static PARTITION value does not count as another column. In a VALUES list under GROUP BY or under a SELECT other than SELECT *, every DEFAULT counts as one for <colName>, as Spark cannot tell which column it gives.",
-          "Leave <colName> out of the INSERT instead, for example by listing only the other columns in its column list, and the data source generates its values. If a static PARTITION value would be the only other column, list the partition column in the column list and give its value in the rows instead."
+          "An INSERT omits <colName> where it gives DEFAULT for it only if all of the following hold: the INSERT can have a column list, which, for example, one with BY NAME, REPLACE ON or REPLACE USING cannot; its VALUES list or SELECT list is its input itself, not a VALUES list with an alias or under a SELECT, and not a list under ORDER BY, SORT BY, LIMIT or OFFSET; and every row gives DEFAULT for <colName> and at least one other column. A static PARTITION value does not count as another column. In a VALUES list under GROUP BY or under a SELECT list other than a single unqualified *, every DEFAULT counts as one for <colName>, as Spark cannot tell which column it gives.",
+          "Leave <colName> out of the INSERT instead, for example by listing only the other columns in its column list, or, with BY NAME, by leaving <colName> out of its SELECT list, and the data source generates its values. If a static PARTITION value would be the only other column, list the partition column in the column list and give its value in the rows instead."
         ]
       },
       "UPDATE" : {
