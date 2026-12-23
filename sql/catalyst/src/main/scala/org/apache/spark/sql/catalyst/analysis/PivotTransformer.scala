@@ -263,13 +263,15 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
 
   /**
    * Returns true if `aggregateFunction` is restricted to a pivot value by a FILTER instead of by
-   * wrapping its children in If. The If breaks constant arguments and ORDER BY keys, as in
-   * listagg, an ordered collect_list or histogram_numeric(v, 2). It also passes a NULL for each
-   * row of another pivot value to aggregates that keep NULLs, such as collect_list with RESPECT
-   * NULLS, any_value, and user-defined and V2 aggregates; the legacy setting keeps the If for
-   * those. Other declarative aggregates, and others replaced by one such as regr_count, keep the
-   * If: none needs a constant to stay foldable, and a FILTER would make a DISTINCT one with a
-   * single pivot value plan an Expand.
+   * wrapping its children in If. The If breaks constant arguments, as in listagg or
+   * histogram_numeric(v, 2), and the cast of listagg's DISTINCT value that its ORDER BY key must
+   * match. An ordered collect_list always takes the FILTER, since the legacy setting has no earlier
+   * behavior to restore for it. The If also passes a NULL for each row of another pivot value to
+   * aggregates that keep NULLs, such as collect_list with RESPECT NULLS, any_value, and
+   * user-defined and V2 aggregates; the legacy setting keeps the If for those. Other declarative
+   * aggregates, and others replaced by one such as regr_count, keep the If: none needs a constant
+   * to stay foldable, and a FILTER would make a DISTINCT one with a single pivot value plan an
+   * Expand.
    */
   private def isRestrictedByFilter(aggregateFunction: AggregateFunction): Boolean = {
     def restrictsNulls: Boolean =

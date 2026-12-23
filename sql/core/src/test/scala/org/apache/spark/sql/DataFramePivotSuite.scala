@@ -484,7 +484,7 @@ class DataFramePivotSuite extends SharedSparkSession {
   test("SPARK-62803: the DISTINCT PIVOT guard keeps the rows of a CHAR pivot column") {
     withTable("t") {
       sql("CREATE TABLE t (k CHAR(3), v STRING) USING parquet")
-      sql("INSERT INTO t VALUES ('a', 'x'), ('b', 'y')")
+      sql("INSERT INTO t VALUES ('a', 'x'), ('b', 'y'), ('ab', 'z')")
       def pivoted(aggregate: String, values: String = "'a', 'b'"): DataFrame =
         sql(s"SELECT * FROM t PIVOT ($aggregate FOR k IN ($values))")
       val keepNulls = SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES.key -> "false"
@@ -496,6 +496,10 @@ class DataFramePivotSuite extends SharedSparkSession {
           checkAnswer(pivoted("listagg(DISTINCT v, ',')"), Row("x", "y"))
           checkAnswer(pivoted("array_agg(DISTINCT v ORDER BY v)"), Row(Seq("x"), Seq("y")))
           checkAnswer(pivoted("listagg(DISTINCT v, ',')", "'a', NULL"), Row("x", null))
+          // A listed value longer than CHAR(3) pads the column in the guard too.
+          checkAnswer(pivoted("listagg(DISTINCT v, ',')", "'ab  ', 'b'"), Row("z", "y"))
+          checkAnswer(pivoted("collect_list(DISTINCT v) RESPECT NULLS", "'ab  ', 'b'"),
+            Row(Seq("z"), Seq("y")))
           // The copies' padded guards stay equal, so one distinct group.
           val collected = pivoted("collect_list(DISTINCT v) RESPECT NULLS")
           checkAnswer(collected, Row(Seq("x"), Seq("y")))
