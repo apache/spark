@@ -88,11 +88,13 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
       sqlText: String,
       condition: String,
       parameters: Map[String, String],
-      fragment: String = ""): Unit = {
+      fragment: String = "",
+      sqlState: Option[String] = None): Unit = {
     val start = sqlText.indexOf(fragment)
     checkError(
       exception = intercept[AnalysisException](sql(sqlText)),
       condition = condition,
+      sqlState = sqlState,
       parameters = parameters,
       queryContext = if (fragment.isEmpty) Array.empty else {
         Array(ExpectedContext(fragment, start, start + fragment.length - 1))
@@ -717,12 +719,7 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         val dropped = "SELECT _metadata.file_size FROM (SELECT p, ts FROM " +
           s"(SELECT *, _metadata FROM $input) $clause)"
         checkAnalysisError(dropped, "GAP_FILL_METADATA_COLUMN_NOT_SUPPORTED",
-          Map("columnName" -> "`_metadata`"), clause)
-        // The message text.
-        assert(intercept[AnalysisException](sql(dropped)).getMessage.startsWith(
-          "[GAP_FILL_METADATA_COLUMN_NOT_SUPPORTED] Metadata column `_metadata` cannot be used " +
-          "after GAP FILL. Select it as a column of the input relation before GAP FILL, and " +
-          "refer to the column that GAP FILL outputs for it. SQLSTATE: 0A000;"))
+          Map("columnName" -> "`_metadata`"), clause, sqlState = Some("0A000"))
       }
     }
   }
@@ -903,11 +900,8 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         val clause = s"GAP FILL ($partitionBy ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES)"
         val query = "SELECT * FROM VALUES ('p1') AS o(p), LATERAL (" +
           s"SELECT * FROM (SELECT * FROM readings WHERE readings.p = o.p) $clause)"
-        checkAnalysisError(query, "GAP_FILL_CORRELATED_INPUT", Map.empty, clause)
-        // The message text.
-        assert(intercept[AnalysisException](sql(query)).getMessage.startsWith(
-          "[GAP_FILL_CORRELATED_INPUT] GAP FILL is not supported on an input that references " +
-          "an outer query. SQLSTATE: 0A000;"))
+        checkAnalysisError(query, "GAP_FILL_CORRELATED_INPUT", Map.empty, clause,
+          sqlState = Some("0A000"))
       }
       // A clause column of the outer query is not a column of the input.
       val outerPartitionBy = "GAP FILL (PARTITION BY o.p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES)"
@@ -946,11 +940,7 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         spark.readStream.format("rate").load().createOrReplaceTempView("rates")
         val clause = "GAP FILL (ORDER BY timestamp BIN WIDTH INTERVAL 1 MINUTE)"
         checkAnalysisError(s"SELECT * FROM rates $clause",
-          "GAP_FILL_STREAMING_NOT_SUPPORTED", Map.empty, clause)
-        // The message text.
-        assert(intercept[AnalysisException](sql(s"SELECT * FROM rates $clause"))
-          .getMessage.startsWith("[GAP_FILL_STREAMING_NOT_SUPPORTED] GAP FILL is not supported " +
-          "on streaming input. SQLSTATE: 0A000;"))
+          "GAP_FILL_STREAMING_NOT_SUPPORTED", Map.empty, clause, sqlState = Some("0A000"))
         // A clause error comes first.
         val timeClause = "GAP FILL (ORDER BY value BIN WIDTH INTERVAL 1 MINUTE)"
         checkAnalysisError(
