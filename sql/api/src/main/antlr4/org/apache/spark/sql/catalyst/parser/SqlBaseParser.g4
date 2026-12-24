@@ -1781,6 +1781,8 @@ primaryExpression
     | primaryExpression collateClause                                                      #collate
     | primaryExpression DOUBLE_COLON dataType                                                  #castByColon
     | STRUCT LEFT_PAREN (argument+=namedExpression (COMMA argument+=namedExpression)*)? RIGHT_PAREN #struct
+    | OBJECT LEFT_PAREN values+=expression AS names+=errorCapturingIdentifier
+      (COMMA values+=expression AS names+=errorCapturingIdentifier)* RIGHT_PAREN                #objectConstructor
     | FIRST LEFT_PAREN expression (IGNORE NULLS)? RIGHT_PAREN                                  #first
     | ANY_VALUE LEFT_PAREN expression (IGNORE NULLS)? RIGHT_PAREN                              #any_value
     | LAST LEFT_PAREN expression (IGNORE NULLS)? RIGHT_PAREN                                   #last

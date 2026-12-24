@@ -4308,6 +4308,17 @@ class AstBuilder extends DataTypeAstBuilder
     CreateStruct.create(ctx.argument.asScala.map(expression).toSeq)
   }
 
+  override def visitObjectConstructor(ctx: ObjectConstructorContext): Expression = withOrigin(ctx) {
+    val values = ctx.values.asScala.map(expression).toSeq
+    if (values.exists(_.isInstanceOf[Star])) {
+      operationNotAllowed("Star is not allowed in OBJECT constructors", ctx)
+    }
+    val names = ctx.names.asScala.map(getIdentifierText).toSeq
+    val args = names.zip(values).flatMap { case (name, value) => Seq(Literal(name), value) }
+    // Resolve the built-in under the active session rather than validating during parsing.
+    UnresolvedFunction(Seq("system", "builtin", "object"), args, isDistinct = false)
+  }
+
   /**
    * Create a [[First]] expression.
    */
@@ -4677,6 +4688,9 @@ class AstBuilder extends DataTypeAstBuilder
         Seq(Literal(1))
       case expressions =>
         expressions
+    }
+    if (name.equalsIgnoreCase("object") && arguments.exists(_.isInstanceOf[Star])) {
+      operationNotAllowed("Star is not allowed in OBJECT constructors", ctx)
     }
     // ORDER BY in the argument list, as in array_agg(x ORDER BY y), is a shorthand for
     // WITHIN GROUP (ORDER BY ...).

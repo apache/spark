@@ -121,6 +121,17 @@ class ExpressionParserSuite extends AnalysisTest {
       && (($"d" && $"e") && $"f"))
   }
 
+  test("SPARK-62157: OBJECT constructor forms") {
+    assertEqual("object('a', 1)",
+      UnresolvedFunction("object", Seq(Literal("a"), Literal(1)), isDistinct = false))
+    assertEqual("object()", UnresolvedFunction("object", Nil, isDistinct = false))
+    assertEqual("object(1 AS a, 2 AS b)",
+      UnresolvedFunction(Seq("system", "builtin", "object"),
+        Seq(Literal("a"), Literal(1), Literal("b"), Literal(2)), isDistinct = false))
+    Seq("object(1 AS a, 2)", "object('a', 1 AS b)", "object(1 AS (a, b))",
+      "object(* AS a)", "object(*)").foreach(parseException)
+  }
+
   test("long binary logical expressions") {
     def testVeryBinaryExpression(op: String, clazz: Class[_]): Unit = {
       val sql = (1 to 1000).map(x => s"$x == $x").mkString(op)

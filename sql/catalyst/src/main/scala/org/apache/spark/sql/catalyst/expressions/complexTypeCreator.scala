@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, LeafLike, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.util._
-import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.errors.{DataTypeErrors, QueryCompilationErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.types.StringTypeNonCSAICollation
 import org.apache.spark.sql.types._
@@ -580,6 +580,69 @@ case class CreateNamedStruct(children: Seq[Expression]) extends Expression with 
 
   override protected def withNewChildrenInternal(
     newChildren: IndexedSeq[Expression]): CreateNamedStruct = copy(children = newChildren)
+}
+
+/** Creates an OBJECT from alternating attribute names and values. */
+@ExpressionDescription(
+  usage = "_FUNC_(name1, value1, ...) - Creates an object with the given names and values.",
+  arguments = """
+    Arguments:
+      * nameN - A non-null, nonempty foldable STRING expression naming the attribute.
+      * valueN - An expression of any type providing the attribute value. Values may also be
+          given as `valueN AS nameN`, or no arguments may be supplied for an empty object.
+  """,
+  examples = """
+    Examples:
+      > SELECT _FUNC_('a', 1, 'b', 2);
+       {"a":1,"b":2}
+      > SELECT _FUNC_(1 AS a, 2 AS b);
+       {"a":1,"b":2}
+  """,
+  since = "4.5.0",
+  group = "struct_funcs")
+case class CreateSqlObject(children: Seq[Expression]) extends Expression with NoThrow {
+  @transient private lazy val struct: CreateNamedStruct = CreateNamedStruct(children)
+
+  // Preserve the validated type when the analyzed plan is later used by another session.
+  private lazy val resolvedDataType: SqlObjectType = SqlObjectType(struct.dataType.fields)
+
+  override def nullable: Boolean = false
+  override def foldable: Boolean = children.size % 2 == 0 && struct.foldable
+  override def contextIndependentFoldable: Boolean = children.forall(_.contextIndependentFoldable)
+  override def prettyName: String = "object"
+
+  override def dataType: SqlObjectType = {
+    // The analyzer can ask for a type before its children or names have been validated.
+    val names = children.indices.filter(_ % 2 == 0).map(children)
+    if (children.size % 2 != 0 || !children.forall(_.resolved) ||
+        !names.forall(e => e.foldable && e.dataType.isInstanceOf[StringType] &&
+          e.eval(EmptyRow) != null)) {
+      SqlObjectType(Array.empty[StructField])
+    } else {
+      resolvedDataType
+    }
+  }
+
+  override def checkInputDataTypes(): TypeCheckResult = {
+    DataTypeErrors.checkObjectTypeEnabled()
+    if (children.size % 2 != 0) {
+      throw QueryCompilationErrors.wrongNumArgsError(
+        toSQLId(prettyName), Seq("2n (n >= 0)"), children.length)
+    }
+    val result = struct.checkInputDataTypes()
+    if (result.isSuccess) {
+      dataType // SqlObjectType applies the shared name validation.
+    }
+    result
+  }
+
+  override def eval(input: InternalRow): Any = struct.eval(input)
+
+  override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
+    struct.doGenCode(ctx, ev)
+
+  override protected def withNewChildrenInternal(
+      newChildren: IndexedSeq[Expression]): CreateSqlObject = copy(children = newChildren)
 }
 
 /**

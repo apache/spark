@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{caseSensitiveResolution, Resolver, TypeCheckResult, UnresolvedExtractValue}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.codegen.CodegenContext
+import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, GenerateUnsafeProjection}
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.TypeUtils.ordinalNumber
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -1005,6 +1005,51 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
         "actualNum" -> "3",
         "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
+  }
+
+  test("SPARK-62157: OBJECT construction uses struct layout and preserves field types") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      val row = create_row(12, null)
+      val value = BoundReference(0, IntegerType, nullable = false)
+      val nullableValue = BoundReference(1, StringType, nullable = true)
+      val obj = CreateSqlObject(Seq(Literal("Count"), value, Literal("label"), nullableValue))
+      assert(obj.dataType.fields.toSeq == Seq(
+        StructField("Count", IntegerType, nullable = false),
+        StructField("label", StringType, nullable = true)))
+      assert(!obj.nullable)
+      assert(GenerateUnsafeProjection.canSupport(obj.dataType))
+      checkEvaluation(obj, create_row(12, null), row)
+      val nested = CreateSqlObject(Seq(
+        Literal("o"), CreateSqlObject(Seq(Literal("x"), value)),
+        Literal("a"), CreateArray(Seq(value, Literal(3))),
+        Literal("s"), CreateNamedStruct(Seq(Literal("x"), value))))
+      assert(GenerateUnsafeProjection.canSupport(nested.dataType))
+      checkEvaluation(nested, create_row(create_row(12), Seq(12, 3), create_row(12)), row)
+      checkEvaluation(CreateSqlObject(Nil), create_row())
+
+      checkError(
+        exception = intercept[AnalysisException] {
+          CreateSqlObject(Seq(Literal("a"))).checkInputDataTypes()
+        },
+        condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+        sqlState = "42605",
+        parameters = Map(
+          "functionName" -> "`object`",
+          "expectedNum" -> "2n (n >= 0)",
+          "actualNum" -> "1",
+          "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot))
+      assert(CreateSqlObject(Seq(Literal(1), Literal(2))).checkInputDataTypes().isFailure)
+      assert(CreateSqlObject(Seq(Literal.create(null, StringType), Literal(2)))
+        .checkInputDataTypes().isFailure)
+      intercept[AnalysisException] {
+        CreateSqlObject(Seq(Literal("A"), Literal(1), Literal("a"), Literal(2)))
+          .checkInputDataTypes()
+      }
+      intercept[AnalysisException] {
+        CreateSqlObject(Seq(Literal(""), Literal(1))).checkInputDataTypes()
+      }
+    }
   }
 
   test("SPARK-57736: CreateNamedStruct.dataType is null-safe when a field name is null") {
