@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, GeneratedColumn}
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, GeneratedColumn, StoredSqlText}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.getDefaultValueExprOrNullLit
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
@@ -841,7 +841,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
 
   private def readGenerationExpression(attr: Attribute): Option[() => Expression] = {
     GeneratedColumn.getGenerationExpression(attr.metadata)
-      .map(sql => () => CatalystSqlParser.parseExpression(sql))
+      .map(sql => () => StoredSqlText.withStoredText(CatalystSqlParser.parseExpression(sql)))
   }
 
   // For table insertions, capture the overflow errors and show proper message.

@@ -48,7 +48,7 @@ import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParserInterface}
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{FunctionSignature, InputParameter, LateralJoin, LogicalPlan, NamedParametersSupport, OneRowRelation, Project, SubqueryAlias, View}
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
-import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, StringUtils}
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, StoredSqlText, StringUtils}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.connector.catalog.functions.UnboundFunction
@@ -1190,8 +1190,9 @@ class SessionCatalog(
       )
     ) {
       CurrentOrigin.withOrigin(origin) {
-        val placeholder =
+        val placeholder = StoredSqlText.withStoredText {
           MetricViewPlanner.planRead(metadata, viewDefinition, parser, metadata.schema)
+        }
         SuppliedRelationRegistry.markCatalogOnly(placeholder)
         placeholder
       }
@@ -1270,7 +1271,7 @@ class SessionCatalog(
       )
     ) {
         CurrentOrigin.withOrigin(origin) {
-          parser.parseQuery(viewText)
+          StoredSqlText.withStoredText(parser.parseQuery(viewText))
         }
     }
     val schemaMode = metadata.viewSchemaMode
@@ -2063,7 +2064,9 @@ class SessionCatalog(
     val funcName = function.name.funcName
     val inputParam = function.inputParam
     val returnParam = function.getTableFuncReturnCols
-    val (_, query) = function.getExpressionAndQuery(parser, isTableFunc = true)
+    val (_, query) = StoredSqlText.withStoredText {
+      function.getExpressionAndQuery(parser, isTableFunc = true)
+    }
     assert(query.isDefined,
       "SQL table function '" + function.name + "' could not be parsed. " +
       "Query could not be extracted from function body. " +
@@ -2085,7 +2088,7 @@ class SessionCatalog(
         param.takeRight(paramSize - input.size).map { p =>
           val defaultExpr = p.getDefault()
           if (defaultExpr.isDefined) {
-            parseDefault(defaultExpr.get, parser)
+            StoredSqlText.withStoredText(parseDefault(defaultExpr.get, parser))
           } else {
             throw QueryCompilationErrors.wrongNumArgsError(
               name, paramSize.toString, input.size)
@@ -2366,9 +2369,9 @@ class SessionCatalog(
         inputParams.get.map {
           p => p.getDefault() match {
             case Some(defaultExpr) =>
+              val parsed = StoredSqlText.withStoredText(parseDefault(defaultExpr, parser))
               // This cast is needed to ensure the default value is of the target data type.
-              val default = bindingCast(parseDefault(defaultExpr, parser), p.dataType)
-              InputParameter(p.name, Some(default))
+              InputParameter(p.name, Some(bindingCast(parsed, p.dataType)))
             case None =>
               InputParameter(p.name)
           }

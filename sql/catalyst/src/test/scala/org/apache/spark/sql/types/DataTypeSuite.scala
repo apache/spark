@@ -123,6 +123,69 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("SPARK-62156: OBJECT attribute names must be non-empty and unique") {
+    val a = StructField("a", IntegerType)
+    val b = StructField("b", IntegerType)
+    // The constructor rules do not depend on the session.
+    for (enabled <- Seq("true", "false"); caseSensitive <- Seq("true", "false")) {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> enabled,
+          SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        def checkDuplicate(f: => Any): Unit = checkError(
+          exception = intercept[AnalysisException](f),
+          condition = "OBJECT_DUPLICATE_ATTRIBUTE",
+          parameters = Map(
+            "attributeName" -> "`a`", "objectType" -> "\"OBJECT<a: INT, a: INT>\""))
+        def checkEmpty(f: => Any): Unit = checkError(
+          exception = intercept[AnalysisException](f),
+          condition = "OBJECT_EMPTY_ATTRIBUTE_NAME",
+          parameters = Map(
+            "attributePosition" -> "2", "objectType" -> "\"OBJECT<a: INT, ``: INT>\""))
+        val valid = SqlObjectType(Array(a, b))
+        checkDuplicate(SqlObjectType(Array(a, a)))
+        checkDuplicate(new SqlObjectType(Array(a, a)))
+        checkDuplicate(valid.copy(fields = Array(a, a)))
+        checkDuplicate(DataType.fromJson(valid.json.replace("\"b\"", "\"a\"")))
+        checkEmpty(SqlObjectType(Array(a, StructField("", IntegerType))))
+        checkEmpty(DataType.fromJson(valid.json.replace("\"b\"", "\"\"")))
+        assert(SqlObjectType(Array.empty).fields.isEmpty)
+        // STRUCT is unchanged: duplicate and empty field names are still allowed.
+        assert(StructType(Seq(a, a, StructField("", IntegerType))).length === 3)
+      }
+    }
+  }
+
+  test("SPARK-62156: OBJECT attributes that differ in case can be restored in any session") {
+    val mixed = SqlObjectType(Array(StructField("a", IntegerType), StructField("A", IntegerType)))
+    val schema = StructType(Seq(StructField("o", mixed)))
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        assert(DataType.fromJson(schema.json) === schema)
+        assert(mixed.copy() === mixed)
+        assert(mixed.asNullable === mixed)
+        assert(mixed.transformRecursively { case IntegerType => LongType } ===
+          SqlObjectType(Array(StructField("a", LongType), StructField("A", LongType))))
+      }
+    }
+  }
+
+  // scalastyle:off nonascii
+  test("SPARK-62156: OBJECT duplicate attributes follow the resolver") {
+    // LONG S equalsIgnoreCase "s", but its lower case form is still LONG S.
+    Seq(("a", "A"), ("\u017f", "s")).foreach { case (first, second) =>
+      val objectType = SqlObjectType(
+        Array(StructField(first, IntegerType), StructField(second, IntegerType)))
+      objectType.checkAttributeNames(caseSensitive = true)
+      checkError(
+        exception = intercept[AnalysisException](
+          objectType.checkAttributeNames(caseSensitive = false)),
+        condition = "OBJECT_DUPLICATE_ATTRIBUTE",
+        parameters = Map(
+          "attributeName" -> s"`$second`", "objectType" -> ("\"" + objectType.sql + "\"")))
+    }
+  }
+  // scalastyle:on nonascii
+
   test("StructLike extracts STRUCT and OBJECT layouts") {
     val fields = Array(StructField("a", IntegerType))
 
