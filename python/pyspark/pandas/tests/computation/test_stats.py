@@ -104,6 +104,15 @@ class StatsTestsMixin:
         self.assert_eq(psdf["a"].loc[[]].sum(), pdf["a"].loc[[]].sum())
         self.assert_eq(psdf["a"].loc[[]].sum(min_count=1), pdf["a"].loc[[]].sum(min_count=1))
 
+    def test_sum_all_null(self):
+        # Spark types a column of only None values as void.
+        pser = pd.Series([None, None], dtype="object")
+        psser = ps.from_pandas(pser)
+
+        for pser, psser in [(pser, psser), (pser.dropna(), psser.dropna())]:
+            self.assert_eq(psser.sum(), pser.sum())
+            self.assert_eq(psser.sum(min_count=1), pser.sum(min_count=1))
+
     def test_product(self):
         pdf = pd.DataFrame(
             {"a": [1, -2, -3, np.nan], "b": [0.1, np.nan, -0.3, np.nan], "c": [10, 20, 0, -10]}

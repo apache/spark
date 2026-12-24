@@ -74,6 +74,7 @@ from pyspark.sql.types import (
     BooleanType,
     DoubleType,
     LongType,
+    NullType,
     NumericType,
 )
 
@@ -1387,7 +1388,7 @@ class Frame(object, metaclass=ABCMeta):
             spark_type = psser.spark.data_type
             spark_column = psser.spark.column
 
-            if isinstance(spark_type, BooleanType):
+            if isinstance(spark_type, (BooleanType, NullType)):
                 spark_column = spark_column.cast(LongType())
             elif not isinstance(spark_type, NumericType):
                 raise TypeError(
