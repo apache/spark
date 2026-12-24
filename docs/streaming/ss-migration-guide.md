@@ -103,6 +103,18 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   to start with fresh state, or set `spark.sql.streaming.stateStore.stateSchemaCheck` to `false`
   to bypass these schema compatibility errors for the query.
 
+- Since Spark 4.5, in a new streaming query, the optimizer keeps a streaming limit in every
+  micro-batch. Earlier, it removed the limit in a micro-batch in which the input of the limit had no
+  more rows than the limit, for example because its source had no data in that micro-batch. Such a
+  limit keeps state, so the stateful operators changed between micro-batches. The query could then
+  fail with `CANNOT_LOAD_STATE_STORE`, for example `a.limit(3).union(b)` in Append mode, or the same
+  union under an aggregation in Complete mode, in a micro-batch in which only `b` has data. With
+  more than one limit, the query could also return fewer rows without an error: in
+  `a.limit(2).union(b.limit(4))`, the limit on `b` read the count of the removed limit on `a`.
+  Queries restarted from existing checkpoints keep the earlier behavior, so they can still fail, or
+  return fewer rows when the query has more than one limit. To get the fix, start the query with a
+  new checkpoint location.
+
 - Since Spark 4.5, a stream-stream join no longer matches rows whose equality key is NULL, as in
   batch joins: an inner or left semi join drops such a row, and an outer join outputs it at once,
   padded with NULLs, when it comes from a side the join preserves, and drops it otherwise. This
@@ -423,6 +435,26 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     row. For a key that gains many rows in every micro-batch, nearly all kept rows are written
     again in each micro-batch, so an eviction micro-batch can write many times what a micro-batch
     with data writes; a key with fewer rows than buckets rewrites little.
+
+- Since Spark 4.5, in a new streaming query, the optimizer no longer pushes a stream-stream left
+  semi join below a streaming aggregation. Earlier, it pushed the join down in each micro-batch in
+  which the right input of the join was small enough to broadcast, for example because its source
+  had no data in that micro-batch, so the stateful operators changed between micro-batches and the
+  query could fail with `CANNOT_LOAD_STATE_STORE`. Queries restarted from existing checkpoints keep
+  the plan rules of the Spark version that wrote them, so a query that failed this way keeps
+  failing after the upgrade; start it from a new checkpoint.
+
+- Since Spark 4.5, `array_agg`, `collect_list` and `collect_set` with `RESPECT NULLS`, `any_value`
+  without `IGNORE NULLS`, and user-defined and DataSource V2 aggregate functions see only the rows
+  of their pivot value in a `PIVOT` clause or `Dataset.groupBy(...).pivot(...)` where some
+  aggregate returns a value that is not numeric or boolean. A streaming aggregation restarted from
+  a checkpoint written by an earlier version keeps the `NULL`s of other pivot values that its state
+  already holds and stops adding new ones. So for groups already in its state, `array_agg`,
+  `collect_list`, and user-defined and DataSource V2 aggregate functions that use their `NULL`
+  inputs can return results that match neither the previous nor the new behavior, while
+  `collect_set` and `any_value` return either the previous or the new result. To keep the previous
+  behavior, set `spark.sql.legacy.pivot.keepNullsOfOtherPivotValues` to `true` before analyzing
+  the query on each restart; to drop the old `NULL`s, use a new checkpoint location.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 

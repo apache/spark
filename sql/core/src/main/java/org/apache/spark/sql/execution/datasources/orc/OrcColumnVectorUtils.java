@@ -41,9 +41,16 @@ class OrcColumnVectorUtils {
       vector instanceof TimestampColumnVector) {
       return new OrcAtomicColumnVector(type, vector);
     } else if (vector instanceof StructColumnVector structVector) {
+      scala.Option<StructField[]> structLikeFields = StructLike.unapply(type);
+      if (structLikeFields.isEmpty()) {
+        throw new IllegalArgumentException(
+          String.format("OrcColumnVectorUtils.toOrcColumnVector should not take %s as type " +
+            "and %s as vector", type, vector));
+      }
+      StructField[] structFields = structLikeFields.get();
       OrcColumnVector[] fields = new OrcColumnVector[structVector.fields.length];
       int ordinal = 0;
-      for (StructField f : ((StructType) type).fields()) {
+      for (StructField f : structFields) {
         fields[ordinal] = toOrcColumnVector(f.dataType(), structVector.fields[ordinal]);
         ordinal++;
       }

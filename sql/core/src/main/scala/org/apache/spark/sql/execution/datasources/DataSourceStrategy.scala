@@ -310,6 +310,10 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
 
   private def readDataSourceTable(
       table: CatalogTable, extraOptions: CaseInsensitiveStringMap): LogicalPlan = {
+    // A cached file relation may have been resolved with the UUID preview enabled.
+    if (!conf.isUuidTypeEnabled && table.schema.existsRecursively(_ == UuidType)) {
+      throw QueryCompilationErrors.unsupportedUuidTypeError()
+    }
     val qualifiedTableName =
       QualifiedTableName(table.identifier.catalog.get, table.database, table.identifier.table)
     val catalog = sparkSession.sessionState.catalog

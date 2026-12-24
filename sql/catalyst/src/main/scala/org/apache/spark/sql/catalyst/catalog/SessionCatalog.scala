@@ -39,7 +39,7 @@ import org.apache.spark.sql.catalyst._
 import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry.FunctionBuilder
 import org.apache.spark.sql.catalyst.analysis.TableFunctionRegistry.TableFunctionBuilder
-import org.apache.spark.sql.catalyst.catalog.SQLFunction.{padArgumentsWithDefaults, parseDefault}
+import org.apache.spark.sql.catalyst.catalog.SQLFunction.{bindingCast, padArgumentsWithDefaults, parseDefault}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, Cast, Expression, ExpressionInfo, LateralSubquery, NamedArgumentExpression, NamedExpression, OuterReference, ScalarSubquery, UpCast}
 import org.apache.spark.sql.catalyst.expressions.NamedLambdaVariable
 import org.apache.spark.sql.catalyst.expressions.UnresolvedNamedLambdaVariable
@@ -2002,14 +2002,15 @@ class SessionCatalog(
             }
             // Mark the alias as function input so name resolution can give a parameterless
             // built-in function precedence over a same-named UDF parameter.
-            Alias(Cast(outer, param.dataType), param.name)(
+            Alias(bindingCast(outer, param.dataType), param.name)(
               qualifier = qualifier,
               explicitMetadata = Some(funcInputMetadata))
         }
       }.getOrElse(Nil)
 
       val body = if (query.isDefined) ScalarSubquery(query.get) else expression.get
-      Project(Alias(Cast(body, returnType), funcName)() :: Nil, Project(inputs, OneRowRelation()))
+      val result = Alias(bindingCast(body, returnType), funcName)()
+      Project(result :: Nil, Project(inputs, OneRowRelation()))
     }
   }
 
@@ -2101,7 +2102,7 @@ class SessionCatalog(
           // its parameter as an outer reference (the param lives in the lateral join's left
           // child), so resolveColumnByName returns None and a parameterless built-in function
           // already wins via the pre-existing "function beats outer reference" precedence.
-          Alias(Cast(outer, param.dataType), param.name)(qualifier = qualifier)
+          Alias(bindingCast(outer, param.dataType), param.name)(qualifier = qualifier)
       }
       val inputPlan = Project(inputCast, OneRowRelation())
       LateralJoin(inputPlan, LateralSubquery(query.get), Inner, None)
@@ -2118,7 +2119,7 @@ class SessionCatalog(
     val output = returnParam.fields.zipWithIndex.map { case (param, i) =>
       // Since we cannot get the output of a unresolved logical plan, we need
       // to reference the output column of the lateral join by its position.
-      val child = Cast(GetColumnByOrdinal(paramSize + i, param.dataType), param.dataType)
+      val child = bindingCast(GetColumnByOrdinal(paramSize + i, param.dataType), param.dataType)
       Alias(child, param.name)(exprId = outputAttrs(i).exprId)
     }
     SQLFunctionNode(function, SubqueryAlias(funcName, Project(output.toSeq, body)))
@@ -2366,7 +2367,8 @@ class SessionCatalog(
           p => p.getDefault() match {
             case Some(defaultExpr) =>
               // This cast is needed to ensure the default value is of the target data type.
-              InputParameter(p.name, Some(Cast(parseDefault(defaultExpr, parser), p.dataType)))
+              val default = bindingCast(parseDefault(defaultExpr, parser), p.dataType)
+              InputParameter(p.name, Some(default))
             case None =>
               InputParameter(p.name)
           }

@@ -398,7 +398,7 @@ object ResolveDefaultColumns extends QueryErrorsBase
   /**
    * If the provided default value is a literal of a wider type than the target column,
    * but the literal value fits within the narrower type, just coerce it for convenience.
-   * Exclude boolean/array/struct/map types from consideration for this type coercion to
+   * Exclude boolean/UUID/array/struct/map types from consideration for this type coercion to
    * avoid surprising behavior like interpreting "false" as integer zero.
    */
   private def defaultValueFromWiderTypeLiteral(
@@ -407,7 +407,7 @@ object ResolveDefaultColumns extends QueryErrorsBase
       colName: String): Option[Expression] = {
     expr match {
       case e if e.foldable && !Seq(targetType, e.dataType).exists(_ match {
-        case _: BooleanType | _: ArrayType | _: StructType | _: MapType => true
+        case _: BooleanType | UuidType | _: ArrayType | _: StructType | _: MapType => true
         case _ => false
       }) =>
         val casted = Cast(e, targetType, Some(conf.sessionLocalTimeZone), evalMode = EvalMode.TRY)
