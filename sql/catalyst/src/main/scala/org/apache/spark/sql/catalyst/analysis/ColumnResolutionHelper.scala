@@ -75,15 +75,29 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
             case a @ Aggregate(groupExprs, aggExprs, child, _) =>
               if (missingAttrs.forall(attr => groupExprs.exists(_.semanticEquals(attr)))) {
                 // All the missing attributes are grouping expressions, valid case.
-                (newExprs,
-                  a.copy(aggregateExpressions = aggExprs ++ missingAttrs, child = newChild))
+                val newAggregate =
+                  a.copy(aggregateExpressions = aggExprs ++ missingAttrs, child = newChild)
+                newAggregate.copyTagsFrom(a)
+                (newExprs, newAggregate)
               } else {
                 // Need to add non-grouping attributes, invalid case.
                 (exprs, a)
               }
 
             case g: Generate =>
-              (newExprs, g.copy(unrequiredChildIndex = Nil, child = newChild))
+              // The new Generate outputs every child column before the generator output, so a
+              // column of `g` can move. If it does, keep the output of `g` first with a Project,
+              // so that the tags of `g` (for example the Dataset id, used with column positions)
+              // still match.
+              val newGenerate = g.copy(unrequiredChildIndex = Nil, child = newChild)
+              val newOutput = g.output ++ missingAttrs
+              val newPlan = if (newGenerate.output == newOutput) {
+                newGenerate
+              } else {
+                Project(newOutput, newGenerate)
+              }
+              newPlan.copyTagsFrom(g)
+              (newExprs, newPlan)
 
             case _ =>
               (newExprs, u.withNewChildren(Seq(newChild)))
