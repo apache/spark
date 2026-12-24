@@ -849,10 +849,12 @@ class LocIndexer(LocIndexerLike):
     - An alignable boolean pandas Series to the column axis being sliced.
       The index of the key will be aligned before masking.
 
+    - A boolean array of the same length as the row axis being sliced,
+      e.g. ``[True, False, True]``, to get rows. Setting values with it is not supported.
+
     Not allowed inputs which pandas allows are:
 
-    - A boolean array of the same length as the row axis being sliced,
-      e.g. ``[True, False, True]``.
+    - A boolean pandas Series for the row axis.
     - A ``callable`` function with one argument (the calling Series, DataFrame
       or Panel) and that returns valid output for indexing (one of the above)
 
@@ -1038,6 +1040,25 @@ class LocIndexer(LocIndexerLike):
             spark_target_function="select, where",
         )
 
+    def __getitem__(self, key: Any) -> Union["Series", "DataFrame"]:
+        if self._is_df and isinstance(key, tuple) and len(key) == 2:
+            rows_sel, cols_sel = key
+        else:
+            rows_sel, cols_sel = key, None
+
+        if _is_bool_list_like(rows_sel) and not isinstance(rows_sel, pd.Series):
+            # A mask matches rows by position, not by label. Missing values are not selected.
+            mask = pd.array(rows_sel, dtype="boolean").to_numpy(dtype=bool, na_value=False)
+            length = len(self._psdf_or_psser)
+            if len(mask) != length:
+                raise IndexError(
+                    "Boolean index has wrong length: %s instead of %s" % (len(mask), length)
+                )
+            selected = self._psdf_or_psser if cols_sel is None else self[:, cols_sel]
+            return selected.iloc[np.flatnonzero(mask).tolist()]
+
+        return super().__getitem__(key)
+
     def _select_rows_by_series(
         self, rows_sel: "Series"
     ) -> Tuple[Optional[PySparkColumn], Optional[int], Optional[int]]:
@@ -1198,8 +1219,8 @@ class LocIndexer(LocIndexerLike):
         if _is_bool_list_like(rows_sel):
             # Otherwise the booleans would be cast to the index type and used as labels.
             raise LocIndexer._NotImplemented(
-                "Cannot select rows with a boolean list-like; use a boolean Series derived from "
-                "the DataFrame or Series instead."
+                "Cannot set values with a boolean list-like or select rows with a boolean pandas "
+                "Series; use a boolean Series derived from the DataFrame or Series instead."
             )
 
         rows_sel = list(rows_sel)

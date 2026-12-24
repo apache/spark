@@ -140,21 +140,53 @@ class IndexingLocMixin:
         self.assert_eq(pdf.loc[pdf.B > 200], psdf.loc[psdf.B > 200])
 
     def test_loc_getitem_boolean_list_like(self):
-        pdf = pd.DataFrame({"a": [10, 20, 30], "b": [1, 2, 3]})
-        psdf = ps.from_pandas(pdf)
+        data = {"a": [10, 20, 30], "b": [1, 2, 3]}
+        for index in (
+            [0, 1, 2],
+            [0, 0, 1],
+            [7, 6, 5],
+            ["x", "y", "z"],
+            [True, False, True],
+            pd.MultiIndex.from_tuples([("x", 1), ("x", 2), ("y", 1)]),
+        ):
+            pdf = pd.DataFrame(data, index=index)
+            psdf = ps.from_pandas(pdf)
+            for mask in ([False] * 3, [True] * 3, [True, False, True]):
+                with self.subTest(index=index, mask=mask):
+                    self.assert_eq(psdf.loc[mask], pdf.loc[mask])
+                    self.assert_eq(psdf.a.loc[mask], pdf.a.loc[mask])
 
-        for mask in ([False, False, False], [True, False, True], [True]):
-            for key in (mask, np.array(mask), pd.array(mask), pd.Index(mask), pd.Series(mask)):
-                for func in (
-                    lambda: psdf.loc[key],
-                    lambda: psdf.loc[key, "a"],
-                    lambda: psdf.a.loc[key],
-                    lambda: psdf.a[key],
-                ):
-                    with self.assertRaisesRegex(
-                        SparkPandasNotImplementedError, "boolean list-like"
-                    ):
-                        func()
+        pdf = pd.DataFrame(data)
+        psdf = ps.from_pandas(pdf)
+        mask = [False, True, True]
+        for key in (
+            np.array(mask),
+            np.array(mask, dtype=object),
+            pd.array(mask),
+            pd.array([None, True, True], dtype="boolean"),
+            pd.Index(mask),
+        ):
+            with self.subTest(key=key):
+                self.assert_eq(psdf.loc[key], pdf.loc[key])
+        for cols in ("a", ["b"], ["b", "a"], slice("a", "b"), [True, False]):
+            with self.subTest(cols=cols):
+                self.assert_eq(psdf.loc[mask, cols], pdf.loc[mask, cols])
+        self.assert_eq(psdf.a[mask], pdf.a[mask])
+
+        # The mask applies to the current rows, in their current order.
+        self.assert_eq(psdf[psdf.a != 20].loc[[False, True]], pdf[pdf.a != 20].loc[[False, True]])
+        self.assert_eq(
+            psdf.sort_values("a", ascending=False).loc[[True, False, False]],
+            pdf.sort_values("a", ascending=False).loc[[True, False, False]],
+        )
+
+        for wrong in ([True], [True] * 4):
+            for frame in (pdf, psdf, pdf.a, psdf.a):
+                with self.assertRaisesRegex(IndexError, "wrong length"):
+                    frame.loc[wrong]
+
+        with self.assertRaisesRegex(SparkPandasNotImplementedError, "boolean pandas Series"):
+            psdf.loc[pd.Series(mask)]
 
         # Lists of labels and boolean Series are not affected.
         self.assert_eq(psdf.loc[[0, 1]], pdf.loc[[0, 1]])
