@@ -1019,8 +1019,9 @@ object SQLConf {
   val UUID_TYPE_ENABLED =
     buildConf("spark.sql.uuidType.enabled")
       .internal()
-      .doc("When true, enables preview UUID schemas, JVM values, SQL typed literals and " +
-        "explicit character casts. Spark can read and write UUID data columns in Parquet. " +
+      .doc("When true, enables the SQL functions uuidv4, uuidv7, uuid_extract_version and " +
+        "uuid_extract_timestamp, as well as preview UUID schemas, JVM values, SQL typed literals " +
+        "and explicit character casts. Spark can read and write UUID data columns in Parquet. " +
         "Partition columns and other file formats do not support UUID yet. " +
         "Schema JSON can always be decoded, regardless of this setting.")
       .version("4.5.0")
