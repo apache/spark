@@ -169,12 +169,14 @@ object AssignmentUtils extends SQLConfHelper with CastSupport {
   private def applyDefaultWithLengthCheck(
       default: NamedExpression,
       attr: Attribute): NamedExpression = {
-    val rawType =
+    // The INSERT action fills each column that it omits, so the CHAR/VARCHAR type is parsed from
+    // the metadata only when the column has a default and the check applies.
+    lazy val rawType =
       CharVarcharUtils.getRawType(attr.dataType, attr.metadata).getOrElse(attr.dataType)
     if (attr.metadata.contains(CURRENT_DEFAULT_COLUMN_METADATA_KEY) &&
-        CharVarcharUtils.hasCharVarchar(rawType) &&
         CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf) &&
-        !conf.getConf(SQLConf.LEGACY_DEFAULT_COLUMN_SKIP_MERGE_INSERT_LENGTH_CHECK)) {
+        !conf.getConf(SQLConf.LEGACY_DEFAULT_COLUMN_SKIP_MERGE_INSERT_LENGTH_CHECK) &&
+        CharVarcharUtils.hasCharVarchar(rawType)) {
       val value = default match {
         case a: Alias => a.child
         case other => other

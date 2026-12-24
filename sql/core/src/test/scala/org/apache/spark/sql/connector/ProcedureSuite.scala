@@ -422,9 +422,10 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     def value(name: String, s: String): Row = Row(if (name == "c") s.padTo(10, ' ') else s)
 
     // An argument must have the type of its parameter. A CAST to CHAR or VARCHAR returns a STRING
-    // here, but a variable keeps its CHAR or VARCHAR type. A default is coerced to STRING, so a
-    // CALL that omits such a parameter fails with DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE in any
-    // namespace.
+    // here, but a variable keeps its CHAR or VARCHAR type. A default is coerced to STRING and
+    // checked against the length of its parameter, so a CALL that omits such a parameter fails
+    // with DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE when the default fits the parameter, and with
+    // EXCEED_LIMIT_LENGTH when it does not.
     withSessionVariable("vx", "cx") {
       sql("DECLARE VARIABLE vx VARCHAR(10) DEFAULT 'x'")
       sql("DECLARE VARIABLE cx CHAR(10) DEFAULT 'x'")

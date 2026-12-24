@@ -895,6 +895,24 @@ class ResolveDefaultColumnsSuite extends SharedSparkSession {
     }
   }
 
+  // The configs that keep CHAR and VARCHAR as types. A default is then coerced to the CHAR or
+  // VARCHAR type of its column or variable, and one too long for it is of a wrong type.
+  private val charVarcharAsTypesKeys = Seq(
+    "spark.sql.preserveCharVarcharTypeInfo", "spark.sql.charVarchar.standardSemantics.enabled")
+
+  /** Checks that `f` fails as the current_schema() default of `name` is too long for its type. */
+  private def checkDefaultTooLongForType(name: String, dataType: String)(f: => Unit): Unit = {
+    checkError(
+      exception = intercept[AnalysisException](f),
+      condition = "INVALID_DEFAULT_VALUE.DATA_TYPE",
+      parameters = Map(
+        "statement" -> "INSERT",
+        "colName" -> s"`$name`",
+        "defaultValue" -> "current_schema()",
+        "expectedType" -> ("\"" + dataType + "\""),
+        "actualType" -> "\"STRING\""))
+  }
+
   test("an INSERT of a current_schema() default too long for its CHAR or VARCHAR column fails") {
     withDatabase("analytics_prod", "s1") {
       sql("CREATE DATABASE analytics_prod")
@@ -906,14 +924,26 @@ class ResolveDefaultColumnsSuite extends SharedSparkSession {
         withCurrentCatalogAndNamespace {
           // The value of the defaults, 'analytics_prod', has 14 characters.
           sql("USE analytics_prod")
-          Seq("default.t", "default.tc").flatMap { t =>
-            Seq(s"INSERT INTO $t (i) VALUES (1)", s"INSERT INTO $t VALUES (1, DEFAULT)")
-          }.foreach { insert =>
+          val inserts = Seq("default.t" -> "VARCHAR(10)", "default.tc" -> "CHAR(10)").flatMap {
+            case (t, dataType) =>
+              Seq(s"INSERT INTO $t (i) VALUES (1)", s"INSERT INTO $t VALUES (1, DEFAULT)")
+                .map(_ -> dataType)
+          }
+          inserts.foreach { case (insert, _) =>
             withClue(insert) {
               checkError(
                 exception = intercept[SparkRuntimeException](sql(insert)),
                 condition = "EXCEED_LIMIT_LENGTH",
                 parameters = Map("limit" -> "10"))
+            }
+          }
+          charVarcharAsTypesKeys.foreach { key =>
+            withSQLConf(key -> "true") {
+              inserts.foreach { case (insert, dataType) =>
+                withClue(s"$key: $insert") {
+                  checkDefaultTooLongForType("sch", dataType)(sql(insert))
+                }
+              }
             }
           }
           withSQLConf(legacyIgnoreCurrentContextKey -> "true") {
@@ -943,18 +973,28 @@ class ResolveDefaultColumnsSuite extends SharedSparkSession {
           withCurrentCatalogAndNamespace {
             sql("USE cat.analytics_prod")
             Seq("v" -> "c", "c" -> "v").foreach { case (col, other) =>
-              Seq(
+              val statements = Seq(
                 s"UPDATE cat.ns.t SET $col = DEFAULT",
                 "MERGE INTO cat.ns.t AS t USING (SELECT 1 AS i) AS s ON t.i = s.i " +
                   s"WHEN MATCHED THEN UPDATE SET $col = DEFAULT",
                 "MERGE INTO cat.ns.t AS t USING (SELECT 10 AS i) AS s ON t.i = s.i " +
-                  s"WHEN NOT MATCHED THEN INSERT (i, $col, $other) VALUES (s.i, DEFAULT, 'x')"
-              ).foreach { statement =>
+                  s"WHEN NOT MATCHED THEN INSERT (i, $col, $other) VALUES (s.i, DEFAULT, 'x')")
+              statements.foreach { statement =>
                 withClue(statement) {
                   checkError(
                     exception = intercept[SparkRuntimeException](sql(statement)),
                     condition = "EXCEED_LIMIT_LENGTH",
                     parameters = Map("limit" -> "10"))
+                }
+              }
+              val dataType = if (col == "v") "VARCHAR(10)" else "CHAR(10)"
+              charVarcharAsTypesKeys.foreach { key =>
+                withSQLConf(key -> "true") {
+                  statements.foreach { statement =>
+                    withClue(s"$key: $statement") {
+                      checkDefaultTooLongForType(col, dataType)(sql(statement))
+                    }
+                  }
                 }
               }
             }
@@ -987,6 +1027,15 @@ class ResolveDefaultColumnsSuite extends SharedSparkSession {
                 exception = intercept[SparkRuntimeException](sql(set)),
                 condition = "EXCEED_LIMIT_LENGTH",
                 parameters = Map("limit" -> "10"))
+            }
+          }
+          charVarcharAsTypesKeys.foreach { key =>
+            withSQLConf(key -> "true") {
+              Seq("vv" -> "VARCHAR(10)", "vc" -> "CHAR(10)").foreach { case (v, dataType) =>
+                withClue(s"$key: SET VAR $v = DEFAULT") {
+                  checkDefaultTooLongForType(v, dataType)(sql(s"SET VAR $v = DEFAULT"))
+                }
+              }
             }
           }
           checkAnswer(sql(values), Row("x", "x         "))
@@ -1047,14 +1096,49 @@ class ResolveDefaultColumnsSuite extends SharedSparkSession {
                     }
                   }
                 }
+                // When CHAR and VARCHAR stay types, the default is of a wrong type, with or without
+                // the length check.
+                val omitted = Seq(
+                  ("v", "VARCHAR(10)", "(pk, c) VALUES (s.pk, 'x')"),
+                  ("c", "CHAR(10)", "(pk, v) VALUES (s.pk, 'x')"))
+                charVarcharAsTypesKeys.foreach { key =>
+                  Seq("false", "true").foreach { skip =>
+                    withSQLConf(key -> "true", skipMergeInsertLengthCheckKey -> skip) {
+                      omitted.foreach { case (col, dataType, insert) =>
+                        Seq(false, true).foreach { withMatched =>
+                          withClue(s"$key, skip the check: $skip, INSERT $insert, " +
+                              s"with a WHEN MATCHED action: $withMatched") {
+                            checkDefaultTooLongForType(col, dataType) {
+                              merge(3, insert, withMatched)
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
                 withSQLConf(skipMergeInsertLengthCheckKey -> "true") {
                   merge(4, "(pk) VALUES (s.pk)")
+                }
+                // A session that treats CHAR and VARCHAR as STRING neither checks nor pads the
+                // default, as for an INSERT that omits the column. Nor does it pad a CHAR value
+                // that it reads.
+                withSQLConf("spark.sql.legacy.charVarcharAsString" -> "true") {
+                  sql("USE cat.ns")
+                  merge(5, "(pk) VALUES (s.pk)")
+                  sql("USE cat.analytics_prod")
+                  merge(6, "(pk) VALUES (s.pk)")
+                  checkAnswer(spark.table("cat.ns.t").where("pk >= 5"), Seq(
+                    Row(5, "ns", "ns", null),
+                    Row(6, "analytics_prod", "analytics_prod", null)))
                 }
               }
               checkAnswer(spark.table("cat.ns.t"), Seq(
                 Row(1, "ns", "ns        ", null),
                 Row(2, "ns", "ns        ", null),
-                Row(4, "analytics_prod", "analytics_prod", null)))
+                Row(4, "analytics_prod", "analytics_prod", null),
+                Row(5, "ns", "ns        ", null),
+                Row(6, "analytics_prod", "analytics_prod", null)))
             }
           }
         }
