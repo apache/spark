@@ -254,6 +254,32 @@ class DataFrameSubquerySuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-60751: correlated predicate subqueries over deduplicated data") {
+    withTempView("dedup_data", "outer_data") {
+      val df = spark.range(20).selectExpr("id AS k", "id % 7 AS sold").dropDuplicates("k")
+      df.createOrReplaceTempView("dedup_data")
+      spark.range(9).toDF("sold").createOrReplaceTempView("outer_data")
+
+      // The join condition references a non-grouping column of Deduplicate.
+      checkAnswer(
+        sql("SELECT o.k FROM dedup_data o WHERE EXISTS " +
+          "(SELECT 1 FROM dedup_data i WHERE i.sold = o.sold)"),
+        (0L until 20L).map(Row(_)))
+      checkAnswer(
+        sql("SELECT o.sold FROM outer_data o WHERE EXISTS " +
+          "(SELECT 1 FROM dedup_data i WHERE i.sold = o.sold)"),
+        (0L until 7L).map(Row(_)))
+      checkAnswer(
+        sql("SELECT o.sold FROM outer_data o WHERE o.sold IN " +
+          "(SELECT i.sold FROM dedup_data i WHERE i.sold = o.sold)"),
+        (0L until 7L).map(Row(_)))
+      checkAnswer(
+        sql("SELECT o.sold FROM outer_data o WHERE NOT EXISTS " +
+          "(SELECT 1 FROM dedup_data i WHERE i.sold = o.sold)"),
+        Seq(Row(7L), Row(8L)))
+    }
+  }
+
   test("NOT EXISTS predicate subquery") {
     checkAnswer(
       spark.table("l").where(
