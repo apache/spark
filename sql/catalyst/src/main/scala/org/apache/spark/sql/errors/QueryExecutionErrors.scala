@@ -359,13 +359,15 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
   }
 
   def invalidArrayIndexError(
-      index: Int,
+      index: Long,
       numElements: Int,
       context: QueryContext): ArrayIndexOutOfBoundsException = {
     new SparkArrayIndexOutOfBoundsException(
       errorClass = "INVALID_ARRAY_INDEX",
       messageParameters = Map(
-        "indexValue" -> toSQLValue(index, IntegerType),
+        // Render the index as a number whatever its integral type, as for an INT index:
+        // `toSQLValue` would add the `L` suffix of a BIGINT literal.
+        "indexValue" -> index.toString,
         "arraySize" -> toSQLValue(numElements, IntegerType)),
       context = getQueryContext(context),
       summary = getSummary(context))
@@ -3069,6 +3071,15 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map(
         "key" -> toSQLValue(displayKey, StringType),
         "dataType" -> toSQLType(dataType)))
+  }
+
+  // A map key whose type contains UUID cannot be written as a JSON object name yet: its value
+  // is a byte array, whose `toString` is the array's JVM identity, so the message names only the
+  // key type and never renders the key.
+  def unsupportedJsonMapKeyTypeError(keyType: DataType): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "UNSUPPORTED_JSON_MAP_KEY_TYPE",
+      messageParameters = Map("keyType" -> toSQLType(keyType)))
   }
 
   /**

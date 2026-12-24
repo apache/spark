@@ -398,4 +398,21 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
       errorClass = "FILE_TYPE_STORAGE_UNAVAILABLE",
       messageParameters = Map("method" -> s"FileRef.$method"))
   }
+
+  def checkObjectTypeEnabled(): Unit = {
+    if (!SqlApiConf.get.objectTypeEnabled) {
+      throw objectTypeNotEnabledError()
+    }
+  }
+
+  def objectTypeNotEnabledError(): Throwable = {
+    new SparkException(
+      errorClass = "FEATURE_NOT_ENABLED",
+      messageParameters = Map(
+        "featureName" -> "OBJECT type",
+        "configKey" -> "spark.sql.objectType.enabled",
+        "configValue" -> "true"),
+      cause = null)
+  }
+
 }

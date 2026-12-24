@@ -28,7 +28,11 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, caseSensitiveResolution}
 import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
-import org.apache.spark.sql.catalyst.types.{DataTypeUtils, PhysicalDataType, UninitializedPhysicalType}
+import org.apache.spark.sql.catalyst.types.{
+  DataTypeUtils,
+  PhysicalDataType,
+  PhysicalStructType,
+  UninitializedPhysicalType}
 import org.apache.spark.sql.catalyst.util.{CollationFactory, StringConcat}
 import org.apache.spark.sql.errors.DataTypeErrors
 import org.apache.spark.sql.internal.SQLConf
@@ -95,6 +99,43 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     val nestedObject = SqlObjectType(Array(StructField("o", threeFieldObject)))
     assert(nestedObject.simpleString(2) ===
       "object<o:object<a:int,b:int,... 1 more fields>>")
+  }
+
+  test("SPARK-62155: DataType.fromDDL creates OBJECT only when enabled; fromJson is ungated") {
+    val objectType = SqlObjectType(Array(
+      StructField("a", IntegerType, nullable = false),
+      StructField("b", ArrayType(StringType)),
+      StructField("c", SqlObjectType(Array.empty))))
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      assert(DataType.fromDDL(objectType.sql) === objectType)
+      assert(DataType.fromDDL(objectType.catalogString) === objectType.asNullable)
+      assert(DataType.fromJson(objectType.json) === objectType)
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[SparkException](DataType.fromDDL(objectType.sql)),
+        condition = "FEATURE_NOT_ENABLED",
+        parameters = Map(
+          "featureName" -> "OBJECT type",
+          "configKey" -> "spark.sql.objectType.enabled",
+          "configValue" -> "true"))
+      assert(DataType.fromJson(objectType.json) === objectType)
+    }
+  }
+
+  test("StructLike extracts STRUCT and OBJECT layouts") {
+    val fields = Array(StructField("a", IntegerType))
+
+    assert(StructLike.unapply(StructType(fields)).exists(_.sameElements(fields)))
+    assert(StructLike.unapply(SqlObjectType(fields)).exists(_.sameElements(fields)))
+    assert(StructLike.unapply(ArrayType(IntegerType)).isEmpty)
+  }
+
+  test("STRUCT and OBJECT have the same physical layout") {
+    val fields = Array(StructField("a", IntegerType))
+
+    assert(PhysicalDataType(StructType(fields)) === PhysicalStructType(fields))
+    assert(PhysicalDataType(SqlObjectType(fields)) === PhysicalStructType(fields))
   }
 
   test("construct with add") {
