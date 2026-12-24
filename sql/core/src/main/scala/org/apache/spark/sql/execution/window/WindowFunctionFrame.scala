@@ -1052,7 +1052,8 @@ final class GapFillNeighborsWindowFunctionFrame(
   // non-NULL value after the current row and its time. Each such column has its own scan, so
   // when the partition has spilled, each scan reads the spilled rows again and holds its own
   // spill reader open. One scan for all columns would have to keep the values found for each
-  // column until the current row reaches them, so each column keeps its own scan.
+  // column until the current row reaches them, so each column keeps its own scan. SPARK-63180
+  // will cut the memory of these spill readers.
   private[this] val scans = function.valueColumns.zip(methods).zipWithIndex.map {
     case ((value, GapFillMethod.BackwardFill | GapFillMethod.Linear), column) =>
       new ForwardSourceScan(newMutableProjection(Seq(function.timeColumn, value), inputSchema),
