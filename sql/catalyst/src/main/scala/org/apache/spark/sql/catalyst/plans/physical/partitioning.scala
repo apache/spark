@@ -2248,8 +2248,9 @@ sealed trait ShuffleSpec {
    * the layout to shuffle the other children onto. An identity-form transform they do not name,
    * e.g. `bucket(4, a)` clustered on itself, does: it pairs through the identity form and lays
    * another child out on that child's key. A transform-argument layout, e.g. `bucket(4, b + c)`
-   * clustered on `b + c`, does too: the transform-argument template rebuilds the transform over
-   * the other child's key.
+   * clustered on `b + c`, does too where `b + c` stores equal values alike
+   * (`KeyedPartitioning.transformArgument`): the transform-argument template rebuilds the
+   * transform over the other child's key.
    */
   def isCompatibleWith(other: ShuffleSpec): Boolean
 
@@ -2628,12 +2629,12 @@ case class KeyedShuffleSpec(
    * side's join key, e.g. `bucket(4, b + c)` from `b + c`. `createPartitioning` does, and so does
    * a broadcast hash join, which reports the streamed side's layout over the build side's join
    * key. No single reference stands for such an expression, so it maps to nothing here;
-   * `transformArgumentPositions` maps it when its argument is a cluster key, which the
-   * transform-argument template places. `canCreatePartitioning` turns such a position away
-   * unless another template places it. Under
+   * `transformArgumentPositions` maps it when its argument is a cluster key that stores equal
+   * values alike, which the transform-argument template places. `canCreatePartitioning` turns
+   * such a position away unless another template places it. Under
    * `spark.sql.sources.v2.bucketing.allowKeysSubsetOfPartitionKeys.enabled`,
-   * `KeyedPartitioning.createShuffleSpec` projects onto the positions a template places and drops
-   * the rest of an unmarked layout.
+   * `KeyedPartitioning.createShuffleSpec` projects onto the template positions that
+   * `projectablePositions` keeps and drops the rest of an unmarked layout.
    *
    * This says which cluster key an expression is a function of, not which function it is.
    * `bucket(4, b + 1)` maps to `b` just as `bucket(4, b)` does, see `argumentsAreColumns`.
@@ -2652,7 +2653,8 @@ case class KeyedShuffleSpec(
    * Per partition expression, the positions of the cluster keys its transform takes as arguments,
    * e.g. `bucket(4, b + c)` under a clustering on `b + c` maps to [(0)], and so does
    * `bucket(4, b)` when `b` is a key. `keyPositions` reads a single reference instead, so it maps
-   * an expression over several columns to nothing.
+   * an expression over several columns to nothing. An argument that stores equal values
+   * differently is not taken (`KeyedPartitioning.transformArgument`).
    *
    * Used by `isKeyCompatible` for the pairing and by `templateFor` for the transform-argument
    * template: `createPartitioning` replaces the transform's argument with the other child's key
@@ -3364,9 +3366,10 @@ case class KeyedShuffleSpec(
    * `bucket(4, b + 1)`, the `.a` of `bucket(4, s.a)`) would be dropped.
    *
    * The transform-argument template rebuilds where neither of the above places the position: the
-   * position is a transform whose single argument is the cluster key, and the rebuild replaces
-   * that argument with the other child's key at the position. Both rebuilds refuse a transform in
-   * a reduced key space, whose keys are not what its function computes.
+   * position is a transform whose single argument is a cluster key that stores equal values alike
+   * (`KeyedPartitioning.transformArgument`), and the rebuild replaces that argument with the
+   * other child's key at the position. Both rebuilds refuse a transform in a reduced key space,
+   * whose keys are not what its function computes.
    */
   private def templateFor(i: Int): Option[ShuffleTemplate] = {
     val e = partitioning.expressions(i)

@@ -23,7 +23,10 @@ import org.apache.spark.{SparkConf, SparkFunSuite}
 import org.apache.spark.serializer.JavaSerializer
 /* Implicit conversions */
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{Add, Ascending, Ascii, AttributeReference, Cast, Ceil, CollationAwareMurmur3Hash, ElementAt, Expression, Floor, GetArrayItem, GetArrayStructFields, GetStructField, Length, Literal, Multiply, Pmod, Rand, SortOrder, StringSplit, TransformExpression}
+import org.apache.spark.sql.catalyst.expressions.{Add, Ascending, Ascii, AttributeReference, Cast,
+  Ceil, CollationAwareMurmur3Hash, ElementAt, Expression, Floor, GetArrayItem, GetArrayStructFields,
+  GetStructField, Length, Literal, Multiply, Pmod, Rand, SortOrder, StringSplit,
+  TransformExpression, Upper}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.catalyst.util.ArrayData
@@ -734,6 +737,18 @@ class DistributionSuite extends SparkFunSuite with SQLHelper {
     checkSatisfied(transformedBy(field), ClusteredDistribution(Seq(field)), false)
     withSQLConf(SQLConf.LEGACY_V2_BUCKETING_TRANSFORM_CLUSTERS_UNSTABLE_COLUMNS.key -> "true") {
       checkSatisfied(transformedBy(field), ClusteredDistribution(Seq(field)), true)
+    }
+
+    // Such an argument is no shuffle template either: no other side is laid out on a transform of
+    // a collated one. The co-partition key requirement is off, since it would turn the layout away
+    // before its template is asked for.
+    Seq(StringType -> true, lcase -> false).foreach { case (dataType, placed) =>
+      val argument = Upper(AttributeReference("c", dataType)())
+      val spec = KeyedShuffleSpec(transformedBy(argument), ClusteredDistribution(Seq(argument)))
+      withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false") {
+        assert(spec.canCreatePartitioning == placed, dataType)
+      }
     }
 
     // A sort-merge join compares a user-defined type as its `sqlType`, so one stored as a DOUBLE,
