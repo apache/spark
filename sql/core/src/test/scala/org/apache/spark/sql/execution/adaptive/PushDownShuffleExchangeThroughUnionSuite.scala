@@ -55,7 +55,9 @@ import org.apache.spark.sql.functions.{row_number, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{BinaryType, IntegerType}
+import org.apache.spark.tags.SlowSQLTest
 
+@SlowSQLTest
 class PushDownShuffleExchangeThroughUnionSuite extends QueryTest with SharedSparkSession
   with AdaptiveSparkPlanHelper {
   import testImplicits._
