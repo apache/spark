@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.UNION
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.{CatalogManager, TableCatalog}
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExternalLookupRelation}
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExternalLookupRelation, FileTable}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.{BaseRelation, InsertableRelation}
 
@@ -52,17 +52,22 @@ import org.apache.spark.sql.sources.{BaseRelation, InsertableRelation}
  *  - the name of the table, compared without regard to case unless `spark.sql.caseSensitive` is
  *    true;
  *  - the path of the table data, qualified if it has no scheme: a root path of a file source
- *    relation, the output path of a file source insert, the location of a Hive table, or the
- *    location in the properties of a DSv2 table that a clause writes;
+ *    relation, the output path of a file source insert, the location of a Hive table, the
+ *    location in the properties of a DSv2 table that a clause writes, or a root path of a DSv2
+ *    file source table that a clause reads without a catalog identifier;
  *  - the relation of a V1 data source, if it is an [[InsertableRelation]].
- * A read that Spark plans as a DSv2 scan, also the lookup side of an external lookup join, has
- * only the name key. A read with time travel (VERSION AS OF or TIMESTAMP AS OF) has it too:
- * whether such a read can see what an earlier clause wrote depends on how the connector loads the
- * version, which the check cannot tell. The check compares tables, not partitions or the data
- * that a scan sees, so it also rejects a clause that reads only partitions that the earlier
- * clauses do not write, a scan that is fixed when the plan is built, or a read with SQL on files
- * of a path that the earlier clauses only append to, whose file index lists the files when the
- * statement is analyzed. Keys must be equal, so the check does not relate a write to a read of
+ * A read that Spark plans as a DSv2 scan of a table with a catalog and an identifier, also the
+ * lookup side of an external lookup join, has only the name key. A read with time travel (VERSION
+ * AS OF or TIMESTAMP AS OF) has it too: whether such a read can see what an earlier clause wrote
+ * depends on how the connector loads the version, which the check cannot tell. A DSv2 read
+ * without a catalog identifier has the root paths of its file index if its table is a file source
+ * table, as a DataFrame read of files by path has, and else no key, so that such a read, for
+ * example of a connector by path, is not related to any write. The check compares tables, not
+ * partitions or the data that a scan sees, so it also rejects a clause that reads only partitions
+ * that the earlier clauses do not write, a scan that is fixed when the plan is built, a read with
+ * SQL on files of a path that the earlier clauses only append to, whose file index lists the files
+ * when the statement is analyzed, or a read of such a path through a DataFrame that Spark plans as
+ * a DSv2 file source scan. Keys must be equal, so the check does not relate a write to a read of
  * the same data under another name or path, such as a path inside the location of the written
  * table or another table whose location is inside that location, and it does not reject such a
  * read.
@@ -204,18 +209,19 @@ class MultiInsertReadAfterWriteCheck(
         keys ++= logicalRelationKeys(l)
       case h: HiveTableRelation =>
         keys ++= catalogTableKeys(h.tableMeta)
-      // A DSv2 read adds only the name of the table. A DSv2 catalog can report one location for
-      // identifiers that read other data (a branch, a tag, a snapshot, a metadata table or a
-      // copy), and a DSv2 scan is built before any clause runs, unless a command plans its query
-      // when it runs, as InsertIntoDataSourceCommand does. A read with time travel (VERSION AS OF
-      // or TIMESTAMP AS OF) adds the name too: whether it can read what an earlier clause wrote
-      // depends on how the connector loads the version.
+      // A DSv2 read of a table with a catalog and an identifier adds only the name of the table. A
+      // DSv2 catalog can report one location for identifiers that read other data (a branch, a
+      // tag, a snapshot, a metadata table or a copy), and a DSv2 scan is built before any clause
+      // runs, unless a command plans its query when it runs, as InsertIntoDataSourceCommand does.
+      // A read with time travel (VERSION AS OF or TIMESTAMP AS OF) adds the name too: whether it
+      // can read what an earlier clause wrote depends on how the connector loads the version. A
+      // read without a catalog identifier adds the keys that `v2ReadKeys` gives.
       case r: DataSourceV2Relation =>
-        keys ++= v2RelationNameParts(r).map(nameKey)
+        keys ++= v2ReadKeys(r)
       // The lookup side of an external lookup join that a DataFrame read of a lookup-only table
       // builds. It holds the DSv2 relation of the table outside of its children.
       case l: ExternalLookupRelation =>
-        keys ++= v2RelationNameParts(l.relation).map(nameKey)
+        keys ++= v2ReadKeys(l.relation)
       case _ =>
     }
     visit(clause)
@@ -243,9 +249,25 @@ class MultiInsertReadAfterWriteCheck(
     nameKey(catalogTableNameParts(table)) +:
       table.storage.locationUri.map(uri => PathKey(new Path(uri))).toSeq
 
+  // The keys of a DSv2 relation that a clause reads: the name of the table if the relation has a
+  // catalog and an identifier. Else, if its table is a file source table, which a DataFrame read
+  // of files by path gives, the root paths of its file index, as for a V1 file source relation
+  // (see `logicalRelationKeys`): the index lists the files when the relation is built, and Spark
+  // refreshes it only when an insert writes through it (see FallBackFileSourceV2) or when a plan
+  // that reads it is cached, so after an INSERT OVERWRITE of the path the read can fail or, with
+  // spark.sql.files.ignoreMissingFiles, miss rows. Else no key, as the check cannot tell which
+  // data a connector reads.
+  private def v2ReadKeys(r: DataSourceV2Relation): Seq[TableKey] = v2RelationNameParts(r) match {
+    case Some(nameParts) => Seq(nameKey(nameParts))
+    case None => r.table match {
+      case fileTable: FileTable => fileTable.fileIndex.rootPaths.map(PathKey)
+      case _ => Nil
+    }
+  }
+
   // The keys of a DSv2 table that a clause writes: its name, and the location in its properties,
-  // which relates the write to a V1 read of the table by path. A location that is not a valid path
-  // adds no key.
+  // which relates the write to a read of the table by path, a V1 read or a DSv2 read of a file
+  // source table without a catalog identifier. A location that is not a valid path adds no key.
   private def v2WriteKeys(r: DataSourceV2Relation): Seq[TableKey] = {
     val location =
       Option(r.table.properties()).flatMap(p => Option(p.get(TableCatalog.PROP_LOCATION)))

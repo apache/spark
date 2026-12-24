@@ -32,7 +32,7 @@ import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, Identi
 import org.apache.spark.sql.execution.{CommandExecutionMode, CommandResultExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.{InsertIntoDataSourceCommand, LogicalRelation}
-import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExternalLookupRelation}
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExternalLookupRelation, FileTable}
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.internal.SQLConf
@@ -1201,6 +1201,78 @@ class FileSourceSQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSe
           s"INSERT INTO t3 SELECT i WHERE i NOT IN (SELECT i FROM parquet.`$location`)",
         readingClause = 2,
         writingClause = 1)
+    }
+  }
+
+  // Runs `f` with a temporary view pv2 over a DataFrame read of the location of t1 that Spark
+  // plans as a DSv2 file source scan, which has no catalog and no identifier.
+  private def withDsv2FileView(f: => Unit): Unit = {
+    val location = spark.sessionState.catalog.getTableMetadata(TableIdentifier("t1")).location
+    withTempView("pv2") {
+      withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
+        spark.read.parquet(location.toString).createOrReplaceTempView("pv2")
+      }
+      val relations = spark.table("pv2").queryExecution.analyzed.collect {
+        case r: DataSourceV2Relation => r
+      }
+      assert(relations.length == 1, relations)
+      assert(relations.head.catalog.isEmpty)
+      assert(relations.head.identifier.isEmpty)
+      assert(relations.head.table.isInstanceOf[FileTable], relations.head.table)
+      f
+    }
+  }
+
+  test("multi-insert rejects a clause that reads by path through a DSv2 file source scan a " +
+      "table an earlier clause overwrites") {
+    withMultiInsertTables {
+      withDsv2FileView {
+        checkMultiInsertReadsEarlierTarget(
+          "FROM t2 s INSERT OVERWRITE TABLE t1 SELECT s.i " +
+            "INSERT INTO t3 SELECT s.i WHERE EXISTS (SELECT 1 FROM pv2 p WHERE p.i + 2 = s.i)",
+          readingClause = 2,
+          writingClause = 1)
+      }
+    }
+  }
+
+  test("multi-insert rejects a clause that reads by path through a DSv2 file source scan a " +
+      "table an earlier clause appends to") {
+    withMultiInsertTables {
+      withDsv2FileView {
+        // Without the check, the statement gives t3 = (3), the answer at the start of the
+        // statement, but the check compares tables, not the data that a scan sees.
+        checkMultiInsertReadsEarlierTarget(
+          "FROM t2 s INSERT INTO t1 SELECT s.i " +
+            "INSERT INTO t3 SELECT s.i WHERE s.i NOT IN (SELECT i FROM pv2)",
+          readingClause = 2,
+          writingClause = 1)
+      }
+    }
+  }
+
+  test("multi-insert rejects a clause that reads a DSv2 file source view that an earlier clause " +
+      "inserts into") {
+    withMultiInsertTables {
+      val location = spark.sessionState.catalog.getTableMetadata(TableIdentifier("t1")).location
+      withDsv2FileView {
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("FROM t2 INSERT INTO pv2 SELECT i " +
+              "INSERT INTO t3 SELECT i WHERE i NOT IN (SELECT i FROM pv2)")
+          },
+          condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+          sqlState = Some("42809"),
+          // An INSERT into pv2 falls back to a file source insert through the file index of pv2,
+          // without a table, which names its target by its output path, the location of t1.
+          parameters = Map(
+            "relation" -> new Path(location).toString,
+            "readingClause" -> "2",
+            "writingClause" -> "1"))
+        checkAnswer(spark.table("t1"), Seq(Row(1), Row(2)))
+        checkAnswer(spark.table("t2"), Row(3))
+        checkAnswer(spark.table("t3"), Nil)
+      }
     }
   }
 
