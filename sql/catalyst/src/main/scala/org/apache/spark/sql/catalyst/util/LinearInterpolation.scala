@@ -221,8 +221,8 @@ object LinearInterpolation {
       // `laterTime`. Below 1.0 the line is already between the values: `difference * fraction`
       // is no larger in size than `difference` minus the rounding error of `difference`, and the
       // two terms of the overflow formula have opposite signs, each no larger than its value. So
-      // only that case is checked. Comparisons, not `Math.min` and
-      // `Math.max`, keep 0.0 between two -0.0 values.
+      // only a fraction of 1.0 is checked. Comparisons, not `Math.min` and `Math.max`, keep 0.0
+      // between two -0.0 values.
       if (fraction == 1.0) {
         val lowest = if (laterValue < earlierValue) laterValue else earlierValue
         val highest = if (earlierValue < laterValue) laterValue else earlierValue
