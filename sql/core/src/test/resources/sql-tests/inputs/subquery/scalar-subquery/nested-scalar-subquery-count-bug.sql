@@ -402,6 +402,24 @@ select a1, ( select collect_list(struct(m)) from
   (select max(b2) m from t2 where t1.a1 = t2.b1) ) a
 from t1 order by a1;
 
+-- with an ORDER BY of COLLECT_LIST, by the value or by another value, with DISTINCT and with
+-- RESPECT NULLS, which do not change the result over the one row
+select a1, ( select collect_list(coalesce(m, 0) order by coalesce(m, 0))
+  from (select max(b2) m from t2 where t1.a1 = t2.b1) ) a
+from t1 order by a1;
+
+select a1, ( select array_agg(coalesce(m, 0)) within group (order by n desc)
+  from (select max(b2) m, min(b2) n from t2 where t1.a1 = t2.b1) ) a
+from t1 order by a1;
+
+select a1, ( select array_agg(distinct coalesce(m, 0) order by coalesce(m, 0))
+  from (select max(b2) m from t2 where t1.a1 = t2.b1) ) a
+from t1 order by a1;
+
+select a1, ( select collect_list(m order by m) respect nulls
+  from (select max(b2) m from t2 where t1.a1 = t2.b1) ) a
+from t1 order by a1;
+
 -- with a lower function without a default result whose result over no rows, NULL, is computed
 -- through a fresh buffer
 select a1, ( select count(*) filter (where s is null)

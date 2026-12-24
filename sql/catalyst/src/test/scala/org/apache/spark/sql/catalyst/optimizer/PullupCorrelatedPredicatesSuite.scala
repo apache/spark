@@ -561,6 +561,18 @@ class PullupCorrelatedPredicatesSuite extends PlanTest {
     assert(countBugResult(lowerMax, Seq(collectList($"s" + 1))) == Some("[]"))
     assert(countBugResult(lowerMax, Seq(collectList(CreateStruct(Seq($"s"))))) ==
       Some("[[null]]"))
+    // And with an ORDER BY of COLLECT_LIST, by the value or by another value over the row, also
+    // with DISTINCT and with RESPECT NULLS, which do not change the result over one row.
+    val zero = coalesce($"s", Literal(0.0))
+    Seq(CollectList(zero, orderExpressions = Seq(zero.asc)).toAggregateExpression() -> "[0.0]",
+        CollectList(zero, orderExpressions = Seq(($"s" + 1).desc)).toAggregateExpression() ->
+          "[0.0]",
+        CollectList(zero, orderExpressions = Seq(zero.asc)).toAggregateExpression(true) ->
+          "[0.0]",
+        CollectList($"s", ignoreNulls = false, orderExpressions = Seq($"s".asc))
+          .toAggregateExpression() -> "[null]").foreach { case (top, result) =>
+      assert(countBugResult(lowerMax, Seq(top)) == Some(result), top)
+    }
     // An outer reference between the aggregates, here in a Project, does not change the rows,
     // only values, which are not computed (see below), so it does not matter for a COUNT(*).
     assert(countBugResult(lowerMax.select(($"s" + $"a").as("s"))) == Some("1"))
@@ -579,6 +591,21 @@ class PullupCorrelatedPredicatesSuite extends PlanTest {
       assert(countBugResult(failing, grouping = Seq($"t")).isEmpty)
       assert(countBugResult(Distinct(failing)).isEmpty)
       assert(countBugResult(failing, Seq(collectList($"t"))).isEmpty)
+      // Also for an order value of COLLECT_LIST, which execution evaluates.
+      val failingOrder =
+        lowerMax.select($"s", (Literal(10.0) / coalesce($"s", Literal(0.0))).as("t"))
+      assert(countBugResult(failingOrder,
+        Seq(CollectList($"s", ignoreNulls = false, orderExpressions = Seq($"t".asc))
+          .toAggregateExpression())).isEmpty)
+      assert(countBugResult(failingOrder,
+        Seq(CollectList($"s", ignoreNulls = false, orderExpressions = Seq($"s".asc))
+          .toAggregateExpression())) == Some("[null]"))
+      // Also where the order value that fails is one of several.
+      Seq(Seq($"s".asc, $"t".asc), Seq($"t".asc, $"s".asc)).foreach { order =>
+        assert(countBugResult(failingOrder,
+          Seq(CollectList($"s", ignoreNulls = false, orderExpressions = order)
+            .toAggregateExpression())).isEmpty, order)
+      }
       // Nor for one that evaluation could get without the failing value, e.g. COALESCE(1, t).
       assert(countBugResult(failing, Seq(sum(coalesce(Literal(1.0), $"t")))).isEmpty)
       assert(countBugHandling(failing, Seq(sum($"t"))) ==

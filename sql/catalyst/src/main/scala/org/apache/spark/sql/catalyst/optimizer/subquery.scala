@@ -1101,12 +1101,13 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
    * [[DeclarativeAggregate]], the expression applies its update expressions once to its initial
    * values, and then its evaluate expression; a FILTER keeps the initial values when its condition
    * does not hold. COLLECT_LIST and COLLECT_SET are computed directly where their arguments over
-   * the row are literals, e.g. `m + 1` or `struct(m)` for a value `m` of the row. DISTINCT
-   * does not change the result over a single row. Returns None for other functions, including
-   * user-defined ones, and where the result does not keep the data type and nullability of `ae`;
-   * in each case the caller takes the value as unknown (a NonLiteralValue). A result that depends
-   * on a non-deterministic argument or FILTER condition is not a literal either, and the caller
-   * passes it to the level above as a NonLiteralValue.
+   * the row are literals, e.g. `m + 1` or `struct(m)` for a value `m` of the row, and, for an
+   * ORDER BY of COLLECT_LIST, where each order value over the row is a literal too. Neither
+   * DISTINCT nor the order changes the result over a single row. Returns None for other
+   * functions, including user-defined ones, and where the result does not keep the data type and
+   * nullability of `ae`; in each case the caller takes the value as unknown (a NonLiteralValue).
+   * A result that depends on a non-deterministic argument or FILTER condition is not a literal
+   * either, and the caller passes it to the level above as a NonLiteralValue.
    */
   private def evalAggregateOnOneRow(
       ae: AggregateExpression,
@@ -1127,18 +1128,33 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
         }
         Some(bindAggBuffer(f, f.evaluateExpression, filtered))
       case c @ (_: CollectList | _: CollectSet) if filter.forall(_.isInstanceOf[Literal]) =>
-        val args = c.children.map(tryEvalExpr)
-        if (args.forall(_.isInstanceOf[Literal])) {
-          try {
-            val (agg, buffer) =
-              initializeFreshBuffer(c.withNewChildren(args).asInstanceOf[ImperativeAggregate])
-            if (filter.forall(_.eval() == true)) agg.update(buffer, EmptyRow)
-            Some(Literal.create(agg.eval(buffer), agg.dataType))
-          } catch {
-            case NonFatal(_) => None
+        // The order of an ORDER BY (WITHIN GROUP) does not change the result over one row, so it
+        // is dropped, but only where each order value over the row is a literal: execution may
+        // evaluate the order values (where it keeps them next to the value), and one may fail.
+        val unordered = c match {
+          case l: CollectList if l.orderExpressions.nonEmpty =>
+            val orderValues = l.orderExpressions.map(o => tryEvalExpr(o.child))
+            if (orderValues.forall(_.isInstanceOf[Literal])) {
+              Some(l.copy(orderExpressions = Nil))
+            } else {
+              None
+            }
+          case other => Some(other)
+        }
+        unordered.flatMap { u =>
+          val args = u.children.map(tryEvalExpr)
+          if (args.forall(_.isInstanceOf[Literal])) {
+            try {
+              val (agg, buffer) =
+                initializeFreshBuffer(u.withNewChildren(args).asInstanceOf[ImperativeAggregate])
+              if (filter.forall(_.eval() == true)) agg.update(buffer, EmptyRow)
+              Some(Literal.create(agg.eval(buffer), agg.dataType))
+            } catch {
+              case NonFatal(_) => None
+            }
+          } else {
+            None
           }
-        } else {
-          None
         }
       case _ => None
     }

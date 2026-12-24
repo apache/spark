@@ -2017,6 +2017,90 @@ Sort [a1#x ASC NULLS FIRST], true
 
 
 -- !query
+select a1, ( select collect_list(coalesce(m, 0) order by coalesce(m, 0))
+  from (select max(b2) m from t2 where t1.a1 = t2.b1) ) a
+from t1 order by a1
+-- !query analysis
+Sort [a1#x ASC NULLS FIRST], true
++- Project [a1#x, scalar-subquery#x [a1#x] AS a#x]
+   :  +- Aggregate [collect_list(coalesce(m#x, 0), 0, 0, true, coalesce(m#x, 0) ASC NULLS FIRST) AS collect_list(coalesce(m, 0)) WITHIN GROUP (ORDER BY coalesce(m, 0) ASC NULLS FIRST)#x]
+   :     +- SubqueryAlias __auto_generated_subquery_name
+   :        +- Aggregate [max(b2#x) AS m#x]
+   :           +- Filter (outer(a1#x) = b1#x)
+   :              +- SubqueryAlias spark_catalog.default.t2
+   :                 +- View (`spark_catalog`.`default`.`t2`, [b1#x, b2#x])
+   :                    +- Project [cast(col1#x as int) AS b1#x, cast(col2#x as int) AS b2#x]
+   :                       +- LocalRelation [col1#x, col2#x]
+   +- SubqueryAlias spark_catalog.default.t1
+      +- View (`spark_catalog`.`default`.`t1`, [a1#x, a2#x])
+         +- Project [cast(col1#x as int) AS a1#x, cast(col2#x as int) AS a2#x]
+            +- LocalRelation [col1#x, col2#x]
+
+
+-- !query
+select a1, ( select array_agg(coalesce(m, 0)) within group (order by n desc)
+  from (select max(b2) m, min(b2) n from t2 where t1.a1 = t2.b1) ) a
+from t1 order by a1
+-- !query analysis
+Sort [a1#x ASC NULLS FIRST], true
++- Project [a1#x, scalar-subquery#x [a1#x] AS a#x]
+   :  +- Aggregate [collect_list(coalesce(m#x, 0), 0, 0, true, n#x DESC NULLS LAST) AS collect_list(coalesce(m, 0)) WITHIN GROUP (ORDER BY n DESC NULLS LAST)#x]
+   :     +- SubqueryAlias __auto_generated_subquery_name
+   :        +- Aggregate [max(b2#x) AS m#x, min(b2#x) AS n#x]
+   :           +- Filter (outer(a1#x) = b1#x)
+   :              +- SubqueryAlias spark_catalog.default.t2
+   :                 +- View (`spark_catalog`.`default`.`t2`, [b1#x, b2#x])
+   :                    +- Project [cast(col1#x as int) AS b1#x, cast(col2#x as int) AS b2#x]
+   :                       +- LocalRelation [col1#x, col2#x]
+   +- SubqueryAlias spark_catalog.default.t1
+      +- View (`spark_catalog`.`default`.`t1`, [a1#x, a2#x])
+         +- Project [cast(col1#x as int) AS a1#x, cast(col2#x as int) AS a2#x]
+            +- LocalRelation [col1#x, col2#x]
+
+
+-- !query
+select a1, ( select array_agg(distinct coalesce(m, 0) order by coalesce(m, 0))
+  from (select max(b2) m from t2 where t1.a1 = t2.b1) ) a
+from t1 order by a1
+-- !query analysis
+Sort [a1#x ASC NULLS FIRST], true
++- Project [a1#x, scalar-subquery#x [a1#x] AS a#x]
+   :  +- Aggregate [collect_list(distinct coalesce(m#x, 0), 0, 0, true, coalesce(m#x, 0) ASC NULLS FIRST) AS collect_list(DISTINCT coalesce(m, 0)) WITHIN GROUP (ORDER BY coalesce(m, 0) ASC NULLS FIRST)#x]
+   :     +- SubqueryAlias __auto_generated_subquery_name
+   :        +- Aggregate [max(b2#x) AS m#x]
+   :           +- Filter (outer(a1#x) = b1#x)
+   :              +- SubqueryAlias spark_catalog.default.t2
+   :                 +- View (`spark_catalog`.`default`.`t2`, [b1#x, b2#x])
+   :                    +- Project [cast(col1#x as int) AS b1#x, cast(col2#x as int) AS b2#x]
+   :                       +- LocalRelation [col1#x, col2#x]
+   +- SubqueryAlias spark_catalog.default.t1
+      +- View (`spark_catalog`.`default`.`t1`, [a1#x, a2#x])
+         +- Project [cast(col1#x as int) AS a1#x, cast(col2#x as int) AS a2#x]
+            +- LocalRelation [col1#x, col2#x]
+
+
+-- !query
+select a1, ( select collect_list(m order by m) respect nulls
+  from (select max(b2) m from t2 where t1.a1 = t2.b1) ) a
+from t1 order by a1
+-- !query analysis
+Sort [a1#x ASC NULLS FIRST], true
++- Project [a1#x, scalar-subquery#x [a1#x] AS a#x]
+   :  +- Aggregate [collect_list(m#x, 0, 0, false, m#x ASC NULLS FIRST) AS collect_list(m) WITHIN GROUP (ORDER BY m ASC NULLS FIRST) RESPECT NULLS#x]
+   :     +- SubqueryAlias __auto_generated_subquery_name
+   :        +- Aggregate [max(b2#x) AS m#x]
+   :           +- Filter (outer(a1#x) = b1#x)
+   :              +- SubqueryAlias spark_catalog.default.t2
+   :                 +- View (`spark_catalog`.`default`.`t2`, [b1#x, b2#x])
+   :                    +- Project [cast(col1#x as int) AS b1#x, cast(col2#x as int) AS b2#x]
+   :                       +- LocalRelation [col1#x, col2#x]
+   +- SubqueryAlias spark_catalog.default.t1
+      +- View (`spark_catalog`.`default`.`t1`, [a1#x, a2#x])
+         +- Project [cast(col1#x as int) AS a1#x, cast(col2#x as int) AS a2#x]
+            +- LocalRelation [col1#x, col2#x]
+
+
+-- !query
 select a1, ( select count(*) filter (where s is null)
   from (select approx_percentile(b2, 0.5) s from t2 where t1.a1 = t2.b1) ) a
 from t1 order by a1

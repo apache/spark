@@ -1006,6 +1006,50 @@ struct<a1:int,a:array<struct<m:int>>>
 
 
 -- !query
+select a1, ( select collect_list(coalesce(m, 0) order by coalesce(m, 0))
+  from (select max(b2) m from t2 where t1.a1 = t2.b1) ) a
+from t1 order by a1
+-- !query schema
+struct<a1:int,a:array<int>>
+-- !query output
+0	[3]
+1	[0]
+
+
+-- !query
+select a1, ( select array_agg(coalesce(m, 0)) within group (order by n desc)
+  from (select max(b2) m, min(b2) n from t2 where t1.a1 = t2.b1) ) a
+from t1 order by a1
+-- !query schema
+struct<a1:int,a:array<int>>
+-- !query output
+0	[3]
+1	[0]
+
+
+-- !query
+select a1, ( select array_agg(distinct coalesce(m, 0) order by coalesce(m, 0))
+  from (select max(b2) m from t2 where t1.a1 = t2.b1) ) a
+from t1 order by a1
+-- !query schema
+struct<a1:int,a:array<int>>
+-- !query output
+0	[3]
+1	[0]
+
+
+-- !query
+select a1, ( select collect_list(m order by m) respect nulls
+  from (select max(b2) m from t2 where t1.a1 = t2.b1) ) a
+from t1 order by a1
+-- !query schema
+struct<a1:int,a:array<int>>
+-- !query output
+0	[3]
+1	[null]
+
+
+-- !query
 select a1, ( select count(*) filter (where s is null)
   from (select approx_percentile(b2, 0.5) s from t2 where t1.a1 = t2.b1) ) a
 from t1 order by a1
