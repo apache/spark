@@ -19,9 +19,9 @@ package org.apache.spark.sql.execution.datasources.parquet
 
 import java.io.File
 
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{FileStatus, Path}
 
-import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
+import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row, SparkSession}
 import org.apache.spark.sql.catalyst.{QualifiedTableName, TableIdentifier}
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
@@ -29,28 +29,28 @@ import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.Trigger
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{BinaryType, StructType, UuidType}
+import org.apache.spark.sql.types.{BinaryType, DataType, StructType, UuidType}
 
 class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedSparkSession {
   private val id = "00112233-4455-6677-8899-aabbccddeeff"
   private val preview = SQLConf.UUID_TYPE_ENABLED.key
 
   // Legacy data source tables have no stored schema. SQL DDL would infer and store it.
-  private def createInferredTable(dir: File): Unit = {
+  private def createInferredTable(dir: File, provider: String = "parquet"): Unit = {
     spark.sessionState.catalog.createTable(CatalogTable(
       identifier = TableIdentifier("src", Some("default")),
       tableType = CatalogTableType.EXTERNAL,
       storage = CatalogStorageFormat.empty.copy(locationUri = Some(dir.toURI)),
       schema = new StructType(),
-      provider = Some("parquet")), ignoreIfExists = false)
+      provider = Some(provider)), ignoreIfExists = false)
   }
 
-  private def withUuidSource(f: => Unit): Unit = {
+  private def withUuidSource(provider: String = "parquet")(f: => Unit): Unit = {
     withTempPath { dir =>
       withTable("src", "dst") {
         withSQLConf(preview -> "true", SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false") {
           sql(s"SELECT UUID '$id' AS id, X'01' AS raw").write.parquet(dir.getPath)
-          createInferredTable(dir)
+          createInferredTable(dir, provider)
           f
         }
       }
@@ -59,7 +59,7 @@ class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedS
 
   gridTest("an inferred catalog relation follows the UUID preview on new reads")(Seq(true, false)) {
     enabled =>
-      withUuidSource {
+      withUuidSource() {
         withSQLConf(preview -> (!enabled).toString) {
           assert(spark.table("src").schema("id").dataType ==
             (if (enabled) BinaryType else UuidType))
@@ -84,8 +84,32 @@ class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedS
       }
   }
 
+  gridTest("skip caching when the UUID preview changes during resolution")(Seq(true, false)) {
+    enabled =>
+      val provider = if (enabled) {
+        classOf[EnableUuidAfterInference].getName
+      } else {
+        classOf[DisableUuidDuringVerification].getName
+      }
+      withUuidSource(provider) {
+        withSQLConf(preview -> (!enabled).toString) {
+          spark.table("src").schema
+          assert(spark.sessionState.conf.isUuidTypeEnabled == enabled)
+          val catalog = spark.sessionState.catalog
+          val name = QualifiedTableName("spark_catalog", "default", "src")
+          assert(catalog.getCachedTable(name) == null)
+          val expected = if (enabled) UuidType else BinaryType
+          val schema = spark.table("src").schema
+          assert(schema("id").dataType == expected)
+          assert(schema("raw").dataType == BinaryType)
+          sql("CREATE TABLE dst USING parquet AS SELECT * FROM src")
+          assert(catalog.getTableMetadata(TableIdentifier("dst")).schema == schema)
+        }
+      }
+  }
+
   test("a persistent view populates the cache with the session's UUID inference setting") {
-    withUuidSource {
+    withUuidSource() {
       withView("v") {
         sql("CREATE VIEW v AS SELECT count(*) AS n FROM src")
         sql("REFRESH TABLE src")
@@ -103,7 +127,7 @@ class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedS
   }
 
   test("a persistent view checks a cached relation against the session's UUID setting") {
-    withUuidSource {
+    withUuidSource() {
       withView("v") {
         sql("CREATE VIEW v AS SELECT typeof(id) AS t FROM src")
         assert(spark.table("src").schema("id").dataType == UuidType)
@@ -235,5 +259,27 @@ class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedS
         }
       }
     }
+  }
+}
+
+// Simulate a concurrent SET at a deterministic point during resolution, without racing threads.
+class EnableUuidAfterInference extends ParquetFileFormat {
+  override def inferSchema(
+      sparkSession: SparkSession,
+      parameters: Map[String, String],
+      files: Seq[FileStatus]): Option[StructType] = {
+    val schema = super.inferSchema(sparkSession, parameters, files)
+    sparkSession.conf.set(SQLConf.UUID_TYPE_ENABLED.key, true)
+    schema
+  }
+}
+
+class DisableUuidDuringVerification extends ParquetFileFormat {
+  override def supportDataType(dataType: DataType): Boolean = {
+    // verifySchema has already checked the preview by the time it checks individual fields.
+    if (dataType == UuidType) {
+      SparkSession.active.conf.set(SQLConf.UUID_TYPE_ENABLED.key, false)
+    }
+    super.supportDataType(dataType)
   }
 }
