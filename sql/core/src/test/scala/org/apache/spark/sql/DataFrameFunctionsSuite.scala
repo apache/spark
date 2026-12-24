@@ -130,6 +130,8 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
   test("SPARK-62157: alternating OBJECT calls retain function shadowing") {
     withSQLConf(
         SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.PATH_ENABLED.key -> "false",
         SQLConf.SESSION_FUNCTION_RESOLUTION_ORDER.key -> "first") {
       spark.udf.register("object", (name: String, value: Int) => s"$name:$value")
       try {

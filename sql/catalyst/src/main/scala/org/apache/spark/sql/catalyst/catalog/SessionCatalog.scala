@@ -196,7 +196,11 @@ class SessionCatalog(
       }
     }
 
-  private def disabledObjectBuiltin(name: String): Boolean = {
+  /**
+   * True if `name` is the OBJECT constructor and the type is disabled. The builtin then must not
+   * hide a routine of that name that a user created before the builtin was added.
+   */
+  private[sql] def disabledObjectBuiltin(name: String): Boolean = {
     name.equalsIgnoreCase("object") && !conf.objectTypeEnabled && isStockBuiltinFunction(name)
   }
 
@@ -2568,7 +2572,8 @@ class SessionCatalog(
       val hasBuiltin = (FunctionRegistry.functionSet.contains(builtinIdent) ||
                         TableFunctionRegistry.functionSet.contains(builtinIdent)) &&
                        (functionRegistry.functionExists(builtinIdent) ||
-                        tableFunctionRegistry.functionExists(builtinIdent))
+                        tableFunctionRegistry.functionExists(builtinIdent)) &&
+                       !disabledObjectBuiltin(name.funcName)
 
       hasTemp || hasBuiltin
     } else {
@@ -2593,7 +2598,8 @@ class SessionCatalog(
    * Returns whether it is a built-in function.
    */
   def isBuiltinFunction(name: String): Boolean = {
-    FunctionRegistry.builtin.functionExists(FunctionIdentifier(name)) ||
+    (FunctionRegistry.builtin.functionExists(FunctionIdentifier(name)) &&
+      !disabledObjectBuiltin(name)) ||
       TableFunctionRegistry.builtin.functionExists(FunctionIdentifier(name))
   }
 

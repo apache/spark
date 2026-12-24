@@ -4309,11 +4309,12 @@ class AstBuilder extends DataTypeAstBuilder
   }
 
   override def visitObjectConstructor(ctx: ObjectConstructorContext): Expression = withOrigin(ctx) {
-    val values = ctx.values.asScala.map(expression).toSeq
+    val constructor = ctx.objectConstructorExpression
+    val values = constructor.values.asScala.map(expression).toSeq
     if (values.exists(_.isInstanceOf[Star])) {
       operationNotAllowed("Star is not allowed in OBJECT constructors", ctx)
     }
-    val names = ctx.names.asScala.map(getIdentifierText).toSeq
+    val names = constructor.names.asScala.map(getIdentifierText).toSeq
     val args = names.zip(values).flatMap { case (name, value) => Seq(Literal(name), value) }
     // Resolve the built-in under the active session rather than validating during parsing.
     UnresolvedFunction(Seq("system", "builtin", "object"), args, isDistinct = false)

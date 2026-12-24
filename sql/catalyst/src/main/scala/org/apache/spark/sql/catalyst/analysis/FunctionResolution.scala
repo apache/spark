@@ -143,10 +143,8 @@ class FunctionResolution(
     }
   }
 
-  private def deferDisabledObjectBuiltin(nameParts: Seq[String]): Boolean = {
-    nameParts.size == 1 && nameParts.head.equalsIgnoreCase("object") &&
-      !conf.objectTypeEnabled && v1SessionCatalog.isStockBuiltinFunction(nameParts.head)
-  }
+  private def deferDisabledObjectBuiltin(nameParts: Seq[String]): Boolean =
+    nameParts.size == 1 && v1SessionCatalog.disabledObjectBuiltin(nameParts.head)
 
   // A disabled constructor must not hide routines that existed before the builtin was added.
   private def scalarResolutionCandidates(nameParts: Seq[String]): Seq[Seq[String]] = {
@@ -410,10 +408,7 @@ class FunctionResolution(
     val nameParts = unresolvedFunctionName.multipartIdentifier
     val deferredObject = deferDisabledObjectBuiltin(nameParts)
     val candidate = if (deferredObject) {
-      disabledObjectOwner(nameParts) match {
-        case Some(owner) => owner
-        case None => return unresolvedFunctionName
-      }
+      disabledObjectOwner(nameParts).getOrElse(nameParts)
     } else {
       nameParts
     }
@@ -572,8 +567,9 @@ class FunctionResolution(
 
   // All routed SQL/JSON functions forbid a direct star argument (a bare `*` or a qualified
   // `t.*`). Derived from the single registry list so a newly routed function is covered without
-  // editing this file too.
-  private val starDisallowedSqlJsonFunctions = FunctionRegistry.routedSqlJsonFunctionNames
+  // editing this file too. The OBJECT constructor forbids it as well.
+  private val starDisallowedSqlJsonFunctions =
+    FunctionRegistry.routedSqlJsonFunctionNames + "object"
 
   /**
    * Resolves, once, who owns a routed SQL/JSON call (e.g. `json_array(*)`) that carries a direct
@@ -584,13 +580,7 @@ class FunctionResolution(
    * `INVALID_USAGE_OF_STAR_OR_REGEX`. See [[RoutedSqlJsonStarOwner]] for outcomes.
    */
   def selectRoutedSqlJsonDirectStarOwner(nameParts: Seq[String]): RoutedSqlJsonStarOwner = {
-    val objectName = if (FunctionResolution.isUnqualifiedOrBuiltinFunctionName(
-        nameParts, "object")) {
-      Some("object")
-    } else {
-      None
-    }
-    routedSqlJsonBuiltinName(nameParts).orElse(objectName) match {
+    routedSqlJsonBuiltinName(nameParts) match {
       case None => RoutedSqlJsonStarOwner.NoBinding
       case Some(name) => routedSqlJsonStarOwnerFromPath(nameParts, name)
     }

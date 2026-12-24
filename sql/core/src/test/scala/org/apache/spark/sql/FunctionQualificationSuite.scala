@@ -80,6 +80,34 @@ class FunctionQualificationSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62157: disabled OBJECT preserves unqualified function DDL") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
+        SQLConf.SESSION_FUNCTION_RESOLUTION_ORDER.key -> "second",
+        SQLConf.PATH_ENABLED.key -> "false") {
+      val className = "test.org.apache.spark.sql.MyDoubleAvg"
+      try {
+        sql(s"CREATE FUNCTION object AS '$className'")
+        sql("REFRESH FUNCTION object")
+        sql("DROP FUNCTION object")
+        assert(!spark.catalog.functionExists("default.object"))
+        sql(s"CREATE TEMPORARY FUNCTION object AS '$className'")
+        sql("DROP TEMPORARY FUNCTION object")
+        val e = intercept[AnalysisException] { sql("DROP TEMPORARY FUNCTION object") }
+        assert(e.getCondition == "ROUTINE_NOT_FOUND")
+        withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+          val exists = intercept[AnalysisException] {
+            sql(s"CREATE TEMPORARY FUNCTION object AS '$className'")
+          }
+          assert(exists.getCondition == "ROUTINE_ALREADY_EXISTS")
+        }
+      } finally {
+        sql("DROP TEMPORARY FUNCTION IF EXISTS object")
+        sql("DROP FUNCTION IF EXISTS default.object")
+      }
+    }
+  }
+
   test("SPARK-62157: disabled OBJECT preserves Scala UDF calls") {
     Seq(false, true).foreach { tentative =>
       withSQLConf(

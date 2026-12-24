@@ -597,15 +597,17 @@ case class CreateSqlObject(
 
   @transient private lazy val struct: CreateNamedStruct = CreateNamedStruct(children)
 
-  private lazy val resolvedDataType: SqlObjectType = SqlObjectType(struct.dataType.fields)
-
   override def nullable: Boolean = false
   override def foldable: Boolean = children.size % 2 == 0 && struct.foldable
   override def contextIndependentFoldable: Boolean = children.forall(_.contextIndependentFoldable)
   override def prettyName: String = "object"
   override protected def stringArgs: Iterator[Any] = Iterator(children)
 
-  override def dataType: SqlObjectType = {
+  // `caseSensitive` only decides which names are accepted, not the value.
+  override lazy val canonicalized: Expression =
+    CreateSqlObject(children.map(_.canonicalized), caseSensitive = true)
+
+  override lazy val dataType: SqlObjectType = {
     // The analyzer can ask for a type before its children or names have been validated.
     val names = children.indices.filter(_ % 2 == 0).map(children)
     if (children.size % 2 != 0 || !children.forall(_.resolved) ||
@@ -613,7 +615,7 @@ case class CreateSqlObject(
           e.eval(EmptyRow) != null)) {
       SqlObjectType(Array.empty[StructField])
     } else {
-      resolvedDataType
+      SqlObjectType(struct.dataType.fields)
     }
   }
 

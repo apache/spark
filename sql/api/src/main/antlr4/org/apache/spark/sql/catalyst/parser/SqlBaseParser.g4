@@ -1781,8 +1781,7 @@ primaryExpression
     | primaryExpression collateClause                                                      #collate
     | primaryExpression DOUBLE_COLON dataType                                                  #castByColon
     | STRUCT LEFT_PAREN (argument+=namedExpression (COMMA argument+=namedExpression)*)? RIGHT_PAREN #struct
-    | OBJECT LEFT_PAREN values+=expression AS names+=errorCapturingIdentifier
-      (COMMA values+=expression AS names+=errorCapturingIdentifier)* RIGHT_PAREN                #objectConstructor
+    | objectConstructorExpression                                                              #objectConstructor
     | FIRST LEFT_PAREN expression (IGNORE NULLS)? RIGHT_PAREN                                  #first
     | ANY_VALUE LEFT_PAREN expression (IGNORE NULLS)? RIGHT_PAREN                              #any_value
     | LAST LEFT_PAREN expression (IGNORE NULLS)? RIGHT_PAREN                                   #last
@@ -1847,6 +1846,13 @@ primaryExpression
 overlayExpression
     : OVERLAY LEFT_PAREN input=valueExpression PLACING replace=valueExpression
       FROM position=valueExpression (FOR length=valueExpression)? RIGHT_PAREN
+    ;
+
+// Kept out of `primaryExpression` so its generated method stays under the JIT size limit. The form
+// `OBJECT(name, value, ...)` and the empty `OBJECT()` are ordinary function calls.
+objectConstructorExpression
+    : OBJECT LEFT_PAREN values+=expression AS names+=errorCapturingIdentifier
+      (COMMA values+=expression AS names+=errorCapturingIdentifier)* RIGHT_PAREN
     ;
 
 // The behavior selected by a JSON_VALUE `... ON EMPTY` / `... ON ERROR` clause. NULL and ERROR are

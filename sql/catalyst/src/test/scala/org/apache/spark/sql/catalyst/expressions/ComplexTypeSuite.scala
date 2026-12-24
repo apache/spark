@@ -1057,6 +1057,13 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
         Seq(Literal("A"), Literal(3), Literal("a"), Literal(4)))
       assert(copied.resolved)
       assert(copied.toString == "object(A, 3, a, 4)")
+      val args = Seq(Literal("a"), Literal(1))
+      assert(CreateSqlObject(args, caseSensitive = true)
+        .semanticEquals(CreateSqlObject(args, caseSensitive = false)))
+      // The SQL text of a folded constructor builds the same value again.
+      val folded = Literal.create(InternalRow(1, UTF8String.fromString("x")), SqlObjectType(Array(
+        StructField("it's", IntegerType), StructField("b", StringType))))
+      assert(folded.sql == "OBJECT('it\\'s', 1, 'b', 'x')")
     }
   }
 
