@@ -194,6 +194,45 @@ class AnalysisConfOverrideSuite extends SharedSparkSession {
     }
   }
 
+  gridTest("view and SQL function bodies follow the session value of the legacy config that " +
+      "drops an empty global aggregate of SQL functions")(Seq(true, false)) { memoize =>
+    val key = SQLConf.LEGACY_SQL_FUNCTIONS_DROP_EMPTY_GLOBAL_AGGREGATE.key
+    // With the config off, this aggregation without grouping expressions returns one row; with
+    // the config on, it is replaced by its input, which has three rows.
+    val oneValue = "SELECT one_value() AS x FROM VALUES (1), (2), (3) AS t(c) HAVING true"
+    def checkBodies(legacy: Boolean): Unit = {
+      val viewRows = if (legacy) Seq(Row(1), Row(1), Row(1)) else Seq(Row(1))
+      checkAnswer(spark.table("one_value_temp_view"), viewRows)
+      checkAnswer(spark.table("one_value_view"), viewRows)
+      // The number of rows that the aggregation returns.
+      checkAnswer(spark.sql("SELECT one_value_rows()"), Row(if (legacy) 3L else 1L))
+    }
+
+    withSQLConf(
+        key -> "false",
+        SQLConf.ANALYZER_MEMOIZE_RETAINED_RESOLUTION_CONFIGS.key -> memoize.toString) {
+      withTempView("one_value_temp_view") {
+        withView("one_value_view") {
+          withUserDefinedFunction("one_value" -> false, "one_value_rows" -> true) {
+            // A persisted view can call only a persisted function.
+            spark.sql("CREATE FUNCTION one_value() RETURNS INT RETURN 1")
+            spark.sql(s"CREATE TEMPORARY VIEW one_value_temp_view AS $oneValue")
+            spark.sql(s"CREATE VIEW one_value_view AS $oneValue")
+            spark.sql("CREATE TEMPORARY FUNCTION one_value_rows() RETURNS BIGINT " +
+              s"RETURN (SELECT COUNT(*) FROM ($oneValue))")
+            checkBodies(legacy = false)
+
+            spark.sql(s"SET $key=true")
+            checkBodies(legacy = true)
+
+            spark.sql(s"SET $key=false")
+            checkBodies(legacy = false)
+          }
+        }
+      }
+    }
+  }
+
   testOverride("simple plan") { case (key, value) =>
     ValidateConfOverrideRule.withConfValidationEnabled(key, value) {
       spark.sql("SELECT * FROM TaBlE")

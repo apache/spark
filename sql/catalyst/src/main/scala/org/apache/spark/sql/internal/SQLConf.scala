@@ -455,15 +455,12 @@ object SQLConf {
         "outer query if one has that name, which can change the result without an error. " +
         "Otherwise the query fails with UNRESOLVED_COLUMN. Such a query also fails with " +
         "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_AGGREGATE_WITH_WINDOW_AND_HAVING if its " +
-        "SELECT list references a lateral column alias, as with a plain GROUP BY. Also, a " +
-        "name in the HAVING condition of a query with window functions does not resolve to a " +
-        "column that the analyzer generates to compute the window functions, except a name " +
-        "that an IDENTIFIER clause builds from an argument that cannot be evaluated when the " +
-        "window functions are extracted, such as an argument with an optional reference that " +
-        "names no column or variable or, under " +
-        "spark.sql.legacy.parameterSubstitution.constantsOnly, a parameter marker in a HAVING " +
-        "inside a scalar subquery in the SELECT list or inside an EXISTS or IN subquery in the " +
-        "WHERE clause. When false, falls back to the legacy behavior, in which such a HAVING " +
+        "SELECT list references a lateral column alias, as with a plain GROUP BY. Also with a " +
+        "plain GROUP BY, in a query with window functions and a HAVING clause, a name in the " +
+        "HAVING condition or in a later clause, such as ORDER BY or QUALIFY, does not resolve " +
+        "to a column that the analyzer generates internally to compute the window functions, " +
+        "such as _w0. " +
+        "When false, falls back to the legacy behavior, in which such a HAVING " +
         "condition can reference the alias of a window function and can be evaluated after the " +
         "window functions, so that they also see the groups that HAVING removes.")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
@@ -5629,6 +5626,22 @@ object SQLConf {
         "fails with INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX, because these " +
         "functions cannot order their input; removing the clause gives the previous result. An " +
         "ORDER BY in the argument list, which earlier versions did not parse, always fails.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_SQL_FUNCTIONS_DROP_EMPTY_GLOBAL_AGGREGATE =
+    buildConf("spark.sql.legacy.sqlFunctions.dropEmptyGlobalAggregate")
+      .internal()
+      .doc("When true, an aggregation without GROUP BY that computes nothing once the calls of " +
+        "SQL functions move out of it is replaced by its input, as before Spark 4.5. Such a " +
+        "query then returns one row per input row, and no row for an empty input, and its " +
+        "window functions see all these rows. An aggregation computes nothing in this way when " +
+        "it computes no aggregate function, except as a window function, and everything else " +
+        "that it computes is built only from calls of SQL functions without arguments, such as " +
+        "SELECT f() FROM t HAVING true. A grand total of GROUP BY GROUPING SETS (()) returns " +
+        "one row also when this is true. When false, such an aggregation returns one row.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
