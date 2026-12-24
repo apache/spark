@@ -88,11 +88,13 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
       sqlText: String,
       condition: String,
       parameters: Map[String, String],
-      fragment: String = ""): Unit = {
+      fragment: String = "",
+      sqlState: Option[String] = None): Unit = {
     val start = sqlText.indexOf(fragment)
     checkError(
       exception = intercept[AnalysisException](sql(sqlText)),
       condition = condition,
+      sqlState = sqlState,
       parameters = parameters,
       queryContext = if (fragment.isEmpty) Array.empty else {
         Array(ExpectedContext(fragment, start, start + fragment.length - 1))
@@ -717,12 +719,7 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         val dropped = "SELECT _metadata.file_size FROM (SELECT p, ts FROM " +
           s"(SELECT *, _metadata FROM $input) $clause)"
         checkAnalysisError(dropped, "GAP_FILL_METADATA_COLUMN_NOT_SUPPORTED",
-          Map("columnName" -> "`_metadata`"), clause)
-        // The message text.
-        assert(intercept[AnalysisException](sql(dropped)).getMessage.startsWith(
-          "[GAP_FILL_METADATA_COLUMN_NOT_SUPPORTED] Metadata column `_metadata` cannot be used " +
-          "after GAP FILL. Select it as a column of the input relation before GAP FILL, and " +
-          "refer to the column that GAP FILL outputs for it. SQLSTATE: 0A000;"))
+          Map("columnName" -> "`_metadata`"), clause, sqlState = Some("0A000"))
       }
     }
   }
@@ -903,11 +900,8 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         val clause = s"GAP FILL ($partitionBy ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES)"
         val query = "SELECT * FROM VALUES ('p1') AS o(p), LATERAL (" +
           s"SELECT * FROM (SELECT * FROM readings WHERE readings.p = o.p) $clause)"
-        checkAnalysisError(query, "GAP_FILL_CORRELATED_INPUT", Map.empty, clause)
-        // The message text.
-        assert(intercept[AnalysisException](sql(query)).getMessage.startsWith(
-          "[GAP_FILL_CORRELATED_INPUT] GAP FILL is not supported on an input that references " +
-          "an outer query. SQLSTATE: 0A000;"))
+        checkAnalysisError(query, "GAP_FILL_CORRELATED_INPUT", Map.empty, clause,
+          sqlState = Some("0A000"))
       }
       // A clause column of the outer query is not a column of the input.
       val outerPartitionBy = "GAP FILL (PARTITION BY o.p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES)"
@@ -946,11 +940,7 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         spark.readStream.format("rate").load().createOrReplaceTempView("rates")
         val clause = "GAP FILL (ORDER BY timestamp BIN WIDTH INTERVAL 1 MINUTE)"
         checkAnalysisError(s"SELECT * FROM rates $clause",
-          "GAP_FILL_STREAMING_NOT_SUPPORTED", Map.empty, clause)
-        // The message text.
-        assert(intercept[AnalysisException](sql(s"SELECT * FROM rates $clause"))
-          .getMessage.startsWith("[GAP_FILL_STREAMING_NOT_SUPPORTED] GAP FILL is not supported " +
-          "on streaming input. SQLSTATE: 0A000;"))
+          "GAP_FILL_STREAMING_NOT_SUPPORTED", Map.empty, clause, sqlState = Some("0A000"))
         // A clause error comes first.
         val timeClause = "GAP FILL (ORDER BY value BIN WIDTH INTERVAL 1 MINUTE)"
         checkAnalysisError(
@@ -1885,12 +1875,12 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     ExpectedContext(query.substring(start, stop + 1), start, stop)
   }
 
-  /** Checks that `query` fails with the DATETIME_OVERFLOW of GAP FILL. */
+  /** Checks that `query` fails with GAP_FILL_DATETIME_OVERFLOW. */
   private def checkOverflow(query: String): Unit = checkError(
     exception = intercept[SparkArithmeticException](sql(query).collect()),
-    condition = "DATETIME_OVERFLOW",
+    condition = "GAP_FILL_DATETIME_OVERFLOW",
     sqlState = "22008",
-    parameters = Map("operation" -> "compute GAP FILL bin starts"),
+    parameters = Map.empty[String, String],
     context = clauseContext(query))
 
   test("a row that would add too many rows fails before any added row is made") {
@@ -1907,19 +1897,17 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
       // The first row comes before the rows that it adds, so LIMIT 1 would take only that row if
       // the added rows were checked one at a time. They are checked first, so the query fails.
       checkTooManyRows(s"$tooLong LIMIT 1", 2147483633L)
-      // The message shows the number of rows and the limit, how to add fewer rows, and where the
-      // clause is.
-      val position = tooLong.indexOf("GAP FILL") + 1
-      assert(intercept[SparkRuntimeException](sql(tooLong).collect()).getMessage.startsWith(
-        "[GAP_FILL_TOO_MANY_ROWS] GAP FILL would add 2147483633 rows for one input row, more " +
-          "than the limit of 2147483632. Use a wider BIN WIDTH, a shorter RANGE BETWEEN, or " +
-          s"MAX GAP. SQLSTATE: 54000\n== SQL (line 1, position $position) ==\n"))
       // The rows before and after one row count together. gap-fill.sql has the whole range in 1
       // second bins around one row.
       checkTooManyRows("SELECT * FROM VALUES (TIMESTAMP_NTZ '2026-01-01 00:00:00') AS t(ts) " +
         "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 1 MICROSECOND RANGE BETWEEN " +
         "TIMESTAMP_NTZ '2026-01-01 00:00:00' - INTERVAL 1500 SECONDS AND " +
         "TIMESTAMP_NTZ '2026-01-01 00:00:00' + INTERVAL 1000 SECONDS)", 2499999999L)
+      // MAX GAP skips only a gap longer than itself, so a gap of 50 minutes still adds too many
+      // rows with MAX GAP 1 HOUR.
+      checkTooManyRows("SELECT * FROM VALUES (TIMESTAMP_NTZ '2026-01-01 00:00:00'), " +
+        "(TIMESTAMP_NTZ '2026-01-01 00:50:00') AS t(ts) GAP FILL (ORDER BY ts " +
+        "BIN WIDTH INTERVAL 1 MICROSECOND MAX GAP INTERVAL 1 HOUR)", 2999999999L)
       // A bin start after the year 9999 is checked first.
       checkOverflow("SELECT * FROM VALUES (TIMESTAMP_NTZ '9999-12-31 00:00:00'), " +
         "(TIMESTAMP_NTZ '9999-12-31 00:00:00' + INTERVAL 2 DAYS) AS t(ts) " +
@@ -1938,11 +1926,6 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
       // added row with every column read.
       val afterYear9999 = s"SELECT count(*) FROM (${input(lastDay, afterLastDay)}) $dayBins"
       checkOverflow(afterYear9999)
-      // The message shows the operation and where the clause is.
-      val position = afterYear9999.indexOf("GAP FILL") + 1
-      assert(intercept[SparkArithmeticException](sql(afterYear9999).collect()).getMessage
-        .startsWith("[DATETIME_OVERFLOW] Datetime operation overflow: compute GAP FILL bin " +
-          s"starts. SQLSTATE: 22008\n== SQL (line 1, position $position) ==\n"))
       // An added row before the year 1.
       checkOverflow(s"SELECT p FROM (${input(
         "TIMESTAMP_NTZ '0001-01-01 00:00:00' - INTERVAL 7 MINUTES")}) " +

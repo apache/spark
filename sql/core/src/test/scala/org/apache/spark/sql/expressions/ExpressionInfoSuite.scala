@@ -205,7 +205,8 @@ class ExpressionInfoSuite extends SharedSparkSession {
       "org.apache.spark.sql.catalyst.expressions.SQLKeywords",
       "org.apache.spark.sql.catalyst.expressions.SparkPartitionID",
       "org.apache.spark.sql.catalyst.expressions.SparkVersion",
-      "org.apache.spark.sql.catalyst.expressions.Uuid")
+      "org.apache.spark.sql.catalyst.expressions.Uuid",
+      "org.apache.spark.sql.catalyst.expressions.UuidV7")
 
     spark.sessionState.functionRegistry.listFunction().foreach { funcId =>
       val info = spark.sessionState.catalog.lookupFunctionInfo(funcId)
@@ -296,6 +297,7 @@ class ExpressionInfoSuite extends SharedSparkSession {
       clonedSpark.conf.set(SQLConf.PARSE_SQL_ENABLED.key, true)
       // The INTERPOLATE examples require their feature flag.
       clonedSpark.conf.set(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key, true)
+      clonedSpark.conf.set(SQLConf.UUID_TYPE_ENABLED.key, true)
       val info = clonedSpark.sessionState.catalog.lookupFunctionInfo(funcId)
       val className = info.getClassName
       if (!ignoreSet.contains(className)) {

@@ -38,7 +38,7 @@ import org.apache.spark.sql.catalyst.util.RebaseDateTime.RebaseSpec
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
 import org.apache.spark.sql.execution.datasources.json.JsonFileFormat
-import org.apache.spark.sql.execution.datasources.parquet.ParquetOptions
+import org.apache.spark.sql.execution.datasources.parquet.{ParquetFileFormat, ParquetOptions}
 import org.apache.spark.sql.execution.datasources.xml.XmlFileFormat
 import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.sources.BaseRelation
@@ -133,7 +133,7 @@ object DataSourceUtils extends PredicateHelper {
    */
   def verifySchema(format: FileFormat, schema: StructType, readOnly: Boolean = false): Unit = {
     TypeUtils.failUnsupportedDataType(schema, SQLConf.get)
-    if (!readOnly) {
+    if (!readOnly && !format.isInstanceOf[ParquetFileFormat]) {
       checkNoUuidWrite(format.toString, schema)
     }
     schema.foreach { field =>
@@ -148,8 +148,8 @@ object DataSourceUtils extends PredicateHelper {
     }
   }
 
-  // Data sources cannot persist UUID values yet. Even formats that accept arbitrary AtomicTypes
-  // must not silently persist it (for example, as an all-null column).
+  // Only Parquet data columns have a UUID encoding. Partition paths are still text, and
+  // formats accepting arbitrary AtomicTypes must not silently write an all-null UUID column.
   private[sql] def checkNoUuidWrite(format: String, schema: StructType): Unit = {
     schema.foreach { field =>
       if (field.dataType.existsRecursively(_.isInstanceOf[UuidType])) {

@@ -215,7 +215,7 @@ object TypeCoercion extends TypeCoercionBase {
       // Cast null type (usually from null literals) into target types
       case (NullType, target) => target.defaultConcreteType
 
-      case (UuidType, target) if !target.isInstanceOf[TypeCollection] => null
+      case (UuidType, _) => null
       case (_, UuidType) => null
 
       case (s1: StringType, s2: StringType) =>

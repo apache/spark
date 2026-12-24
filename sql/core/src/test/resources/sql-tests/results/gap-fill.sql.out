@@ -390,11 +390,8 @@ struct<>
 -- !query output
 org.apache.spark.SparkArithmeticException
 {
-  "errorClass" : "DATETIME_OVERFLOW",
+  "errorClass" : "GAP_FILL_DATETIME_OVERFLOW",
   "sqlState" : "22008",
-  "messageParameters" : {
-    "operation" : "compute GAP FILL bin starts"
-  },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",

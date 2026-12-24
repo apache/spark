@@ -17,10 +17,12 @@
 
 package org.apache.spark.sql.catalyst.parser
 
-import org.apache.spark.{SparkFunSuite, SparkThrowable}
+import org.apache.spark.{SparkException, SparkFunSuite, SparkThrowable}
+import org.apache.spark.sql.catalyst.plans.SQLHelper
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
-class TableSchemaParserSuite extends SparkFunSuite {
+class TableSchemaParserSuite extends SparkFunSuite with SQLHelper {
 
   def parse(sql: String): StructType = CatalystSqlParser.parseTableSchema(sql)
 
@@ -43,6 +45,24 @@ class TableSchemaParserSuite extends SparkFunSuite {
   checkTableSchema(
     "a int comment 'test'",
     new StructType().add("a", "int", nullable = true, "test"))
+
+  test("SPARK-62155: OBJECT column") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      assert(parse("a int, o object<x: int not null, y string comment 'c'>") ===
+        new StructType().add("a", "int").add("o", SqlObjectType(Array(
+          StructField("x", IntegerType, nullable = false),
+          StructField("y", StringType).withComment("c")))))
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[SparkException](parse("o object<x int>")),
+        condition = "FEATURE_NOT_ENABLED",
+        parameters = Map(
+          "featureName" -> "OBJECT type",
+          "configKey" -> "spark.sql.objectType.enabled",
+          "configValue" -> "true"))
+    }
+  }
 
   test("complex hive type") {
     val tableSchemaString =

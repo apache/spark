@@ -68,7 +68,7 @@ private[sql] object ArrowUtils {
 
       // Complex types - recursively check element types
       case ArrayType(elementType, _) => isSupportedByArrow(elementType)
-      case StructType(fields) => fields.forall(f => isSupportedByArrow(f.dataType))
+      case StructLike(fields) => fields.forall(f => isSupportedByArrow(f.dataType))
       case MapType(keyType, valueType, _) =>
         isSupportedByArrow(keyType) && isSupportedByArrow(valueType)
 
@@ -370,7 +370,9 @@ private[sql] object ArrowUtils {
               largeVarTypes,
               Metadata.empty,
               losslessInternalTypes)).asJava)
-      case StructType(fields) =>
+      // OBJECT has no marker in Arrow, so `fromArrowField` reads it back as a STRUCT. Callers that
+      // need the logical type must keep the Spark schema, as the Arrow cache does.
+      case StructLike(fields) =>
         val fieldType =
           new FieldType(nullable, ArrowType.Struct.INSTANCE, null, toArrowMetaData(metadata))
         new Field(
@@ -840,12 +842,12 @@ private[sql] object ArrowUtils {
    */
   private def failDuplicatedFieldNamesImpl(dt: DataType): Unit = {
     dt match {
-      case st: StructType =>
-        if (st.names.toSet.size != st.names.length) {
-          throw ExecutionErrors.duplicatedFieldNameInArrowStructError(
-            st.names.toImmutableArraySeq)
+      case StructLike(fields) =>
+        val names = fields.map(_.name)
+        if (names.toSet.size != names.length) {
+          throw ExecutionErrors.duplicatedFieldNameInArrowStructError(names.toImmutableArraySeq)
         }
-        st.fields.foreach { field => failDuplicatedFieldNamesImpl(field.dataType) }
+        fields.foreach { field => failDuplicatedFieldNamesImpl(field.dataType) }
       case arr: ArrayType =>
         failDuplicatedFieldNamesImpl(arr.elementType)
       case map: MapType =>
@@ -872,21 +874,21 @@ private[sql] object ArrowUtils {
       errorOnDuplicatedFieldNames: Boolean): DataType = dt match {
     case udt: UserDefinedType[_] =>
       deduplicateFieldNames(udt.sqlType, errorOnDuplicatedFieldNames)
-    case st @ StructType(fields) =>
-      val newNames = if (st.names.toSet.size == st.names.length) {
-        st.names
+    case StructLike(fields) =>
+      val names = fields.map(_.name)
+      val newNames = if (names.toSet.size == names.length) {
+        names
       } else {
         if (errorOnDuplicatedFieldNames) {
-          throw ExecutionErrors.duplicatedFieldNameInArrowStructError(
-            st.names.toImmutableArraySeq)
+          throw ExecutionErrors.duplicatedFieldNameInArrowStructError(names.toImmutableArraySeq)
         }
-        val genNawName = st.names.groupBy(identity).map {
+        val genNawName = names.groupBy(identity).map {
           case (name, names) if names.length > 1 =>
             val i = new AtomicInteger()
             name -> { () => s"${name}_${i.getAndIncrement()}" }
           case (name, _) => name -> { () => name }
         }
-        st.names.map(genNawName(_)())
+        names.map(genNawName(_)())
       }
       val newFields =
         fields.zip(newNames).map { case (StructField(_, dataType, nullable, metadata), name) =>
@@ -896,7 +898,10 @@ private[sql] object ArrowUtils {
             nullable,
             metadata)
         }
-      StructType(newFields)
+      dt match {
+        case _: SqlObjectType => SqlObjectType(newFields)
+        case _ => StructType(newFields)
+      }
     case ArrayType(elementType, containsNull) =>
       ArrayType(deduplicateFieldNames(elementType, errorOnDuplicatedFieldNames), containsNull)
     case MapType(keyType, valueType, valueContainsNull) =>

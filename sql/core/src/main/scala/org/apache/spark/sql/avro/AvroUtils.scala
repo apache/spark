@@ -380,18 +380,20 @@ private[sql] object AvroUtils extends Logging {
    */
   class AvroSchemaHelper(
       avroSchema: Schema,
-      catalystSchema: StructType,
+      catalystSchema: DataType,
       avroPath: Seq[String],
       catalystPath: Seq[String],
       positionalFieldMatch: Boolean,
       dataSchemaPositions: Array[Int] = Array.empty) {
+
+    private val catalystFields = StructLike.unapply(catalystSchema).get
     if (avroSchema.getType != Schema.Type.RECORD) {
       throw new IncompatibleSchemaException(
         s"Attempting to treat ${avroSchema.getName} as a RECORD, but it was: ${avroSchema.getType}")
     }
-    require(dataSchemaPositions.isEmpty || dataSchemaPositions.length == catalystSchema.length,
+    require(dataSchemaPositions.isEmpty || dataSchemaPositions.length == catalystFields.length,
       s"Got ${dataSchemaPositions.length} data schema positions for " +
-        s"${catalystSchema.length} Catalyst fields")
+        s"${catalystFields.length} Catalyst fields")
 
     private[this] val avroFieldArray = avroSchema.getFields.asScala.toArray
     private[this] val fieldMap = avroSchema.getFields.asScala
@@ -399,7 +401,7 @@ private[sql] object AvroUtils extends Logging {
       .transform((_, v) => v.toSeq) // toSeq needed for scala 2.13
 
     /** The fields which have matching equivalents in both Avro and Catalyst schemas. */
-    val matchedFields: Seq[AvroMatchedField] = catalystSchema.zipWithIndex.flatMap {
+    val matchedFields: Seq[AvroMatchedField] = catalystFields.toSeq.zipWithIndex.flatMap {
       case (sqlField, sqlPos) =>
         getAvroField(sqlField.name, sqlPos).map(AvroMatchedField(sqlField, sqlPos, _))
     }
@@ -411,7 +413,7 @@ private[sql] object AvroUtils extends Logging {
      * ignore nullable Catalyst fields when checking for extras.
      */
     def validateNoExtraCatalystFields(ignoreNullable: Boolean): Unit =
-      catalystSchema.zipWithIndex.foreach { case (sqlField, sqlPos) =>
+      catalystFields.zipWithIndex.foreach { case (sqlField, sqlPos) =>
         if (getAvroField(sqlField.name, sqlPos).isEmpty &&
           (!ignoreNullable || !sqlField.nullable)) {
           if (positionalFieldMatch) {

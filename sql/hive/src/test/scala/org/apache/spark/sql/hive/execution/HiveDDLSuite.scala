@@ -3601,6 +3601,45 @@ class HiveDDLSuite
     }
   }
 
+  test("SPARK-62155: OBJECT is not Hive compatible, including in nested types") {
+    val obj = SqlObjectType(Array(StructField("a", IntegerType)))
+    Seq(obj, ArrayType(obj), MapType(obj, StringType),
+      MapType(StringType, obj), new StructType().add("o", obj)).foreach { dt =>
+      assert(!HiveExternalCatalog.isHiveCompatibleDataType(dt), dt.sql)
+    }
+    val compatible = MapType(StringType, ArrayType(IntegerType))
+    assert(HiveExternalCatalog.isHiveCompatibleDataType(compatible))
+  }
+
+  test("SPARK-62155: Hive views preserve nested OBJECT metadata with the flag disabled") {
+    val catalog = spark.sharedState.externalCatalog.unwrapped.asInstanceOf[HiveExternalCatalog]
+    def rawSchema: StructType = catalog.getRawTable("default", "v_object").schema
+    withView("v_object") {
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+        sql(
+          """CREATE VIEW v_object AS
+            |SELECT CAST(NULL AS STRUCT<o: OBJECT<a: INT>>) AS s,
+            |       CAST(NULL AS ARRAY<OBJECT<a: INT>>) AS a""".stripMargin)
+        assert(rawSchema == HiveExternalCatalog.EMPTY_DATA_SCHEMA)
+        sql(
+          """ALTER VIEW v_object AS
+            |SELECT CAST(NULL AS STRUCT<o: OBJECT<a: INT>>) AS s,
+            |       CAST(NULL AS ARRAY<OBJECT<a: INT>>) AS a,
+            |       1 AS i""".stripMargin)
+        assert(rawSchema == HiveExternalCatalog.EMPTY_DATA_SCHEMA)
+      }
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+        val columns = sql("DESCRIBE TABLE v_object").collect()
+          .map(r => r.getString(0) -> r.getString(1)).toMap
+        assert(columns("s") == "struct<o:object<a:int>>")
+        assert(columns("a") == "array<object<a:int>>")
+        assert(columns("i") == "int")
+        sql("DROP VIEW v_object")
+        assert(!spark.sessionState.catalog.tableExists(TableIdentifier("v_object")))
+      }
+    }
+  }
+
   test("SPARK-62609: Hive serde tables reject UUID partitions before creation") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       withTable("t_uuid") {
