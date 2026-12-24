@@ -22,11 +22,13 @@ import org.apache.spark.internal.config.SHUFFLE_MANAGER
 import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, IntegerLiteral, SortOrder}
 import org.apache.spark.sql.catalyst.optimizer.{EliminateOffsets, RemoveRedundantSorts}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Offset, Project, RepartitionByExpression, Sort}
+import org.apache.spark.sql.catalyst.plans.physical.UnknownPartitioning
 import org.apache.spark.sql.classic.SparkSession
-import org.apache.spark.sql.execution.{QueryExecution, ReverseMapOrderShuffleManager, SortExec}
+import org.apache.spark.sql.execution.{LogicalRDD, QueryExecution, ReverseMapOrderShuffleManager, SortExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.datasources.{V1WriteCommand, WriteFiles}
+import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions.{array, count, explode, lit, when}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -83,6 +85,32 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest with AdaptiveSpark
       // The original checkpoint directory can be None, so set the variable directly.
       spark.sparkContext.checkpointDir = originalCheckpointDir
     }
+  }
+
+  // A global sort by `a` and `b` behind a Project that does not output `b`. The Project reports no
+  // partitioning, as it does not output every key of the range partitioning of the sort, but it
+  // keeps the ordering by `a`, which holds across the partitions.
+  private def sortedThenProjected(df: DataFrame): DataFrame = df.orderBy($"a", $"b").select($"a")
+
+  // The keys `a` of `input` in their sorted order after the first `offset` of them, which are the
+  // rows of `sortedThenProjected(input)` that an OFFSET by `offset` keeps.
+  private def expectedKeys(offset: Int): Seq[Row] = (offset.toLong until numRows).map(Row(_))
+
+  // The LogicalRDD that a checkpoint or the DataFrame that foreachBatch passes reads.
+  private def logicalRDD(df: DataFrame): LogicalRDD =
+    df.queryExecution.analyzed.collectFirst { case r: LogicalRDD => r }.get
+
+  // Whether `ordering` sorts by the column `a` in ascending order, and by nothing else.
+  private def isAscendingByA(ordering: Seq[SortOrder]): Boolean = ordering match {
+    case Seq(SortOrder(a: AttributeReference, Ascending, _, _)) => a.name == "a"
+    case _ => false
+  }
+
+  // Whether `layout` is range keys by `a` that are not exact, which `Offset.layout` gives for the
+  // plan of `sortedThenProjected` and for that of a global sort by `a`.
+  private def isRangeKeysByA(layout: Option[Offset.PartitionLayout]): Boolean = layout match {
+    case Some(Offset.RangeKeys(keys, false)) => isAscendingByA(keys)
+    case _ => false
   }
 
   // Runs `insert`, an INSERT of a V1 table, and returns the query execution of its write.
@@ -154,6 +182,166 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest with AdaptiveSpark
         Seq(true, false).foreach { aqe =>
           withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
             checkOffsetAtRoot(checkpointed.offset(7).sortWithinPartitions($"a"), expectedRows(7))
+          }
+        }
+      }
+    }
+  }
+
+  Seq(true, false).foreach { reliable =>
+    test("an offset of a checkpoint of a global sort behind a Project that drops a later sort " +
+        s"key keeps the sort order, reliable=$reliable") {
+      // Without AQE, the checkpoint records the ordering by `a` and no partitioning, as the Project
+      // does not output `b`. It takes the layout of its rows from the plan that produced them:
+      // range keys by `a` that are not exact, under which the ordering holds across the partitions.
+      // With the legacy flag, it records no layout, and the OFFSET reports the ordering anyway.
+      Seq(false, true).foreach { legacy =>
+        withClue(s"legacy=$legacy: ") {
+          withSQLConf(SQLConf.LEGACY_OFFSET_INHERITS_LOCAL_ORDERING.key -> legacy.toString) {
+            withCheckpointDir {
+              val checkpointed = withRangePartitions {
+                val ds = sortedThenProjected(input)
+                if (reliable) ds.checkpoint() else ds.localCheckpoint()
+              }
+              Seq(true, false).foreach { aqe =>
+                withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+                  checkOffsetAtRoot(
+                    checkpointed.offset(7).sortWithinPartitions($"a"), expectedKeys(7))
+                }
+              }
+              val scan = logicalRDD(checkpointed)
+              assert(scan.outputPartitioning == UnknownPartitioning(8) &&
+                isAscendingByA(scan.outputOrdering),
+                "Expected the ordering by a and no partitioning: " +
+                  s"${scan.outputPartitioning}, ${scan.outputOrdering}")
+              val layout = scan.partitionLayout
+              assert(if (legacy) layout.isEmpty else isRangeKeysByA(layout),
+                s"Unexpected layout: $layout")
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("an offset of a cache of a checkpoint of a global sort behind a Project that drops a " +
+      "later sort key keeps the sort order") {
+    // The cache takes the layout of the checkpoint, which takes it from the plan that produced the
+    // rows of the checkpoint.
+    val checkpointed = withRangePartitions {
+      sortedThenProjected(input).localCheckpoint()
+    }
+    val cached = checkpointed.cache()
+    try {
+      cached.count()
+      Seq(true, false).foreach { aqe =>
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+          checkOffsetAtRoot(cached.offset(7).sortWithinPartitions($"a"), expectedKeys(7))
+        }
+      }
+    } finally {
+      cached.unpersist(blocking = true)
+    }
+  }
+
+  test("an offset of the DataFrame that foreachBatch passes for a global sort behind a Project " +
+      "that drops a later sort key keeps the sort order") {
+    // A stateful query runs its micro-batches with AQE off, so the DataFrame that foreachBatch
+    // passes for this aggregate in complete mode records the ordering by `a` and no partitioning,
+    // like the checkpoint above, and it takes the layout of its rows from the plan that produced
+    // them. The batch is read with AQE off, as the query runs it, and on. With the legacy flag, it
+    // records no layout, and the OFFSET reports the ordering anyway.
+    Seq(false, true).foreach { legacy =>
+      withClue(s"legacy=$legacy: ") {
+        withSQLConf(
+            SQLConf.LEGACY_OFFSET_INHERITS_LOCAL_ORDERING.key -> legacy.toString,
+            SQLConf.SHUFFLE_PARTITIONS.key -> "8") {
+          withTempDir { dir =>
+            val source = MemoryStream[Long](spark, 4)
+            source.addData(0L until numRows)
+            val aggregated = source.toDF()
+              .select(($"value" * 7 % numRows).as("a"), $"value".as("b"))
+              .groupBy($"a", $"b").count()
+            // The layout of each batch, and the AQE setting, the rows and the optimized plan of
+            // each read of it.
+            @volatile var layouts = Seq.empty[Option[Offset.PartitionLayout]]
+            @volatile var reads = Seq.empty[(Boolean, Seq[Row], LogicalPlan)]
+            val readBatch: (DataFrame, Long) => Unit = { (batch, _) =>
+              layouts :+= logicalRDD(batch).partitionLayout
+              val conf = batch.sparkSession.conf
+              val batchAqe = conf.get(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key)
+              try {
+                Seq(true, false).foreach { aqe =>
+                  conf.set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, aqe.toString)
+                  val df = batch.offset(7).sortWithinPartitions($"a")
+                  reads :+= ((aqe, df.collect().toSeq, df.queryExecution.optimizedPlan))
+                }
+              } finally {
+                conf.set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, batchAqe)
+              }
+            }
+            val query = sortedThenProjected(aggregated).writeStream.outputMode("complete")
+              .option("checkpointLocation", dir.getCanonicalPath)
+              .foreachBatch(readBatch)
+              .start()
+            try {
+              query.processAllAvailable()
+            } finally {
+              query.stop()
+            }
+            assert(reads.map(_._1).toSet == Set(true, false),
+              s"Expected reads with and without AQE: $reads")
+            // The rows are checked first, as in `checkOffsetAtRoot`.
+            reads.foreach { case (aqe, rows, plan) =>
+              withClue(s"AQE $aqe: ") {
+                assert(rows === expectedKeys(7))
+                assert(plan.isInstanceOf[Offset],
+                  s"The sort above the offset should be removed:\n$plan")
+              }
+            }
+            assert(layouts.nonEmpty &&
+              layouts.forall(layout => if (legacy) layout.isEmpty else isRangeKeysByA(layout)),
+              s"Unexpected layouts: $layouts")
+          }
+        }
+      }
+    }
+  }
+
+  test("an offset of a local sort over a checkpoint of a global sort taken with AQE keeps the " +
+      "sort order") {
+    // With AQE, the root of the executed plan reports neither the range partitioning nor the
+    // ordering of the sort, so the checkpoint records neither. It takes the layout of its rows from
+    // the plan that produced them: range keys by `a` that are not exact, under which the ordering
+    // of the local sort by `a` over it holds across the partitions. Without coalescing, the rows
+    // stay in the 8 partitions of the sort. With the legacy flag, the checkpoint records no layout,
+    // and the OFFSET reports the ordering of the local sort anyway.
+    for (legacy <- Seq(false, true); reliable <- Seq(true, false)) {
+      withClue(s"legacy=$legacy, reliable=$reliable: ") {
+        withSQLConf(SQLConf.LEGACY_OFFSET_INHERITS_LOCAL_ORDERING.key -> legacy.toString) {
+          withCheckpointDir {
+            val checkpointed = withSQLConf(
+                SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+                SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+                SQLConf.SHUFFLE_PARTITIONS.key -> "8") {
+              val ds = input.orderBy($"a")
+              if (reliable) ds.checkpoint() else ds.localCheckpoint()
+            }
+            Seq(true, false).foreach { aqe =>
+              withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+                checkOffsetAtRoot(
+                  checkpointed.sortWithinPartitions($"a").offset(7).sortWithinPartitions($"a"),
+                  expectedRows(7))
+              }
+            }
+            val scan = logicalRDD(checkpointed)
+            assert(scan.outputPartitioning == UnknownPartitioning(0) &&
+              scan.outputOrdering.isEmpty && scan.rdd.getNumPartitions == 8,
+              s"Expected 8 partitions, and no partitioning or ordering: " +
+                s"${scan.rdd.getNumPartitions}, ${scan.outputPartitioning}, ${scan.outputOrdering}")
+            val layout = scan.partitionLayout
+            assert(if (legacy) layout.isEmpty else isRangeKeysByA(layout),
+              s"Unexpected layout: $layout")
           }
         }
       }

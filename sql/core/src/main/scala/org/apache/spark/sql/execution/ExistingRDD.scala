@@ -102,11 +102,15 @@ case class LogicalRDD(
     override val isStreaming: Boolean = false,
     @transient stream: Option[SparkDataStream] = None)(
     session: SparkSession,
-    // originStats and originConstraints are intentionally placed to "second" parameter list,
-    // to prevent catalyst rules to mistakenly transform and rewrite them. Do not change this.
+    // originStats, originConstraints and originLayout are intentionally placed to "second"
+    // parameter list, to prevent catalyst rules to mistakenly transform and rewrite them. Do not
+    // change this.
     originStats: Option[Statistics] = None,
     originConstraints: Option[ExpressionSet] = None,
-    fromCheckpoint: Boolean = false)
+    fromCheckpoint: Boolean = false,
+    // How the rows are laid out across the partitions, as `fromDataset` derives it from the
+    // optimized plan whose execution produced them, see `partitionLayout`.
+    originLayout: Option[Offset.PartitionLayout] = None)
   extends LeafNode
   with StreamSourceAwareLogicalPlan
   with MultiInstanceRelation {
@@ -114,11 +118,12 @@ case class LogicalRDD(
   import LogicalRDD._
 
   override protected final def otherCopyArgs: Seq[AnyRef] =
-    session :: originStats :: originConstraints :: Boolean.box(fromCheckpoint) :: Nil
+    session :: originStats :: originConstraints :: Boolean.box(fromCheckpoint) :: originLayout ::
+      Nil
 
   override def newInstance(): LogicalRDD.this.type = {
-    // Keyed by exprId, because the attributes in the partitioning, the ordering, the stats and
-    // the constraints can differ from `output` in qualifier or nullability.
+    // Keyed by exprId, because the attributes in the partitioning, the ordering, the layout, the
+    // stats and the constraints can differ from `output` in qualifier or nullability.
     val rewrite = AttributeMap(output.zip(output.map(_.newInstance())))
 
     val rewrittenPartitioning = outputPartitioning match {
@@ -130,9 +135,11 @@ case class LogicalRDD(
       case p => p
     }
 
-    val rewrittenOrdering = outputOrdering.map(_.transform {
+    def rewriteOrder(order: SortOrder): SortOrder = order.transform {
       case e: Attribute => rewrite.getOrElse(e, e)
-    }.asInstanceOf[SortOrder])
+    }.asInstanceOf[SortOrder]
+    val rewrittenOrdering = outputOrdering.map(rewriteOrder)
+    val rewrittenLayout = originLayout.map(_.mapKeys(rewriteOrder))
 
     val rewrittenStatistics = originStats.map(rewriteStatistics(_, rewrite))
     val rewrittenConstraints = originConstraints.map(rewriteConstraints(_, rewrite))
@@ -145,21 +152,26 @@ case class LogicalRDD(
       rewrittenOrdering,
       isStreaming,
       stream
-    )(session, rewrittenStatistics, rewrittenConstraints, fromCheckpoint).asInstanceOf[this.type]
+    )(session, rewrittenStatistics, rewrittenConstraints, fromCheckpoint, rewrittenLayout)
+      .asInstanceOf[this.type]
   }
 
   override protected def stringArgs: Iterator[Any] = Iterator(output, isStreaming)
 
-  // The scan of the RDD reports `outputPartitioning`, which describes its partitions: one
-  // partition, or a range partitioning by keys that place the rows, so that the rows that are
-  // equal by them share a partition. Of several range partitioning leaves, take the one that
-  // agrees with the ordering.
+  // The layout comes from `outputPartitioning`, which the scan of the RDD reports and which
+  // describes its partitions, when it is one partition or has a range partitioning leaf by keys
+  // that place the rows, so that the rows that are equal by them share a partition. Of several
+  // range partitioning leaves, take the one that agrees with the ordering. Otherwise the layout is
+  // the one that `fromDataset` recorded for the optimized plan whose execution produced the rows,
+  // if any, as for a Project that does not output a later key of a global sort, which reports no
+  // partitioning while it keeps the leading sort orders.
   override private[sql] def partitionLayout: Option[Offset.PartitionLayout] =
     if (outputPartitioning.numPartitions == 1) {
       Some(Offset.OnePartition)
     } else {
       rangeLeaf(PartitioningCollection.flatten(outputPartitioning), outputOrdering)
         .map(range => Offset.RangeKeys(range.ordering, exact = true))
+        .orElse(originLayout)
     }
 
   override def computeStats(): Statistics = {
@@ -184,7 +196,8 @@ case class LogicalRDD(
     .filterNot(SubqueryExpression.hasSubquery)
 
   override def withStream(stream: SparkDataStream): LogicalRDD = {
-    copy(stream = Some(stream))(session, originStats, originConstraints, fromCheckpoint)
+    copy(stream = Some(stream))(
+      session, originStats, originConstraints, fromCheckpoint, originLayout)
   }
 
   override def getStream: Option[SparkDataStream] = stream
@@ -194,7 +207,8 @@ case class LogicalRDD(
 object LogicalRDD extends Logging {
   /**
    * Create a new LogicalRDD based on existing Dataset. Stats and constraints are inherited from
-   * origin Dataset.
+   * origin Dataset, and so is the layout of the rows across the partitions, see `partitionLayout`.
+   * `rdd` must be the result of executing the plan of `originDataset`.
    */
   private[sql] def fromDataset(
       rdd: RDD[InternalRow],
@@ -217,12 +231,13 @@ object LogicalRDD extends Logging {
     def remap[E <: Expression](e: E): E =
       e.transform { case a: Attribute => toOutput.getOrElse(a, a) }.asInstanceOf[E]
     // Like `AliasAwareQueryOutputOrdering`, take the leading sort orders over the output only.
-    val ordering = executedPlan.outputOrdering.map(remap).map { order =>
+    def leadingOverOutput(orders: Seq[SortOrder]): Seq[SortOrder] = orders.map { order =>
       order.children.filter(_.references.subsetOf(outputSet)) match {
         case child +: rest => Some(order.copy(child = child, sameOrderExpressions = rest))
         case _ => None
       }
     }.takeWhile(_.isDefined).flatten
+    val ordering = leadingOverOutput(executedPlan.outputOrdering.map(remap))
     def onOutput(partitioning: Partitioning): Partitioning = partitioning match {
       case p: Expression =>
         val remapped = remap(p)
@@ -238,7 +253,8 @@ object LogicalRDD extends Logging {
     // inner joins. Every leaf describes the same partitioning of the rows. The first leaf is kept,
     // and so is a range partitioning leaf, the one that agrees with the ordering or else the first
     // one, which tells how the rows are laid out across the partitions, see `partitionLayout`. The
-    // scan of the RDD reports both. With the legacy flag, only the first leaf is kept.
+    // scan of the RDD reports both. The layout of the optimized plan is recorded as well, see
+    // below. With the legacy flag, only the first leaf is kept, and no layout is recorded.
     val leaves = PartitioningCollection.flatten(executedPlan.outputPartitioning).map(onOutput)
     val legacy = originDataset.sparkSession.sessionState.conf.getConf(
       SQLConf.LEGACY_OFFSET_INHERITS_LOCAL_ORDERING)
@@ -250,6 +266,28 @@ object LogicalRDD extends Logging {
       case (first, _) => first
     }
 
+    // How the rows are laid out across the partitions, as `Offset.layout` derives it from the
+    // optimized plan, whose execution produced them, as a cache records it. It tells the layout
+    // when the partitioning does not show it, as after a Project that does not output a later key
+    // of a global sort, which reports no partitioning while it keeps the leading sort orders, or
+    // when the root of the executed plan is an AdaptiveSparkPlanExec, which reports no
+    // partitioning. The range keys refer to the output of the optimized plan, so they are mapped
+    // onto `logicalPlan.output` by position, up to the first key that does not map, and they stay
+    // exact only when every key maps.
+    val layout = if (legacy) None else Offset.layout(optimizedPlan).flatMap {
+      case Offset.RangeKeys(keys, exact) =>
+        val fromOptimized = AttributeMap(optimizedPlan.output.zip(logicalPlan.output))
+        val mapped = leadingOverOutput(keys.map(_.transform {
+          case a: Attribute => fromOptimized.getOrElse(a, a)
+        }.asInstanceOf[SortOrder]))
+        if (mapped.isEmpty) {
+          None
+        } else {
+          Some(Offset.RangeKeys(mapped, exact && mapped.length == keys.length))
+        }
+      case onePartition => Some(onePartition)
+    }
+
     LogicalRDD(
       originDataset.logicalPlan.output,
       rdd,
@@ -257,7 +295,7 @@ object LogicalRDD extends Logging {
       ordering,
       isStreaming,
       None
-    )(originDataset.sparkSession, stats, constraints, fromCheckpoint)
+    )(originDataset.sparkSession, stats, constraints, fromCheckpoint, layout)
   }
 
   /**

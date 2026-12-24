@@ -2034,10 +2034,28 @@ class DatasetSuite extends SharedSparkSession
               case _ => Nil
             }.forall(copy.outputSet.contains))
           // With AQE, the root of the executed plan is an AdaptiveSparkPlanExec, which reports
-          // neither its partitioning nor its ordering, so the checkpoint records neither.
+          // neither its partitioning nor its ordering, so the checkpoint records neither. It takes
+          // the layout of its rows from the plan that produced them: the range keys of the sort,
+          // which are not exact.
           val adaptive = checkpoint(input.orderBy($"a"), aqe = true)
           assert(adaptive.outputPartitioning == UnknownPartitioning(0))
-          assert(adaptive.outputOrdering.isEmpty && adaptive.partitionLayout.isEmpty)
+          assert(adaptive.outputOrdering.isEmpty && rangeKeys(adaptive).contains((Seq("a"), false)))
+          // A Project that does not output the later key `b` of a global sort reports no
+          // partitioning, but it keeps the ordering by `a`, which holds across the partitions. The
+          // checkpoint records both, and it takes the layout of its rows from the plan that
+          // produced them: range keys by `a` that are not exact. A copy keeps that layout on its
+          // new output.
+          val projected = checkpoint(input.orderBy($"a", $"b").select($"a"), aqe = false)
+          assert(projected.outputPartitioning ==
+            UnknownPartitioning(spark.sessionState.conf.numShufflePartitions))
+          assert(projected.outputOrdering.map(_.references) == Seq(projected.outputSet))
+          assert(rangeKeys(projected).contains((Seq("a"), false)) && holdsAcross(projected))
+          val renewed = projected.newInstance()
+          assert(rangeKeys(renewed).contains((Seq("a"), false)) && holdsAcross(renewed) &&
+            renewed.partitionLayout.toSeq.flatMap {
+              case Offset.RangeKeys(keys, _) => keys.flatMap(_.references)
+              case _ => Nil
+            }.forall(renewed.outputSet.contains))
           // A range is range partitioned by its ordering, or in a single partition.
           Seq(4, 1).foreach { numSlices =>
             val range = checkpoint(spark.range(0, 20, 1, numSlices).toDF(), aqe = true)
@@ -2049,7 +2067,8 @@ class DatasetSuite extends SharedSparkSession
               Some(Offset.OnePartition)
             }) && holdsAcross(range))
           }
-          // Sorted within each partition only.
+          // Sorted within each partition only, with no layout in the partitioning or in the plan
+          // that produced the rows.
           val local = checkpoint(input.repartition(4, $"a").sortWithinPartitions($"a"), aqe = false)
           assert(local.outputOrdering.nonEmpty && local.partitionLayout.isEmpty &&
             !holdsAcross(local))
@@ -2065,6 +2084,16 @@ class DatasetSuite extends SharedSparkSession
           val unordered = checkpoint(input.repartitionByRange(4, $"b"), aqe = false)
           assert(unordered.outputOrdering.isEmpty &&
             rangeKeys(unordered).contains((Seq("b"), true)))
+          // With the legacy flag, the checkpoint records the first partitioning of its plan and no
+          // layout.
+          withSQLConf(SQLConf.LEGACY_OFFSET_INHERITS_LOCAL_ORDERING.key -> "true") {
+            val legacyProjected = checkpoint(input.orderBy($"a", $"b").select($"a"), aqe = false)
+            assert(legacyProjected.outputPartitioning == projected.outputPartitioning &&
+              legacyProjected.outputOrdering.nonEmpty && legacyProjected.partitionLayout.isEmpty)
+            val legacyAdaptive = checkpoint(input.orderBy($"a"), aqe = true)
+            assert(legacyAdaptive.outputPartitioning == UnknownPartitioning(0) &&
+              legacyAdaptive.partitionLayout.isEmpty)
+          }
         }
       } finally {
         // The original checkpoint directory can be None, so set the variable directly.

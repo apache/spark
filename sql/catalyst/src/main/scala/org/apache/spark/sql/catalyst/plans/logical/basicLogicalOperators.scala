@@ -1832,9 +1832,10 @@ case class Expand(
  * TODO: Two kinds of single-partition reads can still lose an ordering that an offset reports.
  * Keeping the partition order on them is left to a follow-up: (1) the read of a non-root offset
  * that InsertSortForLimitAndOffset does not sort again, such as that of an offset of a local sort
- * by a strict prefix of the keys of a range repartition, and every such read when
- * spark.sql.orderingAwareLimitOffset is false; (2) the read of a root offset over a child with
- * more than one partition that runs through CollectLimitExec.doExecute rather than
+ * by a strict prefix of the keys of a range repartition, or that of an offset over a checkpoint
+ * or a foreachBatch DataFrame whose layout comes from the plan that produced its rows, and every
+ * such read when spark.sql.orderingAwareLimitOffset is false; (2) the read of a root offset over
+ * a child with more than one partition that runs through CollectLimitExec.doExecute rather than
  * executeCollect, such as for a cache build, Dataset.checkpoint or Dataset.localCheckpoint.
  */
 case class Offset(offsetExpr: Expression, child: LogicalPlan)
