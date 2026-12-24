@@ -3664,6 +3664,26 @@ class CollectionExpressionsSuite
       Seq(null, 1d, 2d, Double.NaN))
   }
 
+  test("SPARK-63221: SortArray on a UDT over a primitive type") {
+    // Generated code only: interpreted evaluation cannot order an array of a UDT.
+    val codegenOnly = CodegenObjectFactoryMode.CODEGEN_ONLY.toString
+    withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> codegenOnly) {
+      Seq[(UserDefinedType[_], Any, Any)](
+        (new WrappedDoubleUDT, 1.0, Double.NaN),
+        (new WrappedFloatUDT, 1.0f, Float.NaN),
+        (new WrappedBooleanUDT, false, true)).foreach { case (udt, low, high) =>
+        val array = BoundReference(0, ArrayType(udt, containsNull = false), nullable = false)
+        val input = InternalRow(new GenericArrayData(Array(high, low, high)))
+        Seq(true -> Array(low, high, high), false -> Array(high, high, low)).foreach {
+          case (ascendingOrder, expected) =>
+            val sorted = SortArray(array, Literal(ascendingOrder))
+            val actual = evaluateWithMutableProjection(sorted, input)
+            assert(checkResult(actual, new GenericArrayData(expected), sorted), sorted)
+        }
+      }
+    }
+  }
+
   test("SPARK-39184: Avoid ArrayIndexOutOfBoundsException when crossing DST boundary") {
     DateTimeTestUtils.withDefaultTimeZone(LA) {
       checkEvaluation(new Sequence(

@@ -572,6 +572,36 @@ class PredicateSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(GreaterThan(Literal(0.0F), Literal(-0.0F)), false)
   }
 
+  test("SPARK-63221: compare values of a UDT over a primitive type") {
+    Seq[(UserDefinedType[_], Any, Any)](
+      (new WrappedDoubleUDT, 1.0, Double.NaN),
+      (new WrappedFloatUDT, 1.0f, Float.NaN),
+      (new WrappedBooleanUDT, false, true)).foreach { case (udt, low, high) =>
+      val a = BoundReference(0, udt, nullable = false)
+      val b = BoundReference(1, udt, nullable = false)
+      // The values come from a row: generated code does not compile a non-null literal of a UDT
+      // over a primitive type.
+      val lowHigh = create_row(low, high)
+      val highHigh = create_row(high, high)
+
+      checkEvaluation(EqualTo(a, b), true, highHigh)
+      checkEvaluation(EqualTo(a, b), false, lowHigh)
+      checkEvaluation(EqualNullSafe(a, b), true, highHigh)
+      checkEvaluation(In(a, Seq(b)), true, highHigh)
+      checkEvaluation(LessThan(a, b), true, lowHigh)
+      checkEvaluation(LessThanOrEqual(a, b), true, highHigh)
+      checkEvaluation(GreaterThan(b, a), true, lowHigh)
+      checkEvaluation(GreaterThanOrEqual(a, b), true, highHigh)
+      checkEvaluation(Greatest(Seq(a, b)), high, lowHigh)
+      checkEvaluation(Least(Seq(a, b)), low, lowHigh)
+
+      // A struct is compared through the generated ordering of its fields.
+      def struct(e: Expression): Expression = CreateStruct(Seq(e))
+      checkEvaluation(EqualTo(struct(a), struct(b)), false, lowHigh)
+      checkEvaluation(LessThan(struct(a), struct(b)), true, lowHigh)
+    }
+  }
+
   test("SPARK-60150: comparisons exempt from normalization agree with normalized values") {
     // PushPredicateThroughNonJoin pushes these comparisons below an Aggregate without
     // normalizing a float/double grouping key that is a direct operand, so each must give the
