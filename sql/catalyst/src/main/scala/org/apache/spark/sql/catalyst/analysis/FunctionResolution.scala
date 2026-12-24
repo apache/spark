@@ -129,7 +129,14 @@ class FunctionResolution(
     if (nameParts.size == 1) {
       // Built lazily so an early-returning consumer (built-in hit, routed direct-star owner walk)
       // skips concatenating the unused PATH suffix; consumers walk candidates in order.
-      sqlResolutionPathEntriesForAnalysis.to(LazyList).map(_ ++ nameParts)
+      val candidates = sqlResolutionPathEntriesForAnalysis.to(LazyList).map(_ ++ nameParts)
+      if (deferDisabledObjectBuiltin(nameParts)) {
+        // A disabled constructor must not hide routines that existed before the builtin was added.
+        val (builtin, others) = candidates.partition(isSystemBuiltinCandidate)
+        others ++ builtin
+      } else {
+        candidates
+      }
     } else if (nameParts.size == 2 &&
         FunctionResolution.sessionNamespaceKind(nameParts).isDefined) {
       val systemCandidate = CatalogManager.SYSTEM_CATALOG_NAME +: nameParts
@@ -146,18 +153,8 @@ class FunctionResolution(
   private def deferDisabledObjectBuiltin(nameParts: Seq[String]): Boolean =
     nameParts.size == 1 && v1SessionCatalog.disabledObjectBuiltin(nameParts.head)
 
-  // A disabled constructor must not hide routines that existed before the builtin was added.
-  private def scalarResolutionCandidates(nameParts: Seq[String]): Seq[Seq[String]] = {
-    val candidates = resolutionCandidates(nameParts)
-    if (deferDisabledObjectBuiltin(nameParts)) {
-      candidates.filterNot(isSystemBuiltinCandidate) ++ candidates.filter(isSystemBuiltinCandidate)
-    } else {
-      candidates
-    }
-  }
-
   private def disabledObjectOwner(nameParts: Seq[String]): Option[Seq[String]] =
-    scalarResolutionCandidates(nameParts)
+    resolutionCandidates(nameParts)
       .find(functionCandidateIdentity(_, tableFunction = false).isDefined)
 
   private def resolveFunctionCandidate(
@@ -255,7 +252,7 @@ class FunctionResolution(
         }
       }
 
-      val candidates = scalarResolutionCandidates(unresolvedFunc.nameParts)
+      val candidates = resolutionCandidates(unresolvedFunc.nameParts)
       for (nameParts <- candidates) {
         resolveFunctionCandidate(nameParts, unresolvedFunc) match {
           case Some(expr) => return expr
@@ -596,7 +593,7 @@ class FunctionResolution(
   private def routedSqlJsonStarOwnerFromPath(
       nameParts: Seq[String],
       name: String): RoutedSqlJsonStarOwner = {
-    for (candidate <- scalarResolutionCandidates(nameParts)) {
+    for (candidate <- resolutionCandidates(nameParts)) {
       if (isSystemBuiltinCandidate(candidate)) {
         return if (v1SessionCatalog.isStockBuiltinFunction(name)) {
           RoutedSqlJsonStarOwner.RejectStockBuiltin
@@ -627,11 +624,9 @@ class FunctionResolution(
    */
   private[analysis] def lookupFunctionIdentity(
       nameParts: Seq[String],
-      tableFunction: Boolean): Option[Seq[String]] = {
-    val candidates =
-      if (tableFunction) resolutionCandidates(nameParts) else scalarResolutionCandidates(nameParts)
-    candidates.iterator.flatMap(functionCandidateIdentity(_, tableFunction)).nextOption()
-  }
+      tableFunction: Boolean): Option[Seq[String]] =
+    resolutionCandidates(nameParts).iterator.flatMap(functionCandidateIdentity(_, tableFunction))
+      .nextOption()
 
   private def functionCandidateIdentity(
       candidate: Seq[String],

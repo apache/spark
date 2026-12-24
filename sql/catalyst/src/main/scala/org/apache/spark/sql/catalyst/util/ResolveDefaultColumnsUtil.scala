@@ -530,6 +530,10 @@ object ResolveDefaultColumns extends QueryErrorsBase
         row.values.zip(structType.fields).map { case (v, field) =>
           s"'${field.name}', ${existenceDefaultSQL(v, field.dataType)}"
         }.mkString("NAMED_STRUCT(", ", ", ")")
+      case (row: GenericInternalRow, objectType: SqlObjectType) =>
+        row.values.zip(objectType.fields).map { case (v, field) =>
+          s"${ExprLiteral(field.name).sql}, ${existenceDefaultSQL(v, field.dataType)}"
+        }.mkString("OBJECT(", ", ", ")")
       case (map: ArrayBasedMapData, MapType(keyType, valueType, _)) =>
         (map.keyArray, map.valueArray) match {
           case (keys: GenericArrayData, values: GenericArrayData) =>

@@ -108,6 +108,25 @@ class FunctionQualificationSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62157: disabled OBJECT preserves user table functions") {
+    Seq("true", "false").foreach { pathEnabled =>
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
+          SQLConf.SESSION_FUNCTION_RESOLUTION_ORDER.key -> "second",
+          SQLConf.PATH_ENABLED.key -> pathEnabled) {
+        try {
+          sql("CREATE FUNCTION default.object(n INT) RETURNS TABLE(x INT) RETURN SELECT n + 100")
+          checkAnswer(sql("SELECT * FROM object(3)"), Row(103))
+          sql("CREATE TEMPORARY FUNCTION object(n INT) RETURNS TABLE(x INT) RETURN SELECT n")
+          checkAnswer(sql("SELECT * FROM object(3)"), Row(3))
+        } finally {
+          sql("DROP TEMPORARY FUNCTION IF EXISTS object")
+          sql("DROP FUNCTION IF EXISTS default.object")
+        }
+      }
+    }
+  }
+
   test("SPARK-62157: disabled OBJECT preserves Scala UDF calls") {
     Seq(false, true).foreach { tentative =>
       withSQLConf(
