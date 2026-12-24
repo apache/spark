@@ -950,7 +950,7 @@ private[columnar] object ColumnType {
       case dt: DecimalType => LARGE_DECIMAL(dt)
       case arr: ArrayType => ARRAY(PhysicalArrayType(arr.elementType, arr.containsNull))
       case map: MapType => MAP(PhysicalMapType(map.keyType, map.valueType, map.valueContainsNull))
-      case struct: StructType => STRUCT(PhysicalStructType(struct.fields))
+      case StructLike(fields) => STRUCT(PhysicalStructType(fields))
       case udt: UserDefinedType[_] => ColumnType(udt.sqlType)
       // A framework type stored as a struct, such as FileType, is cached as its representation.
       case _ => TypeOps.rowRepresentation(dataType) match {

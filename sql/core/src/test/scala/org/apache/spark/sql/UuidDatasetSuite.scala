@@ -26,13 +26,14 @@ import org.apache.spark.{SPARK_DOC_ROOT, SparkRuntimeException, SparkUnsupported
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders
 import org.apache.spark.sql.catalyst.expressions.{UuidAsStringTestUDT, UuidHolder}
 import org.apache.spark.sql.execution.HiveResult
+import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.streaming.StreamTest
 import org.apache.spark.sql.types._
 
 case class UuidRecord(id: UUID, optional: Option[UUID], ids: Seq[UUID])
 
-class UuidDatasetSuite extends QueryTest with SharedSparkSession {
+class UuidDatasetSuite extends StreamTest {
   import testImplicits._
 
   // EncoderImplicits does not expose a UUID encoder while the type is in preview.
@@ -101,6 +102,26 @@ class UuidDatasetSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  testWithWholeStageCodegenOnAndOff(
+      "UUID literal filters a UUID column in batch and streaming queries") { codegen =>
+    val mode = if (codegen.toBoolean) "CODEGEN_ONLY" else "NO_CODEGEN"
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.CODEGEN_FACTORY_MODE.key -> mode) {
+      val predicate = "id = UUID '00112233445566778899AABBCCDDEEFF'"
+      val other = UUID.fromString("00112233-4455-6677-8899-aabbccddeefe")
+      // Use an RDD so the optimizer cannot evaluate the filter on a LocalRelation.
+      val input = spark.sparkContext.parallelize(Seq(value, other, null))
+      val batch = spark.createDataset(input).toDF("id")
+      checkAnswer(batch.filter(predicate), Row(value))
+
+      val stream = MemoryStream[UUID](spark)
+      testStream(stream.toDS().toDF("id").filter(predicate))(
+        AddData(stream, value, other, null),
+        CheckAnswer(Row(value)))
+    }
+  }
+
   test("UUID display, Row JSON, Hive output, and EXPLAIN use canonical text") {
     for (mode <- Seq("CODEGEN_ONLY", "NO_CODEGEN")) {
       withSQLConf(
@@ -128,6 +149,152 @@ class UuidDatasetSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("UUID casts evaluate nonconstant input in interpreted and generated plans") {
+    for (codegen <- Seq(true, false)) {
+      withSQLConf(
+          SQLConf.UUID_TYPE_ENABLED.key -> "true",
+          SQLConf.CODEGEN_FACTORY_MODE.key -> (if (codegen) "CODEGEN_ONLY" else "NO_CODEGEN"),
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
+        val input = spark.range(4).selectExpr(
+          s"CASE id WHEN 0 THEN '$value' WHEN 1 THEN 'bad' WHEN 2 THEN '$max' END AS s")
+        val expected = Seq(Row(value, value.toString), Row(null, null), Row(max, max.toString),
+          Row(null, null))
+        checkAnswer(input.selectExpr("try_cast(s as uuid) AS u", "cast(u as string)"), expected)
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+          checkAnswer(input.selectExpr("cast(s as uuid) AS u", "cast(u as string)"), expected)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: UUID casts ignore CHAR padding even when read as STRING") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("uuid_char_input") {
+        sql("CREATE TABLE uuid_char_input (c CHAR(40)) USING parquet")
+        sql(s"INSERT INTO uuid_char_input VALUES ('$value')")
+        checkAnswer(sql("SELECT typeof(c), length(c) FROM uuid_char_input"), Row("string", 40))
+        val query = "SELECT CAST(c AS UUID), TRY_CAST(c AS UUID) FROM uuid_char_input"
+        checkAnswer(sql(query), Row(value, value))
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+          checkAnswer(sql(query), Row(value, value))
+        }
+        for (setting <- Seq(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS,
+            SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO)) {
+          withSQLConf(setting.key -> "true") {
+            checkAnswer(sql(query), Row(value, value))
+            checkAnswer(sql(s"SELECT TRY_CAST(UUID '$value' AS VARCHAR(35)), " +
+              s"length(CAST(UUID '$value' AS CHAR(40)))"), Row(null, 40))
+          }
+        }
+      }
+    }
+  }
+
+  testWithWholeStageCodegenOnAndOff(
+      "SPARK-62609: malformed CHAR to UUID reports the original value and cast") { codegen =>
+    val mode = if (codegen.toBoolean) "CODEGEN_ONLY" else "NO_CODEGEN"
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+        SQLConf.CODEGEN_FACTORY_MODE.key -> mode) {
+      withTable("uuid_bad_char") {
+        sql("CREATE TABLE uuid_bad_char (c CHAR(40)) USING parquet")
+        sql("INSERT INTO uuid_bad_char VALUES ('bad')")
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            sql("SELECT CAST(c AS UUID) FROM uuid_bad_char").collect()
+          },
+          condition = "CAST_INVALID_INPUT",
+          parameters = Map(
+            "expression" -> s"'${"bad".padTo(40, ' ')}'",
+            "sourceType" -> "\"CHAR(40)\"",
+            "targetType" -> "\"UUID\"",
+            "ansiConfig" -> "\"spark.sql.ansi.enabled\""),
+          context = ExpectedContext(fragment = "CAST(c AS UUID)", start = 7, stop = 21))
+      }
+    }
+  }
+
+  test("SPARK-62609: nested UUID casts handle invalid elements and empty maps") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+      for (ansi <- Seq("true", "false")) {
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+          checkAnswer(sql("SELECT CAST(CAST(map() AS MAP<UUID, INT>) AS MAP<CHAR(35), INT>)"),
+            Row(Map.empty[String, Int]))
+          checkAnswer(sql(
+            s"""SELECT CAST(array('$value') AS ARRAY<UUID>),
+               |       TRY_CAST(array('$value', 'bad') AS ARRAY<UUID>),
+               |       TRY_CAST(map(1, '$value', 2, 'bad') AS MAP<INT, UUID>),
+               |       TRY_CAST(array(UUID '$value') AS ARRAY<VARCHAR(35)>)""".stripMargin),
+            Row(Seq(value), Seq(value, null), Map(1 -> value, 2 -> null), Seq(null)))
+        }
+      }
+    }
+  }
+
+  private def checkUuidAssignmentError(query: String): Unit = {
+    val e = intercept[AnalysisException] { sql(query).collect() }
+    assert(e.getCondition == "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", e.getMessage)
+  }
+
+  test("SPARK-62609: SQL function arguments, defaults and returns need explicit UUID casts") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withUserDefinedFunction("uuid_id" -> true, "text_id" -> true, "bad_uuid" -> true) {
+        sql("CREATE TEMPORARY FUNCTION uuid_id(x UUID) RETURNS UUID RETURN x")
+        sql("CREATE TEMPORARY FUNCTION text_id(x STRING) RETURNS STRING RETURN x")
+        for (ansi <- Seq("true", "false")) {
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+            checkUuidAssignmentError(s"SELECT uuid_id('$value')")
+            checkUuidAssignmentError(s"SELECT text_id(UUID '$value')")
+            checkUuidAssignmentError("CREATE TEMPORARY FUNCTION bad_uuid() " +
+              s"RETURNS UUID RETURN '$value'")
+            checkUuidAssignmentError("CREATE TEMPORARY FUNCTION bad_uuid(x UUID DEFAULT " +
+              s"'$value') RETURNS UUID RETURN x")
+            checkAnswer(sql(s"SELECT uuid_id(CAST('$value' AS UUID))"), Row(value))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: SQL table function arguments and results need explicit UUID casts") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withUserDefinedFunction("uuid_rows" -> true, "uuid_result" -> true) {
+        sql("CREATE TEMPORARY FUNCTION uuid_rows(x UUID, n INT) " +
+          "RETURNS TABLE(id UUID, num INT) RETURN SELECT x, n")
+        checkUuidAssignmentError(s"SELECT * FROM uuid_rows('$value', 1)")
+        checkAnswer(sql(s"SELECT * FROM uuid_rows(UUID '$value', '42')"), Row(value, 42))
+        sql("CREATE TEMPORARY FUNCTION uuid_result() RETURNS TABLE(id UUID) " +
+          s"RETURN SELECT '$value'")
+        checkUuidAssignmentError("SELECT * FROM uuid_result()")
+      }
+    }
+  }
+
+  test("variable assignments require explicit UUID conversions") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      for ((target, input) <- Seq(("UUID", s"'$value'"), ("STRING", s"UUID '$value'"))) {
+        try {
+          checkUuidAssignmentError(s"DECLARE uuid_var $target DEFAULT $input")
+          sql(s"DECLARE uuid_var $target")
+          checkUuidAssignmentError(s"SET VAR uuid_var = $input")
+          sql(s"SET VAR uuid_var = CAST($input AS $target)")
+          checkAnswer(sql("SELECT CAST(uuid_var AS STRING)"), Row(value.toString))
+        } finally {
+          sql("DROP TEMPORARY VARIABLE IF EXISTS uuid_var")
+        }
+      }
+    }
+  }
+
   test("UUID expressions do not implicitly mix with STRING") {
     for (ansi <- Seq("true", "false")) {
       withSQLConf(
@@ -137,13 +304,22 @@ class UuidDatasetSuite extends QueryTest with SharedSparkSession {
         Seq(
           "id = '00112233-4455-6677-8899-aabbccddeeff'",
           "id IN ('00112233-4455-6677-8899-aabbccddeeff')",
+          s"id BETWEEN '$value' AND '$max'",
+          "if(true, id, 'x')",
           "coalesce(id, 'x')",
           "array(id, 'x')",
+          s"array_contains(array(id), '$value')",
+          "length(id)",
           "concat(id, 'x')",
           "upper(id)").foreach { expression =>
           intercept[AnalysisException] { df.selectExpr(expression).collect() }
         }
         checkAnswer(df.selectExpr("cast(id as string)"), Row(value.toString))
+        intercept[AnalysisException] { df.union(Seq(value.toString).toDF("id")).collect() }
+        val pivotError = intercept[AnalysisException] {
+          df.groupBy().pivot("id", Seq(value.toString)).count().collect()
+        }
+        assert(pivotError.getCondition == "PIVOT_VALUE_DATA_TYPE_MISMATCH")
       }
     }
   }
