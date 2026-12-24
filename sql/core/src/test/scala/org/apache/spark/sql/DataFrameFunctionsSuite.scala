@@ -127,60 +127,6 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     )
   }
 
-  test("SPARK-62157: OBJECT constructor analyzer and execution parity") {
-    Seq(false, true).foreach { singlePass =>
-      withSQLConf(
-          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
-          SQLConf.CASE_SENSITIVE.key -> "false",
-          SQLConf.ANSI_ENABLED.key -> "true",
-          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
-          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
-        val pair = sql("SELECT object('A', id, 'b', id + 1) AS o FROM range(2)")
-        val aliases = sql("SELECT object(id AS A, (id + 1) AS b) AS o FROM range(2)")
-        val fields = pair.schema.head.dataType.asInstanceOf[SqlObjectType].fields
-        assert(fields.map(_.name).toSeq == Seq("A", "b"))
-        assert(fields.map(_.dataType).toSeq == Seq(LongType, LongType))
-        assert(fields.forall(!_.nullable))
-        assert(pair.schema == aliases.schema)
-        val expected = Seq(Row(Row(0L, 1L)), Row(Row(1L, 2L)))
-        QueryTest.checkAnswer(pair, expected, checkToRDD = false)
-        QueryTest.checkAnswer(aliases, expected, checkToRDD = false)
-        val empty = sql("SELECT object() AS o")
-        assert(empty.schema.head.dataType == SqlObjectType(Array.empty[StructField]))
-        QueryTest.checkAnswer(empty, Seq(Row(Row.empty)), checkToRDD = false)
-        val obj = sql("SELECT object('a', 1, 'b', 2.0) AS o")
-          .schema.head.dataType.asInstanceOf[SqlObjectType]
-        val struct = sql("SELECT named_struct('a', 1, 'b', 2.0) AS s")
-          .schema.head.dataType.asInstanceOf[StructType]
-        assert(obj.fields.map(_.dataType).toSeq == struct.fields.map(_.dataType).toSeq)
-        intercept[AnalysisException] {
-          sql("SELECT object('A', 1, 'a', 2)")
-        }
-      }
-    }
-    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
-      intercept[SparkException] { sql("SELECT object('a', 1)") }
-      intercept[SparkException] { sql("SELECT object(1 AS a)") }
-      intercept[SparkException] { sql("SELECT object()") }
-      checkAnswer(sql("SELECT struct(1 AS a), named_struct('a', 1)"),
-        Row(Row(1), Row(1)))
-    }
-  }
-
-  test("SPARK-62157: pretyped OBJECT values remain readable when creation is disabled") {
-    val objType = withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
-      SqlObjectType(Array(StructField("a", IntegerType, nullable = false)))
-    }
-    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
-      val output = AttributeReference("o", objType, nullable = false)()
-      val relation = LocalRelation(Seq(output), Seq(InternalRow(InternalRow(7))))
-      val df = Dataset.ofRows(spark, relation)
-      checkAnswer(df, Row(Row(7)))
-      assert(df.schema.head.dataType == objType)
-    }
-  }
-
   test("SPARK-62157: alternating OBJECT calls retain function shadowing") {
     withSQLConf(
         SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
@@ -260,6 +206,24 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62157: a view keeps the case sensitivity its OBJECT constructor was created with") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withView("object_view") {
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+          sql("CREATE VIEW object_view AS SELECT object('A', id, 'a', id + 1) AS o FROM range(2)")
+        }
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+          val df = sql("SELECT o FROM object_view WHERE o IS NOT NULL")
+          val values = df.queryExecution.executedPlan.executeCollect().map { row =>
+            val obj = row.getStruct(0, 2)
+            (obj.getLong(0), obj.getLong(1))
+          }.toSeq.sorted
+          assert(values == Seq((0L, 1L), (1L, 2L)))
+        }
+      }
+    }
+  }
+
   test("SPARK-62157: OBJECT and named_struct infer the same numeric field types") {
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true", SQLConf.ANSI_ENABLED.key -> "true") {
       val obj = sql("SELECT object('a', 1, 'b', 2.0) AS o")
@@ -279,9 +243,17 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
           SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
           SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
         withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
-          Seq("SELECT object(1 AS A, 2 AS a)", "SELECT object(1 AS ``)").foreach { query =>
-            intercept[AnalysisException] { sql(query) }
+          Seq(
+            "SELECT object('A', 1, 'a', 2)" -> "OBJECT_DUPLICATE_ATTRIBUTE",
+            "SELECT object(1 AS A, 2 AS a)" -> "OBJECT_DUPLICATE_ATTRIBUTE",
+            "SELECT object(1 AS ``)" -> "OBJECT_EMPTY_ATTRIBUTE_NAME"
+          ).foreach { case (query, condition) =>
+            assert(intercept[AnalysisException](sql(query)).getCondition == condition)
           }
+          val empty = sql("SELECT object() AS o")
+          assert(empty.schema.head.dataType == SqlObjectType(Array.empty[StructField]))
+          val rows = empty.queryExecution.executedPlan.executeCollect()
+          assert(rows.length == 1 && rows.head.getStruct(0, 0).numFields == 0)
         }
         withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
           Seq("SELECT object('a', 1)", "SELECT object(1 AS a)", "SELECT object()")

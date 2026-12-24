@@ -4689,9 +4689,6 @@ class AstBuilder extends DataTypeAstBuilder
       case expressions =>
         expressions
     }
-    if (name.equalsIgnoreCase("object") && arguments.exists(_.isInstanceOf[Star])) {
-      operationNotAllowed("Star is not allowed in OBJECT constructors", ctx)
-    }
     // ORDER BY in the argument list, as in array_agg(x ORDER BY y), is a shorthand for
     // WITHIN GROUP (ORDER BY ...).
     val argumentOrder = Option(ctx.functionArgumentOrder)

@@ -21,7 +21,7 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.{Resolver, TypeCheckResult, TypeCoercion, TypeCoercionValidation, UnresolvedAttribute, UnresolvedExtractValue}
+import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, Resolver, TypeCheckResult, TypeCoercion, TypeCoercionValidation, UnresolvedAttribute, UnresolvedExtractValue}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry.{FUNC_ALIAS, FunctionBuilder}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.Cast._
@@ -582,7 +582,68 @@ case class CreateNamedStruct(children: Seq[Expression]) extends Expression with 
     newChildren: IndexedSeq[Expression]): CreateNamedStruct = copy(children = newChildren)
 }
 
-/** Creates an OBJECT from alternating attribute names and values. */
+/**
+ * Creates an OBJECT from alternating attribute names and values, with the same layout as
+ * [[CreateNamedStruct]].
+ *
+ * `caseSensitive` is the case sensitivity of the session that builds the expression. It is kept
+ * here so that copying a resolved expression in another session does not validate the names again
+ * under that session's setting.
+ */
+case class CreateSqlObject(
+    children: Seq[Expression],
+    caseSensitive: Boolean = SQLConf.get.caseSensitiveAnalysis)
+  extends Expression with NoThrow {
+
+  @transient private lazy val struct: CreateNamedStruct = CreateNamedStruct(children)
+
+  private lazy val resolvedDataType: SqlObjectType = SqlObjectType(struct.dataType.fields)
+
+  override def nullable: Boolean = false
+  override def foldable: Boolean = children.size % 2 == 0 && struct.foldable
+  override def contextIndependentFoldable: Boolean = children.forall(_.contextIndependentFoldable)
+  override def prettyName: String = "object"
+  override protected def stringArgs: Iterator[Any] = Iterator(children)
+
+  override def dataType: SqlObjectType = {
+    // The analyzer can ask for a type before its children or names have been validated.
+    val names = children.indices.filter(_ % 2 == 0).map(children)
+    if (children.size % 2 != 0 || !children.forall(_.resolved) ||
+        !names.forall(e => e.foldable && e.dataType.isInstanceOf[StringType] &&
+          e.eval(EmptyRow) != null)) {
+      SqlObjectType(Array.empty[StructField])
+    } else {
+      resolvedDataType
+    }
+  }
+
+  override def checkInputDataTypes(): TypeCheckResult = {
+    if (children.size % 2 != 0) {
+      throw QueryCompilationErrors.wrongNumArgsError(
+        toSQLId(prettyName), Seq("2n (n >= 0)"), children.length)
+    }
+    val result = struct.checkInputDataTypes()
+    if (result.isSuccess) {
+      // Building the type rejects empty and repeated names.
+      dataType.checkAttributeNames(caseSensitive)
+    }
+    result
+  }
+
+  override def eval(input: InternalRow): Any = struct.eval(input)
+
+  override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
+    struct.doGenCode(ctx, ev)
+
+  override protected def withNewChildrenInternal(
+      newChildren: IndexedSeq[Expression]): CreateSqlObject = copy(children = newChildren)
+}
+
+/**
+ * Builds the OBJECT constructor. The feature flag is checked here, when a call is resolved, and
+ * not in [[CreateSqlObject]], so that copying a resolved expression does not depend on the active
+ * session.
+ */
 @ExpressionDescription(
   usage = "_FUNC_(name1, value1, ...) - Creates an object with the given names and values.",
   arguments = """
@@ -600,49 +661,11 @@ case class CreateNamedStruct(children: Seq[Expression]) extends Expression with 
   """,
   since = "4.5.0",
   group = "struct_funcs")
-case class CreateSqlObject(children: Seq[Expression]) extends Expression with NoThrow {
-  @transient private lazy val struct: CreateNamedStruct = CreateNamedStruct(children)
-
-  // Preserve the validated type when the analyzed plan is later used by another session.
-  private lazy val resolvedDataType: SqlObjectType = SqlObjectType(struct.dataType.fields)
-
-  override def nullable: Boolean = false
-  override def foldable: Boolean = children.size % 2 == 0 && struct.foldable
-  override def contextIndependentFoldable: Boolean = children.forall(_.contextIndependentFoldable)
-  override def prettyName: String = "object"
-
-  override def dataType: SqlObjectType = {
-    // The analyzer can ask for a type before its children or names have been validated.
-    val names = children.indices.filter(_ % 2 == 0).map(children)
-    if (children.size % 2 != 0 || !children.forall(_.resolved) ||
-        !names.forall(e => e.foldable && e.dataType.isInstanceOf[StringType] &&
-          e.eval(EmptyRow) != null)) {
-      SqlObjectType(Array.empty[StructField])
-    } else {
-      resolvedDataType
-    }
-  }
-
-  override def checkInputDataTypes(): TypeCheckResult = {
+object CreateSqlObjectExpressionBuilder extends ExpressionBuilder {
+  override def build(funcName: String, expressions: Seq[Expression]): Expression = {
     DataTypeErrors.checkObjectTypeEnabled()
-    if (children.size % 2 != 0) {
-      throw QueryCompilationErrors.wrongNumArgsError(
-        toSQLId(prettyName), Seq("2n (n >= 0)"), children.length)
-    }
-    val result = struct.checkInputDataTypes()
-    if (result.isSuccess) {
-      dataType // SqlObjectType applies the shared name validation.
-    }
-    result
+    CreateSqlObject(expressions)
   }
-
-  override def eval(input: InternalRow): Any = struct.eval(input)
-
-  override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
-    struct.doGenCode(ctx, ev)
-
-  override protected def withNewChildrenInternal(
-      newChildren: IndexedSeq[Expression]): CreateSqlObject = copy(children = newChildren)
 }
 
 /**

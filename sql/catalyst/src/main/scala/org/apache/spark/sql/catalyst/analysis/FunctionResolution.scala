@@ -143,6 +143,25 @@ class FunctionResolution(
     }
   }
 
+  private def deferDisabledObjectBuiltin(nameParts: Seq[String]): Boolean = {
+    nameParts.size == 1 && nameParts.head.equalsIgnoreCase("object") &&
+      !conf.objectTypeEnabled && v1SessionCatalog.isStockBuiltinFunction(nameParts.head)
+  }
+
+  // A disabled constructor must not hide routines that existed before the builtin was added.
+  private def scalarResolutionCandidates(nameParts: Seq[String]): Seq[Seq[String]] = {
+    val candidates = resolutionCandidates(nameParts)
+    if (deferDisabledObjectBuiltin(nameParts)) {
+      candidates.filterNot(isSystemBuiltinCandidate) ++ candidates.filter(isSystemBuiltinCandidate)
+    } else {
+      candidates
+    }
+  }
+
+  private def disabledObjectOwner(nameParts: Seq[String]): Option[Seq[String]] =
+    scalarResolutionCandidates(nameParts)
+      .find(functionCandidateIdentity(_, tableFunction = false).isDefined)
+
   private def resolveFunctionCandidate(
       nameParts: Seq[String],
       unresolvedFunc: UnresolvedFunction): Option[Expression] = {
@@ -229,7 +248,7 @@ class FunctionResolution(
       // falls through to the full candidate resolution below. This lookup is equivalent to the
       // `system.builtin.<name>` branch of `resolveFunctionCandidate`; keep the two in sync.
       if (unresolvedFunc.nameParts.size == 1 && !unresolvedFunc.isInternal &&
-          builtinFastPathSafe) {
+          builtinFastPathSafe && !deferDisabledObjectBuiltin(unresolvedFunc.nameParts)) {
         val builtin = v1SessionCatalog.resolveScalarFunctionByIdentifier(
           FunctionRegistry.builtinFunctionIdentifier(unresolvedFunc.nameParts.head),
           unresolvedFunc.arguments)
@@ -238,7 +257,7 @@ class FunctionResolution(
         }
       }
 
-      val candidates = resolutionCandidates(unresolvedFunc.nameParts)
+      val candidates = scalarResolutionCandidates(unresolvedFunc.nameParts)
       for (nameParts <- candidates) {
         resolveFunctionCandidate(nameParts, unresolvedFunc) match {
           case Some(expr) => return expr
@@ -389,12 +408,26 @@ class FunctionResolution(
       unresolvedFunctionName: UnresolvedFunctionName,
       lookupCatalog: LookupCatalog = this): LogicalPlan = {
     val nameParts = unresolvedFunctionName.multipartIdentifier
-    lookupBuiltinOrTempFunction(nameParts, None)
-      .orElse(lookupBuiltinOrTempTableFunction(nameParts)).map { info =>
+    val deferredObject = deferDisabledObjectBuiltin(nameParts)
+    val candidate = if (deferredObject) {
+      disabledObjectOwner(nameParts) match {
+        case Some(owner) => owner
+        case None => return unresolvedFunctionName
+      }
+    } else {
+      nameParts
+    }
+    val localInfo = if (deferredObject && !isSystemCatalogQualified(candidate)) {
+      None
+    } else {
+      lookupBuiltinOrTempFunction(candidate, None)
+        .orElse(lookupBuiltinOrTempTableFunction(candidate))
+    }
+    localInfo.map { info =>
       ResolvedNonPersistentFunc(nameParts.head, V1Function.metadataOnly(info))
     }.getOrElse {
       val lookupCatalog.CatalogAndIdentifier(catalog, ident) =
-        relationResolution.expandIdentifier(nameParts)
+        relationResolution.expandIdentifier(candidate)
       val fullName = catalog.name +: ident.namespace :+ ident.name
       CatalogV2Util.loadFunction(catalog, ident).map { func =>
         ResolvedPersistentFunc(catalog.asFunctionCatalog, ident, func)
@@ -409,6 +442,11 @@ class FunctionResolution(
     val n = nameParts.length
     if (n == 1 && unresolvedFunc.exists(_.isInternal)) {
       return FunctionRegistry.internal.lookupFunction(FunctionIdentifier(nameParts.head))
+    }
+    if (deferDisabledObjectBuiltin(nameParts)) {
+      return disabledObjectOwner(nameParts).filter(isSystemCatalogQualified).flatMap { candidate =>
+        lookupBuiltinOrTempFunction(candidate, unresolvedFunc)
+      }
     }
     v1SessionCatalog.identifierFromSystemNameParts(nameParts) match {
       case Some(ident) =>
@@ -546,7 +584,13 @@ class FunctionResolution(
    * `INVALID_USAGE_OF_STAR_OR_REGEX`. See [[RoutedSqlJsonStarOwner]] for outcomes.
    */
   def selectRoutedSqlJsonDirectStarOwner(nameParts: Seq[String]): RoutedSqlJsonStarOwner = {
-    routedSqlJsonBuiltinName(nameParts) match {
+    val objectName = if (FunctionResolution.isUnqualifiedOrBuiltinFunctionName(
+        nameParts, "object")) {
+      Some("object")
+    } else {
+      None
+    }
+    routedSqlJsonBuiltinName(nameParts).orElse(objectName) match {
       case None => RoutedSqlJsonStarOwner.NoBinding
       case Some(name) => routedSqlJsonStarOwnerFromPath(nameParts, name)
     }
@@ -562,7 +606,7 @@ class FunctionResolution(
   private def routedSqlJsonStarOwnerFromPath(
       nameParts: Seq[String],
       name: String): RoutedSqlJsonStarOwner = {
-    for (candidate <- resolutionCandidates(nameParts)) {
+    for (candidate <- scalarResolutionCandidates(nameParts)) {
       if (isSystemBuiltinCandidate(candidate)) {
         return if (v1SessionCatalog.isStockBuiltinFunction(name)) {
           RoutedSqlJsonStarOwner.RejectStockBuiltin
@@ -593,9 +637,11 @@ class FunctionResolution(
    */
   private[analysis] def lookupFunctionIdentity(
       nameParts: Seq[String],
-      tableFunction: Boolean): Option[Seq[String]] =
-    resolutionCandidates(nameParts).iterator.flatMap(functionCandidateIdentity(_, tableFunction))
-      .nextOption()
+      tableFunction: Boolean): Option[Seq[String]] = {
+    val candidates =
+      if (tableFunction) resolutionCandidates(nameParts) else scalarResolutionCandidates(nameParts)
+    candidates.iterator.flatMap(functionCandidateIdentity(_, tableFunction)).nextOption()
+  }
 
   private def functionCandidateIdentity(
       candidate: Seq[String],
@@ -654,6 +700,16 @@ class FunctionResolution(
   def lookupFunctionType(
       nameParts: Seq[String],
       unresolvedFunc: Option[UnresolvedFunction] = None): FunctionType = {
+
+    if (deferDisabledObjectBuiltin(nameParts) && !unresolvedFunc.exists(_.isInternal)) {
+      return disabledObjectOwner(nameParts) match {
+        case Some(candidate) if !isSystemCatalogQualified(candidate) => FunctionType.Persistent
+        case Some(candidate) if lookupBuiltinOrTempFunction(candidate, None).isDefined =>
+          FunctionType.Local
+        case Some(_) => FunctionType.TableOnly
+        case None => FunctionType.NotFound
+      }
+    }
 
     if (lookupBuiltinOrTempFunction(nameParts, unresolvedFunc).isDefined) {
       return FunctionType.Local

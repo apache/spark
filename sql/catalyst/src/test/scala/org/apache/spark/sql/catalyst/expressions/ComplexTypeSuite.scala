@@ -1042,13 +1042,21 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
       assert(CreateSqlObject(Seq(Literal(1), Literal(2))).checkInputDataTypes().isFailure)
       assert(CreateSqlObject(Seq(Literal.create(null, StringType), Literal(2)))
         .checkInputDataTypes().isFailure)
-      intercept[AnalysisException] {
-        CreateSqlObject(Seq(Literal("A"), Literal(1), Literal("a"), Literal(2)))
-          .checkInputDataTypes()
+      val mixedCase = Seq(Literal("A"), Literal(1), Literal("a"), Literal(2))
+      Seq(
+        CreateSqlObject(mixedCase) -> "OBJECT_DUPLICATE_ATTRIBUTE",
+        CreateSqlObject(Seq(Literal("a"), Literal(1), Literal("a"), Literal(2)),
+          caseSensitive = true) -> "OBJECT_DUPLICATE_ATTRIBUTE",
+        CreateSqlObject(Seq(Literal(""), Literal(1))) -> "OBJECT_EMPTY_ATTRIBUTE_NAME"
+      ).foreach { case (expr, condition) =>
+        assert(intercept[AnalysisException](expr.checkInputDataTypes()).getCondition == condition)
       }
-      intercept[AnalysisException] {
-        CreateSqlObject(Seq(Literal(""), Literal(1))).checkInputDataTypes()
-      }
+      // Copies keep the case sensitivity that the expression was built with.
+      val caseSensitive = CreateSqlObject(mixedCase, caseSensitive = true)
+      val copied = caseSensitive.withNewChildren(
+        Seq(Literal("A"), Literal(3), Literal("a"), Literal(4)))
+      assert(copied.resolved)
+      assert(copied.toString == "object(A, 3, a, 4)")
     }
   }
 
