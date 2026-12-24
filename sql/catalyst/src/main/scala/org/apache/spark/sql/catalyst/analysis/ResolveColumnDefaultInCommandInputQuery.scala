@@ -18,15 +18,16 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
-import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, Generator, GeneratorItem, NamedExpression, PipeExpression, VariableReference}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression, ExprId, Generator, GeneratorItem, NamedExpression, PipeExpression, Unevaluable, VariableReference}
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.catalyst.trees.TreePattern.UNRESOLVED_ATTRIBUTE
-import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.{containsExplicitDefaultColumn, getDefaultValueExprOrNullLit, isExplicitDefaultColumn}
+import org.apache.spark.sql.catalyst.trees.CurrentOrigin
+import org.apache.spark.sql.catalyst.trees.TreePattern.{TreePattern, UNRESOLVED_ATTRIBUTE}
+import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.{getDefaultValueExprOrNullLit, isExplicitDefaultColumn}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.StructField
+import org.apache.spark.sql.types.{DataType, Metadata, StructField}
 
 /**
  * A virtual rule to resolve column "DEFAULT" in [[Project]] and [[UnresolvedInlineTable]] under
@@ -44,7 +45,13 @@ import org.apache.spark.sql.types.StructField
 class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager)
   extends SQLConfHelper with ColumnResolutionHelper {
 
-  def apply(plan: LogicalPlan): LogicalPlan = plan match {
+  /**
+   * Resolves the column "DEFAULT" in the input query of the INSERT or SET VARIABLE `plan`.
+   * `hasParameterizedQuery` is whether the plan that `ResolveReferences` analyzes holds a
+   * parameterized query, with which `BindParameters` can still bind the parameter markers of
+   * `plan` on a later pass.
+   */
+  def apply(plan: LogicalPlan, hasParameterizedQuery: Boolean): LogicalPlan = plan match {
     case i: InsertIntoStatement if conf.enableDefaultColumns && i.table.resolved &&
         i.query.containsPattern(UNRESOLVED_ATTRIBUTE) =>
       val staticPartCols = i.partitionSpec.filter(_._2.isDefined).keySet.map(normalizeFieldName)
@@ -63,7 +70,7 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
       // the INSERT has a column list, we reorder the table schema w.r.t. the column list and pass
       // the reordered schema as the expected schema to `resolveColumnDefault`.
       if (i.userSpecifiedCols.isEmpty) {
-        resolveColumnDefault(i, expectedQuerySchema)
+        resolveColumnDefault(i, expectedQuerySchema, hasParameterizedQuery)
       } else {
         val colNamesToFields: Map[String, StructField] = expectedQuerySchema.map { field =>
           normalizeFieldName(field.name) -> field
@@ -72,7 +79,7 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
           colNamesToFields.get(normalizeFieldName(col))
         }
         if (reorder.forall(_.isDefined)) {
-          resolveColumnDefault(i, reorder.flatten)
+          resolveColumnDefault(i, reorder.flatten, hasParameterizedQuery)
         } else {
           i
         }
@@ -117,27 +124,34 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
    *
    * A SELECT item gives one value for each column of its generator, if it is a resolved one, and
    * one value otherwise, so each DEFAULT of a SELECT list maps to the column that it gives once
-   * generators are expanded. While `columnsMayChange` holds for the query, the rule returns the
-   * INSERT unchanged and decides on a later pass of the analyzer.
+   * generators are expanded. While `columnsMayChange` holds for the query, the rule decides on a
+   * later pass of the analyzer, and until then it holds every DEFAULT of the list as an
+   * [[UnresolvedDefaultColumn]] (see `holdDefaults`), which no other rule resolves, so that no
+   * alias or generator column named `default` that appears in the meantime can capture it.
    *
    * Any other DEFAULT for such an identity column fails, except that an INSERT whose rows give
    * different numbers of values, are wider than the table or, with a column list, are of another
    * width than the list, or for which `failsForItsShape` holds, resolves its DEFAULTs as for any
    * other table, so that it fails as it does there. A DEFAULT nested in an expression fails as for
-   * any other table, and in a VALUES list under a SELECT list other than a single `*`, or under an
-   * aggregation, every DEFAULT fails if the INSERT writes such an identity column, as the SELECT
-   * list decides which column each value gives.
+   * any other table. In a VALUES list under a SELECT list other than a single `*`, or under an
+   * aggregation, which decides which column each value gives, every DEFAULT fails if that list
+   * writes such an identity column, or may write it as one of its items may give several columns,
+   * see `valuesColumnUnder`.
+   *
+   * @param hasParameterizedQuery whether a parameterized query can still bind the parameter markers
+   *                              of the INSERT, see `neverResolves`.
    */
   private def resolveColumnDefault(
       i: InsertIntoStatement,
-      expectedQuerySchema: Seq[StructField]): LogicalPlan = {
+      expectedQuerySchema: Seq[StructField],
+      hasParameterizedQuery: Boolean): LogicalPlan = {
     val hasColumnList = i.userSpecifiedCols.nonEmpty
     val identityColumns = ResolveColumnDefaultInCommandInputQuery.generatedIdentityColumns(i.table)
     if (identityColumns.isEmpty || failsForItsShape(i)) {
       i.withNewChildren(Seq(
         resolveColumnDefault(i.query, expectedQuerySchema, Set.empty, hasColumnList)))
-    } else if (columnsMayChange(i.query)) {
-      i
+    } else if (columnsMayChange(i.query, hasParameterizedQuery)) {
+      i.withNewChildren(Seq(holdDefaults(i.query)))
     } else {
       val normalizedIdentityColumns = identityColumns.map(normalizeFieldName).toSet
       // An indexed sequence, as the fields of a wide table are looked up by position.
@@ -243,14 +257,19 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
     newInsert
   }
 
+  /** Whether `e` is a DEFAULT, also one that the rule holds as an [[UnresolvedDefaultColumn]]. */
   private def isDefault(e: Expression): Boolean = e match {
     case u: UnresolvedAttribute => isExplicitDefaultColumn(u)
+    case _: UnresolvedDefaultColumn => true
     case _ => false
   }
 
+  /** Whether `e` is or has a DEFAULT, other than in the plan of a subquery expression. */
+  private def containsDefault(e: Expression): Boolean = e.exists(isDefault)
+
   /** Fails if one of `values` has a DEFAULT nested in an expression, as for any other table. */
   private def checkNoNestedDefault(values: Seq[Expression]): Unit = {
-    if (values.exists(e => !isDefault(e) && containsExplicitDefaultColumn(e))) {
+    if (values.exists(e => !isDefault(e) && containsDefault(e))) {
       throw QueryCompilationErrors
         .defaultReferencesNotAllowedInComplexExpressionsInInsertValuesList()
     }
@@ -303,38 +322,153 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
   private def columnPositions(list: Seq[Expression]): Seq[Int] =
     list.scanLeft(0)(_ + columnCount(_))
 
+  /** Whether `plan` is a node that the SELECT list of a query can be under for this rule. */
+  private def isAboveSelectList(plan: LogicalPlan): Boolean = plan match {
+    case _: SubqueryAlias | _: GlobalLimit | _: LocalLimit | _: Offset | _: Sort => true
+    case _ => false
+  }
+
   /**
    * Whether the SELECT list of the query `plan`, under its sort, limits and subquery aliases, has
    * a DEFAULT and may still change the columns that it gives, as one of its items, without its
    * alias and the [[PipeExpression]] of a pipe operator, may still turn out to be a generator on a
    * later pass of the analyzer:
-   * 1. A function call that `ResolveFunctions` can resolve: one that refers to no unresolved
-   *    column, or, in the list of a [[Project]] that has a resolved generator, any one, as it may
-   *    refer to the output of the generator, which it resolves against once `ExtractGenerator`
-   *    pulls the generator out of the list. `ExtractGenerator` does so in the same pass, so the
-   *    wait ends. In an aggregation, it does not before the other items are resolved.
-   * 2. A function call through the IDENTIFIER clause whose identifier refers to no unresolved
-   *    column, which `ResolveIdentifierClause` replaces with the call that the identifier names.
+   * 1. A function call that `ResolveFunctions` can resolve: one that refers to nothing that never
+   *    resolves (see `neverResolves`), or, in the list of a [[Project]] that has a resolved
+   *    generator, any one, as it may refer to the output of the generator, which it resolves
+   *    against once `ExtractGenerator` pulls the generator out of the list. `ExtractGenerator`
+   *    does so in the same pass, so the wait ends. In an aggregation, it does not before the other
+   *    items are resolved.
+   * 2. A function call through the IDENTIFIER clause whose identifier refers to nothing that never
+   *    resolves, which `ResolveIdentifierClause` replaces with the call that the identifier names.
    * Any other item gives the same number of columns once it is resolved: `ResolveReferences`
-   * expands a `*` before it calls this rule. A call or identifier that refers to an unresolved
-   * column that never resolves makes the INSERT fail as for any other table.
+   * expands a `*` before it calls this rule. A call or identifier that refers to something that
+   * never resolves, such as an unresolved column other than an optional reference that resolves to
+   * NULL, or a parameter marker that no parameterized query can bind, makes the INSERT fail as for
+   * any other table. A call over an optional reference that resolves to NULL keeps the INSERT
+   * waiting through the fixed point of the "Resolution" batch, until `ResolveOptionalReferences`
+   * replaces the reference with NULL and resolves the plan again. While the INSERT waits, the rule
+   * holds the DEFAULTs of the list (see `holdDefaults`), and a call over a held DEFAULT never
+   * resolves, so it does not keep the INSERT waiting.
    */
   @scala.annotation.tailrec
-  private def columnsMayChange(plan: LogicalPlan): Boolean = plan match {
-    case _: SubqueryAlias | _: GlobalLimit | _: LocalLimit | _: Offset | _: Sort =>
-      columnsMayChange(plan.children.head)
-    case _ => selectList(plan).exists { list =>
-      lazy val waitsForGeneratorOutput =
-        plan.isInstanceOf[Project] && list.exists(resolvedGenerator(_).isDefined)
-      list.exists(isDefault) && list.exists { e =>
-        unaliased(e) match {
-          case f: UnresolvedFunction =>
-            !f.exists(_.isInstanceOf[UnresolvedAttribute]) || waitsForGeneratorOutput
-          case w: ExpressionWithUnresolvedIdentifier =>
-            !w.identifierExpr.exists(_.isInstanceOf[UnresolvedAttribute])
-          case _ => false
+  private def columnsMayChange(plan: LogicalPlan, hasParameterizedQuery: Boolean): Boolean =
+    plan match {
+      case _ if isAboveSelectList(plan) =>
+        columnsMayChange(plan.children.head, hasParameterizedQuery)
+      case _ => selectList(plan).exists { list =>
+        lazy val waitsForGeneratorOutput =
+          plan.isInstanceOf[Project] && list.exists(resolvedGenerator(_).isDefined)
+        def neverResolvesInList(e: Expression): Boolean =
+          neverResolves(e, plan, hasParameterizedQuery)
+        list.exists(isDefault) && list.exists { e =>
+          unaliased(e) match {
+            case f: UnresolvedFunction =>
+              !f.exists(neverResolvesInList) || waitsForGeneratorOutput
+            case w: ExpressionWithUnresolvedIdentifier =>
+              !w.identifierExpr.exists(neverResolvesInList)
+            case _ => false
+          }
         }
       }
+    }
+
+  /**
+   * Whether `e`, an expression in an item of the SELECT list of `operator`, a [[Project]] or an
+   * [[Aggregate]] whose child is resolved, never resolves on a later pass of the analyzer, so that
+   * a function call or an IDENTIFIER clause that refers to it never resolves either:
+   * 1. A DEFAULT, which only this rule resolves, also one that it holds as an
+   *    [[UnresolvedDefaultColumn]].
+   * 2. An unresolved column, unless it is an optional reference that `ResolveOptionalReferences`
+   *    replaces with NULL after the "Resolution" batch: one whose first name part that matches
+   *    nothing in the input of the list is optional, as `OptionalReferences.resolvesToNull`
+   *    decides with the input that `ResolveOptionalReferences` matches it against.
+   * 3. A parameter marker, unless the plan that `ResolveReferences` analyzes holds a parameterized
+   *    query (`hasParameterizedQuery`), the only node with which `BindParameters` binds a marker,
+   *    or it is an optional named marker, which `ResolveOptionalReferences` replaces with NULL.
+   */
+  private def neverResolves(
+      e: Expression,
+      operator: LogicalPlan,
+      hasParameterizedQuery: Boolean): Boolean = e match {
+    case _ if isDefault(e) => true
+    case u: UnresolvedAttribute =>
+      val optionalNamePartIndices = OptionalReferences.optionalNamePartIndices(u)
+      lazy val variableResolution =
+        new VariableResolution(catalogManager.tempVariableManager, catalogManager)
+      optionalNamePartIndices.isEmpty || !OptionalReferences.resolvesToNull(
+        nameParts = u.nameParts,
+        optionalNamePartIndices = optionalNamePartIndices,
+        attributeGroups = optionalReferenceAttributeGroups(operator),
+        resolver = conf.resolver,
+        isVariableQualifier =
+          variableResolution.isVariableQualifier(_, includeScopeLabels = canResolveScopeLabels))
+    case p: NamedParameter if OptionalReferences.isOptional(p) => false
+    case _: Parameter => !hasParameterizedQuery
+    case _ => false
+  }
+
+  /**
+   * The groups of attributes that `ResolveOptionalReferences` matches an optional reference in the
+   * SELECT list of `operator`, a [[Project]] or an [[Aggregate]], against, see its
+   * `visibleAttributeGroups`: the output and the metadata output of the children of `operator`,
+   * and then the attributes of the outer query of a subquery.
+   */
+  private def optionalReferenceAttributeGroups(operator: LogicalPlan): Seq[Seq[Attribute]] = {
+    def namedAttributes(plan: LogicalPlan): Seq[Attribute] = plan.output ++ plan.metadataOutput
+    val outerAttributeGroups = AnalysisContext.get.outerPlan.toSeq
+      .flatMap(ColumnResolutionHelper.outerReferenceSources)
+      .map(_.children.flatMap(namedAttributes))
+    operator.children.flatMap(namedAttributes) +: outerAttributeGroups
+  }
+
+  /**
+   * Whether a label of a SQL script can qualify a name, as `ResolveOptionalReferences` decides it:
+   * not in the query of a view that is read or defined, nor in the body of a persistent SQL
+   * function that is called or created.
+   */
+  private def canResolveScopeLabels: Boolean = {
+    val context = AnalysisContext.get
+    context.catalogAndNamespace.isEmpty && !context.isViewDefinition &&
+      !context.isPersistentSQLFunctionBody
+  }
+
+  /**
+   * Holds every DEFAULT of the SELECT list that `columnsMayChange` tests in the query `plan`, a
+   * bare one and one nested in an expression, other than in the plan of a subquery expression, as
+   * an [[UnresolvedDefaultColumn]] with the name, origin and tags of the DEFAULT, which only this
+   * rule resolves. While the rule waits, other rules resolve the names of the list on each pass,
+   * where a DEFAULT could otherwise bind to a name that appears in the meantime: as a lateral
+   * column alias to the alias that `ResolveAliases` gives an earlier unaliased 'default' literal,
+   * or to a column named `default` that `ExtractGenerator` adds below the list. Returns `plan`
+   * itself if it has no DEFAULT left to hold, so that the analyzer reaches its fixed point.
+   */
+  private def holdDefaults(plan: LogicalPlan): LogicalPlan = {
+    def hold(list: Seq[NamedExpression]): Seq[NamedExpression] = list.map { item =>
+      item.transformUpWithPruning(_.containsPattern(UNRESOLVED_ATTRIBUTE)) {
+        case u: UnresolvedAttribute if isExplicitDefaultColumn(u) =>
+          CurrentOrigin.withOrigin(u.origin) {
+            val held = UnresolvedDefaultColumn(u.nameParts)
+            held.copyTagsFrom(u)
+            held
+          }
+      }.asInstanceOf[NamedExpression]
+    }
+    val newPlan = CurrentOrigin.withOrigin(plan.origin) {
+      plan match {
+        case _ if isAboveSelectList(plan) =>
+          plan.withNewChildren(Seq(holdDefaults(plan.children.head)))
+        case p: Project if selectList(p).isDefined => p.copy(projectList = hold(p.projectList))
+        case a: Aggregate if selectList(a).isDefined =>
+          a.copy(aggregateExpressions = hold(a.aggregateExpressions))
+        case other => other
+      }
+    }
+    if (newPlan.fastEquals(plan)) {
+      plan
+    } else {
+      newPlan.copyTagsFrom(plan)
+      newPlan
     }
   }
 
@@ -388,13 +522,72 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
         Seq(positions.last), expectedQuerySchema.length, identityColumns, hasColumnList)
       if (identity.nonEmpty) checkNoNestedDefault(list)
       list.zip(positions).map {
-        case (u: UnresolvedAttribute, n) if isExplicitDefaultColumn(u) =>
-          Alias(defaultValue(expectedQuerySchema(n), identity), u.name)()
-        case (other, _) if containsExplicitDefaultColumn(other) =>
+        // A DEFAULT, also one that the rule holds as an `UnresolvedDefaultColumn`.
+        case (default, n) if isDefault(default) =>
+          Alias(defaultValue(expectedQuerySchema(n), identity), default.name)()
+        case (other, _) if containsDefault(other) =>
           throw QueryCompilationErrors
             .defaultReferencesNotAllowedInComplexExpressionsInInsertValuesList()
         case (other, _) => other
       }
+    }
+  }
+
+  /**
+   * Whether the SELECT item `e` may give several columns once it is resolved: a star, a
+   * multi-alias, or a generator, a function call or a call through the IDENTIFIER clause without
+   * an alias of its own, as such a call may turn out to be a generator, also under the
+   * [[PipeExpression]] of a pipe operator. An item with an alias of one name gives one column.
+   */
+  private def mayGiveSeveralColumns(e: Expression): Boolean = e match {
+    case UnresolvedAlias(child, _) => mayGiveSeveralColumns(child)
+    case PipeExpression(child, _, _) => mayGiveSeveralColumns(child)
+    // `GeneratorOuter` is a `Generator`.
+    case _: MultiAlias | _: Star | _: Generator | _: UnresolvedFunction |
+        _: ExpressionWithUnresolvedIdentifier => true
+    case _ => false
+  }
+
+  /**
+   * Returns the identity columns with which to resolve a VALUES list below the SELECT list or the
+   * aggregation `plan`, and the field of `expectedQuerySchema` that every DEFAULT of the VALUES
+   * list stands for. A single unqualified `*` keeps the positions of the values and the
+   * `valuesColumn` of a list above it. Any other list decides which column each value gives, so a
+   * DEFAULT there may give any column that the list writes:
+   * 1. The list whose items are the columns of the INSERT (`isInsertList`) writes as many columns
+   *    as it has items if none of its items may give several columns (see
+   *    `mayGiveSeveralColumns`): the first ones of `expectedQuerySchema`, or all of them if the
+   *    list is wider, as Spark passes all its values to a table that accepts any schema. Every
+   *    DEFAULT stands for the first identity column among them, and without one, the VALUES list is
+   *    resolved as for any other table. So it is if the INSERT has a column list of another width,
+   *    as the INSERT then fails with INSERT_COLUMN_ARITY_MISMATCH.
+   * 2. Otherwise, the list may write any column, or it is under another SELECT list, which decides
+   *    which column each of its values gives, so every DEFAULT stands for the first identity column
+   *    of `expectedQuerySchema`. A list above passes no identity columns down if it writes none.
+   */
+  private def valuesColumnUnder(
+      plan: LogicalPlan,
+      expectedQuerySchema: Seq[StructField],
+      identityColumns: Set[String],
+      hasColumnList: Boolean,
+      isInsertList: Boolean,
+      valuesColumn: Option[StructField]): (Set[String], Option[StructField]) = {
+    def firstIdentityColumn(fields: Seq[StructField]): Option[StructField] =
+      fields.find(f => identityColumns.contains(normalizeFieldName(f.name)))
+    val items = plan match {
+      case p: Project => p.projectList
+      case a: Aggregate => a.aggregateExpressions
+    }
+    plan match {
+      case Project(Seq(UnresolvedStar(None)), _) => (identityColumns, valuesColumn)
+      case _ if !isInsertList || items.exists(mayGiveSeveralColumns) =>
+        (identityColumns, firstIdentityColumn(expectedQuerySchema))
+      case _ if hasColumnList && items.length != expectedQuerySchema.length => (Set.empty, None)
+      case _ =>
+        firstIdentityColumn(expectedQuerySchema.take(items.length)) match {
+          case Some(field) => (identityColumns, Some(field))
+          case None => (Set.empty, None)
+        }
     }
   }
 
@@ -422,8 +615,9 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
    * @param hasColumnList whether the expected schema is the column list of an INSERT.
    * @param valuesColumn the field of `expectedQuerySchema` that every DEFAULT of a VALUES list
    *                     under `plan` stands for, if a SELECT list above it decides which column
-   *                     each value gives: the first of the `identityColumns`, so that the DEFAULT
-   *                     fails unless the rows fail for their shape anyway.
+   *                     each value gives: the first of the `identityColumns` that the list writes,
+   *                     or may write, see `valuesColumnUnder`, so that the DEFAULT fails unless
+   *                     the rows fail for their shape anyway.
    */
   private def resolveColumnDefault(
       plan: LogicalPlan,
@@ -458,13 +652,10 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
 
       case _: Project | _: Aggregate if acceptInlineTable =>
         // A SELECT list other than a single `*`, or an aggregation, decides which column each value
-        // of a VALUES list below it gives, so there a DEFAULT may give any column.
-        val column = plan match {
-          case Project(Seq(UnresolvedStar(None)), _) => valuesColumn
-          case _ =>
-            expectedQuerySchema.find(f => identityColumns.contains(normalizeFieldName(f.name)))
-        }
-        plan.mapChildren(resolveColumnDefault(_, expectedQuerySchema, identityColumns,
+        // of a VALUES list below it gives, so there a DEFAULT may give any column that it writes.
+        val (identity, column) = valuesColumnUnder(plan, expectedQuerySchema, identityColumns,
+          hasColumnList, isInsertList = acceptProject, valuesColumn)
+        plan.mapChildren(resolveColumnDefault(_, expectedQuerySchema, identity,
           hasColumnList, acceptProject = false, valuesColumn = column))
 
       case inlineTable: UnresolvedInlineTable if acceptInlineTable &&
@@ -476,11 +667,11 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
         if (identity.nonEmpty) checkNoNestedDefault(inlineTable.rows.flatten)
         val newRows = inlineTable.rows.map { exprs =>
           exprs.zipWithIndex.map {
-            case (u: UnresolvedAttribute, i) if isExplicitDefaultColumn(u) =>
+            case (default, i) if isDefault(default) =>
               defaultValue(
                 valuesColumn.filter(_ => identity.nonEmpty).getOrElse(expectedQuerySchema(i)),
                 identity)
-            case (other, _) if containsExplicitDefaultColumn(other) =>
+            case (other, _) if containsDefault(other) =>
               throw QueryCompilationErrors
                 .defaultReferencesNotAllowedInComplexExpressionsInInsertValuesList()
             case (other, _) => other
@@ -522,4 +713,42 @@ object ResolveColumnDefaultInCommandInputQuery {
       r.table.columns().toSeq.filter(_.identityColumnSpec() != null).map(_.name())
     case _ => Nil
   }
+}
+
+/**
+ * A DEFAULT of a SELECT list that [[ResolveColumnDefaultInCommandInputQuery]] waits on for an item
+ * that may still turn out to be a generator, which only that rule resolves, as the DEFAULT that it
+ * stands for, once the wait ends. Meanwhile, the rules that resolve names resolve only an
+ * [[UnresolvedAttribute]], so they leave this alone: column resolution, lateral column aliases,
+ * outer references, variables and optional references. So a DEFAULT cannot bind to a lateral
+ * column alias named `default` that `ResolveAliases` gives an earlier item, or to a column named
+ * `default` that `ExtractGenerator` adds below the list.
+ *
+ * It has the name, the SQL text and the string of the DEFAULT, and the rule gives it the origin
+ * and the tags of the DEFAULT, so that an INSERT that never resolves fails in `CheckAnalysis`
+ * with UNRESOLVED_COLUMN for the DEFAULT, with the same suggestions and query context. Its tree
+ * pattern is UNRESOLVED_ATTRIBUTE: the rules that resolve names prune their traversals with it
+ * and then match [[UnresolvedAttribute]] alone, and the rule finds its DEFAULTs with it.
+ */
+private[analysis] case class UnresolvedDefaultColumn(nameParts: Seq[String])
+  extends Attribute with Unevaluable {
+
+  override def name: String = UnresolvedAttribute(nameParts).name
+  override def sql: String = UnresolvedAttribute(nameParts).sql
+  override def toString: String = UnresolvedAttribute(nameParts).toString
+
+  override def exprId: ExprId = throw new UnresolvedException("exprId")
+  override def dataType: DataType = throw new UnresolvedException("dataType")
+  override def nullable: Boolean = throw new UnresolvedException("nullable")
+  override def qualifier: Seq[String] = throw new UnresolvedException("qualifier")
+  override lazy val resolved = false
+
+  override def newInstance(): UnresolvedDefaultColumn = this
+  override def withNullability(newNullability: Boolean): UnresolvedDefaultColumn = this
+  override def withQualifier(newQualifier: Seq[String]): UnresolvedDefaultColumn = this
+  override def withName(newName: String): UnresolvedDefaultColumn = copy(nameParts = Seq(newName))
+  override def withMetadata(newMetadata: Metadata): UnresolvedDefaultColumn = this
+  override def withExprId(newExprId: ExprId): UnresolvedDefaultColumn = this
+  override def withDataType(newType: DataType): UnresolvedDefaultColumn = this
+  final override val nodePatterns: Seq[TreePattern] = Seq(UNRESOLVED_ATTRIBUTE)
 }

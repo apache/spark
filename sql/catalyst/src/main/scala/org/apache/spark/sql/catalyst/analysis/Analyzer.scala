@@ -1909,12 +1909,16 @@ class Analyzer(
         w.withNewTable(p.copy(identifierExpr = resolvedExpr))
 
       // Don't wait other rules to resolve the child plans of `InsertIntoStatement` as we need
-      // to resolve column "DEFAULT" in the child plans so that they must be unresolved.
-      case i: InsertIntoStatement => resolveColumnDefaultInCommandInputQuery(i)
+      // to resolve column "DEFAULT" in the child plans so that they must be unresolved. The rule
+      // is told whether `plan`, the whole plan, holds a parameterized query, which can still bind
+      // the parameter markers of the INSERT on a later pass.
+      case i: InsertIntoStatement =>
+        resolveColumnDefaultInCommandInputQuery(i, plan.containsPattern(PARAMETERIZED_QUERY))
 
       // Don't wait other rules to resolve the child plans of `SetVariable` as we need
       // to resolve column "DEFAULT" in the child plans so that they must be unresolved.
-      case s: SetVariable => resolveColumnDefaultInCommandInputQuery(s)
+      case s: SetVariable =>
+        resolveColumnDefaultInCommandInputQuery(s, plan.containsPattern(PARAMETERIZED_QUERY))
 
       // Skip FetchCursor - let ResolveFetchCursor handle variable resolution
       // This prevents ResolveReferences from trying to resolve target variables as columns
