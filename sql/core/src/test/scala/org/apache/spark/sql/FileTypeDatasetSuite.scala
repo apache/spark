@@ -109,12 +109,29 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("a FILE does not cast to STRING") {
+  test("a FILE casts to STRING by reading the file") {
+    // A directory that does not exist on any host, so that the result does not depend on one.
+    val missing = new FileRef("file:///no/such/dir/b.txt", null, null, null, null)
+    val df = Seq(FileRecord(1, missing, Seq(missing))).toDF()
+    Seq("true", "false").foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+        // FileTypeContentSuite reads files that exist.
+        checkError(
+          exception = intercept[SparkRuntimeException](df.selectExpr("CAST(file AS STRING)")
+            .collect()),
+          condition = "LOAD_FILE_ERROR.FILE_NOT_EXISTS",
+          sqlState = Some("22KD1"),
+          parameters = Map("path" -> missing.uri))
+        checkAnswer(df.selectExpr("TRY_CAST(file AS STRING)"), Row(null))
+      }
+    }
+  }
+
+  test("a FILE nested in another type does not cast to STRING") {
     val df = Seq(FileRecord(1, f2, Seq(f2))).toDF()
     Seq("true", "false").foreach { ansi =>
       withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
         Seq(
-          ("file", "file", "\"FILE\""),
           ("files", "files", "\"ARRAY<FILE>\""),
           ("named_struct('f', file)", "named_struct(f, file)", "\"STRUCT<f: FILE>\"")
         ).foreach { case (expr, exprSql, srcType) =>
@@ -697,7 +714,10 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
         "'size', CAST(NULL AS BIGINT), 'content_type', CAST(NULL AS STRING), " +
         "'checksum', CAST(NULL AS STRING)) AS FILE) AS f)")
       Seq("false", "true").foreach { singlePass =>
-        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+        withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
           Seq("f.uri" -> "v.f", "s.f.uri" -> "v.s.`f`").foreach { case (except, column) =>
             checkError(
               exception = intercept[AnalysisException](sql(s"SELECT * EXCEPT ($except) FROM v")),
@@ -712,7 +732,10 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
       withTempView("v_nested") {
         sql("CREATE TEMPORARY VIEW v_nested AS SELECT map('k', f) AS m, array(f) AS files FROM v")
         Seq("false", "true").foreach { singlePass =>
-          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+          withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
             Seq("m.k" -> "v_nested.m['k']", "files.uri" -> "v_nested.files['uri']")
               .foreach { case (except, column) =>
                 checkError(

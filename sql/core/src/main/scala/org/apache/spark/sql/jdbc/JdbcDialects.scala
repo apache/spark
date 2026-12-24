@@ -482,6 +482,10 @@ abstract class JdbcDialect extends Serializable with Logging {
       "CASE WHEN " + input + " THEN 1 ELSE 0 END"
 
     override def visitLiteral(literal: Literal[_]): String = {
+      // JDBC has no portable UUID literal syntax. Bare UUID text can parse as subtraction.
+      if (literal.dataType().existsRecursively(_ == UuidType)) {
+        return visitUnexpectedExpr(literal)
+      }
       Option(literal.value()).map(v =>
         compileValue(CatalystTypeConverters.convertToScala(v, literal.dataType())).toString)
         .getOrElse(super.visitLiteral(literal))
@@ -489,10 +493,12 @@ abstract class JdbcDialect extends Serializable with Logging {
 
     override def visitNamedReference(namedRef: NamedReference): String = {
       if (namedRef.fieldNames().length > 1) {
-        throw QueryCompilationErrors.commandNotSupportNestedColumnError(
-          "Filter push down", namedRef.toString)
+        // JDBC SQL cannot reference nested fields. `compileExpression` catches the error and
+        // gives up the push-down.
+        visitUnexpectedExpr(namedRef)
+      } else {
+        quoteIdentifier(namedRef.fieldNames.head)
       }
-      quoteIdentifier(namedRef.fieldNames.head)
     }
 
     override def visitCast(expr: String, exprDataType: DataType, dataType: DataType): String = {

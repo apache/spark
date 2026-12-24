@@ -169,6 +169,7 @@ class ShuffleExternalSorterSuite extends SparkFunSuite with LocalSparkContext wi
     val taskContext = mock[TaskContext]
     val taskMetrics = new TaskMetrics
     when(taskContext.taskMetrics()).thenReturn(taskMetrics)
+    val shuffleWriteMetrics = new ShuffleWriteMetrics
     val sorter = new ShuffleExternalSorter(
       taskMemoryManager,
       sc.env.blockManager,
@@ -176,7 +177,7 @@ class ShuffleExternalSorterSuite extends SparkFunSuite with LocalSparkContext wi
       100,
       1,
       conf,
-      new ShuffleWriteMetrics)
+      shuffleWriteMetrics)
 
     sorter.insertRecord(new Array[Byte](1), Platform.BYTE_ARRAY_OFFSET, 1, 0)
     val usedBeforeSpill = sorter.getUsed
@@ -184,6 +185,14 @@ class ShuffleExternalSorterSuite extends SparkFunSuite with LocalSparkContext wi
 
     assert(spillSize === usedBeforeSpill - sorter.getUsed)
     assert(taskMetrics.memoryBytesSpilled === spillSize)
+    // The spill writes through a DiskBlockObjectWriter whose close flushes at least once to
+    // the time tracking stream, so a non-empty spill always records a positive write time.
+    assert(taskMetrics.diskBytesSpilled > 0L)
+    assert(taskMetrics.diskSpillWriteTime > 0L)
+    assert(shuffleWriteMetrics.writeTime == 0L)
+    val writeTime = taskMetrics.diskSpillWriteTime
+    assert(sorter.spill(Long.MaxValue, sorter) == 0L)
+    assert(taskMetrics.diskSpillWriteTime == writeTime)
     sorter.cleanupResources()
   }
 
@@ -214,6 +223,7 @@ class ShuffleExternalSorterSuite extends SparkFunSuite with LocalSparkContext wi
 
       sorter.insertRecord(new Array[Byte](1), Platform.BYTE_ARRAY_OFFSET, 1, 0)
       assert(sorter.closeAndGetSpills().length === 1)
+      assert(taskContext.taskMetrics().diskSpillWriteTime == 0L)
       sorter.cleanupResources()
     }
   }

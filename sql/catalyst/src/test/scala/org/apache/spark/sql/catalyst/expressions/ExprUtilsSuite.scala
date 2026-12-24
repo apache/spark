@@ -23,13 +23,13 @@ import java.util.jar.JarFile
 
 import scala.jdk.CollectionConverters._
 
-import org.apache.spark.{SparkFunSuite, SparkRuntimeException}
+import org.apache.spark.{SparkException, SparkFunSuite, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjection
 import org.apache.spark.sql.catalyst.optimizer.NormalizeNaNAndZero
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, CalendarIntervalType, CharType, DataType, DateType, DayTimeIntervalType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, ShortType, StringType, StructField, StructType, TestUDT, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, VarcharType, VariantType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, CalendarIntervalType, CharType, DataType, DateType, DayTimeIntervalType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, ShortType, SqlObjectType, StringType, StructField, StructType, TestUDT, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, VarcharType, VariantType, YearMonthIntervalType}
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
 import org.apache.spark.util.{SparkErrorUtils, Utils}
 
@@ -739,7 +739,8 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
       "AbsOrNull", "And", "Coalesce", "Collate", "CollationKey", "Contains", "CreateArray",
       "CreateNamedStruct", "DayName", "DayOfMonth", "DayOfWeek", "DayOfYear", "EndsWith",
       "EqualNullSafe", "EqualTo", "GetArrayStructFields", "GetMapValue", "GetStructField",
-      "GreaterThan", "GreaterThanOrEqual", "Hour", "In", "InSet", "IsNaN", "IsNotNull", "IsNull",
+      "GreaterThan", "GreaterThanOrEqual", "Hour", "In", "InSet", "InferredFilter", "IsNaN",
+      "IsNotNull", "IsNull",
       "KnownFloatingPointNormalized", "Length", "LessThan", "LessThanOrEqual", "Minute", "Month",
       "MonthName", "NegateOrNull", "NormalizeNaNAndZero", "Not", "NullIf", "OctetLength", "Or",
       "Quarter", "Second", "SecondWithFraction", "Size", "StartsWith", "Substring", "WeekDay",
@@ -754,5 +755,37 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
 
   test("canEvaluateUnconditionally: non-deterministic expressions are excluded") {
     assert(!ExprUtils.canEvaluateUnconditionally(LessThan(Rand(Literal(0L)), Literal(0.5))))
+  }
+
+  test("SPARK-62155: evalTypeExpr gates OBJECT in DDL and JSON schema strings") {
+    val obj = SqlObjectType(Array(StructField("a", IntegerType)))
+    val json = Literal(StructType(Seq(StructField("o", obj))).json)
+    val ddl = Literal("OBJECT<a INT>")
+    val ddlSchema = Literal("o OBJECT<a INT>")
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      assert(ExprUtils.evalTypeExpr(json) === StructType(Seq(StructField("o", obj))))
+      assert(ExprUtils.evalTypeExpr(ddl) === obj)
+      assert(ExprUtils.evalTypeExpr(ddlSchema) === StructType(Seq(StructField("o", obj))))
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      // Rejected by the OBJECT gate. Which error the DDL/JSON fallback surfaces is not
+      // part of the contract, so accept the gate error at the top or among the suppressed.
+      val e = intercept[Exception](ExprUtils.evalTypeExpr(ddlSchema))
+      assert((e +: e.getSuppressed.toSeq).exists {
+        case t: SparkThrowable => t.getCondition == "FEATURE_NOT_ENABLED"
+        case _ => false
+      })
+      Seq(json, ddl).foreach { schema =>
+        checkError(
+          exception = intercept[SparkException](ExprUtils.evalTypeExpr(schema)),
+          condition = "FEATURE_NOT_ENABLED",
+          parameters = Map(
+            "featureName" -> "OBJECT type",
+            "configKey" -> "spark.sql.objectType.enabled",
+            "configValue" -> "true"))
+      }
+      // Decoding persisted schemas is not gated.
+      assert(DataType.fromJson(obj.json) === obj)
+    }
   }
 }

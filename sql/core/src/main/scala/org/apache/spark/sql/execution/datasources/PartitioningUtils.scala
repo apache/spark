@@ -632,6 +632,8 @@ object PartitioningUtils extends SQLConfHelper {
     case st: StringType => st.supportsBinaryOrdering
     // geospatial values cannot be cast to and from strings, which partition values are stored as
     case _: GeometryType | _: GeographyType => false
+    // Partition paths store strings, and partition discovery cannot parse them as UUIDs yet.
+    case _: UuidType => false
     case a: AtomicType => !a.isInstanceOf[VariantType]
     case _ => false
   }
@@ -641,8 +643,7 @@ object PartitioningUtils extends SQLConfHelper {
       partitionColumns: Seq[String]): StructType = {
     StructType(partitionColumns.map { col =>
       schema.find(f => conf.resolver(f.name, col)).getOrElse {
-        val schemaCatalog = schema.catalogString
-        throw QueryCompilationErrors.partitionColumnNotFoundInSchemaError(col, schemaCatalog)
+        throw QueryCompilationErrors.partitionColumnNotFoundInSchemaError(col, schema)
       }
     }).asNullable
   }

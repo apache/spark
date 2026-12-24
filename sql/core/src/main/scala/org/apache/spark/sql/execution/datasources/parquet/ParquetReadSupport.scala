@@ -64,6 +64,8 @@ class ParquetReadSupport(
     int96RebaseSpec: RebaseSpec)
   extends ReadSupport[InternalRow] with Logging {
   private var catalystRequestedSchema: StructType = _
+  // For each field of `catalystRequestedSchema`, whether the file has it, as clipping decided.
+  private var catalystFieldsInFile: Array[Boolean] = _
 
   def this() = {
     // We need a zero-arg constructor for SpecificParquetRecordReaderBase.  But that is only
@@ -88,8 +90,11 @@ class ParquetReadSupport(
       StructType.fromString(schemaString)
     }
 
-    val parquetRequestedSchema = ParquetReadSupport.getRequestedSchema(
-      context.getFileSchema, catalystRequestedSchema, conf, enableVectorizedReader)
+    val (parquetClippedSchema, parquetRequestedSchema) =
+      ParquetReadSupport.getClippedAndRequestedSchemas(
+        context.getFileSchema, catalystRequestedSchema, conf, enableVectorizedReader)
+    catalystFieldsInFile = ParquetReadSupport.catalystFieldsInFile(
+      parquetClippedSchema, context.getFileSchema)
     new ReadContext(parquetRequestedSchema, new util.HashMap[String, String]())
   }
 
@@ -110,7 +115,8 @@ class ParquetReadSupport(
       new ParquetToSparkSchemaConverter(conf),
       convertTz,
       datetimeRebaseSpec,
-      int96RebaseSpec)
+      int96RebaseSpec,
+      Option(catalystFieldsInFile))
   }
 }
 
@@ -126,6 +132,36 @@ object ParquetReadSupport extends Logging {
       catalystRequestedSchema: StructType,
       conf: Configuration,
       enableVectorizedReader: Boolean): MessageType = {
+    getClippedAndRequestedSchemas(
+      parquetFileSchema, catalystRequestedSchema, conf, enableVectorizedReader)._2
+  }
+
+  /**
+   * For each field of `catalystSchema`, whether the file has it. `parquetClippedSchema` is the
+   * result of clipping the file schema to `catalystSchema`, so its top-level fields line up with
+   * those of `catalystSchema`. A clipped field that matched a field of the file keeps that field's
+   * name. One that matched nothing keeps the Catalyst name, or gets a fake name when matching by
+   * field ID.
+   * This is the rule the vectorized reader applies when it collects missing columns.
+   */
+  private[parquet] def catalystFieldsInFile(
+      parquetClippedSchema: MessageType,
+      parquetFileSchema: MessageType): Array[Boolean] = {
+    parquetClippedSchema.getFields.asScala.map { clippedField =>
+      parquetFileSchema.containsField(clippedField.getName)
+    }.toArray
+  }
+
+  /**
+   * Returns the Parquet schema clipped to `catalystRequestedSchema`, and the requested Parquet
+   * schema to read, which is the clipped schema intersected with the file schema for the
+   * Parquet-MR reader with schema pruning enabled.
+   */
+  private def getClippedAndRequestedSchemas(
+      parquetFileSchema: MessageType,
+      catalystRequestedSchema: StructType,
+      conf: Configuration,
+      enableVectorizedReader: Boolean): (MessageType, MessageType) = {
     val caseSensitive = conf.getBoolean(SQLConf.CASE_SENSITIVE.key,
       SQLConf.CASE_SENSITIVE.defaultValue.get)
     val schemaPruningEnabled = conf.getBoolean(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key,
@@ -186,7 +222,7 @@ object ParquetReadSupport extends Logging {
          |${catalystRequestedSchema.treeString}
        """.stripMargin)
 
-    parquetRequestedSchema
+    (parquetClippedSchema, parquetRequestedSchema)
   }
 
   /**
@@ -263,8 +299,8 @@ object ParquetReadSupport extends Logging {
     case t: StructType if VariantMetadata.isVariantStruct(t) =>
       clipVariantSchema(parquetType.asGroupType(), t, returnNullStructIfAllFieldsMissing)
 
-    case t: StructType =>
-      clipParquetGroup(parquetType.asGroupType(), t, caseSensitive, useFieldId,
+    case StructLike(fields) =>
+      clipParquetGroup(parquetType.asGroupType(), StructType(fields), caseSensitive, useFieldId,
         returnNullStructIfAllFieldsMissing)
 
     case _ =>
@@ -672,9 +708,12 @@ object ParquetReadSupport extends Logging {
             keyType = expand(t.keyType),
             valueType = expand(t.valueType))
 
-        case t: StructType =>
-          val expandedFields = t.fields.map(f => f.copy(dataType = expand(f.dataType)))
-          t.copy(fields = expandedFields)
+        case t @ StructLike(fields) =>
+          val expandedFields = fields.map(f => f.copy(dataType = expand(f.dataType)))
+          t match {
+            case _: StructType => StructType(expandedFields)
+            case _: SqlObjectType => SqlObjectType(expandedFields)
+          }
 
         case t: UserDefinedType[_] =>
           t.sqlType

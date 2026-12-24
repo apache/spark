@@ -45,11 +45,11 @@ import org.apache.spark.sql.artifact.ArtifactManager
 import org.apache.spark.sql.catalyst._
 import org.apache.spark.sql.catalyst.analysis.{GeneralParameterizedQuery, NameParameterizedQuery, OptionalReferences, ParameterizedQueryArgumentsValidator, PosParameterizedQuery, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.encoders._
-import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Expression, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Expression, Literal, UnsafeRow}
 import org.apache.spark.sql.catalyst.parser.{HybridParameterContext, NamedParameterContext, ParserInterface, PositionalParameterContext}
-import org.apache.spark.sql.catalyst.plans.logical.{CompoundBody, LocalRelation, LogicalPlan, OneRowRelation, Project, Range}
+import org.apache.spark.sql.catalyst.plans.logical.{CompoundBody, LocalRelation, LogicalPlan, OneRowRelation, Project, Range, Statistics}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, TypeUtils}
 import org.apache.spark.sql.classic.SparkSession.applyAndLoadExtensions
 import org.apache.spark.sql.errors.SqlScriptingErrors
 import org.apache.spark.sql.execution._
@@ -59,7 +59,7 @@ import org.apache.spark.sql.functions.lit
 import org.apache.spark.sql.internal._
 import org.apache.spark.sql.internal.StaticSQLConf.CATALOG_IMPLEMENTATION
 import org.apache.spark.sql.sources.BaseRelation
-import org.apache.spark.sql.types.{DataType, StructType}
+import org.apache.spark.sql.types.{DataType, DecimalType, StructType, UserDefinedType}
 import org.apache.spark.sql.util.ExecutionListenerManager
 import org.apache.spark.util.{CallSite, SparkFileUtils, ThreadUtils, Utils}
 import org.apache.spark.util.ArrayImplicits._
@@ -454,12 +454,20 @@ class SparkSession private(
       catalystRows: RDD[InternalRow],
       schema: StructType,
       isStreaming: Boolean = false): DataFrame = {
+    internalCreateDataFrame(catalystRows, schema, isStreaming, None)
+  }
+
+  private def internalCreateDataFrame(
+      catalystRows: RDD[InternalRow],
+      schema: StructType,
+      isStreaming: Boolean,
+      originStats: Option[Statistics]): DataFrame = {
     // TODO: use MutableProjection when rowRDD is another DataFrame and the applied
     // schema differs from the existing schema on any field data type.
     val logicalPlan = LogicalRDD(
       toAttributes(schema),
       catalystRows,
-      isStreaming = isStreaming)(self)
+      isStreaming = isStreaming)(self, originStats = originStats)
     Dataset.ofRows(self, logicalPlan)
   }
 
@@ -693,34 +701,12 @@ class SparkSession private(
     // Even if args is empty, we need to detect and reject parameter markers in the SQL.
     val parsedPlan = if (args.nonEmpty) {
       // Resolve and validate parameter arguments
-      val paramMap = args.zipWithIndex.map { case (arg, idx) =>
-        val name = if (idx < paramNames.length && paramNames(idx).nonEmpty) {
-          paramNames(idx)
-        } else {
-          s"_pos_$idx"
-        }
-        val expr = arg match {
-          case literal: Literal =>
-            // Already a Literal expression from ResolveExecuteImmediate - use it directly
-            literal
-          case _ =>
-            // Raw value or Column - convert to expression using lit()
-            lit(arg).expr
-        }
-        name -> expr
-      }.toMap
-
-      val resolvedParams = resolveAndValidateParameters(paramMap)
-      val paramExpressions = args.indices.map { idx =>
-        val name = if (idx < paramNames.length && paramNames(idx).nonEmpty) {
-          paramNames(idx)
-        } else {
-          s"_pos_$idx"
-        }
-        resolvedParams(name)
-      }.toSeq
-
-      val paramContext = HybridParameterContext(paramExpressions, paramNames.toSeq)
+      val expressions = args.map {
+        case literal: Literal => literal
+        case arg => lit(arg).expr
+      }.toImmutableArraySeq
+      val paramContext = HybridParameterContext.prepare(
+        expressions, paramNames.toImmutableArraySeq)(resolveAndValidateParameters)
       val parsed = sessionState.sqlParser.parsePlanWithParameters(sqlText, paramContext)
 
       // In legacy mode, wrap with GeneralParameterizedQuery for analyzer binding
@@ -918,6 +904,40 @@ class SparkSession private(
   }
 
   /**
+   * Leave originStats unset for partial measurements so LogicalRDD reads the fallback size
+   * at planning time.
+   */
+  private[sql] def applySchemaToPythonRDD(
+      rdd: RDD[Array[Any]],
+      schemaString: String,
+      rowCount: Long,
+      measuredVariableColumns: Int,
+      paddedPayloadBytes: Long): DataFrame = {
+    val schema = DataType.fromJson(schemaString).asInstanceOf[StructType]
+    val sizeInBytes = if (rowCount == 0) {
+      Some(BigInt(0))
+    } else {
+      var fixedBytesPerRow =
+        UnsafeRow.calculateBitSetWidthInBytes(schema.length) + 8L * schema.length
+      var variableColumns = 0
+      schema.iterator.map(f => UserDefinedType.sqlType(f.dataType))
+        .filterNot(UnsafeRow.isFixedLength)
+        .foreach {
+          // UnsafeRowWriter reserves these bytes even for a null wide decimal.
+          case _: DecimalType => fixedBytesPerRow += 16
+          case _ => variableColumns += 1
+        }
+      Option.when(variableColumns == measuredVariableColumns) {
+        // Keep nonempty, zero-column inputs from multiplying a join estimate by zero.
+        BigInt(rowCount) * math.max(8L, fixedBytesPerRow) + paddedPayloadBytes
+      }
+    }
+    val stats = sizeInBytes.map(bytes => Statistics(bytes, rowCount = Some(rowCount)))
+    internalCreateDataFrame(
+      pythonRDDToInternalRows(rdd, schema), schema, isStreaming = false, originStats = stats)
+  }
+
+  /**
    * Apply `schema` to an RDD.
    *
    * @note Used by PySpark only
@@ -925,11 +945,18 @@ class SparkSession private(
   private[sql] def applySchemaToPythonRDD(
       rdd: RDD[Array[Any]],
       schema: StructType): DataFrame = {
-    val rowRdd = rdd.mapPartitions { iter =>
+    internalCreateDataFrame(pythonRDDToInternalRows(rdd, schema), schema)
+  }
+
+  private def pythonRDDToInternalRows(
+      rdd: RDD[Array[Any]],
+      schema: StructType): RDD[InternalRow] = {
+    // A FILE in Python local data needs the same flag as in a query.
+    TypeUtils.failIfFileTypeDisabled(schema, sessionState.conf)
+    rdd.mapPartitions { iter =>
       val fromJava = python.EvaluatePython.makeFromJava(schema)
       iter.map(r => fromJava(r).asInstanceOf[InternalRow])
     }
-    internalCreateDataFrame(rowRdd, schema)
   }
 
   /**

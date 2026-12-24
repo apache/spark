@@ -219,23 +219,37 @@ class KMeans private (
       instances: RDD[(Vector, Double)],
       handlePersistence: Boolean,
       instr: Option[Instrumentation]): KMeansModel = {
+    runWithWeight(instances, handlePersistence, instr, StorageLevel.MEMORY_AND_DISK)
+  }
+
+  private[spark] def runWithWeight(
+      instances: RDD[(Vector, Double)],
+      handlePersistence: Boolean,
+      instr: Option[Instrumentation],
+      intermediateStorageLevel: StorageLevel): KMeansModel = {
     val norms = instances.map { case (v, _) => Vectors.norm(v, 2.0) }
     val vectors = instances.zip(norms)
       .map { case ((v, w), norm) => new VectorWithNorm(v, norm, w) }
 
     if (handlePersistence) {
-      vectors.persist(StorageLevel.MEMORY_AND_DISK)
+      vectors.persist(intermediateStorageLevel)
     } else {
       // Compute squared norms and cache them.
-      norms.persist(StorageLevel.MEMORY_AND_DISK)
+      norms.persist(intermediateStorageLevel)
     }
-    val model = runAlgorithmWithWeight(vectors, instr)
+    val model = runAlgorithmWithWeight(vectors, instr, intermediateStorageLevel)
     if (handlePersistence) { vectors.unpersist() } else { norms.unpersist() }
 
     model
   }
 
   private[spark] def initialize(data: RDD[Vector]): Array[Vector] = {
+    initialize(data, StorageLevel.MEMORY_AND_DISK)
+  }
+
+  private[spark] def initialize(
+      data: RDD[Vector],
+      intermediateStorageLevel: StorageLevel): Array[Vector] = {
     val dataWithNorms = data.map(new VectorWithNorm(_))
 
     val centers = initializationMode match {
@@ -243,8 +257,9 @@ class KMeans private (
         initRandom(dataWithNorms)
       case KMeans.K_MEANS_PARALLEL =>
         val distanceMeasureInstance = DistanceMeasure.decodeFromString(this.distanceMeasure)
-        dataWithNorms.persist(StorageLevel.MEMORY_AND_DISK)
-        val centers = initKMeansParallel(dataWithNorms, distanceMeasureInstance)
+        dataWithNorms.persist(intermediateStorageLevel)
+        val centers = initKMeansParallel(dataWithNorms, distanceMeasureInstance,
+          intermediateStorageLevel)
         dataWithNorms.unpersist()
         centers
     }
@@ -256,7 +271,8 @@ class KMeans private (
    */
   private def runAlgorithmWithWeight(
       data: RDD[VectorWithNorm],
-      instr: Option[Instrumentation]): KMeansModel = {
+      instr: Option[Instrumentation],
+      intermediateStorageLevel: StorageLevel): KMeansModel = {
 
     val sc = data.sparkContext
 
@@ -271,7 +287,7 @@ class KMeans private (
         if (initializationMode == KMeans.RANDOM) {
           initRandom(data)
         } else {
-          initKMeansParallel(data, distanceMeasureInstance)
+          initKMeansParallel(data, distanceMeasureInstance, intermediateStorageLevel)
         }
     }
     val numFeatures = centers.head.vector.size
@@ -395,6 +411,13 @@ class KMeans private (
    */
   private[clustering] def initKMeansParallel(data: RDD[VectorWithNorm],
       distanceMeasureInstance: DistanceMeasure): Array[VectorWithNorm] = {
+    initKMeansParallel(data, distanceMeasureInstance, StorageLevel.MEMORY_AND_DISK)
+  }
+
+  private def initKMeansParallel(
+      data: RDD[VectorWithNorm],
+      distanceMeasureInstance: DistanceMeasure,
+      intermediateStorageLevel: StorageLevel): Array[VectorWithNorm] = {
     // Initialize empty centers and point costs.
     var costs = data.map(_ => Double.PositiveInfinity)
 
@@ -419,7 +442,7 @@ class KMeans private (
       val preCosts = costs
       costs = data.zip(preCosts).map { case (point, cost) =>
         math.min(distanceMeasureInstance.pointCost(bcNewCenters.value, point), cost)
-      }.persist(StorageLevel.MEMORY_AND_DISK)
+      }.persist(intermediateStorageLevel)
       val sumCosts = costs.sum()
 
       bcNewCenters.unpersist()

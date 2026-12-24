@@ -87,6 +87,23 @@ import java.util.Deque;
   }
 
   /**
+   * Runs for each '<' token and counts it as opening an OBJECT type parameter list when the
+   * previous token on the default channel is OBJECT. `OBJECT<>`, whose '<>' is one token, and
+   * OBJECT followed by '<=', '<=>' or '<<' are never counted.
+   *
+   * OBJECT is also an identifier, and the lexer cannot tell a type parameter list from a
+   * comparison: while `object_type_enabled` is true, `object < 1` increases the counter as well.
+   * Only a '>' token decreases it, and a '>' that closes a type undoes only the increase of that
+   * type. So a later '>>' or '>>>' in the same text, with no '>' comparison in between, becomes
+   * separate '>' tokens instead of a shift operator, and the statement fails to parse.
+   */
+  public void incComplexTypeLevelCounterIfObjectTypeParameters() {
+    if (object_type_enabled && lastDefaultChannelTokenType == OBJECT) {
+      incComplexTypeLevelCounter();
+    }
+  }
+
+  /**
    * Decrease the counter by one when hits close tag '>' && the counter greater than zero
    * which means we are in the middle of complex type parsing. Otherwise, it's a dangling
    * GT token and we do nothing.
@@ -114,6 +131,12 @@ import java.util.Deque;
    * QUESTION_WITH_OPTIONAL_REFERENCES token while optional references are enabled.
    */
   public boolean double_quoted_identifiers = false;
+
+  /**
+   * When true, OBJECT<...> type syntax is enabled and a '<' that follows OBJECT increases
+   * `complex_type_level_counter`, see `incComplexTypeLevelCounterIfObjectTypeParameters`.
+   */
+  public boolean object_type_enabled = false;
 
   /**
    * The keywords after which a `?` stays a positional parameter marker, see
@@ -431,6 +454,7 @@ INCREMENT: 'INCREMENT';
 INDEX: 'INDEX';
 INDEXES: 'INDEXES';
 INNER: 'INNER';
+INOUT: 'INOUT';
 INPATH: 'INPATH';
 INPUT: 'INPUT';
 INPUTFORMAT: 'INPUTFORMAT';
@@ -680,12 +704,14 @@ UPDATES: 'UPDATES';
 USE: 'USE';
 USER: 'USER';
 USING: 'USING';
+UUID: 'UUID';
 VALUE: 'VALUE';
 VALUES: 'VALUES';
 VARCHAR: 'VARCHAR';
 VAR: 'VAR';
 VARIABLE: 'VARIABLE';
 VARIANT: 'VARIANT';
+VECTOR: 'VECTOR';
 VERSION: 'VERSION';
 VIEW: 'VIEW';
 VIEWS: 'VIEWS';
@@ -714,7 +740,7 @@ EQ  : '=' | '==';
 NSEQ: '<=>';
 NEQ : '<>';
 NEQJ: '!=';
-LT  : '<';
+LT  : '<' {incComplexTypeLevelCounterIfObjectTypeParameters();};
 LTE : '<=' | '!>';
 GT  : '>' {decComplexTypeLevelCounter();};
 GTE : '>=' | '!<';

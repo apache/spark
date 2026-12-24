@@ -19,7 +19,11 @@ package org.apache.spark.sql.hive
 
 import org.apache.spark.metrics.source.HiveCatalogMetrics
 import org.apache.spark.sql.{CharVarcharTestSuite, QueryTest, Row}
+import org.apache.spark.sql.catalyst.QualifiedTableName
+import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
+import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.execution.command.CharVarcharDDLTestBase
+import org.apache.spark.sql.execution.datasources.{FileIndex, HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.hive.test.TestHiveSingleton
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{CharType, VarcharType}
@@ -181,6 +185,124 @@ class HiveCharVarcharTestSuite extends CharVarcharTestSuite with TestHiveSinglet
           Seq(Row(1)),
           checkToRDD = false)
         assert(HiveCatalogMetrics.METRIC_PARTITIONS_FETCHED.getCount === 1)
+      }
+    }
+  }
+
+  test("SPARK-62940: TRUNCATE TABLE, REFRESH TABLE and UNCACHE TABLE under any CHAR/VARCHAR " +
+    "typing reach the CACHE TABLE entry of a non-converted Hive table") {
+    for (command <- Seq("TRUNCATE TABLE", "REFRESH TABLE", "UNCACHE TABLE");
+        typing <- Seq(preserveCharType, standardSemantics, charAsString)) {
+      val clue = s"$command with ${typing.mkString(", ")}"
+      withTable("t") {
+        withSQLConf(charAsString: _*) {
+          sql("CREATE TABLE t(id INT, c CHAR(5)) STORED AS TEXTFILE")
+          sql("INSERT INTO t VALUES (1, 'ab'), (2, 'cd')")
+          // The table is read through a HiveTableRelation, which is not converted.
+          assert(sql("SELECT * FROM t").queryExecution.analyzed.exists {
+            case _: HiveTableRelation => true
+            case _ => false
+          }, clue)
+          sql("CACHE TABLE t")
+          assert(readsCachedData("SELECT * FROM t"), clue)
+        }
+        withSQLConf(typing: _*) {
+          // Under other typing, the read does not match the entry by plan.
+          assert(readsCachedData("SELECT * FROM t") === (typing == charAsString), clue)
+          if (command == "REFRESH TABLE") {
+            // A write through Hive, which re-caches no entry.
+            hiveClient.runSqlHive("INSERT INTO TABLE t VALUES (3, 'ef')")
+          }
+          sql(s"$command t")
+        }
+        withSQLConf(charAsString: _*) {
+          val (cached, rows) = command match {
+            case "TRUNCATE TABLE" => (true, Nil)
+            case "REFRESH TABLE" => (true, Seq(Row(1), Row(2), Row(3)))
+            case "UNCACHE TABLE" => (false, Seq(Row(1), Row(2)))
+          }
+          assert(spark.sharedState.cacheManager.numCachedEntries === (if (cached) 1 else 0), clue)
+          assert(readsCachedData("SELECT * FROM t") === cached, clue)
+          checkAnswer(sql("SELECT id FROM t"), rows)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: a converted Hive table read directly and through a persisted view of other " +
+    "CHAR/VARCHAR typing keeps its cached file index") {
+    val convert = HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true"
+    def fileIndex: FileIndex = spark.sessionState.catalog.getCachedTable(
+        QualifiedTableName(CatalogManager.SESSION_CATALOG_NAME, "default", "t")) match {
+      case LogicalRelation(fs: HadoopFsRelation, _, _, _, _, _) => fs.location
+    }
+    for ((viewTyping, readTyping) <- Seq(
+        (charAsString, preserveCharType), (standardSemantics, charAsString))) {
+      val clue = s"view with ${viewTyping.mkString(", ")}, read with ${readTyping.mkString(", ")}"
+      withTable("t") {
+        withView("v") {
+          withSQLConf((charAsString :+ convert): _*) {
+            sql("CREATE TABLE t(id INT, c CHAR(5)) STORED AS PARQUET")
+            sql("INSERT INTO t VALUES (1, 'ab'), (2, 'abcde')")
+          }
+          withSQLConf((viewTyping :+ convert): _*) {
+            sql("CREATE VIEW v AS SELECT * FROM t")
+          }
+          withSQLConf((readTyping :+ convert): _*) {
+            val query = "SELECT a.id, a.c, b.c FROM v a JOIN t b ON a.id = b.id"
+            val outcome = readOutcome(query)
+            assert(outcome.isRight, clue)
+            val index = fileIndex
+            assert(readOutcome(query) === outcome, clue)
+            assert(fileIndex eq index, clue)
+            // The read gives what a read after REFRESH TABLE gives.
+            sql("REFRESH TABLE t")
+            assert(readOutcome(query) === outcome, clue)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: a partitioned converted Hive table read directly and through a persisted " +
+    "view of other CHAR/VARCHAR typing keeps its cached file index") {
+    val convert = HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true"
+    def fileIndex: FileIndex = spark.sessionState.catalog.getCachedTable(
+        QualifiedTableName(CatalogManager.SESSION_CATALOG_NAME, "default", "t")) match {
+      case LogicalRelation(fs: HadoopFsRelation, _, _, _, _, _) =>
+        assert(fs.partitionSchema.fieldNames.toSeq === Seq("p"))
+        fs.location
+    }
+    // Under case-sensitive analysis, a read of a view saved with standard semantics fails at the
+    // default typing even without the join, so that pair is read only case-insensitively.
+    for ((viewTyping, readTyping, caseSensitive) <- Seq(
+        (charAsString, preserveCharType, false), (charAsString, preserveCharType, true),
+        (standardSemantics, charAsString, false))) {
+      val clue = s"view with ${viewTyping.mkString(", ")}, read with ${readTyping.mkString(", ")}" +
+        s", caseSensitive=$caseSensitive"
+      val sensitivity = SQLConf.CASE_SENSITIVE.key -> caseSensitive.toString
+      withTable("t") {
+        withView("v") {
+          withSQLConf((charAsString :+ convert :+ sensitivity): _*) {
+            sql("CREATE TABLE t(id INT, c CHAR(5)) PARTITIONED BY (p INT) STORED AS PARQUET")
+            sql("INSERT INTO t PARTITION (p = 1) VALUES (1, 'ab')")
+            sql("INSERT INTO t PARTITION (p = 2) VALUES (2, 'abcde')")
+          }
+          withSQLConf((viewTyping :+ convert :+ sensitivity): _*) {
+            sql("CREATE VIEW v AS SELECT * FROM t")
+          }
+          withSQLConf((readTyping :+ convert :+ sensitivity): _*) {
+            val query = "SELECT a.id, a.c, a.p, b.c FROM v a JOIN t b ON a.id = b.id"
+            val outcome = readOutcome(query)
+            assert(outcome.isRight, s"$clue: $outcome")
+            val index = fileIndex
+            assert(readOutcome(query) === outcome, clue)
+            assert(fileIndex eq index, clue)
+            // The read gives what a read after REFRESH TABLE gives.
+            sql("REFRESH TABLE t")
+            assert(readOutcome(query) === outcome, clue)
+          }
+        }
       }
     }
   }
