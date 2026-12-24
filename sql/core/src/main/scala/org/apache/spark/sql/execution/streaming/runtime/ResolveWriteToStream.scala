@@ -31,9 +31,12 @@ import org.apache.spark.sql.catalyst.streaming.{FlowAssigned, StreamingRelationV
 import org.apache.spark.sql.catalyst.util.GeneratedColumn
 import org.apache.spark.sql.connector.catalog.SupportsWrite
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
+import org.apache.spark.sql.execution.datasources.{FileFormat, HadoopFsRelation, LogicalRelationWithTable}
+import org.apache.spark.sql.execution.datasources.v2.{ExtractV2Table, FileTable}
 import org.apache.spark.sql.execution.streaming.{ContinuousTrigger, RealTimeTrigger}
 import org.apache.spark.sql.execution.streaming.checkpointing.CheckpointFileManager
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.UuidType
 import org.apache.spark.util.Utils
 
 /**
@@ -86,6 +89,20 @@ object ResolveWriteToStream extends Rule[LogicalPlan] {
   }
 
   def resolveCheckpointLocation(s: WriteToStreamStatement): (String, Boolean) = {
+    // StreamingQueryManager can resolve the checkpoint before analysis to restore compatibility
+    // settings. Check both streaming and static file inputs here, before creating the directory:
+    // the preview may have changed since resolution and the output may not contain the UUID.
+    if (!conf.isUuidTypeEnabled) {
+      s.inputQuery.foreachWithSubqueries {
+        case r: StreamingRelation if r.schema.existsRecursively(_ == UuidType) &&
+            classOf[FileFormat].isAssignableFrom(r.dataSource.providingClass) =>
+          throw QueryCompilationErrors.unsupportedUuidTypeError()
+        case r @ (LogicalRelationWithTable(_: HadoopFsRelation, _) | ExtractV2Table(_: FileTable))
+            if r.schema.existsRecursively(_ == UuidType) =>
+          throw QueryCompilationErrors.unsupportedUuidTypeError()
+        case _ =>
+      }
+    }
     var deleteCheckpointOnStop = false
     val checkpointLocation = s.userSpecifiedCheckpointLocation.map { userSpecified =>
       new Path(userSpecified).toString

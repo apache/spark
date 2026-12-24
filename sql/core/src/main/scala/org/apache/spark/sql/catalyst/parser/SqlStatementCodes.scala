@@ -152,9 +152,10 @@ object SqlStatementCodes {
     case _: SetCatalogCommand => SetCatalog
     case _: TruncateTable => TruncateTable
     case _: CreateFunction | _: CreateFunctionCommand |
-         _: CreateUserDefinedFunction | _: CreateUserDefinedFunctionCommand =>
+         _: CreateUserDefinedFunction | _: CreateUserDefinedFunctionCommand |
+         _: CreateProcedure =>
       CreateRoutine
-    case _: DropFunction | _: DropFunctionCommand => DropRoutine
+    case _: DropFunction | _: DropFunctionCommand | _: DropProcedure => DropRoutine
     case _: UnresolvedExecuteImmediate => ExecuteImmediate
     case _: Call => Call
     case _: DeclareCursor => DeclareCursorStmt

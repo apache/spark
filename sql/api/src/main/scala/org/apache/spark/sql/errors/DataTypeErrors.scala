@@ -392,4 +392,38 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
         "configValue" -> "true"),
       cause = null)
   }
+
+  def checkObjectTypeEnabled(): Unit = {
+    if (!SqlApiConf.get.objectTypeEnabled) {
+      throw objectTypeNotEnabledError()
+    }
+  }
+
+  def objectTypeNotEnabledError(): Throwable = {
+    new SparkException(
+      errorClass = "FEATURE_NOT_ENABLED",
+      messageParameters = Map(
+        "featureName" -> "OBJECT type",
+        "configKey" -> "spark.sql.objectType.enabled",
+        "configValue" -> "true"),
+      cause = null)
+  }
+
+  def objectDuplicateAttributeError(attributeName: String, objectType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "OBJECT_DUPLICATE_ATTRIBUTE",
+      messageParameters = Map(
+        "attributeName" -> toSQLId(Seq(attributeName)),
+        "objectType" -> toSQLType(objectType)),
+      origin = CurrentOrigin.get)
+  }
+
+  def objectEmptyAttributeNameError(position: Int, objectType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "OBJECT_EMPTY_ATTRIBUTE_NAME",
+      messageParameters =
+        Map("attributePosition" -> position.toString, "objectType" -> toSQLType(objectType)),
+      origin = CurrentOrigin.get)
+  }
+
 }

@@ -1340,6 +1340,32 @@ class FileBasedDataSourceSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62155: OBJECT cannot be used as a partition or bucket column") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withTable("t") {
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("CREATE TABLE t (id INT, o OBJECT<a: INT>) USING parquet PARTITIONED BY (o)")
+          },
+          condition = "INVALID_PARTITION_COLUMN_DATA_TYPE",
+          parameters = Map("type" -> "\"OBJECT<a: INT>\""))
+        Seq("OBJECT<a: INT>", "STRUCT<s: OBJECT<a: INT>>", "ARRAY<OBJECT<a: INT>>").foreach {
+          colType =>
+            checkError(
+              exception = intercept[AnalysisException] {
+                sql(s"CREATE TABLE t (id INT, o $colType) USING parquet " +
+                  "CLUSTERED BY (o) INTO 2 BUCKETS")
+              },
+              condition = "INVALID_BUCKET_COLUMN_DATA_TYPE",
+              parameters = Map("type" -> s""""$colType""""))
+        }
+        // STRUCT bucket columns are still allowed.
+        sql("CREATE TABLE t (id INT, o STRUCT<a: INT>) USING parquet " +
+          "CLUSTERED BY (o) INTO 2 BUCKETS")
+      }
+    }
+  }
+
   test("SPARK-60518: Geospatial types cannot be used as partition columns") {
     // All of these file formats, including Parquet, do NOT support geospatial partition columns.
     val dataSources = Seq("csv", "json", "orc", "parquet", "text", "xml")

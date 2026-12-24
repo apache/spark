@@ -401,8 +401,10 @@ trait GeneratePredicateHelper extends PredicateHelper {
    *     is bound with the column non-nullable. A column that only a check on an expression over
    *     it covers gets a synthetic check instead, so that the expression, which may be expensive
    *     or raise an error, is not evaluated on a row that an earlier conjunct drops.
-   *  2. A check on an expression that a conjunct contains is generated before the conjunct
-   *     (SPARK-51356).
+   *  2. A check on an expression that a conjunct contains is generated before the conjunct when
+   *     the expression cannot raise (SPARK-51356), or when it is written before the conjunct,
+   *     together with the checks before it, see `precedingNotNullChecks` (SPARK-60377).
+   *     Otherwise, the check is left to (6), as in (1).
    *  3. With the NULL-conjunct flag, once a conjunct that can be NULL is generated, the checks
    *     are evaluated in the order of the condition, as `And.eval` does (SPARK-60315): the ones
    *     written before a conjunct go before it, see `precedingNotNullChecks`, and (2) does not
@@ -630,6 +632,15 @@ private[sql] object GeneratePredicateHelper extends PredicateHelper {
    *    are generated when it or one of them `mayRaise`. The conjuncts before the first one that
    *    can be NULL are never reached after a NULL conjunct, so the checks before them keep the
    *    lazy placement.
+   *  - Before a conjunct that contains the expression of a check on an expression that can raise,
+   *    the check and the pending checks before it, when it is written before the conjunct
+   *    (SPARK-60377). `And.eval` evaluates the check before the conjunct, so that the conjunct
+   *    does not raise an error on a row that the check drops, as in
+   *    `a[i] IS NOT NULL AND coalesce(a[i], cast(s AS INT)) > 0`. The checks before it are
+   *    generated with it, in their order, so that it is not evaluated, and does not raise, on a
+   *    row that one of them drops. A check that can raise among them is then evaluated before
+   *    the conjunct too, as with `And.eval`. A check written after the conjunct keeps the lazy
+   *    placement, so that it does not raise an error on a row that the conjunct drops.
    *
    * The exception to the order is a check on a column, or on an expression over the column, that
    * a later conjunct references: the check on the column is generated before the first such
@@ -637,7 +648,8 @@ private[sql] object GeneratePredicateHelper extends PredicateHelper {
    * non-nullable, and so before the conjuncts between that one and its own position. The check
    * is never NULL, so it only drops a row that `And.eval` drops too, unless one of these
    * conjuncts raises an error on the row first. Also, the first conjunct that can be NULL keeps
-   * the checks on the expressions it contains before it (SPARK-51356).
+   * before it the checks on the expressions it contains that cannot raise (SPARK-51356), and
+   * those generated here.
    */
   private def precedingNotNullChecks(
       notNullPreds: Seq[Expression],
@@ -663,7 +675,24 @@ private[sql] object GeneratePredicateHelper extends PredicateHelper {
     } else {
       Nil
     }
-    positioned.map { case (_, idx) =>
+    // The last pending check on an expression that can raise and that the conjunct contains. It
+    // is generated with the pending checks before it, and `positioned` keeps those after it.
+    // After a NULL conjunct, all the pending checks are generated when one of them can raise.
+    val lastRequired = if (afterNullable) -1 else {
+      notNullPreds.take(precedingNotNulls(k)).zipWithIndex.collect {
+        case (IsNotNull(n), idx) if !generated(idx) && !n.isInstanceOf[Attribute] &&
+            mayRaise(n) && conjunct.exists(_.semanticEquals(n)) => idx
+      }.lastOption.getOrElse(-1)
+    }
+    val toGenerate = if (lastRequired < 0) {
+      positioned
+    } else {
+      val positionedIndices = positioned.map(_._2).toSet
+      pending.filter { case (_, idx) =>
+        idx <= lastRequired || positionedIndices.contains(idx)
+      }
+    }
+    toGenerate.map { case (_, idx) =>
       generated(idx) = true
       idx
     }
@@ -721,14 +750,20 @@ private[sql] object GeneratePredicateHelper extends PredicateHelper {
       }.toList
 
       // A check on an expression that the predicate contains is generated before the predicate
-      // (SPARK-51356). After a predicate that can be NULL, the checks written before this one
-      // are generated above when one of them or the predicate can raise, and a check written
-      // after it is left to the remaining checks, as `And.eval` evaluates it after the
-      // predicate, so that it does not raise an error on a row that the predicate drops. The
-      // columns of the expression are covered by the checks above.
+      // when the expression cannot raise, such as a struct field (SPARK-51356). Such a check
+      // only drops a row earlier, and the columns it reads are loaded before the predicate
+      // anyway. A check on an expression that can raise is generated above, with the checks
+      // before it, when it is written before the predicate, see `precedingNotNullChecks`, and is
+      // otherwise left to the remaining checks, so that it does not raise an error on a row that
+      // a conjunct drops (SPARK-60377), see (1) of `generatePredicateCode`.
+      // After a predicate that can be NULL, the checks written before this one are generated
+      // above when one of them or the predicate can raise, and a check written after it is left
+      // to the remaining checks, as `And.eval` evaluates it after the predicate. The columns of
+      // the expression are covered by the checks above.
       val nestedChecks = if (afterNullable) Nil else notNullPreds.zipWithIndex.collect {
         case (IsNotNull(n), idx)
-            if !generated(idx) && !n.isInstanceOf[Attribute] && c.exists(_.semanticEquals(n)) =>
+            if !generated(idx) && !n.isInstanceOf[Attribute] && !mayRaise(n) &&
+              c.exists(_.semanticEquals(n)) =>
           generated(idx) = true
           idx
       }

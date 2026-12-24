@@ -30,11 +30,11 @@ import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.plans.logical.Aggregate
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, CharVarcharUtils}
-import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase, QueryExecutionErrors}
+import org.apache.spark.sql.errors.{DataTypeErrors, QueryCompilationErrors, QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.types.{AbstractMapType, StringTypeWithCollation}
-import org.apache.spark.sql.types.{DataType, FileType, MapType, StringType, StructType, UuidType,
-  VariantType}
+import org.apache.spark.sql.types.{DataType, FileType, MapType, SqlObjectType, StringType,
+  StructType, UuidType, VariantType}
 import org.apache.spark.unsafe.types.UTF8String
 
 object ExprUtils extends EvalHelper with QueryErrorsBase {
@@ -52,6 +52,18 @@ object ExprUtils extends EvalHelper with QueryErrorsBase {
           if (!SQLConf.get.isFileTypeEnabled &&
             dataType.existsRecursively(_.isInstanceOf[FileType])) {
             throw QueryCompilationErrors.unsupportedFileTypeError()
+          }
+          // Same for OBJECT: `fromJson` stays ungated so persisted OBJECT schemas stay readable.
+          if (!SQLConf.get.objectTypeEnabled &&
+            dataType.existsRecursively(_.isInstanceOf[SqlObjectType])) {
+            throw DataTypeErrors.objectTypeNotEnabledError()
+          }
+          // `fromJson` also accepts OBJECT attributes that differ only in case.
+          dataType.existsRecursively {
+            case o: SqlObjectType =>
+              o.checkAttributeNames(SQLConf.get.caseSensitiveAnalysis)
+              false
+            case _ => false
           }
           if (!SQLConf.get.isUuidTypeEnabled &&
             dataType.existsRecursively(_.isInstanceOf[UuidType])) {
