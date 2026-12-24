@@ -228,13 +228,16 @@ class SupportsRealTimeMode(ABC):
         """
         pass
 
-    def mergeOffsets(self, offsets: Sequence[dict]) -> dict:
+    def mergeOffsets(self, start: dict, offsets: Sequence[dict]) -> dict:
         """
         Combine the offsets reported by partitions into a dictionary used to start the next
         trigger interval.
 
         Parameters
         ----------
+        start : dict
+            The stream offset at the beginning of this trigger interval, the same value
+            passed to ``planInputPartitions()``. Spark passes a new copy on each call.
         offsets : sequence of dict
             Each dictionary contains ``partition`` and ``offset``.
             Spark numbers the partitions based on their order returned in
@@ -244,17 +247,18 @@ class SupportsRealTimeMode(ABC):
 
             If a partition completes no poll calls during the trigger interval, it has no
             entry in this list. With the default implementation, Spark keeps that partition's
-            starting offset. If you override ``mergeOffsets()``, your implementation must
-            preserve the starting offsets of partitions that did not report progress.
+            starting offset from ``start``. If you override ``mergeOffsets()``, your
+            implementation must preserve the starting offsets of partitions that did not report
+            progress.
             A poll that returns an empty iterator still counts as a completed poll.
 
         Returns
         -------
         dict
             A dictionary of offsets used to start the next trigger interval and recover the
-            query from its checkpoint. If you do not override this method, it maps each
-            partition number to its reported offset, for example ``{"0": 15, "1": 25}``.
-            Partition numbers are stored as strings.
+            query from its checkpoint. If you do not override this method, it returns a copy
+            of ``start`` with each reported partition number set to its reported offset, for
+            example ``{"0": 15, "1": 25}``. Partition numbers are stored as strings.
 
         Notes
         -----
@@ -262,11 +266,16 @@ class SupportsRealTimeMode(ABC):
 
         Examples
         --------
-        The default implementation combines two Spark-generated partition reports::
+        The default implementation combines the starting offset with one Spark-generated
+        partition report::
 
+            # start:
+            {"0": 10, "1": 25}
             # offsets:
-            [{"partition": 0, "offset": 15}, {"partition": 1, "offset": 25}]
+            [{"partition": 0, "offset": 15}]
             # Returns:
             {"0": 15, "1": 25}
         """
-        return {str(item["partition"]): item["offset"] for item in offsets}
+        merged = dict(start)
+        merged.update({str(item["partition"]): item["offset"] for item in offsets})
+        return merged

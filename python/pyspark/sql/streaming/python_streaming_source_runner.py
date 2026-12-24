@@ -350,30 +350,23 @@ def _encode_real_time_offset(offset: dict) -> bytes:
 
 
 def _merge_real_time_offsets(
-    reader: SupportsRealTimeMode, offsets: Sequence[dict], start: bytes, partition_count: int
+    reader: SupportsRealTimeMode, offsets: Sequence[dict], start: bytes
 ) -> bytes:
     if not offsets:
         return start
     merge_offsets = reader.mergeOffsets
-    merged = merge_offsets(offsets)
-    if getattr(merge_offsets, "__func__", None) is SupportsRealTimeMode.mergeOffsets:
-        previous = json.loads(start)
-        if all(
-            key == "0"
-            or (key and key[0] in "123456789" and all(char in "0123456789" for char in key))
-            for key in previous
-        ):
-            previous.update(merged)
-            return _encode_real_time_offset(previous)
-        if len(offsets) < partition_count:
-            raise PySparkException(
-                errorClass="PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR",
-                messageParameters={
-                    "msg": "Implement mergeOffsets() to preserve unreported partitions when "
-                    "the interval's starting offset uses a custom format."
-                },
-            )
-    return _encode_real_time_offset(merged)
+    if getattr(merge_offsets, "__func__", None) is SupportsRealTimeMode.mergeOffsets and not all(
+        key == "0" or (key and key[0] in "123456789" and all(char in "0123456789" for char in key))
+        for key in json.loads(start)
+    ):
+        raise PySparkException(
+            errorClass="PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR",
+            messageParameters={
+                "msg": "Implement mergeOffsets() to preserve unreported partitions when "
+                "the interval's starting offset uses a custom format."
+            },
+        )
+    return _encode_real_time_offset(merge_offsets(json.loads(start), offsets))
 
 
 def main(infile: IO, outfile: IO) -> None:
@@ -436,11 +429,10 @@ def main(infile: IO, outfile: IO) -> None:
         batch_delay_ns = read_long(infile) if is_real_time_executor else 10_000_000
 
         # Real-time state: whether prepare ran, the offset answered for LATEST_OFFSET, the
-        # planned start and partition count, and the executor's active partition reader.
+        # planned start, and the executor's active partition reader.
         real_time_prepared = False
         latest_offset: bytes = b"{}"
         planned_start: bytes = b"{}"
-        planned_partition_count = 0
         partition_reader: Optional[_RealTimePartitionReader] = None
         try:
             # Instantiate data source reader.
@@ -507,9 +499,7 @@ def main(infile: IO, outfile: IO) -> None:
                         write_int(0, outfile)
                     elif func_id == MERGE_OFFSETS_FUNC_ID:
                         offsets = json.loads(utf8_deserializer.loads(infile))
-                        encoded = _merge_real_time_offsets(
-                            reader, offsets, planned_start, planned_partition_count
-                        )
+                        encoded = _merge_real_time_offsets(reader, offsets, planned_start)
                         latest_offset = encoded
                         write_with_length(encoded, outfile)
                     elif func_id == PLAN_REAL_TIME_PARTITIONS_FUNC_ID:
@@ -551,7 +541,6 @@ def main(infile: IO, outfile: IO) -> None:
                         for partition in serialized:
                             pickleSer._write_with_length(partition, outfile)
                         planned_start = encoded_start
-                        planned_partition_count = len(serialized)
                         latest_offset = encoded_start
                     elif func_id == INITIALIZE_REAL_TIME_PARTITION_FUNC_ID:
                         partition = read_command(pickleSer, infile)

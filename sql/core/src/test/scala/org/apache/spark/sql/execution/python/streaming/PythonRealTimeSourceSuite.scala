@@ -601,7 +601,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           "raise RuntimeError('source initialization failed')")
       } else if (failureMode == "merge") {
         sourceScript.replace(s"class $sourceName(DataSource):", s"""
-          |    def mergeOffsets(self, offsets):
+          |    def mergeOffsets(self, start, offsets):
           |        raise RuntimeError("source merge failed")
           |
           |class $sourceName(DataSource):""".stripMargin)
@@ -1683,7 +1683,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       |        if self.position is not None:
       |            self.position = {"cursor": value}
       |        return iter([(value,)]), {"id": self.id, "position": self.position}
-      |    def mergeOffsets(self, offsets):
+      |    def mergeOffsets(self, start, offsets):
       |        return {"shards": {entry["offset"]["id"]: entry["offset"]["position"]
       |                           for entry in offsets}}
       |
@@ -1933,6 +1933,65 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     } finally driver.stop()
   }
 
+  test("custom mergeOffsets receives the checkpointed start after restart") {
+    val script = sourceScript.replace("import time", "import time\nimport json").replace(
+      "    def open(self, partition):",
+      """    def mergeOffsets(self, start, offsets):
+        |        with open(self.options["mergepath"], "a") as output:
+        |            output.write(json.dumps(start) + chr(10))
+        |        merged = dict(start)
+        |        merged.update({str(o["partition"]): o["offset"] for o in offsets})
+        |        return merged
+        |    def open(self, partition):""".stripMargin)
+    registerSource(script)
+    withSQLConf(
+      SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
+      SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
+        "false") {
+      withTempDir { directory =>
+        val checkpoint = new File(directory, "checkpoint").getCanonicalPath
+        val merges = new File(directory, "merges")
+        val offsets = new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath)
+        val commits = new CommitLog(spark, new File(checkpoint, "commits").getCanonicalPath)
+        def start(): StreamingQuery = {
+          spark.readStream.format(sourceName).option("end", "1000000")
+            .option("idleafter", "true").option("mergepath", merges.getCanonicalPath).load()
+            .writeStream.outputMode("update").option("checkpointLocation", checkpoint)
+            .foreach(new ForeachWriter[Row] {
+              override def open(partitionId: Long, epochId: Long): Boolean = true
+              override def process(row: Row): Unit = {}
+              override def close(errorOrNull: Throwable): Unit = {}
+            }).trigger(RealTimeTrigger("1 second")).start()
+        }
+        def mergeStarts(): Seq[org.json4s.JValue] = {
+          val input = scala.io.Source.fromFile(merges)
+          try input.getLines().map(parse(_)).toVector finally input.close()
+        }
+
+        val first = start()
+        try {
+          eventually(timeout(45.seconds)) {
+            assert(first.exception.isEmpty, first.exception.toString)
+            assert(commits.getLatest().exists(_._1 >= 1))
+          }
+        } finally first.stop()
+        val committed = parse(offsets.get(commits.getLatest().get._1).get.offsets.flatten.head
+          .json())
+        assert(committed != parse("""{"0":0}"""))
+        val mergedBefore = mergeStarts().length
+
+        val restarted = start()
+        try {
+          eventually(timeout(45.seconds)) {
+            assert(restarted.exception.isEmpty, restarted.exception.toString)
+            assert(mergeStarts().length > mergedBefore)
+          }
+        } finally restarted.stop()
+        assert(mergeStarts()(mergedBefore) == committed)
+      }
+    }
+  }
+
   for {
     async <- Seq(false, true)
     startFormat <- Seq("ordinal", "mixed", "opaque")
@@ -1961,14 +2020,12 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       val nativeScript = if (startFormat == "ordinal") script else {
         val native = script.replace("""return {"0": 5, "1": 9}""",
           s"return ${offsetJson(5)}")
-          .replace("output.write(json.dumps(start) + chr(10))",
-            "output.write(json.dumps(start) + chr(10))\n        self.planned_start = start")
           .replace(s"class $sourceName(DataSource):", s"""
             |class CustomReader(Reader):
-            |    def mergeOffsets(self, offsets):
-            |        result = json.loads(json.dumps(self.planned_start))
+            |    def mergeOffsets(self, start, offsets):
+            |        result = json.loads(json.dumps(start))
             |        target = result["shards"] if "shards" in result else result
-            |        target.update(super().mergeOffsets(offsets))
+            |        target.update({str(o["partition"]): o["offset"] for o in offsets})
             |        return result
             |
             |class $sourceName(DataSource):""".stripMargin)

@@ -147,7 +147,7 @@ class RealTimeSourceTests(unittest.TestCase):
             ("open", ["partition"]),
             ("poll", ["timeout"]),
             ("close", []),
-            ("mergeOffsets", ["offsets"]),
+            ("mergeOffsets", ["start", "offsets"]),
         ):
             self.assertEqual(
                 list(inspect.signature(getattr(SupportsRealTimeMode, method)).parameters)[1:],
@@ -160,16 +160,19 @@ class RealTimeSourceTests(unittest.TestCase):
         self.assertIsNone(reader.open(partition=InputPartition("opaque")))
         self.assertIsNone(reader.close())
 
-    def test_default_merge_contains_only_completed_reports_including_null(self):
+    def test_default_merge_applies_completed_reports_to_start_including_null(self):
         reader = self.Reader([])
-        self.assertEqual(reader.mergeOffsets([]), {})
-        self.assertEqual(reader.mergeOffsets([{"partition": 1, "offset": None}]), {"1": None})
+        self.assertEqual(reader.mergeOffsets({}, []), {})
         self.assertEqual(
-            reader.mergeOffsets([{"partition": 0, "offset": {"cursor": "opaque"}}]),
+            reader.mergeOffsets({"1": 9}, [{"partition": 1, "offset": None}]), {"1": None}
+        )
+        self.assertEqual(
+            reader.mergeOffsets({}, [{"partition": 0, "offset": {"cursor": "opaque"}}]),
             {"0": {"cursor": "opaque"}},
         )
-        # The helper stays report-only; the driver overlays only its inherited implementation.
-        self.assertNotIn("1", reader.mergeOffsets([{"partition": 0, "offset": 18}]))
+        self.assertEqual(
+            reader.mergeOffsets({"1": 9}, [{"partition": 0, "offset": 18}]), {"0": 18, "1": 9}
+        )
 
     class Clock:
         """A fake monotonic clock that tests move forward explicitly."""
@@ -1291,12 +1294,12 @@ class RealTimeSourceTests(unittest.TestCase):
             ([{"partition": 1, "offset": 9}], {"0": {"cursor": 5}, "1": 9, "8": "inactive"}),
         ]:
             with self.subTest(reports=reports):
-                result = worker._merge_real_time_offsets(reader, reports, start, 2)
+                result = worker._merge_real_time_offsets(reader, reports, start)
                 self.assertEqual(json.loads(result), expected)
-        self.assertEqual(worker._merge_real_time_offsets(reader, [], start, 2), start)
+        self.assertEqual(worker._merge_real_time_offsets(reader, [], start), start)
         self.assertEqual(
             json.loads(
-                worker._merge_real_time_offsets(reader, [{"partition": 2, "offset": 3}], b"{}", 3)
+                worker._merge_real_time_offsets(reader, [{"partition": 2, "offset": 3}], b"{}")
             ),
             {"2": 3},
         )
@@ -1307,25 +1310,28 @@ class RealTimeSourceTests(unittest.TestCase):
                 super().__init__([])
                 self.reports = []
 
-            def mergeOffsets(self, offsets):
+            def mergeOffsets(self, start, offsets):
                 self.reports.append(offsets)
-                return {"only": super().mergeOffsets(offsets)}
+                return {"only": super().mergeOffsets(start, offsets)}
 
         reader = Reader()
         reports = [{"partition": 0, "offset": None}]
         start = b'{"0":5,"1":9}'
         self.assertEqual(
-            json.loads(worker._merge_real_time_offsets(reader, reports, start, 2)),
-            {"only": {"0": None}},
+            json.loads(worker._merge_real_time_offsets(reader, reports, start)),
+            {"only": {"0": None, "1": 9}},
         )
         self.assertEqual(reader.reports, [reports])
-        self.assertEqual(worker._merge_real_time_offsets(reader, [], start, 2), start)
+        self.assertEqual(worker._merge_real_time_offsets(reader, [], start), start)
         self.assertEqual(len(reader.reports), 1)
-        for custom_start in [b'{"shards":{"A":5,"B":9}}', b'{"0":5,"B":9}']:
+        for custom_start, merged in [
+            (b'{"shards":{"A":5,"B":9}}', {"shards": {"A": 5, "B": 9}, "0": None}),
+            (b'{"0":5,"B":9}', {"0": None, "B": 9}),
+        ]:
             with self.subTest(start=custom_start):
                 self.assertEqual(
-                    json.loads(worker._merge_real_time_offsets(reader, reports, custom_start, 2)),
-                    {"only": {"0": None}},
+                    json.loads(worker._merge_real_time_offsets(reader, reports, custom_start)),
+                    {"only": merged},
                 )
         self.assertEqual(len(reader.reports), 3)
 
@@ -1368,7 +1374,7 @@ class RealTimeSourceTests(unittest.TestCase):
             def poll(self, timeout):
                 raise AssertionError("The driver must not poll")
 
-            def mergeOffsets(self, reports):
+            def mergeOffsets(self, start, reports):
                 self.result = {"native": {"position": reports[0]["offset"]}}
                 return self.result
 
@@ -1416,13 +1422,12 @@ class RealTimeSourceTests(unittest.TestCase):
     def test_source_native_custom_merge_controls_reorder_new_and_retired_shards(self):
         class Reader(self.Reader):
             def planInputPartitions(self, start):
-                self.start = json.loads(json.dumps(start))
                 self.order = start["order"]
                 return [InputPartition(start["shards"][key]) for key in self.order]
 
-            def mergeOffsets(self, reports):
+            def mergeOffsets(self, start, reports):
                 self.calls.append(reports)
-                result = json.loads(json.dumps(self.start))
+                result = json.loads(json.dumps(start))
                 for report in reports:
                     result["shards"][self.order[report["partition"]]] = report["offset"]
                 if getattr(self, "retire", False):
@@ -1435,7 +1440,7 @@ class RealTimeSourceTests(unittest.TestCase):
         reader.planInputPartitions(initial)
         reports = [{"partition": 1, "offset": 10}]
         merged = json.loads(
-            worker._merge_real_time_offsets(reader, reports, json.dumps(initial).encode(), 2)
+            worker._merge_real_time_offsets(reader, reports, json.dumps(initial).encode())
         )
         self.assertEqual(merged["shards"], {"A": 10, "B": 9})
         self.assertEqual(reader.calls, [reports])
@@ -1443,22 +1448,28 @@ class RealTimeSourceTests(unittest.TestCase):
         reader.planInputPartitions(next_start)
         next_reports = [{"partition": 1, "offset": None}]
         result = json.loads(
-            worker._merge_real_time_offsets(
-                reader, next_reports, json.dumps(next_start).encode(), 3
-            )
+            worker._merge_real_time_offsets(reader, next_reports, json.dumps(next_start).encode())
         )
         self.assertEqual(result["shards"], {"A": 10, "B": 9, "C": None})
         reader.planInputPartitions(result)
         reader.retire = True
         retired_reports = [{"partition": 0, "offset": 11}]
         retired = json.loads(
-            worker._merge_real_time_offsets(reader, retired_reports, json.dumps(result).encode(), 3)
+            worker._merge_real_time_offsets(reader, retired_reports, json.dumps(result).encode())
         )
         self.assertEqual(retired["shards"], {"A": 11, "C": None})
         reader.planInputPartitions(retired)
         self.assertEqual(reader.order, ["C", "A"])
-        self.assertNotIn("B", reader.start["shards"])
-        self.assertEqual(reader.calls, [reports, next_reports, retired_reports])
+        reader.retire = False
+        final_reports = [{"partition": 0, "offset": 12}]
+        final = json.loads(
+            worker._merge_real_time_offsets(reader, final_reports, json.dumps(retired).encode())
+        )
+        self.assertEqual(final["shards"], {"A": 11, "C": 12})
+        self.assertEqual(
+            retired, {"version": 2, "order": ["C", "A"], "shards": {"A": 11, "C": None}}
+        )
+        self.assertEqual(reader.calls, [reports, next_reports, retired_reports, final_reports])
 
     def test_driver_default_repeated_merges_use_the_original_plan_snapshot(self):
         class Reader(DataSourceStreamReader, SupportsRealTimeMode):
@@ -1494,7 +1505,7 @@ class RealTimeSourceTests(unittest.TestCase):
         self.assertEqual(read_int(response), 0)
         self.assertEqual(read_int(response), SpecialLengths.END_OF_STREAM)
 
-    def test_default_partial_reports_require_custom_merge_for_custom_start(self):
+    def test_default_merge_with_reports_requires_custom_merge_for_custom_start(self):
         reader = self.Reader([])
         reports = [{"partition": 0, "offset": 10}]
         for start in [
@@ -1506,16 +1517,12 @@ class RealTimeSourceTests(unittest.TestCase):
         ]:
             with self.subTest(start=start):
                 with self.assertRaisesRegex(worker.PySparkException, r"Implement mergeOffsets\(\)"):
-                    worker._merge_real_time_offsets(reader, reports, start, 2)
-                self.assertEqual(worker._merge_real_time_offsets(reader, [], start, 2), start)
-                self.assertEqual(
-                    json.loads(
-                        worker._merge_real_time_offsets(
-                            reader, reports + [{"partition": 1, "offset": None}], start, 2
-                        )
-                    ),
-                    {"0": 10, "1": None},
-                )
+                    worker._merge_real_time_offsets(reader, reports, start)
+                self.assertEqual(worker._merge_real_time_offsets(reader, [], start), start)
+                with self.assertRaisesRegex(worker.PySparkException, r"Implement mergeOffsets\(\)"):
+                    worker._merge_real_time_offsets(
+                        reader, reports + [{"partition": 1, "offset": None}], start
+                    )
 
     def test_driver_reports_custom_start_partial_merge_error_before_success(self):
         from pyspark.core.files import SparkFiles
@@ -1576,8 +1583,8 @@ class RealTimeSourceTests(unittest.TestCase):
         # Observe the real inherited method without replacing its dispatch or implementation.
         try:
             sys.setprofile(profile)
-            result = worker._merge_real_time_offsets(reader, reports, b'{"0":5,"1":9}', 2)
-            unchanged = worker._merge_real_time_offsets(reader, [], b'{"0":5,"1":9}', 2)
+            result = worker._merge_real_time_offsets(reader, reports, b'{"0":5,"1":9}')
+            unchanged = worker._merge_real_time_offsets(reader, [], b'{"0":5,"1":9}')
         finally:
             sys.setprofile(previous_profile)
         self.assertEqual(json.loads(result), {"0": 10, "1": 9})
@@ -1620,6 +1627,126 @@ class RealTimeSourceTests(unittest.TestCase):
         self.assertEqual(read_int(response), 0)
         self.assertEqual(read_int(response), SpecialLengths.END_OF_STREAM)
 
+    def test_default_merge_keeps_unreported_start_entries_without_mutating_start(self):
+        start = {"0": 5, "1": 9, "8": "x"}
+        merged = SupportsRealTimeMode.mergeOffsets(
+            self.Reader([]), start, [{"partition": 0, "offset": None}]
+        )
+        self.assertEqual(merged, {"0": None, "1": 9, "8": "x"})
+        self.assertEqual(start, {"0": 5, "1": 9, "8": "x"})
+
+    class StartRecordingReader(Reader):
+        def __init__(self):
+            super().__init__([])
+            self.starts = []
+
+        def mergeOffsets(self, start, offsets):
+            self.starts.append(start)
+            return {"other": 1}
+
+    def test_merge_receives_a_new_start_copy_on_each_call(self):
+        reader = self.StartRecordingReader()
+        start = b'{"v":2,"shards":{"A":{"o":5}}}'
+        reports = [{"partition": 0, "offset": 6}]
+        worker._merge_real_time_offsets(reader, reports, start)
+        worker._merge_real_time_offsets(reader, reports, start)
+        first, second = reader.starts
+        self.assertEqual(first, json.loads(start))
+        self.assertEqual(second, json.loads(start))
+        self.assertIsNot(first, second)
+        self.assertIsNot(first["shards"], second["shards"])
+
+    def test_merge_start_mutation_does_not_reach_later_calls(self):
+        class Reader(self.StartRecordingReader):
+            def mergeOffsets(self, start, offsets):
+                self.starts.append(json.loads(json.dumps(start)))
+                start["shards"]["A"] = 99
+                return {"other": 1}
+
+        reader = Reader()
+        start = b'{"v":2,"shards":{"A":{"o":5}}}'
+        reports = [{"partition": 0, "offset": 6}]
+        for _ in range(2):
+            self.assertEqual(
+                json.loads(worker._merge_real_time_offsets(reader, reports, start)),
+                {"other": 1},
+            )
+        self.assertEqual(reader.starts, [json.loads(start)] * 2)
+
+    def test_partial_reports_keep_unreported_start_and_null_for_default_and_custom(self):
+        class CopyingReader(self.Reader):
+            def mergeOffsets(self, start, offsets):
+                merged = json.loads(json.dumps(start))
+                merged.update({str(item["partition"]): item["offset"] for item in offsets})
+                return merged
+
+        start = b'{"0":5,"1":9,"2":7}'
+        reports = [{"partition": 0, "offset": 6}, {"partition": 2, "offset": None}]
+        for reader in [self.Reader([]), CopyingReader([])]:
+            with self.subTest(reader=type(reader).__name__):
+                self.assertEqual(
+                    json.loads(worker._merge_real_time_offsets(reader, reports, start)),
+                    {"0": 6, "1": 9, "2": None},
+                )
+
+    def test_driver_passes_opaque_planned_start_to_custom_merge(self):
+        from pyspark.core.files import SparkFiles
+
+        class Reader(DataSourceStreamReader, SupportsRealTimeMode):
+            def read(self, partition):
+                raise AssertionError("The driver must not read records")
+
+            def planInputPartitions(self, start):
+                partitions = [InputPartition(start["shards"]["A"])]
+                start["shards"]["A"] = "changed by planning"
+                return partitions
+
+            def poll(self, timeout):
+                raise AssertionError("The driver must not poll")
+
+        class CustomReader(Reader):
+            def mergeOffsets(self, start, offsets):
+                return {"seen": start, "shards": {"A": offsets[0]["offset"]}}
+
+        start = {"v": 2, "shards": {"A": {"o": 5}}}
+        for reader_class in [CustomReader, Reader]:
+
+            class Source(DataSource):
+                def streamReader(self, schema):
+                    return reader_class()
+
+            request = self._driver_request(Source({}), start=json.dumps(start).encode())
+            write_int(worker.MERGE_OFFSETS_FUNC_ID, request)
+            write_with_length(b'[{"partition":0,"offset":{"o":6}}]', request)
+            write_int(worker.STOP_FUNC_ID, request)
+            write_int(SpecialLengths.END_OF_STREAM, request)
+            request.seek(0)
+            response = io.BytesIO()
+            old_root, old_path = SparkFiles._root_directory, sys.path[:]
+            try:
+                with patch.object(worker, "_WORKER_ROLE", "driver"):
+                    if reader_class is Reader:
+                        with self.assertRaises(SystemExit):
+                            worker.main(request, response)
+                    else:
+                        worker.main(request, response)
+            finally:
+                SparkFiles._root_directory = old_root
+                sys.path[:] = old_path
+            response.seek(0)
+            self.assertEqual([read_int(response), read_int(response)], [0, 0])
+            if reader_class is Reader:
+                self.assertEqual(read_int(response), SpecialLengths.PYTHON_EXCEPTION_THROWN)
+                message = response.read(read_int(response)).decode()
+                self.assertIn("Implement mergeOffsets() when using a custom starting", message)
+            else:
+                self.assertEqual(read_int(response), 1)
+                self.assertEqual(pickleSer._read_with_length(response).value, {"o": 5})
+                self.assertEqual(
+                    json.loads(response.read(read_int(response))),
+                    {"seen": start, "shards": {"A": {"o": 6}}},
+                )
+
     def _driver_request(self, data_source, plan=True, start=b'{"A":17,"B":29}'):
         request = io.BytesIO()
         write_with_length(f"{sys.version_info.major}.{sys.version_info.minor}".encode(), request)
@@ -1645,7 +1772,7 @@ class RealTimeSourceTests(unittest.TestCase):
             def poll(self, timeout):
                 raise AssertionError("The driver must not poll")
 
-            def mergeOffsets(self, reports):
+            def mergeOffsets(self, start, reports):
                 return {r["offset"]["id"]: r["offset"]["position"] for r in reports}
 
         class Source(DataSource):
@@ -1739,7 +1866,7 @@ class RealTimeSourceTests(unittest.TestCase):
                         def poll(self, timeout):
                             raise AssertionError("The driver must not poll")
 
-                        def mergeOffsets(self, offsets):
+                        def mergeOffsets(self, start, offsets):
                             return invalid
 
                     class Source(DataSource):
