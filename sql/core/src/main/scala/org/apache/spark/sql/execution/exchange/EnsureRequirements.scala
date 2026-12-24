@@ -23,6 +23,7 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.internal.{LogKeys}
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -32,7 +33,7 @@ import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
 import org.apache.spark.sql.execution.datasources.v2.GroupPartitionsExec
-import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, ShuffledJoin, SortMergeJoinExec}
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, ShuffledHashJoinExec, ShuffledJoin, SortMergeJoinExec}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -238,6 +239,11 @@ case class EnsureRequirements(
                 Some(plan), Seq(grouped), plan.requiredChildDistribution,
                 plan.requiredChildOrdering, ENSURE_REQUIREMENTS))
             }
+          // Every output row stays in the partition of the streamed row it comes from.
+          case j: BroadcastHashJoinExec if j.buildSide == BuildRight =>
+            groupToSatisfy(j.left, required).map(l => j.withNewChildren(Seq(l, j.right)))
+          case j: BroadcastHashJoinExec =>
+            groupToSatisfy(j.right, required).map(r => j.withNewChildren(Seq(j.left, r)))
           case _ => None
         }
     }

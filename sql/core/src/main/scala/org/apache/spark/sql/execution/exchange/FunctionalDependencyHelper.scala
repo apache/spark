@@ -18,6 +18,7 @@
 package org.apache.spark.sql.execution.exchange
 
 import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, Descending, NullsFirst, NullsLast, SortDirection, SortOrder}
+import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.plans.{InnerLike, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, Distribution, HashPartitioning, HashPartitioningLike, OrderedDistribution, Partitioning, PartitioningCollection, RangePartitioning}
 import org.apache.spark.sql.connector.catalog.constraints.Constraint.ValidationStatus
@@ -27,7 +28,7 @@ import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.{AQEShuffleReadExec, BroadcastQueryStageExec, ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, GroupPartitionsExec}
-import org.apache.spark.sql.execution.joins.BaseJoinExec
+import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec}
 import org.apache.spark.sql.execution.window.WindowExecBase
 import org.apache.spark.sql.internal.SQLConf
 
@@ -293,6 +294,10 @@ private[exchange] object FunctionalDependencyHelper {
         effectivePartitionings(plan.children.head, requireOrderPreserving)
       case _: BaseAggregateExec | _: WindowExecBase if !requireOrderPreserving =>
         effectivePartitionings(plan.children.head, requireOrderPreserving)
+      case j: BroadcastHashJoinExec if !requireOrderPreserving =>
+        // Every output row stays in the partition of the streamed row it comes from.
+        effectivePartitionings(
+          if (j.buildSide == BuildRight) j.left else j.right, requireOrderPreserving)
       case _ =>
         Seq.empty
     }

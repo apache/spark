@@ -20,6 +20,7 @@ package org.apache.spark.sql.execution.command.v2
 import java.util.Collections
 
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
+import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
 import org.apache.spark.sql.connector.catalog.{Column, Identifier, InMemoryTableCatalog}
 import org.apache.spark.sql.connector.catalog.constraints.Constraint
 import org.apache.spark.sql.connector.catalog.constraints.Constraint.ValidationStatus
@@ -28,6 +29,7 @@ import org.apache.spark.sql.connector.expressions.{FieldReference, SortDirection
 import org.apache.spark.sql.execution.{SortExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.exchange.{ShuffleExchangeLike, ValidateRequirements}
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
@@ -292,6 +294,99 @@ class FunctionalDependencyConstraintSuite
         // Explicit-only scope: x -> y and y -> z do NOT imply x -> z
         val dfTransitive = spark.table(t).repartition($"z").groupBy($"x").count()
         assert(collectShuffles(assertValidPlan(dfTransitive)).size == 2)
+      }
+    }
+  }
+
+  private def withCustomerTables(f: (String, String, String) => Unit): Unit = {
+    val fdIdSk = Constraint.functionalDependency(
+        "fd_id_sk", FieldReference(Seq("id")), FieldReference(Seq("sk")))
+      .validationStatus(ValidationStatus.UNVALIDATED)
+      .rely(true)
+      .build()
+    val customerCols = Array(Column.create("sk", IntegerType), Column.create("id", IntegerType))
+    val salesCols = Array(
+      Column.create("customer_sk", IntegerType),
+      Column.create("date_sk", IntegerType),
+      Column.create("amount", IntegerType))
+    val dateCols = Array(Column.create("date_sk", IntegerType), Column.create("year", IntegerType))
+
+    withFdTable("customers", customerCols, Array(fdIdSk)) { customers =>
+      withFdTable("sales", salesCols, Array.empty) { sales =>
+        withFdTable("dates", dateCols, Array.empty) { dates =>
+          sql(s"INSERT INTO $customers SELECT id, id + 100 FROM range(20)")
+          // Date 3 is not in `dates`, so an outer join has rows without a match.
+          sql(s"INSERT INTO $sales SELECT id % 20, id % 4, id FROM range(200)")
+          sql(s"INSERT INTO $dates VALUES (0, 2000), (1, 2000), (2, 2001)")
+          f(customers, sales, dates)
+        }
+      }
+    }
+  }
+
+  /**
+   * Checks the shuffles of `query` with functional dependencies off and on, with and without AQE,
+   * and that the answers agree.
+   */
+  private def checkShuffles(query: String, fdOff: Int, fdOn: Int)(
+      checkPlan: SparkPlan => Unit): Unit = {
+    Seq("false", "true").foreach { aqe =>
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.PREFER_SORTMERGEJOIN.key -> "true",
+          SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
+        val Seq(expected, actual) = Seq("false" -> fdOff, "true" -> fdOn).map {
+          case (fd, shuffles) =>
+            withSQLConf(SQLConf.FUNCTIONAL_DEPENDENCY_OPTIMIZATION_ENABLED.key -> fd) {
+              val df = sql(query)
+              val rows = df.collect().toSeq
+              val plan = assertValidPlan(df)
+              assert(collectShuffles(plan).size == shuffles, s"AQE=$aqe, FD=$fd:\n$plan")
+              checkPlan(plan)
+              rows
+            }
+        }
+        assert(expected.nonEmpty)
+        QueryTest.sameRows(expected, actual).foreach(diff => fail(s"$query, AQE=$aqe\n$diff"))
+      }
+    }
+  }
+
+  test("FD removes the shuffle above a broadcast join when the partition key was dropped") {
+    withCustomerTables { (customers, sales, dates) =>
+      // The shuffled join is laid out on `sk`, which is dropped before the broadcast join.
+      val joined = s"(SELECT c.id, s.date_sk, s.amount FROM $customers c " +
+        s"JOIN $sales s ON c.sk = s.customer_sk) j"
+      Seq(
+        s"$joined JOIN $dates d ON j.date_sk = d.date_sk" -> BuildRight,
+        s"$dates d JOIN $joined ON j.date_sk = d.date_sk" -> BuildLeft,
+        s"$joined LEFT JOIN $dates d ON j.date_sk = d.date_sk" -> BuildRight,
+        s"$dates d RIGHT JOIN $joined ON j.date_sk = d.date_sk" -> BuildLeft
+      ).foreach { case (from, buildSide) =>
+        checkShuffles(
+          "SELECT /*+ BROADCAST(d) */ j.id, d.year, SUM(j.amount) " +
+            s"FROM $from GROUP BY j.id, d.year",
+          fdOff = 3, fdOn = 2) { plan =>
+          assert(collect(plan) { case j: SortMergeJoinExec => j }.size == 1, plan)
+          val broadcastJoins = collect(plan) { case j: BroadcastHashJoinExec => j }
+          assert(broadcastJoins.map(_.buildSide) == Seq(buildSide), plan)
+          assert(!broadcastJoins.head.children.exists(_.output.exists(_.name == "sk")), plan)
+        }
+      }
+    }
+  }
+
+  test("FD does not use the layout of the broadcast side of a join") {
+    withCustomerTables { (customers, sales, _) =>
+      // Only the broadcast side is laid out on `sk`. The rows come out where `sales` has them.
+      checkShuffles(
+        "SELECT /*+ BROADCAST(c) */ c.id, SUM(s.amount) FROM " +
+          s"(SELECT sk, id, COUNT(*) FROM $customers GROUP BY sk, id) c " +
+          s"JOIN $sales s ON c.sk = s.customer_sk GROUP BY c.id",
+        fdOff = 2, fdOn = 2) { plan =>
+        assert(collect(plan) { case j: BroadcastHashJoinExec => j }.size == 1, plan)
       }
     }
   }

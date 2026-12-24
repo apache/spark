@@ -2863,6 +2863,39 @@ class KeyGroupedPartitioningSuite
         salesByCustomerIdQuery.replace("SELECT", "SELECT /*+ BROADCAST(c) */"),
         fdOff = 1, fdOn = 0)()
     }
+
+    test("SPARK-62827: functional dependency applies above a broadcast join that has lost the " +
+        s"partition column, $splits per bucket") {
+      createCustomersWithFD(Array(bucket(4, "sk")), numRowsPerSplit = rowsPerSplit)
+      createSales(Array(bucket(4, "customer_sk")), numRowsPerSplit = rowsPerSplit)
+      createTable("tiers",
+        Array(Column.create("name", StringType), Column.create("tier", LongType)), Array.empty)
+      sql("INSERT INTO testcat.ns.tiers VALUES ('n0', 1), ('n1', 2)")
+      val joined = "(SELECT c.id, c.name, s.amount FROM testcat.ns.customers c " +
+        "JOIN testcat.ns.sales s ON c.sk = s.customer_sk) j"
+      Seq(
+        s"$joined JOIN testcat.ns.tiers t ON j.name = t.name",
+        s"testcat.ns.tiers t JOIN $joined ON j.name = t.name",
+        s"$joined LEFT JOIN testcat.ns.tiers t ON j.name = t.name").foreach { from =>
+        checkFDShuffles(
+          "SELECT /*+ BROADCAST(t) */ j.id, t.tier, SUM(j.amount) " +
+            s"FROM $from GROUP BY j.id, t.tier",
+          fdOff = 1, fdOn = 0)()
+      }
+
+      // Without a join on `sk` below, nothing has brought the splits of a bucket together yet. The
+      // condition keeps `sk` in the scan.
+      val scanned = "(SELECT id, name FROM testcat.ns.customers WHERE sk % 100 < 50) j"
+      Seq(
+        s"$scanned JOIN testcat.ns.tiers t ON j.name = t.name",
+        s"testcat.ns.tiers t JOIN $scanned ON j.name = t.name").foreach { from =>
+        checkFDShuffles(
+          s"SELECT /*+ BROADCAST(t) */ j.id, t.tier, COUNT(*) FROM $from GROUP BY j.id, t.tier",
+          fdOff = 1, fdOn = 0) { plan =>
+          assert(collectAllGroupPartitions(plan).nonEmpty == (rowsPerSplit == 1), plan)
+        }
+      }
+    }
   }
 
   test("SPARK-62827: functional dependency applies on top of a one-side shuffled join") {
