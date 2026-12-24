@@ -1176,13 +1176,6 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
         execution.UnionExec(union.children.map(planLater)) :: Nil
       case u @ logical.UnionLoop(id, anchor, recursion, _, limit, maxDepth) =>
         execution.UnionLoopExec(id, anchor, recursion, u.output, limit, maxDepth) :: Nil
-      case logical.Generate(gapFill: GapFillRows, _, _, _, _, _)
-          if gapFill.fillMethods.exists {
-            case GapFillMethod.BackwardFill | GapFillMethod.Linear => true
-            case GapFillMethod.ForwardFill | GapFillMethod.Null | _: GapFillMethod.Constant => false
-          } =>
-        // TODO(SPARK-62458): remove this case once BFILL and LINEAR can execute.
-        throw new SparkUnsupportedOperationException("UNSUPPORTED_FEATURE.GAP_FILL")
       case g @ logical.Generate(generator, _, outer, _, _, child) =>
         execution.GenerateExec(
           generator, g.requiredChildOutput, outer,
