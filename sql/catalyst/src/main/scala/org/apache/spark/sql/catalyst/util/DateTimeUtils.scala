@@ -1656,8 +1656,8 @@ object DateTimeUtils extends SparkDateTimeUtils {
     // estimate is off by at most one; a date-line shift (e.g. Pacific/Apia 2011) can reach a full
     // bucket, so it can be off by more than one. Step the index until the bucket contains ts: the
     // first loop walks down while the start is past ts, the second walks up while the next start
-    // is not, landing on boundary(k) <= ts < boundary(k + 1). The start of the last step is
-    // kept, so it is not computed again.
+    // is not, landing on boundary(adjusted) <= ts < boundary(adjusted + 1). The start of the last
+    // step is kept, so it is not computed again.
     var adjusted = k
     var start = boundary(adjusted)
     while (start > tsMicros) {
