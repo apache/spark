@@ -2468,6 +2468,46 @@ class CheckConstraintSuite extends QueryTest with CommandSuiteBase with DDLComma
       SQLConf.get.getConfString(catalogKey))
   }
 
+  test("SPARK-62156: a constraint with case-sensitive OBJECT attributes is read in any session") {
+    Seq("true", "false").foreach { useCurrentConfigs =>
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "false",
+          SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_CHECK_CONSTRAINT.key -> useCurrentConfigs) {
+        withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { t =>
+          sql(s"CREATE TABLE $t (id INT) $defaultUsing")
+          // The constraint has only the text of its condition, as in a catalog that stores no
+          // connector expression.
+          val check = Constraint.check("c1")
+            .predicateSql("id > 0 AND CAST(NULL AS OBJECT<x: INT, X: INT>) IS NULL").build()
+          spark.sessionState.catalogManager.catalog(nonPartitionCatalog).asInstanceOf[TableCatalog]
+            .alterTable(Identifier.of(Array("ns"), "tbl"), TableChange.addConstraint(check, null))
+          sql(s"INSERT INTO $t VALUES (1)")
+          val e = intercept[SparkRuntimeException](sql(s"INSERT INTO $t VALUES (-1)"))
+          assert(e.getCondition == "CHECK_CONSTRAINT_VIOLATION")
+          checkAnswer(spark.table(t), Row(1))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62156: constraint mentioning object keeps session case sensitivity for regex") {
+    withSQLConf(
+        SQLConf.CASE_SENSITIVE.key -> "false",
+        SQLConf.SUPPORT_QUOTED_REGEX_COLUMN_NAME.key -> "true",
+        SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_CHECK_CONSTRAINT.key -> "true") {
+      withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { t =>
+        sql(s"CREATE TABLE $t (id INT) $defaultUsing")
+        val check = Constraint.check("c1")
+          .predicateSql("size(array(`(ID)`)) = 1 OR 'object' = 'x'").build()
+        spark.sessionState.catalogManager.catalog(nonPartitionCatalog).asInstanceOf[TableCatalog]
+          .alterTable(Identifier.of(Array("ns"), "tbl"), TableChange.addConstraint(check, null))
+        sql(s"INSERT INTO $t VALUES (1)")
+        checkAnswer(spark.table(t), Row(1))
+      }
+    }
+  }
+
   test("SPARK-61893: a writer with first-class CHAR/VARCHAR types reads a constraint") {
     for {
       config <- Seq(
