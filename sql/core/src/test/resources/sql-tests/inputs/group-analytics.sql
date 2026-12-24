@@ -1588,9 +1588,10 @@ FROM regionSales
 GROUP BY GROUPING SETS (())
 QUALIFY GROUPING_ID() = 0;
 
--- A grand total returns one row also when its SELECT list computes nothing but a SQL function
--- without arguments apart from window functions: with a grouping function in HAVING, QUALIFY or
--- ORDER BY, without one, without GROUP BY, and over an empty input ...
+-- A grand total returns one row also when it computes no aggregate function, except as a window
+-- function, and everything else that it computes is built only from calls of SQL functions
+-- without arguments: with a grouping function in HAVING, QUALIFY or ORDER BY, without one,
+-- without GROUP BY, and over an empty input ...
 CREATE TEMPORARY FUNCTION one() RETURNS INT RETURN 1;
 
 SELECT one() AS x, COUNT(*) OVER () AS cnt
@@ -1643,8 +1644,36 @@ FROM VALUES (1), (2), (3) AS t(c)
 WHERE c > 5
 HAVING true;
 
+-- ... also when the calls are operands of operators and of other functions, inputs of a window
+-- function, or calls of a SQL function whose parameter has a default, and when an item with a
+-- window function or the HAVING condition has a literal ...
+CREATE TEMPORARY FUNCTION one_or(x INT DEFAULT 1) RETURNS INT RETURN x;
+
+SELECT -one() AS x, upper(plus_one(one())) AS y
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING true;
+
+SELECT one() AS x, RANK() OVER (ORDER BY one()) AS r
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (());
+
+SELECT one_or() AS x
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING true;
+
+SELECT one() AS x, COUNT(*) OVER () + 1 AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING true;
+
+SELECT one() AS x
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING one() + 1 > 0;
+
+DROP TEMPORARY FUNCTION one_or;
+
 -- ... as does a grand total that computes a literal, a SQL function without arguments together
--- with an aggregate function or a grouping function, or a SQL function of a literal
+-- with an aggregate function, also one in HAVING, or a grouping function, a SQL function of a
+-- literal, or a call with a literal operand, also in an input of a window function or added by lpad
 SELECT 1 AS x, COUNT(*) OVER () AS cnt
 FROM VALUES (1), (2), (3) AS t(c)
 GROUP BY GROUPING SETS (())
@@ -1663,6 +1692,22 @@ SELECT plus_one(1) AS x, COUNT(*) OVER () AS cnt
 FROM VALUES (1), (2), (3) AS t(c)
 GROUP BY GROUPING SETS (())
 HAVING GROUPING_ID() = 0L;
+
+SELECT one() + 1 AS x
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING true;
+
+SELECT one() AS x
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING SUM(c) > 0;
+
+SELECT one() AS x, RANK() OVER (ORDER BY one() + 1) AS r
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING true;
+
+SELECT lpad(one(), one()) AS x
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING true;
 
 -- A grouping function without GROUP BY is still an error
 SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt

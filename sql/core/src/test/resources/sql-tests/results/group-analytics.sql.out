@@ -5333,6 +5333,72 @@ struct<x:int>
 
 
 -- !query
+CREATE TEMPORARY FUNCTION one_or(x INT DEFAULT 1) RETURNS INT RETURN x
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT -one() AS x, upper(plus_one(one())) AS y
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING true
+-- !query schema
+struct<x:int,y:string>
+-- !query output
+-1	2
+
+
+-- !query
+SELECT one() AS x, RANK() OVER (ORDER BY one()) AS r
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+-- !query schema
+struct<x:int,r:int>
+-- !query output
+1	1
+
+
+-- !query
+SELECT one_or() AS x
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING true
+-- !query schema
+struct<x:int>
+-- !query output
+1
+
+
+-- !query
+SELECT one() AS x, COUNT(*) OVER () + 1 AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING true
+-- !query schema
+struct<x:int,cnt:bigint>
+-- !query output
+1	2
+
+
+-- !query
+SELECT one() AS x
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING one() + 1 > 0
+-- !query schema
+struct<x:int>
+-- !query output
+1
+
+
+-- !query
+DROP TEMPORARY FUNCTION one_or
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 SELECT 1 AS x, COUNT(*) OVER () AS cnt
 FROM VALUES (1), (2), (3) AS t(c)
 GROUP BY GROUPING SETS (())
@@ -5373,6 +5439,46 @@ HAVING GROUPING_ID() = 0L
 struct<x:bigint,cnt:bigint>
 -- !query output
 2	1
+
+
+-- !query
+SELECT one() + 1 AS x
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING true
+-- !query schema
+struct<x:int>
+-- !query output
+2
+
+
+-- !query
+SELECT one() AS x
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING SUM(c) > 0
+-- !query schema
+struct<x:int>
+-- !query output
+1
+
+
+-- !query
+SELECT one() AS x, RANK() OVER (ORDER BY one() + 1) AS r
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING true
+-- !query schema
+struct<x:int,r:int>
+-- !query output
+1	1
+
+
+-- !query
+SELECT lpad(one(), one()) AS x
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING true
+-- !query schema
+struct<x:string>
+-- !query output
+1
 
 
 -- !query

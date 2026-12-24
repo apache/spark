@@ -6103,6 +6103,89 @@ Filter cast(true as boolean)
 
 
 -- !query
+CREATE TEMPORARY FUNCTION one_or(x INT DEFAULT 1) RETURNS INT RETURN x
+-- !query analysis
+CreateSQLFunctionCommand one_or, x INT DEFAULT 1, INT, x, false, true, false, false
+
+
+-- !query
+SELECT -one() AS x, upper(plus_one(one())) AS y
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING true
+-- !query analysis
+Filter cast(true as boolean)
++- Project [-one() AS x#x, upper(cast(plus_one(x#xL) as string)) AS y#x]
+   +- Project [cast(one() as bigint) AS x#xL]
+      +- Project
+         +- Aggregate
+            +- SubqueryAlias t
+               +- LocalRelation [c#x]
+
+
+-- !query
+SELECT one() AS x, RANK() OVER (ORDER BY one()) AS r
+FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+-- !query analysis
+Project [x#x, r#x]
++- Project [x#x, _w0#x, r#x, r#x]
+   +- Window [rank(_w0#x) windowspecdefinition(_w0#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS r#x], [_w0#x ASC NULLS FIRST]
+      +- Project [one() AS x#x, one() AS _w0#x]
+         +- Project
+            +- Aggregate
+               +- SubqueryAlias t
+                  +- LocalRelation [c#x]
+
+
+-- !query
+SELECT one_or() AS x
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING true
+-- !query analysis
+Filter cast(true as boolean)
++- Project [one_or(x#x) AS x#x]
+   +- Project [cast(cast(1 as int) as int) AS x#x]
+      +- Aggregate
+         +- SubqueryAlias t
+            +- LocalRelation [c#x]
+
+
+-- !query
+SELECT one() AS x, COUNT(*) OVER () + 1 AS cnt
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING true
+-- !query analysis
+Project [x#x, cnt#xL]
++- Project [x#x, _we0#xL, (_we0#xL + cast(1 as bigint)) AS cnt#xL]
+   +- Window [count(1) windowspecdefinition(specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS _we0#xL]
+      +- Filter cast(true as boolean)
+         +- Project [one() AS x#x]
+            +- Project
+               +- Aggregate
+                  +- SubqueryAlias t
+                     +- LocalRelation [c#x]
+
+
+-- !query
+SELECT one() AS x
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING one() + 1 > 0
+-- !query analysis
+Filter ((x#x + 1) > 0)
++- Project [one() AS x#x]
+   +- Project
+      +- Aggregate
+         +- SubqueryAlias t
+            +- LocalRelation [c#x]
+
+
+-- !query
+DROP TEMPORARY FUNCTION one_or
+-- !query analysis
+DropFunctionCommand one_or, false, true
+
+
+-- !query
 SELECT 1 AS x, COUNT(*) OVER () AS cnt
 FROM VALUES (1), (2), (3) AS t(c)
 GROUP BY GROUPING SETS (())
@@ -6164,6 +6247,62 @@ Project [x#xL, cnt#xL]
                +- Aggregate [1 AS 1#x]
                   +- SubqueryAlias t
                      +- LocalRelation [c#x]
+
+
+-- !query
+SELECT one() + 1 AS x
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING true
+-- !query analysis
+Filter cast(true as boolean)
++- Project [(one() + 1#x) AS x#x]
+   +- Project [1#x]
+      +- Aggregate [1 AS 1#x]
+         +- SubqueryAlias t
+            +- LocalRelation [c#x]
+
+
+-- !query
+SELECT one() AS x
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING SUM(c) > 0
+-- !query analysis
+Project [x#x]
++- Filter (sum(c)#xL > cast(0 as bigint))
+   +- Project [one() AS x#x, sum(c)#xL]
+      +- Project [sum(c)#xL]
+         +- Aggregate [sum(c#x) AS sum(c)#xL]
+            +- SubqueryAlias t
+               +- LocalRelation [c#x]
+
+
+-- !query
+SELECT one() AS x, RANK() OVER (ORDER BY one() + 1) AS r
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING true
+-- !query analysis
+Project [x#x, r#x]
++- Project [x#x, _w0#x, r#x, r#x]
+   +- Window [rank(_w0#x) windowspecdefinition(_w0#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS r#x], [_w0#x ASC NULLS FIRST]
+      +- Filter cast(true as boolean)
+         +- Project [one() AS x#x, (one() + 1#x) AS _w0#x]
+            +- Project [1#x]
+               +- Aggregate [1 AS 1#x]
+                  +- SubqueryAlias t
+                     +- LocalRelation [c#x]
+
+
+-- !query
+SELECT lpad(one(), one()) AS x
+FROM VALUES (1), (2), (3) AS t(c)
+HAVING true
+-- !query analysis
+Filter cast(true as boolean)
++- Project [lpad(cast(one() as string), one(),  #x) AS x#x]
+   +- Project [ #x]
+      +- Aggregate [  AS  #x]
+         +- SubqueryAlias t
+            +- LocalRelation [c#x]
 
 
 -- !query
