@@ -164,6 +164,7 @@ class TypeUtilsSuite extends SparkFunSuite with SQLHelper {
     val nested = StructType(StructField("f", ArrayType(FileType.external)) :: Nil)
     withSQLConf(
         SQLConf.FILE_TYPE_ENABLED.key -> "false",
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "false",
         SQLConf.TIME_TYPE_ENABLED.key -> "false",
         SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "false") {
       Seq(FileType.external, FileType(), nested).foreach { dt =>
@@ -176,6 +177,7 @@ class TypeUtilsSuite extends SparkFunSuite with SQLHelper {
       }
       TypeUtils.failIfFileTypeDisabled(TimeType(), SQLConf.get)
       TypeUtils.failIfFileTypeDisabled(TimestampNTZNanosType(9), SQLConf.get)
+      TypeUtils.failIfFileTypeDisabled(VectorDataType(FloatType, 3), SQLConf.get)
     }
     withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
       TypeUtils.failIfFileTypeDisabled(nested, SQLConf.get)

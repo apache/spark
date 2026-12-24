@@ -593,8 +593,7 @@ private[sql] object ArrowConverters extends Logging {
       schemaString: String,
       session: SparkSession): DataFrame = {
     val schema = DataType.fromJson(schemaString).asInstanceOf[StructType]
-    // A FILE in Python local data needs the same flag as in a query.
-    TypeUtils.failIfFileTypeDisabled(schema, session.sessionState.conf)
+    TypeUtils.failIfPythonTypeDisabled(schema, session.sessionState.conf)
     toDataFrame(
       arrowBatches,
       schema,

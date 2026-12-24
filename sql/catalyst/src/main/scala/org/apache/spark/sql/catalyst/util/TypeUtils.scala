@@ -166,14 +166,23 @@ object TypeUtils extends QueryErrorsBase {
 
   /**
    * Fails with UNSUPPORTED_FILE_TYPE when `dataType` holds a FILE and the FILE type is disabled.
-   * Checks only FILE, for the places where data or a function from a client enters a plan, such
-   * as the local data and the Python functions of PySpark, where the other preview types are not
-   * checked.
+   * This check is also used on its own for Spark Connect local data.
    */
   def failIfFileTypeDisabled(dataType: DataType, conf: SQLConf): Unit = {
     if (!conf.isFileTypeEnabled && dataType.existsRecursively(_.isInstanceOf[FileType])) {
       throw QueryCompilationErrors.unsupportedFileTypeError()
     }
+  }
+
+  private[sql] def failIfVectorTypeDisabled(dataType: DataType, conf: SQLConf): Unit = {
+    if (!conf.isVectorTypeEnabled && dataType.existsRecursively(_.isInstanceOf[VectorDataType])) {
+      failIfFileTypeDisabled(dataType, conf)
+      throw DataTypeErrors.vectorTypeNotEnabledError()
+    }
+  }
+
+  private[sql] def failIfPythonTypeDisabled(dataType: DataType, conf: SQLConf): Unit = {
+    checkPreviewTypes(dataType, conf, checkUuid = false)
   }
 
   def failUnsupportedDataType(dataType: DataType, conf: SQLConf): Unit = {
@@ -183,31 +192,31 @@ object TypeUtils extends QueryErrorsBase {
     if (!conf.timestampNanosTypesEnabled && containsTimestampNanosType(dataType)) {
       throw DataTypeErrors.timestampNanosTypesNotEnabledError()
     }
+    checkPreviewTypes(dataType, conf, checkUuid = true)
+    if (!conf.geospatialEnabled && dataType.existsRecursively(isGeoSpatialType)) {
+      throw new org.apache.spark.sql.AnalysisException(
+        errorClass = "UNSUPPORTED_FEATURE.GEOSPATIAL_DISABLED",
+        messageParameters = scala.collection.immutable.Map.empty)
+    }
+  }
+
+  private def checkPreviewTypes(dataType: DataType, conf: SQLConf, checkUuid: Boolean): Unit = {
     val fileTypeDisabled = !conf.isFileTypeEnabled
+    def uuidDisabled: Boolean = checkUuid && !conf.isUuidTypeEnabled
     // When FILE is disabled, reuse its traversal for VECTOR and UUID so ordinary schemas
     // need neither an extra traversal nor a lookup of the other two settings.
     def isDisabledPreviewType(t: DataType): Boolean = t match {
       case _: FileType => fileTypeDisabled
       case _: VectorDataType => !conf.isVectorTypeEnabled
-      case _: UuidType => !conf.isUuidTypeEnabled
+      case _: UuidType => uuidDisabled
       case _ => false
     }
-    if ((fileTypeDisabled || !conf.isVectorTypeEnabled || !conf.isUuidTypeEnabled) &&
+    if ((fileTypeDisabled || !conf.isVectorTypeEnabled || uuidDisabled) &&
         dataType.existsRecursively(isDisabledPreviewType)) {
       // Preserve error precedence regardless of the order of fields in the schema.
-      if (fileTypeDisabled && dataType.existsRecursively(_.isInstanceOf[FileType])) {
-        throw QueryCompilationErrors.unsupportedFileTypeError()
-      }
-      if (!conf.isVectorTypeEnabled &&
-          dataType.existsRecursively(_.isInstanceOf[VectorDataType])) {
-        throw DataTypeErrors.vectorTypeNotEnabledError()
-      }
+      failIfFileTypeDisabled(dataType, conf)
+      failIfVectorTypeDisabled(dataType, conf)
       throw QueryCompilationErrors.unsupportedUuidTypeError()
-    }
-    if (!conf.geospatialEnabled && dataType.existsRecursively(isGeoSpatialType)) {
-      throw new org.apache.spark.sql.AnalysisException(
-        errorClass = "UNSUPPORTED_FEATURE.GEOSPATIAL_DISABLED",
-        messageParameters = scala.collection.immutable.Map.empty)
     }
   }
 

@@ -19,6 +19,7 @@ package org.apache.spark.sql.execution.datasources.v2.python
 import com.google.common.cache.{Cache, CacheBuilder}
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.connector.catalog._
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.connector.expressions.filter.Predicate
@@ -126,6 +127,7 @@ class PythonDataSourceV2 extends NamedTableProvider {
       schema: StructType,
       partitioning: Array[Transform],
       properties: java.util.Map[String, String]): Table = {
+    TypeUtils.failIfVectorTypeDisabled(schema, SQLConf.get)
     new PythonTable(this, shortName, schema)
   }
 
