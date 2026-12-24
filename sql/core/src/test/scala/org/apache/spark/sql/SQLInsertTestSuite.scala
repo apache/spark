@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.{CommandResult, CTERelationDef, CTERelationRef, LogicalPlan}
 import org.apache.spark.sql.connector.{LookupOnlyTableCatalogOptionsSource, WritableLookupOnlyTableCatalog}
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, Identifier, InMemoryPartitionTableCatalog, Table, TableCatalog, TableChange}
-import org.apache.spark.sql.execution.{CommandExecutionMode, CommandResultExec}
+import org.apache.spark.sql.execution.{CommandExecutionMode, CommandResultExec, ExternalRDD, LogicalRDD}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.{InsertIntoDataSourceCommand, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
@@ -1015,6 +1015,49 @@ trait SQLInsertTestSuite extends QueryTest with AdaptiveSparkPlanHelper {
           "INSERT INTO t3 SELECT i + CAST((SELECT count(*) FROM m) AS INT)")
         checkAnswer(spark.table("t1"), Seq(Row(1), Row(2), Row(3)))
         checkAnswer(spark.table("t3"), Seq(Row(1), Row(2), Row(3 + resultRows)))
+      }
+    }
+  }
+
+  test("multi-insert does not relate a read of a DataFrame that Spark builds from an RDD to an " +
+      "earlier write") {
+    withMultiInsertTables {
+      withTempView("rdd_rows", "rdd_products", "rdd_checkpoint") {
+        val t1 = spark.table("t1")
+        spark.createDataFrame(t1.rdd, t1.schema).createOrReplaceTempView("rdd_rows")
+        spark.createDataFrame(t1.rdd.map(row => Tuple1(row.getInt(0)))).toDF("i")
+          .createOrReplaceTempView("rdd_products")
+        spark.table("t1").localCheckpoint(eager = false).createOrReplaceTempView("rdd_checkpoint")
+        Seq(
+          "rdd_rows" -> classOf[LogicalRDD],
+          "rdd_products" -> classOf[ExternalRDD[_]],
+          "rdd_checkpoint" -> classOf[LogicalRDD]).foreach { case (view, rddNode) =>
+          // The view reads t1 only through the RDD, so no relation of the plan gives it a key.
+          val analyzed = spark.table(view).queryExecution.analyzed
+          val nodes = analyzed.collectWithSubqueries { case p => p }
+          assert(nodes.exists(rddNode.isInstance), analyzed.treeString)
+          assert(!nodes.exists {
+            case _: LogicalRelation | _: HiveTableRelation | _: DataSourceV2Relation |
+                 _: ExternalLookupRelation => true
+            case _ => false
+          }, analyzed.treeString)
+          // The check gives the read of the view no key, as the RDD names neither a table nor a
+          // location, so it does not relate the read to the write of t1, as the migration guide
+          // says. Only the analysis is checked, as what such a statement reads depends on when the
+          // RDD lists the data. The scan of a Hive text table lists its files in the first job that
+          // runs it, so when the first clause reads the RDD and overwrites the table, a later
+          // clause that reads the RDD fails for a file that the overwrite removed, or, if
+          // spark.sql.files.ignoreMissingFiles was true when the RDD was built, reads no rows.
+          spark.sessionState.executePlan(
+            spark.sessionState.sqlParser.parsePlan(
+              s"FROM $view INSERT INTO t1 SELECT i INSERT INTO t3 SELECT i"),
+            CommandExecutionMode.SKIP).assertAnalyzed()
+        }
+        // The same statement over t1 itself is rejected.
+        checkMultiInsertReadsEarlierTarget(
+          "FROM t1 INSERT INTO t1 SELECT i INSERT INTO t3 SELECT i",
+          readingClause = 2,
+          writingClause = 1)
       }
     }
   }

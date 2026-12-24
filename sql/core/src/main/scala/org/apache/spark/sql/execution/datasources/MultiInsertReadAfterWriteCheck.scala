@@ -65,15 +65,18 @@ import org.apache.spark.sql.sources.{BaseRelation, InsertableRelation}
  * root paths of its file index, as a V1 file source read has: Spark plans an insert into such a
  * table as a file source insert without a table, which has only the key of its output path. Any
  * other DSv2 read without a catalog identifier, for example of a connector by path, has no key,
- * so it is not related to any write. The check compares tables, not partitions or the data that a
- * scan sees, so it also rejects a clause that reads only partitions that the earlier clauses do
- * not write, a scan that is fixed when the plan is built, a read with SQL on files of a path that
- * the earlier clauses only append to, whose file index lists the files when the statement is
- * analyzed, or a read of such a path through a DataFrame or a table of a catalog plugin that Spark
- * plans as a DSv2 file source scan. Keys must be equal, so the check does not relate a write to a
- * read of the same data under another name or path, such as a path inside the location of the
- * written table or another table whose location is inside that location, and it does not reject
- * such a read.
+ * so it is not related to any write. A V1 read without a table whose relation is neither a file
+ * source relation nor an InsertableRelation has no key either, and neither has a read of a
+ * DataFrame that Spark builds from an RDD, a LogicalRDD or an ExternalRDD, for example with
+ * createDataFrame or by a checkpoint, as the RDD names neither a table nor a location. The check
+ * compares tables, not partitions or the data that a scan sees, so it also rejects a clause that
+ * reads only partitions that the earlier clauses do not write, a scan that is fixed when the plan
+ * is built, a read with SQL on files of a path that the earlier clauses only append to, whose file
+ * index lists the files when the statement is analyzed, or a read of such a path through a
+ * DataFrame or a table of a catalog plugin that Spark plans as a DSv2 file source scan. Keys must
+ * be equal, so the check does not relate a write to a read of the same data under another name or
+ * path, such as a path inside the location of the written table or another table whose location is
+ * inside that location, and it does not reject such a read.
  *
  * CheckAnalysis runs the check on the analyzed plan itself, not on the copy with the CTEs inlined
  * that most checks get, so that the definition of every CTE that a clause references is in the
@@ -225,6 +228,10 @@ class MultiInsertReadAfterWriteCheck(
       // builds. It holds the DSv2 relation of the table outside of its children.
       case l: ExternalLookupRelation =>
         keys ++= v2ReadKeys(l.relation)
+      // Any other node adds no key of its own; the walk still visits the plans nested in it (see
+      // `foreachNestedPlan`). A LogicalRDD or an ExternalRDD, which a DataFrame that Spark builds
+      // from an RDD reads, names neither a table nor a location, so a read through it is not
+      // related to any write.
       case _ =>
     }
     visit(clause)
