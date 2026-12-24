@@ -54,6 +54,7 @@ import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegerType, LongType, SqlObjectType, StringType, StructField, StructType}
+import org.apache.spark.tags.SlowSQLTest
 
 // Nested-struct fixtures for the SPARK-51356 test below. They are top-level so the Dataset
 // encoders resolve without an outer scope.
@@ -62,6 +63,7 @@ case class Spark51356Mid(c: Spark51356Inner = null)
 case class Spark51356Outer(b: Spark51356Mid = null)
 
 // Disable AQE because the WholeStageCodegenExec is added when running QueryStageExec
+@SlowSQLTest
 class WholeStageCodegenSuite extends SharedSparkSession
   with DisableAdaptiveExecutionSuite {
 

@@ -39,11 +39,13 @@ import org.apache.spark.sql.functions.{col, expr}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.DataType
+import org.apache.spark.tags.SlowSQLTest
 
 /**
  * Checks the file source scan that normalizes the CHAR and VARCHAR values it returns, which
  * replaces the projection that ApplyCharTypePadding inserts above the scan.
  */
+@SlowSQLTest
 class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSession {
   import testImplicits._
 

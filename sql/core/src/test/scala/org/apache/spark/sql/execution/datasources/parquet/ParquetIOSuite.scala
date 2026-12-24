@@ -72,12 +72,14 @@ import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+import org.apache.spark.tags.SlowSQLTest
 import org.apache.spark.unsafe.Platform
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * A test suite that tests basic Parquet I/O.
  */
+@SlowSQLTest
 class ParquetIOSuite extends ParquetTest with SharedSparkSession {
   import testImplicits._
 
