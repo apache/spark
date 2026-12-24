@@ -334,6 +334,22 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     override def resultType(): DataType = reported
   }
 
+  test("SPARK-50593: a layout with no identity of its own is compatible with itself") {
+    // `canonicalName()` keeps its default, a fresh name per call. A transform over a literal key
+    // has no identity of its own, so the pair is compared over the shared key.
+    val fn = new ScalarFunction[java.lang.Long] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)
+      override def resultType(): DataType = LongType
+      override def name(): String = "bucket"
+    }
+    val k = $"k".long
+    val transform = bucketTransform(fn, 8, k).rewriteColumnSlots(_ => Literal(1L))
+    val spec = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(transform), Seq(InternalRow(0L))),
+      ClusteredDistribution(Seq(Literal(1L))))
+    assert(spec.isCompatibleWith(spec))
+  }
+
   test("SPARK-50593: a transform over a literal offers a reducer its parameters only") {
     // `bucket(8, id)` rebuilt over `Literal(8)`: values and types are the same, and only the count
     // is a parameter. Both sides take the shared key as their argument, so the pair is compared

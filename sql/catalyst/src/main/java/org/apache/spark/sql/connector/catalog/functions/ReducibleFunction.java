@@ -138,9 +138,10 @@ public interface ReducibleFunction<I, O> {
    * @param otherFunction the other parameterized function
    * @param otherParams literal parameters for the other function (may differ in length from
    *                    thisParams)
-   * @return a reduction function if reducible, null otherwise. Return null rather than keep the
-   *         default when another function may reduce onto this one: the default's exception also
-   *         stops Spark from using that function's reducer.
+   * @return a reduction function if reducible, null otherwise. Where no other overload of this
+   *         function answers for the pair, return null rather than keep the default if another
+   *         function may reduce onto this one: the default's exception then stops Spark from
+   *         using that function's reducer.
    * @since 4.5.0
    */
   default Reducer<I, O> reducer(

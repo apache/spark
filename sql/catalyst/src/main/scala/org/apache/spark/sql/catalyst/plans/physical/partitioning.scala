@@ -2711,7 +2711,10 @@ case class KeyedShuffleSpec(
   private def overSharedKey(left: TransformExpression, right: TransformExpression)
       : (TransformExpression, TransformExpression) = {
     val key = AttributeReference("key", left.columnSlots.head.dataType)()
-    (left.rewriteColumnSlots(_ => key), right.rewriteColumnSlots(_ => key))
+    val rebuilt = left.rewriteColumnSlots(_ => key)
+    // One instance stays one, so that a transform of a function that keeps the default
+    // `canonicalName()`, a fresh name per call, is the same function as itself.
+    (rebuilt, if (left eq right) rebuilt else right.rewriteColumnSlots(_ => key))
   }
 
   /**

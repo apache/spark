@@ -326,9 +326,122 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(generalized == 0)
   }
 
-  test("SPARK-50593: no missing reducer is logged for a bucket and a parameterless transform") {
-    // The line asks to override the generalized overload, which is never asked of this pair. The
-    // bucket function implements no reducer at all, and the other's `reducer(other)` returns null.
+  /** A reducer for the tests that only ask whether one is given. */
+  private val unchanged = new Reducer[Int, Int] {
+    override def reduce(v: Int): Int = v
+    override def resultType(): DataType = IntegerType
+  }
+
+  /** A function of a column and a parameter, whose generalized reducer gives `answer`. */
+  private def widthFunction(canonical: String, declared: DataType, answer: Reducer[Int, Int])
+      : ScalarFunction[Int] with ReducibleFunction[Int, Int] =
+    new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, declared)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = canonical
+      override def canonicalName(): String = canonical
+      override def reducer(
+          thisParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]],
+          otherFunction: ReducibleFunction[_, _],
+          otherParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]])
+          : Reducer[Int, Int] = answer
+    }
+
+  test("SPARK-50593: what the other side cannot take limits which reducers are asked") {
+    def width(f: BoundFunction, column: Expression, parameter: Literal): TransformExpression =
+      TransformExpression(f, Seq(column, parameter), BitSet(1))
+    val whole = width(widthFunction("test.whole", IntegerType, unchanged), a, Literal(3))
+    // A null parameter, which no reducer is given.
+    val nullWidth = width(widthFunction("test.null_width", IntegerType, null), b,
+      Literal(null, IntegerType))
+    // A floating point parameter, which leaves the transform with no identity.
+    val floating = width(widthFunction("test.floating", DoubleType, null), b, Literal(2.0d))
+    Seq(nullWidth, floating).foreach { other =>
+      assert(whole.pairReducers(other) == ((None, None)), other)
+      assert(other.pairReducers(whole) == ((None, None)), other)
+    }
+
+    // The other bucket's count is an INT where its function declares a BIGINT, so neither side is
+    // asked the generalized overload, and this one reduces through the deprecated one.
+    var generalized = 0
+    def bucketFunction(declaredCount: DataType, answer: Reducer[Int, Int])
+        : ScalarFunction[Int] with ReducibleFunction[Int, Int] =
+      new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
+        override def inputTypes(): Array[DataType] = Array(declaredCount, IntegerType)
+        override def resultType(): DataType = IntegerType
+        override def name(): String = "bucket"
+        override def canonicalName(): String = "test.bucket_" + declaredCount.typeName
+        override def reducer(
+            thisParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]],
+            otherFunction: ReducibleFunction[_, _],
+            otherParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]])
+            : Reducer[Int, Int] = { generalized += 1; null }
+        override def reducer(
+            thisNumBuckets: Int,
+            otherBucketFunction: ReducibleFunction[_, _],
+            otherNumBuckets: Int): Reducer[Int, Int] = answer
+      }
+    def v2Bucket(f: BoundFunction, column: Expression, numBuckets: Int): TransformExpression =
+      TransformExpression(f, Seq(Literal(numBuckets), column), BitSet(0),
+        fromBucketTransform = true)
+    val declared = v2Bucket(bucketFunction(IntegerType, unchanged), a, 4)
+    val differs = v2Bucket(bucketFunction(LongType, null), b, 2)
+    assert(declared.pairReducers(differs) == ((Some(unchanged), None)))
+    assert(generalized == 0)
+  }
+
+  test("SPARK-50593: reducer(other) is offered only a pair it can answer for") {
+    // Implements only `reducer(other)`, as a `days` function does.
+    val plain = new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "test.plain"
+      override def canonicalName(): String = name()
+      override def reducer(other: ReducibleFunction[_, _]): Reducer[Int, Int] = unchanged
+    }
+    // Not a pair where a side has a parameter, which the overload does not take, unless it is a
+    // bucket against a transform with none.
+    val days = TransformExpression(plain, Seq(a), BitSet.empty)
+    val truncate = TransformExpression(widthFunction("test.width", IntegerType, null),
+      Seq(b, Literal(3)), BitSet(1))
+    assert(days.pairReducers(truncate) == ((None, None)))
+    assert(truncate.pairReducers(days) == ((None, None)))
+    // Nor where the side with the parameter is the one that keeps the generalized default.
+    val legacyTruncate = TransformExpression(plain, Seq(b, Literal(3)), BitSet(1))
+    val hours = TransformExpression(widthFunction("test.hours", IntegerType, null), Seq(a),
+      BitSet.empty)
+    assert(legacyTruncate.pairReducers(hours) == ((None, None)))
+
+    // Nor a pair whose generalized overload returned `null`, which is final.
+    def refusing(canonical: String)
+        : ScalarFunction[Int] with ReducibleFunction[Int, Int] = new ScalarFunction[Int]
+        with ReducibleFunction[Int, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = canonical
+      override def canonicalName(): String = canonical
+      override def reducer(other: ReducibleFunction[_, _]): Reducer[Int, Int] = unchanged
+      override def reducer(
+          thisParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]],
+          otherFunction: ReducibleFunction[_, _],
+          otherParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]])
+          : Reducer[Int, Int] = null
+    }
+    val left = TransformExpression(refusing("test.left"), Seq(a), BitSet.empty)
+    val right = TransformExpression(refusing("test.right"), Seq(b), BitSet.empty)
+    assert(left.pairReducers(right) == ((None, None)))
+
+    // Nor a bucket and a transform over more columns than the bucket has.
+    val bucketOfA = TransformExpression(plain, Seq(Literal(4), a), BitSet(0),
+      fromBucketTransform = true)
+    val twoColumns = TransformExpression(plain, Seq(a, b), BitSet.empty)
+    assert(bucketOfA.pairReducers(twoColumns) == ((None, None)))
+  }
+
+  test("SPARK-50593: a bucket and a parameterless transform log a missing reducer at DEBUG") {
+    // The warning asks to override the generalized overload, which is never asked of this pair.
+    // The bucket function implements no reducer at all, and the others' `reducer(other)` returns
+    // null.
     val bucketFunction = new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
       override def inputTypes(): Array[DataType] = Array(IntegerType, IntegerType)
       override def resultType(): DataType = IntegerType
@@ -342,17 +455,45 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       override def canonicalName(): String = "test.null_days"
       override def reducer(other: ReducibleFunction[_, _]): Reducer[Int, Int] = null
     }
+    val hoursFunction = new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "hours"
+      override def canonicalName(): String = "test.null_hours"
+      override def reducer(other: ReducibleFunction[_, _]): Reducer[Int, Int] = null
+    }
     val bucket = TransformExpression(bucketFunction, Seq(Literal(4), a), BitSet(0),
       fromBucketTransform = true)
     val days = TransformExpression(daysFunction, Seq(b), BitSet.empty)
+    val hours = TransformExpression(hoursFunction, Seq(b), BitSet.empty)
 
     val appender = new LogAppender("a bucket and a parameterless transform")
-    withLogAppender(appender, loggerNames = transformLogger, level = Some(Level.DEBUG)) {
-      assert(bucket.pairReducers(days) == ((None, None)))
-      assert(days.pairReducers(bucket) == ((None, None)))
+    appender.setThreshold(Level.DEBUG)
+    // The line's context is filled only with structured logging on.
+    val structured = Logging.isStructuredLoggingEnabled
+    Logging.enableStructuredLogging()
+    try {
+      withLogAppender(appender, loggerNames = transformLogger, level = Some(Level.DEBUG)) {
+        Seq(days, hours).foreach { other =>
+          assert(bucket.pairReducers(other) == ((None, None)))
+          assert(other.pairReducers(bucket) == ((None, None)))
+        }
+      }
+    } finally {
+      if (!structured) Logging.disableStructuredLogging()
     }
     val lines = appender.loggingEvents.map(_.getMessage.getFormattedMessage)
     assert(!lines.exists(_.contains("implements no reducer")), lines)
+    // A DEBUG line says the bucket function has none, once per pair of function classes, and its
+    // context names the bucket function as well as the other.
+    val noReducer = appender.loggingEvents.filter(
+      _.getMessage.getFormattedMessage.contains("No reducer between"))
+    assert(noReducer.size == 2, lines)
+    noReducer.foreach { event =>
+      assert(event.getLevel == Level.DEBUG)
+      val context = event.getContextData.toMap.values().toString
+      assert(context.contains(bucketFunction.getClass.getName), context)
+    }
   }
 
   test("SPARK-50593: parameter positions, not literals, say which arguments are parameters") {

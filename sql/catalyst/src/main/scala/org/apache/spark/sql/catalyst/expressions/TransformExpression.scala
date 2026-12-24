@@ -513,11 +513,12 @@ case class TransformExpression(
       }
 
     // A pair read as it stands needs no reducer, so nothing its probe reports is logged. A bucket
-    // against a transform with no parameter logs no missing reducer either: that line asks for the
-    // generalized overload, which is never asked of such a pair.
+    // against a transform with no parameter logs a missing reducer at DEBUG only: the warning asks
+    // for the generalized overload, which is never asked of such a pair.
     outcome match {
-      case Unimplemented if !bucketWithParameterless && !readsAsItStands(other) =>
-        logNoReducer(function)
+      case Unimplemented if !readsAsItStands(other) =>
+        if (bucketWithParameterless) logNoParameterlessReducer(this, other)
+        else logNoReducer(function)
       case LiteralTypesDiffer if !readsAsItStands(other) =>
         // Name the side whose literal parameters do not have its declared types. That is this
         // side unless its own check passed; the other side's check ran only if it did.
@@ -852,6 +853,21 @@ object TransformExpression extends Logging {
       log"reducer(Literal[], ReducibleFunction, Literal[]) to enable SPJ."
     logOnce(s"noReducer:${function.getClass.getName}", log.isWarnEnabled)(logWarning(line))
     logDebug(line)
+  }
+
+  /**
+   * Logs at DEBUG, once per pair of function classes, that the function of `t` implements no
+   * reducer onto that of `other`, for a pair that is offered only `reducer(ReducibleFunction)`.
+   */
+  private def logNoParameterlessReducer(
+      t: TransformExpression,
+      other: TransformExpression): Unit = {
+    val key = s"noParameterlessReducer:${t.function.getClass.getName}:" +
+      other.function.getClass.getName
+    logOnce(key, log.isDebugEnabled) {
+      logDebug(log"No reducer between the partition transforms " +
+        log"${MDC(LEFT_EXPR, transformText(t))} and ${MDC(RIGHT_EXPR, transformText(other))}")
+    }
   }
 
   /**
