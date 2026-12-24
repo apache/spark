@@ -503,6 +503,13 @@ abstract class JdbcDialect extends Serializable with Logging {
 
     override def visitCast(expr: String, exprDataType: DataType, dataType: DataType): String = {
       val mappedType = getJDBCType(dataType).map(_.databaseTypeDefinition)
+      dataType match {
+        // Spark's name for this type, such as `string collate UTF8_LCASE`, is not valid SQL there.
+        case s: StringType if !s.isUTF8BinaryCollation && mappedType.isEmpty &&
+            !parsesSparkCollatedStringTypeNames =>
+          cannotPushCast(exprDataType, dataType, "the database has no type for this collation")
+        case _ =>
+      }
       val legacyIntegralCastPushdown = JdbcUtils.legacyIntegralCastPushdown
       val (fromElement, toElement) = elementTypes(exprDataType, dataType)
       if (!legacyIntegralCastPushdown && fromElement.isInstanceOf[DatetimeType] &&
@@ -683,6 +690,10 @@ abstract class JdbcDialect extends Serializable with Logging {
    */
   @Since("4.5.0")
   def castsDatetimeToNumericLikeSpark: Boolean = false
+
+  // Whether the database parses Spark's collated string type names, such as
+  // `string collate UTF8_LCASE`. Casts to collated strings that getJDBCType doesn't map use them.
+  private[jdbc] def parsesSparkCollatedStringTypeNames: Boolean = false
 
   /**
    * Returns whether the database supports function.

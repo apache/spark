@@ -43,6 +43,8 @@ private case class DatabricksDialect() extends JdbcDialect with NoLegacyJDBCErro
 
   override def castsDatetimeToNumericLikeSpark: Boolean = true
 
+  override private[jdbc] def parsesSparkCollatedStringTypeNames: Boolean = true
+
   override def getCatalystType(
       sqlType: Int, typeName: String, size: Int, md: MetadataBuilder): Option[DataType] = {
     sqlType match {
