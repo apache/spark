@@ -805,7 +805,7 @@ class ResolveDefaultColumnsSuite extends SharedSparkSession {
 
   test("an existence default that is not folded yet reads the built-in context in any session") {
     // A catalog may store an existence default that is not folded yet. Every reader, in a task or
-    // in the analysis of a statement of any session, must read the same value from it.
+    // in the analysis of a statement after any USE, must read the same value from it.
     val field = StructField("sch", StringType, metadata = new MetadataBuilder()
       .putString(ResolveDefaultColumns.CURRENT_DEFAULT_COLUMN_METADATA_KEY, "current_schema()")
       .putString(ResolveDefaultColumns.EXISTS_DEFAULT_COLUMN_METADATA_KEY, "current_schema()")
@@ -956,6 +956,64 @@ class ResolveDefaultColumnsSuite extends SharedSparkSession {
         }
         checkAnswer(spark.table("default.t"), Seq(Row(2, "default"), Row(3, "s1")))
         checkAnswer(spark.table("default.tc"), Seq(Row(2, "default   "), Row(3, "s1        ")))
+      }
+    }
+  }
+
+  test("a by-name DataFrame write of a current_schema() default too long for its CHAR or " +
+      "VARCHAR column fails") {
+    import testImplicits._
+    withSQLConf("spark.sql.catalog.testcat" -> classOf[InMemoryTableCatalog].getName) {
+      withNamespace("testcat.analytics_prod") {
+        // The tables are in the empty namespace, where the source of `save` finds them.
+        val tables = Seq("testcat.t" -> "VARCHAR(10)", "testcat.tc" -> "CHAR(10)")
+        withTable(tables.map(_._1): _*) {
+          tables.foreach { case (t, dataType) =>
+            sql(s"CREATE TABLE $t (i INT, sch $dataType DEFAULT current_schema()) USING foo " +
+              "PARTITIONED BY (i)")
+          }
+          sql("CREATE NAMESPACE IF NOT EXISTS testcat.ns")
+          sql("CREATE NAMESPACE testcat.analytics_prod")
+          // The by-name writes of a row `i` without the column `sch`. The overwrites replace the
+          // rows of that `i`, so each write keeps the rows of the others.
+          def data(i: Int): DataFrame = Seq(i).toDF("i")
+          val source = classOf[connector.CatalogSupportingInMemoryTableProvider].getName
+          val writes = Seq[(String, (String, Int) => Unit)](
+            "writeTo.append" -> ((t, i) => data(i).writeTo(t).append()),
+            "writeTo.overwrite" -> ((t, i) => data(i).writeTo(t).overwrite($"i" === i)),
+            "writeTo.overwritePartitions" -> ((t, i) => data(i).writeTo(t).overwritePartitions()),
+            "write.saveAsTable" -> ((t, i) => data(i).write.mode("append").saveAsTable(t)),
+            "write.save" -> ((t, i) => data(i).write.format(source).option("catalog", "testcat")
+              .option("name", t.stripPrefix("testcat.")).mode("append").save()))
+          withCurrentCatalogAndNamespace {
+            // The value of the defaults, 'analytics_prod', has 14 characters.
+            sql("USE testcat.analytics_prod")
+            for ((t, dataType) <- tables; (name, write) <- writes) {
+              withClue(s"$name: $t") {
+                checkError(
+                  exception = intercept[SparkRuntimeException](write(t, 0)),
+                  condition = "EXCEED_LIMIT_LENGTH",
+                  parameters = Map("limit" -> "10"))
+              }
+              charVarcharAsTypesKeys.foreach { key =>
+                withSQLConf(key -> "true") {
+                  withClue(s"$key, $name: $t") {
+                    checkDefaultTooLongForType("sch", dataType)(write(t, 0))
+                  }
+                }
+              }
+            }
+            withSQLConf(legacyIgnoreCurrentContextKey -> "true") {
+              for ((t, _) <- tables; ((_, write), i) <- writes.zipWithIndex) write(t, 1 + i)
+            }
+            sql("USE testcat.ns")
+            for ((t, _) <- tables; ((_, write), i) <- writes.zipWithIndex) write(t, 11 + i)
+          }
+          checkAnswer(spark.table("testcat.t"),
+            (1 to 5).map(Row(_, "default")) ++ (11 to 15).map(Row(_, "ns")))
+          checkAnswer(spark.table("testcat.tc"),
+            (1 to 5).map(Row(_, "default   ")) ++ (11 to 15).map(Row(_, "ns        ")))
+        }
       }
     }
   }
@@ -1139,6 +1197,71 @@ class ResolveDefaultColumnsSuite extends SharedSparkSession {
                 Row(4, "analytics_prod", "analytics_prod", null),
                 Row(5, "ns", "ns        ", null),
                 Row(6, "analytics_prod", "analytics_prod", null)))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("restoring the previous MERGE INSERT fill of a current-like default takes both legacy " +
+      "configs") {
+    withSQLConf(
+        "spark.sql.catalog.cat" -> classOf[InMemoryRowLevelOperationTableCatalog].getName) {
+      // A group-based and a delta-based table, see the test above.
+      Seq("", "TBLPROPERTIES ('supports-deltas' = 'true')").foreach { properties =>
+        withClue(s"properties: '$properties'") {
+          withNamespace("cat.analytics_prod") {
+            withTable("cat.ns.t") {
+              sql("CREATE TABLE cat.ns.t (pk INT NOT NULL, c VARCHAR(10) DEFAULT " +
+                "current_catalog(), s VARCHAR(10) DEFAULT current_schema()) " +
+                s"USING foo $properties")
+              sql("CREATE NAMESPACE cat.analytics_prod")
+              def merge(pk: Int, withMatched: Boolean): Unit = {
+                val matched = if (withMatched) "WHEN MATCHED THEN UPDATE SET c = 'm' " else ""
+                sql(s"MERGE INTO cat.ns.t AS t USING (SELECT $pk AS pk) AS s ON t.pk = s.pk " +
+                  s"${matched}WHEN NOT MATCHED THEN INSERT (pk) VALUES (s.pk)")
+              }
+              withCurrentCatalogAndNamespace {
+                // The session gives the defaults 'cat', which fits, and 'analytics_prod', which
+                // has 14 characters. The built-in context gives them 'spark_catalog', which has
+                // 13 characters, and 'default', which fits.
+                sql("USE cat.analytics_prod")
+                Seq(false, true).foreach { withMatched =>
+                  val base = if (withMatched) 10 else 0
+                  withClue(s"with a WHEN MATCHED action: $withMatched") {
+                    // Without a legacy config, the value of `s` is too long. With only the config
+                    // that ignores the current catalog and namespace, the value of `c` is too long.
+                    Seq(Seq.empty, Seq(legacyIgnoreCurrentContextKey -> "true")).foreach { confs =>
+                      withClue(s"configs: $confs") {
+                        withSQLConf(confs: _*) {
+                          checkError(
+                            exception = intercept[SparkRuntimeException] {
+                              merge(base + 1, withMatched)
+                            },
+                            condition = "EXCEED_LIMIT_LENGTH",
+                            parameters = Map("limit" -> "10"))
+                        }
+                      }
+                    }
+                    // Without the length check, the session values are stored unchecked.
+                    withSQLConf(skipMergeInsertLengthCheckKey -> "true") {
+                      merge(base + 2, withMatched)
+                    }
+                    // With both configs, the MERGE stores the built-in values unchecked, as it did
+                    // before the session values and the length check.
+                    withSQLConf(skipMergeInsertLengthCheckKey -> "true",
+                        legacyIgnoreCurrentContextKey -> "true") {
+                      merge(base + 3, withMatched)
+                    }
+                  }
+                }
+              }
+              checkAnswer(spark.table("cat.ns.t"), Seq(0, 10).flatMap { base =>
+                Seq(
+                  Row(base + 2, "cat", "analytics_prod"),
+                  Row(base + 3, "spark_catalog", "default"))
+              })
             }
           }
         }

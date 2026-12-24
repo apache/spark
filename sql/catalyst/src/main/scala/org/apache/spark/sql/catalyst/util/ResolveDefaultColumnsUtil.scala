@@ -234,8 +234,11 @@ object ResolveDefaultColumns extends QueryErrorsBase
     // current_database(), current_schema() or current_path() still reads the default catalog, its
     // default namespace and the default path, not the context of the session that defines it.
     if (metadataKey == EXISTS_DEFAULT_COLUMN_METADATA_KEY) {
-      // A stored existence default must denote the same value for every reader, so one that is
-      // not folded yet reads the built-in context, also when an analyzer of a session runs.
+      // A stored existence default that is not folded yet reads the built-in context, also when
+      // an analyzer of a session runs, as it does in a task, where no analyzer runs. So its value
+      // does not depend on the USE, USE CATALOG or SET PATH of the reader. It still depends on the
+      // reader's SQL configuration, for example on spark.sql.defaultCatalog, which gives the
+      // built-in context its current catalog and so its default namespace.
       withAnalyzerCatalogManager(DefaultColumnAnalyzer.catalogManager)(analyzeMetadata())
     } else {
       analyzeMetadata()
