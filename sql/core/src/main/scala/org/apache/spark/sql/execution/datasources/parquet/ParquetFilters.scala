@@ -531,12 +531,12 @@ class ParquetFilters(
     case l => l.asInstanceOf[JLong]
   }
 
-  // Spark SQL treats -0.0 and 0.0 as equal, while Parquet can tell them apart: its bloom filters
-  // hash them differently, and with the IEEE 754 total order of a column, its statistics, column
-  // indexes and dictionaries order -0.0 before 0.0. So for a FLOAT or DOUBLE zero, whichever its
-  // sign, `=` and `!=` are pushed down with both zeros, `<` and `>=` with -0.0, and `<=` and `>`
-  // with 0.0. Each of these holds for both zeros or for neither, also when Parquet negates it for
-  // a pushed down `NOT`.
+  // Spark SQL treats -0.0 and 0.0 as equal, while Parquet can tell them apart: its dictionary and
+  // bloom filters do, and with the IEEE 754 total order of a column, its statistics and column
+  // indexes order -0.0 before 0.0 too. So for a FLOAT or DOUBLE zero, whichever its sign, `=` and
+  // `!=` are pushed down with both zeros, `<` and `>=` with -0.0, and `<=` and `>` with 0.0. Each
+  // of these holds for both zeros or for neither, also when Parquet negates it for a pushed down
+  // `NOT`.
   private def isZero(v: Any): Boolean = v match {
     case f: JFloat => f.floatValue == 0.0f
     case d: JDouble => d.doubleValue == 0.0
