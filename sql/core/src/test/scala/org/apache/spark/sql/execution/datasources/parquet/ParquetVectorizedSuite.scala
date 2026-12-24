@@ -800,6 +800,26 @@ class ParquetVectorizedSuite extends ParquetTest with SharedSparkSession {
     ))
   )
 
+  truncateTypeTest("nested OBJECT preserves requested containers",
+    readType = StructType(Seq(
+      StructField("nested", StructType(Seq(
+        StructField("value", IntegerType, nullable = false),
+        StructField("extra", StringType)
+      )), nullable = false),
+      StructField("extra", BooleanType)
+    )),
+    requestedType = SqlObjectType(Array(
+      StructField("nested", SqlObjectType(Array(
+        StructField("value", LongType)
+      )))
+    )),
+    expectedType = SqlObjectType(Array(
+      StructField("nested", SqlObjectType(Array(
+        StructField("value", IntegerType, nullable = false)
+      )), nullable = false)
+    ))
+  )
+
   truncateTypeTest("empty structs",
     readType = StructType(Seq.empty),
     requestedType = StructType(Seq.empty),

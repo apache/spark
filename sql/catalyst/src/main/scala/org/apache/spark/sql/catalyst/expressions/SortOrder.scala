@@ -160,7 +160,7 @@ case class SortPrefix(child: SortOrder) extends UnaryExpression {
     }
     case StringType => (raw) =>
       StringPrefixComparator.computePrefix(raw.asInstanceOf[UTF8String])
-    case BinaryType => (raw) =>
+    case BinaryType | UuidType => (raw) =>
       BinaryPrefixComparator.computePrefix(raw.asInstanceOf[Array[Byte]])
     case dt: DecimalType if dt.precision <= Decimal.MAX_LONG_DIGITS =>
       _.asInstanceOf[Decimal].toUnscaledLong
@@ -211,7 +211,7 @@ case class SortPrefix(child: SortOrder) extends UnaryExpression {
       case FloatType | DoubleType =>
         s"$DoublePrefixCmp.computePrefix((double)$input)"
       case StringType => s"$StringPrefixCmp.computePrefix($input)"
-      case BinaryType => s"$BinaryPrefixCmp.computePrefix($input)"
+      case BinaryType | UuidType => s"$BinaryPrefixCmp.computePrefix($input)"
       case dt: DecimalType if dt.precision < Decimal.MAX_LONG_DIGITS =>
         s"$input.toUnscaledLong()"
       case dt: DecimalType if dt.precision - dt.scale <= Decimal.MAX_LONG_DIGITS =>

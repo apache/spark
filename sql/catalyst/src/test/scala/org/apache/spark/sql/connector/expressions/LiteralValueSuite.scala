@@ -18,7 +18,8 @@
 package org.apache.spark.sql.connector.expressions
 
 import org.apache.spark.SparkFunSuite
-import org.apache.spark.sql.types.{BinaryType, BooleanType, CharType, IntegerType, StringType, VarcharType}
+import org.apache.spark.sql.catalyst.util.UuidUtils
+import org.apache.spark.sql.types.{BinaryType, BooleanType, CharType, IntegerType, StringType, UuidType, VarcharType}
 import org.apache.spark.unsafe.types.UTF8String
 
 class LiteralValueSuite extends SparkFunSuite {
@@ -62,5 +63,12 @@ class LiteralValueSuite extends SparkFunSuite {
   test("non-null binary literals should render as hex") {
     val bytes = Array[Byte](0x12, 0x34, 0xAB.toByte, 0xCD.toByte)
     assert(LiteralValue(bytes, BinaryType).toString === "0x1234ABCD")
+  }
+
+  test("SPARK-62609: describe UUID literals from SQL and JVM values as typed literals") {
+    val uuid = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+    assert(LiteralValue(UuidUtils.toBytes(uuid), UuidType).describe() === s"UUID '$uuid'")
+    assert(LiteralValue(uuid, UuidType).describe() === s"UUID '$uuid'")
+    assert(LiteralValue(null, UuidType).describe() === "NULL")
   }
 }

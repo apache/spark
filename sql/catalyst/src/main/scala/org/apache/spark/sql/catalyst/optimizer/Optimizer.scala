@@ -142,6 +142,7 @@ abstract class Optimizer(catalogManager: CatalogManager)
         EliminateAggregateFilter,
         ReorderAssociativeOperator,
         LikeSimplification,
+        RLikeSimplification,
         BooleanSimplification,
         SimplifyConditionals,
         PushFoldableIntoBranches,
@@ -1736,22 +1737,19 @@ object ColumnPruning extends Rule[LogicalPlan] {
         !w.query.outputSet.subsetOf(w.references) =>
       w.withPrunedQuery(prunedChild(w.query, w.references))
 
-    // prune unrequired references. This also prunes a child column that neither the Project nor
-    // the generator reads when the Project reads the whole Generate output, as after
-    // FoldablePropagation frees a generator input. The generic Project case below would keep the
-    // old pass-through positions for the pruned child.
-    case p @ Project(_, g: Generate) if p.references != g.outputSet ||
-        g.child.output.exists(column =>
-          !p.references.contains(column) && !g.generator.references.contains(column)) =>
-      val requiredAttrs = p.references -- g.producedAttributes ++ g.generator.references
-      val newChild = prunedChild(g.child, requiredAttrs)
-      val unrequired = g.generator.references -- p.references
-      val unrequiredIndices = newChild.output.zipWithIndex.filter(t => unrequired.contains(t._1))
-        .map(_._2)
-      p.copy(child = g.copy(child = newChild, unrequiredChildIndex = unrequiredIndices))
+    // prune unrequired references
+    case p @ Project(_, g: Generate) if p.references != g.outputSet => prunedGenerate(p, g)
 
     // prune unrequired nested fields from `Generate`.
     case GeneratorNestedColumnAliasing(rewrittenPlan) => rewrittenPlan
+
+    // prune child columns the generator no longer reads, as the generic case below would
+    case p @ Project(_, g: Generate)
+        if !g.child.outputSet.subsetOf(p.references ++ g.generator.references) =>
+      prunedGenerate(p, g)
+
+    // Nothing left to prune: the Generate cases above already ran the generic case's check.
+    case p @ Project(_, _: Generate) => p
 
     // Pass through only the columns of the child of a Python UDF evaluation that the parent uses,
     // and prune the child to those and the arguments of the UDFs. The child is pruned here, as
@@ -1875,6 +1873,16 @@ object ColumnPruning extends Rule[LogicalPlan] {
     } else {
       c
     }
+
+  /** Prunes a Generate's child to the columns its generator or `p` reads, recomputing the index. */
+  private def prunedGenerate(p: Project, g: Generate): Project = {
+    val requiredAttrs = p.references -- g.producedAttributes ++ g.generator.references
+    val newChild = prunedChild(g.child, requiredAttrs)
+    val unrequired = g.generator.references -- p.references
+    val unrequiredIndices = newChild.output.zipWithIndex.filter(t => unrequired.contains(t._1))
+      .map(_._2)
+    p.copy(child = g.copy(child = newChild, unrequiredChildIndex = unrequiredIndices))
+  }
 
   /**
    * The Project before Filter is not necessary but conflict with PushPredicatesThroughProject,
@@ -3753,8 +3761,12 @@ object PushPredicateThroughJoin extends Rule[LogicalPlan] with PredicateHelper {
  *    expressions into one single expression.
  */
 object EliminateLimits extends Rule[LogicalPlan] {
+  // A limit over a streaming plan is a stateful operator. The plan of a micro-batch can have at
+  // most as many rows as the limit, such as the empty relation of a source without data, so
+  // removing the limit by it would change the stateful operators between micro-batches.
   private def canEliminate(limitExpr: Expression, child: LogicalPlan): Boolean = {
-    limitExpr.foldable && child.maxRows.exists { _ <= limitExpr.eval().asInstanceOf[Int] }
+    limitExpr.foldable && child.maxRows.exists { _ <= limitExpr.eval().asInstanceOf[Int] } &&
+      (!child.isStreaming || conf.getConf(SQLConf.CAN_REMOVE_STREAMING_LIMIT))
   }
 
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDownWithPruning(
@@ -3965,10 +3977,13 @@ object ConvertToLocalRelation extends Rule[LogicalPlan] {
       LocalRelation(freshProjectList.map(_.toAttribute), data.map(projection(_).copy()),
         isStreaming, stream)
 
-    case Limit(IntegerLiteral(limit), LocalRelation(output, data, isStreaming, stream)) =>
+    // A limit over a streaming relation is a stateful operator, see EliminateLimits.
+    case Limit(IntegerLiteral(limit), LocalRelation(output, data, isStreaming, stream))
+        if canEvaluateLimit(isStreaming) =>
       LocalRelation(output, data.take(limit), isStreaming, stream)
 
-    case LocalLimit(IntegerLiteral(limit), LocalRelation(output, data, isStreaming, stream)) =>
+    case LocalLimit(IntegerLiteral(limit), LocalRelation(output, data, isStreaming, stream))
+        if canEvaluateLimit(isStreaming) =>
       LocalRelation(output, data.take(limit), isStreaming, stream)
 
     case Filter(condition, LocalRelation(output, data, isStreaming, stream))
@@ -3982,6 +3997,9 @@ object ConvertToLocalRelation extends Rule[LogicalPlan] {
   def hasUnevaluableExpr(expr: Expression): Boolean = {
     expr.exists(e => e.isInstanceOf[Unevaluable] && !e.isInstanceOf[AttributeReference])
   }
+
+  private def canEvaluateLimit(isStreaming: Boolean): Boolean =
+    !isStreaming || conf.getConf(SQLConf.CAN_REMOVE_STREAMING_LIMIT)
 }
 
 /**
