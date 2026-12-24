@@ -145,12 +145,17 @@ class RpcDeadlines:
     stream to resume receiving results. Non-reattachable query ExecutePlan calls have no deadline
     because a timeout there would kill the execution with no recovery path.
 
-    Note on ``release_relation`` and ``release_ml_cache``: these best-effort cleanup commands are
-    sent over blocking, non-reattachable ExecutePlan calls with a single attempt. A timeout
-    here does not kill any recoverable execution -- it only abandons cache eviction, and the server
-    also releases the cached state when the session ends -- so these calls are given bounded
-    deadlines. Without them a finalizer or interpreter-exit cleanup can block forever if the
-    release response is never delivered.
+    Note on ``release_relation``: the RemoveRemoteCachedRelation cleanup command is sent over a
+    blocking, non-reattachable ExecutePlan call issued from
+    :meth:`CachedRemoteRelation.__del__`. Unlike a query ExecutePlan, a timeout here does not kill
+    any recoverable execution -- it only abandons a best-effort cache eviction that the server also
+    performs independently -- so this call is given a bounded deadline. Without it the finalizer
+    can block forever if the release response is never delivered, which (on the foreachBatch
+    Connect path) stalls the streaming query indefinitely.
+
+    Note on ``release_ml_cache``: targeted and session-wide ML cache cleanup use one
+    non-reattachable ExecutePlan call. Its deadline bounds best-effort cleanup from model
+    finalizers or client shutdown without starting another retry or reattachment interval.
     """
 
     reattachable_execute_plan: Optional[float] = 10 * 60  # 10 min
@@ -964,8 +969,7 @@ class SparkConnectClient(object):
             ([1KB, max batch size on server]). Otherwise, the server's maximum batch size is used.
         rpc_deadlines : RpcDeadlines, optional
             Per-RPC gRPC call timeouts in seconds (10 min for most RPCs,
-            1 hour for analyze/addArtifacts, 1 min for best-effort release calls,
-            none for non-reattachable query execute).
+            1 hour for analyze/addArtifacts, none for non-reattachable execute).
             Use :meth:`RpcDeadlines.disabled` to turn off all deadlines.
         max_retry_exception_elapsed_time : float, optional
             Maximum cumulative elapsed time in seconds the client will keep retrying a
@@ -1850,45 +1854,27 @@ class SparkConnectClient(object):
         except Exception as error:
             self._handle_error(error, req.operation_id)
 
-    def _execute_command_without_retry(
-        self, command: pb2.Command, timeout: Optional[float], *, use_unary_rpc: bool = False
-    ) -> Iterator[pb2.ExecutePlanResponse]:
-        """Execute a command once, without retries or reattachment.
+    def _execute_without_retry(
+        self, req: pb2.ExecutePlanRequest, timeout: Optional[float], *, use_unary_rpc: bool = True
+    ) -> Union[pb2.ExecutePlanResponse, Iterator[pb2.ExecutePlanResponse]]:
+        if not use_unary_rpc:
+            return self._stub.ExecutePlan(
+                req, metadata=self._execute_plan_metadata(req.operation_id), timeout=timeout
+            )
 
-        Callers must consume the iterator to execute the command and drain its responses. Errors
-        propagate to the caller. Use unary-unary only for commands returning a single response,
-        such as cached-relation release at interpreter exit.
-        """
-        req = self._execute_plan_request_with_metadata()
-        # Cleanup commands are small. Avoid fetching compression settings with another RPC.
-        req.plan.command.CopyFrom(command)
-
-        operation_id = req.operation_id
-        for hook in self._session_hooks:
-            req = hook.on_execute_plan(req)
-            req.operation_id = operation_id
-
+        # !!HACK ALERT!!
+        # unary_stream does not work on Python's exit for an unknown reasons
+        # Therefore, here we open unary_unary channel instead.
+        # See also :class:`SparkConnectServiceStub`.
+        request_serializer = pb2.ExecutePlanRequest.SerializeToString
+        response_deserializer = pb2.ExecutePlanResponse.FromString
+        channel = self._channel.unary_unary(
+            "/spark.connect.SparkConnectService/ExecutePlan",
+            request_serializer=request_serializer,
+            response_deserializer=response_deserializer,
+        )
         metadata = self._execute_plan_metadata(req.operation_id)
-        with disable_gc():
-            if use_unary_rpc:
-                # The generated unary-stream call is unreliable at interpreter exit.
-                call = self._channel.unary_unary(
-                    "/spark.connect.SparkConnectService/ExecutePlan",
-                    request_serializer=pb2.ExecutePlanRequest.SerializeToString,
-                    response_deserializer=pb2.ExecutePlanResponse.FromString,
-                )
-                responses = iter((call(req, metadata=metadata, timeout=timeout),))
-            else:
-                responses = iter(self._stub.ExecutePlan(req, metadata=metadata, timeout=timeout))
-
-        while True:
-            try:
-                with disable_gc():
-                    response = next(responses)
-            except StopIteration:
-                return
-            self._verify_response_integrity(response)
-            yield response
+        return channel(req, metadata=metadata, timeout=timeout)  # type: ignore[arg-type]
 
     def _builder_metadata(self) -> List[Tuple[str, str]]:
         return [
@@ -2787,13 +2773,35 @@ class SparkConnectClient(object):
             pass
 
     def _execute_ml_cache_command(self, command: pb2.Command) -> Optional[pb2.MlCommandResult]:
+        req = self._execute_plan_request_with_metadata()
+        # Cleanup commands are small. Avoid fetching compression settings with another RPC.
+        req.plan.command.CopyFrom(command)
+
+        operation_id = req.operation_id
+        for hook in self._session_hooks:
+            req = hook.on_execute_plan(req)
+            req.operation_id = operation_id
+
+        with disable_gc():
+            responses = iter(
+                cast(
+                    Iterator[pb2.ExecutePlanResponse],
+                    self._execute_without_retry(
+                        req, self._rpc_deadlines.release_ml_cache, use_unary_rpc=False
+                    ),
+                )
+            )
+
         ml_command_result = None
-        for response in self._execute_command_without_retry(
-            command, self._rpc_deadlines.release_ml_cache
-        ):
+        while True:
+            try:
+                with disable_gc():
+                    response = next(responses)
+            except StopIteration:
+                return ml_command_result
+            self._verify_response_integrity(response)
             if response.HasField("ml_command_result"):
                 ml_command_result = response.ml_command_result
-        return ml_command_result
 
     def _get_ml_cache_info(self) -> List[str]:
         command = pb2.Command()

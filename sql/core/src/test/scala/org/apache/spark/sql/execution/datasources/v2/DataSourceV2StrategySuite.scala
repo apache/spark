@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.datasources.v2
 
-import java.time.LocalTime
+import java.time.{LocalDate, LocalTime}
 import java.util.{EnumSet, OptionalLong, TimeZone}
 
 import org.apache.logging.log4j.Level
@@ -48,7 +48,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{InferredFilter, SupportsPushDownCatalystFilters}
 import org.apache.spark.sql.sources.{BaseRelation, TableScan}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{ArrayType, BooleanType, DateType, DoubleType, FloatType, IntegerType, LongType, MetadataBuilder, StringType, StructField, StructType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, VariantType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, DateType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, MetadataBuilder, StringType, StructField, StructType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, VariantType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.udf.worker.UDFWorkerSpecification
@@ -343,6 +343,72 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
           EqualTo(Abs(attrInt, failOnError = false), 6),
           IsNotNull(attrInt))), None)
     }
+  }
+
+  private def isNullOfCast(
+      child: Expression, to: DataType, evalMode: EvalMode.Value): Option[V2Expression] =
+    new V2ExpressionBuilder(IsNull(Cast(child, to, None, evalMode)), true).build()
+
+  private def isNullOfV2Cast(column: String, from: DataType, to: DataType): Option[V2Expression] =
+    Some(new Predicate("IS_NULL",
+      Array[V2Expression](new V2Cast(FieldReference(column), from, to))))
+
+  test("A map cast that applies the map key dedup policy is not translated") {
+    // BIGINT to DOUBLE is an up-cast, but it can merge map keys, e.g. 2^53 and 2^53 + 1, so in
+    // every eval mode the cast applies spark.sql.mapKeyDedupPolicy, which a pushed cast does not
+    // carry.
+    val longKeys = MapType(LongType, IntegerType)
+    val doubleKeys = MapType(DoubleType, IntegerType)
+    val m = AttributeReference("m", longKeys)()
+    Seq(EvalMode.ANSI, EvalMode.LEGACY, EvalMode.TRY).foreach { evalMode =>
+      assert(isNullOfCast(m, doubleKeys, evalMode).isEmpty, evalMode)
+      // Also for such a map in a struct field, an array element or a map value.
+      Seq(
+        new StructType().add("m", longKeys) -> new StructType().add("m", doubleKeys),
+        ArrayType(longKeys) -> ArrayType(doubleKeys),
+        MapType(IntegerType, longKeys) -> MapType(IntegerType, doubleKeys)).foreach {
+        case (from, to) =>
+          val nested = AttributeReference("n", from)()
+          assert(Cast.canUpCast(from, to), from.sql)
+          assert(isNullOfCast(nested, to, evalMode).isEmpty, s"${from.sql} $evalMode")
+      }
+    }
+    // Casts that can not fail on a duplicate key keep their translation.
+    val intKeys = MapType(IntegerType, IntegerType)
+    val i = AttributeReference("i", intKeys)()
+    val c = AttributeReference("c", IntegerType)()
+    Seq(EvalMode.ANSI, EvalMode.LEGACY, EvalMode.TRY).foreach { evalMode =>
+      assert(isNullOfCast(i, longKeys, evalMode) == isNullOfV2Cast("i", intKeys, longKeys),
+        evalMode)
+      assert(isNullOfCast(c, LongType, evalMode) == isNullOfV2Cast("c", IntegerType, LongType),
+        evalMode)
+    }
+  }
+
+  test("A cast of a VARIANT into a map with collated keys is not translated") {
+    // Such a cast applies spark.sql.mapKeyDedupPolicy to field names that are equal under the
+    // collation, as variant_get does, which a pushed cast does not carry.
+    val v = AttributeReference("v", VariantType)()
+    val lcaseKeys = MapType(StringType("UTF8_LCASE"), IntegerType)
+    Seq(lcaseKeys, ArrayType(lcaseKeys), new StructType().add("m", lcaseKeys)).foreach { to =>
+      assert(isNullOfCast(v, to, EvalMode.ANSI).isEmpty, to.sql)
+    }
+    // Also for a VARIANT in a struct field, an array element or a map value.
+    val plainKeys = MapType(StringType, IntegerType)
+    Seq[(DataType, DataType => DataType)](
+      new StructType().add("v", VariantType) -> (m => new StructType().add("v", m)),
+      ArrayType(VariantType) -> (m => ArrayType(m)),
+      MapType(IntegerType, VariantType) -> (m => MapType(IntegerType, m))).foreach {
+      case (from, toWith) =>
+        val nested = AttributeReference("n", from)()
+        assert(isNullOfCast(nested, toWith(lcaseKeys), EvalMode.ANSI).isEmpty, from.sql)
+        // With keys of binary equality, the same cast keeps its translation.
+        assert(isNullOfCast(nested, toWith(plainKeys), EvalMode.ANSI) ==
+          isNullOfV2Cast("n", from, toWith(plainKeys)), from.sql)
+    }
+    // A cast of a VARIANT into a map whose keys have binary equality keeps its translation.
+    assert(isNullOfCast(v, plainKeys, EvalMode.ANSI) ==
+      isNullOfV2Cast("v", VariantType, plainKeys))
   }
 
   test("SPARK-36644: Push down boolean column filter") {
@@ -1009,12 +1075,96 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     assert(result.isEmpty, "non-foldable path should not translate")
   }
 
+  test("VariantGet with a [*] path returns None") {
+    val ref = AttributeReference("v", VariantType)()
+    val wildcard = VariantGet(ref, Literal("$.a[*].b"), StringType, failOnError = true)
+    assert(new V2ExpressionBuilder(wildcard).build().isEmpty)
+    // `['*']` is an object key.
+    val key = VariantGet(ref, Literal("$['*']"), StringType, failOnError = true)
+    assert(new V2ExpressionBuilder(key).build().isDefined)
+  }
+
   test("VariantGet with foldable null path returns None") {
     val ref = AttributeReference("v", VariantType)()
     val nullPath = Literal.create(null, StringType)
     val expr = VariantGet(ref, nullPath, StringType, failOnError = true)
     val result = new V2ExpressionBuilder(expr).build()
     assert(result.isEmpty, "null path should not translate (graceful, no NPE)")
+  }
+
+  test("VariantGet into a map with collated keys is not translated") {
+    // Such an extraction applies spark.sql.mapKeyDedupPolicy to field names that are equal under
+    // the collation, which the connector VariantGet does not carry.
+    val ref = AttributeReference("v", VariantType)()
+    val lcaseKeys = MapType(StringType("UTF8_LCASE"), IntegerType)
+    def isNullOfGet(targetType: DataType, failOnError: Boolean): Option[V2Expression] =
+      new V2ExpressionBuilder(IsNull(VariantGet(ref, Literal("$"), targetType, failOnError,
+        Some("UTC"), legacyPathBackslashAsLiteral = false)), isPredicate = true).build()
+    Seq(
+      lcaseKeys,
+      ArrayType(lcaseKeys),
+      new StructType().add("m", lcaseKeys),
+      MapType(StringType, lcaseKeys)).foreach { targetType =>
+      Seq(false, true).foreach { failOnError =>
+        assert(isNullOfGet(targetType, failOnError).isEmpty, s"${targetType.sql} $failOnError")
+      }
+    }
+    // Other target types keep their translation.
+    Seq(MapType(StringType, IntegerType), IntegerType).foreach { targetType =>
+      val expected = new Predicate("IS_NULL", Array[V2Expression](
+        new V2VariantGet(FieldReference("v"), "$", targetType, false, "UTC")))
+      assert(isNullOfGet(targetType, failOnError = false) == Some(expected), targetType.sql)
+    }
+  }
+
+  test("A variant extraction into a map with collated keys is not offered to a DSv2 scan") {
+    // Spark applies spark.sql.mapKeyDedupPolicy to field names that are equal under the
+    // collation, see `VariantGet.buildMap`, which a pushed extraction does not carry.
+    val lcaseKeys = MapType(StringType("UTF8_LCASE"), IntegerType)
+    val dedupTargets = Seq[DataType](
+      lcaseKeys,
+      ArrayType(lcaseKeys),
+      new StructType().add("m", lcaseKeys),
+      MapType(StringType, lcaseKeys))
+    val otherTargets = Seq[DataType](MapType(StringType, IntegerType), IntegerType)
+    // The target types of the extractions that a scan builder accepting every extraction is
+    // offered for a query extracting each of `targets` from a VARIANT column, with variant_get,
+    // try_variant_get, a cast and a TRY cast.
+    def offeredTypes(targets: Seq[DataType]): Seq[DataType] = {
+      val table = new RecordingVariantPushdownTable(new StructType().add("v", VariantType))
+      val relation =
+        DataSourceV2Relation.create(table, None, None, CaseInsensitiveStringMap.empty)
+      val v = relation.output.head
+      val extractions = targets.zipWithIndex.flatMap { case (target, i) =>
+        Seq(
+          VariantGet(v, Literal(s"$$.f$i"), target, failOnError = true, timeZoneId = Some("UTC")),
+          VariantGet(v, Literal(s"$$.f$i"), target, failOnError = false, timeZoneId = Some("UTC")),
+          Cast(v, target, Some("UTC"), EvalMode.ANSI),
+          Cast(v, target, Some("UTC"), EvalMode.TRY))
+      }
+      V2ScanRelationPushDown(
+        Project(extractions.zipWithIndex.map { case (e, i) => Alias(e, s"e$i")() }, relation))
+      assert(table.builder != null && table.builder.offered.nonEmpty,
+        "the scan builder was offered no variant extraction")
+      table.builder.offered.map(_.expectedDataType())
+    }
+    withSQLConf(
+        SQLConf.PUSH_VARIANT_INTO_SCAN.key -> "true",
+        SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> "false",
+        SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "false") {
+      val offered = offeredTypes(dedupTargets ++ otherTargets)
+      // The other extractions are offered, so the pushdown ran.
+      otherTargets.foreach(t => assert(offered.contains(t), s"${t.sql} in $offered"))
+      dedupTargets.foreach(t => assert(!offered.contains(t), s"${t.sql} in $offered"))
+    }
+    // With the legacy config set, such a map keeps every field, so the extraction is offered.
+    withSQLConf(
+        SQLConf.PUSH_VARIANT_INTO_SCAN.key -> "true",
+        SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> "false",
+        SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "true") {
+      val offered = offeredTypes(dedupTargets)
+      dedupTargets.foreach(t => assert(offered.contains(t), s"${t.sql} in $offered"))
+    }
   }
 
   test("SPARK-60542: percentile_cont over nanosecond timestamps is not pushed down") {
@@ -1026,6 +1176,20 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     // A source would interpolate with its own rounding; percentile_disc returns an input value.
     assert(translate(new Percentile(ts, Literal(0.5))).isEmpty)
     assert(translate(PercentileDisc(ts, Literal(0.5))).isDefined)
+  }
+
+  test("SPARK-62950: a null-on-error date_add from try_add is not pushed down") {
+    val d = AttributeReference("d", DateType)()
+    val n = AttributeReference("n", IntegerType)()
+    val since = Literal(LocalDate.of(2020, 1, 1))
+    assert(new V2ExpressionBuilder(DateAdd(d, n)).build().isDefined)
+    assert(new V2ExpressionBuilder(GreaterThan(DateAdd(d, n), since), isPredicate = true)
+      .buildPredicate().isDefined)
+    // A source's DATE_ADD may fail where try_add returns NULL.
+    assert(new V2ExpressionBuilder(DateAdd(d, n, nullOnError = true)).build().isEmpty)
+    assert(new V2ExpressionBuilder(
+      GreaterThan(DateAdd(d, n, nullOnError = true), since), isPredicate = true)
+      .buildPredicate().isEmpty)
   }
 
   test("SPARK-61560: time-zone-dependent expressions are pushed only with the rules of the JVM " +
@@ -1077,6 +1241,45 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     Seq("false", "true").foreach { legacy =>
       withSQLConf(SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE.key -> legacy) {
         assert(new V2ExpressionBuilder(gt, isPredicate = true).build().contains(v2Gt))
+      }
+    }
+  }
+
+  test("SPARK-62936: decimal arithmetic that Spark rounds to its result scale is not translated") {
+    // The result types below, and so which cases Spark rounds, assume precision loss is allowed.
+    withSQLConf(SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true") {
+      val d = AttributeReference("d", DecimalType(10, 2))()
+      val big = AttributeReference("big", DecimalType(38, 18))()
+      val three = Literal(BigDecimal("3"))
+      val tiny = Literal(BigDecimal("0.000000000000000004"))
+      // Spark rounds these to DECIMAL(14, 6), DECIMAL(38, 6) and DECIMAL(38, 17).
+      val rounded = Seq(
+        Divide(d, three, EvalMode.ANSI),
+        Multiply(big, big, EvalMode.ANSI),
+        Add(big, tiny, EvalMode.ANSI),
+        Subtract(big, tiny, EvalMode.ANSI))
+      val exact = Seq(
+        Add(d, d, EvalMode.ANSI),
+        Subtract(d, three, EvalMode.ANSI),
+        Multiply(d, three, EvalMode.ANSI),
+        Remainder(d, three, EvalMode.ANSI),
+        Divide(AttributeReference("x", DoubleType)(), Literal(2.0), EvalMode.ANSI))
+      rounded.foreach { e =>
+        assert(new V2ExpressionBuilder(e).build().isEmpty, e)
+        assert(new V2ExpressionBuilder(EqualTo(e, d), isPredicate = true).build().isEmpty, e)
+        // DDL metadata is converted back to catalyst expressions, which apply Spark's types.
+        assert(new V2ExpressionBuilder(e, checkResultScale = false).build().isDefined, e)
+      }
+      exact.foreach { e => assert(new V2ExpressionBuilder(e).build().isDefined, e) }
+      // The scale of an addition is not reduced without precision loss, but a multiplication whose
+      // exact scale exceeds 38 is still rounded.
+      withSQLConf(SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "false") {
+        assert(new V2ExpressionBuilder(Add(big, tiny, EvalMode.ANSI)).build().isDefined)
+        val wide = AttributeReference("wide", DecimalType(38, 20))()
+        assert(new V2ExpressionBuilder(Multiply(wide, wide, EvalMode.ANSI)).build().isEmpty)
+      }
+      withSQLConf(SQLConf.LEGACY_PUSH_DOWN_DECIMAL_ARITHMETIC_IGNORING_RESULT_SCALE.key -> "true") {
+        rounded.foreach { e => assert(new V2ExpressionBuilder(e).build().isDefined, e) }
       }
     }
   }
@@ -2805,24 +3008,71 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
 
     override def pushVariantExtractions(extractions: Array[VariantExtraction]): Array[Boolean] = {
       variantPushed = true
-      val extractionsByColumn = extractions.groupBy(_.columnName().head)
-      scanSchema = StructType(tableSchema.fields.map { field =>
-        extractionsByColumn.get(field.name) match {
-          case Some(columnExtractions) =>
-            val extractedFields = columnExtractions.zipWithIndex.map { case (extraction, index) =>
-              StructField(
-                index.toString,
-                extraction.expectedDataType(),
-                nullable = true,
-                extraction.metadata())
-            }
-            field.copy(dataType = StructType(extractedFields))
-          case None =>
-            field
-        }
-      })
+      scanSchema = withVariantExtractions(tableSchema, extractions)
       Array.fill(extractions.length)(true)
     }
+  }
+
+  // A table whose scan builder accepts every variant extraction and records the ones it is
+  // offered.
+  private class RecordingVariantPushdownTable(tableSchema: StructType)
+    extends Table with SupportsRead {
+
+    var builder: RecordingVariantPushdownScanBuilder = _
+
+    override def name(): String = "recording-variant-pushdown-table"
+
+    override def schema(): StructType = tableSchema
+
+    override def capabilities(): java.util.Set[TableCapability] =
+      EnumSet.of(TableCapability.BATCH_READ)
+
+    override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+      builder = new RecordingVariantPushdownScanBuilder(tableSchema)
+      builder
+    }
+  }
+
+  private class RecordingVariantPushdownScanBuilder(tableSchema: StructType)
+    extends ScanBuilder
+    with SupportsPushDownVariantExtractions {
+
+    var offered: Seq[VariantExtraction] = Nil
+    private var scanSchema: StructType = tableSchema
+
+    override def build(): Scan = new Scan {
+      override def readSchema(): StructType = scanSchema
+
+      override def toBatch: Batch = emptyBatch
+    }
+
+    override def pushVariantExtractions(extractions: Array[VariantExtraction]): Array[Boolean] = {
+      offered = extractions.toSeq
+      scanSchema = withVariantExtractions(tableSchema, extractions)
+      Array.fill(extractions.length)(true)
+    }
+  }
+
+  // The read schema of a scan that accepted every one of `extractions`.
+  private def withVariantExtractions(
+      tableSchema: StructType,
+      extractions: Array[VariantExtraction]): StructType = {
+    val extractionsByColumn = extractions.groupBy(_.columnName().head)
+    StructType(tableSchema.fields.map { field =>
+      extractionsByColumn.get(field.name) match {
+        case Some(columnExtractions) =>
+          val extractedFields = columnExtractions.zipWithIndex.map { case (extraction, index) =>
+            StructField(
+              index.toString,
+              extraction.expectedDataType(),
+              nullable = true,
+              extraction.metadata())
+          }
+          field.copy(dataType = StructType(extractedFields))
+        case None =>
+          field
+      }
+    })
   }
 
   /**

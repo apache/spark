@@ -23,8 +23,8 @@ import scala.reflect.ClassTag
 import org.apache.spark.{SparkArithmeticException, SparkConf, SparkNumberFormatException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.serializer.JavaSerializer
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{CreateNamedStruct, EqualTo, EvalOnlyWhen, Expression,
-  ExprId, GetStructField, GreaterThanOrEqual, Literal, NamedExpression, OuterReference,
+import org.apache.spark.sql.catalyst.expressions.{Attribute, CreateNamedStruct, EqualTo, EvalOnlyWhen,
+  Expression, ExprId, GetStructField, GreaterThanOrEqual, Literal, NamedExpression, OuterReference,
   PlanExpression, Rand, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, GeneratePredicate}
 import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftSemi}
@@ -37,7 +37,9 @@ import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.IntegerType
+import org.apache.spark.tags.SlowSQLTest
 
+@SlowSQLTest
 class SubquerySuite extends SharedSparkSession
   with AdaptiveSparkPlanHelper {
   import testImplicits._
@@ -3014,6 +3016,108 @@ class SubquerySuite extends SharedSparkSession
     }.get
 
     assert(exposedAttribute.exprId == outerReferenceAttribute.exprId)
+  }
+
+  test("SPARK-62946: resolve outer references of a subquery in an ORDER BY aggregate against " +
+      "the input of the aggregate") {
+    // The single-pass resolver does not resolve these outer references the way the fixed-point
+    // analyzer does yet.
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      withTempView("orders", "fx") {
+        sql("CREATE TEMPORARY VIEW orders(store, region, qty) AS VALUES " +
+          "(1, 'eu', 2), (1, 'us', 3), (2, 'eu', 5), (2, NULL, 1)")
+        sql("CREATE TEMPORARY VIEW fx(region, w) AS VALUES ('eu', 2), ('us', 3)")
+        val weighted = "sum(qty * (SELECT max(w) FROM fx WHERE fx.region = o.region))"
+
+        def outerReferenceIds(plan: LogicalPlan): Seq[ExprId] = plan.flatMap {
+          _.expressions.flatMap(_.flatMap {
+            case s: SubqueryExpression =>
+              s.plan.flatMap(_.expressions.flatMap(_.collect {
+                case o: OuterReference => o.e.asInstanceOf[Attribute].exprId
+              }))
+            case _ => Nil
+          })
+        }
+
+        // A grouping column that is not in the SELECT list resolves to the input of the
+        // aggregate, as it does when it is in the SELECT list.
+        Seq("store", "store, region").foreach { selectList =>
+          val df = sql(s"SELECT $selectList FROM orders o GROUP BY store, region " +
+            s"ORDER BY $weighted NULLS FIRST, store")
+          checkAnswer(df.select("store"), Row(2) :: Row(1) :: Row(1) :: Row(2) :: Nil)
+          val agg = df.queryExecution.analyzed.collectFirst { case a: Aggregate => a }.get
+          assert(outerReferenceIds(agg) ==
+            agg.child.output.filter(_.name == "region").map(_.exprId))
+        }
+
+        // A selected grouping column whose name is ambiguous among the input of the aggregate.
+        checkAnswer(
+          sql("SELECT o.store, o.qty FROM orders o CROSS JOIN (SELECT 0 AS qty) p " +
+            "GROUP BY o.store, o.qty " +
+            "ORDER BY sum((SELECT max(w) FROM fx WHERE w > qty)) NULLS FIRST, o.store"),
+          Row(1, 3) :: Row(2, 5) :: Row(1, 2) :: Row(2, 1) :: Nil)
+
+        // A column that is neither grouped nor selected.
+        checkAnswer(
+          sql(s"SELECT store FROM orders o GROUP BY store ORDER BY $weighted DESC"),
+          Row(1) :: Row(2) :: Nil)
+        checkAnswer(
+          sql("SELECT store FROM orders o GROUP BY store ORDER BY sum(CASE WHEN EXISTS " +
+            "(SELECT 1 FROM fx WHERE fx.region = o.region) THEN 0 ELSE qty END) DESC"),
+          Row(2) :: Row(1) :: Nil)
+        checkAnswer(
+          sql(s"SELECT store FROM orders o GROUP BY ROLLUP(store) ORDER BY $weighted DESC"),
+          Row(null) :: Row(1) :: Row(2) :: Nil)
+        checkAnswer(
+          sql(s"SELECT store FROM orders o GROUP BY store HAVING store > 0 ORDER BY $weighted"),
+          Row(2) :: Row(1) :: Nil)
+
+        // Outside an aggregate function, the column still cannot be referenced.
+        val e = intercept[AnalysisException] {
+          sql("SELECT store FROM orders o GROUP BY store " +
+            "ORDER BY (SELECT max(w) FROM fx WHERE fx.region = o.region)").collect()
+        }
+        assert(e.getCondition.startsWith("UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY"))
+      }
+    }
+  }
+
+  test("SPARK-62946: legacy resolution of outer references of a subquery in ORDER BY and " +
+      "HAVING over an aggregate") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.LEGACY_ORDER_BY_AND_HAVING_SUBQUERY_OUTER_REFERENCES.key -> "true") {
+      withTempView("orders", "fx") {
+        sql("CREATE TEMPORARY VIEW orders(store, region, qty) AS VALUES " +
+          "(1, 'eu', 2), (1, 'us', 3), (2, 'eu', 5), (2, NULL, 1)")
+        sql("CREATE TEMPORARY VIEW fx(region, w) AS VALUES ('eu', 2), ('us', 3)")
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("SELECT store FROM orders o GROUP BY store " +
+              "ORDER BY sum(qty * (SELECT max(w) FROM fx WHERE fx.region = o.region))").collect()
+          },
+          condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+          parameters = Map("objectName" -> "`o`.`region`", "proposal" -> "`fx`.`region`, `fx`.`w`"),
+          context = ExpectedContext(fragment = "o.region", start = 102, stop = 109))
+        try {
+          sql("DECLARE VARIABLE qty INT DEFAULT 2")
+          checkAnswer(
+            sql("SELECT store FROM orders o GROUP BY store " +
+              "ORDER BY (SELECT max(w) FROM fx WHERE fx.w > qty), store"),
+            Row(1) :: Row(2) :: Nil)
+          sql("DECLARE OR REPLACE VARIABLE qty INT DEFAULT 100")
+          checkAnswer(
+            sql("SELECT o.store, o.qty FROM orders o CROSS JOIN (SELECT 0 AS qty) p " +
+              "GROUP BY o.store, o.qty HAVING sum((SELECT max(w) FROM fx WHERE w > qty)) > 0"),
+            Nil)
+        } finally {
+          sql("DROP TEMPORARY VARIABLE IF EXISTS qty")
+        }
+      }
+    }
   }
 
   // The SPARK-58481 SQL cases below must reach the physical InSubqueryExec, whose nullability and

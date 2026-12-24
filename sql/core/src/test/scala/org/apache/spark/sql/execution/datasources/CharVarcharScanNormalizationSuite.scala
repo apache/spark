@@ -39,11 +39,13 @@ import org.apache.spark.sql.functions.{col, expr}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.DataType
+import org.apache.spark.tags.SlowSQLTest
 
 /**
  * Checks the file source scan that normalizes the CHAR and VARCHAR values it returns, which
  * replaces the projection that ApplyCharTypePadding inserts above the scan.
  */
+@SlowSQLTest
 class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSession {
   import testImplicits._
 
@@ -1808,11 +1810,14 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
             }
           }
         }
-        // Checks can fail, so their guards still end at the first read of a checked value.
+        // Checks can fail, so their guards still end at the first read of a checked value. The
+        // table is read with c as CHAR(5) here, and a comparison with CHAR(5) does not pad a
+        // shorter literal, so compare c with one that fills the length.
         withSQLConf(standardOn, scanOn) {
-          val guards = scanOf(sql(query)).preNormalizationFilters
+          val standardQuery = "SELECT c FROM t WHERE c = 'x    ' AND k = 1"
+          val guards = scanOf(sql(standardQuery)).preNormalizationFilters
           assert(!guards.exists(isGuardOnK1), guards)
-          checkAnswer(sql(query), Row("x    "))
+          checkAnswer(sql(standardQuery), Row("x    "))
         }
       }
     }

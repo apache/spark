@@ -17,11 +17,14 @@
 // scalastyle:off line.size.limit
 package org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.statefulprocessor
 
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.plans.logical.NoTime
+import org.apache.spark.sql.errors.DataTypeErrors
 import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.statefulprocessor.StatefulProcessorHandleState.{INITIALIZED, PRE_INIT, StatefulProcessorHandleState, TIMER_PROCESSED}
 import org.apache.spark.sql.execution.streaming.state.StateStoreErrors
 import org.apache.spark.sql.streaming.{StatefulProcessorHandle, TimeMode}
+import org.apache.spark.sql.types.{FileType, StructType}
 // scalastyle:on line.size.limit
 
 abstract class StatefulProcessorHandleImplBase(
@@ -53,6 +56,23 @@ abstract class StatefulProcessorHandleImplBase(
     if (currState != requiredState) {
       throw StateStoreErrors.cannotPerformOperationWithInvalidHandleState(operationType,
         currState.toString)
+    }
+  }
+
+  /**
+   * Fails when the user key of a map state holds a FILE, at any depth. FILE has no defined
+   * equality, so, as in GROUP BY and the grouping key of transformWithState, it cannot key a map
+   * state. Every API creates its map states through `getMapState`, on the driver and in the
+   * tasks, which calls this before it registers a schema or creates a state.
+   */
+  protected def rejectFileMapStateKey(userKeySchema: StructType): Unit = {
+    userKeySchema.fields.find(_.dataType.existsRecursively(_.isInstanceOf[FileType])).foreach {
+      field =>
+        throw new AnalysisException(
+          errorClass = "GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE",
+          messageParameters = Map(
+            "sqlExpr" -> DataTypeErrors.toSQLId(Seq(field.name)),
+            "dataType" -> DataTypeErrors.toSQLType(field.dataType)))
     }
   }
 }

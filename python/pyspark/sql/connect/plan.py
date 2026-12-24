@@ -762,11 +762,22 @@ class CachedRemoteRelation(LogicalPlan):
         if session is not None and not session.client.is_closed and self._relation_id is not None:
             try:
                 command = RemoveRemoteCachedRelation(self).command(session=session.client)
-                # Bound the finalizer so a stalled release cannot block foreachBatch completion.
-                for _ in session.client._execute_command_without_retry(
-                    command, session.client._rpc_deadlines.release_relation, use_unary_rpc=True
-                ):
-                    pass
+                req = session.client._execute_plan_request_with_metadata()
+                if session.client._user_id:
+                    req.user_context.user_id = session.client._user_id
+                req.plan.command.CopyFrom(command)
+
+                for attempt in session.client._retrying():
+                    with attempt:
+                        # Bound this blocking call with a client-side deadline. It is issued from a
+                        # finalizer with no other timeout at any layer; without a deadline it can
+                        # block forever if the response is never delivered, which stalls the
+                        # foreachBatch Connect handshake (the Python worker never sends its
+                        # completion signal and the driver JVM blocks on the per-batch read). A
+                        # timeout here is non-fatal: the eviction is best effort and the server
+                        # performs it independently, so on timeout we log and move on.
+                        timeout = session.client._rpc_deadlines.release_relation
+                        session.client._execute_without_retry(req, timeout)
             except Exception as e:
                 logger.warning(f"RemoveRemoteCachedRelation failed with exception: {e}.")
 
