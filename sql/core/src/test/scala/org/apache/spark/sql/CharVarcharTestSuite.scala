@@ -29,7 +29,11 @@ import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException, Spark
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.{InternalRow, QualifiedTableName, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
-import org.apache.spark.sql.catalyst.analysis.resolver.ResolverGuard
+import org.apache.spark.sql.catalyst.analysis.resolver.{
+  ExplicitlyUnsupportedResolverFeature,
+  ResolutionGap,
+  ResolverGuard
+}
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{
   Alias, ArrayJoin, Attribute, AttributeReference, Cast, Concat, EqualTo, Expression, GreaterThan,
@@ -5928,6 +5932,406 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
           assert(viewSchema.head.dataType === VarcharType(10))
           assert(!hasUnionMergeMetadata(viewSchema))
         }
+      }
+    }
+  }
+
+  // A file source test, because the single-pass analyzer does not resolve Data Source V2 tables.
+  test("char type comparison: unaliased subquery whose correlated IN list is split") {
+    withTable("n1", "n2", "st", "stb") {
+      sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
+      sql(s"CREATE TABLE st(c STRUCT<f: CHAR(2)>, c5 STRUCT<f: CHAR(5)>, s STRUCT<f: STRING>) " +
+        s"USING $format")
+      sql(s"CREATE TABLE stb(c STRUCT<f: CHAR(2)>) USING $format")
+      sql("INSERT INTO n1 VALUES ('a')")
+      sql("INSERT INTO n2 VALUES ('a', 'a')")
+      sql("INSERT INTO st VALUES (struct('a'), struct('a'), struct('a'))")
+      sql("INSERT INTO stb SELECT named_struct('f', 'a')")
+      // The split IN refers to the outer `n1.c` once per IN, and an unaliased subquery is named
+      // after its outer references. The column of the last subquery keeps the name of its
+      // unpadded IN.
+      val condition = "n1.c IN (n2.c5, n2.s)"
+      val unaliased = s"SELECT EXISTS (SELECT 1 FROM n2 WHERE $condition), " +
+        s"(SELECT count(*) FROM n2 WHERE $condition), (SELECT $condition FROM n2) FROM n1"
+      val n1 = spark.createDataFrame(spark.table("n1").collectAsList(), spark.table("n1").schema)
+      val unaliasedColumn = functions.expr("EXISTS (SELECT 1 FROM n2 WHERE c IN (n2.c5, n2.s))")
+      Seq(
+        "false" ->
+          (Seq("exists(c, c)", "scalarsubquery(c, c)", "scalarsubquery(c, c)"), Row(true, 1, true)),
+        "true" -> (Seq("exists(c)", "scalarsubquery(c)", "scalarsubquery(c)"), Row(false, 0, false))
+      ).foreach { case (legacy, (names, row)) =>
+        withSQLConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST.key -> legacy) {
+          // The single-pass analyzer names the columns as the fixed-point analyzer does, without
+          // falling back to it.
+          Seq("false", "true").foreach { singlePass =>
+            withSQLConf(
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+                SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+              val df = sql(unaliased)
+              assert(df.columns.toSeq === names, s"legacy=$legacy, singlePass=$singlePass")
+              assert(df.collect().toSeq === Seq(row))
+              // An unaliased column of a DataFrame is named after its SQL too.
+              assert(n1.select(unaliasedColumn).columns.toSeq === names.take(1))
+            }
+          }
+        }
+      }
+
+      // While it resolves a subquery, the single-pass analyzer pads only its comparisons with an
+      // outer reference, and not the plans of the subqueries nested in it, but it names the
+      // columns and returns the rows as the fixed-point analyzer does. In `nested`, the IN of the
+      // inner EXISTS, whose value is the middle `m.c`, is split.
+      val nested = "SELECT EXISTS (SELECT 1 FROM n1 AS m WHERE m.c = n1.c AND " +
+        "EXISTS (SELECT 1 FROM n2 WHERE m.c IN (n2.c5, n2.s))) FROM n1"
+      // An uncorrelated comparison in a correlated subquery, and an uncorrelated subquery.
+      val uncorrelated = s"SELECT EXISTS (SELECT 1 FROM n2 WHERE $condition AND n2.c5 = 'a'), " +
+        "(SELECT count(*) FROM n2, n1 AS x WHERE x.c = n2.c5) FROM n1"
+      Seq(
+        nested -> (Seq("exists(c)"), Row(true)),
+        uncorrelated -> (Seq("exists(c, c)", "scalarsubquery()"), Row(true, 1))
+      ).foreach { case (query, (names, row)) =>
+        Seq("false", "true").foreach { singlePass =>
+          withSQLConf(
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+              SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+            val df = sql(query)
+            assert(df.columns.toSeq === names, s"$query, singlePass=$singlePass")
+            assert(df.collect().toSeq === Seq(row), s"$query, singlePass=$singlePass")
+          }
+        }
+      }
+
+      val mixedWithLiteral =
+        "SELECT c FROM n1 WHERE EXISTS (SELECT 1 FROM n2 WHERE n1.c IN (n2.c5, 'a', n2.s))"
+      // Padding a struct that is an outer reference refers to it more than once.
+      val structQueries = Seq(
+        "SELECT 1 FROM st WHERE EXISTS (SELECT 1 FROM st AS st2 WHERE st.c = st2.c5)",
+        "SELECT 1 FROM st WHERE EXISTS (SELECT 1 FROM st AS st2 WHERE st.c IN (st2.c5, st2.s))")
+      val splitLateral = s"SELECT * FROM n1, LATERAL (SELECT 1 FROM n2 WHERE $condition)"
+      val dualRunQueries =
+        Seq(unaliased, nested, uncorrelated, mixedWithLiteral, splitLateral) ++ structQueries
+      // The single-pass analyzer pads the correlated comparisons the same way: the dual run
+      // fails if the plans of the two analyzers differ.
+      def checkInDualRun(queries: Seq[String]): Unit = withSQLConf(
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+          SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+        queries.foreach { query =>
+          val parsed = spark.sessionState.sqlParser.parsePlan(query)
+          val unsupportedReason = new ResolverGuard(spark.sessionState.catalogManager)
+            .apply(parsed).planUnsupportedReason
+          assert(unsupportedReason.isEmpty, s"$query: $unsupportedReason")
+          sql(query).collect()
+        }
+      }
+      checkInDualRun(dualRunQueries)
+      // The dual run returns the plan of the fixed-point analyzer without comparing the plans if
+      // the single-pass analyzer does not support a query while it resolves it, so the queries
+      // that the dual run alone runs above also run in the single-pass analyzer alone.
+      checkAnswerInEachAnalyzer(mixedWithLiteral, Row("a "))
+      checkAnswerInEachAnalyzer(splitLateral, Row("a ", 1))
+      structQueries.foreach(checkAnswerInEachAnalyzer(_, Row(1)))
+
+      // With the read-side padding off, a correlated comparison of CHAR columns of the same
+      // length is padded too, and padding a struct that is an outer reference refers to it
+      // twice. Whether the fixed-point analyzer still sees one column on both sides of a
+      // comparison of two reads of a table when it pads the subquery and collects its outer
+      // references depends on when it gives the reads new expression IDs: it names the outer
+      // column once in `self` and in `lateral` over `stb`, but twice in `lateral` over `st`. The
+      // single-pass analyzer falls back to it for every correlated comparison that pads two
+      // columns of the same type if the padding of the outer column refers to it more than once,
+      // as for these structs, also of two tables and in a LATERAL subquery. It pads an IN list
+      // without falling back, whatever the types of its columns.
+      val self = "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE st.c = st2.c) FROM st"
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+        checkAnswerInEachAnalyzer(self, Row(true), Seq("exists(c)"))
+      }
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+        val lateral = "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE l.c = st2.c) " +
+          "FROM %s AS x, LATERAL (SELECT c FROM st) AS l"
+        Seq(
+          self -> (Seq("exists(c)"), Row(true)),
+          "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE st2.c = st.c) FROM st" ->
+            (Seq("exists(c)"), Row(true)),
+          "SELECT (SELECT count(*) FROM st AS st2 WHERE st.c = st2.c) FROM st" ->
+            (Seq("scalarsubquery(c)"), Row(1)),
+          "SELECT EXISTS (SELECT 1 FROM stb WHERE st.c IN (SELECT st2.c FROM st AS st2)) FROM st" ->
+            (Seq("exists(c)"), Row(true)),
+          lateral.format("st") -> (Seq("exists(c, c)"), Row(true)),
+          lateral.format("stb") -> (Seq("exists(c)"), Row(true)),
+          "SELECT EXISTS (SELECT 1 FROM stb WHERE st.c = stb.c) FROM st" ->
+            (Seq("exists(c, c)"), Row(true)),
+          "SELECT 1 FROM st WHERE EXISTS (SELECT 1 FROM stb WHERE st.c = stb.c)" ->
+            (Seq("1"), Row(1)),
+          "SELECT one FROM st, LATERAL (SELECT 1 AS one FROM st AS st2 WHERE st.c = st2.c)" ->
+            (Seq("one"), Row(1))
+        ).foreach { case (query, (names, row)) =>
+          checkAnswerInEachAnalyzer(
+            query, row, names, Some(ResolutionGap.CorrelatedPaddingOfSameTypedColumns))
+        }
+        checkAnswerInEachAnalyzer(
+          "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE st.c IN (st2.c, st2.s)) FROM st",
+          Row(true), Seq("exists(c, c, c)"))
+        // It still pads the correlated comparisons of columns of different types, and of CHAR
+        // columns of the same type, such as `m.c = n1.c` in `nested`, whose padding refers to the
+        // outer column once.
+        structQueries.foreach(checkAnswerInEachAnalyzer(_, Row(1)))
+        checkAnswerInEachAnalyzer(unaliased, Row(true, 1, true),
+          Seq("exists(c, c)", "scalarsubquery(c, c)", "scalarsubquery(c, c)"))
+        checkAnswerInEachAnalyzer(nested, Row(true), Seq("exists(c)"))
+        checkAnswerInEachAnalyzer(
+          uncorrelated, Row(true, 1), Seq("exists(c, c)", "scalarsubquery()"))
+        checkAnswerInEachAnalyzer(mixedWithLiteral, Row("a "))
+        checkAnswerInEachAnalyzer(splitLateral, Row("a ", 1))
+        checkInDualRun(dualRunQueries)
+      }
+
+      // With CHAR and VARCHAR read as STRING, neither analyzer pads or splits the IN. This runs
+      // last: the dual run of `unaliased` reports a plan mismatch after it.
+      withSQLConf(
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+        checkAnswerInEachAnalyzer(
+          s"SELECT EXISTS (SELECT 1 FROM n2 WHERE $condition) FROM n1",
+          Row(false),
+          Seq("exists(c)"))
+      }
+    }
+  }
+
+  test("char type comparison: correlated padding that refers to the outer column once") {
+    withTable("n1", "n3", "ar", "arb", "t1", "t2", "t3") {
+      sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE n3(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE ar(a ARRAY<CHAR(2)>) USING $format")
+      sql(s"CREATE TABLE arb(a ARRAY<CHAR(2)>) USING $format")
+      Seq("t1", "t2", "t3").foreach(t => sql(s"CREATE TABLE $t(k INT, c CHAR(5)) USING $format"))
+      sql("INSERT INTO n1 VALUES ('a')")
+      sql("INSERT INTO n3 VALUES ('a')")
+      sql("INSERT INTO ar VALUES (array('a'))")
+      sql("INSERT INTO arb VALUES (array('a'))")
+      Seq("t1", "t2", "t3").foreach(t => sql(s"INSERT INTO $t VALUES (1, 'a')"))
+      def check(query: String, row: Row, names: Seq[String]): Unit = {
+        // Check that the single-pass analyzer pads a comparison: without the padding, the other
+        // checks pass too.
+        withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true",
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+          val analyzed = sql(query).queryExecution.analyzed
+          val padded = analyzed.collectWithSubqueries {
+            case p if p.expressions.exists(_.exists(_.isInstanceOf[StringRPad])) => p
+          }
+          assert(padded.nonEmpty, s"$query is not padded:\n$analyzed")
+        }
+        checkAnswerInEachAnalyzer(query, row, names)
+      }
+      // With the read-side padding off, a correlated comparison of two columns of the same CHAR
+      // type is padded too. The padding of a CHAR or an array column refers to the outer column
+      // once, so the single-pass analyzer pads it without falling back to the fixed-point
+      // analyzer, also for another read of the same table.
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+        Seq(
+          "SELECT c FROM n1 WHERE EXISTS (SELECT 1 FROM n3 WHERE n3.c = n1.c)" ->
+            (Seq("c"), Row("a ")),
+          "SELECT EXISTS (SELECT 1 FROM n1 AS m WHERE m.c = n1.c) FROM n1" ->
+            (Seq("exists(c)"), Row(true)),
+          "SELECT EXISTS (SELECT 1 FROM n3 WHERE n1.c IN (SELECT m.c FROM n1 AS m)) FROM n1" ->
+            (Seq("exists(c)"), Row(true)),
+          "SELECT EXISTS (SELECT 1 FROM arb WHERE arb.a = ar.a) FROM ar" ->
+            (Seq("exists(a)"), Row(true)),
+          // The IN subquery holds no outer reference of the EXISTS, only its list query refers to
+          // `t2`, so it is padded after resolution.
+          "SELECT EXISTS (SELECT 1 FROM t2 WHERE t2.c IN " +
+            "(SELECT t3.c FROM t3 WHERE t3.k = t2.k)) FROM t1" -> (Seq("exists()"), Row(true))
+        ).foreach { case (query, (names, row)) => check(query, row, names) }
+      }
+      // Such an IN subquery over columns of different types is padded after resolution too, also
+      // with the read-side padding on.
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+        check(
+          "SELECT EXISTS (SELECT 1 FROM t2 WHERE t2.c IN (SELECT n3.c FROM n3 WHERE t2.k = 1)) " +
+            "FROM t1",
+          Row(true),
+          Seq("exists()"))
+      }
+    }
+  }
+
+  test("char type comparison: correlated IN list with a subquery that returns a constant") {
+    withTable("n1", "n2") {
+      sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
+      sql("INSERT INTO n1 VALUES ('a')")
+      sql("INSERT INTO n2 VALUES ('a', 'a')")
+      // While it resolves a subquery, the single-pass analyzer recognizes a subquery that returns
+      // a constant string in its correlated comparisons as the fixed-point analyzer does. A list
+      // that mixes such a subquery with a STRING column is split, so the unaliased subquery is
+      // named after the outer column of each IN. The legacy config keeps the list unsplit and
+      // unpadded.
+      val mixed = "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c IN ((SELECT 'a'), n2.s)) FROM n1"
+      Seq(
+        "false" -> (Seq("exists(c, c)"), Row(true)),
+        "true" -> (Seq("exists(c)"), Row(false))
+      ).foreach { case (legacy, (names, row)) =>
+        withSQLConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST.key -> legacy) {
+          checkAnswerInEachAnalyzer(mixed, row, names)
+        }
+      }
+      // Both analyzers look up the CTE that a constant subquery reads in the plan of the
+      // subquery they resolve, which does not hold a CTE defined outside of it. So they do not
+      // split this list while they resolve the subquery, and pad it after resolution.
+      checkAnswerInEachAnalyzer(
+        "WITH k AS (SELECT 'a' AS v) " +
+          "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c IN ((SELECT v FROM k), n2.s)) FROM n1",
+        Row(true),
+        Seq("exists(c)"))
+      // A constant subquery compared with an outer CHAR column is padded like a string literal.
+      checkAnswerInEachAnalyzer(
+        "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c = (SELECT 'a  ')) FROM n1",
+        Row(true),
+        Seq("exists(c)"))
+    }
+  }
+
+  test("char type comparison: mixed IN list config with struct and array values") {
+    withTable("st", "ar") {
+      sql(s"CREATE TABLE st(c STRUCT<f: CHAR(2)>, c5 STRUCT<f: CHAR(5)>, s STRUCT<f: STRING>) " +
+        s"USING $format")
+      sql(s"CREATE TABLE ar(a ARRAY<CHAR(2)>, a5 ARRAY<CHAR(5)>, s ARRAY<STRING>) USING $format")
+      sql("INSERT INTO st VALUES (struct('a'), struct('a'), struct('a'))")
+      sql("INSERT INTO ar VALUES (array('a'), array('a'), array('a'))")
+      val structValue =
+        "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE st.c IN (st2.c5, st2.s)) FROM st"
+      val arrayValue =
+        "SELECT EXISTS (SELECT 1 FROM ar AS ar2 WHERE ar.a IN (ar2.a5, ar2.s)) FROM ar"
+      // Without the config, the IN is split, so the value is padded for `c5` and matches it. The
+      // config keeps the IN as it is, which matches no element.
+      Seq(
+        "false" -> Seq(
+          structValue -> (Seq("exists(c, c, c)"), Row(true)),
+          arrayValue -> (Seq("exists(a, a)"), Row(true))),
+        "true" -> Seq(
+          structValue -> (Seq("exists(c)"), Row(false)),
+          arrayValue -> (Seq("exists(a)"), Row(false)))
+      ).foreach { case (legacy, queries) =>
+        withSQLConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST.key -> legacy) {
+          queries.foreach { case (query, (names, row)) =>
+            checkAnswerInEachAnalyzer(query, row, names)
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Checks the answer of a query in the fixed-point analyzer, in the single-pass analyzer alone
+   * and tentatively, and in dual run, which fails if the plans of the two analyzers differ. The
+   * single-pass analyzer alone runs before the others: it fails rather than fall back to the
+   * fixed-point analyzer, so the other modes run it too. If `expectedColumns` is not empty, it
+   * also checks the column names of the query in each of them. If `singlePassGap` is set, the
+   * single-pass analyzer alone fails with it instead, and the other modes fall back to the
+   * fixed-point analyzer.
+   */
+  private def checkAnswerInEachAnalyzer(
+      query: String,
+      expected: Row,
+      expectedColumns: Seq[String] = Nil,
+      singlePassGap: Option[ResolutionGap] = None): Unit = {
+    Seq(
+      "single-pass" -> Seq(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false"),
+      "tentative" -> Seq(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false"),
+      "dual run" -> Seq(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+        SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0"),
+      "fixed-point" -> Seq(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false")
+    ).foreach { case (analyzer, analyzerConf) =>
+      withSQLConf(analyzerConf: _*) {
+        if (analyzer == "single-pass" && singlePassGap.nonEmpty) {
+          val e = intercept[ExplicitlyUnsupportedResolverFeature](sql(query))
+          assert(e.resolutionGap === singlePassGap.get, s"$query in $analyzer")
+        } else {
+          val df = sql(query)
+          if (expectedColumns.nonEmpty) {
+            assert(df.columns.toSeq === expectedColumns, s"$query in $analyzer")
+          }
+          // Not `checkAnswer`, whose plans the single-pass analyzer does not resolve.
+          assert(df.collect().toSeq === Seq(expected), s"$query in $analyzer")
+        }
+      }
+    }
+  }
+
+  // When the query reads only the view, as here, both analyzers pad the subqueries of the view
+  // body with the value of spark.sql.legacy.noCharPaddingInMixedInList stored in the view, unless
+  // the session that reads it sets the config.
+  test("char type comparison: subqueries of a view keep its mixed IN list config") {
+    withTable("n1", "n2") {
+      sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
+      sql("INSERT INTO n1 VALUES ('a')")
+      sql("INSERT INTO n2 VALUES ('a', 'a')")
+      val legacyKey = SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST.key
+      withView("v") {
+        withSQLConf(legacyKey -> "true") {
+          sql("CREATE VIEW v AS SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c IN (n2.c5, n2.s)) " +
+            "AS e FROM n1")
+        }
+        // A view follows the value of the session only if the session sets it.
+        assert(!spark.sessionState.conf.contains(legacyKey))
+        // The IN is not split, as with the config set to true.
+        checkAnswerInEachAnalyzer("SELECT e FROM v", Row(false))
+        withSQLConf(legacyKey -> "false") {
+          // The IN is split, as the session sets the config to false.
+          checkAnswerInEachAnalyzer("SELECT e FROM v", Row(true))
+        }
+      }
+    }
+  }
+
+  test("char type comparison: subqueries of a view keep its read-side padding config") {
+    withTable("n1", "n2") {
+      sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE n2(c2 CHAR(2)) USING $format")
+      sql("INSERT INTO n1 VALUES ('a')")
+      sql("INSERT INTO n2 VALUES ('a')")
+      withView("v") {
+        withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+          sql("CREATE VIEW v AS SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c = n2.c2) AS e FROM n1")
+        }
+        withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+          checkAnswerInEachAnalyzer("SELECT e FROM v", Row(true))
+        }
+      }
+    }
+  }
+
+  test("char type comparison: split IN lists in the EXISTS and LATERAL subqueries of a view") {
+    withTable("n1", "n2") {
+      sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
+      sql("INSERT INTO n1 VALUES ('a')")
+      sql("INSERT INTO n2 VALUES ('a', 'a')")
+      withView("v") {
+        val condition = "n1.c IN (n2.c5, n2.s)"
+        sql(s"CREATE VIEW v AS SELECT EXISTS (SELECT 1 FROM n2 WHERE $condition) AS e, x.k " +
+          s"FROM n1, LATERAL (SELECT 1 AS k FROM n2 WHERE $condition) x")
+        // The IN is split, so the EXISTS and the LATERAL subquery each match a row.
+        checkAnswerInEachAnalyzer("SELECT e, k FROM v", Row(true, 1))
       }
     }
   }
