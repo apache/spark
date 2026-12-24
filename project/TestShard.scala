@@ -30,6 +30,7 @@ import sbt.Keys.{definedTests, streams, testOptions}
  */
 object TestShard {
 
+  private val MaxShardCount = 100
   private val ShardPattern = """^([1-9][0-9]*)/([1-9][0-9]*)$""".r
 
   def parseShardSpec(spec: String): (Int, Int) = {
@@ -38,40 +39,95 @@ object TestShard {
         val parsed = for {
           index <- Try(indexStr.toInt)
           total <- Try(totalStr.toInt)
-          if index >= 1 && index <= total
+          if index >= 1 && index <= total && total <= MaxShardCount
         } yield (index, total)
         parsed.getOrElse {
           throw new IllegalArgumentException(
-            s"Invalid test.shard '$spec': expected 'i/n' with 1 <= i <= n"
+            s"Invalid test.shard '$spec': expected 'i/n' with 1 <= i <= n <= $MaxShardCount"
           )
         }
       case _ =>
         throw new IllegalArgumentException(
-          s"Invalid test.shard '$spec': expected 'i/n' with 1 <= i <= n"
+          s"Invalid test.shard '$spec': expected 'i/n' with 1 <= i <= n <= $MaxShardCount"
         )
+    }
+  }
+
+  def assignShards(testNames: Seq[String], numShards: Int): Map[String, Int] = {
+    require(
+      numShards >= 1 && numShards <= MaxShardCount,
+      s"Invalid shard count $numShards: expected 1 <= n <= $MaxShardCount"
+    )
+    val byPackage = testNames.distinct.groupBy { name =>
+      val dot = name.lastIndexOf('.')
+      if (dot >= 0) name.substring(0, dot) else ""
+    }
+    val assigned = Map.newBuilder[String, Int]
+    byPackage.foreach { case (pkg, names) =>
+      val offset = Math.floorMod(pkg.hashCode, numShards)
+      names.sorted.zipWithIndex.foreach { case (name, idx) =>
+        assigned += name -> (((offset.toLong + idx) % numShards).toInt + 1)
+      }
+    }
+    assigned.result()
+  }
+
+  private def verifyPartition(
+      testNames: Seq[String],
+      numShards: Int,
+      assigned: Map[String, Int],
+      spec: String): Unit = {
+    val expected = testNames.toSet
+    val missing = expected -- assigned.keySet
+    if (missing.nonEmpty) {
+      val sample = missing.toSeq.sorted.take(5).mkString(", ")
+      throw new IllegalStateException(
+        s"Test shard $spec partition check failed: ${missing.size} suite(s) not assigned " +
+          s"to any shard (e.g. $sample)"
+      )
+    }
+    val extra = assigned.keySet -- expected
+    if (extra.nonEmpty) {
+      val sample = extra.toSeq.sorted.take(5).mkString(", ")
+      throw new IllegalStateException(
+        s"Test shard $spec partition check failed: ${extra.size} unexpected suite(s) " +
+          s"assigned (e.g. $sample)"
+      )
+    }
+    val invalid = assigned.collect {
+      case (name, shard) if shard < 1 || shard > numShards => s"$name->$shard"
+    }
+    if (invalid.nonEmpty) {
+      val sample = invalid.toSeq.sorted.take(5).mkString(", ")
+      throw new IllegalStateException(
+        s"Test shard $spec partition check failed: ${invalid.size} suite(s) assigned " +
+          s"out-of-range shard (e.g. $sample)"
+      )
+    }
+    val reversed = assignShards(testNames.reverse, numShards)
+    if (reversed != assigned) {
+      val sample = expected
+        .filter(name => assigned.get(name) != reversed.get(name))
+        .toSeq
+        .sorted
+        .take(5)
+        .mkString(", ")
+      throw new IllegalStateException(
+        s"Test shard $spec partition check failed: assignment depends on suite discovery " +
+          s"order (e.g. $sample)"
+      )
     }
   }
 
   def selectTests(testNames: Seq[String], shardIndex: Int, numShards: Int): Set[String] = {
     require(
-      shardIndex >= 1 && shardIndex <= numShards,
-      s"Invalid shard $shardIndex/$numShards: expected 1 <= i <= n"
+      shardIndex >= 1 && shardIndex <= numShards && numShards <= MaxShardCount,
+      s"Invalid shard $shardIndex/$numShards: expected 1 <= i <= n <= $MaxShardCount"
     )
-    val targetBin = shardIndex - 1
-    val byPackage = testNames.distinct.groupBy { name =>
-      val dot = name.lastIndexOf('.')
-      if (dot >= 0) name.substring(0, dot) else ""
-    }
-    val selected = Set.newBuilder[String]
-    byPackage.foreach { case (pkg, names) =>
-      val offset = Math.floorMod(pkg.hashCode, numShards)
-      names.sorted.zipWithIndex.foreach { case (name, idx) =>
-        if ((offset.toLong + idx) % numShards == targetBin) {
-          selected += name
-        }
-      }
-    }
-    selected.result()
+    val uniqueTests = testNames.distinct
+    val assigned = assignShards(uniqueTests, numShards)
+    verifyPartition(uniqueTests, numShards, assigned, s"$shardIndex/$numShards")
+    assigned.collect { case (name, shard) if shard == shardIndex => name }.toSet
   }
 
   // Gate at SBT load time so `(Test / definedTests)` is never added as a task dependency

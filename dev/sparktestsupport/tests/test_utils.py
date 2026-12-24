@@ -410,6 +410,8 @@ class ParseTestShardTests(unittest.TestCase):
         self.assertEqual(parse_test_shard("1/5"), "1/5")
         self.assertEqual(parse_test_shard(" 5/5 "), "5/5")
         self.assertEqual(parse_test_shard("10/12"), "10/12")
+        self.assertEqual(parse_test_shard("1/100"), "1/100")
+        self.assertEqual(parse_test_shard("100/100"), "100/100")
 
     def test_invalid_shards_fail(self):
         for bad in [
@@ -421,14 +423,17 @@ class ParseTestShardTests(unittest.TestCase):
             "-1/5",
             "01/5",
             "1/05",
+            "1/101",
             "1/2147483648",
+            f"1/{'9' * 5000}",
             "1/2/3",
             "abc",
             "1 / 5",
         ]:
             with self.subTest(bad=bad):
-                with self.assertRaises(ArgumentTypeError):
+                with self.assertRaises(ArgumentTypeError) as error:
                     parse_test_shard(bad)
+                self.assertIn("100", str(error.exception))
 
 
 class DetermineShellScriptTestGoalsTests(unittest.TestCase):

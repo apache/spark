@@ -157,23 +157,31 @@ def parse_test_modules(value: str) -> list[modules.Module]:
     return [by_name[name] for name in names]
 
 
+_MAX_TEST_SHARD = 100
+
+
 def parse_test_shard(value: str) -> str:
     """
     Validate and normalize a ``--shard`` value of the form ``i/n`` (1-indexed).
 
     ``ArgumentTypeError`` is raised unless ``i`` and ``n`` are positive integers
-    without leading zeros and ``1 <= i <= n``.
+    without leading zeros and ``1 <= i <= n <= 100``.
 
     >>> parse_test_shard(" 2/5 ")
     '2/5'
     """
+    err = f"invalid shard {value!r}: expected 'i/n' with 1 <= i <= n <= {_MAX_TEST_SHARD}"
     cleaned = value.strip()
     match = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", cleaned)
     if not match:
-        raise ArgumentTypeError(f"invalid shard {value!r}: expected 'i/n' with 1 <= i <= n")
-    index, total = int(match.group(1)), int(match.group(2))
-    if index > total or total > 2**31 - 1:
-        raise ArgumentTypeError(f"invalid shard {value!r}: expected 'i/n' with 1 <= i <= n")
+        raise ArgumentTypeError(err)
+    index_str, total_str = match.group(1), match.group(2)
+    max_digits = len(str(_MAX_TEST_SHARD))
+    if len(index_str) > max_digits or len(total_str) > max_digits:
+        raise ArgumentTypeError(err)
+    index, total = int(index_str), int(total_str)
+    if index > total or total > _MAX_TEST_SHARD:
+        raise ArgumentTypeError(err)
     return f"{index}/{total}"
 
 
