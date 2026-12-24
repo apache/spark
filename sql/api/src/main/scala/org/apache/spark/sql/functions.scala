@@ -15056,8 +15056,10 @@ object functions {
    *   a variant column. A column that evaluates to a variant.
    * @param path
    *   the column containing the first JSONPath string. A valid path should start with `$` and is
-   *   followed by one or more segments like `[123]`, `.name`, `['name']`, or `["name"]`. The root
-   *   path `$` is not allowed. A column that evaluates to a string.
+   *   followed by one or more segments like `[123]`, `[*]`, `.name`, `['name']`, or `["name"]`. A
+   *   `[*]` segment matches every element of an array: the rest of the path is removed from each
+   *   element, and a path that ends in `[*]` removes every element. The root path `$` is not
+   *   allowed. A column that evaluates to a string.
    * @param paths
    *   additional JSONPath arguments, applied after `path` in order. A column that evaluates to a
    *   string.
@@ -15078,8 +15080,10 @@ object functions {
    *   a variant column. A column that evaluates to a variant.
    * @param path
    *   the first JSONPath identifying a deletion target. A valid path should start with `$` and is
-   *   followed by one or more segments like `[123]`, `.name`, `['name']`, or `["name"]`. The root
-   *   path `$` is not allowed. A string. Must be a constant.
+   *   followed by one or more segments like `[123]`, `[*]`, `.name`, `['name']`, or `["name"]`. A
+   *   `[*]` segment matches every element of an array: the rest of the path is removed from each
+   *   element, and a path that ends in `[*]` removes every element. The root path `$` is not
+   *   allowed. A string. Must be a constant.
    * @param paths
    *   additional JSONPath strings, applied after `path` in order. A string. Must be a constant.
    * @group variant_funcs
@@ -15463,8 +15467,9 @@ object functions {
    *   a variant column.
    * @param path
    *   the column containing the first JSONPath string identifying a substructure to keep. A valid
-   *   path should start with `$` and is followed by zero or more segments like `[123]`, `.name`,
-   *   `['name']`, or `["name"]`.
+   *   path should start with `$` and is followed by zero or more segments like `[123]`, `[*]`,
+   *   `.name`, `['name']`, or `["name"]`. A `[*]` segment matches every element of an array: the
+   *   rest of the path is kept in each element.
    * @param paths
    *   additional JSONPath arguments.
    * @group variant_funcs
@@ -15487,7 +15492,9 @@ object functions {
    *   a variant column.
    * @param path
    *   the first JSONPath identifying a substructure to keep. A valid path should start with `$`
-   *   and is followed by zero or more segments like `[123]`, `.name`, `['name']`, or `["name"]`.
+   *   and is followed by zero or more segments like `[123]`, `[*]`, `.name`, `['name']`, or
+   *   `["name"]`. A `[*]` segment matches every element of an array: the rest of the path is kept
+   *   in each element.
    * @param paths
    *   additional JSONPath strings.
    * @group variant_funcs

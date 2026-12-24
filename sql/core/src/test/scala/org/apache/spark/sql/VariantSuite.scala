@@ -940,6 +940,42 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
         "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot))
   }
 
+  test("variant_delete and variant_pick paths with [*]") {
+    Seq("CODEGEN_ONLY", "NO_CODEGEN").foreach { codegenMode =>
+      withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> codegenMode) {
+        val df = Seq(
+          ("""{"a":[{"x":1,"y":2},{"x":3}],"b":4}""", "$.a[*].y"),
+          ("""{"a":[1,2]}""", "$.a[*]"),
+          ("""{"a":5}""", "$.a[*].y"),
+          (null, "$.a[*]")
+        ).toDF("json", "path")
+        val v = parse_json(col("json"))
+        // Literal paths.
+        checkAnswer(
+          df.select(
+            to_json(variant_delete(v, "$.a[*].y")),
+            to_json(variant_delete(v, "$.a[*]", "$.b")),
+            to_json(variant_pick(v, "$.a[*].y")),
+            to_json(variant_pick(v, "$.a[*]", "$.b"))),
+          Seq(
+            Row("""{"a":[{"x":1},{"x":3}],"b":4}""", """{"a":[]}""",
+              """{"a":[{"y":2}]}""", """{"a":[{"x":1,"y":2},{"x":3}],"b":4}"""),
+            Row("""{"a":[1,2]}""", """{"a":[]}""", "{}", """{"a":[1,2]}"""),
+            Row("""{"a":5}""", """{"a":5}""", "{}", "{}"),
+            Row(null, null, null, null)))
+        // Non-literal paths.
+        checkAnswer(
+          df.select(
+            to_json(variant_delete(v, col("path"))), to_json(variant_pick(v, col("path")))),
+          Seq(
+            Row("""{"a":[{"x":1},{"x":3}],"b":4}""", """{"a":[{"y":2}]}"""),
+            Row("""{"a":[]}""", """{"a":[1,2]}"""),
+            Row("""{"a":5}""", "{}"),
+            Row(null, null)))
+      }
+    }
+  }
+
   test("variant_pick with dynamic paths") {
     def rows(results: Any*): Seq[Row] = results.map(Row(_))
     Seq("CODEGEN_ONLY", "NO_CODEGEN").foreach { codegenMode =>

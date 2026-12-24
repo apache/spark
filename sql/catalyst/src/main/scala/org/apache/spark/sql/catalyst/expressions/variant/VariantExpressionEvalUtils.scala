@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.expressions.variant
 
 import scala.util.control.NonFatal
 
-import org.apache.spark.{SparkException, SparkRuntimeException}
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.util.{ArrayData, MapData}
 import org.apache.spark.sql.errors.QueryExecutionErrors
@@ -93,16 +93,18 @@ object VariantExpressionEvalUtils {
 
   /**
    * Parse a JSONPath for a variant manipulation function. Throws `INVALID_VARIANT_PATH` on a
-   * malformed path, on a path with `[*]`, or on the empty (root `$`) path unless `allowRoot` is
-   * set (as `variant_array_append` does, since `$` refers to the root array there).
+   * malformed path, on a path with `[*]` unless `allowWildcard` is set, or on the empty (root
+   * `$`) path unless `allowRoot` is set (as `variant_array_append` does, since `$` refers to the
+   * root array there).
    */
   def parseVariantPath(
       pathValue: String,
       functionName: String,
       legacyPathBackslashAsLiteral: Boolean,
-      allowRoot: Boolean = false): Array[VariantPathSegment] = {
+      allowRoot: Boolean = false,
+      allowWildcard: Boolean = false): Array[VariantPathSegment] = {
     val parsed = VariantPathParser.parse(
-      pathValue, legacyPathBackslashAsLiteral, allowWildcard = false).getOrElse {
+      pathValue, legacyPathBackslashAsLiteral, allowWildcard).getOrElse {
       throw QueryExecutionErrors.invalidVariantPath(pathValue, functionName)
     }
     if (!allowRoot && parsed.isEmpty) {
@@ -141,8 +143,7 @@ object VariantExpressionEvalUtils {
     segments.map {
       case ObjectExtraction(key) => new VariantBuilder.ObjectKeySegment(key)
       case ArrayExtraction(index) => new VariantBuilder.ArrayIndexSegment(index)
-      case ArrayWildcardExtraction =>
-        throw SparkException.internalError("Unexpected `[*]` in a variant manipulation path.")
+      case ArrayWildcardExtraction => new VariantBuilder.ArrayWildcardSegment()
     }
   }
 
@@ -158,8 +159,8 @@ object VariantExpressionEvalUtils {
       input: VariantVal,
       path: UTF8String,
       legacyPathBackslashAsLiteral: Boolean): VariantVal =
-    deleteAtPath(input, toJavaSegments(
-      parseVariantPath(path.toString, "variant_delete", legacyPathBackslashAsLiteral)))
+    deleteAtPath(input, toJavaSegments(parseVariantPath(
+      path.toString, "variant_delete", legacyPathBackslashAsLiteral, allowWildcard = true)))
 
   /**
    * Insert `value` into `input` at `javaSegments`. `path` is the source string used in error
@@ -321,8 +322,8 @@ object VariantExpressionEvalUtils {
   def parsePickPath(
       path: UTF8String,
       legacyPathBackslashAsLiteral: Boolean): Array[VariantBuilder.PathSegment] =
-    toJavaSegments(parseVariantPath(
-      path.toString, "variant_pick", legacyPathBackslashAsLiteral, allowRoot = true))
+    toJavaSegments(parseVariantPath(path.toString, "variant_pick", legacyPathBackslashAsLiteral,
+      allowRoot = true, allowWildcard = true))
 
   def pickAtPaths(
       input: VariantVal,
