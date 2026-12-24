@@ -66,6 +66,7 @@ class TableLookupCacheSuite extends AnalysisTest with Matchers {
       override def name: String = CatalogManager.SESSION_CATALOG_NAME
     }
     val catalogManager = mock(classOf[CatalogManager])
+    when(catalogManager.transaction).thenReturn(None)
     when(catalogManager.catalog(any())).thenAnswer((invocation: InvocationOnMock) => {
       invocation.getArgument[String](0) match {
         case CatalogManager.SESSION_CATALOG_NAME => v2Catalog

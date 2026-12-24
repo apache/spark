@@ -108,15 +108,17 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     )
   }
 
-  def invalidInputSyntaxForBooleanError(
+  def invalidInputSyntaxForCastError(
       s: UTF8String,
+      from: DataType,
+      to: DataType,
       context: QueryContext): SparkRuntimeException = {
     new SparkRuntimeException(
       errorClass = "CAST_INVALID_INPUT",
       messageParameters = Map(
         "expression" -> toSQLValue(s, StringType),
-        "sourceType" -> toSQLType(StringType),
-        "targetType" -> toSQLType(BooleanType),
+        "sourceType" -> toSQLType(from),
+        "targetType" -> toSQLType(to),
         "ansiConfig" -> toSQLConf("spark.sql.ansi.enabled")),
       context = getQueryContext(context),
       summary = getSummary(context))
@@ -4084,8 +4086,8 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
 
   def gapFillOverflowError(context: QueryContext): SparkArithmeticException = {
     new SparkArithmeticException(
-      errorClass = "DATETIME_OVERFLOW",
-      messageParameters = Map("operation" -> "compute GAP FILL bin starts"),
+      errorClass = "GAP_FILL_DATETIME_OVERFLOW",
+      messageParameters = Map.empty,
       context = getQueryContext(context),
       summary = getSummary(context))
   }
