@@ -352,6 +352,34 @@ struct<ts:timestamp_ntz,i:int,d:decimal(3,2),f:double,is_generated:boolean>
 
 
 -- !query
+SELECT k, ts, f, is_generated
+FROM VALUES
+  ('a', TIMESTAMP_NTZ '2026-01-01 00:00:00', CAST('-0.0' AS FLOAT)),
+  ('a', TIMESTAMP_NTZ '2026-01-01 00:45:00', CAST('-0.0' AS FLOAT)),
+  ('b', TIMESTAMP_NTZ '2026-01-01 00:00:00', CAST('-0.0' AS FLOAT)),
+  ('b', TIMESTAMP_NTZ '2026-01-01 00:45:00', CAST('-1.4E-45' AS FLOAT))
+  AS T(k, ts, f)
+GAP FILL (
+  PARTITION BY k
+  ORDER BY ts
+  BIN WIDTH INTERVAL 15 MINUTES
+  FILL (f LINEAR)
+  IS_GENERATED)
+ORDER BY k, ts
+-- !query schema
+struct<k:string,ts:timestamp_ntz,f:float,is_generated:boolean>
+-- !query output
+a	2026-01-01 00:00:00	-0.0	false
+a	2026-01-01 00:15:00	0.0	true
+a	2026-01-01 00:30:00	0.0	true
+a	2026-01-01 00:45:00	-0.0	false
+b	2026-01-01 00:00:00	-0.0	false
+b	2026-01-01 00:15:00	-0.0	true
+b	2026-01-01 00:30:00	-1.4E-45	true
+b	2026-01-01 00:45:00	-1.4E-45	false
+
+
+-- !query
 SELECT d, v, bin_start, is_generated
 FROM VALUES
   (DATE '2026-01-01', 1),

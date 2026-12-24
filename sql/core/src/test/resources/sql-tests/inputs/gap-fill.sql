@@ -220,6 +220,24 @@ GAP FILL (
   IS_GENERATED)
 ORDER BY ts;
 
+-- FLOAT LINEAR is computed in DOUBLE and rounded once to FLOAT. Between two -0.0 values it gives
+-- 0.0, since -0.0 + 0.0 is 0.0. From -0.0 to the smallest negative FLOAT, the value at a third of
+-- the gap rounds to zero from below, so it is -0.0.
+SELECT k, ts, f, is_generated
+FROM VALUES
+  ('a', TIMESTAMP_NTZ '2026-01-01 00:00:00', CAST('-0.0' AS FLOAT)),
+  ('a', TIMESTAMP_NTZ '2026-01-01 00:45:00', CAST('-0.0' AS FLOAT)),
+  ('b', TIMESTAMP_NTZ '2026-01-01 00:00:00', CAST('-0.0' AS FLOAT)),
+  ('b', TIMESTAMP_NTZ '2026-01-01 00:45:00', CAST('-1.4E-45' AS FLOAT))
+  AS T(k, ts, f)
+GAP FILL (
+  PARTITION BY k
+  ORDER BY ts
+  BIN WIDTH INTERVAL 15 MINUTES
+  FILL (f LINEAR)
+  IS_GENERATED)
+ORDER BY k, ts;
+
 -- A DATE time column has whole day bins from DATE '1970-01-01'.
 SELECT d, v, bin_start, is_generated
 FROM VALUES
