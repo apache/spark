@@ -21,6 +21,7 @@ import pandas as pd
 
 from pyspark import pandas as ps
 from pyspark.loose_version import LooseVersion
+from pyspark.pandas.exceptions import SparkPandasNotImplementedError
 from pyspark.testing.pandasutils import PandasOnSparkTestCase
 
 
@@ -137,6 +138,40 @@ class IndexingLocMixin:
         self.assert_eq(pdf.A.loc[pdf.B > 200], psdf.A.loc[psdf.B > 200])
         self.assert_eq(pdf.B.loc[pdf.B > 200], psdf.B.loc[psdf.B > 200])
         self.assert_eq(pdf.loc[pdf.B > 200], psdf.loc[psdf.B > 200])
+
+    def test_loc_getitem_boolean_list_like(self):
+        pdf = pd.DataFrame({"a": [10, 20, 30], "b": [1, 2, 3]})
+        psdf = ps.from_pandas(pdf)
+
+        for mask in ([False, False, False], [True, False, True], [True]):
+            for key in (mask, np.array(mask), pd.array(mask), pd.Index(mask), pd.Series(mask)):
+                for func in (
+                    lambda: psdf.loc[key],
+                    lambda: psdf.loc[key, "a"],
+                    lambda: psdf.a.loc[key],
+                    lambda: psdf.a[key],
+                ):
+                    with self.assertRaisesRegex(
+                        SparkPandasNotImplementedError, "boolean list-like"
+                    ):
+                        func()
+
+        # Lists of labels and boolean Series are not affected.
+        self.assert_eq(psdf.loc[[0, 1]], pdf.loc[[0, 1]])
+        self.assert_eq(psdf.loc[[]], pdf.loc[[]])
+        self.assert_eq(psdf.loc[psdf.a > 10], pdf.loc[pdf.a > 10])
+
+    def test_loc_setitem_boolean_list_like(self):
+        pdf = pd.DataFrame({"a": [10, 20, 30], "b": [1, 2, 3]})
+        psdf = ps.from_pandas(pdf)
+
+        with self.assertRaisesRegex(SparkPandasNotImplementedError, "boolean list-like"):
+            psdf.loc[[True, False, True], "a"] = 0
+        self.assert_eq(psdf, pdf)
+
+        psdf.loc[[0, 2], "a"] = 0
+        pdf.loc[[0, 2], "a"] = 0
+        self.assert_eq(psdf, pdf)
 
     def test_loc_non_informative_index(self):
         pdf = pd.DataFrame({"x": [1, 2, 3, 4]}, index=[10, 20, 30, 40])

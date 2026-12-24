@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any, List, Optional, Sized, Tuple, Union, cast
 
 import numpy as np
 import pandas as pd
-from pandas.api.types import is_list_like
+from pandas.api.types import is_bool_dtype, is_list_like
 
 from pyspark import pandas as ps  # noqa: F401
 from pyspark.errors import AnalysisException
@@ -59,6 +59,20 @@ if TYPE_CHECKING:
     from pyspark.pandas.frame import DataFrame
     from pyspark.pandas.generic import Frame
     from pyspark.pandas.series import Series
+
+
+def _is_bool_list_like(key: Any) -> bool:
+    """
+    Check whether the key is a non-empty local list-like of booleans, which pandas uses as a mask.
+    """
+    if not isinstance(
+        key, (list, np.ndarray, pd.Index, pd.Series, pd.api.extensions.ExtensionArray)
+    ):
+        return False
+    return len(key) > 0 and (
+        (hasattr(key, "dtype") and is_bool_dtype(key.dtype))
+        or all(isinstance(v, (bool, np.bool_)) for v in key)
+    )
 
 
 class IndexerLike:
@@ -1181,6 +1195,13 @@ class LocIndexer(LocIndexerLike):
     def _select_rows_by_iterable(
         self, rows_sel: Iterable
     ) -> Tuple[Optional[PySparkColumn], Optional[int], Optional[int]]:
+        if _is_bool_list_like(rows_sel):
+            # Otherwise the booleans would be cast to the index type and used as labels.
+            raise LocIndexer._NotImplemented(
+                "Cannot select rows with a boolean list-like; use a boolean Series derived from "
+                "the DataFrame or Series instead."
+            )
+
         rows_sel = list(rows_sel)
         if len(rows_sel) == 0:
             return F.lit(False), None, None
