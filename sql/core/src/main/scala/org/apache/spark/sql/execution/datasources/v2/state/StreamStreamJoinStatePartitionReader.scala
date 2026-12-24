@@ -189,7 +189,10 @@ class StreamStreamJoinStatePartitionReader(
             endKeyToNumValuesStateStoreCkptId = endKeyToNumValuesStateStoreCkptId,
             endKeyWithIndexToValueStateStoreCkptId = endKeyWithIndexToValueStateStoreCkptId)),
         joinStoreGenerator = new JoinStateManagerStoreGenerator(),
-        readOnly = true
+        readOnly = true,
+        // Only appending a row and looking up the rows of a watermarked join key read a window
+        // struct's event time with this value; the reader only iterates over the stored state.
+        readWindowEnd = true
       )
     }
 

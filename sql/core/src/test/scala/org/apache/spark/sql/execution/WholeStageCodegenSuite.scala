@@ -53,7 +53,7 @@ import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNes
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegerType, LongType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegerType, LongType, SqlObjectType, StringType, StructField, StructType}
 
 // Nested-struct fixtures for the SPARK-51356 test below. They are top-level so the Dataset
 // encoders resolve without an outer scope.
@@ -66,6 +66,18 @@ class WholeStageCodegenSuite extends SharedSparkSession
   with DisableAdaptiveExecutionSuite {
 
   import testImplicits._
+
+  test("OBJECT nested fields count toward whole-stage limit") {
+    val nested = SqlObjectType(Array(StructField("a", IntegerType),
+      StructField("b", SqlObjectType(Array(StructField("c", IntegerType))))))
+    val schema = StructType(Seq(StructField("object", nested)))
+    withSQLConf(SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "1") {
+      assert(WholeStageCodegenExec.isTooManyFields(spark.sessionState.conf, schema))
+    }
+    withSQLConf(SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "2") {
+      assert(!WholeStageCodegenExec.isTooManyFields(spark.sessionState.conf, schema))
+    }
+  }
 
   test("range/filter should be combined") {
     val df = spark.range(10).filter("id = 1").selectExpr("id + 1")
@@ -4777,7 +4789,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
   test("SPARK-60760: Lambda variable names are not in the generated code") {
     val name = "lambdaName*/b"
     withTempView("t") {
-      spark.range(3).selectExpr("array(id, id + 1) AS a").createOrReplaceTempView("t")
+      spark.range(3).selectExpr("array(id, id + 1) AS a", "map('x', id, 'y', id + 1) AS m")
+        .createOrReplaceTempView("t")
       Seq(
         s"transform(a, (e, `$name`) -> e + `$name`)" ->
           Seq(Row(Seq(0, 2)), Row(Seq(1, 3)), Row(Seq(2, 4))),
@@ -4786,7 +4799,9 @@ class WholeStageCodegenSuite extends SharedSparkSession
         s"aggregate(a, 0L, (`$name`, e) -> `$name` + e, acc -> acc)" ->
           Seq(Row(1), Row(3), Row(5)),
         s"aggregate(a, 0L, (acc, e) -> acc + e, `$name` -> `$name`)" ->
-          Seq(Row(1), Row(3), Row(5))
+          Seq(Row(1), Row(3), Row(5)),
+        s"map_filter(m, (`$name`, v) -> v > 0)" ->
+          Seq(Row(Map("y" -> 1)), Row(Map("x" -> 1, "y" -> 2)), Row(Map("x" -> 2, "y" -> 3)))
       ).foreach { case (expr, expected) =>
         val df = sql(s"SELECT $expr AS r FROM t")
         genCode(df).foreach(code => assert(!code.body.contains("lambdaName")))
