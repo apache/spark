@@ -203,8 +203,8 @@ object LinearInterpolation {
       laterValue
     } else if (!java.lang.Double.isFinite(earlierValue) ||
         !java.lang.Double.isFinite(laterValue)) {
-      // The rules of the doc comment of this object, as the formula would depend on which value
-      // is infinite.
+      // Follows the NaN and infinity rules of the doc comment of this object, because the formula
+      // would give a result that depends on which value is infinite.
       betweenNonFiniteValues(earlierValue, laterValue)
     } else {
       val fraction = diffAsDouble(rowTime, earlierTime) / diffAsDouble(laterTime, earlierTime)
