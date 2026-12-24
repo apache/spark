@@ -2217,8 +2217,8 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
   }
 
   test("SPARK-63139: filter pushdown keeps -0.0 and 0.0 together") {
-    // Spark SQL treats -0.0 and 0.0 as equal, while Parquet tells them apart in its dictionaries and
-    // bloom filters, and with the IEEE 754 total order of a column, also in its statistics and
+    // Spark SQL treats -0.0 and 0.0 as equal, while Parquet tells them apart in its dictionaries
+    // and bloom filters, and with the IEEE 754 total order of a column, also in its statistics and
     // column indexes.
     val mismatches = mutable.ArrayBuffer.empty[String]
     def counts(rows: Seq[String]): String = rows.distinct.map(r => s"$r x ${rows.count(_ == r)}")
