@@ -379,8 +379,8 @@ case class BucketReducer(divisor: Int) extends Reducer[Int, Int] {
 }
 
 /**
- * A bucket function that only overrides the deprecated `reducer(int, func, int)` method,
- * not the new `reducer(Literal[], func, Literal[])` method.
+ * A bucket function that overrides only overloads older than `reducer(Literal[], func, Literal[])`:
+ * the deprecated `reducer(int, func, int)`, and `reducer(func)`, which returns `null`.
  *
  * Used to verify that Spark's dispatch falls back to the deprecated int-based API when the new
  * method is not implemented (its default throws), so legacy implementations continue to work.
@@ -405,6 +405,34 @@ object LegacyBucketFunction extends ScalarFunction[Int] with ReducibleFunction[I
       null
     }
   }
+
+  // A function of another kind may reduce onto this one, see `FlipLowBitOntoBucketFunction`.
+  override def reducer(otherFunc: ReducibleFunction[_, _]): Reducer[Int, Int] = null
+}
+
+/**
+ * A `flip_low_bit`, `id ^ 1` as `FlipLowBitFunction`, that reduces onto [[LegacyBucketFunction]]
+ * as a connector whose bucket tables all have 4 buckets would: `reducer(ReducibleFunction)` takes
+ * no bucket count. The test catalog computes its keys as `FlipLowBitFunction` does.
+ */
+object FlipLowBitOntoBucketFunction extends ScalarFunction[Long]
+    with ReducibleFunction[Long, Int] with UnboundFunction {
+  override def bind(inputType: StructType): BoundFunction = this
+  override def description(): String = name()
+  override def inputTypes(): Array[DataType] = Array(LongType)
+  override def resultType(): DataType = LongType
+  override def name(): String = "flip_low_bit"
+  override def canonicalName(): String = name()
+  override def produceResult(input: InternalRow): Long = input.getLong(0) ^ 1L
+  override def reducer(otherFunc: ReducibleFunction[_, _]): Reducer[Long, Int] = {
+    if (otherFunc == LegacyBucketFunction) FlipLowBitToFourBucketsReducer else null
+  }
+}
+
+object FlipLowBitToFourBucketsReducer extends Reducer[Long, Int] {
+  override def reduce(flipped: Long): Int = Math.floorMod(flipped ^ 1L, 4L).toInt
+  override def resultType(): DataType = IntegerType
+  override def displayName(): String = "flip_low_bit_to_4_buckets"
 }
 
 object UnboundLegacyBucketFunction extends UnboundFunction {

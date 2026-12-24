@@ -284,6 +284,77 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(asked == 0)
   }
 
+  test("SPARK-50593: a bucket and a parameterless transform are offered reducer(other) only") {
+    // Their arguments do not line up, as the bucket's count comes first, so the generalized
+    // overload is not asked. A bucket that returns null from the parameterless one keeps the
+    // other side's reducer.
+    var generalized = 0
+    val reducer = new Reducer[Int, Int] {
+      override def reduce(v: Int): Int = v
+      override def resultType(): DataType = IntegerType
+    }
+    def function(canonical: String, onto: Reducer[Int, Int])
+        : ScalarFunction[Int] with ReducibleFunction[Int, Int] = new ScalarFunction[Int]
+        with ReducibleFunction[Int, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = canonical
+      override def canonicalName(): String = canonical
+      override def reducer(other: ReducibleFunction[_, _]): Reducer[Int, Int] = onto
+      override def reducer(
+          thisParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]],
+          otherFunction: ReducibleFunction[_, _],
+          otherParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]])
+          : Reducer[Int, Int] = { generalized += 1; null }
+    }
+    val bucket = TransformExpression(function("test.bucket", null), Seq(Literal(4), a), BitSet(0),
+      fromBucketTransform = true)
+    val days = TransformExpression(function("test.days", reducer), Seq(b), BitSet.empty)
+
+    assert(bucket.pairReducers(days) == ((None, Some(reducer))))
+    assert(days.pairReducers(bucket) == ((Some(reducer), None)))
+    assert(bucket.isCompatible(days) && days.isCompatible(bucket))
+    // Over columns that do not line up, or for a transform that is not a V2 `bucket`, neither
+    // is asked.
+    val overExpression = TransformExpression(days.function, Seq(Add(b, Literal(1))), BitSet.empty)
+    assert(bucket.pairReducers(overExpression) == ((None, None)))
+    assert(bucket.copy(fromBucketTransform = false).pairReducers(days) == ((None, None)))
+    // A transform with a parameter in another position is offered neither overload.
+    val truncate = TransformExpression(days.function, Seq(b, Literal(3)), BitSet(1))
+    assert(bucket.pairReducers(truncate) == ((None, None)))
+    assert(truncate.pairReducers(bucket) == ((None, None)))
+    assert(generalized == 0)
+  }
+
+  test("SPARK-50593: no missing reducer is logged for a bucket and a parameterless transform") {
+    // The line asks to override the generalized overload, which is never asked of this pair. The
+    // bucket function implements no reducer at all, and the other's `reducer(other)` returns null.
+    val bucketFunction = new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, IntegerType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "bucket"
+      override def canonicalName(): String = "test.unreducible_bucket"
+    }
+    val daysFunction = new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "days"
+      override def canonicalName(): String = "test.null_days"
+      override def reducer(other: ReducibleFunction[_, _]): Reducer[Int, Int] = null
+    }
+    val bucket = TransformExpression(bucketFunction, Seq(Literal(4), a), BitSet(0),
+      fromBucketTransform = true)
+    val days = TransformExpression(daysFunction, Seq(b), BitSet.empty)
+
+    val appender = new LogAppender("a bucket and a parameterless transform")
+    withLogAppender(appender, loggerNames = transformLogger, level = Some(Level.DEBUG)) {
+      assert(bucket.pairReducers(days) == ((None, None)))
+      assert(days.pairReducers(bucket) == ((None, None)))
+    }
+    val lines = appender.loggingEvents.map(_.getMessage.getFormattedMessage)
+    assert(!lines.exists(_.contains("implements no reducer")), lines)
+  }
+
   test("SPARK-50593: parameter positions, not literals, say which arguments are parameters") {
     // `bucket(8, id)` over a literal key has the key in its column's place. Only the count is a
     // parameter, and a literal column gives the transform no identity of its own.

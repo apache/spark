@@ -281,9 +281,11 @@ case class TransformExpression(
    * This is true if the pair is read as it stands ([[readsAsItStands]]), which asks the connector
    * nothing, here or in `KeyedShuffleSpec.reducersBothWays`. Otherwise it is true if
    * [[pairReducers]] finds a reducer in either direction: both are instances of
-   * [[ReducibleFunction]], their arguments line up, both sides have an identity, no literal
-   * parameter is null or of a complex type, and a reducer in one direction comes with an answer
-   * from the other. So it is false for a pair the connector could reduce but Spark does not trust.
+   * [[ReducibleFunction]], their arguments line up (or they are a `bucket` and a transform with no
+   * parameter over columns that do, see `isBucketWithParameterless`), both sides have an identity,
+   * no literal parameter is null or of a complex type, and a reducer in one direction comes with an
+   * answer from the other. So it is false for a pair the connector could reduce but Spark does not
+   * trust.
    * That includes the same function with result types that differ, which cannot be read as it
    * stands, since its two sides' keys differ in type. An exception from a reducer overload other
    * than `UnsupportedOperationException` fails the query.
@@ -365,14 +367,34 @@ case class TransformExpression(
     children.zip(other.children).zipWithIndex.forall { case ((c1, c2), i) =>
       (parameterPositions(i), other.parameterPositions(i)) match {
         case (true, true) => true
-        case (false, false) => (c1, c2) match {
-          case (_: Attribute, _: Attribute) => true
-          case (t1: TransformExpression, t2: TransformExpression) => t1.isSameFunction(t2)
-          case _ => TransformExpression.sameShape(c1, c2)
-        }
+        case (false, false) => sameColumnLayout(c1, c2)
         case _ => false
       }
     }
+
+  /** Whether two column arguments have one of the shapes [[sameArgumentLayout]] lines up. */
+  private def sameColumnLayout(c1: Expression, c2: Expression): Boolean = (c1, c2) match {
+    case (_: Attribute, _: Attribute) => true
+    case (t1: TransformExpression, t2: TransformExpression) => t1.isSameFunction(t2)
+    case _ => TransformExpression.sameShape(c1, c2)
+  }
+
+  /**
+   * Whether one side is a `bucket(n, col)` and the other a transform with no parameter, over
+   * columns that line up. Their arguments do not line up position by position, as the bucket's
+   * count comes first, so the generalized overload, which is asked only of arguments that do
+   * ([[sameArgumentLayout]]), is not asked. Each side is offered `reducer(ReducibleFunction)`,
+   * which takes no parameter: a bucket that returns `null` from it keeps the other side's reducer.
+   */
+  private def isBucketWithParameterless(other: TransformExpression): Boolean = {
+    def lineUp(bucket: TransformExpression, transform: TransformExpression): Boolean =
+      bucket.numBucketsOpt.isDefined && transform.literalParameters.isEmpty &&
+        bucket.columnSlots.length == transform.columnSlots.length &&
+        bucket.columnSlots.zip(transform.columnSlots).forall { case (c1, c2) =>
+          sameColumnLayout(c1, c2)
+        }
+    lineUp(this, other) || lineUp(other, this)
+  }
 
   /**
    * Whether no literal parameter is null or has an array, map, struct or UDT type; those are not
@@ -444,7 +466,9 @@ case class TransformExpression(
     }
     // A side with no identity, e.g. a transform with a floating point parameter, is told apart
     // from no other, so it is never reduced.
-    if (functionId.isEmpty || other.functionId.isEmpty || !sameArgumentLayout(other) ||
+    val bucketWithParameterless = isBucketWithParameterless(other)
+    if (functionId.isEmpty || other.functionId.isEmpty ||
+        !(bucketWithParameterless || sameArgumentLayout(other)) ||
         !literalParamsPassable || !other.literalParamsPassable) {
       return NotReducible
     }
@@ -460,11 +484,15 @@ case class TransformExpression(
         case _: UnsupportedOperationException => Unimplemented
       }
 
-    // Prefer the generalized overload. It reads its literal parameters by type, so it is asked only
-    // when they have their declared types; otherwise it counts as not implemented. Use another
-    // overload only if the generalized one is not implemented; any other outcome is final.
+    // A bucket against a transform with no parameter is offered only the parameterless overload,
+    // see `isBucketWithParameterless`. Otherwise prefer the generalized overload. It reads its
+    // literal parameters by type, so it is asked only when they have their declared types;
+    // otherwise it counts as not implemented. Use another overload only if the generalized one is
+    // not implemented; any other outcome is final.
     val outcome =
-      (if (literalParamsMatchInputTypes && other.literalParamsMatchInputTypes) {
+      (if (bucketWithParameterless) {
+        probe(thisFunction.reducer(otherFunction))
+      } else if (literalParamsMatchInputTypes && other.literalParamsMatchInputTypes) {
         // A copy of the memoized arrays per call, so a connector cannot change them.
         probe(thisFunction.reducer(thisParams.clone(), otherFunction, otherParams.clone()))
       } else {
@@ -484,9 +512,12 @@ case class TransformExpression(
         case outcome => outcome
       }
 
-    // A pair read as it stands needs no reducer, so nothing its probe reports is logged.
+    // A pair read as it stands needs no reducer, so nothing its probe reports is logged. A bucket
+    // against a transform with no parameter logs no missing reducer either: that line asks for the
+    // generalized overload, which is never asked of such a pair.
     outcome match {
-      case Unimplemented if !readsAsItStands(other) => logNoReducer(function)
+      case Unimplemented if !bucketWithParameterless && !readsAsItStands(other) =>
+        logNoReducer(function)
       case LiteralTypesDiffer if !readsAsItStands(other) =>
         // Name the side whose literal parameters do not have its declared types. That is this
         // side unless its own check passed; the other side's check ran only if it did.

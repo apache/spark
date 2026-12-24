@@ -100,8 +100,10 @@ public interface ReducibleFunction<I, O> {
    * different lengths -- for example a zero-parameter transform reducing onto a one-parameter one.
    * Implementations must check each array's length before indexing into it. Each call gets its own
    * arrays, but the literal values may be shared, so implementations must not modify them.
-   * Spark only asks when the two transforms' arguments line up position by position, so
-   * {@code days(ts)} may be offered {@code truncate(ts, 3)} but never {@code bucket(4, ts)}.
+   * Spark asks this method only when the two transforms' arguments line up position by position,
+   * so {@code days(ts)} may be offered {@code truncate(ts, 3)} but never {@code bucket(4, ts)};
+   * a {@code bucket(n, col)} paired with a transform with no parameter is offered
+   * {@link #reducer(ReducibleFunction)} instead.
    * <p>
    * Returning {@code null} means "not reducible for these parameters" and is authoritative:
    * Spark consults no other overload. Spark reduces only one side of a pair when the other
@@ -111,7 +113,7 @@ public interface ReducibleFunction<I, O> {
    * reducer. Where the other function was not asked this overload because a literal's type, on
    * either side, differs from the one its function declares, the warning described below says so
    * instead. Dispatch order: Spark tries this generalized overload first, for every pair it asks
-   * about. It asks only when a join may reduce its keys (see
+   * about whose arguments line up. It asks only when a join may reduce its keys (see
    * {@code spark.sql.sources.v2.bucketing.allowCompatibleTransforms.enabled}), and not for a pair
    * of one function whose result types agree (see the class documentation).
    * Only if it is not implemented (throws {@link UnsupportedOperationException}) does Spark fall
@@ -120,9 +122,10 @@ public interface ReducibleFunction<I, O> {
    * {@code bucket(n, col)} transforms with a non-null count. If every eligible overload throws
    * {@link UnsupportedOperationException}, Spark logs an "implements no reducer" warning, or, when
    * this overload was not asked because a literal's type differs from the declared one, a warning
-   * that says so, once per function class. Any other exception fails the query. Spark may ask for
-   * the same pair more than once while planning, so an implementation must give the same answer
-   * each time.
+   * that says so, once per function class. It logs neither for a {@code bucket(n, col)} paired with
+   * a transform with no parameter, which is never asked this overload. Any other exception fails
+   * the query. Spark may ask for the same pair more than once while planning, so an implementation
+   * must give the same answer each time.
    * <p>
    * Examples:
    * <ul>
@@ -185,9 +188,12 @@ public interface ReducibleFunction<I, O> {
 
   /**
    * This method is for a pair of transforms that have no literal parameters, such as
-   * {@code days(x)} and {@code hours(x)}. Spark asks it only when neither side has a parameter and
-   * the generalized {@link #reducer(Literal[], ReducibleFunction, Literal[])} is not implemented; a
-   * pair where either side has one is never offered this overload, see the generalized overload.
+   * {@code days(x)} and {@code hours(x)}, and for a {@code bucket(n, col)} paired with a transform
+   * with no parameter over the same kind of column. Spark asks it for the former only when the
+   * generalized {@link #reducer(Literal[], ReducibleFunction, Literal[])} is not implemented, and
+   * for the latter as the only overload, since their arguments do not line up. No other pair where
+   * a side has a parameter is offered it. A bucket function that a transform with no parameter may
+   * reduce onto keeps that reduce by returning {@code null} from this method.
    *
    * If this function is 'reducible' on another function, return the {@link Reducer} function.
    * <p>

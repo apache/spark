@@ -1051,8 +1051,10 @@ class ProjectedOrderingAndPartitioningSuite
       Seq(SortOrder(nested, Ascending)))
     val project = ProjectExec(Seq(Alias(id, "pk")(), Alias(Literal(32), "w")()), child)
     val orderExpr = project.outputOrdering.head.child
-    assert(orderExpr.references.map(_.name).toSet === Set("pk"),
-      s"a literal became an attribute: $orderExpr")
+    val projectedId = project.output.head
+    assert(orderExpr === TransformExpression(BucketFunction, Seq(Literal(4),
+      TransformExpression(BucketFunction, Seq(Literal(32), projectedId), BitSet(0))), BitSet(0)),
+      s"the nested transforms should keep their literals: $orderExpr")
   }
 
   test("SPARK-50593: alias projection maps a literal that is not a transform parameter") {

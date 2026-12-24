@@ -29,7 +29,7 @@ import org.apache.spark.rdd.SortedMergeCoalescedRDD
 import org.apache.spark.sql.{AnalysisException, DataFrame, ExplainSuiteHelper, QueryTest, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.encoders.ExamplePointUDT
-import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, BloomFilterMightContain, Cast, Descending, DynamicPruningExpression, ExprId, Literal, TransformExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, AttributeReference, BloomFilterMightContain, Cast, Descending, DynamicPruningExpression, ExprId, Literal, TransformExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Complete
 import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, Inner, JoinType, LeftAnti, LeftSemi, LeftSingle, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
@@ -8942,7 +8942,8 @@ class KeyGroupedPartitioningSuite
   test("SPARK-62742: a bucket transform does not reduce onto a days transform") {
     // One position on each side, over the same join key: `bucket(4, ts)` against `days(ts)`. A
     // literal faces a column at the first argument, so the arguments do not line up and Spark
-    // asks neither function for a reducer: the pair is not reducible, and the join shuffles.
+    // offers the pair only `reducer(ReducibleFunction)`: the bucket function does not implement
+    // it and the days one returns null, so the pair is not reducible, and the join shuffles.
     withTable("testcat.ns.l", "testcat.ns.r") {
       createTable("l", Array(Column.create("ts", TimestampType), Column.create("v", LongType)),
         Array(bucket(4, "ts")))
@@ -11671,9 +11672,80 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-50593: a bucket paired with a parameterless function keeps the reduce onto it") {
+    // `flip_low_bit`'s keys reduce onto the bucket's, as its `reducer(ReducibleFunction)` says, and
+    // the bucket's returns null, so both sides join without a shuffle, in either order.
+    withFunction(UnboundLegacyBucketFunction, FlipLowBitOntoBucketFunction) {
+      val cols = Array(Column.create("id", LongType))
+      createTable("b4", cols, Array(bucket(4, "id")))
+      createTable("fl", cols, Array(Expressions.apply("flip_low_bit", Expressions.column("id"))))
+      Seq("b4", "fl").foreach { t =>
+        sql(s"INSERT INTO testcat.ns.$t VALUES " + (0 until 12).map(i => s"($i)").mkString(", "))
+      }
+      withReducingJoinConfs {
+        for ((left, right) <- Seq("b4" -> "fl", "fl" -> "b4"); aqe <- Seq("false", "true")) {
+          withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+            val df = sql(
+              s"""${selectWithMergeJoinHint(left, right)}
+                 |$left.id FROM testcat.ns.$left JOIN testcat.ns.$right ON $left.id = $right.id
+                 |""".stripMargin)
+            checkAnswer(df, (0 until 12).map(i => Row(i.toLong)))
+            val plan = stripAQEPlan(df.queryExecution.executedPlan)
+            assert(collectAllShuffles(plan).isEmpty, s"$left, $right, AQE $aqe:\n$plan")
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-50593: a truncate scan keeps SPJ through an alias of its column and a constant " +
+      "of its width") {
+    // `2 AS w` has the width's value, so an alias projection that mapped the width to `w` would
+    // put `w` in the width's place, which `TransformExpression` refuses, failing planning.
+    // FoldablePropagation would move the constant above the join, so it is excluded.
+    val partitions = Array(
+      Expressions.apply("truncate", Expressions.column("data"), Expressions.literal(2)))
+    Seq("ta", "tb").foreach { table =>
+      createTable(table, columns, partitions)
+      sql(s"INSERT INTO testcat.ns.$table VALUES " +
+        "(0, 'apple', CAST('2022-01-01' AS timestamp)), " +
+        "(1, 'applx', CAST('2021-01-01' AS timestamp)), " +
+        "(2, 'banana', CAST('2020-01-01' AS timestamp))")
+    }
+    withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key ->
+        "org.apache.spark.sql.catalyst.optimizer.FoldablePropagation") {
+      val df = sql(
+        s"""${selectWithMergeJoinHint("a", "b")}
+           |a.d, a.w, a.id, b.id AS right_id
+           |FROM (SELECT data AS d, 2 AS w, id FROM testcat.ns.ta) a
+           |JOIN testcat.ns.tb b ON a.d = b.data
+           |""".stripMargin)
+      checkAnswer(df,
+        Seq(Row("apple", 2, 0, 0), Row("applx", 2, 1, 1), Row("banana", 2, 2, 2)))
+      val plan = stripAQEPlan(df.queryExecution.executedPlan)
+      assert(collectAllShuffles(plan).isEmpty, plan)
+      // The projection that creates the aliases, not the join's output above it.
+      val projected = collect(plan) {
+        case p: ProjectExec if p.projectList.collect { case a: Alias => a.name }.contains("w") => p
+      }
+      assert(projected.size == 1, plan)
+      val layouts = PartitioningCollection.flatten(projected.head.outputPartitioning)
+        .collect { case k: KeyedPartitioning => k.expressions }
+      assert(layouts.nonEmpty, plan)
+      layouts.foreach {
+        case Seq(t: TransformExpression) =>
+          assert(t.literalParameters == Seq(Literal(2)), t)
+          assert(t.references.map(_.name).toSeq == Seq("d"), t)
+        case other => fail(s"Expected one transform, got $other")
+      }
+    }
+  }
+
   test("SPARK-50593: truncate(3) vs truncate(5) triggers SPJ via width reducer") {
     // Exercises the Literal[]-based reducer path end-to-end: truncate widths 3 and 5
     // are mutually reducible (reduce the larger to the smaller), so SPJ must avoid the shuffle.
+    // `apple` and `applx` differ at width 5 and share a width-3 prefix, so the reduce also has to
+    // merge their two partitions into one.
     val table1 = "trunc_three"
     val table2 = "trunc_five"
 
@@ -11685,14 +11757,14 @@ class KeyGroupedPartitioningSuite
     createTable(table1, columns, partitions1)
     sql(s"INSERT INTO testcat.ns.$table1 VALUES " +
       "(0, 'apple', CAST('2022-01-01' AS timestamp)), " +
-      "(1, 'grape', CAST('2021-01-01' AS timestamp)), " +
-      "(2, 'orange', CAST('2020-01-01' AS timestamp))")
+      "(1, 'applx', CAST('2021-01-01' AS timestamp)), " +
+      "(2, 'banana', CAST('2020-01-01' AS timestamp))")
 
     createTable(table2, columns, partitions2)
     sql(s"INSERT INTO testcat.ns.$table2 VALUES " +
       "(10, 'apple', CAST('2022-01-01' AS timestamp)), " +
-      "(20, 'grape', CAST('2021-01-01' AS timestamp)), " +
-      "(30, 'orange', CAST('2020-01-01' AS timestamp))")
+      "(20, 'applx', CAST('2021-01-01' AS timestamp)), " +
+      "(30, 'banana', CAST('2020-01-01' AS timestamp))")
 
     withSQLConf(
       SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
@@ -11712,6 +11784,11 @@ class KeyGroupedPartitioningSuite
         "truncate(3) vs truncate(5) should avoid shuffle via the width reducer, " +
           "but a shuffle was planned")
       checkAnswer(df, Seq(Row(0, 10), Row(1, 20), Row(2, 30)))
+      // Both sides group onto `app` and `ban`, the width-5 side by reducing its three keys.
+      val plan = stripAQEPlan(df.queryExecution.executedPlan)
+      val groups = collectGroupPartitions(plan)
+      assert(groups.size == 2 && groups.forall(_.outputPartitioning.numPartitions == 2), plan)
+      assert(groups.count(_.reducers.exists(_.exists(_.isDefined))) == 1, plan)
     }
   }
 
@@ -12120,8 +12197,8 @@ class KeyGroupedPartitioningSuite
 
   test("SPARK-50593: deprecated int reducer API still works (legacy connector backward compat)") {
     // The dispatch falls back to the deprecated reducer(int, func, int) when the generalized
-    // overload is not implemented, so a ReducibleFunction that overrides ONLY the deprecated
-    // method still reduces.
+    // overload is not implemented, so a ReducibleFunction that does not implement the generalized
+    // one still reduces.
     // This mirrors how Iceberg 1.10.0 (and earlier) ship -- they predate the Literal[] API.
     val bucketExpr4 = bucketTransform(LegacyBucketFunction, 4, attr("id"))
     val bucketExpr2 = bucketTransform(LegacyBucketFunction, 2, attr("id"))
@@ -12266,8 +12343,9 @@ class KeyGroupedPartitioningSuite
     // DateType is stored as a boxed Integer (epoch days) internally, so the reducer dispatch must
     // key off the DataType, not the runtime class -- otherwise a DateType param is mistaken for the
     // bucket-style int param and routed to the deprecated reducer(int, ...). LegacyBucketFunction
-    // overrides ONLY that deprecated method, so with a DateType param it must be unreachable,
-    // leaving the pair not reducible (rather than producing a bogus GCD reducer over epoch-days).
+    // reads a parameter only through that deprecated method, so with a DateType param it must be
+    // unreachable, leaving the pair not reducible (rather than producing a bogus GCD reducer over
+    // epoch-days).
     val l = TransformExpression(
       LegacyBucketFunction, Seq(Literal(8, DateType), attr("id")), BitSet(0),
       fromBucketTransform = true)
