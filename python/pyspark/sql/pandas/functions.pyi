@@ -17,7 +17,7 @@
 # under the License.
 
 from typing import overload
-from typing import Any, Optional, Union, Callable
+from typing import Union, Callable
 
 from pyspark.sql._typing import (
     AtomicDataTypeOrString,
@@ -61,13 +61,6 @@ class ArrowUDFType:
     SCALAR_ITER: ArrowScalarIterUDFType
     GROUPED_AGG: ArrowGroupedAggUDFType
     GROUPED_AGG_ITER: ArrowGroupedAggIterUDFType
-
-def vectorized_udf(
-    f: Union[Callable[..., Any], DataTypeOrString, None] = ...,
-    returnType: Optional[Union[DataTypeOrString, int]] = ...,
-    functionType: Optional[int] = ...,
-    kind: str = ...,
-) -> Any: ...
 
 @overload
 def arrow_udf(
