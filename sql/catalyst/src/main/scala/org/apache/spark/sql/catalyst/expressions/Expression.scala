@@ -545,7 +545,19 @@ trait RuntimeReplaceableAggregate extends RuntimeReplaceable { self: AggregateFu
  * Use it for a new function whose logic is a Java or Scala method over the values of its arguments:
  * write the method, and make the replacement a `StaticInvoke` or an `Invoke` of it over the
  * children. The function needs no hand-written `eval` or `doGenCode`, and hiding the call costs no
- * optimization, as no rule can look into a method anyway. See [[Luhncheck]].
+ * optimization, as no rule can look into a method anyway. For example, for a Java method
+ * `static UTF8String myFunction(UTF8String)` in a class `MyUtils`:
+ * {{{
+ *   case class MyFunction(input: Expression)
+ *     extends DelegateExpression with UnaryLike[Expression] with ImplicitCastInputTypes {
+ *     override def child: Expression = input
+ *     override def inputTypes: Seq[AbstractDataType] = Seq(StringType)
+ *     override protected lazy val replacement: Expression = StaticInvoke(
+ *       classOf[MyUtils], StringType, "myFunction", Seq(input), inputTypes)
+ *     override protected def withNewChildInternal(newChild: Expression): MyFunction =
+ *       copy(input = newChild)
+ *   }
+ * }}}
  *
  * Do not use it when:
  *  - The function can be written with expressions that the optimizer works with, such as

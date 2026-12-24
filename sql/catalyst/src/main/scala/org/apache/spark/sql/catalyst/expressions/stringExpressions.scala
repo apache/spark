@@ -4370,9 +4370,9 @@ case class Empty2Null(child: Expression) extends UnaryExpression with String2Str
   """,
   since = "3.5.0",
   group = "string_funcs")
-case class Luhncheck(input: Expression) extends DelegateExpression with ImplicitCastInputTypes {
+case class Luhncheck(input: Expression) extends RuntimeReplaceable with ImplicitCastInputTypes {
 
-  override protected lazy val replacement: Expression = StaticInvoke(
+  override lazy val replacement: Expression = StaticInvoke(
     classOf[ExpressionImplUtils],
     BooleanType,
     "isLuhnNumber",

@@ -19,8 +19,8 @@ package org.apache.spark.sql
 
 import java.util.Locale
 
-import org.apache.spark.sql.catalyst.expressions.{Add, Attribute, Expression, IsNotNull, Luhncheck}
-import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
+import org.apache.spark.sql.catalyst.expressions.{Add, Attribute, Expression, IsNotNull, TestUpper}
+import org.apache.spark.sql.catalyst.expressions.objects.Invoke
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan}
 import org.apache.spark.sql.execution.{SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.functions.{call_function, col, format_string, udf}
@@ -29,45 +29,59 @@ import org.apache.spark.sql.test.SharedSparkSession
 
 /**
  * End-to-end tests of [[org.apache.spark.sql.catalyst.expressions.DelegateExpression]] through
- * `luhn_check`, whose `StaticInvoke` implementation stays hidden in every plan.
+ * `test_upper`, a test-only delegate whose `Invoke` implementation stays hidden in every plan.
  */
 class DelegateExpressionQuerySuite extends QueryTest with SharedSparkSession {
   import testImplicits._
 
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    spark.sessionState.functionRegistry.createOrReplaceTempFunction(
+      "test_upper", children => TestUpper(children.head), "scala_udf")
+  }
+
+  override def afterAll(): Unit = {
+    try {
+      spark.sql("DROP TEMPORARY FUNCTION IF EXISTS test_upper")
+    } finally {
+      super.afterAll()
+    }
+  }
+
   private def expressionsIn(plan: LogicalPlan): Seq[Expression] = plan.flatMap(_.expressions)
   private def expressionsIn(plan: SparkPlan): Seq[Expression] = plan.flatMap(_.expressions)
 
-  test("luhn_check stays in the optimized and physical plans, and its input is optimized") {
+  test("test_upper stays in the optimized and physical plans, and its input is optimized") {
     Seq(true, false).foreach { wholeStage =>
       withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage.toString) {
         val df = spark.range(3).selectExpr(
-          "luhn_check(concat('799273987', cast(id + 1 AS STRING), cast(1 + 2 AS STRING))) AS ok")
-        checkAnswer(df, Seq(Row(true), Row(false), Row(false)))
+          "test_upper(concat('a', cast(id + 1 AS STRING), cast(1 + 2 AS STRING))) AS s")
+        checkAnswer(df, Seq(Row("A13"), Row("A23"), Row("A33")))
 
         val optimized = expressionsIn(df.queryExecution.optimizedPlan).flatMap(_.collect {
-          case l: Luhncheck => l
+          case u: TestUpper => u
         })
         assert(optimized.size == 1, df.queryExecution.optimizedPlan)
         // The optimizer folded `1 + 2` inside the input.
         assert(!optimized.head.input.exists(e => e.isInstanceOf[Add] && e.foldable), optimized)
 
         val executed = df.queryExecution.executedPlan
-        assert(expressionsIn(executed).exists(_.exists(_.isInstanceOf[Luhncheck])), executed)
-        assert(!expressionsIn(executed).exists(_.exists(_.isInstanceOf[StaticInvoke])), executed)
-        assert(executed.toString.contains("luhn_check("), executed)
-        assert(!executed.toString.toLowerCase(Locale.ROOT).contains("staticinvoke"), executed)
+        assert(expressionsIn(executed).exists(_.exists(_.isInstanceOf[TestUpper])), executed)
+        assert(!expressionsIn(executed).exists(_.exists(_.isInstanceOf[Invoke])), executed)
+        assert(executed.toString.contains("test_upper("), executed)
+        assert(!executed.toString.toLowerCase(Locale.ROOT).contains("invoke("), executed)
       }
     }
   }
 
-  test("luhn_check compiles where whole-stage codegen defers the read of its input column") {
+  test("test_upper compiles where whole-stage codegen defers the read of its input column") {
     // `ProjectExec` and `FilterExec` read a column that their expressions use once where it is
     // used, so a replacement that read its input twice would generate the read twice.
     withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
-      val df = Seq("79927398713", "79927398714", null).toDF("s")
+      val df = Seq("abc", "xyz", null).toDF("s")
       Seq(
-        df.selectExpr("luhn_check(s)") -> Seq(Row(true), Row(false), Row(null)),
-        df.where("luhn_check(s)") -> Seq(Row("79927398713"))
+        df.selectExpr("test_upper(s)") -> Seq(Row("ABC"), Row("XYZ"), Row(null)),
+        df.where("test_upper(s) = 'ABC'") -> Seq(Row("abc"))
       ).foreach { case (query, expected) =>
         checkAnswer(query, expected)
         val executed = query.queryExecution.executedPlan
@@ -76,18 +90,18 @@ class DelegateExpressionQuerySuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("luhn_check of a constant folds into a literal") {
-    val df = spark.range(1).selectExpr("luhn_check('79927398713') AS ok")
-    checkAnswer(df, Row(true))
+  test("test_upper of a constant folds into a literal") {
+    val df = spark.range(1).selectExpr("test_upper('abc') AS s")
+    checkAnswer(df, Row("ABC"))
     val plan = df.queryExecution.optimizedPlan
-    assert(!expressionsIn(plan).exists(_.exists(_.isInstanceOf[Luhncheck])), plan)
+    assert(!expressionsIn(plan).exists(_.exists(_.isInstanceOf[TestUpper])), plan)
   }
 
-  test("a filter on luhn_check infers IsNotNull for its input") {
+  test("a filter on test_upper infers IsNotNull for its input") {
     withTable("t") {
-      Seq("79927398713", "79927398714", null).toDF("s").write.saveAsTable("t")
-      val df = spark.table("t").where("luhn_check(s)")
-      checkAnswer(df, Row("79927398713"))
+      Seq("abc", "xyz", null).toDF("s").write.saveAsTable("t")
+      val df = spark.table("t").where("test_upper(s) = 'ABC'")
+      checkAnswer(df, Row("abc"))
       val conditions = df.queryExecution.optimizedPlan.collect { case f: Filter => f.condition }
       assert(conditions.exists(_.exists {
         case IsNotNull(a: Attribute) => a.name == "s"
@@ -103,13 +117,11 @@ class DelegateExpressionQuerySuite extends QueryTest with SharedSparkSession {
           SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true") {
         val calls = spark.sparkContext.longAccumulator
         // A deterministic UDF that counts its calls, so that subexpression elimination can share
-        // it between `n` and the input of `luhn_check`.
+        // it between `n` and the input of `test_upper`.
         val normalize = udf { (s: String) => calls.add(1); s.trim }
-        val input = normalize(format_string("799273987%d3 ", col("id") + 1))
-        val df = spark.range(3).select(input.as("n"), call_function("luhn_check", input).as("ok"))
-        val rows = df.collect().toSeq
-        assert(rows == Seq(
-          Row("79927398713", true), Row("79927398723", false), Row("79927398733", false)))
+        val input = normalize(format_string("x%d ", col("id") + 1))
+        val df = spark.range(3).select(input.as("n"), call_function("test_upper", input).as("u"))
+        assert(df.collect().toSeq == Seq(Row("x1", "X1"), Row("x2", "X2"), Row("x3", "X3")))
         assert(calls.value == 3, s"wholeStage=$wholeStage")
       }
     }

@@ -20,62 +20,63 @@ package org.apache.spark.sql.catalyst.expressions
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
-import org.apache.spark.sql.types.{BooleanType, StringType, TimestampType}
+import org.apache.spark.sql.catalyst.trees.UnaryLike
+import org.apache.spark.sql.types.{AbstractDataType, BooleanType, IntegerType, StringType, TimestampType}
 import org.apache.spark.unsafe.types.UTF8String
 
 class DelegateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
 
   private val a = AttributeReference("a", StringType)()
 
-  test("luhn_check has only its input as a child and evaluates through its hidden replacement") {
-    val e = Luhncheck(a)
+  test("a delegate has only its inputs as children and evaluates through its replacement") {
+    val e = TestUpper(a)
     assert(e.children == Seq(a))
-    assert(!e.exists(_.isInstanceOf[StaticInvoke]), e)
-    assert(e.dataType == BooleanType)
-    assert(e.sql == "luhn_check(a)")
+    assert(!e.exists(_.isInstanceOf[Invoke]), e)
+    assert(e.dataType == StringType)
+    assert(e.sql == "test_upper(a)")
 
     // `checkEvaluation` runs the interpreted path and the generated code.
-    checkEvaluation(Luhncheck(Literal("79927398713")), true)
-    checkEvaluation(Luhncheck(Literal("79927398714")), false)
-    checkEvaluation(Luhncheck(Literal.create(null, StringType)), null)
+    checkEvaluation(TestUpper(Literal("abc")), "ABC")
+    checkEvaluation(TestUpper(Literal.create(null, StringType)), null)
     val input = BoundReference(0, StringType, nullable = true)
-    checkEvaluation(Luhncheck(input), true, InternalRow(UTF8String.fromString("8112189876")))
-    checkEvaluation(Luhncheck(input), null, InternalRow(null))
+    checkEvaluation(TestUpper(input), "XYZ", InternalRow(UTF8String.fromString("xyz")))
+    checkEvaluation(TestUpper(input), null, InternalRow(null))
   }
 
   test("a rewritten input rebuilds the replacement") {
-    val e = Luhncheck(a)
+    val e = TestUpper(a)
     assert(!e.foldable)
-    val rewritten = e.transform { case `a` => Literal("79927398713") }
+    val rewritten = e.transform { case `a` => Literal("abc") }
     assert(rewritten.foldable)
-    assert(rewritten.eval() == true)
+    assert(rewritten.eval() == UTF8String.fromString("ABC"))
   }
 
   test("properties come from the replacement and the inputs") {
-    val e = Luhncheck(a)
+    val e = TestUpper(a)
     assert(e.nullable)
     assert(e.deterministic)
     assert(!e.throwable)
-    // `StaticInvoke` holds a buffer for its arguments.
+    // `Invoke` holds a buffer for its arguments.
     assert(e.stateful)
-    assert(Luhncheck(Literal("79927398713")).foldable)
+    assert(TestUpper(Literal("abc")).foldable)
 
-    val nondeterministic = Luhncheck(Cast(Rand(Literal(1L)), StringType))
+    val nondeterministic = TestUpper(Cast(Rand(Literal(1L)), StringType))
     assert(!nondeterministic.deterministic)
     assert(!nondeterministic.foldable)
 
-    assert(Luhncheck(new RaiseError(Literal("boom"))).throwable)
+    assert(TestUpper(new RaiseError(Literal("boom"))).throwable)
     // A replacement that is its input holds no state of its own.
     assert(!TestDelegate(Seq(a), cs => cs.head).stateful)
   }
 
   test("nullIntolerant needs a path of null-intolerant nodes from every input to the root") {
-    assert(Luhncheck(a).nullIntolerant)
-    assert(TestDelegate(Seq(a), cs => Invoke(cs.head, "toUpperCase", StringType)).nullIntolerant)
+    assert(TestUpper(a).nullIntolerant)
+    val i = AttributeReference("i", IntegerType)()
+    def abs(propagateNull: Boolean): Expression = TestDelegate(Seq(i), cs => StaticInvoke(
+      classOf[java.lang.Math], IntegerType, "abs", cs, propagateNull = propagateNull))
+    assert(abs(propagateNull = true).nullIntolerant)
     // Without `propagateNull`, a null input reaches the method.
-    val nullTolerant = TestDelegate(Seq(a), cs => StaticInvoke(
-      classOf[ExpressionImplUtils], BooleanType, "isLuhnNumber", cs, propagateNull = false))
-    assert(!nullTolerant.nullIntolerant)
+    assert(!abs(propagateNull = false).nullIntolerant)
   }
 
   test("the replacement hides only StaticInvoke, Invoke and literals around its inputs") {
@@ -112,21 +113,35 @@ class DelegateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("a replacement that does not type-check fails when evaluated") {
-    // The analyzer casts no input of a hidden node, so an integer reaches a method for a string.
-    val e = TestDelegate(Seq(Literal(1)), cs => StaticInvoke(
-      classOf[ExpressionImplUtils], BooleanType, "isLuhnNumber", cs, Seq(StringType)))
-    assert(e.dataType == BooleanType)
+    // The analyzer casts no input of a hidden node, so a string reaches a method for an integer.
+    val e = TestDelegate(Seq(Literal("-1")), cs => StaticInvoke(
+      classOf[java.lang.Math], IntegerType, "abs", cs, Seq(IntegerType)))
+    assert(e.dataType == IntegerType)
     val error = intercept[AssertionError](e.eval())
     assert(error.getMessage.contains("does not type-check"), error.getMessage)
   }
 
   test("a fresh copy builds its own replacement") {
-    val e = Luhncheck(Literal("79927398713"))
+    val e = TestUpper(Literal("abc"))
     val copy = e.freshCopyIfContainsStatefulExpression()
     assert(copy ne e)
     assert(copy == e)
-    assert(copy.eval() == true)
+    assert(copy.eval() == UTF8String.fromString("ABC"))
   }
+}
+
+/**
+ * A test-only `upper` that is a delegate: its replacement is an `Invoke` of a Java method on its
+ * input, the use the trait is for.
+ */
+case class TestUpper(input: Expression)
+  extends DelegateExpression with UnaryLike[Expression] with ImplicitCastInputTypes {
+  override def child: Expression = input
+  override def inputTypes: Seq[AbstractDataType] = Seq(StringType)
+  override def prettyName: String = "test_upper"
+  override protected lazy val replacement: Expression = Invoke(input, "toUpperCase", StringType)
+  override protected def withNewChildInternal(newChild: Expression): TestUpper =
+    copy(input = newChild)
 }
 
 /** A delegate whose replacement `build` makes from its inputs, to test the trait on its own. */
