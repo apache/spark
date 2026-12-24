@@ -1597,6 +1597,8 @@ object HiveExternalCatalog {
     case m: MapType =>
       isHiveCompatibleDataType(m.keyType) && isHiveCompatibleDataType(m.valueType)
     case st: StringType => st.isUTF8BinaryCollation
+    // TODO: SPARK-63214: This accepts every UDT, even if its storage type is incompatible
+    // with Hive, such as a VECTOR or an array of VECTORs. Hive sees the storage type.
     case _ => true
   }
 
