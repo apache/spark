@@ -1328,6 +1328,20 @@ class Dataset[T] private[sql](
     if (changed) {
       val newUnion = Union(newChildren)
       newUnion.copyTagsFrom(u)
+      // Keep the IDs of the Datasets whose plans are removed, so that their column references can
+      // still be checked for ambiguous self-joins. That check reads a column by its position in
+      // the output of the tagged node, so only keep an ID if the removed node outputs the same
+      // columns as the new Union, whose output comes from its first child.
+      val outputIds = newChildren.head.output.map(_.exprId)
+      val removedIds = removed.filter(_.output.map(_.exprId) == outputIds)
+        .flatMap(_.getTagValue(Dataset.DATASET_ID_TAG)).flatten
+      if (removedIds.nonEmpty) {
+        // The tag value is mutable, so build a new set instead of adding to the set of `u`.
+        val ids = new HashSet[Long]
+        u.getTagValue(Dataset.DATASET_ID_TAG).foreach(ids ++= _)
+        ids ++= removedIds
+        newUnion.setTagValue(Dataset.DATASET_ID_TAG, ids)
+      }
       // A removed node can be the analyzed plan of a Dataset whose analysis resolved an optional
       // reference to NULL.
       OptionalReferences.withResolvedNullReferenceOf(newUnion, removed.toSeq: _*)

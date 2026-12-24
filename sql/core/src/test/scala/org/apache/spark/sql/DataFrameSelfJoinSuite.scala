@@ -564,4 +564,35 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
           .count() == 1)
     }
   }
+
+  test("SPARK-63222: fail ambiguous self join - Dataset.union flattens a union") {
+    withSQLConf(
+      SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key -> "true",
+      SQLConf.CROSS_JOINS_ENABLED.key -> "true") {
+      val u = Seq(1).toDF("k").union(Seq(2).toDF("k"))
+      val three = Seq(3).toDF("k")
+      val r = u.filter($"k" > 0)
+      // The Union of `u` is removed from the plan of `l`, but `u("k")` is still ambiguous, as it
+      // is in `df.join(df.filter(...), df("k") > 1)`.
+      Seq(u.union(three), u.unionByName(three)).foreach { l =>
+        assertAmbiguousSelfJoin(l.join(r, u("k") < r("k")))
+        assertAmbiguousSelfJoin(u.join(l, u("k") > 1))
+      }
+      // `y.union(...)` flattens the Union below the `Deduplicate` of `y`, which removes `x`.
+      val x = u.distinct()
+      val y = x.union(three).distinct()
+      assertAmbiguousSelfJoin(x.join(y.union(Seq(4).toDF("k")), x("k") > 1))
+    }
+  }
+
+  test("SPARK-63222: no ambiguous self join - Dataset.union flattens its second operand") {
+    withSQLConf(
+      SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key -> "true",
+      SQLConf.CROSS_JOINS_ENABLED.key -> "true") {
+      val u = Seq(1).toDF("k").union(Seq(2).toDF("k"))
+      // The output of `l` is the column of `Seq(3)`, so `u("k")` refers only to the left side.
+      val l = Seq(3).toDF("k").union(u)
+      checkAnswer(u.join(l, u("k") === l("k")), Seq(Row(1, 1), Row(2, 2)))
+    }
+  }
 }
