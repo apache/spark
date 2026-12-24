@@ -20,9 +20,11 @@ package org.apache.spark.sql
 import java.util.UUID
 
 import scala.jdk.CollectionConverters._
+import scala.util.Try
 
-import org.apache.spark.SparkRuntimeException
+import org.apache.spark.{SPARK_DOC_ROOT, SparkRuntimeException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders
+import org.apache.spark.sql.catalyst.expressions.{UuidAsStringTestUDT, UuidHolder}
 import org.apache.spark.sql.execution.HiveResult
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.internal.SQLConf
@@ -39,6 +41,42 @@ class UuidDatasetSuite extends StreamTest {
 
   private val value = UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
   private val max = new UUID(-1L, -1L)
+
+  test("typed UDFs use the column's UUID UDT when the preview is off") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      assert(!UDTRegistration.exists(classOf[UUID].getName))
+      val schema = new StructType().add("id", new UuidAsStringTestUDT)
+      val df = spark.createDataFrame(Seq(Row(value), Row(max)).asJava, schema)
+      val asText = functions.udf((id: UUID) => id.toString)
+      checkAnswer(df.select(asText($"id")), Seq(Row(value.toString), Row(max.toString)))
+    }
+  }
+
+  test("a product encoder probe can catch UnsupportedOperationException and use Kryo") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      assert(!UDTRegistration.exists(classOf[UUID].getName))
+      val encoder = try {
+        Encoders.product[UuidHolder]
+      } catch {
+        case _: UnsupportedOperationException => Encoders.kryo[UuidHolder]
+      }
+      val records = Seq(UuidHolder(value), UuidHolder(max))
+      assert(spark.createDataset(records)(encoder).collect().toSeq == records)
+    }
+  }
+
+  test("a Try-based product encoder probe can fall back to Kryo when the UUID preview is off") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      val probe = Try(Encoders.product[UuidHolder])
+      checkError(
+        exception = intercept[SparkUnsupportedOperationException](probe.get),
+        condition = "ENCODER_NOT_FOUND",
+        parameters = Map("typeName" -> "java.util.UUID", "docroot" -> SPARK_DOC_ROOT))
+      val encoder = probe.getOrElse(Encoders.kryo[UuidHolder])
+      val records = Seq(UuidHolder(value), UuidHolder(max))
+      assert(spark.createDataset(records)(encoder).collect().toSeq == records)
+    }
+  }
 
   test("UUID datasets, products, options, collections, and external Rows round trip") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
@@ -303,6 +341,27 @@ class UuidDatasetSuite extends StreamTest {
       } finally {
         df.unpersist()
       }
+    }
+  }
+
+  test("Dataset.toJSON reports the UUID value type without rendering the byte array") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val df = Seq(value).toDF("id")
+      Seq($"id", functions.struct($"id"), functions.array($"id"),
+        functions.map(functions.lit("key"), $"id")).foreach { col =>
+        val e = intercept[SparkRuntimeException] {
+          df.select(col.as("v")).toJSON.collect()
+        }
+        checkError(
+          exception = e,
+          condition = "UNSUPPORTED_JSON_VALUE_TYPE",
+          parameters = Map("dataType" -> "\"UUID\""))
+        assert(!e.getMessage.contains("[B@"), e)
+      }
+      assert(df.select($"id".cast("string").as("v")).toJSON.collect().toSeq ==
+        Seq(s"""{"v":"$value"}"""))
+      assert(df.select(functions.lit(Array[Byte](1, 2)).as("v")).toJSON.collect().toSeq ==
+        Seq("""{"v":"AQI="}"""))
     }
   }
 

@@ -42,8 +42,9 @@ private[spark] object UuidTypeOps extends UuidTypeApiOps with TypeOps {
   override def getJavaLiteral(value: Any): String =
     s"new byte[] {${value.asInstanceOf[Array[Byte]].mkString(", ")}}"
 
-  // Reads no configuration: CatalystTypeConverters checks the preview conf once, when it creates
-  // a converter for UUID (TypeUtils.failUnsupportedDataType), as TIME and FILE do.
+  // With the preview off, converter creation and Literal.apply reject UUID. Schema-less
+  // convertToCatalyst checks each UUID and passes it through unchanged instead. Callers that
+  // reach this method have already checked the flag.
   override def toCatalystImpl(value: Any): Any = UuidUtils.toBytes(value.asInstanceOf[UUID])
 
   override def toScala(value: Any): Any =
