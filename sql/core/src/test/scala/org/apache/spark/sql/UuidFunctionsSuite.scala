@@ -60,21 +60,20 @@ class UuidFunctionsSuite extends StreamTest {
     }
   }
 
-  test("uuidv4 matches uuid for equal seeds within each micro-batch") {
+  test("uuid calls with the same seed remain independent alongside uuidv4 in streaming") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       val input = MemoryStream[Int](spark)
       val df = input.toDS().selectExpr(
-        "uuid(42)", "uuidv4(42)", "uuidv4(43)", "rand(42)", "rand(42)", "uuid(7)", "uuid(7)")
-      var previous = Set.empty[UUID]
+        "uuid(7)", "uuid(7)", "uuidv4(7)", "uuidv4(43)", "rand(42)", "rand(42)")
+      var previous = Set.empty[String]
       def checkBatch(rows: Seq[Row]): Unit = {
         assert(rows.size == 2)
-        rows.foreach { row =>
-          assert(UUID.fromString(row.getString(0)) == row.getAs[UUID](1))
-          assert(row.getAs[UUID](1) != row.getAs[UUID](2))
-          assert(row.getDouble(3) != row.getDouble(4))
-          assert(row.getString(5) != row.getString(6))
-        }
-        val ids = rows.map(_.getAs[UUID](1)).toSet
+        val ids = rows.flatMap { row =>
+          assert(row.getAs[UUID](2) != row.getAs[UUID](3))
+          assert(row.getDouble(4) != row.getDouble(5))
+          Seq(row.getString(0), row.getString(1), row.getAs[UUID](2).toString)
+        }.toSet
+        assert(ids.size == 6)
         assert(ids.intersect(previous).isEmpty)
         previous = ids
       }
@@ -83,6 +82,27 @@ class UuidFunctionsSuite extends StreamTest {
         CheckLastBatch { rows: Seq[Row] => checkBatch(rows) },
         AddData(input, 3, 4),
         CheckLastBatch { rows: Seq[Row] => checkBatch(rows) })
+    }
+  }
+
+  test("a separately executed scalar subquery keeps its uuidv4 seed across micro-batches") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val input = MemoryStream[Int](spark)
+      val df = input.toDS().selectExpr(
+        "value", "(SELECT uuidv4() FROM range(1)) AS subquery_id", "uuidv4() AS row_id")
+      var seen = Seq.empty[Row]
+      def checkBatch(rows: Seq[Row], expected: Seq[Int]): Unit = {
+        assert(rows.map(_.getInt(0)).sorted == expected)
+        seen = seen ++ rows
+        assert(seen.forall(!_.isNullAt(1)))
+        assert(seen.map(_.getAs[UUID](1)).distinct.size == 1)
+        assert(seen.map(_.getAs[UUID](2)).distinct.size == seen.size)
+      }
+      testStream(df)(
+        AddData(input, 1, 2),
+        CheckLastBatch { rows: Seq[Row] => checkBatch(rows, Seq(1, 2)) },
+        AddData(input, 3, 4),
+        CheckLastBatch { rows: Seq[Row] => checkBatch(rows, Seq(3, 4)) })
     }
   }
 
