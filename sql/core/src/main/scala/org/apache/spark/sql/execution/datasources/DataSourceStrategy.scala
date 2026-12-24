@@ -42,6 +42,7 @@ import org.apache.spark.sql.catalyst.plans.{Inner, JoinType, LeftOuter, RightOut
 import org.apache.spark.sql.catalyst.plans.logical.{AppendData, InsertIntoDir, InsertIntoStatement, LogicalPlan, Project, SubqueryAlias}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, StreamingSourceIdentifyingName, Unassigned}
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.{CharVarcharReadNormalization, CharVarcharUtils, PushableExpression}
 import org.apache.spark.sql.classic.{SparkSession, Strategy}
@@ -55,6 +56,7 @@ import org.apache.spark.sql.execution
 import org.apache.spark.sql.execution.{RowDataSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.command._
 import org.apache.spark.sql.execution.datasources.jdbc.JDBCRelation
+import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.datasources.v2.{ExtractV2Table, PushedDownOperators}
 import org.apache.spark.sql.execution.streaming.runtime.StreamingRelation
 import org.apache.spark.sql.internal.SQLConf
@@ -242,7 +244,7 @@ object DataSourceAnalysis extends Rule[LogicalPlan] {
  * data source.
  */
 class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] {
-  import FindDataSourceTable.FieldLookup
+  import FindDataSourceTable.{FieldLookup, inferredUuidTypeEnabled}
 
   // Whether `cached` types its CHAR/VARCHAR columns differently from a relation built now from
   // `table`, the metadata the read received: CHAR/VARCHAR were first-class types
@@ -322,6 +324,11 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
       SQLConf.get.getConf(SQLConf.READ_FILE_SOURCE_TABLE_CACHE_IGNORE_OPTIONS)
     val fields = new FieldLookup(table.schema, conf.resolver)
     val cached = catalog.getCachedTable(qualifiedTableName) match {
+      // Unlike CHAR/VARCHAR, an inferred BINARY carries no record of a Parquet UUID annotation.
+      // Treat a change in the preview as a cache miss so inference consults the footer again.
+      case stale: LogicalRelation if table.schema.isEmpty &&
+          stale.getTagValue(inferredUuidTypeEnabled).exists(_ != conf.isUuidTypeEnabled) =>
+        null
       // The plan above the relation is resolved against its types, so a relation built under
       // other CHAR/VARCHAR typing is replaced by one with the types of a fresh build. It no longer
       // matches a CACHE TABLE entry made under the earlier typing, so the table is read from its
@@ -359,6 +366,16 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
             options = dsOptions,
             catalogTable = Some(table))
         val plan = LogicalRelation(dataSource.resolveRelation(checkFilesExist = false), table)
+        plan.relation match {
+          case fs: HadoopFsRelation if table.schema.isEmpty &&
+              fs.fileFormat.isInstanceOf[ParquetFileFormat] =>
+            val enabled = conf.isUuidTypeEnabled
+            val inferredType = if (enabled) UuidType else BinaryType
+            if (fs.dataSchema.existsRecursively(t => UserDefinedType.sqlType(t) == inferredType)) {
+              plan.setTagValue(inferredUuidTypeEnabled, enabled)
+            }
+          case _ =>
+        }
         catalog.cacheTable(qualifiedTableName, plan)
         plan
 
@@ -480,6 +497,8 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
 }
 
 private[sql] object FindDataSourceTable {
+  private val inferredUuidTypeEnabled = TreeNodeTag[Boolean]("inferredUuidTypeEnabled")
+
   /**
    * Finds for a column name the field that `schema.find(f => resolver(f.name, name))` finds, for
    * the resolver of case-sensitive or case-insensitive analysis, without a scan of the whole schema

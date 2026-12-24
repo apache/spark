@@ -60,7 +60,7 @@ import org.apache.spark.sql.execution.streaming.sources.{RateStreamProvider, Tex
 import org.apache.spark.sql.internal.{SessionStateHelper, SQLConf}
 import org.apache.spark.sql.sources._
 import org.apache.spark.sql.streaming.OutputMode
-import org.apache.spark.sql.types.{DataType, StructField, StructType}
+import org.apache.spark.sql.types.{DataType, StructField, StructType, UuidType}
 import org.apache.spark.sql.util.SchemaUtils
 import org.apache.spark.util.{HadoopFSUtils, ThreadUtils, Utils}
 import org.apache.spark.util.ArrayImplicits._
@@ -257,6 +257,12 @@ case class DataSource(
         SourceInfo(name, schema, Nil)
 
       case format: FileFormat =>
+        // Both readStream.table and readStream.schema supply a declared schema here.
+        // Waiting for getBatch to validate it would let the stream write its first offset.
+        if (!conf.isUuidTypeEnabled &&
+            userSpecifiedSchema.exists(_.existsRecursively(_ == UuidType))) {
+          throw QueryCompilationErrors.unsupportedUuidTypeError()
+        }
         val path = caseInsensitiveOptions.getOrElse("path", {
           throw QueryExecutionErrors.dataPathNotSpecifiedError()
         })
