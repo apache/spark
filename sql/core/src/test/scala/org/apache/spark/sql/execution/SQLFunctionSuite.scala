@@ -106,9 +106,45 @@ class SQLFunctionSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62156: CREATE FUNCTION can call case-sensitive SQL table functions") {
+    val objectType = "OBJECT<a: INT, A: INT>"
+    withUserDefinedFunction(
+        "object_dtf_c" -> false,
+        "object_tf_c" -> false,
+        "object_caller_dtf" -> false,
+        "object_caller_tf" -> false) {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "true") {
+        sql(s"CREATE FUNCTION object_dtf_c(x $objectType DEFAULT CAST(NULL AS $objectType), " +
+          "y INT DEFAULT 1) RETURNS TABLE(y INT) RETURN SELECT y")
+        sql(s"CREATE FUNCTION object_tf_c() RETURNS TABLE(o $objectType) " +
+          s"RETURN SELECT CAST(NULL AS $objectType)")
+      }
+      val session = spark.newSession()
+      session.conf.set(SQLConf.OBJECT_TYPE_ENABLED.key, "true")
+      session.conf.set(SQLConf.CASE_SENSITIVE.key, "false")
+      session.sql("CREATE FUNCTION object_caller_dtf() RETURNS TABLE(y INT) " +
+        "RETURN SELECT * FROM object_dtf_c()")
+      session.sql("CREATE FUNCTION object_caller_tf() RETURNS TABLE(b BOOLEAN) " +
+        "RETURN SELECT o IS NULL FROM object_tf_c()")
+      checkAnswer(session.sql("SELECT * FROM object_caller_dtf()"), Row(1))
+      checkAnswer(session.sql("SELECT * FROM object_caller_tf()"), Row(true))
+      // A new table function's own body or default is still checked.
+      val badDefault = s"CREATE FUNCTION bad_tf1(x $objectType " +
+        s"DEFAULT CAST(NULL AS $objectType)) RETURNS TABLE(y INT) RETURN SELECT 1"
+      val badBody = "CREATE FUNCTION bad_tf2() RETURNS TABLE(b BOOLEAN) " +
+        s"RETURN SELECT CAST(NULL AS $objectType) IS NULL"
+      Seq(badDefault, badBody).foreach { stmt =>
+        val e = intercept[AnalysisException](session.sql(stmt))
+        assert(e.getCondition === "OBJECT_DUPLICATE_ATTRIBUTE")
+      }
+    }
+  }
+
   test("SPARK-62156: load a SQL function under a captured conf with a removed config") {
     withUserDefinedFunction("removed_conf_f" -> false) {
-      // The conf is only copied for a signature that mentions OBJECT.
+      // The signature is parsed under the captured conf as it is, without copying or validating it.
       withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
         sql("CREATE FUNCTION removed_conf_f(x OBJECT<a: INT>) RETURNS INT RETURN 1")
       }

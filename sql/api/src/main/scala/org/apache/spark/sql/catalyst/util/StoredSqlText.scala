@@ -27,15 +27,15 @@ private[sql] object StoredSqlText {
   private[sql] def isParsingStoredText: Boolean = parsingStoredText.get()
 
   /**
-   * Runs `parse`, which must parse the stored `text`, so that it accepts OBJECT attributes that
-   * differ only in case whatever the current session uses: stored text, including text that a
-   * catalog or connector supplies, is read as it is. Only that check changes: `parse` runs under
-   * the current settings, so every other decision of the parser, such as how a quoted-regex
-   * column reference matches column names, follows them.
+   * Runs `parse` so that it accepts OBJECT attributes that differ only in case whatever the
+   * current session uses: stored text, including text that a catalog or connector supplies, is
+   * read as it is. The flag covers every parse `parse` runs on the current thread. Only that
+   * check changes: `parse` runs under the current settings, so every other decision of the
+   * parser, such as how a quoted-regex column reference matches column names, follows them.
    *
    * Do not use this for text that a user is introducing, which must be checked.
    */
-  def withStoredText[T](text: String)(parse: => T): T = {
+  def withStoredText[T](parse: => T): T = {
     val prev = parsingStoredText.get()
     if (prev) {
       parse

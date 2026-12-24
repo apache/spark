@@ -50,8 +50,10 @@ case class SqlObjectType(fields: Array[StructField]) extends DataType {
 
   /**
    * Checks that the attribute names are unique under the given case sensitivity. Call this where
-   * a user introduces the type, not when restoring a persisted schema. Nested types are not
-   * checked.
+   * a type is introduced or a data source schema is validated, as
+   * SchemaUtils.checkSchemaColumnNameDuplication does, but not from the constructor or
+   * DataType.fromJson, through which catalogs and files rebuild persisted schemas. Nested types
+   * are not checked.
    */
   private[sql] def checkAttributeNames(caseSensitive: Boolean): Unit = {
     // The constructor already rejects exact duplicates.

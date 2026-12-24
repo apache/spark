@@ -280,12 +280,11 @@ object SQLFunction {
       parser: ParserInterface): SQLFunction = {
     val isTableFunc = props(IS_TABLE_FUNC).toBoolean
     val collation = props.get(COLLATION)
-    val returnTypeText = props(RETURN_TYPE)
-    val returnType = StoredSqlText.withStoredText(returnTypeText) {
-      parseReturnTypeText(returnTypeText, isTableFunc, parser, collation)
+    val returnType = StoredSqlText.withStoredText {
+      parseReturnTypeText(props(RETURN_TYPE), isTableFunc, parser, collation)
     }
     val inputParam = props.get(INPUT_PARAM).map { text =>
-      StoredSqlText.withStoredText(text)(parseRoutineParam(text, parser, collation))
+      StoredSqlText.withStoredText(parseRoutineParam(text, parser, collation))
     }
     SQLFunction(
       name = identifier,

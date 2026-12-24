@@ -91,7 +91,7 @@ object StoredExpressionText {
   }
 
   private def parseStored(text: String): Expression =
-    StoredSqlText.withStoredText(text)(CatalystSqlParser.parseExpression(text))
+    StoredSqlText.withStoredText(CatalystSqlParser.parseExpression(text))
 
   /** Sets the ANSI value of the active session in `c`, and returns `c`. */
   private def withSessionAnsi(c: SQLConf): SQLConf = {

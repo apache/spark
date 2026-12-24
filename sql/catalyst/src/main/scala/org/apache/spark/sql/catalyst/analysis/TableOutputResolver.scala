@@ -841,8 +841,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
 
   private def readGenerationExpression(attr: Attribute): Option[() => Expression] = {
     GeneratedColumn.getGenerationExpression(attr.metadata)
-      .map(sql => () =>
-        StoredSqlText.withStoredText(sql)(CatalystSqlParser.parseExpression(sql)))
+      .map(sql => () => StoredSqlText.withStoredText(CatalystSqlParser.parseExpression(sql)))
   }
 
   // For table insertions, capture the overflow errors and show proper message.

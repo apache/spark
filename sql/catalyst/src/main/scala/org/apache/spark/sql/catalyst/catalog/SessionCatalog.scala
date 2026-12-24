@@ -2063,7 +2063,9 @@ class SessionCatalog(
     val funcName = function.name.funcName
     val inputParam = function.inputParam
     val returnParam = function.getTableFuncReturnCols
-    val (_, query) = function.getExpressionAndQuery(parser, isTableFunc = true)
+    val (_, query) = StoredSqlText.withStoredText {
+      function.getExpressionAndQuery(parser, isTableFunc = true)
+    }
     assert(query.isDefined,
       "SQL table function '" + function.name + "' could not be parsed. " +
       "Query could not be extracted from function body. " +
@@ -2085,7 +2087,7 @@ class SessionCatalog(
         param.takeRight(paramSize - input.size).map { p =>
           val defaultExpr = p.getDefault()
           if (defaultExpr.isDefined) {
-            parseDefault(defaultExpr.get, parser)
+            StoredSqlText.withStoredText(parseDefault(defaultExpr.get, parser))
           } else {
             throw QueryCompilationErrors.wrongNumArgsError(
               name, paramSize.toString, input.size)
@@ -2366,9 +2368,7 @@ class SessionCatalog(
         inputParams.get.map {
           p => p.getDefault() match {
             case Some(defaultExpr) =>
-              val parsed = StoredSqlText.withStoredText(defaultExpr) {
-                parseDefault(defaultExpr, parser)
-              }
+              val parsed = StoredSqlText.withStoredText(parseDefault(defaultExpr, parser))
               // This cast is needed to ensure the default value is of the target data type.
               InputParameter(p.name, Some(bindingCast(parsed, p.dataType)))
             case None =>

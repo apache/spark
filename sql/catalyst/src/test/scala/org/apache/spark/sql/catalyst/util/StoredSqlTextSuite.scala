@@ -41,17 +41,23 @@ class StoredSqlTextSuite extends SparkFunSuite with SQLHelper {
     withCaseInsensitiveObjects {
       val session = SQLConf.get
       Seq("OBJECT<a: INT, A: INT>", "array<object<a int, A int>>").foreach { text =>
-        StoredSqlText.withStoredText(text) {
+        StoredSqlText.withStoredText {
           assert(SQLConf.get eq session)
           assert(!SQLConf.get.caseSensitiveAnalysis)
           assert(CatalystSqlParser.parseDataType(text).existsRecursively(_ == mixed))
         }
       }
-      // The current settings are used as they are, not a copy.
-      Seq("STRUCT<a: INT>", "json_object('a', 1)", "objects").foreach { text =>
-        StoredSqlText.withStoredText(text)(assert(SQLConf.get eq session))
-      }
       assert(SQLConf.get eq session)
+      assert(!StoredSqlText.isParsingStoredText)
+      // The flag is restored when a stored parse throws, and a nested call keeps the outer value.
+      intercept[AnalysisException] {
+        StoredSqlText.withStoredText(CatalystSqlParser.parseDataType("OBJECT<"))
+      }
+      assert(!StoredSqlText.isParsingStoredText)
+      StoredSqlText.withStoredText {
+        StoredSqlText.withStoredText(assert(StoredSqlText.isParsingStoredText))
+        assert(StoredSqlText.isParsingStoredText)
+      }
       assert(!StoredSqlText.isParsingStoredText)
       // Text that a user writes is still checked.
       val e = intercept[AnalysisException](CatalystSqlParser.parseDataType(mixed.sql))
@@ -82,9 +88,15 @@ class StoredSqlTextSuite extends SparkFunSuite with SQLHelper {
         nullable = true, metadata)())
     }
     withCaseInsensitiveObjects {
-      val merged = Union.mergeChildOutputs(Seq(output(3), output(5))).head
-      assert(CharVarcharUtils.getRawTypeString(merged.metadata) ===
-        Some("struct<v:varchar(5),o:object<a:int,A:int>>"))
+      // Union merges VARCHAR types only when these are off.
+      withSQLConf(
+          SQLConf.LEGACY_UNION_VARCHAR_FIRST_CHILD_LENGTH.key -> "false",
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+        val merged = Union.mergeChildOutputs(Seq(output(3), output(5))).head
+        assert(CharVarcharUtils.getRawTypeString(merged.metadata) ===
+          Some("struct<v:varchar(5),o:object<a:int,A:int>>"))
+      }
     }
   }
 

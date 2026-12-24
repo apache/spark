@@ -317,7 +317,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
 
   /** Parses a type string that was stored in the metadata of a column. */
   private[sql] def parseRawType(raw: String): DataType = {
-    StoredSqlText.withStoredText(raw)(CatalystSqlParser.parseDataType(raw))
+    StoredSqlText.withStoredText(CatalystSqlParser.parseDataType(raw))
   }
 
   // `catalogString` leaves struct field names unquoted (as Hive expects), so use the physical

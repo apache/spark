@@ -241,7 +241,7 @@ object ResolveDefaultColumns extends QueryErrorsBase
     // Parse the expression.
     lazy val parser = new CatalystSqlParser()
     val parsed: Expression = try {
-      StoredSqlText.withStoredText(defaultSQL)(parser.parseExpression(defaultSQL))
+      StoredSqlText.withStoredText(parser.parseExpression(defaultSQL))
     } catch {
       case ex: ParseException =>
         throw QueryCompilationErrors.defaultValuesUnresolvedExprError(
@@ -343,7 +343,7 @@ object ResolveDefaultColumns extends QueryErrorsBase
 
     // Parse the expression.
     val resolvedExpr = Try(
-      StoredSqlText.withStoredText(defaultSQL)(Literal.fromSQL(defaultSQL))) match {
+      StoredSqlText.withStoredText(Literal.fromSQL(defaultSQL))) match {
       case Success(literal) =>
         val expr = literal match {
           // EXISTS_DEFAULT will have a cast from analyze() due to coerceDefaultValue

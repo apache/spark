@@ -100,7 +100,7 @@ private[sql] class TableConstraintResolution(
 
   private def parseCondition(c: Check): Expression =
     StoredExpressionFunctions.qualifyBuiltinFunctions(
-      StoredSqlText.withStoredText(c.predicateSql) {
+      StoredSqlText.withStoredText {
         catalogManager.v1SessionCatalog.parser.parseExpression(c.predicateSql)
       })
 
