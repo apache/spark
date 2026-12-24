@@ -3123,10 +3123,12 @@ class SubquerySuite extends SharedSparkSession
   test("correlated subqueries in HAVING over ROLLUP keep their outer references over a view " +
       "whose references share expression IDs") {
     // The fixed-point analyzer, also for the queries without a window function, which the
-    // single-pass resolver would resolve otherwise.
+    // single-pass resolver would resolve otherwise. HAVING is evaluated before the window
+    // functions, as the queries with a window function expect.
     withSQLConf(
       SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.HAVING_BEFORE_WINDOW_FUNCTIONS.key -> "true") {
       withTempView("sales") {
         // The references to a DataFrame view in a query share the expression IDs of its columns
         // until the analyzer deduplicates them.

@@ -3108,6 +3108,28 @@ Sort [region#x ASC NULLS FIRST], true
 
 
 -- !query
+SELECT region, SUM(amount) AS _w0, MAX(amount) AS _w0_1,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales
+GROUP BY region
+HAVING _w0 > 100 AND _w0_1 > 50
+ORDER BY region
+-- !query analysis
+Sort [region#x ASC NULLS FIRST], true
++- Project [region#x, _w0#xL, _w0_1#x, rnk#x]
+   +- Project [region#x, _w0#xL, _w0_1#x, _w0_2#xL, rnk#x, rnk#x]
+      +- Window [rank(_w0_2#xL) windowspecdefinition(_w0_2#xL DESC NULLS LAST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS rnk#x], [_w0_2#xL DESC NULLS LAST]
+         +- Filter ((_w0#xL > cast(100 as bigint)) AND (_w0_1#x > 50))
+            +- Aggregate [region#x], [region#x, sum(amount#x) AS _w0#xL, max(amount#x) AS _w0_1#x, sum(amount#x) AS _w0_2#xL]
+               +- SubqueryAlias regionsales
+                  +- View (`regionSales`, [region#x, quarter#x, amount#x])
+                     +- Project [cast(region#x as string) AS region#x, cast(quarter#x as string) AS quarter#x, cast(amount#x as int) AS amount#x]
+                        +- Project [region#x, quarter#x, amount#x]
+                           +- SubqueryAlias regionSales
+                              +- LocalRelation [region#x, quarter#x, amount#x]
+
+
+-- !query
 SELECT _w0, SUM(amount) AS revenue,
        RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
 FROM (SELECT region AS _w0, amount FROM regionSales)
@@ -3754,6 +3776,48 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "objectName" : "",
     "startIndex" : 109,
     "stopIndex" : 110,
+    "fragment" : ":c"
+  } ]
+}
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY region HAVING IDENTIFIER(:c) > 100' USING '_w0' AS d
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNBOUND_SQL_PARAMETER",
+  "sqlState" : "42P02",
+  "messageParameters" : {
+    "name" : "c"
+  },
+  "queryContext" : [ {
+    "objectType" : "EXECUTE IMMEDIATE",
+    "objectName" : "",
+    "startIndex" : 103,
+    "stopIndex" : 104,
+    "fragment" : ":c"
+  } ]
+}
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY ROLLUP(region) HAVING IDENTIFIER(:c) > 100' USING '_w0' AS d
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNBOUND_SQL_PARAMETER",
+  "sqlState" : "42P02",
+  "messageParameters" : {
+    "name" : "c"
+  },
+  "queryContext" : [ {
+    "objectType" : "EXECUTE IMMEDIATE",
+    "objectName" : "",
+    "startIndex" : 111,
+    "stopIndex" : 112,
     "fragment" : ":c"
   } ]
 }

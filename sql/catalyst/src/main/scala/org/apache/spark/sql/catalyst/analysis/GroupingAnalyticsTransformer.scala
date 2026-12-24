@@ -48,7 +48,7 @@ object GroupingAnalyticsTransformer extends SQLConfHelper with AliasHelper {
    * Marks `to` with [[GRAND_TOTAL_AGGREGATE_TAG]] if `from` has it. A rule that replaces a lowered
    * grand-total [[Aggregate]] by a new one must keep the marker, or a grouping function above the
    * new node fails as over an aggregate without GROUP BY. Only this tag is carried: the other tags
-   * of `from`, such as a plan id, belong to the node that replaces `from` in the plan.
+   * of `from`, such as a plan id, are not copied to `to`.
    */
   def copyGrandTotalAggregateTag(from: Aggregate, to: Aggregate): Unit = {
     if (from.getTagValue(GRAND_TOTAL_AGGREGATE_TAG).isDefined) {

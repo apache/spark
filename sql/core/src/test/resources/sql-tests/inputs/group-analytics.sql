@@ -804,6 +804,15 @@ GROUP BY region
 HAVING _w0 > 100
 ORDER BY region;
 
+-- When HAVING names both `_w0` and `_w0_1`, the generated column gets the first suffix that is
+-- free, `_w0_2`
+SELECT region, SUM(amount) AS _w0, MAX(amount) AS _w0_1,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales
+GROUP BY region
+HAVING _w0 > 100 AND _w0_1 > 50
+ORDER BY region;
+
 SELECT _w0, SUM(amount) AS revenue,
        RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
 FROM (SELECT region AS _w0, amount FROM regionSales)
@@ -960,7 +969,8 @@ EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionS
   GROUP BY region HAVING EXISTS (SELECT 1 FROM IDENTIFIER(:f)(array(_w0)) AS t(v) WHERE v > 100)
   ORDER BY region' USING 'explode' AS f;
 
--- ... while a parameter marker without a value fails as without window functions ...
+-- ... while a parameter marker without a value fails as without window functions, also when the
+-- query binds a value to another parameter marker ...
 SELECT region, SUM(SUM(amount)) OVER () AS total
 FROM regionSales
 GROUP BY region
@@ -970,6 +980,12 @@ SELECT region, SUM(SUM(amount)) OVER () AS total
 FROM regionSales
 GROUP BY ROLLUP(region)
 HAVING IDENTIFIER(:c) > 100;
+
+EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY region HAVING IDENTIFIER(:c) > 100' USING '_w0' AS d;
+
+EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY ROLLUP(region) HAVING IDENTIFIER(:c) > 100' USING '_w0' AS d;
 
 SELECT * FROM VALUES (1) AS o(x)
 WHERE EXISTS (SELECT region, SUM(SUM(amount)) OVER () AS total

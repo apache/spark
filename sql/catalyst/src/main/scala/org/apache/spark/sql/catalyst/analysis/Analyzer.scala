@@ -4654,15 +4654,22 @@ class Analyzer(
 
     def apply(plan: LogicalPlan): LogicalPlan = {
       val waiting = waitingAggregates(plan)
-      extractWindowExpressions(plan, a => waiting.exists(_ eq a))
+      // While a HAVING waits, whether this rule changes a subtree depends on the
+      // `ParameterizedQuery` above it, so the rule must not mark the subtrees that it leaves
+      // unchanged as ineffective. Otherwise, when `BindParameters` binds no value to the parameter
+      // marker, it removes the `ParameterizedQuery` but keeps these subtrees, and the rule would
+      // skip them in every later iteration, leaving the window functions in the Aggregate.
+      val traversalRuleId = if (waiting.isEmpty) ruleId else UnknownRuleId
+      extractWindowExpressions(plan, a => waiting.exists(_ eq a), traversalRuleId)
     }
 
     // We have to use transformDown at here to make sure the rule of
     // "Aggregate with Having clause" will be triggered.
     private def extractWindowExpressions(
         plan: LogicalPlan,
-        isWaiting: Aggregate => Boolean): LogicalPlan = plan.resolveOperatorsDownWithPruning(
-      _.containsPattern(WINDOW_EXPRESSION), ruleId) {
+        isWaiting: Aggregate => Boolean,
+        traversalRuleId: RuleId): LogicalPlan = plan.resolveOperatorsDownWithPruning(
+      _.containsPattern(WINDOW_EXPRESSION), traversalRuleId) {
 
       case Filter(condition, _) if hasWindowFunction(condition) =>
         throw QueryCompilationErrors.windowFunctionNotAllowedError("WHERE")
