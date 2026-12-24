@@ -445,6 +445,34 @@ class StreamingQueryManagerSuite extends StreamTest {
     }
   }
 
+  test("SPARK-60178: grouping IDs of commuted operands do not change on a restart") {
+    // The two products have equal hashes, and the two exact decimal sums have another type when
+    // they are re-associated, so neither pair is semantically equal.
+    val x = "(0.06D + 0.73D)"
+    val y = "(1.17D + 5.67D)"
+    val p = "CAST(2 AS DECIMAL(20, 18))"
+    val qr = "(CAST(1 AS DECIMAL(10, 0)) + CAST(2 AS DECIMAL(18, 0)))"
+    Seq(s"$x * $y, $y * $x", s"$p + $qr, $qr + $p").foreach { keys =>
+      def build(df: DataFrame): DataFrame = {
+        df.select("a").crossJoin(spark.sql(
+          s"SELECT grouping_id() AS k FROM VALUES (1) AS t(a) GROUP BY ROLLUP($keys)"))
+          .groupBy("k").count()
+      }
+      withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true") {
+        withTempDir { checkpointDir =>
+          val input = MemoryStream[(Double, Double, Double)]
+          Seq(true, false, true).zipWithIndex.foreach { case (reassociate, i) =>
+            assert(runInexactArithmeticQuery(input, checkpointDir, reassociate)(build).toSet ===
+              Set(Row(0L, i + 1L), Row(1L, i + 1L), Row(3L, i + 1L)))
+            if (i == 0) removeReassociationFromOffsetLog(checkpointDir)
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-60178: reject a restart whose analysis can match other inexact chains") {
     // Re-associating the chains, the analyzer replaces the selected sum, which is 0.0, by the
     // grouping expression, which is 1.0. In the second query, it does not find the selected sum as

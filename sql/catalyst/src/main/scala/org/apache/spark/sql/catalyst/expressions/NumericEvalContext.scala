@@ -40,26 +40,36 @@ import org.apache.spark.sql.internal.SQLConf
  *                                  DOUBLE and capped DECIMAL addition or multiplication.
  *                                  Corresponds to
  *                                  spark.sql.legacy.canonicalization.reassociateInexactArithmetic.
+ *                                  It does not affect the evaluation and is not a part of the
+ *                                  equality: only `Add` and `Multiply` compare it.
  */
-// scalastyle:off equals.hash.code
 case class NumericEvalContext private(
     evalMode: EvalMode.Value,
     allowDecimalPrecisionLoss: Boolean,
     reassociateInexactArithmetic: Boolean
 ) {
   def withReassociateInexactArithmetic(reassociate: Boolean): NumericEvalContext =
-    new NumericEvalContext(evalMode, allowDecimalPrecisionLoss, reassociate)
+    if (reassociate == reassociateInexactArithmetic) {
+      this
+    } else {
+      new NumericEvalContext(evalMode, allowDecimalPrecisionLoss, reassociate)
+    }
 
-  // Leaves out `reassociateInexactArithmetic`, so that adding it did not change the hash. The
-  // hashes of the operands order them in the canonical form of every commutative operator, and the
-  // order can decide the result type of an exact decimal chain, and so whether it re-associates.
+  override def equals(other: Any): Boolean = other match {
+    case that: NumericEvalContext =>
+      evalMode == that.evalMode && allowDecimalPrecisionLoss == that.allowDecimalPrecisionLoss
+    case _ => false
+  }
+
+  // The same hash as before `reassociateInexactArithmetic` was added. The hashes of the operands
+  // order them in the canonical form of every commutative operator, and the order can decide the
+  // result type of an exact decimal chain, and so whether it re-associates.
   override def hashCode(): Int = {
     val prefixHash = MurmurHash3.mix(MurmurHash3.productSeed, productPrefix.hashCode)
     val evalModeHash = MurmurHash3.mix(prefixHash, evalMode.##)
     MurmurHash3.finalizeHash(MurmurHash3.mix(evalModeHash, allowDecimalPrecisionLoss.##), 2)
   }
 }
-// scalastyle:on equals.hash.code
 
 case object NumericEvalContext {
 

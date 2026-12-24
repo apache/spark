@@ -4119,6 +4119,71 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     }
   }
 
+  test("SPARK-60178: a nested floating-point sum keeps the order of an integral chain") {
+    // The canonical casts of the two nested sums, which are 1 and -2, have equal hashes.
+    // Long.MaxValue + 1 overflows, but Long.MaxValue - 2 + 1 does not.
+    val z = "(id ^ 9223372036854775807L)"
+    val x = "CAST((id ^ 1L) + (-2D) + (id ^ 2L) AS BIGINT)"
+    val y = "CAST(((id ^ 2L) + (-2D)) + (id ^ -2L) AS BIGINT)"
+    val query = s"SELECT try_add(try_add($z, $x), $y), try_add(try_add($z, $y), $x) " +
+      "FROM range(0, 1, 1, 1)"
+    for (cse <- Seq("true", "false"); wholeStage <- Seq("true", "false")) {
+      withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true",
+        SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> cse,
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
+        checkAnswer(sql(query), Row(null, 9223372036854775806L))
+      }
+    }
+  }
+
+  test("SPARK-60178: ROLLUP keeps the grouping expressions that it kept before") {
+    // Grouping expressions that are semantically equal are dropped, which changes the IDs.
+    // The two products have equal hashes. The two decimal sums are exact, but re-associating them
+    // changes their type.
+    val x = "(0.06D + 0.73D)"
+    val y = "(1.17D + 5.67D)"
+    val p = "CAST(2 AS DECIMAL(20, 18))"
+    val qr = "(CAST(1 AS DECIMAL(10, 0)) + CAST(2 AS DECIMAL(18, 0)))"
+    for {
+      (first, second) <- Seq((s"$x * $y", s"$y * $x"), (s"$p + $qr", s"$qr + $p"))
+      reassociate <- Seq("true", "false")
+    } {
+      withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true",
+        SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key -> reassociate) {
+        checkAnswer(
+          sql(s"SELECT grouping_id() FROM VALUES (1) AS t(a) GROUP BY ROLLUP($first, $second)"),
+          Seq(Row(0L), Row(1L), Row(3L)))
+      }
+    }
+  }
+
+  test("SPARK-60178: GROUP BY matches an exact decimal sum above a sum that keeps its order") {
+    val p = "CAST(2 AS DECIMAL(20, 18))"
+    val q = "CAST(1 AS DECIMAL(10, 0))"
+    val r = "CAST(2 AS DECIMAL(18, 0))"
+    val e = s"CAST((($p + ($q + $r)) - 6) AS DECIMAL(11, 0))"
+    for (ansi <- Seq("true", "false"); reassociate <- Seq("true", "false")) {
+      withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> ansi,
+        SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true",
+        SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key -> reassociate) {
+        checkAnswer(
+          sql(
+            s"""
+               |SELECT ($e + b) + c
+               |FROM (SELECT CAST(id AS DECIMAL(10, 0)) AS b, CAST(id AS DECIMAL(9, 0)) AS c
+               |      FROM range(2))
+               |GROUP BY ($e + c) + b
+             """.stripMargin),
+          Seq(Row(BigDecimal(-1)), Row(BigDecimal(1))))
+      }
+    }
+  }
+
   test("SPARK-60178: the legacy setting of the reading session applies to a persisted view") {
     withTable("t") {
       withView("v") {

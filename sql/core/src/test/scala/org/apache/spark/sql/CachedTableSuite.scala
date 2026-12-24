@@ -3621,6 +3621,32 @@ class CachedTableSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-60178: sessions with another legacy setting share a cache that it cannot affect") {
+    val writer = spark.newSession()
+    val reader = spark.newSession()
+    writer.conf.set(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key, true)
+    reader.conf.set(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key, false)
+    val d = "CAST(id AS DOUBLE)"
+    val m = "CAST(id AS DECIMAL(38, 18))"
+    def isShared(expr: String): Boolean = {
+      val query = s"SELECT $expr AS v FROM range(2)"
+      val cached = writer.sql(query).cache()
+      try {
+        assert(cacheManager.lookupCachedData(writer.sql(query)).isDefined, expr)
+        cacheManager.lookupCachedData(reader.sql(query)).isDefined
+      } finally {
+        cached.unpersist()
+      }
+    }
+    Seq("sum(id)", "avg(id)", "id - 1", "id / 2", "id % 2", "id * 2", "id + 2", "id + 2 + id",
+      s"$d + 1D", s"$d * 2D", s"sum($d + 1D)", s"$m + $m").foreach { expr =>
+      assert(isShared(expr), expr)
+    }
+    Seq(s"$d + 1D + 2D", s"sum($d * 2D * 3D)", s"$m + $m + $m").foreach { expr =>
+      assert(!isShared(expr), expr)
+    }
+  }
+
   private def cacheManager = spark.sharedState.cacheManager
 
   private def pinTable(

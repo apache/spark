@@ -338,10 +338,11 @@ abstract class Expression extends TreeNode[Expression] {
    *   2. Reorder the canonicalized child expressions by their hashcode.
    * This means that the lazy `cannonicalized` is called and computed only on the root of the
    * adjacent expressions.
-   * Resolved FLOAT and DOUBLE `Add` and `Multiply`, and DECIMAL ones whose result is capped at the
-   * maximum precision, are the exception: as they are not associative, each node only reorders
-   * its two direct children (see `orderBinaryCommutative` and `BinaryArithmetic.isNonAssociative`),
-   * unless `spark.sql.legacy.canonicalization.reassociateInexactArithmetic` is enabled.
+   * Chains of FLOAT and DOUBLE `Add` and `Multiply`, and DECIMAL ones whose result is capped at the
+   * maximum precision, are not associative. They are gathered and reordered in the same way, but
+   * their canonical forms are equal only if the chains also associate the operands in the same way
+   * (see `BinaryArithmetic.association`), unless
+   * `spark.sql.legacy.canonicalization.reassociateInexactArithmetic` is enabled.
    */
   lazy val canonicalized: Expression = withCanonicalizedChildren
 
@@ -1495,139 +1496,27 @@ trait CommutativeExpression extends Expression {
     gatherCommutative(this, f).sortBy(_.hashCode())
 
   /**
-   * Reorders only the two direct children of a binary commutative operator, without flattening
-   * adjacent operators. Used when the operator is commutative but not associative, e.g.
-   * floating-point addition and multiplication, and decimal ones capped at the maximum precision.
-   *
-   * `buildBinaryOp` is defined for the operators of this class that are canonicalized this way,
-   * and builds such an operator from its reordered children. Returns None if it is not defined
-   * for this operator. An unresolved operand, or one that is not FLOAT, DOUBLE or DECIMAL, rules
-   * the chain out before the walk.
-   *
-   * The nested operators of the same class are canonicalized first, bottom-up and without
-   * recursion, so that a deep chain of them does not overflow the stack, and each operator's
-   * canonical form is built over its children's cached ones. Canonicalizing every operator of an
-   * n-operand chain, as subexpression elimination does, then builds O(n) nodes.
-   */
-  protected def orderBinaryCommutative(
-      buildBinaryOp: PartialFunction[Expression, (Expression, Expression) => Expression])
-    : Option[Expression] = {
-    val outerChain = CommutativeExpression.chainBeingCanonicalized.get
-    if (outerChain != null && outerChain.containsKey(this)) {
-      // Called by the walk below: the nested operators of this class are already canonicalized.
-      Some(buildOrderedBinaryOp(buildBinaryOp(this)))
-    } else {
-      // Finds an operand of another class in O(1) for left-deep and right-deep chains.
-      var operand: Expression = this
-      while (operand.getClass == getClass) {
-        val Seq(l, r) = operand.children
-        operand = if (r.getClass != getClass) r else l
-      }
-      val operandCanQualify = operand.resolved && (operand.dataType match {
-        case FloatType | DoubleType | _: DecimalType => true
-        case _ => false
-      })
-      if (!operandCanQualify) {
-        None
-      } else {
-        val nested = scala.collection.mutable.ArrayBuffer[Expression]()
-        val stack = scala.collection.mutable.Stack[Expression](this)
-        while (stack.nonEmpty) {
-          val current = stack.pop()
-          if (current.getClass == getClass) {
-            nested += current
-            current.children.foreach(stack.push)
-          }
-        }
-        // Pre-order reversed: every operator comes after the operators nested in it.
-        val chain = new java.util.IdentityHashMap[Expression, java.lang.Boolean]()
-        CommutativeExpression.chainBeingCanonicalized.set(chain)
-        try {
-          nested.reverseIterator.foreach { e =>
-            if (buildBinaryOp.isDefinedAt(e)) {
-              chain.put(e, java.lang.Boolean.TRUE)
-              if (e ne this) e.canonicalized
-            }
-          }
-        } finally {
-          CommutativeExpression.chainBeingCanonicalized.set(outerChain)
-        }
-        if (chain.containsKey(this)) Some(buildOrderedBinaryOp(buildBinaryOp(this))) else None
-      }
-    }
-  }
-
-  /** The canonicalized children of this binary operator, in an order that ignores theirs. */
-  protected def orderedBinaryOperands: (Expression, Expression) = {
-    val Seq(l, r) = children.map(_.canonicalized)
-    if (CommutativeExpression.compareCanonicalized(l, r) <= 0) (l, r) else (r, l)
-  }
-
-  private def buildOrderedBinaryOp(build: (Expression, Expression) => Expression): Expression = {
-    val (l, r) = orderedBinaryOperands
-    val result = build(l, r)
-    // Computed bottom-up here, so that checking a deep chain later does not recurse through it.
-    result.resolved
-    result
-  }
-
-  /**
    * Helper method to generated a canonicalized plan. If the number of operands are
    * greater than the MULTI_COMMUTATIVE_OP_OPT_THRESHOLD, this method creates a
-   * [[MultiCommutativeOp]] as the canonicalized plan.
+   * [[MultiCommutativeOp]] as the canonicalized plan. It also does so for a shorter chain of three
+   * or more operands if `isNonAssociative` is true, as nested binary operators would lose how the
+   * original chain associates them.
    */
   protected def buildCanonicalizedPlan(
       collectOperands: PartialFunction[Expression, Seq[Expression]],
       buildBinaryOp: (Expression, Expression) => Expression,
-      evalContext: Option[NumericEvalContext] = None): Expression = {
+      evalContext: Option[NumericEvalContext] = None,
+      isNonAssociative: => Boolean = false): Expression = {
     val operands = orderCommutative(collectOperands)
     val reorderResult =
-      if (operands.length < SQLConf.get.getConf(MULTI_COMMUTATIVE_OP_OPT_THRESHOLD)) {
+      if (operands.length < SQLConf.get.getConf(MULTI_COMMUTATIVE_OP_OPT_THRESHOLD) &&
+          (operands.length <= 2 || !isNonAssociative)) {
         operands.reduce(buildBinaryOp)
       } else {
         MultiCommutativeOp(operands, this.getClass, evalContext)(this)
       }
     reorderResult
   }
-}
-
-object CommutativeExpression {
-  // The operators of the chain that `orderBinaryCommutative` canonicalizes bottom-up on this
-  // thread, or null.
-  private val chainBeingCanonicalized =
-    new ThreadLocal[java.util.IdentityHashMap[Expression, java.lang.Boolean]]
-
-  /**
-   * Compares the two canonicalized operands of a binary operator by `hashCode`, and unequal
-   * operands with equal hashes by their structure, so that their order does not depend on the
-   * order of the original operands. The operands of a flattened chain are not compared this way:
-   * they keep their order when their hashes are equal, as re-associating an integral chain can
-   * change its value (SPARK-62225).
-   */
-  private def compareCanonicalized(x: Expression, y: Expression): Int = {
-    val result = Integer.compare(x.hashCode(), y.hashCode())
-    if (result != 0 || (x eq y)) result else compareStructure(x, y)
-  }
-
-  private def compareStructure(x: Expression, y: Expression): Int = {
-    val pairs = scala.collection.mutable.Stack[(Expression, Expression)]((x, y))
-    var result = 0
-    while (result == 0 && pairs.nonEmpty) {
-      val (a, b) = pairs.pop()
-      if (a ne b) {
-        result = Integer.compare(a.hashCode(), b.hashCode())
-        if (result == 0) result = a.getClass.getName.compareTo(b.getClass.getName)
-        if (result == 0) result = Integer.compare(a.children.length, b.children.length)
-        if (result == 0) result = nodeString(a).compareTo(nodeString(b))
-        if (result == 0) a.children.zip(b.children).reverseIterator.foreach(pairs.push)
-      }
-    }
-    result
-  }
-
-  // A leaf's arguments omit some of its identity, such as an attribute's expression ID.
-  private def nodeString(e: Expression): String =
-    if (e.children.isEmpty) e.toString else e.argString(Int.MaxValue)
 }
 
 /**
@@ -1639,16 +1528,16 @@ object CommutativeExpression {
  * The MultiCommutativeOp memory optimization is applied to the following commutative
  * expressions:
  *      Add, Multiply, And, Or, BitwiseAnd, BitwiseOr, BitwiseXor.
- * Resolved FLOAT and DOUBLE Add and Multiply, and DECIMAL ones whose result is capped at the
- * maximum precision, build it only when
- * `spark.sql.legacy.canonicalization.reassociateInexactArithmetic` is enabled; otherwise they are
- * canonicalized per operator (see `CommutativeExpression.orderBinaryCommutative`).
+ * Two instances for chains of Add or Multiply that are not associative are equal only if the chains
+ * also associate the operands in the same way (see `BinaryArithmetic.association`). The hash does
+ * not depend on that, so the order of operands that contain such chains does not either.
  * @param operands A sequence of operands that produces a commutative expression tree.
  * @param opCls The class of the root operator of the expression tree.
  * @param evalContext The optional expression evaluation context.
  * @param originalRoot Root operator of the commutative expression tree before canonicalization.
  *                     This object reference is used to deduce the return dataType of Add and
- *                     Multiply operations when the input datatype is decimal.
+ *                     Multiply operations when the input datatype is decimal, and how a
+ *                     non-associative chain associates its operands.
  */
 case class MultiCommutativeOp(
     operands: Seq[Expression],
@@ -1688,6 +1577,22 @@ case class MultiCommutativeOp(
     this.copy(operands = newChildren)(originalRoot)
 
   override protected final def otherCopyArgs: Seq[AnyRef] = originalRoot :: Nil
+
+  // Not cached, as the canonical forms of all the operators of a long chain can be kept.
+  private def association: Option[BinaryArithmetic.Association] = originalRoot match {
+    case root @ (_: Add | _: Multiply) =>
+      BinaryArithmetic.association(root.asInstanceOf[BinaryArithmetic])
+    case _ => None
+  }
+
+  override def equals(other: Any): Boolean = other match {
+    case that: MultiCommutativeOp =>
+      (this eq that) || (opCls == that.opCls && evalContext == that.evalContext &&
+        operands == that.operands && association == that.association)
+    case _ => false
+  }
+
+  override def hashCode(): Int = super.hashCode()
 }
 
 /**
