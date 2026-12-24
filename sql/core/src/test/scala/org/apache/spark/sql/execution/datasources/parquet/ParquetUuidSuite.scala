@@ -35,6 +35,7 @@ import org.apache.spark.{SparkException, SparkThrowable}
 import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
 import org.apache.spark.sql.catalyst.util.UuidUtils
 import org.apache.spark.sql.execution.FileSourceScanExec
+import org.apache.spark.sql.execution.datasources.VariantMetadata
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -312,15 +313,28 @@ class ParquetUuidSuite extends QueryTest with ParquetTest with SharedSparkSessio
       } finally {
         writer.close()
       }
-      for (enabled <- Seq("false", "true")) {
+      for (enabled <- Seq(false, true); pushdown <- Seq(false, true)) {
         withSQLConf(
-            SQLConf.UUID_TYPE_ENABLED.key -> enabled,
+            SQLConf.UUID_TYPE_ENABLED.key -> enabled.toString,
+            SQLConf.PUSH_VARIANT_INTO_SCAN.key -> pushdown.toString,
             SQLConf.VARIANT_ALLOW_READING_SHREDDED.key -> "true",
+            SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
             SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "true") {
           withAllParquetReaders {
-            val e = intercept[SparkException] {
-              spark.read.schema("v VARIANT").parquet(file.getPath).collect()
+            val df = spark.read.schema("v VARIANT").parquet(file.getPath)
+            val plan = df.queryExecution.executedPlan
+            val scan = plan.collectFirst { case s: FileSourceScanExec => s }.getOrElse {
+              fail(s"Expected a Parquet scan: $plan")
             }
+            assert(scan.supportsColumnar == SQLConf.get.parquetVectorizedReaderEnabled, plan)
+            val requested = scan.requiredSchema("v").dataType
+            if (pushdown) {
+              assert(VariantMetadata.isVariantStruct(requested), plan)
+            } else {
+              assert(requested == VariantType, plan)
+            }
+            val e = intercept[SparkException] { df.collect() }
             val errors = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
               .collect { case t: SparkThrowable => t.getCondition }.toList
             assert(errors.contains("PARQUET_TYPE_ILLEGAL"), errors)

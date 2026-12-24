@@ -127,7 +127,8 @@ case class CreateTableLikeCommand(
 
     val newTableSchema = CharVarcharUtils.getRawSchema(
       sourceTableDesc.schema, sparkSession.sessionState.conf)
-    // LIKE copies the catalog schema without going through DataSource.validateSchema.
+    // LIKE copies the catalog schema without DataSource.resolveRelation, so it skips the UUID
+    // checks that DataSourceUtils.verifySchema makes for CREATE TABLE.
     if (newTableSchema.existsRecursively(_ == UuidType)) {
       val conf = sparkSession.sessionState.conf
       TypeUtils.failUnsupportedDataType(newTableSchema, conf)
