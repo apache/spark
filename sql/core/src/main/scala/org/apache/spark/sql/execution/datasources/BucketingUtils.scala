@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution.datasources
 
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SpecificInternalRow, UnsafeProjection}
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
-import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.types.{DataType, SqlObjectType}
 import org.apache.spark.sql.util.SchemaUtils
 
 object BucketingUtils {
@@ -54,7 +54,9 @@ object BucketingUtils {
     bucketIdGenerator(mutableInternalRow).getInt(0)
   }
 
-  def canBucketOn(dataType: DataType): Boolean = !SchemaUtils.hasNonUTF8BinaryCollation(dataType)
+  def canBucketOn(dataType: DataType): Boolean =
+    !SchemaUtils.hasNonUTF8BinaryCollation(dataType) &&
+      !dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
 
   def bucketIdToString(id: Int): String = f"_$id%05d"
 }

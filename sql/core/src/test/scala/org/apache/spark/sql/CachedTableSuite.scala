@@ -38,7 +38,7 @@ import org.apache.spark.sql.catalyst.analysis.AsOfVersion
 import org.apache.spark.sql.catalyst.analysis.TempTableAlreadyExistsException
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{BROADCAST, Join, JoinStrategyHint, LogicalPlan, SHUFFLE_HASH, SubqueryAlias, UnaryNode}
-import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, DateTimeConstants}
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharReadPolicy, DateTimeConstants}
 import org.apache.spark.sql.connector.catalog.{Column => V2Column}
 import org.apache.spark.sql.connector.catalog.BasicInMemoryTableCatalog
 import org.apache.spark.sql.connector.catalog.CatalogPlugin
@@ -2199,7 +2199,8 @@ class CachedTableSuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-62530: a flag-off V2 cache hit retains its output with fresh IDs") {
+  test("SPARK-62530: a V2 cache hit under other CHAR/VARCHAR typing gets fresh IDs and the " +
+    "current types") {
     withCharVarcharCacheTable { t =>
       val flag = SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key
       withSQLConf(flag -> "false", SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
@@ -2216,12 +2217,55 @@ class CachedTableSuite extends SharedSparkSession
             val fresh = spark.table(t)
             val r = relation(fresh)
             assert(r.outputSet.intersect(original.outputSet).isEmpty)
-            val types = if (inScan) Seq(CharType(3), VarcharType(2)) else cachedTypes
-            assert(r.output.map(_.dataType) == types)
+            // With or without scan reads, the hit is built again with the current types.
+            assert(r.output.map(_.dataType) == Seq(CharType(3), VarcharType(2)))
             assert(r.charVarcharReadMode == Option.when(inScan)(CharVarcharReadMode.Padding))
             // Both paths must apply the fresh read's padding to the raw cached table.
             checkAnswer(fresh.selectExpr("octet_length(c)"), Row(3))
           }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: a V2 cache hit under another read-side padding setting keeps the cached " +
+    "output with fresh IDs and the current read policy") {
+    withCharVarcharCacheTable { t =>
+      val padding = SQLConf.READ_SIDE_CHAR_PADDING.key
+      withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "false") {
+        def relation(df: DataFrame): DataSourceV2Relation =
+          df.queryExecution.analyzed.collectFirst { case r: DataSourceV2Relation => r }.get
+        val (cached, original) = withSQLConf(padding -> "false") {
+          val df = spark.table(t).cache()
+          (df, relation(df))
+        }
+        try {
+          assert(original.output.map(_.dataType) == Seq(StringType, StringType))
+          withSQLConf(padding -> "true") {
+            val policy = CharVarcharReadPolicy.fromConf(spark.sessionState.conf)
+            // Only the read mode differs, so the hit keeps the cached output.
+            assert(policy != original.readPolicy)
+            assert(policy.firstClassTypes == original.readPolicy.firstClassTypes)
+            val kept = DataSourceV2Relation.newInstanceForRead(original)
+            assert(kept.output.map(a => (a.name, a.dataType, a.metadata)) ==
+              original.output.map(a => (a.name, a.dataType, a.metadata)))
+            // In the analyzed read, read-side padding removes the CHAR/VARCHAR metadata from the
+            // relation's output and pads in a projection above it.
+            val fresh = spark.table(t)
+            for (r <- Seq(kept, relation(fresh))) {
+              assert(r.table eq original.table)
+              assert(r.output.map(_.dataType) == Seq(StringType, StringType))
+              assert(r.outputSet.intersect(original.outputSet).isEmpty)
+              // The read projection above the relation takes its read mode from this policy.
+              assert(r.readPolicy == policy)
+              assert(r.charVarcharReadMode.isEmpty)
+            }
+            assertCached(fresh)
+            // The read pads the raw cached CHAR value.
+            checkAnswer(fresh.selectExpr("octet_length(c)"), Row(3))
+          }
+        } finally {
+          cached.unpersist()
         }
       }
     }

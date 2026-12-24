@@ -184,6 +184,21 @@ class OffsetSeqLogSuite extends SharedSparkSession {
       SQLConf.PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN.key).contains("false"))
   }
 
+  test("SPARK-63142: old checkpoints keep pushing stateful joins through streaming aggregates") {
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    val entry = SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE
+    assert(!metadata.conf.contains(entry.key))
+    assert(OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+  }
+
+  test("SPARK-63142: new checkpoints keep stateful joins above streaming aggregates") {
+    val metadata = OffsetSeqMetadata(
+      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
+    assert(metadata.conf.get(
+      SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE.key).contains("false"))
+  }
+
   test("SPARK-62478: old checkpoints keep pushing stateful joins through streaming unions") {
     val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsetSeq.metadataOpt.get
@@ -212,6 +227,21 @@ class OffsetSeqLogSuite extends SharedSparkSession {
       batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
     assert(metadata.conf.get(
       SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key).contains("false"))
+  }
+
+  test("SPARK-63143: old checkpoints keep removing streaming limits") {
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    val entry = SQLConf.CAN_REMOVE_STREAMING_LIMIT
+    assert(!metadata.conf.contains(entry.key))
+    assert(OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+  }
+
+  test("SPARK-63143: new checkpoints keep streaming limits") {
+    val metadata = OffsetSeqMetadata(
+      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
+    assert(metadata.conf.get(
+      SQLConf.CAN_REMOVE_STREAMING_LIMIT.key).contains("false"))
   }
 
   test("SPARK-62246: old checkpoints keep both key columns of a DataFrame ASOF join") {
@@ -260,10 +290,52 @@ class OffsetSeqLogSuite extends SharedSparkSession {
       metadata, SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION) == "0")
   }
 
-  test("SPARK-60632: regex pattern cost estimate is version 1 for new checkpoints") {
+  test("SPARK-60632: regex pattern cost estimate is version 2 for new checkpoints") {
     val metadata = OffsetSeqMetadata(
       batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
-    assert(metadata.conf.get(SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key).contains("1"))
+    assert(metadata.conf.get(SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key).contains("2"))
+  }
+
+  test("SPARK-60844: old checkpoints keep RLIKE simplification disabled") {
+    val entry = SQLConf.RLIKE_SIMPLIFICATION_ENABLED
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    assert(!metadata.conf.contains(entry.key))
+    assert(OffsetSeqMetadata.readValue(metadata, entry) === "false")
+
+    val restored = new SQLConf
+    val startup = new SQLConf
+    Seq(restored, startup).foreach(_.setConf(entry, true))
+    OffsetSeqMetadata.setSessionConf(metadata, restored)
+    OffsetSeqMetadata.setConfWithoutLogging(metadata, startup)
+    assert(!restored.getConf(entry))
+    assert(!startup.getConf(entry))
+  }
+
+  test("SPARK-60844: new checkpoints pin RLIKE simplification across restarts") {
+    val entry = SQLConf.RLIKE_SIMPLIFICATION_ENABLED
+    assert(OffsetSeqMetadata(0, 0, spark.conf).conf.get(entry.key).contains("false"))
+
+    Seq(false, true).foreach { enabled =>
+      withSQLConf(
+          entry.key -> enabled.toString,
+          SQLConf.STATEFUL_SHUFFLE_PARTITIONS_INTERNAL.key -> "3") {
+        val metadatas = Seq(
+          OffsetSeqMetadata(0, 0, spark.conf),
+          OffsetSeqMetadataV2(0, 0, spark.conf))
+        metadatas.foreach { metadata =>
+          assert(metadata.conf.get(entry.key).contains(enabled.toString))
+
+          val restored = new SQLConf
+          val startup = new SQLConf
+          Seq(restored, startup).foreach(_.setConf(entry, !enabled))
+          OffsetSeqMetadata.setSessionConf(metadata, restored)
+          OffsetSeqMetadata.setConfWithoutLogging(metadata, startup)
+          assert(restored.getConf(entry) == enabled)
+          assert(startup.getConf(entry) == enabled)
+        }
+      }
+    }
   }
 
   test("SPARK-60885: avoidDoubleFilterEval defaults to false for checkpoints written " +

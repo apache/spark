@@ -28,7 +28,11 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, caseSensitiveResolution}
 import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
-import org.apache.spark.sql.catalyst.types.{DataTypeUtils, PhysicalDataType, UninitializedPhysicalType}
+import org.apache.spark.sql.catalyst.types.{
+  DataTypeUtils,
+  PhysicalDataType,
+  PhysicalStructType,
+  UninitializedPhysicalType}
 import org.apache.spark.sql.catalyst.util.{CollationFactory, StringConcat}
 import org.apache.spark.sql.errors.DataTypeErrors
 import org.apache.spark.sql.internal.SQLConf
@@ -61,6 +65,77 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     val map = MapType(StringType, IntegerType)
 
     assert(MapType(StringType, IntegerType, true) === map)
+  }
+
+  test("construct a SqlObjectType") {
+    val fields = Array(
+      StructField("a", IntegerType, nullable = false),
+      StructField("b", ArrayType(StringType)))
+    val objectType = SqlObjectType(fields)
+
+    assert(objectType === SqlObjectType(fields.clone()))
+    assert(objectType.hashCode === SqlObjectType(fields.clone()).hashCode)
+    assert(objectType !== StructType(fields))
+    assert(objectType.toString === "SqlObjectType(StructField(a,IntegerType,false)," +
+      "StructField(b,ArrayType(StringType,true),true))")
+    assert(objectType.simpleString === "object<a:int,b:array<string>>")
+    assert(objectType.simpleString(1) === "object<a:int,... 1 more fields>")
+    assert(objectType.catalogString === "object<a:int,b:array<string>>")
+    assert(objectType.sql === "OBJECT<a: INT NOT NULL, b: ARRAY<STRING>>")
+
+    val emptyObject = SqlObjectType(Array.empty)
+    assert(emptyObject.simpleString === "object<>")
+    assert(emptyObject.catalogString === "object<>")
+    assert(emptyObject.sql === "OBJECT<>")
+
+    val threeFieldObject = SqlObjectType(Array(
+      StructField("a", IntegerType),
+      StructField("b", IntegerType),
+      StructField("c", IntegerType)))
+    withSQLConf(SQLConf.MAX_TO_STRING_FIELDS.key -> "2") {
+      assert(threeFieldObject.simpleString === "object<a:int,b:int,... 1 more fields>")
+      assert(threeFieldObject.catalogString === "object<a:int,b:int,c:int>")
+    }
+    val nestedObject = SqlObjectType(Array(StructField("o", threeFieldObject)))
+    assert(nestedObject.simpleString(2) ===
+      "object<o:object<a:int,b:int,... 1 more fields>>")
+  }
+
+  test("SPARK-62155: DataType.fromDDL creates OBJECT only when enabled; fromJson is ungated") {
+    val objectType = SqlObjectType(Array(
+      StructField("a", IntegerType, nullable = false),
+      StructField("b", ArrayType(StringType)),
+      StructField("c", SqlObjectType(Array.empty))))
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      assert(DataType.fromDDL(objectType.sql) === objectType)
+      assert(DataType.fromDDL(objectType.catalogString) === objectType.asNullable)
+      assert(DataType.fromJson(objectType.json) === objectType)
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[SparkException](DataType.fromDDL(objectType.sql)),
+        condition = "FEATURE_NOT_ENABLED",
+        parameters = Map(
+          "featureName" -> "OBJECT type",
+          "configKey" -> "spark.sql.objectType.enabled",
+          "configValue" -> "true"))
+      assert(DataType.fromJson(objectType.json) === objectType)
+    }
+  }
+
+  test("StructLike extracts STRUCT and OBJECT layouts") {
+    val fields = Array(StructField("a", IntegerType))
+
+    assert(StructLike.unapply(StructType(fields)).exists(_.sameElements(fields)))
+    assert(StructLike.unapply(SqlObjectType(fields)).exists(_.sameElements(fields)))
+    assert(StructLike.unapply(ArrayType(IntegerType)).isEmpty)
+  }
+
+  test("STRUCT and OBJECT have the same physical layout") {
+    val fields = Array(StructField("a", IntegerType))
+
+    assert(PhysicalDataType(StructType(fields)) === PhysicalStructType(fields))
+    assert(PhysicalDataType(SqlObjectType(fields)) === PhysicalStructType(fields))
   }
 
   test("construct with add") {
@@ -209,6 +284,76 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     assert(arrayType.existsRecursively(_.isInstanceOf[MapType]))
     assert(arrayType.existsRecursively(_.isInstanceOf[ArrayType]))
     assert(!arrayType.existsRecursively(_.isInstanceOf[IntegerType]))
+  }
+
+  test("SqlObjectType recursive helpers") {
+    val metadata = new MetadataBuilder().putString("key", "value").build()
+    val nestedObject = SqlObjectType(Array(
+      StructField("value", LongType, nullable = false, metadata)))
+    val objectType = SqlObjectType(Array(
+      StructField(
+        "nested",
+        StructType(Array(
+          StructField(
+            "items",
+            ArrayType(
+              MapType(StringType, nestedObject, valueContainsNull = false),
+              containsNull = false),
+            nullable = false,
+            metadata))),
+        nullable = false,
+        metadata)))
+
+    val nullableObject = objectType.asNullable
+    val nullableStruct = nullableObject.fields.head.dataType.asInstanceOf[StructType]
+    val nullableArray = nullableStruct.fields.head.dataType.asInstanceOf[ArrayType]
+    val nullableMap = nullableArray.elementType.asInstanceOf[MapType]
+    val nullableNestedObject = nullableMap.valueType.asInstanceOf[SqlObjectType]
+    assert(nullableObject.fields.head.nullable)
+    assert(nullableStruct.fields.head.nullable)
+    assert(nullableArray.containsNull)
+    assert(nullableMap.valueContainsNull)
+    assert(nullableNestedObject.fields.head.nullable)
+    assert(nullableObject.fields.head.metadata === metadata)
+    assert(nullableStruct.fields.head.metadata === metadata)
+    assert(nullableNestedObject.fields.head.metadata === metadata)
+
+    assert(objectType.existsRecursively(_ == nestedObject))
+    assert(objectType.existsRecursively(_.isInstanceOf[StructType]))
+    assert(objectType.existsRecursively(_.isInstanceOf[ArrayType]))
+    assert(objectType.existsRecursively(_.isInstanceOf[MapType]))
+    assert(objectType.existsRecursively(_.isInstanceOf[LongType]))
+    assert(!objectType.existsRecursively(_.isInstanceOf[DoubleType]))
+
+    val transformed = objectType.transformRecursively {
+      case _: SqlObjectType => StringType
+      case _: StructType => fail("root transformation should stop recursion")
+    }
+    assert(transformed === StringType)
+
+    // A leaf rewrite recurses through every nested type and keeps names, nullability and
+    // metadata.
+    val leafRewritten = objectType.transformRecursively {
+      case LongType => IntegerType
+    }
+    val expectedLeafRewrite = SqlObjectType(Array(
+      StructField(
+        "nested",
+        StructType(Array(
+          StructField(
+            "items",
+            ArrayType(
+              MapType(
+                StringType,
+                SqlObjectType(Array(
+                  StructField("value", IntegerType, nullable = false, metadata))),
+                valueContainsNull = false),
+              containsNull = false),
+            nullable = false,
+            metadata))),
+        nullable = false,
+        metadata)))
+    assert(leafRewritten === expectedLeafRewrite)
   }
 
   test("SPARK-36224: Backwards compatibility test for NullType.json") {
@@ -415,6 +560,15 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
   checkDataTypeFromJson(structType)
   checkDataTypeFromDDL(structType)
 
+  val objectType = SqlObjectType(Array(
+    StructField(
+      "nested",
+      ArrayType(SqlObjectType(Array(
+        StructField("value", MapType(StringType, IntegerType), nullable = false, metadata))),
+        containsNull = false),
+      nullable = false)))
+  checkDataTypeFromJson(objectType)
+
   test("fromJson throws an exception when given type string is invalid") {
     checkError(
       exception = intercept[SparkIllegalArgumentException] {
@@ -495,6 +649,10 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
   checkDefaultSize(MapType(IntegerType, StringType, true), 24)
   checkDefaultSize(MapType(IntegerType, ArrayType(DoubleType), false), 12)
   checkDefaultSize(structType, 20)
+  checkDefaultSize(
+    SqlObjectType(Array(StructField("a", IntegerType), StructField("b", LongType))),
+    12)
+  checkDefaultSize(SqlObjectType(Array.empty), 0)
   checkDefaultSize(CharType(5), 5)
   checkDefaultSize(CharType(100), 100)
   checkDefaultSize(VarcharType(5), 5)
@@ -1435,6 +1593,45 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
       },
       condition = "INVALID_JSON_DATA_TYPE_FOR_COLLATIONS",
       parameters = Map("jsonType" -> "map")
+    )
+  }
+
+  test("object field has collation metadata") {
+    val json =
+      s"""
+         |{
+         |  "type": "struct",
+         |  "fields": [
+         |    {
+         |      "name": "objField",
+         |      "type": {
+         |        "type": "object",
+         |        "fields": [
+         |          {
+         |            "name": "a",
+         |            "type": "string",
+         |            "nullable": true,
+         |            "metadata": {}
+         |          }
+         |        ]
+         |      },
+         |      "nullable": true,
+         |      "metadata": {
+         |        "${DataType.COLLATIONS_METADATA_KEY}": {
+         |          "objField": "icu.UNICODE"
+         |        }
+         |      }
+         |    }
+         |  ]
+         |}
+         |""".stripMargin
+
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        DataType.fromJson(json)
+      },
+      condition = "INVALID_JSON_DATA_TYPE_FOR_COLLATIONS",
+      parameters = Map("jsonType" -> "object")
     )
   }
 
