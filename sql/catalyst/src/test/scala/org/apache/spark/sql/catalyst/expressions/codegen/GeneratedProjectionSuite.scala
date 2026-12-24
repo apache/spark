@@ -241,12 +241,13 @@ class GeneratedProjectionSuite extends SparkFunSuite with ExpressionEvalHelper {
   test("SPARK-22699: GenerateSafeProjection should not use global variables for struct") {
     val safeProj = GenerateSafeProjection.generate(
       Seq(BoundReference(0, new StructType().add("i", IntegerType), true)))
+    // Only the references object and the mutableRow, no variable for the struct field. The
+    // outer-instance reference `this$0` is left out: Janino always emits it, while javac
+    // (used by `spark.sql.codegen.compiler=jdk`) drops it when it is unused.
     val globalVariables = safeProj.getClass.getDeclaredFields
-    // We need always 3 variables:
-    // - one is a reference to this
-    // - one is the references object
-    // - one is the mutableRow
-    assert(globalVariables.length == 3)
+      .filterNot(f => f.isSynthetic || f.getName.startsWith("this$"))
+      .map(_.getName)
+    assert(globalVariables.toSet == Set("references", "mutableRow"))
   }
 
   test("SPARK-18016: generated projections on wider table requiring state compaction") {
