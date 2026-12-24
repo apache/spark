@@ -31,6 +31,7 @@ import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.encoders.{AgnosticEncoder, OuterScopes}
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders._
 import org.apache.spark.sql.errors.ExecutionErrors
+import org.apache.spark.sql.internal.SqlApiConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.{CalendarInterval, VariantVal}
 
@@ -317,6 +318,15 @@ object ScalaReflection extends ScalaReflection {
 
       // Leaf encoders
       case t if isSubtype(t, localTypeOf[String]) => StringEncoder
+      // A registered UDT takes precedence in both modes. With the preview off, skip this case
+      // so unregistered UUIDs still fall through to ENCODER_NOT_FOUND for existing callers.
+      // TODO(SPARK-62609): The Spark Connect Scala client shares this inference but its Arrow
+      // serializer and deserializer have no UUID case yet, and there is no public
+      // spark.implicits UUID encoder. Add both before UUID graduates from preview.
+      case t
+          if isSubtype(t, localTypeOf[java.util.UUID]) && SqlApiConf.get.isUuidTypeEnabled &&
+            !UDTRegistration.exists(getClassNameFromType(t)) =>
+        UuidEncoder
       case t if isSubtype(t, localTypeOf[Decimal]) => DEFAULT_SPARK_DECIMAL_ENCODER
       case t if isSubtype(t, localTypeOf[BigDecimal]) => DEFAULT_SCALA_DECIMAL_ENCODER
       case t if isSubtype(t, localTypeOf[java.math.BigDecimal]) => DEFAULT_JAVA_DECIMAL_ENCODER

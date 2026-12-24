@@ -32,12 +32,13 @@ import org.scalatest.time.SpanSugar._
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.{AnalysisException, Dataset, Encoders}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, Project}
+import org.apache.spark.sql.catalyst.expressions.{Contains, IsNotNull, RLike}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, Project}
 import org.apache.spark.sql.execution.datasources.v2.StreamingDataSourceV2ScanRelation
 import org.apache.spark.sql.execution.streaming.checkpointing.{OffsetMap, OffsetSeq, OffsetSeqLog,
   OffsetSeqMetadata, OffsetSeqMetadataV2}
 import org.apache.spark.sql.execution.streaming.runtime._
-import org.apache.spark.sql.functions.udf
+import org.apache.spark.sql.functions.{rand, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.util.BlockingSource
 import org.apache.spark.tags.SlowSQLTest
@@ -198,6 +199,168 @@ class StreamingQueryManagerSuite extends StreamTest {
       assert(!run("a"))
       rewriteOffsetLogConf(checkpointDir)(_ - SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key)
       assert(run("b"))
+    }
+  }
+
+  test("SPARK-60844: RLIKE rewrite keeps predicate placement across streaming restarts") {
+    withSQLConf(
+        SQLConf.RLIKE_SIMPLIFICATION_ENABLED.key -> "true",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "1") {
+      Seq("0", "1", "2").foreach { version =>
+        withTempDir { checkpointDir =>
+          val left = MemoryStream[(Int, String)]
+          val right = MemoryStream[(Int, String)]
+          // The nondeterministic conjunct keeps a non-total RLIKE above the join.
+          val df = left.toDF().toDF("key", "leftText")
+            .join(right.toDF().toDF("key", "rightText"), "key")
+            .where(rand(0) < 0.5 && $"leftText".rlike("foo"))
+            .select($"key", $"leftText")
+          val checkpoint = checkpointDir.getCanonicalPath
+
+          def assertPredicatePlacement(checkpointVersion: String): AssertOnQuery =
+            AssertOnQuery { query =>
+              val filters = query.lastExecution.optimizedPlan.collect {
+                case filter: Filter => filter
+              }
+              if (checkpointVersion == "2") {
+                // Contains is total, so it moves below the join while rand stays above it.
+                assert(filters.exists(filter => filter.child.isInstanceOf[Join] &&
+                  !filter.condition.exists(_.isInstanceOf[RLike]) &&
+                  !filter.condition.exists(_.isInstanceOf[Contains])))
+                assert(filters.exists(filter =>
+                  filter.condition.exists(_.isInstanceOf[Contains]) &&
+                    !filter.condition.exists(_.isInstanceOf[RLike])))
+              } else {
+                assert(filters.exists(filter => filter.child.isInstanceOf[Join] &&
+                  filter.condition.exists(_.isInstanceOf[RLike])))
+              }
+              true
+            }
+
+          testStream(df)(
+            StartStream(
+              checkpointLocation = checkpoint,
+              additionalConfs = Map(SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> version)),
+            MultiAddData(left, (1, "foo"))(right, (1, "right")),
+            ProcessAllAvailable(),
+            assertPredicatePlacement(version),
+            StopStream)
+
+          if (version == "0") {
+            rewriteOffsetLogConf(checkpointDir)(_ - SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key)
+          }
+
+          testStream(df)(
+            StartStream(
+              checkpointLocation = checkpoint,
+              additionalConfs = Map(SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "2")),
+            MultiAddData(left, (2, "bar"))(right, (2, "right")),
+            ProcessAllAvailable(),
+            assertPredicatePlacement(version),
+            StopStream)
+        }
+      }
+    }
+  }
+
+  test("SPARK-60844: checkpoint keeps RLIKE simplification disabled when restart enables it") {
+    withTempDir { checkpointDir =>
+      val left = MemoryStream[(Int, String)]
+      val right = MemoryStream[(Int, String)]
+      val alwaysTrue = udf(() => true).asNondeterministic()
+      // The nondeterministic conjunct keeps RLIKE above the join, so a nonmatching row enters
+      // state. Enabling the rewrite on restart must not push Contains below the join and emit it.
+      val df = left.toDF().toDF("key", "leftText")
+        .join(right.toDF().toDF("key", "rightText"), "key")
+        .where(alwaysTrue() && $"leftText".rlike("foo"))
+        .select($"key", $"leftText", $"rightText")
+      val checkpoint = checkpointDir.getCanonicalPath
+
+      testStream(df)(
+        StartStream(
+          checkpointLocation = checkpoint,
+          additionalConfs = Map(
+            SQLConf.RLIKE_SIMPLIFICATION_ENABLED.key -> "false",
+            SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "2",
+            SQLConf.SHUFFLE_PARTITIONS.key -> "1")),
+        MultiAddData(left, (1, "baz"))(right, (1, "r1")),
+        ProcessAllAvailable(),
+        CheckNewAnswer(),
+        StopStream,
+        StartStream(
+          checkpointLocation = checkpoint,
+          additionalConfs = Map(
+            SQLConf.RLIKE_SIMPLIFICATION_ENABLED.key -> "true",
+            SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "2",
+            SQLConf.SHUFFLE_PARTITIONS.key -> "1")),
+        AddData(right, (1, "r2")),
+        ProcessAllAvailable(),
+        CheckNewAnswer(),
+        StopStream)
+    }
+  }
+
+  test("SPARK-60844: RLIKE rewrite preserves checkpoint nullability inference across restarts") {
+    withSQLConf(
+        SQLConf.RLIKE_SIMPLIFICATION_ENABLED.key -> "true",
+        SQLConf.STATEFUL_OPERATOR_ALWAYS_NULLABLE_OUTPUT.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "1") {
+      Seq("0", "1", "2").foreach { version =>
+        withTempDir { checkpointDir =>
+          val left = MemoryStream[(Int, String)]
+          val right = MemoryStream[(Int, String)]
+          // The alternation verifies that the rewrite retains RLIKE's inferred IsNotNull.
+          val df = left.toDF().toDF("key", "leftText")
+            .join(right.toDF().toDF("key", "rightText"), "key")
+            .where($"leftText".rlike("foo|bar"))
+            .select($"key", $"leftText")
+          val checkpoint = checkpointDir.getCanonicalPath
+
+          def assertNullabilityInference(checkpointVersion: String): AssertOnQuery =
+            AssertOnQuery { query =>
+              val plan = query.lastExecution.optimizedPlan
+              if (checkpointVersion == "2") {
+                assert(plan.exists {
+                  case Filter(condition, _) =>
+                    condition.exists(_.isInstanceOf[Contains]) &&
+                      !condition.exists(_.isInstanceOf[RLike]) &&
+                      condition.exists(_.isInstanceOf[IsNotNull])
+                  case _ => false
+                })
+              } else {
+                assert(plan.exists {
+                  case Filter(condition, _) if condition.exists(_.isInstanceOf[RLike]) =>
+                    condition.exists(_.isInstanceOf[IsNotNull])
+                  case _ => false
+                })
+              }
+              true
+            }
+
+          testStream(df)(
+            StartStream(
+              checkpointLocation = checkpoint,
+              additionalConfs = Map(SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> version)),
+            AddData(left, (1, "foo"), (2, "bar"), (3, "baz")),
+            ProcessAllAvailable(),
+            assertNullabilityInference(version),
+            StopStream)
+
+          if (version == "0") {
+            rewriteOffsetLogConf(checkpointDir)(_ - SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key)
+          }
+
+          testStream(df)(
+            StartStream(
+              checkpointLocation = checkpoint,
+              additionalConfs = Map(SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "2")),
+            MultiAddData(left, (4, "bar"))(
+              right, (1, "right1"), (2, "right2"), (3, "right3"), (4, "right4")),
+            CheckNewAnswer((1, "foo"), (2, "bar"), (4, "bar")),
+            assertNullabilityInference(version),
+            StopStream)
+        }
+      }
     }
   }
 

@@ -177,6 +177,9 @@ object AnsiTypeCoercion extends TypeCoercionBase {
       // If the expected type equals the input type, no need to cast.
       case _ if expectedType.acceptsType(inType) => Some(inType)
 
+      case (UuidType, _) => None
+      case (source, UuidType) if source != NullType => None
+
       // If input is a numeric type but not decimal, and we expect a decimal type,
       // cast the input to decimal.
       case (n: NumericType, DecimalType) => Some(DecimalType.forType(n))

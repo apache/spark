@@ -305,6 +305,13 @@ case class StructsToXml(
 
   override def checkInputDataTypes(): TypeCheckResult = {
     child.dataType match {
+      // The XML writer cannot render a UUID value yet: an attribute would get a byte array's JVM
+      // identity, so reject UUID anywhere in the input.
+      case dt if dt.existsRecursively(_.isInstanceOf[UuidType]) => DataTypeMismatch(
+        errorSubClass = "UNSUPPORTED_INPUT_TYPE",
+        messageParameters = Map(
+          "functionName" -> toSQLId(prettyName),
+          "dataType" -> toSQLType(dt)))
       case _: StructType => TypeCheckSuccess
       case _: VariantType => TypeCheckSuccess
       case _ => DataTypeMismatch(
