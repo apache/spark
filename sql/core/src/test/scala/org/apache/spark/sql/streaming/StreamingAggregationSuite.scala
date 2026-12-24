@@ -132,7 +132,8 @@ class StreamingAggregationSuite extends StateStoreMetricsTest with Assertions {
           AddData(input, (a, b.toString), (b, null), (null, nil.toString)),
           CheckAnswer(Row(a, 1L, b), Row(b, 1L, null), Row(null, 1L, nil)))
 
-        // Separate testStream calls unload the state stores between runs.
+        // testStream unloads the stores. Discard batch 0 so replay cannot rebuild the counts.
+        input.commit(LongOffset(0L))
         testStream(result, Complete)(
           start,
           AddData(input, (a, nil.toString), (b, a.toString), (nil, a.toString)),
@@ -168,6 +169,9 @@ class StreamingAggregationSuite extends StateStoreMetricsTest with Assertions {
           CheckAnswer(
             Row(Row(7, a), 1L, Seq(b, null, b)),
             Row(Row(7, null), 1L, Seq(a, null, a))))
+
+        // Only the checkpoint can supply the arrays saved in the first batch.
+        input.commit(LongOffset(0L))
         testStream(result, Complete)(
           start,
           AddData(input, (a, a), (null, b)),
