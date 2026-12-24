@@ -22,7 +22,7 @@ import java.nio.file.AccessDeniedException
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{EtagSource, FileStatus, FileSystem, FSDataInputStream, Path, PathIsDirectoryException}
+import org.apache.hadoop.fs.{EtagSource, FileStatus, FileSystem, FSDataInputStream, LocalFileSystem, Path, PathIsDirectoryException, RawLocalFileSystem, StreamCapabilities}
 import org.apache.hadoop.fs.Options.OpenFileOptions.{FS_OPTION_OPENFILE_SPLIT_END, FS_OPTION_OPENFILE_SPLIT_START}
 import org.apache.hadoop.security.AccessControlException
 import org.apache.hadoop.util.functional.FutureIO
@@ -106,8 +106,10 @@ trait FileStorageInterface extends Closeable {
   /**
    * Writes a file at `path` with `write` and returns its metadata. With `overwrite` false the
    * write is put-if-absent: an existing file is kept and FileAlreadyExistsException is thrown.
-   * A failed `write` leaves no file behind where the file system supports it. Exceptions are
-   * thrown unmapped, as for getFileMetadata.
+   * On failure, an abortable stream is aborted. With non-abortable streams, failed put-if-absent
+   * writes are removed on HDFS and the built-in local file systems on a best-effort basis. Other
+   * writes may leave partial content, and writes may be visible before they finish. Exceptions
+   * are thrown unmapped, as for getFileMetadata.
    */
   def writeFile(path: String, overwrite: Boolean)(write: OutputStream => Unit): FileMetadata
 
@@ -199,26 +201,35 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
     FileMetadata(status.getLen, FileChecksums.fromStatus(status))
   }
 
-  override def writeFile(
-      path: String,
-      overwrite: Boolean)(write: OutputStream => Unit): FileMetadata = {
+  override def writeFile(path: String, overwrite: Boolean)(
+      write: OutputStream => Unit): FileMetadata = {
     val hadoopPath = new Path(path)
     val fs = hadoopPath.getFileSystem(hadoopConf)
     val out = fs.create(hadoopPath, overwrite)
+    var closing = false
     try {
       write(out)
+      closing = true
+      out.close()
     } catch {
       case e: Throwable =>
-        // The file is incomplete, so it must not stay. Some file systems create it on close.
-        try {
-          out.close()
-          fs.delete(hadoopPath, false)
-        } catch {
-          case NonFatal(cleanup) => e.addSuppressed(cleanup)
+        if (out.hasCapability(StreamCapabilities.ABORTABLE_STREAM)) {
+          // Closing can publish an incomplete upload. Aborting discards it instead.
+          try out.abort() catch { case NonFatal(_) => }
+        } else {
+          if (!closing) {
+            try out.close() catch { case NonFatal(_) => }
+          }
+          // HDFS and the built-in local file systems check for a conflict at create time. Do not
+          // delete on overwrite or elsewhere: the path might hold an old or competing upload.
+          val createsEagerly = fs.getUri.getScheme == "hdfs" ||
+            fs.getClass == classOf[LocalFileSystem] || fs.getClass == classOf[RawLocalFileSystem]
+          if (!overwrite && createsEagerly) {
+            try fs.delete(hadoopPath, false) catch { case NonFatal(_) => }
+          }
         }
         throw e
     }
-    out.close()
     getFileMetadata(path)
   }
 
