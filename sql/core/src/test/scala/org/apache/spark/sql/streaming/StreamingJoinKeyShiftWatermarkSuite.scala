@@ -22,6 +22,7 @@ import org.apache.spark.sql.execution.streaming.operators.stateful.join.Streamin
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.tags.StreamingSQLTest
 
 /**
  * A stream-stream join evicted by a watermarked join key that is an input's event time plus a
@@ -29,6 +30,7 @@ import org.apache.spark.sql.internal.SQLConf
  * event time down to the watermark minus the shift. Its output watermark must not be above them,
  * or a later stateful operator drops the joined rows as late.
  */
+@StreamingSQLTest
 class StreamingJoinKeyShiftWatermarkSuite extends StreamTest {
   import testImplicits._
 

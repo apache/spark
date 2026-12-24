@@ -464,6 +464,9 @@ private[spark] object JettyUtils extends Logging {
           val redirector = createRedirectHttpsHandler(p, "https")
           collection.addHandler(redirector)
           redirector.start()
+          // collection is already started, so collection.addHandler() added redirector as
+          // an unmanaged bean; manage it so that server.stop() stops it.
+          collection.manage(redirector)
 
         case None =>
           httpConnector.setName(SPARK_CONNECTOR_NAME)
@@ -571,10 +574,12 @@ private[spark] case class ServerInfo(
     compressionHandler.setHandler(handler)
     rootHandler.addHandler(compressionHandler)
 
-    if (!handler.isStarted()) {
-      handler.start()
-    }
+    // Do not start `handler` before this: compressionHandler.start() manages and starts it
+    // only if it is still stopped.
     compressionHandler.start()
+    // rootHandler is already started, so rootHandler.addHandler() added compressionHandler as
+    // an unmanaged bean; manage it so that server.stop() stops it.
+    rootHandler.manage(compressionHandler)
   }
 
   def removeHandler(handler: ServletContextHandler): Unit = synchronized {

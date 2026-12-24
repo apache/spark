@@ -22,6 +22,7 @@ A literal (also known as a constant) represents a fixed data value. Spark SQL su
 
  * [String Literal](#string-literal)
  * [Binary Literal](#binary-literal)
+ * [UUID Literal](#uuid-literal)
  * [Null Literal](#null-literal)
  * [Boolean Literal](#boolean-literal)
  * [Numeric Literal](#numeric-literal)
@@ -161,6 +162,55 @@ SELECT X'123456' AS col;
 +----------+
 |[12 34 56]|
 +----------+
+```
+
+### UUID Literal
+
+With the UUID preview enabled, `UUID 'text'` specifies a non-null 128-bit UUID constant.
+The preview is off by default. Run `SET spark.sql.uuidType.enabled=true;` before
+using UUID literals or casts. The `uuid()` function still returns a string.
+
+Use exactly 32 hexadecimal digits (`0`-`9`, `a`-`f`, `A`-`F`), either without separators
+or in groups of `8-4-4-4-12` separated by hyphens. All bit patterns are valid, including
+the all-zero UUID. Spark ignores leading and trailing ASCII whitespace and control
+characters. Internal whitespace, braces, and `urn:uuid:` prefixes are not accepted.
+Malformed literals fail before execution, even when ANSI mode is off.
+
+For a column or parameter, use `CAST(expr AS UUID)` or `TRY_CAST(expr AS UUID)`.
+Both follow the same rules as UUID literals, ignoring surrounding ASCII whitespace
+and control characters in `STRING`, `VARCHAR`, and `CHAR` input.
+Malformed input raises `CAST_INVALID_INPUT` in ANSI mode and returns `NULL` otherwise.
+`TRY_CAST` returns `NULL` for malformed input in either mode.
+
+Casting a UUID to `STRING` produces 36 lowercase characters including the hyphens.
+When `spark.sql.charVarchar.standardSemantics.enabled` or `spark.sql.preserveCharVarcharTypeInfo`
+is `true`, `VARCHAR(n)` and `CHAR(n)` must have room for all 36 characters. `CHAR(n)` pads
+the result with spaces. If the result does not fit, `CAST` raises `EXCEED_LIMIT_LENGTH`
+and `TRY_CAST` returns `NULL`. Neither truncates the UUID.
+
+Conversions between UUID and character types require an explicit cast in comparisons,
+table and variable assignments (including `FETCH ... INTO`), and SQL function arguments,
+defaults and results. Neither `CAST` nor `TRY_CAST` converts between UUID and `BINARY`
+or numeric types.
+
+In `JSON_TABLE`, declaring a value column as `UUID` converts the extracted text
+using the same rules as `CAST(... AS UUID)`, including ANSI error handling.
+
+#### Examples
+
+```sql
+SELECT UUID '00112233445566778899AABBCCDDEEFF' AS id;
++------------------------------------+
+|id                                  |
++------------------------------------+
+|00112233-4455-6677-8899-aabbccddeeff|
++------------------------------------+
+
+SELECT UUID '00112233-4455-6677-8899-aabbccddeeff' = UUID '00112233445566778899AABBCCDDEEFF';
+-- true
+
+SELECT CAST(TRY_CAST(s AS UUID) AS STRING) FROM VALUES ('00112233445566778899AABBCCDDEEFF') AS t(s);
+-- 00112233-4455-6677-8899-aabbccddeeff
 ```
 
 ### Null Literal

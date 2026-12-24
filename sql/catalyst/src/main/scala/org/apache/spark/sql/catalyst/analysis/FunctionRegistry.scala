@@ -37,6 +37,7 @@ import org.apache.spark.sql.catalyst.expressions.variant._
 import org.apache.spark.sql.catalyst.expressions.xml._
 import org.apache.spark.sql.catalyst.plans.logical.{FunctionBuilderBase, Generate, LogicalPlan, OneRowRelation, PythonWorkerLogs, Range}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.catalyst.types.ops.UuidTypeOps
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
@@ -1047,6 +1048,10 @@ object FunctionRegistry {
     expression[AssertTrue]("assert_true"),
     expressionBuilder("raise_error", RaiseErrorExpressionBuilder),
     expression[Uuid]("uuid"),
+    uuidExpression[UuidV4]("uuidv4"),
+    uuidExpression[UuidV7]("uuidv7"),
+    uuidExpression[UuidExtractVersion]("uuid_extract_version"),
+    uuidExpression[UuidExtractTimestamp]("uuid_extract_timestamp"),
     expression[AesEncrypt]("aes_encrypt"),
     expression[AesDecrypt]("aes_decrypt"),
     expression[Hmac]("hmac"),
@@ -1345,6 +1350,17 @@ object FunctionRegistry {
     "||" -> makeExprInfoForVirtualOperator("||",
       "expr1 || expr2 - Returns the concatenation of `expr1` and `expr2`.")
   )
+
+  // Check at lookup, not when initializing the shared registry. The extractors do not
+  // return UUID, so checking just the result type would miss them.
+  private def uuidExpression[T <: Expression : ClassTag](name: String): FunctionRegistryEntry = {
+    val (_, (info, builder)) = expression[T](name)
+    val checked: FunctionBuilder = args => {
+      UuidTypeOps.checkEnabled()
+      builder(args)
+    }
+    (name, (info, checked))
+  }
 
   /**
    * Create a SQL function builder and corresponding `ExpressionInfo`.
