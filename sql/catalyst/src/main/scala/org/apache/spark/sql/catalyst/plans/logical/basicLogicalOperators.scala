@@ -1823,18 +1823,19 @@ case class Expand(
  * partitions in order when it collects its result through `executeCollect`, so it keeps an
  * ordering that holds across partitions. That is why it reports the output ordering of its child
  * only when that ordering holds across the partitions of the child read in order, see
- * `Offset.layout`. CollectLimitExec does not read the partitions in order when it runs through
- * `doExecute` instead, as when a cache is built from it, Dataset.checkpoint or localCheckpoint
- * runs it, or Dataset.toLocalIterator reads it: it then moves the rows into one partition through
- * a shuffle, in the order in which its reader fetches the blocks, before it skips the first rows.
+ * `Offset.layout`. CollectLimitExec runs through `doExecute` instead when a cache is built from
+ * it, Dataset.checkpoint or localCheckpoint runs it, or Dataset.toLocalIterator reads it. It then
+ * reads a child with one partition as it is, which keeps that partition's order, but it moves the
+ * rows of a child with more than one partition into one partition through a shuffle, in the order
+ * in which its reader fetches the blocks, before it skips the first rows.
  *
  * TODO: Two kinds of single-partition reads can still lose an ordering that an offset reports.
  * Keeping the partition order on them is left to a follow-up: (1) the read of a non-root offset
  * that InsertSortForLimitAndOffset does not sort again, such as that of an offset of a local sort
  * by a strict prefix of the keys of a range repartition, and every such read when
- * spark.sql.orderingAwareLimitOffset is false; (2) the read of a root offset that runs through
- * CollectLimitExec.doExecute rather than executeCollect, such as for a cache build,
- * Dataset.checkpoint or Dataset.localCheckpoint.
+ * spark.sql.orderingAwareLimitOffset is false; (2) the read of a root offset over a child with
+ * more than one partition that runs through CollectLimitExec.doExecute rather than
+ * executeCollect, such as for a cache build, Dataset.checkpoint or Dataset.localCheckpoint.
  */
 case class Offset(offsetExpr: Expression, child: LogicalPlan)
   extends UnaryNode with AliasAwareQueryOutputOrdering[LogicalPlan] {
