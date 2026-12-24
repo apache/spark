@@ -244,7 +244,8 @@ object DataSourceAnalysis extends Rule[LogicalPlan] {
  * data source.
  */
 class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] {
-  import FindDataSourceTable.{FieldLookup, inferredUuidTypeEnabled}
+  import FindDataSourceTable.{CachedParquetSettings, FieldLookup, inferredParquetSettings}
+  import ParquetFileFormat.UuidInferenceSettings
 
   // Whether `cached` types its CHAR/VARCHAR columns differently from a relation built now from
   // `table`, the metadata the read received: CHAR/VARCHAR were first-class types
@@ -323,14 +324,15 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
     val readFileSourceTableCacheIgnoreOptions =
       SQLConf.get.getConf(SQLConf.READ_FILE_SOURCE_TABLE_CACHE_IGNORE_OPTIONS)
     val fields = new FieldLookup(table.schema, conf.resolver)
-    // Parquet inference reads the session's setting, even while analysis uses the captured
+    // Parquet inference reads the session's settings, even while analysis uses the captured
     // SQLConf of a view or SQL function.
-    def uuidInferenceEnabled: Boolean = sparkSession.sessionState.conf.isUuidTypeEnabled
+    def currentSettings: UuidInferenceSettings =
+      ParquetFileFormat.uuidInferenceSettings(sparkSession.sessionState.conf)
     val cached = catalog.getCachedTable(qualifiedTableName) match {
-      // Unlike CHAR/VARCHAR, an inferred BINARY carries no record of a Parquet UUID annotation.
-      // Treat a change in the preview as a cache miss so inference consults the footer again.
+      // A different field match can expose a UUID annotation even if the cached schema
+      // contains only strings. Re-read the footer when either lookup rule changes.
       case stale: LogicalRelation if table.schema.isEmpty &&
-          stale.getTagValue(inferredUuidTypeEnabled).exists(_ != uuidInferenceEnabled) =>
+          stale.getTagValue(inferredParquetSettings).exists(_.isStale(currentSettings)) =>
         null
       // The plan above the relation is resolved against its types, so a relation built under
       // other CHAR/VARCHAR typing is replaced by one with the types of a fresh build. It no longer
@@ -371,27 +373,29 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
         def resolve(): LogicalRelation =
           LogicalRelation(dataSource.resolveRelation(checkFilesExist = false), table)
 
-        val enabledBefore = table.schema.isEmpty && uuidInferenceEnabled
+        val before = Option.when(table.schema.isEmpty)(currentSettings)
         val (plan, settings) = if (table.schema.isEmpty) {
           ParquetFileFormat.withUuidInferenceSettings(resolve())
         } else {
-          (resolve(), Set.empty[Boolean])
+          (resolve(), Set.empty[UuidInferenceSettings])
         }
         plan.relation match {
           case fs: HadoopFsRelation if table.schema.isEmpty &&
               fs.fileFormat.isInstanceOf[ParquetFileFormat] =>
-            val enabledAfter = uuidInferenceEnabled
-            // Parquet inference reports the setting it applied, which the tag records. If the
-            // session's setting changed during resolution, return this plan without tagging or
-            // caching it, so the next lookup resolves the table under the new setting.
-            if (enabledBefore != enabledAfter || settings.size > 1) {
+            val after = currentSettings
+            // Do not cache across a settings change or combine incompatible inference runs.
+            // If a setting changed and changed back, tag the values inference actually used.
+            if (!before.contains(after) || settings.size > 1) {
               return plan
             }
-            val enabled = settings.headOption.getOrElse(enabledAfter)
-            val inferredType = if (enabled) UuidType else BinaryType
-            if (fs.dataSchema.existsRecursively(t => UserDefinedType.sqlType(t) == inferredType)) {
-              plan.setTagValue(inferredUuidTypeEnabled, enabled)
-            }
+            val applied = settings.headOption.getOrElse(after)
+            val inferredType = if (applied.uuidTypeEnabled) UuidType else BinaryType
+            // Only this type could have come from a UUID annotation under the applied preview.
+            val dependsOnPreview = fs.dataSchema.existsRecursively(
+              t => UserDefinedType.sqlType(t) == inferredType)
+            plan.setTagValue(inferredParquetSettings, CachedParquetSettings(
+              applied.caseSensitive, applied.useFieldId,
+              Option.when(dependsOnPreview)(applied.uuidTypeEnabled)))
           case _ =>
         }
         catalog.cacheTable(qualifiedTableName, plan)
@@ -515,7 +519,18 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
 }
 
 private[sql] object FindDataSourceTable {
-  private val inferredUuidTypeEnabled = TreeNodeTag[Boolean]("inferredUuidTypeEnabled")
+  private case class CachedParquetSettings(
+      caseSensitive: Boolean,
+      useFieldId: Boolean,
+      uuidTypeEnabled: Option[Boolean]) {
+    def isStale(current: ParquetFileFormat.UuidInferenceSettings): Boolean = {
+      caseSensitive != current.caseSensitive || useFieldId != current.useFieldId ||
+        uuidTypeEnabled.exists(_ != current.uuidTypeEnabled)
+    }
+  }
+
+  private val inferredParquetSettings =
+    TreeNodeTag[CachedParquetSettings]("inferredParquetSettings")
 
   /**
    * Finds for a column name the field that `schema.find(f => resolver(f.name, name))` finds, for

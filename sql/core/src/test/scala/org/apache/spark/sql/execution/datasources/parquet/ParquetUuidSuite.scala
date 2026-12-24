@@ -49,7 +49,27 @@ class ParquetUuidTestUDT extends UserDefinedType[UUID] {
   override def userClass: Class[UUID] = classOf[UUID]
 }
 
+private[parquet] object ParquetUuidSuite {
+  def writeWithFooter(
+      path: Path,
+      physical: MessageType,
+      stored: StructType)(fill: Group => Unit): Unit = {
+    val writer = ExampleParquetWriter.builder(path).withType(physical)
+      .withExtraMetaData(Map(ParquetReadSupport.SPARK_METADATA_KEY -> stored.json).asJava)
+      .build()
+    try {
+      val row = new SimpleGroupFactory(physical).newGroup()
+      fill(row)
+      writer.write(row)
+    } finally {
+      writer.close()
+    }
+  }
+}
+
 class ParquetUuidSuite extends QueryTest with ParquetTest with SharedSparkSession {
+  import ParquetUuidSuite.writeWithFooter
+
   private val id = UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
   private val ids = Seq(id, new UUID(0L, 0L), new UUID(-1L, -1L), new UUID(Long.MinValue, 1L))
   private val uuidSchema = new StructType().add("id", UuidType)
@@ -89,22 +109,6 @@ class ParquetUuidSuite extends QueryTest with ParquetTest with SharedSparkSessio
       writer.close()
     }
     values
-  }
-
-  private def writeWithFooter(
-      path: Path,
-      physical: MessageType,
-      stored: StructType)(fill: Group => Unit): Unit = {
-    val writer = ExampleParquetWriter.builder(path).withType(physical)
-      .withExtraMetaData(Map(ParquetReadSupport.SPARK_METADATA_KEY -> stored.json).asJava)
-      .build()
-    try {
-      val row = new SimpleGroupFactory(physical).newGroup()
-      fill(row)
-      writer.write(row)
-    } finally {
-      writer.close()
-    }
   }
 
   test("SPARK-62609: vectorized UUID reads handle dictionary fallback within a batch") {
@@ -491,21 +495,29 @@ class ParquetUuidSuite extends QueryTest with ParquetTest with SharedSparkSessio
     }
   }
 
-  test("SPARK-62609: a stale map in the footer does not prevent reading a UUID sibling") {
+  test("SPARK-62609: stale nested fields in the footer do not block a UUID sibling") {
     val physical = Types.buildMessage()
       .optional(FIXED_LEN_BYTE_ARRAY).length(16).as(LogicalTypeAnnotation.uuidType()).named("id")
-      .optionalGroup().optional(INT32).named("x").named("m").named("root")
-    val stored = binarySchema.add("m", MapType(IntegerType, IntegerType))
+      .optionalGroup().optional(INT32).named("x").named("m")
+      .optional(INT32).named("a").optional(INT32).named("s").named("root")
+    def schema(idType: DataType, leaf: DataType): StructType = new StructType()
+      .add("id", idType)
+      .add("m", MapType(IntegerType, leaf))
+      .add("a", ArrayType(leaf))
+      .add("s", new StructType().add("u", leaf))
     withTempPath { file =>
-      writeWithFooter(new Path(file.toURI), physical, stored) { row =>
+      writeWithFooter(new Path(file.toURI), physical, schema(BinaryType, UuidType)) { row =>
         row.add("id", Binary.fromConstantByteArray(bytes(id)))
         row.addGroup("m").add("x", 1)
       }
-      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
-        withAllParquetReaders {
-          val df = spark.read.parquet(file.getPath).select("id")
-          assert(df.schema == uuidSchema)
-          checkAnswer(df, Row(id))
+      for (enabled <- Seq(false, true)) {
+        withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> enabled.toString) {
+          withAllParquetReaders {
+            val df = spark.read.parquet(file.getPath)
+            val expected = if (enabled) UuidType else BinaryType
+            assert(df.schema == schema(expected, expected))
+            checkAnswer(df.select("id"), Row(if (enabled) id else bytes(id)))
+          }
         }
       }
     }
@@ -513,7 +525,7 @@ class ParquetUuidSuite extends QueryTest with ParquetTest with SharedSparkSessio
 
   for (isList <- Seq(false, true)) {
     val kind = if (isList) "list" else "map"
-    test(s"SPARK-62609: validate malformed $kind before reconciling UUID footer fields") {
+    test(s"SPARK-62609: a malformed $kind must not block a UUID sibling") {
       val collection = if (isList) {
         Types.optionalGroup().as(LogicalTypeAnnotation.listType())
           .optional(INT32).named("element").named("c")
@@ -531,12 +543,32 @@ class ParquetUuidSuite extends QueryTest with ParquetTest with SharedSparkSessio
         writeWithFooter(path, physical, stored) { row =>
           row.add("id", Binary.fromConstantByteArray(bytes(id)))
         }
-        withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
-          val footer = readAllFootersWithoutSummaryFiles(path, spark.sessionState.newHadoopConf())
-          val e = intercept[AnalysisException] {
-            ParquetFileFormat.readSchema(footer, spark)
+        val footer = readAllFootersWithoutSummaryFiles(path, spark.sessionState.newHadoopConf())
+        val message = s"Invalid $kind type"
+        for (enabled <- Seq(false, true)) {
+          withSQLConf(
+              SQLConf.UUID_TYPE_ENABLED.key -> enabled.toString,
+              SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "true") {
+            val expected = (if (enabled) uuidSchema else binarySchema)
+              .add("c", stored("c").dataType)
+            assert(ParquetFileFormat.readSchema(footer, spark).contains(expected))
+            withAllParquetReaders {
+              val df = spark.read.parquet(file.getPath)
+              assert(df.schema == expected)
+              checkAnswer(df.select("id"), Row(if (enabled) id else bytes(id)))
+              val e = intercept[SparkException] { df.select("c").collect() }
+              val causes = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).toList
+              assert(causes.exists {
+                case a: AnalysisException => a.getMessage.contains(message)
+                case _ => false
+              }, causes.mkString(" caused by "))
+            }
+            // Without a stored schema, conversion must still validate the physical layout.
+            val e = intercept[AnalysisException] {
+              new ParquetToSparkSchemaConverter(spark.sessionState.conf).convert(physical)
+            }
+            assert(e.getMessage.contains(message))
           }
-          assert(e.getMessage.contains(s"Invalid $kind type"))
         }
       }
     }
