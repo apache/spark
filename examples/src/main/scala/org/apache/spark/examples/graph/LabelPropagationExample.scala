@@ -87,8 +87,8 @@ object LabelPropagationExample {
       network.vertices.union(Seq("aaron", "zoe").toDF("id")),
       network.edges.union(newFriendships))
 
-    // A fresh run does not converge: the chess players keep switching between the labels "frank"
-    // and "aaron", the smallest ID, until the 20th iteration, which splits them.
+    // A fresh run does not converge: in the first iteration, the chess players split into two
+    // halves, which then swap "frank" and "aaron" in every iteration until the limit of 20.
     val fresh = grown.labelPropagation.setMaxIter(20).setCheckConvergence(true).run()
     println("Fresh run:")
     communities(fresh).show(truncate = false)

@@ -21,6 +21,7 @@ import java.util.Locale
 
 import org.apache.spark.SparkException
 import org.apache.spark.annotation.Experimental
+import org.apache.spark.errors.SparkCoreErrors
 import org.apache.spark.graph.{GraphErrors, GraphFrame, GraphUtils, GraphXAdapter, IndexedGraph}
 import org.apache.spark.graph.GraphFrame.{DST, ID, SRC}
 import org.apache.spark.graph.GraphXAdapter.Attr
@@ -45,7 +46,7 @@ import org.apache.spark.storage.StorageLevel
  * Neighbors: every edge counts for both of its vertices, so a vertex counts the labels of its
  * in-neighbors and of its out-neighbors. A neighbor counts once per edge: a neighbor linked by
  * edges in both directions, or by parallel edges, counts several times, and a self-loop counts
- * the own label of the vertex twice. Deduplicate the edges first if that matters.
+ * the vertex's own label twice. Deduplicate the edges first if that matters.
  *
  * The result has two columns only, "id" and "label", one row per vertex, and "label" has the type
  * of the vertex IDs. The vertices with the same label form a community. Join the vertex columns
@@ -55,8 +56,9 @@ import org.apache.spark.storage.StorageLevel
  * not always converge: the labels can oscillate forever, for example between the two sides of a
  * bipartite graph, and they often keep changing at the borders of the communities. So the
  * convergence is not checked by default; `setCheckConvergence(true)` stops the run earlier when
- * no label changes, at the cost of one more Spark job per iteration. The algorithm can also end
- * with trivial communities, such as one community for a whole connected component.
+ * no label changes, at the cost of the Spark jobs that check the labels in every iteration. The
+ * algorithm can also end with trivial communities, such as one community for a whole connected
+ * component.
  *
  * Incremental runs: `setInitialLabels` starts from given labels, for example the result of a
  * previous run joined to the vertices of a changed graph, instead of the vertex IDs. The vertices
@@ -72,15 +74,21 @@ import org.apache.spark.storage.StorageLevel
  *     iteration joins the labels with the edges, without shuffling them, and shuffles the labels
  *     for the aggregation by the receiving vertex. The edges and the labels are stored as
  *     configured by "spark.graph.staticDataMode", as in `Pregel`: see `setWorkDir` for the DISK
- *     mode, the default, and `setCheckpointInterval` for the MEMORY mode. Each iteration runs one
- *     Spark job, two with `setCheckConvergence(true)`.
+ *     mode, the default, and `setCheckpointInterval` for the MEMORY mode. An iteration runs the
+ *     Spark jobs that store the labels and, in the MEMORY mode, a lineage cut every
+ *     `getCheckpointInterval` iterations when it is positive. With `setCheckConvergence(true)`,
+ *     every iteration before the last one that `setMaxIter` allows also runs the Spark jobs that
+ *     check whether a label changed.
  *   - "graphx": GraphX, which is usually faster on small graphs. It does not support
- *     `setInitialLabels` and `setCheckConvergence(true)`. Non-integral vertex IDs are mapped to
- *     long IDs first, and the labels are the original IDs again in the result, but the ties are
- *     broken by the smallest long ID then, not by the smallest original ID. The long IDs, for
- *     non-integral vertex IDs, and the result of GraphX are Parquet files in the working
- *     directory (see `setWorkDir`), whatever "spark.graph.staticDataMode" is. The cached RDDs of
- *     GraphX are released when the run returns.
+ *     `setInitialLabels` and `setCheckConvergence(true)`, and it fails if
+ *     "spark.graphx.pregel.checkpointInterval" is set to a value other than -1, because GraphX
+ *     checkpoints would leave cached RDDs behind. Non-integral vertex IDs are mapped to long IDs
+ *     first, and the labels are the original IDs again in the result, but the ties are broken by
+ *     the smallest long ID then, not by the smallest original ID, so the labels also depend on
+ *     "spark.sql.shuffle.partitions", which sets the long IDs. The long IDs, for non-integral
+ *     vertex IDs, and the result of GraphX are Parquet files in the working directory (see
+ *     `setWorkDir`), whatever "spark.graph.staticDataMode" is. The cached RDDs of GraphX are
+ *     released when the run returns.
  *
  * The result is a checkpoint that the caller owns, as set with `setUseLocalCheckpoints` and
  * `setIntermediateStorageLevel`. There is no method to release it explicitly: drop the references
@@ -220,8 +228,8 @@ class LabelPropagation private[graph] (private val graph: GraphFrame) {
   /**
    * Sets whether the run stops when an iteration changes no label (default: false). Synchronous
    * label propagation does not always converge, so with true, the run still stops after
-   * `getMaxIter` iterations. Checking the labels costs one Spark job per iteration, which reads
-   * the stored labels.
+   * `getMaxIter` iterations. Checking the labels runs Spark jobs in every iteration before the
+   * last one, which read the stored labels.
    *
    * Only "graphframes" supports true: `run()` fails with "graphx".
    *
@@ -414,7 +422,8 @@ class LabelPropagation private[graph] (private val graph: GraphFrame) {
    * @return
    *   the checkpointed "id" and "label" columns, one row per vertex
    * @throws java.lang.IllegalArgumentException
-   *   if the algorithm is "graphx" and initial labels are set or `getCheckConvergence` is true
+   *   if the algorithm is "graphx" and initial labels are set, `getCheckConvergence` is true or
+   *   "spark.graphx.pregel.checkpointInterval" is set to a value other than -1
    * @throws org.apache.spark.sql.AnalysisException
    *   if the initial labels cannot be resolved; `GRAPH_PARAMETER_TYPE_MISMATCH` if they do not
    *   have the type of the vertex IDs
@@ -427,11 +436,8 @@ class LabelPropagation private[graph] (private val graph: GraphFrame) {
    */
   @throws[AnalysisException]
   @throws[SparkException]
-  def run(): DataFrame = algorithm match {
-    case ALGO_GRAPHFRAMES =>
-      val vertices = initialVertices()
-      GraphUtils.withRestoredJobDescription(sparkSession)(runGraphFrames(vertices))
-    case ALGO_GRAPHX =>
+  def run(): DataFrame = {
+    if (algorithm == ALGO_GRAPHX) {
       require(
         initialLabels.isEmpty,
         s"The algorithm '$ALGO_GRAPHX' does not support initial labels. " +
@@ -440,7 +446,26 @@ class LabelPropagation private[graph] (private val graph: GraphFrame) {
         !checkConvergence,
         s"The algorithm '$ALGO_GRAPHX' does not support the convergence check. " +
           s"Use the algorithm '$ALGO_GRAPHFRAMES'.")
-      GraphUtils.withRestoredJobDescription(sparkSession)(runGraphX())
+      val pregelInterval = sparkSession.sparkContext.getReadOnlyConf
+        .getInt(GraphXAdapter.PREGEL_CHECKPOINT_INTERVAL, -1)
+      require(
+        pregelInterval == -1,
+        s"The algorithm '$ALGO_GRAPHX' does not support " +
+          s"${GraphXAdapter.PREGEL_CHECKPOINT_INTERVAL} = $pregelInterval: GraphX checkpoints " +
+          "would leave cached RDDs behind. Remove the setting or set it to -1, or use the " +
+          s"algorithm '$ALGO_GRAPHFRAMES'.")
+    }
+    // Reliable checkpoints would fail only after the work of the run.
+    if (!getUseLocalCheckpoints && sparkSession.sparkContext.getCheckpointDir.isEmpty) {
+      throw SparkCoreErrors.checkpointDirectoryHasNotBeenSetInSparkContextError()
+    }
+    algorithm match {
+      case ALGO_GRAPHFRAMES =>
+        val vertices = initialVertices()
+        GraphUtils.withRestoredJobDescription(sparkSession)(runGraphFrames(vertices))
+      case ALGO_GRAPHX =>
+        GraphUtils.withRestoredJobDescription(sparkSession)(runGraphX())
+    }
   }
 
   /**
@@ -455,7 +480,7 @@ class LabelPropagation private[graph] (private val graph: GraphFrame) {
       val labelType = vertices.schema(INITIAL_LABEL).dataType
       if (labelType != idType) {
         throw GraphErrors.parameterTypeMismatchError(
-          "initial labels",
+          "initial label expression",
           OPERATION,
           labelType,
           idType)
