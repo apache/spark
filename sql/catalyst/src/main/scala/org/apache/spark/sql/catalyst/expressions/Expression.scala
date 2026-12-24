@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.Cast.{toSQLExpr, toSQLType}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateFunction
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
+import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
 import org.apache.spark.sql.catalyst.trees.{BinaryLike, CurrentOrigin, LeafLike, QuaternaryLike, SQLQueryContext, TernaryLike, TreeNode, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern
 import org.apache.spark.sql.catalyst.trees.TreePattern._
@@ -468,6 +469,10 @@ trait Unevaluable extends Expression {
  * An expression that gets replaced at runtime (currently by the optimizer) into a different
  * expression for evaluation. This is mainly used to provide compatibility with other databases.
  * For example, we use this to support "nvl" by replacing it with "coalesce".
+ *
+ * The optimized and physical plans show the replacement, so that the optimizer can work with it.
+ * A function implemented by a Java or Scala method gains nothing from that, and can stay in the
+ * plans as a [[DelegateExpression]] instead.
  */
 trait RuntimeReplaceable extends Expression {
   def replacement: Expression
@@ -531,23 +536,54 @@ trait RuntimeReplaceableAggregate extends RuntimeReplaceable { self: AggregateFu
 }
 
 /**
- * An expression whose `eval` and generated code come from a `replacement` that it builds from its
- * children and keeps hidden. Unlike a [[RuntimeReplaceable]], it is never replaced: it stays in
- * the analyzed, optimized and physical plans, so EXPLAIN, the UI and every rule see the call and
- * its inputs, never the replacement. The inputs are the children, so the analyzer and the
- * optimizer resolve, rewrite and optimize them as they do any child, however complex they are,
- * and a copy with new children builds its replacement from those children.
+ * An expression evaluated by a hidden `replacement` that it builds from its children. Unlike a
+ * [[RuntimeReplaceable]], it is never replaced: the analyzed, optimized and physical plans, EXPLAIN
+ * and the UI show the call and its inputs, and no rule ever sees the replacement. The inputs are
+ * the children, so they are resolved, type-coerced and optimized like any children, however complex
+ * they are, and a copy with new children builds its replacement from those children.
  *
- * It suits a function whose implementation the optimizer could not look into anyway, such as a
- * `StaticInvoke` of a Java method: the function needs no hand-written `eval` or `doGenCode`, and
- * hiding the implementation costs no optimization. A function implemented with expressions that
- * the optimizer can simplify should stay a [[RuntimeReplaceable]].
+ * Use it for a new function whose logic is a Java or Scala method over the values of its arguments:
+ * write the method, and make the replacement a `StaticInvoke` or an `Invoke` of it over the
+ * children. The function needs no hand-written `eval` or `doGenCode`, and hiding the call costs no
+ * optimization, as no rule can look into a method anyway. See [[Luhncheck]].
  *
- * An implementation defines `replacement` as a lazy val built only from its children, literals and
- * objects, and uses each child at most once in it: `eval` and the generated code evaluate an input
- * once per use, so a second use would evaluate a complex input twice for each row. The single use
- * is checked when the replacement is built. `dataType`, `nullable`, `deterministic`, `foldable`,
- * `throwable`, `stateful` and `nullIntolerant` are derived from the replacement and the children.
+ * Do not use it when:
+ *  - The function can be written with expressions that the optimizer works with, such as
+ *    comparisons, `If`, `Coalesce` or struct field access. Make it a [[RuntimeReplaceable]], so
+ *    that join key extraction, filter pushdown, schema pruning and the other rules see them.
+ *  - It is an aggregate, window or generator function, or its own logic needs a subquery,
+ *    randomness or the current time. The replacement cannot contain them, though an input can be
+ *    any expression.
+ *  - It migrates an existing [[RuntimeReplaceable]], unless the replacement follows the rules
+ *    below and the changes are checked: EXPLAIN changes, and so does every rule that matched the
+ *    old replacement, such as the translation of filters for data source pushdown.
+ *
+ * Every rule of the analyzer, the optimizer and the planner works on the visible tree only, from
+ * type coercion and time zone resolution to the checks of whole-stage code generation. A node
+ * hidden in the replacement gets none of them, so the replacement must not need any:
+ *  - Around the inputs, it contains only the classes `DelegateExpression.canHide` allows:
+ *    `StaticInvoke`, `Invoke` and `Literal`. Checked when it is built.
+ *  - It uses each input at most once, and reads no column but through the inputs: an operator
+ *    defers the read of a column that its visible expressions use once, so a second read in the
+ *    replacement would generate the read twice, and evaluate a complex input twice for each row.
+ *    Checked when it is built.
+ *  - It type-checks as built. The analyzer casts the inputs to the input types of the delegate,
+ *    such as those of [[ImplicitCastInputTypes]], but adds no cast inside the replacement. Checked
+ *    when it is first evaluated.
+ *  - It is built only from the children and the fields of the delegate, as it is rebuilt for each
+ *    copy and on executors. A setting it needs, such as the ANSI mode, or the time zone of a
+ *    delegate that is a [[TimeZoneAwareExpression]], is a field of the delegate, passed to the
+ *    method as a literal. It must not read the configuration when built.
+ *
+ * Another class can be allowed only if a hidden node of that class needs nothing that the visible
+ * tree gets: no analysis rule; no optimizer rule for a correct result (losing an optimization is
+ * fine); no initialization before evaluation, as `Nondeterministic` needs; generated code for
+ * itself that generates the code of each child once, without falling back to `eval`; no
+ * configuration read when it is built; and correct `nullable`, `deterministic`, `foldable`,
+ * `throwable`, `stateful` and `nullIntolerant`, from which those of the delegate are derived.
+ * Allow it with a test of a delegate hiding it, evaluated interpreted, with generated code, and
+ * with whole-stage code generation where the operator defers the read of its input column.
+ *
  * Semantic equality compares the calls, not their replacements.
  */
 trait DelegateExpression extends Expression {
@@ -557,14 +593,29 @@ trait DelegateExpression extends Expression {
 
   @transient private lazy val checkedReplacement: Expression = CurrentOrigin.withOrigin(origin) {
     val r = replacement
-    // The uses of the children in `r`, without looking inside a child. The same instance can be
-    // passed as several inputs, so compare its uses with the number of inputs it fills.
-    def inputUses(e: Expression): Seq[Expression] =
-      if (children.exists(_ eq e)) Seq(e) else e.children.flatMap(inputUses)
+    // The uses of the children in `r`. The nodes around them must be allowed, but a child is not
+    // looked into. The same instance can be passed as several inputs, so compare its uses with
+    // the number of inputs it fills.
+    def inputUses(e: Expression): Seq[Expression] = {
+      if (children.exists(_ eq e)) {
+        Seq(e)
+      } else {
+        assert(DelegateExpression.canHide(e),
+          s"The replacement of $prettyName cannot hide ${e.nodeName}: $r")
+        e.children.flatMap(inputUses)
+      }
+    }
     val uses = inputUses(r)
     assert(children.forall(c => uses.count(_ eq c) <= children.count(_ eq c)),
       s"The replacement of $prettyName uses an input more than once: $r")
     r
+  }
+
+  // Type-checked once the analyzer has cast the inputs, which happens before any evaluation.
+  @transient private lazy val evaluatedReplacement: Expression = {
+    assert(checkedReplacement.resolved,
+      s"The replacement of $prettyName does not type-check: $checkedReplacement")
+    checkedReplacement
   }
 
   override def dataType: DataType = checkedReplacement.dataType
@@ -584,11 +635,23 @@ trait DelegateExpression extends Expression {
     children.nonEmpty && children.forall(nullPropagates(checkedReplacement, _))
   }
 
-  final override def eval(input: InternalRow = null): Any = checkedReplacement.eval(input)
+  final override def eval(input: InternalRow = null): Any = evaluatedReplacement.eval(input)
 
   final override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
-    val gen = checkedReplacement.genCode(ctx)
+    val gen = evaluatedReplacement.genCode(ctx)
     ev.copy(code = gen.code, isNull = gen.isNull, value = gen.value)
+  }
+}
+
+object DelegateExpression {
+
+  /**
+   * Whether the replacement of a [[DelegateExpression]] can contain `e` around its inputs. A class
+   * is allowed only after the check described there, with a test.
+   */
+  private def canHide(e: Expression): Boolean = e match {
+    case _: StaticInvoke | _: Invoke | _: Literal => true
+    case _ => false
   }
 }
 

@@ -22,7 +22,7 @@ import java.util.Locale
 import org.apache.spark.sql.catalyst.expressions.{Add, Attribute, Expression, IsNotNull, Luhncheck}
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan}
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.{SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.functions.{call_function, col, format_string, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -56,6 +56,22 @@ class DelegateExpressionQuerySuite extends QueryTest with SharedSparkSession {
         assert(!expressionsIn(executed).exists(_.exists(_.isInstanceOf[StaticInvoke])), executed)
         assert(executed.toString.contains("luhn_check("), executed)
         assert(!executed.toString.toLowerCase(Locale.ROOT).contains("staticinvoke"), executed)
+      }
+    }
+  }
+
+  test("luhn_check compiles where whole-stage codegen defers the read of its input column") {
+    // `ProjectExec` and `FilterExec` read a column that their expressions use once where it is
+    // used, so a replacement that read its input twice would generate the read twice.
+    withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
+      val df = Seq("79927398713", "79927398714", null).toDF("s")
+      Seq(
+        df.selectExpr("luhn_check(s)") -> Seq(Row(true), Row(false), Row(null)),
+        df.where("luhn_check(s)") -> Seq(Row("79927398713"))
+      ).foreach { case (query, expected) =>
+        checkAnswer(query, expected)
+        val executed = query.queryExecution.executedPlan
+        assert(executed.exists(_.isInstanceOf[WholeStageCodegenExec]), executed)
       }
     }
   }
