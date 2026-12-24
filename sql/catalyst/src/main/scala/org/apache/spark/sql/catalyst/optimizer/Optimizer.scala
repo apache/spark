@@ -3311,16 +3311,18 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
 
   // Rewrites `e` so that it gives the same result on the raw values of `grouping` as `e` gives on
   // their normalized values (see NormalizeFloatingNumbers). Each occurrence of a grouping
-  // expression is wrapped in its normalized form, with one exception: a float/double attribute
-  // that is a direct operand of one of the comparisons matched below is left as is, and so is a
-  // float attribute widened to double (as when a FLOAT column is compared with a DOUBLE or
-  // DECIMAL value), since widening keeps -0.0 and NaN. Those comparisons already treat -0.0 and
-  // 0.0 as equal and all NaNs as equal (see SQLOrderingUtil.compareDoubles and
+  // expression is wrapped in its normalized form, with two exceptions. First, a float/double
+  // attribute that is a direct operand of one of the comparisons matched below is left as is,
+  // and so is a float attribute widened to double (as when a FLOAT column is compared with a
+  // DOUBLE or DECIMAL value), since widening keeps -0.0 and NaN. Those comparisons already
+  // treat -0.0 and 0.0 as equal and all NaNs as equal (see SQLOrderingUtil.compareDoubles and
   // CodegenContext.genEqual), and so does InSet, an IN list that OptimizeIn converted. IsNull,
   // IsNotNull and IsNaN cannot tell normalized values apart either, nor can an IN subquery, which
   // becomes a join on EqualTo conditions (whose keys NormalizeFloatingNumbers normalizes on both
   // sides when it is an equi-join). So wrapping would not change the result, and leaving them as
   // is keeps plain comparisons usable by data sources and partition pruning.
+  // Second, an attribute that only a user-defined type makes us normalize is left as is too: these
+  // predicates give the same result on its raw and its normalized value.
   private[optimizer] def normalizeGroupingExpressions(
       e: Expression,
       grouping: Seq[Expression]): Expression = e match {
@@ -3337,6 +3339,10 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
       e.mapChildren {
         case a: Attribute if a.dataType == FloatType || a.dataType == DoubleType => a
         case c @ Cast(a: Attribute, DoubleType, _, _) if a.dataType == FloatType => c
+        // Likewise a column that only a user-defined type makes us normalize, such as an ML
+        // vector, so that a source can take the filter.
+        case a: Attribute
+            if !NormalizeFloatingNumbers.needNormalize(a.dataType, lookIntoUDTs = false) => a
         case c => normalizeGroupingExpressions(c, grouping)
       }
     case _ if grouping.exists(_.semanticEquals(e)) => NormalizeFloatingNumbers.normalize(e)

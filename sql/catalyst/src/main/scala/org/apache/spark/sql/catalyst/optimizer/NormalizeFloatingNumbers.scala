@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, ArrayTransform, CaseWhen, Coalesce, CreateArray, CreateMap, CreateNamedStruct, Equality, EqualTo, ExpectsInputTypes, Expression, GetStructField, If, IsNull, KnownFloatingPointNormalized, LambdaFunction, Literal, NamedExpression, NamedLambdaVariable, NoThrow, Or, PredicateHelper, PythonUDAF, TransformValues, UnaryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, ArrayTransform, CaseWhen, Coalesce, CreateArray, CreateMap, CreateNamedStruct, Equality, EqualTo, ExpectsInputTypes, Expression, GetStructField, If, IsNull, KnownFloatingPointNormalized, KnownNotNull, LambdaFunction, Literal, NamedExpression, NamedLambdaVariable, NoThrow, Or, PredicateHelper, PythonUDAF, TransformValues, UnaryExpression, UnwrapUDT, WrapUDT}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, ExtractSingleColumnNullAwareAntiJoin}
@@ -61,6 +61,9 @@ import org.apache.spark.util.ArrayImplicits._
  * `UnsafeRow` directly. We don't need this normalization if the Spark SQL execution engine is not
  * optimized to run on binary data. Array set operations normalize values during expression
  * evaluation instead, where values enter hash-based comparisons or result arrays.
+ *
+ * Values inside a user-defined type are normalized through its underlying SQL type, and the result
+ * has the user-defined type again.
  *
  * Note that, this rule must be executed at the end of optimizer, because the optimizer may create
  * new joins(the subquery rewrite) and new join conditions(the join reorder).
@@ -198,11 +201,15 @@ object NormalizeFloatingNumbers extends Rule[LogicalPlan] with PredicateHelper {
     case _ => needNormalize(expr.dataType)
   }
 
-  private[sql] def needNormalize(dt: DataType): Boolean = dt match {
+  private[sql] def needNormalize(dt: DataType): Boolean = needNormalize(dt, lookIntoUDTs = true)
+
+  // With `lookIntoUDTs` false, a float or double inside a user-defined type does not count.
+  private[sql] def needNormalize(dt: DataType, lookIntoUDTs: Boolean): Boolean = dt match {
     case FloatType | DoubleType => true
-    case StructType(fields) => fields.exists(f => needNormalize(f.dataType))
-    case ArrayType(et, _) => needNormalize(et)
-    case MapType(_, vt, _) => needNormalize(vt)
+    case StructType(fields) => fields.exists(f => needNormalize(f.dataType, lookIntoUDTs))
+    case ArrayType(et, _) => needNormalize(et, lookIntoUDTs)
+    case MapType(_, vt, _) => needNormalize(vt, lookIntoUDTs)
+    case udt: UserDefinedType[_] => lookIntoUDTs && needNormalize(udt.sqlType, lookIntoUDTs)
     case _ => false
   }
 
@@ -234,8 +241,14 @@ object NormalizeFloatingNumbers extends Rule[LogicalPlan] with PredicateHelper {
       Coalesce(children.map(normalize))
 
     case _ if expr.dataType.isInstanceOf[StructType] =>
-      val fields = expr.dataType.asInstanceOf[StructType].fieldNames.zipWithIndex.map {
-        case (name, i) => Seq(Literal(name), normalize(GetStructField(expr, i)))
+      val structType = expr.dataType.asInstanceOf[StructType]
+      // A state schema records which fields can be null. Where only a user-defined type makes us
+      // rebuild the struct, keep that: read the fields from the struct marked as non-null, as its
+      // null case is handled below. Other structs have always been rebuilt with wider fields, which
+      // existing state expects.
+      val input = if (needNormalize(structType, lookIntoUDTs = false)) expr else KnownNotNull(expr)
+      val fields = structType.fieldNames.zipWithIndex.map {
+        case (name, i) => Seq(Literal(name), normalize(GetStructField(input, i)))
       }
       val struct = CreateNamedStruct(fields.flatten.toImmutableArraySeq)
       // For nested structs (and other complex types), this branch is called again with either a
@@ -263,6 +276,12 @@ object NormalizeFloatingNumbers extends Rule[LogicalPlan] with PredicateHelper {
       val function = normalize(values)
       KnownFloatingPointNormalized(TransformValues(expr,
         LambdaFunction(function, Seq(keys, values))))
+
+    case _ if expr.dataType.isInstanceOf[UserDefinedType[_]] =>
+      // Normalize the underlying SQL value and restore the type: the state key schema of a
+      // streaming aggregation comes from the types of the normalized keys.
+      val udt = expr.dataType.asInstanceOf[UserDefinedType[_]]
+      KnownFloatingPointNormalized(WrapUDT(normalize(UnwrapUDT(expr)), udt))
 
     case _ => throw SparkException.internalError(s"fail to normalize $expr")
   }

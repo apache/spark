@@ -19,11 +19,11 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{ArrayDistinct, ArrayExcept, ArrayIntersect, ArraysOverlap, ArrayUnion, CaseWhen, Cast, EvalMode, If, IsNull, KnownFloatingPointNormalized, Literal, RaiseError}
+import org.apache.spark.sql.catalyst.expressions.{ArrayDistinct, ArrayExcept, ArrayIntersect, ArraysOverlap, ArrayTransform, ArrayUnion, AttributeReference, CaseWhen, Cast, CreateArray, CreateNamedStruct, EvalMode, Expression, If, IsNull, KnownFloatingPointNormalized, LambdaFunction, Literal, NamedLambdaVariable, RaiseError, UnwrapUDT, WrapUDT}
 import org.apache.spark.sql.catalyst.plans.{LeftAnti, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
-import org.apache.spark.sql.types.DoubleType
+import org.apache.spark.sql.types.{ArrayType, DoubleType, ExampleIntRowUDT, IntegerType, MapType, StructField, StructType, TestUDT}
 
 class NormalizeFloatingPointNumbersSuite extends PlanTest {
 
@@ -202,5 +202,58 @@ class NormalizeFloatingPointNumbersSuite extends PlanTest {
     val joinCond = throwing && KnownFloatingPointNormalized(NormalizeNaNAndZero(cast)) ===
       KnownFloatingPointNormalized(NormalizeNaNAndZero(b))
     assert(optimized.asInstanceOf[Join].condition === Some(joinCond))
+  }
+
+  test("SPARK-63188: normalize floating points inside a user-defined type") {
+    val udt = new TestUDT.MyDenseVectorUDT
+    val c = AttributeReference("c", udt)()
+    val d = AttributeReference("d", udt)()
+    def normalized(e: Expression): Expression = {
+      val x = NamedLambdaVariable("arg", DoubleType, nullable = false)
+      val values = ArrayTransform(
+        UnwrapUDT(e), LambdaFunction(KnownFloatingPointNormalized(NormalizeNaNAndZero(x)), Seq(x)))
+      // The result has the user-defined type again.
+      KnownFloatingPointNormalized(WrapUDT(KnownFloatingPointNormalized(values), udt))
+    }
+
+    val join = LocalRelation(c).join(LocalRelation(d), condition = Some(c === d))
+    val optimized = Optimize.execute(join)
+    comparePlans(optimized,
+      LocalRelation(c).join(LocalRelation(d), condition = Some(normalized(c) === normalized(d))))
+    comparePlans(Optimize.execute(optimized), optimized)
+
+    comparePlans(
+      Optimize.execute(LocalRelation(c).window(Seq(count(c).as("n")), Seq(c), Nil)),
+      LocalRelation(c).window(Seq(count(c).as("n")), Seq(normalized(c)), Nil))
+
+    // Nested in a struct or an array, the type of the whole is kept.
+    val struct = AttributeReference("s", StructType(Seq(StructField("v", udt))))()
+    Seq(struct, CreateNamedStruct(Seq(Literal("v"), c)), CreateArray(Seq(c))).foreach { nested =>
+      val result = NormalizeFloatingNumbers.normalize(nested)
+      assert(result != nested)
+      assert(result.dataType == nested.dataType)
+    }
+
+    // A state schema records which fields can be null. A struct that is rebuilt only for a
+    // user-defined type keeps that; one with a double outside it is rebuilt as before.
+    val fields = Seq(StructField("v", udt), StructField("n", IntegerType, nullable = false))
+    val strict = AttributeReference("t", StructType(fields))()
+    assert(NormalizeFloatingNumbers.normalize(strict).dataType == strict.dataType)
+    // The same holds where the user-defined type is inside an array or a map.
+    Seq(ArrayType(udt), MapType(IntegerType, udt)).foreach { collection =>
+      val t = AttributeReference("u", StructType(Seq(
+        StructField("v", collection), StructField("n", IntegerType, nullable = false))))()
+      val result = NormalizeFloatingNumbers.normalize(t)
+      assert(result != t)
+      assert(result.dataType == t.dataType)
+    }
+    val mixed = AttributeReference("m", StructType(fields :+ StructField("x", DoubleType)))()
+    assert(NormalizeFloatingNumbers.normalize(mixed).dataType == mixed.dataType.asNullable)
+
+    // A user-defined type without floating points is left alone.
+    val i = AttributeReference("i", new ExampleIntRowUDT(2))()
+    val j = AttributeReference("j", new ExampleIntRowUDT(2))()
+    val intJoin = LocalRelation(i).join(LocalRelation(j), condition = Some(i === j))
+    comparePlans(Optimize.execute(intJoin), intJoin)
   }
 }

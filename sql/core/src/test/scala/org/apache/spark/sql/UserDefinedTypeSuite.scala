@@ -21,13 +21,16 @@ import java.time.Year
 import java.util.Arrays
 
 import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.catalyst.CatalystTypeConverters
+import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
 import org.apache.spark.sql.catalyst.expressions.{Cast, CodegenObjectFactoryMode, ExpressionEvalHelper, Literal, SpecificInternalRow}
 import org.apache.spark.sql.catalyst.expressions.aggregate.CollectList
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.parquet.ParquetTest
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, ShuffledHashJoinExec, SortMergeJoinExec}
+import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.test.{ExamplePoint, ExamplePointUDT, SharedSparkSession}
 import org.apache.spark.sql.types._
 
 private[sql] case class MyLabeledPoint(label: Double, features: TestUDT.MyDenseVector) {
@@ -53,9 +56,59 @@ private[sql] class YearUDT extends UserDefinedType[Year] {
   private[spark] override def asNullable: YearUDT = this
 }
 
+private[sql] case class Distance(meters: Double)
+
+private[sql] class DistanceUDT extends UserDefinedType[Distance] {
+  override def sqlType: DataType = DoubleType
+
+  override def serialize(obj: Distance): Double = obj.meters
+
+  override def deserialize(datum: Any): Distance = datum match {
+    case value: Double => Distance(value)
+  }
+
+  override def userClass: Class[Distance] = classOf[Distance]
+}
+
+private[sql] case class Coordinate(x: Double, y: Double)
+
+private[sql] class CoordinateUDT extends UserDefinedType[Coordinate] {
+  override def sqlType: DataType =
+    new StructType().add("x", DoubleType, nullable = false).add("y", DoubleType, nullable = false)
+
+  override def serialize(obj: Coordinate): InternalRow = InternalRow(obj.x, obj.y)
+
+  override def deserialize(datum: Any): Coordinate = datum match {
+    case row: InternalRow => Coordinate(row.getDouble(0), row.getDouble(1))
+  }
+
+  override def userClass: Class[Coordinate] = classOf[Coordinate]
+}
+
 class UserDefinedTypeSuite extends SharedSparkSession with ParquetTest
-    with ExpressionEvalHelper {
+    with ExpressionEvalHelper with AdaptiveSparkPlanHelper {
   import testImplicits._
+
+  // UDTs over DOUBLE: how to make a value holding `d`, and how the value of 0.0 reads as a string.
+  private def doubleUDTs: Seq[(UserDefinedType[_], Double => Any, String)] = Seq(
+    (new DistanceUDT, Distance(_), "0.0"),
+    (new CoordinateUDT, Coordinate(_, 1.0), "{0.0, 1.0}"),
+    (new ExamplePointUDT, new ExamplePoint(_, 1.0), "[0.0, 1.0]"))
+
+  // Two NaNs with different bits. The generated comparison of a UDT over a bare DOUBLE, which
+  // sorts and sort-merge joins use, finds NaN equal to any value (SPARK-63221): 2.0 stands in
+  // for NaN there.
+  private def nanKeys(udt: UserDefinedType[_]): (Double, Double) = if (udt.sqlType == DoubleType) {
+    (2.0, 2.0)
+  } else {
+    (Double.NaN, java.lang.Double.longBitsToDouble(0x7ff8000000000001L))
+  }
+
+  private def dfOfKeys(udt: UserDefinedType[_], keys: Seq[Any]): DataFrame = {
+    val rows = keys.zipWithIndex.map { case (key, id) => Row(id, key) }
+    spark.createDataFrame(
+      Arrays.asList(rows: _*), new StructType().add("id", IntegerType).add("p", udt))
+  }
 
   private lazy val pointsRDD = Seq(
     MyLabeledPoint(1.0, new TestUDT.MyDenseVector(Array(0.1, 1.0))),
@@ -396,6 +449,85 @@ class UserDefinedTypeSuite extends SharedSparkSession with ParquetTest
     withSQLConf(SQLConf.MAX_TO_STRING_FIELDS.key -> "3") {
       val string = new ExampleIntRowUDT(4).catalogString
       assert(string == "struct<col0:int,col1:int,col2:int,col3:int>")
+    }
+  }
+
+  test("SPARK-63188: joins match -0.0 and NaN keys of a user-defined type") {
+    doubleUDTs.foreach { case (udt, value, _) =>
+      val (nan, otherNan) = nanKeys(udt)
+      val left = dfOfKeys(udt, Seq(value(-0.0), value(otherNan)))
+      val right = dfOfKeys(udt, Seq(value(0.0), value(nan)))
+      Seq("true", "false").foreach { aqe =>
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+          Seq(
+            "merge" -> classOf[SortMergeJoinExec],
+            "broadcast" -> classOf[BroadcastHashJoinExec],
+            "shuffle_hash" -> classOf[ShuffledHashJoinExec]).foreach { case (hint, operator) =>
+            val joined = left.as("l").join(right.as("r").hint(hint), $"l.p" === $"r.p")
+              .select($"l.id", $"r.id")
+            checkAnswer(joined, Seq(Row(0, 0), Row(1, 1)))
+            assert(collect(joined.queryExecution.executedPlan) {
+              case j if operator.isInstance(j) => j
+            }.size == 1)
+          }
+          // INTERSECT and EXCEPT join on <=>. Only the UDT over a struct runs them here: for one
+          // over a bare DOUBLE the generated code does not compile, and for one over an array it
+          // fails a test-only codegen assertion, as a plain ARRAY<DOUBLE> key does.
+          if (udt.sqlType.isInstanceOf[StructType]) {
+            checkAnswer(left.select("p").except(right.select("p")), Nil)
+            assert(left.select("p").intersect(right.select("p")).count() == 2)
+          }
+          withTempView("l", "r") {
+            left.createOrReplaceTempView("l")
+            right.createOrReplaceTempView("r")
+            checkAnswer(sql("SELECT id FROM l WHERE p NOT IN (SELECT p FROM r)"), Nil)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63188: -0.0 and NaN keys of a user-defined type group together") {
+    doubleUDTs.foreach { case (udt, value, zeroString) =>
+      val (nan, otherNan) = nanKeys(udt)
+      val df = dfOfKeys(udt, Seq(-0.0, 0.0, nan, otherNan).map(value))
+      val grouped = df.groupBy("p").count()
+      assert(grouped.schema("p").dataType == udt)
+      checkAnswer(grouped.select("count"), Seq(Row(2), Row(2)))
+      // A filter pushed below the Aggregate reads the normalized key too.
+      checkAnswer(
+        grouped.where(unwrap_udt($"p").cast("string") === zeroString).select("count"), Row(2))
+      // A comparison is pushed below it on the raw key, and still keeps both -0.0 and 0.0. A value
+      // of a UDT over a bare DOUBLE does not compile in generated code.
+      if (udt.sqlType != DoubleType) {
+        val zero = dfOfKeys(udt, Seq(value(0.0))).select("p")
+        checkAnswer(grouped.where($"p" === zero.scalar()).select("count"), Row(2))
+      }
+      checkAnswer(df.agg(count_distinct($"p")), Row(2))
+      assert(df.dropDuplicates("p").count() == 2)
+      checkAnswer(df.select(count(lit(1)).over(Window.partitionBy("p"))), Seq.fill(4)(Row(2)))
+
+      // Results that hold values of the type hold 0.0 for -0.0.
+      val negativeZeros = dfOfKeys(udt, Seq(-0.0, -0.0).map(value))
+      checkAnswer(
+        negativeZeros.agg(collect_list($"p").as("l"))
+          .select(unwrap_udt(element_at(array_distinct($"l"), 1)).cast("string")),
+        Row(zeroString))
+      Seq(collect_set($"p"), collect_union(array($"p"))).foreach { collected =>
+        checkAnswer(
+          negativeZeros.agg(collected.as("s"))
+            .select(size($"s"), unwrap_udt(element_at($"s", 1)).cast("string")),
+          Row(1, zeroString))
+      }
+      checkAnswer(
+        negativeZeros.agg(mode($"p").as("m")).select(unwrap_udt($"m").cast("string")),
+        Row(zeroString))
+
+      // Two -0.0 and two 0.0 are one value, which outnumbers the three 1.0.
+      val zeros = dfOfKeys(udt, Seq(-0.0, -0.0, 0.0, 0.0, 1.0, 1.0, 1.0).map(value))
+      checkAnswer(zeros.agg(size(collect_set($"p"))), Row(2))
+      checkAnswer(zeros.agg(mode($"p")), Row(value(0.0)))
     }
   }
 }
