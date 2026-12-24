@@ -22,11 +22,11 @@ import scala.collection.immutable.HashSet
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
-  AliasHelper,
   And,
   Attribute,
   AttributeSet,
   Cast,
+  CreateArray,
   EmptyRow,
   EqualNullSafe,
   Expression,
@@ -38,6 +38,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Literal,
   NamedExpression,
   Or,
+  PredicateHelper,
   RuntimeReplaceableAggregate,
   SortOrder,
   UserDefinedExpression
@@ -56,7 +57,9 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{
   PivotFirst,
   V2Aggregator
 }
+import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
 import org.apache.spark.sql.catalyst.util.toPrettySQL
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
@@ -66,7 +69,7 @@ import org.apache.spark.sql.types.StringType
  * Object used to transform [[Pivot]] node into a [[Project]] or [[Aggregate]] (based on the tree
  * structure below the [[Pivot]]).
  */
-object PivotTransformer extends AliasHelper with SQLConfHelper {
+object PivotTransformer extends PredicateHelper with SQLConfHelper {
 
   /**
    * Transform a pivot operation into an [[Aggregate]] or a combination of [[Aggregate]]s and
@@ -129,6 +132,10 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
       }
       Cast(value, pivotColumn.dataType, Some(conf.sessionLocalTimeZone)).eval(EmptyRow)
     }
+    // PivotFirst and InSet store raw keys. A view or a later action can reuse this analyzed
+    // plan with a different query time. Keep such keys visible to ComputeCurrentTime.
+    // Keep the state layout of existing streaming aggregates.
+    val dynamicKeys = !child.isStreaming && pivotValues.exists(_.containsPattern(CURRENT_LIKE))
     val groupByExpressions = groupByExpressionsOpt.getOrElse {
       val pivotColumnAndAggregatesRefs = pivotColumn.references ++ AttributeSet(aggregates)
       childOutput.filterNot(pivotColumnAndAggregatesRefs.contains)
@@ -145,12 +152,29 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
       val extendedGroupingExpressions = groupByExpressions :+ namedPivotCol
       val firstAgg =
         Aggregate(extendedGroupingExpressions, extendedGroupingExpressions ++ namedAggExps, child)
+      lazy val keyConditions = pivotValues.map { value =>
+        // A foldable key may refer to an input (e.g. typeof(v)) that firstAgg no longer
+        // outputs. Resolve those references before moving the key to the second aggregate.
+        val key = trimAliases(value).transformUp {
+          case e if e.references.nonEmpty && e.contextIndependentFoldable =>
+            ConstantFolding.evalToLiteral(e)
+        }
+        pivotValueCondition(namedPivotCol.toAttribute, key)
+      }
       val pivotAggregates = namedAggExps.map { a =>
-        newAlias(
+        val result = if (dynamicKeys) {
+          // The first aggregate produces at most one row per key. Filtering that result
+          // preserves a missing key as NULL even for COUNT, which would return 0 if filtered
+          // on the original rows.
+          CreateArray(keyConditions.map { matches =>
+            First(a.toAttribute, ignoreNulls = true).toAggregateExpression(
+              isDistinct = false, filter = Some(matches))
+          })
+        } else {
           PivotFirst(namedPivotCol.toAttribute, a.toAttribute, evalPivotValues)
-            .toAggregateExpression(),
-          Some("__pivot_" + a.sql)
-        )
+            .toAggregateExpression()
+        }
+        newAlias(result, Some("__pivot_" + a.sql))
       }
       val groupByExpressionsAttributes = groupByExpressions.map(_.toAttribute)
       val secondAgg =
@@ -177,7 +201,9 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
         pivotColumn.deterministic && isRestrictedByFilter(function)
       // Shared by the DISTINCT copies, see guardArguments. An InSet keeps the plan linear, and
       // ApplyCharTypePadding pads it as it pads the FILTERs.
-      lazy val listedCondition: Expression = {
+      lazy val listedCondition: Expression = if (dynamicKeys) {
+        buildBalancedPredicate(pivotValues.map(pivotValueCondition(pivotColumn, _)), Or)
+      } else {
         val (nullValues, values) = evalPivotValues.partition(_ == null)
         val listed = Option.when(values.nonEmpty)(InSet(pivotColumn, HashSet() ++ values))
         (listed ++ Option.when(nullValues.nonEmpty)(IsNull(pivotColumn))).reduce(Or)
