@@ -1173,6 +1173,9 @@ class VectorDataType(DataType):
     This type describes schemas only. Non-null vector values are not yet supported.
     Parsing ``VECTOR(dimension, elementType)`` in DDL requires ``spark.sql.vectorType.enabled``.
 
+    The name matches the Scala class. In Scala, ``VectorType`` already refers to MLlib's vector
+    type in ``org.apache.spark.ml.linalg.SQLDataTypes``.
+
     Examples
     --------
     >>> from pyspark.sql.types import FloatType, VectorDataType
