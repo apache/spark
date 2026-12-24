@@ -96,6 +96,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
             expectedVariable.dataType,
             Option(conf.sessionLocalTimeZone),
             ansiEnabled = true)
+          cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
           newAlias(cast, expectedVariable.identifier.name)
         }
       }
