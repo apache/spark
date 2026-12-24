@@ -33,7 +33,10 @@ import org.apache.spark.util.UUIDv7Generator
   usage = "_FUNC_([seed]) - Returns a random version 4 UUID.",
   arguments = """
     Arguments:
-      * seed - An optional integer or long literal, with the same semantics as uuid(seed).
+      * seed - An optional INT or BIGINT literal, or NULL. In a batch query, the same seed
+        returns the same UUIDs for the same partition and row order, matching the strings that
+        uuid(seed) returns. A streaming query gets a new seed for every micro-batch. When the
+        seed is NULL or omitted, Spark picks a random seed.
   """,
   examples = """
     Examples:
@@ -88,6 +91,8 @@ case class UuidV4(randomSeed: Option[Long] = None)
   """,
   note = """
     This function is non-deterministic and does not guarantee monotonic ordering.
+    Values can change on retry or recomputation and are not cryptographically unpredictable.
+    Do not use them as secrets or as identifiers that must be hard to guess.
     It requires spark.sql.uuidType.enabled=true.
   """,
   since = "4.5.0",

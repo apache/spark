@@ -990,9 +990,10 @@ object SQLConf {
   val UUID_TYPE_ENABLED =
     buildConf("spark.sql.uuidType.enabled")
       .internal()
-      .doc("When true, enables preview UUID schemas and JVM values. Data source read/write " +
-        "support and SQL text input are not yet implemented. Schema JSON can always be " +
-        "decoded, regardless of this setting.")
+      .doc("When true, enables preview UUID schemas, JVM values and the SQL functions " +
+        "uuidv4, uuidv7, uuid_extract_version and uuid_extract_timestamp. Data source " +
+        "read/write support, UUID literals in SQL text and casts to UUID are not yet " +
+        "implemented. Schema JSON can always be decoded, regardless of this setting.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

@@ -59,15 +59,20 @@ class UuidFunctionsSuite extends QueryTest with SharedSparkSession {
     val generated = spark.range(0, 32, 1, 2).selectExpr("uuidv7() AS u")
     assert(generated.schema == new StructType().add("u", UuidType, nullable = false))
     assert(!generated.queryExecution.analyzed.expressions.head.deterministic)
+    val before = System.currentTimeMillis()
     val rows = generated.selectExpr(
       "u", "uuid_extract_version(u)", "unix_micros(uuid_extract_timestamp(u))").collect()
+    val after = System.currentTimeMillis()
     assert(rows.length == 32)
+    assert(rows.map(_.getAs[UUID](0)).distinct.length == rows.length)
     rows.foreach { row =>
       val value = row.getAs[UUID](0)
       assert(value.version() == 7 && value.variant() == 2)
       assert(row.getShort(1) == 7)
       assert(!row.isNullAt(2))
       assert(row.getLong(2) == (value.getMostSignificantBits >>> 16) * 1000L)
+      val millis = row.getLong(2) / 1000L
+      assert(millis >= before && millis <= after)
     }
   }
 
@@ -146,6 +151,31 @@ class UuidFunctionsSuite extends QueryTest with SharedSparkSession {
             checkFailure(s"$fn($arg)", "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
           }
         }
+      }
+    }
+  }
+
+  test("the default search order resolves uuidv7 before a same-named temporary function") {
+    withSQLConf(
+        SQLConf.PATH_ENABLED.key -> "false",
+        SQLConf.SESSION_FUNCTION_RESOLUTION_ORDER.key -> "second") {
+      try {
+        sql("CREATE TEMPORARY FUNCTION uuidv7() RETURNS STRING RETURN 'temporary'")
+        for (enabled <- Seq(false, true)) {
+          withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> enabled.toString) {
+            checkAnswer(sql("SELECT system.session.uuidv7()"), Row("temporary"))
+            if (enabled) {
+              checkAnswer(sql("SELECT typeof(uuidv7())"), Row("uuid"))
+            } else {
+              val error = intercept[AnalysisException] { sql("SELECT uuidv7()") }
+              assert(error.getCondition == "UNSUPPORTED_UUID_TYPE")
+            }
+            val tableError = intercept[AnalysisException] { sql("SELECT * FROM uuidv7()") }
+            assert(tableError.getCondition == "NOT_A_TABLE_FUNCTION")
+          }
+        }
+      } finally {
+        sql("DROP TEMPORARY FUNCTION IF EXISTS uuidv7")
       }
     }
   }

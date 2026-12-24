@@ -52,7 +52,10 @@ private[spark] object UuidTypeOps extends UuidTypeApiOps with TypeOps {
   override def toScalaImpl(row: InternalRow, column: Int): Any =
     UuidUtils.fromBytes(row.getBinary(column))
 
-  /** Checks the preview flag when constructing UUID literals and encoder expressions. */
+  /**
+   * Checks the preview flag when constructing UUID literals and encoder expressions, and when
+   * resolving uuidv4, uuidv7, uuid_extract_version and uuid_extract_timestamp.
+   */
   def checkEnabled(): Unit = {
     if (!SQLConf.get.isUuidTypeEnabled) {
       throw QueryCompilationErrors.unsupportedUuidTypeError()
