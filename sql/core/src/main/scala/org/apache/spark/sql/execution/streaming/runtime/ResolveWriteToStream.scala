@@ -31,9 +31,11 @@ import org.apache.spark.sql.catalyst.streaming.{FlowAssigned, StreamingRelationV
 import org.apache.spark.sql.catalyst.util.GeneratedColumn
 import org.apache.spark.sql.connector.catalog.SupportsWrite
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
+import org.apache.spark.sql.execution.datasources.FileFormat
 import org.apache.spark.sql.execution.streaming.{ContinuousTrigger, RealTimeTrigger}
 import org.apache.spark.sql.execution.streaming.checkpointing.CheckpointFileManager
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.UuidType
 import org.apache.spark.util.Utils
 
 /**
@@ -42,6 +44,16 @@ import org.apache.spark.util.Utils
 object ResolveWriteToStream extends Rule[LogicalPlan] {
   def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperators {
     case s: WriteToStreamStatement =>
+      // A file stream can be resolved with the UUID preview on and started after it is
+      // disabled. Recheck the source, not the sink projection, before creating a checkpoint.
+      if (!conf.isUuidTypeEnabled) {
+        s.inputQuery.foreach {
+          case r: StreamingRelation if r.schema.existsRecursively(_ == UuidType) &&
+              classOf[FileFormat].isAssignableFrom(r.dataSource.providingClass) =>
+            throw QueryCompilationErrors.unsupportedUuidTypeError()
+          case _ =>
+        }
+      }
       val (resolvedCheckpointLocation, deleteCheckpointOnStop) = resolveCheckpointLocation(s)
 
       if (conf.adaptiveExecutionEnabled) {

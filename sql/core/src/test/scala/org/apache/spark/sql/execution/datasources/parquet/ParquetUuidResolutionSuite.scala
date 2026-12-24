@@ -99,6 +99,27 @@ class ParquetUuidResolutionSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("starting an already resolved UUID file stream rechecks the preview before checkpointing") {
+    withTempDir { dir =>
+      val stream = withSQLConf(preview -> "true") {
+        spark.readStream.schema(new StructType().add("id", UuidType))
+          .parquet(dir.getPath).selectExpr("id IS NOT NULL AS present")
+      }
+      withSQLConf(preview -> "false") {
+        withTempPath { checkpoint =>
+          checkError(
+            exception = intercept[AnalysisException] {
+              val query = stream.writeStream.format("noop")
+                .option("checkpointLocation", checkpoint.getPath).start()
+              query.stop()
+            },
+            condition = "UNSUPPORTED_UUID_TYPE")
+          assert(!checkpoint.exists())
+        }
+      }
+    }
+  }
+
   test("readStream respects both UUID inference and an explicit binary schema") {
     withTempPath { dir =>
       withSQLConf(preview -> "true") {
