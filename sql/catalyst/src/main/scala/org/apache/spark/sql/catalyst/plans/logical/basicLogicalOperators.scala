@@ -1823,11 +1823,13 @@ case class Expand(
  * partitions in order when it collects its result through `executeCollect`, so it keeps an
  * ordering that holds across partitions. That is why it reports the output ordering of its child
  * only when that ordering holds across the partitions of the child read in order, see
- * `Offset.layout`. CollectLimitExec runs through `doExecute` instead when a cache is built from
- * it, Dataset.checkpoint or localCheckpoint runs it, or Dataset.toLocalIterator reads it. It then
- * reads a child with one partition as it is, which keeps that partition's order, but it moves the
- * rows of a child with more than one partition into one partition through a shuffle, in the order
- * in which its reader fetches the blocks, before it skips the first rows.
+ * `Offset.layout`. CollectLimitExec runs through `doExecute` instead in other reads, such as when
+ * a cache is built from it, Dataset.checkpoint or localCheckpoint runs it, Dataset.toLocalIterator
+ * or PySpark's DataFrame.toLocalIterator reads it, the Arrow batch conversion that PySpark's
+ * toPandas uses reads it, or Spark Connect returns its result while adaptive execution wraps the
+ * plan. It then reads a child with one partition as it is, which keeps that partition's order, but
+ * it moves the rows of a child with more than one partition into one partition through a shuffle,
+ * in the order in which its reader fetches the blocks, before it skips the first rows.
  *
  * TODO: Two kinds of single-partition reads can still lose an ordering that an offset reports.
  * Keeping the partition order on them is left to a follow-up: (1) the read of a non-root offset
@@ -1957,9 +1959,17 @@ object Offset {
    * that it reads the exact keys. The layout is followed through local sorts, and through
    * projections and generators, which keep the range keys up to the first one they do not output,
    * and through the operators that keep the rows in their partitions and in their order: the
-   * order-preserving operators, samples and metric collections. A leaf reports its own layout. The
-   * layout is not known after other operators, such as an aggregate with grouping keys or a window
-   * with partition keys, whose planning can move the rows between partitions. A global limit also
+   * order-preserving operators, samples and metric collections. It is not followed through such
+   * an operator whose expressions hold an IN or a correlated EXISTS subquery, as a filter by
+   * `a IN (SELECT ...)` does: a later optimizer batch than the one that removes redundant sorts
+   * turns the subquery into a join that replaces the operator or sits below it, and the planning
+   * of that join can move the rows between partitions again. The operators that lay out their own
+   * rows keep their layout when they or the operators below them hold such a subquery, as the
+   * join is placed below them. The one exception is an aggregate with an IN subquery of the result
+   * of an aggregate function, as in `sum(a) IN (SELECT ...)`, which gets the join above it, but
+   * without grouping keys it returns a single row. A leaf reports its own layout. The layout is
+   * not known after other operators, such as an aggregate with grouping keys or a window with
+   * partition keys, whose planning can move the rows between partitions. A global limit also
    * returns one partition, but it is not treated as one: once a query stage below it shows that it
    * keeps every row, adaptive execution removes it, and its shuffle with it.
    */
@@ -1969,10 +1979,6 @@ object Offset {
     // Planned as GlobalLimitExec, which reads its child as one partition, or at the root as
     // CollectLimitExec, whose output is one partition.
     case Offset(IntegerLiteral(offset), _) if offset > 0 => Some(OnePartition)
-    // An offset of 0 rows is planned as its child. An offset by a number of rows that is not a
-    // literal yet may return one partition instead, where every ordering that holds across the
-    // partitions of the child holds too.
-    case o: Offset => layout(o.child)
     // Both require all the rows of their child in one partition, as AllTuples, and return it.
     case a: Aggregate if a.groupingExpressions.isEmpty => Some(OnePartition)
     case w: Window if w.partitionSpec.isEmpty => Some(OnePartition)
@@ -1980,6 +1986,16 @@ object Offset {
     case r: RepartitionByExpression if r.partitionExpressions.nonEmpty &&
         r.partitionExpressions.forall(_.isInstanceOf[SortOrder]) =>
       Some(RangeKeys(r.partitionExpressions.map(_.asInstanceOf[SortOrder]), exact = true))
+    // The operators above lay out their own rows, and the ones below follow the layout of their
+    // child. RewritePredicateSubquery, which runs after RemoveRedundantSorts, turns an IN or
+    // correlated EXISTS subquery of each of the operators below into a join that replaces the
+    // operator or sits below it.
+    case u: UnaryNode if u.expressions.exists(SubqueryExpression.hasInOrCorrelatedExistsSubquery) =>
+      None
+    // An offset of 0 rows is planned as its child. An offset by a number of rows that is not a
+    // literal yet may return one partition instead, where every ordering that holds across the
+    // partitions of the child holds too.
+    case o: Offset => layout(o.child)
     case Sort(_, false, child, _) => layout(child)
     case p: Project => layout(p.child).flatMap(projectLayout(p.projectList, p.child, _))
     // GenerateExec reads the partitions of its child and keeps the rows in their order, each

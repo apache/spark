@@ -536,9 +536,12 @@ class WriteDistributionAndOrderingSuite extends DistributionAndOrderingSuiteBase
         }
       override def onFailure(funcName: String, qe: QueryExecution, exception: Exception): Unit = {}
     }
+    def tableIds(): Seq[Long] =
+      spark.table(tableNameAsString).select("id").collect().map(_.getLong(0)).toSeq
     spark.listenerManager.register(listener)
     try {
       Seq(true, false).foreach { aqe =>
+        val idsBefore = tableIds()
         withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
           val writePlan = execute(df.writeTo(tableNameAsString).append())
           assert(writeQuery match {
@@ -549,13 +552,18 @@ class WriteDistributionAndOrderingSuite extends DistributionAndOrderingSuiteBase
           assert(writePlan.outputOrdering.flatMap(_.references.map(_.name)) == Seq("data"),
             s"The rows must reach the write sorted by data:\n$writePlan")
         }
+        // The append writes 29 of the 30 rows, each once. Which row the offset skips depends on
+        // the order in which the single-partition shuffle reads the blocks, so two appends can
+        // skip different rows. The ids that the append added are those of the table after it,
+        // less those before it, counted with their repetitions.
+        val written = tableIds().diff(idsBefore)
+        assert(written.length == 29 && written.distinct.length == written.length &&
+          written.forall(id => id >= 0 && id < 30),
+          s"Expected the append to write 29 distinct ids of the 30 rows: ${written.sorted}")
       }
     } finally {
       spark.listenerManager.unregister(listener)
     }
-    checkAnswer(
-      spark.table(tableNameAsString).selectExpr("count(*)", "count(DISTINCT id)"),
-      Row(58L, 29L))
   }
 
   test("unspecified distribution and no sort: append") {

@@ -826,6 +826,120 @@ class EliminateSortsSuite extends AnalysisTest {
       testRelation.orderBy($"a".asc).select($"a", $"b").analyze)
   }
 
+  // A relation that the subqueries below read: an IN and a correlated EXISTS subquery of the ids of
+  // `range`, which RewritePredicateSubquery turns into joins, and a scalar subquery, which it does
+  // not. An IN subquery of the column `a` of `testRelation` reads `testRelationB`.
+  private val subqueryInput = LocalRelation($"x".long)
+  private def idInSubquery: Expression = $"id".in(ListQuery(subqueryInput.select($"x")))
+  private def idExistsSubquery: Expression = Exists(subqueryInput.where($"x" === $"id"))
+  private def maxXSubquery: Expression = ScalarSubquery(subqueryInput.groupBy()(max($"x")))
+  private def aInSubquery: Expression = $"a".in(ListQuery(testRelationB.select($"d")))
+
+  // Inputs whose ordering holds across partitions only until RewritePredicateSubquery, which runs
+  // after RemoveRedundantSorts, turns an IN or correlated EXISTS subquery of an operator in them
+  // that follows the layout of its child into a join that replaces that operator or sits below it,
+  // with the ordering of a sort above an offset of them that this ordering satisfies. The planning
+  // of the join can move the rows between partitions.
+  private val orderedUntilSubqueriesAreJoins: Seq[(LogicalPlan, Seq[SortOrder])] = Seq(
+    range.where(idInSubquery) -> Seq($"id".asc),
+    range.where(Not(idInSubquery)) -> Seq($"id".asc),
+    range.where($"id" < 3L || idInSubquery) -> Seq($"id".asc),
+    range.where(idExistsSubquery) -> Seq($"id".asc),
+    range.where(Not(idExistsSubquery)) -> Seq($"id".asc),
+    range.select($"id", idInSubquery.as("in")) -> Seq($"id".asc),
+    // Also behind a Project with an alias and below a local sort, and over operators that lay out
+    // their own rows, whose layout the join does not keep.
+    range.where(idInSubquery).select($"id".as("y")) -> Seq($"y".asc),
+    range.where(idInSubquery).sortBy($"id".asc) -> Seq($"id".asc),
+    testRelation.orderBy($"a".asc).where(aInSubquery) -> Seq($"a".asc),
+    rangeByA.where(aInSubquery).sortBy($"a".asc) -> Seq($"a".asc),
+    testRelation.coalesce(1).where(aInSubquery).sortBy($"b".asc) -> Seq($"b".asc))
+
+  // Inputs whose IN or correlated EXISTS subqueries sit below an operator that lays out its own
+  // rows, which stays above the joins that they become, or whose filter has a scalar subquery,
+  // with the ordering of a sort above an offset of them that their ordering satisfies.
+  private val orderedAcrossPartitionsOverSubqueries: Seq[(LogicalPlan, Seq[SortOrder])] = Seq(
+    range.where(idInSubquery).orderBy($"id".asc) -> Seq($"id".asc),
+    range.where(idExistsSubquery).orderBy($"id".desc) -> Seq($"id".desc),
+    RepartitionByExpression(Seq($"id".asc), range.where(idInSubquery), None)
+      .sortBy($"id".asc) -> Seq($"id".asc),
+    range.where(idInSubquery).coalesce(1).sortBy($"id".asc) -> Seq($"id".asc),
+    range.where(idInSubquery).groupBy()(count(Literal(1)).as("cnt"))
+      .sortBy($"cnt".asc) -> Seq($"cnt".asc),
+    range.where($"id" < maxXSubquery) -> Seq($"id".asc))
+
+  // `plan` with each of its IN and EXISTS subqueries replaced by a literal.
+  private def withoutPredicateSubqueries(plan: LogicalPlan): LogicalPlan =
+    plan.transformAllExpressions {
+      case _: InSubquery | _: Exists => Literal(true)
+    }
+
+  test("Offset does not report an ordering that holds across partitions only until an IN or " +
+      "correlated EXISTS subquery becomes a join") {
+    orderedUntilSubqueriesAreJoins.foreach { case (child, order) =>
+      val analyzed = child.analyze
+      assert(Offset.layout(analyzed).isEmpty, analyzed)
+      assert(analyzed.offset(1).outputOrdering.isEmpty, analyzed)
+      val optimized = Optimize.execute(child.offset(1).sortBy(order: _*).analyze)
+      assert(optimized match {
+        case Sort(_, false, _: Offset, _) => true
+        case _ => false
+      }, s"The sort above the offset must stay:\n$optimized")
+      // Without the subqueries, the offset reports the ordering, and the sort above it is removed.
+      val withoutSubqueries = withoutPredicateSubqueries(analyzed)
+      assert(Offset.layout(withoutSubqueries).nonEmpty, withoutSubqueries)
+      assert(inheritedOrdering(withoutSubqueries).nonEmpty &&
+        withoutSubqueries.offset(1).outputOrdering == inheritedOrdering(withoutSubqueries),
+        withoutSubqueries)
+      comparePlans(
+        Optimize.execute(withoutSubqueries.offset(1).sortBy(order: _*).analyze),
+        Optimize.execute(withoutSubqueries.offset(1).analyze))
+      // The legacy flag restores the ordering that the offset inherited from its child.
+      withSQLConf(LEGACY_OFFSET_INHERITS_LOCAL_ORDERING.key -> "true") {
+        assert(analyzed.outputOrdering.nonEmpty &&
+          analyzed.offset(1).outputOrdering == analyzed.outputOrdering, analyzed)
+        comparePlans(
+          Optimize.execute(child.offset(1).sortBy(order: _*).analyze),
+          Optimize.execute(child.offset(1).analyze))
+      }
+    }
+  }
+
+  test("Offset does not follow the layout of its child through a local sort by an IN subquery") {
+    // Analysis allows an IN subquery only in a filter, a projection, an aggregate, a window, a join
+    // or a command that supports subqueries, so the local sort takes the analyzed subquery of a
+    // filter. Its ordering extends the exact range keys of the range, but RewritePredicateSubquery
+    // would put a join below it.
+    val idIn = range.where(idInSubquery).analyze.collectFirst { case f: Filter => f.condition }.get
+    val id = range.output.head
+    Seq(idIn -> false, (id < 6L) -> true).foreach { case (secondKey, reported) =>
+      val offset = Offset(Literal(1), Sort(Seq(id.asc, secondKey.asc), global = false, range))
+      assert(offset.outputOrdering.nonEmpty == reported, offset)
+      val optimized = Optimize.execute(Sort(Seq(id.asc), global = false, offset))
+      if (reported) {
+        comparePlans(optimized, Optimize.execute(offset))
+      } else {
+        assert(optimized match {
+          case Sort(_, false, _: Offset, _) => true
+          case _ => false
+        }, s"The sort above the offset must stay:\n$optimized")
+      }
+    }
+  }
+
+  test("Offset reports the ordering of an operator that lays out its own rows over an IN or " +
+      "correlated EXISTS subquery") {
+    orderedAcrossPartitionsOverSubqueries.foreach { case (child, order) =>
+      val analyzed = child.analyze
+      assert(inheritedOrdering(analyzed).nonEmpty &&
+        analyzed.offset(1).outputOrdering == inheritedOrdering(analyzed), analyzed)
+      // The sort above the offset is removed, and nothing else changes.
+      comparePlans(
+        Optimize.execute(child.offset(1).sortBy(order: _*).analyze),
+        Optimize.execute(child.offset(1).analyze))
+    }
+  }
+
   test("SPARK-40050: Remove Sort if there is a LocalLimit between Join and Sort") {
     val localLimitPlanA = LocalLimit(Literal(2), testRelation.orderBy($"a".asc))
     val localLimitPlanB = LocalLimit(Literal(2), testRelationB.orderBy($"d".asc))

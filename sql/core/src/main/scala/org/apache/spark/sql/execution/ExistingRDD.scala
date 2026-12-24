@@ -307,8 +307,7 @@ object LogicalRDD extends Logging {
       ordering: Seq[SortOrder]): Option[RangePartitioning] = {
     val ranges = leaves.collect { case r: RangePartitioning if r.ordering.nonEmpty => r }
     ranges.find { r =>
-      ordering.nonEmpty &&
-        (Offset.isOrderPrefix(r.ordering, ordering) || Offset.isOrderPrefix(ordering, r.ordering))
+      Offset.isOrderPrefix(r.ordering, ordering) || Offset.isOrderPrefix(ordering, r.ordering)
     }.orElse(ranges.headOption)
   }
 

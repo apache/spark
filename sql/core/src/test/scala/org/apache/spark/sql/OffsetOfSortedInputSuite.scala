@@ -808,6 +808,92 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest with AdaptiveSpark
       }
     }
   }
+
+  // RewritePredicateSubquery turns an IN or a correlated EXISTS subquery into a join only after
+  // the planned write and RemoveRedundantSorts read the ordering of an OFFSET above it. Without a
+  // broadcast, the join is a sort-merge join, which hash partitions its input again, so the rows
+  // of a range below it are no longer sorted across the partitions. The OFFSET reports no ordering
+  // of such an input, so a sort above it stays and sorts the rows.
+  private def withShuffledJoins[T](aqe: Boolean)(f: => T): T = withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+      // AQE would otherwise coalesce the partitions of the join into one.
+      SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1")(f)
+
+  test("a sort above an offset of a range filtered by an IN or correlated EXISTS subquery stays") {
+    // Of the 50 even ids that the subqueries keep, the OFFSET skips one. Below the sort, the OFFSET
+    // reads the rows of the join through a single-partition shuffle, so which one it skips depends
+    // on the order in which the blocks arrive.
+    val queries: Seq[(String, () => DataFrame)] = Seq(
+      "IN" -> (() => sql("SELECT id FROM (SELECT id FROM range(0, 100, 1, 4) " +
+        "WHERE id IN (SELECT id FROM range(0, 100, 2)) OFFSET 1) SORT BY id")),
+      "EXISTS" -> (() => sql("SELECT id FROM (SELECT id FROM range(0, 100, 1, 4) AS r " +
+        "WHERE EXISTS (SELECT 1 FROM range(0, 100, 2) AS s WHERE s.id = r.id) OFFSET 1) " +
+        "SORT BY id")),
+      "isin" -> (() => spark.range(0, 100, 1, 4).toDF()
+        .where($"id".isin(spark.range(0, 100, 2).toDF())).offset(1).sortWithinPartitions($"id")))
+    for ((name, query) <- queries; aqe <- Seq(true, false)) {
+      withClue(s"$name, AQE $aqe: ") {
+        withShuffledJoins(aqe) {
+          val df = query()
+          val ids = df.collect().toSeq.map(_.getLong(0))
+          assert(ids.length == 49 && ids.distinct.length == ids.length &&
+            ids.forall(id => id % 2 == 0 && id >= 0 && id < 100),
+            s"Expected 49 distinct even ids of the range: $ids")
+          assert(ids == ids.sorted, s"Expected the ids sorted: $ids")
+          val plan = df.queryExecution.optimizedPlan
+          assert(plan match {
+            case Sort(_, false, _: Offset, _) => true
+            case _ => false
+          }, s"The sort above the offset must stay:\n$plan")
+        }
+      }
+    }
+  }
+
+  test("a partitioned insert of an offset of a cached range repartition sorted by p and filtered " +
+      "by an IN subquery sorts the rows and writes every row") {
+    // The cache reports the ordering by `p`, and its rows are range partitioned by `p`, so before
+    // the IN subquery becomes a join they are sorted by `p` across the partitions. The sort-merge
+    // join hash partitions them again by `c`, so the OFFSET reports no ordering, and the planned
+    // write sorts the rows by `p` above it. With one writer that opens a file per value of `p`, a
+    // second run of rows of a value would collide with its first file.
+    val keyed = spark.range(0, numRows, 1, 4).select($"id".as("c"), ($"id" % 5).as("p"))
+    withShuffledJoins(aqe = false) {
+      withSQLConf(
+          SQLConf.PLANNED_WRITE_ENABLED.key -> "true",
+          SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS.key -> "0") {
+        val cached = keyed.repartitionByRange(4, $"p").sortWithinPartitions($"p").cache()
+        try {
+          cached.count()
+          withTempView("v") {
+            cached.where($"c".isin(spark.range(0, numRows, 2).toDF())).offset(1)
+              .createOrReplaceTempView("v")
+            withTempDir { dir =>
+              sql("CREATE TABLE offset_of_subquery_filter(c BIGINT, p BIGINT) USING PARQUET " +
+                s"PARTITIONED BY (p) LOCATION '${dir.toURI}'")
+              try {
+                val query = plannedWriteQuery(captureWrite {
+                  sql("INSERT INTO offset_of_subquery_filter SELECT c, p FROM v")
+                })
+                assert(sortsByPAboveOffset(query),
+                  s"The planned write must sort by p above the OFFSET:\n$query")
+                // The OFFSET skips one of the 20 rows with an even `c`.
+                checkAnswer(
+                  sql("SELECT count(*), count(DISTINCT c), max(c % 2), count_if(p != c % 5) " +
+                    "FROM offset_of_subquery_filter"),
+                  Row(numRows / 2 - 1, numRows / 2 - 1, 0L, 0L))
+              } finally {
+                sql("DROP TABLE IF EXISTS offset_of_subquery_filter")
+              }
+            }
+          }
+        } finally {
+          cached.unpersist(blocking = true)
+        }
+      }
+    }
+  }
 }
 
 class OffsetOfSortedInputSuite extends OffsetOfSortedInputSuiteBase with SharedSparkSession
