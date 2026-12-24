@@ -17,8 +17,9 @@
 package org.apache.spark.sql.catalyst.util
 
 /**
- * Parses SQL text that Spark stored earlier, such as the signature of a SQL function, a column
- * default or a CHAR/VARCHAR type string, and that the session reading it did not write.
+ * Marks the parses of SQL text that a user is not introducing: text that Spark stored earlier,
+ * such as the signature of a SQL function, a column default or a CHAR/VARCHAR type string, and
+ * text that a catalog or connector supplies.
  */
 private[sql] object StoredSqlText {
 

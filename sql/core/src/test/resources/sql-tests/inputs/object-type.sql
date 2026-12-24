@@ -24,8 +24,9 @@ SELECT typeof(CAST(NULL AS OBJECT<A INT, a INT>));
 SELECT typeof(CAST(NULL AS OBJECT<a INT, a INT>));
 SELECT typeof(CAST(NULL AS OBJECT<`` INT>));
 
--- ASSERT: OBJECT syntax is gated before attribute validation when disabled.
 SET spark.sql.objectType.enabled=false;
+
+-- ASSERT ERROR: OBJECT syntax is gated before attribute validation when disabled.
 SELECT typeof(CAST(NULL AS OBJECT<>));
 SELECT typeof(CAST(NULL AS OBJECT<a INT, a INT>));
 

@@ -1190,8 +1190,9 @@ class SessionCatalog(
       )
     ) {
       CurrentOrigin.withOrigin(origin) {
-        val placeholder =
+        val placeholder = StoredSqlText.withStoredText {
           MetricViewPlanner.planRead(metadata, viewDefinition, parser, metadata.schema)
+        }
         SuppliedRelationRegistry.markCatalogOnly(placeholder)
         placeholder
       }
@@ -1270,7 +1271,7 @@ class SessionCatalog(
       )
     ) {
         CurrentOrigin.withOrigin(origin) {
-          parser.parseQuery(viewText)
+          StoredSqlText.withStoredText(parser.parseQuery(viewText))
         }
     }
     val schemaMode = metadata.viewSchemaMode
