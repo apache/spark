@@ -1119,6 +1119,72 @@ class DataFrameReaderWriterSuite extends SharedSparkSession with BeforeAndAfter 
     }
   }
 
+  test("SPARK-63231: saveAsTable with mode Overwrite keeps the existing table when it fails " +
+      "and AQE plans the write") {
+    // The queries have a shuffle, so AQE plans the write command inside `AdaptiveSparkPlanExec`.
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.PLANNED_WRITE_ENABLED.key -> "true") {
+      Seq(
+        // Rejected by the data schema check of FileFormatWriter.
+        ("UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+          () => Seq(1 -> Map("a" -> 1)).toDF("id", "m").repartition(2).write.format("csv")),
+        // Rejected by the write option check of ParquetFileFormat.prepareWrite.
+        ("CODEC_NOT_AVAILABLE.WITH_AVAILABLE_CODECS_SUGGESTION",
+          () => spark.range(5).repartition(2).write.format("parquet")
+            .option("compression", "bogus"))
+      ).foreach { case (condition, newWriter) =>
+        withTempPath { path =>
+          // A managed table and an external table
+          Seq(Map.empty[String, String], Map("path" -> path.getCanonicalPath)).foreach { options =>
+            withTable("t") {
+              Seq((1, 1), (2, 2)).toDF("i", "p").write.options(options).partitionBy("p")
+                .saveAsTable("t")
+              val e = intercept[SparkThrowable] {
+                newWriter().mode(SaveMode.Overwrite).options(options).saveAsTable("t")
+              }
+              assert(e.getCondition === condition)
+              checkAnswer(spark.table("t"), Seq(Row(1, 1), Row(2, 2)))
+
+              // A valid write replaces the table.
+              spark.range(5).repartition(2).write.mode(SaveMode.Overwrite).options(options)
+                .saveAsTable("t")
+              checkAnswer(spark.table("t"), spark.range(5).toDF())
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63231: saveAsTable with mode Overwrite replaces the table when the planned " +
+      "write does not run the callback and AQE plans the write") {
+    // Plans the write command without its tags, like an extension that replaces the command.
+    object PlanWriteWithoutTags extends SparkStrategy {
+      override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
+        case c: InsertIntoHadoopFsRelationCommand
+            if c.getTagValue(InsertIntoHadoopFsRelationCommand.BEFORE_WRITE_JOB).isDefined =>
+          DataWritingCommandExec(c.copy(), planLater(c.query)) :: Nil
+        case _ => Nil
+      }
+    }
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.PLANNED_WRITE_ENABLED.key -> "true") {
+      withTable("t") {
+        spark.range(3).write.saveAsTable("t")
+        val originalStrategies = spark.experimental.extraStrategies
+        try {
+          spark.experimental.extraStrategies = PlanWriteWithoutTags +: originalStrategies
+          spark.range(5, 7).repartition(2).write.mode(SaveMode.Overwrite).saveAsTable("t")
+        } finally {
+          spark.experimental.extraStrategies = originalStrategies
+        }
+        checkAnswer(spark.table("t"), spark.range(5, 7).toDF())
+      }
+    }
+  }
+
   test("saveAsTable with mode Ignore should create the table if the table not exists " +
     "but a same-name temp view exist") {
     withTable("same_name") {
