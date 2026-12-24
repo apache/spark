@@ -37,7 +37,7 @@ import org.apache.spark.sql.catalyst.util.CharVarcharUtils.{ReadSidePadding, Rea
 import org.apache.spark.sql.connector.expressions.{SortOrder => V2SortOrder}
 import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, Avg, Count, CountStar, Max, Min, Sum}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
-import org.apache.spark.sql.connector.read.{LocalScan, Scan, ScanBuilder, ScanContext, Statistics => V2Statistics, SupportsPushDownAggregates, SupportsPushDownFilters, SupportsPushDownJoin, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters, SupportsPushDownVariantExtractions, SupportsReportStatistics, V1Scan, VariantExtraction}
+import org.apache.spark.sql.connector.read.{LocalScan, Scan, ScanBuilder, ScanContext, Statistics => V2Statistics, SupportsPushDownAggregates, SupportsPushDownFilters, SupportsPushDownJoin, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters, SupportsPushDownVariantExtractions, SupportsReportStatistics, V1Scan}
 import org.apache.spark.sql.execution.datasources.{DataSourceStrategy, VariantInRelation, VariantMetadata}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{InferredFilter, SupportsPushDownCatalystFilters, VariantExtractionImpl}
@@ -594,7 +594,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
     }
 
     // Build individual VariantExtraction for each field access
-    // Track which extraction corresponds to which (attr, field, ordinal)
+    // Track the variant column of each extraction: its attribute and the struct path to the variant
     // Cast-error deferral attaches a synthetic companion field to every strict-cast extraction;
     // record whether any are generated so we can require reader support below.
     var hasCompanionExtraction = false
@@ -620,7 +620,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
               field.path.toMetadata,
               field.targetType
             )
-            (extraction, topAttr, field, ordinal)
+            (extraction, topAttr, pathToVariant)
           }
           if (variants.deferCastErrorEnabled) {
             val companionExtractions = sorted.collect {
@@ -630,7 +630,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
                   VariantMetadata.castErrorCompanionMetadata(ordinal.toString),
                   StringType
                 )
-                (extraction, topAttr, field, ordinal)
+                (extraction, topAttr, pathToVariant)
             }
             if (companionExtractions.nonEmpty) hasCompanionExtraction = true
             dataExtractions ++ companionExtractions
@@ -657,19 +657,32 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       return originalPlan
     }
 
-    val extractions: Array[VariantExtraction] = extractionInfo.map(_._1).toArray
-    val pushedResults = builder.pushVariantExtractions(extractions)
-
-    // Filter to only the accepted extractions
-    val acceptedExtractions = extractionInfo.zip(pushedResults).filter(_._2).map(_._1)
-    if (acceptedExtractions.isEmpty) {
+    // The extractions of a variant column are pushed only when the builder accepts all of them.
+    // Spark evaluates a rejected extraction from the variant value, and the scan does not return
+    // that value for a column whose type is rewritten. After a call that accepts some extractions
+    // and rejects others, the builder is called again with the extractions of the columns that it
+    // accepted in full, which replace the ones of the earlier call.
+    var pushedExtractions = extractionInfo
+    var pushedResults = builder.pushVariantExtractions(pushedExtractions.map(_._1).toArray)
+    while (pushedResults.contains(true) && pushedResults.contains(false)) {
+      val rejectedColumns = pushedExtractions.zip(pushedResults).collect {
+        case ((_, topAttr, pathToVariant), false) => (topAttr.exprId, pathToVariant)
+      }.toSet
+      rejectedColumns.foreach { case (attrId, pathToVariant) =>
+        variants.mapping(attrId).remove(pathToVariant)
+      }
+      variants.mapping.filterInPlace { case (_, pathToFields) => pathToFields.nonEmpty }
+      pushedExtractions = pushedExtractions.filterNot { case (_, topAttr, pathToVariant) =>
+        rejectedColumns.contains((topAttr.exprId, pathToVariant))
+      }
+      pushedResults = builder.pushVariantExtractions(pushedExtractions.map(_._1).toArray)
+    }
+    if (!pushedResults.contains(true)) {
       sHolder.pushedVariants = Some(new VariantInRelation())
       return originalPlan
     }
 
-    // Group accepted extractions by attribute to rebuild the struct schemas
-    val extractionsByAttr = acceptedExtractions.groupBy(_._2)
-    val pushedColumnNames = extractionsByAttr.keys.map(_.name).toSet
+    val pushedColumnNames = pushedExtractions.map(_._2.name).toSet
 
     // Build new attribute mapping based on pushed variant extractions
     val attributeMap = schemaAttributes.map { a =>

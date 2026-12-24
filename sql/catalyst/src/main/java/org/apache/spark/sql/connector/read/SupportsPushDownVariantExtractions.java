@@ -74,12 +74,17 @@ public interface SupportsPushDownVariantExtractions extends ScanBuilder {
    * The return value is a boolean array of the same length as the input array, where each
    * element indicates whether the corresponding extraction was accepted:
    * <ul>
-   *   <li>true: The extraction will be handled by the data source</li>
+   *   <li>true: The extraction will be handled by the data source, unless a later call leaves it
+   *       out</li>
    *   <li>false: The extraction will be handled by Spark after reading</li>
    * </ul>
    * <p>
-   * Data sources can choose to accept all, some, or none of the extractions. Spark will
-   * handle any extractions that are not pushed down.
+   * Data sources can choose to accept all, some, or none of the extractions. Spark pushes the
+   * extractions of a variant column, which are the ones with the same
+   * {@link VariantExtraction#columnName()}, only when all of them are accepted, and handles every
+   * extraction of any other variant column after reading. When a data source accepts some
+   * extractions and rejects others, Spark calls this method again with only the extractions it
+   * still pushes, possibly none, and those replace the extractions of the earlier call.
    *
    * @param extractions Array of variant extractions, one per field extraction operation
    * @return Boolean array indicating which extractions were accepted (same length as input)
