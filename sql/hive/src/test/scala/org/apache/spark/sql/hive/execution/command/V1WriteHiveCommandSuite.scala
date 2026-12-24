@@ -160,4 +160,57 @@ class V1WriteHiveCommandSuite
       }
     }
   }
+
+  test("SPARK-31264: rebalance before v1 write - hive table with dynamic partition") {
+    withConvertMetastore { _ =>
+      Seq(true, false).foreach { enabled =>
+        withRebalanceBeforeWrite(enabled, "hive.exec.dynamic.partition.mode" -> "nonstrict") {
+          withTable("t") {
+            sql("CREATE TABLE t(i BIGINT) PARTITIONED BY (p BIGINT) STORED AS PARQUET")
+            // 10 input partitions, each of them has rows of all 20 table partitions.
+            val query = optimizedWriteQuery {
+              unorderedIds(200, 10).selectExpr("id AS i", "id % 20 AS p").write.insertInto("t")
+            }
+            assert(rebalanceKeys(query) == (if (enabled) Seq(Seq("p")) else Nil), query)
+            assert(numDataFiles("t") == (if (enabled) 20 else 200))
+            checkAnswer(spark.table("t"), spark.range(200).selectExpr("id AS i", "id % 20 AS p"))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-31264: rebalance before v1 write - hive table with static and dynamic partition") {
+    withConvertMetastore { _ =>
+      withRebalanceBeforeWrite(enabled = true) {
+        withTable("t") {
+          withTempView("src") {
+            unorderedIds(100, 10).createOrReplaceTempView("src")
+            sql("CREATE TABLE t(i BIGINT) PARTITIONED BY (p BIGINT, q STRING) STORED AS PARQUET")
+            // `p` is static and is not a rebalance key, `q` is dynamic.
+            val query = optimizedWriteQuery {
+              sql("INSERT INTO t PARTITION (p = 1, q) SELECT id, CAST(id % 2 AS STRING) FROM src")
+            }
+            assert(rebalanceKeys(query) == Seq(Seq("q")), query)
+            assert(numDataFiles("t") == 2)
+            checkAnswer(spark.table("t"),
+              spark.range(100).selectExpr("id", "1L", "CAST(id % 2 AS STRING)"))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-31264: rebalance before v1 write - not added to an unpartitioned hive table") {
+    withConvertMetastore { _ =>
+      withRebalanceBeforeWrite(enabled = true) {
+        withTable("t") {
+          sql("CREATE TABLE t(i BIGINT) STORED AS PARQUET")
+          val query = optimizedWriteQuery(unorderedIds(100, 10).write.insertInto("t"))
+          assert(rebalanceKeys(query).isEmpty, query)
+          checkAnswer(spark.table("t"), spark.range(100).toDF())
+        }
+      }
+    }
+  }
 }

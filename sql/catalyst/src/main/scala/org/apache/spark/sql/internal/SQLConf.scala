@@ -2138,6 +2138,39 @@ object SQLConf {
       .checkValue(v => v > 0 && v < 1, "the factor must be in (0, 1)")
       .createWithDefault(0.2)
 
+  val REBALANCE_BEFORE_WRITE_ENABLED =
+    buildConf("spark.sql.optimizer.rebalanceBeforeWrite.enabled")
+      .doc("When true, Spark adds a rebalance on the dynamic partition columns before a dynamic " +
+        "partition write to a file-based table through the V1 write path (file source tables " +
+        "and Hive SerDe tables). The rows of one table partition are then written by one " +
+        "task, or by a few when adaptive query execution splits a large table partition, " +
+        "instead of every task writing a file into every table partition. This reduces the " +
+        "number of output files at the cost of one extra shuffle. The rebalance is not added " +
+        "when the query already decides how its output is partitioned or ordered (a " +
+        "repartition, a rebalance, a sort or a limit), when the query returns at most one " +
+        "row, or when the table is bucketed. It requires " +
+        s"'${PLANNED_WRITE_ENABLED.key}', '${ADAPTIVE_EXECUTION_ENABLED.key}' and " +
+        s"'${COALESCE_PARTITIONS_ENABLED.key}' to be true.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val REBALANCE_BEFORE_WRITE_ADVISORY_PARTITION_SIZE =
+    buildConf("spark.sql.optimizer.rebalanceBeforeWrite.advisoryPartitionSizeInBytes")
+      .doc("The advisory size in bytes of the shuffle partitions of the rebalance added by " +
+        s"'${REBALANCE_BEFORE_WRITE_ENABLED.key}'. A table partition with more shuffle data " +
+        "than this is split and written as several files, when " +
+        s"'${ADAPTIVE_OPTIMIZE_SKEWS_IN_REBALANCE_PARTITIONS_ENABLED.key}' is true. It only " +
+        "applies to that shuffle, so it can be set without changing the parallelism of the " +
+        "rest of the query. It is the size of the shuffle data, which is usually larger than " +
+        s"the written files. When not set, '${ADVISORY_PARTITION_SIZE_IN_BYTES.key}' is used.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(_ > 0, "The advisory partition size must be positive.")
+      .createOptional
+
   val ADAPTIVE_FORCE_OPTIMIZE_SKEWED_JOIN =
     buildConf("spark.sql.adaptive.forceOptimizeSkewedJoin")
       .doc("When true, force enable OptimizeSkewedJoin even if it introduces extra shuffle.")
@@ -12652,6 +12685,11 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def maxConcurrentOutputFileWriters: Int = getConf(SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS)
 
   def plannedWriteEnabled: Boolean = getConf(SQLConf.PLANNED_WRITE_ENABLED)
+
+  def rebalanceBeforeWriteEnabled: Boolean = getConf(SQLConf.REBALANCE_BEFORE_WRITE_ENABLED)
+
+  def rebalanceBeforeWriteAdvisoryPartitionSize: Option[Long] =
+    getConf(SQLConf.REBALANCE_BEFORE_WRITE_ADVISORY_PARTITION_SIZE)
 
   def inferDictAsStruct: Boolean = getConf(SQLConf.INFER_NESTED_DICT_AS_STRUCT)
 
