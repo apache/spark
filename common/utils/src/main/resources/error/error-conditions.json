@@ -3476,6 +3476,12 @@
     ],
     "sqlState" : "0A000"
   },
+  "GAP_FILL_DATETIME_OVERFLOW" : {
+    "message" : [
+      "GAP FILL cannot compute a bin start because the computation overflows the range of supported datetime values."
+    ],
+    "sqlState" : "22008"
+  },
   "GAP_FILL_DUPLICATE_FILL_COLUMN" : {
     "message" : [
       "Column <columnName> appears multiple times in the GAP FILL FILL clause."
@@ -3544,7 +3550,7 @@
   },
   "GAP_FILL_TOO_MANY_ROWS" : {
     "message" : [
-      "GAP FILL would add <numRows> rows for one input row, more than the limit of <limit>. Use a wider BIN WIDTH, a shorter RANGE BETWEEN, or MAX GAP."
+      "One input row would add <numRows> rows, over the GAP FILL limit of <limit>. Use a wider BIN WIDTH, a shorter RANGE BETWEEN, or add or shorten MAX GAP."
     ],
     "sqlState" : "54000"
   },
@@ -4466,7 +4472,7 @@
   },
   "INVALID_BUCKET_COLUMN_DATA_TYPE" : {
     "message" : [
-      "Cannot use <type> for bucket column. Collated data types are not supported for bucketing."
+      "Cannot use <type> for bucket column. Collated data types and OBJECT types are not supported for bucketing."
     ],
     "sqlState" : "42601"
   },
@@ -8077,6 +8083,24 @@
     ],
     "sqlState" : "82002"
   },
+  "PROCEDURE_CREATION_PARAMETER_NOT_NULL_DEFAULT" : {
+    "message" : [
+      "The NOT NULL parameter <parameterName> cannot have a NULL default value."
+    ],
+    "sqlState" : "42601"
+  },
+  "PROCEDURE_CREATION_PARAMETER_OUT_INOUT_WITH_DEFAULT" : {
+    "message" : [
+      "The parameter <parameterName> is defined with parameter mode <parameterMode>.  OUT and INOUT parameter cannot be omitted when invoking a routine and therefore do not support a DEFAULT expression. To proceed, remove the DEFAULT clause or change the parameter mode to IN."
+    ],
+    "sqlState" : "42601"
+  },
+  "PROCEDURE_NOT_SUPPORTED" : {
+    "message" : [
+      "SQL stored procedures are not supported."
+    ],
+    "sqlState" : "0A000"
+  },
   "PROTOBUF_DEPENDENCY_NOT_FOUND" : {
     "message" : [
       "Could not find dependency: <dependencyName>."
@@ -11188,6 +11212,12 @@
   "UNSUPPORTED_JSON_MAP_KEY_TYPE" : {
     "message" : [
       "Cannot write a map whose key type is <keyType> to JSON: a key of this type cannot be written as a JSON object name yet. Cast the map keys to STRING first."
+    ],
+    "sqlState" : "0A000"
+  },
+  "UNSUPPORTED_JSON_VALUE_TYPE" : {
+    "message" : [
+      "Cannot write a value of type <dataType> to JSON. Cast it to STRING first."
     ],
     "sqlState" : "0A000"
   },

@@ -29,11 +29,13 @@ import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.tags.StreamingSQLTest
 
 /**
  * Range conditions of stream-stream joins only bound the state of one input when they can be
  * rearranged to `stateTime > otherTime + c`, where otherTime is the other input's watermark.
  */
+@StreamingSQLTest
 class StreamingJoinRangeCutoffSuite extends StreamTest {
   import testImplicits._
 

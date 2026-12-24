@@ -1135,6 +1135,38 @@ class SqlScriptingCursorE2eSuite extends SharedSparkSession {
     )
   }
 
+  test("SPARK-62609: FETCH INTO requires explicit UUID conversions, including struct fields") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val id = "00112233-4455-6677-8899-aabbccddeeff"
+      def fetch(source: String, target: String): Unit = {
+        sql(s"""BEGIN
+               |  DECLARE v $target;
+               |  DECLARE c CURSOR FOR SELECT $source;
+               |  OPEN c;
+               |  FETCH c INTO v;
+               |  CLOSE c;
+               |END""".stripMargin).collect()
+      }
+      for ((source, target) <- Seq(
+          (s"'$id'", "UUID"),
+          (s"UUID '$id'", "STRING"),
+          (s"'$id', 1", "STRUCT<a: UUID, b: INT>"))) {
+        val e = intercept[AnalysisException] { fetch(source, target) }
+        assert(e.getCondition == "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", e.getMessage)
+      }
+      val result = sql(s"""BEGIN
+                          |  DECLARE u UUID;
+                          |  DECLARE n INT;
+                          |  DECLARE c CURSOR FOR SELECT CAST('$id' AS UUID), '42';
+                          |  OPEN c;
+                          |  FETCH c INTO u, n;
+                          |  CLOSE c;
+                          |  SELECT CAST(u AS STRING), n;
+                          |END""".stripMargin)
+      checkAnswer(result, Row(id, 42))
+    }
+  }
+
   test("Test 48: FETCH INTO with type casting (store assignment)") {
     val result = sql(
       """

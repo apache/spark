@@ -164,6 +164,7 @@ case class ParquetScan(
     hadoopConf.setBoolean(
       SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key,
       conf.timestampNanosTypesEnabled)
+    hadoopConf.setBoolean(SQLConf.UUID_TYPE_ENABLED.key, conf.isUuidTypeEnabled)
     hadoopConf.setBoolean(
       SQLConf.PARQUET_READER_RESPECT_UNKNOWN_TYPE_ANNOTATION.key,
       conf.parquetReaderRespectUnknownTypeAnnotation)
