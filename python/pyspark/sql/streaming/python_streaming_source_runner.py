@@ -19,6 +19,7 @@ import dataclasses
 import io
 import json
 import os
+import re
 import sys
 from itertools import chain, groupby
 from typing import IO, TYPE_CHECKING, Iterator, Optional, Sequence, Tuple, Union
@@ -112,6 +113,10 @@ SUPPORTS_TRIGGER_AVAILABLE_NOW = 1 << 1
 SUPPORTS_REAL_TIME_MODE = 1 << 2
 
 READ_LIMIT_REGISTRY = ReadLimitRegistry()
+
+# A partition number as the default mergeOffsets() writes it: "0", or ASCII digits without a
+# leading zero.
+_PARTITION_NUMBER = re.compile("0|[1-9][0-9]*")
 
 
 def initial_offset_func(reader: DataSourceStreamReader, outfile: IO) -> None:
@@ -337,6 +342,10 @@ def poll_func(
         write_int(POLL_SKIPPED, outfile)
 
 
+def _has_partition_number_keys(offset: dict) -> bool:
+    return all(_PARTITION_NUMBER.fullmatch(key) for key in offset)
+
+
 def _encode_real_time_offset(offset: dict) -> bytes:
     if not isinstance(offset, dict):
         raise PySparkTypeError(
@@ -355,10 +364,9 @@ def _merge_real_time_offsets(
     if not offsets:
         return start
     merge_offsets = reader.mergeOffsets
-    if getattr(merge_offsets, "__func__", None) is SupportsRealTimeMode.mergeOffsets and not all(
-        key == "0" or (key and key[0] in "123456789" and all(char in "0123456789" for char in key))
-        for key in json.loads(start)
-    ):
+    if getattr(
+        merge_offsets, "__func__", None
+    ) is SupportsRealTimeMode.mergeOffsets and not _has_partition_number_keys(json.loads(start)):
         raise PySparkException(
             errorClass="PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR",
             messageParameters={
@@ -507,14 +515,8 @@ def main(infile: IO, outfile: IO) -> None:
                         encoded_start = _encode_real_time_offset(start)
                         if getattr(
                             reader.mergeOffsets, "__func__", None
-                        ) is SupportsRealTimeMode.mergeOffsets and not all(
-                            key == "0"
-                            or (
-                                key
-                                and key[0] in "123456789"
-                                and all(c in "0123456789" for c in key)
-                            )
-                            for key in start
+                        ) is SupportsRealTimeMode.mergeOffsets and not _has_partition_number_keys(
+                            start
                         ):
                             raise PySparkException(
                                 errorClass="PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR",

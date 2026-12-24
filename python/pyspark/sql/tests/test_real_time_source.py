@@ -1514,6 +1514,9 @@ class RealTimeSourceTests(unittest.TestCase):
             b'{"01":5}',
             b'{"-1":5}',
             b'{"1.0":5}',
+            b'{"1\\n":5}',
+            b'{"1\\u0661":5}',
+            b'{"":5}',
         ]:
             with self.subTest(start=start):
                 with self.assertRaisesRegex(worker.PySparkException, r"Implement mergeOffsets\(\)"):
@@ -1523,6 +1526,10 @@ class RealTimeSourceTests(unittest.TestCase):
                     worker._merge_real_time_offsets(
                         reader, reports + [{"partition": 1, "offset": None}], start
                     )
+        self.assertEqual(
+            json.loads(worker._merge_real_time_offsets(reader, reports, b'{"0":5,"10":9}')),
+            {"0": 10, "10": 9},
+        )
 
     def test_driver_reports_custom_start_partial_merge_error_before_success(self):
         from pyspark.core.files import SparkFiles
