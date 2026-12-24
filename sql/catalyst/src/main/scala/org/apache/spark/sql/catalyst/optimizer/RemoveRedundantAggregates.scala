@@ -17,15 +17,17 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
-import org.apache.spark.sql.catalyst.expressions.{AliasHelper, Attribute, AttributeSet, Expression, ExpressionSet}
+import org.apache.spark.sql.catalyst.expressions.{Alias, AliasHelper, Attribute, AttributeSet, EvalOnlyWhen, Expression, ExpressionSet, RowNumber, WindowExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPlan, Project, Window}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.AGGREGATE
+import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 
 /**
  * Remove redundant aggregates from a query plan. A redundant aggregate is an aggregate whose
- * only goal is to keep distinct values, while its parent aggregate would ignore duplicate values.
+ * only goal is to keep distinct values, while its parent aggregate or top-1 `row_number()`
+ * window would ignore duplicate values.
  */
 object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformUpWithPruning(
@@ -33,6 +35,9 @@ object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
     case upper @ Aggregate(_, _, lower: Aggregate, _) if isLowerRedundant(upper, lower) =>
       val projectList = lower.aggregateExpressions.filter(upper.references.contains(_))
       upper.copy(child = Project(projectList, lower.child))
+    case filter @ Filter(condition, window @ Window(_, _, _, agg: Aggregate, _))
+        if isTop1RowNumber(condition, window) && isRemovableDistinct(agg) =>
+      filter.copy(child = window.copy(child = Project(agg.aggregateExpressions, agg.child)))
     case agg @ Aggregate(groupingExps, _, child, _)
         if agg.groupOnly && child.distinctKeys.exists(_.subsetOf(ExpressionSet(groupingExps))) &&
           !NormalizeFloatingNumbers.readsNormalizedKeys(agg, agg.aggregateExpressions) =>
@@ -88,5 +93,55 @@ object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
 
   private def isDuplicateSensitive(ae: AggregateExpression): Boolean = {
     !ae.isDistinct && !EliminateDistinct.isDuplicateAgnostic(ae.aggregateFunction)
+  }
+
+  /**
+   * Whether `Filter(condition, window)` emits at most one row per partition via a top-1
+   * `row_number()` (with arbitrary tie-breaking) and is eligible for pre-shuffle top-1 reduction
+   * by [[InferWindowGroupLimit]] (so removing an upstream dedup aggregate will not inflate
+   * shuffle volume when the input has many duplicates).
+   */
+  private def isTop1RowNumber(condition: Expression, window: Window): Boolean = {
+    conf.windowGroupLimitThreshold >= 1 &&
+      window.orderSpec.nonEmpty &&
+      window.windowExpressions.exists {
+        case alias @ Alias(WindowExpression(_: RowNumber, _), _) =>
+          InferWindowGroupLimit.extractLimits(condition, alias.toAttribute).contains(1)
+        case _ => false
+      } &&
+      window.windowExpressions.forall { e =>
+        e.deterministic && InferWindowGroupLimit.isExpandingWindow(e)
+      }
+  }
+
+  /**
+   * Whether `agg` is a pure-distinct aggregate that can be safely replaced with
+   * `Project(agg.aggregateExpressions, agg.child)` when its parent ignores duplicate rows.
+   * Excludes streaming aggregates (stateful), global aggregates (empty grouping keys return 1 row
+   * on an empty input, unlike a Project), aggregates whose output contains aggregate functions,
+   * non-deterministic expressions, or scalar Python/external UDFs (to avoid evaluating them
+   * pre-dedup), aggregates that output float/double grouping keys normalized (see
+   * [[NormalizeFloatingNumbers]]), and aggregates that output non-binary-stable grouping keys
+   * (e.g. collated strings where distinct rows with different binary representations would no
+   * longer be collapsed before a downstream binary-sensitive partition key).
+   */
+  private def isRemovableDistinct(agg: Aggregate): Boolean = {
+    !agg.isStreaming &&
+      agg.groupingExpressions.nonEmpty &&
+      agg.aggregateExpressions.forall { e =>
+        e.deterministic &&
+          !AggregateExpression.containsAggregate(e) &&
+          !EvalOnlyWhen.hasLiftedUDF(e)
+      } &&
+      !NormalizeFloatingNumbers.readsNormalizedKeys(agg, agg.aggregateExpressions) &&
+      !readsNonBinaryStableKeys(agg)
+  }
+
+  private def readsNonBinaryStableKeys(agg: Aggregate): Boolean = {
+    val nonBinaryKeys = agg.groupingExpressions
+      .map(trimAliases)
+      .filterNot(e => UnsafeRowUtils.isBinaryStable(e.dataType))
+    nonBinaryKeys.nonEmpty &&
+      agg.aggregateExpressions.exists(_.exists(e => nonBinaryKeys.exists(_.semanticEquals(e))))
   }
 }

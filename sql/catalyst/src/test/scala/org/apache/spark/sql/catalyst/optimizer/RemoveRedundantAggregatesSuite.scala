@@ -17,14 +17,16 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Expression, Literal, PythonUDAF}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, CurrentRow, DenseRank, Expression, Literal, NTile, PythonUDAF, PythonUDF, Rank, RowFrame, RowNumber, SpecifiedWindowFrame, UnboundedFollowing, UnboundedPreceding}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftSemi, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical.{Distinct, LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
-import org.apache.spark.sql.types.{IntegerType, StringType}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{BinaryType, IntegerType, StringType}
 
 class RemoveRedundantAggregatesSuite extends PlanTest {
 
@@ -370,5 +372,283 @@ class RemoveRedundantAggregatesSuite extends PlanTest {
       .analyze
     val optimized = OptimizeNonRemovedRedundantAgg.execute(query)
     comparePlans(optimized, expected)
+  }
+
+  test("Remove redundant aggregate under top-1 RowNumber window") {
+    val wide = LocalRelation($"a".int, $"b".int, $"c".int, $"d".double)
+    val rowFrame = SpecifiedWindowFrame(RowFrame, UnboundedPreceding, CurrentRow)
+    val rnSpec = windowSpec(Seq($"a"), Seq($"b".desc), rowFrame)
+    val rnExpr = windowExpr(RowNumber(), rnSpec).as("rn")
+
+    withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100") {
+      // Wide DISTINCT projecting only a subset, including payload columns not in partition/order.
+      Seq($"rn" === 1, $"rn" <= 1, $"rn" < 2, $"rn" === 1 && $"c" > 0).foreach { cond =>
+        val q = wide
+          .groupBy($"a", $"b", $"c", $"d")($"a", $"b", $"c")
+          .window(Seq(rnExpr), Seq($"a"), Seq($"b".desc))
+          .where(cond)
+          .analyze
+        val e = wide
+          .select($"a", $"b", $"c")
+          .window(Seq(rnExpr), Seq($"a"), Seq($"b".desc))
+          .where(cond)
+          .analyze
+        comparePlans(Optimize.execute(q), e)
+      }
+
+      // Aliased grouping columns and deterministic computed / constant outputs.
+      val kSpec = windowSpec(Seq($"k"), Seq($"ord".desc), rowFrame)
+      val kRn = windowExpr(RowNumber(), kSpec).as("rn")
+      val q2 = wide
+        .groupBy($"a", $"b", $"c")($"a".as("k"), ($"b" + 1).as("ord"), Literal(1).as("tag"))
+        .window(Seq(kRn), Seq($"k"), Seq($"ord".desc))
+        .where($"rn" === 1)
+        .analyze
+      val e2 = wide
+        .select($"a".as("k"), ($"b" + 1).as("ord"), Literal(1).as("tag"))
+        .window(Seq(kRn), Seq($"k"), Seq($"ord".desc))
+        .where($"rn" === 1)
+        .analyze
+      comparePlans(Optimize.execute(q2), e2)
+
+      // Unpartitioned top-1 RowNumber window over non-global distinct aggregate.
+      val unpartSpec = windowSpec(Nil, Seq($"b".desc), rowFrame)
+      val unpartRn = windowExpr(RowNumber(), unpartSpec).as("rn")
+      val q3 = wide
+        .groupBy($"a", $"b", $"c")($"a", $"b")
+        .window(Seq(unpartRn), Nil, Seq($"b".desc))
+        .where($"rn" === 1)
+        .analyze
+      val e3 = wide
+        .select($"a", $"b")
+        .window(Seq(unpartRn), Nil, Seq($"b".desc))
+        .where($"rn" === 1)
+        .analyze
+      comparePlans(Optimize.execute(q3), e3)
+
+      // Unused double and collated grouping keys are not output, so removing the aggregate
+      // preserves semantics.
+      val collated = LocalRelation(
+        $"a".int, $"b".int, $"d".double, AttributeReference("cs", StringType("UTF8_LCASE"))())
+      val q4 = collated
+        .groupBy($"a", $"b", $"d", $"cs")($"a", $"b")
+        .window(Seq(rnExpr), Seq($"a"), Seq($"b".desc))
+        .where($"rn" === 1)
+        .analyze
+      val e4 = collated
+        .select($"a", $"b")
+        .window(Seq(rnExpr), Seq($"a"), Seq($"b".desc))
+        .where($"rn" === 1)
+        .analyze
+      comparePlans(Optimize.execute(q4), e4)
+
+      // Stacked redundant distinct aggregates under top-1 RowNumber window.
+      val q5 = wide
+        .groupBy($"a", $"b", $"c")($"a", $"b")
+        .groupBy($"a", $"b")($"a", $"b")
+        .window(Seq(rnExpr), Seq($"a"), Seq($"b".desc))
+        .where($"rn" === 1)
+        .analyze
+      val e5 = wide
+        .select($"a", $"b")
+        .window(Seq(rnExpr), Seq($"a"), Seq($"b".desc))
+        .where($"rn" === 1)
+        .analyze
+      comparePlans(Optimize.execute(q5), e5)
+
+      // Additional expanding row-frame window expression in the same Window is also safe.
+      val runningSum = windowExpr(sum($"c"), rnSpec).as("s")
+      val q6 = wide
+        .groupBy($"a", $"b", $"c")($"a", $"b", $"c")
+        .window(Seq(rnExpr, runningSum), Seq($"a"), Seq($"b".desc))
+        .where($"rn" === 1)
+        .analyze
+      val e6 = wide
+        .select($"a", $"b", $"c")
+        .window(Seq(rnExpr, runningSum), Seq($"a"), Seq($"b".desc))
+        .where($"rn" === 1)
+        .analyze
+      comparePlans(Optimize.execute(q6), e6)
+    }
+  }
+
+  test("Keep non-redundant aggregate under top-1 RowNumber window") {
+    val wide = LocalRelation($"a".int, $"b".int, $"d".double)
+    val b = wide.output(1)
+    val rowFrame = SpecifiedWindowFrame(RowFrame, UnboundedPreceding, CurrentRow)
+    val fullFrame = SpecifiedWindowFrame(RowFrame, UnboundedPreceding, UnboundedFollowing)
+    val rnSpec = windowSpec(Seq($"a"), Seq($"b".desc), rowFrame)
+    val rnExpr = windowExpr(RowNumber(), rnSpec).as("rn")
+
+    withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100") {
+      // limit > 1 or OR condition with RowNumber can return multiple rows per partition.
+      Seq($"rn" <= 2, $"rn" === 2, $"rn" === 1 || $"b" > 0).foreach { cond =>
+        val q = wide
+          .groupBy($"a", $"b")($"a", $"b")
+          .window(Seq(rnExpr), Seq($"a"), Seq($"b".desc))
+          .where(cond)
+          .analyze
+        comparePlans(Optimize.execute(q), q)
+      }
+
+      // Rank and DenseRank with limit = 1 can emit duplicate tied rows if DISTINCT is dropped.
+      Seq(Rank(Seq(b)), DenseRank(Seq(b))).foreach { fn =>
+        val expr = windowExpr(fn, rnSpec).as("rn")
+        val q = wide
+          .groupBy($"a", $"b")($"a", $"b")
+          .window(Seq(expr), Seq($"a"), Seq($"b".desc))
+          .where($"rn" === 1)
+          .analyze
+        comparePlans(Optimize.execute(q), q)
+      }
+
+      // Non-expanding window expression (full-partition frame) or SizeBasedWindowFunction.
+      val fullCnt = windowExpr(count($"b"), windowSpec(Seq($"a"), Seq($"b".desc), fullFrame))
+        .as("cnt")
+      val withFullFrame = wide
+        .groupBy($"a", $"b")($"a", $"b")
+        .window(Seq(rnExpr, fullCnt), Seq($"a"), Seq($"b".desc))
+        .where($"rn" === 1)
+        .analyze
+      comparePlans(Optimize.execute(withFullFrame), withFullFrame)
+
+      val ntileExpr = windowExpr(new NTile(), rnSpec).as("nt")
+      val withSizeBased = wide
+        .groupBy($"a", $"b")($"a", $"b")
+        .window(Seq(rnExpr, ntileExpr), Seq($"a"), Seq($"b".desc))
+        .where($"rn" === 1)
+        .analyze
+      comparePlans(Optimize.execute(withSizeBased), withSizeBased)
+
+      // Empty orderSpec: InferWindowGroupLimit does not insert partial WindowGroupLimit.
+      val analyzedAgg = wide.groupBy($"a", $"b")($"a", $"b").analyze
+      val unorderedRn = windowExpr(
+        RowNumber(), windowSpec(Seq(analyzedAgg.output.head), Nil, rowFrame)).as("rn")
+      val unordered = analyzedAgg
+        .window(Seq(unorderedRn), Seq(analyzedAgg.output.head), Nil)
+        .where(unorderedRn.toAttribute === 1)
+      comparePlans(Optimize.execute(unordered), unordered)
+
+      // Global aggregate (empty grouping keys) returns 1 row on empty input, unlike Project.
+      val globalAgg = wide
+        .groupBy()(Literal(1).as("a"), Literal(2).as("b"))
+        .window(Seq(rnExpr), Seq($"a"), Seq($"b".desc))
+        .where($"rn" === 1)
+        .analyze
+      comparePlans(Optimize.execute(globalAgg), globalAgg)
+
+      // Aggregate with actual aggregate functions must be kept.
+      for (agg <- aggregates($"b")) {
+        val cntSpec = windowSpec(Seq($"a"), Seq($"cnt".desc), rowFrame)
+        val cntRn = windowExpr(RowNumber(), cntSpec).as("rn")
+        val withAggFn = wide
+          .groupBy($"a")($"a", agg.as("cnt"))
+          .window(Seq(cntRn), Seq($"a"), Seq($"cnt".desc))
+          .where($"rn" === 1)
+          .analyze
+        comparePlans(Optimize.execute(withAggFn), withAggFn)
+      }
+
+      // Non-deterministic output expression must be kept.
+      val nondet = wide
+        .groupBy($"a", $"b")($"a", $"b", (rand(0) * 10).cast(IntegerType).as("r"))
+        .window(Seq(rnExpr), Seq($"a"), Seq($"b".desc))
+        .where($"rn" === 1)
+        .analyze
+      comparePlans(Optimize.execute(nondet), nondet)
+
+      // Scalar PythonUDF in aggregate output must be kept so it is not evaluated pre-dedup.
+      val pyUdf = PythonUDF(
+        "pyUDF", null, IntegerType, Seq($"b"), PythonEvalType.SQL_BATCHED_UDF, true)
+      val withPyUdf = wide
+        .groupBy($"a", $"b")($"a", $"b", pyUdf.as("u"))
+        .window(Seq(rnExpr), Seq($"a"), Seq($"b".desc))
+        .where($"rn" === 1)
+        .analyze
+      comparePlans(Optimize.execute(withPyUdf), withPyUdf)
+
+      // Output reading a float/double grouping key (directly or in a computed expression) must keep
+      // the aggregate so -0.0 / NaN normalization is preserved.
+      val dSpec = windowSpec(Seq($"a"), Seq($"d".desc), rowFrame)
+      val dRn = windowExpr(RowNumber(), dSpec).as("rn")
+      val directFloat = wide
+        .groupBy($"a", $"d")($"a", $"d")
+        .window(Seq(dRn), Seq($"a"), Seq($"d".desc))
+        .where($"rn" === 1)
+        .analyze
+      comparePlans(Optimize.execute(directFloat), directFloat)
+
+      val sSpec = windowSpec(Seq($"a"), Seq($"s".desc), rowFrame)
+      val sRn = windowExpr(RowNumber(), sSpec).as("rn")
+      val computedFloat = wide
+        .groupBy($"a", $"d")($"a", $"d".cast(StringType).as("s"))
+        .window(Seq(sRn), Seq($"a"), Seq($"s".desc))
+        .where($"rn" === 1)
+        .analyze
+      comparePlans(Optimize.execute(computedFloat), computedFloat)
+
+      // Output reading a non-binary-stable collated grouping key (directly or via cast) must
+      // keep the aggregate so downstream binary-sensitive partitioning sees deduplicated rows.
+      val collated = LocalRelation(
+        $"a".int, $"b".int, AttributeReference("cs", StringType("UTF8_LCASE"))())
+      val csSpec = windowSpec(Seq($"cs".cast(BinaryType)), Seq($"b".desc), rowFrame)
+      val csRn = windowExpr(RowNumber(), csSpec).as("rn")
+      val directCollated = collated
+        .groupBy($"cs", $"b")($"cs", $"b")
+        .window(Seq(csRn), Seq($"cs".cast(BinaryType)), Seq($"b".desc))
+        .where($"rn" === 1)
+        .analyze
+      comparePlans(Optimize.execute(directCollated), directCollated)
+
+      val castCollatedSpec = windowSpec(Seq($"cs_bin"), Seq($"b".desc), rowFrame)
+      val castCollatedRn = windowExpr(RowNumber(), castCollatedSpec).as("rn")
+      val castCollated = collated
+        .groupBy($"cs", $"b")($"cs".cast(BinaryType).as("cs_bin"), $"b")
+        .window(Seq(castCollatedRn), Seq($"cs_bin"), Seq($"b".desc))
+        .where($"rn" === 1)
+        .analyze
+      comparePlans(Optimize.execute(castCollated), castCollated)
+
+      // Non-deterministic PARTITION BY or ORDER BY in the window must keep the aggregate.
+      val nondetPart = (rand(0) * 2).cast(IntegerType)
+      val nondetPartRn = windowExpr(
+        RowNumber(), windowSpec(Seq(nondetPart), Seq($"b".desc), rowFrame)).as("rn")
+      val withNondetPart = wide
+        .groupBy($"a", $"b")($"a", $"b")
+        .window(Seq(nondetPartRn), Seq(nondetPart), Seq($"b".desc))
+        .where($"rn" === 1)
+        .analyze
+      comparePlans(Optimize.execute(withNondetPart), withNondetPart)
+
+      val nondetOrderRn = windowExpr(
+        RowNumber(), windowSpec(Seq($"a"), Seq(rand(0).desc), rowFrame)).as("rn")
+      val withNondetOrder = wide
+        .groupBy($"a", $"b")($"a", $"b")
+        .window(Seq(nondetOrderRn), Seq($"a"), Seq(rand(0).desc))
+        .where($"rn" === 1)
+        .analyze
+      comparePlans(Optimize.execute(withNondetOrder), withNondetOrder)
+
+      // Streaming aggregate must be kept.
+      val streaming = LocalRelation(Seq($"a".int, $"b".int), isStreaming = true)
+      val streamingPlan = streaming
+        .groupBy($"a", $"b")($"a", $"b")
+        .window(Seq(rnExpr), Seq($"a"), Seq($"b".desc))
+        .where($"rn" === 1)
+        .analyze
+      comparePlans(Optimize.execute(streamingPlan), streamingPlan)
+    }
+
+    // Disabled when WINDOW_GROUP_LIMIT_THRESHOLD < 1 (both -1 and 0).
+    Seq("-1", "0").foreach { threshold =>
+      withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> threshold) {
+        val q = wide
+          .groupBy($"a", $"b")($"a", $"b")
+          .window(Seq(rnExpr), Seq($"a"), Seq($"b".desc))
+          .where($"rn" === 1)
+          .analyze
+        comparePlans(Optimize.execute(q), q)
+      }
+    }
   }
 }
