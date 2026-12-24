@@ -80,6 +80,25 @@ class DataSourceV2MetadataViewSuite extends SharedSparkSession {
       Row("multi"))
   }
 
+  test("SPARK-63197: reading an evolution view keeps a session catalog table of the same name") {
+    withSQLConf(SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true") {
+      withTempDatabase { db =>
+        withView(s"view_catalog.$db.other") {
+          sql(s"CREATE TABLE spark_catalog.$db.t (id INT) USING parquet")
+          sql(s"INSERT INTO spark_catalog.$db.t VALUES (1)")
+          sql(s"CREATE TABLE spark_catalog.$db.other (x INT) USING parquet")
+          sql(s"INSERT INTO spark_catalog.$db.other VALUES (10), (20)")
+          sql(s"CREATE VIEW view_catalog.$db.other WITH SCHEMA EVOLUTION AS " +
+            s"SELECT * FROM spark_catalog.$db.t")
+          sql(s"ALTER TABLE spark_catalog.$db.t ADD COLUMN c INT")
+
+          checkAnswer(spark.table(s"view_catalog.$db.other"), Row(1, null))
+          checkAnswer(spark.table(s"spark_catalog.$db.other"), Seq(Row(10), Row(20)))
+        }
+      }
+    }
+  }
+
   // --- View unit tests -----------------------------------------------
 
   test("multi-part captured namespace round-trips through V1Table.toCatalogTable") {

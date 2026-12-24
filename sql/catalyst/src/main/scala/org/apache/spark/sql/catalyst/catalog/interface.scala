@@ -447,10 +447,11 @@ case class CatalogTable(
     schemaPreservesCase: Boolean = true,
     ignoredProperties: Map[String, String] = Map.empty,
     viewOriginalText: Option[String] = None,
-    // Multi-part identifier [catalog, namespace..., name] for tables synthesized from a v2
-    // `DelegatingTable` whose namespace has more than one part -- the v1 `identifier:
-    // TableIdentifier` (single-string database) cannot carry that losslessly. `None` for
-    // v1-native tables; callers should use `fullIdent` which falls back to `identifier.nameParts`.
+    // Multi-part identifier [catalog, namespace..., name] for every table and view synthesized
+    // from a v2 `DelegatingTable` or `View` -- the v1 `identifier: TableIdentifier` (single-string
+    // database) cannot carry a multi-part namespace losslessly. `None` for v1-native tables, even
+    // if another catalog returns one as a `V1Table`; callers should use `fullIdent` which falls
+    // back to `identifier.nameParts`.
     multipartIdentifier: Option[Seq[String]] = None)
   extends MetadataMapSupport {
 
@@ -458,7 +459,7 @@ case class CatalogTable(
 
   /**
    * The fully-qualified multi-part identifier. Prefers `multipartIdentifier` when set (v2-sourced
-   * tables with multi-level namespaces); otherwise reconstructs from `identifier.nameParts`.
+   * tables and views); otherwise reconstructs from `identifier.nameParts`.
    */
   def fullIdent: Seq[String] = multipartIdentifier.getOrElse(identifier.nameParts)
 

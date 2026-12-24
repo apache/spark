@@ -449,8 +449,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
    * Like `getRawSchema(StructType)`, but restores CHAR/VARCHAR types onto each field's physical
    * type via [[restoreCharVarcharTypes]] so nested field comments, nullability and per-field
    * annotations (such as `named_struct`) are preserved. Does not apply `spark.sql.charAsVarchar`,
-   * because evolution views must store their query's exact types to avoid failing schema sync on
-   * read.
+   * because evolution views store the exact types that their query returns.
    */
   private[sql] def restoreRawSchema(schema: StructType): StructType = {
     StructType(schema.map { field =>
