@@ -577,6 +577,8 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
       Seq(u.union(three), u.unionByName(three)).foreach { l =>
         assertAmbiguousSelfJoin(l.join(r, u("k") < r("k")))
         assertAmbiguousSelfJoin(u.join(l, u("k") > 1))
+        // `u` and `l` have different Dataset ids, so this is not a direct self join.
+        assertAmbiguousSelfJoin(u.join(l, u("k") === 1))
       }
       // `y.union(...)` flattens the Union below the `Deduplicate` of `y`, which removes `x`.
       val x = u.distinct()

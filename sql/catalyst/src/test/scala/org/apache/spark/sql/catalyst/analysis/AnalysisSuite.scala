@@ -510,11 +510,21 @@ class AnalysisSuite extends AnalysisTest with Matchers {
     }
 
     // The Generate doesn't output `b`, so it is rebuilt with `b` before the generator output.
-    val generate = Generate(Explode(CreateArray(Seq(a))), unrequiredChildIndex = Seq(1),
-      outer = false, qualifier = None, generatorOutput = Seq($"col".string),
-      child = testRelation2.select(a, b))
-    checkTagKept(generate, generate.orderBy($"b".asc))
-    checkTagKept(generate, generate.where($"b" === "x"))
+    def generate(): Generate = Generate(Explode(CreateArray(Seq(a))),
+      unrequiredChildIndex = Seq(1), outer = false, qualifier = None,
+      generatorOutput = Seq($"col".string), child = testRelation2.select(a, b))
+    val tagged = generate()
+    checkTagKept(tagged, tagged.orderBy($"b".asc))
+    checkTagKept(tagged, tagged.where($"b" === "x"))
+
+    // Without tags, the rebuilt Generate is not wrapped in a Project, so the plan stays the same
+    // as before, for example for cache lookups.
+    val untagged = generate()
+    val analyzed = getAnalyzer.execute(untagged.orderBy($"b".asc))
+    assert(!analyzed.exists {
+      case Project(_, _: Generate) => true
+      case _ => false
+    }, analyzed.treeString)
 
     // The Aggregate doesn't output the grouping column `b`, so it is rebuilt with `b`.
     val aggregate = testRelation2.groupBy(a, b)(a, count(c).as("cnt"))
