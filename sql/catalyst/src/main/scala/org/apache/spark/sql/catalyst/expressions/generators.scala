@@ -372,14 +372,18 @@ case class ReplicateRows(children: Seq[Expression]) extends Generator with Codeg
  * rows, before any added row is made. It raises GAP_FILL_DATETIME_OVERFLOW when the bin of a time
  * cannot be computed in a long, as in TIME_BUCKET: when the time is further from ALIGN TO than a
  * long can hold, or when the bin number times the width or the bin start does not fit in a long.
- * It also raises it when a bin start that it outputs is outside the years 1 to 9999. With
+ * It also raises it when a bin start that it outputs is outside the years 1 to 9999.
+ *
+ * What happens when the start of the next bin does not fit in a long depends on the bins. With
  * TIMESTAMP or TIMESTAMP_NTZ bins of a day or more, the search for the bin of a time also computes
- * the start of the next bin, so that start must fit in a long too.
- * On an exact grid of such bins, that start is ALIGN TO plus the next bin number times the width.
- * Otherwise a next bin start too large for a long only ends the added rows, and so does a next
- * bin number too large for a long on a grid whose bins are not exact time apart. On an exact grid
- * (DATE bins, bins under a day, or a zone whose offset never changes) each later bin start is the
- * one before plus the width, so the numbers of later bins are not computed.
+ * the start of the next bin, as the search of TIME_BUCKET does. So it raises
+ * GAP_FILL_DATETIME_OVERFLOW when that start does not fit in a long. This is true on a grid whose
+ * bins are not exact time apart, as in a session time zone whose offset changes. It is also true
+ * on an exact grid of such bins, for example 1 DAY bins in UTC, where that start is ALIGN TO plus
+ * the next bin number times the width. With DATE bins or bins under a day, the grid is exact
+ * and each later bin start is the one before plus the width, so the numbers of later bins are not
+ * computed. There a next bin start that does not fit in a long raises no error. It only ends the
+ * added rows, because the walk over the added bin starts stops at it.
  */
 case class GapFillRows(
     neighbors: Expression,

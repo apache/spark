@@ -798,11 +798,18 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
       val gapFilled = sql(s"SELECT * FROM readings $gapFill")
       // A partition column passes through, so it can be used above GAP FILL.
       gapFilled.orderBy(input("p")).queryExecution.assertAnalyzed()
-      // The other parameters of this error show the plan, so they are not checked.
-      val e = intercept[AnalysisException](gapFilled.orderBy(input("v")))
-      assert(e.getCondition == "MISSING_ATTRIBUTES.RESOLVED_ATTRIBUTE_APPEAR_IN_OPERATION")
-      assert(e.getMessageParameters.get("missingAttributes") == "\"v\"")
-      assert(e.getMessageParameters.get("input") == "\"p\", \"ts\", \"v\"")
+      // The operator parameter shows the Sort with the id of `v`, which changes from run to run,
+      // so the id matches any number.
+      checkError(
+        exception = intercept[AnalysisException](gapFilled.orderBy(input("v"))),
+        condition = "MISSING_ATTRIBUTES.RESOLVED_ATTRIBUTE_APPEAR_IN_OPERATION",
+        sqlState = Some("XX000"),
+        parameters = Map(
+          "missingAttributes" -> "\"v\"",
+          "input" -> "\"p\", \"ts\", \"v\"",
+          "operator" -> "!Sort \\[v#\\d+ ASC NULLS FIRST\\], true",
+          "operation" -> "\"v\""),
+        matchPVals = true)
     }
   }
 
@@ -1851,7 +1858,13 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
           sql("SELECT count(*) FROM (SELECT timestamp_micros(id * 2000000000) AS ts " +
             "FROM range(100)) GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 1 MICROSECOND)").collect()
         }
-        assert(Option(ex.getCause).getOrElse(ex).getMessage.contains("cancelled"), ex)
+        // The ids of the job and the stage change from run to run.
+        checkError(
+          exception = ex,
+          condition = "SPARK_JOB_CANCELLED",
+          sqlState = Some("XXKDA"),
+          parameters = Map("jobId" -> "\\d+", "reason" -> "because Stage \\d+ was cancelled"),
+          matchPVals = true)
         sparkContext.listenerBus.waitUntilEmpty(20.seconds.toMillis)
         eventually(timeout(20.seconds)) {
           assert(sparkContext.statusTracker.getExecutorInfos.map(_.numRunningTasks()).sum == 0)
@@ -2447,7 +2460,8 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
 
   /**
    * The interpreted generator in a plan without generated code, then with generated code for the
-   * other expressions only, then the generated code of the whole stage.
+   * other expressions only, then the generated code of the whole stage. The last mode also turns
+   * on the code generation of GAP FILL, so that its generator runs in the stage.
    */
   private val codegenModes = Seq(
     Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
@@ -2455,7 +2469,8 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
       SQLConf.CODEGEN_FACTORY_MODE.key -> CodegenObjectFactoryMode.CODEGEN_ONLY.toString),
     Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
-      SQLConf.CODEGEN_FACTORY_MODE.key -> CodegenObjectFactoryMode.CODEGEN_ONLY.toString))
+      SQLConf.CODEGEN_FACTORY_MODE.key -> CodegenObjectFactoryMode.CODEGEN_ONLY.toString,
+      SQLConf.ENABLE_GAP_FILL_CODEGEN.key -> "true"))
 
   test("the GAP FILL generator runs in whole-stage code generation and gives the rows of eval") {
     val input = "SELECT p, ts, i, s, CAST(d AS DECIMAL(10, 2)) AS d, CAST(x AS DOUBLE) AS x, " +
@@ -2600,6 +2615,7 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         SQLConf.GAP_FILL_ENABLED.key -> "true",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.ENABLE_GAP_FILL_CODEGEN.key -> "true",
         SQLConf.CODEGEN_FACTORY_MODE.key -> CodegenObjectFactoryMode.CODEGEN_ONLY.toString,
         SQLConf.CODEGEN_FALLBACK.key -> "false") {
       withTable("gap_fill_repeated") {
@@ -2628,6 +2644,7 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.ENABLE_GAP_FILL_CODEGEN.key -> "true",
         SQLConf.CODEGEN_FACTORY_MODE.key -> CodegenObjectFactoryMode.CODEGEN_ONLY.toString,
         SQLConf.CODEGEN_FALLBACK.key -> "false",
         // The Window under GAP FILL has more fields than the default limit of 100.
@@ -2753,7 +2770,7 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("DataFrame operations on top of GAP FILL") {
+  test("DataFrame operations on top of GAP FILL see the added rows as normal rows") {
     withSeries {
       val gapFilled = sql(s"SELECT * FROM series $ffill")
       checkAnswer(gapFilled.where($"is_generated").select("ts", "v"),
@@ -2880,7 +2897,7 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("GAP FILL over GAP FILL") {
+  test("GAP FILL over GAP FILL adds the outer bins between the rows of the inner one") {
     withSeries {
       checkAnswer(
         sql(s"SELECT * FROM (SELECT * FROM series GAP FILL (PARTITION BY p ORDER BY ts " +
@@ -2898,7 +2915,7 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("GAP FILL on a time that the optimizer turns into a constant") {
+  test("GAP FILL adds the bins of its range around a time that the optimizer makes constant") {
     withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
       // Every row has the same time, so the window order is a constant. Only one row of a time
       // has a value, so the FFILL and BFILL values are fixed.
