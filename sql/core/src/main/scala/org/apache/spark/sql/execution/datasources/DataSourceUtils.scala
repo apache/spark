@@ -28,7 +28,7 @@ import org.apache.parquet.io.ParquetDecodingException
 import org.json4s.{Formats, NoTypeHints}
 import org.json4s.jackson.Serialization
 
-import org.apache.spark.{SparkException, SparkUpgradeException}
+import org.apache.spark.{SparkException, SparkThrowable, SparkUpgradeException}
 import org.apache.spark.sql.{sources, SPARK_LEGACY_DATETIME_METADATA_KEY, SPARK_LEGACY_INT96_METADATA_KEY, SPARK_TIMEZONE_METADATA_KEY, SPARK_VERSION_METADATA_KEY}
 import org.apache.spark.sql.catalyst.FileSourceOptions
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogUtils}
@@ -297,9 +297,18 @@ object DataSourceUtils extends PredicateHelper {
       case _: SparkUpgradeException => skipUpgradeErrors
       case p: ParquetDecodingException if p.getCause.isInstanceOf[SparkUpgradeException] =>
         skipUpgradeErrors
+      // A variant value that an extraction pushed into the scan cannot cast to its target type is
+      // not file corruption.
+      case _ if isInvalidVariantCast(e) => false
+      case p: ParquetDecodingException if isInvalidVariantCast(p.getCause) => false
       case _: RuntimeException | _: IOException | _: InternalError => true
       case _ => false
     }
+
+  private def isInvalidVariantCast(e: Throwable): Boolean = e match {
+    case s: SparkThrowable => s.getCondition == "INVALID_VARIANT_CAST"
+    case _ => false
+  }
 
   def createDateRebaseFuncInRead(
       rebaseMode: LegacyBehaviorPolicy.Value,
