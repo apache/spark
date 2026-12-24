@@ -17,16 +17,16 @@
 
 package org.apache.spark.sql.execution.exchange
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, Descending, Expression, NullsFirst, NullsLast, SortDirection, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, Descending, NullsFirst, NullsLast, SortDirection, SortOrder}
 import org.apache.spark.sql.catalyst.plans.{InnerLike, LeftAnti, LeftOuter, LeftSemi, RightOuter}
-import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, CoalescedHashPartitioning, Distribution, HashPartitioning, KeyedPartitioning, OrderedDistribution, Partitioning, PartitioningCollection, RangePartitioning}
+import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, Distribution, HashPartitioning, HashPartitioningLike, OrderedDistribution, Partitioning, PartitioningCollection, RangePartitioning}
 import org.apache.spark.sql.connector.catalog.constraints.Constraint.ValidationStatus
 import org.apache.spark.sql.connector.catalog.constraints.FunctionalDependency
 import org.apache.spark.sql.connector.expressions.{SortDirection => V2SortDirection}
 import org.apache.spark.sql.execution._
-import org.apache.spark.sql.execution.adaptive.{BroadcastQueryStageExec, ShuffleQueryStageExec}
+import org.apache.spark.sql.execution.adaptive.{AQEShuffleReadExec, BroadcastQueryStageExec, ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
-import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
+import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, GroupPartitionsExec}
 import org.apache.spark.sql.execution.joins.BaseJoinExec
 import org.apache.spark.sql.execution.window.WindowExecBase
 import org.apache.spark.sql.internal.SQLConf
@@ -117,7 +117,8 @@ private[exchange] object FunctionalDependencyHelper {
     case _: FilterExec | _: SortExec | _: ShuffleExchangeLike | _: BroadcastExchangeLike |
         _: BaseAggregateExec | _: WindowExecBase | _: LocalLimitExec | _: GlobalLimitExec |
         _: SampleExec | _: CoalesceExec | _: InputAdapter | _: WholeStageCodegenExec |
-        _: ColumnarToRowTransition | _: RowToColumnarTransition =>
+        _: ColumnarToRowTransition | _: RowToColumnarTransition | _: AQEShuffleReadExec |
+        _: GroupPartitionsExec =>
       collectFDs(plan.children.head)
 
     case s: ShuffleQueryStageExec =>
@@ -181,12 +182,18 @@ private[exchange] object FunctionalDependencyHelper {
     val reqNumPartitions = Option.when(shuffleOrigin == REPARTITION_BY_NUM)(upper.numPartitions)
     upper match {
       case h: HashPartitioning =>
-        satisfiesDistribution(
-          child,
-          ClusteredDistribution(
-            h.expressions,
-            requireAllClusterKeys = false,
-            requiredNumPartitions = reqNumPartitions))
+        // Only a shuffled layout stands in for a repartition the user asked for. A storage layout
+        // or a single partition may cluster the rows too, but on a partition count nobody chose.
+        val required = ClusteredDistribution(
+          h.expressions,
+          requireAllClusterKeys = false,
+          requiredNumPartitions = reqNumPartitions)
+        widenClustering(child, required).exists { widened =>
+          effectivePartitionings(child, requireOrderPreserving = false).exists {
+            case p @ (_: HashPartitioningLike | _: RangePartitioning) => p.satisfies(widened)
+            case _ => false
+          }
+        }
       case r: RangePartitioning =>
         reqNumPartitions.forall(_ == child.outputPartitioning.numPartitions) &&
           satisfiesDistribution(child, OrderedDistribution(r.ordering))
@@ -197,22 +204,21 @@ private[exchange] object FunctionalDependencyHelper {
 
   /**
    * Returns true if `plan` satisfies `distribution` via explicit trusted functional dependencies.
+   *
+   * This answers for `plan` alone. It says that rows with equal keys share a partition, not which
+   * partition that is, so it must not be used to line `plan` up with another child of a join. See
+   * `EnsureRequirements.resolveEachChild`.
    */
   def satisfiesDistribution(plan: SparkPlan, distribution: Distribution): Boolean = {
-    val fds = collectFunctionalDependencies(plan)
-    if (fds.isEmpty) {
-      return false
-    }
-
     distribution match {
-      case c: ClusteredDistribution if !c.requireAllClusterKeys =>
-        effectivePartitionings(plan, requireOrderPreserving = false).exists { p =>
-          c.requiredNumPartitions.forall(_ == p.numPartitions) &&
-            partitioningSatisfiesClustered(p, c.clustering, fds)
+      case c: ClusteredDistribution =>
+        widenClustering(plan, c).exists { widened =>
+          effectivePartitionings(plan, requireOrderPreserving = false).exists(_.satisfies(widened))
         }
 
       case o: OrderedDistribution =>
-        effectivePartitionings(plan, requireOrderPreserving = true).exists {
+        val fds = collectFunctionalDependencies(plan)
+        fds.nonEmpty && effectivePartitionings(plan, requireOrderPreserving = true).exists {
           case r: RangePartitioning =>
             o.requiredNumPartitions.forall(_ == r.numPartitions) &&
               orderingSatisfiesWithFDs(r.ordering, o.ordering, fds)
@@ -222,6 +228,33 @@ private[exchange] object FunctionalDependencyHelper {
 
       case _ =>
         false
+    }
+  }
+
+  /**
+   * `required` with the columns its keys determine on `plan` added to the keys, or `None` when
+   * there are none to add.
+   *
+   * Rows that agree on the keys of `required` also agree on the added columns, so a partitioning
+   * that satisfies the widened distribution satisfies `required`. Asking the partitioning itself
+   * covers every layout it knows how to answer for, such as a `bucket(4, sk)` for `id -> sk`.
+   *
+   * The widened distribution never allows spreading NULL keys. `required` may allow it for rows
+   * whose own keys are NULL, but an added column can be NULL where those keys are not. A
+   * `NullAwareHashPartitioning` on such a column splits rows that `required` keeps together.
+   */
+  def widenClustering(
+      plan: SparkPlan,
+      required: ClusteredDistribution): Option[ClusteredDistribution] = {
+    if (required.requireAllClusterKeys) {
+      None
+    } else {
+      val determined = collectFunctionalDependencies(plan).collect {
+        case fd if required.isClusterKey(fd.source) && !required.isClusterKey(fd.target) =>
+          fd.target
+      }
+      Option.when(determined.nonEmpty)(required.copy(
+        clustering = required.clustering ++ determined, allowNullKeySpreading = false))
     }
   }
 
@@ -282,36 +315,6 @@ private[exchange] object FunctionalDependencyHelper {
         Seq.empty
     }
     own ++ below
-  }
-
-  /**
-   * Checks whether `partitioning` co-locates all rows with equal `clustering` keys under `fds`.
-   *
-   * If `partitioning` partitions rows by expressions `exprs`, then rows with equal `clustering`
-   * values are guaranteed to be in the same partition if every `e` in `exprs` is either directly
-   * in `clustering` or explicitly functionally determined by some `c` in `clustering` (`c -> e`).
-   */
-  private def partitioningSatisfiesClustered(
-      partitioning: Partitioning,
-      clustering: Seq[Expression],
-      fds: Seq[ResolvedFunctionalDependency]): Boolean = {
-    val partExprsOpt: Option[Seq[Expression]] = partitioning match {
-      case h: HashPartitioning => Some(h.expressions)
-      case c: CoalescedHashPartitioning => Some(c.expressions)
-      case r: RangePartitioning => Some(r.ordering.map(_.child))
-      case k: KeyedPartitioning if k.isGrouped => Some(k.expressions)
-      case _ => None
-    }
-
-    partExprsOpt.exists { partExprs =>
-      partExprs.nonEmpty && partExprs.forall { expr =>
-        clustering.exists(_.semanticEquals(expr)) ||
-          fds.exists { fd =>
-            fd.target.semanticEquals(expr) &&
-              clustering.exists(_.semanticEquals(fd.source))
-          }
-      }
-    }
   }
 
   /**

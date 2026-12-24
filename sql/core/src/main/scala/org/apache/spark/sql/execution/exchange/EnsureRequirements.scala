@@ -30,6 +30,7 @@ import org.apache.spark.sql.catalyst.util.InternalRowComparableWrapper
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
+import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
 import org.apache.spark.sql.execution.datasources.v2.GroupPartitionsExec
 import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, ShuffledJoin, SortMergeJoinExec}
 import org.apache.spark.sql.internal.SQLConf
@@ -125,20 +126,31 @@ case class EnsureRequirements(
   /**
    * What `child` needs to satisfy `distribution` on its own: nothing, a [[GroupPartitionsExec]], a
    * broadcast, or a shuffle.
+   *
+   * @param useFunctionalDependencies whether trusted functional dependencies may answer for the
+   *                                  child, see `resolveEachChild`
    */
   private def resolveChild(
       child: SparkPlan,
       distribution: Distribution,
-      shuffleOrigin: ShuffleOrigin): SparkPlan = {
+      shuffleOrigin: ShuffleOrigin,
+      useFunctionalDependencies: Boolean = true): SparkPlan = {
     // Ask what the child's partitioning still needs to satisfy the distribution
     val (otherSatisfies, keyed) =
       splitKeyedPartitionings(child.outputPartitioning, distribution)
 
     // If a non-KeyedPartitioning already satisfies (directly or via explicit trusted functional
     // dependencies), no changes needed
-    if (otherSatisfies || FunctionalDependencyHelper.satisfiesDistribution(child, distribution)) {
+    if (otherSatisfies || (useFunctionalDependencies &&
+        FunctionalDependencyHelper.satisfiesDistribution(child, distribution))) {
       child
     } else {
+      // Only asked for when no keyed layout serves the distribution by itself
+      lazy val groupedByDependency = distribution match {
+        case c: ClusteredDistribution if useFunctionalDependencies =>
+          FunctionalDependencyHelper.widenClustering(child, c).flatMap(groupToSatisfy(child, _))
+        case _ => None
+      }
       keyed match {
         case Some(resolution) =>
           (distribution, resolution) match {
@@ -180,6 +192,9 @@ case class EnsureRequirements(
               GroupPartitionsExec(child, joinKeyPositions = positions)
           }
 
+        case None if groupedByDependency.isDefined =>
+          groupedByDependency.get
+
         case None =>
           // No partitioning satisfies - need broadcast or shuffle
           val numPartitions = distribution.requiredNumPartitions
@@ -200,14 +215,49 @@ case class EnsureRequirements(
   }
 
   /**
+   * `plan` with a [[GroupPartitionsExec]] over the layout that satisfies `required` once grouped,
+   * or `None` when there is no such layout.
+   *
+   * `required` is a distribution widened by functional dependencies, so the layout can be on a
+   * column that `plan` no longer outputs, e.g. on `sk` below a partial aggregate on `id`. The node
+   * goes where the layout is still reported. It is only looked for below operators that ask
+   * nothing of how their input is distributed, and their own ordering is restored above the node.
+   */
+  private def groupToSatisfy(
+      plan: SparkPlan,
+      required: ClusteredDistribution): Option[SparkPlan] = {
+    splitKeyedPartitionings(plan.outputPartitioning, required) match {
+      case (_, Some(scala.Right((_, positions)))) =>
+        Some(GroupPartitionsExec(plan, joinKeyPositions = positions))
+      case _ =>
+        plan match {
+          case _: ProjectExec | _: FilterExec | _: SortExec | _: BaseAggregateExec
+              if plan.requiredChildDistribution == Seq(UnspecifiedDistribution) =>
+            groupToSatisfy(plan.children.head, required).map { grouped =>
+              plan.withNewChildren(ensureDistributionAndOrdering(
+                Some(plan), Seq(grouped), plan.requiredChildDistribution,
+                plan.requiredChildOrdering, ENSURE_REQUIREMENTS))
+            }
+          case _ => None
+        }
+    }
+  }
+
+  /**
    * Resolves each co-partitioned child on its own, which is what is left once nothing is arranged
    * between them.
+   *
+   * Functional dependencies take no part. A child laid out on `a` clusters its rows by `b` when
+   * `b -> a` holds, but only its own data says which `a` belongs to a `b`. The other child cannot
+   * be laid out to match, and the child's partitioning offers no spec for `b` to pair on.
    */
   private def resolveEachChild(
       children: Seq[SparkPlan],
       coPartitioned: Seq[Option[ClusteredDistribution]],
       shuffleOrigin: ShuffleOrigin): Seq[SparkPlan] = children.zip(coPartitioned).map {
-    case (child, required) => required.fold(child)(resolveChild(child, _, shuffleOrigin))
+    case (child, required) =>
+      required.fold(child)(
+        resolveChild(child, _, shuffleOrigin, useFunctionalDependencies = false))
   }
 
   /**
