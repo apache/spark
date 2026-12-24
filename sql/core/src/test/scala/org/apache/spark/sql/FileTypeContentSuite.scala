@@ -1100,6 +1100,7 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
               Seq("false", "true").foreach { codegen =>
                 withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi,
                     SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+                    SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
                     SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen,
                     SQLConf.CODEGEN_FACTORY_MODE.key ->
                       (if (codegen == "true") "CODEGEN_ONLY" else "NO_CODEGEN"),
@@ -1136,6 +1137,13 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
                       "CAST(map('k', named_struct('f', f)) AS " +
                       "MAP<STRING, STRUCT<f: STRING>>) FROM files"),
                       Row(Seq(Row(Seq("ab"))), Map("k" -> Row("ab"))))
+                    val nullableMap = "map('a', named_struct('f', f), 'b', " +
+                      "CAST(NULL AS STRUCT<f: FILE>))"
+                    Seq("CAST", "TRY_CAST").foreach { cast =>
+                      checkRows(sql(s"SELECT $cast($nullableMap AS " +
+                        "MAP<STRING, STRUCT<f: STRING>>) FROM files"),
+                        Row(Map("a" -> Row("ab"), "b" -> null)))
+                    }
                     val fromDataset = spark.table("files").selectExpr("array(f) AS a")
                     checkRows(fromDataset.select(col("a").cast("array<string>")),
                       Row(Seq("ab")))
@@ -1187,6 +1195,7 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
             sql("CREATE TEMPORARY VIEW binaries AS SELECT 1 AS id, CAST('ab' AS BINARY) AS f")
             Seq("false", "true").foreach { singlePass =>
               withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+                  SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
                   SQLConf.ANSI_ENABLED.key -> "true",
                   SQLConf.STABLE_DERIVED_COLUMN_ALIAS_ENABLED.key -> "false") {
                 withClue(s"single-pass=$singlePass: ") {
@@ -1224,6 +1233,13 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
                     assert(names.exists(_.startsWith("max(CAST(")), s"$query: $names")
                     assert(!names.exists(_.contains("tempresolvedcolumn")), s"$query: $names")
                   }
+                  val error = intercept[AnalysisException] {
+                    sql("SELECT count(*) FROM files GROUP BY id " +
+                      "HAVING max(CAST(f AS STRING)) > map(1, 2)").collect()
+                  }
+                  val errorExpr = error.getMessageParameters.get("sqlExpr")
+                  assert(errorExpr.contains("max(CAST(f AS STRING))"), error.getMessage)
+                  assert(!errorExpr.contains("tempresolvedcolumn"), error.getMessage)
 
                   // A cast that keeps a NOT NULL field or a non-null element passes analysis.
                   checkRows(sql("SELECT CAST(IF(id = 1, named_struct('content', f, 'n', 1), " +

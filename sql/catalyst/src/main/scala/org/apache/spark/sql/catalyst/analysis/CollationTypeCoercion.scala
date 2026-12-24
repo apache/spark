@@ -124,8 +124,9 @@ object CollationTypeCoercion extends SQLConfHelper {
    * Literal and Cast: wrap in a new Cast when the CHAR/VARCHAR constraint
    * changes so truncation, overflow, and padding stay on the original node.
    * Collation-only changes retarget with `copy(dataType)` and copy
-   * `USER_SPECIFIED_CAST` (truncation), and `FUNCTION_CAST` and
-   * `FileCastCoercion.ORIGINAL_CHILD`, which name the cast. Do not copy all tags: a stale
+   * `USER_SPECIFIED_CAST` (truncation), `FUNCTION_CAST`, which marks a type-name function cast
+   * such as `string(f)` as user-written, and `FileCastCoercion.ORIGINAL_CHILD`, which names the
+   * cast. Do not copy all tags: a stale
    * `COLLATION_CONTEXT_TAG` would reuse the pre-LCT collation. That keeps
    * a non-string Cast child non-string and therefore Default strength.
    */

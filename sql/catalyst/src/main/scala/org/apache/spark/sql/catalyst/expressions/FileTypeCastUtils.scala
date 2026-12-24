@@ -81,30 +81,26 @@ object FileTypeCastUtils {
         // The source may be nondeterministic, so evaluate it once for the null check and fields.
         val definition = CommonExpressionDef(expr)
         val source = new CommonExpressionRef(definition)
-        // Under the null check the source is not NULL, so each field read keeps the nullability
-        // that the source declares for it, as `Project.reconcileColumnType` does.
-        val nonNullSource = if (expr.nullable) KnownNotNull(source) else source
+        // A later analyzer batch may widen the source's nullability. Keep the null check in the
+        // rebuilt struct so it follows that change, and read fields only for a non-NULL source.
+        val nonNullSource = KnownNotNull(source)
         val fields = srcFields.zip(tgtFields).zipWithIndex.map {
           case ((srcField, tgtField), idx) =>
             val field = GetStructField(nonNullSource, idx, Some(srcField.name))
-            val rewritten = rewriteFiles(field, tgtField.dataType, failOnError)
-            (srcField.name, field, rewritten)
+            (field, rewriteFiles(field, tgtField.dataType, failOnError))
         }
-        if (fields.forall(_._3.isEmpty)) {
+        if (fields.forall(_._2.isEmpty)) {
           None
         } else {
-          val pairs = fields.flatMap { case (name, field, rewritten) =>
-            Seq(Literal(name), rewritten.getOrElse(field))
+          val outputOrdinals = fields.zipWithIndex.map { case ((_, rewritten), idx) =>
+            if (rewritten.isDefined) -1 else idx
           }
-          val rebuilt = CreateNamedStruct(pairs.toSeq)
-          val value = if (expr.nullable) {
-            If(IsNull(source), Literal.create(null, rebuilt.dataType), rebuilt)
-          } else {
-            rebuilt
-          }
+          val updatedValues = fields.flatMap(_._2)
+          val rebuilt = UpdateFieldsExpression(source, updatedValues.toIndexedSeq,
+            outputOrdinals.toIndexedSeq, srcFields.toIndexedSeq)
           // The struct may be inside a lambda function, which reads the source per element, or
           // under a filtered aggregate, so the source must not be hoisted into a projection.
-          Some(KeepWithInPlace(With(value, Seq(definition))))
+          Some(KeepWithInPlace(With(rebuilt, Seq(definition))))
         }
 
       case (ArrayType(srcElem, containsNull), ArrayType(tgtElem, _)) =>
@@ -114,7 +110,7 @@ object FileTypeCastUtils {
         }
 
       case (MapType(srcKey, srcVal, valNullable), MapType(_, tgtVal, _)) =>
-        // FILE cannot occur in map keys.
+        // Map keys are never read here; only map values can require FILE content reads.
         val key = NamedLambdaVariable("k", srcKey, nullable = false)
         val value = NamedLambdaVariable("v", srcVal, valNullable)
         rewriteFiles(value, tgtVal, failOnError).map { body =>

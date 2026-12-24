@@ -757,7 +757,7 @@ case class UpdateNestedField(name: String, fieldOps: Seq[StructFieldsOperation])
  * copy source fields 0 and 2. The negative entries use `newB` and `newD`, in that order.
  *
  * If a nullable `structExpr` evaluates to null, the result is null and `updatedValues` are not
- * evaluated.
+ * evaluated. FILE cast rewrites also use this expression to preserve the source's nullability.
  */
 private case class UpdateFieldsExpression(
     structExpr: Expression,

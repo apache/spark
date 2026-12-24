@@ -106,8 +106,7 @@ package object util extends Logging {
     case c: Cast if c.getTagValue(FileCastCoercion.ORIGINAL_CHILD).isDefined =>
       val original = c.getTagValue(FileCastCoercion.ORIGINAL_CHILD).get
       val child = usePrettyExpression(
-        if (shouldTrimTempResolvedColumn) trimTempResolvedColumn(original) else original,
-        shouldTrimTempResolvedColumn)
+        trimTempResolvedColumn(original), shouldTrimTempResolvedColumn)
       if (c.containsTag(Cast.USER_SPECIFIED_CAST)) {
         PrettyAttribute(c.copy(child = child).sql, c.dataType)
       } else {
