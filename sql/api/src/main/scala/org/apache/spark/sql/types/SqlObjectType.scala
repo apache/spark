@@ -28,6 +28,12 @@ import org.apache.spark.util.SparkStringUtils
 /**
  * The data type representing an ordered collection of named attributes.
  *
+ * Attribute names must be non-empty and unique: building the type with an empty or repeated
+ * attribute name throws an `AnalysisException` with the OBJECT_EMPTY_ATTRIBUTE_NAME or
+ * OBJECT_DUPLICATE_ATTRIBUTE condition. Names that differ only in case are accepted here and are
+ * checked under the session's case sensitivity where a type is introduced or a data source schema
+ * is validated.
+ *
  * @since 4.5.0
  */
 @Unstable
