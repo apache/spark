@@ -23,7 +23,7 @@ import java.util.UUID
 import org.apache.hadoop.conf.Configuration
 
 import org.apache.spark.SparkUnsupportedOperationException
-import org.apache.spark.sql.{DataFrame, Dataset}
+import org.apache.spark.sql.{AnalysisException, DataFrame, Dataset}
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection}
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes._
 import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperatorsUtils
@@ -312,6 +312,32 @@ class StreamingDeduplicationSuite extends StateStoreMetricsTest
       CheckLastBatch("a" -> 3L, "b" -> 1L),
       assertNumStateRows(total = Seq(2L, 3L), updated = Seq(1L, 1L))
     )
+  }
+
+  test("SPARK-60784: reject deduplication after aggregation in Complete mode") {
+    withSQLConf(SQLConf.UNSUPPORTED_OPERATION_CHECK_ENABLED.key -> "true") {
+      val input = MemoryStream[Int]
+      val counts = input.toDS().toDF("k").groupBy("k").count()
+      val queries = Seq(
+        "dropDuplicates" -> counts.dropDuplicates(),
+        "distinct" -> counts.distinct(),
+        "dropDuplicates on a projected key" ->
+          counts.selectExpr("k AS group_key", "count").dropDuplicates("group_key"))
+
+      queries.foreach { case (name, query) =>
+        withClue(name) {
+          checkError(
+            exception = intercept[AnalysisException] {
+              testStream(query, Complete)(StartStream())
+            },
+            condition = "STREAMING_OUTPUT_MODE.UNSUPPORTED_OPERATION",
+            sqlState = "42KDE",
+            parameters = Map(
+              "outputMode" -> "complete",
+              "operation" -> "dropDuplicates after a streaming aggregation"))
+        }
+      }
+    }
   }
 
   test("deduplicate with file sink") {
