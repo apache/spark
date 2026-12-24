@@ -3035,7 +3035,8 @@ abstract class PushVariantIntoScanV2SuiteBase extends QueryTest with PushVariant
       val path = dir.getCanonicalPath
       spark.range(0, 3, 1, 1).selectExpr(
         """parse_json('{"x":' || id || ',"y":"s' || id || '"}') as v""",
-        """parse_json('{"z":' || (id + 100) || '}') as w""").write.parquet(path)
+        """parse_json('{"z":' || (id + 100) || '}') as w""")
+        .selectExpr("v", "w", "named_struct('a', v, 'b', w) as s").write.parquet(path)
 
       // Plans a query over a source that rejects the extractions with the paths in `rejected`.
       // `expectedCalls` are the paths that each `pushVariantExtractions` call offers, and
@@ -3072,6 +3073,10 @@ abstract class PushVariantIntoScanV2SuiteBase extends QueryTest with PushVariant
         check("$.z", Seq(x, z), xz, Seq(Seq("$.x", "$.z"), Seq("$.x")), Seq("$.x"))
         // Everything is rejected, so there is nothing to withdraw.
         check("$.x,$.y", Seq(x, y), xy, Seq(Seq("$.x", "$.y")), Nil)
+        // The two variants are fields of one struct column. The extraction of `s.b` is rejected,
+        // and the one of `s.a` stays pushed.
+        check("$.z", Seq("variant_get(s.a, '$.x', 'int')", "variant_get(s.b, '$.z', 'int')"), xz,
+          Seq(Seq("$.x", "$.z"), Seq("$.x")), Seq("$.x"))
       }
       // The cast-error companion of `$.x` is withdrawn with it.
       withSQLConf(SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> "true") {
