@@ -587,7 +587,7 @@ object WholeStageCodegenExec {
   val PIPELINE_DURATION_METRIC = "duration"
 
   private def numOfNestedFields(dataType: DataType): Int = dataType match {
-    case dt: StructType => dt.fields.map(f => numOfNestedFields(f.dataType)).sum
+    case StructLike(fields) => fields.map(f => numOfNestedFields(f.dataType)).sum
     case m: MapType => numOfNestedFields(m.keyType) + numOfNestedFields(m.valueType)
     case a: ArrayType => numOfNestedFields(a.elementType)
     case u: UserDefinedType[_] => numOfNestedFields(u.sqlType)
@@ -1266,7 +1266,7 @@ case class CollapseCodegenStages(
         b.withNewChildren(b.children.map(
           child => InputAdapter(insertWholeStageCodegen(child))))
       case g: GenerateExec if g.startsCodegenStage =>
-        // The child of an UNNEST Generate should do codegen separately.
+        // The child of an UNNEST or a GAP FILL Generate should do codegen separately.
         g.withNewChildren(g.children.map(
           child => InputAdapter(insertWholeStageCodegen(child))))
       case p => p.withNewChildren(p.children.map(insertInputAdapter))

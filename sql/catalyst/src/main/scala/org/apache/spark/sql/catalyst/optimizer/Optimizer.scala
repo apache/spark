@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.PythonUDF.{correctEvalType, isScalarPythonUDF}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression.hasCorrelatedSubquery
 import org.apache.spark.sql.catalyst.expressions.aggregate._
+import org.apache.spark.sql.catalyst.expressions.variant.CanonicalizeVariant
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, PhysicalOperation}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -40,6 +41,7 @@ import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.SchemaUtils._
 import org.apache.spark.util.Utils
@@ -140,6 +142,7 @@ abstract class Optimizer(catalogManager: CatalogManager)
         EliminateAggregateFilter,
         ReorderAssociativeOperator,
         LikeSimplification,
+        RLikeSimplification,
         BooleanSimplification,
         SimplifyConditionals,
         PushFoldableIntoBranches,
@@ -234,6 +237,10 @@ abstract class Optimizer(catalogManager: CatalogManager)
       ReplaceExceptWithFilter,
       ReplaceExceptWithAntiJoin,
       ReplaceDistinctWithAggregate),
+    // "Replace Operators" turns Intersect and Except into joins on null-safe equalities. Those
+    // equalities are canonicalized here, before operator optimization can fold or evaluate them.
+    Batch("Insert Variant Canonicalization after Replace Operators", Once,
+      InsertVariantCanonicalizationInExpressions),
     Batch("Aggregate", fixedPoint,
       RemoveLiteralFromGroupExpressions,
       RemoveRepetitionFromGroupExpressions),
@@ -299,6 +306,15 @@ abstract class Optimizer(catalogManager: CatalogManager)
       CollapseProject,
       RemoveRedundantAliases,
       RemoveNoopOperators),
+    // This batch must run after "Replace Operators", "Distinct Aggregate Rewrite" and
+    // "RewriteSubquery". They turn Distinct, Deduplicate and set operations into Aggregates,
+    // split distinct aggregates into an Expand with two Aggregates, and turn subqueries into
+    // joins, with the Aggregates and equalities of their domain joins. Here every grouping key,
+    // partitioning key and join equality exists in its final form.
+    Batch("Insert Variant Canonicalization", Once,
+      InsertVariantCanonicalizationInExpressions,
+      InsertVariantCanonicalizationInAggregate,
+      InsertVariantCanonicalizationInKeys),
     // This batch must be executed after the `RewriteSubquery` batch, which creates joins.
     Batch("NormalizeFloatingNumbers", Once, NormalizeFloatingNumbers),
     Batch("ReplaceUpdateFieldsExpression", Once, ReplaceUpdateFieldsExpression),
@@ -335,6 +351,9 @@ abstract class Optimizer(catalogManager: CatalogManager)
       RewriteExceptAll.ruleName,
       RewriteIntersectAll.ruleName,
       ReplaceDistinctWithAggregate.ruleName,
+      InsertVariantCanonicalizationInExpressions.ruleName,
+      InsertVariantCanonicalizationInAggregate.ruleName,
+      InsertVariantCanonicalizationInKeys.ruleName,
       PullupCorrelatedPredicates.ruleName,
       RewriteCorrelatedScalarSubquery.ruleName,
       RewritePredicateSubquery.ruleName,
@@ -375,6 +394,13 @@ abstract class Optimizer(catalogManager: CatalogManager)
       SpecialDatetimeValues,
       RewriteAsOfJoin,
       RewriteNearestByJoin,
+      // Canonicalize the Variant comparisons a query writes before a later rule, such as
+      // EvalInlineTables, ConvertToLocalRelation or ConstantFolding, can evaluate them. Analysis
+      // has already evaluated the constant expressions of an inline table, so a comparison in
+      // them is not canonicalized. The exception is a table that holds a CURRENT_LIKE expression
+      // and no expression that only the running query can evaluate: EvalInlineTables evaluates
+      // it, after this rule.
+      InsertVariantCanonicalizationInExpressions,
       EvalInlineTables,
       EvalGapFillCurrentTimeValues,
       ReplaceTranspose,
@@ -1711,22 +1737,19 @@ object ColumnPruning extends Rule[LogicalPlan] {
         !w.query.outputSet.subsetOf(w.references) =>
       w.withPrunedQuery(prunedChild(w.query, w.references))
 
-    // prune unrequired references. This also prunes a child column that neither the Project nor
-    // the generator reads when the Project reads the whole Generate output, as after
-    // FoldablePropagation frees a generator input. The generic Project case below would keep the
-    // old pass-through positions for the pruned child.
-    case p @ Project(_, g: Generate) if p.references != g.outputSet ||
-        g.child.output.exists(column =>
-          !p.references.contains(column) && !g.generator.references.contains(column)) =>
-      val requiredAttrs = p.references -- g.producedAttributes ++ g.generator.references
-      val newChild = prunedChild(g.child, requiredAttrs)
-      val unrequired = g.generator.references -- p.references
-      val unrequiredIndices = newChild.output.zipWithIndex.filter(t => unrequired.contains(t._1))
-        .map(_._2)
-      p.copy(child = g.copy(child = newChild, unrequiredChildIndex = unrequiredIndices))
+    // prune unrequired references
+    case p @ Project(_, g: Generate) if p.references != g.outputSet => prunedGenerate(p, g)
 
     // prune unrequired nested fields from `Generate`.
     case GeneratorNestedColumnAliasing(rewrittenPlan) => rewrittenPlan
+
+    // prune child columns the generator no longer reads, as the generic case below would
+    case p @ Project(_, g: Generate)
+        if !g.child.outputSet.subsetOf(p.references ++ g.generator.references) =>
+      prunedGenerate(p, g)
+
+    // Nothing left to prune: the Generate cases above already ran the generic case's check.
+    case p @ Project(_, _: Generate) => p
 
     // Pass through only the columns of the child of a Python UDF evaluation that the parent uses,
     // and prune the child to those and the arguments of the UDFs. The child is pruned here, as
@@ -1850,6 +1873,16 @@ object ColumnPruning extends Rule[LogicalPlan] {
     } else {
       c
     }
+
+  /** Prunes a Generate's child to the columns its generator or `p` reads, recomputing the index. */
+  private def prunedGenerate(p: Project, g: Generate): Project = {
+    val requiredAttrs = p.references -- g.producedAttributes ++ g.generator.references
+    val newChild = prunedChild(g.child, requiredAttrs)
+    val unrequired = g.generator.references -- p.references
+    val unrequiredIndices = newChild.output.zipWithIndex.filter(t => unrequired.contains(t._1))
+      .map(_._2)
+    p.copy(child = g.copy(child = newChild, unrequiredChildIndex = unrequiredIndices))
+  }
 
   /**
    * The Project before Filter is not necessary but conflict with PushPredicatesThroughProject,
@@ -2940,6 +2973,15 @@ object PruneFilters extends Rule[LogicalPlan] with PredicateHelper {
       LocalRelation(child.output, data = Seq.empty, isStreaming = child.isStreaming)
     case Filter(Literal(false, BooleanType), child) if shouldApply(child) =>
       LocalRelation(child.output, data = Seq.empty, isStreaming = child.isStreaming)
+    // Unwrap literals only in filter conditions to preserve typed inferred scan metadata.
+    // Simplify and prune immediately, since this rule also runs in Once batches.
+    case f @ Filter(fc, _) if fc.containsPattern(INFERRED_FILTER) && fc.exists {
+        case InferredFilter(_: Literal, _) => true
+        case _ => false
+      } =>
+      val unwrapped = fc.transform { case InferredFilter(l: Literal, _) => l }
+      val simplified = unwrapped.transformUp(BooleanSimplification.actualExprTransformer)
+      apply(f.copy(condition = simplified))
     // If any deterministic condition is guaranteed to be true given the constraints on the child's
     // output, remove the condition
     case f @ Filter(fc, p: LogicalPlan) =>
@@ -3216,6 +3258,19 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
         .filter(e => NormalizeFloatingNumbers.needNormalize(e.dataType))
         .map(trimAliases)
     }
+    val variantKeys = if (aggregate.isStreaming || !conf.insertVariantCanonicalizationEnabled) {
+      Nil
+    } else {
+      val candidates = aggregate.groupingExpressions
+        .filter(InsertVariantCanonicalization.variantTypeExistsRecursively)
+        .map(trimAliases)
+      if (candidates.isEmpty) {
+        Nil
+      } else {
+        val known = InsertVariantCanonicalization.canonicalizedOutputAttributes(aggregate.child)
+        candidates.filterNot(InsertVariantCanonicalization.isCanonicalized(_, known))
+      }
+    }
     val mayChangeKeyForm = NormalizeFloatingNumbers.mayChangeKeyForm(aggregate)
     // (condition, condition with aliases expanded, pushed form or None if it cannot be pushed)
     val candidates = conds.map { cond =>
@@ -3227,7 +3282,9 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
       } else {
         replaced
       }
-      val canPush = pushable && (!mayChangeKeyForm || normalized.fastEquals(replaced))
+      val canPush = pushable &&
+        (!mayChangeKeyForm || normalized.fastEquals(replaced)) &&
+        (variantKeys.isEmpty || !readsRawVariantKey(replaced, variantKeys))
       (cond, replaced, if (canPush) Some(normalized) else None)
     }
     // The aliases are expanded in the pushed conjunct, so a conjunct over a throwable alias is
@@ -3236,6 +3293,20 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
       canPush = _._3.isDefined,
       throwable = { case (_, replaced, _) => replaced.throwable })
     (pushDown.map(_._3.get), stayUp.map(_._1))
+  }
+
+  // Returns true if `e` reads a Variant grouping key outside of its canonicalized form or a
+  // null check. Pushing such a conjunct below the aggregate would evaluate it on the raw bytes
+  // before grouping merges equal Variants into one canonical value.
+  private def readsRawVariantKey(e: Expression, variantKeys: Seq[Expression]): Boolean = e match {
+    case _: CanonicalizeVariant | _: KnownVariantCanonicalized
+        if variantKeys.exists(k =>
+          InsertVariantCanonicalization.canonicalizeVariantsRecursively(k)
+            .semanticEquals(e)) => false
+    case IsNull(child) if variantKeys.exists(_.semanticEquals(child)) => false
+    case IsNotNull(child) if variantKeys.exists(_.semanticEquals(child)) => false
+    case _ if variantKeys.exists(_.semanticEquals(e)) => true
+    case _ => e.children.exists(readsRawVariantKey(_, variantKeys))
   }
 
   // Rewrites `e` so that it gives the same result on the raw values of `grouping` as `e` gives on
@@ -3690,8 +3761,12 @@ object PushPredicateThroughJoin extends Rule[LogicalPlan] with PredicateHelper {
  *    expressions into one single expression.
  */
 object EliminateLimits extends Rule[LogicalPlan] {
+  // A limit over a streaming plan is a stateful operator. The plan of a micro-batch can have at
+  // most as many rows as the limit, such as the empty relation of a source without data, so
+  // removing the limit by it would change the stateful operators between micro-batches.
   private def canEliminate(limitExpr: Expression, child: LogicalPlan): Boolean = {
-    limitExpr.foldable && child.maxRows.exists { _ <= limitExpr.eval().asInstanceOf[Int] }
+    limitExpr.foldable && child.maxRows.exists { _ <= limitExpr.eval().asInstanceOf[Int] } &&
+      (!child.isStreaming || conf.getConf(SQLConf.CAN_REMOVE_STREAMING_LIMIT))
   }
 
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDownWithPruning(
@@ -3890,8 +3965,11 @@ object DecimalAggregates extends Rule[LogicalPlan] {
 object ConvertToLocalRelation extends Rule[LogicalPlan] {
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
     _.containsPattern(LOCAL_RELATION), ruleId) {
+    // An expression that reads a file is evaluated by the tasks, never while planning, as it is
+    // for the other evaluators on the driver, see LoadFileContent.readsFile.
     case Project(projectList, LocalRelation(output, data, isStreaming, stream))
-        if !projectList.exists(hasUnevaluableExpr) =>
+        if !projectList.exists(hasUnevaluableExpr) &&
+          !projectList.exists(_.containsPattern(LOAD_FILE_CONTENT)) =>
       val freshProjectList = projectList.map(
         _.freshCopyIfContainsStatefulExpression().asInstanceOf[NamedExpression])
       val projection = new InterpretedMutableProjection(freshProjectList, output)
@@ -3899,14 +3977,17 @@ object ConvertToLocalRelation extends Rule[LogicalPlan] {
       LocalRelation(freshProjectList.map(_.toAttribute), data.map(projection(_).copy()),
         isStreaming, stream)
 
-    case Limit(IntegerLiteral(limit), LocalRelation(output, data, isStreaming, stream)) =>
+    // A limit over a streaming relation is a stateful operator, see EliminateLimits.
+    case Limit(IntegerLiteral(limit), LocalRelation(output, data, isStreaming, stream))
+        if canEvaluateLimit(isStreaming) =>
       LocalRelation(output, data.take(limit), isStreaming, stream)
 
-    case LocalLimit(IntegerLiteral(limit), LocalRelation(output, data, isStreaming, stream)) =>
+    case LocalLimit(IntegerLiteral(limit), LocalRelation(output, data, isStreaming, stream))
+        if canEvaluateLimit(isStreaming) =>
       LocalRelation(output, data.take(limit), isStreaming, stream)
 
     case Filter(condition, LocalRelation(output, data, isStreaming, stream))
-        if !hasUnevaluableExpr(condition) =>
+        if !hasUnevaluableExpr(condition) && !condition.containsPattern(LOAD_FILE_CONTENT) =>
       val freshCondition = condition.freshCopyIfContainsStatefulExpression()
       val predicate = Predicate.create(freshCondition, output)
       predicate.initialize(0)
@@ -3916,6 +3997,9 @@ object ConvertToLocalRelation extends Rule[LogicalPlan] {
   def hasUnevaluableExpr(expr: Expression): Boolean = {
     expr.exists(e => e.isInstanceOf[Unevaluable] && !e.isInstanceOf[AttributeReference])
   }
+
+  private def canEvaluateLimit(isStreaming: Boolean): Boolean =
+    !isStreaming || conf.getConf(SQLConf.CAN_REMOVE_STREAMING_LIMIT)
 }
 
 /**

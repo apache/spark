@@ -513,6 +513,20 @@ class JDBCWriteSuite extends SharedSparkSession with BeforeAndAfter {
       parameters = Map("typeName" -> "\"CLOB(2000)\""))
   }
 
+  test("SPARK-62155: jdbc CreateTableColumnTypes option with OBJECT type") {
+    val df = spark.createDataFrame(sparkContext.parallelize(arr2x2), schema2)
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      checkError(
+        exception = intercept[SparkIllegalArgumentException] {
+          df.write.mode(SaveMode.Overwrite)
+            .option("createTableColumnTypes", "name OBJECT<a INT>")
+            .jdbc(url1, "TEST.USERDBTYPETEST", properties)
+        },
+        condition = "_LEGACY_ERROR_TEMP_2082",
+        parameters = Map("catalogString" -> "object<a:int>"))
+    }
+  }
+
   test("SPARK-10849: jdbc CreateTableColumnTypes option with invalid syntax") {
     val df = spark.createDataFrame(sparkContext.parallelize(arr2x2), schema2)
     checkError(

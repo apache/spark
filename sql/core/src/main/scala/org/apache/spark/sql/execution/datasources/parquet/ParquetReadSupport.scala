@@ -299,8 +299,8 @@ object ParquetReadSupport extends Logging {
     case t: StructType if VariantMetadata.isVariantStruct(t) =>
       clipVariantSchema(parquetType.asGroupType(), t, returnNullStructIfAllFieldsMissing)
 
-    case t: StructType =>
-      clipParquetGroup(parquetType.asGroupType(), t, caseSensitive, useFieldId,
+    case StructLike(fields) =>
+      clipParquetGroup(parquetType.asGroupType(), StructType(fields), caseSensitive, useFieldId,
         returnNullStructIfAllFieldsMissing)
 
     case _ =>
@@ -708,9 +708,12 @@ object ParquetReadSupport extends Logging {
             keyType = expand(t.keyType),
             valueType = expand(t.valueType))
 
-        case t: StructType =>
-          val expandedFields = t.fields.map(f => f.copy(dataType = expand(f.dataType)))
-          t.copy(fields = expandedFields)
+        case t @ StructLike(fields) =>
+          val expandedFields = fields.map(f => f.copy(dataType = expand(f.dataType)))
+          t match {
+            case _: StructType => StructType(expandedFields)
+            case _: SqlObjectType => SqlObjectType(expandedFields)
+          }
 
         case t: UserDefinedType[_] =>
           t.sqlType

@@ -930,12 +930,15 @@ object DataSource extends Logging {
   }
 
   /**
-   * Called before writing into a FileFormat based data source to validate whether
-   * the supplied schema is not empty.
+   * Called before writing into a FileFormat based data source to validate that the supplied
+   * schema supports UUID storage where needed and is not empty.
    * @param schema
    * @param conf
    */
   def validateSchema(formatName: String, schema: StructType, conf: SQLConf): Unit = {
+    if (!conf.isUuidTypeEnabled || !formatName.equalsIgnoreCase("parquet")) {
+      DataSourceUtils.checkNoUuidWrite(formatName, schema)
+    }
     val shouldAllowEmptySchema = conf.getConf(SQLConf.ALLOW_EMPTY_SCHEMAS_FOR_WRITES)
     def hasEmptySchema(schema: StructType): Boolean = {
       schema.isEmpty || schema.exists {
