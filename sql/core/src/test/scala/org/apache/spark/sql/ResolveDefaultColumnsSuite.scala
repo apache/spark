@@ -894,9 +894,179 @@ class ResolveDefaultColumnsSuite extends SharedSparkSession {
       }
     }
   }
+
+  test("an INSERT of a current_schema() default too long for its CHAR or VARCHAR column fails") {
+    withDatabase("analytics_prod", "s1") {
+      sql("CREATE DATABASE analytics_prod")
+      sql("CREATE DATABASE s1")
+      withTable("default.t", "default.tc") {
+        sql("CREATE TABLE default.t (i INT, sch VARCHAR(10) DEFAULT current_schema()) " +
+          "USING parquet")
+        sql("CREATE TABLE default.tc (i INT, sch CHAR(10) DEFAULT current_schema()) USING parquet")
+        withCurrentCatalogAndNamespace {
+          // The value of the defaults, 'analytics_prod', has 14 characters.
+          sql("USE analytics_prod")
+          Seq("default.t", "default.tc").flatMap { t =>
+            Seq(s"INSERT INTO $t (i) VALUES (1)", s"INSERT INTO $t VALUES (1, DEFAULT)")
+          }.foreach { insert =>
+            withClue(insert) {
+              checkError(
+                exception = intercept[SparkRuntimeException](sql(insert)),
+                condition = "EXCEED_LIMIT_LENGTH",
+                parameters = Map("limit" -> "10"))
+            }
+          }
+          withSQLConf(legacyIgnoreCurrentContextKey -> "true") {
+            sql("INSERT INTO default.t (i) VALUES (2)")
+            sql("INSERT INTO default.tc (i) VALUES (2)")
+          }
+          sql("USE s1")
+          sql("INSERT INTO default.t (i) VALUES (3)")
+          sql("INSERT INTO default.tc (i) VALUES (3)")
+        }
+        checkAnswer(spark.table("default.t"), Seq(Row(2, "default"), Row(3, "s1")))
+        checkAnswer(spark.table("default.tc"), Seq(Row(2, "default   "), Row(3, "s1        ")))
+      }
+    }
+  }
+
+  test("UPDATE and MERGE that set a CHAR or VARCHAR column to a too long current_schema() " +
+      "default fail") {
+    withSQLConf(
+        "spark.sql.catalog.cat" -> classOf[InMemoryRowLevelOperationTableCatalog].getName) {
+      withNamespace("cat.analytics_prod") {
+        withTable("cat.ns.t") {
+          sql("CREATE TABLE cat.ns.t (i INT, v VARCHAR(10) DEFAULT current_schema(), " +
+            "c CHAR(10) DEFAULT current_schema()) USING foo")
+          sql("INSERT INTO cat.ns.t VALUES (1, 'x', 'x')")
+          sql("CREATE NAMESPACE cat.analytics_prod")
+          withCurrentCatalogAndNamespace {
+            sql("USE cat.analytics_prod")
+            Seq("v" -> "c", "c" -> "v").foreach { case (col, other) =>
+              Seq(
+                s"UPDATE cat.ns.t SET $col = DEFAULT",
+                "MERGE INTO cat.ns.t AS t USING (SELECT 1 AS i) AS s ON t.i = s.i " +
+                  s"WHEN MATCHED THEN UPDATE SET $col = DEFAULT",
+                "MERGE INTO cat.ns.t AS t USING (SELECT 10 AS i) AS s ON t.i = s.i " +
+                  s"WHEN NOT MATCHED THEN INSERT (i, $col, $other) VALUES (s.i, DEFAULT, 'x')"
+              ).foreach { statement =>
+                withClue(statement) {
+                  checkError(
+                    exception = intercept[SparkRuntimeException](sql(statement)),
+                    condition = "EXCEED_LIMIT_LENGTH",
+                    parameters = Map("limit" -> "10"))
+                }
+              }
+            }
+          }
+          checkAnswer(spark.table("cat.ns.t"), Row(1, "x", "x         "))
+        }
+      }
+    }
+  }
+
+  test("SET VAR = DEFAULT of a current_schema() default too long for its CHAR or VARCHAR " +
+      "variable fails") {
+    withDatabase("analytics_prod", "s1") {
+      sql("CREATE DATABASE analytics_prod")
+      sql("CREATE DATABASE s1")
+      withSessionVariable("vv", "vc") {
+        withCurrentCatalogAndNamespace {
+          // DECLARE evaluates the defaults in the schema `default`, where they fit.
+          sql("DECLARE VARIABLE vv VARCHAR(10) DEFAULT current_schema()")
+          sql("DECLARE VARIABLE vc CHAR(10) DEFAULT current_schema()")
+          sql("SET VAR vv = 'x'")
+          sql("SET VAR vc = 'x'")
+          // A row with a CHAR or VARCHAR value cannot be collected, so the values are cast.
+          val values = "SELECT CAST(vv AS STRING), CAST(vc AS STRING)"
+          // The value of the defaults, 'analytics_prod', has 14 characters.
+          sql("USE analytics_prod")
+          Seq("SET VAR vv = DEFAULT", "SET VAR vc = DEFAULT").foreach { set =>
+            withClue(set) {
+              checkError(
+                exception = intercept[SparkRuntimeException](sql(set)),
+                condition = "EXCEED_LIMIT_LENGTH",
+                parameters = Map("limit" -> "10"))
+            }
+          }
+          checkAnswer(sql(values), Row("x", "x         "))
+          withSQLConf(legacyIgnoreCurrentContextKey -> "true") {
+            sql("SET VAR vv = DEFAULT")
+            sql("SET VAR vc = DEFAULT")
+          }
+          checkAnswer(sql(values), Row("default", "default   "))
+          sql("USE s1")
+          sql("SET VAR vv = DEFAULT")
+          sql("SET VAR vc = DEFAULT")
+          checkAnswer(sql(values), Row("s1", "s1        "))
+        }
+      }
+    }
+  }
+
+  // The legacy config that lets a MERGE INSERT store the default of a CHAR or VARCHAR column that
+  // it omits without the length check.
+  private val skipMergeInsertLengthCheckKey =
+    "spark.sql.legacy.defaultColumn.skipMergeInsertLengthCheck"
+
+  test("a MERGE INSERT that omits a CHAR or VARCHAR column checks the length of its default") {
+    withSQLConf(
+        "spark.sql.catalog.cat" -> classOf[InMemoryRowLevelOperationTableCatalog].getName) {
+      // A group-based and a delta-based table. A MERGE with only a WHEN NOT MATCHED action is
+      // planned as an insert-only merge, one with a WHEN MATCHED action too replaces groups or
+      // writes deltas.
+      Seq("", "TBLPROPERTIES ('supports-deltas' = 'true')").foreach { properties =>
+        withClue(s"properties: '$properties'") {
+          withNamespace("cat.analytics_prod") {
+            withTable("cat.ns.t") {
+              sql("CREATE TABLE cat.ns.t (pk INT NOT NULL, " +
+                "v VARCHAR(10) DEFAULT current_schema(), c CHAR(10) DEFAULT current_schema(), " +
+                s"n VARCHAR(10)) USING foo $properties")
+              sql("CREATE NAMESPACE cat.analytics_prod")
+              def merge(pk: Int, insert: String, withMatched: Boolean = false): Unit = {
+                val matched = if (withMatched) "WHEN MATCHED THEN UPDATE SET n = 'm' " else ""
+                sql(s"MERGE INTO cat.ns.t AS t USING (SELECT $pk AS pk) AS s ON t.pk = s.pk " +
+                  s"${matched}WHEN NOT MATCHED THEN INSERT $insert")
+              }
+              withCurrentCatalogAndNamespace {
+                // The defaults fit in the namespace `ns`. A column without a default is NULL.
+                sql("USE cat.ns")
+                merge(1, "(pk) VALUES (s.pk)")
+                merge(2, "(pk) VALUES (s.pk)", withMatched = true)
+                // The defaults have 14 characters in the namespace `analytics_prod`.
+                sql("USE cat.analytics_prod")
+                Seq("(pk, c) VALUES (s.pk, 'x')", "(pk, v) VALUES (s.pk, 'x')").foreach { insert =>
+                  Seq(false, true).foreach { withMatched =>
+                    withClue(s"INSERT $insert, with a WHEN MATCHED action: $withMatched") {
+                      checkError(
+                        exception = intercept[SparkRuntimeException] {
+                          merge(3, insert, withMatched)
+                        },
+                        condition = "EXCEED_LIMIT_LENGTH",
+                        parameters = Map("limit" -> "10"))
+                    }
+                  }
+                }
+                withSQLConf(skipMergeInsertLengthCheckKey -> "true") {
+                  merge(4, "(pk) VALUES (s.pk)")
+                }
+              }
+              checkAnswer(spark.table("cat.ns.t"), Seq(
+                Row(1, "ns", "ns        ", null),
+                Row(2, "ns", "ns        ", null),
+                Row(4, "analytics_prod", "analytics_prod", null)))
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
-/** An [[InMemoryTableCatalog]] that runs `probe` whenever an analysis loads one of its tables. */
+/**
+ * An [[InMemoryTableCatalog]] that runs `probe` on each `loadTable(ident)` call, inside an analysis
+ * or not. A load with write privileges or with time travel does not run it.
+ */
 class ExistenceDefaultProbeCatalog extends InMemoryTableCatalog {
   override def loadTable(ident: Identifier): Table = {
     ExistenceDefaultProbeCatalog.probe.get().apply()

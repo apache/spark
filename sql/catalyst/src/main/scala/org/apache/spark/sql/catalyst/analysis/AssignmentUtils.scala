@@ -22,11 +22,11 @@ import scala.collection.mutable
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis.TableOutputResolver.DefaultValueFillMode.{NONE, RECURSE}
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, CreateNamedStruct, Expression, GetStructField, If, IsNull, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, CreateNamedStruct, Expression, GetStructField, If, IsNull, Literal, NamedExpression}
 import org.apache.spark.sql.catalyst.plans.logical.Assignment
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
-import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.getDefaultValueExprOrNullLit
+import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.{getDefaultValueExprOrNullLit, CURRENT_DEFAULT_COLUMN_METADATA_KEY}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
@@ -136,7 +136,7 @@ object AssignmentUtils extends SQLConfHelper with CastSupport {
         if (defaultExpr.isEmpty) {
           errors += s"No assignment for '${attr.name}'"
         }
-        defaultExpr.getOrElse(attr)
+        defaultExpr.map(applyDefaultWithLengthCheck(_, attr)).getOrElse(attr)
       } else if (matchingAssignments.length > 1) {
         val conflictingValuesStr = matchingAssignments.map(_.value.sql).mkString(", ")
         errors += s"Multiple assignments for '${attr.name}': $conflictingValuesStr"
@@ -158,6 +158,31 @@ object AssignmentUtils extends SQLConfHelper with CastSupport {
     }
 
     alignedAssignments
+  }
+
+  /**
+   * `default`, the value that an INSERT action fills in for the column `attr` that it omits, with
+   * the write-side CHAR/VARCHAR length check if it is the default of the column, as
+   * `TableOutputResolver.applyDefaultWithLengthCheck` checks it for an INSERT statement. The null
+   * of a column without a default needs no check and is kept as is.
+   */
+  private def applyDefaultWithLengthCheck(
+      default: NamedExpression,
+      attr: Attribute): NamedExpression = {
+    val rawType =
+      CharVarcharUtils.getRawType(attr.dataType, attr.metadata).getOrElse(attr.dataType)
+    if (attr.metadata.contains(CURRENT_DEFAULT_COLUMN_METADATA_KEY) &&
+        CharVarcharUtils.hasCharVarchar(rawType) &&
+        CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf) &&
+        !conf.getConf(SQLConf.LEGACY_DEFAULT_COLUMN_SKIP_MERGE_INSERT_LENGTH_CHECK)) {
+      val value = default match {
+        case a: Alias => a.child
+        case other => other
+      }
+      Alias(CharVarcharUtils.stringLengthCheck(value, rawType), attr.name)()
+    } else {
+      default
+    }
   }
 
   private def restoreActualType(attr: Attribute): Attribute = {

@@ -7874,6 +7874,18 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_DEFAULT_COLUMN_SKIP_MERGE_INSERT_LENGTH_CHECK =
+    buildConf("spark.sql.legacy.defaultColumn.skipMergeInsertLengthCheck")
+      .internal()
+      .doc("When true, a MERGE INSERT action that omits a CHAR or VARCHAR column stores the " +
+        "default value of the column without the CHAR/VARCHAR length check and padding, as " +
+        "before Spark 4.5, so the column can hold a value longer than its declared length. When " +
+        "false, the default is checked and padded as for an INSERT that omits the column.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val GENERATED_COLUMN_ALLOW_NULLABLE_INGEST =
     buildConf("spark.sql.generatedColumn.allowNullableIngest.enabled")
       .doc("When true, writing to a table with generated columns allows omitting nullable " +

@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 import org.scalatest.BeforeAndAfter
 
-import org.apache.spark.{SparkException, SparkNumberFormatException}
+import org.apache.spark.{SparkException, SparkNumberFormatException, SparkRuntimeException}
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.IntegratedUDFTestUtils.{registerTestUDF, shouldTestPythonUDFs, TestPythonUDF}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -44,7 +44,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.CASE_SENSITIVE
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{DataType, DataTypes, IntegerType, StructField, StructType}
+import org.apache.spark.sql.types.{CharType, DataType, DataTypes, IntegerType, StringType, StructField, StructType, VarcharType}
 import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -406,6 +406,82 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     sql("USE cat.ns")
     checkAnswer(sql("CALL cat.ns.context()"), Row("cat", "ns") :: Nil)
     checkAnswer(sql("CALL cat.ns.context('X')"), Row("X", "ns") :: Nil)
+  }
+
+  test("a CALL fails when a CHAR or VARCHAR parameter has a current_schema() default too long " +
+      "for it") {
+    val types = Seq("v" -> VarcharType(10), "c" -> CharType(10))
+    types.foreach { case (name, dataType) =>
+      catalog.createProcedure(
+        Identifier.of(Array("ns"), name), UnboundCurrentSchemaProcedure(dataType))
+    }
+    sql("CREATE NAMESPACE IF NOT EXISTS cat.ns")
+    // The name of the namespace, 'analytics_prod', has 14 characters.
+    sql("CREATE NAMESPACE IF NOT EXISTS cat.analytics_prod")
+    val legacyKey = "spark.sql.legacy.defaultColumn.ignoreCurrentCatalogAndNamespace"
+    def value(name: String, s: String): Row = Row(if (name == "c") s.padTo(10, ' ') else s)
+
+    // An argument must have the type of its parameter. A CAST to CHAR or VARCHAR returns a STRING
+    // here, but a variable keeps its CHAR or VARCHAR type. A default is coerced to STRING, so a
+    // CALL that omits such a parameter fails with DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE in any
+    // namespace.
+    withSessionVariable("vx", "cx") {
+      sql("DECLARE VARIABLE vx VARCHAR(10) DEFAULT 'x'")
+      sql("DECLARE VARIABLE cx CHAR(10) DEFAULT 'x'")
+      Seq("v" -> "vx", "c" -> "cx").foreach { case (name, arg) =>
+        sql("USE cat.analytics_prod")
+        // The CALL analyzes the default of each parameter, also of one that it passes.
+        Seq(
+          s"CALL cat.ns.$name()",
+          s"CALL cat.ns.$name($arg)",
+          s"CALL cat.ns.$name(sch => $arg)").foreach { call =>
+          withClue(call) {
+            checkError(
+              exception = intercept[SparkRuntimeException](sql(call)),
+              condition = "EXCEED_LIMIT_LENGTH",
+              parameters = Map("limit" -> "10"))
+          }
+        }
+        withSQLConf(legacyKey -> "true") {
+          checkAnswer(sql(s"CALL cat.ns.$name($arg)"), value(name, "x") :: Nil)
+        }
+        sql("USE cat.ns")
+        checkAnswer(sql(s"CALL cat.ns.$name($arg)"), value(name, "x") :: Nil)
+      }
+    }
+
+    // When CHAR and VARCHAR stay types, a CAST to them and the default of such a parameter have
+    // its type, so a CALL can omit the parameter. A default too long for it is of a wrong type.
+    Seq("spark.sql.preserveCharVarcharTypeInfo",
+        "spark.sql.charVarchar.standardSemantics.enabled").foreach { key =>
+      withSQLConf(key -> "true") {
+        types.foreach { case (name, dataType) =>
+          val omit = s"CALL cat.ns.$name()"
+          val pass = s"CALL cat.ns.$name(CAST('x' AS ${dataType.sql}))"
+          sql("USE cat.analytics_prod")
+          Seq(omit, pass).foreach { call =>
+            withClue(s"$key: $call") {
+              checkError(
+                exception = intercept[AnalysisException](sql(call)),
+                condition = "INVALID_DEFAULT_VALUE.DATA_TYPE",
+                parameters = Map(
+                  "statement" -> "CALL",
+                  "colName" -> toSQLId("sch"),
+                  "defaultValue" -> "current_schema()",
+                  "expectedType" -> toSQLType(dataType),
+                  "actualType" -> toSQLType(StringType)))
+            }
+          }
+          withSQLConf(legacyKey -> "true") {
+            checkAnswer(sql(omit), value(name, "default") :: Nil)
+            checkAnswer(sql(pass), value(name, "x") :: Nil)
+          }
+          sql("USE cat.ns")
+          checkAnswer(sql(omit), value(name, "ns") :: Nil)
+          checkAnswer(sql(pass), value(name, "x") :: Nil)
+        }
+      }
+    }
   }
 
   test("parameters with invalid default values") {
@@ -1342,6 +1418,34 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
 
     override def call(input: InternalRow): java.util.Iterator[Scan] = {
       val row = InternalRow(input.getUTF8String(0), input.getUTF8String(1))
+      Collections.singleton[Scan](Result(outputType, Array(row))).iterator()
+    }
+  }
+
+  case class UnboundCurrentSchemaProcedure(dataType: DataType) extends UnboundProcedure {
+    override def name: String = "schema_of_type"
+    override def description: String = "current schema of a type procedure"
+    override def bind(inputType: StructType): BoundProcedure = CurrentSchemaProcedure(dataType)
+  }
+
+  /**
+   * A procedure that returns its parameter `sch` of type `dataType`, which has the default
+   * current_schema().
+   */
+  case class CurrentSchemaProcedure(dataType: DataType) extends BoundProcedure {
+    override def name: String = "schema_of_type"
+
+    override def description: String = "current schema of a type procedure"
+
+    override def isDeterministic: Boolean = true
+
+    override def parameters: Array[ProcedureParameter] = Array(
+      ProcedureParameter.in("sch", dataType).defaultValue("current_schema()").build())
+
+    def outputType: StructType = new StructType().add("sch", DataTypes.StringType)
+
+    override def call(input: InternalRow): java.util.Iterator[Scan] = {
+      val row = InternalRow(input.getUTF8String(0))
       Collections.singleton[Scan](Result(outputType, Array(row))).iterator()
     }
   }

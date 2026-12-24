@@ -227,6 +227,12 @@ object ResolveDefaultColumns extends QueryErrorsBase
           analyze(field.name, field.dataType, sql, statementType)
       }
     }
+    // TODO: Declarative Pipelines CREATE STREAMING TABLE and CREATE MATERIALIZED VIEW store the
+    // unfolded SQL of a default as its existence default (`ColumnDefinition.toV1Column`), and
+    // `DatasetManager.createTable` folds it here through `CatalogV2Util.structTypeToV2Columns`,
+    // outside of any analysis. So such an existence default of current_catalog(),
+    // current_database(), current_schema() or current_path() still reads the default catalog, its
+    // default namespace and the default path, not the context of the session that defines it.
     if (metadataKey == EXISTS_DEFAULT_COLUMN_METADATA_KEY) {
       // A stored existence default must denote the same value for every reader, so one that is
       // not folded yet reads the built-in context, also when an analyzer of a session runs.
@@ -675,9 +681,11 @@ object ResolveDefaultColumns extends QueryErrorsBase
   object DefaultColumnOptimizer extends Optimizer(DefaultColumnAnalyzer.catalogManager)
 
   /**
-   * The [[CatalogManager]] of the analyzer that runs on this thread, which [[Analyzer]] sets for
-   * the duration of each analysis. It is a plain `ThreadLocal`, so that it does not leak into the
-   * threads that an analysis starts.
+   * The [[CatalogManager]] of the analyzer that runs on this thread. `executeSameContext` of the
+   * fixed-point [[Analyzer]] sets it for the duration of its analysis, and `analyze` sets it to
+   * the manager of [[DefaultColumnAnalyzer]] while it reads a stored existence default. The
+   * single-pass resolver does not set it. It is a plain `ThreadLocal`, so that it does not leak
+   * into the threads that an analysis starts.
    */
   private val analyzerCatalogManager = new ThreadLocal[CatalogManager]
 
@@ -696,11 +704,13 @@ object ResolveDefaultColumns extends QueryErrorsBase
 
   /**
    * The [[CatalogManager]] whose current catalog, namespace and path the current-like functions
-   * of a default read: that of the analyzer on this thread, which analyzes the statement that
-   * applies the default or the DDL that stores its existence default. There is none, and the
-   * built-in context of [[DefaultColumnAnalyzer]] applies, when no analyzer runs on this thread,
-   * as for a reader of an existence default in a task, when the analyzer is
-   * [[DefaultColumnAnalyzer]] itself, or when the legacy config asks for the built-in context.
+   * of a default read: that of the fixed-point analyzer on this thread, which analyzes the
+   * statement that applies the default or the DDL that stores its existence default. There is
+   * none, and the built-in context of [[DefaultColumnAnalyzer]] applies, when no fixed-point
+   * analysis runs on this thread, as for a reader of an existence default in a task or for a
+   * single-pass analysis that no fixed-point analysis encloses, when `analyze` reads a stored
+   * existence default, when the analyzer is [[DefaultColumnAnalyzer]] itself, or when the legacy
+   * config asks for the built-in context.
    */
   private def currentCatalogManagerOfDefaults: Option[CatalogManager] = {
     Option(analyzerCatalogManager.get())
