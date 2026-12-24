@@ -1443,8 +1443,8 @@ class JDBCSuite extends SharedSparkSession {
   }
 
   test("SPARK-63225: a CAST to a collated string is not pushed down with Spark's type name") {
-    def compileCast(url: String, to: StringType): Option[String] =
-      JdbcDialects.get(url).compileExpression(new V2Cast(FieldReference("c"), StringType, to))
+    def compileCast(url: String, to: DataType, from: DataType = StringType): Option[String] =
+      JdbcDialects.get(url).compileExpression(new V2Cast(FieldReference("c"), from, to))
     val collated = Seq(StringType("UTF8_LCASE"), StringType("UNICODE_CI"))
     Seq("jdbc:", "jdbc:sqlserver://127.0.0.1/db", "jdbc:postgresql://127.0.0.1/db",
         "jdbc:mysql://127.0.0.1/db", "jdbc:oracle://127.0.0.1/db", "jdbc:db2://127.0.0.1/db",
@@ -1456,6 +1456,14 @@ class JDBCSuite extends SharedSparkSession {
     }
     assert(compileCast("jdbc:sqlserver://127.0.0.1/db", StringType) ===
       Some("CAST(\"c\" AS NVARCHAR(MAX))"))
+    val postgres = "jdbc:postgresql://127.0.0.1/db"
+    assert(compileCast(postgres, ArrayType(collated.head), ArrayType(StringType)).isEmpty)
+    assert(compileCast(postgres, ArrayType(StringType), ArrayType(StringType)) ===
+      Some("CAST(\"c\" AS TEXT[])"))
+    val aggregated = new AggregatedDialect(
+      List(JdbcDialects.get("jdbc:databricks://127.0.0.1/db"), NoopDialect))
+    assert(aggregated.compileExpression(
+      new V2Cast(FieldReference("c"), StringType, collated.head)).isDefined)
     // The remote side of the Databricks dialect is Spark SQL, which parses the type name.
     collated.foreach { to =>
       assert(compileCast("jdbc:databricks://127.0.0.1/db", to) ===
