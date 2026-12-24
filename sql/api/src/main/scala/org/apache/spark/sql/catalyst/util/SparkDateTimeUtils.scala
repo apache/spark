@@ -676,8 +676,8 @@ trait SparkDateTimeUtils {
 
   /**
    * Parses a UTF8 timestamp string into timestamp segments, an optional time zone ID and a flag
-   * indicating whether the input contains only a time without a date. Leading and trailing C0
-   * control characters and spaces are trimmed, as in `String.trim()`.
+   * indicating whether the input contains only a time without a date. The parser trims leading
+   * and trailing C0 control characters (U+0000 to U+001F), spaces (U+0020) and DEL (U+007F).
    *
    * The following formats are allowed:
    *

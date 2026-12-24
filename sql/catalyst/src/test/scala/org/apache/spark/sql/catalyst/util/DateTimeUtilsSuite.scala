@@ -298,6 +298,7 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
       checkStringToTimestamp("18:12:15", expected)
       checkStringToTimestamp(" T18:12:15", expected)
       checkStringToTimestamp("\t T18:12:15\r", expected)
+      checkStringToTimestamp("\u007FT18:12:15\u007F", expected)
 
       zoneId = getZoneId("+07:30")
       expected = Option(time(18, 12, 15, 123120, zid = zoneId))
@@ -1747,7 +1748,8 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
     checkStringToTime("1:2:3.0 ", Some(localTime(hour = 1, minute = 2, sec = 3)))
     checkStringToTime(" 1:2:3.0", Some(localTime(hour = 1, minute = 2, sec = 3)))
     checkStringToTime(" 1:2:3.0 ", Some(localTime(hour = 1, minute = 2, sec = 3)))
-    // SPARK-52351: The T prefix is recognized after leading whitespace is trimmed.
+    // SPARK-52351: Recognize the T prefix at the start of the trimmed input.
+    checkStringToTime("\u007FT1:02:03\u007F", Some(localTime(hour = 1, minute = 2, sec = 3)))
     checkStringToTime(" T1:02:3.04", Some(localTime(hour = 1, minute = 2, sec = 3, micros = 40000)))
     checkStringToTime("\t T1:02:3.04\r", Some(localTime(hour = 1, minute = 2, sec = 3,
       micros = 40000)))
