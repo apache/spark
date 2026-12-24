@@ -83,17 +83,18 @@ private case class MsSqlServerDialect() extends JdbcDialect with NoLegacyJDBCErr
     override protected def predicateToIntSQL(input: String): String =
       "IIF(" + input + ", 1, 0)"
 
-    // IIF(p, 1, 0) turns an UNKNOWN p into 0, so a value that holds an IN with boolean literals,
-    // as in `(f IN (true, false)) <=> false`, is left to Spark.
+    // IIF(p, 1, 0) turns an UNKNOWN p into 0, so a value that holds an IN with a predicate operand,
+    // such as the boolean literals in `(f IN (true, false)) <=> false`, is left to Spark.
     override protected def inputToSQLNoBool(input: Expression): String = input match {
-      case p: Predicate if hasBooleanLiteralIn(p) => visitUnexpectedExpr(p)
+      case p: Predicate if hasInWithPredicateOperand(p) => visitUnexpectedExpr(p)
       case _ => super.inputToSQLNoBool(input)
     }
 
-    private def hasBooleanLiteralIn(e: Expression): Boolean = e match {
+    // Matches an IN with any predicate operand, boolean literals included (they are predicates).
+    private def hasInWithPredicateOperand(e: Expression): Boolean = e match {
       case p: Predicate if p.name() == "IN" && p.children().exists(_.isInstanceOf[Predicate]) =>
         true
-      case _ => e.children().exists(hasBooleanLiteralIn)
+      case _ => e.children().exists(hasInWithPredicateOperand)
     }
 
     override def visitSortOrder(
@@ -192,8 +193,8 @@ private case class MsSqlServerDialect() extends JdbcDialect with NoLegacyJDBCErr
             val Array(l, r) = e.children().map(inputToSQLNoBool)
             visitBinaryComparison(e.name(), l, r)
           // A predicate result becomes IIF(p, 1, 0), which turns UNKNOWN into 0, so a CASE that
-          // holds an IN with boolean literals and has such a result is left to Spark.
-          case "CASE_WHEN" if hasBooleanLiteralIn(e) && e.children().grouped(2).map(_.last)
+          // holds an IN with a predicate operand and has such a result is left to Spark.
+          case "CASE_WHEN" if hasInWithPredicateOperand(e) && e.children().grouped(2).map(_.last)
               .exists(r => r.isInstanceOf[Predicate] &&
                 !r.isInstanceOf[AlwaysTrue] && !r.isInstanceOf[AlwaysFalse]) =>
             visitUnexpectedExpr(expr)
