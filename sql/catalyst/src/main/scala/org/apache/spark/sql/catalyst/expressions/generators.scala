@@ -380,10 +380,10 @@ case class ReplicateRows(children: Seq[Expression]) extends Generator with Codeg
  * GAP_FILL_DATETIME_OVERFLOW when that start does not fit in a long. This is true on a grid whose
  * bins are not exact time apart, as in a session time zone whose offset changes. It is also true
  * on an exact grid of such bins, for example 1 DAY bins in UTC, where that start is ALIGN TO plus
- * the next bin number times the width. With DATE bins or bins under a day, the grid is exact
- * and each later bin start is the one before plus the width, so the numbers of later bins are not
- * computed. There a next bin start that does not fit in a long raises no error. It only ends the
- * added rows, because the walk over the added bin starts stops at it.
+ * the next bin number times the width. With bins under a day, a next bin start that does not fit
+ * in a long raises no error. The check of the added rows then finds no bin start after the time,
+ * so no row is added after it. This can only happen for a time after the year 9999. A DATE bin
+ * start always fits in a long.
  */
 case class GapFillRows(
     neighbors: Expression,

@@ -308,18 +308,20 @@ class WindowFunctionFrameSuite extends SparkFunSuite with LocalSparkContext {
     // Without read-ahead, each spill reader holds one open file and no extra thread.
     sc = new SparkContext("local", "WindowFunctionFrameSuite",
       new SparkConf(false).set(UNSAFE_SORTER_SPILL_READ_AHEAD_ENABLED, false))
-    // The first row of each partition keeps its own value, 1, for FFILL and as the last LINEAR
-    // value, and gets the value of the second row, 2, for BFILL.
-    Seq(GapFillMethod.ForwardFill -> 1, GapFillMethod.BackwardFill -> 2,
-        GapFillMethod.Linear -> 1).foreach {
-      case (method, firstValue) =>
+    // Every row has a value, so each row that the frame writes keeps its own value, 1 to 25 in
+    // each partition, for FFILL and as the last LINEAR value, and gets the value of the next
+    // row, 2 to 26, for BFILL.
+    Seq(GapFillMethod.ForwardFill -> 0, GapFillMethod.BackwardFill -> 1,
+        GapFillMethod.Linear -> 0).foreach {
+      case (method, offset) =>
         // One task, since a task closes the spill readers that are still open only when it ends.
         val (fills, openedFiles) = sc.parallelize(Seq(0), 1)
           .mapPartitions(_ => Iterator.single(spilledGapFill(method)))
           .collect().head
-        // A NULL field reads as None, so a frame that writes NULL fails, and the diff shows which
-        // partition differs.
-        assert(fills === Seq.fill(spilledPartitions)(Some(firstValue)), method)
+        // A NULL field reads as None, so a frame that writes NULL in any row fails, and the diff
+        // shows which partition differs.
+        val expected = (1 to spilledRows / 2).map(i => Some(i + offset))
+        assert(fills === Seq.fill(spilledPartitions)(expected), method)
         // Each partition spills into several files. The frame leaves each partition in its
         // middle, where its iterator one row ahead, and for BFILL or LINEAR the scan of the
         // column, still hold a spill file open, so only the next partition can close them.
@@ -392,11 +394,12 @@ object WindowFunctionFrameSuite {
    * and the scan of a BFILL or LINEAR column. The rows are read with an
    * iterator that is closed before the next partition, so only the readers of the frame count.
    * The value of row `i` of a partition is `i + 1`, so no value is 0, which `getInt` returns for a
-   * NULL field. Returns the value field of the first row of each partition, or None when it is
-   * NULL, and how many more spill files the JVM has open after the frame moved past the last
-   * partition than before the first one, while the task still runs.
+   * NULL field. Returns the value field of each row that the frame writes, which are the first
+   * `spilledRows / 2` rows of each partition, or None when it is NULL. It also returns how many
+   * more spill files the JVM has open after the frame moved past the last partition than before
+   * the first one, while the task still runs.
    */
-  def spilledGapFill(method: GapFillMethod): (Seq[Option[Int]], Int) = {
+  def spilledGapFill(method: GapFillMethod): (Seq[Seq[Option[Int]]], Int) = {
     val t = AttributeReference("t", TimestampNTZType)()
     val v = AttributeReference("v", IntegerType)()
     val function = GapFillNeighbors(t, Seq(v), Seq(method),
@@ -427,7 +430,7 @@ object WindowFunctionFrameSuite {
             frame.write(i, iterator.next())
             val struct = result.getStruct(0, function.dataType.length)
             if (struct.isNullAt(valueField)) None else Some(struct.getInt(valueField))
-          }.head
+          }
         } finally {
           iterator match {
             case closeable: Closeable => closeable.close()

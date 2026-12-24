@@ -2013,6 +2013,33 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  // The first row is at ALIGN TO, and the start of the bin after it does not fit in a long. The
+  // second row is in the same bin, so no row is added between them.
+  private def nearMaxRows(binWidth: String): String = "SELECT unix_micros(ts), is_generated " +
+    "FROM VALUES (timestamp_micros(9223372036854775000)), " +
+    "(timestamp_micros(9223372036854775807)) AS t(ts) GAP FILL (ORDER BY ts " +
+    s"BIN WIDTH $binWidth ALIGN TO timestamp_micros(9223372036854775000) IS_GENERATED)"
+
+  test("a next bin start that does not fit in a long fails with day bins in a zone that " +
+    "changes its clocks") {
+    // In a zone whose offset changes, the search for the bin of the first row also computes the
+    // start of the next bin, as the search of TIME_BUCKET does.
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true",
+      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+      checkOverflow(nearMaxRows("INTERVAL 1 DAY"))
+    }
+  }
+
+  test("a next bin start that does not fit in a long raises no error with bins under a day") {
+    // The check of the added rows finds no bin start after the first row, so GAP FILL gives
+    // only the input rows.
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true",
+      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+      checkAnswer(sql(nearMaxRows("INTERVAL 15 MINUTES")),
+        Seq(Row(9223372036854775000L, false), Row(9223372036854775807L, false)))
+    }
+  }
+
   test("the GAP FILL generator keeps the GAP FILL clause as its query context") {
     withReadingsAnd(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
       def contexts(expressions: Seq[Expression]): Seq[Option[(String, Int, Int)]] =
