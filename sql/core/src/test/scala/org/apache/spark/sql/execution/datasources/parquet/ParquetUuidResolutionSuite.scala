@@ -17,54 +17,121 @@
 
 package org.apache.spark.sql.execution.datasources.parquet
 
-import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
+import java.io.File
+
+import org.apache.hadoop.fs.Path
+
+import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.{QualifiedTableName, TableIdentifier}
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
+import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.streaming.Trigger
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{BinaryType, StructType, UuidType}
 
-class ParquetUuidResolutionSuite extends QueryTest with SharedSparkSession {
+class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedSparkSession {
   private val id = "00112233-4455-6677-8899-aabbccddeeff"
   private val preview = SQLConf.UUID_TYPE_ENABLED.key
 
+  // Legacy data source tables have no stored schema. SQL DDL would infer and store it.
+  private def createInferredTable(dir: File): Unit = {
+    spark.sessionState.catalog.createTable(CatalogTable(
+      identifier = TableIdentifier("src", Some("default")),
+      tableType = CatalogTableType.EXTERNAL,
+      storage = CatalogStorageFormat.empty.copy(locationUri = Some(dir.toURI)),
+      schema = new StructType(),
+      provider = Some("parquet")), ignoreIfExists = false)
+  }
+
+  private def withUuidSource(f: => Unit): Unit = {
+    withTempPath { dir =>
+      withTable("src", "dst") {
+        withSQLConf(preview -> "true", SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false") {
+          sql(s"SELECT UUID '$id' AS id, X'01' AS raw").write.parquet(dir.getPath)
+          createInferredTable(dir)
+          f
+        }
+      }
+    }
+  }
+
   gridTest("an inferred catalog relation follows the UUID preview on new reads")(Seq(true, false)) {
     enabled =>
-      withTempPath { dir =>
-        withTable("src", "dst") {
-          withSQLConf(preview -> "true") {
-            sql(s"SELECT UUID '$id' AS id, X'01' AS raw").write.parquet(dir.getPath)
-          }
-          // Legacy data source tables have no stored schema. SQL DDL would infer and store it.
+      withUuidSource {
+        withSQLConf(preview -> (!enabled).toString) {
+          assert(spark.table("src").schema("id").dataType ==
+            (if (enabled) BinaryType else UuidType))
+        }
+        withSQLConf(preview -> enabled.toString) {
           val catalog = spark.sessionState.catalog
-          catalog.createTable(CatalogTable(
-            identifier = TableIdentifier("src", Some("default")),
-            tableType = CatalogTableType.EXTERNAL,
-            storage = CatalogStorageFormat.empty.copy(locationUri = Some(dir.toURI)),
-            schema = new StructType(),
-            provider = Some("parquet")), ignoreIfExists = false)
-          withSQLConf(preview -> (!enabled).toString) {
-            assert(spark.table("src").schema("id").dataType ==
-              (if (enabled) BinaryType else UuidType))
-          }
-          withSQLConf(preview -> enabled.toString) {
-            sql("CREATE TABLE dst USING parquet AS SELECT * FROM src")
-            val stored = catalog.getTableMetadata(TableIdentifier("dst")).schema
-            assert(stored("id").dataType == (if (enabled) UuidType else BinaryType))
-            assert(stored("raw").dataType == BinaryType)
-            val name = QualifiedTableName("spark_catalog", "default", "src")
-            val cached = catalog.getCachedTable(name)
-            assert(cached != null)
-            assert(spark.table("src").schema == stored)
-            assert(catalog.getCachedTable(name) eq cached)
-            if (enabled) {
-              checkAnswer(sql("SELECT CAST(id AS STRING) FROM dst"), Row(id))
-            } else {
-              checkAnswer(sql("SELECT hex(id) FROM dst"), Row("00112233445566778899AABBCCDDEEFF"))
-            }
+          sql("CREATE TABLE dst USING parquet AS SELECT * FROM src")
+          val stored = catalog.getTableMetadata(TableIdentifier("dst")).schema
+          assert(stored("id").dataType == (if (enabled) UuidType else BinaryType))
+          assert(stored("raw").dataType == BinaryType)
+          val name = QualifiedTableName("spark_catalog", "default", "src")
+          val cached = catalog.getCachedTable(name)
+          assert(cached != null)
+          assert(spark.table("src").schema == stored)
+          assert(catalog.getCachedTable(name) eq cached)
+          if (enabled) {
+            checkAnswer(sql("SELECT CAST(id AS STRING) FROM dst"), Row(id))
+          } else {
+            checkAnswer(sql("SELECT hex(id) FROM dst"), Row("00112233445566778899AABBCCDDEEFF"))
           }
         }
       }
+  }
+
+  test("a persistent view populates the cache with the session's UUID inference setting") {
+    withUuidSource {
+      withView("v") {
+        sql("CREATE VIEW v AS SELECT count(*) AS n FROM src")
+        sql("REFRESH TABLE src")
+        // The view still sees its captured setting, but Parquet inference uses the session.
+        spark.conf.unset(preview)
+        checkAnswer(spark.table("v"), Row(1L))
+        withSQLConf(preview -> "true") {
+          val direct = spark.table("src").schema("id").dataType
+          sql("CREATE TABLE dst USING parquet AS SELECT * FROM src")
+          val stored = spark.sessionState.catalog.getTableMetadata(TableIdentifier("dst")).schema
+          assert((direct, stored("id").dataType) == (UuidType, UuidType))
+        }
+      }
+    }
+  }
+
+  test("a persistent view checks a cached relation against the session's UUID setting") {
+    withUuidSource {
+      withView("v") {
+        sql("CREATE VIEW v AS SELECT typeof(id) AS t FROM src")
+        assert(spark.table("src").schema("id").dataType == UuidType)
+        spark.conf.unset(preview)
+        checkAnswer(spark.table("v"), Row("binary"))
+        sql("REFRESH TABLE src")
+        checkAnswer(spark.table("v"), Row("binary"))
+      }
+    }
+  }
+
+  gridTest("a UUID-backed UDT alone makes the inferred schema preview-dependent")(
+      Seq(true, false)) { enabled =>
+    withTempPath { dir =>
+      withTable("src") {
+        val udt = new ParquetUuidTestUDT
+        withSQLConf(preview -> "true") {
+          writeMetadata(new StructType().add("id", udt), new Path(dir.toURI),
+            spark.sessionState.newHadoopConf())
+          createInferredTable(dir)
+        }
+        for (on <- Seq(enabled, !enabled)) {
+          withSQLConf(preview -> on.toString) {
+            assert(spark.table("src").schema("id").dataType == (if (on) udt else BinaryType))
+          }
+        }
+      }
+    }
   }
 
   test("readStream.table checks a declared UUID before starting the stream") {
@@ -99,23 +166,57 @@ class ParquetUuidResolutionSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  private def checkStartRejected(stream: DataFrame): Unit = {
+    withSQLConf(preview -> "false") {
+      withTempPath { checkpoint =>
+        checkError(
+          exception = intercept[AnalysisException] {
+            val query = stream.writeStream.format("noop").trigger(Trigger.AvailableNow())
+              .option("checkpointLocation", checkpoint.getPath).start()
+            query.stop()
+          },
+          condition = "UNSUPPORTED_UUID_TYPE")
+        assert(!checkpoint.exists())
+      }
+    }
+  }
+
   test("starting an already resolved UUID file stream rechecks the preview before checkpointing") {
     withTempDir { dir =>
-      val stream = withSQLConf(preview -> "true") {
-        spark.readStream.schema(new StructType().add("id", UuidType))
+      withSQLConf(preview -> "true") {
+        val stream = spark.readStream.schema(new StructType().add("id", UuidType))
           .parquet(dir.getPath).selectExpr("id IS NOT NULL AS present")
+        checkStartRejected(stream)
       }
-      withSQLConf(preview -> "false") {
-        withTempPath { checkpoint =>
-          checkError(
-            exception = intercept[AnalysisException] {
-              val query = stream.writeStream.format("noop")
-                .option("checkpointLocation", checkpoint.getPath).start()
-              query.stop()
-            },
-            condition = "UNSUPPORTED_UUID_TYPE")
-          assert(!checkpoint.exists())
+    }
+  }
+
+  gridTest("starting a stream rechecks static Parquet inputs")(Seq(true, false)) { useV1 =>
+    val v1 = if (useV1) "parquet" else ""
+    withSQLConf(preview -> "true", SQLConf.USE_V1_SOURCE_LIST.key -> v1) {
+      withTempDir { dir =>
+        val events = new File(dir, "events").getPath
+        val dim = new File(dir, "dim").getPath
+        sql("SELECT 1 AS k").write.parquet(events)
+        sql(s"SELECT 1 AS k, UUID '$id' AS id").write.parquet(dim)
+        val stream = spark.readStream.schema("k INT").parquet(events)
+        val dimension = spark.read.parquet(dim)
+        if (useV1) {
+          assert(dimension.queryExecution.analyzed.isInstanceOf[LogicalRelation])
+        } else {
+          assert(dimension.queryExecution.analyzed.isInstanceOf[DataSourceV2Relation])
         }
+        checkStartRejected(stream.join(dimension, "k").selectExpr("hash(id) AS h"))
+        checkStartRejected(stream.select(dimension.selectExpr("hash(id)").scalar()))
+      }
+    }
+  }
+
+  test("streaming EXCEPT rechecks UUID before resolving the checkpoint for compatibility") {
+    withTempDir { dir =>
+      withSQLConf(preview -> "true", SQLConf.ALLOW_EXCEPT_ON_STREAMING_DATAFRAME.key -> "true") {
+        val stream = spark.readStream.schema("k INT, id UUID").parquet(dir.getPath)
+        checkStartRejected(stream.select("k").except(sql("SELECT 2 AS k")))
       }
     }
   }

@@ -257,8 +257,9 @@ case class DataSource(
         SourceInfo(name, schema, Nil)
 
       case format: FileFormat =>
-        // Both readStream.table and readStream.schema supply a declared schema here.
-        // Waiting for getBatch to validate it would let the stream write its first offset.
+        // Both readStream.table and readStream.schema supply a declared schema here. Reject a
+        // declared UUID when the streaming DataFrame is built, as a batch read does.
+        // ResolveWriteToStream checks the source again at start(), before any offset is written.
         if (!conf.isUuidTypeEnabled &&
             userSpecifiedSchema.exists(_.existsRecursively(_ == UuidType))) {
           throw QueryCompilationErrors.unsupportedUuidTypeError()
