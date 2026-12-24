@@ -26,7 +26,7 @@ import scala.util.control.NonFatal
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, HiveTableRelation}
-import org.apache.spark.sql.catalyst.plans.logical.{Command, CommandResult, CTERelationDef, CTERelationRef, LogicalPlan, Union, V2WriteCommand}
+import org.apache.spark.sql.catalyst.plans.logical.{Command, CommandResult, CTERelationDef, CTERelationRef, LogicalPlan, Union, V2WriteCommand, WithCTE}
 import org.apache.spark.sql.catalyst.trees.TreePattern.UNION
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.{CatalogManager, TableCatalog}
@@ -45,7 +45,8 @@ import org.apache.spark.sql.sources.{BaseRelation, InsertableRelation}
  * the file source insert of an earlier clause refreshes after it writes, as a read of a file source
  * table or of a temporary view over a path can: an archiving clause after an INSERT OVERWRITE that
  * prunes the table finds nothing to archive. A clause may still read the table it writes itself,
- * which a single INSERT handles, and several clauses may write one table.
+ * which a single INSERT handles, unless an earlier clause also writes that table, and several
+ * clauses may write one table.
  *
  * A read and a write are of the same table when they have a key in common:
  *  - the name of the table, compared without regard to case unless `spark.sql.caseSensitive` is
@@ -97,7 +98,7 @@ class MultiInsertReadAfterWriteCheck(
       lazy val cteBodies: Map[Long, Seq[LogicalPlan]] = {
         // A view that a statement reads twice repeats its definitions, which count once.
         val bodies = mutable.LinkedHashMap.empty[Long, mutable.LinkedHashSet[LogicalPlan]]
-        foreachNestedPlan(plan) {
+        foreachNestedPlan(plan, cteDefinitions = true) {
           case cteDef: CTERelationDef =>
             bodies.getOrElseUpdate(cteDef.id, mutable.LinkedHashSet.empty) += cteDef.child
           case _ =>
@@ -132,14 +133,17 @@ class MultiInsertReadAfterWriteCheck(
         }
       case _ => key
     }
-    // The first clause that writes each key, which the error names.
+    // The first clause that writes each key. The earlier clauses can write one table under keys
+    // that have different first writers, such as its name and its path, so every key that a clause
+    // reads is looked up, and the error names the earliest clause that writes one of them, with the
+    // table that clause writes.
     val firstWriters = mutable.HashMap.empty[TableKey, (Int, WriteTarget)]
     clauses.zipWithIndex.foreach { case (clause, index) =>
-      tablesRead(clause, cteBodies).foreach { key =>
-        firstWriters.get(normalize(key)).foreach { case (writingIndex, target) =>
-          throw QueryCompilationErrors.multiInsertReadAfterWriteError(
-            target.relation, readingClause = index + 1, writingClause = writingIndex + 1)
-        }
+      val earlierWriters =
+        tablesRead(clause, cteBodies).flatMap(key => firstWriters.get(normalize(key)))
+      earlierWriters.minByOption(_._1).foreach { case (writingIndex, target) =>
+        throw QueryCompilationErrors.multiInsertReadAfterWriteError(
+          target.relation, readingClause = index + 1, writingClause = writingIndex + 1)
       }
       // A clause that reads the table it writes is not checked against its own write, which is
       // added after its reads are checked. It is checked against an earlier write of that table.
@@ -183,15 +187,16 @@ class MultiInsertReadAfterWriteCheck(
 
   // The keys of the tables a clause reads: in its query, in the subqueries and views it reads, in
   // the queries that commands such as InsertIntoDataSourceCommand hold outside of their children,
-  // and in the bodies of the CTEs it references: every body of a CTE id that `cteBodies` gives. The
-  // result of a command that the clause reads, such as that of a temporary view over the DataFrame
-  // that spark.sql returns for a command, adds no key (see `foreachNestedPlan`).
+  // and in the bodies of the CTEs it references: every body of a CTE id that `cteBodies` gives. A
+  // CTE definition that nothing references adds no key, because Spark drops it without running it.
+  // The result of a command that the clause reads, such as that of a temporary view over the
+  // DataFrame that spark.sql returns for a command, adds no key (see `foreachNestedPlan`).
   private def tablesRead(
       clause: LogicalPlan,
       cteBodies: Long => Seq[LogicalPlan]): Seq[TableKey] = {
     val keys = mutable.ArrayBuffer.empty[TableKey]
     val visitedCtes = mutable.HashSet.empty[Long]
-    def visit(plan: LogicalPlan): Unit = foreachNestedPlan(plan) {
+    def visit(plan: LogicalPlan): Unit = foreachNestedPlan(plan, cteDefinitions = false) {
       case ref: CTERelationRef =>
         // A clause can reference one CTE several times.
         if (visitedCtes.add(ref.cteId)) cteBodies(ref.cteId).foreach(visit)
@@ -250,7 +255,12 @@ class MultiInsertReadAfterWriteCheck(
 
   // Applies `f` to `plan` and to every plan nested in it: its children, its subqueries and the
   // query plans it holds outside of its children, but not the plan that a command result holds.
-  private def foreachNestedPlan(plan: LogicalPlan)(f: LogicalPlan => Unit): Unit = {
+  // Of the children of a WithCTE, it visits the CTE definitions only if `cteDefinitions` is true,
+  // and else only the plan of the WithCTE, so that a walk reaches the body of a CTE only through a
+  // reference to the CTE.
+  private def foreachNestedPlan(
+      plan: LogicalPlan,
+      cteDefinitions: Boolean)(f: LogicalPlan => Unit): Unit = {
     f(plan)
     val innerPlans = plan match {
       // A command result, such as the plan of the DataFrame that spark.sql returns for a command,
@@ -262,7 +272,11 @@ class MultiInsertReadAfterWriteCheck(
       case _ => plan.innerChildren.collect { case p: LogicalPlan => p }
     }
     val subqueries = plan.subqueries.filterNot(s => innerPlans.exists(_ eq s))
-    (innerPlans ++ subqueries ++ plan.children).foreach(foreachNestedPlan(_)(f))
+    val children = plan match {
+      case w: WithCTE if !cteDefinitions => Seq(w.plan)
+      case _ => plan.children
+    }
+    (innerPlans ++ subqueries ++ children).foreach(foreachNestedPlan(_, cteDefinitions)(f))
   }
 
   // The name of a table with its catalog. The identifier of the metadata of a table that a V2

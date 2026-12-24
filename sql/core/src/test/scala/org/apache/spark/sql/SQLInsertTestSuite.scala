@@ -23,15 +23,16 @@ import org.apache.hadoop.fs.Path
 
 import org.apache.spark.{SparkConf, SparkNumberFormatException, SparkThrowable}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.Hex
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.{CommandResult, CTERelationDef}
+import org.apache.spark.sql.catalyst.plans.logical.{CommandResult, CTERelationDef, CTERelationRef, LogicalPlan}
 import org.apache.spark.sql.connector.{LookupOnlyTableCatalogOptionsSource, WritableLookupOnlyTableCatalog}
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, Identifier, InMemoryPartitionTableCatalog, TableCatalog}
 import org.apache.spark.sql.execution.{CommandExecutionMode, CommandResultExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
-import org.apache.spark.sql.execution.datasources.InsertIntoDataSourceCommand
-import org.apache.spark.sql.execution.datasources.v2.ExternalLookupRelation
+import org.apache.spark.sql.execution.datasources.{InsertIntoDataSourceCommand, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExternalLookupRelation}
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.internal.SQLConf
@@ -667,6 +668,90 @@ trait SQLInsertTestSuite extends QueryTest with AdaptiveSparkPlanHelper {
     }
   }
 
+  // The second clause reads the view v after the first clause appends to t1.
+  private val multiInsertReadingView =
+    "FROM t2 INSERT INTO t1 SELECT i INSERT INTO t3 SELECT i WHERE EXISTS (SELECT 1 FROM v)"
+
+  // Checks that the analyzed plan of `query`, which the check sees, holds a CTE definition that no
+  // CTE reference of the plan references, and whose body reads t1, directly or through the CTEs
+  // that it references. The legacy conf keeps the check from failing the analysis.
+  private def checkHasUnreferencedCteThatReadsT1(query: String): Unit = {
+    val plan = withSQLConf(SQLConf.LEGACY_ALLOW_MULTI_INSERT_READ_AFTER_WRITE.key -> "true") {
+      spark.sessionState.executePlan(
+        spark.sessionState.sqlParser.parsePlan(query), CommandExecutionMode.SKIP).analyzed
+    }
+    val cteDefs = plan.collectWithSubqueries { case cteDef: CTERelationDef => cteDef }
+    val referencedIds = plan.collectWithSubqueries { case ref: CTERelationRef => ref.cteId }.toSet
+    // The relation that reads t1 depends on the format of the suite.
+    def readsT1(p: LogicalPlan): Boolean = p.collectFirstWithSubqueries {
+      case r: CTERelationRef if cteDefs.exists(d => d.id == r.cteId && readsT1(d.child)) => true
+      case l: LogicalRelation if l.catalogTable.exists(_.identifier.table == "t1") => true
+      case h: HiveTableRelation if h.tableMeta.identifier.table == "t1" => true
+      case v2: DataSourceV2Relation if v2.identifier.exists(_.name() == "t1") => true
+    }.isDefined
+    assert(cteDefs.exists(d => !referencedIds.contains(d.id) && readsT1(d.child)), plan.treeString)
+  }
+
+  // Checks that the second clause of `multiInsertReadingView` can read the view `viewQuery`, whose
+  // CTE that nothing references reads t1: Spark drops that CTE without running it.
+  private def checkReadsViewWithUnreferencedCte(viewQuery: String): Unit = {
+    withMultiInsertTables {
+      withTempView("v") {
+        sql(s"CREATE TEMPORARY VIEW v AS $viewQuery")
+        // The analyzer resolves the query of a view on its own, so the CTEs of the view stay
+        // definitions and references in the plan of the statement.
+        checkHasUnreferencedCteThatReadsT1(multiInsertReadingView)
+        val optimized = sql("SELECT * FROM v").queryExecution.optimizedPlan
+        assert(optimized.collectWithSubqueries { case d: CTERelationDef => d }.isEmpty,
+          optimized.treeString)
+        sql(multiInsertReadingView)
+        checkAnswer(spark.table("t1"), Seq(Row(1), Row(2), Row(3)))
+        checkAnswer(spark.table("t2"), Row(3))
+        checkAnswer(spark.table("t3"), Row(3))
+      }
+    }
+  }
+
+  test("multi-insert allows a clause to read a view with a CTE that nothing references and that " +
+      "reads a table an earlier clause writes") {
+    checkReadsViewWithUnreferencedCte("WITH unused AS (SELECT i FROM t1) SELECT i FROM t2")
+  }
+
+  test("multi-insert allows a clause to read a view with a CTE that nothing references and that " +
+      "reads through another CTE a table an earlier clause writes") {
+    // The only reference to a is in the CTE that nothing references, so Spark drops a too.
+    checkReadsViewWithUnreferencedCte(
+      "WITH a AS (SELECT i FROM t1), unused AS (SELECT i FROM a) SELECT i FROM t2")
+  }
+
+  test("multi-insert allows a clause whose subquery has a CTE that nothing references and that " +
+      "reads a table an earlier clause writes") {
+    withMultiInsertTables {
+      // The analyzer substitutes the CTEs of a subquery on their own, so the CTE of the subquery
+      // stays a definition in the plan of the statement.
+      val query = "FROM t2 INSERT INTO t1 SELECT i INSERT INTO t3 SELECT i " +
+        "WHERE EXISTS (WITH unused AS (SELECT i FROM t1) SELECT 1 FROM t2)"
+      checkHasUnreferencedCteThatReadsT1(query)
+      sql(query)
+      checkAnswer(spark.table("t1"), Seq(Row(1), Row(2), Row(3)))
+      checkAnswer(spark.table("t2"), Row(3))
+      checkAnswer(spark.table("t3"), Row(3))
+    }
+  }
+
+  test("multi-insert rejects a clause that reads an earlier clause's target through a CTE of a " +
+      "view") {
+    withMultiInsertTables {
+      withTempView("v") {
+        sql("CREATE TEMPORARY VIEW v AS WITH used AS (SELECT i FROM t1) SELECT i FROM used")
+        checkMultiInsertReadsEarlierTarget(
+          multiInsertReadingView,
+          readingClause = 2,
+          writingClause = 1)
+      }
+    }
+  }
+
   // Creates s with the rows `sRows`, ta = (1), tb = (2), empty y and z, and the cached temporary
   // views a = `WITH x AS (SELECT i FROM ta) SELECT i FROM x` and b = `bQuery`, a query of tb.
   // CACHE TABLE ... AS WITH stores the analyzed plan of its view if
@@ -788,7 +873,8 @@ trait SQLInsertTestSuite extends QueryTest with AdaptiveSparkPlanHelper {
       // The second clause references the CTE of a, whose id 0 is also the id of the CTE of b over
       // tb, so it reads every definition of that id, also the one over tb, which the first clause
       // writes. A check that reads only the first definition of an id that it visits, that of a,
-      // would name the third clause instead, which has the definitions of b in its plan.
+      // would not reject the statement: the third clause, which reads b, also reaches the CTE of
+      // b over tb only through a reference to the id 0.
       checkMultiInsertReadAfterWriteError(
         "FROM s INSERT INTO tb SELECT i " +
           "INSERT INTO z SELECT i WHERE i IN (SELECT i FROM a) " +
@@ -856,6 +942,27 @@ trait SQLInsertTestSuite extends QueryTest with AdaptiveSparkPlanHelper {
           "INSERT INTO t3 SELECT i WHERE i NOT IN (SELECT i FROM t1)",
         readingClause = 3,
         writingClause = 1)
+    }
+  }
+
+  test("multi-insert names the earliest of the clauses that write the tables a clause reads, " +
+      "whichever of the tables the clause reads first") {
+    withMultiInsertTables {
+      withTable("t4") {
+        createTable("t4", Seq("i"), Seq("int"))
+        // The third clause reads t1, which the second clause writes, before t3, which the first
+        // clause writes.
+        checkMultiInsertReadAfterWriteError(
+          "FROM t2 INSERT INTO t3 SELECT i INSERT INTO t1 SELECT i INSERT INTO t4 SELECT i " +
+            "WHERE i NOT IN (SELECT i FROM t1) AND i NOT IN (SELECT i FROM t3)",
+          table = "t3",
+          readingClause = 3,
+          writingClause = 1)
+        checkAnswer(spark.table("t1"), Seq(Row(1), Row(2)))
+        checkAnswer(spark.table("t2"), Row(3))
+        checkAnswer(spark.table("t3"), Nil)
+        checkAnswer(spark.table("t4"), Nil)
+      }
     }
   }
 
@@ -1246,6 +1353,33 @@ class FileSourceSQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSe
           readingClause = 2,
           writingClause = 1)
         assert(!dir.exists())
+      }
+    }
+  }
+
+  test("multi-insert names the earliest clause that writes a table a clause reads when the " +
+      "clauses write the table under different keys") {
+    withMultiInsertTables {
+      val location = spark.sessionState.catalog.getTableMetadata(TableIdentifier("t1")).location
+      withTempView("pv") {
+        // The first clause writes t1 through pv, which has only the path of t1, and the second
+        // clause writes t1 by its name and path. The third clause reads t1 by its name first.
+        sql(s"CREATE TEMPORARY VIEW pv USING parquet OPTIONS (path '$location')")
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("FROM t2 INSERT INTO pv SELECT i INSERT INTO t1 SELECT i " +
+              "INSERT INTO t3 SELECT i WHERE i NOT IN (SELECT i FROM t1)")
+          },
+          condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+          sqlState = Some("42809"),
+          // The first clause names its target by its output path, the location of t1.
+          parameters = Map(
+            "relation" -> new Path(location).toString,
+            "readingClause" -> "3",
+            "writingClause" -> "1"))
+        checkAnswer(spark.table("t1"), Seq(Row(1), Row(2)))
+        checkAnswer(spark.table("t2"), Row(3))
+        checkAnswer(spark.table("t3"), Nil)
       }
     }
   }
