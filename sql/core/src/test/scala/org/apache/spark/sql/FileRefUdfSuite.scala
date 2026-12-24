@@ -29,11 +29,14 @@ import org.apache.hadoop.util.Progressable
 import org.scalatest.Assertions
 
 import org.apache.spark.{SparkConf, SparkException, SparkThrowable}
-import org.apache.spark.sql.catalyst.expressions.{CodegenObjectFactoryMode, ScalaUDF}
+import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
+import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, CodegenObjectFactoryMode, ScalaUDF, UnresolvedScalarSubqueryPlanId}
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, Project}
+import org.apache.spark.sql.execution.analysis.BindFileTypeHadoopConf
 import org.apache.spark.sql.functions.{col, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{FileRef, FileRefInternals, FileType}
+import org.apache.spark.sql.types.{FileRef, FileRefInternals, FileType, IntegerType}
 import org.apache.spark.util.Utils
 
 /**
@@ -80,6 +83,28 @@ class FileRefUdfSuite extends QueryTest with SharedSparkSession {
       val local = f.asLocalFile()
       (new String(Files.readAllBytes(local.toPath), StandardCharsets.UTF_8), local.getPath)
     }
+  }
+
+  test("a FILE UDF with an unresolved child is not bound") {
+    val input = LocalRelation(AttributeReference("id", IntegerType)())
+    val rule = BindFileTypeHadoopConf(spark)
+    val function = (_: Int) => null
+    val children = Seq(UnresolvedAttribute("id"), UnresolvedScalarSubqueryPlanId(7))
+    children.foreach { child =>
+      val fileUdf = ScalaUDF(function, FileType(), Seq(child))
+      val plan = Project(Seq(Alias(fileUdf, "f")()), input)
+      val result = rule(plan)
+      val resultUdf = result.expressions.flatMap(_.collect { case u: ScalaUDF => u }).head
+      assert(!resultUdf.resolved)
+      assert(resultUdf.hadoopConf.isEmpty)
+    }
+
+    val fileUdf = ScalaUDF(function, FileType(), Seq(UnresolvedAttribute("id")))
+    val plan = Project(Seq(Alias(fileUdf, "f")()), input)
+    val analyzed = spark.sessionState.executePlan(plan).analyzed
+    val resultUdf = analyzed.expressions.flatMap(_.collect { case u: ScalaUDF => u }).head
+    assert(resultUdf.resolved)
+    assert(resultUdf.hadoopConf.isDefined)
   }
 
   test("a Scala UDF reads a FILE with open and asLocalFile") {

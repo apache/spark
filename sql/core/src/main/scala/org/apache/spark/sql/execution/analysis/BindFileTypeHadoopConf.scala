@@ -55,7 +55,9 @@ case class BindFileTypeHadoopConf(session: SparkSession) extends Rule[LogicalPla
       plan.resolveExpressionsWithPruning(_.containsAnyPattern(LOAD_FILE_CONTENT, SCALA_UDF)) {
         case load: LoadFileContent if load.hadoopConf.isEmpty =>
           load.copy(hadoopConf = Some(hadoopConf))
-        case udf: ScalaUDF if udf.hadoopConf.isEmpty && ScalaUDF.holdsFile(udf) =>
+        // Both analyzers resolve expressions before their post-hoc rules. Leave unresolved UDFs
+        // alone so their children are not asked for a data type before the analyzer reports errors.
+        case udf: ScalaUDF if udf.hadoopConf.isEmpty && udf.resolved && ScalaUDF.holdsFile(udf) =>
           udf.copy(hadoopConf = Some(hadoopConf))
       }
     }
