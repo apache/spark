@@ -32,19 +32,20 @@ import org.apache.spark.internal.LogKeys.{CROSS_VALIDATION_METRIC, CROSS_VALIDAT
 import org.apache.spark.ml.{Estimator, Model}
 import org.apache.spark.ml.evaluation.Evaluator
 import org.apache.spark.ml.param.{IntParam, Param, ParamMap, ParamValidators}
-import org.apache.spark.ml.param.shared.{HasCollectSubModels, HasParallelism}
+import org.apache.spark.ml.param.shared.{HasCollectSubModels, HasIntermediateStorageLevel, HasParallelism}
 import org.apache.spark.ml.util._
 import org.apache.spark.ml.util.Instrumentation.instrumented
 import org.apache.spark.mllib.util.MLUtils
 import org.apache.spark.sql.{DataFrame, Dataset}
 import org.apache.spark.sql.types.{IntegerType, StructType}
+import org.apache.spark.storage.StorageLevel
 import org.apache.spark.util.{SizeEstimator, ThreadUtils}
 import org.apache.spark.util.ArrayImplicits._
 
 /**
  * Params for [[CrossValidator]] and [[CrossValidatorModel]].
  */
-private[ml] trait CrossValidatorParams extends ValidatorParams {
+private[ml] trait CrossValidatorParams extends ValidatorParams with HasIntermediateStorageLevel {
   /**
    * Param for number of folds for cross validation.  Must be &gt;= 2.
    * Default: 3
@@ -111,6 +112,11 @@ class CrossValidator @Since("1.2.0") (@Since("1.4.0") override val uid: String)
   @Since("3.1.0")
   def setFoldCol(value: String): this.type = set(foldCol, value)
 
+  /** @group expertSetParam */
+  @Since("4.5.0")
+  def setIntermediateStorageLevel(value: String): this.type =
+    set(intermediateStorageLevel, value)
+
   /**
    * Set the maximum level of parallelism to evaluate models in parallel.
    * Default is 1 for serial evaluation
@@ -149,10 +155,11 @@ class CrossValidator @Since("1.2.0") (@Since("1.4.0") override val uid: String)
 
     instr.logPipelineStage(this)
     instr.logDataset(dataset)
-    instr.logParams(this, numFolds, seed, parallelism, foldCol)
+    instr.logParams(this, numFolds, seed, parallelism, foldCol, intermediateStorageLevel)
     logTuningParams(instr)
 
     val collectSubModelsParam = $(collectSubModels)
+    val storageLevel = StorageLevel.fromString($(intermediateStorageLevel))
 
     val subModels: Option[Array[Array[Model[_]]]] = if (collectSubModelsParam) {
       Some(Array.fill($(numFolds))(Array.ofDim[Model[_]](epm.length)))
@@ -166,8 +173,10 @@ class CrossValidator @Since("1.2.0") (@Since("1.4.0") override val uid: String)
       (MLUtils.kFold(dataset.toDF(), $(numFolds), $(foldCol)), filteredSchema)
     }
     val metrics = splits.zipWithIndex.map { case ((training, validation), splitIndex) =>
-      val trainingDataset = sparkSession.createDataFrame(training, schemaWithoutFold).cache()
-      val validationDataset = sparkSession.createDataFrame(validation, schemaWithoutFold).cache()
+      val trainingDataset = sparkSession.createDataFrame(training, schemaWithoutFold)
+        .persist(storageLevel)
+      val validationDataset = sparkSession.createDataFrame(validation, schemaWithoutFold)
+        .persist(storageLevel)
       instr.logDebug(s"Train split $splitIndex with multiple sets of parameters.")
 
       // Fit models in a Future for training in parallel
