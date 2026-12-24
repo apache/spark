@@ -32,7 +32,7 @@ import org.apache.spark.sql.connector.expressions.aggregate.{AggregateFunc, Avg,
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, And => V2And, Not => V2Not, Or => V2Or, Predicate => V2Predicate}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{AnyTimestampNanoType, BooleanType, DataType, IntegerType,
-  MapType, StringType, TimestampNTZNanosType, TimestampNTZType}
+  MapType, StringType, TimestampNTZNanosType, TimestampNTZType, UuidType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -227,6 +227,8 @@ class V2ExpressionBuilder(
     // stays in Spark, as the connector form carries no dedup policy.
     case Cast(child, dataType, _, _) if Cast.mayApplyMapKeyDedupPolicy(child.dataType, dataType) =>
       None
+    // Connectors cannot be assumed to parse UUID text with Spark's grammar.
+    case Cast(_, target, _, _) if target.existsRecursively(_ == UuidType) => None
     case Cast(child, dataType, _, evalMode)
         if evalMode == EvalMode.ANSI || Cast.canUpCast(child.dataType, dataType) =>
       generateExpression(child).map(v => new V2Cast(v, child.dataType, dataType))

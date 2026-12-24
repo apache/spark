@@ -1062,17 +1062,24 @@ class ExpressionParserSuite extends AnalysisTest {
         start = 0,
         stop = 6))
 
-    checkError(
-      exception = parseException("GEO '(10,-6)'"),
-      condition = "UNSUPPORTED_TYPED_LITERAL",
-      parameters = Map(
-        "unsupportedType" -> "\"GEO\"",
-        "supportedTypes" ->
-        """"DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP", "INTERVAL", "X", "TIME""""),
-      context = ExpectedContext(
-        fragment = "GEO '(10,-6)'",
-        start = 0,
-        stop = 12))
+    val supportedTypes =
+      """"DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP", "INTERVAL", "X", "TIME""""
+    for ((enabled, expected) <- Seq(
+        "false" -> supportedTypes,
+        "true" -> (supportedTypes + ", \"UUID\""))) {
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> enabled) {
+        checkError(
+          exception = parseException("GEO '(10,-6)'"),
+          condition = "UNSUPPORTED_TYPED_LITERAL",
+          parameters = Map(
+            "unsupportedType" -> "\"GEO\"",
+            "supportedTypes" -> expected),
+          context = ExpectedContext(
+            fragment = "GEO '(10,-6)'",
+            start = 0,
+            stop = 12))
+      }
+    }
   }
 
   test("literals") {

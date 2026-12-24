@@ -34,7 +34,7 @@ import org.mockito.invocation.InvocationOnMock
 import org.apache.spark.sql.classic.{DataFrame, SparkSession}
 import org.apache.spark.sql.hive.thriftserver.ui.HiveThriftServer2EventManager
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{GeographyType, GeometryType, IntegerType, NullType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType}
+import org.apache.spark.sql.types.{GeographyType, GeometryType, IntegerType, NullType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType, UuidType}
 
 class SparkExecuteStatementOperationSuite extends SharedSparkSession {
 
@@ -76,6 +76,10 @@ class SparkExecuteStatementOperationSuite extends SharedSparkSession {
     assert(geomType === TTypeId.STRING_TYPE)
     val geogType = columns.getColumns.get(1).getTypeDesc.getTypes.get(0).getPrimitiveEntry.getType
     assert(geogType === TTypeId.STRING_TYPE)
+  }
+
+  test("SPARK-62609: UUID columns are mapped to STRING_TYPE in ThriftServer") {
+    assert(SparkExecuteStatementOperation.toTTypeId(UuidType) === TTypeId.STRING_TYPE)
   }
 
   test("SPARK-57463 nanosecond-precision timestamp types are mapped to STRING_TYPE " +
