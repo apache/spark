@@ -26,8 +26,10 @@ import org.apache.spark.sql.catalyst.expressions.{
   TernaryExpression,
   UnaryExpression
 }
+import org.apache.spark.sql.catalyst.trees.TreePattern.DATASET_COLUMN_REFERENCE
 
 trait ResolvesExpressionChildren {
+  import ResolvesExpressionChildren.withNewChildrenKeepingRuntimeMetadata
 
   /**
    * Resolves [[UnaryExpression]] children and returns its copy with children resolved.
@@ -36,7 +38,7 @@ trait ResolvesExpressionChildren {
       unresolvedExpression: UnaryExpression,
       resolveChild: Expression => Expression): Expression = {
     val newChildren = Seq(resolveChild(unresolvedExpression.child))
-    unresolvedExpression.withNewChildren(newChildren)
+    withNewChildrenKeepingRuntimeMetadata(unresolvedExpression, newChildren)
   }
 
   /**
@@ -47,7 +49,7 @@ trait ResolvesExpressionChildren {
       resolveChild: Expression => Expression): Expression = {
     val newChildren =
       Seq(resolveChild(unresolvedExpression.left), resolveChild(unresolvedExpression.right))
-    unresolvedExpression.withNewChildren(newChildren)
+    withNewChildrenKeepingRuntimeMetadata(unresolvedExpression, newChildren)
   }
 
   /**
@@ -61,7 +63,7 @@ trait ResolvesExpressionChildren {
       resolveChild(unresolvedExpression.second),
       resolveChild(unresolvedExpression.third)
     )
-    unresolvedExpression.withNewChildren(newChildren)
+    withNewChildrenKeepingRuntimeMetadata(unresolvedExpression, newChildren)
   }
 
   /**
@@ -76,7 +78,7 @@ trait ResolvesExpressionChildren {
       resolveChild(unresolvedExpression.third),
       resolveChild(unresolvedExpression.fourth)
     )
-    unresolvedExpression.withNewChildren(newChildren)
+    withNewChildrenKeepingRuntimeMetadata(unresolvedExpression, newChildren)
   }
 
   /**
@@ -104,6 +106,26 @@ trait ResolvesExpressionChildren {
         newChildren += resolveChild(childrenIterator.next())
       }
 
-      unresolvedExpression.withNewChildren(newChildren.toSeq)
+      withNewChildrenKeepingRuntimeMetadata(unresolvedExpression, newChildren.toSeq)
+  }
+}
+
+object ResolvesExpressionChildren {
+
+  /**
+   * Replaces the children of `expression`. A resolved child can differ from the original only in
+   * runtime metadata that equality ignores, like the CHAR read policy of a Dataset Column rebound
+   * to its union input, so such children are compared by reference. Others use
+   * `withNewChildren`, which keeps `expression` when its new children are equal.
+   */
+  def withNewChildrenKeepingRuntimeMetadata(
+      expression: Expression,
+      newChildren: Seq[Expression]): Expression = {
+    if (expression.containsPattern(DATASET_COLUMN_REFERENCE)) {
+      val newChildrenIterator = newChildren.iterator
+      expression.mapChildrenWithReferenceEquality(_ => newChildrenIterator.next())
+    } else {
+      expression.withNewChildren(newChildren)
+    }
   }
 }

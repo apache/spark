@@ -22,19 +22,19 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.Column
 import org.apache.spark.sql.catalyst.{analysis, expressions, CatalystTypeConverters}
 import org.apache.spark.sql.catalyst.analysis.{MultiAlias, UnresolvedAlias}
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression, Generator, NamedExpression, Unevaluable, WindowFunction}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeReferenceTreeBits, Expression, Generator, NamedExpression, Unevaluable, WindowFunction}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction}
 import org.apache.spark.sql.catalyst.parser.{ParserInterface, ParserUtils}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
-import org.apache.spark.sql.catalyst.util.{toPrettySQL, CharVarcharUtils}
+import org.apache.spark.sql.catalyst.util.{toPrettySQL, CharPaddingMetadata, CharVarcharUtils}
 import org.apache.spark.sql.classic.ClassicConversions._
 import org.apache.spark.sql.execution.SparkSqlParser
 import org.apache.spark.sql.execution.aggregate.{ScalaAggregator, ScalaUDAF, TypedAggregateExpression}
 import org.apache.spark.sql.execution.analysis.DetectAmbiguousSelfJoin
 import org.apache.spark.sql.expressions.{Aggregator, SparkUserDefinedFunction, UserDefinedAggregateFunction, UserDefinedAggregator}
 import org.apache.spark.sql.internal.{Alias, CaseWhenOtherwise, Cast, ColumnNode, ColumnNodeLike, InvokeInlineUserDefinedFunction, LambdaFunction, LazyExpression, Literal, SortOrder, SQLConf, SqlExpression, SubqueryExpression, SubqueryType, UnresolvedAttribute, UnresolvedExtractValue, UnresolvedFunction, UnresolvedNamedLambdaVariable, UnresolvedRegex, UnresolvedStar, UpdateFields, Window, WindowFrame}
-import org.apache.spark.sql.types.{DataType, NullType}
+import org.apache.spark.sql.types.{DataType, NullType, StructType}
 
 /**
  * Convert a [[ColumnNode]] into an [[Expression]].
@@ -182,8 +182,14 @@ private[sql] trait ColumnNodeToExpressionConverter extends (ColumnNode => Expres
           toScalaUDF(udf, arguments.map(apply))
 
         case ExpressionColumnNode(expression, _) =>
-          val transformed = expression.transformDown {
+          val transformed = expression.transformDownWithReferenceEquality {
             case ColumnNodeExpression(node) => apply(node)
+            case a: AttributeReference if needsCapture(a) => capturedReference(a)
+            case s: analysis.ResolvedStar if s.expressions.exists(needsCapture) =>
+              s.copy(expressions = s.expressions.map {
+                case a: AttributeReference if needsCapture(a) => capturedReference(a)
+                case other => other
+              })
           }
           transformed match {
             // A window function (e.g. an AggregateWindowFunction) is also an AggregateFunction, but
@@ -213,6 +219,30 @@ private[sql] trait ColumnNodeToExpressionConverter extends (ColumnNode => Expres
           throw SparkException.internalError("Unsupported ColumnNode: " + node)
       }
     }
+  }
+
+  // Read policies come from in-scan reads. Without the switch, only a column that already has a
+  // policy, from a plan analyzed with it, can need rebinding.
+  private def needsCapture(e: NamedExpression): Boolean = e match {
+    case a: AttributeReference if !a.containsTag(AttributeReferenceTreeBits.datasetColumn) =>
+      if (conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED)) {
+        val key = CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
+        a.metadata.contains(key) || a.dataType.existsRecursively {
+          case s: StructType => s.fields.exists(_.metadata.contains(key))
+          case _ => false
+        }
+      } else {
+        CharPaddingMetadata.hasPolicy(a.metadata, a.dataType)
+      }
+    case _ => false
+  }
+
+  private def capturedReference(a: AttributeReference): AttributeReference = {
+    // Tag the captured Column, not the attribute in its originating Dataset's output.
+    val ref = a.copy()(a.exprId, a.qualifier)
+    ref.copyTagsFrom(a)
+    ref.setTagValue(AttributeReferenceTreeBits.datasetColumn, ())
+    ref
   }
 
   private def convertUnresolvedNamedLambdaVariable(

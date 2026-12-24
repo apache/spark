@@ -632,9 +632,9 @@ class RelationResolution(
         val changelogTable = changelogCache.getOrElseUpdate(key,
           ChangelogTable.load(tableCatalog, ident, ctx, key.stateOptions))
         val relation = if (u.isStreaming) {
-          StreamingRelationV2(
+          StreamingRelationV2.create(
             None, changelogTable.name, changelogTable, u.options,
-            changelogTable.columns.toOutputAttributes, Some(catalog), Some(ident), None)
+            Some(catalog), Some(ident), None)
         } else {
           DataSourceV2Relation.create(changelogTable, Some(catalog), Some(ident), u.options)
         }
@@ -689,6 +689,9 @@ class RelationResolution(
         val newRelation = multi match {
           case r: DataSourceV2Relation =>
             DataSourceV2Relation.newInstanceForRead(r, columnTypes(r))
+          case r: StreamingRelationV2 =>
+            StreamingRelationV2.create(r.source, r.sourceName, r.table, r.extraOptions,
+              r.catalog, r.identifier, r.v1Relation, r.sourceIdentifyingName)
           case _ => multi.newInstance()
         }
         newRelation.copyTagsFrom(multi)
@@ -784,12 +787,11 @@ class RelationResolution(
           }
           SubqueryAlias(
             catalog.name +: ident.asMultipartIdentifier,
-            StreamingRelationV2(
+            StreamingRelationV2.create(
               None,
               table.name,
               table,
               options,
-              table.columns.toOutputAttributes,
               Some(catalog),
               Some(ident),
               v1Fallback
