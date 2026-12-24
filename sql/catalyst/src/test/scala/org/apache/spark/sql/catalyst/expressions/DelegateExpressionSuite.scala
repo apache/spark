@@ -92,7 +92,6 @@ class DelegateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     // Every node on the path counts, not only the root.
     assert(!TestDelegate(Seq(i), cs =>
       invokeMath("abs", Seq(invokeMath("abs", cs, propagateNull = false)))).nullIntolerant)
-    // Every input counts: here a null `j` reaches the method of the inner `abs`.
     assert(!TestDelegate(Seq(i, j), cs => invokeMath("max",
       Seq(cs(0), invokeMath("abs", Seq(cs(1)), propagateNull = false)))).nullIntolerant)
     assert(TestDelegate(Seq(i, j), cs => invokeMath("max", cs)).nullIntolerant)
