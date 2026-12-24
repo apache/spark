@@ -17,17 +17,22 @@
 
 package org.apache.spark.sql.execution.datasources.parquet.types.ops
 
+import java.util.UUID
+
 import org.apache.parquet.column.ColumnDescriptor
-import org.apache.parquet.io.api.RecordConsumer
+import org.apache.parquet.filter2.predicate.Operators.BinaryColumn
+import org.apache.parquet.filter2.predicate.SparkFilterApi.binaryColumn
+import org.apache.parquet.io.api.{Binary, RecordConsumer}
 import org.apache.parquet.schema.{LogicalTypeAnnotation, Type, Types}
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY
 import org.apache.parquet.schema.Type.Repetition
 
 import org.apache.spark.sql.catalyst.expressions.SpecializedGetters
+import org.apache.spark.sql.catalyst.util.UuidUtils
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.parquet.{ParentContainerUpdater, ParquetPrimitiveConverter, ParquetVectorUpdater, ParquetVectorUpdaterFactory}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BinaryType, DataType, UuidType}
+import org.apache.spark.sql.types.{BinaryType, DataType, UserDefinedType, UuidType}
 
 /** Parquet and Catalyst store the same 16 UUID bytes in network byte order. */
 private[parquet] object UuidTypeParquetOps extends ParquetTypeOps {
@@ -67,4 +72,28 @@ private[parquet] object UuidTypeParquetOps extends ParquetTypeOps {
 
   override def supportsLazyDictionaryDecoding(descriptor: ColumnDescriptor): Boolean =
     isUuid(descriptor.getPrimitiveType)
+
+  private[ops] val filterOps: ParquetFilterOps = new TypedParquetFilterOps[Binary] {
+    override val logicalTypeAnnotation: LogicalTypeAnnotation = LogicalTypeAnnotation.uuidType()
+    override val primitiveTypeName = FIXED_LEN_BYTE_ARRAY
+    override val typeLength: Int = Length
+    override val requiresNameMapping: Boolean = true
+
+    override def acceptsValue(value: Any): Boolean = value.isInstanceOf[UUID]
+    override def acceptsReadType(readType: DataType): Boolean = readType == UuidType
+
+    // Pruning every row group must not hide an incompatible read schema.
+    override def acceptsNullFilter(readType: => Option[DataType]): Boolean =
+      readType.exists { dt =>
+        val sqlType = UserDefinedType.sqlType(dt)
+        sqlType == UuidType || sqlType == BinaryType
+      }
+
+    override protected def column(columnPath: Array[String]): BinaryColumn =
+      binaryColumn(columnPath)
+
+    // Both Parquet and Catalyst compare these bytes unsigned, unlike UUID.compareTo.
+    override protected def toPhysical(value: Any): Binary =
+      Binary.fromConstantByteArray(UuidUtils.toBytes(value.asInstanceOf[UUID]))
+  }
 }
