@@ -330,7 +330,120 @@ class DataFrameCreationTests(
     DataFrameCreationTestsMixin,
     ReusedSQLTestCase,
 ):
-    pass
+    _STATS_CONF = "spark.sql.pyspark.localDataFrameStats.enabled"
+
+    def _local_frame(self, data, schema, *, report_stats=True):
+        with self.sql_conf({self._STATS_CONF: str(report_stats).lower()}):
+            return self.spark.createDataFrame(data, schema)
+
+    @staticmethod
+    def _rows_and_bytes(df):
+        stats = df._jdf.queryExecution().optimizedPlan().stats()
+        count = stats.rowCount()
+        return (count.get() if count.isDefined() else None, stats.sizeInBytes())
+
+    def test_local_stats_require_opt_in(self):
+        session = self.spark.newSession()
+        rows = [(1,)]
+        session.conf.unset(self._STATS_CONF)
+        default = session.createDataFrame(rows, "k long")
+        session.conf.set(self._STATS_CONF, "true")
+        local = session.createDataFrame(rows, "k long")
+        distributed = session.createDataFrame(self.sc.parallelize(rows), "k long")
+        session.conf.set(self._STATS_CONF, "false")
+        disabled = session.createDataFrame(rows, "k long")
+
+        fallback = (None, session._jconf.defaultSizeInBytes())
+        self.assertEqual(fallback, self._rows_and_bytes(default))
+        self.assertEqual((1, 16), self._rows_and_bytes(local))
+        self.assertEqual(fallback, self._rows_and_bytes(disabled))
+        self.assertEqual(fallback, self._rows_and_bytes(distributed))
+
+    def test_local_input_bytes_match_unsafe_rows(self):
+        wide_schema = ",".join(f"c{i} long" for i in range(65))
+        cases = [
+            ([], "a map<long, string>"),
+            ([(None, None)], "label string, data binary"),
+            ([(1234,)], "a string"),
+            ([tuple(range(65))], wide_schema),
+            ([(Decimal("1.25"),), (None,)], ["inferred_decimal"]),
+            (
+                [(Decimal("1"), Decimal("1"), b"x"), (None, None, None)],
+                "compact decimal(18,0), wide decimal(19,0), payload binary",
+            ),
+            (
+                [(1, "éé🍊", b"123456789"), (2, "éé🍊a", None), (None, None, b"")],
+                "id int, label string, data binary",
+            ),
+            ([("same",)] * 34, ["label"]),
+        ]
+        for rows, schema in cases:
+            with self.subTest(schema=schema):
+                df = self._local_frame(iter(rows), schema)
+                row_count, size_in_bytes = self._rows_and_bytes(df)
+                self.assertEqual(len(rows), row_count)
+                actual = df._jdf.queryExecution().executedPlan().executeCollect()
+                self.assertEqual(sum(r.getSizeInBytes() for r in actual), size_in_bytes)
+
+        no_columns = self._local_frame([()], "struct<>")
+        row_count, size_in_bytes = self._rows_and_bytes(no_columns)
+        self.assertEqual(1, row_count)
+        self.assertGreater(size_in_bytes, 0)
+
+    def test_local_stats_for_large_variable_width_inputs(self):
+        rows = [("éé🍊a", b"123456789")] * 10000
+        df = self._local_frame(rows, "s string, b binary")
+        actual = df.limit(1)._jdf.queryExecution().executedPlan().executeCollect()
+        self.assertEqual(
+            (len(rows), len(rows) * actual[0].getSizeInBytes()), self._rows_and_bytes(df)
+        )
+
+    def test_unmeasured_local_input_uses_planning_time_default(self):
+        for rows, schema in [
+            ([([1, 2],)], "a array<int>"),
+            ([(bytearray(b"abc"),)], "a binary"),
+            ([("\ud800",)], "a string"),
+        ]:
+            with self.subTest(schema=schema, count=len(rows)):
+                with self.sql_conf({"spark.sql.defaultSizeInBytes": "1m"}):
+                    df = self._local_frame(rows, schema)
+                with self.sql_conf({"spark.sql.defaultSizeInBytes": "128m"}):
+                    self.assertEqual((None, 128 * 1024**2), self._rows_and_bytes(df))
+
+    def test_local_stats_survive_self_join(self):
+        rows = [("a",), ("123456789",)]
+        local = self._local_frame(rows, "k string")
+        self.assertEqual((2, 56), self._rows_and_bytes(local))
+        stats = local._jdf.queryExecution().optimizedPlan().stats()
+        joined = local.alias("l").join(local.alias("r"), "k")
+        leaves = joined._jdf.queryExecution().optimizedPlan().collectLeaves()
+        self.assertEqual(2, leaves.length())
+        for i in range(2):
+            self.assertEqual(stats, leaves.apply(i).stats())
+
+    def test_local_stats_respect_join_threshold_and_hint(self):
+        facts = self.spark.range(100).selectExpr("cast(id as string) as k")
+        keys = self._local_frame([("1",), ("123456789",)], ["k"])
+        for threshold, lookup, broadcast in [
+            (55, keys, False),
+            (56, keys, True),
+            (56, keys.hint("merge"), False),
+        ]:
+            with (
+                self.subTest(threshold=threshold, broadcast=broadcast),
+                self.sql_conf(
+                    {
+                        "spark.sql.adaptive.enabled": "false",
+                        "spark.sql.cbo.enabled": "false",
+                        "spark.sql.autoBroadcastJoinThreshold": str(threshold),
+                        "spark.sql.shuffle.partitions": "2",
+                    }
+                ),
+            ):
+                query = facts.join(lookup, "k", "left_semi")
+                plan = query._jdf.queryExecution().executedPlan().toString()
+                self.assertEqual(broadcast, "BroadcastHashJoin" in plan, plan)
+                self.assertEqual([Row(k="1")], query.collect())
 
 
 if __name__ == "__main__":

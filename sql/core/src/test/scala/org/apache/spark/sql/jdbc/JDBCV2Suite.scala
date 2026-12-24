@@ -19,7 +19,7 @@ package org.apache.spark.sql.jdbc
 
 import java.lang.reflect.Proxy
 import java.sql.{Connection, DatabaseMetaData, DriverManager}
-import java.util.{HexFormat, Properties, TimeZone}
+import java.util.{HexFormat, Properties, TimeZone, UUID}
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -271,6 +271,66 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     h2Dialect.clearFunctions()
     Utils.deleteRecursively(tempDir)
     super.afterAll()
+  }
+
+  test("SPARK-62609: UUID casts stay in Spark while unrelated filters push down") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true", SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("h2.test.uuid_filter") {
+        val id = "00112233-4455-6677-8899-aabbccddeeff"
+        val other = "00000000-0000-0000-0000-000000000000"
+        sql("CREATE TABLE h2.test.uuid_filter (k INT, s STRING)")
+        sql(s"INSERT INTO h2.test.uuid_filter VALUES (1, '$id'), (2, '$id'), " +
+          s"(1, NULL), (1, '$other')")
+        for ((predicate, expected) <- Seq(
+            s"CAST(s AS UUID) = UUID '$id'" -> Seq(Row(id)),
+            "CAST(s AS UUID) IS NOT NULL" -> Seq(Row(id), Row(other)))) {
+          val df = sql(s"SELECT s FROM h2.test.uuid_filter WHERE k = 1 AND $predicate")
+          checkAnswer(df, expected)
+          checkFiltersRemoved(df, removed = false)
+          val pushed = scanOf(df).scan.asInstanceOf[V1ScanWrapper].pushedDownOperators
+          val filters = pushed.pushedPredicates.map(_.toString)
+          assert(filters.contains("k = 1"))
+          assert(!filters.exists(_.contains("CAST(")))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: JDBC must not interpret bare UUID literals as subtraction") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTable("h2.test.uuid_literals") {
+        sql("CREATE TABLE h2.test.uuid_literals (k INT, j INT)")
+        sql("INSERT INTO h2.test.uuid_literals VALUES (1, 1), (2, 2)")
+        // These UUIDs are distinct but evaluate to the same number if treated as arithmetic.
+        val a = "10000000-0000-0000-0000-000000000001"
+        val b = "10000000-0000-0000-0001-000000000000"
+        val c = "20000000-0000-0000-0000-000000000000"
+        val d = "30000000-0000-0000-0000-000000000000"
+        val hex = "00112233-4455-6677-8899-aabbccddeeff"
+        def filter(left: String, right: String): String =
+          s"IF(k = 1, UUID '$left', UUID '$c') = IF(j = 1, UUID '$right', UUID '$d')"
+
+        for (ansi <- Seq("true", "false")) {
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+            val query = "SELECT k FROM h2.test.uuid_literals WHERE "
+            val df = sql(query + filter(a, b))
+            checkAnswer(df, Seq.empty[Row])
+            checkFiltersRemoved(df, removed = false)
+            checkAnswer(sql(query + filter(hex, hex)), Row(1))
+            val partial = sql(query + filter(a, b) + " AND j > 0")
+            checkAnswer(partial, Seq.empty[Row])
+            val pushed = scanOf(partial).scan.asInstanceOf[V1ScanWrapper].pushedDownOperators
+            val filters = pushed.pushedPredicates.map(_.toString)
+            assert(filters.contains("j > 0"))
+            assert(filters.forall(f => f == "j > 0" || f == "j IS NOT NULL"))
+
+            val lhs = when($"k" === 1, lit(UUID.fromString(a))).otherwise(lit(UUID.fromString(c)))
+            val rhs = when($"j" === 1, lit(UUID.fromString(b))).otherwise(lit(UUID.fromString(d)))
+            checkAnswer(spark.table("h2.test.uuid_literals").filter(lhs === rhs), Seq.empty[Row])
+          }
+        }
+      }
+    }
   }
 
   test("COALESCE with Boolean cast pushes down") {
@@ -1545,6 +1605,41 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     val df = spark.table("h2.test.address").filter($"email".startsWith($"email"))
     checkFiltersRemoved(df, false)
     checkAnswer(df, spark.table("h2.test.address"))
+  }
+
+  test("SPARK-62676: exact decimal comparisons keep a pushed rounding cast comparison") {
+    withConnection { conn =>
+      conn.prepareStatement(
+        "CREATE TABLE \"test\".\"decimal_compare\" (id INTEGER, a NUMERIC(38, 6), " +
+          "b NUMERIC(38, 3))").executeUpdate()
+      conn.prepareStatement("INSERT INTO \"test\".\"decimal_compare\" VALUES " +
+        "(0, 1.000500, 1.001), (1, 1.001000, 1.001), (2, 1.500000, 1.000), " +
+        "(3, 2.000000, 2.500)").executeUpdate()
+    }
+    try {
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+        Seq(
+          ("a = b", Seq(1), "CAST(A AS decimal(38,3)) = B"),
+          ("a < b", Seq(0, 3), "CAST(A AS decimal(38,3)) <= B"),
+          ("a > b", Seq(2), "CAST(A AS decimal(38,3)) >= B"),
+          ("a = CAST(1.5 AS DECIMAL(38, 2))", Seq(2), "CAST(A AS decimal(38,2)) = 1.50"),
+          ("a IN (CAST(1.5 AS DECIMAL(38, 2)), CAST(2.5 AS DECIMAL(38, 2)))", Seq(2),
+            "CAST(A AS decimal(38,2)) IN (1.50, 2.50)"),
+          ("a IN (b, 1.5)", Seq(1, 2), "CAST(A AS decimal(38,3)) IN (B, 1.500)")
+        ).foreach { case (predicate, ids, pushed) =>
+          val df = sql(s"SELECT id FROM h2.test.decimal_compare WHERE $predicate")
+          checkAnswer(df, ids.map(Row(_)))
+          // The source evaluates the rounding cast comparison, and Spark the exact one.
+          checkFiltersRemoved(df, removed = false)
+          checkPushedInfo(df, pushed)
+        }
+      }
+    } finally {
+      withConnection { conn =>
+        conn.prepareStatement("DROP TABLE \"test\".\"decimal_compare\"").executeUpdate()
+      }
+    }
   }
 
   test("scan with filter push-down with ansi mode") {

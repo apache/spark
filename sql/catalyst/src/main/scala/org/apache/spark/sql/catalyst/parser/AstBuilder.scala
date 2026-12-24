@@ -45,7 +45,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{PARAMETER, UNRESOLVED_IDENTIFIER}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, CollationFactory, DateTimeConstants, DateTimeUtils, EvaluateUnresolvedInlineTable, IntervalUtils, WriteDistributionAndOrdering}
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, CollationFactory, DateTimeConstants, DateTimeUtils, EvaluateUnresolvedInlineTable, IntervalUtils, UuidUtils, WriteDistributionAndOrdering}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils.{convertSpecialDate, convertSpecialTimestamp, convertSpecialTimestampNTZ, fractionalSecondsDigits, getZoneId, stringToDate, stringToTime, stringToTimestamp, stringToTimestampLTZNanos, stringToTimestampNTZNanos, stringToTimestampWithoutTimeZone}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, ChangelogContext, PathElement, SupportsNamespaces, TableCatalog, TableWritePrivilege, WriteDistributionMode}
 import org.apache.spark.sql.connector.catalog.ChangelogRange.{TimestampRange, UnboundedRange, VersionRange}
@@ -395,7 +395,7 @@ class AstBuilder extends DataTypeAstBuilder
     CompoundBody(buff.toSeq, label, isScope, handlers.toSeq, currentConditions)
   }
 
-  private def visitBeginEndCompoundBlockImpl(
+  protected def visitBeginEndCompoundBlockImpl(
       ctx: BeginEndCompoundBlockContext,
       parsingCtx: SqlScriptingParsingContext): CompoundBody = {
     val labelText =
@@ -639,7 +639,9 @@ class AstBuilder extends DataTypeAstBuilder
       val labelText = getIdentifierText(ctx.strictIdentifier()).toLowerCase(Locale.ROOT)
       var parentCtx = ctx.parent
 
-      while (Option(parentCtx).isDefined) {
+      // A label is only visible inside the procedure body that contains the statement:
+      // do not follow the parse tree into the script around a CREATE PROCEDURE.
+      while (Option(parentCtx).isDefined && !parentCtx.isInstanceOf[CreateProcedureContext]) {
         if (leaveOrIterateContextHasLabel(parentCtx, labelText, isIterate = false)) {
           return LeaveStatement(labelText)
         }
@@ -655,7 +657,9 @@ class AstBuilder extends DataTypeAstBuilder
       val labelText = getIdentifierText(ctx.strictIdentifier()).toLowerCase(Locale.ROOT)
       var parentCtx = ctx.parent
 
-      while (Option(parentCtx).isDefined) {
+      // A label is only visible inside the procedure body that contains the statement:
+      // do not follow the parse tree into the script around a CREATE PROCEDURE.
+      while (Option(parentCtx).isDefined && !parentCtx.isInstanceOf[CreateProcedureContext]) {
         if (leaveOrIterateContextHasLabel(parentCtx, labelText, isIterate = true)) {
           return IterateStatement(labelText)
         }
@@ -3843,7 +3847,25 @@ class AstBuilder extends DataTypeAstBuilder
     val left = expression(ctx.left)
     val right = expression(ctx.right)
     val operator = ctx.comparisonOperator().getChild(0).asInstanceOf[TerminalNode]
+    val rowValues = for {
+      leftRow <- rowValue(ctx.left, left)
+      rightRow <- rowValue(ctx.right, right)
+      if operator.getSymbol.getType != SqlBaseParser.NSEQ && !isInAsOfMatchCondition(ctx) &&
+        !conf.legacyRowValueComparisonAsStruct
+    } yield (leftRow, rightRow)
     operator.getSymbol.getType match {
+      // A star field such as `(t.*, c)` stands for fields that are known only once the analyzer
+      // expands it, so the degrees are compared then.
+      case op if rowValues.exists { case (l, r) => hasStar(l) || hasStar(r) } =>
+        UnresolvedFunction(
+          Seq(RowValueComparison.compareRowsFunctionName),
+          Seq(Literal(comparisonSymbol(op)), rowValues.get._1, rowValues.get._2),
+          isDistinct = false,
+          isInternal = true)
+      case op if rowValues.exists { case (l, r) => l.valExprs.length == r.valExprs.length } =>
+        compareRowValues(
+          RowValueComparison.fields(rowValues.get._1), comparisonSymbol(op),
+          RowValueComparison.fields(rowValues.get._2))
       case SqlBaseParser.EQ =>
         EqualTo(left, right)
       case SqlBaseParser.NSEQ =>
@@ -3859,6 +3881,81 @@ class AstBuilder extends DataTypeAstBuilder
       case SqlBaseParser.GTE =>
         GreaterThanOrEqual(left, right)
     }
+  }
+
+  /**
+   * Returns `e` if `ctx` is a row value constructor such as `(a, b)`, possibly in redundant
+   * parentheses.
+   */
+  private def rowValue(ctx: ParserRuleContext, e: Expression): Option[CreateNamedStruct] = {
+    (ctx, e) match {
+      case (v: ValueExpressionDefaultContext, struct: CreateNamedStruct)
+          if v.primaryExpression.isInstanceOf[RowConstructorContext] =>
+        Some(struct)
+      case (v: ValueExpressionDefaultContext, _) => v.primaryExpression match {
+        case p: ParenthesizedExpressionContext => rowValue(p.expression, e)
+        case _ => None
+      }
+      case (p: PredicatedContext, _) if p.predicate == null => rowValue(p.valueExpression, e)
+      case (x: ExpressionContext, _) => rowValue(x.booleanExpression, e)
+      case _ => None
+    }
+  }
+
+  // A star written with an alias, as in `(t.* AS x, c)`, is a star field too, so the row takes
+  // the star path, where the star stays inside the row's struct, rather than being counted as
+  // one field and expanded among the arguments of the per-field functions.
+  private def hasStar(row: CreateNamedStruct): Boolean =
+    RowValueComparison.fields(row).exists(_.isInstanceOf[Star])
+
+  private def comparisonSymbol(operator: Int): String = operator match {
+    case SqlBaseParser.EQ => "="
+    case SqlBaseParser.NEQ | SqlBaseParser.NEQJ => "<>"
+    case SqlBaseParser.LT => "<"
+    case SqlBaseParser.LTE => "<="
+    case SqlBaseParser.GT => ">"
+    case SqlBaseParser.GTE => ">="
+  }
+
+  /**
+   * Whether `ctx` is in the MATCH_CONDITION of an ASOF JOIN, which orders its operands as structs,
+   * so row values anywhere in it keep the struct comparison and null test. The ASOF JOIN's ON
+   * clause, and a subquery in the match condition, which is a query of its own, compare row values
+   * field by field.
+   */
+  private def isInAsOfMatchCondition(ctx: ParserRuleContext): Boolean = {
+    var child: ParserRuleContext = ctx
+    var parent = ctx.getParent
+    while (parent != null) {
+      parent match {
+        case criteria: AsofJoinCriteriaContext => return criteria.matchExpr eq child
+        case _: QueryContext => return false
+        case _ =>
+      }
+      child = parent
+      parent = parent.getParent
+    }
+    false
+  }
+
+  /**
+   * Compares row values field by field (ISO/IEC 9075-2 8.2), so that a NULL field makes the
+   * result unknown unless another field decides it: `(a, b) = (x, y)` is `a = x AND b = y`, and
+   * `(a, b) < (x, y)` is `a < x OR (a = x AND b < y)` (see [[RowValueComparison]]). The
+   * comparison is built once the fields are resolved, so that each pair is coerced as an ordering
+   * of the pair would be (see `RowValueComparison.fieldEquality`), and it keeps the fields of both
+   * rows until an aggregate that groups by one of them reads it (see `RowValuePredicate`).
+   *
+   * TODO: the inner fields of nested row values, row value IN lists (SPARK-24395),
+   * BETWEEN and `CASE (a, b) WHEN` still compare row values as structs.
+   */
+  private def compareRowValues(
+      left: Seq[Expression],
+      symbol: String,
+      right: Seq[Expression]): Expression = {
+    UnresolvedFunction(
+      Seq(RowValueComparison.comparisonFunctionNames(symbol)), left ++ right, isDistinct = false,
+      isInternal = true)
   }
 
   /**
@@ -4012,10 +4109,38 @@ class AstBuilder extends DataTypeAstBuilder
         }
       case SqlBaseParser.RLIKE =>
         invertIfNotDefined(RLike(e, expression(ctx.pattern)))
-      case SqlBaseParser.NULL if withNot != null =>
-        IsNotNull(e)
       case SqlBaseParser.NULL =>
-        IsNull(e)
+        // A row value is NULL if every field is NULL and NOT NULL if no field is NULL
+        // (ISO/IEC 9075-2 8.8), so `(1, NULL)` is neither.
+        val isNull = withNot == null
+        val row = ctx.getParent match {
+          // Only a row value walks up for an ASOF match condition, as in `visitComparison`, so a
+          // scalar null test does not pay for a walk that grows with its depth.
+          case p: PredicatedContext if !conf.legacyRowValueComparisonAsStruct =>
+            rowValue(p.valueExpression, e).filterNot(_ => isInAsOfMatchCondition(p))
+          case _ => None
+        }
+        row match {
+          // The fields of a star are known only once the analyzer expands it.
+          case Some(r) if hasStar(r) =>
+            val name = if (isNull) {
+              RowValueComparison.isNullFunctionName
+            } else {
+              RowValueComparison.isNotNullFunctionName
+            }
+            UnresolvedFunction(Seq(name), Seq(r), isDistinct = false, isInternal = true)
+          // Built once the fields are resolved, so that an aggregate that groups by the row can
+          // read it (see `RowValuePredicate`).
+          case Some(r) =>
+            val name = if (isNull) {
+              RowValueComparison.fieldsIsNullFunctionName
+            } else {
+              RowValueComparison.fieldsIsNotNullFunctionName
+            }
+            UnresolvedFunction(Seq(name), RowValueComparison.fields(r), isDistinct = false,
+              isInternal = true)
+          case None => if (isNull) IsNull(e) else IsNotNull(e)
+        }
       case SqlBaseParser.TRUE => withNot match {
         case null => EqualNullSafe(e, Literal(true))
         case _ => Not(EqualNullSafe(e, Literal(true)))
@@ -4553,14 +4678,26 @@ class AstBuilder extends DataTypeAstBuilder
       case expressions =>
         expressions
     }
-    val order = ctx.sortItem.asScala.map(visitSortItem)
+    // ORDER BY in the argument list, as in array_agg(x ORDER BY y), is a shorthand for
+    // WITHIN GROUP (ORDER BY ...).
+    val argumentOrder = Option(ctx.functionArgumentOrder)
+    val isOrderingInArguments = argumentOrder.isDefined
+    if (isOrderingInArguments && !ctx.sortItem.isEmpty) {
+      throw QueryParsingErrors.orderByInArgumentsAndWithinGroupError(name, ctx)
+    }
+    val order = argumentOrder.map(_.sortItem).getOrElse(ctx.sortItem)
+      .asScala.map(visitSortItem)
     val filter = Option(ctx.where).map(expression(_))
     val ignoreNulls =
       Option(ctx.nullsOption).map(_.getType == SqlBaseParser.IGNORE)
 
-    // Is this an IDENTIFIER clause instead of a function call?
+    // Is this an IDENTIFIER clause instead of a function call? The legacy setting ignores a
+    // WITHIN GROUP clause here.
     if (ctx.functionName.identFunc != null &&
       arguments.length == 1 && // One argument
+      (order.isEmpty || // No ORDER BY, in the arguments or in WITHIN GROUP
+        (!isOrderingInArguments &&
+          conf.getConf(SQLConf.LEGACY_IDENTIFIER_CLAUSE_IGNORE_WITHIN_GROUP))) &&
       ctx.setQuantifier == null && // No other clause
       ctx.where == null &&
       ctx.nullsOption == null &&
@@ -4580,7 +4717,8 @@ class AstBuilder extends DataTypeAstBuilder
           } else {
             None
           }
-          UnresolvedFunction(ident, args, isDistinct, filterExpr, ignoreNulls, orderings)
+          UnresolvedFunction(ident, args, isDistinct, filterExpr, ignoreNulls, orderings,
+            isOrderingInArguments = isOrderingInArguments)
         }
       )
 
@@ -4957,7 +5095,6 @@ class AstBuilder extends DataTypeAstBuilder
    * {{{
    *   [TYPE] '[VALUE]'
    * }}}
-   * Currently Date, Timestamp, Interval and Binary typed literals are supported.
    */
   override def visitTypeConstructor(ctx: TypeConstructorContext): Literal = withOrigin(ctx) {
     // Type constructor uses a single string literal (no coalescing, no parameter markers)
@@ -5079,6 +5216,8 @@ class AstBuilder extends DataTypeAstBuilder
         } else {
           Literal(interval, CalendarIntervalType)
         }
+      case UUID if conf.isUuidTypeEnabled =>
+        toLiteral(UuidUtils.parseOptional, UuidType)
       case BINARY_HEX =>
         try {
           Literal(Hex.unhex(value), BinaryType)
@@ -5089,10 +5228,11 @@ class AstBuilder extends DataTypeAstBuilder
             throw ex
         }
       case _ =>
+        val supportedTypes =
+          Seq("DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP", "INTERVAL", "X", "TIME")
         throw QueryParsingErrors.literalValueTypeUnsupportedError(
           unsupportedType = ctx.literalType.getText,
-          supportedTypes =
-            Seq("DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP", "INTERVAL", "X", "TIME"),
+          supportedTypes = if (conf.isUuidTypeEnabled) supportedTypes :+ "UUID" else supportedTypes,
           ctx)
     }
   }
@@ -8300,7 +8440,11 @@ class AstBuilder extends DataTypeAstBuilder
       DefaultValueExpression(Literal(null, dataTypeOpt.get), "null")
     } else {
       val default = visitVariableDefaultExpression(ctx.variableDefaultExpression())
-      dataTypeOpt.map { dt => default.copy(child = Cast(default.child, dt)) }.getOrElse(default)
+      dataTypeOpt.map { dt =>
+        val cast = Cast(default.child, dt)
+        cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
+        default.copy(child = cast)
+      }.getOrElse(default)
     }
     CreateVariable(
       ctx.identifierReferences.asScala.map { identifierReference =>
