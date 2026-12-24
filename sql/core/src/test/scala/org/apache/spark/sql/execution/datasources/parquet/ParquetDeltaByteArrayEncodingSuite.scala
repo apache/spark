@@ -81,6 +81,19 @@ class ParquetDeltaByteArrayEncodingSuite extends ParquetCompatibilityTest with S
     }
   }
 
+  test("SPARK-62609: read and skip fixed-length bytes from a sliced page") {
+    // A V2 data page can be a slice of the column chunk with a nonzero array offset.
+    val page = craftPage(Array(0, 0, 15), Array("0000000000000001", "1111111111111112", "3"))
+    val padded = ByteBuffer.allocate(page.available() + 8)
+    padded.position(8)
+    val slice = padded.slice()
+    slice.put(page.readAllBytes()).flip()
+    reader.initFromPage(3, ByteBufferInputStream.wrap(slice))
+    assert(reader.readBinary(16).toStringUsingUTF8 == "0000000000000001")
+    reader.skipFixedLenByteArray(1, 16)
+    assert(reader.readBinary(16).toStringUsingUTF8 == "1111111111111113")
+  }
+
   test("prefix length larger than the previous value is rejected") {
     // Craft a page by hand: a benign 2-byte first value, then a value whose prefix length
     // claims 65536 bytes of a 2-byte previous value.

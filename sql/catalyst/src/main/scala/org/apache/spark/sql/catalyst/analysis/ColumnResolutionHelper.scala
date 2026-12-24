@@ -313,24 +313,34 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
     val outerPlan = AnalysisContext.get.outerPlan
     if (outerPlan.isEmpty) return e
 
-    def resolve(nameParts: Seq[String]): Option[Expression] = try {
-      val resolved = ColumnResolutionHelper.outerReferenceSources(outerPlan.get).iterator
-        .flatMap(_.resolveChildren(nameParts, conf.resolver))
-        .nextOption()
-      outerPlan.get match {
-        case UnresolvedHaving(_, _: Aggregate) =>
-          resolved.map {
-            case alias: Alias =>
-              wrapOuterReference(alias.child)
-            case other => wrapOuterReference(other)
-          }
-        case _ =>
-          resolved.map(wrapOuterReference)
-      }
-    } catch {
+    def tryResolve(f: => Option[NamedExpression]): Option[NamedExpression] = try f catch {
       case ae: AnalysisException =>
         logDebug(ae.getMessage)
         None
+    }
+
+    def resolve(nameParts: Seq[String]): Option[Expression] = {
+      val sources = ColumnResolutionHelper.outerReferenceSources(outerPlan.get)
+      val resolved =
+        if (conf.getConf(SQLConf.LEGACY_ORDER_BY_AND_HAVING_SUBQUERY_OUTER_REFERENCES)) {
+          tryResolve(sources.iterator.flatMap(_.resolveChildren(nameParts, conf.resolver))
+            .nextOption())
+        } else {
+          // A name that fails to resolve against one source, e.g. because it is ambiguous among
+          // the input of an aggregate, can still resolve against the next one, e.g. a selected
+          // column.
+          sources.iterator.flatMap(s => tryResolve(s.resolveChildren(nameParts, conf.resolver)))
+            .nextOption()
+        }
+      if (ColumnResolutionHelper.aggregateOfOuterPlan(outerPlan.get).isDefined) {
+        resolved.map {
+          case alias: Alias =>
+            wrapOuterReference(alias.child)
+          case other => wrapOuterReference(other)
+        }
+      } else {
+        resolved.map(wrapOuterReference)
+      }
     }
 
     e.transformWithPruning(
@@ -380,6 +390,7 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
         case t: TempResolvedColumn if t.hasTried => withPosition(t) {
           resolve(t.nameParts, OptionalReferences.optionalNamePartIndices(t)).getOrElse(t) match {
             case _: UnresolvedAttribute => t
+            case Alias(child, _) if !isTopLevel && !keepInputColumnCoercionOnReResolution => child
             case other => other
           }
         }
@@ -401,7 +412,7 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
   // "Column c2 not found".
   protected def resolveColWithAgg(e: Expression, plan: LogicalPlan): Expression = plan match {
     case agg: Aggregate =>
-      e.transformWithPruning(_.containsAnyPattern(UNRESOLVED_ATTRIBUTE)) {
+      val resolved = e.transformWithPruning(_.containsAnyPattern(UNRESOLVED_ATTRIBUTE)) {
         case u: UnresolvedAttribute =>
           try {
             agg.child.resolve(u.nameParts, conf.resolver).map({
@@ -414,7 +425,31 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
               u
           }
       }
+      if (!(resolved eq e) && !keepInputColumnCoercionOnReResolution) {
+        resolved match {
+          case sortOrder: SortOrder => rememberBeforeTypeCoercion(sortOrder.child)
+          case other => rememberBeforeTypeCoercion(other)
+        }
+      }
+      resolved
     case _ => e
+  }
+
+  protected def keepInputColumnCoercionOnReResolution: Boolean =
+    conf.getConf(SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION)
+
+  // Sets `TempResolvedColumn.beforeTypeCoercion` of the new columns in `host`. It is kept on the
+  // columns, as rules replace the nodes above them. Nothing is recorded while `host` holds a
+  // parameter marker: `BindParameters` binds it once, so going back to `host` would leave it
+  // unbound.
+  private def rememberBeforeTypeCoercion(host: Expression): Unit = {
+    if (!host.containsPattern(PARAMETER)) {
+      host.foreach {
+        case t: TempResolvedColumn if t.beforeTypeCoercion.isEmpty =>
+          t.beforeTypeCoercion = Some(TempResolvedColumnBeforeTypeCoercion(host, t))
+        case _ =>
+      }
+    }
   }
 
   protected def resolveLateralColumnAlias(selectList: Seq[Expression]): Seq[Expression] = {
@@ -981,12 +1016,29 @@ object ColumnResolutionHelper {
 
   /**
    * Returns the plans against whose children `resolveOuterRef` resolves a name of a subquery of
-   * `outerPlan`. A subquery in HAVING can reference grouping expressions and aggregate functions,
-   * so it resolves a name against the input of the aggregate first, and then against its output;
-   * `ResolveAggregateFunctions` pushes them down to the aggregate later, like `resolveColumns`.
+   * `outerPlan`. A subquery in HAVING, or in ORDER BY over an aggregate, can reference grouping
+   * expressions and aggregate functions, so it resolves a name against the input of the aggregate
+   * first, and then against the children of `outerPlan`; `ResolveAggregateFunctions` pushes them
+   * down to the aggregate later, as it does for the columns that the `UnresolvedHaving` branch of
+   * `ResolveReferences` and `ResolveReferencesInSort` resolve with `resolveColWithAgg`. With
+   * `spark.sql.legacy.orderByAndHavingSubqueryOuterReferences` set, a subquery in ORDER BY
+   * resolves names only against the children of `outerPlan`, as before Spark 4.5.
    */
-  def outerReferenceSources(outerPlan: LogicalPlan): Seq[LogicalPlan] = outerPlan match {
-    case having @ UnresolvedHaving(_, aggregate: Aggregate) => Seq(aggregate, having)
-    case other => Seq(other)
+  def outerReferenceSources(outerPlan: LogicalPlan): Seq[LogicalPlan] =
+    aggregateOfOuterPlan(outerPlan).toSeq :+ outerPlan
+
+  /**
+   * Returns the aggregate whose input a subquery of `outerPlan` can reference: the aggregate of
+   * HAVING, or the aggregate below ORDER BY, which `ResolveAggregateFunctions` pushes the sort
+   * order down to. When `spark.sql.legacy.orderByAndHavingSubqueryOuterReferences` is true, only
+   * the aggregate of HAVING is returned, as before Spark 4.5.
+   */
+  def aggregateOfOuterPlan(outerPlan: LogicalPlan): Option[Aggregate] = outerPlan match {
+    case UnresolvedHaving(_, aggregate: Aggregate) => Some(aggregate)
+    case _ if SQLConf.get.getConf(SQLConf.LEGACY_ORDER_BY_AND_HAVING_SUBQUERY_OUTER_REFERENCES) =>
+      None
+    case Sort(_, _, aggregate: Aggregate, _) => Some(aggregate)
+    case Sort(_, _, Filter(_, aggregate: Aggregate), _) => Some(aggregate)
+    case _ => None
   }
 }

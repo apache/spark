@@ -29,6 +29,7 @@ import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.tags.StreamingSQLTest
 
 /**
  * A stateful operator after a stream-stream join whose state of an input has no cutoff. The join's
@@ -37,6 +38,7 @@ import org.apache.spark.sql.internal.SQLConf
  * cover what needs a running query: the optimized plan, the output mode and the checkpoint. The
  * shapes that the check traces are tested in `UnsupportedOperationsSuite`.
  */
+@StreamingSQLTest
 class StreamingJoinOutputWatermarkSuite extends StreamTest {
   import testImplicits._
 
@@ -465,8 +467,11 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
   }
 
   // An earlier version evicted the left input by leftTime and emitted its outer row at the
-  // watermark 390 s, which the aggregation counted. A restarted query keeps that eviction, because
-  // an aggregation follows the join, so the check does not flag the left input.
+  // watermark 390 s, which the aggregation counted. The checkpoint records neither
+  // spark.sql.streaming.join.legacy.evictByEventTime nor
+  // spark.sql.streaming.join.legacy.allowLateRowDropAfterJoin, so the restarted query restores
+  // both as true: it keeps the eviction by leftTime, and the output watermark check, which would
+  // only warn, does not flag the left input.
   test("a join evicted by another column keeps the earlier eviction from an older checkpoint") {
     withJoinConf {
       withSQLConf(SQLConf.STREAMING_JOIN_STATE_FORMAT_VERSION.key -> "2") {

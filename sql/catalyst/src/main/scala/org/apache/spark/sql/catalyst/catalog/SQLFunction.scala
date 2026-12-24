@@ -300,6 +300,13 @@ object SQLFunction {
     parser.parseExpression(text)
   }
 
+  /** Binding to a parameter or declared result type is an assignment, not a user-written cast. */
+  private[sql] def bindingCast(child: Expression, target: DataType): Cast = {
+    val cast = Cast(child, target)
+    cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
+    cast
+  }
+
   /**
    * Pads `arguments` with the trailing parameters' declared defaults so the result aligns
    * one-to-one with `param`'s fields, parsing each default and casting it to the parameter type.
@@ -313,7 +320,7 @@ object SQLFunction {
     arguments ++ param.takeRight(param.size - arguments.size).map { field =>
       field.getDefault() match {
         case Some(default) =>
-          Cast(parseDefault(default, parser), field.dataType)
+          bindingCast(parseDefault(default, parser), field.dataType)
         case None =>
           throw QueryCompilationErrors.wrongNumArgsError(
             functionName, param.size.toString, arguments.size)

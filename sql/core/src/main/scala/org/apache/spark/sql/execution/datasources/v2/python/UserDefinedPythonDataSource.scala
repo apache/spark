@@ -391,6 +391,8 @@ private class UserDefinedPythonDataSourceRunner(
 
   override val workerModule = "pyspark.sql.worker.create_data_source"
 
+  override protected def endsOnInterrupt: Boolean = true
+
   override protected def runnerConf: Map[String, String] = {
     super.runnerConf ++ SQLConf.get.pythonDataSourceProfiler.map(p =>
       Map(SQLConf.PYTHON_DATA_SOURCE_PROFILER.key -> p)
@@ -522,6 +524,8 @@ private class UserDefinedPythonDataSourceFilterPushdownRunner(
 
   // See the logic in `pyspark.sql.worker.data_source_pushdown_filters.py`.
   override val workerModule = "pyspark.sql.worker.data_source_pushdown_filters"
+
+  override protected def endsOnInterrupt: Boolean = true
 
   override protected def runnerConf: Map[String, String] = {
     super.runnerConf ++ SQLConf.get.pythonDataSourceProfiler.map(p =>
@@ -771,6 +775,8 @@ private[python] class UserDefinedPythonDataSourceLookupPlanRunner(
 
   // See the logic in `pyspark.sql.worker.plan_data_source_lookup.py`.
   override val workerModule = "pyspark.sql.worker.plan_data_source_lookup"
+
+  override protected def endsOnInterrupt: Boolean = true
 
   /** The inputs of the planning call, which decide its result. */
   def cacheKey: PythonLookupPlanKey = PythonLookupPlanKey(
@@ -1045,6 +1051,8 @@ private class UserDefinedPythonDataSourceReadRunner(
 
   // See the logic in `pyspark.sql.worker.plan_data_source_read.py`.
   override val workerModule = "pyspark.sql.worker.plan_data_source_read"
+
+  override protected def endsOnInterrupt: Boolean = true
 
   override protected def runnerConf: Map[String, String] = {
     super.runnerConf ++ SQLConf.get.pythonDataSourceProfiler.map(p =>
