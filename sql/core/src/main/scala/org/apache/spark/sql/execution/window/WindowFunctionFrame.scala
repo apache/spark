@@ -1038,15 +1038,20 @@ final class GapFillNeighborsWindowFunctionFrame(
   // The first field of each value column in the result struct.
   private[this] val resultFields = GapFillNeighbors.firstValueFields(function.fillMethods)
 
-  // The projections of this frame put the time first. `rowInputs` gives the time and every value
-  // of a row, so value column `column` is at `inputValueField(column)`. `aheadTime` gives the time
-  // of the row ahead. An ahead projection of one column gives the time and that column's value, so
-  // the value is at `aheadValueField`.
+  // The projections of this frame put the time first. `rowInputs` gives the time and a field for
+  // every value column of a row, so value column `column` is at `inputValueField(column)`. The
+  // field of a BFILL column is NULL, since its value is read only through its scan. `aheadTime`
+  // gives the time of the row ahead. An ahead projection of one column gives the time and that
+  // column's value, so the value is at `aheadValueField`.
   private[this] val timeField = 0
   private[this] def inputValueField(column: Int): Int = column + 1
   private[this] val aheadValueField = 1
-  private[this] val rowInputs =
-    newMutableProjection(function.timeColumn +: function.valueColumns, inputSchema)
+  private[this] val rowInputs = newMutableProjection(
+    function.timeColumn +: function.valueColumns.zip(methods).map {
+      // A BFILL value is read only through its scan.
+      case (value, GapFillMethod.BackwardFill) => Literal(null, value.dataType)
+      case (value, _) => value
+    }, inputSchema)
   private[this] val aheadTime = newMutableProjection(Seq(function.timeColumn), inputSchema)
   // Only BFILL and LINEAR columns read rows ahead, so only they get a scan, which finds the first
   // non-NULL value after the current row and its time. Each such column has its own scan, so
