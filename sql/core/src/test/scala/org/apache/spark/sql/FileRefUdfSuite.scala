@@ -29,15 +29,18 @@ import org.apache.hadoop.util.Progressable
 import org.scalatest.Assertions
 
 import org.apache.spark.{SparkConf, SparkException, SparkThrowable}
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
-import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, CodegenObjectFactoryMode, ScalaUDF, UnresolvedScalarSubqueryPlanId}
+import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, CodegenObjectFactoryMode, Literal, ScalaUDF, UnresolvedScalarSubqueryPlanId}
+import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjection
+import org.apache.spark.sql.catalyst.expressions.fileref.FileRefStorageScope
 import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, Project}
 import org.apache.spark.sql.execution.analysis.BindFileTypeHadoopConf
 import org.apache.spark.sql.functions.{col, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{FileRef, FileRefInternals, FileType, IntegerType}
-import org.apache.spark.util.Utils
+import org.apache.spark.sql.types.{FileRef, FileRefInternals, FileType, IntegerType, StringType}
+import org.apache.spark.util.{SerializableConfiguration, Utils}
 
 /**
  * Tests of JVM UDFs that read FILE values with the I/O methods of [[FileRef]] and produce them
@@ -105,6 +108,54 @@ class FileRefUdfSuite extends QueryTest with SharedSparkSession {
     val resultUdf = analyzed.expressions.flatMap(_.collect { case u: ScalaUDF => u }).head
     assert(resultUdf.resolved)
     assert(resultUdf.hadoopConf.isDefined)
+  }
+
+  test("a bound FILE UDF restores the thread configuration after success and failure") {
+    val key = "fileref.test.boundHadoopConf"
+    val conf = new Configuration(false)
+    conf.set(key, "bound")
+    val broadcast = spark.sparkContext.broadcast(new SerializableConfiguration(conf))
+
+    def boundUdf(throws: Boolean): ScalaUDF = ScalaUDF(
+      (_: Any) => {
+        assert(FileRefStorageScope.hadoopConf().get(key) === "bound")
+        if (throws) throw new IllegalStateException("failed")
+        "ok"
+      },
+      StringType,
+      Seq(Literal.create(null, FileType())),
+      hadoopConf = Some(broadcast))
+
+    def expectFailure(body: => Any): Unit = {
+      val e = intercept[SparkException](body)
+      assert(e.getCause.isInstanceOf[IllegalStateException])
+    }
+
+    def evaluate(throws: Boolean, generated: Boolean): Unit = {
+      val expression = boundUdf(throws)
+      if (generated) {
+        val projection = GenerateUnsafeProjection.generate(Seq(expression))
+        projection.initialize(0)
+        if (throws) {
+          expectFailure(projection.apply(InternalRow.empty))
+        } else {
+          assert(projection.apply(InternalRow.empty).getUTF8String(0).toString === "ok")
+        }
+      } else if (throws) {
+        expectFailure(expression.eval(InternalRow.empty))
+      } else {
+        assert(expression.eval(InternalRow.empty).toString === "ok")
+      }
+      assert(FileRefStorageScope.hadoopConf().get(key) !== "bound")
+    }
+
+    try {
+      for (generated <- Seq(false, true); throws <- Seq(false, true)) {
+        evaluate(throws, generated)
+      }
+    } finally {
+      broadcast.destroy()
+    }
   }
 
   test("a Scala UDF reads a FILE with open and asLocalFile") {
@@ -179,6 +230,28 @@ class FileRefUdfSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("FILE UDFs over local relations are not evaluated while planning") {
+    withTempDir { dir =>
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "") {
+        val destination = new File(dir, "written.txt")
+        val write = udf((name: String) =>
+          FileRef.fromBytes(utf8(name), destination.toURI.toString))
+        val writeDf = Seq("write").toDF("name").select(write(col("name")))
+        writeDf.explain()
+        assert(!destination.exists())
+        assert(writeDf.collect().head.getAs[FileRef](0).uri === destination.toURI.toString)
+        assert(destination.exists())
+
+        val source = FileRef.fromBytes(utf8("read"), new File(dir, "source.txt").toURI.toString)
+        val read = udf((file: FileRef) => file.asLocalFile().getAbsolutePath)
+        val readDf = Seq(source).toDF("file").select(read(col("file")))
+        readDf.explain()
+        val copy = new File(readDf.collect().head.getString(0))
+        assert(!copy.exists())
+      }
+    }
+  }
+
   test("a write in a UDF never overwrites a file") {
     withTempDir { dir =>
       val path = s"${dir.toURI}a.txt"
@@ -203,14 +276,14 @@ class FileRefUdfSuite extends QueryTest with SharedSparkSession {
       withTempDir { dir =>
         val path = s"$SCHEME://${dir.getAbsolutePath}"
         val write = udf((name: String) => FileRef.fromBytes(utf8(name * 3), s"$path/$name"))
-        val passThrough = udf((s: String) => s.toUpperCase(Locale.ROOT))
+        val passThrough = udf((s: String) => s.toUpperCase(Locale.ROOT) + "-copy")
         withCodegenModes { mode =>
           val df = Seq(s"$mode-a").toDF("name")
             .select(readOpen(write(col("name"))), write(passThrough(col("name"))))
           assert(boundUdfs(df).count(_.hadoopConf.isDefined) === 3)
           // A UDF that holds no FILE is not bound.
           assert(boundUdfs(df).exists(_.hadoopConf.isEmpty))
-          val name = s"${mode.toUpperCase(Locale.ROOT)}-A"
+          val name = s"${mode.toUpperCase(Locale.ROOT)}-A-copy"
           assert(df.collect().toSeq === Seq(Row(s"$mode-a" * 3,
             new FileRef(s"$path/$name", null, 3L * name.length, null,
               s"""ETAG:"etag-${3 * name.length}""""))))

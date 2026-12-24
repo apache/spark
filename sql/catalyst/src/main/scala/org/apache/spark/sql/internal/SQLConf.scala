@@ -941,7 +941,8 @@ object SQLConf {
       .internal()
       .doc("When true, the FILE data type is supported. This is a preview feature under " +
         "SPARK-59132 and may change in future releases. The default is false in production; " +
-        "tests enable it by default via Utils.isTesting. It also decides whether the Parquet " +
+        "tests enable it by default via Utils.isTesting. This setting does not gate the JVM " +
+        "FileRef I/O methods. It also decides whether the Parquet " +
         "data sources store FILE columns. For a Parquet table whose data schema holds a FILE, " +
         "V2 aggregate pushdown answers an aggregation from the file footers only when every " +
         "aggregate is COUNT(*), and otherwise computes the aggregates over the scan. A cast of " +
@@ -970,8 +971,9 @@ object SQLConf {
         "estimates a read at the default size of a BINARY or STRING value, whatever the size " +
         "of the file, so a join can broadcast a side that projects one; reading the file after " +
         "the join, or the SHUFFLE_MERGE join hint, avoids that. A projection or filter with " +
-        "such a cast over a local relation is evaluated by a job instead of on the driver. A " +
-        "filter that reads a file is not used to prune partitions, so such a filter on a " +
+        "such a cast or a Scala or Java UDF whose arguments or result hold a FILE over a local " +
+        "relation is evaluated by a job instead of on the driver. A filter that reads a file is " +
+        "not used to prune partitions, so such a filter on a " +
         "partition column scans every partition the other filters keep and is evaluated for " +
         "each row. A condition that reads a file is not used to turn an outer join into an " +
         "inner join, and a join gets no runtime filter from a side whose filter, or join key " +

@@ -48,9 +48,12 @@ import org.apache.spark.sql.internal.FileRefStorageProvider;
  * <p>{@link #open()} and {@link #asLocalFile()} read the bytes of a value, and
  * {@link #fromBytes(byte[], String)} and {@link #fromLocalFile(File, String)} write a file and
  * return a reference to it, so that a UDF reads and produces files without a storage client of
- * its own. They go through the Hadoop FileSystem configured for the path, with the Hadoop
- * configuration of the session: in a UDF the one of the query that calls it, and elsewhere on the
- * driver the one of the active session. They work in the JVMs that run Spark SQL, its drivers and
+ * its own. They go through the Hadoop FileSystem configured for the path. A Scala or Java UDF
+ * whose arguments or result hold a FILE uses the Hadoop configuration of the session that
+ * analyzed the query, while its function runs. Elsewhere on the driver they use the active
+ * session's configuration; elsewhere, such as in a task that calls a UDF without FILE arguments
+ * or results or a typed Dataset function, they use the Spark and SQL settings that propagate to
+ * the task. They work in the JVMs that run Spark SQL, its drivers and
  * executors, and fail with {@code FILE_TYPE_STORAGE_UNAVAILABLE} elsewhere, such as in a Spark
  * Connect client, except for {@link #open()} of a value that carries its bytes inline.
  *
@@ -146,7 +149,8 @@ public final class FileRef implements Serializable {
    * {@code spark.sql.fileType.maxBytesToRead} does not apply.
    *
    * <p>The caller closes the stream. An invalid value or a file that cannot be opened fails with
-   * a {@code LOAD_FILE_ERROR}, as a cast does; so does a file that ends before the range.
+   * a {@code LOAD_FILE_ERROR}, as a cast does; so does a file that ends before the range, or before
+   * the length it had when a whole-file stream was opened.
    */
   public InputStream open() {
     if (inline != null) {

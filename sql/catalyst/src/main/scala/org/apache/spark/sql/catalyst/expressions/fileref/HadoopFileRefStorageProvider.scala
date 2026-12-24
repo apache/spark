@@ -88,7 +88,8 @@ class HadoopFileRefStorageProvider extends FileRefStorageProvider {
     if (!localFile.isFile) {
       throw QueryExecutionErrors.fileRefInvalidLocalFileError(destinationPath, localFile.getPath)
     }
-    write(destinationPath, contentType, () => readHeader(localFile)) { out =>
+    val header = readHeader(localFile, destinationPath)
+    write(destinationPath, contentType, () => header) { out =>
       Files.copy(localFile.toPath, out)
     }
   }
@@ -131,13 +132,17 @@ private object HadoopFileRefStorageProvider {
   private def checkDestinationPath(path: String): Unit = {
     if (path == null || path.isEmpty) {
       throw QueryExecutionErrors.fileRefInvalidDestinationPathError(
-        String.valueOf(path), "The path is empty.")
+        String.valueOf(path), "The path is empty")
     }
   }
 
-  private def readHeader(file: File): Array[Byte] = {
-    try Utils.tryWithResource(Files.newInputStream(file.toPath))(_.readNBytes(HEADER_SIZE)) catch {
-      case _: IOException => Array.emptyByteArray
+  private def readHeader(file: File, destinationPath: String): Array[Byte] = {
+    try {
+      Utils.tryWithResource(Files.newInputStream(file.toPath))(_.readNBytes(HEADER_SIZE))
+    } catch {
+      case e: IOException =>
+        throw QueryExecutionErrors.fileRefInvalidLocalFileError(
+          destinationPath, file.getPath, e)
     }
   }
 

@@ -38,8 +38,9 @@ import org.apache.spark.util.SerializableConfiguration
  * own gets its own, and so does each analysis of a plan, also one that only asks for the schema or
  * explains the plan. Expressions that already have a configuration keep it.
  *
- * A projection or filter with a [[LoadFileContent]] over a local relation is evaluated by a job
- * with that configuration, not on the driver.
+ * A projection or filter over a local relation with a [[LoadFileContent]] or a Scala or Java UDF
+ * whose arguments or result hold a FILE is evaluated by a job with that configuration, not on the
+ * driver.
  *
  * It is a post-hoc resolution rule of the fixed-point analyzer and of the single-pass analyzer.
  */

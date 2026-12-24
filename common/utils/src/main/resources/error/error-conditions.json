@@ -3456,7 +3456,7 @@
       },
       "INVALID_LOCAL_FILE" : {
         "message" : [
-          "The local file <localFile> does not exist or is not a regular file."
+          "The local file <localFile> does not exist, is not a regular file, or cannot be read."
         ]
       },
       "WRITE_UNAUTHORIZED" : {

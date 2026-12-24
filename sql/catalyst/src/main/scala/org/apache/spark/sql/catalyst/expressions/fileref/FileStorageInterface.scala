@@ -52,9 +52,11 @@ object FileByteRequest {
 case class FileMetadata(size: Long, checksum: Option[String])
 
 /**
- * The storage layer that reads the bytes a FILE value refers to. It sees paths, not FILE values:
- * [[FileContentReader]] decides which bytes a value stands for and asks this interface for the
- * ones that live in storage.
+ * The storage layer of FILE values: it reads the bytes a FILE value refers to, looks up file
+ * metadata and writes files for the FILE casts and the I/O methods of
+ * [[org.apache.spark.sql.types.FileRef]]. It sees paths, not FILE values:
+ * [[FileContentReader]] decides which bytes a value stands for and asks this
+ * interface for the ones that live in storage.
  *
  * An instance is not thread safe. [[LoadFileContent]] closes an instance that it creates in a task
  * when the task completes, and never closes one that it creates outside a task, for a read that
@@ -84,17 +86,20 @@ trait FileStorageInterface extends Closeable {
 
   /**
    * Opens a stream of the bytes of the file at `path` that `request` asks for. Unlike
-   * [[getFileContent]] it does not bound their number. It checks what it can before the stream is
-   * returned, as [[getFileContent]] does, and the stream of a range fails with `SHORT_READ` when
-   * the file ends before the range does. Fails with a `LOAD_FILE_ERROR` error condition, except
-   * for the I/O failures of reading the stream, which it throws as they are.
+   * [[getFileContent]] it does not bound their number by a configured maximum; the stream is
+   * bounded to the file length or range determined when it is opened. It checks what it can before
+   * the stream is returned, as [[getFileContent]] does, and fails with `SHORT_READ` when the file
+   * ends before that length. Fails with a `LOAD_FILE_ERROR` error condition, except for the I/O
+   * failures of reading the stream, which it throws as they are.
    */
   def openFileContent(path: String, request: FileByteRequest): InputStream
 
   /**
    * The metadata of the file at `path`. Throws the Hadoop FileSystem exceptions unmapped:
-   * FileNotFoundException, AccessDeniedException / AccessControlException, and an IOException
-   * for a directory; callers map them to their own error conditions.
+   * FileNotFoundException, AccessDeniedException / AccessControlException,
+   * PathIsDirectoryException for a directory and InvalidFilePathException for a path Hadoop cannot
+   * parse; callers map them
+   * to their own error conditions.
    */
   def getFileMetadata(path: String): FileMetadata
 
@@ -112,10 +117,10 @@ trait FileStorageInterface extends Closeable {
 object FileStorageInterface {
 
   /**
-   * Creates the storage that reads through the Hadoop FileSystem configured for the path, with
-   * the given Hadoop configuration, as for any other read of Spark. `conf` is the SQL
-   * configuration of the caller, for a storage that is chosen or configured by a SQL setting;
-   * the Hadoop storage does not use it.
+   * Creates the storage that reads and writes through the Hadoop FileSystem configured for the
+   * path, with the given Hadoop configuration, as for any other read or write of Spark. `conf` is
+   * the SQL configuration of the caller, for a storage that is chosen or configured by a SQL
+   * setting; the Hadoop storage does not use it.
    */
   def get(conf: SQLConf, hadoopConf: Configuration): FileStorageInterface =
     new HadoopFileStorage(hadoopConf)
@@ -146,9 +151,9 @@ private[fileref] class InvalidFilePathException(cause: IllegalArgumentException)
   extends IllegalArgumentException(cause.getMessage, cause)
 
 /**
- * Reads files through the Hadoop FileSystem API. The FileSystem is found by the scheme of the
- * path, `fs.<scheme>.impl` and the credentials come from the Hadoop configuration, and a path
- * without a scheme resolves against the default file system.
+ * Reads and writes files through the Hadoop FileSystem API. The FileSystem is found by the scheme
+ * of the path, `fs.<scheme>.impl` and the credentials come from the Hadoop configuration, and a
+ * path without a scheme resolves against the default file system.
  */
 class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface {
 
@@ -173,7 +178,9 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
       request match {
         case FileByteRequest.WholeFile =>
           val status = getFileStatus(fs, hadoopPath, path)
-          openAt(fs, hadoopPath, path, 0L, status.getLen, Some(status), isRange = false)
+          val length = status.getLen
+          val in = openAt(fs, hadoopPath, path, 0L, length, Some(status), isRange = false)
+          new RangeInputStream(in, path, 0L, length)
         case FileByteRequest.ByteRange(start, length) =>
           val status = if (start > 0) Some(checkedRangeStatus(fs, hadoopPath, path, start, length))
             else None

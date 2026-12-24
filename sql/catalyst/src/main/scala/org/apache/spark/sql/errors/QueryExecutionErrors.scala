@@ -285,10 +285,14 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map("path" -> path, "cause" -> cause))
   }
 
-  def fileRefInvalidLocalFileError(path: String, localFile: String): Throwable = {
+  def fileRefInvalidLocalFileError(
+      path: String,
+      localFile: String,
+      cause: Throwable = null): Throwable = {
     new SparkRuntimeException(
       errorClass = "FILE_TYPE_WRITE_ERROR.INVALID_LOCAL_FILE",
-      messageParameters = Map("path" -> path, "localFile" -> localFile))
+      messageParameters = Map("path" -> path, "localFile" -> localFile),
+      cause = cause)
   }
 
   def fileRefWriteUnauthorizedError(path: String, cause: Throwable): Throwable = {

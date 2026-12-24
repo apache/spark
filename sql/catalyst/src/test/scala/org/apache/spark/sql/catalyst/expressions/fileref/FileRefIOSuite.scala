@@ -18,7 +18,7 @@ package org.apache.spark.sql.catalyst.expressions.fileref
 
 import java.io.{File, IOException}
 import java.nio.charset.StandardCharsets
-import java.nio.file.Files
+import java.nio.file.{AccessDeniedException, Files}
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{EtagSource, FileStatus, Path, PathIsDirectoryException}
@@ -151,7 +151,38 @@ class FileRefIOSuite extends SparkFunSuite {
       Utils.tryWithResource(ref(uri, size = 12L).open()) { in =>
         checkLoadError("LOAD_FILE_ERROR.SHORT_READ", parameters)(in.readAllBytes())
       }
+      Utils.tryWithResource(ref(uri, size = 12L).open()) { in =>
+        digits.foreach(byte => assert(in.read() === (byte & 0xff)))
+        checkLoadError("LOAD_FILE_ERROR.SHORT_READ", parameters)(in.read())
+      }
       checkLoadError("LOAD_FILE_ERROR.SHORT_READ", parameters)(ref(uri, size = 12L).asLocalFile())
+    }
+  }
+
+  test("a whole-file stream is bounded to its length when opened") {
+    withDigits { uri =>
+      val file = new File(new java.net.URI(uri))
+      val input = ref(uri).open()
+      try {
+        Files.write(file.toPath, digits.take(5))
+        digits.take(5).foreach(byte => assert(input.read() === (byte & 0xff)))
+        checkLoadError("LOAD_FILE_ERROR.SHORT_READ", Map(
+          "path" -> uri, "offset" -> "0", "expectedBytes" -> "10", "actualBytes" -> "5")) {
+          input.read()
+        }
+      } finally {
+        input.close()
+      }
+
+      Files.write(file.toPath, digits)
+      val growing = ref(uri).open()
+      try {
+        Files.write(file.toPath, "extra".getBytes(StandardCharsets.UTF_8),
+          java.nio.file.StandardOpenOption.APPEND)
+        assert(text(growing.readAllBytes()) === "0123456789")
+      } finally {
+        growing.close()
+      }
     }
   }
 
@@ -163,6 +194,24 @@ class FileRefIOSuite extends SparkFunSuite {
       assert(first.getName.endsWith(".txt"))
       assert(new File(new java.net.URI(uri)) !== first)
       assert(!ref(null, inline = digits).asLocalFile().getName.contains("."))
+    }
+  }
+
+  test("a failed asLocalFile removes its partial copy outside a task") {
+    withDigits { uri =>
+      val copyDir = ref(uri).asLocalFile().getParentFile
+      val missing = uri.replace("digits.txt", "missing.txt")
+      val dirUri = new File(new java.net.URI(uri)).getParentFile.toURI.toString
+      val failures = Seq[() => Any](
+        () => ref(missing).asLocalFile(),
+        () => ref(dirUri).asLocalFile(),
+        () => ref(uri, 8L, 3L).asLocalFile(),
+        () => ref(uri, size = 12L).asLocalFile())
+      failures.foreach { fail =>
+        val before = copyDir.listFiles().map(_.getName).toSet
+        intercept[SparkRuntimeException](fail())
+        assert(copyDir.listFiles().map(_.getName).toSet === before)
+      }
     }
   }
 
@@ -213,7 +262,8 @@ class FileRefIOSuite extends SparkFunSuite {
       FileRef.fromBytes(digits, path)
       val local = new File(dir, "local.txt")
       Files.write(local.toPath, "other".getBytes(StandardCharsets.UTF_8))
-      for (write <- Seq(() => FileRef.fromBytes(Array[Byte](1), path),
+      for (write <- Seq(() => FileRef.fromBytes(digits, path),
+          () => FileRef.fromBytes(Array[Byte](1), path),
           () => FileRef.fromLocalFile(local, path, "text/plain"))) {
         checkWriteError("FILE_TYPE_WRITE_ERROR.DESTINATION_EXISTS", Map("path" -> path))(write())
         assert(Files.readAllBytes(new File(dir, "a.txt").toPath) === digits)
@@ -230,7 +280,7 @@ class FileRefIOSuite extends SparkFunSuite {
     withTempDir { dir =>
       for (path <- Seq("", null)) {
         checkWriteError("FILE_TYPE_WRITE_ERROR.INVALID_DESTINATION_PATH",
-            Map("path" -> String.valueOf(path), "cause" -> "The path is empty.")) {
+            Map("path" -> String.valueOf(path), "cause" -> "The path is empty")) {
           FileRef.fromBytes(digits, path)
         }
       }
@@ -244,6 +294,25 @@ class FileRefIOSuite extends SparkFunSuite {
       assert(!new File(dir, "a").exists())
       val e = intercept[SparkRuntimeException](FileRef.fromBytes(digits, "nosuchscheme:///a"))
       assert(e.getCondition === "FILE_TYPE_WRITE_ERROR.FAILED_TO_WRITE_FILE")
+    }
+  }
+
+  test("an unreadable local file fails before creating the destination") {
+    withTempDir { dir =>
+      val path = new File(dir, "destination").getAbsolutePath
+      // Simulate a regular file denied on open; tests may run as root and bypass permission bits.
+      val unreadable = new File("unreadable") {
+        override def isFile: Boolean = true
+        override def toPath: java.nio.file.Path = throw new AccessDeniedException(getPath)
+      }
+      val e = intercept[SparkRuntimeException](FileRef.fromLocalFile(unreadable, path))
+      checkError(
+        exception = e,
+        condition = "FILE_TYPE_WRITE_ERROR.INVALID_LOCAL_FILE",
+        sqlState = Some("22KD1"),
+        parameters = Map("path" -> path, "localFile" -> unreadable.getPath))
+      assert(e.getCause.isInstanceOf[AccessDeniedException])
+      assert(!new File(path).exists())
     }
   }
 
