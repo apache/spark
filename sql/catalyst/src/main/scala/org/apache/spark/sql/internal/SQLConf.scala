@@ -9951,6 +9951,19 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_AVRO_DERIVE_SCHEMA_FROM_OPTIMIZED_INPUT =
+    buildConf("spark.sql.legacy.avro.deriveSchemaFromOptimizedInput")
+      .internal()
+      .doc("When true, to_avro without a schema derives its Avro schema from the type its " +
+        "input has after query optimization, so positions that the optimizer or the physical " +
+        "plan makes non-nullable are written without a null union. When false, the schema " +
+        "follows the type and nullability of the input at analysis. The value when to_avro is " +
+        "analyzed applies.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_NON_IDENTIFIER_OUTPUT_CATALOG_NAME =
     buildConf("spark.sql.legacy.v1IdentifierNoCatalog")
       .internal()
