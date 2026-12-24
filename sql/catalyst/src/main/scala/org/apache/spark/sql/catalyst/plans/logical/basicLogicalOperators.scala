@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable
 import org.apache.spark.sql.catalyst.catalog.CatalogTable.VIEW_STORING_ANALYZED_PLAN
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, TypedImperativeAggregate}
-import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
+import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, RangePartitioning, RoundRobinPartitioning, ShufflePartitionIdPassThrough, SinglePartition}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
@@ -687,7 +687,7 @@ object Union {
     } else {
       val parsed = declared.map { t =>
         parsedTypes.getOrElseUpdate(t, try {
-          Some(CatalystSqlParser.parseDataType(t))
+          Some(CharVarcharUtils.parseRawType(t))
         } catch {
           // catalogString leaves struct field names unquoted, so names with special characters
           // (for example `a.b`) cannot be parsed back.

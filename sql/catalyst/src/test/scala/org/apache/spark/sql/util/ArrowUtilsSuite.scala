@@ -842,11 +842,13 @@ class ArrowUtilsSuite extends SparkFunSuite {
       MapType(StringType, new StructType().add("i_0", IntegerType).add("i_1", StringType)))
   }
 
-  test("OBJECT with duplicated field names") {
-    val objectType = SqlObjectType(
-      Array(StructField("i", IntegerType), StructField("i", StringType)))
+  test("OBJECT containing a STRUCT with duplicated field names") {
+    // OBJECT attribute names are unique, but the fields of a STRUCT inside it may not be.
+    val objectType = SqlObjectType(Array(
+      StructField("s", new StructType().add("i", IntegerType).add("i", StringType))))
     // The Arrow struct carries no OBJECT marker, so it reads back as a STRUCT.
-    val deduplicated = new StructType().add("i_0", IntegerType).add("i_1", StringType)
+    val deduplicated = new StructType()
+      .add("s", new StructType().add("i_0", IntegerType).add("i_1", StringType))
     Seq[(DataType, DataType)](
       objectType -> deduplicated,
       ArrayType(objectType) -> ArrayType(deduplicated),

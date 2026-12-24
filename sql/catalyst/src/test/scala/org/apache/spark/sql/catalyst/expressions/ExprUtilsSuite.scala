@@ -24,6 +24,7 @@ import java.util.jar.JarFile
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.{SparkException, SparkFunSuite, SparkRuntimeException, SparkThrowable}
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjection
 import org.apache.spark.sql.catalyst.optimizer.NormalizeNaNAndZero
@@ -786,6 +787,25 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
       }
       // Decoding persisted schemas is not gated.
       assert(DataType.fromJson(obj.json) === obj)
+    }
+  }
+
+  test("SPARK-62156: evalTypeExpr checks OBJECT attribute names in JSON schema strings") {
+    val mixed = SqlObjectType(Array(StructField("a", IntegerType), StructField("A", IntegerType)))
+    val schema = StructType(Seq(StructField("s", ArrayType(mixed))))
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "true") {
+      assert(ExprUtils.evalTypeExpr(Literal(schema.json)) === schema)
+    }
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      checkError(
+        exception = intercept[AnalysisException](ExprUtils.evalTypeExpr(Literal(schema.json))),
+        condition = "OBJECT_DUPLICATE_ATTRIBUTE",
+        parameters = Map(
+          "attributeName" -> "`A`", "objectType" -> "\"OBJECT<a: INT, A: INT>\""))
     }
   }
 }

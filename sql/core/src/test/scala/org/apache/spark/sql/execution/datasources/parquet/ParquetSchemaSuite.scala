@@ -20,6 +20,7 @@ package org.apache.spark.sql.execution.datasources.parquet
 import scala.reflect.ClassTag
 import scala.reflect.runtime.universe.TypeTag
 
+import org.apache.hadoop.fs.Path
 import org.apache.parquet.column.ColumnDescriptor
 import org.apache.parquet.io.ParquetDecodingException
 import org.apache.parquet.schema._
@@ -1115,6 +1116,43 @@ class ParquetSchemaSuite extends ParquetSchemaTest {
     intercept[ClassCastException] {
       new ParquetToSparkSchemaConverter()
         .convertParquetColumn(parquetSchema, Some(nonStructReadSchema))
+    }
+  }
+
+  test("SPARK-62156: Parquet footer with case-sensitive OBJECT attributes") {
+    val parquetSchema = MessageTypeParser.parseMessageType(
+      """message root {
+        |  optional group o {
+        |    optional int32 a;
+        |    optional int32 A;
+        |  }
+        |}
+        |""".stripMargin)
+    val sparkSchema = StructType(Seq(StructField("o", SqlObjectType(Array(
+      StructField("a", IntegerType), StructField("A", IntegerType))))))
+
+    withTempPath { location =>
+      val path = new Path(location.getCanonicalPath)
+      val hadoopConf = spark.sessionState.newHadoopConf()
+      writeMetadata(parquetSchema, path, hadoopConf,
+        Map(ParquetReadSupport.SPARK_METADATA_KEY -> sparkSchema.json))
+      val footers = path.getFileSystem(hadoopConf).listStatus(path)
+        .filter(_.getPath.getName.endsWith("metadata")).toSeq
+
+      Seq("true", "false").foreach { caseSensitive =>
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+          // The footer schema is decoded, not replaced by the schema of the Parquet file.
+          assert(ParquetFileFormat.mergeSchemasInParallel(Map.empty, footers, spark) ===
+            Some(sparkSchema))
+        }
+      }
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+        checkError(
+          exception = intercept[AnalysisException](spark.read.parquet(path.toString)),
+          condition = "OBJECT_DUPLICATE_ATTRIBUTE",
+          parameters = Map(
+            "attributeName" -> "`A`", "objectType" -> "\"OBJECT<a: INT, A: INT>\""))
+      }
     }
   }
 

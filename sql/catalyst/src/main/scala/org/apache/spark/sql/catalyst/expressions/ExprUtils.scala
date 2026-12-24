@@ -58,6 +58,13 @@ object ExprUtils extends EvalHelper with QueryErrorsBase {
             dataType.existsRecursively(_.isInstanceOf[SqlObjectType])) {
             throw DataTypeErrors.objectTypeNotEnabledError()
           }
+          // `fromJson` also accepts OBJECT attributes that differ only in case.
+          dataType.existsRecursively {
+            case o: SqlObjectType =>
+              o.checkAttributeNames(SQLConf.get.caseSensitiveAnalysis)
+              false
+            case _ => false
+          }
           if (!SQLConf.get.isUuidTypeEnabled &&
             dataType.existsRecursively(_.isInstanceOf[UuidType])) {
             throw QueryCompilationErrors.unsupportedUuidTypeError()
