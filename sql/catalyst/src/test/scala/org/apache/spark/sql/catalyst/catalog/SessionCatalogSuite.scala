@@ -1782,6 +1782,11 @@ abstract class SessionCatalogSuite extends AnalysisTest with Eventually {
   test("replacing a procedure keeps the original when the new one cannot be stored") {
     class FailingCatalog extends InMemoryCatalog {
       var failNextCreate = false
+      var dropCount = 0
+      override def dropFunction(db: String, funcName: String): Unit = {
+        dropCount += 1
+        super.dropFunction(db, funcName)
+      }
       override def createFunction(db: String, func: CatalogFunction): Unit = {
         if (failNextCreate) {
           failNextCreate = false
@@ -1805,6 +1810,8 @@ abstract class SessionCatalogSuite extends AnalysisTest with Eventually {
       condition = "USER_DEFINED_FUNCTIONS.ROUTINE_PROPERTY_TOO_LARGE",
       parameters = Map("name" -> "`replaced`"))
     assert(catalog.getProcedure(ident).codeLiteral == "BEGIN SELECT 7; END")
+    // Nothing was dropped: the definition was rejected before the drop, not restored after it.
+    assert(external.dropCount == 0)
     // A failure while the new definition is created, after the old one was dropped, restores it.
     external.failNextCreate = true
     val error = intercept[IllegalStateException] {
@@ -1930,6 +1937,124 @@ abstract class SessionCatalogSuite extends AnalysisTest with Eventually {
     assert(StoredProcedure.fromCatalogFunction(withOptionalKey) == procedure)
   }
 
+  test("alterFunction evicts cached functions that the metastore no longer has") {
+    withEmptyCatalog { catalog =>
+      val ident = FunctionIdentifier("gone", Some("default"))
+      val function = newFunc("gone", Some("default"))
+      // A cached scalar function whose record another session dropped.
+      catalog.createFunction(function, ignoreIfExists = false)
+      catalog.registerFunction(function, overrideIfExists = false, Some(_ => Literal(1)))
+      catalog.externalCatalog.dropFunction("default", "gone")
+      intercept[NoSuchPermanentFunctionException](catalog.alterFunction(function))
+      // The cached entry is gone, so a retry does not take the same path again.
+      assert(!catalog.isRegisteredFunction(ident))
+      catalog.createFunction(function, ignoreIfExists = false)
+
+      // The same for a cached SQL table function.
+      catalog.externalCatalog.dropFunction("default", "gone")
+      val tableFunction = SQLFunction(ident, None,
+        scala.util.Right(new StructType().add("x", IntegerType)),
+        None, Some("SELECT 1"), None, None, Some(true), Some(true), isTableFunc = true, Map.empty)
+      catalog.registerSQLTableFunction(tableFunction, overrideIfExists = false)
+      assert(catalog.isRegisteredFunction(ident))
+      intercept[NoSuchPermanentFunctionException](catalog.alterFunction(function))
+      assert(!catalog.isRegisteredFunction(ident))
+    }
+  }
+
+  test("alterFunction does not overwrite a procedure of the same name") {
+    withEmptyCatalog { catalog =>
+      val ident = FunctionIdentifier("kept_proc", Some("default"))
+      val procedure = StoredProcedureDefinition(ident, None, "BEGIN SELECT 1; END", None, None,
+        Map.empty, None, 1L)
+      // The procedure is created as another session would, after this one cached a function.
+      catalog.externalCatalog.createFunction("default", procedure.toCatalogFunction)
+      checkError(
+        exception = intercept[AnalysisException] {
+          catalog.alterFunction(newFunc("kept_proc", Some("default")))
+        },
+        condition = "ROUTINE_KIND_CONFLICT",
+        parameters = Map(
+          "routineName" -> "`spark_catalog`.`default`.`kept_proc`",
+          "newRoutineType" -> "function",
+          "existingRoutineType" -> "procedure"))
+      assert(catalog.getProcedure(ident).codeLiteral == "BEGIN SELECT 1; END")
+    }
+  }
+
+  test("replacing a procedure creates it under the name that was dropped") {
+    class SwitchingCatalog extends InMemoryCatalog {
+      var afterDrop: () => Unit = () => ()
+      override def dropFunction(db: String, funcName: String): Unit = {
+        super.dropFunction(db, funcName)
+        afterDrop()
+      }
+    }
+    val external = new SwitchingCatalog
+    external.createDatabase(newDb("default"), ignoreIfExists = true)
+    external.createDatabase(newDb("db2"), ignoreIfExists = true)
+    val catalog = new SessionCatalog(external)
+    val unqualified = FunctionIdentifier("pinned")
+    catalog.createProcedure(
+      StoredProcedureDefinition(unqualified, None, "BEGIN SELECT 1; END", None, None, Map.empty),
+      ignoreIfExists = false)
+    // Another thread of the session switches the current database after the drop.
+    external.afterDrop = () => catalog.setCurrentDatabase("db2")
+    catalog.replaceProcedure(
+      StoredProcedureDefinition(unqualified, None, "BEGIN SELECT 2; END", None, None, Map.empty))
+    assert(external.functionExists("default", "pinned"))
+    assert(!external.functionExists("db2", "pinned"))
+    assert(catalog.getProcedure(FunctionIdentifier("pinned", Some("default"))).codeLiteral ==
+      "BEGIN SELECT 2; END")
+  }
+
+  test("listProcedures skips a procedure that vanishes after it was listed") {
+    class VanishingCatalog extends InMemoryCatalog {
+      var dropOnRead: Option[String] = None
+      override def getFunction(db: String, funcName: String): CatalogFunction = {
+        if (dropOnRead.contains(funcName)) {
+          dropOnRead = None
+          super.dropFunction(db, funcName)
+        }
+        super.getFunction(db, funcName)
+      }
+    }
+    val external = new VanishingCatalog
+    external.createDatabase(newDb("default"), ignoreIfExists = true)
+    val catalog = new SessionCatalog(external)
+    Seq("p1", "p2").foreach { name =>
+      catalog.createProcedure(
+        StoredProcedureDefinition(
+          FunctionIdentifier(name, Some("default")), None, "BEGIN SELECT 1; END", None, None,
+          Map.empty),
+        ignoreIfExists = false)
+    }
+    external.dropOnRead = Some("p1")
+    assert(catalog.listProcedures("default").map(_.ident.funcName) == Seq("p2"))
+  }
+
+  test("a listing that keeps no stored functions does not read them") {
+    class CountingCatalog extends InMemoryCatalog {
+      var listCalls = 0
+      override def listFunctionsWithClass(db: String, pattern: String): Seq[(String, String)] = {
+        listCalls += 1
+        super.listFunctionsWithClass(db, pattern)
+      }
+    }
+    val external = new CountingCatalog
+    external.createDatabase(newDb("default"), ignoreIfExists = true)
+    val catalog = new SessionCatalog(external)
+    catalog.createFunction(newFunc("stored_fn", Some("default")), ignoreIfExists = false)
+    assert(catalog.listFunctions("default", "*", includePersistent = true)
+      .exists(_._1.funcName == "stored_fn"))
+    assert(external.listCalls == 1)
+    assert(!catalog.listFunctions("default", "*", includePersistent = false)
+      .exists(_._1.funcName == "stored_fn"))
+    assert(external.listCalls == 1)
+    // The database is still checked.
+    intercept[NoSuchDatabaseException](catalog.listFunctions("missing", "*", false))
+  }
+
   test("DROP FUNCTION clears stale cached functions without dropping procedures") {
     withEmptyCatalog { catalog =>
       val ident = FunctionIdentifier("stale", Some("default"))
@@ -1956,7 +2081,9 @@ abstract class SessionCatalogSuite extends AnalysisTest with Eventually {
       catalog.createFunction(function, ignoreIfExists = false)
       catalog.registerFunction(function, overrideIfExists = false, Some(_ => Literal(1)))
       catalog.externalCatalog.dropFunction("default", "stale")
-      catalog.createProcedure(procedure, ignoreIfExists = false)
+      // Created as another session would: the session catalog evicts nothing, so only
+      // dropFunction can evict the cached function.
+      catalog.externalCatalog.createFunction("default", procedure.toCatalogFunction)
       catalog.dropFunction(ident, ignoreIfNotExists = true)
       assert(!catalog.isRegisteredFunction(ident))
       assert(catalog.procedureExists(ident))
@@ -1968,7 +2095,9 @@ abstract class SessionCatalogSuite extends AnalysisTest with Eventually {
       catalog.createUserDefinedFunction(tableFunction, ignoreIfExists = false)
       catalog.registerSQLTableFunction(tableFunction, overrideIfExists = false)
       catalog.externalCatalog.dropFunction("default", "stale")
-      catalog.createProcedure(procedure, ignoreIfExists = false)
+      // Created as another session would: the session catalog evicts nothing, so only
+      // dropFunction can evict the cached function.
+      catalog.externalCatalog.createFunction("default", procedure.toCatalogFunction)
       catalog.dropFunction(ident, ignoreIfNotExists = true)
       assert(!catalog.isRegisteredFunction(ident))
       assert(catalog.procedureExists(ident))

@@ -335,9 +335,7 @@ private[hive] trait HiveClient {
    * and later) could avoid the per-function calls; that is left as a follow-up.
    */
   def listFunctionsWithClass(db: String, pattern: String): Seq[(String, String)] = {
-    val names = listFunctions(db, pattern)
-    if (names.isEmpty) return Seq.empty
-    names.flatMap { name =>
+    listFunctions(db, pattern).flatMap { name =>
       getFunctionOption(db, name).map(f => name -> f.className)
     }
   }

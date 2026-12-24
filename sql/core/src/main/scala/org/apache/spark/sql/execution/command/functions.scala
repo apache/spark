@@ -296,7 +296,7 @@ case class ShowFunctionsCommand(
     // match any sequence of characters (including no characters).
     val functionNames =
       sparkSession.sessionState.catalog
-        .listFunctions(db, pattern.getOrElse("*"))
+        .listFunctions(db, pattern.getOrElse("*"), includePersistent = showUserFunctions)
         .collect {
           case (f, "USER") if showUserFunctions => f.displayNameForShowFunctions
           case (f, "SYSTEM") if showSystemFunctions => f.displayNameForShowFunctions

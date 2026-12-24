@@ -671,7 +671,7 @@ class InMemoryCatalog(
   }
 
   override def getFunction(db: String, funcName: String): CatalogFunction = synchronized {
-    requireFunctionExists(db, funcName)
+    requireDbExists(db)
     catalog(db).functions.getOrElse(funcName, throw new NoSuchFunctionException(db, funcName))
   }
 

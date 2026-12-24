@@ -1845,11 +1845,16 @@ class SessionCatalog(
   }
 
   /**
-   * Replaces an existing procedure. The new definition is serialized and validated before the old
-   * one is dropped, so a definition that cannot be stored, for example one that is too large,
-   * never removes the procedure it was meant to replace. The metastore cannot replace the
-   * resources of a function, so the old definition is dropped and the new one is created; if
-   * creating the new one fails, the old definition is put back.
+   * Replaces an existing procedure. The old procedure is read, and the new definition is
+   * serialized and size-checked, before anything is dropped, so a missing old procedure, or a new
+   * definition that cannot be stored, for example one that is too large, fails before anything
+   * changes. The metastore cannot replace the resources of a function, so the old definition is
+   * then dropped and the new one is created. If creating the new one fails, putting the old
+   * definition back is best effort: the restore can fail too, for example when another session
+   * creates a function of that name in between or the metastore is unavailable, and then the
+   * procedure no longer exists and the first error is thrown with the restore error suppressed.
+   * A restored definition is the parsed copy of the old one, which leaves out the keys that this
+   * version does not know.
    */
   def replaceProcedure(procedure: StoredProcedure): Unit = {
     val ident = qualifyIdentifier(procedure.ident)
@@ -1857,7 +1862,8 @@ class SessionCatalog(
     val previous = getProcedure(ident)
     dropProcedure(ident, ignoreIfNotExists = false)
     try {
-      createProcedure(procedure, ignoreIfExists = false)
+      // Created under the name that was dropped, whatever the current database is by now.
+      createProcedure(procedure.copyWithNewName(ident), ignoreIfExists = false)
     } catch {
       case NonFatal(e) =>
         try {
@@ -1907,7 +1913,13 @@ class SessionCatalog(
   def listProcedures(db: String): Seq[StoredProcedure] = listProcedures(db, "*")
 
   def listProcedures(db: String, pattern: String): Seq[StoredProcedure] = {
-    listProcedureNames(db, pattern).map(getProcedure)
+    val dbName = format(db)
+    // A procedure that another session drops, or replaces, after it was listed is skipped.
+    listProcedureNames(db, pattern).flatMap { ident =>
+      storedFunction(dbName, ident.funcName)
+        .filter(f => StoredProcedure.isSQLProcedure(f.className))
+        .map(f => StoredProcedure.fromCatalogFunction(f.copy(identifier = ident)))
+    }
   }
 
   def listProcedureNames(db: String, pattern: String): Seq[FunctionIdentifier] = {
@@ -1955,13 +1967,14 @@ class SessionCatalog(
     val db = qualifiedIdent.database.get
     requireDbExists(db)
     val newFuncDefinition = funcDefinition.copy(identifier = qualifiedIdent)
+    // A cached function may outlive its metastore entry or a cross-session replacement. It is
+    // evicted before the stored record is read, so a retry does not take the same path again.
+    functionRegistry.dropFunction(qualifiedIdent)
+    tableFunctionRegistry.dropFunction(qualifiedIdent)
     storedFunction(db, qualifiedIdent.funcName) match {
       case Some(existing) if StoredProcedure.isSQLProcedure(existing.className) =>
         throw routineKindConflict(qualifiedIdent, "function", "procedure")
       case Some(_) =>
-        if (functionRegistry.functionExists(qualifiedIdent)) {
-          functionRegistry.dropFunction(qualifiedIdent)
-        }
         externalCatalog.alterFunction(db, newFuncDefinition)
       case None =>
         throw new NoSuchPermanentFunctionException(db = db, func = qualifiedIdent.funcName)
@@ -3162,12 +3175,28 @@ class SessionCatalog(
    * defined).
    */
   def listFunctions(db: String, pattern: String): Seq[(FunctionIdentifier, String)] = {
+    listFunctions(db, pattern, includePersistent = true)
+  }
+
+  /**
+   * Like `listFunctions(db, pattern)`, but with `includePersistent = false` the functions stored
+   * in the external catalog are not read. The database is still checked. This
+   * serves the listings that keep only built-in functions, which would discard the stored ones.
+   */
+  def listFunctions(
+      db: String,
+      pattern: String,
+      includePersistent: Boolean): Seq[(FunctionIdentifier, String)] = {
     val dbName = format(db)
     requireDbExists(dbName)
-    val dbFunctions = externalCatalog.listFunctionsWithClass(dbName, pattern)
-      .collect { case (name, className) if !StoredProcedure.isSQLProcedure(className) =>
-        FunctionIdentifier(name, Some(dbName))
-      }
+    val dbFunctions = if (includePersistent) {
+      externalCatalog.listFunctionsWithClass(dbName, pattern)
+        .collect { case (name, className) if !StoredProcedure.isSQLProcedure(className) =>
+          FunctionIdentifier(name, Some(dbName))
+        }
+    } else {
+      Seq.empty
+    }
     val loadedFunctions = listBuiltinAndTempFunctions(pattern)
     val functions = dbFunctions ++ loadedFunctions
     // The session catalog caches some persistent functions in the FunctionRegistry

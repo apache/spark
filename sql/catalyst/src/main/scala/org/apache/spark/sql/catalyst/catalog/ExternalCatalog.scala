@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.catalyst.catalog
 
-import org.apache.spark.sql.catalyst.analysis.{FunctionAlreadyExistsException, NoSuchFunctionException, NoSuchNamespaceException, NoSuchPermanentFunctionException, NoSuchTableException}
+import org.apache.spark.sql.catalyst.analysis.{FunctionAlreadyExistsException, NoSuchFunctionException, NoSuchNamespaceException, NoSuchTableException}
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.types.StructType
@@ -318,14 +318,9 @@ trait ExternalCatalog {
 
   def listFunctions(db: String, pattern: String): Seq[String]
 
-  /** List routine names and class markers; the default fetches each matching routine by name. */
-  def listFunctionsWithClass(db: String, pattern: String): Seq[(String, String)] = {
-    listFunctions(db, pattern).flatMap { name =>
-      try {
-        Some(name -> getFunction(db, name).className)
-      } catch {
-        case _: NoSuchFunctionException | _: NoSuchPermanentFunctionException => None
-      }
-    }
-  }
+  /**
+   * List routine names and class markers. A function that is dropped while the listing runs is
+   * skipped.
+   */
+  def listFunctionsWithClass(db: String, pattern: String): Seq[(String, String)]
 }
