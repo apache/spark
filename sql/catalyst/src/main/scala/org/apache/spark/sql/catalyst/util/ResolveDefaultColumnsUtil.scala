@@ -229,7 +229,7 @@ object ResolveDefaultColumns extends QueryErrorsBase
 
   /**
    * Parses and analyzes the DEFAULT column SQL string, returning an error upon failure. The string
-   * is stored text: the parser already checked it when the DEFAULT clause was written.
+   * is stored text, read as it is, whether a DEFAULT clause or a catalog or connector supplied it.
    *
    * @return Result of the analysis and constant-folding operation.
    */

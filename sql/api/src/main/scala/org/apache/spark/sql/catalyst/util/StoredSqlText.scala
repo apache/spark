@@ -14,10 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
 package org.apache.spark.sql.catalyst.util
-
-import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Parses SQL text that Spark stored earlier, such as the signature of a SQL function, a column
@@ -25,26 +22,30 @@ import org.apache.spark.sql.internal.SQLConf
  */
 private[sql] object StoredSqlText {
 
-  private val OBJECT_WORD = """(?i)\bobject\b""".r
+  private val parsingStoredText = ThreadLocal.withInitial[Boolean](() => false)
+
+  private[sql] def isParsingStoredText: Boolean = parsingStoredText.get()
 
   /**
    * Runs `parse`, which must parse the stored `text`, so that it accepts OBJECT attributes that
-   * differ only in case whatever the current session uses. They were checked when the text was
-   * written. Text that does not mention OBJECT is parsed under the current settings as they are.
+   * differ only in case whatever the current session uses: stored text, including text that a
+   * catalog or connector supplies, is read as it is. Only that check changes: `parse` runs under
+   * the current settings, so every other decision of the parser, such as how a quoted-regex
+   * column reference matches column names, follows them.
    *
    * Do not use this for text that a user is introducing, which must be checked.
    */
   def withStoredText[T](text: String)(parse: => T): T = {
-    val current = SQLConf.get
-    if (current.caseSensitiveAnalysis || OBJECT_WORD.findFirstIn(text).isEmpty) {
+    val prev = parsingStoredText.get()
+    if (prev) {
       parse
     } else {
-      // Copy the settings directly: `clone` rejects removed configs, which the captured conf of a
-      // view or SQL function can contain.
-      val conf = new SQLConf()
-      current.getAllConfs.foreach { case (k, v) => conf.settings.put(k, v) }
-      conf.setConf(SQLConf.CASE_SENSITIVE, true)
-      SQLConf.withExistingConf(conf)(parse)
+      parsingStoredText.set(true)
+      try {
+        parse
+      } finally {
+        parsingStoredText.set(prev)
+      }
     }
   }
 }

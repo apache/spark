@@ -37,13 +37,13 @@ class StoredSqlTextSuite extends SparkFunSuite with SQLHelper {
         SQLConf.CASE_SENSITIVE.key -> "false")(f)
   }
 
-  test("SPARK-62156: only stored text that mentions OBJECT is read case-sensitively") {
+  test("SPARK-62156: stored text keeps the session settings and accepts OBJECT attributes") {
     withCaseInsensitiveObjects {
       val session = SQLConf.get
       Seq("OBJECT<a: INT, A: INT>", "array<object<a int, A int>>").foreach { text =>
         StoredSqlText.withStoredText(text) {
-          assert(SQLConf.get.caseSensitiveAnalysis)
-          assert(SQLConf.get.objectTypeEnabled)
+          assert(SQLConf.get eq session)
+          assert(!SQLConf.get.caseSensitiveAnalysis)
           assert(CatalystSqlParser.parseDataType(text).existsRecursively(_ == mixed))
         }
       }
@@ -52,6 +52,7 @@ class StoredSqlTextSuite extends SparkFunSuite with SQLHelper {
         StoredSqlText.withStoredText(text)(assert(SQLConf.get eq session))
       }
       assert(SQLConf.get eq session)
+      assert(!StoredSqlText.isParsingStoredText)
       // Text that a user writes is still checked.
       val e = intercept[AnalysisException](CatalystSqlParser.parseDataType(mixed.sql))
       assert(e.getCondition === "OBJECT_DUPLICATE_ATTRIBUTE")

@@ -2491,6 +2491,23 @@ class CheckConstraintSuite extends QueryTest with CommandSuiteBase with DDLComma
     }
   }
 
+  test("SPARK-62156: constraint mentioning object keeps session case sensitivity for regex") {
+    withSQLConf(
+        SQLConf.CASE_SENSITIVE.key -> "false",
+        SQLConf.SUPPORT_QUOTED_REGEX_COLUMN_NAME.key -> "true",
+        SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_CHECK_CONSTRAINT.key -> "true") {
+      withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { t =>
+        sql(s"CREATE TABLE $t (id INT) $defaultUsing")
+        val check = Constraint.check("c1")
+          .predicateSql("size(array(`(ID)`)) = 1 OR 'object' = 'x'").build()
+        spark.sessionState.catalogManager.catalog(nonPartitionCatalog).asInstanceOf[TableCatalog]
+          .alterTable(Identifier.of(Array("ns"), "tbl"), TableChange.addConstraint(check, null))
+        sql(s"INSERT INTO $t VALUES (1)")
+        checkAnswer(spark.table(t), Row(1))
+      }
+    }
+  }
+
   test("SPARK-61893: a writer with first-class CHAR/VARCHAR types reads a constraint") {
     for {
       config <- Seq(

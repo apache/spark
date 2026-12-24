@@ -2611,6 +2611,25 @@ class GeneratedColumnWriteSuite extends QueryTest with DatasourceV2SQLBase {
     }
   }
 
+  test("SPARK-62156: stored text mentioning object keeps session case sensitivity for regex") {
+    val tblName = "my_tab"
+    withTable(s"testcat.$tblName") {
+      withSQLConf(
+          SQLConf.CASE_SENSITIVE.key -> "false",
+          SQLConf.SUPPORT_QUOTED_REGEX_COLUMN_NAME.key -> "true",
+          SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_GENERATED_COLUMN.key -> "true") {
+        createCatalogTable(tblName,
+          Array(
+            Column.create("a", IntegerType),
+            Column.builderFor("b", IntegerType)
+              .generationExpression("size(array(`(A)`)) + 0 * length('object')").build()))
+        sql(s"INSERT INTO testcat.$tblName(a) VALUES (1)")
+        sql(s"INSERT INTO testcat.$tblName VALUES (2, 1)")
+        checkAnswer(spark.table(s"testcat.$tblName"), Seq(Row(1, 1), Row(2, 1)))
+      }
+    }
+  }
+
   test("SPARK-60757: a V2 expression without a text that does not convert names its column") {
     val tblName = "my_tab"
     val genExpr = new GeneralScalarExpression("NOT_A_FUNCTION", Array.empty[V2Expression])
