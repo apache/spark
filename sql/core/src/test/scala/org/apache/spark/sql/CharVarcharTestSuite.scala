@@ -71,7 +71,7 @@ import org.apache.spark.sql.sources.{
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
-import org.apache.spark.tags.DataSourceV2Test
+import org.apache.spark.tags.{DataSourceV2Test, SlowSQLTest}
 import org.apache.spark.unsafe.types.UTF8String
 
 // The base trait for char/varchar tests that need to be run with different table implementations.
@@ -1699,6 +1699,7 @@ trait CharVarcharTestSuite extends QueryTest {
 }
 
 // Some basic char/varchar tests which doesn't rely on table implementation.
+@SlowSQLTest
 class BasicCharVarcharTestSuite extends SharedSparkSession {
   import testImplicits._
 
@@ -4879,6 +4880,7 @@ class BasicCharVarcharTestSuite extends SharedSparkSession {
   }
 }
 
+@SlowSQLTest
 class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSparkSession {
   override def format: String = "parquet"
   override protected def sparkConf: SparkConf = {
@@ -5759,6 +5761,7 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
  * Runs the file source tests with the scan that normalizes the CHAR and VARCHAR values it
  * returns, see spark.sql.charVarchar.readSideInScan.enabled.
  */
+@SlowSQLTest
 class FileSourceCharVarcharScanTestSuite extends FileSourceCharVarcharTestSuite {
   override protected def sparkConf: SparkConf = {
     super.sparkConf.set(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key, "true")
