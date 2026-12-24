@@ -297,16 +297,20 @@ private[parquet] object ParquetTypeOps {
    * encoding, if any. Used by `ParquetFilters` (via its FrameworkFilterOps extractor) so
    * framework types participate in predicate pushdown with no per-type changes there.
    *
-   * Only the primitive name + logical annotation are matched, not the type length. That is
-   * sufficient today because every registered ops is a fixed-width primitive (getTypeLength == 0),
-   * so length carries no information. A future FIXED_LEN_BYTE_ARRAY-backed ops would need length
-   * added to the key to disambiguate widths.
+   * A FIXED_LEN_BYTE_ARRAY encoding also requires an exact width match.
    */
   private[parquet] def filterOpsFor(
       logicalTypeAnnotation: LogicalTypeAnnotation,
       primitiveTypeName: PrimitiveTypeName): Option[ParquetFilterOps] =
+    filterOpsFor(logicalTypeAnnotation, primitiveTypeName, 0)
+
+  private[parquet] def filterOpsFor(
+      logicalTypeAnnotation: LogicalTypeAnnotation,
+      primitiveTypeName: PrimitiveTypeName,
+      typeLength: Int): Option[ParquetFilterOps] =
     filterOpsList.find { ops =>
       ops.primitiveTypeName == primitiveTypeName &&
+        ops.typeLength == typeLength &&
         ops.logicalTypeAnnotation == logicalTypeAnnotation
     }
 
@@ -319,5 +323,6 @@ private[parquet] object ParquetTypeOps {
     TimeTypeParquetOps.filterOps,
     TimeTypeParquetOps.filterOpsAdjustedToUtc,
     TimestampNanosParquetOps.ltzFilterOps,
-    TimestampNanosParquetOps.ntzFilterOps)
+    TimestampNanosParquetOps.ntzFilterOps,
+    UuidTypeParquetOps.filterOps)
 }

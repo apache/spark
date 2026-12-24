@@ -61,6 +61,12 @@ private[parquet] trait ParquetFilterOps {
   /** The Parquet primitive type of the column this ops handles. */
   def primitiveTypeName: PrimitiveTypeName
 
+  /** The required FIXED_LEN_BYTE_ARRAY width, or zero for other primitives. */
+  def typeLength: Int = 0
+
+  /** Whether to decline even null filters when field IDs can redirect a name-based lookup. */
+  def requiresNameMapping: Boolean = false
+
   /** Whether `value` (a non-null external filter value) is pushable for this type. */
   def acceptsValue(value: Any): Boolean
 

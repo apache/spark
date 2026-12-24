@@ -461,9 +461,15 @@ class ParquetFilters(
    * (TIME(MICROS) -> micros Long), which now lives in TimeTypeParquetOps.filterOps.
    */
   private object FrameworkFilterOps {
+    // A requested field (or a parent struct) can be matched by ID to a different file column.
+    // Name-based statistics then describe the wrong values, including the wrong null counts.
+    private lazy val hasFieldIds = readSchema.exists(ParquetUtils.hasFieldIds)
+
     def unapply(parquetSchemaType: ParquetSchemaType): Option[ParquetFilterOps] =
       ParquetTypeOps.filterOpsFor(
-        parquetSchemaType.logicalTypeAnnotation, parquetSchemaType.primitiveTypeName)
+        parquetSchemaType.logicalTypeAnnotation,
+        parquetSchemaType.primitiveTypeName,
+        parquetSchemaType.length).filterNot(ops => ops.requiresNameMapping && hasFieldIds)
   }
 
   private def dateToDays(date: Any): Int = {
