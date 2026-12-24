@@ -177,6 +177,19 @@ class PartiallySerializedBlockSuite
     partiallySerializedBlock.discard()
   }
 
+  test("SPARK-62048: discard() disposes the unrolled buffer when it was already created") {
+    val partiallySerializedBlock = partiallyUnroll((1 to 10).iterator, 2)
+    // Evaluate the lazy unrolled buffer, which hands the chunks to a ChunkedByteBuffer.
+    val unrolled = partiallySerializedBlock.getUnrolledChunkedByteBuffer
+    partiallySerializedBlock.discard()
+    // The buffer that owns the chunks is disposed, not the output stream they came from.
+    Mockito.verify(unrolled).dispose()
+    Mockito.verify(lastBbos, Mockito.never()).dispose()
+    Mockito.verify(lastBbos, Mockito.times(1)).toChunkedByteBuffer
+    Mockito.verify(memoryStore).releaseUnrollMemoryForThisTask(
+      MemoryMode.ON_HEAP, partiallySerializedBlock.unrollMemory)
+  }
+
   test("cannot call valuesIterator() more than once") {
     val partiallySerializedBlock = partiallyUnroll((1 to 10).iterator, 2)
     partiallySerializedBlock.valuesIterator

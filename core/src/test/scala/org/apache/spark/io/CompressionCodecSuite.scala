@@ -258,11 +258,16 @@ class CompressionCodecSuite extends SparkFunSuite {
   }
 
   // Runs the blocking-close check once for each PLZFSinkGate method that the codec's writer
-  // thread can call. compress-lzf 1.2.1 writes its chunks with write(byte[]).
+  // thread can call, and for each way to close. Closing the gate directly pins the gate's own
+  // locking: the guard's close() reads `closeStarted` first, which also waits for the lock.
+  // compress-lzf 1.2.1 writes its chunks with write(byte[]).
   private def testFailedCloseWaitsForInFlightCall(
       callName: String)(call: OutputStream => Unit): Unit = {
-    test(s"SPARK-62048: a failed parallel lzf close waits for an in-flight $callName") {
-      failedCloseWaitsForInFlightCall(call)
+    Seq(true, false).foreach { closeGate =>
+      val closeName = if (closeGate) "gate close()" else "guard close()"
+      test(s"SPARK-62048: a failed parallel lzf $closeName waits for an in-flight $callName") {
+        failedCloseWaitsForInFlightCall(call, closeGate)
+      }
     }
   }
 
@@ -271,7 +276,9 @@ class CompressionCodecSuite extends SparkFunSuite {
   testFailedCloseWaitsForInFlightCall("write(byte[], int, int)")(_.write(Array[Byte](1), 0, 1))
   testFailedCloseWaitsForInFlightCall("flush()")(_.flush())
 
-  private def failedCloseWaitsForInFlightCall(call: OutputStream => Unit): Unit = {
+  private def failedCloseWaitsForInFlightCall(
+      call: OutputStream => Unit,
+      closeGate: Boolean): Unit = {
     val failure = new RuntimeException(new InterruptedException("interrupted"))
     val inner = new OutputStream {
       override def write(b: Int): Unit = throw failure
@@ -298,7 +305,7 @@ class CompressionCodecSuite extends SparkFunSuite {
 
     val writer = new Thread(() => call(gate))
     val closer = new Thread(() => {
-      out.close()
+      if (closeGate) gate.close() else out.close()
       events.add("close returned")
     })
     writer.setDaemon(true)

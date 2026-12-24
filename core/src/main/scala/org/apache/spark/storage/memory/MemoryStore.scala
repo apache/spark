@@ -762,6 +762,8 @@ private class SerializedValuesHolder[T](
   // The compression stream that `serializationStream` writes to. It is kept so that
   // `closeOnFailure()` can close it when closing `serializationStream` fails.
   private[this] var compressedStream: OutputStream = _
+  // Records a failure of the compression stream's close(), which the serializer might swallow.
+  private[this] var closeRecorder: CloseRecordingOutputStream = _
   val serializationStream: SerializationStream = {
     val autoPick = !blockId.isInstanceOf[StreamBlockId]
     val ser = serializerManager.getSerializer(classTag, autoPick).newInstance()
@@ -773,8 +775,9 @@ private class SerializedValuesHolder[T](
       case stream: FailureGuardedLZFOutputStream => stream
       case stream => new CloseOnceOutputStream(stream)
     }
+    closeRecorder = new CloseRecordingOutputStream(compressedStream)
     Utils.tryWithSafeFailureCallback {
-      ser.serializeStream(compressedStream)
+      ser.serializeStream(closeRecorder)
     } {
       // No holder reaches the caller to clean up, so close the compressed stream here.
       redirectableStream.setOutputStream(OutputStream.nullOutputStream())
@@ -793,11 +796,18 @@ private class SerializedValuesHolder[T](
     override def flush(): Unit = serializationStream.flush()
 
     override def close(): Unit = Utils.tryWithSafeFailureCallback {
-      serializationStream.close()
+      closeSerializationStream()
     } {
       redirectableStream.setOutputStream(OutputStream.nullOutputStream())
       compressedStream.close()
     }
+  }
+
+  // Kryo swallows an IOException from closing its output stream, so a failure to finish the
+  // compressed data would otherwise look like a successful close.
+  private def closeSerializationStream(): Unit = {
+    serializationStream.close()
+    closeRecorder.throwCloseError()
   }
 
   override def storeValue(value: T): Unit = {
@@ -814,7 +824,7 @@ private class SerializedValuesHolder[T](
 
   override def getBuilder(): MemoryEntryBuilder[T] = new MemoryEntryBuilder[T] {
     // We successfully unrolled the entirety of this block
-    serializationStream.close()
+    closeSerializationStream()
     serializationStreamClosed = true
 
     override def preciseSize: Long = bbos.size
@@ -923,6 +933,33 @@ private class CloseOnceOutputStream(out: OutputStream) extends FilterOutputStrea
       closed = true
       out.close()
     }
+  }
+}
+
+/**
+ * An [[OutputStream]] which remembers the failure of closing the stream it wraps. Kryo ignores an
+ * IOException from closing its output stream, so the caller of the serializer's close() uses
+ * [[throwCloseError]] to learn that the stream failed to finish.
+ */
+private class CloseRecordingOutputStream(out: OutputStream) extends FilterOutputStream(out) {
+  private[this] var closeError: Throwable = _
+
+  override def write(b: Int): Unit = out.write(b)
+
+  override def write(b: Array[Byte], off: Int, len: Int): Unit = out.write(b, off, len)
+
+  override def close(): Unit = {
+    try {
+      out.close()
+    } catch {
+      case t: Throwable =>
+        closeError = t
+        throw t
+    }
+  }
+
+  def throwCloseError(): Unit = {
+    if (closeError != null) throw closeError
   }
 }
 

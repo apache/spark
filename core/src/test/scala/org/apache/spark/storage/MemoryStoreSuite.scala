@@ -687,48 +687,41 @@ class MemoryStoreSuite
     assert(allocator.getAllocatedMemory == 0)
   }
 
-  Seq(false, true).foreach { interrupted =>
-    test(s"SPARK-62048: MemoryStore retries parallel lzf close, interrupted=$interrupted") {
-      val failure = if (interrupted) {
-        new RuntimeException(new InterruptedException("buffer pool interrupted"))
-      } else {
-        new IOException("writer failed")
-      }
-      var codecCloseCalls = 0
-      var sinkCloseCalls = 0
-      val compressionConf = conf.clone
-        .set(IO_COMPRESSION_CODEC, "lzf")
-        .set(IO_COMPRESSION_LZF_PARALLEL, true)
-        .set(RDD_COMPRESS, true)
-      val manager = new SerializerManager(new JavaSerializer(compressionConf), compressionConf) {
-        override def wrapForCompression(blockId: BlockId, sink: OutputStream): OutputStream = {
-          val trackedSink = new FilterOutputStream(sink) {
-            override def close(): Unit = {
-              sinkCloseCalls += 1
-              out.close()
-            }
-          }
-          // Stand in for PLZFOutputStream failing before it reaches its final sink flush.
-          val codec = new FilterOutputStream(trackedSink) {
-            private var closed = false
-            override def close(): Unit = {
-              codecCloseCalls += 1
-              if (codecCloseCalls == 1) throw failure
-              if (!closed) {
-                closed = true
-                out.close()
-              }
-            }
-          }
-          new FailureGuardedLZFOutputStream(codec, trackedSink)
+  /**
+   * A SerializerManager that compresses RDD blocks with the parallel LZF failure guard around a
+   * stand-in for PLZFOutputStream, whose first close() throws `failure`.
+   */
+  private class FailingParallelLzfManager(ser: Serializer, failure: Throwable)
+    extends SerializerManager(ser, conf.clone
+      .set(IO_COMPRESSION_CODEC, "lzf")
+      .set(IO_COMPRESSION_LZF_PARALLEL, true)
+      .set(RDD_COMPRESS, true)) {
+    var codecCloseCalls = 0
+    var sinkCloseCalls = 0
+
+    override def wrapForCompression(blockId: BlockId, sink: OutputStream): OutputStream = {
+      val trackedSink = new FilterOutputStream(sink) {
+        override def close(): Unit = {
+          sinkCloseCalls += 1
+          out.close()
         }
       }
-      val (memoryStore, _) = makeMemoryStore(12000, manager)
-      val thrown = intercept[Exception] {
-        memoryStore.putIteratorAsBytes(
-          rdd(0, 0), Iterator[Any](1), ClassTag.Any, MemoryMode.ON_HEAP)
+      // Stand in for PLZFOutputStream failing before it reaches its final sink flush.
+      val codec = new FilterOutputStream(trackedSink) {
+        private var closed = false
+        override def close(): Unit = {
+          codecCloseCalls += 1
+          if (codecCloseCalls == 1) throw failure
+          if (!closed) {
+            closed = true
+            out.close()
+          }
+        }
       }
-      assert(thrown eq failure)
+      new FailureGuardedLZFOutputStream(codec, trackedSink)
+    }
+
+    def assertClosedAfterRetry(interrupted: Boolean): Unit = {
       assert(sinkCloseCalls === 1, s"interrupted=$interrupted")
       if (interrupted) {
         assert(codecCloseCalls === 1)
@@ -738,15 +731,82 @@ class MemoryStoreSuite
     }
   }
 
-  Seq("flush", "close").foreach { failAt =>
-    test(s"SPARK-62048: MemoryStore retries parallel lzf after final sink $failAt failure") {
+  private def closeFailure(interrupted: Boolean): Exception = {
+    if (interrupted) {
+      new RuntimeException(new InterruptedException("buffer pool interrupted"))
+    } else {
+      new IOException("writer failed")
+    }
+  }
+
+  // Kryo ignores an IOException from closing its output stream, so cover it as well as Java.
+  for (interrupted <- Seq(false, true); ser <- testSerializers) {
+    test("SPARK-62048: MemoryStore retries parallel lzf close, " +
+        s"interrupted=$interrupted, ${ser.getClass.getSimpleName}") {
+      val failure = closeFailure(interrupted)
+      val manager = new FailingParallelLzfManager(ser, failure)
+      val (memoryStore, _) = makeMemoryStore(12000, manager)
+      val blockId = rdd(0, 0)
+      val thrown = intercept[Exception] {
+        memoryStore.putIteratorAsBytes(
+          blockId, Iterator[Any](1), ClassTag.Any, MemoryMode.ON_HEAP)
+      }
+      assert(thrown eq failure)
+      assert(!memoryStore.contains(blockId))
+      manager.assertClosedAfterRetry(interrupted)
+    }
+  }
+
+  for (interrupted <- Seq(false, true); ser <- testSerializers;
+      action <- Seq("discard", "finishWritingToStream")) {
+    test(s"SPARK-62048: a partial block with parallel lzf retries a failed close in $action, " +
+        s"interrupted=$interrupted, ${ser.getClass.getSimpleName}") {
+      val failure = closeFailure(interrupted)
+      val manager = new FailingParallelLzfManager(ser, failure)
+      val (memoryStore, _) = makeMemoryStore(12000, manager)
+      val random = new Random(42)
+      // The values do not fit in the store, so the put returns a partially serialized block.
+      val values = Iterator.fill[Any](100) {
+        val bytes = new Array[Byte](1000)
+        random.nextBytes(bytes)
+        bytes
+      }
+      val tc = TaskContext.empty()
+      TaskContext.setTaskContext(tc)
+      try {
+        val partial = memoryStore.putIteratorAsBytes(
+          rdd(0, 0), values, ClassTag.Any, MemoryMode.ON_HEAP).swap.getOrElse(fail())
+        // Nothing has closed the stream yet, so the failure comes from the partial block.
+        assert(manager.codecCloseCalls === 0)
+        val thrown = intercept[Exception] {
+          if (action == "discard") {
+            partial.discard()
+          } else {
+            partial.finishWritingToStream(new ByteBufferOutputStream())
+          }
+        }
+        assert(thrown eq failure)
+        manager.assertClosedAfterRetry(interrupted)
+        if (action == "discard") {
+          assert(memoryStore.currentUnrollMemoryForThisTask === 0)
+        }
+      } finally {
+        tc.asInstanceOf[TaskContextImpl].markTaskCompleted(None)
+        TaskContext.unset()
+      }
+    }
+  }
+
+  for (failAt <- Seq("flush", "close"); ser <- testSerializers) {
+    test(s"SPARK-62048: MemoryStore retries parallel lzf after final sink $failAt failure, " +
+        ser.getClass.getSimpleName) {
       val failure = new IOException(s"sink $failAt failed")
       var sinkCloseCalls = 0
       val compressionConf = conf.clone
         .set(IO_COMPRESSION_CODEC, "lzf")
         .set(IO_COMPRESSION_LZF_PARALLEL, true)
         .set(RDD_COMPRESS, true)
-      val manager = new SerializerManager(new JavaSerializer(compressionConf), compressionConf) {
+      val manager = new SerializerManager(ser, compressionConf) {
         override def wrapForChecksum(checksum: Option[Checksum], sink: OutputStream)
             : OutputStream = {
           // Inject a sink failure inside the real PLZFOutputStream's final flush or close.
