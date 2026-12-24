@@ -280,10 +280,12 @@ case class BroadcastQueryStageExec(
  *
  * @param id the query stage id.
  * @param plan the underlying plan.
+ * @param context the adaptive execution context shared by stages of the same query.
  */
 case class TableCacheQueryStageExec(
     override val id: Int,
-    override val plan: SparkPlan) extends QueryStageExec {
+    override val plan: SparkPlan,
+    @transient context: AdaptiveExecutionContext) extends QueryStageExec {
 
   @transient val inMemoryTableScan = plan match {
     case i: InMemoryTableScanLike => i
@@ -292,20 +294,20 @@ case class TableCacheQueryStageExec(
   }
 
   @transient
-  private[adaptive] lazy val cacheRDD: RDD[CachedBatch] = inMemoryTableScan.baseCacheRDD()
-
-  @transient
   private lazy val future: Future[Unit] = {
     if (inMemoryTableScan.isMaterialized) {
       Future.successful(())
     } else {
-      sparkContext.submitJob(
-        cacheRDD,
-        (_: Iterator[CachedBatch]) => (),
-        0 until cacheRDD.getNumPartitions,
-        (_: Int, _: Unit) => (),
-        ()
-      )
+      val rdd = inMemoryTableScan.baseCacheRDD()
+      context.cacheBuilds.computeIfAbsent(rdd.id, _ => {
+        sparkContext.submitJob(
+          rdd,
+          (_: Iterator[CachedBatch]) => (),
+          0 until rdd.getNumPartitions,
+          (_: Int, _: Unit) => (),
+          ()
+        )
+      })
     }
   }
 

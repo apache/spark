@@ -479,7 +479,7 @@ case class AdaptiveSparkPlanExec(
             // Start materialization of all new stages and fail fast if any stages failed eagerly
             reorderedNewStages.foreach { stage =>
               try {
-                context.materializeStage(stage).onComplete { res =>
+                stage.materialize().onComplete { res =>
                   if (res.isSuccess) {
                     // record shuffle IDs for successful stages for cleanup
                     stage.plan.collect {
@@ -1241,7 +1241,7 @@ case class AdaptiveSparkPlanExec(
           throw SparkException.internalError(
             "Custom AQE rules cannot transform table scan node to something else.")
         }
-        TableCacheQueryStageExec(currentStageId, newPlan)
+        TableCacheQueryStageExec(currentStageId, newPlan, context)
     }
     currentStageId += 1
     setLogicalLinkForNewQueryStage(queryStage, plan)
@@ -1533,13 +1533,7 @@ case class AdaptiveExecutionContext(session: SparkSession, qe: QueryExecution) {
   // cannot be fully populated (e.g. MEMORY_ONLY under memory pressure).
   // Missing partitions are recomputed on demand by the underlying RDD.
   // A rebuilt cache gets a new RDD id and therefore a new build job.
-  private val cacheBuilds = new ConcurrentHashMap[Int, Future[Any]]()
-
-  private[adaptive] def materializeStage(stage: QueryStageExec): Future[Any] = stage match {
-    case s: TableCacheQueryStageExec if !s.inMemoryTableScan.isMaterialized =>
-      cacheBuilds.computeIfAbsent(s.cacheRDD.id, _ => s.materialize())
-    case _ => stage.materialize()
-  }
+  private[adaptive] val cacheBuilds = new ConcurrentHashMap[Int, Future[Unit]]()
 
   /**
    * Registry of the shared inner [[AdaptiveSparkPlanExec]] for each reused CTE, keyed by `cteId`.
