@@ -116,14 +116,14 @@ public final class CastUtils {
   }
 
   // ----- string -> floating point (ANSI: throw on invalid input) -----
-  // Mirrors castToFloatCode / castToDoubleCode: parse the string, and on a
-  // NumberFormatException fall back to the special-literal forms handled by
+  // Mirrors castToFloatCode / castToDoubleCode: trim the string with trimAllToString, parse
+  // it, and on a NumberFormatException fall back to the special-literal forms handled by
   // Cast.processFloatingPointSpecialLiterals (inf / +inf / -inf / infinity / nan,
   // case-insensitive). If that also yields no value, throw the ANSI
   // CAST_INVALID_INPUT error citing the original (untrimmed) input string.
 
   public static float stringToFloatExact(UTF8String s, QueryContext context) {
-    String str = s.toString();
+    String str = s.trimAllToString();
     try {
       return Float.parseFloat(str);
     } catch (NumberFormatException e) {
@@ -136,7 +136,7 @@ public final class CastUtils {
   }
 
   public static double stringToDoubleExact(UTF8String s, QueryContext context) {
-    String str = s.toString();
+    String str = s.trimAllToString();
     try {
       return Double.parseDouble(str);
     } catch (NumberFormatException e) {

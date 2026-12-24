@@ -104,6 +104,26 @@ class SpecialDatetimeValuesSuite extends PlanTest {
     }
   }
 
+  test("SPARK-59182: special values trim C0 control characters, spaces and DEL") {
+    def padded(value: String): Seq[String] =
+      Seq("\u0000\u001F \t" + value + "\n \u0001", "\u007F" + value + "\u007F")
+    Seq(
+      DateType -> 0,
+      TimestampType -> 0L,
+      TimestampNTZType -> 0L,
+      TimestampLTZNanosType(9) -> TimestampNanosVal.ZERO,
+      TimestampNTZNanosType(7) -> TimestampNanosVal.ZERO
+    ).foreach { case (dt, epoch) =>
+      padded("epoch").foreach { s =>
+        val cast = Cast(Literal(s), dt, Some("UTC"))
+        assert(SpecialDatetimeValues.applyForExpression(cast) == Literal(epoch, dt))
+      }
+      padded("today").foreach { s =>
+        assert(SpecialDatetimeValues.readsCurrentDate(UTF8String.fromString(s), dt))
+      }
+    }
+  }
+
   private def testSpecialTs(tsType: AtomicType, expected: Set[Long], zoneId: ZoneId): Unit = {
     val in = Project(Seq(
       Alias(Cast(Literal("epoch"), tsType, Some(zoneId.getId)), "epoch")(),

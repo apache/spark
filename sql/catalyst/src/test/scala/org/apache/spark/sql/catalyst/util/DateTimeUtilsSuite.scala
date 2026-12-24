@@ -354,6 +354,11 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
         checkStringToTimestamp(s, expected)
       }
 
+      expected = Option(time(18, 12, 15, zid = zid))
+      permuteWithWhitespaceAndControl("T18:12:15").foreach { s =>
+        checkStringToTimestamp(s, expected)
+      }
+
       permuteWithWhitespaceAndControl(
         "INVALID_INPUT", "\t", "", "2015-03-18\u000312:03:17", "2015-03-18 12:", "2015-03-18 123"
       ).foreach { s =>

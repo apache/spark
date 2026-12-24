@@ -843,7 +843,8 @@ object DateTimeUtils extends SparkDateTimeUtils {
   /**
    * Extracts special values from an input string ignoring case.
    *
-   * @param input A trimmed string
+   * @param input A string to parse. It can contain C0 control characters, spaces and DEL at both
+   *              ends, as a cast from STRING removes them.
    * @return Some special value in lower case or None.
    */
   private def extractSpecialValue(input: String): Option[String] = {
@@ -861,9 +862,10 @@ object DateTimeUtils extends SparkDateTimeUtils {
       }
     }
 
-    assert(input.trim.length == input.length)
-    if (input.length < 3 || !input(0).isLetter) return None
-    input match {
+    // `String.trim` keeps DEL (U+007F).
+    val trimmed = UTF8String.fromString(input).trimAllToString()
+    if (trimmed.length < 3 || !trimmed(0).isLetter) return None
+    trimmed match {
       case specialValueRe(v, z) if isValid(v, z) => Some(v.toLowerCase(Locale.US))
       case _ => None
     }
@@ -893,7 +895,7 @@ object DateTimeUtils extends SparkDateTimeUtils {
   }
 
   private def specialTimestampInstant(input: String, zoneId: ZoneId): Option[Instant] = {
-    extractSpecialValue(input.trim).flatMap {
+    extractSpecialValue(input).flatMap {
       case "epoch" => Some(Instant.EPOCH)
       case "now" => Some(Instant.now())
       case "today" => Some(today(zoneId).toInstant)
@@ -927,7 +929,7 @@ object DateTimeUtils extends SparkDateTimeUtils {
   }
 
   private def specialLocalDateTime(input: String, zoneId: ZoneId): Option[LocalDateTime] = {
-    extractSpecialValue(input.trim).flatMap {
+    extractSpecialValue(input).flatMap {
       case "epoch" => Some(LocalDateTime.of(1970, 1, 1, 0, 0))
       case "now" => Some(LocalDateTime.now(zoneId))
       case "today" => Some(LocalDateTime.now(zoneId).`with`(LocalTime.MIDNIGHT))
@@ -947,7 +949,7 @@ object DateTimeUtils extends SparkDateTimeUtils {
    * @return Some of days since the epoch if the conversion completed successfully otherwise None.
    */
   def convertSpecialDate(input: String, zoneId: ZoneId): Option[Int] = {
-    extractSpecialValue(input.trim).flatMap {
+    extractSpecialValue(input).flatMap {
       case "epoch" => Some(0)
       case "now" | "today" => Some(currentDate(zoneId))
       case "tomorrow" => Some(Math.addExact(currentDate(zoneId), 1))
@@ -963,7 +965,7 @@ object DateTimeUtils extends SparkDateTimeUtils {
    * @param input A string to check. It can contain trailing or leading whitespaces.
    */
   private[sql] def isEpochSpecialValue(input: String): Boolean =
-    extractSpecialValue(input.trim).contains("epoch")
+    extractSpecialValue(input).contains("epoch")
 
   /**
    * Whether `input` is a valid timestamp string with only a time part, which a cast to a timestamp

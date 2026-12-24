@@ -5209,8 +5209,10 @@ class AstBuilder extends DataTypeAstBuilder
             throw ex
         }
         if (!conf.legacyIntervalEnabled) {
-          val units = value
-            .split("\\s")
+          // Trim and split as `stringToInterval` does, on `Character.isWhitespace`, so that the
+          // type covers every unit of the value.
+          val units = UTF8String.fromString(value).trimAllToString()
+            .split("\\p{javaWhitespace}")
             .map(_.toLowerCase(Locale.ROOT).stripSuffix("s"))
             .filter(s => s != "interval" && s.matches("[a-z]+"))
           constructMultiUnitsIntervalLiteral(ctx, interval, units.toImmutableArraySeq, value)
@@ -5634,17 +5636,27 @@ class AstBuilder extends DataTypeAstBuilder
           throw QueryParsingErrors.invalidIntervalFormError(value, ctx)
         }
         if (values(i).MINUS() == null) {
-          value
-        } else if (value.startsWith("-")) {
-          value.replaceFirst("-", "")
+          // Trim as a cast to an interval type does, as `stringToInterval` trims only the ends of
+          // the joined string and rejects DEL or a C0 control character such as U+0001 inside it.
+          UTF8String.fromString(value).trimAllToString()
         } else {
-          s"-$value"
+          negateIntervalString(value)
         }
       } else {
         values(i).getText
       }
       " " + v + " " + u
     }.mkString
+  }
+
+  /**
+   * Negates the string of an interval value that has a minus sign before its quotes, e.g. in
+   * INTERVAL -'1' YEAR. Trims the string first, as a cast to an interval type does, so that the
+   * sign applies to the number rather than to a C0 control character, space or DEL before it.
+   */
+  private def negateIntervalString(value: String): String = {
+    val trimmed = UTF8String.fromString(value).trimAllToString()
+    if (trimmed.startsWith("-")) trimmed.substring(1) else s"-$trimmed"
   }
 
   /**
@@ -5676,10 +5688,8 @@ class AstBuilder extends DataTypeAstBuilder
         .map { interval =>
         if (ctx.intervalValue().MINUS() == null) {
           interval
-        } else if (interval.startsWith("-")) {
-          interval.replaceFirst("-", "")
         } else {
-          s"-$interval"
+          negateIntervalString(interval)
         }
       }.getOrElse {
         throw QueryParsingErrors.invalidFromToUnitValueError(ctx.intervalValue)

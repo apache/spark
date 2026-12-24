@@ -1075,6 +1075,97 @@ class ExpressionParserSuite extends AnalysisTest {
         stop = 12))
   }
 
+  test("SPARK-59182: typed literals trim C0 control characters, spaces and DEL") {
+    import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils._
+
+    val localDateTime = LocalDateTime.of(2016, 3, 11, 20, 54)
+    val localDateTimeWithNanos = localDateTime.withNano(123456789)
+    withSQLConf(
+      SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true",
+      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      Seq(
+        ("DATE", "2016-03-11", Literal(Date.valueOf("2016-03-11"))),
+        ("DATE", "epoch", Literal(0, DateType)),
+        ("TIME", "20:54:00", Literal(LocalTime.of(20, 54))),
+        ("TIME", "08:54:00 PM", Literal(LocalTime.of(20, 54))),
+        ("TIME", "20:54:00.123456789",
+          Literal.create(LocalTime.of(20, 54, 0, 123456789), TimeType(9))),
+        ("TIMESTAMP", "2016-03-11 20:54:00", Literal(localDateTime.toInstant(ZoneOffset.UTC))),
+        ("TIMESTAMP", "epoch", Literal(0L, TimestampType)),
+        ("TIMESTAMP_LTZ", "2016-03-11 20:54:00",
+          Literal(localDateTime.toInstant(ZoneOffset.UTC))),
+        ("TIMESTAMP_LTZ", "2016-03-11 20:54:00.123456789",
+          Literal(
+            instantToNanosVal(localDateTimeWithNanos.toInstant(ZoneOffset.UTC)),
+            TimestampLTZNanosType(9))),
+        ("TIMESTAMP_NTZ", "2016-03-11 20:54:00", Literal(localDateTime)),
+        ("TIMESTAMP_NTZ", "2016-03-11 20:54:00.123456789",
+          Literal(localDateTimeToNanosVal(localDateTimeWithNanos), TimestampNTZNanosType(9))),
+        ("TIMESTAMP_NTZ", "epoch", Literal(0L, TimestampNTZType)),
+        ("INTERVAL", "1 year", Literal.create(Period.ofYears(1), YM(YM.YEAR))),
+        ("INTERVAL", "1 year 2 month", Literal(Period.of(1, 2, 0))),
+        ("INTERVAL", "1 day 2 hour", Literal.create(Duration.ofHours(26), DT(DT.DAY, DT.HOUR)))
+      ).foreach { case (valueType, value, expected) =>
+        Seq("\u0001 " + value + "\u0001", "\u007F" + value + "\u007F").foreach { input =>
+          assertEqual(valueType + " '" + input + "'", expected)
+        }
+      }
+    }
+    checkError(
+      exception = parseException("INTERVAL '1 year 2 second\u007F'"),
+      condition = "INVALID_INTERVAL_FORMAT.MIXED_YEAR_MONTH_AND_DAY_TIME_FIELDS",
+      sqlState = "22006",
+      parameters = Map("input" -> "1 year 2 second\u007F"),
+      context = ExpectedContext(
+        fragment = "INTERVAL '1 year 2 second\u007F'",
+        start = 0,
+        stop = 26))
+  }
+
+  test("SPARK-59182: INTERVAL typed literals with units separated by U+001C to U+001F") {
+    Seq("\u001C", "\u001D", "\u001E", "\u001F").foreach { separator =>
+      assertEqual("INTERVAL '2 month" + separator + "1 year'", Literal(Period.of(1, 2, 0)))
+      Seq("", "\u007F").foreach { padding =>
+        val value = "2 second" + separator + "1 year" + padding
+        checkError(
+          exception = parseException(s"INTERVAL '$value'"),
+          condition = "INVALID_INTERVAL_FORMAT.MIXED_YEAR_MONTH_AND_DAY_TIME_FIELDS",
+          sqlState = "22006",
+          parameters = Map("input" -> value),
+          context = ExpectedContext(
+            fragment = s"INTERVAL '$value'",
+            start = 0,
+            stop = value.length + 10))
+      }
+    }
+  }
+
+  test("SPARK-59182: INTERVAL literals with units trim C0 control characters, spaces and DEL") {
+    Seq(" ", "\u0001", "\u007F").foreach { padding =>
+      def pad(value: String): String = padding + value + padding
+      Seq(
+        s"INTERVAL '${pad("1")}' YEAR" -> Literal.create(Period.ofYears(1), YM(YM.YEAR)),
+        s"INTERVAL -'${pad("1")}' YEAR" -> Literal.create(Period.ofYears(-1), YM(YM.YEAR)),
+        s"INTERVAL -'${pad("-1")}' YEAR" -> Literal.create(Period.ofYears(1), YM(YM.YEAR)),
+        s"INTERVAL '${pad("1")}' YEAR '${pad("2")}' MONTH" -> Literal(Period.of(1, 2, 0)),
+        s"INTERVAL '${pad("1")}' DAY" -> Literal.create(Duration.ofDays(1), DT(DT.DAY)),
+        s"INTERVAL -'${pad("1-2")}' YEAR TO MONTH" -> Literal(Period.of(-1, -2, 0))
+      ).foreach { case (sqlText, expected) =>
+        assertEqual(sqlText, expected)
+      }
+      Seq("false", "true").foreach { legacyFromDayTimeString =>
+        withSQLConf(SQLConf.LEGACY_FROM_DAYTIME_STRING.key -> legacyFromDayTimeString) {
+          assertEqual(
+            s"INTERVAL '${pad("1 02:03:04")}' DAY TO SECOND",
+            Literal(Duration.ofSeconds(93784)))
+          assertEqual(
+            s"INTERVAL -'${pad("1 02:03:04")}' DAY TO SECOND",
+            Literal(Duration.ofSeconds(-93784)))
+        }
+      }
+    }
+  }
+
   test("literals") {
     def testDecimal(value: String): Unit = {
       assertEqual(value, Literal(BigDecimal(value).underlying))

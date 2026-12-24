@@ -1938,7 +1938,7 @@ case class Cast(
         if (ansiEnabled) {
           CastUtils.stringToDoubleExact(s, getContextOrNull())
         } else {
-          val doubleStr = s.toString
+          val doubleStr = s.trimAllToString()
           try doubleStr.toDouble catch {
             case _: NumberFormatException =>
               Cast.processFloatingPointSpecialLiterals(doubleStr, false)
@@ -1963,7 +1963,7 @@ case class Cast(
         if (ansiEnabled) {
           CastUtils.stringToFloatExact(s, getContextOrNull())
         } else {
-          val floatStr = s.toString
+          val floatStr = s.trimAllToString()
           try floatStr.toFloat catch {
             case _: NumberFormatException =>
               Cast.processFloatingPointSpecialLiterals(floatStr, true)
@@ -3207,7 +3207,7 @@ case class Cast(
           } else {
             val floatStr = ctx.freshVariable("floatStr", StringType)
             code"""
-            final String $floatStr = $c.toString();
+            final String $floatStr = $c.trimAllToString();
             try {
               $evPrim = Float.valueOf($floatStr);
             } catch (java.lang.NumberFormatException e) {
@@ -3244,7 +3244,7 @@ case class Cast(
           } else {
             val doubleStr = ctx.freshVariable("doubleStr", StringType)
             code"""
-            final String $doubleStr = $c.toString();
+            final String $doubleStr = $c.trimAllToString();
             try {
               $evPrim = Double.valueOf($doubleStr);
             } catch (java.lang.NumberFormatException e) {
