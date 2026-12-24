@@ -208,8 +208,11 @@ case class CheckConstraint(
       // The predicate describes the condition rather than a source evaluation, and a write
       // enforces it with the constants of this session, so it keeps its time-zone-dependent
       // casts and datetime fields (`checkTimeZone = false`). Without them a write would re-parse
-      // `predicateSql` and read those constants in its own time zone.
-      new V2ExpressionBuilder(child, true, checkTimeZone = false).buildPredicate().orNull
+      // `predicateSql` and read those constants in its own time zone. A write converts it back to
+      // a catalyst expression with Spark's decimal types, so it also keeps rounded decimal
+      // arithmetic (`checkResultScale = false`).
+      new V2ExpressionBuilder(child, true, checkTimeZone = false, checkResultScale = false)
+        .buildPredicate().orNull
     }
     val enforced = userProvidedCharacteristic.enforced.getOrElse(true)
     val rely = userProvidedCharacteristic.rely.getOrElse(false)

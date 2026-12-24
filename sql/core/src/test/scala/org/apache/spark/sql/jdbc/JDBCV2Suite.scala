@@ -1740,7 +1740,10 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
   }
 
   test("SPARK-58372: fractional to integral cast pushed down to H2 truncates like Spark") {
-    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+    withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        // `salary / 8000` is a decimal division, which is pushed down only under this conf.
+        SQLConf.LEGACY_PUSH_DOWN_DECIMAL_ARITHMETIC_IGNORING_RESULT_SCALE.key -> "true") {
       // Each value is between 1 and 2 (bonus / 800 up to 1.625, salary / 8000 up to 1.5), so
       // truncation gives 1 everywhere while H2's own cast rounds some of them to 2.
       Seq("bonus / 800", "salary / 8000").foreach { expr =>
@@ -1782,6 +1785,73 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
         // H2 rejects the legacy SQL, so the error shows the filter reached the database.
         val e = intercept[SparkException](datetimeDf.collect())
         assert(e.getMessage.contains("TIMESTAMP to BIGINT"))
+      }
+    }
+  }
+
+  test("SPARK-62936: decimal arithmetic that Spark rounds to its result scale is not pushed down") {
+    withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        // The result types below, and so the rows Spark returns, assume precision loss is allowed.
+        SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true") {
+      withTable("h2.test.decimal_arith") {
+        withConnection { conn =>
+          conn.prepareStatement("CREATE TABLE \"test\".\"decimal_arith\" (id INTEGER, " +
+            "total NUMERIC(10, 2), p NUMERIC(38, 18), q NUMERIC(38, 18), r NUMERIC(38, 18), " +
+            "n INTEGER)").executeUpdate()
+          conn.prepareStatement("INSERT INTO \"test\".\"decimal_arith\" VALUES " +
+            "(1, 2.50, 0.3333333, 3, 1, 5), (2, 1.00, 2.5, 4, 10, 4)").executeUpdate()
+        }
+        def read(filter: String): DataFrame =
+          sql(s"SELECT id FROM h2.test.decimal_arith WHERE $filter")
+        // Spark rounds each result to the scale of its type: DECIMAL(14, 6) for `total / 3`,
+        // DECIMAL(38, 6) for `p * q` and DECIMAL(38, 17) for `r - ...` and `r + ...`. H2 computes
+        // them with its own scale, so it matches fewer rows. Each is compared with a value whose
+        // common type with it fits in 38 digits, so the filter is a single comparison.
+        val rounded = Seq(
+          "total / 3 = 0.833333" -> Seq(Row(1)),
+          "p * q = 1" -> Seq(Row(1)),
+          "r - 0.000000000000000004 = 1" -> Seq(Row(1)),
+          "r + 0.000000000000000004 = 1" -> Seq(Row(1)))
+        rounded.foreach { case (filter, rows) =>
+          withClue(filter) {
+            val df = read(filter)
+            checkFiltersRemoved(df, removed = false)
+            checkAnswer(df, rows)
+          }
+        }
+        checkPushedInfo(read("total / 3 = 0.833333"), "PushedFilters: [TOTAL IS NOT NULL]")
+
+        val aggregated = sql("SELECT SUM(total / 3) FROM h2.test.decimal_arith")
+        checkAggregateRemoved(aggregated, removed = false)
+        checkAnswer(aggregated, Seq(Row(BigDecimal("1.166666"))))
+        val topN = sql("SELECT id FROM h2.test.decimal_arith ORDER BY total / 3 LIMIT 1")
+        checkSortRemoved(topN, removed = false)
+        checkAnswer(topN, Seq(Row(2)))
+
+        // Exact decimal arithmetic, and a division of integers, which is a DOUBLE division, give
+        // the same values in H2.
+        Seq("total * 2 = 5.00 AND total - 1 = 1.50 AND total + 1 = 3.50", "n / 2 = 2.5")
+          .foreach { filter =>
+            withClue(filter) {
+              val df = read(filter)
+              checkFiltersRemoved(df)
+              checkAnswer(df, Seq(Row(1)))
+            }
+          }
+
+        withSQLConf(
+            SQLConf.LEGACY_PUSH_DOWN_DECIMAL_ARITHMETIC_IGNORING_RESULT_SCALE.key -> "true") {
+          // H2 compares its own unrounded results, so the legacy push-down matches no row.
+          rounded.foreach { case (filter, _) =>
+            withClue(filter) {
+              val df = read(filter)
+              checkFiltersRemoved(df)
+              checkAnswer(df, Nil)
+            }
+          }
+          checkAggregateRemoved(sql("SELECT SUM(total / 3) FROM h2.test.decimal_arith"))
+        }
       }
     }
   }
