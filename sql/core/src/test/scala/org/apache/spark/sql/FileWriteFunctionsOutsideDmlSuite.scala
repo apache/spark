@@ -209,7 +209,7 @@ class FileWriteFunctionsOutsideDmlSuite extends QueryTest with SharedSparkSessio
         val path = new File(dir, "merged.txt").getAbsolutePath
         val head = "MERGE INTO rowlevel.merge_file_t t USING (SELECT 1 AS id) s ON t.id = s.id"
         sql("CREATE TABLE rowlevel.merge_file_t (id INT, f FILE EXTERNAL)")
-        sql(s"$head WHEN NOT MATCHED THEN INSERT VALUES (s.id, ${writeQuery(path)})")
+        sql(s"$head WHEN NOT MATCHED THEN INSERT (id, f) VALUES (s.id, ${writeQuery(path)})")
         checkAnswer(sql("SELECT id, CAST(f AS STRING) FROM rowlevel.merge_file_t"), Row(1, "hello"))
         val update = new File(dir, "updated.txt").getAbsolutePath
         val e = intercept[AnalysisException] {
