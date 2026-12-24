@@ -419,7 +419,7 @@ def infer_pd_series_spark_type(
             try:
                 arrow_type = pa.Array.from_pandas(pser).type
             except (pa.ArrowInvalid, pa.ArrowTypeError) as e:
-                type_names = sorted({type(value).__name__ for value in notnull})
+                type_names = sorted({t.__name__ for t in set(map(type, notnull.to_numpy()))})
                 if len(type_names) == 1:
                     # Keep the Arrow error when all non-null values have the same Python type.
                     raise
