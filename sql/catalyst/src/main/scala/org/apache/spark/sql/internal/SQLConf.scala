@@ -5011,12 +5011,18 @@ object SQLConf {
       .internal()
       .doc("Keeps checkpoints written before Spark 4.5 compatible. When true, a stream-stream " +
         "join derives no state cutoff from a range condition through unix_seconds, " +
-        "unix_millis, unix_micros, unix_timestamp or to_unix_timestamp of a timestamp. When " +
-        "false, it reads a comparison through them in their unit, lowers the cutoff by one " +
-        "unit for each call of the functions other than unix_micros, which round to their " +
-        "unit, and derives no cutoff when the comparison adds the times of both inputs. The " +
-        "checkpoint pins the value across restarts. Checkpoints written without this setting " +
-        "restore true.")
+        "unix_millis, unix_micros, unix_timestamp or to_unix_timestamp of a timestamp, or from " +
+        "one that casts a TIMESTAMP literal to a number such as " +
+        "CAST(TIMESTAMP '2024-01-01 00:00:00' AS DOUBLE). When false, a non-null TIMESTAMP " +
+        "literal inside such a cast or inside one of those unix time functions reads the same " +
+        "way as a TIMESTAMP column in that conversion, comparisons through those functions are " +
+        "read in their unit, each call of the functions other than unix_micros lowers the " +
+        "cutoff by one unit since they round to their unit, and a comparison that adds the " +
+        "times of both inputs derives no cutoff. The analysis check of an outer or left semi " +
+        "join reads such a cast before constant folding, while eviction reads it only when " +
+        "ConstantFolding is excluded and otherwise reads the number that constant folding " +
+        "gives, as it reads any other number. The checkpoint pins the value across restarts. " +
+        "Checkpoints written without this setting restore true.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
