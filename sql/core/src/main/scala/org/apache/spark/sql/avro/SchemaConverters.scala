@@ -481,6 +481,11 @@ object SchemaConverters extends Logging {
     }
   }
 
+  // State schema evolution compares Avro types. Use a stable named fixed type, distinct from
+  // both BYTES and STRING, and reuse its definition when a schema has multiple UUID fields.
+  private lazy val stateUuidSchema = LogicalTypes.uuid().addToSchema(
+    SchemaBuilder.fixed("org.apache.spark.sql.streaming.state.UUID").size(16))
+
   /**
    * Main entry point for converting a Spark SQL StructType to an Avro schema.
    * This method gives all fields default 'nulls' while preserving the structure.
@@ -578,6 +583,9 @@ object SchemaConverters extends Logging {
         avroType.addToSchema(SchemaBuilder.fixed(name).size(fixedSize))
 
       case BinaryType => builder.bytesType()
+
+      // Include null here as UUIDs can also be array elements and map values.
+      case UuidType => Schema.createUnion(nullSchema, stateUuidSchema)
 
       case ArrayType(elementType, _) =>
         val arraySchema = builder.array()
