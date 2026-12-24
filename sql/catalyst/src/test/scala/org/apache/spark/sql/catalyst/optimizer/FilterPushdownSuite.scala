@@ -2713,4 +2713,27 @@ class FilterPushdownSuite extends PlanTest {
     assert(normalize(renamed) == NormalizeFloatingNumbers.normalize(renamed))
     unchanged($"x".double)
   }
+
+  test("SPARK-63188: keep predicates on a user-defined type grouping key unchanged") {
+    val udt = new TestUDT.MyDenseVectorUDT
+    val p = AttributeReference("p", udt)()
+    val s = AttributeReference("s", StructType(Seq(StructField("v", udt))))()
+    def normalize(e: Expression): Expression =
+      PushPredicateThroughNonJoin.normalizeGroupingExpressions(e, Seq(p, s))
+
+    // They give the same result on raw and normalized values, and a source can take them.
+    Seq(p.isNull, p.isNotNull, s.isNull, s.isNotNull, p === p, p <=> p, p > p, p.in(p), s === s)
+      .foreach(c => assert(normalize(c) == c))
+    // Also where the user-defined type is inside an array or a map.
+    Seq(ArrayType(udt), MapType(IntegerType, udt)).foreach { dt =>
+      val c = AttributeReference("c", dt)()
+      val pushed = PushPredicateThroughNonJoin.normalizeGroupingExpressions(c.isNotNull, Seq(c))
+      assert(pushed == c.isNotNull)
+    }
+    // Any other use of the key reads its normalized value.
+    val normP = NormalizeFloatingNumbers.normalize(p)
+    assert(normP != p)
+    // Each normalization makes new lambda variables, which semanticEquals renumbers.
+    assert(normalize(UnwrapUDT(p)).semanticEquals(UnwrapUDT(normP)))
+  }
 }

@@ -44,6 +44,7 @@ import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.OutputMode._
 import org.apache.spark.sql.streaming.util.{MockSourceProvider, StreamManualClock}
+import org.apache.spark.sql.test.ExamplePointUDT
 import org.apache.spark.sql.types.{StructType, TimestampType}
 import org.apache.spark.storage.{BlockId, StorageLevel, TestBlockId}
 import org.apache.spark.tags.SlowSQLTest
@@ -1404,6 +1405,29 @@ class StreamingAggregationSuite extends StateStoreMetricsTest with Assertions {
           q.lastExecution.executedPlan.collect { case s: StateStoreSaveExec => s }.size == 1
         })
     }
+  }
+
+  testWithAllStateVersions("SPARK-63188: group -0.0 and NaN keys of a user-defined type") {
+    val udt = new ExamplePointUDT
+    val input = MemoryStream[Double]
+    val counts = input.toDF()
+      .select(wrap_udt(array($"value", lit(1.0)), udt).as("p"))
+      .groupBy($"p")
+      .count()
+      .select(unwrap_udt($"p").cast("string"), $"count")
+    val otherNaN = java.lang.Double.longBitsToDouble(0x7ff8000000000001L)
+
+    testStream(counts, Update)(
+      AddData(input, -0.0, Double.NaN),
+      CheckLastBatch(("[0.0, 1.0]", 1L), ("[NaN, 1.0]", 1L)),
+      AddData(input, 0.0, otherNaN),
+      CheckLastBatch(("[0.0, 1.0]", 2L), ("[NaN, 1.0]", 2L)),
+      // The state key keeps the user-defined type.
+      AssertOnQuery { q =>
+        q.lastExecution.executedPlan.collect {
+          case s: StateStoreSaveExec => s.keyExpressions.map(_.dataType)
+        } == Seq(Seq(udt))
+      })
   }
 
   test("SPARK-61368: kll_merge_agg keeps a group with only NULL inputs across a restart") {

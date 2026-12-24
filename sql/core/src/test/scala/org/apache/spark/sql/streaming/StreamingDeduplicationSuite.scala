@@ -32,6 +32,7 @@ import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.execution.streaming.state._
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.test.ExamplePointUDT
 import org.apache.spark.sql.types.{StringType, StructType}
 import org.apache.spark.tags.SlowSQLTest
 import org.apache.spark.unsafe.types.UTF8String
@@ -160,6 +161,25 @@ class StreamingDeduplicationSuite extends StateStoreMetricsTest
       assertNumStateRows(total = 1, updated = 0),
 
       CheckAnswer((0.0f, 1))
+    )
+  }
+
+  test("SPARK-63188: -0.0 and NaN in a user-defined type dedup key are deduplicated") {
+    val inputData = MemoryStream[(Double, Int)]
+    val result = inputData.toDS().toDF("value", "id")
+      .withColumn("key", wrap_udt(array($"value", lit(1.0)), new ExamplePointUDT))
+      .dropDuplicates("key")
+      .select("id")
+    val otherNaN = java.lang.Double.longBitsToDouble(0x7ff8000000000001L)
+
+    testStream(result, Append)(
+      AddData(inputData, (0.0, 1), (Double.NaN, 2)),
+      CheckLastBatch(1, 2),
+      assertNumStateRows(total = 2, updated = 2),
+
+      AddData(inputData, (-0.0, 3), (otherNaN, 4)),
+      CheckLastBatch(),
+      assertNumStateRows(total = 2, updated = 0)
     )
   }
 
