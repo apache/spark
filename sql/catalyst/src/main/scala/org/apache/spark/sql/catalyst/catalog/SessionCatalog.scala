@@ -48,7 +48,7 @@ import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParserInterface}
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{FunctionSignature, InputParameter, LateralJoin, LogicalPlan, NamedParametersSupport, OneRowRelation, Project, SubqueryAlias, View}
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
-import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, StringUtils}
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, StoredSqlText, StringUtils}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.connector.catalog.functions.UnboundFunction
@@ -2365,8 +2365,11 @@ class SessionCatalog(
         inputParams.get.map {
           p => p.getDefault() match {
             case Some(defaultExpr) =>
+              val parsed = StoredSqlText.withStoredText(defaultExpr) {
+                parseDefault(defaultExpr, parser)
+              }
               // This cast is needed to ensure the default value is of the target data type.
-              InputParameter(p.name, Some(Cast(parseDefault(defaultExpr, parser), p.dataType)))
+              InputParameter(p.name, Some(Cast(parsed, p.dataType)))
             case None =>
               InputParameter(p.name)
           }

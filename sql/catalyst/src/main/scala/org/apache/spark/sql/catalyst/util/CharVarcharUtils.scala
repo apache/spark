@@ -312,7 +312,12 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
    * unquoted struct field names that need escaping.
    */
   def getRawType(metadata: Metadata): Option[DataType] = {
-    getRawTypeString(metadata).map(CatalystSqlParser.parseDataType)
+    getRawTypeString(metadata).map(parseRawType)
+  }
+
+  /** Parses a type string that was stored in the metadata of a column. */
+  private[sql] def parseRawType(raw: String): DataType = {
+    StoredSqlText.withStoredText(raw)(CatalystSqlParser.parseDataType(raw))
   }
 
   // `catalogString` leaves struct field names unquoted (as Hive expects), so use the physical
@@ -322,7 +327,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   private[sql] def getRawType(dataType: => DataType, metadata: Metadata): Option[DataType] = {
     getRawTypeString(metadata).map { raw =>
       val dt = dataType
-      val parsed = CatalystSqlParser.parseDataType(quoteRawFieldNames(dt, raw))
+      val parsed = parseRawType(quoteRawFieldNames(dt, raw))
       mergeParsedRawType(dt, parsed)
     }
   }

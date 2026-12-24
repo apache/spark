@@ -75,13 +75,48 @@ class SQLFunctionSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62156: parameter defaults with case-sensitive OBJECT attributes stay accessible") {
+    val objectType = "OBJECT<a: INT, A: INT>"
+    val params = s"x $objectType DEFAULT CAST(NULL AS $objectType), y INT DEFAULT 1"
+    withUserDefinedFunction("object_df" -> false, "object_dtf" -> false) {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "true") {
+        sql(s"CREATE FUNCTION object_df($params) RETURNS INT RETURN y")
+        sql(s"CREATE FUNCTION object_dtf($params) RETURNS TABLE(y INT) RETURN SELECT y")
+      }
+      // A new session, so that the functions are loaded from the catalog.
+      val session = spark.newSession()
+      session.conf.set(SQLConf.OBJECT_TYPE_ENABLED.key, "true")
+      session.conf.set(SQLConf.CASE_SENSITIVE.key, "false")
+      Seq(
+        "SELECT object_df(y => 2)" -> 2,
+        "SELECT object_df(NULL, y => 3)" -> 3,
+        "SELECT object_df()" -> 1,
+        "SELECT object_df(NULL, 5)" -> 5,
+        "SELECT * FROM object_dtf(y => 2)" -> 2,
+        "SELECT * FROM object_dtf()" -> 1).foreach { case (query, expected) =>
+        checkAnswer(session.sql(query), Row(expected))
+      }
+      // The default of a new function is still checked.
+      val create = "CREATE FUNCTION object_df2(b BOOLEAN DEFAULT " +
+        s"(CAST(NULL AS $objectType) IS NULL)) RETURNS BOOLEAN RETURN b"
+      val e = intercept[AnalysisException](session.sql(create))
+      assert(e.getCondition === "OBJECT_DUPLICATE_ATTRIBUTE")
+    }
+  }
+
   test("SPARK-62156: load a SQL function under a captured conf with a removed config") {
     withUserDefinedFunction("removed_conf_f" -> false) {
-      sql("CREATE FUNCTION removed_conf_f(x INT) RETURNS INT RETURN x")
+      // The conf is only copied for a signature that mentions OBJECT.
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+        sql("CREATE FUNCTION removed_conf_f(x OBJECT<a: INT>) RETURNS INT RETURN 1")
+      }
       val function = spark.sessionState.catalog.externalCatalog
         .getFunction("default", "removed_conf_f")
       // Views and SQL functions restore the configs captured by older versions unvalidated.
       val capturedConf = new SQLConf()
+      capturedConf.setConf(SQLConf.OBJECT_TYPE_ENABLED, true)
       capturedConf.settings.put(
         "spark.sql.streaming.statefulOperator.checkCorrectness.enabled", "false")
       SQLConf.withExistingConf(capturedConf) {

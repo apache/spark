@@ -3663,6 +3663,60 @@ class HiveDDLSuite
     }
   }
 
+  test("SPARK-62156: Hive views with case-sensitive OBJECT and CHAR attributes stay accessible") {
+    val query = "SELECT CAST(NULL AS OBJECT<a: CHAR(3), A: INT>) AS o"
+    Seq("true", "false").foreach { preserve =>
+      withView("v_object_char") {
+        withSQLConf(
+            SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+            SQLConf.CASE_SENSITIVE.key -> "true",
+            SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> preserve) {
+          sql(s"CREATE VIEW v_object_char AS $query")
+        }
+        withSQLConf(
+            SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+            SQLConf.CASE_SENSITIVE.key -> "false") {
+          checkAnswer(sql("SELECT o IS NULL FROM v_object_char"), Row(true))
+          withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+            val columns = sql("DESCRIBE TABLE v_object_char").collect()
+              .map(r => r.getString(0) -> r.getString(1)).toMap
+            assert(columns("o") == "object<a:char(3),A:int>")
+          }
+          sql("DROP VIEW v_object_char")
+          assert(!spark.sessionState.catalog.tableExists(TableIdentifier("v_object_char")))
+          // A new view is still checked.
+          val e = intercept[AnalysisException](sql(s"CREATE VIEW v_object_char AS $query"))
+          assert(e.getCondition == "OBJECT_DUPLICATE_ATTRIBUTE")
+        }
+      }
+    }
+  }
+
+  // The Hive catalog returns only the text of a default. The in-memory catalog also keeps the
+  // parsed expression, so it would not parse the text again.
+  test("SPARK-62156: column defaults with case-sensitive OBJECT attributes stay usable") {
+    def create(table: String): String =
+      s"CREATE TABLE $table (id INT, b BOOLEAN DEFAULT " +
+        "(CAST(NULL AS OBJECT<a: INT, A: INT>) IS NULL)) USING parquet"
+    withTable("t_object_default", "t_object_default2") {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "true") {
+        sql(create("t_object_default"))
+      }
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "false") {
+        sql("INSERT INTO t_object_default (id) VALUES (1)")
+        sql("INSERT INTO t_object_default VALUES (2, DEFAULT)")
+        checkAnswer(sql("SELECT * FROM t_object_default"), Seq(Row(1, true), Row(2, true)))
+        // The default of a new table is still checked.
+        val e = intercept[AnalysisException](sql(create("t_object_default2")))
+        assert(e.getCondition == "OBJECT_DUPLICATE_ATTRIBUTE")
+      }
+    }
+  }
+
   test("SPARK-62609: Hive serde tables reject UUID partitions before creation") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       withTable("t_uuid") {

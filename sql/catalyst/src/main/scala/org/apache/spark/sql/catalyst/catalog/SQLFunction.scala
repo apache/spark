@@ -29,8 +29,8 @@ import org.apache.spark.sql.catalyst.catalog.UserDefinedFunction._
 import org.apache.spark.sql.catalyst.expressions.{Cast, Expression, ExpressionInfo, ScalarSubquery}
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, OneRowRelation, Project}
+import org.apache.spark.sql.catalyst.util.StoredSqlText
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataType, ExplicitUTF8BinaryStringType, StructType}
 
 /**
@@ -280,16 +280,12 @@ object SQLFunction {
       parser: ParserInterface): SQLFunction = {
     val isTableFunc = props(IS_TABLE_FUNC).toBoolean
     val collation = props.get(COLLATION)
-    // The signature was checked when the function was created. Parse it case-sensitively, so that
-    // OBJECT attributes that differ only in case are accepted whatever the current session uses.
-    // Copy the settings directly: `clone` rejects removed configs, which the captured conf of a
-    // view or function that calls this function can contain.
-    val signatureConf = new SQLConf()
-    SQLConf.get.getAllConfs.foreach { case (k, v) => signatureConf.settings.put(k, v) }
-    signatureConf.setConf(SQLConf.CASE_SENSITIVE, true)
-    val (returnType, inputParam) = SQLConf.withExistingConf(signatureConf) {
-      (parseReturnTypeText(props(RETURN_TYPE), isTableFunc, parser, collation),
-        props.get(INPUT_PARAM).map(parseRoutineParam(_, parser, collation)))
+    val returnTypeText = props(RETURN_TYPE)
+    val returnType = StoredSqlText.withStoredText(returnTypeText) {
+      parseReturnTypeText(returnTypeText, isTableFunc, parser, collation)
+    }
+    val inputParam = props.get(INPUT_PARAM).map { text =>
+      StoredSqlText.withStoredText(text)(parseRoutineParam(text, parser, collation))
     }
     SQLFunction(
       name = identifier,
