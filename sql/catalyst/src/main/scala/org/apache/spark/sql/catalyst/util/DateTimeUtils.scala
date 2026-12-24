@@ -1608,8 +1608,10 @@ object DateTimeUtils extends SparkDateTimeUtils {
       tsMicros: Long,
       originMicros: Long,
       zoneId: ZoneId): (Long, Long, Long) = {
-    require(bucketMicros >= MICROS_PER_DAY,
-      s"A bucket of $bucketMicros microseconds is under a day")
+    if (bucketMicros < MICROS_PER_DAY) {
+      throw SparkException.internalError(
+        s"A bucket of $bucketMicros microseconds is under a day.")
+    }
     searchDayBucket(bucketMicros, tsMicros, originMicros, zoneId, IndexStartAndNext)
   }
 
