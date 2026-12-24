@@ -22,9 +22,9 @@ import java.util.UUID
 import scala.beans.BeanProperty
 import scala.collection.mutable
 
-import org.apache.spark.{SparkFunSuite, SparkRuntimeException}
+import org.apache.spark.{SPARK_DOC_ROOT, SparkFunSuite, SparkRuntimeException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow, JavaTypeInference, ScalaReflection}
+import org.apache.spark.sql.catalyst.{CatalystTypeConverters, DeserializerBuildHelper, InternalRow, JavaTypeInference, ScalaReflection, SerializerBuildHelper}
 import org.apache.spark.sql.catalyst.analysis.{AnsiTypeCoercion, TypeCheckResult, TypeCoercion}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.encoders.{AgnosticEncoders, ExpressionEncoder}
@@ -341,12 +341,24 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
     assert(!UDTRegistration.exists(classOf[UUID].getName))
     Seq("false", "true").foreach { enabled =>
       withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> enabled) {
-        assert(ScalaReflection.encoderFor[UUID] == AgnosticEncoders.UuidEncoder)
-        assert(fieldType(ScalaReflection.encoderFor[UuidHolder].dataType) == UuidType)
         val beanField = fieldType(JavaTypeInference.encoderFor(classOf[UuidBean]).dataType)
         if (enabled.toBoolean) {
+          assert(ScalaReflection.encoderFor[UUID] == AgnosticEncoders.UuidEncoder)
+          assert(fieldType(ScalaReflection.encoderFor[UuidHolder].dataType) == UuidType)
+          assert(ScalaReflection.encoderFor[Map[String, UUID]].dataType ==
+            MapType(StringType, UuidType))
           assert(beanField == UuidType)
         } else {
+          Seq[() => Any](
+            () => ScalaReflection.encoderFor[UUID],
+            () => ScalaReflection.encoderFor[UuidHolder],
+            () => ScalaReflection.encoderFor[Map[String, UUID]]
+          ).foreach { infer =>
+            checkError(
+              exception = intercept[SparkUnsupportedOperationException](infer()),
+              condition = "ENCODER_NOT_FOUND",
+              parameters = Map("typeName" -> "java.util.UUID", "docroot" -> SPARK_DOC_ROOT))
+          }
           assert(beanField.asInstanceOf[StructType].fieldNames.toSet ==
             Set("leastSignificantBits", "mostSignificantBits"))
         }
@@ -456,6 +468,9 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
   test("UUID does not acquire implicit coercions, assignments or unrelated casts") {
     for (ansi <- Seq("true", "false")) {
       withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true", SQLConf.ANSI_ENABLED.key -> ansi) {
+        val target = TypeCollection(StringType, BinaryType)
+        assert(TypeCoercion.implicitCast(Literal(values.head), target).isEmpty)
+        assert(AnsiTypeCoercion.implicitCast(Literal(values.head), target).isEmpty)
         val otherTypes = Seq(StringType, CharType(40), VarcharType(36), BinaryType, IntegerType,
           BooleanType, DateType, TimestampType, DayTimeIntervalType(), VariantType)
         otherTypes.foreach { other =>
@@ -633,11 +648,13 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
   test("UUID JVM boundaries respect the default-off gate") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
       Seq[() => Any](
+        () => ExpressionEncoder(AgnosticEncoders.UuidEncoder),
+        () => SerializerBuildHelper.createSerializer(AgnosticEncoders.UuidEncoder),
+        () => DeserializerBuildHelper.createDeserializer(AgnosticEncoders.UuidEncoder),
         () => Cast(Literal("bad"), UuidType).checkInputDataTypes(),
         () => Cast(Literal("bad"), UuidType, evalMode = EvalMode.TRY).checkInputDataTypes(),
         () => Cast(BoundReference(0, UuidType, nullable = true), CharType(36))
           .checkInputDataTypes(),
-        () => ExpressionEncoder[UUID](),
         () => Literal(values.head),
         () => Literal.create(values.head, UuidType),
         () => CatalystTypeConverters.createToCatalystConverter(UuidType),
