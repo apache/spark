@@ -30,6 +30,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.Trigger
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{BinaryType, DataType, StructType, UuidType}
+import org.apache.spark.util.LexicalThreadLocal
 
 class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedSparkSession {
   private val id = "00112233-4455-6677-8899-aabbccddeeff"
@@ -84,14 +85,17 @@ class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedS
       }
   }
 
+  private def providerChangingPreviewTo(enabled: Boolean): String = {
+    if (enabled) {
+      classOf[EnableUuidAfterInference].getName
+    } else {
+      classOf[DisableUuidDuringVerification].getName
+    }
+  }
+
   gridTest("skip caching when the UUID preview changes during resolution")(Seq(true, false)) {
     enabled =>
-      val provider = if (enabled) {
-        classOf[EnableUuidAfterInference].getName
-      } else {
-        classOf[DisableUuidDuringVerification].getName
-      }
-      withUuidSource(provider) {
+      withUuidSource(providerChangingPreviewTo(enabled)) {
         withSQLConf(preview -> (!enabled).toString) {
           spark.table("src").schema
           assert(spark.sessionState.conf.isUuidTypeEnabled == enabled)
@@ -106,6 +110,72 @@ class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedS
           assert(catalog.getTableMetadata(TableIdentifier("dst")).schema == schema)
         }
       }
+  }
+
+  gridTest("the UUID preview changes and changes back during resolution")(Seq(true, false)) {
+    enabled =>
+      withUuidSource(providerChangingPreviewTo(enabled)) {
+        withSQLConf(
+            preview -> enabled.toString,
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+          // Only the first lookup infers under the opposite setting. The provider restores
+          // the original setting after inference or during verification.
+          ChangeUuidBeforeInference.to(!enabled).runWith {
+            assert(spark.table("src").schema("id").dataType ==
+              (if (enabled) BinaryType else UuidType))
+          }
+          assert(spark.sessionState.conf.isUuidTypeEnabled == enabled)
+          val schema = spark.table("src").schema
+          assert(schema("id").dataType == (if (enabled) UuidType else BinaryType))
+          assert(schema("raw").dataType == BinaryType)
+          sql("CREATE TABLE dst USING parquet AS SELECT * FROM src")
+          val catalog = spark.sessionState.catalog
+          assert(catalog.getTableMetadata(TableIdentifier("dst")).schema == schema)
+          if (!enabled) {
+            checkAnswer(sql("SELECT hex(id) FROM dst"), Row("00112233445566778899AABBCCDDEEFF"))
+          }
+        }
+      }
+  }
+
+  test("Parquet uses the current UUID preview even if it changed just before inference") {
+    withUuidSource(classOf[ChangeUuidBeforeInference].getName) {
+      withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+        ChangeUuidBeforeInference.to(false).runWith {
+          assert(spark.table("src").schema("id").dataType == BinaryType)
+        }
+        val catalog = spark.sessionState.catalog
+        val name = QualifiedTableName("spark_catalog", "default", "src")
+        assert(catalog.getCachedTable(name) == null)
+        val path = catalog.getTableMetadata(TableIdentifier("src")).location.toString
+        for (enabled <- Seq(true, false)) {
+          withSQLConf(
+              preview -> enabled.toString,
+              SQLConf.STREAMING_SCHEMA_INFERENCE.key -> "true") {
+            assert(spark.readStream.parquet(path).schema("id").dataType ==
+              (if (enabled) UuidType else BinaryType))
+          }
+        }
+      }
+    }
+  }
+
+  test("nested Parquet inference restores the outer UUID record after a failure") {
+    def infer(enabled: Boolean): Unit = {
+      withSQLConf(preview -> enabled.toString) {
+        ParquetFileFormat.readSchema(Seq.empty, spark)
+      }
+    }
+    val (_, settings) = ParquetFileFormat.withUuidInferenceSettings {
+      intercept[IllegalStateException] {
+        ParquetFileFormat.withUuidInferenceSettings {
+          infer(false)
+          throw new IllegalStateException("failed inference")
+        }
+      }
+      infer(true)
+    }
+    assert(settings == Set(true))
   }
 
   test("a persistent view populates the cache with the session's UUID inference setting") {
@@ -263,7 +333,23 @@ class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedS
 }
 
 // Simulate a concurrent SET at a deterministic point during resolution, without racing threads.
-class EnableUuidAfterInference extends ParquetFileFormat {
+object ChangeUuidBeforeInference extends LexicalThreadLocal[Boolean] {
+  def to(enabled: Boolean): Handle = createHandle(Some(enabled))
+}
+
+class ChangeUuidBeforeInference extends ParquetFileFormat {
+  override def inferSchema(
+      sparkSession: SparkSession,
+      parameters: Map[String, String],
+      files: Seq[FileStatus]): Option[StructType] = {
+    ChangeUuidBeforeInference.get().foreach { enabled =>
+      sparkSession.conf.set(SQLConf.UUID_TYPE_ENABLED.key, enabled)
+    }
+    super.inferSchema(sparkSession, parameters, files)
+  }
+}
+
+class EnableUuidAfterInference extends ChangeUuidBeforeInference {
   override def inferSchema(
       sparkSession: SparkSession,
       parameters: Map[String, String],
@@ -274,7 +360,7 @@ class EnableUuidAfterInference extends ParquetFileFormat {
   }
 }
 
-class DisableUuidDuringVerification extends ParquetFileFormat {
+class DisableUuidDuringVerification extends ChangeUuidBeforeInference {
   override def supportDataType(dataType: DataType): Boolean = {
     // verifySchema has already checked the preview by the time it checks individual fields.
     if (dataType == UuidType) {

@@ -56,7 +56,7 @@ import org.apache.spark.sql.internal.{SessionStateHelper, SQLConf}
 import org.apache.spark.sql.internal.SQLConf._
 import org.apache.spark.sql.sources._
 import org.apache.spark.sql.types._
-import org.apache.spark.util.{SerializableConfiguration, ThreadUtils, Utils}
+import org.apache.spark.util.{LexicalThreadLocal, SerializableConfiguration, ThreadUtils, Utils}
 
 class ParquetFileFormat
   extends FileFormat
@@ -585,6 +585,24 @@ object ParquetFileFormat extends Logging {
   val ROW_INDEX_FIELD = FileSourceGeneratedMetadataStructField(
     ROW_INDEX, ROW_INDEX_TEMPORARY_COLUMN_NAME, LongType, nullable = false)
 
+  // Record the session setting where inference reads it on the driver, before any footer job.
+  // A nested table lookup gets its own record, which is not inherited by child threads.
+  private object UuidInference extends LexicalThreadLocal[mutable.Set[Boolean]] {
+    def bind(settings: mutable.Set[Boolean]): Handle = createHandle(Some(settings))
+  }
+
+  private[datasources] def withUuidInferenceSettings[T](f: => T): (T, Set[Boolean]) = {
+    val settings = mutable.Set.empty[Boolean]
+    val result = UuidInference.bind(settings).runWith(f)
+    (result, settings.toSet)
+  }
+
+  private def uuidInferenceEnabled(conf: SQLConf): Boolean = {
+    val enabled = conf.isUuidTypeEnabled
+    UuidInference.get().foreach(_ += enabled)
+    enabled
+  }
+
   private[parquet] def readSchema(
       footers: Seq[Footer], sparkSession: SparkSession): Option[StructType] = {
 
@@ -598,7 +616,7 @@ object ParquetFileFormat extends Logging {
       respectUnknownTypeAnnotation =
         sqlConf.parquetReaderRespectUnknownTypeAnnotation,
       timeIsAdjustedToUTC = sqlConf.parquetTimeTypeAllowIsAdjustedToUtcRead,
-      uuidTypeEnabled = sqlConf.isUuidTypeEnabled)
+      uuidTypeEnabled = uuidInferenceEnabled(sqlConf))
 
     val seen = mutable.HashSet[(String, MessageType)]()
     val finalSchemas: Seq[StructType] = footers.flatMap { footer =>
@@ -726,7 +744,7 @@ object ParquetFileFormat extends Logging {
     val inferTimestampNTZ = sqlConf.parquetInferTimestampNTZEnabled
     val nanosAsLong = sqlConf.legacyParquetNanosAsLong
     val timestampNanosTypesEnabled = sqlConf.timestampNanosTypesEnabled
-    val uuidTypeEnabled = sqlConf.isUuidTypeEnabled
+    val uuidTypeEnabled = uuidInferenceEnabled(sqlConf)
     val respectUnknownTypeAnnotation =
       sqlConf.parquetReaderRespectUnknownTypeAnnotation
     val timeIsAdjustedToUTC = sqlConf.parquetTimeTypeAllowIsAdjustedToUtcRead

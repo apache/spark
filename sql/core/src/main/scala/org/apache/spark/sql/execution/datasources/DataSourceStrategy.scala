@@ -368,17 +368,26 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
             className = table.provider.get,
             options = dsOptions,
             catalogTable = Some(table))
+        def resolve(): LogicalRelation =
+          LogicalRelation(dataSource.resolveRelation(checkFilesExist = false), table)
+
         val enabledBefore = table.schema.isEmpty && uuidInferenceEnabled
-        val plan = LogicalRelation(dataSource.resolveRelation(checkFilesExist = false), table)
+        val (plan, settings) = if (table.schema.isEmpty) {
+          ParquetFileFormat.withUuidInferenceSettings(resolve())
+        } else {
+          (resolve(), Set.empty[Boolean])
+        }
         plan.relation match {
           case fs: HadoopFsRelation if table.schema.isEmpty &&
               fs.fileFormat.isInstanceOf[ParquetFileFormat] =>
-            val enabled = uuidInferenceEnabled
-            // If the preview changed during resolution, we cannot tell which setting Parquet
-            // used to infer the schema. Return this plan without tagging or caching it.
-            if (enabled != enabledBefore) {
+            val enabledAfter = uuidInferenceEnabled
+            // Parquet inference reports the setting it applied, which the tag records. If the
+            // session's setting changed during resolution, return this plan without tagging or
+            // caching it, so the next lookup resolves the table under the new setting.
+            if (enabledBefore != enabledAfter || settings.size > 1) {
               return plan
             }
+            val enabled = settings.headOption.getOrElse(enabledAfter)
             val inferredType = if (enabled) UuidType else BinaryType
             if (fs.dataSchema.existsRecursively(t => UserDefinedType.sqlType(t) == inferredType)) {
               plan.setTagValue(inferredUuidTypeEnabled, enabled)
