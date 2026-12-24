@@ -49,6 +49,13 @@ case class SqlStoredProcedureFrameSpec(
  * @param sqlScript CompoundBody which need to be executed.
  * @param session Spark session that SQL script is executed within.
  * @param args A map of parameter names to SQL literal expressions.
+ * @param initialProcedure If defined, sqlScript is the body of this stored procedure and runs in
+ *                         a SQL_STORED_PROCEDURE frame instead of a SQL_SCRIPT frame. The
+ *                         outermost scope of the frame carries the procedure's scope label and
+ *                         holds its parameters. When the body completes, also after one of its
+ *                         own handlers ran, the current values of the OUT and INOUT parameters
+ *                         are written to the caller variables bound to them; a body that fails
+ *                         with an error it does not handle writes back nothing.
  */
 class SqlScriptingExecution(
     sqlScript: CompoundBody,

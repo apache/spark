@@ -40,7 +40,9 @@ trait VariableManager {
   /**
    * Create a variable.
    * @param nameParts NameParts of the variable.
-   * @param varDef The VariableDefinition of the variable.
+   * @param varDef The definition of the variable: a VariableDefinition, or a
+   *               SQLStoredProcedureVariableDefinition for a stored procedure parameter, which
+   *               carries the parameter's mode. Implementations store it as given.
    * @param overrideIfExists If true, the new variable will replace an existing one
    *                         with the same identifier, if it exists.
    */
@@ -53,7 +55,10 @@ trait VariableManager {
    * Set an existing variable to a new value.
  *
    * @param nameParts Name parts of the variable.
-   * @param varDef The new VariableDefinition of the variable.
+   * @param varDef The new definition of the variable: a VariableDefinition, or a
+   *               SQLStoredProcedureVariableDefinition for a stored procedure parameter, which
+   *               carries the parameter's mode. Implementations replace the current definition
+   *               with it as given, so a parameter keeps its mode.
    * @param origin Origin of the SET reference, used in
    *               [[org.apache.spark.sql.errors.QueryCompilationErrors.unresolvedVariableError]]
    *               if the variable is unexpectedly absent at execution time.

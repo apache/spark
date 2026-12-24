@@ -742,6 +742,31 @@ class SqlScriptingExecutionSuite extends SharedSparkSession {
     }
   }
 
+  test("SET VAR of two session variables writes nothing when either is replaced by another type") {
+    // The planned SET VAR assigns the two variables in order. Whichever one is replaced, the
+    // other keeps its value: the type check of every target runs before any of them is assigned.
+    Seq("frame_a", "frame_b").foreach { replaced =>
+      val kept = if (replaced == "frame_a") "frame_b" else "frame_a"
+      sql("DECLARE OR REPLACE VARIABLE frame_a INT DEFAULT 1")
+      sql("DECLARE OR REPLACE VARIABLE frame_b INT DEFAULT 2")
+      try {
+        val plan = spark.sessionState.sqlParser.parsePlan(
+          "SET VAR (session.frame_a, session.frame_b) = (SELECT 10, 20)")
+        val planned = spark.sessionState.executePlan(plan, CommandExecutionMode.SKIP).executedPlan
+        sql(s"DECLARE OR REPLACE VARIABLE session.$replaced TINYINT DEFAULT 9")
+        val error = intercept[SparkException](planned.executeCollect())
+        assert(error.getCondition == "VARIABLE_TYPE_CHANGED", replaced)
+        val keptValue = if (kept == "frame_a") 1 else 2
+        checkAnswer(
+          sql(s"SELECT $kept, typeof($replaced), $replaced"),
+          Row(keptValue, "tinyint", 9))
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS frame_a")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS frame_b")
+      }
+    }
+  }
+
   test("FETCH INTO a session variable replaced with another type is rejected") {
     withSQLConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED.key -> "true") {
       sql("DECLARE OR REPLACE VARIABLE frame_a INT DEFAULT 1")
