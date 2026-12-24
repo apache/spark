@@ -69,6 +69,7 @@ sealed trait StreamingAggregationStateManager extends Serializable {
   def evictionIterator(
       store: StateStore,
       evictionTimestamp: Option[Long],
+      readWindowEnd: Boolean,
       allowMultipleEventTimeColumns: Boolean = false): EvictionIterator
 }
 
@@ -109,13 +110,15 @@ abstract class StreamingAggregationStateManagerBaseImpl(
   override def evictionIterator(
       store: StateStore,
       evictionTimestamp: Option[Long],
+      readWindowEnd: Boolean,
       allowMultipleEventTimeColumns: Boolean = false): EvictionIterator = {
     EvictionIterator(
       store,
       iterator(store),
       keyExpressions,
       allowMultipleEventTimeColumns,
-      evictionTimestamp)
+      evictionTimestamp,
+      readWindowEnd)
   }
 }
 

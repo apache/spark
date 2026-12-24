@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.V2Aggregator
 import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
 import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, SampleMethod}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.fromAttributes
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.connector.catalog.{FunctionCatalog, Identifier}
 import org.apache.spark.sql.connector.catalog.functions._
 import org.apache.spark.sql.connector.catalog.functions.ScalarFunction.MAGIC_METHOD_NAME
@@ -61,9 +62,8 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
 
   def resolveRef[T <: NamedExpression](ref: NamedReference, plan: LogicalPlan): T = {
     resolveRefOpt(ref, plan).getOrElse {
-      val name = ref.fieldNames.toImmutableArraySeq.quoted
-      val outputString = plan.output.map(_.name).mkString(",")
-      throw QueryCompilationErrors.cannotResolveAttributeError(name, outputString)
+      throw QueryCompilationErrors.unresolvedColumnError(
+        ref.fieldNames.toImmutableArraySeq, plan.output.map(_.name).toArray)
     }.asInstanceOf[T]
   }
 
@@ -292,6 +292,15 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
         displayName.map(_.unquotedString).getOrElse(bound.name()),
         arguments.length,
         inputTypesLength)
+    }
+
+    // The return type is checked here, so that it covers a scalar function whichever way it is
+    // invoked, such as through a magic method, and an aggregate function.
+    if (conf.isFileTypeEnabled) {
+      val resultType = bound.resultType()
+      val routineName = displayName.map(_.quotedString).getOrElse(toSQLId(Seq(bound.name())))
+      TypeUtils.checkNoQualifierInRoutineSignature(Seq(resultType), routineName)
+      TypeUtils.checkNoFileTypeMapKeyInReturnType(resultType, routineName)
     }
 
     bound match {

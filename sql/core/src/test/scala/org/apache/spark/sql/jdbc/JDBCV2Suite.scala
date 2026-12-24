@@ -19,7 +19,7 @@ package org.apache.spark.sql.jdbc
 
 import java.lang.reflect.Proxy
 import java.sql.{Connection, DatabaseMetaData, DriverManager}
-import java.util.{HexFormat, Properties, TimeZone}
+import java.util.{HexFormat, Properties, TimeZone, UUID}
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -271,6 +271,66 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     h2Dialect.clearFunctions()
     Utils.deleteRecursively(tempDir)
     super.afterAll()
+  }
+
+  test("SPARK-62609: UUID casts stay in Spark while unrelated filters push down") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true", SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("h2.test.uuid_filter") {
+        val id = "00112233-4455-6677-8899-aabbccddeeff"
+        val other = "00000000-0000-0000-0000-000000000000"
+        sql("CREATE TABLE h2.test.uuid_filter (k INT, s STRING)")
+        sql(s"INSERT INTO h2.test.uuid_filter VALUES (1, '$id'), (2, '$id'), " +
+          s"(1, NULL), (1, '$other')")
+        for ((predicate, expected) <- Seq(
+            s"CAST(s AS UUID) = UUID '$id'" -> Seq(Row(id)),
+            "CAST(s AS UUID) IS NOT NULL" -> Seq(Row(id), Row(other)))) {
+          val df = sql(s"SELECT s FROM h2.test.uuid_filter WHERE k = 1 AND $predicate")
+          checkAnswer(df, expected)
+          checkFiltersRemoved(df, removed = false)
+          val pushed = scanOf(df).scan.asInstanceOf[V1ScanWrapper].pushedDownOperators
+          val filters = pushed.pushedPredicates.map(_.toString)
+          assert(filters.contains("k = 1"))
+          assert(!filters.exists(_.contains("CAST(")))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: JDBC must not interpret bare UUID literals as subtraction") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTable("h2.test.uuid_literals") {
+        sql("CREATE TABLE h2.test.uuid_literals (k INT, j INT)")
+        sql("INSERT INTO h2.test.uuid_literals VALUES (1, 1), (2, 2)")
+        // These UUIDs are distinct but evaluate to the same number if treated as arithmetic.
+        val a = "10000000-0000-0000-0000-000000000001"
+        val b = "10000000-0000-0000-0001-000000000000"
+        val c = "20000000-0000-0000-0000-000000000000"
+        val d = "30000000-0000-0000-0000-000000000000"
+        val hex = "00112233-4455-6677-8899-aabbccddeeff"
+        def filter(left: String, right: String): String =
+          s"IF(k = 1, UUID '$left', UUID '$c') = IF(j = 1, UUID '$right', UUID '$d')"
+
+        for (ansi <- Seq("true", "false")) {
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+            val query = "SELECT k FROM h2.test.uuid_literals WHERE "
+            val df = sql(query + filter(a, b))
+            checkAnswer(df, Seq.empty[Row])
+            checkFiltersRemoved(df, removed = false)
+            checkAnswer(sql(query + filter(hex, hex)), Row(1))
+            val partial = sql(query + filter(a, b) + " AND j > 0")
+            checkAnswer(partial, Seq.empty[Row])
+            val pushed = scanOf(partial).scan.asInstanceOf[V1ScanWrapper].pushedDownOperators
+            val filters = pushed.pushedPredicates.map(_.toString)
+            assert(filters.contains("j > 0"))
+            assert(filters.forall(f => f == "j > 0" || f == "j IS NOT NULL"))
+
+            val lhs = when($"k" === 1, lit(UUID.fromString(a))).otherwise(lit(UUID.fromString(c)))
+            val rhs = when($"j" === 1, lit(UUID.fromString(b))).otherwise(lit(UUID.fromString(d)))
+            checkAnswer(spark.table("h2.test.uuid_literals").filter(lhs === rhs), Seq.empty[Row])
+          }
+        }
+      }
+    }
   }
 
   test("COALESCE with Boolean cast pushes down") {
@@ -1547,6 +1607,41 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     checkAnswer(df, spark.table("h2.test.address"))
   }
 
+  test("SPARK-62676: exact decimal comparisons keep a pushed rounding cast comparison") {
+    withConnection { conn =>
+      conn.prepareStatement(
+        "CREATE TABLE \"test\".\"decimal_compare\" (id INTEGER, a NUMERIC(38, 6), " +
+          "b NUMERIC(38, 3))").executeUpdate()
+      conn.prepareStatement("INSERT INTO \"test\".\"decimal_compare\" VALUES " +
+        "(0, 1.000500, 1.001), (1, 1.001000, 1.001), (2, 1.500000, 1.000), " +
+        "(3, 2.000000, 2.500)").executeUpdate()
+    }
+    try {
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+        Seq(
+          ("a = b", Seq(1), "CAST(A AS decimal(38,3)) = B"),
+          ("a < b", Seq(0, 3), "CAST(A AS decimal(38,3)) <= B"),
+          ("a > b", Seq(2), "CAST(A AS decimal(38,3)) >= B"),
+          ("a = CAST(1.5 AS DECIMAL(38, 2))", Seq(2), "CAST(A AS decimal(38,2)) = 1.50"),
+          ("a IN (CAST(1.5 AS DECIMAL(38, 2)), CAST(2.5 AS DECIMAL(38, 2)))", Seq(2),
+            "CAST(A AS decimal(38,2)) IN (1.50, 2.50)"),
+          ("a IN (b, 1.5)", Seq(1, 2), "CAST(A AS decimal(38,3)) IN (B, 1.500)")
+        ).foreach { case (predicate, ids, pushed) =>
+          val df = sql(s"SELECT id FROM h2.test.decimal_compare WHERE $predicate")
+          checkAnswer(df, ids.map(Row(_)))
+          // The source evaluates the rounding cast comparison, and Spark the exact one.
+          checkFiltersRemoved(df, removed = false)
+          checkPushedInfo(df, pushed)
+        }
+      }
+    } finally {
+      withConnection { conn =>
+        conn.prepareStatement("DROP TABLE \"test\".\"decimal_compare\"").executeUpdate()
+      }
+    }
+  }
+
   test("scan with filter push-down with ansi mode") {
     Seq(false, true).foreach { ansiMode =>
       withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiMode.toString) {
@@ -2395,10 +2490,23 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       checkAggregateRemoved(cnt, removed = false)
       checkAnswer(cnt, Seq(Row(4)))
 
-      val caseSum = sql(
-        s"SELECT SUM(CASE WHEN flag = 'Y' THEN 1 ELSE 0 END) FROM $table")
-      checkAggregateRemoved(caseSum)
-      checkAnswer(caseSum, Seq(Row(1)))
+      for (inScan <- Seq(false, true)) {
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString) {
+          val caseSum = sql(
+            s"SELECT SUM(CASE WHEN flag = 'Y' THEN 1 ELSE 0 END) FROM $table")
+          // Both modes expose the padding expression to the JDBC aggregate pushdown.
+          checkAggregateRemoved(caseSum)
+          checkAnswer(caseSum, Seq(Row(1)))
+
+          withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+            val std = sql(s"SELECT id FROM $table WHERE flag = CAST('Y' AS CHAR(5))")
+            checkFiltersRemoved(std, removed = false)
+            checkPushedInfo(std, "PushedFilters: [flag IS NOT NULL]")
+            checkAnswer(std, Seq(Row(1)))
+          }
+        }
+      }
 
       val grp = sql(s"SELECT flag, COUNT(*) FROM $table GROUP BY flag")
       checkAggregateRemoved(grp, removed = false)
@@ -2417,12 +2525,41 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
           "PushedFilters: [flag IS NOT NULL, (RPAD(flag, 5, ' ')) = 'Y    ']")
         checkAnswer(padFalse, Seq(Row(1)))
       }
+    }
+  }
 
-      withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
-        val std = sql(s"SELECT id FROM $table WHERE flag = CAST('Y' AS CHAR(5))")
-        checkFiltersRemoved(std, removed = false)
-        checkPushedInfo(std, "PushedFilters: [flag IS NOT NULL]")
-        checkAnswer(std, Seq(Row(1)))
+  test("SPARK-62531: JDBC pushes a padded CHAR predicate with either read setting") {
+    val table = "h2.test.char_scan_pad"
+    withTable(table) {
+      sql(s"CREATE TABLE $table (id INT, c CHAR(5))")
+      sql(s"INSERT INTO $table VALUES (1, 'Y'), (2, 'N'), (3, NULL)")
+      for (inScan <- Seq(false, true)) {
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
+            SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+          val df = sql(s"SELECT id, c FROM $table WHERE c IN ('Y', 'Z')")
+          checkFiltersRemoved(df)
+          checkPushedInfo(df, "CHAR_READ_SIDE_PADDING(c, 5, ' ') IN ('Y    ', 'Z    ')")
+          checkAnswer(df, Seq(Row(1, "Y    ")))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62531: a shared JDBC filter leaf does not reorder an ANSI residual") {
+    val table = "h2.test.residual_guard"
+    withTable(table) {
+      sql(s"CREATE TABLE $table (a INT, b INT, n INT, payload BINARY)")
+      sql(s"INSERT INTO $table VALUES (0, 1, 0, X'78'), (1, 1, 1, X'78')")
+      withSQLConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> "false",
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+          SQLConf.ANSI_ENABLED.key -> "true") {
+        // H2 accepts the first OR and returns the second. Its residual must stay ahead of the
+        // untranslated DIV; sharing a = 1 does not make the second OR a rewrite of the first.
+        val df = sql(s"SELECT n FROM $table WHERE 1 DIV n > 0 AND (a = 1 OR b = 1) " +
+          "AND ((a = 1 AND n > 0) OR crc32(payload) = 0)")
+        checkAnswer(df, Row(1))
       }
     }
   }
@@ -3646,10 +3783,14 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
           df.collect()
         },
         "v2" -> (() => sql("SELECT * FROM h2.test.people").collect()))
-      reads.foreach { case (name, read) =>
-        driverConnections.set(0)
-        read()
-        assert(driverConnections.get() == 1, s"$name read opened ${driverConnections.get()}")
+      // Single-pass loads the table and then falls back, opening extra connections; pin to the
+      // fixed-point analyzer.
+      withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+        reads.foreach { case (name, read) =>
+          driverConnections.set(0)
+          read()
+          assert(driverConnections.get() == 1, s"$name read opened ${driverConnections.get()}")
+        }
       }
     } finally {
       JdbcDialects.unregisterDialect(countingDialect)
@@ -3700,14 +3841,18 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     JdbcDialects.unregisterDialect(h2Dialect)
     try {
       JdbcDialects.registerDialect(overrideDialect)
-      val sameConnection = spark.read.option("fetchsize", "10").table("h2.test.people")
-      assert(scanMetadata(sameConnection).databaseMajorVersion === Some(2))
-      assert(metadataConnectionUrls.asScala.toSeq === Seq(url))
+      // Single-pass loads the table and then falls back, opening extra connections; pin to the
+      // fixed-point analyzer.
+      withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+        val sameConnection = spark.read.option("fetchsize", "10").table("h2.test.people")
+        assert(scanMetadata(sameConnection).databaseMajorVersion === Some(2))
+        assert(metadataConnectionUrls.asScala.toSeq === Seq(url))
 
-      metadataConnectionUrls.clear()
-      val overridden = spark.read.option("url", overrideUrl).table("h2.test.people")
-      assert(scanMetadata(overridden).databaseMajorVersion === Some(42))
-      assert(metadataConnectionUrls.asScala.toSeq === Seq(url, overrideUrl))
+        metadataConnectionUrls.clear()
+        val overridden = spark.read.option("url", overrideUrl).table("h2.test.people")
+        assert(scanMetadata(overridden).databaseMajorVersion === Some(42))
+        assert(metadataConnectionUrls.asScala.toSeq === Seq(url, overrideUrl))
+      }
     } finally {
       JdbcDialects.unregisterDialect(overrideDialect)
       JdbcDialects.registerDialect(h2Dialect)

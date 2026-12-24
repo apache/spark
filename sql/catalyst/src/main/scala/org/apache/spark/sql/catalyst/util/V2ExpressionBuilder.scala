@@ -32,7 +32,7 @@ import org.apache.spark.sql.connector.expressions.aggregate.{AggregateFunc, Avg,
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, And => V2And, Not => V2Not, Or => V2Or, Predicate => V2Predicate}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{AnyTimestampNanoType, BooleanType, DataType, IntegerType,
-  StringType, TimestampNTZNanosType, TimestampNTZType}
+  MapType, StringType, TimestampNTZNanosType, TimestampNTZType, UuidType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -169,6 +169,10 @@ class V2ExpressionBuilder(
       } else {
         Some(ref)
       }
+    // The tag only says that the column or field is not NULL where it is evaluated, which does
+    // not change its value there.
+    case KnownNotNull(col @ ColumnOrField(_)) =>
+      generateExpression(col, isPredicate)
     case InSet(child, hset) =>
       generateCharPadInSet(child, hset).orElse {
         generateExpression(child).map { v =>
@@ -218,6 +222,13 @@ class V2ExpressionBuilder(
     // Only `SpecialDatetimeValues` gives such a cast its value, so a cast left here has no V2
     // form, like `current_date()`. `build` gives a cast of 'epoch' its value first if it can.
     case c: Cast if c.specialDatetimeValue.isDefined => None
+    // A cast that can apply `spark.sql.mapKeyDedupPolicy` to a map it returns, in any eval mode,
+    // e.g. MAP<BIGINT, INT> to MAP<DOUBLE, INT> or VARIANT to MAP<STRING COLLATE UTF8_LCASE, INT>,
+    // stays in Spark, as the connector form carries no dedup policy.
+    case Cast(child, dataType, _, _) if Cast.mayApplyMapKeyDedupPolicy(child.dataType, dataType) =>
+      None
+    // Connectors cannot be assumed to parse UUID text with Spark's grammar.
+    case Cast(_, target, _, _) if target.existsRecursively(_ == UuidType) => None
     case Cast(child, dataType, _, evalMode)
         if evalMode == EvalMode.ANSI || Cast.canUpCast(child.dataType, dataType) =>
       generateExpression(child).map(v => new V2Cast(v, child.dataType, dataType))
@@ -360,7 +371,8 @@ class V2ExpressionBuilder(
         overlay.children
       }
       generateExpressionWithNameByChildren("OVERLAY", children, overlay.dataType, isPredicate)
-    case _: DateAdd => generateExpressionWithName("DATE_ADD", expr, isPredicate)
+    // A null-on-error DateAdd, from try_add, stays in Spark: a source's DATE_ADD may fail instead.
+    case d: DateAdd if !d.nullOnError => generateExpressionWithName("DATE_ADD", expr, isPredicate)
     case _: DateDiff => generateExpressionWithName("DATE_DIFF", expr, isPredicate)
     case _: TruncDate => generateExpressionWithName("TRUNC", expr, isPredicate)
     case Second(child, _) =>
@@ -410,7 +422,14 @@ class V2ExpressionBuilder(
         case _ =>
           None
       }
-    case v: VariantGet if v.path.foldable =>
+    // An extraction into a map whose key collation lacks binary equality applies
+    // `spark.sql.mapKeyDedupPolicy`, see `VariantGet.buildMap`, which the connector form does not
+    // carry, as for a cast that can apply it, see `Cast.mayApplyMapKeyDedupPolicy`.
+    case v: VariantGet if v.targetType.existsRecursively {
+        case m: MapType => VariantGet.deduplicatesMapKeys(m, allowDuplicateMapKeys = false)
+        case _ => false
+      } => None
+    case v: VariantGet if v.path.foldable && !v.hasWildcardPath =>
       (Option(v.path.eval()).map(_.toString), generateExpression(v.child)) match {
         case (Some(path), Some(colRef: FieldReference))
             if !v.legacyPathBackslashAsLiteral ||

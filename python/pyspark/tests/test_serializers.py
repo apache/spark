@@ -20,7 +20,7 @@ import math
 import pickle
 import sys
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from pyspark import serializers
 from pyspark.serializers import (
@@ -241,6 +241,206 @@ class SerializersTest(unittest.TestCase):
                     ):
                         ser.dump_stream([payload], stream)
                     stream.write.assert_not_called()
+
+    def test_auto_batched_serializer_splits_oversized_frame(self):
+        # SPARK-49189: simulate a 2 GiB batch without allocating one.
+        inner = CPickleSerializer()
+        dumps = inner.dumps
+
+        def serialize(values):
+            if len(values) > 1:
+                payload = MagicMock()
+                payload.__len__.return_value = 1 << 31
+                return payload
+            return dumps(values)
+
+        with patch.object(inner, "dumps", side_effect=serialize) as serialize_mock:
+            ser = AutoBatchedSerializer(inner)
+            stream = io.BytesIO()
+            ser.dump_stream(iter([0, 1, 2]), stream)
+            self.assertEqual(
+                [call.args[0] for call in serialize_mock.call_args_list],
+                [[0], [1, 2], [1], [2]],
+            )
+            stream.seek(0)
+            self.assertEqual(list(ser.load_stream(stream)), [0, 1, 2])
+
+    def test_auto_batched_serializer_split_chunks_and_remainder(self):
+        # SPARK-49189: cover multi-record chunks, a short tail and the batch after a split.
+        values = list(range(36))
+        inner = CPickleSerializer()
+        dumps = inner.dumps
+
+        def serialize(batch):
+            if len(batch) > 4:
+                # Fake an oversized payload without allocating 2 GiB; smaller chunks are real.
+                payload = MagicMock()
+                payload.__len__.return_value = 1 << 31
+                return payload
+            return dumps(batch)
+
+        # Intercept dumps to control which batches split and record subsequent batch sizes.
+        with patch.object(inner, "dumps", side_effect=serialize) as serialize_mock:
+            ser = AutoBatchedSerializer(inner, bestSize=1 << 16)
+            stream = io.BytesIO()
+            ser.dump_stream(values, stream)
+            self.assertEqual(
+                [call.args[0] for call in serialize_mock.call_args_list],
+                [
+                    values[0:1],
+                    values[1:3],
+                    values[3:7],
+                    values[7:15],
+                    values[7:11],
+                    values[11:15],
+                    values[15:19],
+                    values[19:27],
+                    values[19:23],
+                    values[23:27],
+                    values[27:31],
+                    values[31:36],
+                    values[31:33],
+                    values[33:35],
+                    values[35:36],
+                ],
+            )
+            stream.seek(0)
+            self.assertEqual(list(ser.load_stream(stream)), values)
+
+    def test_auto_batched_serializer_reuses_split_batch_size(self):
+        # SPARK-49189: the next batch should use a chunk size that already fitted.
+        weights = [1] * 7 + [1 << 29] * 16
+        oversized = []
+
+        def serialize(batch):
+            size = sum(weights[index] for index in batch)
+            if size > (1 << 31) - 1:
+                oversized.append(list(batch))
+            # Report virtual sizes for all payloads instead of allocating multi-GiB data.
+            payload = MagicMock()
+            payload.__len__.return_value = size
+            return payload
+
+        # The mock serializer models a jump from tiny records to 512 MiB records.
+        inner = MagicMock()
+        inner.dumps.side_effect = serialize
+        # A mock stream accepts virtual payloads and records their headers without storing data.
+        stream = MagicMock()
+        ser = AutoBatchedSerializer(inner, bestSize=1 << 16)
+        ser.dump_stream(range(len(weights)), stream)
+        self.assertEqual(oversized, [list(range(7, 15)), list(range(7, 11))])
+        for call in stream.write.call_args_list[::2]:
+            size = serializers.read_int(io.BytesIO(call.args[0]))
+            self.assertGreater(size, 0)
+            self.assertLessEqual(size, (1 << 31) - 1)
+
+    def test_auto_batched_serializer_does_not_retry_short_split_tail(self):
+        # SPARK-49189: shrink the actual oversized tail, not the nominal chunk size.
+        weights = [1] * 31 + [300 << 20] * 20 + [1536 << 20] * 2
+        values = list(range(len(weights)))
+        inner = CPickleSerializer()
+        dumps = inner.dumps
+
+        def serialize(batch):
+            size = sum(weights[index] for index in batch)
+            if size > (1 << 31) - 1:
+                # Fake only oversized lengths; fitting slices use real pickles for readback.
+                payload = MagicMock()
+                payload.__len__.return_value = size
+                return payload
+            return dumps(batch)
+
+        # Intercept dumps to expose repeated slices without allocating the virtual payloads.
+        with patch.object(inner, "dumps", side_effect=serialize) as serialize_mock:
+            ser = AutoBatchedSerializer(inner, bestSize=1 << 16)
+            stream = io.BytesIO()
+            ser.dump_stream(values, stream)
+            batches = [tuple(call.args[0]) for call in serialize_mock.call_args_list]
+            self.assertEqual(len(batches), len(set(batches)), batches)
+            stream.seek(0)
+            self.assertEqual(list(ser.load_stream(stream)), values)
+
+    def test_auto_batched_serializer_length_limit(self):
+        # SPARK-49189: pin the signed 32-bit boundary, including a single large record.
+        for length in [(1 << 31) - 1, 1 << 31, (1 << 31) + 1]:
+            with self.subTest(length=length):
+                # Fake payload lengths so the test needs no 2 GiB allocation.
+                inner = MagicMock()
+                payload = inner.dumps.return_value
+                payload.__len__.return_value = length
+                ser = AutoBatchedSerializer(inner)
+                # Mock the stream to record the header and payload writes.
+                stream = MagicMock()
+                if length < 1 << 31:
+                    ser.dump_stream([0], stream)
+                    self.assertEqual(stream.write.call_count, 2)
+                    header = io.BytesIO(stream.write.call_args_list[0].args[0])
+                    self.assertEqual(serializers.read_int(header), length)
+                    stream.write.assert_called_with(payload)
+                else:
+                    with self.assertRaisesRegex(ValueError, "larger than 2G"):
+                        ser.dump_stream([0], stream)
+                    stream.write.assert_not_called()
+                inner.dumps.assert_called_once_with([0])
+
+    def test_auto_batched_serializer_split_round_trip(self):
+        # SPARK-49189: exercise repeated splits with real heterogeneous pickle payloads.
+        values = [(i, "x" * (40 + i % 11 * 5)) for i in range(31)]
+        values[18] = values[17]
+        ser = AutoBatchedSerializer(CPickleSerializer(), bestSize=1 << 20)
+        stream = io.BytesIO()
+        # Lower the frame limit so small real pickles split repeatedly.
+        with patch.object(AutoBatchedSerializer, "_MAX_FRAME_SIZE", 128, create=True):
+            ser.dump_stream(iter(values), stream)
+        stream.seek(0)
+        while stream.tell() < len(stream.getvalue()):
+            size = serializers.read_int(stream)
+            self.assertGreater(size, 0)
+            self.assertLessEqual(size, 128)
+            self.assertEqual(len(stream.read(size)), size)
+        stream.seek(0)
+        self.assertEqual(list(ser.load_stream(stream)), values)
+
+    def test_auto_batched_serializer_oversized_record_after_split(self):
+        # SPARK-49189: never write an invalid header for an unsplittable record.
+        inner = CPickleSerializer()
+        dumps = inner.dumps
+
+        def serialize(values):
+            if 2 in values:
+                # Report 2 GiB without allocating the bytes, even for [2] on its own.
+                payload = MagicMock()
+                payload.__len__.return_value = 1 << 31
+                return payload
+            return dumps(values)
+
+        ser = AutoBatchedSerializer(inner)
+        stream = io.BytesIO()
+        # Use real serialized bytes for batches that do not contain 2.
+        with patch.object(inner, "dumps", side_effect=serialize):
+            with self.assertRaisesRegex(ValueError, "larger than 2G"):
+                ser.dump_stream([0, 1, 2], stream)
+        stream.seek(0)
+        self.assertEqual(list(ser.load_stream(stream)), [0, 1])
+
+    def test_auto_batched_serializer_normal_batches(self):
+        # SPARK-49189: ordinary batches retain their existing bytes and growth behavior.
+        inner = CPickleSerializer()
+        values = list(range(31))
+        expected = io.BytesIO()
+        for start, end in [(0, 1), (1, 3), (3, 7), (7, 15), (15, 31)]:
+            inner.dump_stream([values[start:end]], expected)
+        stream = io.BytesIO()
+        AutoBatchedSerializer(inner).dump_stream(iter(values), stream)
+        self.assertEqual(stream.getvalue(), expected.getvalue())
+
+    def test_auto_batched_serializer_empty_input(self):
+        # SPARK-49189: an empty iterator does not serialize or write anything.
+        inner = MagicMock()
+        stream = MagicMock()
+        AutoBatchedSerializer(inner).dump_stream(iter([]), stream)
+        inner.dumps.assert_not_called()
+        stream.write.assert_not_called()
 
     def test_chunked_stream(self):
         original_bytes = bytearray(range(100))

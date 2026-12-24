@@ -39,7 +39,7 @@ import org.apache.spark.sql.catalyst._
 import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry.FunctionBuilder
 import org.apache.spark.sql.catalyst.analysis.TableFunctionRegistry.TableFunctionBuilder
-import org.apache.spark.sql.catalyst.catalog.SQLFunction.{padArgumentsWithDefaults, parseDefault}
+import org.apache.spark.sql.catalyst.catalog.SQLFunction.{bindingCast, padArgumentsWithDefaults, parseDefault}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, Cast, Expression, ExpressionInfo, LateralSubquery, NamedArgumentExpression, NamedExpression, OuterReference, ScalarSubquery, UpCast}
 import org.apache.spark.sql.catalyst.expressions.NamedLambdaVariable
 import org.apache.spark.sql.catalyst.expressions.UnresolvedNamedLambdaVariable
@@ -417,6 +417,23 @@ class SessionCatalog(
     tableRelationCache.put(t, l)
   }
 
+  /**
+   * Replaces the cached plan of `t` by `replacement`, a plan derived from `expected`, if the entry
+   * is still `expected`, compared by reference, and the cache has no time-to-live
+   * (`spark.sql.metadataCacheTTLSeconds`): a write restarts the expiry of the entry, which bounds
+   * how long its plan, such as a file listing, is reused.
+   */
+  def replaceCachedTable(
+      t: QualifiedTableName,
+      expected: LogicalPlan,
+      replacement: LogicalPlan): Unit = {
+    if (cacheTTL <= 0) {
+      tableRelationCache.asMap().computeIfPresent(t,
+        (_: QualifiedTableName, cached: LogicalPlan) =>
+          if (cached eq expected) replacement else cached)
+    }
+  }
+
   /** This method provides a way to invalidate a cached plan. */
   def invalidateCachedTable(key: QualifiedTableName): Unit = {
     tableRelationCache.invalidate(key)
@@ -694,7 +711,8 @@ class SessionCatalog(
     val nonExistentColumnNames =
       oldDataSchema.map(_.name).filterNot(columnNameResolved(resolver, newDataSchema, _))
     if (nonExistentColumnNames.nonEmpty) {
-      throw QueryCompilationErrors.dropNonExistentColumnsNotSupportedError(nonExistentColumnNames)
+      throw QueryCompilationErrors.dropNonExistentColumnsNotSupportedError(
+        qualifiedIdent, nonExistentColumnNames)
     }
 
     externalCatalog.alterTableDataSchema(db, table, newDataSchema)
@@ -1228,9 +1246,11 @@ class SessionCatalog(
       case other => throw SparkException.internalError("Unexpected ViewSchemaMode")
     }
     // TODO: views stored before SPARK-60876 can lack the CHAR/VARCHAR type of an outer column
-    // returned by a subquery. The stored metadata wins here until their schemas are migrated,
-    // except in TYPE EVOLUTION: `ViewResolution.withQueryCharVarcharTypes` takes the CHAR/VARCHAR
-    // type from the resolved query column and keeps the rest of the stored metadata.
+    // returned by a subquery, and views stored before SPARK-62512 can lack the CHAR/VARCHAR type
+    // of a column that has a comment in the CREATE VIEW column list. The stored metadata wins here
+    // until their schemas are migrated, except in TYPE EVOLUTION:
+    // `ViewResolution.withQueryCharVarcharTypes` takes the CHAR/VARCHAR type from the resolved
+    // query column and keeps the rest of the stored metadata.
     Alias(cast, toField.name)(explicitMetadata = Some(toField.metadata))
   }
   private def fromCatalogTable(metadata: CatalogTable, isTempView: Boolean): View = {
@@ -1922,11 +1942,13 @@ class SessionCatalog(
       alwaysSetAnsiValue = true)
     // Except that, like for the body of a view or a SQL table function, an explicit setting of the
     // caller decides whether the body may have optional references (`x?`), since their resolution
-    // does not check the config.
+    // does not check the config, and how its colon paths decode escapes, since they record the
+    // Variant path mode when they are parsed.
     val callerConf = SQLConf.get
-    if (callerConf.getConf(SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION) &&
-        callerConf.contains(SQLConf.OPTIONAL_REFERENCES_ENABLED.key)) {
-      conf.setConf(SQLConf.OPTIONAL_REFERENCES_ENABLED, callerConf.optionalReferencesEnabled)
+    if (callerConf.getConf(SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION)) {
+      Seq(SQLConf.OPTIONAL_REFERENCES_ENABLED, SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL)
+        .filter(entry => callerConf.contains(entry.key))
+        .foreach(entry => conf.setConf(entry, callerConf.getConf(entry)))
     }
     SQLConf.withExistingConf(conf) {
       val inputParam = function.inputParam
@@ -1980,14 +2002,15 @@ class SessionCatalog(
             }
             // Mark the alias as function input so name resolution can give a parameterless
             // built-in function precedence over a same-named UDF parameter.
-            Alias(Cast(outer, param.dataType), param.name)(
+            Alias(bindingCast(outer, param.dataType), param.name)(
               qualifier = qualifier,
               explicitMetadata = Some(funcInputMetadata))
         }
       }.getOrElse(Nil)
 
       val body = if (query.isDefined) ScalarSubquery(query.get) else expression.get
-      Project(Alias(Cast(body, returnType), funcName)() :: Nil, Project(inputs, OneRowRelation()))
+      val result = Alias(bindingCast(body, returnType), funcName)()
+      Project(result :: Nil, Project(inputs, OneRowRelation()))
     }
   }
 
@@ -2079,7 +2102,7 @@ class SessionCatalog(
           // its parameter as an outer reference (the param lives in the lateral join's left
           // child), so resolveColumnByName returns None and a parameterless built-in function
           // already wins via the pre-existing "function beats outer reference" precedence.
-          Alias(Cast(outer, param.dataType), param.name)(qualifier = qualifier)
+          Alias(bindingCast(outer, param.dataType), param.name)(qualifier = qualifier)
       }
       val inputPlan = Project(inputCast, OneRowRelation())
       LateralJoin(inputPlan, LateralSubquery(query.get), Inner, None)
@@ -2096,7 +2119,7 @@ class SessionCatalog(
     val output = returnParam.fields.zipWithIndex.map { case (param, i) =>
       // Since we cannot get the output of a unresolved logical plan, we need
       // to reference the output column of the lateral join by its position.
-      val child = Cast(GetColumnByOrdinal(paramSize + i, param.dataType), param.dataType)
+      val child = bindingCast(GetColumnByOrdinal(paramSize + i, param.dataType), param.dataType)
       Alias(child, param.name)(exprId = outputAttrs(i).exprId)
     }
     SQLFunctionNode(function, SubqueryAlias(funcName, Project(output.toSeq, body)))
@@ -2344,7 +2367,8 @@ class SessionCatalog(
           p => p.getDefault() match {
             case Some(defaultExpr) =>
               // This cast is needed to ensure the default value is of the target data type.
-              InputParameter(p.name, Some(Cast(parseDefault(defaultExpr, parser), p.dataType)))
+              val default = bindingCast(parseDefault(defaultExpr, parser), p.dataType)
+              InputParameter(p.name, Some(default))
             case None =>
               InputParameter(p.name)
           }

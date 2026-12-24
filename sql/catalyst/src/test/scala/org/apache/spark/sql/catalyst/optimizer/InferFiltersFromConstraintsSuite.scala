@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types._
 
 class InferFiltersFromConstraintsSuite extends PlanTest {
@@ -75,6 +76,54 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
       $"a" === $"b" && $"a" === 1 && $"b" === 1).analyze
     val optimized = Optimize.execute(originalQuery)
     comparePlans(optimized, correctAnswer)
+  }
+
+  gridTest("inferred filter constraints copied to other inputs lose their marker")(
+      Seq(IntegerType -> Literal(5),
+        StringType("UTF8_LCASE") -> Literal.create("m", StringType("UTF8_LCASE")))) {
+    case (dataType, bound) =>
+      withSQLConf(SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "true") {
+        val a = AttributeReference("a", dataType)()
+        val b = AttributeReference("b", dataType)()
+        val predicate = GreaterThan(a, bound)
+        val marker = InferredFilter(predicate, Seq(predicate))
+        val join = Join(Filter(marker, LocalRelation(a)), LocalRelation(b), Inner,
+          Some(EqualTo(a, b)), JoinHint.NONE)
+        val Join(left, right, _, _, _) = InferFiltersFromConstraints(join): @unchecked
+        assert(left.exists(_.expressions.exists(_.exists(_.isInstanceOf[InferredFilter]))))
+        assert(right.expressions.flatMap(splitConjunctivePredicates)
+          .exists(_.semanticEquals(GreaterThan(b, bound))))
+        assert(!right.expressions.exists(_.exists(_.isInstanceOf[InferredFilter])))
+      }
+  }
+
+  test("inferred filter constraints rewritten with literal bindings lose their marker") {
+    val a = AttributeReference("a", IntegerType)()
+    val b = AttributeReference("b", IntegerType)()
+    val predicate = GreaterThan(a, b)
+    val marker = InferredFilter(predicate, Seq(predicate))
+    val inferred = new ConstraintHelper {}.inferConstraintsFromLiteralBindings(
+      ExpressionSet(Seq(marker, EqualTo(a, Literal(7)))))
+    assert(inferred.contains(GreaterThan(Literal(7), b)))
+    assert(!inferred.exists(_.exists(_.isInstanceOf[InferredFilter])))
+  }
+
+  test("inferred filter constraints do not add a duplicate back to their source") {
+    withSQLConf(SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "true") {
+      val a = AttributeReference("a", IntegerType)()
+      val b = AttributeReference("b", IntegerType)()
+      val predicate = Or(GreaterThan(a, Literal(7)), LessThan(a, Literal(2)))
+      val marker = InferredFilter(predicate, Seq(predicate))
+      val join = Join(Filter(marker, LocalRelation(a)), LocalRelation(b), Inner,
+        Some(EqualTo(a, b)), JoinHint.NONE)
+      val Join(left, _, _, _, _) = Optimize.execute(join): @unchecked
+      val sourcePredicates = left.collect { case Filter(condition, _) =>
+        splitConjunctivePredicates(condition).map(_.transform {
+          case InferredFilter(child, _) => child
+        })
+      }.flatten
+      assert(sourcePredicates.count(_.semanticEquals(predicate)) == 1, left)
+    }
   }
 
   test("SPARK-60329: evaluateNotNullChecksInOrder places inferred IsNotNull checks in the " +
@@ -137,6 +186,79 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
       // 32 conjuncts in a balanced tree, where a left-deep chain would be 31 levels deep.
       assert(depth(condition) == 5, condition)
     }
+  }
+
+  test("SPARK-63058: intersect IsNotNull constraints from balanced OR branches") {
+    val condition = ($"a" > 0 || $"a" < $"b") ||
+      ($"a" === $"b" || $"a" > $"b")
+    val query = testRelation.where(condition).analyze
+    val expected = testRelation.where(IsNotNull($"a") && condition).analyze
+    comparePlans(InferFiltersFromConstraints(query), expected)
+  }
+
+  test("SPARK-63058: intersect IsNotNull constraints from OR branches that are conjunctions") {
+    // The commonest disjunction shape in SQL: a column compared by a conjunction on both sides
+    // is non-null whichever branch is true.
+    val condition = ($"a" > 0 && $"b" > 0) || ($"a" < 5 && $"b" < 5)
+    val query = testRelation.where(condition).analyze
+    val expected = testRelation.where(IsNotNull($"a") && IsNotNull($"b") && condition).analyze
+    comparePlans(InferFiltersFromConstraints(query), expected)
+  }
+
+  test("SPARK-63058: infer IsNotNull constraints through an IsNotNull OR") {
+    val disjunction = ($"a" > 0 || $"a" < $"b") ||
+      ($"a" === $"b" || $"a" > $"b")
+    val condition = IsNotNull(disjunction)
+    val query = testRelation.where(condition).analyze
+    val expected = testRelation.where(IsNotNull($"a") && condition).analyze
+    comparePlans(InferFiltersFromConstraints(query), expected)
+  }
+
+  test("SPARK-63058: intersect IsNotNull constraints from non-null AND branches") {
+    // IS NOT NULL over two comparisons of the same column: a null column makes the whole
+    // conjunction null.
+    val condition = IsNotNull($"a" > 0 && $"a" < 5)
+    val query = testRelation.where(condition).analyze
+    val expected = testRelation.where(IsNotNull($"a") && condition).analyze
+    comparePlans(InferFiltersFromConstraints(query), expected)
+  }
+
+  test("SPARK-63058: do not infer IsNotNull from different OR inputs") {
+    val disjunction = $"a" > 0 || $"b" > 0
+    Seq(disjunction, IsNotNull(disjunction)).foreach { condition =>
+      val query = testRelation.where(condition).analyze
+      comparePlans(InferFiltersFromConstraints(query), query)
+    }
+  }
+
+  test("SPARK-63058: do not infer IsNotNull through an OR TRUE branch") {
+    val disjunction = $"a" > 0 || Literal(true)
+    Seq(disjunction, IsNotNull(disjunction)).foreach { condition =>
+      val query = testRelation.where(condition).analyze
+      comparePlans(InferFiltersFromConstraints(query), query)
+    }
+  }
+
+  test("SPARK-63058: do not treat non-null OR branches as true") {
+    val condition = IsNotNull(IsNotNull($"a") || IsNotNull($"a"))
+    val query = testRelation.where(condition).analyze
+    comparePlans(InferFiltersFromConstraints(query), query)
+  }
+
+  test("SPARK-63058: do not infer IsNotNull from a non-null OR of conjunctions") {
+    // The implementation intersects the branches' attributes conservatively, so it does not
+    // infer IsNotNull here. For these integer columns the condition already implies both
+    // columns are non-null; inferring that needs a finer rule.
+    val condition = IsNotNull(($"a" > 0 && $"b" > 0) || ($"a" < 5 && $"b" < 5))
+    val query = testRelation.where(condition).analyze
+    comparePlans(InferFiltersFromConstraints(query), query)
+  }
+
+  test("SPARK-63058: do not infer IsNotNull from a non-null AND of different inputs") {
+    // A false comparison keeps the conjunction non-null, so either column alone can be null.
+    val condition = IsNotNull($"a" > 0 && $"b" > 0)
+    val query = testRelation.where(condition).analyze
+    comparePlans(InferFiltersFromConstraints(query), query)
   }
 
   test("single inner join: filter out values on either side on equi-join keys") {

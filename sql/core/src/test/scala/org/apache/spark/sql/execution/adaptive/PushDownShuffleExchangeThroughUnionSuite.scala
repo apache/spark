@@ -37,7 +37,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{
 import org.apache.spark.sql.catalyst.statsEstimation.StatsTestPlan
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.classic.SparkSession
-import org.apache.spark.sql.connector.catalog.functions.BucketFunction
+import org.apache.spark.sql.connector.catalog.functions.{BucketFunction, NonScalarBucketFunction}
 import org.apache.spark.sql.execution.{
   FilterExec, InputAdapter, LocalLimitExec, ProjectExec, QueryExecution, ScalarSubquery, SortExec,
   SparkPlan, SparkStrategy, StampUnionDecisions, SubqueryExec, UnaryExecNode, UnionConfSnapshot,
@@ -55,7 +55,9 @@ import org.apache.spark.sql.functions.{row_number, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{BinaryType, IntegerType}
+import org.apache.spark.tags.SlowSQLTest
 
+@SlowSQLTest
 class PushDownShuffleExchangeThroughUnionSuite extends QueryTest with SharedSparkSession
   with AdaptiveSparkPlanHelper {
   import testImplicits._
@@ -463,7 +465,8 @@ class PushDownShuffleExchangeThroughUnionSuite extends QueryTest with SharedSpar
         SQLConf.SHUFFLE_PARTITIONS.key -> "5",
         SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "false",
         SQLConf.ENFORCE_TYPE_COERCION_BEFORE_UNION_DEDUPLICATION.key -> "false",
-        "spark.sql.analyzer.singlePassResolver.dualRunWithLegacy" -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
       val p1 = spark.range(1000).selectExpr("id p", "id w").select($"p", $"p", $"w")
       val p2 = spark.range(1000, 11000).selectExpr("id q", "id % 1000 r", "id w2")
@@ -506,7 +509,8 @@ class PushDownShuffleExchangeThroughUnionSuite extends QueryTest with SharedSpar
         SQLConf.SHUFFLE_PARTITIONS.key -> "5",
         SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "false",
         SQLConf.ENFORCE_TYPE_COERCION_BEFORE_UNION_DEDUPLICATION.key -> "false",
-        "spark.sql.analyzer.singlePassResolver.dualRunWithLegacy" -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
       val p1 = spark.range(1000).selectExpr("id p", "id w").select($"p", $"p", $"w")
       val p2 = spark.range(1000, 11000).selectExpr("id q", "id % 1000 r", "id w2")
@@ -2522,14 +2526,14 @@ class PushDownShuffleExchangeThroughUnionSuite extends QueryTest with SharedSpar
           .createOrReplaceTempView("huge")
         val sql =
           """SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY v) rn FROM (
-            | SELECT /*+ REPARTITION(10000, k) */ k, v FROM small
+            | SELECT /*+ REPARTITION(1000, k) */ k, v FROM small
             | UNION ALL SELECT k, v FROM huge)""".stripMargin
 
         val expected = expectedResult(sql)
         val df = spark.sql(sql)
         checkAnswer(df, expected)
 
-        // The 10000-partition layout exceeds the plan's own scale and the config, so the union
+        // The 1000-partition layout exceeds the plan's own scale and the config, so the union
         // exchange stays above the union at the config's 200 partitions.
         val initial = aqeInitialPlan(df)
         assert(numShufflesOnUnion(initial) === 1,
@@ -3668,6 +3672,34 @@ class PushDownShuffleExchangeThroughUnionSuite extends QueryTest with SharedSpar
           leaf(x, KeyedPartitioning(Seq(x), Seq(InternalRow(1), InternalRow(3))))))
         assert(pushDown(incompatible).fastEquals(incompatible))
       }
+    }
+  }
+
+  test("SPARK-62614: a keyed target is used only where its own keys are evaluable") {
+    // This rule lays the union's other children out on the target's OWN expressions, unlike
+    // `EnsureRequirements`, which rebuilds them through `createPartitioning`. An identity-form
+    // transform whose function Spark cannot evaluate is therefore no target here, although it is
+    // one there. SQL cannot name a transform as the consumer's cluster key, so this is the only
+    // shape that reaches the difference.
+    withKeyedLayouts {
+      val a = attr("id")
+      def parent(transform: TransformExpression): TestPartitioningPlan = {
+        val keyed = leaf(a, KeyedPartitioning(Seq(transform), Seq(InternalRow(0), InternalRow(1))))
+        TestPartitioningPlan(
+          children = Seq(ensureShuffle(hash(a, 2), UnionExec(Seq(keyed, leaf(a))))),
+          required = Seq(ClusteredDistribution(Seq(transform))),
+          output = Seq(a))
+      }
+      // An evaluable identity-form key is a target: the union's other child is laid out on it.
+      val used = pushDown(parent(TransformExpression(BucketFunction, Seq(a), Some(2))))
+      assert(used.children.head.isInstanceOf[GroupPartitionsExec],
+        s"a target Spark can evaluate is used:\n$used")
+      assert(ValidateRequirements.validate(used))
+      // One it cannot evaluate is declined, although `EnsureRequirements` takes it as a template.
+      val declined = parent(TransformExpression(NonScalarBucketFunction, Seq(a), Some(4)))
+      val planned = pushDown(declined)
+      assert(planned.fastEquals(declined),
+        s"a target Spark cannot evaluate is not used:\n$planned")
     }
   }
 
