@@ -4154,8 +4154,13 @@ object SQLConf {
         "reduce the amplified data volume. Only applies without non-distinct " +
         "aggregates. FILTER predicates must be deterministic and subquery-free. " +
         "Pre-aggregation is skipped when a FILTER or distinct expression could " +
-        "observe normalization of FLOAT or DOUBLE-containing inputs; direct " +
-        "column references remain eligible. Set to -1 to disable.")
+        "observe normalization of FLOAT or DOUBLE-containing inputs, or grouping " +
+        "of inputs with a non-binary collation; direct column references remain " +
+        "eligible. Pre-aggregation can be skipped when distinct or FILTER " +
+        "expressions require too many input columns for the additional grouping " +
+        "step to reduce data volume. Pre-aggregation is skipped for keys " +
+        "containing VARIANT, FILE, GEOMETRY, or GEOGRAPHY data, and for " +
+        "session-window keys. Set to -1 to disable.")
       .version("4.2.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .intConf

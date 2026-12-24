@@ -27,7 +27,8 @@ import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, IntegerType}
+import org.apache.spark.sql.types.{
+  BooleanType, DataType, FileType, IntegerType, StructField, StructType, VariantType}
 
 class OptimizeExpandSuite extends PlanTest {
 
@@ -285,6 +286,37 @@ class OptimizeExpandSuite extends PlanTest {
       // MAX must consume the trailing flag, not another Expand output attribute.
       assert(hasPreAggBeforeExpand(optimize(flag)))
       assert(!hasPreAggBeforeExpand(optimize(groupBy.head)))
+    }
+  }
+
+  test("skips pre-aggregation for unsupported key types recursively") {
+    withSQLConf(SQLConf.OPTIMIZE_EXPAND_RATIO.key -> "2") {
+      // Vary only a grouping input's type in an otherwise eligible Expand layout.
+      def optimize(dataType: DataType): LogicalPlan = {
+        val key = AttributeReference("key", IntegerType)()
+        val value = AttributeReference("value", dataType)()
+        val predicateInput = AttributeReference("predicate_input", IntegerType)()
+        val relation = LocalRelation(key, value, predicateInput)
+        val flag = AttributeReference("flag", BooleanType)()
+        val gid = AttributeReference("gid", IntegerType, nullable = false)()
+        val groupBy = Seq(key.newInstance(), value.newInstance(), gid)
+        val expand = Expand(
+          Seq(1, 2).map(i => Seq(key, value, Literal(i), predicateInput > 0)),
+          groupBy :+ flag,
+          relation)
+        val maxFlag = Alias(
+          AggregateExpression(
+            Max(flag), Complete, false, None, NamedExpression.newExprId),
+          "max")()
+        val innerAgg = Aggregate(groupBy, groupBy :+ maxFlag, expand)
+        OptimizeExpand.apply(Aggregate(Nil, Nil, innerAgg))
+      }
+
+      // The positive control proves that rejection below comes from the key type.
+      assert(hasPreAggBeforeExpand(optimize(IntegerType)))
+      assert(!hasPreAggBeforeExpand(optimize(FileType())))
+      val nestedVariant = StructType(Seq(StructField("nested", VariantType)))
+      assert(!hasPreAggBeforeExpand(optimize(nestedVariant)))
     }
   }
 

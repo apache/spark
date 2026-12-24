@@ -20,12 +20,14 @@ package org.apache.spark.sql.catalyst.optimizer
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{
   AggregateExpression, Complete, Max}
+import org.apache.spark.sql.catalyst.expressions.st.STExpressionUtils.isGeoSpatialType
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{
   AGGREGATE, PLAN_EXPRESSION}
+import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, IntegerType}
+import org.apache.spark.sql.types.{BooleanType, FileType, IntegerType, VariantType}
 
 /**
  * Reduces data amplification from high-ratio Expand operators
@@ -49,11 +51,16 @@ import org.apache.spark.sql.types.{BooleanType, IntegerType}
  *    MAX operators. All projections must be deterministic and subquery-free so
  *    deduplication preserves their values. Apart from direct attribute
  *    projections, expressions must not reference inputs that require
- *    floating-point normalization before they run.
+ *    floating-point normalization or whose grouping equality is not
+ *    binary-stable.
  *  - The pre-aggregate has a non-empty key, and its width does not exceed
  *    the inner aggregate's grouping width (minus gid) plus the accepted
  *    filter-flag count. This rejects composite expressions whose extra leaf
  *    attributes exceed that budget and inflate the Cartesian product.
+ *  - No pre-aggregation key recursively contains a Variant, File, or geospatial
+ *    type, whose values cannot safely be grouped before Expand.
+ *  - No pre-aggregation key carries SessionWindow.marker, which would invoke
+ *    session merging instead of plain deduplication.
  *  - The Expand child is not already an Aggregate (idempotency)
  *
  * Controlled by `spark.sql.optimizer.optimizeExpandRatio`
@@ -108,10 +115,28 @@ object OptimizeExpand extends Rule[LogicalPlan] {
     val preAggGroupBy = collectPreAggGroupBy(expand)
     if (preAggGroupBy.isEmpty) return false
 
+    // Physical planning merges sessions for any marked grouping key, changing
+    // window endpoints instead of only deduplicating input rows.
+    val hasSessionWindow = preAggGroupBy.exists {
+      _.metadata.contains(SessionWindow.marker)
+    }
+    if (hasSessionWindow) return false
+
     // Match the exact pure-distinct layout and collect only its synthetic
     // filter flags.
     val filterFlags =
       matchDistinctOnlyExpand(innerAgg, expand).getOrElse(return false)
+
+    // Optimizer-inserted aggregates bypass analysis-time grouping checks. Their
+    // keys can also be canonicalized or hashed before Expand evaluates a filter.
+    val hasUnsupportedPreAggKey = preAggGroupBy.exists { a =>
+      a.dataType.existsRecursively { dataType =>
+        dataType.isInstanceOf[VariantType] ||
+          dataType.isInstanceOf[FileType] ||
+          isGeoSpatialType(dataType)
+      }
+    }
+    if (hasUnsupportedPreAggKey) return false
 
     // Duplicate inputs must produce identical projections; subqueries are
     // rewritten after this rule.
@@ -121,17 +146,19 @@ object OptimizeExpand extends Rule[LogicalPlan] {
     if (!projectionsAreSafe) return false
 
     // Direct attribute projections are grouping keys or Boolean flags in the
-    // matched layout, so the inner aggregate applies any necessary
-    // floating-point normalization to grouping keys. Other expressions run
-    // after the pre-aggregate and must not observe normalized inputs.
+    // matched layout, so the inner aggregate applies any necessary grouping
+    // normalization. Other expressions run after the pre-aggregate and must not
+    // observe normalized inputs or a representative chosen by non-binary
+    // grouping equality.
     val nonPassthroughInputs = AttributeSet(expand.projections.flatten.flatMap {
       case _: Attribute => Seq.empty
       case expression => expression.references.toSeq
     })
-    val hasNormalizationSensitiveInput = nonPassthroughInputs.exists { a =>
-      NormalizeFloatingNumbers.needNormalize(a.dataType)
+    val hasGroupingSensitiveInput = nonPassthroughInputs.exists { a =>
+      NormalizeFloatingNumbers.needNormalize(a.dataType) ||
+        !UnsafeRowUtils.isBinaryStable(a.dataType)
     }
-    if (hasNormalizationSensitiveInput) return false
+    if (hasGroupingSensitiveInput) return false
 
     // Composite expressions can require more raw leaf attributes than their
     // corresponding inner grouping slots. Each accepted filter flag

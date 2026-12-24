@@ -210,6 +210,131 @@ class OptimizeExpandQuerySuite extends SharedSparkSession {
     }
   }
 
+  test("correctness: non-binary collation predicate inputs") {
+    withTempView("t") {
+      val sqlText =
+        """SELECT k,
+          |  count(distinct a) FILTER (WHERE CAST(s AS BINARY) = X'41'),
+          |  count(distinct b) FILTER (WHERE CAST(s AS BINARY) = X'61')
+          |FROM t GROUP BY k""".stripMargin
+      val expected = Seq(Row(1, 1L, 1L))
+
+      // UTF8_BINARY is the positive control: only a non-binary collation can
+      // coalesce spellings that the binary-cast filters need to distinguish.
+      Seq(("UTF8_BINARY", true), ("UTF8_LCASE", false)).foreach {
+        case (collation, expectPreAgg) =>
+          spark.sql(
+            s"""SELECT k, a, b, CAST(s AS STRING COLLATE $collation) AS s
+               |FROM VALUES
+               |  (1, 1, 2, 'A'), (1, 1, 2, 'a') AS t(k, a, b, s)
+               |""".stripMargin).createOrReplaceTempView("t")
+
+          withSQLConf(SQLConf.OPTIMIZE_EXPAND_RATIO.key -> "-1") {
+            checkAnswer(spark.sql(sqlText), expected)
+          }
+          withSQLConf(SQLConf.OPTIMIZE_EXPAND_RATIO.key -> "2") {
+            val df = spark.sql(sqlText)
+            checkAnswer(df, expected)
+            assert(hasPreAggBeforeExpand(df) == expectPreAgg,
+              s"Unexpected pre-aggregation decision for $collation")
+          }
+      }
+    }
+  }
+
+  test("correctness: variant predicate inputs") {
+    withTempView("t") {
+      // Keep the Variant values in separate rows so canonicalization by the
+      // pre-aggregate can change the schema observed by the filter.
+      spark.range(0, 2, 1, 1)
+        .selectExpr(
+          "parse_json(IF(id = 0, '1', '1.0')) AS v",
+          "1 AS a",
+          "2 AS b")
+        .createOrReplaceTempView("t")
+      val sqlText =
+        """SELECT
+          |  count(distinct a) FILTER (
+          |    WHERE schema_of_variant(v) = 'DECIMAL(1,0)'),
+          |  count(distinct b)
+          |FROM t""".stripMargin
+
+      withSQLConf(SQLConf.INSERT_VARIANT_CANONICALIZATION_ENABLED.key -> "true") {
+        withSQLConf(SQLConf.OPTIMIZE_EXPAND_RATIO.key -> "-1") {
+          checkAnswer(spark.sql(sqlText), Seq(Row(1L, 1L)))
+        }
+        withSQLConf(SQLConf.OPTIMIZE_EXPAND_RATIO.key -> "2") {
+          val df = spark.sql(sqlText)
+          checkAnswer(df, Seq(Row(1L, 1L)))
+          assert(!hasPreAggBeforeExpand(df))
+        }
+      }
+    }
+  }
+
+  test("correctness: geospatial predicate inputs with multiple partitions") {
+    withTempView("t") {
+      // Multiple partitions force shuffle hashing of the pre-aggregate keys.
+      spark.range(0, 3, 1, 3)
+        .selectExpr(
+          """ST_GeomFromWKB(
+            |  IF(id = 0,
+            |    X'0101000000000000000000F03F0000000000000040',
+            |    X'010100000000000000000008400000000000001040')) AS g""".stripMargin,
+          "1 AS a",
+          "2 AS b")
+        .createOrReplaceTempView("t")
+      val sqlText =
+        """SELECT
+          |  count(distinct a) FILTER (WHERE ST_Srid(g) = 0),
+          |  count(distinct b)
+          |FROM t""".stripMargin
+
+      withSQLConf(
+        SQLConf.GEOSPATIAL_ENABLED.key -> "true",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "3") {
+        withSQLConf(SQLConf.OPTIMIZE_EXPAND_RATIO.key -> "-1") {
+          checkAnswer(spark.sql(sqlText), Seq(Row(1L, 1L)))
+        }
+        withSQLConf(SQLConf.OPTIMIZE_EXPAND_RATIO.key -> "2") {
+          val df = spark.sql(sqlText)
+          checkAnswer(df, Seq(Row(1L, 1L)))
+          assert(!hasPreAggBeforeExpand(df))
+        }
+      }
+    }
+  }
+
+  test("correctness: session window predicate inputs") {
+    // Overlapping windows must retain their original endpoints until the
+    // filters run; grouping by the marked window would merge them instead.
+    val sqlText =
+      """SELECT
+        |  count(distinct col1) FILTER (
+        |    WHERE session_window.end =
+        |      session_window.start + INTERVAL 5 MINUTES),
+        |  count(distinct col2) FILTER (WHERE col2 > 0)
+        |FROM (
+        |  SELECT
+        |    session_window(ts, '5 minutes') AS session_window,
+        |    col1,
+        |    col2
+        |  FROM VALUES
+        |    (TIMESTAMP '2024-01-01 00:00:00', 1, 2),
+        |    (TIMESTAMP '2024-01-01 00:01:00', 1, 2)
+        |  AS t(ts, col1, col2)
+        |) s""".stripMargin
+
+    withSQLConf(SQLConf.OPTIMIZE_EXPAND_RATIO.key -> "-1") {
+      checkAnswer(spark.sql(sqlText), Seq(Row(1L, 1L)))
+    }
+    withSQLConf(SQLConf.OPTIMIZE_EXPAND_RATIO.key -> "2") {
+      val df = spark.sql(sqlText)
+      checkAnswer(df, Seq(Row(1L, 1L)))
+      assert(!hasPreAggBeforeExpand(df))
+    }
+  }
+
   test("inserts pre-aggregate when distinct agg has filter clause") {
     withTempView("t") {
       spark.range(1000)
