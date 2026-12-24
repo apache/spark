@@ -17,6 +17,7 @@
 
 import itertools
 import os
+import re
 import subprocess
 from argparse import ArgumentTypeError
 from collections.abc import Sequence
@@ -154,6 +155,26 @@ def parse_test_modules(value: str) -> list[modules.Module]:
             f"unrecognized module(s): {unknown_str}. Supported modules: {supported_str}"
         )
     return [by_name[name] for name in names]
+
+
+def parse_test_shard(value: str) -> str:
+    """
+    Validate and normalize a ``--shard`` value of the form ``i/n`` (1-indexed).
+
+    ``ArgumentTypeError`` is raised unless ``i`` and ``n`` are positive integers
+    without leading zeros and ``1 <= i <= n``.
+
+    >>> parse_test_shard(" 2/5 ")
+    '2/5'
+    """
+    cleaned = value.strip()
+    match = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", cleaned)
+    if not match:
+        raise ArgumentTypeError(f"invalid shard {value!r}: expected 'i/n' with 1 <= i <= n")
+    index, total = int(match.group(1)), int(match.group(2))
+    if index > total or total > 2**31 - 1:
+        raise ArgumentTypeError(f"invalid shard {value!r}: expected 'i/n' with 1 <= i <= n")
+    return f"{index}/{total}"
 
 
 def determine_shell_script_test_goals(

@@ -2121,6 +2121,6 @@ object TestSettings {
       if (sys.env.contains("SERIAL_SBT_TESTS")) (Global / concurrentRestrictions).value
       else Seq(Tags.limit(Tags.ForkedTestGroup, 4))
     }
-  )
+  ) ++ TestShard.settings
 
 }

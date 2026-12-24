@@ -28,6 +28,7 @@ from sparktestsupport.utils import (
     determine_shell_script_test_goals,
     identify_changed_files_from_git_commits,
     parse_test_modules,
+    parse_test_shard,
 )
 
 
@@ -401,6 +402,33 @@ class ParseTestModulesTests(unittest.TestCase):
         with self.assertRaises(ArgumentTypeError) as error:
             parse_test_modules(" , ")
         self.assertEqual(str(error.exception), "no module names were provided")
+
+
+class ParseTestShardTests(unittest.TestCase):
+    def test_valid_shards(self):
+        self.assertEqual(parse_test_shard("1/1"), "1/1")
+        self.assertEqual(parse_test_shard("1/5"), "1/5")
+        self.assertEqual(parse_test_shard(" 5/5 "), "5/5")
+        self.assertEqual(parse_test_shard("10/12"), "10/12")
+
+    def test_invalid_shards_fail(self):
+        for bad in [
+            "",
+            " ",
+            "0/5",
+            "6/5",
+            "1/0",
+            "-1/5",
+            "01/5",
+            "1/05",
+            "1/2147483648",
+            "1/2/3",
+            "abc",
+            "1 / 5",
+        ]:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ArgumentTypeError):
+                    parse_test_shard(bad)
 
 
 class DetermineShellScriptTestGoalsTests(unittest.TestCase):
