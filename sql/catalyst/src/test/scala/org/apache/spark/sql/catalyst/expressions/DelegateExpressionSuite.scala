@@ -81,7 +81,8 @@ class DelegateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(TestUpper(a).nullIntolerant)
     val i = AttributeReference("i", IntegerType)()
     val j = AttributeReference("j", IntegerType)()
-    def invokeMath(name: String, args: Seq[Expression], propagateNull: Boolean = true) =
+    def invokeMath(
+        name: String, args: Seq[Expression], propagateNull: Boolean = true): Expression =
       StaticInvoke(classOf[java.lang.Math], IntegerType, name, args, propagateNull = propagateNull)
     def abs(propagateNull: Boolean): Expression =
       TestDelegate(Seq(i), cs => invokeMath("abs", cs, propagateNull))
