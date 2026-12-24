@@ -744,6 +744,28 @@ class JsonTableSuite extends QueryTest with SharedSparkSession {
     assert(df.schema("id").nullable)
   }
 
+  test("SPARK-62609: UUID value columns follow string cast rules") {
+    val valid = """SELECT * FROM json_table('["00112233445566778899AABBCCDDEEFF",null]',
+                  |  '$[*]' COLUMNS (id UUID PATH '$'))""".stripMargin
+    val invalid = """SELECT * FROM json_table('["bad"]', '$[*]' COLUMNS (id UUID PATH '$'))"""
+    val id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+    for (ansi <- Seq(true, false)) {
+      withSQLConf(
+          SQLConf.UUID_TYPE_ENABLED.key -> "true",
+          SQLConf.ANSI_ENABLED.key -> ansi.toString) {
+        checkAnswer(sql(valid), Seq(Row(id), Row(null)))
+        if (ansi) {
+          val e = intercept[Exception](sql(invalid).collect())
+          val conditions = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+            .collect { case t: SparkThrowable => t.getCondition }.toSeq
+          assert(conditions.contains("CAST_INVALID_INPUT"), conditions)
+        } else {
+          checkAnswer(sql(invalid), Row(null))
+        }
+      }
+    }
+  }
+
   test("castability check uses the session ANSI mode") {
     // BOOLEAN -> TIMESTAMP is castable in non-ANSI mode but not in ANSI mode, so an
     // `EXISTS ... TIMESTAMP` column must be accepted under non-ANSI and rejected under ANSI,
