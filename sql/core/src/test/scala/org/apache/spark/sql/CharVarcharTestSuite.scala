@@ -6161,6 +6161,42 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
     }
   }
 
+  test("char type comparison: correlated IN list with a subquery that returns a constant") {
+    withTable("n1", "n2") {
+      sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
+      sql("INSERT INTO n1 VALUES ('a')")
+      sql("INSERT INTO n2 VALUES ('a', 'a')")
+      // While it resolves a subquery, the single-pass analyzer recognizes a subquery that returns
+      // a constant string in its correlated comparisons as the fixed-point analyzer does. A list
+      // that mixes such a subquery with a STRING column is split, so the unaliased subquery is
+      // named after the outer column of each IN. The legacy config keeps the list unsplit and
+      // unpadded.
+      val mixed = "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c IN ((SELECT 'a'), n2.s)) FROM n1"
+      Seq(
+        "false" -> (Seq("exists(c, c)"), Row(true)),
+        "true" -> (Seq("exists(c)"), Row(false))
+      ).foreach { case (legacy, (names, row)) =>
+        withSQLConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST.key -> legacy) {
+          checkAnswerInEachAnalyzer(mixed, row, names)
+        }
+      }
+      // Both analyzers look up the CTE that a constant subquery reads in the plan of the
+      // subquery they resolve, which does not hold a CTE defined outside of it. So they do not
+      // split this list while they resolve the subquery, and pad it after resolution.
+      checkAnswerInEachAnalyzer(
+        "WITH k AS (SELECT 'a' AS v) " +
+          "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c IN ((SELECT v FROM k), n2.s)) FROM n1",
+        Row(true),
+        Seq("exists(c)"))
+      // A constant subquery compared with an outer CHAR column is padded like a string literal.
+      checkAnswerInEachAnalyzer(
+        "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c = (SELECT 'a  ')) FROM n1",
+        Row(true),
+        Seq("exists(c)"))
+    }
+  }
+
   test("char type comparison: mixed IN list config with struct and array values") {
     withTable("st", "ar") {
       sql(s"CREATE TABLE st(c STRUCT<f: CHAR(2)>, c5 STRUCT<f: CHAR(5)>, s STRUCT<f: STRING>) " +
