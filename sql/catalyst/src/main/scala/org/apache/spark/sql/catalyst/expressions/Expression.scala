@@ -428,7 +428,7 @@ abstract class Expression extends TreeNode[Expression] {
 
   /**
    * Mark if an expression is likely to be expensive.
-   * The current only consumer of this is the pushdown optimizer.
+   * The consumers of this are the pushdown optimizer and RemoveRedundantAggregates.
    * By default an expression is expensive if any of it's children are expensive.
    */
   def expensive: Boolean = hasExpensiveChild

@@ -20,13 +20,14 @@ package org.apache.spark.sql.catalyst.optimizer
 import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, CurrentRow, DenseRank, Expression, Literal, NTile, PythonUDAF, PythonUDF, Rank, RowFrame, RowNumber, SpecifiedWindowFrame, UnboundedFollowing, UnboundedPreceding}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, CurrentRow, DenseRank, Expression, ExternalUserDefinedFunction, Literal, NTile, PythonUDAF, PythonUDF, Rank, RowFrame, RowNumber, ScalaUDF, SpecifiedWindowFrame, UnboundedFollowing, UnboundedPreceding}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftSemi, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical.{Distinct, LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BinaryType, IntegerType, StringType}
+import org.apache.spark.udf.worker.UDFWorkerSpecification
 
 class RemoveRedundantAggregatesSuite extends PlanTest {
 
@@ -46,6 +47,19 @@ class RemoveRedundantAggregatesSuite extends PlanTest {
       PythonUDAF("pyUDAF", null, IntegerType, Seq(e), udfDeterministic = true)
         .toAggregateExpression()
     )
+  }
+
+  private def externalUdf(
+      child: Expression,
+      deterministic: Boolean = true): ExternalUserDefinedFunction = {
+    ExternalUserDefinedFunction(
+      name = Some("extUDF"),
+      workerSpec = UDFWorkerSpecification.getDefaultInstance,
+      payload = Array.emptyByteArray,
+      dataType = IntegerType,
+      children = Seq(child),
+      udfDeterministic = deterministic,
+      udfNullable = true)
   }
 
   test("Remove redundant aggregate") {
@@ -456,7 +470,8 @@ class RemoveRedundantAggregatesSuite extends PlanTest {
         .analyze
       comparePlans(Optimize.execute(q5), e5)
 
-      // Additional expanding row-frame window expression in the same Window is also safe.
+      // Additional expanding row-frame window expression in the same Window is also safe
+      // for partitioned windows.
       val runningSum = windowExpr(sum($"c"), rnSpec).as("s")
       val q6 = wide
         .groupBy($"a", $"b", $"c")($"a", $"b", $"c")
@@ -469,6 +484,23 @@ class RemoveRedundantAggregatesSuite extends PlanTest {
         .where($"rn" === 1)
         .analyze
       comparePlans(Optimize.execute(q6), e6)
+
+      // Unpartitioned top-1 RowNumber window with Rank or DenseRank is still safe because
+      // LimitPushDownThroughWindow supports rank-like functions.
+      val b = wide.output(1)
+      val unpartRank = windowExpr(Rank(Seq(b)), unpartSpec).as("rk")
+      val unpartDenseRank = windowExpr(DenseRank(Seq(b)), unpartSpec).as("drk")
+      val q7 = wide
+        .groupBy($"a", $"b", $"c")($"a", $"b")
+        .window(Seq(unpartRn, unpartRank, unpartDenseRank), Nil, Seq($"b".desc))
+        .where($"rn" === 1)
+        .analyze
+      val e7 = wide
+        .select($"a", $"b")
+        .window(Seq(unpartRn, unpartRank, unpartDenseRank), Nil, Seq($"b".desc))
+        .where($"rn" === 1)
+        .analyze
+      comparePlans(Optimize.execute(q7), e7)
     }
   }
 
@@ -481,7 +513,8 @@ class RemoveRedundantAggregatesSuite extends PlanTest {
     val rnExpr = windowExpr(RowNumber(), rnSpec).as("rn")
 
     withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100") {
-      // limit > 1 or OR condition with RowNumber can return multiple rows per partition.
+      // With a limit above 1 (rn <= 2, rn = 2), an exact duplicate of the first row could take
+      // row number 2 once DISTINCT is removed, and an OR condition does not limit rn to 1.
       Seq($"rn" <= 2, $"rn" === 2, $"rn" === 1 || $"b" > 0).foreach { cond =>
         val q = wide
           .groupBy($"a", $"b")($"a", $"b")
@@ -557,15 +590,70 @@ class RemoveRedundantAggregatesSuite extends PlanTest {
         .analyze
       comparePlans(Optimize.execute(nondet), nondet)
 
-      // Scalar PythonUDF in aggregate output must be kept so it is not evaluated pre-dedup.
+      // Scalar PythonUDF and ExternalUserDefinedFunction in aggregate output must be kept so they
+      // are not evaluated pre-dedup.
       val pyUdf = PythonUDF(
         "pyUDF", null, IntegerType, Seq($"b"), PythonEvalType.SQL_BATCHED_UDF, true)
-      val withPyUdf = wide
-        .groupBy($"a", $"b")($"a", $"b", pyUdf.as("u"))
+      Seq[Expression](pyUdf, externalUdf($"b")).foreach { udfExpr =>
+        val withUdf = wide
+          .groupBy($"a", $"b")($"a", $"b", udfExpr.as("u"))
+          .window(Seq(rnExpr), Seq($"a"), Seq($"b".desc))
+          .where($"rn" === 1)
+          .analyze
+        comparePlans(Optimize.execute(withUdf), withUdf)
+      }
+
+      // Deterministic ScalaUDF (marked expensive) in aggregate output must be kept so it is not
+      // evaluated pre-dedup.
+      val scalaUdf = ScalaUDF((i: Int) => i + 1, IntegerType, Seq($"b"), udfName = Some("inc"))
+      val withScalaUdf = wide
+        .groupBy($"a", $"b")($"a", $"b", scalaUdf.as("u"))
         .window(Seq(rnExpr), Seq($"a"), Seq($"b".desc))
         .where($"rn" === 1)
         .analyze
-      comparePlans(Optimize.execute(withPyUdf), withPyUdf)
+      comparePlans(Optimize.execute(withScalaUdf), withScalaUdf)
+
+      // Scalar PythonUDF or ExternalUserDefinedFunction in the top-1 filter keeps the aggregate
+      // because Extract UDFs lifts it into an evaluation node between the filter and the window.
+      val nondetPyUdf = PythonUDF(
+        "nondetPyUDF", null, IntegerType, Seq($"b"), PythonEvalType.SQL_BATCHED_UDF, false)
+      val nondetExtUdf = externalUdf($"b", deterministic = false)
+      Seq[Expression](pyUdf, nondetPyUdf, externalUdf($"b"), nondetExtUdf).foreach { udfExpr =>
+        val q = wide
+          .groupBy($"a", $"b")($"a", $"b")
+          .window(Seq(rnExpr), Seq($"a"), Seq($"b".desc))
+          .where($"rn" === 1 && udfExpr > 0)
+          .analyze
+        comparePlans(Optimize.execute(q), q)
+      }
+
+      // Unpartitioned or constant-partitioned top-1 RowNumber window with a non-rank expanding
+      // function (e.g. running SUM) must keep the aggregate because LimitPushDownThroughWindow
+      // only pushes Limit(1) below windows whose functions are all ROW_NUMBER, RANK or DENSE_RANK.
+      Seq(Nil, Seq(Literal(1))).foreach { partSpec =>
+        val spec = windowSpec(partSpec, Seq($"b".desc), rowFrame)
+        val rn = windowExpr(RowNumber(), spec).as("rn")
+        val runningSum = windowExpr(sum($"a"), spec).as("s")
+        val q = wide
+          .groupBy($"a", $"b")($"a", $"b")
+          .window(Seq(rn, runningSum), partSpec, Seq($"b".desc))
+          .where($"rn" === 1)
+          .analyze
+        comparePlans(Optimize.execute(q), q)
+      }
+
+      // Partition key referencing a foldable column from the aggregate (not yet propagated by
+      // FoldablePropagation) also becomes unpartitioned and must keep the aggregate.
+      val kSpec = windowSpec(Seq($"k"), Seq($"b".desc), rowFrame)
+      val kRn = windowExpr(RowNumber(), kSpec).as("rn")
+      val kRunningSum = windowExpr(sum($"a"), kSpec).as("s")
+      val foldablePart = wide
+        .select(Literal(1).as("k"), $"a", $"b")
+        .groupBy($"k", $"a", $"b")($"k", $"a", $"b")
+        .window(Seq(kRn, kRunningSum), Seq($"k"), Seq($"b".desc))
+        .where($"rn" === 1)
+        .analyze
+      comparePlans(Optimize.execute(foldablePart), foldablePart)
 
       // Output reading a float/double grouping key (directly or in a computed expression) must keep
       // the aggregate so -0.0 / NaN normalization is preserved.
