@@ -76,6 +76,11 @@ private[sql] class RealTimeBatchReaderWrap(
     }
   })
 
+  // Called at the end of the window in next(), from the pre-completion listener when the
+  // consumer stops early, such as mapPartitions(_.take(1)), and from a successful close(). It
+  // stops polling, then reads and discards the rest of the response already in flight, which
+  // validates that response's footer, and only then reports the completed offset. It never
+  // starts another poll. On interruption or failure it stops draining and reports no offset.
   private def finish(): Unit = {
     if (!finished) {
       reader.stopPolling()
@@ -160,7 +165,9 @@ case class LowLatencyReaderWrap(
 }
 
 /**
- * Wrapper factory that creates LowLatencyReaderWrap from reader as SupportsRealTimeRead
+ * Wrapper factory that creates RealTimeBatchReaderWrap for a reader that implements
+ * SupportsRealTimeBatchRead, and LowLatencyReaderWrap for a reader that implements
+ * SupportsRealTimeRead.
  */
 case class LowLatencyReaderFactoryWrap(
     partitionReaderFactory: PartitionReaderFactory,

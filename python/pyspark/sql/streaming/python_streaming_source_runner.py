@@ -435,13 +435,15 @@ def main(infile: IO, outfile: IO) -> None:
 
         batch_delay_ns = read_long(infile) if is_real_time_executor else 10_000_000
 
-        # Instantiate data source reader.
+        # Real-time state: whether prepare ran, the offset answered for LATEST_OFFSET, the
+        # planned start and partition count, and the executor's active partition reader.
         real_time_prepared = False
         latest_offset: bytes = b"{}"
         planned_start: bytes = b"{}"
         planned_partition_count = 0
         partition_reader: Optional[_RealTimePartitionReader] = None
         try:
+            # Instantiate data source reader.
             reader = _streamReader(data_source, schema)
             # Initialization succeed.
             write_int(0, outfile)

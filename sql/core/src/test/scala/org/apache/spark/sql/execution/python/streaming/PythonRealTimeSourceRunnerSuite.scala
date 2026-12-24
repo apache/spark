@@ -116,6 +116,24 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
     }
   }
 
+  test("rows from one Arrow batch stay valid after the next row is read") {
+    // The batch's row iterator reuses one row view, so each returned row must be a copy.
+    val bytes = arrowStreamBytes(Seq(Seq(1, 2)))
+    val allocator = newReaderAllocator()
+    val rows = IncrementalArrowRows(new ByteArrayInputStream(bytes), allocator, schema)
+    try {
+      val first = rows.nextRow().get
+      val second = rows.nextRow().get
+      assert(first.getInt(0) == 1)
+      assert(second.getInt(0) == 2)
+      assert(!(first eq second))
+      assert(rows.nextRow().isEmpty)
+    } finally {
+      rows.close()
+      allocator.close()
+    }
+  }
+
   test("Arrow rows close vectors after a read error") {
     val (bytes, firstBatchEnd) = arrowStreamBytesWithFirstBatchEnd(Seq(1), Seq(2))
     val allocator = newReaderAllocator()

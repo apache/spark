@@ -513,6 +513,82 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     }
   }
 
+  test("RTM batch 0 commits the start offset when the scan is pruned") {
+    // A reader without admission control, so only the start seeded by the engine names the
+    // start of batch 0 when no scan runs.
+    val script = sourceScript.replace(
+      "        raise AssertionError(\"Use the real-time batch reader\")",
+      """        return iter([(partition.value + i,) for i in (1, 2, 3)])
+        |    def latestOffset(self):
+        |        return {"0": int(self.options.get("end", "3"))}
+        |    def partitions(self, start, end):
+        |        return [InputPartition(start["0"])] if end["0"] > start["0"] else []
+        |""".stripMargin).replace(
+      """        return {"0": 0}""",
+      """        return {"0": int(self.options.get("initial", "42"))}""")
+    registerSource(script)
+    withSQLConf(
+      SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
+      SQLConf.PRUNE_FILTERS_CAN_PRUNE_STREAMING_SUBPLAN.key -> "true",
+      SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0ms",
+      SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
+        "false") {
+      withTempDir { directory =>
+        val checkpoint = new File(directory, "checkpoint").getCanonicalPath
+        val pollPath = new File(directory, "polls")
+        val offsets = new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath)
+        val commits = new CommitLog(spark, new File(checkpoint, "commits").getCanonicalPath)
+        val start42 = parse("""{"0":42}""")
+        def start(initial: Int): StreamingQuery = {
+          spark.readStream.format(sourceName).option("initial", initial)
+            .option("pollPath", pollPath.getCanonicalPath).load()
+            .filter("false")
+            .writeStream.outputMode("update").option("checkpointLocation", checkpoint)
+            .foreach(new ForeachWriter[Row] {
+              override def open(partitionId: Long, epochId: Long): Boolean = true
+              override def process(row: Row): Unit = {}
+              override def close(errorOrNull: Throwable): Unit = {}
+            }).trigger(RealTimeTrigger("1 second")).start()
+        }
+        def batchOffset(batchId: Long): Seq[org.json4s.JValue] =
+          offsets.get(batchId).get.offsets.flatten.map(offset => parse(offset.json()))
+        def progress(query: StreamingQuery, batchId: Long): StreamingQueryProgress =
+          query.recentProgress.find(_.batchId == batchId).get
+
+        val first = start(42)
+        try {
+          eventually(timeout(45.seconds)) {
+            assert(first.exception.isEmpty, first.exception.toString)
+            assert(commits.get(0).isDefined)
+            assert(first.recentProgress.exists(_.batchId == 0))
+          }
+          assert(!pollPath.exists(), "Python polled although the scan was pruned")
+          val scans = first.asInstanceOf[StreamingQueryWrapper].streamingQuery.lastExecution
+            .executedPlan.collect { case scan: RealTimeStreamScanExec => scan }
+          assert(scans.isEmpty)
+          assert(batchOffset(0) == Seq(start42))
+          val sources = progress(first, 0).sources
+          assert(sources.length == 1)
+          assert(parse(sources.head.endOffset) == start42)
+        } finally first.stop()
+
+        val lastBefore = commits.getLatest().get._1
+        val restarted = start(7)
+        try {
+          eventually(timeout(45.seconds)) {
+            assert(restarted.exception.isEmpty, restarted.exception.toString)
+            assert(commits.getLatest().get._1 > lastBefore)
+            assert(restarted.recentProgress.exists(_.batchId > lastBefore))
+          }
+          val batchId = restarted.recentProgress.map(_.batchId).filter(_ > lastBefore).min
+          assert(batchOffset(batchId) == Seq(start42))
+          assert(parse(progress(restarted, batchId).sources.head.startOffset) == start42)
+          assert(!pollPath.exists(), "Python polled although the scan was pruned")
+        } finally restarted.stop()
+      }
+    }
+  }
+
   for {
     async <- Seq(false, true)
     failureMode <- Seq("initialize", "poll", "records", "footer", "merge", "sink",
@@ -1192,9 +1268,15 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     mode <- Seq("complete", "interrupt")
   } yield (stage, mode)
 
-  // Fail the first checkpoint while a later driver call is active, before commits are eligible.
   (driverStopCases :+ (("response", "async-error"))).foreach { case (stage, stopMode) =>
-    test(s"driver exchange completes or is interrupted - $stage $stopMode") {
+    val name = if (stopMode == "async-error") {
+      // Fail the first checkpoint while a later driver call is active, before commits are
+      // eligible.
+      "first offset-log failure during a later driver call fails the query and allows restart"
+    } else {
+      s"driver exchange completes or is interrupted - $stage $stopMode"
+    }
+    test(name) {
       val forceStop = stopMode != "complete"
       // Split actual socket writes to pause at deterministic protocol boundaries.
       val callbacks = s"""
@@ -1435,11 +1517,8 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     }
   }
 
-  for {
-    realTime <- Seq(false, true)
-    firstFailure <- Seq("none", "stopWorker", "stop")
-  } {
-    test(s"driver cleanup allows explicit retry: realTime=$realTime, failure=$firstFailure") {
+  Seq("none", "stopWorker", "stop").foreach { firstFailure =>
+    test(s"driver cleanup allows explicit retry: failure=$firstFailure") {
       spark.sparkContext
       // Mock process resources to inject cleanup failures without starting a Python process.
       val factory = mock(classOf[PythonWorkerFactory])
@@ -1454,7 +1533,6 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       }
       setField("pythonWorkerFactory", Some(factory))
       setField("pythonWorker", Some(worker))
-      setField("realTimeMode", realTime)
       firstFailure match {
         case "stopWorker" =>
           doThrow(new IllegalStateException("first worker stop failed")).doNothing()

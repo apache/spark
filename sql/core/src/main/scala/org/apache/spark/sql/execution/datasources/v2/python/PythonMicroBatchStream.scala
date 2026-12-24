@@ -158,11 +158,13 @@ class PythonMicroBatchStream(
   with AcceptsLatestSeenOffset {
 
   override def setLatestSeenOffset(offset: Offset): Unit = {
-    // Call planPartition on python with an empty offset range to initialize the start offset
-    // for the prefetching of simple reader.
     if (runner.isRealTimeMode) {
+      // Real-time mode records the restored offset; latestOffset() returns it until the first
+      // plan.
       super.setLatestSeenOffset(offset)
     } else {
+      // Call planPartition on python with an empty offset range to initialize the start offset
+      // for the prefetching of simple reader.
       runner.partitions(offset.json(), offset.json())
     }
   }
