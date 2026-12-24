@@ -25,7 +25,9 @@ import org.apache.logging.log4j.Level
 
 import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
-import org.apache.spark.sql.catalyst.analysis.resolver.ResolverGuard
+import org.apache.spark.sql.catalyst.analysis.resolver.{
+  ExplicitlyUnsupportedResolverFeature, ResolverGuard
+}
 import org.apache.spark.sql.catalyst.expressions.{
   Alias, ArrayJoin, Attribute, Concat, EqualTo, Expression, GreaterThan, In, InSet, Literal,
   ScalarSubquery, StringRPad, StringToMap, Upper
@@ -4722,6 +4724,95 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
             sql("SELECT c1 IN (c2), c2 IN (c1) FROM t2"),
             Seq(Row(true, true), Row(true, true), Row(true, true), Row(true, true))
           )
+        }
+      }
+    }
+  }
+
+  // A file source test, because the single-pass analyzer does not resolve Data Source V2 tables.
+  test("char type comparison: legacy config for IN lists with mixed padding") {
+    withTable("n1", "n2", "st", "ar") {
+      sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
+      sql(s"CREATE TABLE st(c STRUCT<f: CHAR(2)>, c5 STRUCT<f: CHAR(5)>, s STRUCT<f: STRING>) " +
+        s"USING $format")
+      sql(s"CREATE TABLE ar(a ARRAY<CHAR(2)>, a5 ARRAY<CHAR(5)>, s ARRAY<STRING>) USING $format")
+      sql("INSERT INTO n1 VALUES ('a')")
+      sql("INSERT INTO n2 VALUES ('a', 'a')")
+      sql("INSERT INTO st VALUES (struct('a'), struct('a'), struct('a'))")
+      sql("INSERT INTO ar VALUES (array('a'), array('a'), array('a'))")
+      val condition = "n1.c IN (n2.c5, n2.s)"
+      // An unaliased subquery is named after its outer references, which the split IN refers to
+      // once per IN. The column of the last subquery keeps the name of its unpadded IN.
+      val unaliased = s"SELECT EXISTS (SELECT 1 FROM n2 WHERE $condition), " +
+        s"(SELECT count(*) FROM n2 WHERE $condition), (SELECT $condition FROM n2) FROM n1"
+      val structValue =
+        "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE st.c IN (st2.c5, st2.s)) FROM st"
+      val arrayValue =
+        "SELECT EXISTS (SELECT 1 FROM ar AS ar2 WHERE ar.a IN (ar2.a5, ar2.s)) FROM ar"
+      // Without the config, the IN is split, so the value is padded for `c5` and matches it. The
+      // config keeps the IN as it is, which matches no element, and keeps the column names.
+      Seq(
+        "false" -> Seq(
+          unaliased -> (Seq("exists(c, c)", "scalarsubquery(c, c)", "scalarsubquery(c, c)"),
+            Row(true, 1, true)),
+          structValue -> (Seq("exists(c, c, c)"), Row(true)),
+          arrayValue -> (Seq("exists(a, a)"), Row(true))),
+        "true" -> Seq(
+          unaliased -> (Seq("exists(c)", "scalarsubquery(c)", "scalarsubquery(c)"),
+            Row(false, 0, false)),
+          structValue -> (Seq("exists(c)"), Row(false)),
+          arrayValue -> (Seq("exists(a)"), Row(false)))
+      ).foreach { case (legacy, queries) =>
+        withSQLConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST.key -> legacy) {
+          queries.foreach { case (query, (names, row)) =>
+            // The single-pass analyzer does not support a split IN that changes the name of an
+            // unaliased subquery, and falls back to the fixed-point analyzer in the tentative
+            // and dual-run modes. The config keeps the name, so it then resolves the query.
+            checkAnswerInEachAnalyzer(
+              query, row, names, singlePassSupported = legacy == "true")
+          }
+          val (in, notIn) = if (legacy == "true") (Nil, Seq(Row("a "))) else (Seq(Row("a ")), Nil)
+          checkAnswer(sql(s"SELECT n1.c FROM n1, n2 WHERE $condition"), in)
+          checkAnswer(sql("SELECT n1.c FROM n1, n2 WHERE n1.c NOT IN (n2.c5, n2.s)"), notIn)
+          checkAnswer(sql("SELECT n1.c FROM n1, n2 WHERE n1.c IN (n2.c5, 'x')"), in)
+        }
+      }
+    }
+  }
+
+  private def checkAnswerInEachAnalyzer(
+      query: String,
+      expected: Row,
+      expectedColumns: Seq[String],
+      singlePassSupported: Boolean): Unit = {
+    Seq(
+      "single-pass" -> Seq(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false"),
+      "tentative" -> Seq(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false"),
+      "dual run" -> Seq(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+        SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0"),
+      "fixed-point" -> Seq(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false")
+    ).foreach { case (analyzer, analyzerConf) =>
+      withSQLConf(analyzerConf: _*) {
+        if (analyzer == "single-pass" && !singlePassSupported) {
+          intercept[ExplicitlyUnsupportedResolverFeature](sql(query))
+        } else {
+          val df = sql(query)
+          assert(df.columns.toSeq === expectedColumns, s"$query in $analyzer")
+          // Not `checkAnswer`, whose plans the single-pass analyzer does not resolve.
+          assert(df.collect().toSeq === Seq(expected), s"$query in $analyzer")
         }
       }
     }

@@ -37,6 +37,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, IN_SUBQUERY}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.createStringRPad
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{CharType, DataType, Metadata, StringType, VarcharType}
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -113,8 +114,10 @@ object ApplyCharTypePaddingHelper {
       // CHAR column and a STRING column that is not padded at all, split the IN into an OR of
       // INs whose elements are each padded the same way, so that the value is padded for the
       // elements of each IN on its own. `InWithMixedPadding` describes how the list is split, and
-      // the TODO in `inElementPadding` lists the elements that are not padded yet.
-      case i @ InWithMixedPadding(groups) =>
+      // the TODO in `inElementPadding` lists the elements that are not padded yet. The legacy
+      // config skips the split and leaves such an IN to the cases below, as before the split.
+      case i @ InWithMixedPadding(groups)
+          if !SQLConf.get.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST) =>
         val unpaddedIns = groups.map { case (_, group) => i.copy(list = group) }
         val newIns = groups.zip(unpaddedIns).map { case ((padding, _), in) =>
           padding match {
