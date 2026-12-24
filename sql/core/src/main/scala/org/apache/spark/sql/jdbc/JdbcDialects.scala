@@ -509,7 +509,7 @@ abstract class JdbcDialect extends Serializable with Logging {
         // Spark's name for this type, such as `string collate UTF8_LCASE`, is not valid SQL there.
         case s: StringType if !s.isUTF8BinaryCollation && mappedType.isEmpty &&
             !parsesSparkCollatedStringTypeNames =>
-          cannotPushCast(exprDataType, dataType, "the database has no type for this collation")
+          cannotPushCast(exprDataType, dataType, "the dialect has no type for this collation")
         case _ =>
       }
       if (!legacyIntegralCastPushdown && fromElement.isInstanceOf[DatetimeType] &&
