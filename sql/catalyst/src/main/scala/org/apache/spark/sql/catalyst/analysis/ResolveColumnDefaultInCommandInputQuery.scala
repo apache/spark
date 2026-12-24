@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression, ExprId, Generator, GeneratorItem, NamedExpression, PipeExpression, Unevaluable, VariableReference}
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -36,7 +37,9 @@ import org.apache.spark.sql.types.{DataType, Metadata, StructField}
  * This virtual rule is triggered if:
  * 1. The column "DEFAULT" can't be resolved normally by `ResolveReferences`. This is guaranteed as
  *    `ResolveReferences` resolves the query plan bottom up. This means that when we reach here to
- *    resolve the command, its child plans have already been resolved by `ResolveReferences`.
+ *    resolve the command, its child plans have already been resolved by `ResolveReferences`. The
+ *    exception is a SELECT list with a `*`: in the pass in which `ResolveReferences` expands the
+ *    `*`, it tries no other name of the list, the DEFAULT included, before it gets here.
  * 2. The plan nodes between [[Project]] and command are all unary nodes that inherit the
  *    output columns from its child.
  * 3. The plan nodes between [[UnresolvedInlineTable]] and command are either
@@ -44,6 +47,9 @@ import org.apache.spark.sql.types.{DataType, Metadata, StructField}
  */
 class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager)
   extends SQLConfHelper with ColumnResolutionHelper {
+
+  // The case of `ResolveReferences` for an aggregation, which `namesMayResolve` runs.
+  private val resolveReferencesInAggregate = new ResolveReferencesInAggregate(catalogManager)
 
   /**
    * Resolves the column "DEFAULT" in the input query of the INSERT or SET VARIABLE `plan`.
@@ -113,7 +119,8 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
    * 2. Its input query is a VALUES list, or a SELECT list whose child is resolved, directly under
    *    the INSERT, so without an alias, ORDER BY, SORT BY, LIMIT or OFFSET. The list of an
    *    aggregation without grouping, which `GlobalAggregates` makes of a SELECT list with
-   *    aggregate functions, is a SELECT list.
+   *    aggregate functions, is a SELECT list; the list of a pipe `|> AGGREGATE` is not (see
+   *    `selectList`).
    * 3. Its rows all give the same number of values `w`: the number of columns of the column list
    *    of the INSERT, or, without a column list, at most the number of columns of the table that
    *    have no static partition value. The rows give values for the first `w` of these columns.
@@ -276,14 +283,139 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
   }
 
   /**
+   * Fails as `checkNoNestedDefault` does if an item of `insertList`, the SELECT list of an INSERT
+   * over a VALUES list that is not resolved yet, has a DEFAULT nested in an expression that can
+   * only be the DEFAULT keyword. The VALUES list is under `insertList`, directly or through
+   * subquery aliases, other SELECT lists and aggregations. A `*` of a pipe `|> SET` or `|> EVAL`
+   * in `insertList` is checked as the items with which it replaces or adds columns once it is
+   * expanded, which are no children of the `*`. Such an item is never a bare DEFAULT (see
+   * `isDefault`), as the parser gives it an alias, so a DEFAULT in it is nested, as the rule finds
+   * it once the `*` is expanded. For any other table, the rule checks the items only once the
+   * child of `insertList` is resolved, and `ResolveReferences` can first resolve such a DEFAULT as
+   * a name: as a column of the child named `default` (see `columnNamesOf`), as a lateral column
+   * alias of an item of `insertList` named `default`, or as a variable named `default`. A DEFAULT
+   * that may be one of these is not checked here, and, conservatively, neither is one where an
+   * item of a `*` is named `default`. No DEFAULT is checked if the names of the columns of the
+   * child are not known yet, or if a SELECT list or an aggregation under `insertList` has a
+   * DEFAULT, bare or nested (see `listsHaveDefault`), such as an earlier assignment of a pipe
+   * `|> SET` or `|> EVAL`, which the parser makes a list of its own: the rule resolves no DEFAULT
+   * of such a list, so for any other table the child never resolves, the INSERT fails with
+   * UNRESOLVED_COLUMN for that DEFAULT, and the rule never checks the items.
+   */
+  private def checkNoNestedDefaultAbove(insertList: Project): Unit = {
+    val items = insertList.projectList.flatMap {
+      case s: UnresolvedStarExceptOrReplace => s.replacements.getOrElse(Nil)
+      case item => Seq(item)
+    }
+    val childColumnNames =
+      if (listsHaveDefault(insertList.child)) None else columnNamesOf(insertList.child)
+    childColumnNames.foreach { columnNames =>
+      def mayBeAName(default: UnresolvedAttribute): Boolean =
+        columnNames.exists(conf.resolver(_, default.name)) ||
+          // A lateral column alias is matched by its name in any case.
+          items.exists {
+            case Alias(_, name) => name.equalsIgnoreCase(default.name)
+            case _ => false
+          } ||
+          !resolveColsLastResort(default).fastEquals(default)
+      val nestedDefaults = items.filterNot(isDefault).flatMap(_.collect {
+        case u: UnresolvedAttribute if isExplicitDefaultColumn(u) => u
+      })
+      if (nestedDefaults.exists(!mayBeAName(_))) {
+        throw QueryCompilationErrors
+          .defaultReferencesNotAllowedInComplexExpressionsInInsertValuesList()
+      }
+    }
+  }
+
+  /**
+   * The names of the columns that `plan` may give once it is resolved, if they are known yet.
+   * `plan` is a VALUES list that is not resolved yet, or is over one through SELECT lists,
+   * aggregations and subquery aliases, which are then not resolved either. A VALUES list gives its
+   * column names, and a SELECT list or an aggregation the names of its items: an alias its name, a
+   * multi-alias its names, a column the last part of its name, and a `*` the names that its child
+   * gives (it gives some of them if it has a target or EXCEPT), unless a part of its target is one
+   * of these names, as the `*` may then expand the fields of a struct. The name of any other item
+   * is not known yet: one that `ResolveAliases` names only later, such as a function call or a
+   * literal without an alias, or a `*` that replaces or adds columns, as for a pipe `|> SET` or
+   * `|> EVAL`.
+   */
+  private def columnNamesOf(plan: LogicalPlan): Option[Seq[String]] = {
+    def namesOfItems(items: Seq[NamedExpression], child: LogicalPlan): Option[Seq[String]] = {
+      lazy val childNames = columnNamesOf(child)
+      def starNames(target: Option[Seq[String]]): Option[Seq[String]] = childNames.filter {
+        names => target.forall(_.forall(part => !names.exists(conf.resolver(_, part))))
+      }
+      val names = items.map {
+        case Alias(_, name) => Some(Seq(name))
+        case MultiAlias(_, aliases) => Some(aliases)
+        case u: UnresolvedAttribute => Some(Seq(u.nameParts.last))
+        case UnresolvedStar(target) => starNames(target)
+        case UnresolvedStarExceptOrReplace(target, _, None, _) => starNames(target)
+        // Not known yet.
+        case _ => None
+      }
+      if (names.contains(None)) None else Some(names.flatten.flatten)
+    }
+    plan match {
+      case s: SubqueryAlias => columnNamesOf(s.child)
+      case inlineTable: UnresolvedInlineTable => Some(inlineTable.names)
+      case p: Project => namesOfItems(p.projectList, p.child)
+      case a: Aggregate => namesOfItems(a.aggregateExpressions, a.child)
+      case _ => None
+    }
+  }
+
+  /**
+   * Whether a SELECT list or an aggregation of `plan`, which is as for `columnNamesOf`, has a
+   * DEFAULT, bare or nested, in one of its expressions, also in one with which a `*` of a pipe
+   * `|> SET` or `|> EVAL` replaces or adds a column, which is no child of the `*`.
+   */
+  private def listsHaveDefault(plan: LogicalPlan): Boolean = plan match {
+    case s: SubqueryAlias => listsHaveDefault(s.child)
+    case _: Project | _: Aggregate =>
+      plan.expressions.exists {
+        case s: UnresolvedStarExceptOrReplace => s.replacements.exists(_.exists(containsDefault))
+        case e => containsDefault(e)
+      } || listsHaveDefault(plan.children.head)
+    case _ => false
+  }
+
+  /**
    * The SELECT list of `plan` if it is a [[Project]], or an [[Aggregate]] without grouping, which
    * `GlobalAggregates` makes of a SELECT list with aggregate functions, and its child is resolved.
+   * The list of a pipe `|> AGGREGATE` is not a SELECT list here (see `isPipeAggregate`): the
+   * parser wraps each of its items, a bare DEFAULT too, in a [[PipeExpression]], so a DEFAULT
+   * there is never resolved, and fails with UNRESOLVED_COLUMN as for any other table.
    */
   private def selectList(plan: LogicalPlan): Option[Seq[NamedExpression]] = plan match {
+    // TODO: Hold the DEFAULTs of a SELECT list also before the rule first sees the list. The rule
+    // first sees a SELECT list only once the INSERT is an InsertIntoStatement and the child of the
+    // list is resolved. When the FROM clause of the list resolves a pass late, or when the INSERT
+    // is lowered late, as the legacy constants-only parameter mode lowers an INSERT INTO
+    // IDENTIFIER(:p) only after BindParameters and ResolveIdentifierClause, ResolveAliases can
+    // first name an earlier 'default' literal after its value, or ExtractGenerator can first add a
+    // generator column named default below the list, and ResolveReferences then binds a DEFAULT to
+    // that name, as a lateral column alias or a column, in its Project case, before its INSERT
+    // case calls this rule. Neither the wait nor the hold of the DEFAULTs protects such a DEFAULT,
+    // and a DEFAULT for a generated identity column bound this way gives the bound value to the
+    // data source. Holding such DEFAULTs is left to a follow-up.
     case Project(list, child) if child.resolved => Some(list)
-    case Aggregate(Nil, list, child, _) if child.resolved => Some(list)
+    case a @ Aggregate(Nil, list, child, _) if child.resolved && !isPipeAggregate(a) => Some(list)
     case _ => None
   }
+
+  /**
+   * Whether `aggregate` is the aggregation of a pipe `|> AGGREGATE`, which the parser makes with a
+   * [[PipeExpression]] of `|> AGGREGATE` around each of its items. The rule
+   * `ValidateAndStripPipeExpressions` removes it from an item once the item is resolved, so it
+   * stays around a DEFAULT.
+   */
+  private def isPipeAggregate(aggregate: Aggregate): Boolean =
+    aggregate.aggregateExpressions.exists(_.exists {
+      case p: PipeExpression => p.isAggregate
+      case _ => false
+    })
 
   /**
    * The SELECT item `e` without its alias, if it has one, and without the [[PipeExpression]] that
@@ -330,9 +462,12 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
 
   /**
    * Whether the SELECT list of the query `plan`, under its sort, limits and subquery aliases, has
-   * a DEFAULT and may still change the columns that it gives, as one of its items, without its
-   * alias and the [[PipeExpression]] of a pipe operator, may still turn out to be a generator on a
-   * later pass of the analyzer:
+   * a DEFAULT and may still change the columns that it gives. First, the rule waits while
+   * `ResolveReferences` still resolves a name of the list on its next pass (see
+   * `namesMayResolve`), as it does on the pass after the one in which it expands a `*` of the
+   * list, so that an unresolved name that is tested below is one that `ResolveReferences` has
+   * tried. Then, it waits while one of the items, without its alias and the [[PipeExpression]] of
+   * a pipe operator, may still turn out to be a generator on a later pass of the analyzer:
    * 1. A function call that `ResolveFunctions` can resolve: one that refers to nothing that never
    *    resolves (see `neverResolves`), or, in the list of a [[Project]] that has a resolved
    *    generator, any one, as it may refer to the output of the generator, which it resolves
@@ -341,15 +476,15 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
    *    items are resolved.
    * 2. A function call through the IDENTIFIER clause whose identifier refers to nothing that never
    *    resolves, which `ResolveIdentifierClause` replaces with the call that the identifier names.
-   * Any other item gives the same number of columns once it is resolved: `ResolveReferences`
-   * expands a `*` before it calls this rule. A call or identifier that refers to something that
-   * never resolves, such as an unresolved column other than an optional reference that resolves to
-   * NULL, or a parameter marker that no parameterized query can bind, makes the INSERT fail as for
-   * any other table. A call over an optional reference that resolves to NULL keeps the INSERT
-   * waiting through the fixed point of the "Resolution" batch, until `ResolveOptionalReferences`
-   * replaces the reference with NULL and resolves the plan again. While the INSERT waits, the rule
-   * holds the DEFAULTs of the list (see `holdDefaults`), and a call over a held DEFAULT never
-   * resolves, so it does not keep the INSERT waiting.
+   * Any other item gives the same number of columns once it is resolved, as the list has no `*`
+   * left once `ResolveReferences` calls this rule. A call or identifier that refers to something
+   * that never resolves, such as an unresolved column other than an optional reference that
+   * resolves to NULL, or a parameter marker that no parameterized query can bind, makes the INSERT
+   * fail as for any other table. A call over an optional reference that resolves to NULL keeps the
+   * INSERT waiting through the fixed point of the "Resolution" batch, until
+   * `ResolveOptionalReferences` replaces the reference with NULL and resolves the plan again.
+   * While the INSERT waits, the rule holds the DEFAULTs of the list (see `holdDefaults`), and a
+   * call over a held DEFAULT never resolves, so it does not keep the INSERT waiting.
    */
   @scala.annotation.tailrec
   private def columnsMayChange(plan: LogicalPlan, hasParameterizedQuery: Boolean): Boolean =
@@ -361,7 +496,7 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
           plan.isInstanceOf[Project] && list.exists(resolvedGenerator(_).isDefined)
         def neverResolvesInList(e: Expression): Boolean =
           neverResolves(e, plan, hasParameterizedQuery)
-        list.exists(isDefault) && list.exists { e =>
+        list.exists(isDefault) && (namesMayResolve(plan) || list.exists { e =>
           unaliased(e) match {
             case f: UnresolvedFunction =>
               !f.exists(neverResolvesInList) || waitsForGeneratorOutput
@@ -369,14 +504,61 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
               !w.identifierExpr.exists(neverResolvesInList)
             case _ => false
           }
-        }
+        })
       }
     }
 
   /**
+   * Whether `ResolveReferences` changes the SELECT list of `operator`, a [[Project]] or an
+   * [[Aggregate]] whose child is resolved, when it resolves the names of the list on its next
+   * pass, with the DEFAULTs of the list held as they are while the rule waits (see
+   * `holdDefaults`). In the pass in which `ResolveReferences` expands a `*` of the list, also a
+   * qualified one or one in an expression such as `struct(*)`, it only expands the `*` and tries
+   * no other name of the list before it calls this rule. A call such as
+   * `posexplode(arr)` over a column `arr` of the FROM clause, or `IDENTIFIER(fn)(arr)` over a
+   * session variable `fn`, then still refers to an unresolved name that resolves on the next pass.
+   *
+   * This runs on `operator` the case of `ResolveReferences` for it, which only resolves names: for
+   * a [[Project]], the one that resolves the list against the child, then lateral column aliases,
+   * then outer references and variables, and for an [[Aggregate]], `ResolveReferencesInAggregate`.
+   * It keeps the result only to compare it with the list, so it changes no plan. What name
+   * resolution records in the analysis context, such as an optional reference that it resolves to
+   * NULL, `ResolveReferences` records as well when it resolves the list. A name that this
+   * resolves, `ResolveReferences` resolves on its next pass, so the wait ends; a name that it
+   * cannot resolve, such as a missing column, does not keep the INSERT waiting, and keeps its
+   * error. If it fails, as for an ambiguous name, the rule does not wait for the list either: the
+   * name that fails is not a DEFAULT, so `ResolveReferences` fails the same way on its next pass,
+   * unless the rule first fails for the list, as it does for any other table.
+   */
+  private def namesMayResolve(operator: LogicalPlan): Boolean = {
+    val held = holdDefaults(operator)
+    try {
+      CurrentOrigin.withOrigin(held.origin) {
+        held match {
+          case p: Project =>
+            // The case of `ResolveReferences` for a Project.
+            val resolvedBasic = p.projectList.map(resolveExpressionByPlanChildren(_, p))
+            val resolvedWithLCA = resolveLateralColumnAlias(resolvedBasic)
+            val resolvedFinal = resolveSelectListColsLastResort(resolvedWithLCA)
+              .map(e => aliasIfOuterReference(e.asInstanceOf[NamedExpression]))
+            !resolvedFinal.corresponds(p.projectList)(_ fastEquals _)
+          case a: Aggregate =>
+            !resolveReferencesInAggregate(a).aggregateExpressions
+              .corresponds(a.aggregateExpressions)(_ fastEquals _)
+          case _ => false
+        }
+      }
+    } catch {
+      case _: AnalysisException => false
+    }
+  }
+
+  /**
    * Whether `e`, an expression in an item of the SELECT list of `operator`, a [[Project]] or an
    * [[Aggregate]] whose child is resolved, never resolves on a later pass of the analyzer, so that
-   * a function call or an IDENTIFIER clause that refers to it never resolves either:
+   * a function call or an IDENTIFIER clause that refers to it never resolves either. This holds
+   * for an unresolved name only once `ResolveReferences` has tried to resolve it, which
+   * `columnsMayChange` checks first (see `namesMayResolve`):
    * 1. A DEFAULT, which only this rule resolves, also one that it holds as an
    *    [[UnresolvedDefaultColumn]].
    * 2. An unresolved column, unless it is an optional reference that `ResolveOptionalReferences`
@@ -611,13 +793,19 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
    *                        for their shape anyway, or none for any other table. With some, the
    *                        position of a SELECT item is that of the first column it gives once
    *                        generators are expanded, and the list of an [[Aggregate]] without
-   *                        grouping counts as a SELECT list.
+   *                        grouping counts as a SELECT list, unless it is the list of a pipe
+   *                        `|> AGGREGATE` (see `selectList`).
    * @param hasColumnList whether the expected schema is the column list of an INSERT.
    * @param valuesColumn the field of `expectedQuerySchema` that every DEFAULT of a VALUES list
    *                     under `plan` stands for, if a SELECT list above it decides which column
    *                     each value gives: the first of the `identityColumns` that the list writes,
    *                     or may write, see `valuesColumnUnder`, so that the DEFAULT fails unless
    *                     the rows fail for their shape anyway.
+   * @param insertList the SELECT list of the INSERT, a [[Project]] whose child is not resolved
+   *                   yet, if `plan` is under it, directly or through subquery aliases, other
+   *                   SELECT lists and aggregations, so that a DEFAULT nested in one of its items
+   *                   fails as for any other table before a DEFAULT of a VALUES list under `plan`
+   *                   fails for an identity column (see `checkNoNestedDefaultAbove`).
    */
   private def resolveColumnDefault(
       plan: LogicalPlan,
@@ -626,11 +814,12 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
       hasColumnList: Boolean,
       acceptProject: Boolean = true,
       acceptInlineTable: Boolean = true,
-      valuesColumn: Option[StructField] = None): LogicalPlan = {
+      valuesColumn: Option[StructField] = None,
+      insertList: Option[Project] = None): LogicalPlan = {
     plan match {
       case _: SubqueryAlias =>
         plan.mapChildren(resolveColumnDefault(_, expectedQuerySchema, identityColumns,
-          hasColumnList, acceptProject, acceptInlineTable, valuesColumn))
+          hasColumnList, acceptProject, acceptInlineTable, valuesColumn, insertList))
 
       case _: GlobalLimit | _: LocalLimit | _: Offset | _: Sort if acceptProject =>
         plan.mapChildren(resolveColumnDefault(
@@ -643,10 +832,10 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
         newProj.copyTagsFrom(p)
         newProj
 
-      case a @ Aggregate(Nil, aggregates, child, _) if identityColumns.nonEmpty &&
-          acceptProject && child.resolved && a.containsPattern(UNRESOLVED_ATTRIBUTE) =>
+      case a: Aggregate if identityColumns.nonEmpty && acceptProject && selectList(a).isDefined &&
+          a.containsPattern(UNRESOLVED_ATTRIBUTE) =>
         val newAgg = a.copy(aggregateExpressions = resolveSelectList(
-          aggregates, expectedQuerySchema, identityColumns, hasColumnList))
+          a.aggregateExpressions, expectedQuerySchema, identityColumns, hasColumnList))
         newAgg.copyTagsFrom(a)
         newAgg
 
@@ -655,8 +844,12 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
         // of a VALUES list below it gives, so there a DEFAULT may give any column that it writes.
         val (identity, column) = valuesColumnUnder(plan, expectedQuerySchema, identityColumns,
           hasColumnList, isInsertList = acceptProject, valuesColumn)
+        val list = plan match {
+          case p: Project if acceptProject => Some(p)
+          case _ => insertList
+        }
         plan.mapChildren(resolveColumnDefault(_, expectedQuerySchema, identity,
-          hasColumnList, acceptProject = false, valuesColumn = column))
+          hasColumnList, acceptProject = false, valuesColumn = column, insertList = list))
 
       case inlineTable: UnresolvedInlineTable if acceptInlineTable &&
           inlineTable.containsPattern(UNRESOLVED_ATTRIBUTE) &&
@@ -665,6 +858,11 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
         val identity = identityColumnsFor(inlineTable.rows.map(_.length),
           expectedQuerySchema.length, identityColumns, hasColumnList && valuesColumn.isEmpty)
         if (identity.nonEmpty) checkNoNestedDefault(inlineTable.rows.flatten)
+        // Every DEFAULT of the rows then stands for `valuesColumn`, an identity column, and fails.
+        if (identity.nonEmpty && valuesColumn.isDefined &&
+            inlineTable.rows.exists(_.exists(isDefault))) {
+          insertList.foreach(checkNoNestedDefaultAbove)
+        }
         val newRows = inlineTable.rows.map { exprs =>
           exprs.zipWithIndex.map {
             case (default, i) if isDefault(default) =>
