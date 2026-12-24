@@ -20,8 +20,10 @@ package org.apache.spark.sql.streaming
 import java.io.File
 
 import org.apache.hadoop.fs.Path
+import org.apache.logging.log4j.Level
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
+import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
 import org.apache.spark.sql.execution.streaming.checkpointing.{OffsetMap, OffsetSeq, OffsetSeqLog}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
@@ -130,6 +132,93 @@ class StreamingJoinRangeCutoffSuite extends StreamTest {
       }
     }
 
+    test(s"SPARK-62899: a bare TIMESTAMP literal conjunct does not cap the any-sign cutoff, " +
+        s"V$version") {
+      withJoinStateVersion(version) {
+        withSQLConf(legacyConf -> "true", SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+          val (leftInput, rightInput, left, right) = inputs()
+          val condition = expr("leftKey = rightKey AND lt > rt - INTERVAL 5 SECONDS AND " +
+            "lt > TIMESTAMP '1970-01-01 00:00:10 UTC'")
+          val joined = left.join(right, condition, "left_outer")
+            .select($"leftKey", $"lt".cast("long"), $"rt".cast("long"))
+          testStream(joined)(
+            StreamProgressLockedActions(Seq(
+              AddData(leftInput, (1, 20L)), AddData(rightInput, (9, 20L)))),
+            CheckNewAnswer(),
+            StreamProgressLockedActions(Seq(
+              AddData(leftInput, (8, 40L)), AddData(rightInput, (9, 40L)))),
+            CheckNewAnswer(),
+            // The watermark is 39, so no right row can match lt = 20 any more.
+            AddData(rightInput, (9, 41L)),
+            CheckNewAnswer(Row(1, 20L, null)))
+        }
+      }
+    }
+
+    Seq(
+      "constant" -> "CAST(lt AS DOUBLE) > CAST(TIMESTAMP '1970-01-01 00:00:10 UTC' AS DOUBLE)",
+      "wider window" -> ("CAST(lt AS DOUBLE) > CAST(rt AS DOUBLE) - " +
+        "CAST(TIMESTAMP '1970-01-01 00:01:00 UTC' AS DOUBLE)")
+    ).foreach { case (label, extraConjunct) =>
+      test(s"SPARK-62899: pre-4.5 checkpoint keeps earlier cutoff for $label cast literal, " +
+          s"V$version") {
+        withJoinStateVersion(version) {
+          withSQLConf(
+              SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS.key ->
+                "true",
+              SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key -> "true",
+              SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key -> "true",
+              SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> ConstantFolding.ruleName,
+              SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+            val (leftInput, rightInput, left, right) = inputs()
+            val condition =
+              expr(s"leftKey = rightKey AND lt > rt - INTERVAL 5 SECONDS AND $extraConjunct")
+            val joined = left.join(right, condition, "left_outer")
+              .select($"leftKey", $"lt".cast("long"), $"rt".cast("long"))
+            testStream(joined)(
+              StreamProgressLockedActions(Seq(
+                AddData(leftInput, (1, 20L)), AddData(rightInput, (9, 20L)))),
+              CheckNewAnswer(),
+              StreamProgressLockedActions(Seq(
+                AddData(leftInput, (8, 40L)), AddData(rightInput, (9, 40L)))),
+              CheckNewAnswer(),
+              // The watermark is 39, so the range conjunct's cutoff is 34.
+              AddData(rightInput, (9, 41L)),
+              CheckNewAnswer(Row(1, 20L, null)))
+          }
+        }
+      }
+    }
+
+    test(s"SPARK-62899: pre-4.5 checkpoint keeps match for falling cast literal conjunct, " +
+        s"V$version") {
+      withJoinStateVersion(version) {
+        withSQLConf(
+            SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS.key ->
+              "true",
+            SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key -> "true",
+            SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key -> "true",
+            SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> ConstantFolding.ruleName,
+            SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+          val (leftInput, rightInput, left, right) = inputs()
+          val condition = expr("leftKey = rightKey AND " +
+            "CAST(lt AS LONG) + CAST(rt AS LONG) > " +
+            "CAST(TIMESTAMP '1970-01-01 00:01:40 UTC' AS LONG)")
+          val joined = left.join(right, condition)
+            .select($"leftKey", $"lt".cast("long"), $"rt".cast("long"))
+          testStream(joined)(
+            StreamProgressLockedActions(Seq(
+              AddData(leftInput, (1, 5L)), AddData(rightInput, (9, 5L)))),
+            CheckNewAnswer(),
+            StreamProgressLockedActions(Seq(
+              AddData(leftInput, (8, 21L)), AddData(rightInput, (9, 21L)))),
+            CheckNewAnswer(),
+            AddData(rightInput, (8, 80L)),
+            CheckNewAnswer(Row(8, 21L, 80L)))
+        }
+      }
+    }
+
     // The left input has no cutoff, so the join keeps (1, 5) and emits it with (1, 100) at the
     // watermark of 50 s. The negative-sign conjunct does not hold back the join's output
     // watermark, which would let the deduplication drop that row as late, so the query fails.
@@ -229,26 +318,28 @@ class StreamingJoinRangeCutoffSuite extends StreamTest {
       }
     }
 
-    // The left input is bounded by the right watermark only through its DATE column cast to
-    // TIMESTAMP, which eviction does not evaluate, and otherwise only by a negative-sign conjunct.
+    // The left input is bounded by the right watermark only through its STRING column cast to
+    // TIMESTAMP outside TRY mode, which eviction does not evaluate, as the cast can fail on a
+    // malformed value, and otherwise only by a negative-sign conjunct.
     // So it gets no cutoff: the inner join keeps the left row (1, 60) for the right row (1, 200),
     // and the left outer join fails, since it would never output the unmatched left rows.
     for (joinType <- Seq("inner", "left_outer")) {
-      test(s"an input bounded only through a DATE column cast to TIMESTAMP gets no cutoff, " +
+      test(s"an input bounded only through a STRING column cast to TIMESTAMP gets no cutoff, " +
           s"V$version $joinType") {
         withJoinStateVersion(version) {
-          withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+          withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+              SQLConf.ANSI_ENABLED.key -> "true") {
             val leftInput = MemoryStream[(Int, Long, Int)]
             val rightInput = MemoryStream[(Int, Long)]
             val left = leftInput.toDF().toDF("leftKey", "time", "days")
               .select($"leftKey", timestamp_seconds($"time").as("lt"),
-                date_from_unix_date($"days").as("ld"))
+                date_from_unix_date($"days").cast("string").as("ls"))
               .withWatermark("lt", "0 seconds")
             val right = rightInput.toDF().toDF("rightKey", "time")
               .select($"rightKey", timestamp_seconds($"time").as("rt"))
               .withWatermark("rt", "0 seconds")
             val joined = left.join(right, expr("leftKey = rightKey AND " +
-                "CAST(ld AS TIMESTAMP) >= rt AND CAST(lt AS LONG) + CAST(rt AS LONG) > 100"),
+                "CAST(ls AS TIMESTAMP) >= rt AND CAST(lt AS LONG) + CAST(rt AS LONG) > 100"),
                 joinType)
               .select($"leftKey", $"lt".cast("long"), $"rt".cast("long"))
             val firstBatch = StreamProgressLockedActions(Seq(
@@ -358,6 +449,115 @@ class StreamingJoinRangeCutoffSuite extends StreamTest {
           AddData(leftInput, (1, 5L)),
           expectNotEvicted("NON_RISING_BOUND", side, joinTypeSql))
       }
+    }
+  }
+
+  // The only range condition bounds a LONG column of the left input by a constant, so neither the
+  // event time nor a TIMESTAMP column of that input has a cutoff. Only the cutoff solved over the
+  // whole input finds that conjunct, which does not rise with the other input's watermark, so the
+  // first batch fails for the left input.
+  test("a new left_outer join whose only range condition bounds a LONG column by a constant " +
+      "fails") {
+    withJoinStateVersion(2) {
+      val leftInput = MemoryStream[(Int, Long, Long)]
+      val (_, _, _, right) = inputs()
+      val left = leftInput.toDF().toDF("leftKey", "time", "leftEnd")
+        .select($"leftKey", timestamp_seconds($"time").as("lt"), $"leftEnd")
+        .withWatermark("lt", "1 second")
+      val joined = left.join(right, expr("leftKey = rightKey AND leftEnd > 10"), "left_outer")
+        .select($"leftKey", $"lt".cast("long"), $"rt".cast("long"))
+      testStream(joined)(
+        AddData(leftInput, (1, 5L, 20L)),
+        expectNotEvicted("NON_RISING_BOUND", "left", "LEFT OUTER"))
+    }
+  }
+
+  // The only range condition bounds a LONG column of the left input with a negative sign of the
+  // right event time, so only the cutoff solved over the whole input finds it. An inner join does
+  // not emit unmatched rows, so it logs that the left input grows without limit. The condition
+  // does not bound the right input through the left watermark, so that input gets no warning.
+  test("a new inner join whose only range condition bounds a LONG column with a negative sign " +
+      "logs that its left input grows without limit") {
+    withJoinStateVersion(2) {
+      val leftInput = MemoryStream[(Int, Long, Long)]
+      val (_, rightInput, _, right) = inputs()
+      val left = leftInput.toDF().toDF("leftKey", "time", "leftEnd")
+        .select($"leftKey", timestamp_seconds($"time").as("lt"), $"leftEnd")
+        .withWatermark("lt", "1 second")
+      val joined = left.join(right,
+        expr("leftKey = rightKey AND leftEnd + CAST(rt AS LONG) > 100"), "inner")
+        .select($"leftKey", $"lt".cast("long"), $"rt".cast("long"))
+      val logAppender = new LogAppender("never evicted input")
+      withLogAppender(logAppender, level = Some(Level.WARN)) {
+        testStream(joined)(
+          StreamProgressLockedActions(Seq(
+            AddData(leftInput, (1, 50L, 60L)), AddData(rightInput, (1, 60L)))),
+          CheckNewAnswer(Row(1, 50L, 60L)))
+      }
+      val warnings = logAppender.loggingEvents.map(_.getMessage.getFormattedMessage)
+        .filter(_.contains("is never evicted, so its state grows without limit"))
+      assert(warnings.size == 1, warnings)
+      assert(warnings.head.contains("The left input of a stream-stream INNER join"))
+      assert(warnings.head.contains("does not rise with the other input's watermark"))
+      assert(warnings.head.contains("such as leftTime >= rightTime - INTERVAL 10 MINUTES"))
+    }
+  }
+
+  // An input whose unmatched rows the join does not emit is not rejected, but no conjunct evicts
+  // it, so the query logs that its state grows without limit. The negative-sign conjunct bounds
+  // both inputs. A constant-only conjunct on one input of such a join is pushed into that input,
+  // so the join condition does not bound it, and no version evicts it.
+  for ((joinType, joinTypeSql) <- Seq(("inner", "INNER"), ("left_semi", "LEFT SEMI"))) {
+    test(s"a new $joinType join whose only range condition is negative-sign logs that its " +
+        "state grows without limit") {
+      withJoinStateVersion(2) {
+        val (leftInput, rightInput, left, right) = inputs()
+        val joined = left.join(right, expr(negativeSign), joinType)
+          .select($"leftKey", $"lt".cast("long"))
+        val logAppender = new LogAppender("never evicted input")
+        withLogAppender(logAppender, level = Some(Level.WARN)) {
+          testStream(joined)(
+            StreamProgressLockedActions(Seq(
+              AddData(leftInput, (1, 50L)), AddData(rightInput, (1, 60L)))),
+            CheckNewAnswer(Row(1, 50L)))
+        }
+        val warnings = logAppender.loggingEvents.map(_.getMessage.getFormattedMessage)
+          .filter(_.contains("is never evicted, so its state grows without limit"))
+        Seq(("left", "leftTime >= rightTime"), ("right", "rightTime >= leftTime"))
+          .foreach { case (side, fix) =>
+            assert(warnings.exists(w =>
+              w.contains(s"The $side input of a stream-stream $joinTypeSql join") &&
+                w.contains(s"such as $fix - INTERVAL 10 MINUTES")), warnings)
+          }
+        assert(warnings.forall(_.contains("does not rise with the other input's watermark")),
+          warnings)
+      }
+    }
+  }
+
+  // The warning depends on the side, not only on the join type. In a left outer join, the
+  // conjunct `lt > rt - INTERVAL 5 SECONDS` gives the left input a cutoff that rises, while the
+  // right input, whose unmatched rows the join does not emit, is bounded only through the
+  // negative-sign conjunct, so only the right input is never evicted.
+  test("a new left_outer join logs that only its right input, bounded only by a negative-sign " +
+      "conjunct, grows without limit") {
+    withJoinStateVersion(2) {
+      val (leftInput, rightInput, left, right) = inputs()
+      val joined = left.join(right,
+        expr(s"$negativeSign AND lt > rt - INTERVAL 5 SECONDS"), "left_outer")
+        .select($"leftKey", $"lt".cast("long"))
+      val logAppender = new LogAppender("never evicted input")
+      withLogAppender(logAppender, level = Some(Level.WARN)) {
+        testStream(joined)(
+          StreamProgressLockedActions(Seq(
+            AddData(leftInput, (1, 50L)), AddData(rightInput, (1, 52L)))),
+          CheckNewAnswer(Row(1, 50L)))
+      }
+      val warnings = logAppender.loggingEvents.map(_.getMessage.getFormattedMessage)
+        .filter(_.contains("is never evicted, so its state grows without limit"))
+      assert(warnings.size == 1, warnings)
+      assert(warnings.head.contains("The right input of a stream-stream LEFT OUTER join"))
+      assert(warnings.head.contains("such as rightTime >= leftTime - INTERVAL 10 MINUTES"))
     }
   }
 

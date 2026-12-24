@@ -4299,9 +4299,18 @@ class SparkConnectPlanner private (
   private def handleCheckpointCommand(
       checkpointCommand: CheckpointCommand,
       responseObserver: StreamObserver[proto.ExecutePlanResponse]): Unit = {
+    def dataFrameAlreadyExists(dfId: String): InvalidPlanInput =
+      InvalidPlanInput(
+        "CONNECT_INVALID_PLAN.DATAFRAME_ALREADY_EXISTS",
+        Map("dfId" -> dfId, "sessionId" -> sessionId))
+
     val dfId = if (checkpointCommand.hasRelationId) {
       if (checkpointCommand.getRelationId.isEmpty) {
         throw InvalidPlanInput("CONNECT_INVALID_PLAN.CHECKPOINT_RELATION_ID_EMPTY", Map.empty)
+      }
+      // Reject an ID in use before running the checkpoint, which can be expensive.
+      if (sessionHolder.dataFrameCache.containsKey(checkpointCommand.getRelationId)) {
+        throw dataFrameAlreadyExists(checkpointCommand.getRelationId)
       }
       checkpointCommand.getRelationId
     } else {
@@ -4323,10 +4332,9 @@ class SparkConnectPlanner private (
     }
 
     logInfo(log"Caching DataFrame with id ${MDC(DATAFRAME_ID, dfId)}")
+    // Another request can have cached the same ID while the checkpoint was running.
     if (sessionHolder.dataFrameCache.putIfAbsent(dfId, checkpointed) != null) {
-      throw InvalidPlanInput(
-        "CONNECT_INVALID_PLAN.DATAFRAME_ALREADY_EXISTS",
-        Map("dfId" -> dfId, "sessionId" -> sessionId))
+      throw dataFrameAlreadyExists(dfId)
     }
 
     executeHolder.eventsManager.postFinished()

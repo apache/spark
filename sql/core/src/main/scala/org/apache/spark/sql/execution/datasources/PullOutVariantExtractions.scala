@@ -161,8 +161,10 @@ object PullOutVariantExtractions extends Rule[LogicalPlan] {
     // no benefit. It would also break Once-batch idempotence: the hoisted `_ve0` is a VariantType
     // attribute, so a wrapping `cast(_ve0 as string)` (e.g. from `v:a::string`, which desugars to
     // `cast(variant_get(v, '$.a') as string)`) would match the Cast branch below on the next pass.
+    // A path with `[*]` is not pushed down either.
     case g: VariantGet =>
-      !g.targetType.isInstanceOf[VariantType] && g.path.foldable && isVariantColumnPath(g.child)
+      !g.targetType.isInstanceOf[VariantType] && g.path.foldable && !g.hasWildcardPath &&
+        isVariantColumnPath(g.child)
     // A variant-to-variant `Cast` (e.g. `cast(v as variant)`) is a whole-variant read: its sole
     // requested field targets `VariantType`, which the pushdown drops (see SPARK-57499) because a
     // lone variant-typed slot saves no I/O and is mishandled by the reader. Hoisting it would add a
