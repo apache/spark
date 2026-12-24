@@ -30,10 +30,11 @@ private[spark] class UuidTypeApiOps extends TypeApiOps {
   override def format(value: Any): String =
     UuidUtils.fromBytes(value.asInstanceOf[Array[Byte]]).toString
 
-  // Display only: UUID SQL typed-literal syntax is not enabled by this renderer.
   override def toSQLValue(value: Any): String = s"UUID '${format(value)}'"
 
   override def getEncoder: AgnosticEncoder[_] = UuidEncoder
+
+  override def thriftTypeName: Option[String] = Some("STRING_TYPE")
 
   override def formatExternal(value: Any): Option[String] =
     Some(value.asInstanceOf[UUID].toString)

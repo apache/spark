@@ -17,17 +17,19 @@
 
 package org.apache.spark.sql.hive.thriftserver
 
+import java.util.UUID
+
 import scala.jdk.CollectionConverters._
 
 import org.apache.hive.service.rpc.thrift.TProtocolVersion
 
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.Row
-import org.apache.spark.sql.types.{CharType, DataType, StringType, VarcharType}
+import org.apache.spark.sql.types.{ArrayType, CharType, DataType, StringType, UuidType, VarcharType}
 
 class RowSetUtilsSuite extends SparkFunSuite {
 
-  private def stringValues(value: String, dataType: DataType): Seq[String] = {
+  private def stringValues(value: Any, dataType: DataType): Seq[String] = {
     val rowSet = RowSetUtils.toTRowSet(
       0,
       Seq(Row(value)),
@@ -47,5 +49,11 @@ class RowSetUtilsSuite extends SparkFunSuite {
       StringType).foreach { dataType =>
       assert(stringValues("ab", dataType) === Seq("ab"), s"$dataType was rendered with quotes")
     }
+  }
+
+  test("SPARK-62609: UUID values are quoted only when nested") {
+    val id = UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+    assert(stringValues(id, UuidType) === Seq(id.toString))
+    assert(stringValues(Seq(id), ArrayType(UuidType)) === Seq(s"""["$id"]"""))
   }
 }

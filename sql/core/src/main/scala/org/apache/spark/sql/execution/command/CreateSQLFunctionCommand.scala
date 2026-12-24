@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{withPosition, AnalysisContext, Analyzer, FunctionResolution, SQLFunctionExpression, SQLFunctionNode, SQLScalarFunction, SQLTableFunction, UnresolvedAlias, UnresolvedAttribute, UnresolvedFunction, UnresolvedRelation, UnresolvedTableValuedFunction}
 import org.apache.spark.sql.catalyst.catalog.{SessionCatalog, SQLFunction, UserDefinedFunction, UserDefinedFunctionErrors}
 import org.apache.spark.sql.catalyst.catalog.UserDefinedFunction._
-import org.apache.spark.sql.catalyst.expressions.{Alias, Cast, Expression, Generator, LateralSubquery, Literal, ScalarSubquery, SubqueryExpression, UnresolvedJsonConstructor, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, Generator, LateralSubquery, Literal, ScalarSubquery, SubqueryExpression, UnresolvedJsonConstructor, WindowExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{LateralJoin, LocalRelation, LogicalPlan, OneRowRelation, Project, Range, UnresolvedWith, View}
@@ -151,7 +151,7 @@ case class CreateSQLFunctionCommand(
                       "UNRESOLVED_COLUMN", a.sql, Seq.empty, a.origin)
                 }
               }
-              Cast(defaultPlan, p.dataType)
+              bindingCast(defaultPlan, p.dataType)
             }
           }, p.name)(qualifier = qualifier, explicitMetadata = funcInputMetadata))
         Project(input, OneRowRelation())
@@ -171,7 +171,7 @@ case class CreateSQLFunctionCommand(
             case _ => throw SparkException.internalError(
               "Unexpected return type for a scalar SQL UDF.")
           }
-          val outputCast = Seq(Alias(Cast(outputExpr, retType), name.funcName)())
+          val outputCast = Seq(Alias(bindingCast(outputExpr, retType), name.funcName)())
           Project(outputCast, inputPlan)
         }.getOrElse {
           // If no explicit RETURNS clause is present, infer the result type from the function body.

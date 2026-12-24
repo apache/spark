@@ -53,7 +53,7 @@ import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNes
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegerType, LongType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegerType, LongType, SqlObjectType, StringType, StructField, StructType}
 
 // Nested-struct fixtures for the SPARK-51356 test below. They are top-level so the Dataset
 // encoders resolve without an outer scope.
@@ -66,6 +66,18 @@ class WholeStageCodegenSuite extends SharedSparkSession
   with DisableAdaptiveExecutionSuite {
 
   import testImplicits._
+
+  test("OBJECT nested fields count toward whole-stage limit") {
+    val nested = SqlObjectType(Array(StructField("a", IntegerType),
+      StructField("b", SqlObjectType(Array(StructField("c", IntegerType))))))
+    val schema = StructType(Seq(StructField("object", nested)))
+    withSQLConf(SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "1") {
+      assert(WholeStageCodegenExec.isTooManyFields(spark.sessionState.conf, schema))
+    }
+    withSQLConf(SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "2") {
+      assert(!WholeStageCodegenExec.isTooManyFields(spark.sessionState.conf, schema))
+    }
+  }
 
   test("range/filter should be combined") {
     val df = spark.range(10).filter("id = 1").selectExpr("id + 1")
