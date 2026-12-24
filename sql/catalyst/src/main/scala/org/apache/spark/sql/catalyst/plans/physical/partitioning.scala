@@ -2061,13 +2061,12 @@ trait LeafShuffleSpec extends ShuffleSpec {
     throw SparkUnsupportedOperationException()
 
   /**
-   * Whether Spark can evaluate the partitioning [[createPartitioning]] builds, to place the rows
-   * of a child shuffled onto this layout. [[canCreatePartitioning]] does not ask it, since a child
-   * that pairs with this layout as it stands evaluates nothing. A caller that shuffles a child onto
-   * this layout has to ask it too. Only a [[KeyedShuffleSpec]] can answer false, and its
-   * [[createPartitioning]] asserts it, so a caller that does not ask fails while planning. A
-   * cogroup child's key the layout cannot place fails while planning too, see
-   * [[createPartitioning]].
+   * Whether this layout can receive the rows of a child shuffled onto it. [[canCreatePartitioning]]
+   * does not ask it, since a child that pairs with this layout as it stands shuffles nothing and
+   * evaluates nothing. A caller that shuffles a child onto this layout has to ask it too. Only a
+   * [[KeyedShuffleSpec]] can answer false, and its [[createPartitioning]] asserts it, so a caller
+   * that does not ask fails while planning. A cogroup child's key the layout cannot place fails
+   * while planning too, see [[createPartitioning]].
    */
   def canEvaluatePartitioning: Boolean = true
 
@@ -3054,9 +3053,6 @@ case class KeyedShuffleSpec(
   override def canCreatePartitioning: Boolean =
     SQLConf.get.v2BucketingShuffleEnabled &&
       !SQLConf.get.v2BucketingPartiallyClusteredDistributionEnabled &&
-      // An empty layout can describe a join result, but has no partition to receive rows
-      // from another child.
-      partitioning.numPartitions > 0 &&
       // Shuffling another child onto these partition keys assigns each key a single partition, so
       // an ungrouped partitioning cannot be reproduced: its duplicate keys live in more than one
       // partition. This is the local gate. Such a spec is not reachable in a planned tree for a
@@ -3147,17 +3143,23 @@ case class KeyedShuffleSpec(
     partitioning.expressions.indices.filter(i => templates(i).isDefined)
 
   /**
-   * Whether Spark can evaluate what [[createPartitioning]] builds. Only a position a rebuilt
-   * transform produces is evaluated; a position the identity template places takes the other
-   * child's key. A consumer that lays children out on this layout's own expressions, such as
+   * Whether this layout can receive a child shuffled onto it:
+   *  - It has at least one partition. An empty layout can describe a join result and pair with
+   *    another empty layout as it stands, but has no partition to receive shuffled rows.
+   *  - Every position a rebuilt transform produces is evaluable. Only those positions are
+   *    evaluated; a position the identity template places takes the other child's key as it
+   *    stands.
+   *
+   * A consumer that lays children out on this layout's own expressions, such as
    * `PushDownShuffleExchangeThroughUnion`, has to ask that itself.
    */
   override lazy val canEvaluatePartitioning: Boolean =
-    partitioning.expressions.zip(templates).forall {
-      case (_, Some(IdentityTemplate(_))) => true
-      case (e, Some(_)) => canEvaluate(e)
-      case (_, None) => false
-    }
+    partitioning.numPartitions > 0 &&
+      partitioning.expressions.zip(templates).forall {
+        case (_, Some(IdentityTemplate(_))) => true
+        case (e, Some(_)) => canEvaluate(e)
+        case (_, None) => false
+      }
 
   override def createPartitioning(clustering: Seq[Expression]): Partitioning = {
     assert(clustering.size == distribution.clustering.size,
