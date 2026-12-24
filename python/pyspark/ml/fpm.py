@@ -331,7 +331,7 @@ class FPGrowth(
         return FPGrowthModel(java_model)
 
 
-class PrefixSpan(JavaParams):
+class PrefixSpan(JavaParams, HasIntermediateStorageLevel):
     """
     A parallel PrefixSpan algorithm to mine frequent sequential patterns.
     The PrefixSpan algorithm is described in J. Pei, et al., PrefixSpan: Mining Sequential Patterns
@@ -422,10 +422,11 @@ class PrefixSpan(JavaParams):
         maxPatternLength: int = 10,
         maxLocalProjDBSize: int = 32000000,
         sequenceCol: str = "sequence",
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ):
         """
         __init__(self, \\*, minSupport=0.1, maxPatternLength=10, maxLocalProjDBSize=32000000, \
-                 sequenceCol="sequence")
+                 sequenceCol="sequence", intermediateStorageLevel="MEMORY_AND_DISK")
         """
         super().__init__()
         self._java_obj = self._new_java_obj("org.apache.spark.ml.fpm.PrefixSpan", self.uid)
@@ -444,10 +445,11 @@ class PrefixSpan(JavaParams):
         maxPatternLength: int = 10,
         maxLocalProjDBSize: int = 32000000,
         sequenceCol: str = "sequence",
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ) -> "PrefixSpan":
         """
         setParams(self, \\*, minSupport=0.1, maxPatternLength=10, maxLocalProjDBSize=32000000, \
-                  sequenceCol="sequence")
+                  sequenceCol="sequence", intermediateStorageLevel="MEMORY_AND_DISK")
         """
         kwargs = self._input_kwargs
         return self._set(**kwargs)
@@ -508,6 +510,13 @@ class PrefixSpan(JavaParams):
         """
         return self.getOrDefault(self.sequenceCol)
 
+    @since("4.5.0")
+    def setIntermediateStorageLevel(self, value: str) -> "PrefixSpan":
+        """
+        Sets the value of :py:attr:`intermediateStorageLevel`.
+        """
+        return self._set(intermediateStorageLevel=value)
+
     def findFrequentSequentialPatterns(self, dataset: DataFrame) -> DataFrame:
         """
         Finds the complete set of frequent sequential patterns in the input sequences of itemsets.
@@ -541,6 +550,7 @@ class PrefixSpan(JavaParams):
                 self.getMaxPatternLength(),
                 self.getMaxLocalProjDBSize(),
                 self.getSequenceCol(),
+                self.getIntermediateStorageLevel(),
             )
 
         self._transfer_params_to_java()
