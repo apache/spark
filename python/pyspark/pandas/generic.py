@@ -1379,6 +1379,8 @@ class Frame(object, metaclass=ABCMeta):
             )
         axis = validate_axis(axis)
 
+        # pandas rejects an all-null Series only if numeric_only=True is given.
+        allow_null = numeric_only is not True
         if numeric_only is None and axis == 0:
             numeric_only = True
         elif numeric_only is True and axis == 1:
@@ -1388,7 +1390,9 @@ class Frame(object, metaclass=ABCMeta):
             spark_type = psser.spark.data_type
             spark_column = psser.spark.column
 
-            if isinstance(spark_type, (BooleanType, NullType)):
+            if isinstance(spark_type, BooleanType) or (
+                allow_null and isinstance(spark_type, NullType)
+            ):
                 spark_column = spark_column.cast(LongType())
             elif not isinstance(spark_type, NumericType):
                 raise TypeError(

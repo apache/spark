@@ -112,6 +112,12 @@ class StatsTestsMixin:
         for pser, psser in [(pser, psser), (pser.dropna(), psser.dropna())]:
             self.assert_eq(psser.sum(), pser.sum())
             self.assert_eq(psser.sum(min_count=1), pser.sum(min_count=1))
+            with self.assertRaises(TypeError):
+                pser.sum(numeric_only=True)
+            with self.assertRaisesRegex(
+                TypeError, "Could not convert object \\(void\\) to numeric"
+            ):
+                psser.sum(numeric_only=True)
 
     def test_product(self):
         pdf = pd.DataFrame(
