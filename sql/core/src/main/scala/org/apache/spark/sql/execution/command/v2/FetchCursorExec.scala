@@ -22,14 +22,14 @@ import java.util.Locale
 import org.apache.spark.SparkException
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{InternalRow, SqlScriptingContextManager}
-import org.apache.spark.sql.catalyst.analysis.{FakeLocalCatalog, FakeSystemCatalog}
+import org.apache.spark.sql.catalyst.analysis.{AnalysisErrorAt, FakeLocalCatalog, FakeSystemCatalog}
 import org.apache.spark.sql.catalyst.catalog.VariableDefinition
-import org.apache.spark.sql.catalyst.expressions.{Attribute, CursorReference, Expression, Literal}
-import org.apache.spark.sql.catalyst.expressions.VariableReference
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Cast, CursorReference, Expression, GenericInternalRow, Literal, VariableReference}
 import org.apache.spark.sql.errors.DataTypeErrorsBase
 import org.apache.spark.sql.errors.QueryCompilationErrors.unresolvedVariableError
 import org.apache.spark.sql.execution.datasources.v2.LeafV2CommandExec
 import org.apache.spark.sql.scripting.{CursorFetching, CursorOpened}
+import org.apache.spark.sql.types.DataType
 
 /**
  * Physical plan node for fetching from cursors.
@@ -137,10 +137,7 @@ case class FetchCursorExec(
     // Assign each column to its corresponding variable
     targetVariables.zipWithIndex.foreach { case (varRef, idx) =>
       val sourceValue = currentRow.get(idx, outputSchema(idx).dataType)
-      val castedValue = applyCastIfNeeded(
-        sourceValue,
-        outputSchema(idx).dataType,
-        varRef.dataType)
+      val castedValue = applyCastIfNeeded(sourceValue, outputSchema(idx), varRef.dataType)
 
       assignToVariable(varRef, castedValue)
     }
@@ -151,17 +148,21 @@ case class FetchCursorExec(
    */
   private def applyCastIfNeeded(
       sourceValue: Any,
-      sourceType: org.apache.spark.sql.types.DataType,
-      targetType: org.apache.spark.sql.types.DataType): Any = {
-    if (sourceType == targetType) {
+      source: Attribute,
+      targetType: DataType): Any = {
+    if (source.dataType == targetType) {
       sourceValue
     } else {
-      val cast = org.apache.spark.sql.catalyst.expressions.Cast(
-        org.apache.spark.sql.catalyst.expressions.Literal(sourceValue, sourceType),
+      val cast = Cast(
+        Literal(sourceValue, source.dataType),
         targetType,
         Option(session.sessionState.conf.sessionLocalTimeZone),
         ansiEnabled = true)
-      cast.eval(org.apache.spark.sql.catalyst.InternalRow.empty)
+      // FETCH evaluates casts directly, bypassing the analyzer's assignment checks.
+      if (Cast.convertsUuid(source.dataType, targetType)) {
+        source.dataTypeMismatch(source, cast.castWithoutSuggestion)
+      }
+      cast.eval(InternalRow.empty)
     }
   }
 
@@ -224,9 +225,6 @@ case class FetchCursorExec(
       structType: org.apache.spark.sql.types.StructType,
       currentRow: InternalRow,
       outputSchema: Seq[Attribute]): Unit = {
-    import org.apache.spark.sql.catalyst.expressions.{Cast, CreateStruct, Literal}
-    import org.apache.spark.sql.catalyst.InternalRow
-
     // Validate struct field count matches cursor column count
     if (structType.length != currentRow.numFields) {
       throw new AnalysisException(
@@ -236,29 +234,11 @@ case class FetchCursorExec(
           "numExpr" -> currentRow.numFields.toString))
     }
 
-    // Build struct fields by extracting and casting cursor columns
-    val fieldExpressions = structType.fields.zipWithIndex.map { case (field, idx) =>
+    val fields = structType.fields.zipWithIndex.map { case (field, idx) =>
       val sourceValue = currentRow.get(idx, outputSchema(idx).dataType)
-      val sourceLiteral = Literal(sourceValue, outputSchema(idx).dataType)
-
-      // Apply ANSI cast if types differ
-      if (outputSchema(idx).dataType == field.dataType) {
-        sourceLiteral
-      } else {
-        Cast(
-          sourceLiteral,
-          field.dataType,
-          Option(session.sessionState.conf.sessionLocalTimeZone),
-          ansiEnabled = true)
-      }
+      applyCastIfNeeded(sourceValue, outputSchema(idx), field.dataType)
     }
-
-    // Create and evaluate struct
-    val structExpr = CreateStruct(fieldExpressions.toSeq)
-    val structValue = structExpr.eval(InternalRow.empty)
-
-    // Assign struct to variable
-    assignToVariable(targetVar, structValue)
+    assignToVariable(targetVar, new GenericInternalRow(fields))
   }
 
   override def output: Seq[Attribute] = Nil

@@ -630,6 +630,7 @@ object AbstractParser extends Logging {
   def configureLexer(lexer: SqlBaseLexer, conf: SqlApiConf): Unit = {
     lexer.optional_references_enabled = conf.optionalReferencesEnabled
     lexer.double_quoted_identifiers = conf.doubleQuotedIdentifiers
+    lexer.object_type_enabled = conf.objectTypeEnabled
   }
 
   /**

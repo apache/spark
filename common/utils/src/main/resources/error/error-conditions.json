@@ -4466,7 +4466,7 @@
   },
   "INVALID_BUCKET_COLUMN_DATA_TYPE" : {
     "message" : [
-      "Cannot use <type> for bucket column. Collated data types are not supported for bucketing."
+      "Cannot use <type> for bucket column. Collated data types and OBJECT types are not supported for bucketing."
     ],
     "sqlState" : "42601"
   },
@@ -8076,6 +8076,24 @@
       "Not enough memory to grow pointer array"
     ],
     "sqlState" : "82002"
+  },
+  "PROCEDURE_CREATION_PARAMETER_NOT_NULL_DEFAULT" : {
+    "message" : [
+      "The NOT NULL parameter <parameterName> cannot have a NULL default value."
+    ],
+    "sqlState" : "42601"
+  },
+  "PROCEDURE_CREATION_PARAMETER_OUT_INOUT_WITH_DEFAULT" : {
+    "message" : [
+      "The parameter <parameterName> is defined with parameter mode <parameterMode>.  OUT and INOUT parameter cannot be omitted when invoking a routine and therefore do not support a DEFAULT expression. To proceed, remove the DEFAULT clause or change the parameter mode to IN."
+    ],
+    "sqlState" : "42601"
+  },
+  "PROCEDURE_NOT_SUPPORTED" : {
+    "message" : [
+      "SQL stored procedures are not supported."
+    ],
+    "sqlState" : "0A000"
   },
   "PROTOBUF_DEPENDENCY_NOT_FOUND" : {
     "message" : [
