@@ -53,6 +53,8 @@ import org.apache.spark.util.{SizeEstimator, Utils}
  *    `sharedUpdateValues`, values added by `update` also count 0 for the objects the aggregate
  *    doesn't copy (boxed numbers, decimals, binary, variants, intervals, nanosecond timestamps),
  *    at any depth: other rows may reference the same objects (see [[BufferValueSharing]]).
+ *    `sharedUpdateFields`, when set, gives that setting per field for the rows that `update`
+ *    adds, such as an ordered collect_list's value and order values.
  *  - Containers: an ArrayBuffer's slot for each value beyond its first 16 (its spare capacity is
  *    not counted), and a hash set's node for each value it adds (Scala 2.13's mutable.HashSet has
  *    one per value) and, for each value it adds beyond its first 14 (see `setAddedBytes`), 4/3
@@ -68,7 +70,8 @@ import org.apache.spark.util.{SizeEstimator, Utils}
  */
 private[sql] final class BufferElementSizer(
     valueType: DataType,
-    sharedUpdateValues: Boolean = false) {
+    sharedUpdateValues: Boolean = false,
+    sharedUpdateFields: Array[Boolean] = null) {
   import BufferElementSizer._
 
   // The backing array counted last; consecutive elements of one partial share it.
@@ -201,12 +204,27 @@ private[sql] final class BufferElementSizer(
   }
 
   // A value added by `update`: copied, except for the objects that `sharedUpdateValues` covers.
-  private def updatedValueBytes(value: Any): Long = if (!sharedUpdateValues) {
-    valueBytes(value)
-  } else if (sizing == Generic) {
-    genericValueBytes(value, countUncopied = false)
-  } else {
-    0L
+  // A row with `sharedUpdateFields` uses each field's own setting instead.
+  private def updatedValueBytes(value: Any): Long =
+    if (sharedUpdateFields != null && value.isInstanceOf[GenericInternalRow]) {
+      updatedRowBytes(value.asInstanceOf[GenericInternalRow])
+    } else if (!sharedUpdateValues) {
+      valueBytes(value)
+    } else if (sizing == Generic) {
+      genericValueBytes(value, countUncopied = false)
+    } else {
+      0L
+    }
+
+  // Sizes a generic row as shellBytes does, with each field's setting in `sharedUpdateFields`.
+  private def updatedRowBytes(row: GenericInternalRow): Long = {
+    var bytes = genericRowShell + referenceArrayBytes(row.numFields)
+    var i = 0
+    while (i < row.numFields) {
+      bytes += ownedBytes(row.values(i), 1, countUncopied = !sharedUpdateFields(i))
+      i += 1
+    }
+    bytes
   }
 
   private def genericValueBytes(value: Any, countUncopied: Boolean = true): Long = {

@@ -40,7 +40,7 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             ".github/actions/setup-build-env/action.yml": {modules.build, modules.lint_workflows},
             "dev/lint-workflows": {modules.lint_workflows},
             ".github/labeler.yml": set(),
-            ".github/workflows/images/workflow-enable-button.png": set(),
+            ".github/workflows/images/scheduled-ci.svg": set(),
         }
         with mock.patch.dict(os.environ, {}, clear=True):
             for filename, expected in cases.items():
@@ -53,6 +53,7 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             "dev/lint-js": {modules.lint_js},
             "dev/spark-test-image/lint/Dockerfile": {
                 modules.lint_js,
+                modules.lint_python,
                 modules.lint_java,
                 modules.lint_workflows,
                 modules.lint_agent_docs,
@@ -67,6 +68,66 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             modules.lint_js,
             determine_modules_for_files(["python/docs/source/_static/copybutton.js"]),
         )
+
+    def test_lint_python_module_selection(self):
+        self.assertIn(
+            modules.ShellScriptTestGoal("dev/lint-python"),
+            determine_shell_script_test_goals([modules.root], modules.TestStage.PRE_BUILD),
+        )
+        cases = {
+            "python/pyspark/core/context.py": {
+                modules.lint_python,
+                modules.pyspark_core,
+                modules.pyspark_periodic,
+            },
+            "python/pyspark/_typing.pyi": {
+                modules.lint_python,
+                modules.pyspark_core,
+                modules.pyspark_periodic,
+            },
+            "python/pyspark/tests/typing/test_core.yml": {
+                modules.lint_python,
+                modules.pyspark_core,
+                modules.pyspark_periodic,
+            },
+            "pyproject.toml": {modules.lint_python, modules.pyspark_base},
+            "python/mypy.ini": {
+                modules.lint_python,
+                modules.pyspark_core,
+                modules.pyspark_periodic,
+            },
+            "dev/lint-python": {modules.lint_python},
+            "dev/check_pyspark_custom_errors.py": {modules.lint_python},
+            # Ignored Python files still select lint-python via match_ignored_files=True,
+            # while non-Python files in the same ignored directories select nothing.
+            "dev/merge_spark_pr.py": {modules.lint_python},
+            "dev/create-release/releaseutils.py": {modules.lint_python},
+            "dev/create-release/contributors.txt": set(),
+            # Test infrastructure Python files select build (which escalates to root).
+            "dev/run-tests.py": {modules.build, modules.lint_python},
+            "dev/is-changed.py": {modules.build, modules.lint_python},
+            "dev/sparktestsupport/modules.py": {modules.build, modules.lint_python},
+            # These unit tests run in every `precondition` job, so they stay ignored and
+            # select only lint-python (non-Python fixtures select nothing).
+            "dev/sparktestsupport/tests/test_modules.py": {modules.lint_python},
+            "dev/sparktestsupport/tests/fixture.txt": set(),
+            # Python files without an owning module keep selecting root.
+            "dev/pip-sanity-check.py": {modules.lint_python, modules.root},
+            "sql/gen-sql-api-docs.py": {modules.lint_python, modules.root},
+            "sql/gen-sql-config-docs.py": {modules.lint_python, modules.root},
+            "sql/gen-sql-functions-docs.py": {modules.lint_python, modules.root},
+        }
+        for filename, expected in cases.items():
+            with self.subTest(filename=filename):
+                self.assertEqual(determine_modules_for_files([filename]), expected)
+
+        scala_changed = determine_modules_for_files(
+            ["sql/core/src/main/scala/org/apache/spark/sql/classic/Dataset.scala"]
+        )
+        scala_to_test = determine_modules_to_test(scala_changed)
+        self.assertNotIn(modules.lint_python, scala_changed)
+        self.assertNotIn(modules.lint_python, scala_to_test)
+        self.assertNotIn(modules.root, scala_to_test)
 
     def test_lint_java_module_selection(self):
         cases = {
@@ -104,7 +165,10 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             "python/pyspark/ml/connect/CLAUDE.md": {modules.lint_agent_docs},
             "sql/core/.agents/x.md": {modules.lint_agent_docs},
             "dev/lint-agent-docs": {modules.lint_agent_docs},
-            "dev/lint/agent_docs/agent_docs_lint.py": {modules.lint_agent_docs},
+            "dev/lint/agent_docs/agent_docs_lint.py": {
+                modules.lint_agent_docs,
+                modules.lint_python,
+            },
             # Similar non-agent-doc paths do not select this module.
             "docs/NOT_AGENTS.md": {modules.docs},
             "sql/core/.agents/skills/foo/SKILL.md": {modules.sql},
@@ -125,14 +189,29 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             },
             "project/SparkBuild.scala": {modules.build, modules.ui_test},
             "docs/css/custom.css": {modules.docs, modules.ui_test},
+            # csp-compliance.test.js scans every Scala file outside `src/test/`.
+            "core/src/main/scala/org/apache/spark/ui/UIUtils.scala": {
+                modules.core,
+                modules.ui_test,
+            },
+            "sql/core/src/main/scala/org/apache/spark/sql/execution/ui/ExecutionPage.scala": {
+                modules.sql,
+                modules.ui_test,
+            },
+            "mysrc/test/A.scala": {modules.ui_test},
+            "src/testing/A.scala": {modules.ui_test},
         }
         for filename, expected in cases.items():
             with self.subTest(filename=filename):
                 self.assertEqual(determine_modules_for_files([filename]), expected)
-        self.assertNotIn(
-            modules.ui_test,
-            determine_modules_for_files(["python/pyspark/sql/dataframe.py"]),
-        )
+        for filename in (
+            "python/pyspark/sql/dataframe.py",
+            # csp-compliance.test.js does not scan Scala files under `src/test/`.
+            "sql/core/src/test/scala/org/apache/spark/sql/SQLQuerySuite.scala",
+            "src/test/A.scala",
+        ):
+            with self.subTest(filename=filename):
+                self.assertNotIn(modules.ui_test, determine_modules_for_files([filename]))
 
     def test_build_module_selection(self):
         for filename in (

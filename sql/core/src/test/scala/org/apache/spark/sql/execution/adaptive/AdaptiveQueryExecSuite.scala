@@ -1622,6 +1622,73 @@ class AdaptiveQueryExecSuite
     }
   }
 
+  test("SPARK-62957: Exchange reuse across table cache query stages") {
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      withTempView("cached") {
+        sql("CACHE TABLE cached AS SELECT id % 3 AS k, id % 2 AS v FROM range(0, 6, 1, 2)")
+        val (_, plan) = runAdaptiveAndVerifyResult(
+          "SELECT l.k, r.k FROM cached l JOIN cached r ON l.k = r.k")
+        assert(findReusedExchange(plan).size == 1, plan)
+        assert(collect(plan) { case s: TableCacheQueryStageExec => s }.size == 1)
+
+        // Scans of different columns of the same type must not share a shuffle.
+        val (_, differentScans) = runAdaptiveAndVerifyResult(
+          "SELECT l.k, r.v FROM cached l JOIN cached r ON l.k = r.v")
+        assert(findReusedExchange(differentScans).isEmpty, differentScans)
+
+        // Scans of the same columns with different predicates must not share a shuffle.
+        val (_, differentFilters) = runAdaptiveAndVerifyResult(
+          "SELECT l.k, l.v, r.k, r.v FROM cached l JOIN cached r ON l.k = r.k " +
+            "WHERE l.v = 0 AND r.v = 1")
+        assert(findReusedExchange(differentFilters).isEmpty, differentFilters)
+      }
+    }
+  }
+
+  test("SPARK-62957: Exchange reuse across lazy table cache query stages") {
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      withTempView("cached") {
+        sql("CACHE LAZY TABLE cached AS SELECT id % 3 AS k FROM range(0, 6, 1, 2)")
+        val cacheBuilder = spark.sharedState.cacheManager.lookupCachedData(spark.table("cached"))
+          .get.cachedRepresentation.cacheBuilder
+        assert(!cacheBuilder.isCachedColumnBuffersLoaded)
+
+        val cacheRDDId = cacheBuilder.cachedColumnBuffers.id
+        val cacheBuildJobs = new AtomicInteger()
+        val listener = new SparkListener {
+          override def onJobStart(jobStart: SparkListenerJobStart): Unit = {
+            // Only count jobs whose result stage targets the cache RDD itself.
+            val buildsCache = jobStart.stageInfos.exists { stage =>
+              stage.shuffleDepId.isEmpty && stage.rddInfos.headOption.exists(_.id == cacheRDDId)
+            }
+            if (buildsCache) {
+              cacheBuildJobs.incrementAndGet()
+            }
+          }
+        }
+        spark.sparkContext.addSparkListener(listener)
+        try {
+          val (_, plan) = runAdaptiveAndVerifyResult(
+            "SELECT l.k, r.k FROM cached l JOIN cached r ON l.k = r.k")
+
+          // TODO(SPARK-45443): Both cache stages should share a single cache-build job.
+          assert(cacheBuildJobs.get() == 2)
+          assert(cacheBuilder.isCachedColumnBuffersLoaded)
+          assert(collect(plan) { case s: TableCacheQueryStageExec => s }.size == 1, plan)
+          assert(findReusedExchange(plan).size == 1, plan)
+        } finally {
+          spark.sparkContext.removeSparkListener(listener)
+        }
+      }
+    }
+  }
+
   test("Exchange reuse with subqueries") {
     withSQLConf(
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
