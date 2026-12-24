@@ -128,8 +128,8 @@ class ParquetFilters(
 
   // A map which contains the field names in `readSchema` and the Spark data types that the fields
   // are read as, keyed like `nameToParquetField`. A data type can differ from the type that the
-  // file was written with, e.g. under a user-specified schema. Lazy because it is used only for a
-  // predicate with a value on a Types Framework field, see `valueMatchesParquetType`.
+  // file was written with, e.g. under a user-specified schema. Only Types Framework predicates
+  // that need the requested type evaluate this map, see `valueMatchesParquetType`.
   private lazy val nameToReadType: Map[String, DataType] = {
     import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.MultipartIdentifierHelper
     def getLeafFields(
@@ -973,7 +973,13 @@ class ParquetFilters(
   // a Types Framework field.
   private def valueMatchesParquetType(
       fieldType: ParquetSchemaType, value: Any, readType: => Option[DataType]): Boolean = {
-    value == null || (fieldType match {
+    if (value == null) {
+      return fieldType match {
+        case FrameworkFilterOps(ops) => ops.acceptsNullFilter(readType)
+        case _ => true
+      }
+    }
+    fieldType match {
       case ParquetBooleanType => value.isInstanceOf[JBoolean]
       case ParquetIntegerType if value.isInstanceOf[Period] => true
       case ParquetByteType | ParquetShortType | ParquetIntegerType => value match {
@@ -1004,7 +1010,7 @@ class ParquetFilters(
       // The type that a Types Framework field is read as should not make the reader change the
       // stored values, e.g. truncate TIME(MICROS) values to TIME(3), because Parquet evaluates the
       // pushed filter against the stored values. A field without a known read type is not pushed
-      // down either. Otherwise, only IsNull and IsNotNull, whose value is null, are pushed down.
+      // down either. Null checks are handled separately above.
       case FrameworkFilterOps(ops) =>
         ops.acceptsValue(value) && readType.exists(ops.acceptsReadType)
       case ParquetSchemaType(decimalType: DecimalLogicalTypeAnnotation, INT32, _) =>
@@ -1015,7 +1021,7 @@ class ParquetFilters(
         ParquetSchemaType(decimalType: DecimalLogicalTypeAnnotation, FIXED_LEN_BYTE_ARRAY, _) =>
         isDecimalMatched(value, decimalType)
       case _ => false
-    })
+    }
   }
 
   // Decimal type must make sure that filter value's scale matched the file.

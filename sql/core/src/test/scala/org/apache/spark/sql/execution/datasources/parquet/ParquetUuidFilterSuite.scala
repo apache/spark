@@ -35,7 +35,7 @@ import org.apache.spark.sql.execution.datasources.parquet.types.ops.ParquetTypeO
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{BinaryType, Metadata, MetadataBuilder, StructType, UuidType}
+import org.apache.spark.sql.types.{BinaryType, IntegerType, Metadata, MetadataBuilder, StringType, StructType, UuidType}
 
 class ParquetUuidFilterSuite extends QueryTest with ParquetTest with SharedSparkSession {
   private val zero = new UUID(0L, 0L)
@@ -72,6 +72,17 @@ class ParquetUuidFilterSuite extends QueryTest with ParquetTest with SharedSpark
     assert(parquet.createFilter(sources.In("id", Array(low, high, highNext.toString))).isEmpty)
     assert(filters(None).createFilter(eq).isEmpty)
     assert(filters(Some(new StructType().add("id", BinaryType))).createFilter(eq).isEmpty)
+
+    // Nulls have the same meaning for UUID and BINARY. Pruning all groups for an incompatible
+    // read schema, however, would hide the reader's type mismatch error.
+    for (predicate <- Seq(sources.IsNull("id"), sources.IsNotNull("id"))) {
+      assert(filters(None).createFilter(predicate).isEmpty)
+      for (dt <- Seq(UuidType, BinaryType, IntegerType, StringType)) {
+        val read = new StructType().add("id", dt)
+        assert(filters(Some(read)).createFilter(predicate).isDefined ==
+          (dt == UuidType || dt == BinaryType), s"$predicate as $dt")
+      }
+    }
   }
 
   test("UUID record filtering preserves unsigned order and SQL null semantics") {

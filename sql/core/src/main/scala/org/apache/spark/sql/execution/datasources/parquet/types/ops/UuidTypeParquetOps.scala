@@ -32,7 +32,7 @@ import org.apache.spark.sql.catalyst.util.UuidUtils
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.parquet.{ParentContainerUpdater, ParquetPrimitiveConverter, ParquetVectorUpdater, ParquetVectorUpdaterFactory}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BinaryType, DataType, UuidType}
+import org.apache.spark.sql.types.{BinaryType, DataType, UserDefinedType, UuidType}
 
 /** Parquet and Catalyst store the same 16 UUID bytes in network byte order. */
 private[parquet] object UuidTypeParquetOps extends ParquetTypeOps {
@@ -81,6 +81,13 @@ private[parquet] object UuidTypeParquetOps extends ParquetTypeOps {
 
     override def acceptsValue(value: Any): Boolean = value.isInstanceOf[UUID]
     override def acceptsReadType(readType: DataType): Boolean = readType == UuidType
+
+    // Pruning every row group must not hide an incompatible read schema.
+    override def acceptsNullFilter(readType: => Option[DataType]): Boolean =
+      readType.exists { dt =>
+        val sqlType = UserDefinedType.sqlType(dt)
+        sqlType == UuidType || sqlType == BinaryType
+      }
 
     override protected def column(columnPath: Array[String]): BinaryColumn =
       binaryColumn(columnPath)

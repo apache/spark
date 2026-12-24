@@ -74,9 +74,12 @@ private[parquet] trait ParquetFilterOps {
    * Whether a predicate with a value is pushable for a column of this encoding that is read as
    * `readType`, the Spark type in the read schema. Parquet evaluates a pushed down predicate
    * against the stored values, so this is false when the reader changes them for `readType`, e.g.
-   * truncates them to a lower precision. IsNull and IsNotNull are pushed down regardless.
+   * truncates them to a lower precision.
    */
   def acceptsReadType(readType: DataType): Boolean = true
+
+  /** Whether a null check is safe even when the reader changes the stored values. */
+  def acceptsNullFilter(readType: => Option[DataType]): Boolean = true
 
   def makeEq(columnPath: Array[String], value: Any): FilterPredicate
   def makeNotEq(columnPath: Array[String], value: Any): FilterPredicate
