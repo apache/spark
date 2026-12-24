@@ -36,7 +36,7 @@ import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils._
 import org.apache.spark.sql.catalyst.util.IntervalUtils.{dayTimeIntervalToByte, dayTimeIntervalToDecimal, dayTimeIntervalToInt, dayTimeIntervalToLong, dayTimeIntervalToShort, yearMonthIntervalToByte, yearMonthIntervalToInt, yearMonthIntervalToShort}
-import org.apache.spark.sql.errors.{QueryErrorsBase, QueryExecutionErrors}
+import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.{BinaryView, TimestampNanosVal, UTF8String, VariantVal}
@@ -94,6 +94,9 @@ object Cast extends QueryErrorsBase {
     case (fromType, toType) if fromType == toType => true
 
     case (NullType, _) => true
+
+    case (UuidType, _: StringType) | (_: StringType, UuidType) => true
+    case (UuidType, _) | (_, UuidType) => false
 
     // Geospatial types cannot be cast to/from other data types.
     case (fromType, toType) if isGeoSpatialType(fromType) != isGeoSpatialType(toType) => false
@@ -222,26 +225,26 @@ object Cast extends QueryErrorsBase {
   // If the target data type is a complex type which can't have Null values, we should guarantee
   // that the casting between the element types won't produce Null results.
   def canTryCast(from: DataType, to: DataType): Boolean =
-    !tryCastPutsFileInNotNullSlot(from, to) && canTryCastInternal(from, to)
+    !tryCastPutsNullInNotNullSlot(from, to, nullable = true) && canTryCastInternal(from, to)
 
-  // Under TRY, a struct without a uri casts to a NULL FILE, so a FILE cast from a struct cannot
-  // fill a slot that is not nullable, at any depth. `forceNullable` does not say so, as the other
-  // modes fail on such a struct instead of returning NULL. A map key cannot be a FILE in any
-  // mode, see `castsToFile`.
-  private def tryCastPutsFileInNotNullSlot(from: DataType, to: DataType): Boolean = {
-    def structToFile(from: DataType, to: DataType): Boolean =
-      from.isInstanceOf[StructType] && to.isInstanceOf[FileType]
+  // A missing FILE uri or a UUID that doesn't fit its target throws in ordinary casts, so
+  // forceNullable must not count it. Only TRY can put NULL into a nested slot in these cases.
+  private def tryCastPutsNullInNotNullSlot(
+      from: DataType,
+      to: DataType,
+      nullable: Boolean): Boolean = {
     (from, to) match {
+      case (_: StructType, _: FileType) => !nullable
+      case (UuidType, c: CharType) => !nullable && c.length < 36
+      case (UuidType, v: VarcharType) => !nullable && v.length < 36
       case (ArrayType(fromType, _), ArrayType(toType, toNull)) =>
-        (!toNull && structToFile(fromType, toType)) ||
-          tryCastPutsFileInNotNullSlot(fromType, toType)
-      case (MapType(_, fromValue, _), MapType(_, toValue, toNull)) =>
-        (!toNull && structToFile(fromValue, toValue)) ||
-          tryCastPutsFileInNotNullSlot(fromValue, toValue)
+        tryCastPutsNullInNotNullSlot(fromType, toType, toNull)
+      case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, toNull)) =>
+        tryCastPutsNullInNotNullSlot(fromKey, toKey, nullable = false) ||
+          tryCastPutsNullInNotNullSlot(fromValue, toValue, toNull)
       case (StructType(fromFields), StructType(toFields)) if fromFields.length == toFields.length =>
         fromFields.zip(toFields).exists { case (fromField, toField) =>
-          (!toField.nullable && structToFile(fromField.dataType, toField.dataType)) ||
-            tryCastPutsFileInNotNullSlot(fromField.dataType, toField.dataType)
+          tryCastPutsNullInNotNullSlot(fromField.dataType, toField.dataType, toField.nullable)
         }
       case _ => false
     }
@@ -358,18 +361,46 @@ object Cast extends QueryErrorsBase {
    */
   val BY_TABLE_INSERTION = TreeNodeTag[Unit]("by_table_insertion")
 
+  /** Marks DECLARE, SET and SQL function bindings, without table-specific FILE semantics. */
+  private[catalyst] val BY_VARIABLE_ASSIGNMENT = TreeNodeTag[Unit]("by_variable_assignment")
+
+  /**
+   * Whether casting `from` to `to` converts a UUID: true for a cast from UUID to any other type
+   * or from a character type (STRING, CHAR or VARCHAR) to UUID, at any nesting level inside
+   * arrays, maps and structs, and for a cast from a type containing UUID to a type of another
+   * shape. It reports no other conversion to UUID: the cast predicates allow NULL to UUID and
+   * reject the rest, such as INT or BINARY to UUID. Every implicit conversion to a declared type
+   * (table insertion, DECLARE, SET, FETCH INTO and SQL function binding) must reject the casts
+   * this method reports.
+   */
+  private[sql] def convertsUuid(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (UuidType, t) => t != UuidType
+    case (_: StringType, UuidType) => true
+    case (ArrayType(s, _), ArrayType(t, _)) => convertsUuid(s, t)
+    case (MapType(sk, sv, _), MapType(tk, tv, _)) =>
+      convertsUuid(sk, tk) || convertsUuid(sv, tv)
+    case (StructType(s), StructType(t)) =>
+      s.zip(t).exists { case (sf, tf) => convertsUuid(sf.dataType, tf.dataType) }
+    case (s, _) => s.existsRecursively(_ == UuidType)
+  }
+
   /**
    * Whether a cast that stores a value of type `from` in a table column of type `to` is valid.
    * Such a cast also turns a FILE of any mode into the FILE EXTERNAL of the column, which an
    * explicit cast does not: the value does not change, and the file becomes external to the
    * table that stores it.
+   *
+   * Table resolvers must tag inserted casts with BY_TABLE_INSERTION. `checkInputDataTypes`
+   * uses that tag to reject implicit UUID conversions before calling this method, even in
+   * LEGACY mode.
    */
   private def canCastForTableInsertion(
       from: DataType,
       to: DataType,
       canCast: (DataType, DataType) => Boolean): Boolean = {
-    canCast(from, to) || (to.existsRecursively(_.isInstanceOf[FileType]) &&
-      canCast(from, to.transformRecursively { case _: FileType => FileType() }))
+    canCast(from, to) ||
+      (to.existsRecursively(_.isInstanceOf[FileType]) &&
+        canCast(from, to.transformRecursively { case _: FileType => FileType() }))
   }
 
   /**
@@ -396,6 +427,9 @@ object Cast extends QueryErrorsBase {
     case (fromType, toType) if fromType == toType => true
 
     case (NullType, _) => true
+
+    case (UuidType, _: StringType) | (_: StringType, UuidType) => true
+    case (UuidType, _) | (_, UuidType) => false
 
     // Geospatial types cannot be cast to/from other data types.
     case (fromType, toType) if isGeoSpatialType(fromType) != isGeoSpatialType(toType) => false
@@ -698,6 +732,7 @@ object Cast extends QueryErrorsBase {
   def canANSIStoreAssign(from: DataType, to: DataType): Boolean = (from, to) match {
     case _ if from == to => true
     case (NullType, _) => true
+    case (UuidType, _) | (_, UuidType) => false
     case (_: NumericType, _: NumericType) => true
     case (_: AtomicType, _: StringType) => true
     case (_: CalendarIntervalType, _: StringType) => true
@@ -1230,16 +1265,27 @@ case class Cast(
       }
     case EvalMode.TRY =>
       Cast.typeCheckFailureMessage(child.dataType, dataType, None)
-    case _ =>
-      DataTypeMismatch(
-        errorSubClass = "CAST_WITHOUT_SUGGESTION",
-        messageParameters = Map(
-          "srcType" -> toSQLType(child.dataType),
-          "targetType" -> toSQLType(dataType)))
+    case _ => castWithoutSuggestion
   }
 
+  private[sql] def castWithoutSuggestion: DataTypeMismatch =
+    DataTypeMismatch(
+      errorSubClass = "CAST_WITHOUT_SUGGESTION",
+      messageParameters = Map(
+        "srcType" -> toSQLType(child.dataType),
+        "targetType" -> toSQLType(dataType)))
+
   override def checkInputDataTypes(): TypeCheckResult = {
-    TypeUtils.failUnsupportedDataType(dataType, SQLConf.get)
+    val conf = SQLConf.get
+    TypeUtils.failUnsupportedDataType(dataType, conf)
+    if (!conf.isUuidTypeEnabled && child.dataType.existsRecursively(_ == UuidType)) {
+      throw QueryCompilationErrors.unsupportedUuidTypeError()
+    }
+    if ((containsTag(Cast.BY_TABLE_INSERTION) || containsTag(Cast.BY_VARIABLE_ASSIGNMENT)) &&
+        Cast.convertsUuid(child.dataType, dataType)) {
+      // Do not suggest switching to LEGACY: it also requires an explicit conversion.
+      return castWithoutSuggestion
+    }
     val canCastFn: (DataType, DataType) => Boolean = evalMode match {
       case EvalMode.LEGACY => Cast.canCast
       case EvalMode.ANSI => Cast.canAnsiCast
@@ -2061,6 +2107,10 @@ case class Cast(
         case dt if dt == from => identity[Any]
         case VariantType => input => variant.VariantExpressionEvalUtils.castToVariant(input, from)
         case s: StringType => castToString(from, s.constraint)
+        case UuidType =>
+          val failOnError = ansiEnabled
+          val context = getContextOrNull()
+          buildCast[UTF8String](_, s => UTF8StringUtils.toUuid(s, from, failOnError, context))
         case BinaryType => castToBinary(from)
         case DateType => castToDate(from)
         case it: TimeType => castToTime(from, it)
@@ -2136,6 +2186,7 @@ case class Cast(
       (child.dataType, dataType) match {
         case (_: StringType, _: FractionalType) => true
         case (_: StringType, _: DatetimeType) => true
+        case (_: StringType, UuidType) => true
         case _ => false
       }
     }
@@ -2197,6 +2248,15 @@ case class Cast(
       (c, evPrim, evNull) => code"$evPrim = $cls.castToVariant($c, $fromArg);"
     case s: StringType =>
       (c, evPrim, _) => castToStringCode(from, ctx, s.constraint).apply(c, evPrim)
+    case UuidType =>
+      val stringUtils = UTF8StringUtils.getClass.getCanonicalName.stripSuffix("$")
+      val sourceType = ctx.addReferenceObj("sourceType", from)
+      val errorContext = getContextOrNullCode(ctx)
+      (c, evPrim, evNull) =>
+        code"""
+          $evPrim = $stringUtils.toUuid($c, $sourceType, $ansiEnabled, $errorContext);
+          $evNull = $evPrim == null;
+        """
     case BinaryType => castToBinaryCode(from)
     case DateType => castToDateCode(from, ctx)
     case it: TimeType => castToTimeCode(from, it, ctx)

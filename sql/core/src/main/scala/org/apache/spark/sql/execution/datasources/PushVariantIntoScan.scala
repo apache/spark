@@ -19,6 +19,7 @@ package org.apache.spark.sql.execution.datasources
 
 import scala.collection.mutable.HashMap
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.variant._
@@ -73,10 +74,15 @@ case class VariantMetadata(
   }
 
   def parsedPath(): Array[VariantPathSegment] = {
-    VariantPathParser.parse(path, legacyPathBackslashAsLiteral).getOrElse {
+    val parsed = VariantPathParser.parse(path, legacyPathBackslashAsLiteral).getOrElse {
       val name = if (failOnError) "variant_get" else "try_variant_get"
       throw QueryExecutionErrors.invalidVariantGetPath(path, name)
     }
+    if (parsed.contains(ArrayWildcardExtraction)) {
+      throw SparkException.internalError(
+        s"A requested variant field path cannot have a `[*]` segment: $path")
+    }
+    parsed
   }
 }
 
@@ -322,6 +328,10 @@ class VariantInRelation(forDataSourceV2: Boolean = false) {
           case _ => false
         })
 
+  // The Parquet variant readers cannot evaluate a path with `[*]` either.
+  private def isPushable(v: VariantGet): Boolean =
+    v.path.foldable && !v.hasWildcardPath && isPushableTarget(v.dataType, v.failOnError)
+
   // Update `mapping` with any access to a variant. Add the requested fields of each variant and
   // potentially remove non-eligible variants.
   // If a struct containing a variant is directly used, this variant is not eligible for push down.
@@ -329,8 +339,7 @@ class VariantInRelation(forDataSourceV2: Boolean = false) {
   // fields, which also changes the struct type containing it, and it is difficult to reconstruct
   // the original struct value. This is not a big loss, because we need the full variant anyway.
   def collectRequestedFields(expr: Expression): Unit = expr match {
-    case v@VariantGet(StructPathToVariant(fields), path, _, _, _, _)
-        if path.foldable && isPushableTarget(v.dataType, v.failOnError) =>
+    case v@VariantGet(StructPathToVariant(fields), _, _, _, _, _) if isPushable(v) =>
       addField(fields, RequestedVariantField(v, allowDuplicateMapKeys))
     case c@Cast(StructPathToVariant(fields), _, _, _)
         if isPushableTarget(c.dataType, c.evalMode != EvalMode.TRY) =>
@@ -387,8 +396,7 @@ class VariantInRelation(forDataSourceV2: Boolean = false) {
 
     // Rewrite patterns should be consistent with visit patterns in `collectRequestedFields`.
     expr.transformDown {
-      case g@VariantGet(v@StructPathToVariant(fields), path, _, _, _, _)
-          if path.foldable && isPushableTarget(g.dataType, g.failOnError) =>
+      case g@VariantGet(v@StructPathToVariant(fields), _, _, _, _, _) if isPushable(g) =>
         // Rewrite the attribute in advance, rather than depending on the last branch to rewrite it.
         // Ww need to avoid the `v@StructPathToVariant(fields)` branch to rewrite the child again.
         accessRequestedField(

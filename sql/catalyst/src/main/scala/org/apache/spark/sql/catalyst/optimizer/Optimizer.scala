@@ -142,6 +142,7 @@ abstract class Optimizer(catalogManager: CatalogManager)
         EliminateAggregateFilter,
         ReorderAssociativeOperator,
         LikeSimplification,
+        RLikeSimplification,
         BooleanSimplification,
         SimplifyConditionals,
         PushFoldableIntoBranches,
@@ -3760,8 +3761,12 @@ object PushPredicateThroughJoin extends Rule[LogicalPlan] with PredicateHelper {
  *    expressions into one single expression.
  */
 object EliminateLimits extends Rule[LogicalPlan] {
+  // A limit over a streaming plan is a stateful operator. The plan of a micro-batch can have at
+  // most as many rows as the limit, such as the empty relation of a source without data, so
+  // removing the limit by it would change the stateful operators between micro-batches.
   private def canEliminate(limitExpr: Expression, child: LogicalPlan): Boolean = {
-    limitExpr.foldable && child.maxRows.exists { _ <= limitExpr.eval().asInstanceOf[Int] }
+    limitExpr.foldable && child.maxRows.exists { _ <= limitExpr.eval().asInstanceOf[Int] } &&
+      (!child.isStreaming || conf.getConf(SQLConf.CAN_REMOVE_STREAMING_LIMIT))
   }
 
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDownWithPruning(
@@ -3972,10 +3977,13 @@ object ConvertToLocalRelation extends Rule[LogicalPlan] {
       LocalRelation(freshProjectList.map(_.toAttribute), data.map(projection(_).copy()),
         isStreaming, stream)
 
-    case Limit(IntegerLiteral(limit), LocalRelation(output, data, isStreaming, stream)) =>
+    // A limit over a streaming relation is a stateful operator, see EliminateLimits.
+    case Limit(IntegerLiteral(limit), LocalRelation(output, data, isStreaming, stream))
+        if canEvaluateLimit(isStreaming) =>
       LocalRelation(output, data.take(limit), isStreaming, stream)
 
-    case LocalLimit(IntegerLiteral(limit), LocalRelation(output, data, isStreaming, stream)) =>
+    case LocalLimit(IntegerLiteral(limit), LocalRelation(output, data, isStreaming, stream))
+        if canEvaluateLimit(isStreaming) =>
       LocalRelation(output, data.take(limit), isStreaming, stream)
 
     case Filter(condition, LocalRelation(output, data, isStreaming, stream))
@@ -3989,6 +3997,9 @@ object ConvertToLocalRelation extends Rule[LogicalPlan] {
   def hasUnevaluableExpr(expr: Expression): Boolean = {
     expr.exists(e => e.isInstanceOf[Unevaluable] && !e.isInstanceOf[AttributeReference])
   }
+
+  private def canEvaluateLimit(isStreaming: Boolean): Boolean =
+    !isStreaming || conf.getConf(SQLConf.CAN_REMOVE_STREAMING_LIMIT)
 }
 
 /**

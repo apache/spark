@@ -32,7 +32,7 @@ import org.apache.spark.sql.connector.expressions.aggregate.{AggregateFunc, Avg,
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, And => V2And, Not => V2Not, Or => V2Or, Predicate => V2Predicate}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{AnyTimestampNanoType, BooleanType, DataType, DecimalType,
-  IntegerType, MapType, StringType, TimestampNTZNanosType, TimestampNTZType}
+  IntegerType, MapType, StringType, TimestampNTZNanosType, TimestampNTZType, UuidType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -237,6 +237,8 @@ class V2ExpressionBuilder(
     // stays in Spark, as the connector form carries no dedup policy.
     case Cast(child, dataType, _, _) if Cast.mayApplyMapKeyDedupPolicy(child.dataType, dataType) =>
       None
+    // Connectors cannot be assumed to parse UUID text with Spark's grammar.
+    case Cast(_, target, _, _) if target.existsRecursively(_ == UuidType) => None
     case Cast(child, dataType, _, evalMode)
         if evalMode == EvalMode.ANSI || Cast.canUpCast(child.dataType, dataType) =>
       generateExpression(child).map(v => new V2Cast(v, child.dataType, dataType))
@@ -437,7 +439,7 @@ class V2ExpressionBuilder(
         case m: MapType => VariantGet.deduplicatesMapKeys(m, allowDuplicateMapKeys = false)
         case _ => false
       } => None
-    case v: VariantGet if v.path.foldable =>
+    case v: VariantGet if v.path.foldable && !v.hasWildcardPath =>
       (Option(v.path.eval()).map(_.toString), generateExpression(v.child)) match {
         case (Some(path), Some(colRef: FieldReference))
             if !v.legacyPathBackslashAsLiteral ||

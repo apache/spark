@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, In}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, In, UnsafeProjection}
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.classic.DataFrame
 import org.apache.spark.sql.columnar.CachedBatch
@@ -52,6 +52,31 @@ class TestCachedBatchSerializer(
 
 class InMemoryColumnarQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper {
   import testImplicits._
+
+  test("OBJECT nested nullable values in the default cache") {
+    val inner = SqlObjectType(Array(StructField("value", IntegerType)))
+    val outer = SqlObjectType(Array(StructField("nested", inner)))
+    val schema = StructType(Seq(StructField("object", outer)))
+    val attributes = Seq(AttributeReference("object", outer)())
+    val input = spark.sparkContext.parallelize(Seq(
+      InternalRow(InternalRow(InternalRow(42))),
+      InternalRow(InternalRow(InternalRow(null))), InternalRow(null)), 1).mapPartitions { rows =>
+      val projection = UnsafeProjection.create(schema)
+      rows.map[InternalRow](row => projection(row).copy())
+    }
+    val serializer = new DefaultCachedBatchSerializer
+    val conf = spark.sessionState.conf
+    val cached = serializer.convertInternalRowToCachedBatch(input, attributes, MEMORY_ONLY, conf)
+    val result = serializer.convertCachedBatchToInternalRow(cached, attributes, attributes, conf)
+      .map { row =>
+        if (row.isNullAt(0)) -1
+        else {
+          val nested = row.getStruct(0, 1).getStruct(0, 1)
+          if (nested.isNullAt(0)) -2 else nested.getInt(0)
+        }
+      }.collect()
+    assert(result.toSeq == Seq(42, -2, -1))
+  }
 
   setupTestData()
 
