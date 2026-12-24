@@ -25,7 +25,7 @@ import org.apache.spark.{SparkConf, SparkNumberFormatException, SparkThrowable}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.Hex
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.CTERelationDef
+import org.apache.spark.sql.catalyst.plans.logical.{CommandResult, CTERelationDef}
 import org.apache.spark.sql.connector.{LookupOnlyTableCatalogOptionsSource, WritableLookupOnlyTableCatalog}
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, Identifier, InMemoryPartitionTableCatalog, TableCatalog}
 import org.apache.spark.sql.execution.{CommandExecutionMode, CommandResultExec}
@@ -667,30 +667,49 @@ trait SQLInsertTestSuite extends QueryTest with AdaptiveSparkPlanHelper {
     }
   }
 
-  // Creates s = (1), ta = (1), tb = (2), empty y and z, and the temporary views a over ta and b
-  // over tb, whose stored plans each have a CTE with the same id: CACHE TABLE ... AS WITH stores
-  // the analyzed plan of its view if spark.sql.legacy.storeAnalyzedPlanForView is true, and the
-  // CTE ids of that plan start from 0.
-  private def withViewsWhoseCtesHaveTheSameId(f: => Unit): Unit = {
+  // Creates s with the rows `sRows`, ta = (1), tb = (2), empty y and z, and the cached temporary
+  // views a = `WITH x AS (SELECT i FROM ta) SELECT i FROM x` and b = `bQuery`, a query of tb.
+  // CACHE TABLE ... AS WITH stores the analyzed plan of its view if
+  // spark.sql.legacy.storeAnalyzedPlanForView is true, and the CTE ids of that plan start from 0.
+  // Checks that the stored plans of a and b have the CTE ids `cteIds`.
+  private def withCachedViewsWithCtes(
+      sRows: String,
+      bQuery: String,
+      cteIds: Seq[Seq[Long]])(f: => Unit): Unit = {
     withSQLConf(SQLConf.STORE_ANALYZED_PLAN_FOR_VIEW.key -> "true") {
       withTable("s", "y", "z", "ta", "tb") {
         Seq("s", "y", "z", "ta", "tb").foreach(createTable(_, Seq("i"), Seq("int")))
-        sql("INSERT INTO s VALUES (1)")
+        sql(s"INSERT INTO s VALUES $sRows")
         sql("INSERT INTO ta VALUES (1)")
         sql("INSERT INTO tb VALUES (2)")
         withTempView("a", "b") {
           sql("CACHE TABLE a AS WITH x AS (SELECT i FROM ta) SELECT i FROM x")
-          sql("CACHE TABLE b AS WITH x AS (SELECT i FROM tb) SELECT i FROM x")
-          val cteIds = Seq("a", "b").map { view =>
+          sql(s"CACHE TABLE b AS $bQuery")
+          val storedCteIds = Seq("a", "b").map { view =>
             spark.sessionState.catalog.getRawTempView(view).flatMap(_.plan).toSeq
               .flatMap(_.collectWithSubqueries { case cteDef: CTERelationDef => cteDef.id })
           }
-          assert(cteIds.head.nonEmpty && cteIds.head == cteIds(1), cteIds)
+          assert(storedCteIds == cteIds, storedCteIds)
           f
         }
       }
     }
   }
+
+  // Creates s = (1) and the views a over ta and b over tb, whose stored plans each have one CTE,
+  // with the same id.
+  private def withViewsWhoseCtesHaveTheSameId(f: => Unit): Unit = withCachedViewsWithCtes(
+    sRows = "(1)",
+    bQuery = "WITH x AS (SELECT i FROM tb) SELECT i FROM x",
+    cteIds = Seq(Seq(0L), Seq(0L)))(f)
+
+  // Creates s = (1), (2) and the views a over ta and b over tb. The stored plan of a has one CTE,
+  // with the id 0. That of b has two CTEs in one WITH clause: x over tb, with the id 0, and w over
+  // x, with the id 1.
+  private def withViewsWhoseCtesShareOneId(f: => Unit): Unit = withCachedViewsWithCtes(
+    sRows = "(1), (2)",
+    bQuery = "WITH x AS (SELECT i FROM tb), w AS (SELECT i FROM x) SELECT i FROM w",
+    cteIds = Seq(Seq(0L), Seq(0L, 1L)))(f)
 
   test("multi-insert rejects a clause that reads a view whose CTE has the id of the CTE of " +
       "another view that reads an earlier clause's target") {
@@ -759,6 +778,28 @@ trait SQLInsertTestSuite extends QueryTest with AdaptiveSparkPlanHelper {
         readingClause = 2,
         writingClause = 1)
       checkAnswer(spark.table("tb"), Row(2))
+      checkAnswer(spark.table("z"), Nil)
+    }
+  }
+
+  test("multi-insert rejects a clause that reads a view whose CTE has the id of one of the CTEs " +
+      "of another view that reads an earlier clause's target") {
+    withViewsWhoseCtesShareOneId {
+      // The second clause references the CTE of a, whose id 0 is also the id of the CTE of b over
+      // tb, so it reads every definition of that id, also the one over tb, which the first clause
+      // writes. A check that reads only the first definition of an id that it visits, that of a,
+      // would name the third clause instead, which has the definitions of b in its plan.
+      checkMultiInsertReadAfterWriteError(
+        "FROM s INSERT INTO tb SELECT i " +
+          "INSERT INTO z SELECT i WHERE i IN (SELECT i FROM a) " +
+          "INSERT INTO y SELECT i WHERE i IN (SELECT i FROM b)",
+        table = "tb",
+        readingClause = 2,
+        writingClause = 1)
+      checkAnswer(spark.table("s"), Seq(Row(1), Row(2)))
+      checkAnswer(spark.table("ta"), Row(1))
+      checkAnswer(spark.table("tb"), Row(2))
+      checkAnswer(spark.table("y"), Nil)
       checkAnswer(spark.table("z"), Nil)
     }
   }
@@ -843,6 +884,27 @@ trait SQLInsertTestSuite extends QueryTest with AdaptiveSparkPlanHelper {
     withMultiInsertTables {
       sql("FROM t1 INSERT INTO t3 SELECT i WHERE i < 2 INSERT INTO t3 SELECT i * 10 WHERE i >= 2")
       checkAnswer(spark.table("t3"), Seq(Row(1), Row(20)))
+    }
+  }
+
+  test("multi-insert allows a clause to read the result of a command whose query reads a table " +
+      "an earlier clause writes") {
+    withMultiInsertTables {
+      withTempView("m") {
+        // The plan of the DataFrame of an INSERT is its result, which holds the rows that the
+        // INSERT returned when it ran. It also holds the plan of the INSERT, which reads t1, but
+        // only to display it for EXPLAIN. The rows depend on the format, so the clause counts
+        // them.
+        val m = sql("INSERT INTO t3 SELECT i FROM t1")
+        assert(m.queryExecution.commandExecuted.isInstanceOf[CommandResult])
+        val resultRows = m.collect().length
+        m.createOrReplaceTempView("m")
+        assert(spark.table("m").queryExecution.analyzed.exists(_.isInstanceOf[CommandResult]))
+        sql("FROM t2 INSERT INTO t1 SELECT i " +
+          "INSERT INTO t3 SELECT i + CAST((SELECT count(*) FROM m) AS INT)")
+        checkAnswer(spark.table("t1"), Seq(Row(1), Row(2), Row(3)))
+        checkAnswer(spark.table("t3"), Seq(Row(1), Row(2), Row(3 + resultRows)))
+      }
     }
   }
 
@@ -1629,6 +1691,30 @@ class DSV2SQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSession 
             |""".stripMargin)
         checkAnswer(spark.table("events"), Row(2, "2026-06-01"))
         checkAnswer(spark.table("events_archive"), Row(1, "2026-01-01"))
+      }
+    }
+  }
+
+  test("multi-insert allows a clause to read the inserted row count of an INSERT whose query " +
+      "reads a table an earlier clause writes") {
+    withTable("events", "audit", "src", "log") {
+      Seq("events", "audit", "src").foreach(createTable(_, Seq("id"), Seq("int")))
+      createTable("log", Seq("n"), Seq("bigint"))
+      sql("INSERT INTO src VALUES (1)")
+      withTempView("m") {
+        // The plan of the DataFrame of the INSERT is its result, which holds the row counts that
+        // the INSERT returned when it ran. It also holds the plan of the INSERT, which reads
+        // events, but only to display it for EXPLAIN.
+        val m = sql("INSERT INTO audit SELECT id FROM events")
+        assert(m.queryExecution.commandExecuted.isInstanceOf[CommandResult])
+        val insertedRows = m.collect().map(_.getAs[Long]("num_inserted_rows")).toSeq
+        assert(insertedRows.length == 1, insertedRows)
+        m.createOrReplaceTempView("m")
+        assert(spark.table("m").queryExecution.analyzed.exists(_.isInstanceOf[CommandResult]))
+        sql("FROM src INSERT INTO events SELECT id " +
+          "INSERT INTO log SELECT (SELECT max(num_inserted_rows) FROM m)")
+        checkAnswer(spark.table("events"), Row(1))
+        checkAnswer(spark.table("log"), insertedRows.map(Row(_)))
       }
     }
   }

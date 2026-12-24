@@ -26,7 +26,7 @@ import scala.util.control.NonFatal
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, HiveTableRelation}
-import org.apache.spark.sql.catalyst.plans.logical.{Command, CTERelationDef, CTERelationRef, LogicalPlan, Union, V2WriteCommand}
+import org.apache.spark.sql.catalyst.plans.logical.{Command, CommandResult, CTERelationDef, CTERelationRef, LogicalPlan, Union, V2WriteCommand}
 import org.apache.spark.sql.catalyst.trees.TreePattern.UNION
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.{CatalogManager, TableCatalog}
@@ -90,9 +90,10 @@ class MultiInsertReadAfterWriteCheck(
       // would not reach. So find the bodies of each CTE by its id in its definitions. Two
       // definitions can have one id: the stored plans of temporary views that CACHE TABLE ... AS
       // WITH creates when spark.sql.legacy.storeAnalyzedPlanForView is true number their CTEs
-      // from 0. When Spark inlines the CTEs, it gives every reference to such an id the body of
-      // the definition that it meets first, which the check cannot tell, so a reference reads
-      // every definition of its id.
+      // from 0. When Spark inlines the CTEs, it gives every reference to such an id one body: that
+      // of the first WithCTE node it meets that holds the id, unless a later such node also holds
+      // an id that it has not met, whose definitions then replace the earlier ones. The check
+      // cannot tell which body that is, so a reference reads every definition of its id.
       lazy val cteBodies: Map[Long, Seq[LogicalPlan]] = {
         // A view that a statement reads twice repeats its definitions, which count once.
         val bodies = mutable.LinkedHashMap.empty[Long, mutable.LinkedHashSet[LogicalPlan]]
@@ -182,7 +183,9 @@ class MultiInsertReadAfterWriteCheck(
 
   // The keys of the tables a clause reads: in its query, in the subqueries and views it reads, in
   // the queries that commands such as InsertIntoDataSourceCommand hold outside of their children,
-  // and in the bodies of the CTEs it references: every body of a CTE id that `cteBodies` gives.
+  // and in the bodies of the CTEs it references: every body of a CTE id that `cteBodies` gives. The
+  // result of a command that the clause reads, such as that of a temporary view over the DataFrame
+  // that spark.sql returns for a command, adds no key (see `foreachNestedPlan`).
   private def tablesRead(
       clause: LogicalPlan,
       cteBodies: Long => Seq[LogicalPlan]): Seq[TableKey] = {
@@ -246,10 +249,18 @@ class MultiInsertReadAfterWriteCheck(
   }
 
   // Applies `f` to `plan` and to every plan nested in it: its children, its subqueries and the
-  // query plans it holds outside of its children.
+  // query plans it holds outside of its children, but not the plan that a command result holds.
   private def foreachNestedPlan(plan: LogicalPlan)(f: LogicalPlan => Unit): Unit = {
     f(plan)
-    val innerPlans = plan.innerChildren.collect { case p: LogicalPlan => p }
+    val innerPlans = plan match {
+      // A command result, such as the plan of the DataFrame that spark.sql returns for a command,
+      // holds the rows that the command returned when it ran, before the statement. The plan of
+      // the command that it holds is only displayed for EXPLAIN, so a clause does not read it.
+      // Neither do the CTE definitions in that plan give a body to any CTE reference of the
+      // statement, as InlineCTE walks only the children and the subqueries of a node.
+      case _: CommandResult => Nil
+      case _ => plan.innerChildren.collect { case p: LogicalPlan => p }
+    }
     val subqueries = plan.subqueries.filterNot(s => innerPlans.exists(_ eq s))
     (innerPlans ++ subqueries ++ plan.children).foreach(foreachNestedPlan(_)(f))
   }
