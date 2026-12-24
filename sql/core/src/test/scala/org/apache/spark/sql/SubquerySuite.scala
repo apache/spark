@@ -44,6 +44,7 @@ import org.apache.spark.sql.functions.udf
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, StructType}
+import org.apache.spark.tags.SlowSQLTest
 
 // Counts the calls of the Aggregator of the SPARK-60501 test of a user-defined aggregate function
 // that are made outside of tasks.
@@ -52,6 +53,7 @@ private object Spark60501DriverCalls {
   def note(): Unit = if (TaskContext.get() == null) count.incrementAndGet()
 }
 
+@SlowSQLTest
 class SubquerySuite extends SharedSparkSession
   with AdaptiveSparkPlanHelper {
   import testImplicits._

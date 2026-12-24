@@ -218,6 +218,10 @@ class JacksonGenerator(
       (row: SpecializedGetters, ordinal: Int) =>
         gen.writeBinary(row.getBinary(ordinal))
 
+    case UuidType =>
+      (_: SpecializedGetters, _: Int) =>
+        throw QueryExecutionErrors.unsupportedJsonValueTypeError(dataType)
+
     case dt: DecimalType =>
       (row: SpecializedGetters, ordinal: Int) =>
         gen.writeNumber(row.getDecimal(ordinal, dt.precision, dt.scale).toJavaBigDecimal)
@@ -331,7 +335,13 @@ class JacksonGenerator(
   // Makes the `MapKeyNamer` for a map with keys of `keyType`. A key is named by its `toString`,
   // except for a BINARY key: the `toString` of a byte array is its JVM identity, so a BINARY key
   // is written in base64, with the variant `writeBinary` uses, unless legacy naming is enabled.
+  // A key whose type contains UUID cannot be named yet: its `toString` would be a byte array's
+  // JVM identity too, so naming one fails with UNSUPPORTED_JSON_MAP_KEY_TYPE, which names the key
+  // type but not the key. The expressions reject such keys at analysis; this covers
+  // `Dataset.toJSON`, which has no check.
   private def makeMapKeyNamer(keyType: DataType): MapKeyNamer = keyType match {
+    case _ if keyType.existsRecursively(_.isInstanceOf[UuidType]) =>
+      (_: ArrayData, _: Int) => throw QueryExecutionErrors.unsupportedJsonMapKeyTypeError(keyType)
     case BinaryType if !options.legacyBinaryMapKeyToString =>
       val base64 = Base64Variants.getDefaultVariant
       (keyArray: ArrayData, ordinal: Int) => base64.encode(keyArray.getBinary(ordinal))

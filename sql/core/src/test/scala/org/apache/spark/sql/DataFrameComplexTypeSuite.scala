@@ -21,6 +21,7 @@ import java.sql.{Date, Timestamp}
 
 import scala.reflect.runtime.universe.TypeTag
 
+import org.apache.spark.{SparkRuntimeException, SparkThrowable}
 import org.apache.spark.sql.catalyst.DefinedByConstructorParams
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode
@@ -31,8 +32,8 @@ import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{
-  ArrayType, BooleanType, Decimal, DoubleType, IntegerType, LongType, MapType, StringType,
-  StructField, StructType}
+  ArrayType, BooleanType, CalendarIntervalType, Decimal, DoubleType, FloatType, IntegerType,
+  LongType, MapType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.CalendarInterval
 
 /**
@@ -401,6 +402,211 @@ class DataFrameComplexTypeSuite extends SharedSparkSession {
     // Test with cached relation, the Project will be evaluated with codegen
     sourceDF.cache()
     checkResult()
+  }
+
+  // Map casts whose key cast turns two keys of the map into one, with the LAST_WIN result, and
+  // whether only an ANSI cast resolves: without ANSI, a map cast resolves only when
+  // `Cast.forceNullable` does not flag its key cast, and it flags STRING to INT, as 'a' becomes
+  // NULL, and every fractional to integral cast, such as DOUBLE to INT. The `id` terms keep the
+  // input from being constant-folded; the last cast is constant-folded.
+  private val lossyMapKeyCasts = Seq(
+    ("CAST(map(1.2D + id, 1, 1.7D, 2) AS MAP<INT, INT>)", Map(1 -> 2), true),
+    ("CAST(map(timestamp_seconds(1704096000 + id), 1.5D, timestamp_seconds(1704139200), 2.5D) " +
+      "AS MAP<DATE, DOUBLE>)", Map(Date.valueOf("2024-01-01") -> 2.5D), false),
+    ("CAST(map('01', 1, CAST(1 + id AS STRING), 2) AS MAP<INT, INT>)", Map(1 -> 2), true),
+    ("CAST(array(map(1.2D + id, 1, 1.7D, 2)) AS ARRAY<MAP<INT, INT>>)", Seq(Map(1 -> 2)), true),
+    // A case-insensitive collation, whose keys the builder orders rather than hashes.
+    ("CAST(map('a', 1, substr('A', 1 + id), 2) AS MAP<STRING COLLATE UTF8_LCASE, INT>)",
+      Map("a" -> 2), false),
+    ("CAST(named_struct('m', map(timestamp_seconds(1704096000 + id), 1.5D, " +
+      "timestamp_seconds(1704139200), 2.5D)) AS STRUCT<m: MAP<DATE, DOUBLE>>)",
+      Row(Map(Date.valueOf("2024-01-01") -> 2.5D)), false),
+    ("CAST(map(1.2D, 1, 1.7D, 2) AS MAP<INT, INT>)", Map(1 -> 2), true))
+
+  private def withEachCodegenMode(f: => Unit): Unit = {
+    Seq("true" -> CodegenObjectFactoryMode.CODEGEN_ONLY,
+      "false" -> CodegenObjectFactoryMode.NO_CODEGEN).foreach { case (wholeStage, mode) =>
+      withSQLConf(
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+        SQLConf.CODEGEN_FACTORY_MODE.key -> mode.toString,
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        withClue(s"$mode: ")(f)
+      }
+    }
+  }
+
+  test("a map cast the analyzer adds applies spark.sql.mapKeyDedupPolicy") {
+    // The UNION casts the MAP<BIGINT, INT> side to MAP<DOUBLE, INT>, and BIGINT to DOUBLE rounds
+    // 2^53 + 1 to 2^53.
+    val query = "SELECT map(9007199254740992L + id, 1, 9007199254740993L, 2) AS m FROM range(1) " +
+      "UNION ALL SELECT map(1.0D, 1) AS m"
+    withEachCodegenMode {
+      withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+        val e = intercept[SparkRuntimeException](sql(query).collect())
+        assert(e.getCondition == "DUPLICATED_MAP_KEY")
+      }
+      withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+        checkAnswer(sql(query), Seq(Row(Map(9007199254740992.0D -> 2)), Row(Map(1.0D -> 1))))
+      }
+    }
+  }
+
+  test("map casts whose key cast merges distinct keys apply spark.sql.mapKeyDedupPolicy") {
+    withEachCodegenMode {
+      for (ansi <- Seq(true, false); (castExpr, lastWin, ansiOnly) <- lossyMapKeyCasts
+          if ansi || !ansiOnly) {
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi.toString) {
+          withClue(s"ansi=$ansi, $castExpr: ") {
+            withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+              val e = intercept[SparkRuntimeException] {
+                spark.range(1).selectExpr(castExpr).collect()
+              }
+              assert(e.getCondition == "DUPLICATED_MAP_KEY")
+              if (!ansiOnly && castExpr.startsWith("CAST(map(")) {
+                // TRY_CAST returns NULL instead.
+                checkAnswer(
+                  spark.range(1).selectExpr(castExpr.replaceFirst("CAST", "TRY_CAST")),
+                  Row(null))
+              }
+            }
+            withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+              checkAnswer(spark.range(1).selectExpr(castExpr), Row(lastWin))
+            }
+          }
+        }
+      }
+      withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+        checkAnswer(
+          spark.range(1).selectExpr(
+            "CAST(map(timestamp_seconds(1704096000 + id), 1.5D, timestamp_seconds(1704139200), " +
+              "2.5D) AS MAP<DATE, DOUBLE>) AS c")
+            .selectExpr("size(c)", "c[DATE'2024-01-01']"),
+          Row(1, 2.5D))
+      }
+      withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+        // A lossy key cast whose keys stay distinct, and a one-to-one key cast, keep every entry.
+        checkAnswer(
+          spark.range(1).selectExpr(
+            "CAST(map(1.2D + id, 1, 2.7D, 2) AS MAP<INT, INT>)",
+            "CAST(map(CAST(id AS INT), 1, 1, 2) AS MAP<BIGINT, INT>)"),
+          Row(Map(1 -> 1, 2 -> 2), Map(0L -> 1, 1L -> 2)))
+      }
+    }
+  }
+
+  test("TRY_CAST of a map whose key cast merges distinct keys is nullable") {
+    // BIGINT to DOUBLE is an up-cast, but it rounds 2^53 + 1 to 2^53.
+    val tryCast =
+      "TRY_CAST(map(id + 9007199254740992L, 1, 9007199254740993L, 2) AS MAP<DOUBLE, INT>)"
+    withEachCodegenMode {
+      withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+        val df = spark.range(1).selectExpr(tryCast)
+        assert(df.schema.head.nullable)
+        checkAnswer(df, Row(null))
+        checkAnswer(spark.range(1).selectExpr(s"count($tryCast)"), Row(0L))
+        checkAnswer(spark.range(1).selectExpr(s"$tryCast IS NULL"), Row(true))
+      }
+      withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+        checkAnswer(spark.range(1).selectExpr(tryCast), Row(Map(9007199254740992.0D -> 2)))
+        checkAnswer(spark.range(1).selectExpr(s"count($tryCast)"), Row(1L))
+      }
+    }
+  }
+
+  test("TRY_CAST of a map whose key cast merges distinct keys into a NOT NULL field") {
+    val input = "named_struct('m', map(id + 9007199254740992L, 1, 9007199254740993L, 2))"
+    // No slot around the NOT NULL field can hold NULL, so the result takes it.
+    withEachCodegenMode {
+      withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+        val df = spark.range(1).selectExpr(
+          s"TRY_CAST($input AS STRUCT<m: MAP<DOUBLE, INT> NOT NULL>) AS c")
+        assert(df.schema.head.nullable)
+        checkAnswer(df, Row(null))
+      }
+    }
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      checkAnswer(
+        spark.range(1).selectExpr(s"TRY_CAST($input AS STRUCT<m: MAP<DOUBLE, INT>>)"),
+        Row(Row(null)))
+    }
+    // A nullable field around the NOT NULL one takes the NULL instead.
+    withEachCodegenMode {
+      withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+        val df = spark.range(1).selectExpr(s"TRY_CAST(named_struct('s', $input) " +
+          "AS STRUCT<s: STRUCT<m: MAP<DOUBLE, INT> NOT NULL>>) AS c")
+        assert(!df.schema.head.nullable)
+        checkAnswer(df, Row(Row(null)))
+      }
+    }
+  }
+
+  test("TRY_CAST of a NOT NULL struct holding a nullable map whose key cast merges keys") {
+    // The map that fails becomes NULL in its nullable field; the struct around it stays.
+    val tryCast = "TRY_CAST(named_struct('s', named_struct('m', " +
+      "map(id + 9007199254740992L, 1, 9007199254740993L, 2))) " +
+      "AS STRUCT<s: STRUCT<m: MAP<DOUBLE, INT>> NOT NULL>)"
+    withEachCodegenMode {
+      withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+        val df = spark.range(1).selectExpr(s"$tryCast AS c")
+        assert(!df.schema.head.nullable)
+        checkAnswer(df, Row(Row(Row(null))))
+        checkAnswer(df.selectExpr("c.s IS NULL", "c.s.m IS NULL"), Row(false, true))
+      }
+    }
+  }
+
+  test("store assignment of a map whose key cast merges distinct keys") {
+    // INSERT casts the keys and values and rebuilds the map with MapFromArrays, which applies
+    // spark.sql.mapKeyDedupPolicy, also with the legacy config.
+    withTable("t") {
+      sql("CREATE TABLE t (m MAP<INT, INT>) USING parquet")
+      val insert = "INSERT INTO t SELECT map(1.2D + id, 1, 1.7D, 2) FROM range(1)"
+      withSQLConf(
+        SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION",
+        SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "true") {
+        val e = intercept[Exception](sql(insert))
+        assert(Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).exists {
+          case st: SparkThrowable => st.getCondition == "DUPLICATED_MAP_KEY"
+          case _ => false
+        }, e)
+      }
+      withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+        sql(insert)
+        checkAnswer(spark.table("t"), Row(Map(1 -> 2)))
+      }
+    }
+  }
+
+  test("map casts whose keys are not orderable keep the keys as they are") {
+    val interval = new CalendarInterval(0, 1, 0)
+    val fromKey = new StructType().add("x", DoubleType).add("i", CalendarIntervalType)
+    val toKey = new StructType().add("x", FloatType).add("i", CalendarIntervalType)
+    val df = spark.createDataFrame(
+      spark.sparkContext.parallelize(Seq(Row(Map(Row(1.5D, interval) -> 1)))),
+      new StructType().add("m", MapType(fromKey, IntegerType)))
+    withEachCodegenMode {
+      withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+        checkAnswer(
+          df.select(col("m").cast(MapType(toKey, IntegerType))),
+          Row(Map(Row(1.5F, interval) -> 1)))
+      }
+    }
+  }
+
+  test("map casts whose key cast merges distinct keys keep every entry with the legacy config") {
+    withEachCodegenMode {
+      withSQLConf(
+        SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "true",
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+        checkAnswer(
+          spark.range(1).selectExpr("CAST(map(1.2D + id, 1, 1.7D, 2) AS MAP<INT, INT>) AS c")
+            .selectExpr("size(c)", "map_keys(c)", "c[1]"),
+          Row(2, Seq(1, 1), 1))
+      }
+    }
   }
 }
 
