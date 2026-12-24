@@ -21,14 +21,15 @@ import java.sql.SQLException
 import java.time.Instant
 import java.util.Locale
 
+import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.catalyst.analysis.NonEmptyNamespaceException
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.Identifier
-import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression, NamedReference, NullOrdering, SortDirection}
-import org.apache.spark.sql.connector.expressions.filter.Predicate
+import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression, Literal, NamedReference, NullOrdering, SortDirection}
+import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, Predicate}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.datasources.jdbc.JDBCOptions
 import org.apache.spark.sql.internal.SQLConf
@@ -81,6 +82,19 @@ private case class MsSqlServerDialect() extends JdbcDialect with NoLegacyJDBCErr
   class MsSqlServerSQLBuilder extends JDBCSQLBuilder {
     override protected def predicateToIntSQL(input: String): String =
       "IIF(" + input + ", 1, 0)"
+
+    // IIF(p, 1, 0) turns an UNKNOWN p into 0, so a value that holds an IN with boolean literals,
+    // as in `(f IN (true, false)) <=> false`, is left to Spark.
+    override protected def inputToSQLNoBool(input: Expression): String = input match {
+      case p: Predicate if hasBooleanLiteralIn(p) => visitUnexpectedExpr(p)
+      case _ => super.inputToSQLNoBool(input)
+    }
+
+    private def hasBooleanLiteralIn(e: Expression): Boolean = e match {
+      case p: Predicate if p.name() == "IN" && p.children().exists(_.isInstanceOf[Predicate]) =>
+        true
+      case _ => e.children().exists(hasBooleanLiteralIn)
+    }
 
     override def visitSortOrder(
         sortKey: String, sortDirection: SortDirection, nullOrdering: NullOrdering): String = {
@@ -163,6 +177,17 @@ private case class MsSqlServerDialect() extends JdbcDialect with NoLegacyJDBCErr
         case e: Predicate => e.name() match {
           case "IS_NULL" | "IS_NOT_NULL" if e.children().head.isInstanceOf[Predicate] =>
             visitUnexpectedExpr(expr)
+          // SQL Server rejects `f IN ((1 = 1), (1 = 0))`, so boolean literals compile as 1 and 0.
+          // An IN that also has an operand other than a column or literal is left to Spark.
+          case "IN" if e.children().exists(_.isInstanceOf[Predicate]) =>
+            def operand(o: Expression, compile: Expression => String): String = o match {
+              case _: AlwaysTrue => "1"
+              case _: AlwaysFalse => "0"
+              case _: NamedReference | _: Literal[_] => compile(o)
+              case _ => visitUnexpectedExpr(expr)
+            }
+            visitIn(operand(e.children().head, visitIsNullOperand),
+              e.children().tail.map(operand(_, build)).toList.asJava)
           case "=" | "<>" | "<=>" | "<" | "<=" | ">" | ">=" =>
             val Array(l, r) = e.children().map(inputToSQLNoBool)
             visitBinaryComparison(e.name(), l, r)
