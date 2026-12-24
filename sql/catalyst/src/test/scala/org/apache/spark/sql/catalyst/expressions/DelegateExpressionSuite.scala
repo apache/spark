@@ -19,9 +19,10 @@ package org.apache.spark.sql.catalyst.expressions
 
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
 import org.apache.spark.sql.catalyst.trees.UnaryLike
-import org.apache.spark.sql.types.{AbstractDataType, BooleanType, IntegerType, StringType, TimestampType}
+import org.apache.spark.sql.types.{AbstractDataType, BooleanType, DataType, IntegerType, StringType, TimestampType}
 import org.apache.spark.unsafe.types.UTF8String
 
 class DelegateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
@@ -54,6 +55,8 @@ class DelegateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
   test("properties come from the replacement and the inputs") {
     val e = TestUpper(a)
     assert(e.nullable)
+    // `Invoke` may return null for an input that is not null.
+    assert(TestUpper(Literal("abc")).nullable)
     assert(e.deterministic)
     assert(!e.throwable)
     // `Invoke` holds a buffer for its arguments.
@@ -63,6 +66,11 @@ class DelegateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     val nondeterministic = TestUpper(Cast(Rand(Literal(1L)), StringType))
     assert(!nondeterministic.deterministic)
     assert(!nondeterministic.foldable)
+    // A hidden nondeterministic call, over an input that is deterministic and foldable.
+    val hiddenNondeterministic = TestDelegate(Seq(Literal(-1)), cs => StaticInvoke(
+      classOf[java.lang.Math], IntegerType, "abs", cs, isDeterministic = false))
+    assert(!hiddenNondeterministic.deterministic)
+    assert(!hiddenNondeterministic.foldable)
 
     assert(TestUpper(new RaiseError(Literal("boom"))).throwable)
     // A replacement that is its input holds no state of its own.
@@ -72,11 +80,46 @@ class DelegateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
   test("nullIntolerant needs a path of null-intolerant nodes from every input to the root") {
     assert(TestUpper(a).nullIntolerant)
     val i = AttributeReference("i", IntegerType)()
-    def abs(propagateNull: Boolean): Expression = TestDelegate(Seq(i), cs => StaticInvoke(
-      classOf[java.lang.Math], IntegerType, "abs", cs, propagateNull = propagateNull))
+    val j = AttributeReference("j", IntegerType)()
+    def invokeMath(name: String, args: Seq[Expression], propagateNull: Boolean = true) =
+      StaticInvoke(classOf[java.lang.Math], IntegerType, name, args, propagateNull = propagateNull)
+    def abs(propagateNull: Boolean): Expression =
+      TestDelegate(Seq(i), cs => invokeMath("abs", cs, propagateNull))
     assert(abs(propagateNull = true).nullIntolerant)
     // Without `propagateNull`, a null input reaches the method.
     assert(!abs(propagateNull = false).nullIntolerant)
+    // Every node on the path counts, not only the root.
+    assert(!TestDelegate(Seq(i), cs =>
+      invokeMath("abs", Seq(invokeMath("abs", cs, propagateNull = false)))).nullIntolerant)
+    // Every input counts: here a null `j` reaches the method of the inner `abs`.
+    assert(!TestDelegate(Seq(i, j), cs => invokeMath("max",
+      Seq(cs(0), invokeMath("abs", Seq(cs(1)), propagateNull = false)))).nullIntolerant)
+    assert(TestDelegate(Seq(i, j), cs => invokeMath("max", cs)).nullIntolerant)
+  }
+
+  // Each delegate's first input is the one below it, down to `leaf`, and its other inputs are
+  // literals. No delegate is evaluated, so the method is never looked up.
+  private def chain(depth: Int, leaf: Expression, otherInputs: Int): Expression =
+    (1 to depth).foldLeft(leaf) { (below, _) =>
+      TestDelegate(below +: Seq.fill(otherInputs)(Literal(1)),
+        cs => StaticInvoke(classOf[java.lang.Math], IntegerType, "max", cs))
+    }
+
+  test("nullIntolerant is computed once for each delegate") {
+    // Each delegate asks the leaf once for each of its other inputs, as its walk goes down the
+    // delegates below it.
+    val leaf = CountingLeaf()
+    assert(chain(depth = 10, leaf, otherInputs = 2).nullIntolerant)
+    // Computed at each call, it asks the leaf 39366 times.
+    assert(leaf.nullIntolerantCalls <= 20, leaf.nullIntolerantCalls)
+  }
+
+  test("foldable is computed once for each delegate") {
+    // A delegate asks `foldable` of its input, and so does its replacement.
+    val leaf = CountingLeaf()
+    assert(chain(depth = 10, leaf, otherInputs = 0).foldable)
+    // Computed at each call, it asks the leaf 1024 times.
+    assert(leaf.foldableCalls <= 2, leaf.foldableCalls)
   }
 
   test("the replacement hides only StaticInvoke, Invoke and literals around its inputs") {
@@ -151,4 +194,15 @@ case class TestDelegate(
   override protected lazy val replacement: Expression = build(children)
   override protected def withNewChildrenInternal(
       newChildren: IndexedSeq[Expression]): TestDelegate = copy(children = newChildren)
+}
+
+/** A leaf that counts how often it is asked `nullIntolerant` and `foldable`. */
+case class CountingLeaf() extends LeafExpression with CodegenFallback {
+  var nullIntolerantCalls = 0
+  var foldableCalls = 0
+  override def nullIntolerant: Boolean = { nullIntolerantCalls += 1; false }
+  override def foldable: Boolean = { foldableCalls += 1; true }
+  override def nullable: Boolean = true
+  override def dataType: DataType = IntegerType
+  override def eval(input: InternalRow): Any = 1
 }

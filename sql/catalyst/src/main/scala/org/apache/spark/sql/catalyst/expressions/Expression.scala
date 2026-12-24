@@ -589,12 +589,13 @@ trait RuntimeReplaceableAggregate extends RuntimeReplaceable { self: AggregateFu
  *
  * Another class can be allowed only if a hidden node of that class needs nothing that the visible
  * tree gets: no analysis rule; no optimizer rule for a correct result (losing an optimization is
- * fine); no initialization before evaluation, as `Nondeterministic` needs; generated code for
- * itself that generates the code of each child once, without falling back to `eval`; no
- * configuration read when it is built; and correct `nullable`, `deterministic`, `foldable`,
- * `throwable`, `stateful` and `nullIntolerant`, from which those of the delegate are derived.
- * Allow it with a test of a delegate hiding it, evaluated interpreted, with generated code, and
- * with whole-stage code generation where the operator defers the read of its input column.
+ * fine); no initialization before evaluation, as `Nondeterministic` needs; and no configuration
+ * read when it is built. It must also generate code for itself that generates the code of each
+ * child once, without falling back to `eval`, and have correct `nullable`, `deterministic`,
+ * `foldable`, `throwable`, `stateful` and `nullIntolerant`, from which those of the delegate are
+ * derived. Allow it with a test of a delegate hiding it, evaluated interpreted, with generated
+ * code, and with whole-stage code generation where the operator defers the read of its input
+ * column.
  *
  * Semantic equality compares the calls, not their replacements.
  */
@@ -634,14 +635,15 @@ trait DelegateExpression extends Expression {
   override def nullable: Boolean = checkedReplacement.nullable
   override lazy val deterministic: Boolean =
     children.forall(_.deterministic) && checkedReplacement.deterministic
-  override def foldable: Boolean = children.forall(_.foldable) && checkedReplacement.foldable
+  override lazy val foldable: Boolean =
+    children.forall(_.foldable) && checkedReplacement.foldable
   override lazy val throwable: Boolean =
     children.exists(_.throwable) || checkedReplacement.throwable
   // A fresh copy builds a new replacement, so report the mutable state the replacement holds.
   override def stateful: Boolean = checkedReplacement.exists(_.stateful)
 
   // Null intolerant when a null in every input reaches the root through null-intolerant nodes.
-  override def nullIntolerant: Boolean = {
+  override lazy val nullIntolerant: Boolean = {
     def nullPropagates(e: Expression, input: Expression): Boolean =
       (e eq input) || (e.nullIntolerant && e.children.exists(nullPropagates(_, input)))
     children.nonEmpty && children.forall(nullPropagates(checkedReplacement, _))

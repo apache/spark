@@ -75,8 +75,10 @@ class DelegateExpressionQuerySuite extends QueryTest with SharedSparkSession {
   }
 
   test("test_upper compiles where whole-stage codegen defers the read of its input column") {
-    // `ProjectExec` and `FilterExec` read a column that their expressions use once where it is
-    // used, so a replacement that read its input twice would generate the read twice.
+    // `ProjectExec` reads a column that its expressions use once inside the code of the
+    // expression that uses it, so a replacement that read its input twice would generate the
+    // read twice. `FilterExec` reads the column before the predicate, so the `where` query checks
+    // the answer under `FilterExec` in whole-stage generated code.
     withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
       val df = Seq("abc", "xyz", null).toDF("s")
       Seq(
