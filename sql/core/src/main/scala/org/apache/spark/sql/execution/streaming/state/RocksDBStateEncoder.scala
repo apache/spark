@@ -24,7 +24,7 @@ import java.nio.{ByteBuffer, ByteOrder}
 
 import scala.collection.mutable
 
-import org.apache.avro.Schema
+import org.apache.avro.{Conversion, LogicalType, LogicalTypes, Schema}
 import org.apache.avro.generic.{GenericData, GenericDatumReader, GenericDatumWriter, GenericRecord}
 import org.apache.avro.io.{DecoderFactory, EncoderFactory}
 import org.apache.hadoop.conf.Configuration
@@ -810,6 +810,23 @@ class AvroStateEncoder(
 
   private lazy val remainingKeyAvroProjection = UnsafeProjection.create(remainingKeySchema)
 
+  // AvroDeserializer expects GenericFixed, not java.util.UUID. A UUID conversion can be
+  // registered globally or loaded by GenericData via ServiceLoader. Ignore only that conversion
+  // for UUID state, leaving the application's data model untouched.
+  private val readerData: GenericData = {
+    if (keySchema.existsRecursively(_ == UuidType) ||
+        valueSchema.existsRecursively(_ == UuidType)) {
+      new GenericData {
+        override def getConversionFor[T](logicalType: LogicalType): Conversion[T] = {
+          if (logicalType == LogicalTypes.uuid()) null
+          else GenericData.get().getConversionFor[T](logicalType)
+        }
+      }
+    } else {
+      GenericData.get()
+    }
+  }
+
   // Only adapt the Catalyst accessors used by the Avro converters. UUID's internal bytes are
   // already in Avro UUID byte order, so the FIXED converter can check the width and copy them.
   // Always derive the Avro schema from the original SQL schema: UUID is fixed(16) with logical
@@ -969,7 +986,7 @@ class AvroStateEncoder(
       valueAvroType: Schema,
       valueProj: UnsafeProjection): UnsafeRow = {
     if (valueBytes != null) {
-      val reader = new GenericDatumReader[Any](valueAvroType)
+      val reader = new GenericDatumReader[Any](valueAvroType, valueAvroType, readerData)
       val decoder = DecoderFactory.get().binaryDecoder(
         valueBytes, 0, valueBytes.length, null)
       // bytes -> Avro.GenericDataRecord
@@ -1002,7 +1019,7 @@ class AvroStateEncoder(
       readerSchema: Schema,
       valueProj: UnsafeProjection): UnsafeRow = {
     if (valueBytes != null) {
-      val reader = new GenericDatumReader[Any](writerSchema, readerSchema)
+      val reader = new GenericDatumReader[Any](writerSchema, readerSchema, readerData)
       val decoder = DecoderFactory.get().binaryDecoder(
         valueBytes, 0, valueBytes.length, null)
       // bytes -> Avro.GenericDataRecord
