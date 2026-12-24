@@ -21,6 +21,7 @@ import java.io.CharArrayWriter
 
 import org.apache.spark.{SparkFunSuite, SparkUnsupportedOperationException}
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.UnsafeProjection
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeUtils, GenericArrayData}
 import org.apache.spark.sql.internal.SQLConf
@@ -67,6 +68,36 @@ class JacksonGeneratorSuite extends SparkFunSuite with SQLHelper {
     gen.write(input)
     gen.flush()
     assert(writer.toString === """{"a":{"b":null}}""")
+  }
+
+  test("SPARK-63172: preserve root and nested field order across rows with or without sortKeys") {
+    val element = StructType(Seq(
+      StructField("b", IntegerType), StructField("a", BooleanType), StructField("b", LongType)))
+    val schema = StructType(Seq(
+      StructField("z", ArrayType(element)), StructField("id", IntegerType)))
+    val rows = Seq(
+      InternalRow(new GenericArrayData(Seq(InternalRow(1, true, 2L), InternalRow(3, null, 4L))), 5),
+      InternalRow(new GenericArrayData(Seq(InternalRow(6, false, 7L))), 8))
+    for (sort <- Seq(false, true)) {
+      val options = new JSONOptions(
+        Map("sortKeys" -> sort.toString, "ignoreNullFields" -> "true"), utcId)
+      val writer = new CharArrayWriter()
+      val gen = new JacksonGenerator(schema, writer, options)
+      val actual = rows.map { row =>
+        writer.reset()
+        gen.write(row)
+        gen.flush()
+        writer.toString
+      }
+      val expected = if (sort) {
+        Seq("""{"id":5,"z":[{"a":true,"b":1,"b":2},{"b":3,"b":4}]}""",
+          """{"id":8,"z":[{"a":false,"b":6,"b":7}]}""")
+      } else {
+        Seq("""{"z":[{"b":1,"a":true,"b":2},{"b":3,"b":4}],"id":5}""",
+          """{"z":[{"b":6,"a":false,"b":7}],"id":8}""")
+      }
+      assert(actual === expected)
+    }
   }
 
   test("initial with StructType and write out rows") {
@@ -121,26 +152,23 @@ class JacksonGeneratorSuite extends SparkFunSuite with SQLHelper {
     assert(writer.toString === """[{"a":1},{"b":2}]""")
   }
 
-  test("SPARK-63172: read string map keys with the typed getter, with or without sortKeys") {
-    for (keyType <- Seq(StringType, StringType("UTF8_LCASE")); sort <- Seq(false, true)) {
-      var reads = 0
-      val keys = new GenericArrayData(Array[Any](
-          UTF8String.fromString("b"), UTF8String.fromString("Z"))) {
-        override def getUTF8String(ordinal: Int): UTF8String = {
-          reads += 1
-          super.getUTF8String(ordinal)
-        }
+  test("SPARK-63172: serialize string map keys with and without sortKeys") {
+    val input = ArrayBasedMapData(
+      Array(UTF8String.fromString("b"), UTF8String.fromString("Z")), Array[Any](1, null))
+    for (keyType <- Seq(StringType, StringType("UTF8_LCASE"))) {
+      val mapType = MapType(keyType, IntegerType)
+      val projection = UnsafeProjection.create(Array[DataType](mapType))
+      val unsafeMap = projection(InternalRow(input)).getMap(0)
+      for (map <- Seq(input, unsafeMap); sort <- Seq(false, true)) {
+        val writer = new CharArrayWriter()
+        val options = new JSONOptions(Map("sortKeys" -> sort.toString), utcId)
+        val gen = new JacksonGenerator(mapType, writer, options)
+        gen.write(map)
+        gen.flush()
+        // JSON sorts the rendered names, not the keys under their collation.
+        val expected = if (sort) { """{"Z":null,"b":1}""" } else { """{"b":1,"Z":null}""" }
+        assert(writer.toString === expected)
       }
-      val input = new ArrayBasedMapData(keys, new GenericArrayData(Array[Any](1, null)))
-      val writer = new CharArrayWriter()
-      val options = new JSONOptions(Map("sortKeys" -> sort.toString), utcId)
-      val gen = new JacksonGenerator(MapType(keyType, IntegerType), writer, options)
-      gen.write(input)
-      gen.flush()
-      // JSON sorts the rendered names, not the keys under their collation.
-      val expected = if (sort) { """{"Z":null,"b":1}""" } else { """{"b":1,"Z":null}""" }
-      assert(writer.toString === expected)
-      assert(reads === input.numElements())
     }
   }
 

@@ -58,9 +58,8 @@ class JacksonGenerator(
       s"${MapType.simpleString}, ${ArrayType.simpleString} or ${VariantType.simpleString} but " +
       s"got ${dataType.catalogString}")
 
-  // `ValueWriter`s for all fields of the schema
-  private lazy val rootFieldWriters: Array[ValueWriter] = dataType match {
-    case st: StructType => st.fields.map(f => makeWriter(f.dataType))
+  private lazy val rootStructWriter: StructWriter = dataType match {
+    case st: StructType => new StructWriter(st)
     case _ => throw QueryExecutionErrors.initialTypeNotTargetDataTypeError(
       dataType, StructType.simpleString)
   }
@@ -222,9 +221,9 @@ class JacksonGenerator(
         gen.writeNumber(row.getDecimal(ordinal, dt.precision, dt.scale).toJavaBigDecimal)
 
     case st: StructType =>
-      val fieldWriters = st.fields.map(f => makeWriter(f.dataType))
+      val writer = new StructWriter(st)
       (row: SpecializedGetters, ordinal: Int) =>
-        writeObject(writeFields(row.getStruct(ordinal, st.length), st, fieldWriters))
+        writeObject(writer.writeFields(row.getStruct(ordinal, st.length)))
 
     case at: ArrayType =>
       val elementWriter = makeWriter(at.elementType)
@@ -259,26 +258,29 @@ class JacksonGenerator(
     gen.writeEndObject()
   }
 
-  private def writeFields(
-      row: InternalRow, schema: StructType, fieldWriters: Array[ValueWriter]): Unit = {
-    val indices = if (options.sortKeys) {
-      schema.fieldNames.indices.sortBy(i => schema(i).name).toArray
+  private final class StructWriter(schema: StructType) {
+    private val fieldWriters = schema.fields.map(f => makeWriter(f.dataType))
+    private val indices = if (options.sortKeys) {
+      schema.fields.indices.sortBy(i => schema(i).name).toArray
     } else {
       null
     }
-    var j = 0
-    while (j < row.numFields) {
-      val i = if (indices != null) indices(j) else j
-      val field = schema(i)
-      if (!row.isNullAt(i)) {
-        gen.writeFieldName(field.name)
-        fieldWriters(i).apply(row, i)
-      } else if (!options.ignoreNullFields ||
-        (options.writeNullIfWithDefaultValue && field.getExistenceDefaultValue().isDefined)) {
-        gen.writeFieldName(field.name)
-        gen.writeNull()
+
+    def writeFields(row: InternalRow): Unit = {
+      var j = 0
+      while (j < row.numFields) {
+        val i = if (indices != null) indices(j) else j
+        val field = schema(i)
+        if (!row.isNullAt(i)) {
+          gen.writeFieldName(field.name)
+          fieldWriters(i).apply(row, i)
+        } else if (!options.ignoreNullFields ||
+          (options.writeNullIfWithDefaultValue && field.getExistenceDefaultValue().isDefined)) {
+          gen.writeFieldName(field.name)
+          gen.writeNull()
+        }
+        j += 1
       }
-      j += 1
     }
   }
 
@@ -359,15 +361,12 @@ class JacksonGenerator(
 
   /**
    * Transforms a single `InternalRow` to JSON object using Jackson.
-   * This api calling will be validated through accessing `rootFieldWriters`.
+   * Accessing `rootStructWriter` validates that the root type is a struct.
    *
    * @param row The row to convert
    */
   def write(row: InternalRow): Unit = {
-    writeObject(writeFields(
-      fieldWriters = rootFieldWriters,
-      row = row,
-      schema = dataType.asInstanceOf[StructType]))
+    writeObject(rootStructWriter.writeFields(row))
   }
 
   /**
