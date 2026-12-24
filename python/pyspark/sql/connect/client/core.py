@@ -1855,13 +1855,8 @@ class SparkConnectClient(object):
             self._handle_error(error, req.operation_id)
 
     def _execute_without_retry(
-        self, req: pb2.ExecutePlanRequest, timeout: Optional[float], *, use_unary_rpc: bool = True
-    ) -> Union[pb2.ExecutePlanResponse, Iterator[pb2.ExecutePlanResponse]]:
-        if not use_unary_rpc:
-            return self._stub.ExecutePlan(
-                req, metadata=self._execute_plan_metadata(req.operation_id), timeout=timeout
-            )
-
+        self, req: pb2.ExecutePlanRequest, timeout: Optional[float]
+    ) -> pb2.ExecutePlanResponse:
         # !!HACK ALERT!!
         # unary_stream does not work on Python's exit for an unknown reasons
         # Therefore, here we open unary_unary channel instead.
@@ -2783,25 +2778,12 @@ class SparkConnectClient(object):
             req.operation_id = operation_id
 
         with disable_gc():
-            responses = iter(
-                cast(
-                    Iterator[pb2.ExecutePlanResponse],
-                    self._execute_without_retry(
-                        req, self._rpc_deadlines.release_ml_cache, use_unary_rpc=False
-                    ),
-                )
-            )
-
-        ml_command_result = None
-        while True:
-            try:
-                with disable_gc():
-                    response = next(responses)
-            except StopIteration:
-                return ml_command_result
+            response = self._execute_without_retry(req, self._rpc_deadlines.release_ml_cache)
+        if response is not None:
             self._verify_response_integrity(response)
             if response.HasField("ml_command_result"):
-                ml_command_result = response.ml_command_result
+                return response.ml_command_result
+        return None
 
     def _get_ml_cache_info(self) -> List[str]:
         command = pb2.Command()

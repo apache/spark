@@ -1589,7 +1589,6 @@ class SparkConnectClientTestCase(unittest.TestCase):
                     "delete": command.HasField("delete"),
                     "clean_cache": command.HasField("clean_cache"),
                     "timeout": timeout,
-                    "responses": 0,
                 }
                 captured.append(call)
                 response = proto.ExecutePlanResponse(
@@ -1599,20 +1598,11 @@ class SparkConnectClientTestCase(unittest.TestCase):
                 if command.HasField("delete"):
                     response.ml_command_result.operator_info.obj_ref.id = "model-id"
 
-                def responses():
-                    call["responses"] += 1
-                    yield response
-                    call["responses"] += 1
-                    yield proto.ExecutePlanResponse(
-                        session_id=client._session_id,
-                        operation_id=req.operation_id,
-                        result_complete=proto.ExecutePlanResponse.ResultComplete(),
-                    )
+                return response
 
-                return responses()
-
-            client._stub = MagicMock()
-            client._stub.ExecutePlan.side_effect = fake_call
+            # Mock the unary transport to capture the cleanup request and its deadline.
+            client._channel = MagicMock()
+            client._channel.unary_unary.return_value = fake_call
             return client, captured
 
         client, captured = make_client(RpcDeadlines(release_ml_cache=44.0))
@@ -1628,13 +1618,11 @@ class SparkConnectClientTestCase(unittest.TestCase):
                     "delete": True,
                     "clean_cache": False,
                     "timeout": 44.0,
-                    "responses": 2,
                 },
                 {
                     "delete": False,
                     "clean_cache": True,
                     "timeout": 44.0,
-                    "responses": 2,
                 },
             ],
         )
@@ -1643,17 +1631,16 @@ class SparkConnectClientTestCase(unittest.TestCase):
         client, captured = make_client(RpcDeadlines.disabled())
         client._execute_ml_cache_command(cleanup_command)
         self.assertIsNone(captured[0]["timeout"])
-        self.assertEqual(captured[0]["responses"], 2)
+        self.assertEqual(len(captured), 1)
         client.close()
 
         # Cleanup is best effort, so transient failures are not retried.
         client = SparkConnectClient("sc://foo/")
-        client._stub = MagicMock()
-        client._stub.ExecutePlan.side_effect = TestException(
-            "unavailable", grpc.StatusCode.UNAVAILABLE
-        )
+        client._channel = MagicMock()
+        call = client._channel.unary_unary.return_value
+        call.side_effect = TestException("unavailable", grpc.StatusCode.UNAVAILABLE)
         self.assertEqual(client._delete_ml_cache(["model-id"]), [])
-        client._stub.ExecutePlan.assert_called_once()
+        call.assert_called_once()
         client.close()
 
     def test_ml_cache_release_does_not_retry_or_reattach(self):
@@ -1667,7 +1654,8 @@ class SparkConnectClientTestCase(unittest.TestCase):
                     # Fail only the transport to exercise cleanup's retry and reattach behavior.
                     client._stub = mock.MagicMock()
                     client._channel = mock.MagicMock()
-                    client._stub.ExecutePlan.side_effect = TestException("cleanup failed", code)
+                    call = client._channel.unary_unary.return_value
+                    call.side_effect = TestException("cleanup failed", code)
                     try:
                         if release == "ml_delete":
                             self.assertEqual(client._delete_ml_cache(["model-id"]), [])
@@ -1676,36 +1664,32 @@ class SparkConnectClientTestCase(unittest.TestCase):
                             command.ml_command.clean_cache.SetInParent()
                             with self.assertRaises(TestException):
                                 client._execute_ml_cache_command(command)
-                        client._stub.ExecutePlan.assert_called_once()
-                        client._channel.unary_unary.assert_not_called()
+                        call.assert_called_once()
+                        client._stub.ExecutePlan.assert_not_called()
                         client._stub.Config.assert_not_called()
                         client._stub.ReattachExecute.assert_not_called()
-                        request = client._stub.ExecutePlan.call_args.args[0]
+                        request = call.call_args.args[0]
                         self.assertFalse(
                             any(opt.HasField("reattach_options") for opt in request.request_options)
                         )
                     finally:
                         client.close()
 
-    def test_ml_cache_release_does_not_reattach_after_partial_response(self):
-        for code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED):
-            with self.subTest(code=code):
+    def test_ml_cache_release_ignores_missing_result(self):
+        for missing_response in (False, True):
+            with self.subTest(missing_response=missing_response):
                 client = SparkConnectClient("sc://foo/")
-                # A stream that fails after returning an ML result must also get only one attempt.
-                client._stub = mock.MagicMock()
-
-                def responses():
-                    response = proto.ExecutePlanResponse(session_id=client._session_id)
-                    response.ml_command_result.operator_info.obj_ref.id = "model-id"
-                    yield response
-                    raise TestException("stream failed", code)
-
-                client._stub.ExecutePlan.return_value = responses()
+                # A best-effort release does not require a response or deleted-object IDs.
+                client._channel = mock.MagicMock()
+                call = client._channel.unary_unary.return_value
+                call.return_value = (
+                    None
+                    if missing_response
+                    else proto.ExecutePlanResponse(session_id=client._session_id)
+                )
                 try:
                     self.assertEqual(client._delete_ml_cache(["model-id"]), [])
-                    client._stub.ExecutePlan.assert_called_once()
-                    client._stub.Config.assert_not_called()
-                    client._stub.ReattachExecute.assert_not_called()
+                    call.assert_called_once()
                 finally:
                     client.close()
 
