@@ -23,22 +23,26 @@ import org.apache.hadoop.fs.Path
 
 import org.apache.spark.{SparkConf, SparkNumberFormatException, SparkThrowable}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.analysis.NoSuchTableException
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.Hex
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.{CommandResult, CTERelationDef, CTERelationRef, LogicalPlan}
 import org.apache.spark.sql.connector.{LookupOnlyTableCatalogOptionsSource, WritableLookupOnlyTableCatalog}
-import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, Identifier, InMemoryPartitionTableCatalog, TableCatalog}
+import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, Identifier, InMemoryPartitionTableCatalog, Table, TableCatalog, TableChange}
 import org.apache.spark.sql.execution.{CommandExecutionMode, CommandResultExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.{InsertIntoDataSourceCommand, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExternalLookupRelation, FileTable}
+import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetTable
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.{InsertableFileRelation, InsertableFileSource, PlainInsertableSource, SimpleInsert, SimpleInsertSource}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{DataType, IntegerType, SQLUserDefinedType, UserDefinedType}
+import org.apache.spark.sql.types.{DataType, IntegerType, SQLUserDefinedType, StructType, UserDefinedType}
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -1276,6 +1280,94 @@ class FileSourceSQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSe
     }
   }
 
+  // Runs `f` with t1, t2 and t3 of withMultiInsertTables and a catalog ftcat whose table ns.ft is
+  // a DSv2 file source table over the location of t1, which has a catalog and an identifier.
+  private def withParquetPathCatalog(f: => Unit): Unit = {
+    withMultiInsertTables {
+      val location = spark.sessionState.catalog.getTableMetadata(TableIdentifier("t1")).location
+      try {
+        withSQLConf(
+            "spark.sql.catalog.ftcat" -> classOf[ParquetPathCatalog].getName,
+            "spark.sql.catalog.ftcat.path" -> location.toString) {
+          val relations = spark.table("ftcat.ns.ft").queryExecution.analyzed.collect {
+            case r: DataSourceV2Relation => r
+          }
+          assert(relations.length == 1, relations)
+          assert(relations.head.catalog.isDefined)
+          assert(relations.head.identifier.isDefined)
+          relations.head.table match {
+            case fileTable: FileTable =>
+              assert(fileTable.fileIndex.rootPaths == Seq(new Path(location)))
+            case other => fail(s"ftcat.ns.ft is not a FileTable: $other")
+          }
+          f
+        }
+      } finally {
+        // The catalog keeps the path that it was created with.
+        spark.sessionState.catalogManager.reset()
+      }
+    }
+  }
+
+  test("multi-insert rejects a clause that reads a catalog's DSv2 file source table that an " +
+      "earlier clause overwrites") {
+    withParquetPathCatalog {
+      val location = spark.sessionState.catalog.getTableMetadata(TableIdentifier("t1")).location
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("FROM t2 s INSERT OVERWRITE TABLE ftcat.ns.ft SELECT s.i " +
+            "INSERT INTO t3 SELECT s.i " +
+            "WHERE EXISTS (SELECT 1 FROM ftcat.ns.ft p WHERE p.i + 2 = s.i)")
+        },
+        condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+        sqlState = Some("42809"),
+        // An INSERT into ftcat.ns.ft falls back to a file source insert without a table, which
+        // names its target by its output path, the location of t1.
+        parameters = Map(
+          "relation" -> new Path(location).toString,
+          "readingClause" -> "2",
+          "writingClause" -> "1"))
+      checkAnswer(spark.table("t1"), Seq(Row(1), Row(2)))
+      checkAnswer(spark.table("t2"), Row(3))
+      checkAnswer(spark.table("t3"), Nil)
+    }
+  }
+
+  test("multi-insert rejects a clause that reads a catalog's DSv2 file source table that an " +
+      "earlier clause appends to") {
+    withParquetPathCatalog {
+      val location = spark.sessionState.catalog.getTableMetadata(TableIdentifier("t1")).location
+      // Without the check, the statement gives t3 = (3), the answer at the start of the
+      // statement, but the check compares tables, not the data that a scan sees.
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("FROM t2 s INSERT INTO ftcat.ns.ft SELECT s.i " +
+            "INSERT INTO t3 SELECT s.i WHERE s.i NOT IN (SELECT i FROM ftcat.ns.ft)")
+        },
+        condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+        sqlState = Some("42809"),
+        parameters = Map(
+          "relation" -> new Path(location).toString,
+          "readingClause" -> "2",
+          "writingClause" -> "1"))
+      checkAnswer(spark.table("t1"), Seq(Row(1), Row(2)))
+      checkAnswer(spark.table("t2"), Row(3))
+      checkAnswer(spark.table("t3"), Nil)
+    }
+  }
+
+  test("multi-insert rejects a clause that reads through a catalog's DSv2 file source table a " +
+      "table an earlier clause overwrites") {
+    withParquetPathCatalog {
+      checkMultiInsertReadsEarlierTarget(
+        "FROM t2 s INSERT OVERWRITE TABLE t1 SELECT s.i " +
+          "INSERT INTO t3 SELECT s.i " +
+          "WHERE EXISTS (SELECT 1 FROM ftcat.ns.ft p WHERE p.i + 2 = s.i)",
+        readingClause = 2,
+        writingClause = 1)
+    }
+  }
+
   test("multi-insert rejects a clause that reads an earlier clause's target through a " +
       "persistent view") {
     withMultiInsertTables {
@@ -1873,7 +1965,8 @@ class DSV2SQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSession 
     }
   }
 
-  test("multi-insert relates a DSv2 read to an earlier write by the table name, not the location") {
+  test("multi-insert relates a DSv2 read of a table that is not a file source table to an " +
+      "earlier write by the table name, not the location") {
     withTempDir { dir =>
       withTable("events", "eventsv1", "events_archive") {
         sql(s"CREATE TABLE events (id INT, d STRING) USING foo LOCATION '${dir.toURI}'")
@@ -1967,4 +2060,37 @@ class DSV2SQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSession 
     }
   }
 
+}
+
+// A catalog whose table ns.ft is a DSv2 Parquet table (i INT) over the path in its option `path`.
+class ParquetPathCatalog extends TableCatalog {
+  private var catalogName: String = _
+  private var path: String = _
+
+  override def initialize(name: String, options: CaseInsensitiveStringMap): Unit = {
+    catalogName = name
+    path = options.get("path")
+  }
+
+  override def name(): String = catalogName
+
+  override def loadTable(ident: Identifier): Table = {
+    if (!ident.namespace().sameElements(Array("ns")) || ident.name() != "ft") {
+      throw new NoSuchTableException(ident)
+    }
+    ParquetTable(ident.name(), SparkSession.active,
+      new CaseInsensitiveStringMap(java.util.Map.of("path", path)), Seq(path),
+      Some(new StructType().add("i", IntegerType)), classOf[ParquetFileFormat])
+  }
+
+  override def listTables(namespace: Array[String]): Array[Identifier] =
+    throw new UnsupportedOperationException()
+
+  override def alterTable(ident: Identifier, changes: TableChange*): Table =
+    throw new UnsupportedOperationException()
+
+  override def dropTable(ident: Identifier): Boolean = throw new UnsupportedOperationException()
+
+  override def renameTable(oldIdent: Identifier, newIdent: Identifier): Unit =
+    throw new UnsupportedOperationException()
 }
