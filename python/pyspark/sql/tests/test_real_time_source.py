@@ -36,14 +36,17 @@ from pyspark.sql.pandas.serializers import ArrowStreamSerializer
 from pyspark.sql.streaming.datasource import SupportsRealTimeMode
 from pyspark.sql.streaming.real_time_source import _RealTimePartitionReader
 from pyspark.sql.types import LongType, StructField, StructType
+from pyspark.testing.utils import have_pyarrow, pyarrow_requirement_message
 
 # Worker protocol tests import these modules in their required worker runtime context.
-with patch.dict(os.environ, {"SPARK_PYTHON_RUNTIME": "PYTHON_WORKER"}):
-    from pyspark.sql.streaming import python_streaming_source_runner as worker
-    from pyspark.sql.streaming.python_streaming_source_runner import poll_func
-    from pyspark.worker_util import pickleSer
+if have_pyarrow:
+    with patch.dict(os.environ, {"SPARK_PYTHON_RUNTIME": "PYTHON_WORKER"}):
+        from pyspark.sql.streaming import python_streaming_source_runner as worker
+        from pyspark.sql.streaming.python_streaming_source_runner import poll_func
+        from pyspark.worker_util import pickleSer
 
 
+@unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
 class RealTimeSourceTests(unittest.TestCase):
     class Reader(SupportsRealTimeMode):
         def __init__(self, results):
@@ -1910,4 +1913,6 @@ class RealTimeSourceTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    from pyspark.testing import main
+
+    main()
