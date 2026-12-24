@@ -191,6 +191,12 @@ private case class MsSqlServerDialect() extends JdbcDialect with NoLegacyJDBCErr
           case "=" | "<>" | "<=>" | "<" | "<=" | ">" | ">=" =>
             val Array(l, r) = e.children().map(inputToSQLNoBool)
             visitBinaryComparison(e.name(), l, r)
+          // A predicate result becomes IIF(p, 1, 0), which turns UNKNOWN into 0, so a CASE that
+          // holds an IN with boolean literals and has such a result is left to Spark.
+          case "CASE_WHEN" if hasBooleanLiteralIn(e) && e.children().grouped(2).map(_.last)
+              .exists(r => r.isInstanceOf[Predicate] &&
+                !r.isInstanceOf[AlwaysTrue] && !r.isInstanceOf[AlwaysFalse]) =>
+            visitUnexpectedExpr(expr)
           case "CASE_WHEN" =>
             // Since MsSqlServer cannot handle boolean expressions inside
             // a CASE WHEN, it is necessary to convert those to another

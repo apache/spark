@@ -1420,6 +1420,11 @@ class JDBCSuite extends SharedSparkSession {
       val nullSafeFalse = new Predicate("<=>", Array[V2Expression](value, new AlwaysFalse))
       assert(msSqlServer.compileExpression(nullSafeFalse).isEmpty, value)
     }
+    def caseWhen(result: V2Expression): Predicate =
+      new Predicate("CASE_WHEN", Array[V2Expression](bitIn, result, new AlwaysFalse))
+    assert(msSqlServer.compileExpression(caseWhen(gt)).isEmpty)
+    assert(msSqlServer.compileExpression(caseWhen(new AlwaysTrue)) ===
+      Some("CASE WHEN (\"f\" IN (1, 0)) THEN 1 ELSE 0 END = 1"))
 
     assert(JdbcDialects.get("jdbc:").compileExpression(bitIn) ===
       Some("\"f\" IN ((1 = 1), (1 = 0))"))
