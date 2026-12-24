@@ -19,11 +19,16 @@ package org.apache.spark.sql
 
 import java.util.UUID
 
+import org.apache.spark.sql.catalyst.expressions.{Literal, UuidExtractTimestamp, UuidExtractVersion, UuidV4, UuidV7}
+import org.apache.spark.sql.classic.ClassicConversions
+import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.streaming.StreamTest
 import org.apache.spark.sql.types._
 
-class UuidFunctionsSuite extends QueryTest with SharedSparkSession {
+class UuidFunctionsSuite extends StreamTest {
+  import testImplicits._
+
   private def testWithCodegenModes(name: String)(body: => Unit): Unit = {
     gridTest(name)(Seq("NO_CODEGEN", "CODEGEN_ONLY")) { mode =>
       withSQLConf(
@@ -51,6 +56,60 @@ class UuidFunctionsSuite extends QueryTest with SharedSparkSession {
       Seq(0, 2, 4, 5).foreach { index =>
         val value = row.getAs[UUID](index)
         assert(value.version() == 4 && value.variant() == 2)
+      }
+    }
+  }
+
+  test("uuidv4 matches uuid for equal seeds within each micro-batch") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val input = MemoryStream[Int](spark)
+      val df = input.toDS().selectExpr(
+        "uuid(42)", "uuidv4(42)", "uuidv4(43)", "rand(42)", "rand(42)", "uuid(7)", "uuid(7)")
+      var previous = Set.empty[UUID]
+      def checkBatch(rows: Seq[Row]): Unit = {
+        assert(rows.size == 2)
+        rows.foreach { row =>
+          assert(UUID.fromString(row.getString(0)) == row.getAs[UUID](1))
+          assert(row.getAs[UUID](1) != row.getAs[UUID](2))
+          assert(row.getDouble(3) != row.getDouble(4))
+          assert(row.getString(5) != row.getString(6))
+        }
+        val ids = rows.map(_.getAs[UUID](1)).toSet
+        assert(ids.intersect(previous).isEmpty)
+        previous = ids
+      }
+      testStream(df)(
+        AddData(input, 1, 2),
+        CheckLastBatch { rows: Seq[Row] => checkBatch(rows) },
+        AddData(input, 3, 4),
+        CheckLastBatch { rows: Seq[Row] => checkBatch(rows) })
+    }
+  }
+
+  gridTest("independent uuidv7 subqueries are not reused")(Seq(true, false)) { adaptive =>
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.SUBQUERY_REUSE_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString) {
+      val subquery = "(SELECT uuidv7() FROM range(1))"
+      checkAnswer(sql(s"SELECT $subquery = $subquery"), Row(false))
+      val row = sql("SELECT u, u, uuidv7() FROM (SELECT uuidv7() AS u FROM range(1))").head()
+      assert(row.get(0) == row.get(1))
+      assert(row.get(0) != row.get(2))
+    }
+  }
+
+  test("a cached uuidv7 projection is reused only by the same query") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      def query: DataFrame = sql("SELECT uuidv7() AS u FROM range(2)")
+      val cached = query.cache()
+      try {
+        val ids = cached.collect().toSet
+        assert(ids.size == 2)
+        assert(cached.collect().toSet == ids)
+        assert(query.collect().toSet.intersect(ids).isEmpty)
+      } finally {
+        cached.unpersist()
       }
     }
   }
@@ -176,6 +235,21 @@ class UuidFunctionsSuite extends QueryTest with SharedSparkSession {
         }
       } finally {
         sql("DROP TEMPORARY FUNCTION IF EXISTS uuidv7")
+      }
+    }
+  }
+
+  test("disabling UUID also blocks directly constructed Catalyst functions") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      val u = Literal.create(null, UuidType)
+      Seq(UuidExtractVersion(UuidV7()), UuidV4(Some(42L)), UuidV7(),
+          UuidExtractVersion(u), UuidExtractTimestamp(u)).foreach { expr =>
+        withClue(expr) {
+          val error = intercept[AnalysisException] {
+            spark.range(1).select(ClassicConversions.column(expr)).queryExecution.assertAnalyzed()
+          }
+          assert(error.getCondition == "UNSUPPORTED_UUID_TYPE")
+        }
       }
     }
   }

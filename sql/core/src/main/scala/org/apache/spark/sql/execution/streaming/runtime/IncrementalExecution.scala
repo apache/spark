@@ -28,7 +28,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{BATCH_TIMESTAMP, ERROR}
 import org.apache.spark.sql.catalyst.QueryPlanningTracker
 import org.apache.spark.sql.catalyst.analysis.{UnsupportedOperationChecker, WidenStatefulOperatorAttributeNullability}
-import org.apache.spark.sql.catalyst.expressions.{CurrentBatchTimestamp, ExpressionWithRandomSeed}
+import org.apache.spark.sql.catalyst.expressions.{CurrentBatchTimestamp, ExpressionWithRandomSeed, Uuid, UuidV4}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern._
@@ -150,12 +150,27 @@ class IncrementalExecution(
       // of sink information.
       case w: WriteToMicroBatchDataSourceV1 => w.child
     }
-    val optimized = sparkSession.sessionState.optimizer.executeAndTrack(preOptimized,
-      tracker).transformAllExpressionsWithPruning(
+    val plan = sparkSession.sessionState.optimizer.executeAndTrack(preOptimized, tracker)
+    // Share a fresh seed only for seeds used by uuidv4 in this batch. In particular, two
+    // legacy uuid(seed) calls without a matching uuidv4 keep their independent random seeds.
+    lazy val uuidSeeds = {
+      val seeds = MutableMap.empty[Long, Long]
+      plan.foreach { node =>
+        node.expressions.filter(_.containsPattern(EXPRESSION_WITH_RANDOM_SEED)).foreach(_.foreach {
+          case UuidV4(Some(seed)) => seeds.getOrElseUpdate(seed, Utils.random.nextLong())
+          case _ =>
+        })
+      }
+      seeds
+    }
+    val optimized = plan.transformAllExpressionsWithPruning(
       _.containsAnyPattern(CURRENT_LIKE, EXPRESSION_WITH_RANDOM_SEED)) {
       case ts @ CurrentBatchTimestamp(timestamp, _, _) =>
         logInfo(log"Current batch timestamp = ${MDC(BATCH_TIMESTAMP, timestamp)}")
         ts.toLiteral
+      case e @ UuidV4(Some(seed)) => e.withNewSeed(uuidSeeds(seed))
+      case e @ Uuid(Some(seed)) =>
+        e.withNewSeed(uuidSeeds.getOrElse(seed, Utils.random.nextLong()))
       case e: ExpressionWithRandomSeed => e.withNewSeed(Utils.random.nextLong())
     }
     // The scans of the sources may drop the rows that fail the filters that they got when the

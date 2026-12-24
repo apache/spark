@@ -21,13 +21,22 @@ import java.nio.ByteBuffer
 import java.util.concurrent.ThreadLocalRandom
 
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.UnresolvedSeed
+import org.apache.spark.sql.catalyst.analysis.{TypeCheckResult, UnresolvedSeed}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode, FalseLiteral}
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
+import org.apache.spark.sql.catalyst.types.ops.UuidTypeOps
 import org.apache.spark.sql.catalyst.util.{RandomUUIDGenerator, UuidUtils}
 import org.apache.spark.sql.types.{AbstractDataType, DataType, ShortType, TimestampType, UuidType}
 import org.apache.spark.util.UUIDv7Generator
+
+// Catalyst callers can construct these expressions without going through FunctionRegistry.
+private[sql] trait UuidExpression extends Expression {
+  abstract override def checkInputDataTypes(): TypeCheckResult = {
+    UuidTypeOps.checkEnabled()
+    super.checkInputDataTypes()
+  }
+}
 
 @ExpressionDescription(
   usage = "_FUNC_([seed]) - Returns a random version 4 UUID.",
@@ -35,8 +44,9 @@ import org.apache.spark.util.UUIDv7Generator
     Arguments:
       * seed - An optional INT or BIGINT literal, or NULL. In a batch query, the same seed
         returns the same UUIDs for the same partition and row order, matching the strings that
-        uuid(seed) returns. A streaming query gets a new seed for every micro-batch. When the
-        seed is NULL or omitted, Spark picks a random seed.
+        uuid(seed) returns. A streaming query picks a new seed for each micro-batch, shared
+        with uuid(seed) for the same input seed. When the seed is NULL or omitted, Spark
+        picks a random seed.
   """,
   examples = """
     Examples:
@@ -49,7 +59,8 @@ import org.apache.spark.util.UUIDv7Generator
   since = "4.5.0",
   group = "misc_funcs")
 case class UuidV4(randomSeed: Option[Long] = None)
-    extends LeafExpression with Nondeterministic with ExpressionWithRandomSeed {
+    extends LeafExpression with Nondeterministic with ExpressionWithRandomSeed
+    with UuidExpression {
   def this() = this(None)
   def this(seed: Expression) = this(ExpressionWithRandomSeed.expressionToSeed(seed, "UUIDV4"))
 
@@ -97,7 +108,19 @@ case class UuidV4(randomSeed: Option[Long] = None)
   """,
   since = "4.5.0",
   group = "misc_funcs")
-case class UuidV7() extends LeafExpression with Nondeterministic {
+case class UuidV7(randomSeed: Option[Long] = None)
+    extends LeafExpression with Nondeterministic with ExpressionWithRandomSeed
+    with UuidExpression {
+  def this() = this(None)
+
+  // The analyzer assigns a seed to distinguish independent calls for subquery and cache reuse.
+  // It is not a SQL argument and does not seed the clock or random bits of the UUID.
+  override protected def stringArgs: Iterator[Any] = Iterator.empty
+  override lazy val resolved: Boolean = randomSeed.isDefined
+  override def seedExpression: Expression = randomSeed.map(Literal.apply).getOrElse(UnresolvedSeed)
+  override def withNewSeed(seed: Long): UuidV7 = copy(randomSeed = Some(seed))
+  override def withShiftedSeed(shift: Long): UuidV7 = copy(randomSeed = randomSeed.map(_ + shift))
+
   override def dataType: DataType = UuidType
   override def nullable: Boolean = false
   override protected def initializeInternal(partitionIndex: Int): Unit = ()
@@ -123,7 +146,7 @@ case class UuidV7() extends LeafExpression with Nondeterministic {
   since = "4.5.0",
   group = "misc_funcs")
 case class UuidExtractVersion(child: Expression)
-    extends UnaryExpression with RuntimeReplaceable with ExpectsInputTypes {
+    extends UnaryExpression with RuntimeReplaceable with ExpectsInputTypes with UuidExpression {
   override def prettyName: String = "uuid_extract_version"
   override def inputTypes: Seq[AbstractDataType] = Seq(UuidType)
   override lazy val replacement: Expression = StaticInvoke(
@@ -150,7 +173,7 @@ case class UuidExtractVersion(child: Expression)
   since = "4.5.0",
   group = "misc_funcs")
 case class UuidExtractTimestamp(child: Expression)
-    extends UnaryExpression with RuntimeReplaceable with ExpectsInputTypes {
+    extends UnaryExpression with RuntimeReplaceable with ExpectsInputTypes with UuidExpression {
   override def prettyName: String = "uuid_extract_timestamp"
   override def inputTypes: Seq[AbstractDataType] = Seq(UuidType)
   override lazy val replacement: Expression = StaticInvoke(
