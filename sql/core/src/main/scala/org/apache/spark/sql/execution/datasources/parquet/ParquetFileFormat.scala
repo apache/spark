@@ -610,9 +610,11 @@ object ParquetFileFormat extends Logging {
     val converter = new ParquetToSparkSchemaConverter(
       sqlConf.isParquetBinaryAsString,
       sqlConf.isParquetINT96AsTimestamp,
+      caseSensitive = sqlConf.caseSensitiveAnalysis,
       inferTimestampNTZ = sqlConf.parquetInferTimestampNTZEnabled,
       nanosAsLong = sqlConf.legacyParquetNanosAsLong,
       timestampNanosTypesEnabled = sqlConf.timestampNanosTypesEnabled,
+      useFieldId = sqlConf.parquetFieldIdReadEnabled,
       respectUnknownTypeAnnotation =
         sqlConf.parquetReaderRespectUnknownTypeAnnotation,
       timeIsAdjustedToUTC = sqlConf.parquetTimeTypeAllowIsAdjustedToUtcRead,
@@ -741,6 +743,8 @@ object ParquetFileFormat extends Logging {
     val sqlConf = SessionStateHelper.getSqlConf(sparkSession)
     val assumeBinaryIsString = sqlConf.isParquetBinaryAsString
     val assumeInt96IsTimestamp = sqlConf.isParquetINT96AsTimestamp
+    val caseSensitive = sqlConf.caseSensitiveAnalysis
+    val useFieldId = sqlConf.parquetFieldIdReadEnabled
     val inferTimestampNTZ = sqlConf.parquetInferTimestampNTZEnabled
     val nanosAsLong = sqlConf.legacyParquetNanosAsLong
     val timestampNanosTypesEnabled = sqlConf.timestampNanosTypesEnabled
@@ -755,9 +759,11 @@ object ParquetFileFormat extends Logging {
       val converter = new ParquetToSparkSchemaConverter(
         assumeBinaryIsString = assumeBinaryIsString,
         assumeInt96IsTimestamp = assumeInt96IsTimestamp,
+        caseSensitive = caseSensitive,
         inferTimestampNTZ = inferTimestampNTZ,
         nanosAsLong = nanosAsLong,
         timestampNanosTypesEnabled = timestampNanosTypesEnabled,
+        useFieldId = useFieldId,
         respectUnknownTypeAnnotation = respectUnknownTypeAnnotation,
         timeIsAdjustedToUTC = timeIsAdjustedToUTC,
         uuidTypeEnabled = uuidTypeEnabled)

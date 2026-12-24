@@ -134,7 +134,7 @@ class ParquetToSparkSchemaConverter(
     def reconcile(stored: DataType, t: Type): DataType = (stored, t) match {
       case (a: ArrayType, g: GroupType)
           if g.getLogicalTypeAnnotation.isInstanceOf[ListLogicalTypeAnnotation] =>
-        val repeated = g.getType(0)
+        val repeated = listRepeatedType(g)
         val element = if (isElementType(repeated, g.getName)) {
           repeated
         } else {
@@ -143,16 +143,24 @@ class ParquetToSparkSchemaConverter(
         a.copy(elementType = reconcile(a.elementType, element))
       case (a: ArrayType, _) if t.isRepetition(REPEATED) =>
         a.copy(elementType = reconcile(a.elementType, t))
-      case (m: MapType, g: GroupType) =>
-        val entry = g.getType(0).asGroupType()
+      case (m: MapType, g: GroupType)
+          if g.getLogicalTypeAnnotation.isInstanceOf[MapLogicalTypeAnnotation] ||
+            g.getLogicalTypeAnnotation.isInstanceOf[MapKeyValueTypeAnnotation] =>
+        val entry = mapEntryType(g)
         m.copy(keyType = reconcile(m.keyType, entry.getType(0)),
           valueType = reconcile(m.valueType, entry.getType(1)))
       case (s: StructType, g: GroupType) =>
+        val lookup = new ParquetReadSupport.FieldLookup(g, caseSensitive, useFieldId)
         StructType(s.map { field =>
-          if (g.containsField(field.name)) {
-            field.copy(dataType = reconcile(field.dataType, g.getType(field.name)))
-          } else {
-            field
+          // Clipping reports ambiguity only if the field survives projection.
+          lookup.get(field, ignoreAmbiguity = true) match {
+            case Some(child) => field.copy(dataType = reconcile(field.dataType, child))
+            case None if !uuidTypeEnabled =>
+              // A missing parent may contain UUID leaves in its stored schema.
+              field.copy(dataType = field.dataType.transformRecursively {
+                case dt if UserDefinedType.sqlType(dt) == UuidType => BinaryType
+              })
+            case None => field
           }
         })
       case (UuidType, _) => inferredUuidType(t)
@@ -469,6 +477,28 @@ class ParquetToSparkSchemaConverter(
     ParquetColumn(sparkType, primitiveColumn)
   }
 
+  private def listRepeatedType(field: GroupType): Type = {
+    ParquetSchemaConverter.checkConversionRequirement(
+      field.getFieldCount == 1 && field.getType(0).isRepetition(REPEATED),
+      s"Invalid list type $field")
+    val repeated = field.getType(0)
+    ParquetSchemaConverter.checkConversionRequirement(
+      repeated.isPrimitive || repeated.asGroupType().getFieldCount > 0,
+      s"Invalid list type $field")
+    repeated
+  }
+
+  private def mapEntryType(field: GroupType): GroupType = {
+    ParquetSchemaConverter.checkConversionRequirement(
+      field.getFieldCount == 1 && !field.getType(0).isPrimitive,
+      s"Invalid map type: $field")
+    val entry = field.getType(0).asGroupType()
+    ParquetSchemaConverter.checkConversionRequirement(
+      entry.isRepetition(REPEATED) && entry.getFieldCount == 2,
+      s"Invalid map type: $field")
+    entry
+  }
+
   private def convertGroupField(
       groupColumn: GroupColumnIO,
       ignoreVariantAnnotation: Boolean,
@@ -541,16 +571,12 @@ class ParquetToSparkSchemaConverter(
       //
       // See: https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#lists
       case _: ListLogicalTypeAnnotation =>
-        ParquetSchemaConverter.checkConversionRequirement(
-          field.getFieldCount == 1, s"Invalid list type $field")
+        val repeatedType = listRepeatedType(field)
         ParquetSchemaConverter.checkConversionRequirement(
           sparkReadType.forall(_.isInstanceOf[ArrayType]),
           s"Invalid Spark read type: expected $field to be list type but found $sparkReadType")
 
         val repeated = groupColumn.getChild(0)
-        val repeatedType = repeated.getType
-        ParquetSchemaConverter.checkConversionRequirement(
-          repeatedType.isRepetition(REPEATED), s"Invalid list type $field")
         val sparkReadElementType = sparkReadType.map(_.asInstanceOf[ArrayType].elementType)
 
         if (isElementType(repeatedType, field.getName)) {
@@ -580,19 +606,12 @@ class ParquetToSparkSchemaConverter(
       // See: https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#backward-compatibility-rules-1
       // scalastyle:on
       case _: MapLogicalTypeAnnotation | _: MapKeyValueTypeAnnotation =>
-        ParquetSchemaConverter.checkConversionRequirement(
-          field.getFieldCount == 1 && !field.getType(0).isPrimitive,
-          s"Invalid map type: $field")
+        mapEntryType(field)
         ParquetSchemaConverter.checkConversionRequirement(
           sparkReadType.forall(_.isInstanceOf[MapType]),
           s"Invalid Spark read type: expected $field to be map type but found $sparkReadType")
 
         val keyValue = groupColumn.getChild(0).asInstanceOf[GroupColumnIO]
-        val keyValueType = keyValue.getType.asGroupType()
-        ParquetSchemaConverter.checkConversionRequirement(
-          keyValueType.isRepetition(REPEATED) && keyValueType.getFieldCount == 2,
-          s"Invalid map type: $field")
-
         val key = keyValue.getChild(0)
         val value = keyValue.getChild(1)
         val sparkReadKeyType = sparkReadType.map(_.asInstanceOf[MapType].keyType)

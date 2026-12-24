@@ -24,12 +24,13 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.column.ParquetProperties.WriterVersion
+import org.apache.parquet.example.data.Group
 import org.apache.parquet.example.data.simple.SimpleGroupFactory
 import org.apache.parquet.hadoop.ParquetReader
 import org.apache.parquet.hadoop.example.{ExampleParquetWriter, GroupReadSupport}
 import org.apache.parquet.io.api.Binary
 import org.apache.parquet.schema.{LogicalTypeAnnotation, MessageType, Types}
-import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.{BINARY, FIXED_LEN_BYTE_ARRAY}
+import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.{BINARY, FIXED_LEN_BYTE_ARRAY, INT32}
 
 import org.apache.spark.{SparkException, SparkThrowable}
 import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
@@ -88,6 +89,22 @@ class ParquetUuidSuite extends QueryTest with ParquetTest with SharedSparkSessio
       writer.close()
     }
     values
+  }
+
+  private def writeWithFooter(
+      path: Path,
+      physical: MessageType,
+      stored: StructType)(fill: Group => Unit): Unit = {
+    val writer = ExampleParquetWriter.builder(path).withType(physical)
+      .withExtraMetaData(Map(ParquetReadSupport.SPARK_METADATA_KEY -> stored.json).asJava)
+      .build()
+    try {
+      val row = new SimpleGroupFactory(physical).newGroup()
+      fill(row)
+      writer.write(row)
+    } finally {
+      writer.close()
+    }
   }
 
   test("SPARK-62609: vectorized UUID reads handle dictionary fallback within a batch") {
@@ -344,16 +361,203 @@ class ParquetUuidSuite extends QueryTest with ParquetTest with SharedSparkSessio
     }
   }
 
+  for (byId <- Seq(false, true)) {
+    val mode = if (byId) "field ID" else "case-insensitive name"
+    test(s"SPARK-62609: match nested UUID footer fields by $mode") {
+      val physical = Types.buildMessage().optionalGroup()
+        .optional(FIXED_LEN_BYTE_ARRAY).length(16).as(LogicalTypeAnnotation.uuidType())
+        .id(42).named("ID")
+        .optional(INT32).named("n").named("s").named("root")
+      val metadata = new MetadataBuilder().putLong(ParquetUtils.FIELD_ID_METADATA_KEY, 42).build()
+      def schema(dt: DataType): StructType = new StructType().add("s", new StructType()
+        .add(if (byId) "renamed" else "id", dt, nullable = true, metadata = metadata)
+        .add("n", IntegerType))
+      withTempPath { file =>
+        val path = new Path(file.toURI)
+        writeWithFooter(path, physical, schema(StringType)) { row =>
+          val group = row.addGroup("s")
+          group.add("ID", Binary.fromConstantByteArray(bytes(id)))
+          group.add("n", 7)
+        }
+        val footers = readAllFootersWithoutSummaryFiles(path, spark.sessionState.newHadoopConf())
+        for (matches <- Seq(false, true); enabled <- Seq(false, true)) {
+          withSQLConf(
+              SQLConf.UUID_TYPE_ENABLED.key -> enabled.toString,
+              SQLConf.CASE_SENSITIVE.key -> (byId || !matches).toString,
+              SQLConf.PARQUET_FIELD_ID_READ_ENABLED.key -> (byId && matches).toString,
+              SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "true") {
+            val expectedType = if (!matches) StringType else if (enabled) UuidType else BinaryType
+            val expected = if (!matches) null else if (enabled) id else bytes(id)
+            assert(ParquetFileFormat.readSchema(footers, spark).contains(schema(expectedType)))
+            withAllParquetReaders {
+              val df = spark.read.parquet(file.getPath)
+              assert(df.schema == schema(expectedType))
+              checkAnswer(df, Row(Row(expected, 7)))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: a missing field ID does not inherit a same-name UUID annotation") {
+    val physical = Types.buildMessage()
+      .optional(FIXED_LEN_BYTE_ARRAY).length(16).as(LogicalTypeAnnotation.uuidType())
+      .id(42).named("id").named("root")
+    val metadata = new MetadataBuilder().putLong(ParquetUtils.FIELD_ID_METADATA_KEY, 43).build()
+    val stored = new StructType().add("id", BinaryType, nullable = true, metadata = metadata)
+    withTempPath { file =>
+      writeWithFooter(new Path(file.toURI), physical, stored) { row =>
+        row.add("id", Binary.fromConstantByteArray(bytes(id)))
+      }
+      withSQLConf(
+          SQLConf.UUID_TYPE_ENABLED.key -> "true",
+          SQLConf.PARQUET_FIELD_ID_READ_ENABLED.key -> "true") {
+        withAllParquetReaders {
+          val df = spark.read.parquet(file.getPath)
+          assert(df.schema == stored)
+          checkAnswer(df, Row(null))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: defer ambiguous footer matches until a field is requested") {
+    val physical = Types.buildMessage()
+      .optional(FIXED_LEN_BYTE_ARRAY).length(16).as(LogicalTypeAnnotation.uuidType()).named("id")
+      .optional(INT32).id(10).named("x").optional(INT32).id(10).named("X").named("root")
+    val metadata = new MetadataBuilder().putLong(ParquetUtils.FIELD_ID_METADATA_KEY, 10).build()
+    val stored = binarySchema.add("x", IntegerType, nullable = true, metadata = metadata)
+    withTempPath { file =>
+      writeWithFooter(new Path(file.toURI), physical, stored) { row =>
+        row.add("id", Binary.fromConstantByteArray(bytes(id)))
+        row.add("x", 1)
+        row.add("X", 2)
+      }
+      for (byId <- Seq(false, true)) {
+        withSQLConf(
+            SQLConf.UUID_TYPE_ENABLED.key -> "true",
+            SQLConf.CASE_SENSITIVE.key -> byId.toString,
+            SQLConf.PARQUET_FIELD_ID_READ_ENABLED.key -> byId.toString) {
+          withAllParquetReaders {
+            val df = spark.read.parquet(file.getPath)
+            assert(df.select("id").schema == uuidSchema)
+            checkAnswer(df.select("id"), Row(id))
+            val e = intercept[SparkException] { df.select("x").collect() }
+            val expected = if (byId) "_LEGACY_ERROR_TEMP_2094" else "_LEGACY_ERROR_TEMP_2093"
+            assert(Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+              .collect { case t: SparkThrowable => t.getCondition }.contains(expected), e)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: missing footer IDs do not expose UUIDs with the preview disabled") {
+    def fieldId(n: Long): Metadata =
+      new MetadataBuilder().putLong(ParquetUtils.FIELD_ID_METADATA_KEY, n).build()
+    val nested = new StructType().add("a", ArrayType(MapType(IntegerType, UuidType)))
+      .add("u", new ParquetUuidTestUDT)
+    val stored = new StructType()
+      .add("id", UuidType, nullable = true, metadata = fieldId(42))
+      .add("s", nested, nullable = true, metadata = fieldId(43))
+      .add("n", IntegerType)
+    val row = Row(id, Row(Seq(Map(1 -> id)), id), 7)
+    withTempPath { dir =>
+      withSQLConf(
+          SQLConf.UUID_TYPE_ENABLED.key -> "true",
+          SQLConf.PARQUET_FIELD_ID_WRITE_ENABLED.key -> "false") {
+        spark.createDataFrame(Seq(row).asJava, stored).coalesce(1).write.parquet(dir.getPath)
+      }
+      val footers = readAllFootersWithoutSummaryFiles(
+        new Path(dir.toURI), spark.sessionState.newHadoopConf())
+      val physical = footers.head.getParquetMetadata.getFileMetaData.getSchema
+      assert(!ParquetReadSupport.containsFieldIds(physical))
+      assert(physical.getType(0).getLogicalTypeAnnotation == LogicalTypeAnnotation.uuidType())
+      withSQLConf(
+          SQLConf.UUID_TYPE_ENABLED.key -> "false",
+          SQLConf.PARQUET_FIELD_ID_READ_ENABLED.key -> "true",
+          SQLConf.IGNORE_MISSING_PARQUET_FIELD_ID.key -> "true",
+          SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "true") {
+        val expected = stored.transformRecursively {
+          case UuidType | _: ParquetUuidTestUDT => BinaryType
+        }
+        withAllParquetReaders {
+          val df = spark.read.parquet(dir.getPath)
+          assert(df.schema == expected)
+          checkAnswer(df, Row(null, null, 7))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: a stale map in the footer does not prevent reading a UUID sibling") {
+    val physical = Types.buildMessage()
+      .optional(FIXED_LEN_BYTE_ARRAY).length(16).as(LogicalTypeAnnotation.uuidType()).named("id")
+      .optionalGroup().optional(INT32).named("x").named("m").named("root")
+    val stored = binarySchema.add("m", MapType(IntegerType, IntegerType))
+    withTempPath { file =>
+      writeWithFooter(new Path(file.toURI), physical, stored) { row =>
+        row.add("id", Binary.fromConstantByteArray(bytes(id)))
+        row.addGroup("m").add("x", 1)
+      }
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+        withAllParquetReaders {
+          val df = spark.read.parquet(file.getPath).select("id")
+          assert(df.schema == uuidSchema)
+          checkAnswer(df, Row(id))
+        }
+      }
+    }
+  }
+
+  for (isList <- Seq(false, true)) {
+    val kind = if (isList) "list" else "map"
+    test(s"SPARK-62609: validate malformed $kind before reconciling UUID footer fields") {
+      val collection = if (isList) {
+        Types.optionalGroup().as(LogicalTypeAnnotation.listType())
+          .optional(INT32).named("element").named("c")
+      } else {
+        Types.optionalGroup().as(LogicalTypeAnnotation.mapType()).repeatedGroup()
+          .required(INT32).named("key").named("key_value").named("c")
+      }
+      val physical = Types.buildMessage().addField(collection)
+        .optional(FIXED_LEN_BYTE_ARRAY).length(16).as(LogicalTypeAnnotation.uuidType()).named("id")
+        .named("root")
+      val stored = binarySchema.add("c",
+        if (isList) ArrayType(IntegerType) else MapType(IntegerType, IntegerType))
+      withTempPath { file =>
+        val path = new Path(file.toURI)
+        writeWithFooter(path, physical, stored) { row =>
+          row.add("id", Binary.fromConstantByteArray(bytes(id)))
+        }
+        withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+          val footer = readAllFootersWithoutSummaryFiles(path, spark.sessionState.newHadoopConf())
+          val e = intercept[AnalysisException] {
+            ParquetFileFormat.readSchema(footer, spark)
+          }
+          assert(e.getMessage.contains(s"Invalid $kind type"))
+        }
+      }
+    }
+  }
+
   test("SPARK-62609: preserve a UUID-backed UDT in the footer only with the preview enabled") {
     withTempPath { file =>
       val schema = new StructType().add("id", new ParquetUuidTestUDT)
-      writeFile(new Path(file.toURI), annotated = true, dictionary = false,
+      val values = writeFile(new Path(file.toURI), annotated = true, dictionary = false,
         metadata = Map(ParquetReadSupport.SPARK_METADATA_KEY -> schema.json))
-      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
-        assert(spark.read.parquet(file.getPath).schema == schema)
-      }
-      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
-        assert(spark.read.parquet(file.getPath).schema == binarySchema)
+      withAllParquetReaders {
+        withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+          val df = spark.read.parquet(file.getPath)
+          assert(df.schema == schema)
+          checkAnswer(df, values.map(Row(_)))
+        }
+        withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+          val df = spark.read.parquet(file.getPath)
+          assert(df.schema == binarySchema)
+          checkAnswer(df, values.map(v => Row(if (v == null) null else bytes(v))))
+        }
       }
     }
   }
