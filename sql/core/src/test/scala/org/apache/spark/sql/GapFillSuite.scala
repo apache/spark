@@ -2142,6 +2142,13 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
           "GAP FILL (ORDER BY d BIN WIDTH INTERVAL 1 DAY FILL (v LINEAR) IS_GENERATED) " +
           "WHERE is_generated"),
         Seq(Row(Date.valueOf("2026-01-02"), 10, true), Row(Date.valueOf("2026-01-03"), 21, true)))
+      // Only dates before 1970-01-01 catch a DATE time read with getLong instead of getInt, and
+      // only a BIGINT value keeps such a misread in the result.
+      checkAnswer(
+        sql("SELECT * FROM VALUES (DATE '1969-12-28', 0L), (DATE '1969-12-31', 30L) AS t(d, v) " +
+          "GAP FILL (ORDER BY d BIN WIDTH INTERVAL 1 DAY FILL (v LINEAR) IS_GENERATED) " +
+          "WHERE is_generated"),
+        Seq(Row(Date.valueOf("1969-12-29"), 10L, true), Row(Date.valueOf("1969-12-30"), 20L, true)))
       // The differences of the times do not fit in a long. The values lie on the line v = t.
       checkAnswer(
         sql("SELECT count(*), count_if(v = unix_micros(ts)), count_if(d = unix_micros(ts)) " +
