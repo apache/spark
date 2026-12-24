@@ -16,6 +16,8 @@
  */
 package org.apache.spark.sql.execution.fileref
 
+import java.util.{Collections, IdentityHashMap}
+
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.expressions.fileref.FileCreatingExpression
 import org.apache.spark.sql.catalyst.plans.logical.{AlterViewAs, CacheTableAsSelect, CreateFunction, CreateView, DeleteFromTable, ExecuteImmediateCommand, LogicalPlan, UpdateTable, V2CreateTableAsSelectPlan, V2WriteCommand}
@@ -93,18 +95,25 @@ object FileWriteFunctionsOutsideDml extends QueryErrorsBase {
   // commands, which the tree walk does not reach through the children.
   private def findWriter(plan: LogicalPlan): Option[Expression] = {
     var found: Option[Expression] = None
-    plan.foreachWithSubqueries { node =>
-      if (found.isEmpty) {
+    val visited = Collections.newSetFromMap(new IdentityHashMap[LogicalPlan, java.lang.Boolean]())
+    def visit(node: LogicalPlan): Unit = {
+      if (found.isEmpty && visited.add(node)) {
         node.expressions.foreach(_.foreach {
           case writer: FileCreatingExpression if found.isEmpty => found = Some(writer)
           case _ =>
         })
-        (node.innerChildren.collect { case inner: LogicalPlan => inner } ++ keptQueries(node))
-          .foreach { inner =>
-            if (found.isEmpty) found = findWriter(inner)
-          }
+        node.subqueries.foreach(visit)
+        node.children.foreach(visit)
+        // Subqueries also appear in innerChildren; commands may expose other queries there or in
+        // keptQueries. Deduplicate by identity before descending, not with a structural plan hash.
+        node.innerChildren.foreach {
+          case inner: LogicalPlan => visit(inner)
+          case _ =>
+        }
+        keptQueries(node).foreach(visit)
       }
     }
+    visit(plan)
     found
   }
 

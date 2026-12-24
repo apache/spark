@@ -18,8 +18,12 @@ package org.apache.spark.sql
 
 import java.io.File
 
+import org.scalatest.time.SpanSugar._
+
 import org.apache.spark.{SparkConf, SparkThrowable}
+import org.apache.spark.sql.catalyst.plans.logical.ExecuteImmediateCommand
 import org.apache.spark.sql.connector.catalog.InMemoryCatalog
+import org.apache.spark.sql.execution.fileref.FileWriteFunctionsOutsideDml
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 
@@ -31,6 +35,7 @@ class FileWriteFunctionsOutsideDmlSuite extends QueryTest with SharedSparkSessio
 
   override protected def sparkConf: SparkConf = super.sparkConf
     .set(SQLConf.FILE_TYPE_ENABLED.key, "true")
+    .set(SQLConf.FILE_TYPE_RESTRICT_WRITE_FUNCTIONS_TO_DML.key, "true")
     .set("spark.sql.catalog.testcat", classOf[InMemoryCatalog].getName)
 
   // A query that writes a file at `path` and returns its reference.
@@ -50,6 +55,38 @@ class FileWriteFunctionsOutsideDmlSuite extends QueryTest with SharedSparkSessio
         sql(s"SELECT ${writeQuery(path)}").collect()
       }
       assert(!new File(path).exists())
+    }
+  }
+
+  test("deeply nested subqueries without a write function finish quickly") {
+    val nested = (1 to 40).foldLeft("SELECT 1 AS c") { (inner, _) => s"SELECT ($inner) AS c" }
+    failAfter(60.seconds) {
+      checkAnswer(sql(nested), Row(1))
+    }
+  }
+
+  test("a command's inner query is checked including its subqueries") {
+    withTempDir { dir =>
+      val path = new File(dir, "inner.txt").getAbsolutePath
+      val query = sql(s"SELECT (SELECT ${writeQuery(path)}) AS f").queryExecution.analyzed
+      // EXECUTE IMMEDIATE holds its query only in innerChildren, not in children or subqueries.
+      val command = ExecuteImmediateCommand(query)
+      assert(command.children.isEmpty && command.subqueries.isEmpty)
+      val execution = spark.sessionState.executePlan(command)
+      notDml("create_file") {
+        FileWriteFunctionsOutsideDml.check(execution)
+      }
+      withSQLConf(SQLConf.FILE_TYPE_RESTRICT_WRITE_FUNCTIONS_TO_DML.key -> "false") {
+        FileWriteFunctionsOutsideDml.check(execution)
+      }
+      assert(!new File(path).exists())
+
+      withTable("inner_ctas_t") {
+        sql(s"CREATE TABLE inner_ctas_t USING parquet AS " +
+          s"SELECT (SELECT ${writeQuery(path)}) AS f")
+        assert(new File(path).exists())
+        checkAnswer(sql("SELECT CAST(f AS STRING), f.size FROM inner_ctas_t"), Row("hello", 5L))
+      }
     }
   }
 
