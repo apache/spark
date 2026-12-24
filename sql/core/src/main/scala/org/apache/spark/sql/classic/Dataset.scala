@@ -1301,47 +1301,50 @@ class Dataset[T] private[sql](
     var changed = false
     // The nodes that the flattening removes.
     val removed = ArrayBuffer.empty[LogicalPlan]
+    def splice(children: Seq[LogicalPlan], removedNodes: LogicalPlan*): Seq[LogicalPlan] = {
+      changed = true
+      removed ++= removedNodes
+      val removedIds = removedNodes.flatMap(_.getTagValue(Dataset.DATASET_ID_TAG)).flatten
+      if (removedIds.isEmpty) {
+        children
+      } else {
+        // The first child supplies the removed Union's output attributes. Keep its Dataset
+        // IDs there, below any casts added to the flattened Union. Copy the child and the set
+        // because the original child can also appear elsewhere in the plan.
+        val first = children.head
+        val tagged = first.makeCopy(first.productIterator.map(_.asInstanceOf[AnyRef]).toArray)
+        if (first.analyzed) {
+          tagged.setAnalyzed()
+        }
+        val ids = new HashSet[Long]
+        first.getTagValue(Dataset.DATASET_ID_TAG).foreach(ids ++= _)
+        ids ++= removedIds
+        tagged.setTagValue(Dataset.DATASET_ID_TAG, ids)
+        tagged +: children.tail
+      }
+    }
+
     // We only need to look at the direct children of Union, as the nested adjacent Unions should
     // have been combined already by previous `Dataset#union` transformations.
     val newChildren = u.children.flatMap {
       case distinct @ Distinct(child @ Union(children, byName, allowMissingCol))
           if isUnionDistinct && byName == u.byName && allowMissingCol == u.allowMissingCol =>
-        changed = true
-        removed ++= Seq(distinct, child)
-        children
+        splice(children, distinct, child)
       // Only handle distinct-like 'Deduplicate', where the keys == output
       case deduplicate @ Deduplicate(
             keys: Seq[Attribute], child @ Union(children, byName, allowMissingCol), _)
           if AttributeSet(keys) == child.outputSet && isUnionDistinct && byName == u.byName &&
             allowMissingCol == u.allowMissingCol =>
-        changed = true
-        removed ++= Seq(deduplicate, child)
-        children
+        splice(children, deduplicate, child)
       case child @ Union(children, byName, allowMissingCol)
           if !isUnionDistinct && byName == u.byName && allowMissingCol == u.allowMissingCol =>
-        changed = true
-        removed += child
-        children
+        splice(children, child)
       case other =>
         Seq(other)
     }
     if (changed) {
       val newUnion = Union(newChildren)
       newUnion.copyTagsFrom(u)
-      // Keep the IDs of the Datasets whose plans are removed, so that their column references can
-      // still be checked for ambiguous self-joins. That check reads a column by its position in
-      // the output of the tagged node, so only keep an ID if the removed node outputs the same
-      // columns as the new Union, whose output comes from its first child.
-      val outputIds = newChildren.head.output.map(_.exprId)
-      val removedIds = removed.filter(_.output.map(_.exprId) == outputIds)
-        .flatMap(_.getTagValue(Dataset.DATASET_ID_TAG)).flatten
-      if (removedIds.nonEmpty) {
-        // The tag value is mutable, so build a new set instead of adding to the set of `u`.
-        val ids = new HashSet[Long]
-        u.getTagValue(Dataset.DATASET_ID_TAG).foreach(ids ++= _)
-        ids ++= removedIds
-        newUnion.setTagValue(Dataset.DATASET_ID_TAG, ids)
-      }
       // A removed node can be the analyzed plan of a Dataset whose analysis resolved an optional
       // reference to NULL.
       OptionalReferences.withResolvedNullReferenceOf(newUnion, removed.toSeq: _*)
