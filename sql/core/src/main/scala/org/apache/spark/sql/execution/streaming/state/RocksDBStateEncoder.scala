@@ -810,15 +810,27 @@ class AvroStateEncoder(
 
   private lazy val remainingKeyAvroProjection = UnsafeProjection.create(remainingKeySchema)
 
+  // Only adapt the Catalyst accessors used by the Avro converters. UUID's internal bytes are
+  // already in Avro UUID byte order, so the FIXED converter can check the width and copy them.
+  // Always derive the Avro schema from the original SQL schema: UUID is fixed(16) with logical
+  // type uuid, whereas BINARY is bytes. The checkpoint and schema checks must distinguish them.
+  private def converterSchema(schema: StructType): StructType = {
+    if (schema.existsRecursively(_ == UuidType)) {
+      schema.transformRecursively { case UuidType => BinaryType }.asInstanceOf[StructType]
+    } else {
+      schema
+    }
+  }
+
   private def getAvroSerializer(schema: StructType): AvroSerializer = {
     val avroType = SchemaConverters.toAvroTypeWithDefaults(schema)
-    new AvroSerializer(schema, avroType, nullable = false)
+    new AvroSerializer(converterSchema(schema), avroType, nullable = false)
   }
 
   private def getAvroDeserializer(schema: StructType): AvroDeserializer = {
     val avroType = SchemaConverters.toAvroTypeWithDefaults(schema)
     val avroOptions = AvroOptions(Map.empty)
-    new AvroDeserializer(avroType, schema,
+    new AvroDeserializer(avroType, converterSchema(schema),
       avroOptions.datetimeRebaseModeInRead, avroOptions.useStableIdForUnionType,
       avroOptions.stableIdPrefixForUnionType, avroOptions.recursiveFieldMaxDepth)
   }
