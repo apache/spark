@@ -531,6 +531,68 @@ trait RuntimeReplaceableAggregate extends RuntimeReplaceable { self: AggregateFu
 }
 
 /**
+ * An expression whose `eval` and generated code come from a `replacement` that it builds from its
+ * children and keeps hidden. Unlike a [[RuntimeReplaceable]], it is never replaced: it stays in
+ * the analyzed, optimized and physical plans, so EXPLAIN, the UI and every rule see the call and
+ * its inputs, never the replacement. The inputs are the children, so the analyzer and the
+ * optimizer resolve, rewrite and optimize them as they do any child, however complex they are,
+ * and a copy with new children builds its replacement from those children.
+ *
+ * It suits a function whose implementation the optimizer could not look into anyway, such as a
+ * `StaticInvoke` of a Java method: the function needs no hand-written `eval` or `doGenCode`, and
+ * hiding the implementation costs no optimization. A function implemented with expressions that
+ * the optimizer can simplify should stay a [[RuntimeReplaceable]].
+ *
+ * An implementation defines `replacement` as a lazy val built only from its children, literals and
+ * objects, and uses each child at most once in it: `eval` and the generated code evaluate an input
+ * once per use, so a second use would evaluate a complex input twice for each row. The single use
+ * is checked when the replacement is built. `dataType`, `nullable`, `deterministic`, `foldable`,
+ * `throwable`, `stateful` and `nullIntolerant` are derived from the replacement and the children.
+ * Semantic equality compares the calls, not their replacements.
+ */
+trait DelegateExpression extends Expression {
+
+  /** Builds the hidden implementation from the children. It is never a child of this node. */
+  protected def replacement: Expression
+
+  @transient private lazy val checkedReplacement: Expression = CurrentOrigin.withOrigin(origin) {
+    val r = replacement
+    // The uses of the children in `r`, without looking inside a child. The same instance can be
+    // passed as several inputs, so compare its uses with the number of inputs it fills.
+    def inputUses(e: Expression): Seq[Expression] =
+      if (children.exists(_ eq e)) Seq(e) else e.children.flatMap(inputUses)
+    val uses = inputUses(r)
+    assert(children.forall(c => uses.count(_ eq c) <= children.count(_ eq c)),
+      s"The replacement of $prettyName uses an input more than once: $r")
+    r
+  }
+
+  override def dataType: DataType = checkedReplacement.dataType
+  override def nullable: Boolean = checkedReplacement.nullable
+  override lazy val deterministic: Boolean =
+    children.forall(_.deterministic) && checkedReplacement.deterministic
+  override def foldable: Boolean = children.forall(_.foldable) && checkedReplacement.foldable
+  override lazy val throwable: Boolean =
+    children.exists(_.throwable) || checkedReplacement.throwable
+  // A fresh copy builds a new replacement, so report the mutable state the replacement holds.
+  override def stateful: Boolean = checkedReplacement.exists(_.stateful)
+
+  // Null intolerant when a null in every input reaches the root through null-intolerant nodes.
+  override def nullIntolerant: Boolean = {
+    def nullPropagates(e: Expression, input: Expression): Boolean =
+      (e eq input) || (e.nullIntolerant && e.children.exists(nullPropagates(_, input)))
+    children.nonEmpty && children.forall(nullPropagates(checkedReplacement, _))
+  }
+
+  final override def eval(input: InternalRow = null): Any = checkedReplacement.eval(input)
+
+  final override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    val gen = checkedReplacement.genCode(ctx)
+    ev.copy(code = gen.code, isNull = gen.isNull, value = gen.value)
+  }
+}
+
+/**
  * Expressions that don't have SQL representation should extend this trait.  Examples are
  * `ScalaUDF`, `ScalaUDAF`, and object expressions like `MapObjects` and `Invoke`.
  */
