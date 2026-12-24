@@ -52,7 +52,7 @@ trait CopyFileBase extends FileCreatingExpression {
 
   def ifFileExists: Expression
 
-  /** Whether a source that is missing or cannot be read gives NULL instead of an error. */
+  /** Whether a missing source or a denied read gives NULL instead of an error. */
   protected def swallowSourceErrors: Boolean
 
   override def children: Seq[Expression] = Seq(file, destination, ifFileExists)
@@ -98,17 +98,17 @@ trait CopyFileBase extends FileCreatingExpression {
     }
   }
 
-  // The bytes of the source, or None for a source that is missing or cannot be read, when
+  // The bytes of the source, or None for a missing source or a denied read when
   // swallowSourceErrors is set. Other failures of the source are errors of the copy.
   private def readSource(source: InternalRow, destinationPath: String): Option[Array[Byte]] = {
     try {
       Some(FileContentReader.read(source, storage, maxBytes))
     } catch {
-      case e: SparkRuntimeException
-          if swallowSourceErrors && LoadFileContent.isTolerableReadError(e) => None
       case e: SparkRuntimeException =>
         val label = CopyFileBase.sourceLabel(source)
         e.getCondition match {
+          case "LOAD_FILE_ERROR.FILE_NOT_EXISTS" | "LOAD_FILE_ERROR.READ_UNAUTHORIZED"
+              if swallowSourceErrors => None
           case "LOAD_FILE_ERROR.FILE_NOT_EXISTS" =>
             throw QueryExecutionErrors.copyFileFileNotExistsError(label, e)
           case "LOAD_FILE_ERROR.READ_UNAUTHORIZED" =>
@@ -184,8 +184,8 @@ case class CopyFile(
 }
 
 /**
- * TRY_COPY_FILE returns NULL for deterministic source read failures, like TRY_CAST of FILE.
- * Other read failures, invalid modes and destination write failures still fail the statement.
+ * TRY_COPY_FILE returns NULL when the source file does not exist or access to it is denied.
+ * Other source failures, invalid modes and destination write failures remain errors.
  */
 case class TryCopyFile(
     file: Expression,
@@ -273,7 +273,7 @@ object CopyFileExpressionBuilder extends CopyFileExpressionBuilderBase {
 // scalastyle:off line.size.limit
 @ExpressionDescription(
   usage = """
-    _FUNC_(file, destination [, if_file_exists]) - Copies a FILE value like copy_file, and returns NULL for deterministic source read failures, such as a missing or inaccessible file, a directory, an invalid path or byte range, a read over spark.sql.fileType.maxBytesToRead, or a value with no data. Other read failures and destination write failures are still errors.
+    _FUNC_(file, destination [, if_file_exists]) - Copies a FILE value like copy_file, and returns NULL when the source file does not exist or access to it is denied. Other source failures and destination write failures are still errors.
   """,
   arguments = """
     Arguments:

@@ -163,7 +163,8 @@ case class LoadFileContent(
       // Only repeatable read errors become NULL. A transient failure must fail the task so that
       // two evaluations cannot route and match the same row using different values.
       case e: SparkThrowable
-          if !failOnError && LoadFileContent.isTolerableReadError(e) =>
+          if !failOnError && LoadFileContent.isDeterministicReadError(e) &&
+            !LoadFileContent.isInterrupt(e) =>
         null
     }
   }
@@ -218,10 +219,6 @@ object LoadFileContent {
       case _: LoadFileContent | _: FileCreatingExpression => true
       case _ => false
     }
-
-  // TRY_CAST and TRY_COPY_FILE tolerate deterministic read failures, but not interruptions.
-  private[fileref] def isTolerableReadError(e: SparkThrowable with Throwable): Boolean =
-    isDeterministicReadError(e) && !isInterrupt(e)
 
   private def isDeterministicReadError(e: SparkThrowable with Throwable): Boolean = {
     e.getCondition match {

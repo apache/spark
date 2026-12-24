@@ -267,28 +267,30 @@ class CopyFileSuite extends SparkFunSuite with SQLConfHelper {
       .isInstanceOf[DataTypeMismatch])
   }
 
-  test("a value with no data is an error for COPY_FILE and NULL for TRY_COPY_FILE") {
+  test("a value with no data is an error for COPY_FILE and TRY_COPY_FILE") {
     val value = fileRow(uri = null)
-    checkError(
-      exception = intercept[SparkRuntimeException] {
-        run(copy("/unused"), value)
-      },
-      condition = "COPY_FILE_ERROR.NO_URI",
-      sqlState = Some("58030"),
-      parameters = Map.empty)
-    assert(run(tryCopy("/unused"), value) === null)
+    Seq(copy("/unused"), tryCopy("/unused")).foreach { expr =>
+      checkError(
+        exception = intercept[SparkRuntimeException] {
+          run(expr, value)
+        },
+        condition = "COPY_FILE_ERROR.NO_URI",
+        sqlState = Some("58030"),
+        parameters = Map.empty)
+    }
   }
 
-  test("deterministic file read errors produce NULL only for TRY_COPY_FILE") {
+  test("COPY_FILE and TRY_COPY_FILE fail for invalid sources and reads over the byte limit") {
     withDigits { file =>
       withTempDir { dir =>
         val destination = new File(dir, "copy.txt").getAbsolutePath
         def check(value: InternalRow): Unit = {
-          val e = intercept[SparkRuntimeException] {
-            run(copy(destination), value)
+          Seq(copy(destination), tryCopy(destination)).foreach { expr =>
+            val e = intercept[SparkRuntimeException] {
+              run(expr, value)
+            }
+            assert(e.getCondition === "COPY_FILE_ERROR.FAILED_TO_COPY_FILE")
           }
-          assert(e.getCondition === "COPY_FILE_ERROR.FAILED_TO_COPY_FILE")
-          assert(run(tryCopy(destination), value) === null)
           assert(!new File(destination).exists())
         }
         check(fileRow(fileUri(dir)))
