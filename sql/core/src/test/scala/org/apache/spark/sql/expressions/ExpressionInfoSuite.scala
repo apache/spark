@@ -294,6 +294,8 @@ class ExpressionInfoSuite extends SharedSparkSession {
       clonedSpark.conf.set(SQLConf.COALESCE_PARTITIONS_ENABLED.key, false)
       // parse_sql examples require the experimental feature flag.
       clonedSpark.conf.set(SQLConf.PARSE_SQL_ENABLED.key, true)
+      // The INTERPOLATE examples require their feature flag.
+      clonedSpark.conf.set(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key, true)
       val info = clonedSpark.sessionState.catalog.lookupFunctionInfo(funcId)
       val className = info.getClassName
       if (!ignoreSet.contains(className)) {
@@ -323,7 +325,11 @@ class ExpressionInfoSuite extends SharedSparkSession {
     // Do not check these expressions, because these expressions override the eval method
     val ignoreSet = Set(
       // Throws an exception, even if input is null
-      classOf[RaiseError]
+      classOf[RaiseError],
+      // Skip evaluating the child when the scale is null, and return null for any null input
+      classOf[Round],
+      classOf[BRound],
+      classOf[Truncate]
     )
 
     val candidateExprsToCheck = spark.sessionState.functionRegistry.listFunction()
@@ -333,6 +339,8 @@ class ExpressionInfoSuite extends SharedSparkSession {
       .filterNot(classOf[NonSQLExpression].isAssignableFrom)
       // BinaryArithmetic overrides the eval method
       .filterNot(classOf[BinaryArithmetic].isAssignableFrom)
+      // NullOnErrorBinaryExpression overrides the eval method, for its TRY mode
+      .filterNot(classOf[NullOnErrorBinaryExpression].isAssignableFrom)
 
     exprTypesToCheck.foreach { superClass =>
       candidateExprsToCheck.filter(superClass.isAssignableFrom).foreach { clazz =>

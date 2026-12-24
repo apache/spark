@@ -1,7 +1,6 @@
 ---
 layout: global
-title: star (*) Clause
-displayTitle: Star (*) Clause
+title: Star (*) Clause
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -51,7 +50,10 @@ except_clause
   * **field_name**
 
     A reference to a field in a column of the set of columns that you can reference.
-    If you exclude all fields from a STRUCT, the result is an empty STRUCT.
+    If you exclude all fields from a STRUCT, the result is an empty STRUCT, even if the STRUCT is NULL.
+    If you exclude only some of the fields, a NULL STRUCT stays NULL, except for a STRUCT that is not nullable before
+    ROLLUP, CUBE or GROUPING SETS is applied: in the rows where a grouping set leaves out its column, the result is a
+    STRUCT of NULL fields.
     Each name must reference a column included in the set of columns that you can reference or their fields.
     Otherwise, Spark SQL raises a UNRESOLVED_COLUMN error. If names overlap or are not unique, Spark raises an EXCEPT_OVERLAPPING_COLUMNS error.
 

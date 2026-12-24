@@ -224,6 +224,12 @@ class ParquetToSparkSchemaConverter(
     }
     field match {
       case primitiveColumn: PrimitiveColumnIO => convertPrimitiveField(primitiveColumn, targetType)
+      case groupColumn: GroupColumnIO if targetType.exists(_.isInstanceOf[FileType]) =>
+        // A FILE is stored as a group of its fields: read the group as that struct, and keep the
+        // requested FileType, with its mode, as the Spark type.
+        val col = convertGroupField(groupColumn, ignoreVariantAnnotation = false,
+          Some(FileType.asStruct))
+        col.copy(sparkType = targetType.get)
       case groupColumn: GroupColumnIO if targetType.contains(VariantType) =>
         if (SQLConf.get.getConf(SQLConf.VARIANT_ALLOW_READING_SHREDDED)) {
           // We need the underlying file type regardless of the config.
@@ -424,8 +430,22 @@ class ParquetToSparkSchemaConverter(
         .getOrElse(converted.sparkType)
     }
 
-    Option(field.getLogicalTypeAnnotation).fold(
-      convertInternal(groupColumn, sparkReadType.map(_.asInstanceOf[StructType]))) {
+    Option(field.getLogicalTypeAnnotation).fold {
+      sparkReadType match {
+        case Some(requestedType @ StructLike(fields)) =>
+          val converted = convertInternal(groupColumn, Some(StructType(fields)))
+          requestedType match {
+            case _: SqlObjectType =>
+              val convertedFields = converted.sparkType.asInstanceOf[StructType].fields
+              converted.copy(sparkType = SqlObjectType(convertedFields))
+            case _ => converted
+          }
+        case None => convertInternal(groupColumn)
+        case Some(other) =>
+          // Keep rejecting a non-struct read type for a group, as the cast did before.
+          convertInternal(groupColumn, Some(other.asInstanceOf[StructType]))
+      }
+    } {
       case v: VariantLogicalTypeAnnotation if v.getSpecVersion == 1 =>
         if (ignoreVariantAnnotation) {
           convertInternal(groupColumn)
@@ -926,13 +946,13 @@ class SparkToParquetSchemaConverter(
         }
         group.named(field.name)
 
-      case StructType(fields) =>
+      case StructLike(fields) =>
         fields.foldLeft(Types.buildGroup(repetition)) { (builder, field) =>
           builder.addField(convertField(field, inShredded))
         }.named(field.name)
 
       case udt: UserDefinedType[_] =>
-        convertField(field.copy(dataType = udt.sqlType), inShredded)
+        convertField(field.copy(dataType = udt.sqlType), repetition, inShredded)
 
       case NullType => // Selected primitive type here doesn't have significance.
         Types.primitive(BOOLEAN, repetition).named(field.name)
@@ -964,7 +984,7 @@ private[sql] object ParquetSchemaConverter {
    */
   def isComplexType(dataType: DataType): Boolean = {
     dataType match {
-      case _: ArrayType | _: MapType | _: StructType => true
+      case _: ArrayType | _: MapType | StructLike(_) => true
       case _ => false
     }
   }

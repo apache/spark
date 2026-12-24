@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.analysis.{TypeCheckResult, UnresolvedExcept
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateFunction, DeclarativeAggregate, NoOp, PandasAggregate}
+import org.apache.spark.sql.catalyst.plans.logical.GapFillMethod
 import org.apache.spark.sql.catalyst.trees.{BinaryLike, LeafLike, TernaryLike, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{TreePattern, UNRESOLVED_WINDOW_EXPRESSION, WINDOW_EXPRESSION}
 import org.apache.spark.sql.errors.{DataTypeErrorsBase, QueryCompilationErrors, QueryErrorsBase, QueryExecutionErrors}
@@ -1228,4 +1229,118 @@ case class NullIndex(input: Expression)
 
   override protected def withNewChildInternal(newChild: Expression): NullIndex =
     copy(input = newChild)
+}
+
+/**
+ * The window function of the GAP FILL relation operator. For each row of a series, ordered by the
+ * time with NULLs first, it returns one struct with what [[GapFillRows]] reads to make the rows
+ * that GAP FILL adds next to that row. The struct has `next_time`, the time of the next row, and
+ * `first`, whether the row before has no time. Then for each of `valueColumns` in order, k from 0,
+ * whose method is FFILL, BFILL or LINEAR, it has `last_k`, the last non-NULL value up to and
+ * including the row, for FFILL and LINEAR, and `next_k`, the first non-NULL value after the row,
+ * for BFILL and LINEAR. For LINEAR, `last_time_k` and `next_time_k` follow the value with its
+ * time. Only rows with a time give values, and the values of a row without a time are NULL.
+ * [[GapFillRows]] decides which rows it adds, and reads the values of a row only when it adds rows
+ * next to that row.
+ * The clause values are those of [[GapFillRows]]. Its frame is the whole series, and it reads the
+ * time from `timeColumn`.
+ */
+case class GapFillNeighbors(
+    timeColumn: Expression,
+    valueColumns: Seq[Expression],
+    fillMethods: Seq[GapFillMethod],
+    binWidth: Expression,
+    alignTo: Expression,
+    rangeStart: Option[Expression],
+    rangeEnd: Option[Expression],
+    maxGap: Option[Expression],
+    timeZoneId: Option[String]) extends WindowFunction with Unevaluable {
+
+  override def children: Seq[Expression] =
+    (timeColumn +: valueColumns) ++
+      (binWidth +: alignTo +: (rangeStart ++ rangeEnd ++ maxGap).toSeq)
+
+  override def dataType: StructType = {
+    val timeType = timeColumn.dataType
+    val fields = valueColumns.zip(fillMethods).zipWithIndex.flatMap {
+      case ((column, method), columnIndex) =>
+        GapFillNeighbors.valueFields(method, columnIndex, column.dataType, timeType)
+    }
+    // The positions of these fields are named in the companion object.
+    StructType(StructField("next_time", timeType) +:
+      StructField("first", BooleanType, nullable = false) +: fields)
+  }
+
+  override def nullable: Boolean = false
+
+  override def frame: WindowFrame =
+    SpecifiedWindowFrame(RowFrame, UnboundedPreceding, UnboundedFollowing)
+
+  override def toString: String = GapFillRows.clauseArgs(timeColumn, valueColumns, fillMethods,
+    binWidth, alignTo, rangeStart, rangeEnd, maxGap, timeZoneId)
+    .mkString(s"$prettyName(", ", ", ")")
+
+  override protected def withNewChildrenInternal(
+      newChildren: IndexedSeq[Expression]): GapFillNeighbors = {
+    val (newColumns, newValues) = newChildren.splitAt(valueColumns.length + 1)
+    val values = newValues.iterator
+    copy(
+      timeColumn = newColumns.head,
+      valueColumns = newColumns.tail,
+      binWidth = values.next(),
+      alignTo = values.next(),
+      rangeStart = rangeStart.map(_ => values.next()),
+      rangeEnd = rangeEnd.map(_ => values.next()),
+      maxGap = maxGap.map(_ => values.next()))
+  }
+}
+
+object GapFillNeighbors {
+  /** The field of the [[GapFillNeighbors]] struct with the time of the next row. */
+  val NEXT_TIME_FIELD: Int = 0
+
+  /** The field of the [[GapFillNeighbors]] struct that says whether the row before has no time. */
+  val FIRST_FIELD: Int = 1
+
+  /**
+   * Returns the fields in the [[GapFillNeighbors]] struct of the value column at `columnIndex`,
+   * which `method` fills and which has the type `valueType`, with times of type `timeType`. The
+   * field names end in `columnIndex`. A NULL or CONSTANT column reads no value around its row, so
+   * it has no field.
+   */
+  private def valueFields(
+      method: GapFillMethod,
+      columnIndex: Int,
+      valueType: DataType,
+      timeType: DataType): Seq[StructField] = method match {
+    case GapFillMethod.ForwardFill => Seq(StructField(s"last_$columnIndex", valueType))
+    case GapFillMethod.BackwardFill => Seq(StructField(s"next_$columnIndex", valueType))
+    case GapFillMethod.Linear => Seq(
+      StructField(s"last_$columnIndex", valueType),
+      StructField(s"last_time_$columnIndex", timeType),
+      StructField(s"next_$columnIndex", valueType),
+      StructField(s"next_time_$columnIndex", timeType))
+    case GapFillMethod.Null | _: GapFillMethod.Constant => Seq.empty
+  }
+
+  /**
+   * Returns the first field of each value column in the [[GapFillNeighbors]] struct, in the order
+   * of `fillMethods`: `last_k` for FFILL and LINEAR, and `next_k` for BFILL. The value fields
+   * come after `next_time` and `first`. A NULL or CONSTANT column has no field, so its entry is
+   * not a field of that column and must not be read. It is the first field of the next column
+   * that has fields, or one past the last field when no such column comes after it.
+   */
+  def firstValueFields(fillMethods: Seq[GapFillMethod]): Array[Int] =
+    fillMethods.scanLeft(FIRST_FIELD + 1)((field, method) => field + numFields(method)).init.toArray
+
+  /**
+   * Whether a value column that `method` fills has fields in the [[GapFillNeighbors]] struct, so
+   * that the window function reads its values around each row.
+   */
+  def hasValueFields(method: GapFillMethod): Boolean = numFields(method) > 0
+
+  // Returns the number of fields of a value column that `method` fills. The number does not
+  // depend on the types, so any types give it.
+  private def numFields(method: GapFillMethod): Int =
+    valueFields(method, 0, NullType, NullType).length
 }

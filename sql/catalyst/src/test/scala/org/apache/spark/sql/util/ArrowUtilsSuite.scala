@@ -25,6 +25,8 @@ import org.apache.arrow.vector.types.{IntervalUnit, TimeUnit}
 import org.apache.arrow.vector.types.pojo.{ArrowType, DictionaryEncoding, Field, FieldType}
 
 import org.apache.spark.{SparkException, SparkFunSuite, SparkUnsupportedOperationException}
+import org.apache.spark.sql.catalyst.types.{PhysicalDataType, PhysicalStructType}
+import org.apache.spark.sql.catalyst.types.ops.TestStructBackedType
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.LA
 import org.apache.spark.sql.types._
 
@@ -369,6 +371,134 @@ class ArrowUtilsSuite extends SparkFunSuite {
       defaultType.asInstanceOf[ArrowType.Interval].getUnit === IntervalUnit.MONTH_DAY_NANO)
   }
 
+  test("FILE struct") {
+    // The layout is part of the wire format: children of FileType.FIELDS in order, all nullable,
+    // with the tags on uri.
+    Seq(FileType() -> "unknown", FileType.external -> "external").foreach { case (ft, mode) =>
+      val schema = new StructType().add("value", ft)
+      Seq(false, true).foreach { large =>
+        val field = ArrowUtils.toArrowSchema(schema, null, true, large).findField("value")
+        assert(field.getType === ArrowType.Struct.INSTANCE)
+        assert(field.isNullable)
+        assert(
+          field.getChildren.asScala.map(_.getName) ===
+            Seq("uri", "offset", "size", "content_type", "checksum", "inline"))
+        assert(field.getChildren.asScala.forall(_.isNullable))
+        val utf8 = if (large) ArrowType.LargeUtf8.INSTANCE else ArrowType.Utf8.INSTANCE
+        val binary = if (large) ArrowType.LargeBinary.INSTANCE else ArrowType.Binary.INSTANCE
+        assert(field.getChildren.asScala.map(_.getType) ===
+          Seq(utf8, new ArrowType.Int(64, true), new ArrowType.Int(64, true), utf8, utf8, binary))
+        assert(
+          field.getChildren.get(0).getMetadata.asScala ===
+            Map("file" -> "true", "file_mode" -> mode))
+        assert(field.getChildren.asScala.tail.forall(_.getMetadata.isEmpty))
+        assert(ArrowUtils.isFileField(field))
+        assert(ArrowUtils.fromArrowField(field) === ft)
+        assert(
+          ArrowUtils.fromArrowSchema(
+            ArrowUtils.toArrowSchema(schema, null, true, large)) === schema)
+      }
+    }
+    // Nullability and column metadata come from the StructField.
+    val md = new MetadataBuilder().putString("city", "beijing").build()
+    roundtrip(new StructType().add("value", FileType.external, nullable = false, md))
+    // Nested in struct, array and map value.
+    roundtrip(
+      new StructType()
+        .add("s", new StructType().add("f", FileType.external).add("g", FileType()))
+        .add("a", ArrayType(FileType.external, containsNull = false))
+        .add("m", MapType(StringType, FileType())))
+    assert(ArrowUtils.isSupportedByArrow(FileType()))
+    assert(ArrowUtils.isSupportedByArrow(ArrayType(FileType.external)))
+    // As for the other tagged structs, a FILE has no single Arrow type.
+    intercept[SparkUnsupportedOperationException] {
+      ArrowUtils.toArrowType(FileType(), null)
+    }
+  }
+
+  test("FILE struct: non-canonical shapes read as a plain struct") {
+    def child(name: String, arrowType: ArrowType, tags: Map[String, String] = Map.empty): Field =
+      new Field(
+        name,
+        new FieldType(true, arrowType, null, tags.asJava),
+        java.util.Collections.emptyList[Field]())
+    val utf8 = ArrowType.Utf8.INSTANCE
+    val int64 = new ArrowType.Int(64, true)
+    val tag = Map("file" -> "true")
+    def fileStruct(children: Seq[Field]): Field =
+      new Field(
+        "value",
+        new FieldType(true, ArrowType.Struct.INSTANCE, null, null),
+        children.asJava)
+    val canonical = Seq(
+      child("uri", utf8, tag),
+      child("offset", int64),
+      child("size", int64),
+      child("content_type", utf8),
+      child("checksum", utf8),
+      child("inline", ArrowType.Binary.INSTANCE))
+    assert(ArrowUtils.isFileField(fileStruct(canonical)))
+    // A missing mode reads as unknown.
+    assert(ArrowUtils.fromArrowField(fileStruct(canonical)) === FileType())
+    // An unrecognized mode reads as unknown too.
+    assert(
+      ArrowUtils.fromArrowField(fileStruct(
+        child("uri", utf8, tag + ("file_mode" -> "other")) +: canonical.tail)) === FileType())
+    assert(
+      ArrowUtils.fromArrowField(
+        fileStruct(child("uri", utf8, tag + ("file_mode" -> "external")) +: canonical.tail)) ===
+        FileType.external)
+    // The view and large string and binary types are accepted, as everywhere else.
+    assert(
+      ArrowUtils.isFileField(fileStruct(Seq(
+        child("uri", ArrowType.Utf8View.INSTANCE, tag),
+        canonical(1),
+        canonical(2),
+        child("content_type", ArrowType.LargeUtf8.INSTANCE),
+        canonical(4),
+        child("inline", ArrowType.BinaryView.INSTANCE)))))
+    val nonCanonical = Seq[(String, Seq[Field])](
+      "missing tag" -> (child("uri", utf8) +: canonical.tail),
+      "reordered" -> (canonical.tail :+ canonical.head),
+      "extra child" -> (canonical :+ child("extra", utf8)),
+      "missing child" -> canonical.init,
+      "wrong child type" ->
+        (canonical.take(1) ++ Seq(child("offset", new ArrowType.Int(32, true))) ++
+          canonical.drop(2)),
+      "wrong child name" -> (canonical.init :+ child("bytes", ArrowType.Binary.INSTANCE)),
+      "not nullable" ->
+        (canonical.take(1) ++ Seq(
+          new Field(
+            "offset",
+            new FieldType(false, int64, null, null),
+            java.util.Collections.emptyList[Field]())) ++
+          canonical.drop(2)))
+    nonCanonical.foreach { case (name, children) =>
+      val field = fileStruct(children)
+      assert(!ArrowUtils.isFileField(field), name)
+      val dt = ArrowUtils.fromArrowField(field)
+      assert(dt.isInstanceOf[StructType], name)
+      assert(dt.asInstanceOf[StructType].fieldNames.toSeq === children.map(_.getName), name)
+    }
+    // A non-struct field is not a FILE.
+    assert(!ArrowUtils.isFileField(child("uri", utf8, tag)))
+    // A FILE struct is physically congruent with its own declaration only.
+    val declared = ArrowUtils
+      .toArrowSchema(new StructType().add("value", FileType.external), "UTC", true, false)
+      .findField("value")
+    assert(ArrowUtils.isCompatibleWithDeclaredField(declared, declared))
+    assert(ArrowUtils.isCompatibleWithDeclaredField(fileStruct(canonical), declared))
+    assert(
+      !ArrowUtils
+        .isCompatibleWithDeclaredField(fileStruct(canonical :+ child("x", utf8)), declared))
+    assert(
+      !ArrowUtils.isCompatibleWithDeclaredField(
+        ArrowUtils
+          .toArrowSchema(new StructType().add("value", FileType()), "UTC", true, true)
+          .findField("value"),
+        declared))
+  }
+
   test("isCompatibleWithDeclaredField requires congruence with the declared field tree") {
     def declared(schema: StructType, largeVarTypes: Boolean = false): Field = {
       ArrowUtils.toArrowSchema(schema, "UTC", true, largeVarTypes).findField("value")
@@ -623,6 +753,25 @@ class ArrowUtilsSuite extends SparkFunSuite {
       new StructType().add("i", IntegerType).add("arr", ArrayType(IntegerType))))
   }
 
+  test("OBJECT maps to an unmarked Arrow struct") {
+    val fields = Array(StructField("i", IntegerType), StructField("s", StringType))
+    val objectType = SqlObjectType(fields)
+    val field = ArrowUtils.toArrowField("value", objectType, true, null)
+
+    assert(ArrowUtils.isSupportedByArrow(objectType))
+    assert(ArrowUtils.isSupportedByArrow(ArrayType(objectType)))
+    assert(ArrowUtils.isSupportedByArrow(MapType(StringType, objectType)))
+    assert(field.getType === ArrowType.Struct.INSTANCE)
+    assert(field.getChildren.asScala.map(_.getName).toSeq === Seq("i", "s"))
+    assert(field.getMetadata.isEmpty)
+
+    // Being stored as a struct is not enough: a struct-backed framework type that
+    // isSupportedByArrow does not list, such as this test type, stays unsupported.
+    val frameworkStruct = TestStructBackedType()
+    assert(PhysicalDataType(frameworkStruct).isInstanceOf[PhysicalStructType])
+    assert(!ArrowUtils.isSupportedByArrow(frameworkStruct))
+  }
+
   test("metadata should be kept after roundtrip") {
     roundtrip(new StructType()
       .add("i", IntegerType, true, Metadata.empty)
@@ -691,5 +840,28 @@ class ArrowUtilsSuite extends SparkFunSuite {
       ArrayType(new StructType().add("i_0", IntegerType).add("i_1", StringType)))
     check(MapType(StringType, new StructType().add("i", IntegerType).add("i", StringType)),
       MapType(StringType, new StructType().add("i_0", IntegerType).add("i_1", StringType)))
+  }
+
+  test("OBJECT with duplicated field names") {
+    val objectType = SqlObjectType(
+      Array(StructField("i", IntegerType), StructField("i", StringType)))
+    // The Arrow struct carries no OBJECT marker, so it reads back as a STRUCT.
+    val deduplicated = new StructType().add("i_0", IntegerType).add("i_1", StringType)
+    Seq[(DataType, DataType)](
+      objectType -> deduplicated,
+      ArrayType(objectType) -> ArrayType(deduplicated),
+      MapType(StringType, objectType) -> MapType(StringType, deduplicated),
+      new StructType().add("o", objectType) -> new StructType().add("o", deduplicated)
+    ).foreach { case (dt, expected) =>
+      val schema = new StructType().add("value", dt)
+      intercept[SparkUnsupportedOperationException] {
+        ArrowUtils.toArrowSchema(schema, null, true, false)
+      }
+      intercept[SparkUnsupportedOperationException] {
+        ArrowUtils.failDuplicatedFieldNames(schema)
+      }
+      assert(ArrowUtils.fromArrowSchema(ArrowUtils.toArrowSchema(schema, null, false, false))
+        === new StructType().add("value", expected))
+    }
   }
 }

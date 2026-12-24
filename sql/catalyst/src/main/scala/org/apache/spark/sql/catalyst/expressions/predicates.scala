@@ -34,6 +34,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLim
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.util.{CollationFactory, TypeUtils}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.ArrayImplicits._
@@ -100,6 +101,25 @@ object Predicate extends CodeGeneratorWithInterpretedFallback[Expression, BasePr
   def create(e: Expression): BasePredicate = {
     createObject(e)
   }
+}
+
+/**
+ * Builds a predicate whose AND, OR and IF still skip the parts they do not need. The generated
+ * predicate skips subexpression elimination, which would run a repeated part first. The
+ * interpreted fallback, used when code generation is off or fails, keeps subexpression
+ * elimination, but runs a shared part only when an operand reaches it.
+ */
+private[sql] object ShortCircuitPredicate
+    extends CodeGeneratorWithInterpretedFallback[Expression, BasePredicate] {
+
+  def create(e: Expression, inputSchema: Seq[Attribute]): BasePredicate =
+    createObject(bindReference(e, inputSchema))
+
+  override protected def createCodeGeneratedObject(in: Expression): BasePredicate =
+    GeneratePredicate.generate(in, useSubexprElimination = false)
+
+  override protected def createInterpretedObject(in: Expression): BasePredicate =
+    InterpretedPredicate(in)
 }
 
 trait PredicateHelper extends AliasHelper with Logging {
@@ -175,7 +195,8 @@ trait PredicateHelper extends AliasHelper with Logging {
   protected def buildBalancedPredicate(
       expressions: Seq[Expression], op: (Expression, Expression) => Expression): Expression = {
     assert(expressions.nonEmpty)
-    var currentResult = expressions
+    // Indexing a linear sequence, such as a List, would make each pass quadratic.
+    var currentResult: IndexedSeq[Expression] = expressions.toIndexedSeq
     while (currentResult.size != 1) {
       var i = 0
       val nextResult = new Array[Expression](currentResult.size / 2 + currentResult.size % 2)
@@ -394,6 +415,7 @@ trait PredicateHelper extends AliasHelper with Logging {
    * Returns whether an expression is likely to be selective
    */
   def isLikelySelective(e: Expression): Boolean = e match {
+    case InferredFilter(child, _) => isLikelySelective(child)
     case Not(expr) => isLikelySelective(expr)
     case And(l, r) => isLikelySelective(l) || isLikelySelective(r)
     case Or(l, r) => isLikelySelective(l) && isLikelySelective(r)
@@ -801,7 +823,7 @@ case class InSet(child: Expression, hset: Set[Any])
     case st: StringType if !st.isUTF8BinaryCollation =>
       new InSet.CollationAwareSet(
         hset.asInstanceOf[Set[UTF8String]], st.collationId).asInstanceOf[Set[Any]]
-    case t: AtomicType if !t.isInstanceOf[BinaryType] => hset
+    case t: AtomicType if TypeUtils.typeWithProperEquals(t) => hset
     case _: NullType => hset
     case _ =>
       // for structs use interpreted ordering to be able to compare UnsafeRows with non-UnsafeRows
@@ -1374,6 +1396,36 @@ case class EqualNull(left: Expression, right: Expression, replacement: Expressio
 
   override protected def withNewChildInternal(newChild: Expression): EqualNull =
     this.copy(replacement = newChild)
+}
+
+/**
+ * A comparison, IN, IN subquery or map_contains_key of decimals that type coercion rewrote to
+ * compare exactly, because their common type would round an operand (see
+ * `DecimalPrecisionTypeCoercion`). It keeps the `original` expression for its SQL form, so that
+ * the rewrite does not change the name of an unaliased column, and shows the rewrite in plans.
+ */
+case class ExactDecimalComparison(original: Expression, replacement: Expression)
+    extends RuntimeReplaceable with InheritAnalysisRules {
+
+  override def parameters: Seq[Expression] = original.children
+
+  // A comparison of constants stays a constant, as analysis checks such as LIMIT require one.
+  override def foldable: Boolean = replacement.foldable
+
+  override def makeSQLString(childrenSQL: Seq[String]): String = original match {
+    // As `InSubquery.sql`, which cannot take the query's SQL in place of the query.
+    case _: InSubquery => s"(${childrenSQL.head} IN (${childrenSQL.last}))"
+    case _ =>
+      val prettyChildren = original.children.zip(childrenSQL).map {
+        case (child, sql) => PrettyAttribute(sql, child.dataType)
+      }
+      original.withNewChildren(prettyChildren).sql
+  }
+
+  override def toString: String = replacement.toString
+
+  override protected def withNewChildInternal(newChild: Expression): ExactDecimalComparison =
+    copy(replacement = newChild)
 }
 
 @ExpressionDescription(

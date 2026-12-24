@@ -44,6 +44,14 @@ object CollationTypeCoercion extends SQLConfHelper {
     expr.containsTag(COLLATION_CONTEXT_TAG)
   }
 
+  /**
+   * Removes the collation context cached on each node of `expr`, so that the next collation type
+   * coercion finds the context of each node again.
+   */
+  private[analysis] def removeCollationContexts(expr: Expression): Unit = {
+    expr.foreach(_.unsetTagValue(COLLATION_CONTEXT_TAG))
+  }
+
   def apply(expression: Expression): Expression = expression match {
     case expr if shouldFailWithIndeterminateCollation(expr) =>
       expr.failAnalysis(
@@ -566,17 +574,27 @@ object CollationTypeCoercion extends SQLConfHelper {
   private[analysis] def preTagCommonExpressionRefs(plan: LogicalPlan): LogicalPlan = {
     plan.resolveExpressionsDown {
       case withExpression: With =>
-        withExpression.child.foreach {
-          case ref: CommonExpressionRef =>
-            withExpression.defs.find(d => d.id == ref.id && d.child.resolved)
-              .foreach { definition =>
-                findCollationContext(definition.child).foreach { context =>
-                  ref.setTagValue(COLLATION_CONTEXT_TAG, context)
-                }
-              }
-          case _ =>
-        }
+        preTagCommonExpressionRefs(withExpression)
         withExpression
+    }
+  }
+
+  /**
+   * Pre-tags the [[CommonExpressionRef]]s of a single [[With]] expression with the collation
+   * context of their definitions. The single-pass resolver calls this before resolving the
+   * [[With]] child, for the same reason [[preTagCommonExpressionRefs]] runs before the bottom-up
+   * transformation in the fixed-point Analyzer.
+   */
+  private[analysis] def preTagCommonExpressionRefs(withExpression: With): Unit = {
+    withExpression.child.foreach {
+      case ref: CommonExpressionRef =>
+        withExpression.defs.find(d => d.id == ref.id && d.child.resolved)
+          .foreach { definition =>
+            findCollationContext(definition.child).foreach { context =>
+              ref.setTagValue(COLLATION_CONTEXT_TAG, context)
+            }
+          }
+      case _ =>
     }
   }
 }

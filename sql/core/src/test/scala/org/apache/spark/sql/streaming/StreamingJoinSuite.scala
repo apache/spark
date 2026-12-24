@@ -19,7 +19,6 @@ package org.apache.spark.sql.streaming
 
 import java.io.File
 import java.lang.{Integer => JInteger}
-import java.nio.file.Files
 import java.sql.Timestamp
 import java.time.{LocalDateTime, ZoneId}
 import java.util.{Locale, UUID}
@@ -32,22 +31,24 @@ import org.scalatest.{BeforeAndAfter, Tag}
 
 import org.apache.spark.SparkUnsupportedOperationException
 import org.apache.spark.scheduler.ExecutorCacheTaskLocation
-import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SparkSession}
+import org.apache.spark.sql.{AnalysisException, Column, DataFrame, Row, SparkSession}
+import org.apache.spark.sql.TestingUDT.NullUDT
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression}
 import org.apache.spark.sql.catalyst.plans.{LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
+import org.apache.spark.sql.catalyst.util.stringToFile
 import org.apache.spark.sql.execution.datasources.v2.state.StateSourceOptions
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.streaming.checkpointing.{CheckpointFileManager, OffsetMap, OffsetSeq, OffsetSeqLog}
-import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperatorStateInfo
+import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorStateInfo, StateStoreSaveExec}
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.{StreamingSymmetricHashJoinExec, StreamingSymmetricHashJoinHelper}
 import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StreamExecution}
 import org.apache.spark.sql.execution.streaming.state._
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BooleanType, IntegerType, LongType, StructType}
-import org.apache.spark.tags.SlowSQLTest
+import org.apache.spark.tags.StreamingSQLTest
 import org.apache.spark.util.Utils
 
 abstract class StreamingJoinSuite
@@ -696,33 +697,41 @@ abstract class StreamingInnerJoinBase extends StreamingJoinSuite {
     )
   }
 
-  test("stream stream inner join preserves repeated subtraction terms") {
-    val leftInput = MemoryStream[(Int, Int)]
-    val rightInput = MemoryStream[(Int, Int)]
-    val left = leftInput.toDF().toDF("leftKey", "time")
-      .select($"leftKey", timestamp_seconds($"time").as("leftTime"))
-      .withWatermark("leftTime", "10 seconds")
-    val right = rightInput.toDF().toDF("rightKey", "time")
-      .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
-      .withWatermark("rightTime", "10 seconds")
-    val joined = left.join(right, expr("leftKey = rightKey AND " +
-      "CAST(leftTime AS BIGINT) > CAST(rightTime AS BIGINT) - 2 - 2"))
-      .select($"leftKey", $"leftTime".cast("int"), $"rightTime".cast("int"))
+  // Under the earlier rules the state cutoff is 10 - 2 - 2 = 6 s, and deduplicating the constants
+  // gives 8 s, which evicts the left row at 8 s although it still matches an on-time right row.
+  // The two casts each lower the cutoff by a second under the rules for new checkpoints, to 4 s,
+  // and that regression then gives 6 s, which these rows do not tell apart.
+  Seq(true, false).foreach { inexactTermsAsExact =>
+    test("stream stream inner join preserves repeated subtraction terms, " +
+        s"countInexactCutoffTermsAsExact = $inexactTermsAsExact") {
+      withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT.key ->
+          inexactTermsAsExact.toString) {
+        val leftInput = MemoryStream[(Int, Int)]
+        val rightInput = MemoryStream[(Int, Int)]
+        val left = leftInput.toDF().toDF("leftKey", "time")
+          .select($"leftKey", timestamp_seconds($"time").as("leftTime"))
+          .withWatermark("leftTime", "10 seconds")
+        val right = rightInput.toDF().toDF("rightKey", "time")
+          .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
+          .withWatermark("rightTime", "10 seconds")
+        val joined = left.join(right, expr("leftKey = rightKey AND " +
+          "CAST(leftTime AS BIGINT) > CAST(rightTime AS BIGINT) - 2 - 2"))
+          .select($"leftKey", $"leftTime".cast("int"), $"rightTime".cast("int"))
 
-    testStream(joined)(
-      MultiAddData(leftInput, (1, 8))(rightInput, (1, 9)),
-      CheckNewAnswer((1, 8, 9)),
-      // Advance both input watermarks to 10s using keys that cannot match.
-      MultiAddData(leftInput, (2, 20))(rightInput, (3, 20)),
-      CheckNewAnswer(),
-      Execute { query =>
-        assert(query.lastProgress.eventTime.get("watermark") == "1970-01-01T00:00:10.000Z")
-      },
-      // The state cutoff is 10 - 2 - 2 = 6s. Deduplicating the constants gives 8s,
-      // evicting the left row even though it can still match an on-time right row.
-      AddData(rightInput, (1, 11)),
-      CheckNewAnswer((1, 8, 11))
-    )
+        testStream(joined)(
+          MultiAddData(leftInput, (1, 8))(rightInput, (1, 9)),
+          CheckNewAnswer((1, 8, 9)),
+          // Advance both input watermarks to 10s using keys that cannot match.
+          MultiAddData(leftInput, (2, 20))(rightInput, (3, 20)),
+          CheckNewAnswer(),
+          Execute { query =>
+            assert(query.lastProgress.eventTime.get("watermark") == "1970-01-01T00:00:10.000Z")
+          },
+          AddData(rightInput, (1, 11)),
+          CheckNewAnswer((1, 8, 11))
+        )
+      }
+    }
   }
 
   testWithAppendAndUpdate("stream stream inner join with time range - with watermark" +
@@ -1531,28 +1540,65 @@ abstract class StreamingInnerJoinBase extends StreamingJoinSuite {
   }
 
   test("SPARK-62022: NULL window watermark column is kept while a range can still match it") {
-    val leftInput = MemoryStream[(Int, Int, Int)]
-    val rightInput = MemoryStream[(Int, Int)]
-    val lt = timestamp_seconds($"t")
-    val left = leftInput.toDF().toDF("lk", "t", "u")
-      .select($"lk", when($"t" >= 0,
-        struct(lt.as("start"), (lt + expr("INTERVAL 10 SECONDS")).as("end"))).as("lw"),
-        timestamp_seconds($"u").as("lt2"))
-      .withWatermark("lw", "10 seconds")
-    val right = rightInput.toDF().toDF("rk", "s")
-      .select($"rk", timestamp_seconds($"s").as("rt"))
-      .withWatermark("rt", "10 seconds")
-    // The range on lt2 gives the left input a cutoff, which eviction applies to lw.
-    val joined = left.join(right,
-      expr("lk = rk AND lt2 BETWEEN rt + INTERVAL 5 SECONDS AND rt + INTERVAL 15 SECONDS"))
-      .select($"lk", $"lw".isNull, $"rt".cast("long"))
+    // The default rules evict the left input by lt2, which the range bounds. The legacy mode and
+    // a restored checkpoint apply lt2's cutoff to the window lw instead, which reads its NULL.
+    Seq(
+      Nil,
+      Seq(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> "false"),
+      Seq(SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key -> "true")).foreach { confs =>
+      val leftInput = MemoryStream[(Int, Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      val lt = timestamp_seconds($"t")
+      val left = leftInput.toDF().toDF("lk", "t", "u")
+        .select($"lk", when($"t" >= 0,
+          struct(lt.as("start"), (lt + expr("INTERVAL 10 SECONDS")).as("end"))).as("lw"),
+          timestamp_seconds($"u").as("lt2"))
+        .withWatermark("lw", "10 seconds")
+      val right = rightInput.toDF().toDF("rk", "s")
+        .select($"rk", timestamp_seconds($"s").as("rt"))
+        .withWatermark("rt", "10 seconds")
+      val joined = left.join(right,
+        expr("lk = rk AND lt2 BETWEEN rt + INTERVAL 5 SECONDS AND rt + INTERVAL 15 SECONDS"))
+        .select($"lk", $"lw".isNull, $"rt".cast("long"))
 
-    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      withSQLConf(confs :+ (SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false"): _*) {
+        testStream(joined)(
+          AddData(leftInput, (1, -1, 100)),
+          CheckNewAnswer(),
+          AddData(rightInput, (1, 88)),
+          CheckNewAnswer(Row(1, true, 88L)))
+      }
+    }
+  }
+
+  test("SPARK-63077: an end-first window in a join key is kept until its end passes the " +
+      "watermark") {
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      // The end comes first, so the old read takes the start as the event time.
+      val endFirst = struct(
+        (timestamp_seconds($"t") + expr("INTERVAL 10 SECONDS")).as("end"),
+        timestamp_seconds($"t").as("start"))
+      val left = leftInput.toDF().toDF("lk", "t")
+        .select($"lk", endFirst.as("lw"))
+        .withWatermark("lw", "15 seconds")
+      val right = rightInput.toDF().toDF("rk", "t")
+        .select($"rk", endFirst.as("rw"))
+        .withWatermark("rw", "15 seconds")
+      val joined = left.join(right, expr("lk = rk AND lw = rw")).select($"lk", $"rk")
+
       testStream(joined)(
-        AddData(leftInput, (1, -1, 100)),
+        AddData(leftInput, (1, 100001)),
         CheckNewAnswer(),
-        AddData(rightInput, (1, 88)),
-        CheckNewAnswer(Row(1, true, 88L)))
+        AddData(rightInput, (9, 100012)),
+        CheckNewAnswer(),
+        AddData(leftInput, (8, 100012)),
+        CheckNewAnswer(),
+        // The watermark is 100007, before the end of window [100001, 100011), so the state key
+        // predicate keeps the left row, and the right row is not late.
+        AddData(rightInput, (1, 100001)),
+        CheckNewAnswer((1, 1)))
     }
   }
 }
@@ -1560,6 +1606,81 @@ abstract class StreamingInnerJoinBase extends StreamingJoinSuite {
 /** Adds tests that are specific to state format V1-V3 (not compatible with V4). */
 abstract class StreamingInnerJoinSuite extends StreamingInnerJoinBase {
   import testImplicits._
+
+  test("SPARK-62676: an exact decimal equi-join restarts from a rounding join's checkpoint") {
+    // The rounding cast equality of earlier versions and the exact equality have the same
+    // join key, and the exact equality's bound checks apply to the rows stored before the
+    // restart, whether or not b is nullable.
+    Seq(false, true).foreach { notNullRight =>
+      withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+        withTempDir { checkpointDir =>
+          val leftInput = MemoryStream[(Int, String)]
+          val rightInput = MemoryStream[(Int, String)]
+          val left = leftInput.toDF()
+            .select($"_1".as("lid"), $"_2".cast("decimal(38,6)").as("a"))
+          val rightValue = $"_2".cast("decimal(38,3)")
+          val right = rightInput.toDF().select($"_1".as("rid"),
+            (if (notNullRight) coalesce(rightValue, lit(0).cast("decimal(38,3)")) else rightValue)
+              .as("b"))
+          def joined(condition: Column): DataFrame =
+            left.join(right, condition).select($"lid", $"rid")
+
+          testStream(joined(left("a").cast("decimal(38,3)") === right("b")))(
+            StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+            AddData(leftInput, (1, "1.0005")),
+            CheckAnswer(),
+            StopStream)
+          testStream(joined(left("a") === right("b")))(
+            StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+            // The rounding equality would join the stored 1.0005 with 1.001.
+            AddData(rightInput, (2, "1.001")),
+            CheckNewAnswer(),
+            AddData(leftInput, (3, "1.001")),
+            CheckNewAnswer((3, 2)),
+            StopStream)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62676: an exact decimal IN between join sides restarts from a rounding " +
+      "join's checkpoint") {
+    // The exact check of an IN whose value alone is rounded refers to the items of the other
+    // side, so it applies to the rows stored before the restart even for NOT NULL items. A
+    // one-item IN adds no equi-join key, so the state schema does not change.
+    Seq(true, false).foreach { twoItems =>
+      withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+        withTempDir { checkpointDir =>
+          val leftInput = MemoryStream[(Int, Int, String)]
+          val rightInput = MemoryStream[(Int, Int, String, String)]
+          val left = leftInput.toDF()
+            .select($"_1".as("lk"), $"_2".as("lid"), $"_3".cast("decimal(38,6)").as("a"))
+          def notNull(column: Column): Column =
+            coalesce(column.cast("decimal(38,3)"), lit(0).cast("decimal(38,3)"))
+          val right = rightInput.toDF().select($"_1".as("rk"), $"_2".as("rid"),
+            notNull($"_3").as("b"), notNull($"_4").as("c"))
+          val items = if (twoItems) Seq(right("b"), right("c")) else Seq(right("b"))
+          def joined(value: Column): DataFrame =
+            left.join(right, left("lk") === right("rk") && value.isin(items: _*))
+              .select($"lid", $"rid")
+
+          testStream(joined(left("a").cast("decimal(38,3)")))(
+            StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+            AddData(leftInput, (1, 1, "1.0005")),
+            CheckAnswer(),
+            StopStream)
+          testStream(joined(left("a")))(
+            StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+            // The rounding IN would join the stored 1.0005 with 1.001.
+            AddData(rightInput, (1, 2, "1.001", "2")),
+            CheckNewAnswer(),
+            AddData(leftInput, (1, 3, "1.001")),
+            CheckNewAnswer((3, 2)),
+            StopStream)
+        }
+      }
+    }
+  }
 
   testWithAppendAndUpdate("stream stream inner join on windows - with watermark") { outputMode =>
     val input1 = MemoryStream[Int]
@@ -1756,6 +1877,55 @@ abstract class StreamingOuterJoinBase extends StreamingJoinSuite {
 
   private object RestartMode extends Enumeration {
     val WithoutRestart, WithRestart = Value
+  }
+
+  test("SPARK-62622: outer and semi joins bounded only by a repeated column fail analysis") {
+    val leftInput = MemoryStream[(Int, Int)]
+    val rightInput = MemoryStream[(Int, Int)]
+    val left = leftInput.toDF().toDF("leftKey", "time")
+      .select($"leftKey", timestamp_seconds($"time").as("leftTime"))
+      .withWatermark("leftTime", "10 seconds")
+    val right = rightInput.toDF().toDF("rightKey", "time")
+      .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
+      .withWatermark("rightTime", "10 seconds")
+    Seq("left_outer" -> "LeftOuter", "left_semi" -> "LeftSemi").foreach { case (how, joinType) =>
+      val joined = left.join(right, expr("leftKey = rightKey AND " +
+        "CAST(leftTime AS BIGINT) + CAST(leftTime AS BIGINT) > CAST(rightTime AS BIGINT)"), how)
+      checkError(
+        exception = intercept[AnalysisException] {
+          joined.writeStream.format("noop").start()
+        },
+        condition = "STREAM_STREAM_JOIN_REPEATED_TIME_COLUMN",
+        sqlState = "0A000",
+        parameters = Map(
+          "joinType" -> joinType,
+          "comparison" -> ("\"((CAST(leftTime AS BIGINT) + CAST(leftTime AS BIGINT)) > " +
+            "CAST(rightTime AS BIGINT))\""),
+          "column" -> "`leftTime`"))
+    }
+  }
+
+  test("SPARK-62622: a repeated column next to a literal the solver cannot read keeps the " +
+      "generic error") {
+    val leftInput = MemoryStream[(Int, Int)]
+    val rightInput = MemoryStream[(Int, Int)]
+    val left = leftInput.toDF().toDF("leftKey", "time")
+      .select($"leftKey", timestamp_seconds($"time").as("leftTime"))
+      .withWatermark("leftTime", "10 seconds")
+    val right = rightInput.toDF().toDF("rightKey", "time")
+      .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
+      .withWatermark("rightTime", "10 seconds")
+    val joined = left.join(right, expr("leftKey = rightKey AND " +
+      "CAST(leftTime AS BIGINT) + CAST(leftTime AS BIGINT) > " +
+      "CAST(rightTime AS BIGINT) + CAST('10' AS BIGINT)"), "left_outer")
+    checkError(
+      exception = intercept[AnalysisException] {
+        joined.writeStream.format("noop").start()
+      },
+      condition = "_LEGACY_ERROR_TEMP_3102",
+      parameters = Map("msg" -> ("Stream-stream LeftOuter join between two streaming " +
+        "DataFrame/Datasets is not supported without a watermark in the join keys, or a " +
+        "watermark on the nullable side and an appropriate range condition")))
   }
 
   for {
@@ -2008,11 +2178,15 @@ abstract class StreamingOuterJoinBase extends StreamingJoinSuite {
       val leftData = AddData(leftInput, (1, 1800000000000L))
       val rightData = AddData(rightInput, (1, 1800000005000L))
       val (first, second) = if (leftFirst) (leftData, rightData) else (rightData, leftData)
-      testStream(joined)(
-        first,
-        CheckNewAnswer(),
-        second,
-        CheckNewAnswer((1, 1800000000000L, 1800000005000L)))
+      // The constant bound gives the left input no cutoff that rises with the right watermark, so
+      // a new query fails (SPARK-61985). A checkpoint of an earlier version keeps running it.
+      withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key -> "true") {
+        testStream(joined)(
+          first,
+          CheckNewAnswer(),
+          second,
+          CheckNewAnswer((1, 1800000000000L, 1800000005000L)))
+      }
     }
   }
 
@@ -2587,9 +2761,12 @@ abstract class StreamingOuterJoinBase extends StreamingJoinSuite {
       }
 
       // Without constraint propagation, no inferred IS NOT NULL filter removes the NULL keys
-      // before the join, so every side of each join type sees them.
+      // before the join, so every side of each join type sees them. The watermark direction
+      // check rejects an outer join with a right input without a watermark, so the test runs it
+      // as a query restarted from a checkpoint of an earlier version, which only warns.
       withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
-          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+          SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key -> "true") {
         testStream(joined)(firstBatches ++ Seq(
           // The watermark moves to 90 seconds, and the next batch evicts the rows at 5 and 10.
           AddData(leftInput, (2, 100)),
@@ -2600,6 +2777,189 @@ abstract class StreamingOuterJoinBase extends StreamingJoinSuite {
           AssertOnQuery { q =>
             q.lastProgress.stateOperators.head.numRowsTotal == 1
           }): _*)
+      }
+    }
+  }
+
+  // A negative input is NULL.
+  private def nullIfNegative(name: String): Column = when(col(name) >= 0, col(name))
+
+  private def nullableKeyed(input: MemoryStream[(Int, Int)], side: String): DataFrame =
+    input.toDF().toDF("k", "t")
+      .select(nullIfNegative("k").as(s"${side}k"), timestamp_seconds($"t").as(s"${side}t"))
+      .withWatermark(s"${side}t", "10 seconds")
+
+  private val timeRange = "rt BETWEEN lt - INTERVAL 5 SECONDS AND lt + INTERVAL 5 SECONDS"
+
+  // As in a batch join, a row whose join key has a NULL never matches, so an outer join outputs
+  // it at once, padded with NULLs, and it is not stored. Null-safe equality still matches NULLs,
+  // also on columns whose type's default is NULL, whose rewritten keys are NULL on every row.
+  for ((operator, nullsMatch, nullTypedKey, nullTypedColumn) <- Seq(
+      ("=", false, "", None),
+      ("<=>", true, "", None),
+      ("<=>", true, " next to a null-safe key on NULL-typed columns", Some(lit(null))),
+      ("=", false, " next to a null-safe key on columns of a user-defined type stored as NullType",
+        Some(lit(null).cast(new NullUDT()))))) {
+    test(s"SPARK-61382: full outer join on nullable keys compared by $operator$nullTypedKey") {
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      val (left, right) = (nullableKeyed(leftInput, "l"), nullableKeyed(rightInput, "r"))
+      val joined = (nullTypedColumn match {
+          case Some(c) =>
+            left.withColumn("ln", c).join(right.withColumn("rn", c),
+              expr(s"lk $operator rk AND ln <=> rn AND $timeRange"), "full_outer")
+          case None =>
+            left.join(right, expr(s"lk $operator rk AND $timeRange"), "full_outer")
+        }).select($"lk", $"lt".cast("long"), $"rk", $"rt".cast("long"))
+      val nullRows = if (nullsMatch) {
+        Seq(Row(null, 5L, null, 6L))
+      } else {
+        Seq(Row(null, 5L, null, null), Row(null, null, null, 6L))
+      }
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+        testStream(joined)(
+          MultiAddData(leftInput, (1, 5), (-1, 5))(rightInput, (1, 6), (-1, 6)),
+          CheckNewAnswer(Row(1, 5L, 1, 6L) +: nullRows: _*),
+          // Both inputs have a watermark, so the watermark moves to 90 seconds only once both
+          // reach time 100, and the next batch evicts the rows at 5 and 6 without output.
+          MultiAddData(leftInput, (2, 100))(rightInput, (3, 100)),
+          CheckNewAnswer(),
+          AddData(leftInput),
+          CheckNewAnswer(),
+          // Only the two rows at 100 remain in state.
+          AssertOnQuery { q =>
+            q.lastProgress.stateOperators.head.numRowsTotal == 2
+          })
+      }
+    }
+  }
+
+  test("SPARK-61382: NULL equality keys match each other when the setting is disabled") {
+    val leftInput = MemoryStream[(Int, Int)]
+    val rightInput = MemoryStream[(Int, Int)]
+    val joined = nullableKeyed(leftInput, "l").join(nullableKeyed(rightInput, "r"),
+        expr(s"lk = rk AND $timeRange"), "full_outer")
+      .select($"lk", $"lt".cast("long"), $"rk", $"rt".cast("long"))
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+        SQLConf.STREAMING_JOIN_SKIP_NULL_EQUALITY_KEYS.key -> "false") {
+      testStream(joined)(
+        MultiAddData(leftInput, (1, 5), (-1, 5))(rightInput, (1, 6), (-1, 6)),
+        CheckNewAnswer(Row(1, 5L, 1, 6L), Row(null, 5L, null, 6L)),
+        // Every row is stored, including the two with a NULL key.
+        AssertOnQuery { q =>
+          q.lastProgress.stateOperators.head.numRowsTotal == 4
+        })
+    }
+  }
+
+  test("SPARK-61382: NULL-key rows stored before a restart that enables the setting") {
+    val leftInput = MemoryStream[(Int, Int)]
+    val rightInput = MemoryStream[(Int, Int)]
+    val joined = nullableKeyed(leftInput, "l").join(nullableKeyed(rightInput, "r"),
+        expr(s"lk = rk AND $timeRange"), "full_outer")
+      .select($"lk", $"lt".cast("long"), $"rk", $"rt".cast("long"))
+    val skipNullKeys = SQLConf.STREAMING_JOIN_SKIP_NULL_EQUALITY_KEYS.key
+    // withSQLConf restores the setting afterwards, which StartStream alone does not do when two
+    // starts set it.
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+        skipNullKeys -> "true") {
+      testStream(joined)(
+        // With the setting off, the left row with a NULL key is stored.
+        StartStream(additionalConfs = Map(skipNullKeys -> "false")),
+        MultiAddData(leftInput, (1, 5), (-1, 5))(rightInput, (1, 6)),
+        CheckNewAnswer(Row(1, 5L, 1, 6L)),
+        AssertOnQuery { q =>
+          q.lastProgress.stateOperators.head.numRowsTotal == 3
+        },
+        StopStream,
+        // After the restart, the new right row with a NULL key does not match the stored left
+        // row, comes out at once, padded with NULLs, and is not stored.
+        StartStream(additionalConfs = Map(skipNullKeys -> "true")),
+        AddData(rightInput, (-1, 6)),
+        CheckNewAnswer(Row(null, null, null, 6L)),
+        AssertOnQuery { q =>
+          q.lastProgress.stateOperators.head.numRowsTotal == 3
+        },
+        // Eviction outputs the stored left row, which never matched, padded with NULLs.
+        MultiAddData(leftInput, (2, 100))(rightInput, (3, 100)),
+        CheckNewAnswer(),
+        AddData(leftInput),
+        CheckNewAnswer(Row(null, 5L, null, null)),
+        AssertOnQuery { q =>
+          q.lastProgress.stateOperators.head.numRowsTotal == 2
+        })
+    }
+  }
+
+  // coalesce is not null intolerant, so the optimizer infers no IS NOT NULL filter on its inputs,
+  // and the NULL keys reach the join of every join type.
+  Seq("inner", "left_outer", "left_semi").foreach { joinType =>
+    test(s"SPARK-61382: $joinType join on coalesce keys with a time range") {
+      val leftInput = MemoryStream[(Int, Int, Int)]
+      val rightInput = MemoryStream[(Int, Int, Int)]
+      def keyed(input: MemoryStream[(Int, Int, Int)], side: String): DataFrame =
+        input.toDF().toDF("x", "y", "t")
+          .select(nullIfNegative("x").as(s"${side}x"), nullIfNegative("y").as(s"${side}y"),
+            timestamp_seconds($"t").as(s"${side}t"))
+          .withWatermark(s"${side}t", "10 seconds")
+      val joined = keyed(leftInput, "l").join(keyed(rightInput, "r"),
+        expr(s"coalesce(lx, ly) = coalesce(rx, ry) AND $timeRange"), joinType)
+      val leftColumns = Seq($"lx", $"ly", $"lt".cast("long"))
+      // A left semi join outputs the left columns only.
+      val (output, expectedRows, storedRows) = joinType match {
+        case "left_semi" =>
+          // The right side goes first, and a matched left row is not stored.
+          (joined.select(leftColumns: _*), Seq(Row(1, null, 5L)), 1)
+        case _ =>
+          val nullRows =
+            if (joinType == "left_outer") Seq(Row(null, null, 5L, null, null, null)) else Nil
+          (joined.select(leftColumns ++ Seq($"rx", $"ry", $"rt".cast("long")): _*),
+            Row(1, null, 5L, null, 1, 6L) +: nullRows, 2)
+      }
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+        testStream(output)(
+          MultiAddData(leftInput, (1, -1, 5), (-1, -1, 5))(rightInput, (-1, 1, 6), (-1, -1, 6)),
+          CheckNewAnswer(expectedRows: _*),
+          // Only the rows without a NULL key are stored.
+          AssertOnQuery { q =>
+            q.lastProgress.stateOperators.head.numRowsTotal == storedRows
+          })
+      }
+    }
+  }
+
+  // The key column next to the watermarked one is NULL.
+  Seq("inner", "left_outer", "full_outer").foreach { joinType =>
+    test(s"SPARK-61382: $joinType join with a NULL key next to a watermarked key") {
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      val right = rightInput.toDF().toDF("k", "t")
+        .select(nullIfNegative("k").as("rk"), timestamp_seconds($"t").as("rt"))
+      val joined = nullableKeyed(leftInput, "l").join(right, expr("lk = rk AND lt = rt"), joinType)
+        .select($"lk", $"lt".cast("long"), $"rk", $"rt".cast("long"))
+      val nullRows = joinType match {
+        case "left_outer" => Seq(Row(null, 5L, null, null))
+        case "full_outer" => Seq(Row(null, 5L, null, null), Row(null, null, null, 5L))
+        case _ => Nil
+      }
+      // Without constraint propagation, no inferred IS NOT NULL filter removes the NULL keys
+      // before the join. The watermark direction check rejects an outer join with a right input
+      // without a watermark, so the test runs it as a query restarted from a checkpoint of an
+      // earlier version, which only warns.
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+          SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key -> "true") {
+        testStream(joined)(
+          MultiAddData(leftInput, (1, 5), (-1, 5))(rightInput, (1, 5), (-1, 5)),
+          CheckNewAnswer(Row(1, 5L, 1, 5L) +: nullRows: _*),
+          // Only the two rows without a NULL key, one per input, are stored.
+          AssertOnQuery { q =>
+            q.lastProgress.stateOperators.head.numRowsTotal == 2
+          },
+          AddData(leftInput, (2, 100)),
+          CheckNewAnswer(),
+          AddData(leftInput),
+          CheckNewAnswer())
       }
     }
   }
@@ -2933,7 +3293,11 @@ abstract class StreamingFullOuterJoinBase extends StreamingJoinSuite {
       // Left time 5 is in window [0, 10).
       val (matchingStart, length) = if (windowKey) (0, 10L) else (5, 0L)
 
-      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      // The watermark direction check rejects a full outer join with a right input without a
+      // watermark, so the test runs it as a query restarted from a checkpoint of an earlier
+      // version, which only warns.
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+          SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key -> "true") {
         testStream(joined)(
           StreamProgressLockedActions(Seq(
             AddData(leftInput, (1, 5)),
@@ -2958,6 +3322,42 @@ abstract class StreamingFullOuterJoinSuite extends StreamingFullOuterJoinBase
 abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
 
   import testImplicits._
+
+  test("SPARK-63077: left semi join in foreachBatch that runs a batch in a job of another " +
+      "session keeps the readWindowEnd value of the query") {
+    val key = SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key
+    // One input for both sides, so that the rows of a batch arrive together.
+    val input = MemoryStream[(String, Int, Int)]
+    // The end comes first, so the old read takes the start as the event time. The fields are
+    // nullable, as the join key that the join makes of the window column is, so that the join
+    // finds the left input's window column among its keys and has a cutoff on the right key.
+    val time = timestamp_seconds($"t")
+    val endFirst = struct(
+      when($"t" >= 0, time + expr("INTERVAL 10 SECONDS")).as("end"),
+      when($"t" >= 0, time).as("start"))
+    def side(name: String, k: String, w: String): DataFrame =
+      input.toDF().toDF("side", "k", "t").where($"side" === name)
+        .select($"k".as(k), endFirst.as(w))
+        .withWatermark(w, "15 seconds")
+    val joined = side("L", "lk", "lw")
+      .join(side("R", "rk", "rw"), expr("lk = rk AND lw = rw"), "left_semi")
+      .select($"lk")
+    // A new query records true in its checkpoint, and the tasks of each batch get false.
+    val noDataBatches = SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key
+    val output = outputOfForeachBatchInAnotherSession(joined, key, queryValue = "true",
+        sessionValue = "false", otherQueryConfs = Seq(noDataBatches -> "false")) { query =>
+      Seq(Seq(("L", 8, 100012), ("R", 9, 100012)), Seq(("L", 7, 100020), ("R", 6, 100020)),
+          Seq(("R", 1, 100001), ("L", 1, 100001))).foreach { rows =>
+        input.addData(rows: _*)
+        query.processAllAvailable()
+      }
+    }.map(row => row.getInt(0))
+    // In the third batch, the late-events watermark is 100007 and the eviction watermark is
+    // 100015. The right row of window [100001, 100011) is evicted in this batch, but its end is
+    // after the late-events watermark, so the left row of this batch can still match it, and
+    // the join keeps it for that row.
+    assert(output === Seq(1))
+  }
 
   for (leftWatermark <- Seq(false, true); joinOnTime <- Seq(false, true)) {
     test(s"left semi output watermark follows output event time: " +
@@ -3174,8 +3574,11 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
   }
 
   test("left semi join skips evicted right rows below an exact key cutoff") {
-    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
-      // The right input has no watermark, so its rows are not late-filtered.
+    // The right input has no watermark, so its rows are not late-filtered. The watermark
+    // direction check rejects such a left semi join, so the test runs it as a query restarted
+    // from a checkpoint of an earlier version, which only warns.
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+        SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key -> "true") {
       val (leftInput, rightInput, joined) =
         leftSemiJoin("leftTime = rightTime", rightWatermark = false)
       testStream(joined)(
@@ -3203,13 +3606,18 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
 
   // America/Los_Angeles has daylight saving time, so a day there can be 23 or 25 hours, and UTC
   // has a fixed offset, so a day there is 24 hours, as the solver counts it.
+  // In America/Los_Angeles the rules for new checkpoints lower the right cutoff by an hour, so
+  // the right rows below are not evicted in the batch that stores them. Those cases use the
+  // earlier rules, which still evict them there.
   for ((zone, exact) <- Seq("America/Los_Angeles" -> false, "UTC" -> true);
       (condition, index) <- wholeDayBounds.zipWithIndex) {
     val action = if (exact) "skips" else "stores"
     test(s"left semi join $action evicted right rows under whole days in $zone, " +
         s"bound ${index + 1}") {
       withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
-          SQLConf.SESSION_LOCAL_TIMEZONE.key -> zone) {
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> zone,
+          SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT.key ->
+            (!exact).toString) {
         val (leftInput, rightInput, joined) = leftSemiJoin(condition)
         val day = 86400
         testStream(joined)(
@@ -3500,6 +3908,7 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
 
   // A left semi join over a union. Only the first union input has a watermark, so the second
   // one, when it has no data in a micro-batch, is an empty relation the optimizer could prune.
+  // The watermark on rt bounds the state of the left input, as a left semi join requires.
   private def leftSemiJoinOverUnion(): (MemoryStream[(Int, Int)], MemoryStream[(Int, Int)],
       MemoryStream[(Int, Int)], DataFrame) = {
     val input1 = MemoryStream[(Int, Int)]
@@ -3510,6 +3919,7 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
     val left = withTime(input1).withWatermark("lt", "10 seconds").union(withTime(input2))
     val right = rightInput.toDF().toDF("rk", "s")
       .select($"rk", timestamp_seconds($"s").as("rt"))
+      .withWatermark("rt", "10 seconds")
     val joined = left.join(right, expr("lk = rk AND lt = rt"), "left_semi")
       .select($"lk", $"lt".cast("long"))
     (input1, input2, rightInput, joined)
@@ -3523,7 +3933,8 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
 
   test("SPARK-62057: left semi join over a union whose input starts late") {
     val (input1, input2, rightInput, joined) = leftSemiJoinOverUnion()
-    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+        SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key -> "true") {
       testStream(joined)(
         MultiAddData(input1, (1, 5))(rightInput, (1, 5)),
         CheckNewAnswer((1, 5L)),
@@ -3543,7 +3954,10 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
     val key = SQLConf.PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN.key
     withTempDir { checkpointDir =>
       val (input1, _, rightInput, joined) = leftSemiJoinOverUnion()
-      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      // The join is pushed below the union, so pruning the empty input2 changes the number of
+      // joins.
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+          SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key -> "true") {
         // Write the checkpoint as earlier versions do: the empty input2 is pruned.
         testStream(joined)(
           StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
@@ -3554,17 +3968,7 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
           StopStream)
 
         // Remove the conf from the offset log, as in a checkpoint written before it existed.
-        new File(checkpointDir, "offsets").listFiles().foreach { file =>
-          if (file.getName.endsWith(".crc")) {
-            assert(file.delete())
-          } else {
-            val content = Files.readString(file.toPath)
-            val updated = content.replace(s""""$key":"true",""", "")
-              .replace(s""","$key":"true"""", "")
-            assert(!updated.contains(key))
-            Files.writeString(file.toPath, updated)
-          }
-        }
+        removeConfFromOffsetLog(checkpointDir, key, "true")
 
         // The legacy value applies, so the plan keeps a single join and finds its state.
         testStream(joined)(
@@ -3572,6 +3976,171 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
           MultiAddData(input1, (3, 7))(rightInput, (3, 7)),
           CheckNewAnswer((3, 7L)),
           assertNumJoins(1))
+      }
+    }
+  }
+
+  test("SPARK-62478: a stream-stream join over a union is one stateful join") {
+    val (input1, input2, rightInput, joined) = leftSemiJoinOverUnion()
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      testStream(joined)(
+        MultiAddData(input1, (1, 5))(rightInput, (1, 5)),
+        CheckNewAnswer((1, 5L)),
+        assertNumJoins(1),
+        // The left row waits in the state of the one join for its match.
+        AddData(input2, (2, 6)),
+        CheckNewAnswer(),
+        AddData(rightInput, (2, 6)),
+        CheckNewAnswer((2, 6L)),
+        assertNumJoins(1))
+    }
+  }
+
+  test("SPARK-62478: a checkpoint without the conf keeps one join per union input") {
+    val key = SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key
+    withTempDir { checkpointDir =>
+      val (input1, input2, rightInput, joined) = leftSemiJoinOverUnion()
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+        // Write the checkpoint as earlier versions do: one join per union input. The row of
+        // input2 waits in the state of the second join.
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
+            additionalConfs = Map(key -> "true")),
+          MultiAddData((input1, Seq((1, 5))), (input2, Seq((2, 6))), (rightInput, Seq((1, 5)))),
+          CheckNewAnswer((1, 5L)),
+          assertNumJoins(2),
+          StopStream)
+
+        // Remove the conf from the offset log, as in a checkpoint written before it existed.
+        removeConfFromOffsetLog(checkpointDir, key, "true")
+
+        // The legacy value applies, so the plan keeps both joins and the second one finds the
+        // row of input2 in its state.
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+          AddData(rightInput, (2, 6)),
+          CheckNewAnswer((2, 6L)),
+          assertNumJoins(2))
+      }
+    }
+  }
+
+  /** A left semi join of a streaming aggregation of `left` with `right`, streaming or batch. */
+  private def leftSemiJoinOverAggregate(left: DataFrame, right: DataFrame): DataFrame = {
+    val aggregated = left.toDF("lk", "t")
+      .select($"lk", timestamp_seconds($"t").as("lt"))
+      .withWatermark("lt", "0 seconds")
+      .groupBy("lk", "lt").count()
+    val rightWithTime = right.toDF("rk", "s")
+      .select($"rk", timestamp_seconds($"s").as("rt"))
+      .withWatermark("rt", "0 seconds")
+    aggregated.join(rightWithTime, expr("lk = rk AND lt = rt"), "left_semi")
+      .select($"lk", $"lt".cast("long"), $"count")
+  }
+
+  private def assertJoinAboveAggregate(above: Boolean): AssertOnQuery = AssertOnQuery { q =>
+    val plan = q.lastExecution.executedPlan
+    val joins = plan.collect { case j: StreamingSymmetricHashJoinExec => j }
+    assert(joins.size == 1, plan)
+    assert(joins.head.exists(_.isInstanceOf[StateStoreSaveExec]) == above, plan)
+    true
+  }
+
+  test("SPARK-63142: left semi join over an aggregation in a micro-batch without right data") {
+    val leftRows = Seq((1, 5), (2, 10), (3, 15), (4, 20), (5, 100), (6, 200))
+    val rightRows = Seq((1, 5), (2, 10), (4, 20), (5, 100), (6, 200))
+    val leftInput = MemoryStream[(Int, Int)]
+    val rightInput = MemoryStream[(Int, Int)]
+    val joined = leftSemiJoinOverAggregate(leftInput.toDF(), rightInput.toDF())
+    val batchAnswer = leftSemiJoinOverAggregate(leftRows.toDF(), rightRows.toDF()).collect()
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      testStream(joined)(
+        MultiAddData(leftInput, leftRows(0))(rightInput, rightRows(0)),
+        CheckNewAnswer(),
+        assertJoinAboveAggregate(above = true),
+        // The right input has no data, so its plan is an empty relation, which can be broadcast.
+        AddData(leftInput, leftRows(1)),
+        CheckNewAnswer((1, 5L, 1L)),
+        assertJoinAboveAggregate(above = true),
+        MultiAddData(leftInput, leftRows(2))(rightInput, rightRows(1)),
+        CheckNewAnswer(),
+        MultiAddData(leftInput, leftRows(3))(rightInput, rightRows(2)),
+        CheckNewAnswer((2, 10L, 1L)),
+        MultiAddData(leftInput, leftRows(4))(rightInput, rightRows(3)),
+        CheckNewAnswer((4, 20L, 1L)),
+        MultiAddData(leftInput, leftRows(5))(rightInput, rightRows(4)),
+        CheckNewAnswer((5, 100L, 1L)),
+        assertJoinAboveAggregate(above = true),
+        // The watermark has not passed the last group yet, so it is still in the state.
+        CheckAnswer(batchAnswer.filter(_.getInt(0) != 6).toSeq: _*))
+    }
+  }
+
+  test("SPARK-63142: a checkpoint without the conf keeps the join below the aggregation") {
+    val key = SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE.key
+    withTempDir { checkpointDir =>
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      val joined = leftSemiJoinOverAggregate(leftInput.toDF(), rightInput.toDF())
+      // A small default size lets the right input be broadcast in every micro-batch, with data
+      // or not, so earlier versions push the join below the aggregation in every micro-batch.
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+          SQLConf.DEFAULT_SIZE_IN_BYTES.key -> "1") {
+        // Write the checkpoint as earlier versions do.
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
+            additionalConfs = Map(key -> "true")),
+          MultiAddData(leftInput, (1, 5))(rightInput, (1, 5)),
+          CheckNewAnswer(),
+          assertJoinAboveAggregate(above = false),
+          StopStream)
+
+        // Remove the conf from the offset log, as in a checkpoint written before it existed.
+        removeConfFromOffsetLog(checkpointDir, key, "true")
+
+        // The legacy value applies, so the join stays below the aggregation, which counts the
+        // row of the first micro-batch from its state.
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+          MultiAddData(leftInput, (1, 5), (2, 10))(rightInput, (2, 10)),
+          CheckNewAnswer((1, 5L, 2L)),
+          assertJoinAboveAggregate(above = false))
+      }
+    }
+  }
+
+  test("SPARK-63142: left semi join over an aggregation with right micro-batches of any size") {
+    withTempDir { rightDir =>
+      val leftRows = Seq((1, 10), (2, 20), (3, 30))
+      // One file per micro-batch: small, large, then small again.
+      val rightFiles = Seq(Seq((1, 10)), (2 to 301).map(i => (i, i * 10)), Seq((302, 3020)))
+      def writeRightFile(i: Int): Unit = stringToFile(new File(rightDir, s"$i.json"),
+        rightFiles(i).map { case (k, t) => s"""{"rk":$k,"rs":$t}""" }.mkString("\n"))
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = spark.readStream.schema("rk INT, rs INT").json(rightDir.getCanonicalPath)
+      val joined = leftSemiJoinOverAggregate(leftInput.toDF(), rightInput)
+      val batchAnswer =
+        leftSemiJoinOverAggregate(leftRows.toDF(), rightFiles.flatten.toDF()).collect()
+      // The file and the left row of a micro-batch are added together, so that they land in it.
+      def microBatch(i: Int): StreamAction = StreamProgressLockedActions(Seq(
+        Execute { _ => writeRightFile(i) },
+        AddData(leftInput, leftRows(i))))
+      // The file source reports the size of its files, so a small micro-batch of the right input
+      // can be broadcast, and a large one cannot.
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "1000") {
+        testStream(joined)(
+          microBatch(0),
+          CheckNewAnswer(),
+          assertJoinAboveAggregate(above = true),
+          microBatch(1),
+          CheckNewAnswer((1, 10L, 1L)),
+          assertJoinAboveAggregate(above = true),
+          microBatch(2),
+          CheckNewAnswer((2, 20L, 1L)),
+          assertJoinAboveAggregate(above = true),
+          // The watermark has not passed the last group yet, so it is still in the state.
+          CheckAnswer(batchAnswer.filter(_.getInt(0) != 3).toSeq: _*))
       }
     }
   }
@@ -3709,42 +4278,42 @@ abstract class StreamingLeftSemiJoinSuite extends StreamingLeftSemiJoinBase {
 
 // Concrete single-mode suites for parallel CI execution and failure isolation.
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingInnerJoinWithVCFSuite extends StreamingInnerJoinSuite {
   override protected def testMode = Mode.WithVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingInnerJoinWithoutVCFSuite extends StreamingInnerJoinSuite {
   override protected def testMode = Mode.WithoutVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingOuterJoinWithVCFSuite extends StreamingOuterJoinSuite {
   override protected def testMode = Mode.WithVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingOuterJoinWithoutVCFSuite extends StreamingOuterJoinSuite {
   override protected def testMode = Mode.WithoutVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingFullOuterJoinWithVCFSuite extends StreamingFullOuterJoinSuite {
   override protected def testMode = Mode.WithVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingFullOuterJoinWithoutVCFSuite extends StreamingFullOuterJoinSuite {
   override protected def testMode = Mode.WithoutVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingLeftSemiJoinWithVCFSuite extends StreamingLeftSemiJoinSuite {
   override protected def testMode = Mode.WithVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingLeftSemiJoinWithoutVCFSuite extends StreamingLeftSemiJoinSuite {
   override protected def testMode = Mode.WithoutVCF
 }

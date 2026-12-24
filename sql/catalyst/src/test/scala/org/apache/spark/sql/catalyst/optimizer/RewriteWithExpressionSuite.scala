@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
+import org.apache.spark.sql.catalyst.expressions.variant.ParseJson
 import org.apache.spark.sql.catalyst.plans.{Inner, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical.{CreateVariable, DefaultValueExpression, DeleteFromTable, ExternalLookupCacheOptions, ExternalLookupJoin, LocalRelation, LogicalPlan, MergeRows, Project}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
@@ -513,10 +514,11 @@ class RewriteWithExpressionSuite extends PlanTest {
     })
     assert(Optimizer.execute(delete) == delete)
 
-    // Read once, it is inlined as anywhere else.
-    assert(Optimizer.execute(DeleteFromTable(testRelation,
-      With(definition) { case Seq(ref) => ref < 10 })) ==
-      DeleteFromTable(testRelation, definition < 10))
+    // Read once, it is inlined as anywhere else. `copy` keeps the command's output attributes,
+    // which the rule must not replace.
+    val deleteReadOnce = DeleteFromTable(testRelation,
+      With(definition) { case Seq(ref) => ref < 10 })
+    assert(Optimizer.execute(deleteReadOnce) == deleteReadOnce.copy(condition = definition < 10))
   }
 
   test("SPARK-59962: a definition in a DECLARE VARIABLE default is not inlined like a command's") {
@@ -1054,5 +1056,45 @@ class RewriteWithExpressionSuite extends PlanTest {
       noCache, lookup.output)
     assert(RewriteWithExpression(join) ===
       join.copy(condition = Some(keysEqual && (department >= "A" && department <= "Z"))))
+  }
+
+  test("SPARK-60338: a With in a Variant canonicalization stays in a filtered aggregate") {
+    val relation = LocalRelation($"json".string, $"i".int, $"ok".boolean)
+    val Seq(json, i, ok) = relation.output
+    // The struct is not cheap and the canonicalization reads it once per field, so it is the
+    // definition of a With that is worth memoizing.
+    val struct = namedStruct(Literal("v"), ParseJson(json), Literal("i"), i)
+    val canonical = InsertVariantCanonicalization.canonicalizeVariantsRecursively(struct)
+    assert(canonical.exists(_.isInstanceOf[With]))
+    val plan = relation.groupBy()(collectSet(canonical, Some(ok)).as("col"))
+    // A projection below the aggregate would evaluate the struct for the rows that the filter
+    // excludes too, and fail the query on a row whose JSON is invalid.
+    assert(RewriteWithExpression(plan) === plan)
+  }
+
+  test("SPARK-62678: a row value ordering reads its leading field in place after a rebuild") {
+    val a = testRelation.output.head
+    // `(rand(0), a) < (0.5D, 2)` reads its nondeterministic leading field through a `With`.
+    val replacement = RowValueComparison(
+      "<", Seq(Rand(0L), a), Seq(Literal(0.5D), Literal(2))).replacement
+    assert(replacement.exists(_.isInstanceOf[With]), replacement)
+    // Rebuild every `With` with `copy`, which carries no tree-node tags, as a rule may.
+    def rebuild(e: Expression): Expression = {
+      val children = e.children.map(rebuild)
+      e match {
+        case w: With =>
+          val defs = children.tail.map(_.asInstanceOf[CommonExpressionDef])
+          w.copy(child = children.head, defs = defs)
+        case other => other.withNewChildren(children)
+      }
+    }
+    val rebuilt = rebuild(replacement)
+    assert(rebuilt.collect {
+      case w: With => w.getTagValue(MemoizeSimpleCaseOperand.READ_IN_PLACE)
+    }.forall(_.isEmpty), rebuilt)
+    // A projection below the filter would read the field for every row, also where the comparison
+    // does not reach it, so the `With` stays in the condition.
+    val plan = testRelation.where(rebuilt)
+    assert(RewriteWithExpression(plan) === plan)
   }
 }

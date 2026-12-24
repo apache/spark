@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.util
 
+import java.util.TimeZone
+
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.EXPR
 import org.apache.spark.sql.catalyst.expressions._
@@ -30,18 +32,55 @@ import org.apache.spark.sql.connector.expressions.aggregate.{AggregateFunc, Avg,
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, And => V2And, Not => V2Not, Or => V2Or, Predicate => V2Predicate}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{AnyTimestampNanoType, BooleanType, DataType, IntegerType,
-  StringType}
+  MapType, StringType, TimestampNTZNanosType, TimestampNTZType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * The builder to generate V2 expressions from catalyst expressions.
+ *
+ * @param e the catalyst expression to translate.
+ * @param isPredicate whether `e` is used as a predicate.
+ * @param checkTimeZone whether to refuse a time-zone-dependent cast or datetime field extraction
+ *                      whose time zone has other rules than the JVM default time zone. Push-down
+ *                      keeps the default, so that a source does not evaluate such an expression in
+ *                      its own zone (see [[pushdownLosesTimeZone]]). DDL metadata conversions
+ *                      (CHECK constraint predicates, column defaults, generation expressions) pass
+ *                      `false`: their V2 forms describe the condition or value rather than a
+ *                      source evaluation, and Spark itself consumes them on write.
  */
-class V2ExpressionBuilder(e: Expression, isPredicate: Boolean = false) extends Logging  {
+class V2ExpressionBuilder(
+    e: Expression,
+    isPredicate: Boolean = false,
+    checkTimeZone: Boolean = true) extends Logging  {
+
+  // The legacy conf restores the zone-ignoring translation for every caller.
+  private val guardTimeZone: Boolean =
+    checkTimeZone && !SQLConf.get.getConf(SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE)
 
   // Gives casts of 'epoch' their values first, so that the folding case also folds the
   // expressions around them.
   def build(): Option[V2Expression] =
     generateExpression(SpecialDatetimeValues.withEpochValues(e), isPredicate)
+
+  // A V2 Cast and Extract carry no time zone, and JDBC exchanges timestamps in the JVM default
+  // zone, so a zone-dependent expression whose zone has other rules yields other results remotely.
+  private def pushdownLosesTimeZone(expr: Expression): Boolean = {
+    def zoneOf(e: TimeZoneAwareExpression, input: DataType): Option[String] = input match {
+      case _: TimestampNTZType | _: TimestampNTZNanosType => None
+      case _ => e.timeZoneId
+    }
+    val timeZoneId = expr match {
+      case c: Cast if c.needsTimeZone => c.timeZoneId
+      case f: GetTimeField => zoneOf(f, f.child.dataType)
+      case _ => None
+    }
+    // TimeZone.getDefault is the zone of the JVM that plans the query (the driver). This assumes
+    // the source evaluates the pushed expression in that same zone; a deployment whose executors
+    // run in a different JVM zone can still lose a valid push-down or keep a wrong one.
+    timeZoneId.exists { tz =>
+      DateTimeUtils.getZoneId(tz).getRules != TimeZone.getDefault.toZoneId.getRules
+    }
+  }
 
   def buildPredicate(): Option[V2Predicate] = {
     if (isPredicate) {
@@ -122,6 +161,7 @@ class V2ExpressionBuilder(e: Expression, isPredicate: Boolean = false) extends L
       } else {
         generateExpression(constantExpr, isPredicate)
       }
+    case _ if guardTimeZone && pushdownLosesTimeZone(expr) => None
     case col @ ColumnOrField(nameParts) =>
       val ref = FieldReference(nameParts)
       if (isPredicate && col.dataType.isInstanceOf[BooleanType]) {
@@ -129,6 +169,10 @@ class V2ExpressionBuilder(e: Expression, isPredicate: Boolean = false) extends L
       } else {
         Some(ref)
       }
+    // The tag only says that the column or field is not NULL where it is evaluated, which does
+    // not change its value there.
+    case KnownNotNull(col @ ColumnOrField(_)) =>
+      generateExpression(col, isPredicate)
     case InSet(child, hset) =>
       generateCharPadInSet(child, hset).orElse {
         generateExpression(child).map { v =>
@@ -178,6 +222,11 @@ class V2ExpressionBuilder(e: Expression, isPredicate: Boolean = false) extends L
     // Only `SpecialDatetimeValues` gives such a cast its value, so a cast left here has no V2
     // form, like `current_date()`. `build` gives a cast of 'epoch' its value first if it can.
     case c: Cast if c.specialDatetimeValue.isDefined => None
+    // A cast that can apply `spark.sql.mapKeyDedupPolicy` to a map it returns, in any eval mode,
+    // e.g. MAP<BIGINT, INT> to MAP<DOUBLE, INT> or VARIANT to MAP<STRING COLLATE UTF8_LCASE, INT>,
+    // stays in Spark, as the connector form carries no dedup policy.
+    case Cast(child, dataType, _, _) if Cast.mayApplyMapKeyDedupPolicy(child.dataType, dataType) =>
+      None
     case Cast(child, dataType, _, evalMode)
         if evalMode == EvalMode.ANSI || Cast.canUpCast(child.dataType, dataType) =>
       generateExpression(child).map(v => new V2Cast(v, child.dataType, dataType))
@@ -320,7 +369,8 @@ class V2ExpressionBuilder(e: Expression, isPredicate: Boolean = false) extends L
         overlay.children
       }
       generateExpressionWithNameByChildren("OVERLAY", children, overlay.dataType, isPredicate)
-    case _: DateAdd => generateExpressionWithName("DATE_ADD", expr, isPredicate)
+    // A null-on-error DateAdd, from try_add, stays in Spark: a source's DATE_ADD may fail instead.
+    case d: DateAdd if !d.nullOnError => generateExpressionWithName("DATE_ADD", expr, isPredicate)
     case _: DateDiff => generateExpressionWithName("DATE_DIFF", expr, isPredicate)
     case _: TruncDate => generateExpressionWithName("TRUNC", expr, isPredicate)
     case Second(child, _) =>
@@ -370,7 +420,14 @@ class V2ExpressionBuilder(e: Expression, isPredicate: Boolean = false) extends L
         case _ =>
           None
       }
-    case v: VariantGet if v.path.foldable =>
+    // An extraction into a map whose key collation lacks binary equality applies
+    // `spark.sql.mapKeyDedupPolicy`, see `VariantGet.buildMap`, which the connector form does not
+    // carry, as for a cast that can apply it, see `Cast.mayApplyMapKeyDedupPolicy`.
+    case v: VariantGet if v.targetType.existsRecursively {
+        case m: MapType => VariantGet.deduplicatesMapKeys(m, allowDuplicateMapKeys = false)
+        case _ => false
+      } => None
+    case v: VariantGet if v.path.foldable && !v.hasWildcardPath =>
       (Option(v.path.eval()).map(_.toString), generateExpression(v.child)) match {
         case (Some(path), Some(colRef: FieldReference))
             if !v.legacyPathBackslashAsLiteral ||

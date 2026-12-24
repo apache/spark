@@ -41,7 +41,7 @@ import org.apache.spark.sql.errors.DataTypeErrors.toSQLType
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExtractV2Table}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, MapType, MetadataBuilder, StringType, StructType}
+import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, LongType, MapType, MetadataBuilder, StringType, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
@@ -128,14 +128,41 @@ trait V2WriteCommand
     assert(table.resolved && query.resolved,
       "`outputResolved` can only be called when `table` and `query` are both resolved.")
     // If the table doesn't require schema match, we don't need to resolve the output columns.
-    table.skipSchemaResolution || areCompatible(query.output, table.output)
+    table.skipSchemaResolution ||
+      (!hasPendingCharVarcharWriteCheck && areCompatible(query.output, table.output) &&
+        !hasWidenedUnionVarchar(query.output))
   }
+
+  // True when `query.output` and `table.output` already match in names, types, and nullability,
+  // so `ResolveOutputRelation` only needs to run pending CHAR/VARCHAR write-side checks rather
+  // than store-assignment coercion.
+  private[catalyst] def isOutputSchemaCompatible: Boolean = {
+    areCompatible(query.output, table.output)
+  }
+
+  // For a DataSourceV2Relation with CHAR/VARCHAR columns, WriteOutputResolution must run at least
+  // once to apply write-side length checks (even when input and output column names and declared
+  // types already match) and clean the raw-type metadata from `table.output`.
+  private def hasPendingCharVarcharWriteCheck: Boolean = table match {
+    case r: DataSourceV2Relation =>
+      CharVarcharUtils.shouldApplyWriteSideLengthCheck(SQLConf.get) &&
+        r.output.exists(attr => CharVarcharUtils.getRawTypeString(attr.metadata).isDefined)
+    case _ => false
+  }
+
+  // A union whose declared VARCHAR type was widened trusts each SELECT's declared type to bound
+  // its values, which a table or view created from a union with a STRING SELECT does not. So such
+  // a write always gets the output projection and its length check, as when the types differ.
+  // That also keeps the write resolved when the optimizer rebuilds the union.
+  private def hasWidenedUnionVarchar(attrs: Seq[Attribute]): Boolean =
+    attrs.exists(_.metadata.contains(CharVarcharUtils.UNION_FIRST_SELECT_TYPE_METADATA_KEY))
 
   protected def areCompatible(inAttrs: Seq[Attribute], outAttrs: Seq[Attribute]): Boolean = {
     inAttrs.size == outAttrs.size && inAttrs.zip(outAttrs).forall {
       case (inAttr, outAttr) =>
-        val inType = CharVarcharUtils.getRawType(inAttr.metadata).getOrElse(inAttr.dataType)
-        val outType = CharVarcharUtils.getRawType(outAttr.metadata).getOrElse(outAttr.dataType)
+        val inType = CharVarcharUtils.getRawTypeWithNullability(inAttr).getOrElse(inAttr.dataType)
+        val outType =
+          CharVarcharUtils.getRawTypeWithNullability(outAttr).getOrElse(outAttr.dataType)
         // names and types must match, nullability must be compatible
         inAttr.name == outAttr.name &&
           DataType.equalsIgnoreCompatibleNullability(inType, outType) &&
@@ -179,7 +206,9 @@ case class AppendData(
     isByName: Boolean,
     withSchemaEvolution: Boolean,
     write: Option[Write] = None,
-    analyzedQuery: Option[LogicalPlan] = None) extends V2WriteCommand with TransactionalWrite {
+    analyzedQuery: Option[LogicalPlan] = None,
+    override val output: Seq[Attribute] = V2CommandOutputs.insertOutput)
+  extends V2WriteCommand with TransactionalWrite {
   override val writePrivileges: Set[TableWritePrivilege] = Set(TableWritePrivilege.INSERT)
   override def withNewQuery(newQuery: LogicalPlan): AppendData = copy(query = newQuery)
   override def withNewTable(newTable: NamedRelation): AppendData = copy(table = newTable)
@@ -224,8 +253,10 @@ object AppendData {
 case class InsertOnlyMerge(
     table: NamedRelation,
     query: LogicalPlan,
+    override val output: Seq[Attribute],
     write: Option[Write] = None,
-    analyzedQuery: Option[LogicalPlan] = None) extends V2WriteCommand with TransactionalWrite {
+    analyzedQuery: Option[LogicalPlan] = None)
+  extends V2WriteCommand with TransactionalWrite {
   override val isByName: Boolean = false
   override val withSchemaEvolution: Boolean = false
   override val writePrivileges: Set[TableWritePrivilege] = Set(TableWritePrivilege.INSERT)
@@ -247,7 +278,9 @@ case class OverwriteByExpression(
     isByName: Boolean,
     withSchemaEvolution: Boolean,
     write: Option[Write] = None,
-    analyzedQuery: Option[LogicalPlan] = None) extends V2WriteCommand with TransactionalWrite {
+    analyzedQuery: Option[LogicalPlan] = None,
+    override val output: Seq[Attribute] = V2CommandOutputs.insertOutput)
+  extends V2WriteCommand with TransactionalWrite {
   override val writePrivileges: Set[TableWritePrivilege] =
     Set(TableWritePrivilege.INSERT, TableWritePrivilege.DELETE)
   override lazy val resolved: Boolean = {
@@ -307,7 +340,9 @@ case class OverwritePartitionsDynamic(
     writeOptions: Map[String, String],
     isByName: Boolean,
     withSchemaEvolution: Boolean,
-    write: Option[Write] = None) extends V2WriteCommand with TransactionalWrite {
+    write: Option[Write] = None,
+    override val output: Seq[Attribute] = V2CommandOutputs.insertOutput)
+  extends V2WriteCommand with TransactionalWrite {
   override val writePrivileges: Set[TableWritePrivilege] =
     Set(TableWritePrivilege.INSERT, TableWritePrivilege.DELETE)
   override def withNewQuery(newQuery: LogicalPlan): OverwritePartitionsDynamic = {
@@ -439,6 +474,7 @@ object RowLevelWrite {
  * @param condition a condition that defines matching groups
  * @param query a query with records that should replace the records that were read
  * @param originalTable a plan for the original table for which the row-level command was triggered
+ * @param output the output attributes inherited from the original row-level command
  * @param groupFilterCondition a condition that can be used to filter groups at runtime
  * @param write a logical write, if already constructed
  */
@@ -448,6 +484,7 @@ case class ReplaceData(
     query: LogicalPlan,
     originalTable: NamedRelation,
     projections: ReplaceDataProjections,
+    override val output: Seq[Attribute],
     groupFilterCondition: Option[Expression] = None,
     write: Option[Write] = None) extends RowLevelWrite {
 
@@ -533,6 +570,7 @@ case class ReplaceData(
  * @param query a query with a delta of records that should written
  * @param originalTable a plan for the original table for which the row-level command was triggered
  * @param projections projections for row ID, row, metadata attributes
+ * @param output the output attributes inherited from the original row-level command
  * @param groupFilterCondition a condition that can be used to filter groups at runtime
  * @param write a logical write, if already constructed
  */
@@ -542,6 +580,7 @@ case class WriteDelta(
     query: LogicalPlan,
     originalTable: NamedRelation,
     projections: WriteDeltaProjections,
+    override val output: Seq[Attribute],
     groupFilterCondition: Option[Expression] = None,
     write: Option[DeltaWrite] = None) extends RowLevelWrite {
 
@@ -795,7 +834,8 @@ case class CreateTableAsSelect(
     isAnalyzed: Boolean = false,
     // Null writeDistributionMode means the statement did not request one.
     writeDistributionMode: WriteDistributionMode = null,
-    writeOrdering: Seq[V2SortOrder] = Seq.empty)
+    writeOrdering: Seq[V2SortOrder] = Seq.empty,
+    override val output: Seq[Attribute] = V2CommandOutputs.insertOutput)
   extends V2CreateTableAsSelectPlan {
 
   override def markAsAnalyzed(ac: AnalysisContext): LogicalPlan = copy(isAnalyzed = true)
@@ -1045,7 +1085,8 @@ case class ReplaceTableAsSelect(
     isAnalyzed: Boolean = false,
     // Null writeDistributionMode means the statement did not request one.
     writeDistributionMode: WriteDistributionMode = null,
-    writeOrdering: Seq[V2SortOrder] = Seq.empty)
+    writeOrdering: Seq[V2SortOrder] = Seq.empty,
+    override val output: Seq[Attribute] = V2CommandOutputs.insertOutput)
   extends V2CreateTableAsSelectPlan {
 
   override def markAsAnalyzed(ac: AnalysisContext): LogicalPlan = {
@@ -1196,17 +1237,39 @@ object DescribeColumn {
     import org.apache.spark.SparkException
     import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
     import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute}
-    import org.apache.spark.sql.catalyst.util.toPrettySQL
     import org.apache.spark.sql.errors.QueryCompilationErrors
     column match {
       case u: UnresolvedAttribute => u.nameParts
       case a: Attribute => a.qualifier :+ a.name
-      case Alias(child, _) =>
-        throw QueryCompilationErrors.commandNotSupportNestedColumnError(
-          "DESC TABLE COLUMN", toPrettySQL(child))
+      case a: Alias =>
+        throw QueryCompilationErrors.describeNestedColumnNotSupportedError(
+          nestedColumnNameParts(a))
       case _ =>
         throw SparkException.internalError(s"[BUG] unexpected column expression: $column")
     }
+  }
+
+  /**
+   * The name parts of a nested column that `ResolveReferences` resolved to field extractions,
+   * such as `col`, `x` for `Alias(GetStructField(col, _, Some("x")), "x")` or `m`, `x` for
+   * `Alias(GetMapValue(m, Literal("x")), "x")`. Reading them from the extractions keeps field
+   * names that contain dots intact.
+   */
+  def nestedColumnNameParts(column: Expression): Seq[String] = {
+    def nameParts(e: Expression): Option[Seq[String]] = e match {
+      case Alias(child, _) => nameParts(child)
+      case a: Attribute => Some(Seq(a.name))
+      case g: GetStructField => nameParts(g.child).map(_ :+ g.extractFieldName)
+      case g: GetArrayStructFields => nameParts(g.child).map(_ :+ g.field.name)
+      case GetMapValue(child, Literal(key, _: StringType)) if key != null =>
+        nameParts(child).map(_ :+ key.toString)
+      case _ => None
+    }
+    val unaliased = column match {
+      case Alias(child, _) => child
+      case other => other
+    }
+    nameParts(column).getOrElse(Seq(toPrettySQL(unaliased)))
   }
 }
 
@@ -1215,7 +1278,8 @@ object DescribeColumn {
  */
 case class DeleteFromTable(
     table: LogicalPlan,
-    condition: Expression)
+    condition: Expression,
+    override val output: Seq[Attribute] = V2CommandOutputs.deleteOutput)
   extends UnaryCommand with TransactionalWrite with SupportsSubquery {
   override def child: LogicalPlan = table
   override protected def withNewChildInternal(newChild: LogicalPlan): DeleteFromTable =
@@ -1233,6 +1297,7 @@ case class DeleteFromTable(
 case class DeleteFromTableWithFilters(
     table: LogicalPlan,
     condition: Seq[Predicate],
+    override val output: Seq[Attribute],
     options: CaseInsensitiveStringMap = CaseInsensitiveStringMap.empty()) extends LeafCommand
 
 /**
@@ -1241,7 +1306,8 @@ case class DeleteFromTableWithFilters(
 case class UpdateTable(
     table: LogicalPlan,
     assignments: Seq[Assignment],
-    condition: Option[Expression])
+    condition: Option[Expression],
+    override val output: Seq[Attribute] = V2CommandOutputs.updateOutput)
   extends UnaryCommand with TransactionalWrite with SupportsSubquery {
 
   lazy val aligned: Boolean = AssignmentUtils.aligned(table.output, assignments)
@@ -1276,7 +1342,8 @@ case class MergeIntoTable(
     matchedActions: Seq[MergeAction],
     notMatchedActions: Seq[MergeAction],
     notMatchedBySourceActions: Seq[MergeAction],
-    withSchemaEvolution: Boolean)
+    withSchemaEvolution: Boolean,
+    override val output: Seq[Attribute] = V2CommandOutputs.mergeOutput)
     extends BinaryCommand
     with WriteWithSchemaEvolution
     with SupportsSubquery
@@ -1544,6 +1611,37 @@ case class Assignment(key: Expression, value: Expression) extends Expression
 }
 
 /**
+ * The output attributes of DSv2 write commands, which return the number of rows they affected.
+ * Counts that Spark doesn't know are -1. Each call creates new attributes, or none if
+ * `spark.sql.legacy.emptyV2WriteCommandOutput` is true.
+ */
+object V2CommandOutputs {
+  private def commandOutput(output: => Seq[Attribute]): Seq[Attribute] = {
+    if (SQLConf.get.getConf(SQLConf.LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT)) {
+      Nil
+    } else {
+      output
+    }
+  }
+
+  def insertOutput: Seq[Attribute] = commandOutput(Seq(
+    AttributeReference("num_affected_rows", LongType, nullable = false)(),
+    AttributeReference("num_inserted_rows", LongType, nullable = false)()))
+
+  def deleteOutput: Seq[Attribute] = commandOutput(Seq(
+    AttributeReference("num_affected_rows", LongType, nullable = false)()))
+
+  def updateOutput: Seq[Attribute] = commandOutput(Seq(
+    AttributeReference("num_affected_rows", LongType, nullable = false)()))
+
+  def mergeOutput: Seq[Attribute] = commandOutput(Seq(
+    AttributeReference("num_affected_rows", LongType, nullable = false)(),
+    AttributeReference("num_updated_rows", LongType, nullable = false)(),
+    AttributeReference("num_deleted_rows", LongType, nullable = false)(),
+    AttributeReference("num_inserted_rows", LongType, nullable = false)()))
+}
+
+/**
  * Marker trait for write operations that participate in a DSv2 transaction.
  *
  * Implementations are expected to target a DSv2 catalog backed by a
@@ -1774,6 +1872,37 @@ case class DropFunction(
     child: LogicalPlan,
     ifExists: Boolean) extends UnaryCommand {
   override protected def withNewChildInternal(newChild: LogicalPlan): DropFunction =
+    copy(child = newChild)
+}
+
+/**
+ * The logical plan of CREATE PROCEDURE. Parameter metadata contains mode, default, and comment;
+ * codeLiteral retains the original validated SQL body. Only invoker rights are supported.
+ */
+case class CreateProcedure(
+    child: LogicalPlan,
+    paramText: Option[String],
+    paramSchema: Option[StructType],
+    codeLiteral: Option[String],
+    comment: Option[String],
+    collation: Option[String],
+    isDeterministic: Option[Boolean],
+    language: RoutineLanguage,
+    ignoreIfExists: Boolean,
+    replace: Boolean) extends UnaryCommand {
+  override protected def withNewChildInternal(newChild: LogicalPlan): CreateProcedure =
+    copy(child = newChild)
+}
+
+/**
+ * The logical plan of the DROP PROCEDURE command.
+ *
+ * Note: analysis and execution of stored procedures are not implemented yet.
+ */
+case class DropProcedure(
+    child: LogicalPlan,
+    ifExists: Boolean) extends UnaryCommand {
+  override protected def withNewChildInternal(newChild: LogicalPlan): DropProcedure =
     copy(child = newChild)
 }
 

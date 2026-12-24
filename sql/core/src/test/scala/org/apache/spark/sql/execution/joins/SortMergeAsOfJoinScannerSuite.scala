@@ -17,11 +17,12 @@
 
 package org.apache.spark.sql.execution.joins
 
-import java.lang.management.ManagementFactory
+import java.io.File
+import java.nio.file.Files
 import java.time.{Duration, Period}
 import java.util.concurrent.atomic.AtomicInteger
 
-import com.sun.management.UnixOperatingSystemMXBean
+import scala.util.Try
 
 import org.apache.spark.{LocalSparkContext, SparkConf, SparkContext, SparkException,
   SparkFunSuite}
@@ -144,7 +145,7 @@ class SortMergeAsOfJoinScannerSuite extends SparkFunSuite with LocalSparkContext
   }
 
   test("buffered scan closes the spill readers of a group it leaves early") {
-    assume(openFileCount().isDefined, "needs a JVM that counts its open files")
+    assume(openSpillFileCount().isDefined, "needs /proc/self/fd to list the open files")
     // Without read-ahead, each spill reader holds one open file and no extra thread.
     sc = new SparkContext("local", "SortMergeAsOfJoinScannerSuite",
       new SparkConf(false).set(UNSAFE_SORTER_SPILL_READ_AHEAD_ENABLED, false))
@@ -158,8 +159,7 @@ class SortMergeAsOfJoinScannerSuite extends SparkFunSuite with LocalSparkContext
         assert(matchedKeys == spilledScanLeftKeys.toList)
         // Every left row leaves the scan early, with the later spill files of the group still
         // unread. Readers left open would keep those files open until the task ended.
-        assert(openedFiles < spilledScanLeftKeys.size / 2,
-          s"the scan left $openedFiles more files open")
+        assert(openedFiles <= 0, s"the scan left $openedFiles more spill files open")
       }
     }
   }
@@ -829,18 +829,22 @@ private object SortMergeAsOfJoinScannerSuite {
   /** Left keys of `spilledScan`: each one is near the start of the right keys. */
   val spilledScanLeftKeys: Seq[Int] = 1 to 16
 
-  /** The number of files this JVM has open, if it can tell. */
-  def openFileCount(): Option[Long] = ManagementFactory.getOperatingSystemMXBean match {
-    case unix: UnixOperatingSystemMXBean => Some(unix.getOpenFileDescriptorCount)
-    case _ => None
-  }
+  /**
+   * The number of spill files (temp_local_ blocks) this JVM has open, if it can list its open
+   * files. Only spill files count, since other threads open files too.
+   */
+  def openSpillFileCount(): Option[Int] =
+    Option(new File("/proc/self/fd").listFiles()).map(_.count { fd =>
+      // A file closed after the listing has no link left to read.
+      Try(Files.readSymbolicLink(fd.toPath).toString).toOption.exists(_.contains("temp_local_"))
+    })
 
   /**
    * Runs a buffered scan in `direction` over a right group of 50 rows that spills every 10 rows.
-   * Returns the right key of each output row, and how many more files the JVM has open after the
-   * scan than before it, while the task still runs.
+   * Returns the right key of each output row, and how many more spill files the JVM has open
+   * after the scan than before it, while the task still runs.
    */
-  def spilledScan(direction: AsOfJoinDirection): (List[Int], Long) = {
+  def spilledScan(direction: AsOfJoinDirection): (List[Int], Int) = {
     val leftKey = AttributeReference("leftKey", IntegerType)()
     val rightKey = AttributeReference("rightKey", IntegerType)()
     val asOfCondition = direction match {
@@ -850,10 +854,10 @@ private object SortMergeAsOfJoinScannerSuite {
     }
     val scanner = newScanner(leftKey, rightKey, spilledScanLeftKeys, 0 until 50, asOfCondition,
       direction = direction, inMemoryThreshold = 1, spillThreshold = 10)
-    val before = openFileCount().get
+    val before = openSpillFileCount().get
     try {
       val matchedKeys = scanner.iterator.map(_.getInt(1)).toList
-      (matchedKeys, openFileCount().get - before)
+      (matchedKeys, openSpillFileCount().get - before)
     } finally {
       scanner.close()
     }
