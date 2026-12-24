@@ -18,8 +18,9 @@
 package org.apache.spark.sql.execution.aggregate
 
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{Partial, PartialMerge}
-import org.apache.spark.sql.execution.WholeStageCodegenExec
+import org.apache.spark.sql.catalyst.expressions.aggregate.{MergeBuffer, Partial, PartialMerge}
+import org.apache.spark.sql.catalyst.plans.logical.PartialAggregate
+import org.apache.spark.sql.execution.{SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
@@ -1722,6 +1723,140 @@ class AdaptivePartialAggregationSuite extends QueryTest with SharedSparkSession
         s"expected one reset per child of the fused Union, got ${resets.length}:\n$code")
       assert(resets.distinct.length == 1,
         s"expected every child to reset the same pair of buffers, got ${resets.distinct}")
+    }
+  }
+
+  /////////////////////////////////////////////////////////////////////////////
+  // Part 4: Pushed PartialAggregate (native Partial mode below Join).
+  /////////////////////////////////////////////////////////////////////////////
+
+  private def isPushedPartialPhase(agg: HashAggregateExec): Boolean =
+    agg.aggregateExpressions.forall(_.mode == Partial) &&
+      !agg.aggregateExpressions.exists(_.aggregateFunction.isInstanceOf[MergeBuffer]) &&
+      agg.requiredChildDistributionExpressions.isEmpty &&
+      agg.logicalLink.exists(_.isInstanceOf[PartialAggregate])
+
+  private def passThroughRowsPushed(df: DataFrame): Long =
+    collect(df.queryExecution.executedPlan) {
+      case agg: HashAggregateExec if isPushedPartialPhase(agg) => passThroughRows(agg)
+    }.sum
+
+  private def pushedPartialAggConfs(wholeStage: Boolean): Seq[(String, String)] = Seq(
+    SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "1.0",
+    SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+    SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> s"$wholeStage",
+    SQLConf.ENABLE_TWOLEVEL_AGG_MAP.key -> "true",
+    // Disable ReplaceHashWithSortAgg so RangeExec's sorted `id` output doesn't turn the pushed
+    // HashAggregateExec into a SortAggregateExec before we inspect pass-through & FastHashMap.
+    SQLConf.REPLACE_HASH_WITH_SORT_AGG_ENABLED.key -> "false")
+
+  private def hasOwnPushedPartialAgg(plan: SparkPlan): Boolean = plan match {
+    case _: WholeStageCodegenExec => false
+    case agg: HashAggregateExec if isPushedPartialPhase(agg) => true
+    case p => p.children.exists(hasOwnPushedPartialAgg)
+  }
+
+  test("pushed PartialAggregate uses fast hash map and adaptive pass-through natively") {
+    for (ansi <- Seq(true, false); wholeStage <- Seq(true, false)) {
+      withTempView("fact_hc", "dim_hc") {
+        spark.range(0, 200, 1, 2).selectExpr("id", "id as v").createOrReplaceTempView("fact_hc")
+        spark.range(0, 200, 1, 2).selectExpr("id", "id % 5 as k").createOrReplaceTempView("dim_hc")
+        val query =
+          "SELECT dim_hc.k, sum(fact_hc.v) FROM fact_hc JOIN dim_hc ON fact_hc.id = dim_hc.id " +
+            "GROUP BY dim_hc.k"
+        val reference = withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> s"$ansi",
+          SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "false",
+          SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "-1.0") {
+          spark.sql(query).collect().toSeq
+        }
+        withSQLConf(
+          (Seq(
+            SQLConf.ANSI_ENABLED.key -> s"$ansi",
+            SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "true",
+            SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_ROWS.key -> "8") ++
+            pushedPartialAggConfs(wholeStage)): _*) {
+          val df = spark.sql(query)
+          df.collect()
+          val pushedAggs = collect(df.queryExecution.executedPlan) {
+            case agg: HashAggregateExec if isPushedPartialPhase(agg) => agg
+          }
+          assert(pushedAggs.size === 2, "expected pushed Partial-mode HashAggregateExec on both")
+          assert(pushedAggs.forall(passThroughRows(_) > 0),
+            "expected every pushed partial aggregate to bypass for a unique join key")
+          if (wholeStage) {
+            val stages = collect(df.queryExecution.executedPlan) {
+              case w: WholeStageCodegenExec if hasOwnPushedPartialAgg(w.child) => w
+            }
+            assert(stages.nonEmpty && stages.forall(_.doCodeGen()._2.body.contains("FastHashMap")),
+              "expected every pushed PartialAggregate stage below Join to use FastHashMap")
+          }
+          checkAnswer(df, reference)
+        }
+      }
+    }
+
+    // Group-only pushed PartialAggregate (LEFT SEMI right-side dedup, empty aggregateExpressions)
+    // also inherits adaptive pass-through under both codegen and interpreted execution.
+    withTempView("semi_hc_l", "semi_hc_r") {
+      spark.range(0, 200, 1, 2).selectExpr("id").createOrReplaceTempView("semi_hc_l")
+      // Use a distinct non-Range-distinctKeys right side (`id % 1000` on 201 rows -> 201 unique
+      // keys, different canonical plan from `semi_hc_l`) so DeduplicateRightSideOfLeftSemiAntiJoin
+      // pushes a group-only PartialAggregate that adaptive pass-through then bypasses.
+      spark.range(0, 201, 1, 2).selectExpr("id % 1000 as id").createOrReplaceTempView("semi_hc_r")
+      val semiQ = "SELECT l.id FROM semi_hc_l l LEFT SEMI JOIN semi_hc_r r ON l.id = r.id"
+      val semiRef = withSQLConf(
+        SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "false",
+        SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "-1.0") {
+        spark.sql(semiQ).collect().toSeq
+      }
+      Seq(true, false).foreach { wholeStage =>
+        withSQLConf(
+          (Seq(
+            SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "true",
+            SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_ROWS.key -> "8") ++
+            pushedPartialAggConfs(wholeStage)): _*) {
+          val df = spark.sql(semiQ)
+          df.collect()
+          val pushedAggs = collect(df.queryExecution.executedPlan) {
+            case agg: HashAggregateExec if isPushedPartialPhase(agg) => agg
+          }
+          assert(pushedAggs.size === 1 && pushedAggs.head.aggregateExpressions.isEmpty)
+          assert(passThroughRows(pushedAggs.head) > 0)
+          checkAnswer(df, semiRef)
+        }
+      }
+    }
+
+    withTempView("fact_lc", "dim_lc") {
+      spark.range(0, 600, 1, 2).selectExpr("id % 5 as id", "id as v")
+        .createOrReplaceTempView("fact_lc")
+      spark.range(0, 5, 1, 2).selectExpr("id", "id as k").createOrReplaceTempView("dim_lc")
+      val lcQuery =
+        "SELECT dim_lc.k, sum(fact_lc.v) FROM fact_lc JOIN dim_lc ON fact_lc.id = dim_lc.id " +
+          "GROUP BY dim_lc.k"
+      val lcRef = withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "false",
+        SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "-1.0") {
+        spark.sql(lcQuery).collect().toSeq
+      }
+      withSQLConf(
+        (Seq(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "true",
+          SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_ROWS.key -> "8") ++
+          pushedPartialAggConfs(wholeStage = true)): _*) {
+        val df = spark.sql(lcQuery)
+        df.collect()
+        val pushedAggs = collect(df.queryExecution.executedPlan) {
+          case agg: HashAggregateExec if isPushedPartialPhase(agg) => agg
+        }
+        assert(pushedAggs.size === 2, "expected pushed Partial-mode HashAggregateExec on both")
+        assert(passThroughRowsPushed(df) == 0,
+          "expected the pushed partial aggregate to keep aggregating for a repeated join key")
+        checkAnswer(df, lcRef)
+      }
     }
   }
 }

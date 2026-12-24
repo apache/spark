@@ -141,6 +141,13 @@ object DeduplicateRelations extends Rule[LogicalPlan] {
         newAggregate => newAggregate.copy(aggregateExpressions =
           newAliases(newAggregate.aggregateExpressions)))
 
+    case pa: PartialAggregate =>
+      deduplicateAndRenew[PartialAggregate](
+        existingRelations,
+        pa,
+        _.bufferAttributes.map(_.exprId.id),
+        newPa => newPa.copy(bufferAttributes = newPa.bufferAttributes.map(_.newInstance())))
+
     case s: SerializeFromObject =>
       deduplicateAndRenew[SerializeFromObject](
         existingRelations,

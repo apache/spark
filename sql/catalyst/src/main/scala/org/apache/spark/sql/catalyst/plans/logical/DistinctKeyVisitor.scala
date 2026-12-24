@@ -89,6 +89,13 @@ object DistinctKeyVisitor extends LogicalPlanVisitor[Set[ExpressionSet]] {
     projectDistinctKeys(addDistinctKey(p.child.distinctKeys, groupingExps), p.aggregateExpressions)
   }
 
+  override def visitPartialAggregate(p: PartialAggregate): Set[ExpressionSet] = {
+    // A map-side partial aggregate only deduplicates within each partition, so it cannot add its
+    // grouping keys as globally distinct, but any key already globally distinct in its child
+    // remains distinct when all its attributes are retained in `groupingExpressions`.
+    projectDistinctKeys(p.child.distinctKeys, p.groupingExpressions)
+  }
+
   override def visitDistinct(p: Distinct): Set[ExpressionSet] = Set(ExpressionSet(p.output))
 
   override def visitExcept(p: Except): Set[ExpressionSet] =

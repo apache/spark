@@ -18,10 +18,11 @@
 package org.apache.spark.sql.catalyst.statsEstimation
 
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, Literal}
-import org.apache.spark.sql.catalyst.expressions.aggregate.Count
+import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Partial}
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils._
+import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.SizeInBytesOnlyStatsPlanVisitor
 import org.apache.spark.sql.internal.SQLConf
 
 
@@ -158,6 +159,61 @@ class AggregateEstimationSuite extends StatsEstimationTestBase with PlanTest {
       assert(hasGroupAgg.stats ==
         // From UnaryNode.computeStats, childSize * outputRowSize / childRowSize
         Statistics(sizeInBytes = 48 * (8 + 4 + 8) / (8 + 4)))
+    }
+  }
+
+  test("PartialAggregate stats keep child rowCount and filter attributeStats to output") {
+    val keyAttr = nameToAttr("key12")
+    val droppedAttr = nameToAttr("key11")
+    val child = StatsTestPlan(
+      outputList = Seq(keyAttr, droppedAttr),
+      rowCount = 10,
+      size = Some(10 * (8 + 4 + 4)),
+      attributeStats = AttributeMap(Seq("key12", "key11").map(nameToColInfo)))
+
+    val cntExpr = Count(Literal(1)).toAggregateExpression().copy(mode = Partial)
+    val bufAttr = cntExpr.aggregateFunction.aggBufferAttributes.head.newInstance()
+    val pa = PartialAggregate(Seq(keyAttr), Seq(cntExpr), Seq(bufAttr), child)
+
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      pa.invalidateStatsCache()
+      val stats = pa.stats
+      assert(stats.rowCount === Some(BigInt(10)))
+      assert(stats.sizeInBytes === BigInt(10 * (8 + 4 + 8)))
+      assert(stats.attributeStats.contains(keyAttr))
+      assert(!stats.attributeStats.contains(droppedAttr))
+
+      // Pure deduplication (`bufferAttributes.isEmpty`) over a compressed scan whose on-disk
+      // `sizeInBytes` is smaller than uncompressed `getOutputSize` must not inflate `sizeInBytes`.
+      val compressedChild = StatsTestPlan(
+        outputList = Seq(keyAttr, droppedAttr),
+        rowCount = 500000,
+        size = Some(BigInt(2L * 1024 * 1024)),
+        attributeStats = AttributeMap(Seq("key12", "key11").map(nameToColInfo)))
+      val dedupFull = PartialAggregate(
+        compressedChild.output, Nil, Nil, compressedChild)
+      assert(dedupFull.stats.sizeInBytes === BigInt(2L * 1024 * 1024))
+      val dedupSubset = PartialAggregate(Seq(keyAttr), Nil, Nil, compressedChild)
+      assert(dedupSubset.stats.sizeInBytes === BigInt(2L * 1024 * 1024))
+
+      // Missing rowCount falls back cleanly to SizeInBytesOnly under CBO_ENABLED = true.
+      val noRowCountChild = LocalRelation(keyAttr, droppedAttr)
+      val noRowCountPa = PartialAggregate(Seq(keyAttr), Seq(cntExpr), Seq(bufAttr), noRowCountChild)
+      assert(noRowCountPa.stats.rowCount.isEmpty)
+      assert(noRowCountPa.stats.sizeInBytes ===
+        SizeInBytesOnlyStatsPlanVisitor.visit(noRowCountPa).sizeInBytes)
+    }
+
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "false") {
+      pa.invalidateStatsCache()
+      val stats = pa.stats
+      assert(stats.rowCount.isEmpty)
+      assert(stats.sizeInBytes === 160 * (8 + 4 + 8) / (8 + 4 + 4))
+
+      // Narrower output (dropping a column with no extra buffer) shrinks sizeInBytes.
+      val narrowPa = PartialAggregate(Seq(keyAttr), Nil, Nil, child)
+      assert(narrowPa.stats.sizeInBytes === 160 * (8 + 4) / (8 + 4 + 4))
+      assert(narrowPa.stats.sizeInBytes < child.stats.sizeInBytes)
     }
   }
 
