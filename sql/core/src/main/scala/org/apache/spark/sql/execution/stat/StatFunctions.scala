@@ -171,13 +171,24 @@ object StatFunctions extends Logging {
       StringType,
       "crossTabulatePivotValue",
       Seq(ExpressionUtils.expression(col(col2).cast("string")))))
-    // A value is counted under "null" when its cast to STRING is NULL, as for a NULL value, so
-    // that all such values share one row and one column, which are named "null" either way.
-    df.groupBy(
-      coalesce(col(col1).cast("string"), lit("null")).as(s"${col1}_$col2")
-    ).pivot(
-      coalesce(pivotValue, lit("null"))
-    ).count().na.fill(0L)
+    // For FILE only, a value whose STRING cast is NULL shares the null row or column with a NULL
+    // FILE. For other types, retain the existing rule based on whether the input itself is NULL.
+    def key(name: String, value: Column): Column = {
+      if (df.resolve(name).dataType.isInstanceOf[FileType]) {
+        coalesce(value, lit("null"))
+      } else {
+        when(isnull(col(name)), "null").otherwise(value)
+      }
+    }
+    val groupName = s"${col1}_$col2"
+    val pivotName = if (groupName == "pivot") "pivot_value" else "pivot"
+    val projected = df.select(
+      key(col1, col(col1).cast("string")).as(groupName),
+      key(col2, pivotValue).as(pivotName))
+    // Use the projection's attributes rather than parsing names that can contain dots or quotes.
+    val Seq(groupColumn, pivotColumn) = projected.queryExecution.analyzed.output.map(
+      ExpressionUtils.column)
+    projected.groupBy(groupColumn).pivot(pivotColumn).count().na.fill(0L)
   }
 
   /**

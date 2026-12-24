@@ -27,7 +27,7 @@ import org.scalatest.matchers.must.Matchers._
 import org.apache.spark.SparkIllegalArgumentException
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, BoundReference, Cast, Coalesce, IsValidUTF8, Literal}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, BoundReference, CaseWhen, Cast, IsNull, IsValidUTF8}
 import org.apache.spark.sql.catalyst.util.ArrayData
 import org.apache.spark.sql.execution.stat.{CollectFrequentItems, StatFunctions}
 import org.apache.spark.sql.functions.{col, lit, struct, when}
@@ -395,11 +395,16 @@ class DataFrameStatSuite extends SharedSparkSession {
       assert(ct4.schema.fieldNames.contains("null"))
       assert(ct4.schema.fieldNames.contains("a.b"))
       assert(ct4.collect().length === 4)
-      // A value whose cast to STRING is NULL, such as a JSON null in a VARIANT, counts under the
-      // same "null" row and column as a SQL NULL.
+      // A VARIANT JSON null casts to NULL but remains separate from a SQL NULL.
       val v = sql("SELECT parse_json(j) AS v, 'a' AS l FROM VALUES ('null'), (NULL), ('1') AS t(j)")
-      checkAnswer(v.stat.crosstab("v", "l"), Seq(Row("1", 1L), Row("null", 2L)))
-      assert(v.stat.crosstab("l", "v").columns.toSeq === Seq("l_v", "1", "null"))
+      checkAnswer(v.stat.crosstab("v", "l"), Seq(Row("1", 1L), Row("null", 1L), Row(null, 1L)))
+      val pivoted = v.stat.crosstab("l", "v")
+      assert(pivoted.columns.toSeq.sorted === Seq("1", "l_v", "null", "null"))
+      checkAnswer(pivoted, Row("a", 1L, 1L, 1L))
+      val quoted = Seq(("x", "p")).toDF("a.b", "back`tick")
+        .stat.crosstab("`a.b`", "`back``tick`")
+      assert(quoted.columns.toSeq === Seq("`a.b`_`back``tick`", "p"))
+      checkAnswer(quoted, Row("x", 1L))
     }
   }
 
@@ -425,11 +430,10 @@ class DataFrameStatSuite extends SharedSparkSession {
   }
 
   test("SPARK-62938: crosstab computes its pivot value without a validity check") {
-    // The pivot expression of crosstab, which names a value whose STRING is NULL "null".
-    def pivotExpressions(ct: DataFrame): Seq[Coalesce] = ct.queryExecution.analyzed.flatMap {
+    // The pivot expression of crosstab, which names a null value "null".
+    def pivotExpressions(ct: DataFrame): Seq[CaseWhen] = ct.queryExecution.analyzed.flatMap {
       _.expressions.flatMap(_.collect {
-        case c @ Coalesce(Seq(value, Literal(_, StringType)))
-            if value.references.exists(_.name == "v") => c
+        case c @ CaseWhen(Seq((IsNull(a: AttributeReference), _)), _) if a.name == "v" => c
       })
     }
     val strings = Seq(("x", "a"), ("x", "b`c")).toDF("k", "v").stat.crosstab("k", "v")

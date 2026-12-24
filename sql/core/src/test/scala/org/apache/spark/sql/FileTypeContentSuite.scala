@@ -299,12 +299,14 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
     }
   }
 
-  test("the maximum size accepts any value: a larger one is capped, 0 or below fails the read") {
+  test("the maximum size accepts any value: a larger one is capped, 0 reads only an empty " +
+      "file or range, and a negative one fails every read") {
     withTempDir { dir =>
       val uri = writeFile(dir, "a.txt", digits)
       val empty = writeFile(dir, "empty.txt", Array.empty[Byte])
       val maxBound = Int.MaxValue - 15L
-      withFilesView((1, ref(uri)), (2, ref(empty)), (3, ref(uri, 0L, maxBound + 1))) {
+      withFilesView((1, ref(uri)), (2, ref(empty)), (3, ref(uri, 0L, maxBound + 1)),
+          (4, ref(uri, 0L, 0L)), (5, ref(uri, 2L, 3L))) {
         def tooLarge(id: Int, path: String, size: Long, maxBytes: Long): Unit = {
           checkLoadError("LOAD_FILE_ERROR.CONTENT_TOO_LARGE",
             Map("path" -> path, "size" -> size.toString, "maxBytes" -> maxBytes.toString)) {
@@ -318,18 +320,25 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
           checkAnswer(sql("SELECT CAST(f AS BINARY) FROM files WHERE id = 1"), Row(digits))
           tooLarge(3, uri, maxBound + 1, maxBound)
         }
-        // With 0 only an empty file is read.
+        // With 0 only an empty file or range is read.
         withSQLConf(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key -> "0") {
           assert(spark.conf.get(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ) === 0L)
           tooLarge(1, uri, 10L, 0L)
           checkAnswer(sql("SELECT CAST(f AS BINARY) FROM files WHERE id = 2"),
             Row(Array.empty[Byte]))
+          checkAnswer(sql("SELECT CAST(f AS BINARY) FROM files WHERE id = 4"),
+            Row(Array.empty[Byte]))
+          checkAnswer(sql("SELECT TRY_CAST(f AS BINARY) FROM files WHERE id = 4"),
+            Row(Array.empty[Byte]))
+          tooLarge(5, uri, 3L, 0L)
         }
         // A negative value fails every read of a file, also of an empty one.
         withSQLConf(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key -> "-1") {
           assert(spark.conf.get(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ) === -1L)
           tooLarge(1, uri, 10L, -1L)
           tooLarge(2, empty, 0L, -1L)
+          tooLarge(4, uri, 0L, -1L)
+          tooLarge(5, uri, 3L, -1L)
         }
       }
     }
@@ -782,6 +791,32 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
         // The other columns of a DataFrame that holds a FILE column are counted as before.
         checkAnswer(df.stat.crosstab("id", "label"),
           Seq(Row("1", 1L), Row("2", 1L), Row("3", 1L), Row("4", 1L)))
+      }
+    }
+  }
+
+  test("crosstab reads each FILE pivot value at most once per job") {
+    withTempDir { dir =>
+      val a = new File(dir, "a.txt")
+      val b = new File(dir, "b.txt")
+      Files.write(a.toPath, utf8("same prefix a"))
+      Files.write(b.toPath, utf8("same prefix b"))
+      withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+        withDriverAccessFs {
+          withFilesView(
+            1 -> ref(FileTypeDriverAccessFileSystem.uriOf(a)),
+            2 -> ref(FileTypeDriverAccessFileSystem.uriOf(b))) {
+            val df = spark.table("files").withColumn("label", lit("a"))
+            val ct = df.stat.crosstab("label", "f")
+            assert(ct.columns.toSeq === Seq("label_f", "same prefix a", "same prefix b"))
+            assert(ct.collect().toSeq === Seq(Row("a", 1L, 1L)))
+            Seq(a, b).foreach { f =>
+              val opens = FileTypeDriverAccessFileSystem.opensOf(f)
+              assert(opens > 0 && opens <= 2, s"$f: $opens opens")
+            }
+            assertNoDriverAccess()
+          }
+        }
       }
     }
   }
