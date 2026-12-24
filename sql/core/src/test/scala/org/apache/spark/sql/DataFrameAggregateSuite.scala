@@ -32,8 +32,9 @@ import org.scalatest.matchers.must.Matchers.the
 import org.scalatestplus.scalacheck.ScalaCheckDrivenPropertyChecks
 
 import org.apache.spark.{SparkArithmeticException, SparkRuntimeException}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, Expression, OuterReference, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Final, KllSketchTestUtils, Partial}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Sort}
 import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
 import org.apache.spark.sql.errors.DataTypeErrors.toSQLId
 import org.apache.spark.sql.execution.{FileSourceScanExec, WholeStageCodegenExec}
@@ -1016,6 +1017,58 @@ class DataFrameAggregateSuite extends SharedSparkSession
           "orderingExpr" -> "\"a\""
         )
       )
+    }
+  }
+
+  test("SPARK-62803: collect_list and array_agg with WITHIN GROUP (ORDER BY ...)") {
+    // Several partitions, so the partial buffers of a group merge in an arbitrary order.
+    val df = spark.range(0, 100, 1, 7)
+      .selectExpr("id % 3 AS g", "100 - id AS ts", "CAST(id AS STRING) AS s")
+      .repartition(5)
+    val ids = (0L until 100L).groupBy(_ % 3)
+    // Ascending ts is descending id.
+    val byTs = ids.toSeq.map { case (g, groupIds) =>
+      Row(g, groupIds.sorted.reverse.map(_.toString))
+    }
+    val byTsDesc = ids.toSeq.map { case (g, groupIds) =>
+      Row(g, groupIds.sorted.map(100 - _))
+    }
+    // RESPECT NULLS keeps the NULL that the IF below returns for every id divisible by 10.
+    val byTsWithNulls = ids.toSeq.map { case (g, groupIds) =>
+      Row(g, groupIds.sorted.reverse.map(id => if (id % 10 == 0) null else id.toString))
+    }
+    val distinctDesc = ids.toSeq.map { case (g, groupIds) =>
+      Row(g, groupIds.map(id => (100 - id) % 7).distinct.sorted.reverse)
+    }
+    // A STRING key other than the collected value, so the buffer copies each key.
+    val byS = ids.toSeq.map { case (g, groupIds) =>
+      Row(g, groupIds.sortBy(_.toString).map(100 - _))
+    }
+
+    // Hash- and sort-based paths, and a hash-based path that falls back after the first group.
+    Seq(("true", "128"), ("true", "1"), ("false", "128")).foreach {
+      case (useObjectHashAgg, fallbackThreshold) =>
+        withSQLConf(
+            SQLConf.USE_OBJECT_HASH_AGG.key -> useObjectHashAgg,
+            SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD.key -> fallbackThreshold) {
+          checkAnswer(
+            df.groupBy("g").agg(expr("array_agg(s) WITHIN GROUP (ORDER BY ts)")),
+            byTs)
+          checkAnswer(
+            df.groupBy("g").agg(expr("collect_list(ts) WITHIN GROUP (ORDER BY ts DESC)")),
+            byTsDesc)
+          checkAnswer(df.groupBy("g").agg(expr("array_agg(s ORDER BY ts)")), byTs)
+          checkAnswer(
+            df.groupBy("g").agg(expr(
+              "array_agg(IF(ts % 10 = 0, NULL, s)) WITHIN GROUP (ORDER BY ts) RESPECT NULLS")),
+            byTsWithNulls)
+          checkAnswer(
+            df.groupBy("g").agg(expr("array_agg(DISTINCT ts % 7 ORDER BY ts % 7 DESC)")),
+            distinctDesc)
+          checkAnswer(
+            df.groupBy("g").agg(expr("array_agg(ts) WITHIN GROUP (ORDER BY s)")),
+            byS)
+        }
     }
   }
 
@@ -6519,6 +6572,297 @@ class DataFrameAggregateSuite extends SharedSparkSession
       nonEmptyDf.selectExpr("listagg(DISTINCT ',', ',') WITHIN GROUP (ORDER BY ',')", "sum(v)"),
       Seq(Row(",", 6))
     )
+  }
+
+  test("SPARK-62941: a filter after groupBy coerces a name re-resolved to a session variable") {
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      sql("DECLARE VARIABLE hav_thr DOUBLE DEFAULT 0.5")
+      try {
+        val df = sql("SELECT * FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)")
+        checkAnswer(df.groupBy("k").count().filter("count * hav_thr >= 1"), Row(2, 2))
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS hav_thr")
+      }
+    }
+  }
+
+  test("SPARK-62941: HAVING re-resolved to an alias with parameter markers bound by the analyzer") {
+    // The analyzer keeps the type coercion for the column while a parameter marker is not bound,
+    // so its plan differs from the single-pass analyzer's.
+    withSQLConf(
+        SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "true",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      withTempView("tv") {
+        sql("SELECT * FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)").createOrReplaceTempView("tv")
+        val query = "SELECT k, CAST(k AS DOUBLE) AS v FROM tv GROUP BY k HAVING v >= "
+        checkAnswer(spark.sql(query + ":thr", Map("thr" -> 1.5)), Row(2, 2.0))
+        checkAnswer(spark.sql(query + "?", Array(1.5)), Row(2, 2.0))
+      }
+    }
+  }
+
+  test("SPARK-62941: ORDER BY over an aggregate re-resolved to a variable on both sides of a " +
+      "self-join") {
+    // The sort key references the alias `cnt` as an attribute, which `DeduplicateRelations` renews
+    // on one side after the expression before type coercion is recorded.
+    withSQLConf(
+        SQLConf.LEGACY_CTE_PRECEDENCE_POLICY.key -> "LEGACY",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      sql("DECLARE VARIABLE hav_thr DOUBLE DEFAULT 0.5")
+      try {
+        val df = sql(
+          """
+            |WITH c AS (
+            |  SELECT k, CAST(k AS BIGINT) AS cnt
+            |  FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
+            |  GROUP BY k ORDER BY cnt * hav_thr)
+            |SELECT a.k, b.cnt FROM c a JOIN c b ON a.k = b.k""".stripMargin)
+        checkAnswer(df, Seq(Row(1, 1), Row(2, 2)))
+        val sortKeys = df.queryExecution.analyzed.collect { case s: Sort => s.order.head.child }
+        assert(sortKeys.length == 2, df.queryExecution.analyzed)
+        sortKeys.foreach { key =>
+          assert(key.dataType == DoubleType, key)
+          assert(!key.exists {
+            case Cast(_, LongType, _, _) => true
+            case _ => false
+          }, key)
+        }
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS hav_thr")
+      }
+    }
+  }
+
+  test("SPARK-62941: HAVING re-resolved to an alias on both sides of a self-join") {
+    withSQLConf(
+        SQLConf.LEGACY_CTE_PRECEDENCE_POLICY.key -> "LEGACY",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      val df = sql(
+        """
+          |WITH c AS (
+          |  SELECT k, w, CAST(k AS DOUBLE) AS v
+          |  FROM (SELECT k, v, k + 1 AS w FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)) s
+          |  GROUP BY k, w HAVING v >= 1.5 AND max(w) > 0)
+          |SELECT a.k, b.v FROM c a JOIN c b ON a.k = b.k""".stripMargin)
+      checkAnswer(df, Row(2, 2.0))
+      val conditions = df.queryExecution.analyzed.collect {
+        case Filter(condition, _: Aggregate) => condition
+      }
+      assert(conditions.length == 2, df.queryExecution.analyzed)
+      conditions.foreach { condition =>
+        assert(condition.references.exists(a => a.name == "v" && a.dataType == DoubleType),
+          condition)
+        assert(!condition.exists {
+          case Cast(a: AttributeReference, _, _, _) => a.name == "v"
+          case _ => false
+        }, condition)
+      }
+    }
+  }
+
+  test("SPARK-62941: HAVING re-resolved to an alias with a correlated subquery on both sides of " +
+      "a self-join") {
+    // `DeduplicateRelations` renews the attribute that the subquery correlates on, on one side,
+    // after the expression before type coercion is recorded, so going back also brings the outer
+    // references inside the plan of the recorded subquery current.
+    withSQLConf(
+        SQLConf.LEGACY_CTE_PRECEDENCE_POLICY.key -> "LEGACY",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      val df = sql(
+        """
+          |WITH c AS (
+          |  SELECT k, w, CAST(k AS DOUBLE) AS v
+          |  FROM (SELECT k, v, k + 1 AS w FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)) s
+          |  GROUP BY k, w
+          |  HAVING v >= 1.5 AND EXISTS (SELECT 1 FROM VALUES (2), (3) AS x(b) WHERE x.b = w))
+          |SELECT a.k, b.v FROM c a JOIN c b ON a.k = b.k""".stripMargin)
+      val subqueries = df.queryExecution.analyzed.collect {
+        case Filter(condition, _: Aggregate) =>
+          assert(condition.references.exists(a => a.name == "v" && a.dataType == DoubleType),
+            condition)
+          assert(!condition.exists {
+            case Cast(a: AttributeReference, _, _, _) => a.name == "v"
+            case _ => false
+          }, condition)
+          val subquery = condition.collect { case s: SubqueryExpression => s }
+          assert(subquery.length == 1, condition)
+          subquery.head
+      }
+      assert(subqueries.length == 2, df.queryExecution.analyzed)
+      // The two sides correlate on different attributes, as `DeduplicateRelations` renewed one.
+      val outerAttrs = subqueries.map(_.getOuterAttrs.flatMap(_.references).map(_.exprId).toSet)
+      assert(outerAttrs.distinct.length == 2, subqueries)
+      checkAnswer(df, Row(2, 2.0))
+      subqueries.zip(outerAttrs).foreach { case (subquery, attrs) =>
+        val outerRefs = subquery.plan.collectWithSubqueries { case p => p.expressions }.flatten
+          .flatMap(_.collect { case OuterReference(a) => a.exprId }).toSet
+        assert(outerRefs == attrs, subquery)
+      }
+    }
+  }
+
+  test("SPARK-62941: HAVING re-resolved to an alias with a subquery correlated to an enclosing " +
+      "subquery") {
+    // The outer reference of the nested subquery names an attribute of the plan of the enclosing
+    // subquery, not of the input of the aggregation.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      val query = "SELECT k, CAST(k AS DOUBLE) / 2 AS v FROM VALUES (1, 2), (3, 3) AS t(k, v) " +
+        "GROUP BY k HAVING v >= 1.2 AND EXISTS (SELECT 1 FROM VALUES (2), (3) AS x(b) " +
+        "WHERE EXISTS (SELECT 1 FROM VALUES (3) AS y(c) WHERE y.c = x.b))"
+      val castToLong = (dt: DataType) => dt == LongType
+      withSQLConf(SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION.key -> "true") {
+        val df = sql(query)
+        assert(hasCast(havingCondition(df))(castToLong), df.queryExecution.analyzed)
+        checkAnswer(df, Seq.empty)
+      }
+      val df = sql(query)
+      val condition = havingCondition(df)
+      assert(subqueryOuterReferenceNames(condition) == Seq("b"), condition)
+      checkAnswer(df, Row(3, 1.5))
+      assert(!hasCast(condition)(castToLong), df.queryExecution.analyzed)
+    }
+  }
+
+  test("SPARK-62941: HAVING re-resolved to an alias with a subquery correlated to an enclosing " +
+      "subquery on both sides of a self-join") {
+    // `DeduplicateRelations` renews the alias that the nested subquery correlates on, on one side,
+    // after the enclosing subquery is resolved, while the recorded subquery keeps its own alias.
+    withSQLConf(
+        SQLConf.LEGACY_CTE_PRECEDENCE_POLICY.key -> "LEGACY",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      val df = sql(
+        """
+          |WITH c AS (
+          |  SELECT k, CAST(k AS DOUBLE) / 2 AS v FROM VALUES (1, 2), (3, 3) AS t(k, v)
+          |  GROUP BY k
+          |  HAVING v >= 1.2 AND EXISTS (
+          |    SELECT 1 FROM (SELECT b + 0 AS b2 FROM VALUES (2), (3) AS x(b)) x2
+          |    WHERE EXISTS (SELECT 1 FROM VALUES (3) AS y(c) WHERE y.c = x2.b2)))
+          |SELECT a.k, b.v FROM c a JOIN c b ON a.k = b.k""".stripMargin)
+      val conditions = df.queryExecution.analyzed.collect {
+        case Filter(condition, _: Aggregate) => condition
+      }
+      assert(conditions.length == 2, df.queryExecution.analyzed)
+      conditions.foreach { condition =>
+        assert(subqueryOuterReferenceNames(condition) == Seq("b2"), condition)
+      }
+      checkAnswer(df, Row(3, 1.5))
+      conditions.foreach { condition =>
+        assert(!hasCast(condition)(_ == LongType), condition)
+      }
+    }
+  }
+
+  // The distinct names of the outer references in the plans of the subqueries of `e`, at every
+  // nesting level.
+  private def subqueryOuterReferenceNames(e: Expression): Seq[String] =
+    e.collect { case s: SubqueryExpression => s.plan }
+      .flatMap(_.collectWithSubqueries { case p => p.expressions }).flatten
+      .flatMap(_.collect { case OuterReference(a) => a.name }).distinct
+
+  private def havingCondition(df: DataFrame): Expression = {
+    val conditions = df.queryExecution.analyzed.collect {
+      case Filter(condition, _: Aggregate) => condition
+    }
+    assert(conditions.length == 1, df.queryExecution.analyzed)
+    conditions.head
+  }
+
+  private def hasCast(e: Expression)(isTarget: DataType => Boolean): Boolean = e.exists {
+    case c: Cast => isTarget(c.dataType)
+    case _ => false
+  }
+
+  test("SPARK-62941: HAVING coerces a name re-resolved from a collated input column for the " +
+      "collation of the alias") {
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      withTable("t") {
+        sql("CREATE TABLE t (k INT, c STRING COLLATE UTF8_LCASE, str_col STRING COLLATE UNICODE) " +
+          "USING parquet")
+        sql("INSERT INTO t VALUES (1, 'x', 'ab'), (2, 'y', 'AB')")
+        val query = "SELECT k, str_col AS c FROM t GROUP BY k, str_col HAVING c = 'AB'"
+        val castToInputCollation = (dt: DataType) => dt == StringType("UTF8_LCASE")
+        withSQLConf(SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION.key -> "true") {
+          val df = sql(query)
+          assert(hasCast(havingCondition(df))(castToInputCollation), df.queryExecution.analyzed)
+          checkAnswer(df, Seq(Row(1, "ab"), Row(2, "AB")))
+        }
+        val df = sql(query)
+        checkAnswer(df, Row(2, "AB"))
+        assert(!hasCast(havingCondition(df))(castToInputCollation), df.queryExecution.analyzed)
+      }
+    }
+  }
+
+  Seq("a literal" -> "c = 'ab '", "an IN subquery" -> "c IN (SELECT s FROM s_t)").foreach {
+    case (operand, having) =>
+      test("SPARK-62941: HAVING coerces a name re-resolved from a collated CHAR input column " +
+          s"for the type of the alias, compared with $operand") {
+        withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+          withTable("t", "s_t") {
+            sql("CREATE TABLE t (k INT, c CHAR(5) COLLATE UTF8_LCASE, " +
+              "str_col STRING COLLATE UTF8_LCASE) USING parquet")
+            sql("INSERT INTO t VALUES (1, 'x', 'ab '), (2, 'y', 'ab')")
+            sql("CREATE TABLE s_t (s CHAR(3) COLLATE UTF8_LCASE) USING parquet")
+            sql("INSERT INTO s_t VALUES ('ab')")
+            val query = s"SELECT k, str_col AS c FROM t GROUP BY k, str_col HAVING $having"
+            val castToChar = (dt: DataType) => dt.isInstanceOf[CharType]
+            withSQLConf(
+                SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION.key -> "true") {
+              val df = sql(query)
+              assert(hasCast(havingCondition(df))(castToChar), df.queryExecution.analyzed)
+              checkAnswer(df, Seq(Row(1, "ab "), Row(2, "ab")))
+            }
+            val df = sql(query)
+            checkAnswer(df, Row(1, "ab "))
+            assert(!hasCast(havingCondition(df))(castToChar), df.queryExecution.analyzed)
+          }
+        }
+      }
+  }
+
+  test("SPARK-62941: HAVING coerces a name re-resolved from a collated CHAR input column for the " +
+      "type of the alias in an IN subquery of a view with a default collation") {
+    // When the collation casts don't run before alias assignment, `ApplyDefaultCollation` casts
+    // the resolved subquery for the column's type before `ResolveAggregateFunctions` goes back.
+    withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+        SQLConf.RUN_COLLATION_TYPE_CASTS_BEFORE_ALIAS_ASSIGNMENT.key -> "false") {
+      withTable("t", "s_t") {
+        sql("CREATE TABLE t (k INT, c CHAR(5) COLLATE UTF8_LCASE, " +
+          "str_col STRING COLLATE UTF8_LCASE) USING parquet")
+        sql("INSERT INTO t VALUES (1, 'x', 'ab '), (2, 'y', 'ab')")
+        sql("CREATE TABLE s_t (s CHAR(3) COLLATE UTF8_LCASE) USING parquet")
+        sql("INSERT INTO s_t VALUES ('ab')")
+        withTempView("tv", "v") {
+          spark.table("t").createOrReplaceTempView("tv")
+          // The literal gets the default collation, so `ApplyDefaultCollation` changes the plan.
+          val createView = "CREATE OR REPLACE TEMPORARY VIEW v DEFAULT COLLATION UTF8_LCASE AS " +
+            "SELECT k, str_col AS c, 'lit' AS z FROM tv GROUP BY k, str_col " +
+            "HAVING c IN (SELECT s FROM s_t)"
+          def subqueryCastsToChar(df: DataFrame): Boolean =
+            havingCondition(df).exists {
+              case s: SubqueryExpression =>
+                s.plan.exists(_.expressions.exists(hasCast(_)(_.isInstanceOf[CharType])))
+              case _ => false
+            }
+          withSQLConf(SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION.key -> "true") {
+            sql(createView)
+            val df = spark.table("v")
+            assert(subqueryCastsToChar(df), df.queryExecution.analyzed)
+            checkAnswer(df, Seq(Row(1, "ab ", "lit"), Row(2, "ab", "lit")))
+          }
+          sql(createView)
+          val df = spark.table("v")
+          checkAnswer(df, Row(1, "ab ", "lit"))
+          assert(!subqueryCastsToChar(df), df.queryExecution.analyzed)
+        }
+      }
+    }
   }
 }
 

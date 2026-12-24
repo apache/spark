@@ -452,10 +452,10 @@ object SchemaConverters extends Logging {
           .items(toAvroType(et, containsNull, recordName, nameSpace))
       case MapType(kt: StringType, vt, valueContainsNull) =>
         avroMapSchema(kt, toAvroType(vt, valueContainsNull, recordName, nameSpace))
-      case st: StructType =>
+      case StructLike(fields) =>
         val childNameSpace = if (nameSpace != "") s"$nameSpace.$recordName" else recordName
         val fieldsAssembler = builder.record(recordName).namespace(nameSpace).fields()
-        st.foreach { f =>
+        fields.foreach { f =>
           val fieldAvroType =
             toAvroType(f.dataType, f.nullable, f.name, childNameSpace)
           fieldsAssembler.name(f.name).`type`(fieldAvroType).noDefault()
@@ -514,9 +514,9 @@ object SchemaConverters extends Logging {
     val builder = SchemaBuilder.builder()
 
     def processStructFields(
-        st: StructType,
+        fields: Array[StructField],
         fieldsAssembler: FieldAssembler[Schema]): Unit = {
-      st.foreach { field =>
+      fields.foreach { field =>
         val innerType = toAvroTypeWithDefaults(
           field.dataType,
           recordName = field.name,
@@ -537,9 +537,9 @@ object SchemaConverters extends Logging {
     }
 
     val baseSchema = catalystType match {
-      case st: StructType =>
+      case StructLike(fields) =>
         val fieldsAssembler = builder.record(recordName).namespace(namespace).fields()
-        processStructFields(st, fieldsAssembler)
+        processStructFields(fields, fieldsAssembler)
         val recordSchema = fieldsAssembler.endRecord()
         // For struct types, wrap in union with null
         if (nestingLevel > 0) {
@@ -593,6 +593,14 @@ object SchemaConverters extends Logging {
             namespace = namespace, nestingLevel = nestingLevel + 1))
         // Make map types nullable
         Schema.createUnion(nullSchema, mapSchema)
+
+      // A FILE is stored as the struct of its fields, so its state schema is that struct's.
+      // TODO(SPARK-59132): FILE state is not supported yet with
+      // spark.sql.streaming.stateStore.encodingFormat set to avro, as AvroSerializer and
+      // AvroDeserializer have no FILE conversion, so FILE state needs the default unsaferow
+      // encoding.
+      case _: FileType =>
+        toAvroTypeWithDefaults(FileType.asStruct, recordName, namespace, nestingLevel)
 
       case other => throw new IncompatibleSchemaException(s"Unexpected type $other.")
     }

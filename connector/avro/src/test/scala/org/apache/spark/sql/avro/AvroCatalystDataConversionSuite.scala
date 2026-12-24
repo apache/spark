@@ -27,7 +27,7 @@ import org.apache.avro.message.{BinaryMessageDecoder, BinaryMessageEncoder}
 import org.apache.spark.{SparkException, SparkRuntimeException}
 import org.apache.spark.sql.{RandomDataGenerator, Row}
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow, NoopFilters, OrderedFilters, StructFilters}
-import org.apache.spark.sql.catalyst.expressions.{ExpressionEvalHelper, GenericInternalRow, Literal}
+import org.apache.spark.sql.catalyst.expressions.{BoundReference, ExpressionEvalHelper, GenericInternalRow, Literal}
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData, MapData}
 import org.apache.spark.sql.catalyst.util.RebaseDateTime.RebaseSpec
 import org.apache.spark.sql.internal.LegacyBehaviorPolicy
@@ -39,6 +39,32 @@ import org.apache.spark.util.ArrayImplicits._
 
 class AvroCatalystDataConversionSuite extends SharedSparkSession
   with ExpressionEvalHelper {
+
+  test("OBJECT root conversion uses RECORD and flag-off STRUCT remains unchanged") {
+    val inner = SqlObjectType(Array(StructField("leaf", IntegerType)))
+    val outer = SqlObjectType(Array(StructField("nested", inner)))
+    withSQLConf("spark.sql.objectType.enabled" -> "true") {
+      val schema = SchemaConverters.toAvroType(outer)
+      val input = BoundReference(0, outer, nullable = false)
+      val encoded = CatalystDataToAvro(input, None)
+      val decoded = AvroDataToCatalyst(encoded, schema.toString, Map.empty)
+      assert(decoded.dataType.isInstanceOf[StructType])
+      val row = decoded.eval(InternalRow(InternalRow(InternalRow(7)))).asInstanceOf[InternalRow]
+      assert(row.getStruct(0, 1).getInt(0) == 7)
+    }
+    withSQLConf("spark.sql.objectType.enabled" -> "false") {
+      val innerStruct = StructType(Seq(StructField("leaf", IntegerType)))
+      val outerStruct = StructType(Seq(StructField("nested", innerStruct)))
+      val schema = SchemaConverters.toAvroType(outerStruct)
+      val input = BoundReference(0, outerStruct, nullable = false)
+      val decoded = AvroDataToCatalyst(CatalystDataToAvro(input, None), schema.toString, Map.empty)
+      assert(decoded.dataType === outerStruct)
+      val row = decoded.eval(InternalRow(InternalRow(InternalRow(7)))).asInstanceOf[InternalRow]
+      assert(row.getStruct(0, 1).getInt(0) == 7)
+      val nullRow = decoded.eval(InternalRow(InternalRow(null))).asInstanceOf[InternalRow]
+      assert(nullRow.isNullAt(0))
+    }
+  }
 
   private def roundTripTest(data: Literal): Unit = {
     val avroType = SchemaConverters.toAvroType(data.dataType, data.nullable)

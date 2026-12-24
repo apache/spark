@@ -308,6 +308,26 @@ class SharedTablesInMemoryRowLevelOperationTableCatalog
   override def loadTable(ident: Identifier): Table = liveTable(ident)
 }
 
+/**
+ * An InMemoryRowLevelOperationTableCatalog that compares equal to any catalog with the same
+ * name, matching [[TxnTableCatalog#equals]]. With the default reference equality, a relation
+ * cached against this catalog never matches the transaction catalog, so tests cannot reach the
+ * shared relation cache lookup from inside a transaction. Name-based equality in both
+ * directions models connectors whose transaction catalog is interchangeable with the session
+ * catalog for relation matching.
+ */
+class NameEqualityInMemoryRowLevelOperationTableCatalog
+    extends InMemoryRowLevelOperationTableCatalog {
+  override def equals(obj: Any): Boolean = {
+    obj match {
+      case that: CatalogPlugin => this.name == that.name
+      case _ => false
+    }
+  }
+
+  override def hashCode(): Int = java.util.Objects.hashCode(name)
+}
+
 object SharedTablesInMemoryRowLevelOperationTableCatalog {
   private[catalog] val sharedTables: ConcurrentHashMap[Identifier, Table] =
     new ConcurrentHashMap[Identifier, Table]()
