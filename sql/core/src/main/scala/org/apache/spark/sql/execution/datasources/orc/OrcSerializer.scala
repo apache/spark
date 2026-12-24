@@ -162,13 +162,13 @@ class OrcSerializer(dataSchema: StructType) {
     case DecimalType.Fixed(precision, scale) =>
       OrcShimUtils.getHiveDecimalWritable(precision, scale)
 
-    case st: StructType => (getter, ordinal) =>
+    case StructLike(fields) => (getter, ordinal) =>
       val result = OrcStruct.createValue(orcType).asInstanceOf[OrcStruct]
-      val fieldConverters = st.map(_.dataType).zip(orcType.getChildren.asScala).map {
+      val fieldConverters = fields.map(_.dataType).zip(orcType.getChildren.asScala).map {
         case (dt, orcType) =>
           newConverter(dt, orcType)
       }.toArray
-      val numFields = st.length
+      val numFields = fields.length
       val struct = getter.getStruct(ordinal, numFields)
       var i = 0
       while (i < numFields) {

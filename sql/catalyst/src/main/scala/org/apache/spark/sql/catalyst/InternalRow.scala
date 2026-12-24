@@ -214,7 +214,7 @@ object InternalRow {
     case StringType => (input, v) => input.update(ordinal, v.asInstanceOf[UTF8String].copy())
     case _: GeometryType | _: GeographyType =>
       (input, v) => input.update(ordinal, v.asInstanceOf[BinaryView].copy())
-    case _: StructType => (input, v) => input.update(ordinal, v.asInstanceOf[InternalRow].copy())
+    case StructLike(_) => (input, v) => input.update(ordinal, v.asInstanceOf[InternalRow].copy())
     case _: ArrayType => (input, v) => input.update(ordinal, v.asInstanceOf[ArrayData].copy())
     case _: MapType => (input, v) => input.update(ordinal, v.asInstanceOf[MapData].copy())
     case _ => (input, v) => input.update(ordinal, v)

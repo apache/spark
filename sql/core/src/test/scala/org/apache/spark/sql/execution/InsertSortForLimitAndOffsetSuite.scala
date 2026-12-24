@@ -33,7 +33,9 @@ import org.apache.spark.sql.functions.{array, explode, explode_outer, posexplode
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, StructType}
+import org.apache.spark.tags.SlowSQLTest
 
+@SlowSQLTest
 class InsertSortForLimitAndOffsetSuite extends SharedSparkSession
   with AdaptiveSparkPlanHelper {
   import testImplicits._
