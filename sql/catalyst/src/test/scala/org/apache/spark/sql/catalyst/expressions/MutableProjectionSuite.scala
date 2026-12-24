@@ -173,6 +173,20 @@ class MutableProjectionSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  testBothCodegenAndInterpreted("a STRING value of every collation is copied into the buffer") {
+    val types = Array[DataType](StringType, StringType("UTF8_LCASE"), StringType("UNICODE"))
+    val proj = createMutableProjection(types)
+    val buffer = new SpecificInternalRow(types.toImmutableArraySeq)
+    // The input value points into `bytes`, as a value of an UnsafeRow points into its buffer.
+    val bytes = "abc".getBytes(java.nio.charset.StandardCharsets.UTF_8)
+    val value = UTF8String.fromBytes(bytes)
+    proj.target(buffer)(InternalRow(value, value, value))
+    bytes(0) = 'x'.toByte
+    types.indices.foreach { i =>
+      assert(buffer.getUTF8String(i).toString == "abc", types(i).catalogString)
+    }
+  }
+
   test("unsupported types for unsafe buffer") {
     withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> CodegenObjectFactoryMode.NO_CODEGEN.toString) {
       val proj = createMutableProjection(Array(StringType))

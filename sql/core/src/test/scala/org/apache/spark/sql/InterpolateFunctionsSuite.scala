@@ -344,8 +344,8 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
       // Two partitions of 2000 rows with unique times. a has a STRING value every 7 rows. A
       // spilled row is read into a buffer that the next row reuses. b is short on the rows where
       // a has a value and long on the other rows, so on a row where a is NULL, the bytes of b
-      // cover the place where the bytes of a were. The interpreted projection does not copy a
-      // UTF8_LCASE value, so in that mode only the copy in the frame keeps the value for FFILL.
+      // cover the place where the bytes of a were. The frame must keep its own copy of each
+      // value, with and without code generation.
       val input = spark.range(0, 4000, 1, 3).selectExpr("id % 2 AS p", "id",
         "timestamp_seconds(id) AS ts",
         "IF(id % 7 = 0, concat('a', id), NULL) COLLATE UTF8_LCASE AS a",
