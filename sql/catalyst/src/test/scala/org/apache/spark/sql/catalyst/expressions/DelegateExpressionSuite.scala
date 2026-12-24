@@ -130,7 +130,7 @@ class DelegateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       (input => Invoke(Upper(input), "trim", StringType), "Upper"),
       // The analyzer sets the time zone of a visible cast only.
       (input => Cast(input, TimestampType), "Cast"),
-      // A column read but through an input.
+      // A column read other than through an input.
       (input => Invoke(input, "contains", BooleanType, Seq(b)), "AttributeReference"),
       // Only a visible nondeterministic expression is initialized before evaluation.
       (_ => Rand(Literal(1L)), "Rand")
@@ -140,7 +140,7 @@ class DelegateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
-  test("an input used twice in the replacement is rejected") {
+  test("an input that is not a literal, used twice in the replacement, is rejected") {
     def contains(cs: Seq[Expression]): Expression =
       Invoke(cs(0), "contains", BooleanType, Seq(cs(1)))
     val twice = TestDelegate(Seq(a), cs => contains(Seq(cs.head, cs.head)))
@@ -148,11 +148,21 @@ class DelegateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(e.getMessage.contains("uses an input more than once"), e.getMessage)
 
     // The same instance passed as two inputs is used once for each.
-    val x = Literal("b")
-    checkEvaluation(TestDelegate(Seq(x, x), contains), true)
+    val x = BoundReference(0, StringType, nullable = true)
+    val row = InternalRow(UTF8String.fromString("b"))
+    checkEvaluation(TestDelegate(Seq(x, x), contains), true, row)
     // An input that appears inside another input is not a second use, and an input can be any
     // expression.
-    checkEvaluation(TestDelegate(Seq(Concat(Seq(Literal("a"), x)), x), contains), true)
+    checkEvaluation(TestDelegate(Seq(Concat(Seq(Literal("a"), x)), x), contains), true, row)
+  }
+
+  test("a hidden literal that is the same instance as a literal input is not a second use") {
+    // The parser makes the shared `Literal.TrueLiteral` for a SQL `true`, so an input can be the
+    // instance that the replacement hides as a setting.
+    val input = Literal.TrueLiteral
+    val e = TestDelegate(Seq(input), cs => StaticInvoke(
+      classOf[java.lang.Boolean], BooleanType, "logicalAnd", Seq(cs.head, Literal.TrueLiteral)))
+    assert(e.dataType == BooleanType)
   }
 
   test("a replacement that does not type-check fails when evaluated") {

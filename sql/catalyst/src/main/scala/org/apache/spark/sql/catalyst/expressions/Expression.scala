@@ -578,7 +578,8 @@ trait RuntimeReplaceableAggregate extends RuntimeReplaceable { self: AggregateFu
  *  - It uses each input at most once, and reads no column but through the inputs: an operator
  *    defers the read of a column that its visible expressions use once, so a second read in the
  *    replacement would generate the read twice, and evaluate a complex input twice for each row.
- *    Checked when it is built.
+ *    Checked when it is built, except for an input that is a literal, which reads no column and
+ *    generates no code of its own.
  *  - It type-checks as built. The analyzer casts the inputs to the input types of the delegate,
  *    such as those of [[ImplicitCastInputTypes]], but adds no cast inside the replacement. Checked
  *    when it is first evaluated.
@@ -608,7 +609,8 @@ trait DelegateExpression extends Expression {
     val r = replacement
     // The uses of the children in `r`. The nodes around them must be allowed, but a child is not
     // looked into. The same instance can be passed as several inputs, so compare its uses with
-    // the number of inputs it fills.
+    // the number of inputs it fills. A literal input is not counted: a hidden literal can be the
+    // same instance, and a literal reads no column.
     def inputUses(e: Expression): Seq[Expression] = {
       if (children.exists(_ eq e)) {
         Seq(e)
@@ -619,7 +621,8 @@ trait DelegateExpression extends Expression {
       }
     }
     val uses = inputUses(r)
-    assert(children.forall(c => uses.count(_ eq c) <= children.count(_ eq c)),
+    assert(children.forall(c =>
+        c.isInstanceOf[Literal] || uses.count(_ eq c) <= children.count(_ eq c)),
       s"The replacement of $prettyName uses an input more than once: $r")
     r
   }

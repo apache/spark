@@ -100,15 +100,17 @@ class DelegateExpressionQuerySuite extends QueryTest with SharedSparkSession {
   }
 
   test("a filter on test_upper infers IsNotNull for its input") {
-    withTable("t") {
-      Seq("abc", "xyz", null).toDF("s").write.saveAsTable("t")
-      val df = spark.table("t").where("test_upper(s) = 'ABC'")
-      checkAnswer(df, Row("abc"))
-      val conditions = df.queryExecution.optimizedPlan.collect { case f: Filter => f.condition }
-      assert(conditions.exists(_.exists {
-        case IsNotNull(a: Attribute) => a.name == "s"
-        case _ => false
-      }), conditions)
+    withSQLConf(SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "true") {
+      withTable("t") {
+        Seq("abc", "xyz", null).toDF("s").write.saveAsTable("t")
+        val df = spark.table("t").where("test_upper(s) = 'ABC'")
+        checkAnswer(df, Row("abc"))
+        val conditions = df.queryExecution.optimizedPlan.collect { case f: Filter => f.condition }
+        assert(conditions.exists(_.exists {
+          case IsNotNull(a: Attribute) => a.name == "s"
+          case _ => false
+        }), conditions)
+      }
     }
   }
 
