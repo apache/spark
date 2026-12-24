@@ -110,7 +110,7 @@ class CopyFileSuite extends SparkFunSuite with SQLConfHelper {
         val destination = new File(dir, "copy.txt").getAbsolutePath
         val result = run(copy(destination), fileRow(fileUri(file)))
         assert(contentOf(destination) === "0123456789")
-        assert(uriOf(result) === destination)
+        assert(uriOf(result) === fileUri(new File(destination)))
         assert(sizeOf(result) === 10L)
         // The source sets no content type, so the copy has the inferred one.
         assert(contentTypeOf(result) === Some("text/plain"))
@@ -129,7 +129,7 @@ class CopyFileSuite extends SparkFunSuite with SQLConfHelper {
     }
   }
 
-  test("a range copies its bytes, and the whole file is the range of no offset") {
+  test("a range copy returns a whole-file reference to the copied bytes") {
     withDigits { file =>
       withTempDir { dir =>
         val destination = new File(dir, "copy.txt").getAbsolutePath
@@ -138,6 +138,7 @@ class CopyFileSuite extends SparkFunSuite with SQLConfHelper {
             size = java.lang.Long.valueOf(3L)))
         assert(contentOf(destination) === "234")
         assert(sizeOf(result) === 3L)
+        assert(result.asInstanceOf[InternalRow].isNullAt(FileType.OFFSET_INDEX))
       }
     }
   }
@@ -155,6 +156,23 @@ class CopyFileSuite extends SparkFunSuite with SQLConfHelper {
       run(copy(second), fileRow(missing, inline = Array[Byte](65, 66)))
       assert(contentOf(second) === "AB")
     }
+  }
+
+  test("a copy of unrecognized bytes can take its type from the destination name") {
+    withTempDir { dir =>
+      val destination = new File(dir, "copy.pdf").getAbsolutePath
+      val result = run(copy(destination), fileRow(uri = null, inline = Array[Byte](1, 2, 3)))
+      assert(contentTypeOf(result) === Some("application/pdf"))
+    }
+  }
+
+  test("an inline source is named without a path in a copy failure") {
+    val destination = "unknown-scheme:/copy"
+    val e = intercept[SparkRuntimeException] {
+      run(copy(destination), fileRow(uri = null, inline = Array[Byte](1)))
+    }
+    assert(e.getCondition === "COPY_FILE_ERROR.FAILED_TO_COPY_FILE")
+    assert(e.getMessage.contains("Failed to copy the inline content to"))
   }
 
   test("a missing source is an error for COPY_FILE and NULL for TRY_COPY_FILE") {
@@ -190,7 +208,7 @@ class CopyFileSuite extends SparkFunSuite with SQLConfHelper {
         val skipped = run(copy(destination, str("skip")), fileRow(fileUri(file)))
         assert(contentOf(destination) === "0123456789")
         // The reference is to the existing file, which has its size and no content type.
-        assert(uriOf(skipped) === destination)
+        assert(uriOf(skipped) === fileUri(new File(destination)))
         assert(sizeOf(skipped) === 10L)
         assert(contentTypeOf(skipped) === None)
 
@@ -249,44 +267,36 @@ class CopyFileSuite extends SparkFunSuite with SQLConfHelper {
       .isInstanceOf[DataTypeMismatch])
   }
 
-  test("a value with no data is an error for both functions") {
-    Seq[CopyFileBase](copy("/a"), tryCopy("/a")).foreach { expr =>
-      checkError(
-        exception = intercept[SparkRuntimeException] {
-          run(expr, fileRow(uri = null))
-        },
-        condition = "COPY_FILE_ERROR.NO_URI",
-        sqlState = Some("58030"),
-        parameters = Map.empty)
-    }
+  test("a value with no data is an error for COPY_FILE and NULL for TRY_COPY_FILE") {
+    val value = fileRow(uri = null)
+    checkError(
+      exception = intercept[SparkRuntimeException] {
+        run(copy("/unused"), value)
+      },
+      condition = "COPY_FILE_ERROR.NO_URI",
+      sqlState = Some("58030"),
+      parameters = Map.empty)
+    assert(run(tryCopy("/unused"), value) === null)
   }
 
-  test("a directory is an error for both functions, as it is not a file") {
-    withTempDir { dir =>
-      val destination = new File(dir, "copy.txt").getAbsolutePath
-      Seq[CopyFileBase](copy(destination), tryCopy(destination)).foreach { expr =>
-        val e = intercept[SparkRuntimeException] {
-          run(expr, fileRow(fileUri(dir)))
-        }
-        assert(e.getCondition === "COPY_FILE_ERROR.FAILED_TO_COPY_FILE")
-      }
-      assert(!new File(destination).exists())
-    }
-  }
-
-  test("a source that is too large for the read is an error, also for TRY_COPY_FILE") {
+  test("deterministic file read errors produce NULL only for TRY_COPY_FILE") {
     withDigits { file =>
       withTempDir { dir =>
         val destination = new File(dir, "copy.txt").getAbsolutePath
-        withSQLConf(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key -> "4") {
-          Seq[CopyFileBase](copy(destination), tryCopy(destination)).foreach { expr =>
-            val e = intercept[SparkRuntimeException] {
-              run(expr, fileRow(fileUri(file)))
-            }
-            assert(e.getCondition === "COPY_FILE_ERROR.FAILED_TO_COPY_FILE")
+        def check(value: InternalRow): Unit = {
+          val e = intercept[SparkRuntimeException] {
+            run(copy(destination), value)
           }
+          assert(e.getCondition === "COPY_FILE_ERROR.FAILED_TO_COPY_FILE")
+          assert(run(tryCopy(destination), value) === null)
+          assert(!new File(destination).exists())
         }
-        assert(!new File(destination).exists())
+        check(fileRow(fileUri(dir)))
+        check(fileRow(fileUri(file), offset = 8L, size = 3L))
+        check(fileRow(fileUri(file), size = 11L))
+        withSQLConf(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key -> "4") {
+          check(fileRow(fileUri(file)))
+        }
       }
     }
   }

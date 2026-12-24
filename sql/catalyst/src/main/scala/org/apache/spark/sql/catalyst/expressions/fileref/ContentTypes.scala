@@ -32,7 +32,7 @@ object ContentTypes {
    * The content type of `header`, the first bytes of a file, or of `name` when the bytes do not
    * tell; None when neither does. Uses the JDK's detection (URLConnection
    * .guessContentTypeFromStream and guessContentTypeFromName) and a small table of signatures and
-   * extensions (PDF, PNG, JPEG, GIF, WebP, ZIP, GZIP, JSON, plain text).
+   * extensions (PDF, PNG, JPEG, GIF, WebP, ZIP, GZIP, JSON, CSV, Parquet, Avro, plain text).
    */
   def infer(header: Array[Byte], name: Option[String]): Option[String] =
     fromBytes(header).orElse(name.flatMap(fromName))

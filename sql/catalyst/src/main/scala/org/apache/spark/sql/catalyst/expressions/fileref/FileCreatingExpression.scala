@@ -19,7 +19,8 @@ package org.apache.spark.sql.catalyst.expressions.fileref
 import java.nio.file.AccessDeniedException
 import java.util.Locale
 
-import org.apache.hadoop.fs.FileAlreadyExistsException
+import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.{FileAlreadyExistsException, Path}
 import org.apache.hadoop.security.AccessControlException
 
 import org.apache.spark.{SparkException, TaskContext}
@@ -70,20 +71,18 @@ object IfFileExistsMode {
 /**
  * An expression that writes a file and returns the FILE value that refers to it, as CREATE_FILE,
  * COPY_FILE and TRY_COPY_FILE do. The file is written through the Hadoop FileSystem of its path,
- * with the Hadoop configuration of the session, which [[FileStorageExpression]] binds.
+ * with the Hadoop configuration of the session, which the analyzer binds.
  *
  * The result is not the same for two evaluations of the same row: each evaluation writes a file.
  * So the expression is non-deterministic and not foldable, and no planner evaluates it on the
  * driver while a query is planned; see [[LoadFileContent.readsFile]]. The optimizer does not
- * push it, and it is not used in a runtime filter. A query that writes a file in each row can
- * write it more than once: an evaluation of a sort or join key writes the file again, and a task
- * that is retried writes it again. With `if_file_exists` "error", the second write fails, as the
- * file exists. "overwrite" does not protect against that: each write replaces the file, so the
- * result of a retried task can replace a file that another attempt has already written.
+ * push it, and it is not used in a runtime filter. Task retries, range-partition sampling,
+ * micro-batch replays and repeated actions on an uncached foreachBatch input can evaluate it
+ * again. The default mode can then fail because the file exists. "skip" keeps the existing file;
+ * "overwrite" can replace a file that another attempt has already written.
  *
- * A file is written atomically in the sense that a failed write leaves no file behind where the
- * file system supports it, and that the file is created only if it does not exist, unless the
- * mode is "overwrite".
+ * The destination is resolved using the writing task's file system. The file system controls
+ * when the write becomes visible and whether a failed write can leave a partial destination.
  */
 trait FileCreatingExpression
   extends FileStorageExpression with CodegenFallback with QueryErrorsBase {
@@ -100,19 +99,38 @@ trait FileCreatingExpression
 
   override def dataType: DataType = FileType.external
 
-  // The storage lives as long as the task that first writes, as an expression is copied for each
-  // task, and is closed when that task completes. It is created as the storage of LoadFileContent
-  // is, and is never created by the driver, as a write is not evaluated there.
+  @transient private lazy val fileSystemConf: Configuration =
+    hadoopConf.map(_.value.value).getOrElse(LoadFileContent.fallbackHadoopConf())
+
+  // Like LoadFileContent, close task-local storage when the task completes. Driver storage, for
+  // example when a top-N collect evaluates its projection with the restriction off, is not closed.
   @transient protected lazy val storage: FileStorageInterface = {
     if (hadoopConf.isEmpty && Utils.isTesting && TaskContext.get() != null) {
       // The analyzer binds the configuration, so that a task never has to guess it.
       throw SparkException.internalError(s"A task evaluates $prettyName without the Hadoop " +
         "configuration of the session.")
     }
-    val conf = hadoopConf.map(_.value.value).getOrElse(LoadFileContent.fallbackHadoopConf())
-    val fileStorage = FileStorageInterface.get(SQLConf.get, conf)
+    val fileStorage = FileStorageInterface.get(SQLConf.get, fileSystemConf)
     Option(TaskContext.get()).foreach(_.addTaskCompletionListener[Unit](_ => fileStorage.close()))
     fileStorage
+  }
+
+  /** Writes the file and returns a reference using the same resolved destination as the write. */
+  protected def writeFile(
+      path: String,
+      mode: IfFileExistsMode,
+      content: Array[Byte],
+      contentType: Option[String],
+      failure: (String, Throwable) => Throwable): InternalRow = {
+    try {
+      val destination = new Path(path)
+      val qualified = destination.getFileSystem(fileSystemConf).makeQualified(destination).toString
+      val (metadata, skipped) = FileCreatingExpression.write(storage, qualified, mode, content)
+      // Storage does not report the content type of a file that already existed.
+      FileCreatingExpression.fileRow(qualified, metadata, if (skipped) None else contentType)
+    } catch {
+      case e: Throwable => throw failure(path, e)
+    }
   }
 
   /** Checks that `child` has a type that `accepts`, as the argument at `index` of the function. */
@@ -173,31 +191,24 @@ object FileCreatingExpression {
 
   /**
    * Writes `content` to `path` in `mode`. Returns the metadata of the file, and whether the file
-   * already existed and was kept, which only "skip" does. A failure is thrown as `failure` maps
-   * it; an exception that `failure` returns as it is, is thrown unchanged.
+   * already existed and was kept, which only "skip" does.
    */
   private[fileref] def write(
       storage: FileStorageInterface,
       path: String,
       mode: IfFileExistsMode,
-      content: Array[Byte],
-      failure: (String, Throwable) => Throwable): (FileMetadata, Boolean) = {
+      content: Array[Byte]): (FileMetadata, Boolean) = {
     def create(overwrite: Boolean): FileMetadata =
       storage.writeFile(path, overwrite)(out => out.write(content))
-    try {
-      mode match {
-        case IfFileExistsMode.Overwrite => (create(overwrite = true), false)
-        case IfFileExistsMode.Error => (create(overwrite = false), false)
-        case IfFileExistsMode.Skip =>
-          try {
-            (create(overwrite = false), false)
-          } catch {
-            case _: FileAlreadyExistsException | _: java.nio.file.FileAlreadyExistsException =>
-              (storage.getFileMetadata(path), true)
-          }
-      }
-    } catch {
-      case e: Throwable => throw failure(path, e)
+    mode match {
+      case IfFileExistsMode.Overwrite => (create(overwrite = true), false)
+      case IfFileExistsMode.Error => (create(overwrite = false), false)
+      case IfFileExistsMode.Skip =>
+        try {
+          (create(overwrite = false), false)
+        } catch {
+          case e if isAlreadyExists(e) => (storage.getFileMetadata(path), true)
+        }
     }
   }
 

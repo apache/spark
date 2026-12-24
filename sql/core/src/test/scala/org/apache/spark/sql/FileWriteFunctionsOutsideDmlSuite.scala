@@ -22,7 +22,7 @@ import org.scalatest.time.SpanSugar._
 
 import org.apache.spark.{SparkConf, SparkThrowable}
 import org.apache.spark.sql.catalyst.plans.logical.ExecuteImmediateCommand
-import org.apache.spark.sql.connector.catalog.InMemoryCatalog
+import org.apache.spark.sql.connector.catalog.{InMemoryCatalog, InMemoryRowLevelOperationTableCatalog}
 import org.apache.spark.sql.execution.fileref.FileWriteFunctionsOutsideDml
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -37,6 +37,7 @@ class FileWriteFunctionsOutsideDmlSuite extends QueryTest with SharedSparkSessio
     .set(SQLConf.FILE_TYPE_ENABLED.key, "true")
     .set(SQLConf.FILE_TYPE_RESTRICT_WRITE_FUNCTIONS_TO_DML.key, "true")
     .set("spark.sql.catalog.testcat", classOf[InMemoryCatalog].getName)
+    .set("spark.sql.catalog.rowlevel", classOf[InMemoryRowLevelOperationTableCatalog].getName)
 
   // A query that writes a file at `path` and returns its reference.
   private def writeQuery(path: String): String = s"create_file('hello', '$path')"
@@ -52,7 +53,7 @@ class FileWriteFunctionsOutsideDmlSuite extends QueryTest with SharedSparkSessio
     withTempDir { dir =>
       val path = new File(dir, "a.txt").getAbsolutePath
       notDml("create_file") {
-        sql(s"SELECT ${writeQuery(path)}").collect()
+        sql(s"SELECT create_file(c, p) FROM VALUES ('hello', '$path') AS v(c, p)").collect()
       }
       assert(!new File(path).exists())
     }
@@ -124,6 +125,72 @@ class FileWriteFunctionsOutsideDmlSuite extends QueryTest with SharedSparkSessio
     }
   }
 
+  test("actions on an insert result do not check or rerun the executed command") {
+    withTempDir { dir =>
+      withTable("command_result_t") {
+        val path = new File(dir, "result.txt").getAbsolutePath
+        sql("CREATE TABLE command_result_t (f FILE EXTERNAL) USING parquet")
+        val result = sql(s"INSERT INTO command_result_t SELECT ${writeQuery(path)}")
+        assert(result.count() === 0L)
+        assert(result.take(1).isEmpty)
+        val other = new File(dir, "other.txt").getAbsolutePath
+        notDml("create_file") {
+          result.selectExpr(writeQuery(other)).collect()
+        }
+        assert(!new File(other).exists())
+        checkAnswer(sql("SELECT CAST(f AS STRING) FROM command_result_t"), Row("hello"))
+      }
+    }
+  }
+
+  test("a multi-insert admits the function in either insert") {
+    withTempDir { dir =>
+      withTable("multi_file", "multi_int") {
+        val path = new File(dir, "multi.txt").getAbsolutePath
+        sql("CREATE TABLE multi_file (f FILE EXTERNAL) USING parquet")
+        sql("CREATE TABLE multi_int (id INT) USING parquet")
+        sql(s"""FROM (SELECT 7 AS id) src
+           |INSERT INTO multi_file SELECT ${writeQuery(path)}
+           |INSERT INTO multi_int SELECT id
+           |""".stripMargin)
+        checkAnswer(sql("SELECT CAST(f AS STRING) FROM multi_file"), Row("hello"))
+        checkAnswer(sql("SELECT id FROM multi_int"), Row(7))
+      }
+    }
+  }
+
+  test("an insert into a v1 insertable relation admits the function") {
+    withTempDir { dir =>
+      withTable("jdbc_file_t") {
+        val url = s"jdbc:h2:${new File(dir, "db").getAbsolutePath}"
+        val path = new File(dir, "jdbc.txt").getAbsolutePath
+        sql("SELECT CAST(NULL AS STRING) AS uri WHERE false")
+          .write.jdbc(url, "files", new java.util.Properties())
+        sql(s"CREATE TABLE jdbc_file_t USING org.apache.spark.sql.jdbc " +
+          s"OPTIONS (url '$url', dbtable 'files')")
+        sql(s"INSERT INTO jdbc_file_t SELECT ${writeQuery(path)}.uri")
+        assert(new File(path).exists())
+        assert(sql("SELECT uri FROM jdbc_file_t").head().getString(0).endsWith("/jdbc.txt"))
+      }
+    }
+  }
+
+  test("dual-run analysis ignores the bound Hadoop configuration of file writers") {
+    withTempDir { dir =>
+      withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_EXPOSE_RESOLVER_GUARD_FAILURE.key -> "true",
+          SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0") {
+        val path = new File(dir, "dual.txt").getAbsolutePath
+        val query = sql(s"SELECT ${writeQuery(path)} AS f")
+        assert(query.schema.fieldNames.toSeq === Seq("f"))
+        assert(!new File(path).exists())
+      }
+    }
+  }
+
   test("an insert into a v2 table admits the function") {
     withTempDir { dir =>
       withTable("testcat.v2_t") {
@@ -136,11 +203,53 @@ class FileWriteFunctionsOutsideDmlSuite extends QueryTest with SharedSparkSessio
     }
   }
 
+  test("merge allows file writers only in the values of a single insert clause") {
+    withTempDir { dir =>
+      withTable("rowlevel.merge_file_t") {
+        val path = new File(dir, "merged.txt").getAbsolutePath
+        val head = "MERGE INTO rowlevel.merge_file_t t USING (SELECT 1 AS id) s ON t.id = s.id"
+        sql("CREATE TABLE rowlevel.merge_file_t (id INT, f FILE EXTERNAL)")
+        sql(s"$head WHEN NOT MATCHED THEN INSERT VALUES (s.id, ${writeQuery(path)})")
+        checkAnswer(sql("SELECT id, CAST(f AS STRING) FROM rowlevel.merge_file_t"), Row(1, "hello"))
+        val update = new File(dir, "updated.txt").getAbsolutePath
+        val e = intercept[AnalysisException] {
+          sql(s"$head WHEN MATCHED THEN UPDATE SET f = ${writeQuery(update)}")
+        }
+        assert(e.getCondition === "INVALID_NON_DETERMINISTIC_EXPRESSIONS")
+        assert(!new File(update).exists())
+      }
+    }
+  }
+
   test("an explain does not evaluate the query, and is admitted") {
     withTempDir { dir =>
       val path = new File(dir, "explain.txt").getAbsolutePath
-      val explained = sql(s"EXPLAIN SELECT ${writeQuery(path)}").collect()
+      val explained = sql(s"EXPLAIN SELECT create_file(c, p) " +
+        s"FROM VALUES ('hello', '$path') AS v(c, p)").collect()
       assert(explained.nonEmpty)
+      assert(!new File(path).exists())
+    }
+  }
+
+  test("planning rejects a table option that would write a file") {
+    withTempDir { dir =>
+      withTable("testcat.option_t") {
+        val path = new File(dir, "option.txt").getAbsolutePath
+        val e = intercept[AnalysisException] {
+          sql(s"CREATE TABLE testcat.option_t (id INT) OPTIONS ('p' = ${writeQuery(path)}.uri)")
+        }
+        assert(e.getCondition === "INVALID_SQL_SYNTAX.OPTION_IS_INVALID")
+        assert(!new File(path).exists())
+      }
+    }
+  }
+
+  test("a union of non-storing queries is still rejected") {
+    withTempDir { dir =>
+      val path = new File(dir, "union.txt").getAbsolutePath
+      notDml("create_file") {
+        sql(s"SELECT ${writeQuery(path)} UNION ALL SELECT ${writeQuery(path)}").collect()
+      }
       assert(!new File(path).exists())
     }
   }

@@ -20,11 +20,11 @@ import java.util.{Collections, IdentityHashMap}
 
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.expressions.fileref.FileCreatingExpression
-import org.apache.spark.sql.catalyst.plans.logical.{AlterViewAs, CacheTableAsSelect, CreateFunction, CreateView, DeleteFromTable, ExecuteImmediateCommand, LogicalPlan, UpdateTable, V2CreateTableAsSelectPlan, V2WriteCommand}
+import org.apache.spark.sql.catalyst.plans.logical.{AlterViewAs, CacheTableAsSelect, CommandResult, CreateView, DeleteFromTable, ExecuteImmediateCommand, LogicalPlan, Union, UpdateTable, V2CreateTableAsSelectPlan, V2WriteCommand, WithCTE}
 import org.apache.spark.sql.errors.{QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.execution.{QueryExecution, SQLExecution}
-import org.apache.spark.sql.execution.command.{AlterViewAsCommand, CreateFunctionCommand, CreateViewCommand, DataWritingCommand, ExplainCommand, InsertIntoDataSourceDirCommand, V1CreateTableAsSelectCommand}
-import org.apache.spark.sql.execution.datasources.SaveIntoDataSourceCommand
+import org.apache.spark.sql.execution.command.{AlterViewAsCommand, CreateViewCommand, DataWritingCommand, InsertIntoDataSourceDirCommand, V1CreateTableAsSelectCommand}
+import org.apache.spark.sql.execution.datasources.{InsertIntoDataSourceCommand, SaveIntoDataSourceCommand}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -34,12 +34,13 @@ import org.apache.spark.sql.internal.SQLConf
  * caller. The check runs when the query starts to run, which is the first point that knows
  * whether a statement stores the result: the same DataFrame can be collected or written.
  *
- * A statement stores its result when it is a write: an INSERT, a CREATE TABLE AS SELECT, a
- * MERGE, an UPDATE or a DELETE, an INSERT OVERWRITE DIRECTORY, or a DataFrame write. A streaming
- * query is admitted, as its sink stores the result. An EXPLAIN or a function definition does not
- * evaluate its query, so it is admitted. Any other statement is rejected, including a view
- * definition and a CACHE TABLE. An execution that runs for another one, such as the query of a
- * CREATE TABLE AS SELECT, is admitted when the statement it runs for stores its result.
+ * INSERT, CREATE TABLE AS SELECT and other write commands are admitted, as are the executions
+ * they launch to produce their input. MERGE accepts these non-deterministic expressions only in
+ * the values of a sole WHEN NOT MATCHED THEN INSERT clause. A streaming query is admitted
+ * regardless of its sink. A replayed micro-batch or repeated actions in foreachBatch can write
+ * the same files again.
+ * SELECT, view definitions and CACHE TABLE are not admitted. EXPLAIN does not evaluate the plan
+ * it displays, and the check does not walk that plan.
  *
  * The check is made for the query as analyzed, with its subqueries and the queries of its commands.
  * It is controlled by `spark.sql.fileType.restrictWriteFunctionsToDml.enabled`.
@@ -66,7 +67,7 @@ object FileWriteFunctionsOutsideDml extends QueryErrorsBase {
   // Whether the statement of `queryExecution` may write a file.
   private def admits(queryExecution: QueryExecution): Boolean = {
     val plan = queryExecution.analyzed
-    storesOrDefers(plan) || plan.isStreaming || inStoringExecution(queryExecution)
+    storesResult(plan) || plan.isStreaming || inStoringExecution(queryExecution)
   }
 
   // Whether the execution runs for the statement of an outer execution that stores its result.
@@ -77,17 +78,19 @@ object FileWriteFunctionsOutsideDml extends QueryErrorsBase {
       false
     } else {
       val root = SQLExecution.getQueryExecution(rootId.toLong)
-      root != null && !(root eq queryExecution) && storesOrDefers(root.analyzed)
+      root != null && !(root eq queryExecution) && storesResult(root.analyzed)
     }
   }
 
-  // Whether `plan` is a statement that stores its result, or one that does not evaluate its query.
-  private def storesOrDefers(plan: LogicalPlan): Boolean = plan match {
-    case ExecuteImmediateCommand(statement) => storesOrDefers(statement)
+  // Whether `plan` is a statement that stores its result.
+  private def storesResult(plan: LogicalPlan): Boolean = plan match {
+    case ExecuteImmediateCommand(statement) => storesResult(statement)
+    case Union(children, _, _) => children.nonEmpty && children.forall(storesResult)
+    case WithCTE(statement, _) => storesResult(statement)
     case _: DataWritingCommand | _: V1CreateTableAsSelectCommand | _: V2WriteCommand |
         _: V2CreateTableAsSelectPlan | _: SaveIntoDataSourceCommand |
-        _: InsertIntoDataSourceDirCommand | _: DeleteFromTable | _: UpdateTable => true
-    case _: ExplainCommand | _: CreateFunction | _: CreateFunctionCommand => true
+        _: InsertIntoDataSourceCommand | _: InsertIntoDataSourceDirCommand |
+        _: DeleteFromTable | _: UpdateTable => true
     case _ => false
   }
 
@@ -97,7 +100,9 @@ object FileWriteFunctionsOutsideDml extends QueryErrorsBase {
     var found: Option[Expression] = None
     val visited = Collections.newSetFromMap(new IdentityHashMap[LogicalPlan, java.lang.Boolean]())
     def visit(node: LogicalPlan): Unit = {
-      if (found.isEmpty && visited.add(node)) {
+      // CommandResult retains its already-executed command only for display. Do not descend
+      // into it, but still check new expressions in the plan that consumes the result.
+      if (found.isEmpty && !node.isInstanceOf[CommandResult] && visited.add(node)) {
         node.expressions.foreach(_.foreach {
           case writer: FileCreatingExpression if found.isEmpty => found = Some(writer)
           case _ =>

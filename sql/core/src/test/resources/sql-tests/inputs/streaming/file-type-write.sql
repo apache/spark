@@ -1,5 +1,5 @@
--- A function that writes a file in a streaming query. The sink of a flow stores its result, so the
--- function is admitted. The files are written under the warehouse directory, and overwritten.
+-- A function that writes a file in a streaming query. The statement check admits streaming
+-- regardless of the sink. These files are written under the warehouse directory and overwritten.
 DROP TABLE IF EXISTS streaming_sql_golden_file_write_source;
 DROP TABLE IF EXISTS streaming_sql_golden_file_write_sink;
 

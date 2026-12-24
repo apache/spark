@@ -1007,11 +1007,12 @@ object SQLConf {
     buildConf("spark.sql.fileType.restrictWriteFunctionsToDml.enabled")
       .internal()
       .doc("When true, the functions that write a file, CREATE_FILE, COPY_FILE and " +
-        "TRY_COPY_FILE, run only in a statement that stores its result, such as INSERT, CREATE " +
-        "TABLE AS SELECT or MERGE. A query that stores nothing, such as a SELECT, a view " +
-        "definition or a CACHE TABLE, fails with FILE_CREATING_EXPRESSION_NOT_ALLOWED.NOT_DML, " +
-        "so that the files are not written and their references lost. A streaming query is " +
-        "admitted, as its sink stores the result. When false, the functions run in any query.")
+        "TRY_COPY_FILE, run only in a statement that stores its result, such as INSERT or " +
+        "CREATE TABLE AS SELECT. MERGE allows them only in the values of a sole WHEN NOT " +
+        "MATCHED THEN INSERT clause. A SELECT, view definition or CACHE TABLE is not admitted. " +
+        "Streaming queries are admitted regardless of the sink. Replayed micro-batches and " +
+        "repeated actions on an uncached foreachBatch input can write a file again; the default " +
+        "mode fails if it already exists. When false, the functions run in any query.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

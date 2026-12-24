@@ -84,9 +84,9 @@ class CreateFileSuite extends SparkFunSuite {
       val text = new File(dir, "text.txt").getAbsolutePath
       val result = create(str("hello"), text).eval(EmptyRow)
       assert(contentOf(text) === "hello")
-      assert(uriOf(result) === text)
+      assert(uriOf(result) === new File(text).toURI.toString)
       assert(sizeOf(result) === 5L)
-      // The content is inferred from the bytes, and the checksum is not reported locally.
+      // The content type is inferred from the bytes, and the checksum is not reported locally.
       assert(contentTypeOf(result) === Some("text/plain"))
       assert(checksumOf(result) === None)
 
@@ -97,6 +97,27 @@ class CreateFileSuite extends SparkFunSuite {
       assert(Files.readAllBytes(new File(binary).toPath).toSeq === Seq[Byte](1, 2, 3))
       assert(sizeOf(binaryResult) === 3L)
       assert(contentTypeOf(binaryResult) === None)
+    }
+  }
+
+  test("binary content can take its type from the destination name") {
+    withTempDir { dir =>
+      val path = new File(dir, "data.pdf").getAbsolutePath
+      val bytes = Literal.create(Array[Byte](1, 2, 3), BinaryType)
+      assert(contentTypeOf(create(bytes, path).eval(EmptyRow)) === Some("application/pdf"))
+    }
+  }
+
+  test("relative destinations return qualified references for a write and a skip") {
+    withTempDir { dir =>
+      val file = new File(dir, "relative.txt")
+      val cwd = new File(System.getProperty("user.dir")).toPath
+      val relative = cwd.relativize(file.toPath).toString
+      val written = create(str("first"), relative).eval(EmptyRow)
+      val skipped = create(str("second"), relative, str("skip")).eval(EmptyRow)
+      assert(uriOf(written) === file.toURI.toString)
+      assert(uriOf(skipped) === file.toURI.toString)
+      assert(contentOf(file.getAbsolutePath) === "first")
     }
   }
 
@@ -154,7 +175,7 @@ class CreateFileSuite extends SparkFunSuite {
       val skipped = create(str("third"), path, mode = str("Skip"), contentType = str("text/x"))
         .eval(EmptyRow)
       assert(contentOf(path) === "second")
-      assert(uriOf(skipped) === path)
+      assert(uriOf(skipped) === new File(path).toURI.toString)
       assert(sizeOf(skipped) === 6L)
       assert(contentTypeOf(skipped) === None)
 
@@ -167,14 +188,21 @@ class CreateFileSuite extends SparkFunSuite {
 
   test("an unknown mode is an error, whether or not the file exists") {
     withTempDir { dir =>
-      checkError(
-        exception = intercept[SparkRuntimeException] {
-          create(str("x"), new File(dir, "a.txt").getAbsolutePath, mode = str("bogus"))
-            .eval(EmptyRow)
-        },
-        condition = "CREATE_FILE_ILLEGAL_USAGE.IF_FILE_EXISTS_MODE",
-        sqlState = Some("22023"),
-        parameters = Map("input" -> "bogus"))
+      val path = new File(dir, "a.txt").getAbsolutePath
+      def assertUnknownMode(): Unit = {
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            create(str("x"), path, mode = str("bogus")).eval(EmptyRow)
+          },
+          condition = "CREATE_FILE_ILLEGAL_USAGE.IF_FILE_EXISTS_MODE",
+          sqlState = Some("22023"),
+          parameters = Map("input" -> "bogus"))
+      }
+      assertUnknownMode()
+      assert(!new File(path).exists())
+      create(str("original"), path).eval(EmptyRow)
+      assertUnknownMode()
+      assert(contentOf(path) === "original")
     }
   }
 

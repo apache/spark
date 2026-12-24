@@ -1963,7 +1963,7 @@
     "subClass" : {
       "FAILED_TO_COPY_FILE" : {
         "message" : [
-          "Failed to copy the file at path <sourcePath> to <destinationPath>. Cause: <cause>."
+          "Failed to copy <sourcePath> to <destinationPath>. Cause: <cause>."
         ]
       },
       "FILE_ALREADY_EXISTS" : {
@@ -1991,7 +1991,7 @@
     "subClass" : {
       "DESTINATION_PATH_REQUIRED" : {
         "message" : [
-          "<functionName> requires a destination_path, the path of the copy."
+          "<functionName> requires a destination, the path of the copy."
         ]
       },
       "IF_FILE_EXISTS_MODE" : {
@@ -3496,7 +3496,7 @@
     "subClass" : {
       "NOT_DML" : {
         "message" : [
-          "It runs only in a statement that stores its result, such as INSERT, CREATE TABLE AS SELECT or MERGE. Set spark.sql.fileType.restrictWriteFunctionsToDml.enabled to false to lift this restriction."
+          "It runs only in a statement that stores its result, such as INSERT or CREATE TABLE AS SELECT. Set spark.sql.fileType.restrictWriteFunctionsToDml.enabled to false to lift this restriction."
         ]
       }
     },

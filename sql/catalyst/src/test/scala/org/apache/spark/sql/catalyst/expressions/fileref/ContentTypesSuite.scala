@@ -57,8 +57,10 @@ class ContentTypesSuite extends SparkFunSuite {
   test("a header that ends inside a multi-byte character is still text") {
     // "h" followed by the first byte of a two-byte character.
     assert(infer(hex("68c3")) === Some("text/plain"))
-    // The first byte of a three-byte character, and the two bytes of one.
+    // "h" followed by the first two bytes of a three-byte character.
     assert(infer(hex("68e282")) === Some("text/plain"))
+    // "h" followed by the first three bytes of a four-byte character.
+    assert(infer(hex("68f09f98")) === Some("text/plain"))
     // A character that is complete.
     assert(infer(Array[Byte](0x68, 0xc3.toByte, 0xa9.toByte)) === Some("text/plain"))
   }

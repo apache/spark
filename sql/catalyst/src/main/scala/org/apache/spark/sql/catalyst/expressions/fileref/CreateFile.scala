@@ -87,10 +87,7 @@ case class CreateFile(
     val inferred = declared.orElse(
       ContentTypes.infer(bytes.take(FileCreatingExpression.HeaderBytes),
         FileCreatingExpression.fileName(destination)))
-    val (metadata, skipped) =
-      FileCreatingExpression.write(storage, destination, mode, bytes, CreateFile.writeError)
-    // A skipped file is the existing one, whose content type storage does not report.
-    FileCreatingExpression.fileRow(destination, metadata, if (skipped) None else inferred)
+    writeFile(destination, mode, bytes, inferred, CreateFile.writeError)
   }
 
   override protected def withNewChildrenInternal(newChildren: IndexedSeq[Expression]): CreateFile =
@@ -136,12 +133,12 @@ object CreateFile {
 // scalastyle:off line.size.limit line.contains.tab
 @ExpressionDescription(
   usage = """
-    _FUNC_(content, destination_path [, if_file_exists] [, content_type]) - Writes string or binary content to destination_path, atomically, and returns a FILE value that refers to the new file. The file is written only by a statement that stores its result, such as INSERT or CREATE TABLE AS SELECT.
+    _FUNC_(content, destination_path [, if_file_exists] [, content_type]) - Writes string or binary content to destination_path and returns a FILE value that refers to the new file. The file is written only by a statement that stores its result, such as INSERT or CREATE TABLE AS SELECT, or by a streaming query regardless of its sink. Range-partition sampling, task retries, replayed micro-batches and repeated actions on an uncached foreachBatch input can write a file again. The default mode fails if the file was already written.
   """,
   arguments = """
     Arguments:
       * content - The content of the file, a STRING, which is written as UTF-8, or a BINARY. NULL gives NULL.
-      * destination_path - The path of the file to write. The file system is the one of the path, with the Hadoop configuration of the session.
+      * destination_path - The path of the file to write. The returned URI is qualified by the file system used to write the file.
       * if_file_exists - (optional) What to do when a file already exists at destination_path, one of "error" (default), "overwrite" or "skip", case insensitive. "skip" keeps the existing file, and the FILE value refers to it with its size and checksum, and with a NULL content_type.
       * content_type - (optional) The content type of the file. When it is NULL, it is inferred from the content and the name of the file.
   """,
@@ -158,8 +155,8 @@ object CreateFile {
 // scalastyle:on line.size.limit line.contains.tab
 object CreateFileExpressionBuilder extends ExpressionBuilder {
 
-  // The default of the content. It is not NULL: an explicit NULL content is a different object,
-  // so that a call without the content is told from a call with a NULL content.
+  // A sentinel NULL literal. An explicit NULL content is a different object, so the builder
+  // distinguishes a missing argument from an explicit NULL by reference.
   private val MissingContent: Expression = Literal.create(null, NullType)
 
   override def functionSignature: Option[FunctionSignature] = Some(

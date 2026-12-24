@@ -36,8 +36,9 @@ import org.apache.spark.util.SerializableConfiguration
  * The bytes are the inline bytes of the value, or else the bytes of its range in the file, read
  * as [[FileContentReader]] reads them, so that the copy is limited by
  * `spark.sql.fileType.maxBytesToRead`.
- * The source is read before the destination is written, so a missing source fails before a file
- * exists at the destination. The content type is that of the source when it is set, or else it is
+ * The source is read into memory before the destination is checked or written, even in "skip" or
+ * "error" mode. This keeps source failures from being hidden by an existing destination. The
+ * content type is that of the source when it is set, or else it is
  * inferred as for CREATE_FILE. See [[FileCreatingExpression]] for the rules of a write.
  *
  * A NULL file gives NULL, and a NULL destination fails with
@@ -92,11 +93,8 @@ trait CopyFileBase extends FileCreatingExpression {
         val inferred = declared.orElse(ContentTypes.infer(
           bytes.take(FileCreatingExpression.HeaderBytes),
           FileCreatingExpression.fileName(destinationPath)))
-        val (metadata, skipped) = FileCreatingExpression.write(
-          storage, destinationPath, mode, bytes,
+        writeFile(destinationPath, mode, bytes, inferred,
           (path, e) => CopyFileBase.writeError(label, path, e))
-        // A skipped file is the existing one, whose content type storage does not report.
-        FileCreatingExpression.fileRow(destinationPath, metadata, if (skipped) None else inferred)
     }
   }
 
@@ -106,11 +104,11 @@ trait CopyFileBase extends FileCreatingExpression {
     try {
       Some(FileContentReader.read(source, storage, maxBytes))
     } catch {
+      case e: SparkRuntimeException
+          if swallowSourceErrors && LoadFileContent.isTolerableReadError(e) => None
       case e: SparkRuntimeException =>
         val label = CopyFileBase.sourceLabel(source)
         e.getCondition match {
-          case "LOAD_FILE_ERROR.FILE_NOT_EXISTS" if swallowSourceErrors => None
-          case "LOAD_FILE_ERROR.READ_UNAUTHORIZED" if swallowSourceErrors => None
           case "LOAD_FILE_ERROR.FILE_NOT_EXISTS" =>
             throw QueryExecutionErrors.copyFileFileNotExistsError(label, e)
           case "LOAD_FILE_ERROR.READ_UNAUTHORIZED" =>
@@ -186,8 +184,8 @@ case class CopyFile(
 }
 
 /**
- * TRY_COPY_FILE: a source that is missing or cannot be read gives NULL. Only the source does: a
- * destination that cannot be written, or a mode that is not valid, is still an error.
+ * TRY_COPY_FILE returns NULL for deterministic source read failures, like TRY_CAST of FILE.
+ * Other read failures, invalid modes and destination write failures still fail the statement.
  */
 case class TryCopyFile(
     file: Expression,
@@ -246,12 +244,12 @@ trait CopyFileExpressionBuilderBase extends ExpressionBuilder {
 // scalastyle:off line.size.limit line.contains.tab
 @ExpressionDescription(
   usage = """
-    _FUNC_(file, destination [, if_file_exists]) - Copies the bytes of a FILE value to destination, the path of a file, and returns a FILE value that refers to the copy. The copy is written only by a statement that stores its result, such as INSERT or CREATE TABLE AS SELECT.
+    _FUNC_(file, destination [, if_file_exists]) - Copies the bytes of a FILE value to destination, the path of a file, and returns a FILE value that refers to the copy. The copy is written only by a statement that stores its result, such as INSERT or CREATE TABLE AS SELECT, or by a streaming query regardless of its sink. Range-partition sampling, task retries, replayed micro-batches and repeated actions on an uncached foreachBatch input can write a file again. The default mode fails if the file was already written.
   """,
   arguments = """
     Arguments:
-      * file - The FILE value to copy. Its inline bytes are copied, or else the bytes of its range in the file, which are read through the Hadoop configuration of the session and are limited by spark.sql.fileType.maxBytesToRead.
-      * destination - The path of the file to write, the entire file path and not a directory. The file system is the one of the path, with the Hadoop configuration of the session.
+      * file - The FILE value to copy. Its inline bytes are copied, or else the bytes of its range in the file, which are read through the Hadoop configuration of the session and are limited by spark.sql.fileType.maxBytesToRead. It reads the source even if the destination already exists.
+      * destination - The path of the file to write, the entire file path and not a directory. The returned URI is qualified by the file system used to write the file.
       * if_file_exists - (optional) What to do when a file already exists at destination, one of "error" (default), "overwrite" or "skip", case insensitive. "skip" keeps the existing file, and the FILE value refers to it with its size and checksum, and with a NULL content_type.
   """,
   examples = """
@@ -275,7 +273,7 @@ object CopyFileExpressionBuilder extends CopyFileExpressionBuilderBase {
 // scalastyle:off line.size.limit
 @ExpressionDescription(
   usage = """
-    _FUNC_(file, destination [, if_file_exists]) - Copies a FILE value like copy_file, and returns NULL when the source file does not exist or cannot be read. A destination that cannot be written is still an error.
+    _FUNC_(file, destination [, if_file_exists]) - Copies a FILE value like copy_file, and returns NULL for deterministic source read failures, such as a missing or inaccessible file, a directory, an invalid path or byte range, a read over spark.sql.fileType.maxBytesToRead, or a value with no data. Other read failures and destination write failures are still errors.
   """,
   arguments = """
     Arguments:

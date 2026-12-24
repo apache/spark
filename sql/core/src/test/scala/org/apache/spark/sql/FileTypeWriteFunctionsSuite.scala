@@ -21,7 +21,7 @@ import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 
-import org.apache.hadoop.fs.{FileStatus, FSDataOutputStream, Path, RawLocalFileSystem}
+import org.apache.hadoop.fs.{EtagSource, FileStatus, FileSystem, FSDataOutputStream, Path, RawLocalFileSystem}
 import org.apache.hadoop.security.AccessControlException
 
 import org.apache.spark.{SparkConf, SparkThrowable}
@@ -70,6 +70,24 @@ class FileTypeWriteFunctionsSuite extends QueryTest with SharedSparkSession {
         checkAnswer(
           sql("SELECT id, CAST(f AS STRING), f.size, f.content_type FROM t"),
           Seq(Row(1, "hello, world", 12L, "text/plain")))
+      }
+    }
+  }
+
+  test("create, skip and copy return the checksum reported by storage") {
+    withTempDir { dir =>
+      val sourceFile = new File(dir, "input.etag")
+      val source = s"$DeniedScheme:${sourceFile.getAbsolutePath}"
+      val localSource = fileExpr(sourceFile.toURI.toString)
+      val copy = s"$DeniedScheme:${new File(dir, "copy.etag").getAbsolutePath}"
+      withTable("etag_files") {
+        sql("CREATE TABLE etag_files (id INT, f FILE EXTERNAL) USING parquet")
+        sql(s"INSERT INTO etag_files SELECT 1, create_file('first', '$source')")
+        sql(s"INSERT INTO etag_files SELECT 2, create_file('second', '$source', 'skip')")
+        sql(s"INSERT INTO etag_files SELECT 3, copy_file($localSource, '$copy')")
+        checkAnswer(sql("SELECT id, f.checksum FROM etag_files"), Seq(
+          Row(1, "ETAG:\"input.etag\""), Row(2, "ETAG:\"input.etag\""),
+          Row(3, "ETAG:\"copy.etag\"")))
       }
     }
   }
@@ -217,7 +235,8 @@ object FileTypeWriteFunctionsSuite {
 
   /**
    * The local file system under a scheme of its own. It refuses to create a file whose name starts
-   * with `locked`, and to read the status of a file whose name starts with `secret`.
+   * with `locked`, and to read the status of a file whose name starts with `secret`. It reports
+   * a synthetic ETag for .etag files to exercise checksum propagation without an object store.
    */
   class DeniedFileSystem extends RawLocalFileSystem {
     override def getScheme: String = DeniedScheme
@@ -226,12 +245,20 @@ object FileTypeWriteFunctionsSuite {
 
     override def create(f: Path, overwrite: Boolean): FSDataOutputStream = {
       if (f.getName.startsWith("locked")) throw new AccessControlException(s"Denied: $f")
-      super.create(f, overwrite)
+      FileSystem.getLocal(getConf).getRawFileSystem.create(new Path(f.toUri.getPath), overwrite)
     }
 
     override def getFileStatus(f: Path): FileStatus = {
       if (f.getName.startsWith("secret")) throw new AccessControlException(s"Denied: $f")
-      super.getFileStatus(f)
+      val local = FileSystem.getLocal(getConf).getRawFileSystem
+      val status = local.getFileStatus(new Path(f.toUri.getPath))
+      if (f.getName.endsWith(".etag")) {
+        new FileStatus(status) with EtagSource {
+          override def getEtag: String = f.getName
+        }
+      } else {
+        status
+      }
     }
   }
 }
