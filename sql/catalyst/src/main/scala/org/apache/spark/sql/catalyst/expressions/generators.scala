@@ -585,8 +585,9 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
   private val fields: Array[Int] = GapFillNeighbors.firstValueFields(generator.fillMethods)
   private val fieldTypes = {
     // The fields of each column come from the methods of this generator alone, so `neighbors`
-    // must be the struct of its FFILL, BFILL and LINEAR columns, in this order. This checks it
-    // once per iterator. Two such columns with the same method and type cannot be told apart.
+    // must be the struct of its FFILL, BFILL and LINEAR columns, in the order of its value
+    // columns. This checks it once per iterator. Two such columns with the same method and type
+    // cannot be told apart.
     val withFields = generator.valueColumns.zip(generator.fillMethods).filter {
       case (_, method) => GapFillNeighbors.hasValueFields(method)
     }
