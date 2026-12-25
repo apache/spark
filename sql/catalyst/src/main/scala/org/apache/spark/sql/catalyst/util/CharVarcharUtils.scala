@@ -320,10 +320,10 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     StoredSqlText.withStoredText(CatalystSqlParser.parseDataType(raw))
   }
 
-  // `catalogString` leaves struct and object field names unquoted (as Hive expects), so use the
-  // physical schema to quote field names before parsing the annotation, and restore physical leaf
-  // types that `parseDataType` drops or re-interprets: TimestampType (which would otherwise follow
-  // `spark.sql.timestampType`) and UserDefinedType.
+  // `catalogString` leaves struct field names (as Hive expects) and object field names unquoted,
+  // so use the physical schema to quote field names before parsing the annotation, and restore
+  // physical leaf types that `parseDataType` drops or re-interprets: TimestampType (which would
+  // otherwise follow `spark.sql.timestampType`) and UserDefinedType.
   private[sql] def getRawType(dataType: => DataType, metadata: Metadata): Option[DataType] = {
     getRawTypeString(metadata).map { raw =>
       val dt = dataType
