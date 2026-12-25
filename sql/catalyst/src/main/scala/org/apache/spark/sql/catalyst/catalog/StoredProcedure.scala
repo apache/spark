@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.catalog.UserDefinedFunction.{mapper, propertiesToFunctionResources, INDEX_LENGTH}
 import org.apache.spark.sql.connector.catalog.procedures.Procedure
 import org.apache.spark.sql.connector.catalog.procedures.ProcedureParameter.Mode
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataType, StructField, StructType}
 
 /** A SQL stored procedure definition. */
@@ -69,7 +70,13 @@ case class StoredProcedureDefinition(
 object StoredProcedure {
   val CLASS_NAME = "sqlProcedure."
 
-  def isSQLProcedure(className: String): Boolean = className == CLASS_NAME
+  /**
+   * Whether a stored function record is a SQL procedure. While SQL stored procedures are off,
+   * which is the default, the class name is not special: function commands treat a record with
+   * this class name like any other function, as before this class name was reserved.
+   */
+  def isSQLProcedure(className: String): Boolean =
+    className == CLASS_NAME && SQLConf.get.getConf(SQLConf.SQL_STORED_PROCEDURE_ENABLED)
 
   def toCatalogFunction(procedure: StoredProcedure): CatalogFunction = {
     val props = Map(
@@ -86,7 +93,7 @@ object StoredProcedure {
 
   def fromCatalogFunction(function: CatalogFunction): StoredProcedureDefinition = {
     try {
-      require(isSQLProcedure(function.className))
+      require(function.className == CLASS_NAME)
       val parts = function.resources.collect { case FunctionResource(FileResource, uri) =>
         uri.substring(0, INDEX_LENGTH).toInt -> uri.substring(INDEX_LENGTH)
       }

@@ -101,6 +101,15 @@ abstract class SessionCatalogSuite extends AnalysisTest with Eventually {
 
   import utils._
 
+  // The tests run with SQL stored procedures on, which is when the class name of a procedure
+  // record is reserved. The tests of the setting off turn it off themselves.
+  override protected def test(testName: String, testTags: org.scalatest.Tag*)(
+      testFun: => Any)(implicit pos: org.scalactic.source.Position): Unit = {
+    super.test(testName, testTags: _*) {
+      withSQLConf(SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "true") { testFun }
+    }
+  }
+
   private def withBasicCatalog(f: SessionCatalog => Unit): Unit = {
     val catalog = new SessionCatalog(newBasicCatalog())
     try {
@@ -1937,6 +1946,82 @@ abstract class SessionCatalogSuite extends AnalysisTest with Eventually {
     assert(StoredProcedure.fromCatalogFunction(withOptionalKey) == procedure)
   }
 
+  test("the class name of procedures is not special while stored procedures are off") {
+    withEmptyCatalog { catalog =>
+      withSQLConf(SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "false") {
+        val ident = FunctionIdentifier("legacy_fn", Some("default"))
+        val function = CatalogFunction(ident, StoredProcedure.CLASS_NAME, Nil)
+        // The statements of the base branch still succeed, and the record is a function.
+        catalog.createFunction(function, ignoreIfExists = false)
+        catalog.alterFunction(function)
+        assert(catalog.functionExists(ident))
+        assert(catalog.listFunctions("default", "*").exists(_._1.funcName == "legacy_fn"))
+        assert(catalog.getFunctionMetadata(ident).className == StoredProcedure.CLASS_NAME)
+        catalog.dropFunction(ident, ignoreIfNotExists = false)
+        assert(!catalog.functionExists(ident))
+      }
+      // With stored procedures on, the class name is reserved for them.
+      val reserved = CatalogFunction(
+        FunctionIdentifier("reserved_fn", Some("default")), StoredProcedure.CLASS_NAME, Nil)
+      checkError(
+        exception = intercept[AnalysisException] {
+          catalog.createFunction(reserved, ignoreIfExists = false)
+        },
+        condition = "RESERVED_ROUTINE_CLASS",
+        parameters = Map("className" -> StoredProcedure.CLASS_NAME))
+    }
+  }
+
+  test("replacing a procedure puts back the record that it dropped") {
+    class RacingCatalog extends InMemoryCatalog {
+      var failNextCreate = false
+      var beforeSecondRead: () => Unit = () => ()
+      private var reads = 0
+      override def getFunction(db: String, funcName: String): CatalogFunction = {
+        reads += 1
+        // The first read is the one of getProcedure; the second one is the one that is dropped.
+        if (reads == 2) beforeSecondRead()
+        super.getFunction(db, funcName)
+      }
+      override def createFunction(db: String, func: CatalogFunction): Unit = {
+        if (failNextCreate && func.resources.exists(_.uri.contains("SELECT 3"))) {
+          failNextCreate = false
+          throw new IllegalStateException("injected failure")
+        }
+        super.createFunction(db, func)
+      }
+    }
+    val external = new RacingCatalog
+    external.createDatabase(newDb("default"), ignoreIfExists = true)
+    val catalog = new SessionCatalog(external)
+    val ident = FunctionIdentifier("raced", Some("default"))
+    def procedure(body: String): StoredProcedureDefinition = StoredProcedureDefinition(
+      ident, None, body, None, None, Map.empty)
+    catalog.createProcedure(procedure("BEGIN SELECT 1; END"), ignoreIfExists = false)
+    // Another session replaces the procedure after this replace read it and before it drops it.
+    external.beforeSecondRead = () => {
+      external.dropFunction("default", "raced")
+      external.createFunction("default",
+        procedure("BEGIN SELECT 2; END").copyWithNewName(ident).toCatalogFunction)
+    }
+    external.failNextCreate = true
+    intercept[IllegalStateException] {
+      catalog.replaceProcedure(procedure("BEGIN SELECT 3; END"))
+    }
+    // The record that was dropped is put back, not the one that this replace read first.
+    assert(catalog.getProcedure(ident).codeLiteral == "BEGIN SELECT 2; END")
+  }
+
+  test("listProcedures returns the procedures that getProcedure returns") {
+    withEmptyCatalog { catalog =>
+      val ident = FunctionIdentifier("listed", Some("default"))
+      catalog.createProcedure(
+        StoredProcedureDefinition(ident, None, "BEGIN SELECT 1; END", None, None, Map.empty),
+        ignoreIfExists = false)
+      assert(catalog.listProcedures("default") == Seq(catalog.getProcedure(ident)))
+    }
+  }
+
   test("alterFunction evicts cached functions that the metastore no longer has") {
     withEmptyCatalog { catalog =>
       val ident = FunctionIdentifier("gone", Some("default"))
@@ -1967,7 +2052,8 @@ abstract class SessionCatalogSuite extends AnalysisTest with Eventually {
       val ident = FunctionIdentifier("kept_proc", Some("default"))
       val procedure = StoredProcedureDefinition(ident, None, "BEGIN SELECT 1; END", None, None,
         Map.empty, None, 1L)
-      // The procedure is created as another session would, after this one cached a function.
+      // The procedure record is created directly in the external catalog, as another session
+      // would.
       catalog.externalCatalog.createFunction("default", procedure.toCatalogFunction)
       checkError(
         exception = intercept[AnalysisException] {

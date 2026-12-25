@@ -1457,7 +1457,11 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
   }
 
   override def dropFunction(db: String, name: String): Unit = withClient {
-    requireFunctionExists(db, name)
+    // One read answers the existence check; the database is checked only when it is missing.
+    if (client.getFunctionOption(db, name).isEmpty) {
+      requireDbExists(db)
+      throw new NoSuchFunctionException(db = db, func = name)
+    }
     client.dropFunction(db, name)
   }
 

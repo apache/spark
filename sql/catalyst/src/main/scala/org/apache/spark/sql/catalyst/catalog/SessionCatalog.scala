@@ -1864,26 +1864,33 @@ class SessionCatalog(
    * Replaces an existing procedure. The old procedure is read, and the new definition is
    * serialized and size-checked, before anything is dropped, so a missing old procedure, or a new
    * definition that cannot be stored, for example one that is too large, fails before anything
-   * changes. The metastore cannot replace the resources of a function, so the old definition is
-   * then dropped and the new one is created. If creating the new one fails, putting the old
-   * definition back is best effort: the restore can fail too, for example when another session
-   * creates a function of that name in between or the metastore is unavailable, and then the
-   * procedure no longer exists and the first error is thrown with the restore error suppressed.
-   * A restored definition is the parsed copy of the old one, which leaves out the keys that this
-   * version does not know.
+   * changes. The metastore cannot replace the resources of a function, so the stored record of
+   * the old procedure is then read again and dropped, and the new definition is created; if no
+   * procedure of that name is stored any more when it is read again, the replace fails as if the
+   * procedure did not exist and drops nothing. If creating the new one fails with a non-fatal
+   * error, the record that was dropped is put back unchanged, including keys that this version
+   * does not know, and the first error is thrown. Putting it back is best effort: it fails, for
+   * example, when another session creates a function or procedure of that name in between or the
+   * metastore is unavailable, and then the first error is thrown with the restore error
+   * suppressed, and the name holds whatever the other session created, or nothing. A replace that
+   * another session completes between the second read and the drop is lost, and if creating the
+   * new definition then fails, the record put back is the one that the second read found.
    */
   def replaceProcedure(procedure: StoredProcedure): Unit = {
     val ident = qualifyIdentifier(procedure.ident)
     procedure.copyWithNewName(ident).toCatalogFunction
-    val previous = getProcedure(ident)
-    dropProcedure(ident, ignoreIfNotExists = false)
+    getProcedure(ident)
+    val db = ident.database.get
+    val dropped = dropStoredProcedure(db, ident.funcName).getOrElse(throw noSuchProcedure(ident))
     try {
       // Created under the name that was dropped, whatever the current database is by now.
       createProcedure(procedure.copyWithNewName(ident), ignoreIfExists = false)
     } catch {
       case NonFatal(e) =>
         try {
-          createProcedure(previous, ignoreIfExists = false)
+          externalCatalog.createFunction(db, dropped)
+          functionRegistry.dropFunction(ident)
+          tableFunctionRegistry.dropFunction(ident)
         } catch {
           case NonFatal(restoreError) => e.addSuppressed(restoreError)
         }
@@ -1919,22 +1926,35 @@ class SessionCatalog(
       if (ignoreIfNotExists) return
       throw new NoSuchNamespaceException(Seq(CatalogManager.SESSION_CATALOG_NAME, db))
     }
-    if (isStoredProcedure(db, qualifiedIdent.funcName)) {
-      externalCatalog.dropFunction(db, qualifiedIdent.funcName)
-    } else if (!ignoreIfNotExists) {
+    if (dropStoredProcedure(db, qualifiedIdent.funcName).isEmpty && !ignoreIfNotExists) {
       throw noSuchProcedure(qualifiedIdent)
     }
+  }
+
+  /**
+   * Reads the stored record of the name once and drops it when it is a procedure. Returns the
+   * record that was read and dropped, so that it can be put back unchanged.
+   */
+  private def dropStoredProcedure(db: String, name: String): Option[CatalogFunction] = {
+    val stored = storedFunction(db, name).filter(f => StoredProcedure.isSQLProcedure(f.className))
+    stored.foreach(_ => externalCatalog.dropFunction(db, name))
+    stored
   }
 
   def listProcedures(db: String): Seq[StoredProcedure] = listProcedures(db, "*")
 
   def listProcedures(db: String, pattern: String): Seq[StoredProcedure] = {
     val dbName = format(db)
-    // A procedure that another session drops, or replaces, after it was listed is skipped.
+    // A procedure that another session drops, or replaces with a function, after it was listed is
+    // skipped. One that another session replaces with another procedure is returned with the
+    // definition stored when it is read, or skipped when it is read while the replacement has
+    // dropped it and not yet created it again. The identifier is qualified as `getProcedure`
+    // does, so both return equal procedures.
     listProcedureNames(db, pattern).flatMap { ident =>
       storedFunction(dbName, ident.funcName)
         .filter(f => StoredProcedure.isSQLProcedure(f.className))
-        .map(f => StoredProcedure.fromCatalogFunction(f.copy(identifier = ident)))
+        .map(f => StoredProcedure.fromCatalogFunction(
+          f.copy(identifier = qualifyIdentifier(ident))))
     }
   }
 
