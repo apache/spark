@@ -698,7 +698,9 @@ case class Cast(
   }
 
   private[this] def decimalToTimestamp(d: Decimal): Long = {
-    (d.toBigDecimal * MICROS_PER_SECOND).longValue
+    // Multiply exactly, as the generated code does: Scala's `*` rounds to the decimal's math
+    // context (34 digits by default) and can shift a 35 to 38 digit value by one microsecond.
+    d.toJavaBigDecimal.multiply(java.math.BigDecimal.valueOf(MICROS_PER_SECOND)).longValue
   }
   private[this] def doubleToTimestamp(d: Double): Any = {
     if (d.isNaN || d.isInfinite) null else (d * MICROS_PER_SECOND).toLong
