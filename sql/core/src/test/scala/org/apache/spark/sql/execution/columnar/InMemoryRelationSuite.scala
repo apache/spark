@@ -61,50 +61,39 @@ class InMemoryRelationSuite extends SparkFunSuite
 
   test("partitionLayout of a cached plan") {
     val input = spark.range(0, 20, 1, 4).selectExpr("id % 5 AS a", "id AS b")
-    // Whether the ordering of `r` holds across its partitions.
     def holdsAcross(r: InMemoryRelation): Boolean =
       Offset.holdsAcross(r.outputOrdering, r.partitionLayout)
-    // The names of the columns of each range key of `r`, a key can have several spellings, with
-    // whether the keys are exact.
+    // The column names of each range key of `r` (a key can have several), and whether exact.
     def rangeKeys(r: InMemoryRelation): Option[(Seq[Set[String]], Boolean)] =
-      r.partitionLayout.collect {
-        case Offset.RangeKeys(keys, exact) =>
-          (keys.map(_.children.flatMap(_.references.map(_.name)).toSet), exact)
+      r.partitionLayout.collect { case Offset.RangeKeys(keys, exact) =>
+        (keys.map(_.children.flatMap(_.references.map(_.name)).toSet), exact)
       }
     def relation(df: DataFrame): InMemoryRelation =
       InMemoryRelation(StorageLevel.MEMORY_ONLY, df.queryExecution, None)
     Seq(true, false).foreach { aqe =>
       withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
-        // Taken from the optimized plan: with AQE the root of the cached physical plan is an
-        // AdaptiveSparkPlanExec, which does not report its partitioning. A global sort can keep
-        // the partitions of rows range partitioned by longer keys, so its keys are not exact.
+        // From the optimized plan, as with AQE the cached physical plan reports no partitioning. A
+        // global sort can keep rows range partitioned by longer keys, so its keys are not exact.
         val sorted = relation(input.orderBy("a"))
         assert(rangeKeys(sorted).contains((Seq(Set("a")), false)) && holdsAcross(sorted))
-        Seq(
-          sorted.newInstance(),
-          sorted.withOutput(sorted.output.map(_.newInstance())),
-          sorted.clone(),
-          sorted.canonicalized,
+        // The range keys of a copy refer to its output, as its ordering does.
+        Seq(sorted.newInstance(), sorted.withOutput(sorted.output.map(_.newInstance())),
+          sorted.clone(), sorted.canonicalized,
           sorted.makeCopy(sorted.productIterator.map(_.asInstanceOf[AnyRef]).toArray)
         ).map(_.asInstanceOf[InMemoryRelation]).foreach { copy =>
-          // The range keys refer to the output of the copy, as its ordering does.
           assert(copy.partitionLayout.contains(Offset.RangeKeys(copy.outputOrdering, false)) &&
             holdsAcross(copy), copy)
         }
         assert(sorted.sameResult(sorted.newInstance()))
-
         // Sorted within each partition only, by a column that is not the range key.
         val local = relation(input.sortWithinPartitions("a"))
         assert(local.outputOrdering.nonEmpty &&
           rangeKeys(local).contains((Seq(Set("b")), true)) && !holdsAcross(local))
-
-        // A local sort that extends the key of a range, which a Project outputs both as it is and
-        // under an alias.
+        // A local sort that extends the key of a range, which a Project outputs also as `x`.
         val extended = relation(spark.range(0, 20, 1, 4)
           .selectExpr("id", "id AS x", "id % 3 AS p").sortWithinPartitions("id", "p"))
         assert(rangeKeys(extended).contains((Seq(Set("id", "x")), true)) &&
           holdsAcross(extended), extended)
-
         // A Project that drops the later range key keeps the earlier one, which is not exact.
         val dropped = relation(spark.range(0, 20, 1, 4).selectExpr("id % 2 AS a", "id AS b",
           "-id AS c").repartitionByRange(4, expr("a"), expr("b")).sortWithinPartitions("a", "b")
@@ -112,26 +101,21 @@ class InMemoryRelationSuite extends SparkFunSuite
         assert(rangeKeys(dropped).contains((Seq(Set("a")), false)) && holdsAcross(dropped))
         assert(!Offset.holdsAcross(dropped.outputOrdering :+ SortOrder(dropped.output(1),
           Ascending), dropped.partitionLayout))
-
         // A range repartition records no ordering, and one partition has any ordering.
         val unordered = relation(input.repartitionByRange(4, expr("a")))
         assert(unordered.outputOrdering.isEmpty &&
           rangeKeys(unordered).contains((Seq(Set("a")), true)))
         assert(relation(input.coalesce(1)).partitionLayout.contains(Offset.OnePartition))
-
         // Dataset.cache plans the cached query in a session with some configs off.
         Seq(input.orderBy("a") -> true, input.sortWithinPartitions("a") -> false).foreach {
           case (df, holds) =>
             val cached = df.cache()
             try {
-              val relation = cached.queryExecution.withCachedData.collectFirst {
-                case r: InMemoryRelation => r
-              }.get
-              assert(relation.outputOrdering.nonEmpty && relation.partitionLayout.nonEmpty &&
-                holdsAcross(relation) == holds, relation)
-            } finally {
-              cached.unpersist(blocking = true)
-            }
+              val r = cached.queryExecution.withCachedData
+                .collectFirst { case r: InMemoryRelation => r }.get
+              assert(r.outputOrdering.nonEmpty && r.partitionLayout.nonEmpty &&
+                holdsAcross(r) == holds, r)
+            } finally cached.unpersist(blocking = true)
         }
       }
     }

@@ -661,40 +661,29 @@ class DataFrameSuite extends SharedSparkSession
   }
 
   test("a sort above an offset of rows sorted only within each partition sorts them") {
-    // The offset is not the root, so it reads its input through a single-partition shuffle whose
-    // reader fetches the blocks in random order. The rows sorted within each partition are not
-    // sorted after it, so the outer sort must stay.
+    // A non-root offset reads a single-partition shuffle in any block order; legacy: no sort.
     val input = "SELECT id AS v, CAST(id % 3 AS INT) AS p FROM range(0, 12, 1, 3)"
+    def queries: Seq[classic.DataFrame] = Seq(
+      sql(s"SELECT p, v FROM ($input SORT BY p OFFSET 1) SORT BY p"),
+      sql(input).sortWithinPartitions($"p").offset(1).sortWithinPartitions($"p"))
     Seq(true, false).foreach { aqe =>
       withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
-        Seq(
-          sql(s"SELECT p, v FROM ($input SORT BY p OFFSET 1) SORT BY p"),
-          sql(input).sortWithinPartitions($"p").offset(1).sortWithinPartitions($"p")
-        ).foreach { df =>
+        queries.foreach { df =>
           val plan = df.queryExecution.optimizedPlan
           assert(plan.exists {
             case Sort(_, false, child, _) => child.exists(_.isInstanceOf[Offset])
             case _ => false
           }, s"The sort above the offset must stay:\n$plan")
           val rows = df.collect()
-          val ps = rows.map(_.getAs[Int]("p")).toSeq
-          val vs = rows.map(_.getAs[Long]("v")).toSeq
+          val (ps, vs) = (rows.map(_.getAs[Int]("p")).toSeq, rows.map(_.getAs[Long]("v")).toSeq)
           assert(rows.length == 11 && vs.distinct.length == 11 && vs.forall(v => v >= 0 && v < 12),
             s"Expected 11 distinct rows of the input: $vs")
           assert(ps == ps.sorted, s"Expected the rows sorted by p: $ps")
         }
       }
     }
-  }
-
-  test("with the legacy flag, an offset reports an ordering that holds within each partition") {
     withSQLConf(SQLConf.LEGACY_OFFSET_INHERITS_LOCAL_ORDERING.key -> "true") {
-      val input = "SELECT id AS v, CAST(id % 3 AS INT) AS p FROM range(0, 12, 1, 3)"
-      Seq(
-        sql(s"SELECT p, v FROM ($input SORT BY p OFFSET 1) SORT BY p"),
-        sql(input).sortWithinPartitions($"p").offset(1).sortWithinPartitions($"p")
-      ).foreach { df =>
-        // As before the flag existed, the sort above the offset is removed.
+      queries.foreach { df =>
         val plan = df.queryExecution.optimizedPlan
         assert(plan.isInstanceOf[Offset], s"Expected the offset at the root:\n$plan")
       }
