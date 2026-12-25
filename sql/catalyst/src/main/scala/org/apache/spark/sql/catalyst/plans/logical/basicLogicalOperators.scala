@@ -1990,6 +1990,13 @@ object Offset {
     // child. RewritePredicateSubquery, which runs after RemoveRedundantSorts, turns an IN or
     // correlated EXISTS subquery of each of the operators below into a join that replaces the
     // operator or sits below it.
+    // TODO: When the planner broadcasts the subquery side, the join keeps the rows in their
+    // partitions, but the sort above the offset stays, and the offset reads its child through a
+    // single-partition shuffle. InsertSortForLimitAndOffset sorts that read again when the join
+    // reports a range partitioning and an ordering that starts with its keys, as over a range, but
+    // not over a checkpoint, a cache or a foreachBatch DataFrame whose scan reports no range
+    // partitioning, so such an offset can skip other rows than at the root. Keeping the partition
+    // order on that read is part of the follow-up named in the TODO of the Offset scaladoc.
     case u: UnaryNode if u.expressions.exists(SubqueryExpression.hasInOrCorrelatedExistsSubquery) =>
       None
     // An offset of 0 rows is planned as its child. An offset by a number of rows that is not a

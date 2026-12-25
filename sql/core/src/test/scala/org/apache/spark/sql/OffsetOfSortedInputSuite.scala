@@ -28,6 +28,7 @@ import org.apache.spark.sql.execution.{LogicalRDD, QueryExecution, ReverseMapOrd
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.datasources.{V1WriteCommand, WriteFiles}
+import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions.{array, count, explode, lit, when}
 import org.apache.spark.sql.internal.SQLConf
@@ -57,6 +58,15 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest with AdaptiveSpark
 
   private def expectedRows(offset: Int): Seq[Row] =
     (0L until numRows).map(id => (id * 7 % numRows, id)).sortBy(_._1).drop(offset)
+      .map { case (a, b) => Row(a, b) }
+
+  // The keys `a` have ties, four rows each, and the keys `b` are a permutation of 0 until 40.
+  private def tied: DataFrame =
+    spark.range(0, numRows, 1, 4).select(($"id" % 10).as("a"), ($"id" * 7 % numRows).as("b"))
+
+  // The rows of `tied` sorted by `a` and then `b`, after the first `offset` of them.
+  private def tiedRows(offset: Int): Seq[Row] =
+    (0L until numRows).map(id => (id % 10, id * 7 % numRows)).sorted.drop(offset)
       .map { case (a, b) => Row(a, b) }
 
   // A global sort of 40 rows into 8 range partitions holds about 5 rows in each partition, so the
@@ -106,10 +116,12 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest with AdaptiveSpark
     case _ => false
   }
 
-  // Whether `layout` is range keys by `a` that are not exact, which `Offset.layout` gives for the
-  // plan of `sortedThenProjected` and for that of a global sort by `a`.
-  private def isRangeKeysByA(layout: Option[Offset.PartitionLayout]): Boolean = layout match {
-    case Some(Offset.RangeKeys(keys, false)) => isAscendingByA(keys)
+  // Whether `layout` is range keys by `a` that are exact if and only if `exact` is true. Those that
+  // `Offset.layout` gives for the plan of `sortedThenProjected` are not exact.
+  private def isRangeKeysByA(
+      layout: Option[Offset.PartitionLayout],
+      exact: Boolean = false): Boolean = layout match {
+    case Some(Offset.RangeKeys(keys, isExact)) if isExact == exact => isAscendingByA(keys)
     case _ => false
   }
 
@@ -308,14 +320,15 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest with AdaptiveSpark
     }
   }
 
-  test("an offset of a local sort over a checkpoint of a global sort taken with AQE keeps the " +
-      "sort order") {
+  test("an offset of a local sort that extends the sort key over a checkpoint of a global sort " +
+      "taken with AQE keeps the sort order") {
     // With AQE, the root of the executed plan reports neither the range partitioning nor the
     // ordering of the sort, so the checkpoint records neither. It takes the layout of its rows from
-    // the plan that produced them: range keys by `a` that are not exact, under which the ordering
-    // of the local sort by `a` over it holds across the partitions. Without coalescing, the rows
-    // stay in the 8 partitions of the sort. With the legacy flag, the checkpoint records no layout,
-    // and the OFFSET reports the ordering of the local sort anyway.
+    // the final plan of the adaptive execution that produced them. Without coalescing, the rows
+    // stay in the 8 range partitions of the sort, so the rows of one `a` share a partition, and the
+    // ordering by `a` and `b` of the local sort over the checkpoint holds across the partitions.
+    // With the legacy flag, the checkpoint records no layout, and the OFFSET reports the ordering
+    // of the local sort anyway.
     for (legacy <- Seq(false, true); reliable <- Seq(true, false)) {
       withClue(s"legacy=$legacy, reliable=$reliable: ") {
         withSQLConf(SQLConf.LEGACY_OFFSET_INHERITS_LOCAL_ORDERING.key -> legacy.toString) {
@@ -324,14 +337,13 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest with AdaptiveSpark
                 SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
                 SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
                 SQLConf.SHUFFLE_PARTITIONS.key -> "8") {
-              val ds = input.orderBy($"a")
+              val ds = tied.orderBy($"a")
               if (reliable) ds.checkpoint() else ds.localCheckpoint()
             }
             Seq(true, false).foreach { aqe =>
               withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
-                checkOffsetAtRoot(
-                  checkpointed.sortWithinPartitions($"a").offset(7).sortWithinPartitions($"a"),
-                  expectedRows(7))
+                checkOffsetAtRoot(checkpointed.sortWithinPartitions($"a", $"b").offset(3)
+                  .sortWithinPartitions($"a", $"b"), tiedRows(3))
               }
             }
             val scan = logicalRDD(checkpointed)
@@ -340,7 +352,7 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest with AdaptiveSpark
               s"Expected 8 partitions, and no partitioning or ordering: " +
                 s"${scan.rdd.getNumPartitions}, ${scan.outputPartitioning}, ${scan.outputOrdering}")
             val layout = scan.partitionLayout
-            assert(if (legacy) layout.isEmpty else isRangeKeysByA(layout),
+            assert(if (legacy) layout.isEmpty else isRangeKeysByA(layout, exact = true),
               s"Unexpected layout: $layout")
           }
         }
@@ -354,10 +366,7 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest with AdaptiveSpark
     // partition, and the OFFSET reports the ordering by `a` and `b`. The rule does so before it
     // removes the sorts that it finds redundant, so it removes the sort above the OFFSET in the
     // same run.
-    val tied = spark.range(0, numRows, 1, 4)
-      .select(($"id" % 10).as("a"), ($"id" * 7 % numRows).as("b"))
-    val expected = (0L until numRows).map(id => (id % 10, id * 7 % numRows)).sorted.drop(3)
-      .map { case (a, b) => Row(a, b) }
+    val expected = tiedRows(3)
     def query: DataFrame = tied.orderBy($"a").sortWithinPartitions($"a", $"b").offset(3)
       .sortWithinPartitions($"a", $"b")
     withRangePartitions {
@@ -813,17 +822,27 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest with AdaptiveSpark
   // the planned write and RemoveRedundantSorts read the ordering of an OFFSET above it. Without a
   // broadcast, the join is a sort-merge join, which hash partitions its input again, so the rows
   // of a range below it are no longer sorted across the partitions. The OFFSET reports no ordering
-  // of such an input, so a sort above it stays and sorts the rows.
-  private def withShuffledJoins[T](aqe: Boolean)(f: => T): T = withSQLConf(
+  // of such an input, so a sort above it stays and sorts the rows. With `broadcast`, the planner
+  // broadcasts the subquery side under the default threshold, and the OFFSET reports no ordering
+  // either.
+  private def withSubqueryJoins[T](aqe: Boolean, broadcast: Boolean = false)(f: => T): T =
+    withSQLConf(
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
       // AQE would otherwise coalesce the partitions of the join into one.
       SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
-      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1")(f)
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> (if (broadcast) "10MB" else "-1"))(f)
 
-  test("a sort above an offset of a range filtered by an IN or correlated EXISTS subquery stays") {
-    // Of the 50 even ids that the subqueries keep, the OFFSET skips one. Below the sort, the OFFSET
-    // reads the rows of the join through a single-partition shuffle, so which one it skips depends
-    // on the order in which the blocks arrive.
+  test("a sort above an offset of a range or a checkpoint filtered by an IN or correlated EXISTS " +
+      "subquery stays") {
+    // Of the 50 even ids of the range, the OFFSET skips one, and of the 20 even keys of the
+    // checkpoint, three. Below the sort, the OFFSET reads the rows of the join through a
+    // single-partition shuffle. With a shuffled join, which rows it skips depends on the order in
+    // which the blocks arrive. A broadcast join keeps the rows in their partitions. Over a range,
+    // InsertSortForLimitAndOffset sorts the single-partition read again by row position, so the
+    // OFFSET skips the first even id. Over the checkpoint, whose scan reports no range
+    // partitioning, nothing sorts that read again, so the OFFSET can skip other keys than the
+    // first ones, a limitation that is deferred. The sort above it still returns the keys in order.
+    val checkpointed = withRangePartitions(sortedThenProjected(input).localCheckpoint())
     val queries: Seq[(String, () => DataFrame)] = Seq(
       "IN" -> (() => sql("SELECT id FROM (SELECT id FROM range(0, 100, 1, 4) " +
         "WHERE id IN (SELECT id FROM range(0, 100, 2)) OFFSET 1) SORT BY id")),
@@ -831,21 +850,30 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest with AdaptiveSpark
         "WHERE EXISTS (SELECT 1 FROM range(0, 100, 2) AS s WHERE s.id = r.id) OFFSET 1) " +
         "SORT BY id")),
       "isin" -> (() => spark.range(0, 100, 1, 4).toDF()
-        .where($"id".isin(spark.range(0, 100, 2).toDF())).offset(1).sortWithinPartitions($"id")))
-    for ((name, query) <- queries; aqe <- Seq(true, false)) {
-      withClue(s"$name, AQE $aqe: ") {
-        withShuffledJoins(aqe) {
+        .where($"id".isin(spark.range(0, 100, 2).toDF())).offset(1).sortWithinPartitions($"id")),
+      "checkpoint" -> (() => checkpointed.where($"a".isin(spark.range(0, numRows, 2).toDF()))
+        .offset(3).sortWithinPartitions($"a")))
+    for ((name, query) <- queries; aqe <- Seq(true, false); broadcast <- Seq(false, true)) {
+      withClue(s"$name, AQE $aqe, broadcast $broadcast: ") {
+        withSubqueryJoins(aqe, broadcast) {
           val df = query()
           val ids = df.collect().toSeq.map(_.getLong(0))
-          assert(ids.length == 49 && ids.distinct.length == ids.length &&
-            ids.forall(id => id % 2 == 0 && id >= 0 && id < 100),
-            s"Expected 49 distinct even ids of the range: $ids")
+          val (numIds, end) = if (name == "checkpoint") (17, numRows) else (49, 100L)
+          assert(ids.length == numIds && ids.distinct.length == ids.length &&
+            ids.forall(id => id % 2 == 0 && id >= 0 && id < end),
+            s"Expected $numIds distinct even ids below $end: $ids")
           assert(ids == ids.sorted, s"Expected the ids sorted: $ids")
+          if (broadcast && name != "checkpoint") {
+            assert(ids == (2L until 100L by 2), s"Expected the even ids but 0: $ids")
+          }
           val plan = df.queryExecution.optimizedPlan
           assert(plan match {
             case Sort(_, false, _: Offset, _) => true
             case _ => false
           }, s"The sort above the offset must stay:\n$plan")
+          val executed = df.queryExecution.executedPlan
+          assert(collect(executed) { case j: BroadcastHashJoinExec => j }.nonEmpty == broadcast,
+            s"Expected a broadcast join only with broadcast:\n$executed")
         }
       }
     }
@@ -859,7 +887,7 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest with AdaptiveSpark
     // write sorts the rows by `p` above it. With one writer that opens a file per value of `p`, a
     // second run of rows of a value would collide with its first file.
     val keyed = spark.range(0, numRows, 1, 4).select($"id".as("c"), ($"id" % 5).as("p"))
-    withShuffledJoins(aqe = false) {
+    withSubqueryJoins(aqe = false) {
       withSQLConf(
           SQLConf.PLANNED_WRITE_ENABLED.key -> "true",
           SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS.key -> "0") {

@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, PartitioningC
 import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.classic.{Dataset, SparkSession}
 import org.apache.spark.sql.connector.read.streaming.SparkDataStream
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.internal.SQLConf
 
@@ -108,8 +109,9 @@ case class LogicalRDD(
     originStats: Option[Statistics] = None,
     originConstraints: Option[ExpressionSet] = None,
     fromCheckpoint: Boolean = false,
-    // How the rows are laid out across the partitions, as `fromDataset` derives it from the
-    // optimized plan whose execution produced them, see `partitionLayout`.
+    // How the rows are laid out across the partitions, as `fromDataset` derives it from the plan
+    // whose execution produced them, the final plan of an adaptive execution or the optimized
+    // plan, see `partitionLayout`.
     originLayout: Option[Offset.PartitionLayout] = None)
   extends LeafNode
   with StreamSourceAwareLogicalPlan
@@ -162,9 +164,10 @@ case class LogicalRDD(
   // describes its partitions, when it is one partition or has a range partitioning leaf by keys
   // that place the rows, so that the rows that are equal by them share a partition. Of several
   // range partitioning leaves, take the one that agrees with the ordering. Otherwise the layout is
-  // the one that `fromDataset` recorded for the optimized plan whose execution produced the rows,
-  // if any, as for a Project that does not output a later key of a global sort, which reports no
-  // partitioning while it keeps the leading sort orders.
+  // the one that `fromDataset` recorded for the plan whose execution produced the rows, if any:
+  // the final plan of its adaptive execution, whose root reports no partitioning, or else the
+  // optimized plan, as for a Project that does not output a later key of a global sort, which
+  // reports no partitioning while it keeps the leading sort orders.
   override private[sql] def partitionLayout: Option[Offset.PartitionLayout] =
     if (outputPartitioning.numPartitions == 1) {
       Some(Offset.OnePartition)
@@ -208,13 +211,16 @@ object LogicalRDD extends Logging {
   /**
    * Create a new LogicalRDD based on existing Dataset. Stats and constraints are inherited from
    * origin Dataset, and so is the layout of the rows across the partitions, see `partitionLayout`.
-   * `rdd` must be the result of executing the plan of `originDataset`.
+   * `producedBy` is the physical plan of `originDataset` whose execution produced `rdd`, by default
+   * the executed plan of `originDataset`. `rdd` must be the result of executing it. When it is an
+   * adaptive plan, its final plan tells how the rows are laid out across the partitions.
    */
   private[sql] def fromDataset(
       rdd: RDD[InternalRow],
       originDataset: Dataset[_],
       isStreaming: Boolean,
-      fromCheckpoint: Boolean = false): LogicalRDD = {
+      fromCheckpoint: Boolean = false,
+      producedBy: Option[SparkPlan] = None): LogicalRDD = {
     val logicalPlan = originDataset.logicalPlan
     val optimizedPlan = originDataset.queryExecution.optimizedPlan
     val executedPlan = originDataset.queryExecution.executedPlan
@@ -226,10 +232,7 @@ object LogicalRDD extends Logging {
     // onto `logicalPlan.output` by position, and drop the parts that still refer to other
     // attributes, e.g. the input attributes of `SerializeFromObjectExec` or the pruned columns of
     // `InMemoryTableScanExec`.
-    val toOutput = AttributeMap(executedPlan.output.zip(logicalPlan.output))
     val outputSet = AttributeSet(logicalPlan.output)
-    def remap[E <: Expression](e: E): E =
-      e.transform { case a: Attribute => toOutput.getOrElse(a, a) }.asInstanceOf[E]
     // Like `AliasAwareQueryOutputOrdering`, take the leading sort orders over the output only.
     def leadingOverOutput(orders: Seq[SortOrder]): Seq[SortOrder] = orders.map { order =>
       order.children.filter(_.references.subsetOf(outputSet)) match {
@@ -237,25 +240,32 @@ object LogicalRDD extends Logging {
         case _ => None
       }
     }.takeWhile(_.isDefined).flatten
-    val ordering = leadingOverOutput(executedPlan.outputOrdering.map(remap))
-    def onOutput(partitioning: Partitioning): Partitioning = partitioning match {
-      case p: Expression =>
-        val remapped = remap(p)
-        if (remapped.references.subsetOf(outputSet)) {
-          remapped
-        } else {
-          UnknownPartitioning(p.numPartitions)
-        }
-      case p => p
+    // The ordering and the partitioning leaves of a physical plan of `logicalPlan`, on the output.
+    def orderingAndLeaves(plan: SparkPlan): (Seq[SortOrder], Seq[Partitioning]) = {
+      val toOutput = AttributeMap(plan.output.zip(logicalPlan.output))
+      def remap[E <: Expression](e: E): E =
+        e.transform { case a: Attribute => toOutput.getOrElse(a, a) }.asInstanceOf[E]
+      def onOutput(partitioning: Partitioning): Partitioning = partitioning match {
+        case p: Expression =>
+          val remapped = remap(p)
+          if (remapped.references.subsetOf(outputSet)) {
+            remapped
+          } else {
+            UnknownPartitioning(p.numPartitions)
+          }
+        case p => p
+      }
+      (leadingOverOutput(plan.outputOrdering.map(remap)),
+        PartitioningCollection.flatten(plan.outputPartitioning).map(onOutput))
     }
+    val (ordering, leaves) = orderingAndLeaves(executedPlan)
     // Takes at most two leaf partitionings whenever we see a `PartitioningCollection`. Otherwise
     // the size of `PartitioningCollection` may grow exponentially for queries involving deep
     // inner joins. Every leaf describes the same partitioning of the rows. The first leaf is kept,
     // and so is a range partitioning leaf, the one that agrees with the ordering or else the first
     // one, which tells how the rows are laid out across the partitions, see `partitionLayout`. The
-    // scan of the RDD reports both. The layout of the optimized plan is recorded as well, see
-    // below. With the legacy flag, only the first leaf is kept, and no layout is recorded.
-    val leaves = PartitioningCollection.flatten(executedPlan.outputPartitioning).map(onOutput)
+    // scan of the RDD reports both. The layout of the plan that produced the rows is recorded too,
+    // see below. With the legacy flag, only the first leaf is kept, and no layout is recorded.
     val legacy = originDataset.sparkSession.sessionState.conf.getConf(
       SQLConf.LEGACY_OFFSET_INHERITS_LOCAL_ORDERING)
     val partitioning = (leaves.head, if (legacy) None else rangeLeaf(leaves, ordering)) match {
@@ -266,15 +276,32 @@ object LogicalRDD extends Logging {
       case (first, _) => first
     }
 
-    // How the rows are laid out across the partitions, as `Offset.layout` derives it from the
-    // optimized plan, whose execution produced them, as a cache records it. It tells the layout
-    // when the partitioning does not show it, as after a Project that does not output a later key
-    // of a global sort, which reports no partitioning while it keeps the leading sort orders, or
-    // when the root of the executed plan is an AdaptiveSparkPlanExec, which reports no
-    // partitioning. The range keys refer to the output of the optimized plan, so they are mapped
-    // onto `logicalPlan.output` by position, up to the first key that does not map, and they stay
-    // exact only when every key maps.
-    val layout = if (legacy) None else Offset.layout(optimizedPlan).flatMap {
+    // How the rows are laid out across the partitions, when the partitioning does not show it. The
+    // root of an adaptive execution is an AdaptiveSparkPlanExec, which reports no partitioning, so
+    // once the plan that produced the rows has run, the layout comes from its final plan, the way
+    // `partitionLayout` derives it from a partitioning: one partition, or the exact keys of the
+    // range partitioning leaf that agrees with the ordering, mapped onto `logicalPlan.output` by
+    // position. A coalesced read of a range partitioning reports it with fewer partitions, and a
+    // read that splits a skewed partition reports none.
+    lazy val finalLayout = producedBy.getOrElse(executedPlan) match {
+      case adaptive: AdaptiveSparkPlanExec if adaptive.isFinalPlan =>
+        val finalPlan = adaptive.executedPlan
+        if (finalPlan.outputPartitioning.numPartitions == 1) {
+          Some(Offset.OnePartition)
+        } else {
+          val (finalOrdering, finalLeaves) = orderingAndLeaves(finalPlan)
+          rangeLeaf(finalLeaves, finalOrdering)
+            .map(range => Offset.RangeKeys(range.ordering, exact = true))
+        }
+      case _ => None
+    }
+    // Without such a final plan, or when it shows neither, the layout is the one that
+    // `Offset.layout` derives from the optimized plan, as a cache records it, as after a Project
+    // that does not output a later key of a global sort, which reports no partitioning while it
+    // keeps the leading sort orders. The range keys refer to the output of the optimized plan, so
+    // they are mapped onto `logicalPlan.output` by position, up to the first key that does not map,
+    // and they stay exact only when every key maps.
+    val layout = if (legacy) None else finalLayout.orElse(Offset.layout(optimizedPlan).flatMap {
       case Offset.RangeKeys(keys, exact) =>
         val fromOptimized = AttributeMap(optimizedPlan.output.zip(logicalPlan.output))
         val mapped = leadingOverOutput(keys.map(_.transform {
@@ -286,7 +313,7 @@ object LogicalRDD extends Logging {
           Some(Offset.RangeKeys(mapped, exact && mapped.length == keys.length))
         }
       case onePartition => Some(onePartition)
-    }
+    })
 
     LogicalRDD(
       originDataset.logicalPlan.output,

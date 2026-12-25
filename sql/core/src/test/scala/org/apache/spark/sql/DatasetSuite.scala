@@ -2035,11 +2035,12 @@ class DatasetSuite extends SharedSparkSession
             }.forall(copy.outputSet.contains))
           // With AQE, the root of the executed plan is an AdaptiveSparkPlanExec, which reports
           // neither its partitioning nor its ordering, so the checkpoint records neither. It takes
-          // the layout of its rows from the plan that produced them: the range keys of the sort,
-          // which are not exact.
+          // the layout of its rows from the final plan of the adaptive execution that produced
+          // them, which coalesces the 20 rows into one partition.
           val adaptive = checkpoint(input.orderBy($"a"), aqe = true)
           assert(adaptive.outputPartitioning == UnknownPartitioning(0))
-          assert(adaptive.outputOrdering.isEmpty && rangeKeys(adaptive).contains((Seq("a"), false)))
+          assert(adaptive.outputOrdering.isEmpty && adaptive.rdd.getNumPartitions == 1 &&
+            adaptive.partitionLayout.contains(Offset.OnePartition))
           // A Project that does not output the later key `b` of a global sort reports no
           // partitioning, but it keeps the ordering by `a`, which holds across the partitions. The
           // checkpoint records both, and it takes the layout of its rows from the plan that

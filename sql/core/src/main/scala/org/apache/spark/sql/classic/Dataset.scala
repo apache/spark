@@ -589,7 +589,8 @@ class Dataset[T] private[sql](
           rdd = internalRdd,
           originDataset = this,
           isStreaming = isStreaming,
-          fromCheckpoint = true)
+          fromCheckpoint = true,
+          producedBy = Some(physicalPlan))
       }
     }
   }
