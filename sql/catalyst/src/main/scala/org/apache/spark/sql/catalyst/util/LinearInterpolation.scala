@@ -32,12 +32,12 @@ import org.apache.spark.sql.types._
  * zero. It is between the two values, so it fits their type. For FLOAT and DOUBLE values it is
  * `earlierValue + (laterValue - earlierValue) * fraction` in DOUBLE, with
  * `fraction = (double)(rowTime - earlierTime) / (double)(laterTime - earlierTime)`, or
- * `(1 - fraction) * earlierValue + fraction * laterValue` when both values are finite and their
- * difference overflows, and a FLOAT rounds once back. When both values are the same infinity the
- * result is that value. At the time of a row the result is the value of that row. Strictly
- * between the two times, the result is NaN when the earlier value is infinite and the later one
- * is not the same infinity, and the later value when the earlier value is finite and the later
- * one infinite.
+ * `(1 - fraction) * earlierValue + fraction * laterValue` when the difference of two finite values
+ * overflows, and a FLOAT rounds once back. The result stays between the two values: one that
+ * rounds past a value is moved to that value. At the time of a row the result is the value of that
+ * row. Strictly between the two times, a NaN value gives NaN, one infinite value gives that
+ * infinity whichever row is the earlier one, two equal infinite values give that infinity, and
+ * two opposite infinite values give NaN.
  */
 object LinearInterpolation {
 
@@ -190,8 +190,7 @@ object LinearInterpolation {
   // `earlierValue + (laterValue - earlierValue)`, which is 0, not 1, for the values 1e20 and 1.
   // At `earlierTime` it gives NaN when `laterValue` is infinite. Between the ends, when the
   // difference of two finite values overflows, `(1 - fraction) * earlierValue + fraction *
-  // laterValue` is used, whose terms cannot overflow. Between two equal infinite values it returns
-  // that value, where the formula gives NaN.
+  // laterValue` is used, whose terms cannot overflow.
   private def floating(
       earlierValue: Double,
       earlierTime: Long,
@@ -202,18 +201,49 @@ object LinearInterpolation {
       earlierValue
     } else if (rowTime == laterTime) {
       laterValue
-    } else if (earlierValue.isInfinite && earlierValue == laterValue) {
-      earlierValue
+    } else if (!java.lang.Double.isFinite(earlierValue) ||
+        !java.lang.Double.isFinite(laterValue)) {
+      // Follows the NaN and infinity rules of the doc comment of this object, because the formula
+      // would give a result that depends on which value is infinite.
+      betweenNonFiniteValues(earlierValue, laterValue)
     } else {
       val fraction = diffAsDouble(rowTime, earlierTime) / diffAsDouble(laterTime, earlierTime)
       val difference = laterValue - earlierValue
-      if (difference.isInfinite && java.lang.Double.isFinite(earlierValue) &&
-          java.lang.Double.isFinite(laterValue)) {
-        // Finite values of opposite sign, so the two terms cannot overflow either.
+      // When `difference` overflows the values are finite and of opposite sign, so the two terms
+      // cannot overflow.
+      val line = if (difference.isInfinite) {
         (1 - fraction) * earlierValue + fraction * laterValue
       } else {
         earlierValue + difference * fraction
       }
+      // Keeps the result between the two values, as the doc comment of this object says, for
+      // times more than 2^53 microseconds apart, where `fraction` can round to 1.0 before
+      // `laterTime`. Below 1.0 the line is already between the values: `difference * fraction`
+      // is no larger in size than `difference` minus the rounding error of `difference`, and the
+      // two terms of the overflow formula have opposite signs, each no larger than its value. So
+      // only a fraction of 1.0 is checked. Comparisons, not `Math.min` and `Math.max`, keep 0.0
+      // between two -0.0 values.
+      if (fraction == 1.0) {
+        val lowest = if (laterValue < earlierValue) laterValue else earlierValue
+        val highest = if (earlierValue < laterValue) laterValue else earlierValue
+        if (line < lowest) lowest else if (highest < line) highest else line
+      } else {
+        line
+      }
+    }
+  }
+
+  // The value at a time strictly between the times of two rows, at least one of whose values is
+  // NaN or infinite, by the rules of the doc comment of this object.
+  private def betweenNonFiniteValues(earlierValue: Double, laterValue: Double): Double = {
+    if (earlierValue.isNaN || laterValue.isNaN) {
+      Double.NaN
+    } else if (earlierValue.isInfinite && laterValue.isInfinite) {
+      if (earlierValue == laterValue) earlierValue else Double.NaN
+    } else if (earlierValue.isInfinite) {
+      earlierValue
+    } else {
+      laterValue
     }
   }
 

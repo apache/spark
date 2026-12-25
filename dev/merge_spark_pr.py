@@ -2173,8 +2173,9 @@ def merge_pr(pr_num, target_ref, title, body, pr_repo_desc, pr_author, co_author
     try:
         git.push(PUSH_REMOTE_NAME, target_branch_name, target_ref)
     except Exception as e:
-        clean_up()
-        print_error("Exception while pushing: %s" % e)
+        # As for a pick: nothing landed, so stop here instead of reporting a merge and offering
+        # the picks.
+        fail("Exception while pushing: %s" % e)
 
     merge_hash = git.run("git rev-parse %s" % target_branch_name).strip()
     clean_up()

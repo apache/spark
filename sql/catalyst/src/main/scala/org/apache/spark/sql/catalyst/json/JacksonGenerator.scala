@@ -29,7 +29,6 @@ import org.apache.spark.sql.catalyst.util.LegacyDateFormats.FAST_DATE_FORMAT
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.VariantVal
-import org.apache.spark.util.ArrayImplicits._
 
 /**
  * `JackGenerator` can only be initialized with a `StructType`, a `MapType` or an `ArrayType`.
@@ -59,9 +58,8 @@ class JacksonGenerator(
       s"${MapType.simpleString}, ${ArrayType.simpleString} or ${VariantType.simpleString} but " +
       s"got ${dataType.catalogString}")
 
-  // `ValueWriter`s for all fields of the schema
-  private lazy val rootFieldWriters: Array[ValueWriter] = dataType match {
-    case st: StructType => st.map(_.dataType).map(makeWriter).toArray
+  private lazy val rootStructWriter: StructWriter = dataType match {
+    case st: StructType => new StructWriter(st)
     case _ => throw QueryExecutionErrors.initialTypeNotTargetDataTypeError(
       dataType, StructType.simpleString)
   }
@@ -218,14 +216,18 @@ class JacksonGenerator(
       (row: SpecializedGetters, ordinal: Int) =>
         gen.writeBinary(row.getBinary(ordinal))
 
+    case UuidType =>
+      (_: SpecializedGetters, _: Int) =>
+        throw QueryExecutionErrors.unsupportedJsonValueTypeError(dataType)
+
     case dt: DecimalType =>
       (row: SpecializedGetters, ordinal: Int) =>
         gen.writeNumber(row.getDecimal(ordinal, dt.precision, dt.scale).toJavaBigDecimal)
 
     case st: StructType =>
-      val fieldWriters = st.map(_.dataType).map(makeWriter)
+      val structWriter = new StructWriter(st)
       (row: SpecializedGetters, ordinal: Int) =>
-        writeObject(writeFields(row.getStruct(ordinal, st.length), st, fieldWriters))
+        writeObject(structWriter.writeFields(row.getStruct(ordinal, st.length)))
 
     case at: ArrayType =>
       val elementWriter = makeWriter(at.elementType)
@@ -260,26 +262,29 @@ class JacksonGenerator(
     gen.writeEndObject()
   }
 
-  private def writeFields(
-      row: InternalRow, schema: StructType, fieldWriters: Seq[ValueWriter]): Unit = {
-    val indices = if (options.sortKeys) {
-      schema.fieldNames.indices.sortBy(i => schema(i).name).toArray
+  private final class StructWriter(schema: StructType) {
+    private val fieldWriters = schema.fields.map(f => makeWriter(f.dataType))
+    private val indices = if (options.sortKeys) {
+      schema.fields.indices.sortBy(i => schema(i).name).toArray
     } else {
       null
     }
-    var j = 0
-    while (j < row.numFields) {
-      val i = if (indices != null) indices(j) else j
-      val field = schema(i)
-      if (!row.isNullAt(i)) {
-        gen.writeFieldName(field.name)
-        fieldWriters(i).apply(row, i)
-      } else if (!options.ignoreNullFields ||
-        (options.writeNullIfWithDefaultValue && field.getExistenceDefaultValue().isDefined)) {
-        gen.writeFieldName(field.name)
-        gen.writeNull()
+
+    def writeFields(row: InternalRow): Unit = {
+      var j = 0
+      while (j < row.numFields) {
+        val i = if (indices != null) indices(j) else j
+        val field = schema(i)
+        if (!row.isNullAt(i)) {
+          gen.writeFieldName(field.name)
+          fieldWriters(i).apply(row, i)
+        } else if (!options.ignoreNullFields ||
+          (options.writeNullIfWithDefaultValue && field.getExistenceDefaultValue().isDefined)) {
+          gen.writeFieldName(field.name)
+          gen.writeNull()
+        }
+        j += 1
       }
-      j += 1
     }
   }
 
@@ -338,6 +343,8 @@ class JacksonGenerator(
   private def makeMapKeyNamer(keyType: DataType): MapKeyNamer = keyType match {
     case _ if keyType.existsRecursively(_.isInstanceOf[UuidType]) =>
       (_: ArrayData, _: Int) => throw QueryExecutionErrors.unsupportedJsonMapKeyTypeError(keyType)
+    case _: StringType =>
+      (keyArray: ArrayData, ordinal: Int) => keyArray.getUTF8String(ordinal).toString
     case BinaryType if !options.legacyBinaryMapKeyToString =>
       val base64 = Base64Variants.getDefaultVariant
       (keyArray: ArrayData, ordinal: Int) => base64.encode(keyArray.getBinary(ordinal))
@@ -358,15 +365,12 @@ class JacksonGenerator(
 
   /**
    * Transforms a single `InternalRow` to JSON object using Jackson.
-   * This api calling will be validated through accessing `rootFieldWriters`.
+   * Accessing `rootStructWriter` validates that the root type is a struct.
    *
    * @param row The row to convert
    */
   def write(row: InternalRow): Unit = {
-    writeObject(writeFields(
-      fieldWriters = rootFieldWriters.toImmutableArraySeq,
-      row = row,
-      schema = dataType.asInstanceOf[StructType]))
+    writeObject(rootStructWriter.writeFields(row))
   }
 
   /**

@@ -97,6 +97,20 @@ class HiveUDFSuite extends QueryTest with TestHiveSingleton {
     }
   }
 
+  test("SPARK-62157: LATERAL VIEW over a persistent UDTF named object") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
+        SQLConf.PATH_ENABLED.key -> "false",
+        SQLConf.SESSION_FUNCTION_RESOLUTION_ORDER.key -> "second") {
+      withUserDefinedFunction("default.object" -> false) {
+        sql(s"CREATE FUNCTION default.object AS '${classOf[GenericUDTFExplode].getName}'")
+        checkAnswer(
+          sql("SELECT x FROM VALUES (array(1, 2)) AS t(a) LATERAL VIEW object(a) v AS x"),
+          Seq(Row(1), Row(2)))
+      }
+    }
+  }
+
   test("spark sql udf test that returns a struct") {
     udf.register("getStruct", (_: Int) => Fields(1, 2, 3, 4, 5))
     assert(sql(

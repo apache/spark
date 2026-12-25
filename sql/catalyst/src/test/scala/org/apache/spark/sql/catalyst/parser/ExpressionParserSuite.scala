@@ -121,6 +121,28 @@ class ExpressionParserSuite extends AnalysisTest {
       && (($"d" && $"e") && $"f"))
   }
 
+  test("SPARK-62157: OBJECT constructor forms") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      assertEqual("object('a', 1)",
+        UnresolvedFunction("object", Seq(Literal("a"), Literal(1)), isDistinct = false))
+      assertEqual("object()", UnresolvedFunction("object", Nil, isDistinct = false))
+      assertEqual("object(1 AS a, 2 AS b)",
+        UnresolvedFunction(Seq("system", "builtin", "object"),
+          Seq(Literal("a"), Literal(1), Literal("b"), Literal(2)), isDistinct = false))
+      Seq("object(1 AS a, 2)", "object('a', 1 AS b)", "object(1 AS (a, b))",
+        "object(* AS a)").foreach(parseException)
+    }
+  }
+
+  test("SPARK-62157: the resolver, not the parser, handles a star in a call of object") {
+    Seq("true", "false").foreach { enabled =>
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> enabled) {
+        assertEqual("object(*)",
+          UnresolvedFunction("object", Seq(UnresolvedStar(None)), isDistinct = false))
+      }
+    }
+  }
+
   test("long binary logical expressions") {
     def testVeryBinaryExpression(op: String, clazz: Class[_]): Unit = {
       val sql = (1 to 1000).map(x => s"$x == $x").mkString(op)
@@ -1062,17 +1084,24 @@ class ExpressionParserSuite extends AnalysisTest {
         start = 0,
         stop = 6))
 
-    checkError(
-      exception = parseException("GEO '(10,-6)'"),
-      condition = "UNSUPPORTED_TYPED_LITERAL",
-      parameters = Map(
-        "unsupportedType" -> "\"GEO\"",
-        "supportedTypes" ->
-        """"DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP", "INTERVAL", "X", "TIME""""),
-      context = ExpectedContext(
-        fragment = "GEO '(10,-6)'",
-        start = 0,
-        stop = 12))
+    val supportedTypes =
+      """"DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP", "INTERVAL", "X", "TIME""""
+    for ((enabled, expected) <- Seq(
+        "false" -> supportedTypes,
+        "true" -> (supportedTypes + ", \"UUID\""))) {
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> enabled) {
+        checkError(
+          exception = parseException("GEO '(10,-6)'"),
+          condition = "UNSUPPORTED_TYPED_LITERAL",
+          parameters = Map(
+            "unsupportedType" -> "\"GEO\"",
+            "supportedTypes" -> expected),
+          context = ExpectedContext(
+            fragment = "GEO '(10,-6)'",
+            start = 0,
+            stop = 12))
+      }
+    }
   }
 
   test("literals") {

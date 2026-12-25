@@ -1587,6 +1587,7 @@ object HiveExternalCatalog {
     case _: TimestampNTZType => false
     case _: AnyTimestampNanoType => false
     case _: TimeType => false
+    case _: VectorDataType => false
     case _: VariantType => false
     case _: GeometryType | _: GeographyType => false
     case _: FileType => false
@@ -1605,6 +1606,8 @@ object HiveExternalCatalog {
     case m: MapType =>
       isHiveCompatibleDataType(m.keyType) && isHiveCompatibleDataType(m.valueType)
     case st: StringType => st.isUTF8BinaryCollation
+    // TODO: SPARK-63214: This accepts every UDT, even if its storage type is incompatible
+    // with Hive, such as a VECTOR or an array of VECTORs. Hive sees the storage type.
     case _ => true
   }
 

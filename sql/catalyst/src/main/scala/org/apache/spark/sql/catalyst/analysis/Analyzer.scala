@@ -2616,6 +2616,10 @@ class Analyzer(
             // It's a builtin or temp function - no need for catalog lookup or caching
             f
           } else {
+            // `system.builtin.object` cannot be a persistent function, and the lookup below would
+            // reject the `system` catalog, so report the disabled type first.
+            if (nameParts.size == 3) functionResolution.checkObjectConstructorEnabled(nameParts)
+
             // Might be a persistent function - compute full name and check cache first
             val CatalogAndIdentifier(catalog, ident) =
               relationResolution.expandIdentifier(nameParts)
@@ -2646,6 +2650,7 @@ class Analyzer(
                   throw QueryCompilationErrors.notAScalarFunctionError(nameParts.mkString("."), f)
 
                 case FunctionType.NotFound =>
+                  functionResolution.checkObjectConstructorEnabled(nameParts)
                   val searchPath =
                     functionResolution.sqlResolutionPathEntriesForAnalysis.map(_.quoted)
                   throw QueryCompilationErrors.unresolvedRoutineError(

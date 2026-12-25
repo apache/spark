@@ -3482,6 +3482,12 @@
     ],
     "sqlState" : "0A000"
   },
+  "GAP_FILL_DATETIME_OVERFLOW" : {
+    "message" : [
+      "GAP FILL cannot compute a bin start because the computation overflows the range of supported datetime values."
+    ],
+    "sqlState" : "22008"
+  },
   "GAP_FILL_DUPLICATE_FILL_COLUMN" : {
     "message" : [
       "Column <columnName> appears multiple times in the GAP FILL FILL clause."
@@ -3550,7 +3556,7 @@
   },
   "GAP_FILL_TOO_MANY_ROWS" : {
     "message" : [
-      "GAP FILL would add <numRows> rows for one input row, more than the limit of <limit>. Use a wider BIN WIDTH, a shorter RANGE BETWEEN, or MAX GAP."
+      "One input row would add <numRows> rows, over the GAP FILL limit of <limit>. Use a wider BIN WIDTH, a shorter RANGE BETWEEN, or add or shorten MAX GAP."
     ],
     "sqlState" : "54000"
   },
@@ -7718,6 +7724,18 @@
     ],
     "sqlState" : "42826"
   },
+  "OBJECT_DUPLICATE_ATTRIBUTE" : {
+    "message" : [
+      "Duplicate attribute name <attributeName> in <objectType>. OBJECT attribute names must be unique."
+    ],
+    "sqlState" : "42711"
+  },
+  "OBJECT_EMPTY_ATTRIBUTE_NAME" : {
+    "message" : [
+      "The attribute at position <attributePosition> in <objectType> has an empty name. OBJECT attribute names must not be empty."
+    ],
+    "sqlState" : "42602"
+  },
   "OPERATION_CANCELED" : {
     "message" : [
       "Operation has been canceled."
@@ -8604,6 +8622,12 @@
       "SQL Scripts in EXECUTE IMMEDIATE commands are not allowed. Please ensure that the SQL query provided (<sqlString>) is not SQL Script. Make sure the sql_string is a well-formed SQL statement and does not contain BEGIN and END."
     ],
     "sqlState" : "07501"
+  },
+  "SQL_STORED_PROCEDURES_NESTED_CALLS_LIMIT_EXCEEDED" : {
+    "message" : [
+      "Maximum number of nested procedure calls has been exceeded with procedure <procedureName>. The maximum allowed number of nested procedure calls is <limit>."
+    ],
+    "sqlState" : "54000"
   },
   "STAGE_MATERIALIZATION_MULTIPLE_FAILURES" : {
     "message" : [
@@ -11222,6 +11246,12 @@
     ],
     "sqlState" : "0A000"
   },
+  "UNSUPPORTED_JSON_VALUE_TYPE" : {
+    "message" : [
+      "Cannot write a value of type <dataType> to JSON. Cast it to STRING first."
+    ],
+    "sqlState" : "0A000"
+  },
   "UNSUPPORTED_MERGE_ACTION_VALUE" : {
     "message" : [
       "MERGE operation contains an unsupported <actionName> value."
@@ -11716,6 +11746,13 @@
       "To tolerate the error on drop use DROP VARIABLE IF EXISTS."
     ],
     "sqlState" : "42883"
+  },
+  "VARIABLE_TYPE_CHANGED" : {
+    "message" : [
+      "The type of the variable <variableName> changed from <resolvedType> to <currentType> after the statement was analyzed, so the variable cannot be assigned.",
+      "Run the statement again."
+    ],
+    "sqlState" : "42K09"
   },
   "VARIANT_CONSTRUCTOR_SIZE_LIMIT" : {
     "message" : [

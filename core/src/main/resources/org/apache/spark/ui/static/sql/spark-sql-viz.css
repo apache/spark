@@ -61,7 +61,7 @@ svg g.node rect {
 }
 
 /* Highlight the SparkPlan node name */
-svg text :first-child:not(.stageId-and-taskId-metrics) {
+svg text :first-child {
   font-weight: bold;
   font-size: 0.85em;
 }
@@ -144,16 +144,19 @@ svg path.linked {
 }
 
 #plan-viz-graph svg {
+  display: block;
+  background-color: var(--bs-body-bg);
+}
+
+#plan-viz-content:not([data-viz-mode="classic"]) #plan-viz-graph svg {
   width: 100%;
   height: 70vh;
   max-height: 70vh;
-  display: block;
   cursor: grab;
-  background-color: var(--bs-body-bg);
   user-select: none;
 }
 
-#plan-viz-graph svg.grabbing {
+#plan-viz-content:not([data-viz-mode="classic"]) #plan-viz-graph svg.grabbing {
   cursor: grabbing;
 }
 
@@ -262,4 +265,40 @@ svg g.cluster.search-dimmed {
 }
 .plan-viz-zoom-hint.visible {
   opacity: 1;
+}
+
+/* Classic plan visualization mode: hide compact-only UI, keep theme CSS variables. */
+#plan-viz-content[data-viz-mode="classic"] .plan-viz-zoom-toolbar {
+  display: none !important;
+}
+
+#plan-viz-content[data-viz-mode="classic"] #plan-viz-graph {
+  overflow-x: auto;
+}
+
+/* Scoped on the <svg> element itself so standalone SVG exports keep Classic styling and match
+ * the page's 14px root font-size and sans-serif font stack (avoiding clipped foreignObject lines
+ * when opened standalone outside Bootstrap/webui.css). */
+svg.plan-viz-classic {
+  font-size: 14px;
+  font-family: var(--bs-body-font-family, system-ui, -apple-system, "Segoe UI", Roboto,
+    "Helvetica Neue", "Noto Sans", "Liberation Sans", Arial, sans-serif,
+    "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji");
+}
+
+svg.plan-viz-classic g.node {
+  cursor: pointer;
+}
+
+svg.plan-viz-classic g.node g.label {
+  line-height: 1.35;
+}
+
+svg.plan-viz-classic g.cluster > g.label {
+  font-size: 0.85rem;
+  font-style: normal;
+}
+
+svg.plan-viz-classic g.cluster text :first-child {
+  font-size: 1em;
 }
