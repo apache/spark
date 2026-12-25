@@ -29,15 +29,24 @@ import org.apache.spark.graph.GraphFrame.{DST, ID, SRC}
 import org.apache.spark.graph.lib.clustering.LabelPropagation.{ALGO_GRAPHFRAMES, ALGO_GRAPHX}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerJobStart}
 import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
-import org.apache.spark.sql.execution.LogicalRDD
+import org.apache.spark.sql.execution.{LogicalRDD, QueryExecution, SparkPlan}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.command.DataWritingCommandExec
+import org.apache.spark.sql.execution.datasources.InsertIntoHadoopFsRelationCommand
+import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLExecutionEnd, SparkListenerSQLExecutionStart}
 import org.apache.spark.sql.functions.{col, lit, raise_error, when}
 import org.apache.spark.sql.graph.{CacheTestUtils, GraphCheckpointer, GraphConf}
 import org.apache.spark.sql.graph.GraphConf.StaticDataMode
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataType, IntegerType, LongType, StringType}
+import org.apache.spark.sql.util.QueryExecutionListener
 import org.apache.spark.storage.StorageLevel
 
-class LabelPropagationSuite extends QueryTest with GraphFrameTestBase {
+class LabelPropagationSuite
+    extends QueryTest
+    with GraphFrameTestBase
+    with AdaptiveSparkPlanHelper {
 
   import LabelPropagationSuite._
   import testImplicits._
@@ -200,11 +209,16 @@ class LabelPropagationSuite extends QueryTest with GraphFrameTestBase {
         Seq(("a", "b"), ("b", "c"), ("c", "a"), ("d", "e")).toDF(SRC, DST))
       withLabels(lp(g).setMaxIter(5)) { labels =>
         checkColumnType(labels.schema, LABEL, StringType)
-        val rows = labels.collect().map(row => row.getString(0) -> row.getString(1)).toMap
+        val collected = labels.collect().map(row => row.getString(0) -> row.getString(1))
+        assert(collected.length === 5, collected.toSeq)
+        val rows = collected.toMap
         assert(rows.keySet === Set("a", "b", "c", "d", "e"))
-        assert(rows.values.toSet.subsetOf(rows.keySet))
         // The triangle gets one label after 2 iterations, and stays so.
         assert(Set("a", "b", "c").map(rows) === Set(rows("a")))
+        assert(Set("a", "b", "c").contains(rows("a")))
+        // d and e swap their labels in every iteration, whatever the long IDs are.
+        assert(rows("d") === "e")
+        assert(rows("e") === "d")
       }
     }
 
@@ -446,6 +460,46 @@ class LabelPropagationSuite extends QueryTest with GraphFrameTestBase {
       cuts(interval = 3, useLocal = false) ===
         Seq(3, 6).map(i => "checkpoint" -> s"LabelPropagation: iteration $i / 6"))
     assert(cuts(interval = 0, useLocal = true).isEmpty)
+  }
+
+  // The physical plans of the writes of the label states that `body` runs, by iteration.
+  private def stateWrites(body: => Unit): Map[Int, SparkPlan] = {
+    val writes = mutable.Map.empty[Int, SparkPlan]
+    val state = ".*-state-(\\d+)".r
+    val listener = new QueryExecutionListener {
+      override def onSuccess(funcName: String, qe: QueryExecution, durationNs: Long): Unit =
+        // The write is under an AdaptiveSparkPlanExec, which the AQE-aware `collect` enters.
+        collect(qe.executedPlan) {
+          case DataWritingCommandExec(c: InsertIntoHadoopFsRelationCommand, child) =>
+            (c.outputPath.getName, child)
+        }.foreach {
+          case (state(i), child) => writes.synchronized(writes(i.toInt) = child)
+          case _ =>
+        }
+      override def onFailure(funcName: String, qe: QueryExecution, error: Exception): Unit = ()
+    }
+    spark.listenerManager.register(listener)
+    try {
+      body
+      spark.sparkContext.listenerBus.waitUntilEmpty()
+    } finally {
+      spark.listenerManager.unregister(listener)
+    }
+    writes.synchronized(writes.toMap)
+  }
+
+  test("graphframes: an iteration shuffles only the labels, not the edges") {
+    withSQLConf(
+      GraphConf.STATIC_DATA_MODE.key -> StaticDataMode.DISK.toString,
+      // A broadcast would hide the shuffles of the joins.
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      val writes = stateWrites(withLabels(twoBlobs(4).labelPropagation.setMaxIter(3))(_ => ()))
+      (1 to 3).foreach { i =>
+        val plan = writes(i)
+        // The aggregation of the labels by receiving vertex.
+        assert(collect(plan) { case e: ShuffleExchangeExec => e }.length === 1, plan)
+      }
+    }
   }
 
   test("graphframes: initial labels") {

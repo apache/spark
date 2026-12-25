@@ -460,9 +460,8 @@ class LabelPropagation private[graph] (private val graph: GraphFrame) {
       throw SparkCoreErrors.checkpointDirectoryHasNotBeenSetInSparkContextError()
     }
     algorithm match {
-      case ALGO_GRAPHFRAMES =>
-        val vertices = initialVertices()
-        GraphUtils.withRestoredJobDescription(sparkSession)(runGraphFrames(vertices))
+      // Pregel.run() restores the job description of the caller itself.
+      case ALGO_GRAPHFRAMES => runGraphFrames(initialVertices())
       case ALGO_GRAPHX =>
         GraphUtils.withRestoredJobDescription(sparkSession)(runGraphX())
     }
