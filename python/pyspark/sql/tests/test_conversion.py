@@ -115,6 +115,29 @@ class ArrowBatchTransformerTests(unittest.TestCase):
         self.assertEqual(flattened.num_rows, 0)
         self.assertEqual(flattened.num_columns, 2)
 
+    def test_select_columns(self):
+        """Test selecting columns reads the batch's column and name lists only once."""
+        import pyarrow as pa
+
+        num_columns = 20
+        batch = pa.RecordBatch.from_arrays(
+            [pa.array([i]) for i in range(num_columns)], [f"c{i}" for i in range(num_columns)]
+        )
+        # pyarrow classes are immutable, so count property reads through a stand-in batch.
+        # Each read builds a new list of all columns, which is quadratic if done per column.
+        schema = unittest.mock.Mock()
+        type(schema).names = names = unittest.mock.PropertyMock(return_value=batch.schema.names)
+        counted = unittest.mock.Mock(schema=schema)
+        type(counted).columns = columns = unittest.mock.PropertyMock(return_value=batch.columns)
+
+        indices = list(range(num_columns - 1, 0, -1))
+        selected = ArrowBatchTransformer.select_columns(counted, indices)
+
+        self.assertEqual(selected.schema.names, [f"c{i}" for i in indices])
+        self.assertEqual([c.to_pylist() for c in selected.columns], [[i] for i in indices])
+        self.assertEqual(columns.call_count, 1)
+        self.assertEqual(names.call_count, 1)
+
     def test_concat_batches(self):
         import pyarrow as pa
 

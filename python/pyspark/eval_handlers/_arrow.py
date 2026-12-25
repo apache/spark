@@ -163,15 +163,9 @@ class ArrowGroupedMapIterUDFHandler(GroupedEvalTypeHandler["pa.RecordBatch"]):
 
             # Materialize first batch to get keys
             first_batch = next(flattened_iter)
-            keys = pa.RecordBatch.from_arrays(
-                [first_batch.columns[o] for o in key_offsets],
-                [first_batch.schema.names[o] for o in key_offsets],
-            )
+            keys = ArrowBatchTransformer.select_columns(first_batch, key_offsets)
             value_batches = (
-                pa.RecordBatch.from_arrays(
-                    [b.columns[o] for o in value_offsets],
-                    [b.schema.names[o] for o in value_offsets],
-                )
+                ArrowBatchTransformer.select_columns(b, value_offsets)
                 for b in itertools.chain((first_batch,), flattened_iter)
             )
 
@@ -231,15 +225,9 @@ class ArrowGroupedMapUDFHandler(GroupedEvalTypeHandler["pa.RecordBatch"]):
 
             # Materialize first batch to get keys
             first_batch = next(flattened)
-            keys = pa.RecordBatch.from_arrays(
-                [first_batch.columns[o] for o in key_offsets],
-                [first_batch.schema.names[o] for o in key_offsets],
-            )
+            keys = ArrowBatchTransformer.select_columns(first_batch, key_offsets)
             value_batches = (
-                pa.RecordBatch.from_arrays(
-                    [b.columns[o] for o in value_offsets],
-                    [b.schema.names[o] for o in value_offsets],
-                )
+                ArrowBatchTransformer.select_columns(b, value_offsets)
                 for b in itertools.chain((first_batch,), flattened)
             )
 
