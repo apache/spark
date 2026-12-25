@@ -481,8 +481,10 @@ abstract class HashExpression[E] extends Expression {
 
     val hashResultType = CodeGenerator.javaType(dataType)
     val typedSeed = if (DataTypeUtils.sameType(dataType, LongType)) s"${seed}L" else s"$seed"
-    val codes = ctx.splitExpressionsWithCurrentInputs(
-      expressions = childrenHash,
+    // Under whole stage codegen each split method takes the inputs its own children read, and the
+    // running hash, which a block left in place updates where it is.
+    val codes = ctx.splitExpressionsWithSources(
+      pieces = childrenHash.zip(children.map(Seq(_))),
       funcName = "computeHash",
       extraArguments = Seq(hashResultType -> ev.value),
       returnType = hashResultType,
@@ -1084,8 +1086,8 @@ case class HiveHash(children: Seq[Expression]) extends HashExpression[Int] {
        """.stripMargin
     }
 
-    val codes = ctx.splitExpressionsWithCurrentInputs(
-      expressions = childrenHash,
+    val codes = ctx.splitExpressionsWithSources(
+      pieces = childrenHash.zip(children.map(Seq(_))),
       funcName = "computeHash",
       extraArguments = Seq(CodeGenerator.JAVA_INT -> ev.value),
       returnType = CodeGenerator.JAVA_INT,

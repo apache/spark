@@ -33,9 +33,10 @@ import org.scalatest.time.SpanSugar._
 import org.apache.spark.{SparkArithmeticException, SparkException, SparkNumberFormatException, SparkThrowable}
 import org.apache.spark.metrics.source.CodegenMetrics
 import org.apache.spark.rdd.{MapPartitionsWithEvaluatorRDD, RDD}
-import org.apache.spark.sql.{DataFrame, Dataset, Row, SaveMode}
+import org.apache.spark.sql.{Column, DataFrame, Dataset, Row, SaveMode}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, Cast, CodegenObjectFactoryMode, Expression, IsNotNull, Literal, TransformExpression, Unnest, With}
+import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, Cast, CodegenObjectFactoryMode, Expression, HiveHash, IsNotNull, Literal, TransformExpression, Unnest, With}
 import org.apache.spark.sql.catalyst.expressions.codegen.{ByteCodeStats, CodeAndComment, CodegenContext, CodeGenerator, ExprCode, ExprValue, GlobalValue, JavaCode, WholeStageSplit, WholeStageSplitKey}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, LeftSingle}
@@ -3969,6 +3970,223 @@ class WholeStageCodegenSuite extends SharedSparkSession
           checkAnswer(df, withoutWholeStage(df))
         }
       }
+    }
+  }
+
+  /**
+   * The parameters of each split method of `func`, such as `computeHash`, declared in `df`'s
+   * stages, whose names carry the prefix of the operator they were generated for, such as
+   * `project_computeHash_0_0`.
+   */
+  private def splitParameters(df: DataFrame, func: String): Seq[Seq[String]] =
+    genCode(df).flatMap { c =>
+      s"private \\S+ \\w*${func}_\\d\\w*\\(([^)]*)\\)".r.findAllMatchIn(c.body).map { m =>
+        m.group(1).split(",").map(_.trim).filter(_.nonEmpty).toSeq
+      }
+    }
+
+  /**
+   * A struct, the hashes and a `coalesce` over the columns `c0` to `c<n - 1>`, each with the name
+   * of its split methods. The struct is written as JSON, since a stage whose output has more than
+   * `spark.sql.codegen.maxFields` fields, nested ones included, is not compiled whole.
+   */
+  private def wideExpressions(n: Int): Seq[(Column, String)] = {
+    val columns = (0 until n).map(i => s"c$i")
+    def sqlExpr(name: String, args: Seq[String]): Column =
+      expr(args.mkString(s"$name(", ", ", ")"))
+    Seq(
+      to_json(sqlExpr("named_struct", columns.flatMap(c => Seq(s"'$c'", c)))) ->
+        "createNamedStruct",
+      sqlExpr("hash", columns) -> "computeHash",
+      sqlExpr("xxhash64", columns) -> "computeHash",
+      classic.ExpressionUtils.column(HiveHash(columns.map(UnresolvedAttribute.quoted))) ->
+        "computeHash",
+      sqlExpr("coalesce", columns) -> "coalesce")
+  }
+
+  /** `n` nullable `bigint` columns `c0` to `c<n - 1>` over `id`, one in seven of each NULL. */
+  private def nullableColumns(n: Int): Seq[String] =
+    (0 until n).map(i => s"IF(id % 7 = ${i % 7}, NULL, id + $i) AS c$i")
+
+  /**
+   * How many columns take the code of a struct, a hash, a `coalesce` or a null filter over them
+   * past the 8000 bytes HotSpot compiles, and below the JVM's 64KB.
+   */
+  private val wideColumns = 300
+
+  test("SPARK-60047: a wide struct, hash or coalesce is split under whole stage codegen") {
+    // These split their children's code into methods outside whole stage codegen only; inside a
+    // stage it stayed in the operator's method, which at this width is past the 8000 bytes
+    // HotSpot compiles. Each column is computed from `id`, which the projection evaluates first.
+    for ((wide, func) <- wideExpressions(wideColumns)) {
+      def df: DataFrame = spark.range(10).selectExpr(nullableColumns(wideColumns): _*)
+        .select(wide.as("v"))
+      withClue(s"$func: ") {
+        assert(splitParameters(df, func).nonEmpty)
+        assert(maxStageMethodSize(df) <= CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT)
+        withSQLConf(SQLConf.WHOLESTAGE_SPLIT_EXPRESSIONS.key -> "false") {
+          assert(splitParameters(df, func).isEmpty)
+          assert(maxStageMethodSize(df) > CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT)
+        }
+        checkAnswer(df, withoutWholeStage(df))
+      }
+    }
+  }
+
+  test("SPARK-60047: a wide null filter of na.drop is split under whole stage codegen") {
+    // A filter evaluates the columns its condition reads before the condition, so the split
+    // methods of `AtLeastNNonNulls` take them. A row with `id % 7 = 6` has 42 NULLs, any other 43,
+    // so only the first are kept.
+    def df: DataFrame = spark.range(70).selectExpr(nullableColumns(wideColumns): _*)
+      .na.drop(minNonNulls = wideColumns - 42)
+    assert(splitParameters(df, "atLeastNNonNulls").nonEmpty)
+    assert(maxStageMethodSize(df) <= CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT)
+    withSQLConf(SQLConf.WHOLESTAGE_SPLIT_EXPRESSIONS.key -> "false") {
+      assert(splitParameters(df, "atLeastNNonNulls").isEmpty)
+      assert(maxStageMethodSize(df) > CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT)
+    }
+    checkAnswer(df, withoutWholeStage(df))
+  }
+
+  test("SPARK-60047: a stage the JIT compiles whole keeps the code it had without the split") {
+    // At 40 columns the stage's method stays under 8000 bytes. The gate records each expression,
+    // finds no method past the limit, and keeps the code with the split off, byte for byte: there
+    // `splitExpressionsWithSources` joins the pieces as `splitExpressionsWithCurrentInputs` does
+    // inside a stage, so it is the code these expressions had before they could be split. Each
+    // splits only when told to always split.
+    val queries = wideExpressions(40).map { case (wide, func) =>
+      func -> (() => spark.range(10).selectExpr(nullableColumns(40): _*).select(wide.as("v")))
+    } :+ ("atLeastNNonNulls" -> (() =>
+      spark.range(70).selectExpr(nullableColumns(40): _*).na.drop(minNonNulls = 35)))
+    for ((func, df) <- queries) {
+      withClue(s"$func: ") {
+        assert(recordedSplits(df()) > 0)
+        val off = withSQLConf(SQLConf.WHOLESTAGE_SPLIT_EXPRESSIONS.key -> "false") {
+          genCode(df()).map(_.body)
+        }
+        assert(genCode(df()).map(_.body) === off)
+        assert(splitParameters(df(), func).isEmpty)
+        assert(maxStageMethodSize(df()) <= CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT)
+        assert(withSplitAlways(splitParameters(df(), func)).nonEmpty)
+        withSplitAlways(checkAnswer(df(), withoutWholeStage(df())))
+      }
+    }
+  }
+
+  test("SPARK-60047: each split method takes the expression's own local and what it reads") {
+    withSplitAlways {
+      // Ninety nullable `bigint` columns take three parameter slots each, so all of them would be
+      // past the 255 slots a method can take; each method takes the columns of its own children,
+      // after the local the expression's code declares and every block reads: the struct's values,
+      // the running hash, or the count of values not NULL. Each column is read twice, so the
+      // projection evaluates it first.
+      withTempPath { path =>
+        val n = 90
+        spark.range(100).selectExpr(nullableColumns(n): _*).write.parquet(path.getCanonicalPath)
+        def read: DataFrame = spark.read.parquet(path.getCanonicalPath)
+        val columns = (0 until n).map(i => col(s"c$i"))
+        val queries = wideExpressions(n).map { case (wide, func) =>
+          func -> (() => read.select(columns :+ wide.as("v"): _*))
+        } :+ ("atLeastNNonNulls" -> (() => read.na.drop(minNonNulls = n / 2)))
+        val local = Map("createNamedStruct" -> "Object\\[\\] ", "computeHash" -> "(int|long) ",
+          "atLeastNNonNulls" -> "int ")
+        for ((func, df) <- queries) {
+          withClue(s"$func: ") {
+            val methods = splitParameters(df(), func)
+            assert(methods.nonEmpty)
+            local.get(func).foreach { first =>
+              assert(methods.forall(_.headOption.exists(_.matches(s"$first\\w+"))), methods)
+            }
+            val slots = methods.map(_.map(p => if (p.startsWith("long ")) 2 else 1).sum + 1)
+            assert(slots.forall(_ <= 255), slots)
+            checkAnswer(df(), withoutWholeStage(df()))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-60047: a hash whose every block reads an input not evaluated yet stays whole") {
+    withSplitAlways {
+      // Each column is read once, by the hash, so the projection leaves its reading to the hash's
+      // code, which names the scan's locals that no method could take: no block is split, and
+      // nothing is recorded for the gate. Beside the columns themselves, each is read twice and
+      // evaluated first, and the hash splits.
+      withTempPath { path =>
+        spark.range(10).selectExpr(nullableColumns(40): _*).write.parquet(path.getCanonicalPath)
+        val columns = (0 until 40).map(i => s"c$i")
+        val hash = columns.mkString("hash(", ", ", ") AS h")
+        def once: DataFrame = spark.read.parquet(path.getCanonicalPath).selectExpr(hash)
+        assert(splitParameters(once, "computeHash").isEmpty)
+        assert(recordedSplits(once) === 0)
+        checkAnswer(once, withoutWholeStage(once))
+        def beside: DataFrame =
+          spark.read.parquet(path.getCanonicalPath).selectExpr(columns :+ hash: _*)
+        assert(splitParameters(beside, "computeHash").nonEmpty)
+        assert(recordedSplits(beside) > 0)
+        checkAnswer(beside, withoutWholeStage(beside))
+      }
+    }
+  }
+
+  test("SPARK-60047: a split coalesce or null filter still stops at the value that decides it") {
+    // Under ANSI mode the last argument raises a division by zero wherever it is evaluated. Each
+    // row's value is in a split method, after which the caller skips the methods left, as without
+    // the split; the null filter stops once it has counted the values it needs.
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withSplitAlways {
+        val n = 200
+        val args = (0 until n).map(i => s"IF(id % $n = $i, id, NULL)") :+ "id DIV (id - id)"
+        def coalesced: DataFrame =
+          spark.range(500).selectExpr(args.mkString("coalesce(", ", ", ") AS v"))
+        assert(splitParameters(coalesced, "coalesce").nonEmpty)
+        checkAnswer(coalesced, (0L until 500L).map(Row(_)))
+        val columns = (0 until n).map(i => s"IF(id % 7 = ${i % 7}, NULL, id + $i) AS c$i") :+
+          "id DIV (id - id) AS z"
+        def filtered: DataFrame = spark.range(500).selectExpr(columns: _*)
+          .na.drop(minNonNulls = n / 2).select("c0")
+        assert(splitParameters(filtered, "atLeastNNonNulls").nonEmpty)
+        checkAnswer(filtered, withoutWholeStage(filtered))
+      }
+    }
+  }
+
+  test("SPARK-60047: a split hash under a keyed aggregate takes its input, not the buffer row") {
+    withSplitAlways {
+      // The aggregate's update code reads the buffer from `INPUT_ROW` and its input from local
+      // variables. The hashes read only the input, so their split methods take that, and not the
+      // row.
+      withTempView("t") {
+        spark.range(1000).selectExpr("id % 7 AS k" +: nullableColumns(60): _*)
+          .createOrReplaceTempView("t")
+        val columns = (0 until 60).map(i => s"c$i")
+        val query = s"SELECT k, sum(${columns.mkString("hash(", ", ", ")")}), " +
+          s"max(${columns.mkString("xxhash64(", ", ", ")")}) FROM t GROUP BY k"
+        val df = sql(query)
+        val methods = splitParameters(df, "computeHash")
+        assert(methods.nonEmpty)
+        assert(!methods.flatten.exists(_.startsWith("InternalRow ")), methods)
+        checkAnswer(df, withoutWholeStage(sql(query)))
+      }
+    }
+  }
+
+  test("SPARK-60047: a split struct or hash that is a common subexpression passes its locals") {
+    withSplitAlways {
+      // The same hash of a struct twice is one subexpression, split into a method of its own,
+      // which declares the struct's values and the running hash, and calls the split methods
+      // that take them; the calls are checked against that method's parameters under testing,
+      // which the locals are not among.
+      val struct = (0 until 200).map(i => s"'f$i', id + $i").mkString("named_struct(", ", ", ")")
+      val hash = (0 until 200).map(i => s"id * $i").mkString("hash(", ", ", ")")
+      def df: DataFrame = spark.range(10).selectExpr(s"hash($struct) + 1 AS a",
+        s"hash($struct) + 2 AS b", s"$hash + 1 AS c", s"$hash + 2 AS d")
+      for (func <- Seq("createNamedStruct", "computeHash")) {
+        assert(splitParameters(df, func).nonEmpty, func)
+        val callers = genCode(df).flatMap(methodsHolding(_, s"${func}_"))
+        assert(callers.exists(_.contains("subExpr")), s"$func: $callers")
+      }
+      checkAnswer(df, withoutWholeStage(df))
     }
   }
 

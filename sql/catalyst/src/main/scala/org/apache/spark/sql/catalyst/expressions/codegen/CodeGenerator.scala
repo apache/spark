@@ -1604,6 +1604,10 @@ class CodegenContext extends Logging {
    * @param pieces the codes to evaluate expressions, each with the expressions it was generated
    *               from.
    * @param funcName the split function name base.
+   * @param extraArguments the list of (type, name) of the arguments of the split function besides
+   *                       the inputs it reads: locals the expression's own code declares and the
+   *                       pieces read or write, such as a hash's running value. Under whole stage
+   *                       codegen they come first, before the inputs each method's pieces read.
    * @param returnType the return type of the split function.
    * @param makeSplitFunction makes split function body, e.g. add preparation or cleanup.
    * @param foldFunctions folds the split function calls.
@@ -1611,24 +1615,26 @@ class CodegenContext extends Logging {
   private[sql] def splitExpressionsWithSources(
       pieces: Seq[(String, Seq[Expression])],
       funcName: String,
+      extraArguments: Seq[(String, String)] = Nil,
       returnType: String = "void",
       makeSplitFunction: String => String = identity,
       foldFunctions: Seq[String] => String = _.mkString("", ";\n", ";")): String = {
     val codes = pieces.map(_._1)
     if (currentVars == null) {
-      splitExpressionsWithCurrentInputs(codes, funcName, returnType = returnType,
-        makeSplitFunction = makeSplitFunction, foldFunctions = foldFunctions)
+      splitExpressionsWithCurrentInputs(codes, funcName, extraArguments, returnType,
+        makeSplitFunction, foldFunctions)
     } else if (wholeStageSplit == WholeStageSplit.Off) {
       codes.mkString("\n")
     } else {
       val key = nextWholeStageSplitKey(pieces)
       wholeStageSplit match {
-        case WholeStageSplit.Record if wholeStageSplitPossible(pieces) =>
+        case WholeStageSplit.Record if wholeStageSplitPossible(pieces, extraArguments) =>
           val marker = CodeGenerator.wholeStageSplitMarker(wholeStageSplitsRecorded.length)
           wholeStageSplitsRecorded += key
           marker + codes.mkString("\n")
         case WholeStageSplit.Split(only) if only.forall(_.contains(key)) =>
-          splitWholeStage(pieces, funcName, returnType, makeSplitFunction, foldFunctions)
+          splitWholeStage(pieces, funcName, extraArguments, returnType, makeSplitFunction,
+            foldFunctions)
         case _ =>
           codes.mkString("\n")
       }
@@ -1639,10 +1645,11 @@ class CodegenContext extends Logging {
   private def splitWholeStage(
       pieces: Seq[(String, Seq[Expression])],
       funcName: String,
+      extraArguments: Seq[(String, String)],
       returnType: String,
       makeSplitFunction: String => String,
       foldFunctions: Seq[String] => String): String = {
-    val blocks = wholeStageBlocks(pieces)
+    val blocks = wholeStageBlocks(pieces, extraArguments)
     if (blocks.forall(_._2.isEmpty)) {
       pieces.map(_._1).mkString("\n")
     } else {
@@ -1650,13 +1657,16 @@ class CodegenContext extends Logging {
       // A block left in place splits the calls into runs, each grouped on its own; their groups
       // are named after the run, so that two runs' groups do not share a name.
       val inRuns = blocks.exists(_._2.isEmpty)
+      // The extra arguments are locals of the expression's own code, which goes wherever an
+      // operator moves that code, so the audit of the calls leaves them out.
+      val unaudited = extraArguments.map(_._2).toSet
       val code = new StringBuilder
       val run = mutable.ArrayBuffer.empty[SplitCall]
       var runs = 0
       def endRun(): Unit = if (run.nonEmpty) {
         val groupName = if (inRuns) s"${func}_run$runs" else func
         val calls = groupSplitCalls(run.toSeq, groupName, returnType, makeSplitFunction,
-          foldFunctions, callsLeft = SPLIT_CALLS_PER_GROUP, audited = true)
+          foldFunctions, callsLeft = SPLIT_CALLS_PER_GROUP, audited = true, unaudited = unaudited)
         code.append(foldFunctions(calls.map(_.call))).append("\n")
         run.clear()
         runs += 1
@@ -1664,7 +1674,7 @@ class CodegenContext extends Logging {
       blocks.zipWithIndex.foreach {
         case ((body, Some(args)), i) =>
           run += splitCall(s"${func}_$i", args, returnType, makeSplitFunction(body),
-            audited = true)
+            audited = true, unaudited = unaudited)
           wholeStageBlocksSplit += 1
         case ((body, None), _) =>
           endRun()
@@ -1680,14 +1690,15 @@ class CodegenContext extends Logging {
    * becomes, or None where it stays in place, as every block does where there is only one.
    */
   private def wholeStageBlocks(
-      pieces: Seq[(String, Seq[Expression])]): Seq[(String, Option[Seq[(String, String)]])] = {
+      pieces: Seq[(String, Seq[Expression])],
+      extraArguments: Seq[(String, String)]): Seq[(String, Option[Seq[(String, String)]])] = {
     val blocks = buildCodeBlocksOf(pieces.map(_._1))
     if (blocks.length <= 1) {
       blocks.map { case (body, _) => body -> None }
     } else {
       val sources = pieces.map(_._2).toIndexedSeq
       blocks.map { case (body, indices) =>
-        body -> wholeStageSplitArguments(indices.flatMap(sources), body)
+        body -> wholeStageSplitArguments(indices.flatMap(sources), body, extraArguments)
       }
     }
   }
@@ -1700,24 +1711,29 @@ class CodegenContext extends Logging {
    * `methodSplitThreshold`, and stripping only shortens them; and a block that splits has the
    * inputs of each of its pieces collected.
    */
-  private def wholeStageSplitPossible(pieces: Seq[(String, Seq[Expression])]): Boolean = {
+  private def wholeStageSplitPossible(
+      pieces: Seq[(String, Seq[Expression])],
+      extraArguments: Seq[(String, String)]): Boolean = {
     pieces.dropRight(1).iterator.map(_._1.length.toLong).sum >
       SQLConf.get.methodSplitThreshold &&
-      pieces.exists { case (code, sources) => wholeStageSplitArguments(sources, code).isDefined }
+      pieces.exists { case (code, sources) =>
+        wholeStageSplitArguments(sources, code, extraArguments).isDefined
+      }
   }
 
   /**
    * The arguments of a function split out of whole stage generated code so that the code generated
    * for `sources` compiles inside it; None where that code reads a local no function could take,
    * or the arguments would pass the JVM's limit.
-   * `INPUT_ROW` comes last, and only where the code reads it (`CollectedInputs.readsRow`) or
-   * `code` calls a function that takes it ([[functionsTakingRow]]): an operator may leave it
-   * naming a local that is out of scope where other code is generated, as a join does after
-   * generating the variables of its build side.
+   * `extraArguments` come first, then the inputs the code reads. `INPUT_ROW` comes last, and only
+   * where the code reads it (`CollectedInputs.readsRow`) or `code` calls a function that takes it
+   * ([[functionsTakingRow]]): an operator may leave it naming a local that is out of scope where
+   * other code is generated, as a join does after generating the variables of its build side.
    */
   private def wholeStageSplitArguments(
       sources: Seq[Expression],
-      code: String): Option[Seq[(String, String)]] = {
+      code: String,
+      extraArguments: Seq[(String, String)]): Option[Seq[(String, String)]] = {
     collectInputs(sources, InputPolicy.wholeStageSplit, subExprEliminationExprs).flatMap { in =>
       val readsRow = in.readsRow || callsFunctionTakingRow(code)
       val locals = if (!readsRow || mutableStateNames.contains(INPUT_ROW)) {
@@ -1725,8 +1741,8 @@ class CodegenContext extends Logging {
       } else {
         Option(INPUT_ROW).map(row => in.arguments :+ JavaCode.variable(row, classOf[InternalRow]))
       }
-      locals.filter(values => isValidParamLength(calculateParamLengthFromExprValues(values)))
-        .map(_.map(v => typeName(v.javaType) -> v.variableName))
+      locals.map(extraArguments ++ _.map(v => typeName(v.javaType) -> v.variableName))
+        .filter(args => isValidParamLength(calculateParamLengthFromTypes(args.map(_._1))))
     }
   }
 
@@ -1836,7 +1852,8 @@ class CodegenContext extends Logging {
    * Adds the function `name`, taking `arguments` and running `body`, and returns a call to it.
    * Where `audited`, its arguments are kept under testing for `assertSplitCallsWithin`: those of a
    * whole stage split, computed from what its code reads where it was generated, which an operator
-   * moving that code into a method of its own must take. The other splits' arguments are their
+   * moving that code into a method of its own must take, but for those in `unaudited`, locals the
+   * split expression's own code declares, which move with it. The other splits' arguments are their
    * callers' own, which may be locals of the method they are made in.
    */
   private def splitCall(
@@ -1844,7 +1861,8 @@ class CodegenContext extends Logging {
       arguments: Seq[(String, String)],
       returnType: String,
       body: String,
-      audited: Boolean = false): SplitCall = {
+      audited: Boolean = false,
+      unaudited: Set[String] = Set.empty): SplitCall = {
     if (Utils.isTesting) {
       // Passing global variables to the split method is dangerous, as any mutating to it is
       // ignored and may lead to unexpected behavior.
@@ -1863,7 +1881,7 @@ class CodegenContext extends Logging {
     val argNames = arguments.map(_._2)
     val call = s"${addNewFunctionTaking(name, argNames, code)}(${argNames.mkString(", ")})"
     if (audited && Utils.isTesting) {
-      splitCallArguments(name) = argNames
+      splitCallArguments(name) = argNames.filterNot(unaudited.contains)
     }
     SplitCall(call, arguments)
   }
@@ -1899,7 +1917,8 @@ class CodegenContext extends Logging {
       foldFunctions: Seq[String] => String,
       callsLeft: Int,
       level: Int = 0,
-      audited: Boolean = false): Seq[SplitCall] = {
+      audited: Boolean = false,
+      unaudited: Set[String] = Set.empty): Seq[SplitCall] = {
     if (calls.length <= callsLeft) {
       calls
     } else {
@@ -1922,10 +1941,10 @@ class CodegenContext extends Logging {
         val grouped = groups.zipWithIndex.map { case (group, i) =>
           splitCall(s"${funcName}_group${level}_$i",
             group.flatMap(_.arguments).distinctBy(_._2).toSeq, returnType,
-            makeSplitFunction(foldFunctions(group.map(_.call).toSeq)), audited)
+            makeSplitFunction(foldFunctions(group.map(_.call).toSeq)), audited, unaudited)
         }.toSeq
         groupSplitCalls(grouped, funcName, returnType, makeSplitFunction, foldFunctions,
-          callsLeft, level + 1, audited)
+          callsLeft, level + 1, audited, unaudited)
       }
     }
   }
