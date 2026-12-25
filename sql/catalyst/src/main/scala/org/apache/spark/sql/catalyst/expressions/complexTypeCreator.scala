@@ -1072,7 +1072,9 @@ object UpdateFields {
   /** Extracts one field from the expression built for an update, if possible. */
   private[sql] def extractField(structExpr: Expression, ordinal: Int): Option[Expression] = {
     structExpr match {
-      case update: UpdateFieldsExpression => Some(update.extractField(ordinal))
+      // A non-deterministic source must not be evaluated again for the null check.
+      case update: UpdateFieldsExpression if update.structExpr.deterministic =>
+        Some(update.extractField(ordinal))
       case withExpr: With =>
         extractField(withExpr.child, ordinal).map(child => withExpr.copy(child = child))
       case inPlace: KeepWithInPlace =>
