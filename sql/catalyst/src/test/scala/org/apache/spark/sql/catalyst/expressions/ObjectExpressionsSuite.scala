@@ -565,6 +565,21 @@ class ObjectExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkObjectExprEvaluation(deserializer, expected = data)
   }
 
+  test("SPARK-59598: CatalystToExternalMap fails on a null key of a non-primitive type") {
+    val unresolvedDeser = UnresolvedDeserializer(ExpressionEncoder[Map[String, Int]]().deserializer)
+    val mapType = MapType(StringType, IntegerType, valueContainsNull = false)
+    val plan = Project(Alias(unresolvedDeser, "none")() :: Nil,
+      LocalRelation(Symbol("value").map(mapType)))
+    val Alias(toMapExpr: CatalystToExternalMap, _) =
+      SimpleAnalyzer.execute(plan).expressions.head
+
+    val map = new ArrayBasedMapData(
+      new GenericArrayData(Array[Any](UTF8String.fromString("a"), null)),
+      new GenericArrayData(Array(10, 20)))
+    checkErrorInExpression[SparkRuntimeException](
+      toMapExpr.copy(inputData = Literal.create(map, mapType)), "NULL_MAP_KEY")
+  }
+
   test("SPARK-23595 ValidateExternalType should support interpreted execution") {
     val inputObject = BoundReference(0, ObjectType(classOf[Row]), nullable = true)
     Seq(

@@ -288,8 +288,10 @@ object GenerateUnsafeProjection extends CodeGenerator[Seq[Expression], UnsafePro
     val previousCursor = ctx.freshName("previousCursor")
 
     // Writes out unsafe map according to the format described in `UnsafeMapData`.
+    // A map read from a file can hold a null key. Only its null bit tells it apart from a key with
+    // the type's default value, so the keys are written as nullable.
     val keyArray = writeArrayToBuffer(
-      ctx, s"$tmpInput.keyArray()", keyType, false, rowWriter)
+      ctx, s"$tmpInput.keyArray()", keyType, true, rowWriter)
     val valueArray = writeArrayToBuffer(
       ctx, s"$tmpInput.valueArray()", valueType, valueContainsNull, rowWriter)
 

@@ -310,10 +310,17 @@ class JacksonGenerator(
       map: MapData, keyNamer: MapKeyNamer, fieldWriter: ValueWriter): Unit = {
     val keyArray = map.keyArray()
     val valueArray = map.valueArray()
+    def keyName(i: Int): String = {
+      // A map read from a file can hold a null key, which has no field name.
+      if (keyArray.isNullAt(i)) {
+        throw QueryExecutionErrors.nullAsMapKeyNotAllowedError()
+      }
+      keyNamer(keyArray, i)
+    }
     // With sortKeys, compute the name of each key once, before writing the map, and sort by the
     // names: sorting by `keyNamer` would compute it for both keys of every comparison.
     val names = if (options.sortKeys) {
-      Array.tabulate(map.numElements())(i => keyNamer(keyArray, i))
+      Array.tabulate(map.numElements())(keyName)
     } else {
       null
     }
@@ -321,7 +328,7 @@ class JacksonGenerator(
     var j = 0
     while (j < map.numElements()) {
       val i = if (indices != null) indices(j) else j
-      val name = if (names != null) names(i) else keyNamer(keyArray, i)
+      val name = if (names != null) names(i) else keyName(i)
       gen.writeFieldName(name)
       if (!valueArray.isNullAt(i)) {
         fieldWriter.apply(valueArray, i)

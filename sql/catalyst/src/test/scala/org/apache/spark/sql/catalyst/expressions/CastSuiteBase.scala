@@ -1389,6 +1389,22 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("SPARK-59598: cast a map with a null key to string") {
+    def mapWithNullKeys(key: Any): MapData = new ArrayBasedMapData(
+      new GenericArrayData(Array[Any](null, key, null)), new GenericArrayData(Array(10, 20, 30)))
+    Seq(
+      false -> "{null -> 10, 1 -> 20, null -> 30}",
+      true -> "[ -> 10, 1 -> 20, -> 30]").foreach { case (legacyCast, expected) =>
+      withSQLConf(SQLConf.LEGACY_COMPLEX_TYPES_TO_STRING.key -> legacyCast.toString) {
+        Seq(IntegerType -> 1, StringType -> UTF8String.fromString("1")).foreach {
+          case (keyType, key) =>
+            val map = Literal.create(mapWithNullKeys(key), MapType(keyType, IntegerType))
+            checkEvaluation(cast(map, StringType), expected)
+        }
+      }
+    }
+  }
+
   test("SPARK-22981 Cast struct to string") {
     Seq(
       false -> ("{", "}"),

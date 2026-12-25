@@ -423,6 +423,24 @@ trait MapBasedSimpleHigherOrderFunction extends SimpleHigherOrderFunction {
 }
 
 /**
+ * A higher-order function that sets each value of its result map to the lambda's result for a key.
+ * Members: `transform_values`, `map_zip_with`.
+ */
+trait MapValuesFromFunction { self: HigherOrderFunction =>
+  /**
+   * Fails if the lambda returned NULL for a null key although it is declared to never return NULL.
+   * The lambda's key is declared non-nullable, but a map read from a file can hold a null key. The
+   * result map would hold a null value that its type rules out, and a consumer that relies on the
+   * type would fail with a NullPointerException.
+   */
+  protected def checkNullFromNullKey(key: Any, result: Any): Unit = {
+    if (key == null && result == null && !functions.head.nullable) {
+      throw QueryExecutionErrors.nullAsMapKeyNotAllowedError()
+    }
+  }
+}
+
+/**
  * A higher-order function whose result type is its argument's type, because it returns a subset or
  * reordering of the input rather than the lambda's values. Members: `filter`, `map_filter`,
  * `array_sort` (e.g. `filter(array<int>, ...) => array<int>`). Provides the shared `dataType`.
@@ -1563,7 +1581,8 @@ case class TransformKeys(
 case class TransformValues(
     argument: Expression,
     function: Expression)
-  extends MapBasedSimpleHigherOrderFunction with CodegenFallback with ResultTypeFromFunction {
+  extends MapBasedSimpleHigherOrderFunction with CodegenFallback with ResultTypeFromFunction
+  with MapValuesFromFunction {
 
   @transient lazy val MapType(keyType, valueType, valueContainsNull) = argument.dataType
 
@@ -1582,9 +1601,11 @@ case class TransformValues(
     val resultValues = new GenericArrayData(new Array[Any](map.numElements()))
     var i = 0
     while (i < map.numElements()) {
-      keyVar.value.set(map.keyArray().get(i, keyVar.dataType))
+      val key = map.keyArray().get(i, keyVar.dataType)
+      keyVar.value.set(key)
       valueVar.value.set(map.valueArray().get(i, valueVar.dataType))
       val v = InternalRow.copyValue(functionForEval.eval(inputRow))
+      checkNullFromNullKey(key, v)
       resultValues.update(i, v)
       i += 1
     }
@@ -1630,7 +1651,7 @@ case class TransformValues(
   group = "lambda_funcs")
 case class MapZipWith(left: Expression, right: Expression, function: Expression)
   extends HigherOrderFunction with CodegenFallback with TernaryLike[Expression]
-  with ResultTypeFromFunction {
+  with ResultTypeFromFunction with MapValuesFromFunction {
 
   def functionForEval: Expression = functionsForEval.head
 
@@ -1823,6 +1844,7 @@ case class MapZipWith(left: Expression, right: Expression, function: Expression)
       value2Var.value.set(v2)
       keys.update(i, key)
       val v = InternalRow.copyValue(functionForEval.eval(inputRow))
+      checkNullFromNullKey(key, v)
       values.update(i, v)
       i += 1
     }
