@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
 import org.apache.spark.sql.catalyst.expressions.{ArrayExists, AttributeReference, Expression, Literal, UnaryExpression, UniformIntegralDraw}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, OneRowRelation, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, OneRowRelation, Project, SerializeFromObject}
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{withDefaultTimeZone, UTC}
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -282,6 +282,60 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
       val rows = df.queryExecution.executedPlan.executeCollect()
       assert(rows.length == 1)
       assert(rows.head.getStruct(0, 1).getInt(0) == 7)
+    }
+  }
+
+  test("SPARK-63310: createDataFrame, map and collect with an OBJECT column") {
+    // Existing values can be read while the type is disabled, and their names may differ only in
+    // case.
+    val objType = SqlObjectType(Array(
+      StructField("A", LongType, nullable = false),
+      StructField("a", StringType, nullable = true)))
+    val schema = new StructType().add("o", objType)
+    val rows = Seq(Row(Row(1L, "x")), Row(Row(2L, null)), Row(null))
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      Seq(
+        spark.createDataFrame(java.util.Arrays.asList(rows: _*), schema),
+        spark.createDataFrame(spark.sparkContext.parallelize(rows), schema)).foreach { df =>
+        assert(df.schema == schema)
+        checkAnswer(df, rows)
+        val mapped = df.map((r: Row) => r, df.encoder)
+        assert(mapped.schema == schema)
+        checkAnswer(mapped, rows)
+      }
+    }
+  }
+
+  test("SPARK-63310: prune STRUCT fields next to an OBJECT column") {
+    val objType = SqlObjectType(Array(
+      StructField("A", LongType, nullable = false),
+      StructField("b", new StructType().add("q", IntegerType).add("r", StringType))))
+    val z = new StructType().add("q", IntegerType).add("r", StringType)
+    val objRow = Row(1L, Row(2, "x"))
+    val s = new StructType().add("o", objType).add("m", MapType(StringType, objType)).add("z", z)
+    val schema = new StructType().add("s", s)
+    val row = Row(Row(objRow, Map("k" -> objRow), Row(3, "y")))
+    withSQLConf(SQLConf.SERIALIZER_NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+      val df = spark.createDataFrame(java.util.Arrays.asList(row), schema)
+      val mapped = df.map((r: Row) => r, df.encoder)
+      val out = mapped.select($"s.o", $"s.m", $"s.z.r")
+      val serialized = out.queryExecution.optimizedPlan.collect {
+        case s: SerializeFromObject => s.output.head.dataType.asInstanceOf[StructType]
+      }
+      assert(serialized.map(_("z").dataType.asInstanceOf[StructType].fieldNames.toSeq) ==
+        Seq(Seq("r")))
+      assert(out.schema("o").dataType == objType)
+      checkAnswer(out, Row(objRow, Map("k" -> objRow), "y"))
+    }
+  }
+
+  test("SPARK-63310: toJSON and Row.json with an OBJECT column") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val df = sql("SELECT object('a', 1, 'b', array(object('c', 'x'))) AS o")
+      val json = """{"o":{"a":1,"b":[{"c":"x"}]}}"""
+      assert(df.toJSON.collect().toSeq == Seq(json))
+      assert(df.head().json == json)
     }
   }
 

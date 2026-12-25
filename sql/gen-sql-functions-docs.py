@@ -170,10 +170,8 @@ def _make_pretty_examples(jspark, infos):
 
     pretty_output = ""
     for info in infos:
-        # `object` is skipped because `showString` cannot display OBJECT values yet: a Dataset with
-        # an OBJECT column has no Row encoder.
         if (info.examples.startswith("\n    Examples:") and info.name.lower() not in
-                ("from_avro", "to_avro", "from_protobuf", "to_protobuf", "measure", "object")):
+                ("from_avro", "to_avro", "from_protobuf", "to_protobuf", "measure")):
             output = []
             output.append("-- %s" % info.name)
             query_examples = filter(lambda x: x.startswith("      > "), info.examples.split("\n"))
@@ -248,6 +246,8 @@ def generate_functions_examples_html(jvm, jspark, html_output_dir):
     jspark.sql("SET spark.sql.uuidType.enabled = true")
     print("Enabling FILE data type")
     jspark.sql("SET spark.sql.fileType.enabled = true")
+    print("Enabling OBJECT type")
+    jspark.sql("SET spark.sql.objectType.enabled = true")
     print("Running SQL examples to generate formatted output.")
     for key, infos in _list_grouped_function_infos(jvm):
         examples = _make_pretty_examples(jspark, infos)
