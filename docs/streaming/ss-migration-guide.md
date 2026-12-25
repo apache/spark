@@ -127,14 +127,14 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     the query that has a union on its left side is planned as one join over the union, where Spark
     4.4 and 4.3 plan one join per union input. It is also planned as one join when an input of the
     union holds a stream-stream inner, left outer, right outer or full outer join, which the split
-    join can be pushed through (a full outer join becomes an outer join when the semi join's
-    condition reads one of its sides): below that join, the split semi join evicts the input by the
-    column that its condition bounds, and when that is not the event time by which the join drops
-    the input's late rows, the query fails when its first micro-batch is planned. An input of the
-    union with a streaming aggregation that groups by a column, including `distinct`, is split. Only
-    when `spark.sql.optimizer.canPushStatefulJoinThroughStreamingAggregate` is `true` does the query
-    keep one join for such an aggregation, as a split join can then move below it in a micro-batch
-    in which the right input has no data, which fails the query.
+    join can be pushed through (a full outer join can become a left or right outer join when the
+    semi join's condition reads one of its sides): below that join, the split semi join evicts the
+    input by the column that its condition bounds, and when that is not the event time by which the
+    join drops the input's late rows, the query fails when its first micro-batch is planned. An
+    input of the union with a streaming aggregation that groups by a column, including `distinct`,
+    is split. Only when `spark.sql.optimizer.canPushStatefulJoinThroughStreamingAggregate` is `true`
+    does the query keep one join for such an aggregation, as a split join can then move below it in
+    a micro-batch in which the right input has no data, which fails the query.
   - The query decides this once, when it first starts, and the checkpoint records it. So whether the
     join is split stays the same in every micro-batch and across restarts, also when the query
     changes later. A query whose join is split plans one join per union input, so adding or removing

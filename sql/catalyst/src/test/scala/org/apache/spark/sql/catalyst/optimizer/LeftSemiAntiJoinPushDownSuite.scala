@@ -456,8 +456,9 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     assert(!cannotSplit(
       query(streamingRight)))
     // A Union input that holds a stream-stream join that the split semi join would be pushed
-    // through: the query keeps one join. A full outer join becomes an outer join once the semi
-    // join's condition gives it a not-null filter, so it counts too. A stream-static join does not.
+    // through: the query keeps one join. A full outer join becomes a left or right outer join
+    // once the semi join's condition gives one of its sides a not-null filter, so it counts too.
+    // A stream-static join does not.
     val other = LocalRelation(Seq($"y".int), isStreaming = true)
     def withInput(input: LogicalPlan): LogicalPlan = Union(Seq(left1, input))
       .join(streamingRight, joinType = LeftSemi,

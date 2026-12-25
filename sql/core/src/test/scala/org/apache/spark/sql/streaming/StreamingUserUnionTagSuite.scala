@@ -29,7 +29,7 @@ import org.apache.spark.sql.classic.{Dataset, SparkSession}
 import org.apache.spark.sql.execution.{UnionExec, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.streaming.{Offset, Source}
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinExec
-import org.apache.spark.sql.execution.streaming.runtime.{LongOffset, MemoryStream, StreamExecution, StreamingExecutionRelation, StreamingQueryWrapper}
+import org.apache.spark.sql.execution.streaming.runtime.{LongOffset, MemoryStream, MicroBatchExecution, StreamExecution, StreamingExecutionRelation, StreamingQueryWrapper}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{IntegerType, StructType, TimestampType}
@@ -301,7 +301,9 @@ class StreamingUserUnionTagSuite extends StreamTest {
         .option("checkpointLocation", checkpoint.getCanonicalPath).start()
       try {
         val n = batches.map { i =>
-          sources.available(i)
+          // All three sources get their data while the query holds its progress lock, so that a
+          // micro-batch sees all of it.
+          exec(q).asInstanceOf[MicroBatchExecution].withProgressLocked { sources.available(i) }
           q.processAllAvailable()
           joins(q)
         }

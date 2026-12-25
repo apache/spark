@@ -646,7 +646,8 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
 
   test("a union input that is a stream-stream join keeps one join, as before") {
     // A split semi join would be pushed below the input's join, also for a full outer join, which
-    // the semi join's condition narrows to an outer join. The split semi join would evict a by t2
+    // the not-null filter that the semi join's condition gives a's columns narrows to a left
+    // outer join. The split semi join would evict a by t2
     // while the input's join drops a's late rows by t1, and the new query would fail when its
     // first micro-batch is planned with STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF. One join
     // over the union runs, as before, and finds b's row by its own t2.
