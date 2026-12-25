@@ -370,6 +370,13 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       origin = origin)
   }
 
+  def fileCreatingExpressionRangeInputError(functionName: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "FILE_CREATING_EXPRESSION_NOT_ALLOWED.RANGE_PARTITIONED_INPUT",
+      messageParameters = Map("functionName" -> functionName),
+      origin = origin)
+  }
+
   def cannotParseDecimalError(): Throwable = {
     new SparkRuntimeException(
       errorClass = "CANNOT_PARSE_DECIMAL",

@@ -3498,6 +3498,11 @@
         "message" : [
           "It runs only in a statement that stores its result, such as INSERT or CREATE TABLE AS SELECT. Set spark.sql.fileType.restrictWriteFunctionsToDml.enabled to false to lift this restriction."
         ]
+      },
+      "RANGE_PARTITIONED_INPUT" : {
+        "message" : [
+          "It would be evaluated again when Spark samples the input of a global sort or range repartition to choose partition bounds, so files would be written twice. Sort by columns that do not depend on the function's result, or write without ORDER BY."
+        ]
       }
     },
     "sqlState" : "42K0E"

@@ -20,14 +20,22 @@ import java.io.File
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
 
 import org.apache.hadoop.fs.{EtagSource, FileStatus, FileSystem, FSDataOutputStream, Path, RawLocalFileSystem}
 import org.apache.hadoop.security.AccessControlException
 
 import org.apache.spark.{SparkConf, SparkThrowable}
 import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.connector.catalog.{Column, Identifier, InMemoryCatalog}
+import org.apache.spark.sql.connector.distributions.Distributions
+import org.apache.spark.sql.connector.expressions.{Expressions, NullOrdering, SortDirection, SortOrder}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
+import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.{FileType, LongType}
 
 /**
  * Tests CREATE_FILE, COPY_FILE and TRY_COPY_FILE in SQL: the writes of a statement that stores
@@ -40,6 +48,8 @@ class FileTypeWriteFunctionsSuite extends QueryTest with SharedSparkSession {
   override protected def sparkConf: SparkConf = super.sparkConf
     .set(SQLConf.FILE_TYPE_ENABLED.key, "true")
     .set(s"spark.hadoop.fs.$DeniedScheme.impl", classOf[DeniedFileSystem].getName)
+    .set(s"spark.hadoop.fs.$CountingScheme.impl", classOf[CountingFileSystem].getName)
+    .set("spark.sql.catalog.testcat", classOf[InMemoryCatalog].getName)
 
   // The condition of the first error in the causes of `e` that has one.
   private def conditionOf(e: Throwable): String =
@@ -59,6 +69,289 @@ class FileTypeWriteFunctionsSuite extends QueryTest with SharedSparkSession {
     s"CAST(named_struct('uri', '$uri', 'offset', CAST(NULL AS BIGINT), " +
       "'size', CAST(NULL AS BIGINT), 'content_type', CAST(NULL AS STRING), " +
       "'checksum', CAST(NULL AS STRING)) AS FILE)"
+
+  test("range sorted file writes run once with and without adaptive execution") {
+    Seq(true, false).foreach { adaptive =>
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+          SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
+        withTempDir { dir =>
+          withTable("range_writes") {
+            CountingFileSystem.creates.set(0)
+            sql("CREATE TABLE range_writes (id BIGINT, f FILE EXTERNAL) USING parquet")
+            val dest = s"$CountingScheme:${dir.getAbsolutePath}"
+            val query = s"SELECT id, create_file('hello', concat('$dest/', id, '.txt')) " +
+              "FROM (SELECT 9 - id AS id FROM range(10)) ORDER BY id"
+            val planned = sql(query).queryExecution.executedPlan
+            val physical = planned match {
+              case adaptivePlan: AdaptiveSparkPlanExec => adaptivePlan.initialPlan
+              case other => other
+            }
+            assert(physical.exists {
+              case s: ShuffleExchangeExec =>
+                s.outputPartitioning.isInstanceOf[
+                  org.apache.spark.sql.catalyst.plans.physical.RangePartitioning]
+              case _ => false
+            })
+            sql(s"INSERT INTO range_writes $query")
+            assert(CountingFileSystem.creates.get() === 10)
+            checkAnswer(sql("SELECT id, CAST(f AS STRING) FROM range_writes"),
+              (0L until 10L).map(id => Row(id, "hello")))
+          }
+        }
+      }
+    }
+  }
+
+  test("range partitioning rejects a write below a filter") {
+    Seq(true, false).foreach { adaptive =>
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+          SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
+        withTempDir { dir =>
+          withTable("range_filter") {
+            sql("CREATE TABLE range_filter (id BIGINT, f FILE EXTERNAL) USING parquet")
+            CountingFileSystem.creates.set(0)
+            val dest = s"$CountingScheme:${dir.getAbsolutePath}"
+            failsWith("FILE_CREATING_EXPRESSION_NOT_ALLOWED.RANGE_PARTITIONED_INPUT") {
+              sql(s"INSERT INTO range_filter SELECT id, f FROM " +
+                s"(SELECT id, create_file('x', concat('$dest/', id)) AS f FROM range(10)) " +
+                "WHERE f IS NOT NULL ORDER BY id")
+            }
+            assert(CountingFileSystem.creates.get() === 0)
+          }
+        }
+      }
+    }
+  }
+
+  test("range repartition and copy write each destination once") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
+      withTempDir { dir =>
+        val source = new File(dir, "source.txt")
+        Files.write(source.toPath, "source".getBytes(StandardCharsets.UTF_8))
+        val dest = s"$CountingScheme:${dir.getAbsolutePath}"
+        CountingFileSystem.creates.set(0)
+        val df = spark.range(10).selectExpr("id",
+          s"copy_file(${fileExpr(source.toURI.toString)}, concat('$dest/', id)) AS f")
+          .repartitionByRange(4, org.apache.spark.sql.functions.col("id"))
+        df.write.parquet(new File(dir, "out").getAbsolutePath)
+        assert(CountingFileSystem.creates.get() === 10)
+      }
+    }
+  }
+
+  test("range order by a file result fails before writing") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
+      withTempDir { dir =>
+        withTable("range_file_key") {
+          sql("CREATE TABLE range_file_key (id BIGINT, f FILE EXTERNAL) USING parquet")
+          CountingFileSystem.creates.set(0)
+          val dest = s"$CountingScheme:${dir.getAbsolutePath}"
+          failsWith("FILE_CREATING_EXPRESSION_NOT_ALLOWED.RANGE_PARTITIONED_INPUT") {
+            sql(s"INSERT INTO range_file_key SELECT id, " +
+              s"create_file('x', concat('$dest/', id)) AS f FROM range(10) ORDER BY f.uri")
+          }
+          assert(CountingFileSystem.creates.get() === 0)
+        }
+      }
+    }
+  }
+
+  test("top k keeps file writes below the limit") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
+      withTempDir { dir =>
+        withTable("range_limit", "range_limit_baseline") {
+          val counts = Seq(false, true).map { excluded =>
+            val name = if (excluded) "range_limit_baseline" else "range_limit"
+            val rule = if (excluded) {
+              "org.apache.spark.sql.execution.fileref.LiftFileWritesAboveRange"
+            } else {
+              ""
+            }
+            withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> rule) {
+              sql(s"CREATE TABLE $name (id BIGINT, f FILE EXTERNAL) USING parquet")
+              CountingFileSystem.creates.set(0)
+              val dest = s"$CountingScheme:${dir.getAbsolutePath}/$name"
+              sql(s"INSERT INTO $name SELECT id, " +
+                s"create_file('x', concat('$dest/', id)) " +
+                "FROM range(0, 10, 1, 2) ORDER BY id LIMIT 2")
+              checkAnswer(sql(s"SELECT id FROM $name"), Seq(Row(0L), Row(1L)))
+              val files = new File(dir, name).listFiles().map(_.getName).sorted.toSeq
+              (CountingFileSystem.creates.get(), files)
+            }
+          }
+          // RangeExec is already ordered: top-K takes two rows from each input partition.
+          val expected = (4, Seq("0", "1", "5", "6"))
+          assert(counts === Seq(expected, expected))
+        }
+      }
+    }
+  }
+
+  test("range writes skip destination evaluation for null content") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4", SQLConf.ANSI_ENABLED.key -> "true") {
+      withTempDir { dir =>
+        withTable("range_null") {
+          sql("CREATE TABLE range_null (id BIGINT, f FILE EXTERNAL) USING parquet")
+          val dest = s"$CountingScheme:${dir.getAbsolutePath}"
+          sql(s"INSERT INTO range_null SELECT id, create_file(" +
+            s"IF(id = 0, NULL, 'x'), IF(id = 0, " +
+            s"CAST(CAST(concat('bad', id) AS INT) AS STRING), concat('$dest/', id))) " +
+            "FROM range(4) ORDER BY id")
+          checkAnswer(sql("SELECT id, f IS NULL FROM range_null"),
+            Seq(Row(0L, true), Row(1L, false), Row(2L, false), Row(3L, false)))
+        }
+      }
+    }
+  }
+
+  test("range writes preserve the input file name") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
+      withTempDir { dir =>
+        withTable("range_names", "plain_names") {
+          val src = new File(dir, "source").getAbsolutePath
+          spark.range(10).write.parquet(src)
+          spark.read.parquet(src).createOrReplaceTempView("range_name_source")
+          try {
+            Seq("range_names", "plain_names").foreach { name =>
+              sql(s"CREATE TABLE $name (id BIGINT, f FILE EXTERNAL) USING parquet")
+              val dest = s"$CountingScheme:${dir.getAbsolutePath}/$name"
+              val suffix = if (name == "range_names") " ORDER BY id" else ""
+              sql(s"INSERT INTO $name SELECT id, " +
+                s"create_file(input_file_name(), concat('$dest/', id)) " +
+                s"FROM range_name_source$suffix")
+            }
+            checkAnswer(sql("SELECT id, CAST(f AS STRING) FROM range_names"),
+              sql("SELECT id, CAST(f AS STRING) FROM plain_names"))
+          } finally {
+            spark.catalog.dropTempView("range_name_source")
+          }
+        }
+      }
+    }
+  }
+
+  test("range partitioning rejects a partition-dependent wrapper") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
+      withTempDir { dir =>
+        withTable("range_wrapper") {
+          sql("CREATE TABLE range_wrapper (id BIGINT, f FILE EXTERNAL, label STRING) " +
+            "USING parquet")
+          CountingFileSystem.creates.set(0)
+          val dest = s"$CountingScheme:${dir.getAbsolutePath}"
+          failsWith("FILE_CREATING_EXPRESSION_NOT_ALLOWED.RANGE_PARTITIONED_INPUT") {
+            sql(s"INSERT INTO range_wrapper SELECT id, f, " +
+              "concat(spark_partition_id(), f.uri) FROM " +
+              s"(SELECT id, create_file('x', concat('$dest/', id)) AS f FROM range(10)) " +
+              "ORDER BY id")
+          }
+          assert(CountingFileSystem.creates.get() === 0)
+        }
+      }
+    }
+  }
+
+  test("non-strict ordered V2 writes evaluate file functions once") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
+      withTempDir { dir =>
+        withTable("testcat.v2_range") {
+          val catalog = spark.sessionState.catalogManager.catalog("testcat")
+            .asInstanceOf[InMemoryCatalog]
+          val order = Array[SortOrder](Expressions.sort(Expressions.column("id"),
+            SortDirection.ASCENDING, NullOrdering.NULLS_FIRST))
+          catalog.createTable(Identifier.of(Array.empty, "v2_range"),
+            Array(Column.create("id", LongType), Column.create("f", FileType.external)),
+            Array.empty, Collections.emptyMap[String, String](), Distributions.ordered(order),
+            Array.empty, None, None, distributionStrictlyRequired = false)
+          CountingFileSystem.creates.set(0)
+          val dest = s"$CountingScheme:${dir.getAbsolutePath}"
+          sql(s"INSERT INTO testcat.v2_range SELECT id, " +
+            s"create_file('x', concat('$dest/', id)) FROM range(10)")
+          assert(CountingFileSystem.creates.get() === 10)
+          assert(sql("SELECT * FROM testcat.v2_range").count() === 10)
+        }
+      }
+    }
+  }
+
+  test("multi-insert rejects the unsafe branch before it writes") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
+      withTempDir { dir =>
+        withTable("range_multi", "range_other") {
+          sql("CREATE TABLE range_multi (id BIGINT, f FILE EXTERNAL) USING parquet")
+          sql("CREATE TABLE range_other (id BIGINT) USING parquet")
+          CountingFileSystem.creates.set(0)
+          val dest = s"$CountingScheme:${dir.getAbsolutePath}"
+          failsWith("FILE_CREATING_EXPRESSION_NOT_ALLOWED.RANGE_PARTITIONED_INPUT") {
+            sql(s"FROM range(10) INSERT INTO range_other SELECT id " +
+              s"INSERT INTO range_multi SELECT id, " +
+              s"create_file('x', concat('$dest/', id)) AS f ORDER BY f.uri")
+          }
+          assert(CountingFileSystem.creates.get() === 0)
+        }
+      }
+    }
+  }
+
+  test("non-file sorts are unchanged by the file-write rule") {
+    val plan = spark.range(10).orderBy("id").queryExecution.optimizedPlan
+    assert(org.apache.spark.sql.execution.fileref.LiftFileWritesAboveRange(plan).fastEquals(plan))
+  }
+
+  test("range partitioning rejects a file read in the writer projection") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
+      withTempDir { dir =>
+        val source = new File(dir, "source.txt")
+        Files.write(source.toPath, "source".getBytes(StandardCharsets.UTF_8))
+        withTable("range_read") {
+          sql("CREATE TABLE range_read (id BIGINT, f FILE EXTERNAL, content STRING) " +
+            "USING parquet")
+          CountingFileSystem.creates.set(0)
+          val dest = s"$CountingScheme:${dir.getAbsolutePath}"
+          failsWith("FILE_CREATING_EXPRESSION_NOT_ALLOWED.RANGE_PARTITIONED_INPUT") {
+            sql(s"INSERT INTO range_read SELECT id, " +
+              s"create_file('x', concat('$dest/', id)), " +
+              s"CAST(${fileExpr(source.toURI.toString)} AS STRING) " +
+              "FROM (SELECT 9 - id AS id FROM range(10)) ORDER BY id")
+          }
+          assert(CountingFileSystem.creates.get() === 0)
+        }
+      }
+    }
+  }
+
+  test("range guard checks resolved writers after the FILE flag changes") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.FILE_TYPE_ENABLED.key -> "true",
+        SQLConf.FILE_TYPE_RESTRICT_WRITE_FUNCTIONS_TO_DML.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
+      withTempDir { dir =>
+        val dest = s"$CountingScheme:${dir.getAbsolutePath}"
+        val frame = spark.range(10).selectExpr("9 - id AS id").selectExpr("id",
+          s"create_file('x', concat('$dest/', id)) AS f")
+          .where("f IS NOT NULL").orderBy("id")
+        val physical = frame.queryExecution.sparkPlan
+        CountingFileSystem.creates.set(0)
+        withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "false") {
+          val prepared = org.apache.spark.sql.execution.exchange.EnsureRequirements()(physical)
+          failsWith("FILE_CREATING_EXPRESSION_NOT_ALLOWED.RANGE_PARTITIONED_INPUT") {
+            org.apache.spark.sql.execution.fileref.CheckFileWritesBelowRange(prepared)
+          }
+        }
+        assert(CountingFileSystem.creates.get() === 0)
+      }
+    }
+  }
 
   test("the default mode writes the file, and a table stores its reference") {
     withTempDir { dir =>
@@ -232,6 +525,22 @@ object FileTypeWriteFunctionsSuite {
 
   /** The scheme of the local file system that refuses some files, see [[DeniedFileSystem]]. */
   val DeniedScheme = "deniedlocal"
+  val CountingScheme = "countinglocal"
+
+  object CountingFileSystem {
+    val creates: AtomicInteger = new AtomicInteger()
+  }
+
+  // Counts creates in the local executor so tests can detect a sampling write.
+  class CountingFileSystem extends RawLocalFileSystem {
+    override def getScheme: String = CountingScheme
+    override def getUri: URI = URI.create(s"$CountingScheme:///")
+
+    override def create(f: Path, overwrite: Boolean): FSDataOutputStream = {
+      CountingFileSystem.creates.incrementAndGet()
+      FileSystem.getLocal(getConf).getRawFileSystem.create(new Path(f.toUri.getPath), overwrite)
+    }
+  }
 
   /**
    * The local file system under a scheme of its own. It refuses to create a file whose name starts

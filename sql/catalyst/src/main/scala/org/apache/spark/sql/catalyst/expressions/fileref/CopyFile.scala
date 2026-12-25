@@ -243,9 +243,13 @@ trait CopyFileExpressionBuilderBase extends ExpressionBuilder {
 
 // scalastyle:off line.size.limit line.contains.tab
 @ExpressionDescription(
-  usage = """
-    _FUNC_(file, destination [, if_file_exists]) - Copies the bytes of a FILE value to destination, the path of a file, and returns a FILE value that refers to the copy. The copy is written only by a statement that stores its result, such as INSERT or CREATE TABLE AS SELECT, or by a streaming query regardless of its sink. Range-partition sampling, task retries, replayed micro-batches and repeated actions on an uncached foreachBatch input can write a file again. The default mode fails if the file was already written.
-  """,
+  usage = "_FUNC_(file, destination [, if_file_exists]) - Copies the bytes of a FILE value to " +
+    "destination, the path of a file, and returns a FILE value that refers to the copy. The " +
+    "copy is written only by a statement that stores its result, such as INSERT or CREATE " +
+    "TABLE AS SELECT, or by a streaming query regardless of its sink. Range partitioning " +
+    "writes each file after sampling when possible and otherwise fails before writing. Task " +
+    "retries, replayed micro-batches and repeated actions on an uncached foreachBatch input " +
+    "can write a file again. The default mode fails if the file was already written.",
   arguments = """
     Arguments:
       * file - The FILE value to copy. Its inline bytes are copied, or else the bytes of its range in the file, which are read through the Hadoop configuration of the session and are limited by spark.sql.fileType.maxBytesToRead. It reads the source even if the destination already exists.

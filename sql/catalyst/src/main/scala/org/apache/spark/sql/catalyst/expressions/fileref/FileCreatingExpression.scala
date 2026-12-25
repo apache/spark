@@ -76,7 +76,8 @@ object IfFileExistsMode {
  * The result is not the same for two evaluations of the same row: each evaluation writes a file.
  * So the expression is non-deterministic and not foldable, and no planner evaluates it on the
  * driver while a query is planned; see [[LoadFileContent.readsFile]]. The optimizer does not
- * push it, and it is not used in a runtime filter. Task retries, range-partition sampling,
+ * push it, and it is not used in a runtime filter. Range partitioning moves suitable writes above
+ * sampling and rejects the remaining writes below a range exchange before they run. Task retries,
  * micro-batch replays and repeated actions on an uncached foreachBatch input can evaluate it
  * again. The default mode can then fail because the file exists. "skip" keeps the existing file;
  * "overwrite" can replace a file that another attempt has already written.

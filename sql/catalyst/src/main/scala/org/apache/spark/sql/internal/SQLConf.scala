@@ -977,7 +977,9 @@ object SQLConf {
         "inner join, and a join gets no runtime filter from a side whose filter, or join key " +
         "in the join condition, reads a file. With spark.sql.optimizer.metadataOnly on, an " +
         "aggregate whose filter or projection reads a file is computed from the scan, not from " +
-        "the partition metadata. Enabling this flag does not guarantee full " +
+        "the partition metadata. For functions that write files, range partitioning evaluates " +
+        "suitable writes after sampling and rejects other writes below a range shuffle before " +
+        "they run. Enabling this flag does not guarantee full " +
         "SQL support: casts and other operations may still fail until their respective features " +
         "are implemented.")
       .version("4.4.0")

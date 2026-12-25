@@ -132,9 +132,14 @@ object CreateFile {
  */
 // scalastyle:off line.size.limit line.contains.tab
 @ExpressionDescription(
-  usage = """
-    _FUNC_(content, destination_path [, if_file_exists] [, content_type]) - Writes string or binary content to destination_path and returns a FILE value that refers to the new file. The file is written only by a statement that stores its result, such as INSERT or CREATE TABLE AS SELECT, or by a streaming query regardless of its sink. Range-partition sampling, task retries, replayed micro-batches and repeated actions on an uncached foreachBatch input can write a file again. The default mode fails if the file was already written.
-  """,
+  usage = "_FUNC_(content, destination_path [, if_file_exists] [, content_type]) - " +
+    "Writes string or binary content to destination_path and returns a FILE value that refers " +
+    "to the new file. The file is written only by a statement that stores its result, such as " +
+    "INSERT or CREATE TABLE AS SELECT, or by a streaming query regardless of its sink. Range " +
+    "partitioning writes each file after sampling when possible and otherwise fails before " +
+    "writing. Task retries, replayed micro-batches and repeated actions on an uncached " +
+    "foreachBatch input can write a file again. The default mode fails if the file was " +
+    "already written.",
   arguments = """
     Arguments:
       * content - The content of the file, a STRING, which is written as UTF-8, or a BINARY. NULL gives NULL.

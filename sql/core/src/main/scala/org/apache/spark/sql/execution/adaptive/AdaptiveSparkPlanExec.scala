@@ -48,6 +48,7 @@ import org.apache.spark.sql.execution.bucketing.{CoalesceBucketsInJoin, DisableU
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanLike
 import org.apache.spark.sql.execution.datasources.v2.{PackV2ScanPartitions, SizePerPartitionStorageFilters}
 import org.apache.spark.sql.execution.exchange._
+import org.apache.spark.sql.execution.fileref.CheckFileWritesBelowRange
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLAdaptiveSQLMetricUpdates, SQLPlanMetric}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.StaticSQLConf
@@ -165,6 +166,7 @@ case class AdaptiveSparkPlanExec(
       // decision under the same value the exchanges were planned against.
       new SnapshotUnionPreparationConf(unionConf),
       ensureRequirements,
+      CheckFileWritesBelowRange,
       // Must run after `EnsureRequirements`, whose exchanges it moves, and before
       // `StampUnionDecisions`, which would freeze a rebuilt union's partitioning before the
       // rewrite can take it. It shares the instance above, which carries the root distribution
