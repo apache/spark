@@ -28,8 +28,13 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, caseSensitiveResolution}
 import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
-import org.apache.spark.sql.catalyst.types.{DataTypeUtils, PhysicalDataType, UninitializedPhysicalType}
+import org.apache.spark.sql.catalyst.types.{
+  DataTypeUtils,
+  PhysicalDataType,
+  PhysicalStructType,
+  UninitializedPhysicalType}
 import org.apache.spark.sql.catalyst.util.{CollationFactory, StringConcat}
+import org.apache.spark.sql.errors.DataTypeErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.DataTypeTestUtils.{dayTimeIntervalTypes, yearMonthIntervalTypes}
 
@@ -60,6 +65,140 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     val map = MapType(StringType, IntegerType)
 
     assert(MapType(StringType, IntegerType, true) === map)
+  }
+
+  test("construct a SqlObjectType") {
+    val fields = Array(
+      StructField("a", IntegerType, nullable = false),
+      StructField("b", ArrayType(StringType)))
+    val objectType = SqlObjectType(fields)
+
+    assert(objectType === SqlObjectType(fields.clone()))
+    assert(objectType.hashCode === SqlObjectType(fields.clone()).hashCode)
+    assert(objectType !== StructType(fields))
+    assert(objectType.toString === "SqlObjectType(StructField(a,IntegerType,false)," +
+      "StructField(b,ArrayType(StringType,true),true))")
+    assert(objectType.simpleString === "object<a:int,b:array<string>>")
+    assert(objectType.simpleString(1) === "object<a:int,... 1 more fields>")
+    assert(objectType.catalogString === "object<a:int,b:array<string>>")
+    assert(objectType.sql === "OBJECT<a: INT NOT NULL, b: ARRAY<STRING>>")
+
+    val emptyObject = SqlObjectType(Array.empty)
+    assert(emptyObject.simpleString === "object<>")
+    assert(emptyObject.catalogString === "object<>")
+    assert(emptyObject.sql === "OBJECT<>")
+
+    val threeFieldObject = SqlObjectType(Array(
+      StructField("a", IntegerType),
+      StructField("b", IntegerType),
+      StructField("c", IntegerType)))
+    withSQLConf(SQLConf.MAX_TO_STRING_FIELDS.key -> "2") {
+      assert(threeFieldObject.simpleString === "object<a:int,b:int,... 1 more fields>")
+      assert(threeFieldObject.catalogString === "object<a:int,b:int,c:int>")
+    }
+    val nestedObject = SqlObjectType(Array(StructField("o", threeFieldObject)))
+    assert(nestedObject.simpleString(2) ===
+      "object<o:object<a:int,b:int,... 1 more fields>>")
+  }
+
+  test("SPARK-62155: DataType.fromDDL creates OBJECT only when enabled; fromJson is ungated") {
+    val objectType = SqlObjectType(Array(
+      StructField("a", IntegerType, nullable = false),
+      StructField("b", ArrayType(StringType)),
+      StructField("c", SqlObjectType(Array.empty))))
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      assert(DataType.fromDDL(objectType.sql) === objectType)
+      assert(DataType.fromDDL(objectType.catalogString) === objectType.asNullable)
+      assert(DataType.fromJson(objectType.json) === objectType)
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[SparkException](DataType.fromDDL(objectType.sql)),
+        condition = "FEATURE_NOT_ENABLED",
+        parameters = Map(
+          "featureName" -> "OBJECT type",
+          "configKey" -> "spark.sql.objectType.enabled",
+          "configValue" -> "true"))
+      assert(DataType.fromJson(objectType.json) === objectType)
+    }
+  }
+
+  test("SPARK-62156: OBJECT attribute names must be non-empty and unique") {
+    val a = StructField("a", IntegerType)
+    val b = StructField("b", IntegerType)
+    // The constructor rules do not depend on the session.
+    for (enabled <- Seq("true", "false"); caseSensitive <- Seq("true", "false")) {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> enabled,
+          SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        def checkDuplicate(f: => Any): Unit = checkError(
+          exception = intercept[AnalysisException](f),
+          condition = "OBJECT_DUPLICATE_ATTRIBUTE",
+          parameters = Map(
+            "attributeName" -> "`a`", "objectType" -> "\"OBJECT<a: INT, a: INT>\""))
+        def checkEmpty(f: => Any): Unit = checkError(
+          exception = intercept[AnalysisException](f),
+          condition = "OBJECT_EMPTY_ATTRIBUTE_NAME",
+          parameters = Map(
+            "attributePosition" -> "2", "objectType" -> "\"OBJECT<a: INT, ``: INT>\""))
+        val valid = SqlObjectType(Array(a, b))
+        checkDuplicate(SqlObjectType(Array(a, a)))
+        checkDuplicate(new SqlObjectType(Array(a, a)))
+        checkDuplicate(valid.copy(fields = Array(a, a)))
+        checkDuplicate(DataType.fromJson(valid.json.replace("\"b\"", "\"a\"")))
+        checkEmpty(SqlObjectType(Array(a, StructField("", IntegerType))))
+        checkEmpty(DataType.fromJson(valid.json.replace("\"b\"", "\"\"")))
+        assert(SqlObjectType(Array.empty).fields.isEmpty)
+        // STRUCT is unchanged: duplicate and empty field names are still allowed.
+        assert(StructType(Seq(a, a, StructField("", IntegerType))).length === 3)
+      }
+    }
+  }
+
+  test("SPARK-62156: OBJECT attributes that differ in case can be restored in any session") {
+    val mixed = SqlObjectType(Array(StructField("a", IntegerType), StructField("A", IntegerType)))
+    val schema = StructType(Seq(StructField("o", mixed)))
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        assert(DataType.fromJson(schema.json) === schema)
+        assert(mixed.copy() === mixed)
+        assert(mixed.asNullable === mixed)
+        assert(mixed.transformRecursively { case IntegerType => LongType } ===
+          SqlObjectType(Array(StructField("a", LongType), StructField("A", LongType))))
+      }
+    }
+  }
+
+  // scalastyle:off nonascii
+  test("SPARK-62156: OBJECT duplicate attributes follow the resolver") {
+    // LONG S equalsIgnoreCase "s", but its lower case form is still LONG S.
+    Seq(("a", "A"), ("\u017f", "s")).foreach { case (first, second) =>
+      val objectType = SqlObjectType(
+        Array(StructField(first, IntegerType), StructField(second, IntegerType)))
+      objectType.checkAttributeNames(caseSensitive = true)
+      checkError(
+        exception = intercept[AnalysisException](
+          objectType.checkAttributeNames(caseSensitive = false)),
+        condition = "OBJECT_DUPLICATE_ATTRIBUTE",
+        parameters = Map(
+          "attributeName" -> s"`$second`", "objectType" -> ("\"" + objectType.sql + "\"")))
+    }
+  }
+  // scalastyle:on nonascii
+
+  test("StructLike extracts STRUCT and OBJECT layouts") {
+    val fields = Array(StructField("a", IntegerType))
+
+    assert(StructLike.unapply(StructType(fields)).exists(_.sameElements(fields)))
+    assert(StructLike.unapply(SqlObjectType(fields)).exists(_.sameElements(fields)))
+    assert(StructLike.unapply(ArrayType(IntegerType)).isEmpty)
+  }
+
+  test("STRUCT and OBJECT have the same physical layout") {
+    val fields = Array(StructField("a", IntegerType))
+
+    assert(PhysicalDataType(StructType(fields)) === PhysicalStructType(fields))
+    assert(PhysicalDataType(SqlObjectType(fields)) === PhysicalStructType(fields))
   }
 
   test("construct with add") {
@@ -208,6 +347,76 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     assert(arrayType.existsRecursively(_.isInstanceOf[MapType]))
     assert(arrayType.existsRecursively(_.isInstanceOf[ArrayType]))
     assert(!arrayType.existsRecursively(_.isInstanceOf[IntegerType]))
+  }
+
+  test("SqlObjectType recursive helpers") {
+    val metadata = new MetadataBuilder().putString("key", "value").build()
+    val nestedObject = SqlObjectType(Array(
+      StructField("value", LongType, nullable = false, metadata)))
+    val objectType = SqlObjectType(Array(
+      StructField(
+        "nested",
+        StructType(Array(
+          StructField(
+            "items",
+            ArrayType(
+              MapType(StringType, nestedObject, valueContainsNull = false),
+              containsNull = false),
+            nullable = false,
+            metadata))),
+        nullable = false,
+        metadata)))
+
+    val nullableObject = objectType.asNullable
+    val nullableStruct = nullableObject.fields.head.dataType.asInstanceOf[StructType]
+    val nullableArray = nullableStruct.fields.head.dataType.asInstanceOf[ArrayType]
+    val nullableMap = nullableArray.elementType.asInstanceOf[MapType]
+    val nullableNestedObject = nullableMap.valueType.asInstanceOf[SqlObjectType]
+    assert(nullableObject.fields.head.nullable)
+    assert(nullableStruct.fields.head.nullable)
+    assert(nullableArray.containsNull)
+    assert(nullableMap.valueContainsNull)
+    assert(nullableNestedObject.fields.head.nullable)
+    assert(nullableObject.fields.head.metadata === metadata)
+    assert(nullableStruct.fields.head.metadata === metadata)
+    assert(nullableNestedObject.fields.head.metadata === metadata)
+
+    assert(objectType.existsRecursively(_ == nestedObject))
+    assert(objectType.existsRecursively(_.isInstanceOf[StructType]))
+    assert(objectType.existsRecursively(_.isInstanceOf[ArrayType]))
+    assert(objectType.existsRecursively(_.isInstanceOf[MapType]))
+    assert(objectType.existsRecursively(_.isInstanceOf[LongType]))
+    assert(!objectType.existsRecursively(_.isInstanceOf[DoubleType]))
+
+    val transformed = objectType.transformRecursively {
+      case _: SqlObjectType => StringType
+      case _: StructType => fail("root transformation should stop recursion")
+    }
+    assert(transformed === StringType)
+
+    // A leaf rewrite recurses through every nested type and keeps names, nullability and
+    // metadata.
+    val leafRewritten = objectType.transformRecursively {
+      case LongType => IntegerType
+    }
+    val expectedLeafRewrite = SqlObjectType(Array(
+      StructField(
+        "nested",
+        StructType(Array(
+          StructField(
+            "items",
+            ArrayType(
+              MapType(
+                StringType,
+                SqlObjectType(Array(
+                  StructField("value", IntegerType, nullable = false, metadata))),
+                valueContainsNull = false),
+              containsNull = false),
+            nullable = false,
+            metadata))),
+        nullable = false,
+        metadata)))
+    assert(leafRewritten === expectedLeafRewrite)
   }
 
   test("SPARK-36224: Backwards compatibility test for NullType.json") {
@@ -414,6 +623,15 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
   checkDataTypeFromJson(structType)
   checkDataTypeFromDDL(structType)
 
+  val objectType = SqlObjectType(Array(
+    StructField(
+      "nested",
+      ArrayType(SqlObjectType(Array(
+        StructField("value", MapType(StringType, IntegerType), nullable = false, metadata))),
+        containsNull = false),
+      nullable = false)))
+  checkDataTypeFromJson(objectType)
+
   test("fromJson throws an exception when given type string is invalid") {
     checkError(
       exception = intercept[SparkIllegalArgumentException] {
@@ -494,6 +712,10 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
   checkDefaultSize(MapType(IntegerType, StringType, true), 24)
   checkDefaultSize(MapType(IntegerType, ArrayType(DoubleType), false), 12)
   checkDefaultSize(structType, 20)
+  checkDefaultSize(
+    SqlObjectType(Array(StructField("a", IntegerType), StructField("b", LongType))),
+    12)
+  checkDefaultSize(SqlObjectType(Array.empty), 0)
   checkDefaultSize(CharType(5), 5)
   checkDefaultSize(CharType(100), 100)
   checkDefaultSize(VarcharType(5), 5)
@@ -1437,6 +1659,45 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     )
   }
 
+  test("object field has collation metadata") {
+    val json =
+      s"""
+         |{
+         |  "type": "struct",
+         |  "fields": [
+         |    {
+         |      "name": "objField",
+         |      "type": {
+         |        "type": "object",
+         |        "fields": [
+         |          {
+         |            "name": "a",
+         |            "type": "string",
+         |            "nullable": true,
+         |            "metadata": {}
+         |          }
+         |        ]
+         |      },
+         |      "nullable": true,
+         |      "metadata": {
+         |        "${DataType.COLLATIONS_METADATA_KEY}": {
+         |          "objField": "icu.UNICODE"
+         |        }
+         |      }
+         |    }
+         |  ]
+         |}
+         |""".stripMargin
+
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        DataType.fromJson(json)
+      },
+      condition = "INVALID_JSON_DATA_TYPE_FOR_COLLATIONS",
+      parameters = Map("jsonType" -> "object")
+    )
+  }
+
   test("non existing collation provider") {
     val json =
       s"""
@@ -1849,6 +2110,214 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     assert(JsonMethods.compact(JsonMethods.render(schema("f").jsonValue)) ===
       "{\"name\":\"f\",\"type\":\"file\",\"nullable\":true," +
         "\"metadata\":{\"k\":{\"f\":\"v\"}}}")
+  }
+
+  private val supportedVectorTypes =
+    VectorDataType.SUPPORTED_ELEMENT_TYPES.map(t => DataTypeErrors.toSQLType(t)).mkString(", ")
+
+  test("JSON restores a persisted VECTOR schema when the feature is disabled") {
+    val schema = withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      DataType.fromDDL("STRUCT<v: ARRAY<VECTOR(3, FLOAT)>>")
+    }
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      assert(DataType.fromJson(schema.json) === schema)
+      assert(new StructType().add("v", ArrayType(DataTypes.createVectorType(FloatType, 3))) ===
+        schema)
+    }
+  }
+
+  test("VectorDataType JSON round-trips for every coordinate type in any key order") {
+    Seq(
+      VectorDataType(FloatType, 768) ->
+        """{"type":"vector","elementType":"float","dimension":768}""",
+      VectorDataType(DoubleType, 3) -> """{"type":"vector","elementType":"double","dimension":3}"""
+    ).foreach { case (dataType, json) =>
+      assert(dataType.json === json)
+      assert(DataType.fromJson(json) === dataType)
+    }
+    // The order of the keys does not matter on read.
+    assert(DataType.fromJson("""{"dimension":4,"type":"vector","elementType":"double"}""") ===
+      VectorDataType(DoubleType, 4))
+  }
+
+  test("VectorDataType nested in a struct, an array and a map round-trips through JSON") {
+    val vector = VectorDataType(FloatType, 4)
+    Seq(
+      new StructType().add("v", vector),
+      ArrayType(vector),
+      MapType(StringType, vector),
+      new StructType().add("s", new StructType().add("v", vector, nullable = false))
+    ).foreach { dataType =>
+      assert(DataType.fromJson(dataType.json) === dataType)
+    }
+  }
+
+  test("VectorDataType equality depends on the dimension and the coordinate type") {
+    assert(VectorDataType(FloatType, 768) === VectorDataType(FloatType, 768))
+    assert(VectorDataType(FloatType, 768).hashCode === VectorDataType(FloatType, 768).hashCode)
+    assert(VectorDataType(FloatType, 768) !== VectorDataType(FloatType, 1536))
+    assert(VectorDataType(FloatType, 768) !== VectorDataType(DoubleType, 768))
+    assert(VectorDataType(FloatType, 768) !== ArrayType(FloatType, containsNull = false))
+    assert(DataTypes.createVectorType(FloatType, 768) === VectorDataType(FloatType, 768))
+  }
+
+  test("VectorDataType string forms put the dimension before the coordinate type") {
+    val vector = VectorDataType(FloatType, 768)
+    assert(vector.typeName === "vector(768,float)")
+    assert(vector.simpleString === "vector(768,float)")
+    assert(vector.catalogString === "vector(768,float)")
+    assert(vector.sql === "VECTOR(768, FLOAT)")
+    assert(VectorDataType(DoubleType, 3).sql === "VECTOR(3, DOUBLE)")
+  }
+
+  test("VectorDataType schema trees show the dimension and the coordinate type") {
+    val schema = new StructType()
+      .add("v", VectorDataType(FloatType, 3))
+      .add("a", ArrayType(VectorDataType(DoubleType, 768)))
+    assert(schema.treeString ===
+      """root
+        | |-- v: vector(3,float) (nullable = true)
+        | |-- a: array (nullable = true)
+        | |    |-- element: vector(768,double) (containsNull = true)
+        |""".stripMargin)
+  }
+
+  test("VectorDataType asNullable returns the same type, since coordinates are never null") {
+    val vector = VectorDataType(DoubleType, 3)
+    assert(vector.asNullable eq vector)
+  }
+
+  test("VectorDataType existsRecursively visits the vector and its coordinate type") {
+    val vector = VectorDataType(DoubleType, 3)
+    assert(vector.existsRecursively(_ == vector))
+    assert(vector.existsRecursively(_ == DoubleType))
+    assert(!vector.existsRecursively(_ == FloatType))
+  }
+
+  test("VectorDataType defaultSize is dimension times coordinate size") {
+    assert(VectorDataType(FloatType, 768).defaultSize === 3072)
+    assert(VectorDataType(DoubleType, 768).defaultSize === 6144)
+    assert(VectorDataType(DoubleType, 16384).defaultSize === 131072)
+  }
+
+  test("VectorDataType JSON with a missing or an extra key is rejected") {
+    Seq(
+      """{"type":"vector","elementType":"float"}""",
+      """{"type":"vector","dimension":3}""",
+      """{"type":"vector","elementType":"float","dimension":3,"containsNull":false}""",
+      """{"type":"vector","elementType":"float","dimension":3.0}"""
+    ).foreach { json =>
+      checkError(
+        exception = intercept[SparkIllegalArgumentException] {
+          DataType.fromJson(json)
+        },
+        condition = "INVALID_JSON_DATA_TYPE",
+        sqlState = "2203G",
+        parameters = Map("invalidType" -> json))
+    }
+  }
+
+  test("VectorDataType JSON with a non-positive or out-of-range dimension is rejected") {
+    Seq("0", "-1", "16385", "2147483648").foreach { dimension =>
+      checkError(
+        exception = intercept[SparkIllegalArgumentException] {
+          DataType.fromJson(s"""{"type":"vector","elementType":"float","dimension":$dimension}""")
+        },
+        condition = "INVALID_VECTOR_TYPE.DIMENSION",
+        sqlState = "22023",
+        parameters = Map("dimension" -> dimension, "maxDimension" -> "16384"))
+    }
+  }
+
+  test("VectorDataType JSON with an unsupported coordinate type is rejected") {
+    Seq(StringType, IntegerType, LongType).foreach { elementType =>
+      val json = s"""{"type":"vector","elementType":"${elementType.typeName}","dimension":3}"""
+      checkError(
+        exception = intercept[SparkIllegalArgumentException] {
+          DataType.fromJson(json)
+        },
+        condition = "INVALID_VECTOR_TYPE.COORDINATE_TYPE",
+        sqlState = "22023",
+        parameters = Map(
+          "coordinateType" -> DataTypeErrors.toSQLType(elementType),
+          "supportedTypes" -> supportedVectorTypes))
+    }
+  }
+
+  test("VectorDataType accepts dimensions from 1 through 16384") {
+    Seq(1, 16384).foreach { dimension =>
+      val vector = VectorDataType(FloatType, dimension)
+      assert(DataTypes.createVectorType(FloatType, dimension) === vector)
+      assert(DataType.fromJson(vector.json) === vector)
+    }
+    Seq(Int.MinValue, -1, 0, 16385, Int.MaxValue).foreach { dimension =>
+      val creators = Seq(
+        () => VectorDataType(FloatType, dimension),
+        () => DataTypes.createVectorType(FloatType, dimension))
+      creators.foreach { create =>
+        checkError(
+          exception = intercept[SparkIllegalArgumentException] { create() },
+          condition = "INVALID_VECTOR_TYPE.DIMENSION",
+          sqlState = "22023",
+          parameters = Map("dimension" -> dimension.toString, "maxDimension" -> "16384"))
+      }
+    }
+  }
+
+  test("VectorDataType rejects a missing coordinate type") {
+    val creators = Seq(() => VectorDataType(null, 3), () => DataTypes.createVectorType(null, 3))
+    creators.foreach { create =>
+      checkError(
+        exception = intercept[SparkIllegalArgumentException] {
+          create()
+        },
+        condition = "INVALID_VECTOR_TYPE.COORDINATE_TYPE_MISSING",
+        sqlState = "22023",
+        parameters = Map.empty[String, String])
+    }
+  }
+
+  test("VectorDataType coordinates are FLOAT or DOUBLE only") {
+    assert(VectorDataType.SUPPORTED_ELEMENT_TYPES === Seq(FloatType, DoubleType))
+    // Pins the rendered message parameter, which the other tests build with toSQLType.
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        VectorDataType(IntegerType, 3)
+      },
+      condition = "INVALID_VECTOR_TYPE.COORDINATE_TYPE",
+      sqlState = "22023",
+      parameters = Map(
+        "coordinateType" -> "\"INT\"",
+        "supportedTypes" -> "\"FLOAT\", \"DOUBLE\""))
+  }
+
+  test("VectorDataType and DataTypes.createVectorType reject an unsupported coordinate type") {
+    Seq(
+      IntegerType,
+      LongType,
+      StringType,
+      BooleanType,
+      ByteType,
+      ShortType,
+      DecimalType(10, 2),
+      ArrayType(FloatType),
+      VectorDataType(FloatType, 2)
+    ).foreach { elementType =>
+      val creators = Seq(
+        () => VectorDataType(elementType, 3),
+        () => DataTypes.createVectorType(elementType, 3))
+      creators.foreach { create =>
+        checkError(
+          exception = intercept[SparkIllegalArgumentException] {
+            create()
+          },
+          condition = "INVALID_VECTOR_TYPE.COORDINATE_TYPE",
+          sqlState = "22023",
+          parameters = Map(
+            "coordinateType" -> DataTypeErrors.toSQLType(elementType),
+            "supportedTypes" -> supportedVectorTypes))
+      }
+    }
   }
 
   test("singleton DataType equality after deserialization") {

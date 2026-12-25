@@ -60,7 +60,7 @@ import org.apache.spark.sql.execution.streaming.sources.{RateStreamProvider, Tex
 import org.apache.spark.sql.internal.{SessionStateHelper, SQLConf}
 import org.apache.spark.sql.sources._
 import org.apache.spark.sql.streaming.OutputMode
-import org.apache.spark.sql.types.{DataType, StructField, StructType}
+import org.apache.spark.sql.types.{DataType, StructField, StructType, UuidType}
 import org.apache.spark.sql.util.SchemaUtils
 import org.apache.spark.util.{HadoopFSUtils, ThreadUtils, Utils}
 import org.apache.spark.util.ArrayImplicits._
@@ -257,6 +257,13 @@ case class DataSource(
         SourceInfo(name, schema, Nil)
 
       case format: FileFormat =>
+        // Both readStream.table and readStream.schema supply a declared schema here. Reject a
+        // declared UUID when the streaming DataFrame is built, as a batch read does.
+        // ResolveWriteToStream checks the source again at start(), before any offset is written.
+        if (!conf.isUuidTypeEnabled &&
+            userSpecifiedSchema.exists(_.existsRecursively(_ == UuidType))) {
+          throw QueryCompilationErrors.unsupportedUuidTypeError()
+        }
         val path = caseInsensitiveOptions.getOrElse("path", {
           throw QueryExecutionErrors.dataPathNotSpecifiedError()
         })
@@ -930,12 +937,15 @@ object DataSource extends Logging {
   }
 
   /**
-   * Called before writing into a FileFormat based data source to validate whether
-   * the supplied schema is not empty.
+   * Called before writing into a FileFormat based data source to validate that the supplied
+   * schema supports UUID storage where needed and is not empty.
    * @param schema
    * @param conf
    */
   def validateSchema(formatName: String, schema: StructType, conf: SQLConf): Unit = {
+    if (!conf.isUuidTypeEnabled || !formatName.equalsIgnoreCase("parquet")) {
+      DataSourceUtils.checkNoUuidWrite(formatName, schema)
+    }
     val shouldAllowEmptySchema = conf.getConf(SQLConf.ALLOW_EMPTY_SCHEMAS_FOR_WRITES)
     def hasEmptySchema(schema: StructType): Boolean = {
       schema.isEmpty || schema.exists {

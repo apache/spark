@@ -22,7 +22,6 @@ import java.time.ZoneId
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.mutable
-import scala.jdk.CollectionConverters._
 import scala.util.{Failure, Try}
 
 import org.apache.commons.lang3.exception.ExceptionUtils
@@ -36,6 +35,7 @@ import org.apache.parquet.filter2.predicate.{FilterApi, FilterPredicate}
 import org.apache.parquet.format.converter.ParquetMetadataConverter.SKIP_ROW_GROUPS
 import org.apache.parquet.hadoop._
 import org.apache.parquet.hadoop.util.HadoopInputFile
+import org.apache.parquet.schema.MessageType
 
 import org.apache.spark.{SparkContext, SparkEnv, TaskContext}
 import org.apache.spark.internal.Logging
@@ -56,7 +56,7 @@ import org.apache.spark.sql.internal.{SessionStateHelper, SQLConf}
 import org.apache.spark.sql.internal.SQLConf._
 import org.apache.spark.sql.sources._
 import org.apache.spark.sql.types._
-import org.apache.spark.util.{SerializableConfiguration, ThreadUtils, Utils}
+import org.apache.spark.util.{LexicalThreadLocal, SerializableConfiguration, ThreadUtils, Utils}
 
 class ParquetFileFormat
   extends FileFormat
@@ -162,6 +162,7 @@ class ParquetFileFormat
     hadoopConf.setBoolean(
       SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key,
       sqlConf.timestampNanosTypesEnabled)
+    hadoopConf.setBoolean(SQLConf.UUID_TYPE_ENABLED.key, sqlConf.isUuidTypeEnabled)
     hadoopConf.setBoolean(
       SQLConf.PARQUET_READER_RESPECT_UNKNOWN_TYPE_ANNOTATION.key,
       sqlConf.parquetReaderRespectUnknownTypeAnnotation)
@@ -584,6 +585,24 @@ object ParquetFileFormat extends Logging {
   val ROW_INDEX_FIELD = FileSourceGeneratedMetadataStructField(
     ROW_INDEX, ROW_INDEX_TEMPORARY_COLUMN_NAME, LongType, nullable = false)
 
+  // Record the session setting where inference reads it on the driver, before any footer job.
+  // A nested table lookup gets its own record, which is not inherited by child threads.
+  private object UuidInference extends LexicalThreadLocal[mutable.Set[Boolean]] {
+    def bind(settings: mutable.Set[Boolean]): Handle = createHandle(Some(settings))
+  }
+
+  private[datasources] def withUuidInferenceSettings[T](f: => T): (T, Set[Boolean]) = {
+    val settings = mutable.Set.empty[Boolean]
+    val result = UuidInference.bind(settings).runWith(f)
+    (result, settings.toSet)
+  }
+
+  private def uuidInferenceEnabled(conf: SQLConf): Boolean = {
+    val enabled = conf.isUuidTypeEnabled
+    UuidInference.get().foreach(_ += enabled)
+    enabled
+  }
+
   private[parquet] def readSchema(
       footers: Seq[Footer], sparkSession: SparkSession): Option[StructType] = {
 
@@ -596,44 +615,16 @@ object ParquetFileFormat extends Logging {
       timestampNanosTypesEnabled = sqlConf.timestampNanosTypesEnabled,
       respectUnknownTypeAnnotation =
         sqlConf.parquetReaderRespectUnknownTypeAnnotation,
-      timeIsAdjustedToUTC = sqlConf.parquetTimeTypeAllowIsAdjustedToUtcRead)
+      timeIsAdjustedToUTC = sqlConf.parquetTimeTypeAllowIsAdjustedToUtcRead,
+      uuidTypeEnabled = uuidInferenceEnabled(sqlConf))
 
-    val seen = mutable.HashSet[String]()
+    val seen = mutable.HashSet[(String, MessageType)]()
     val finalSchemas: Seq[StructType] = footers.flatMap { footer =>
       val metadata = footer.getParquetMetadata.getFileMetaData
-      val serializedSchema = metadata
-        .getKeyValueMetaData
-        .asScala.toMap
-        .get(ParquetReadSupport.SPARK_METADATA_KEY)
-      if (serializedSchema.isEmpty) {
-        // Falls back to Parquet schema if no Spark SQL schema found.
-        Some(converter.convert(metadata.getSchema))
-      } else if (!seen.contains(serializedSchema.get)) {
-        seen += serializedSchema.get
-
-        // Don't throw even if we failed to parse the serialized Spark schema. Just fallback to
-        // whatever is available.
-        Some(Try(DataType.fromJson(serializedSchema.get))
-          .recover { case _: Throwable =>
-            logInfo(
-              "Serialized Spark schema in Parquet key-value metadata is not in JSON format, " +
-                "falling back to the deprecated DataType.fromCaseClassString parser.")
-            LegacyTypeStringParser.parseString(serializedSchema.get)
-          }
-          .recover { case cause: Throwable =>
-            logWarning(
-              log"""Failed to parse serialized Spark schema in Parquet key-value metadata:
-                 |\t${MDC(SCHEMA, serializedSchema)}
-               """.stripMargin,
-              cause)
-          }
-          .map(_.asInstanceOf[StructType])
-          .getOrElse {
-            // Falls back to Parquet schema if Spark SQL schema can't be parsed.
-            converter.convert(metadata.getSchema)
-          })
-      } else {
-        None
+      val serializedSchema = metadata.getKeyValueMetaData.get(ParquetReadSupport.SPARK_METADATA_KEY)
+      // Equal Spark metadata does not imply equal UUID annotations in the physical schema.
+      Option.when(serializedSchema == null || seen.add(serializedSchema -> metadata.getSchema)) {
+        readSchemaFromFooter(footer, converter)
       }
     }
 
@@ -753,6 +744,7 @@ object ParquetFileFormat extends Logging {
     val inferTimestampNTZ = sqlConf.parquetInferTimestampNTZEnabled
     val nanosAsLong = sqlConf.legacyParquetNanosAsLong
     val timestampNanosTypesEnabled = sqlConf.timestampNanosTypesEnabled
+    val uuidTypeEnabled = uuidInferenceEnabled(sqlConf)
     val respectUnknownTypeAnnotation =
       sqlConf.parquetReaderRespectUnknownTypeAnnotation
     val timeIsAdjustedToUTC = sqlConf.parquetTimeTypeAllowIsAdjustedToUtcRead
@@ -767,7 +759,8 @@ object ParquetFileFormat extends Logging {
         nanosAsLong = nanosAsLong,
         timestampNanosTypesEnabled = timestampNanosTypesEnabled,
         respectUnknownTypeAnnotation = respectUnknownTypeAnnotation,
-        timeIsAdjustedToUTC = timeIsAdjustedToUTC)
+        timeIsAdjustedToUTC = timeIsAdjustedToUTC,
+        uuidTypeEnabled = uuidTypeEnabled)
 
       // readParquetFootersInParallel reads archivePathFilter from the conf (its signature is fixed
       // by SchemaMergeUtils' schemaReader type), so put the option there.
@@ -790,11 +783,9 @@ object ParquetFileFormat extends Logging {
   def readSchemaFromFooter(
       footer: Footer, converter: ParquetToSparkSchemaConverter): StructType = {
     val fileMetaData = footer.getParquetMetadata.getFileMetaData
-    fileMetaData
-      .getKeyValueMetaData
-      .asScala.toMap
-      .get(ParquetReadSupport.SPARK_METADATA_KEY)
+    Option(fileMetaData.getKeyValueMetaData.get(ParquetReadSupport.SPARK_METADATA_KEY))
       .flatMap(deserializeSchemaString)
+      .map(converter.reconcileUuidTypes(_, fileMetaData.getSchema))
       .getOrElse(converter.convert(fileMetaData.getSchema))
   }
 

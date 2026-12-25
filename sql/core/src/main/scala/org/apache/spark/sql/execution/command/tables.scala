@@ -43,7 +43,7 @@ import org.apache.spark.sql.connector.catalog.{TableCatalog, V1Table, V1View}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.TableIdentifierHelper
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.CommandExecutionMode
-import org.apache.spark.sql.execution.datasources.DataSource
+import org.apache.spark.sql.execution.datasources.{DataSource, DataSourceUtils}
 import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
 import org.apache.spark.sql.execution.datasources.json.JsonFileFormat
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
@@ -127,6 +127,20 @@ case class CreateTableLikeCommand(
 
     val newTableSchema = CharVarcharUtils.getRawSchema(
       sourceTableDesc.schema, sparkSession.sessionState.conf)
+    // LIKE copies the catalog schema without DataSource.resolveRelation, so it skips the UUID
+    // checks that DataSourceUtils.verifySchema makes for CREATE TABLE.
+    if (newTableSchema.existsRecursively(_ == UuidType)) {
+      val conf = sparkSession.sessionState.conf
+      TypeUtils.failUnsupportedDataType(newTableSchema, conf)
+      val isParquet = !DDLUtils.isHiveTable(newProvider) && newProvider.exists { p =>
+        val cls = DataSource.lookupDataSource(p, conf)
+        cls == classOf[ParquetFileFormat] || cls == classOf[ParquetDataSourceV2]
+      }
+      if (!isParquet) {
+        DataSourceUtils.checkNoUuidWrite(newProvider.getOrElse(DDLUtils.HIVE_PROVIDER),
+          newTableSchema)
+      }
+    }
     val newTableDesc =
       CatalogTable(
         identifier = targetTable,
@@ -274,18 +288,21 @@ case class AlterTableAddColumnsCommand(
     }
 
     if (DDLUtils.isDatasourceTable(catalogTable)) {
-      DataSource.lookupDataSource(catalogTable.provider.get, conf).
+      val supportsUuid = DataSource.lookupDataSource(catalogTable.provider.get, conf).
         getConstructor().newInstance() match {
         // For datasource table, this command can only support the following File format.
         // TextFileFormat only default to one column "value"
         // Hive type is already considered as hive serde table, so the logic will not
         // come in here.
-        case _: CSVFileFormat | _: JsonFileFormat | _: ParquetFileFormat =>
-        case _: JsonDataSourceV2 | _: CSVDataSourceV2 |
-             _: OrcDataSourceV2 | _: ParquetDataSourceV2 =>
-        case s if s.getClass.getCanonicalName.endsWith("OrcFileFormat") =>
+        case _: ParquetFileFormat | _: ParquetDataSourceV2 => conf.isUuidTypeEnabled
+        case _: CSVFileFormat | _: JsonFileFormat | _: JsonDataSourceV2 | _: CSVDataSourceV2 |
+             _: OrcDataSourceV2 => false
+        case s if s.getClass.getCanonicalName.endsWith("OrcFileFormat") => false
         case s =>
           throw QueryCompilationErrors.alterAddColNotSupportDatasourceTableError(s, table)
+      }
+      if (!supportsUuid) {
+        DataSourceUtils.checkNoUuidWrite(catalogTable.provider.get, StructType(colsToAdd))
       }
     }
     catalogTable
@@ -869,7 +886,7 @@ case class DescribeColumnCommand(
       None
     }
 
-    val dataType = CharVarcharUtils.getRawType(field.metadata)
+    val dataType = CharVarcharUtils.getRawType(field.dataType, field.metadata)
       .getOrElse(field.dataType).catalogString
     val buffer = ArrayBuffer[Row](
       Row("col_name", field.name),

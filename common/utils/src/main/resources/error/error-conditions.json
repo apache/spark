@@ -2766,7 +2766,7 @@
   "DUPLICATED_MAP_KEY" : {
     "message" : [
       "Duplicate map key <key> was found, please check the input data.",
-      "If you want to remove the duplicated keys, you can set <mapKeyDedupPolicy> to \"LAST_WIN\" so that the key inserted at last takes precedence."
+      "If you want to remove the duplicated keys, you can set <mapKeyDedupPolicy> to \"LAST_WIN\" so that the first of the equal keys is kept with the value inserted last."
     ],
     "sqlState" : "23505"
   },
@@ -3476,6 +3476,12 @@
     ],
     "sqlState" : "0A000"
   },
+  "GAP_FILL_DATETIME_OVERFLOW" : {
+    "message" : [
+      "GAP FILL cannot compute a bin start because the computation overflows the range of supported datetime values."
+    ],
+    "sqlState" : "22008"
+  },
   "GAP_FILL_DUPLICATE_FILL_COLUMN" : {
     "message" : [
       "Column <columnName> appears multiple times in the GAP FILL FILL clause."
@@ -3541,6 +3547,12 @@
       "The time column in GAP FILL must be TIMESTAMP, TIMESTAMP_NTZ, or DATE. Column <columnName> has type <columnType>."
     ],
     "sqlState" : "42K09"
+  },
+  "GAP_FILL_TOO_MANY_ROWS" : {
+    "message" : [
+      "One input row would add <numRows> rows, over the GAP FILL limit of <limit>. Use a wider BIN WIDTH, a shorter RANGE BETWEEN, or add or shorten MAX GAP."
+    ],
+    "sqlState" : "54000"
   },
   "GENERATED_COLUMN_WITH_DEFAULT_VALUE" : {
     "message" : [
@@ -4460,7 +4472,7 @@
   },
   "INVALID_BUCKET_COLUMN_DATA_TYPE" : {
     "message" : [
-      "Cannot use <type> for bucket column. Collated data types are not supported for bucketing."
+      "Cannot use <type> for bucket column. Collated data types and OBJECT types are not supported for bucketing."
     ],
     "sqlState" : "42601"
   },
@@ -6252,6 +6264,11 @@
           "option or property key <key> is invalid; only <supported> are supported"
         ]
       },
+      "ORDER_BY_IN_ARGUMENTS_AND_WITHIN_GROUP" : {
+        "message" : [
+          "The function <funcName> cannot have both an ORDER BY in its argument list and WITHIN GROUP (ORDER BY ...). Use one of them."
+        ]
+      },
       "REPETITIVE_WINDOW_DEFINITION" : {
         "message" : [
           "The definition of window <windowName> is repetitive."
@@ -6542,7 +6559,7 @@
   "INVALID_VARIANT_GET_PATH" : {
     "message" : [
       "The path `<path>` is not a valid variant extraction path in `<functionName>`.",
-      "A valid path should start with `$` and is followed by zero or more segments like `[123]`, `.name`, `['name']`, or `[\"name\"]`."
+      "A valid path should start with `$` and is followed by zero or more segments like `[123]`, `[*]`, `.name`, `['name']`, or `[\"name\"]`."
     ],
     "sqlState" : "22023"
   },
@@ -6563,6 +6580,29 @@
     "message" : [
       "For the <functionName> function, degree must be 1.0, 2.0, or float('inf'), but got <degree>."
     ],
+    "sqlState" : "22023"
+  },
+  "INVALID_VECTOR_TYPE" : {
+    "message" : [
+      "The VECTOR data type is invalid."
+    ],
+    "subClass" : {
+      "COORDINATE_TYPE" : {
+        "message" : [
+          "The coordinate type <coordinateType> is not supported. Supported coordinate types are: <supportedTypes>."
+        ]
+      },
+      "COORDINATE_TYPE_MISSING" : {
+        "message" : [
+          "The coordinate type is missing."
+        ]
+      },
+      "DIMENSION" : {
+        "message" : [
+          "The dimension <dimension> must be an integer between 1 and <maxDimension>, inclusive."
+        ]
+      }
+    },
     "sqlState" : "22023"
   },
   "INVALID_WHERE_CONDITION" : {
@@ -6593,7 +6633,7 @@
   },
   "INVALID_WITHIN_GROUP_EXPRESSION" : {
     "message" : [
-      "Invalid function <funcName> with WITHIN GROUP."
+      "Invalid ordering for the function <funcName>."
     ],
     "subClass" : {
       "DISTINCT_UNSUPPORTED" : {
@@ -6603,12 +6643,12 @@
       },
       "MISMATCH_WITH_DISTINCT_INPUT" : {
         "message" : [
-          "The function is invoked with DISTINCT and WITHIN GROUP but expressions <funcArg> and <orderingExpr> do not match. The WITHIN GROUP ordering expression must be picked from the function inputs."
+          "The function is invoked with DISTINCT and ORDER BY but expressions <funcArg> and <orderingExpr> do not match. The ORDER BY expression must be picked from the function inputs."
         ]
       },
       "MISMATCH_WITH_DISTINCT_INPUT_UNSAFE_CAST" : {
         "message" : [
-          "The function <funcName> with DISTINCT and WITHIN GROUP (ORDER BY) is not supported for <inputType> input. Explicitly cast the input to <castType> before passing it to both the function argument and ORDER BY expression."
+          "The function <funcName> with DISTINCT and ORDER BY is not supported for <inputType> input. Explicitly cast the input to <castType> before passing it to both the function argument and ORDER BY expression."
         ]
       },
       "WITHIN_GROUP_MISSING" : {
@@ -6827,6 +6867,59 @@
       "LOAD DATA input path does not exist: <path>."
     ],
     "sqlState" : "42K03"
+  },
+  "LOAD_FILE_ERROR" : {
+    "message" : [
+      "Cannot read FILE content. TRY_CAST returns NULL for invalid values and some read failures."
+    ],
+    "subClass" : {
+      "CONTENT_TOO_LARGE" : {
+        "message" : [
+          "Cannot read <size> bytes of the file at path <path>, more than the maximum of <maxBytes> bytes that can be read."
+        ]
+      },
+      "FAILED_TO_READ_FILE" : {
+        "message" : [
+          "Failed to read the file at path <path>. Cause: <cause>."
+        ]
+      },
+      "FILE_NOT_EXISTS" : {
+        "message" : [
+          "The file at path <path> does not exist."
+        ]
+      },
+      "INVALID_BYTE_RANGE" : {
+        "message" : [
+          "The byte range of <length> bytes at offset <offset> lies outside the file at path <path>, whose length is <fileLength> bytes."
+        ]
+      },
+      "INVALID_FILE_REFERENCE" : {
+        "message" : [
+          "The FILE value references no data. It must set `inline` or a non-empty `uri`."
+        ]
+      },
+      "NEGATIVE_BYTE_RANGE" : {
+        "message" : [
+          "The FILE value has a negative byte range: offset <offset>, size <size>."
+        ]
+      },
+      "OFFSET_WITHOUT_SIZE" : {
+        "message" : [
+          "The FILE value sets `offset` to <offset> but not `size`. `size` is required whenever `offset` is set, and may be omitted only for a reference to a whole file."
+        ]
+      },
+      "READ_UNAUTHORIZED" : {
+        "message" : [
+          "Not authorized to read the file at path <path>."
+        ]
+      },
+      "SHORT_READ" : {
+        "message" : [
+          "Expected <expectedBytes> bytes at offset <offset> of the file at path <path>, but only <actualBytes> bytes could be read."
+        ]
+      }
+    },
+    "sqlState" : "22KD1"
   },
   "LOCAL_BLOCK_DATA_NOT_FOUND" : {
     "message" : [
@@ -7599,14 +7692,14 @@
       ""
     ],
     "subClass" : {
-      "WITHOUT_SUGGESTION" : {
+      "DEFAULT" : {
         "message" : [
-          "The <roundedValue> rounded half up from <originalValue> cannot be represented as Decimal(<precision>, <scale>)."
+          "<value> cannot be represented as Decimal(<precision>, <scale>)."
         ]
       },
-      "WITH_SUGGESTION" : {
+      "WITH_ROUND_ATTEMPT" : {
         "message" : [
-          "<value> cannot be represented as Decimal(<precision>, <scale>). If necessary set <config> to \"false\" to bypass this error, and return NULL instead."
+          "The <roundedValue> rounded half up from <originalValue> cannot be represented as Decimal(<precision>, <scale>)."
         ]
       }
     },
@@ -7624,6 +7717,18 @@
       "Function name: <funcName>; number of aliases: <aliasesNum>; number of output columns: <outColsNum>."
     ],
     "sqlState" : "42826"
+  },
+  "OBJECT_DUPLICATE_ATTRIBUTE" : {
+    "message" : [
+      "Duplicate attribute name <attributeName> in <objectType>. OBJECT attribute names must be unique."
+    ],
+    "sqlState" : "42711"
+  },
+  "OBJECT_EMPTY_ATTRIBUTE_NAME" : {
+    "message" : [
+      "The attribute at position <attributePosition> in <objectType> has an empty name. OBJECT attribute names must not be empty."
+    ],
+    "sqlState" : "42602"
   },
   "OPERATION_CANCELED" : {
     "message" : [
@@ -7989,6 +8094,24 @@
       "Not enough memory to grow pointer array"
     ],
     "sqlState" : "82002"
+  },
+  "PROCEDURE_CREATION_PARAMETER_NOT_NULL_DEFAULT" : {
+    "message" : [
+      "The NOT NULL parameter <parameterName> cannot have a NULL default value."
+    ],
+    "sqlState" : "42601"
+  },
+  "PROCEDURE_CREATION_PARAMETER_OUT_INOUT_WITH_DEFAULT" : {
+    "message" : [
+      "The parameter <parameterName> is defined with parameter mode <parameterMode>.  OUT and INOUT parameter cannot be omitted when invoking a routine and therefore do not support a DEFAULT expression. To proceed, remove the DEFAULT clause or change the parameter mode to IN."
+    ],
+    "sqlState" : "42601"
+  },
+  "PROCEDURE_NOT_SUPPORTED" : {
+    "message" : [
+      "SQL stored procedures are not supported."
+    ],
+    "sqlState" : "0A000"
   },
   "PROTOBUF_DEPENDENCY_NOT_FOUND" : {
     "message" : [
@@ -9072,7 +9195,7 @@
       },
       "UNEVALUABLE_BOUND" : {
         "message" : [
-          "Its join condition bounds that input only through a column or expression that state eviction cannot evaluate exactly, such as a numeric column, a cast to TIMESTAMP, or arithmetic inside a cast. Bound the event time of that input, or a TIMESTAMP column of it, by the other input's watermark, for example a column that `timestamp_seconds` computes before the join."
+          "Its join condition bounds that input only through a column or expression that state eviction cannot evaluate exactly, such as a numeric column, a cast to TIMESTAMP that can fail on a malformed value outside TRY mode, or arithmetic inside a cast. Bound the event time of that input, or a TIMESTAMP column of it, by the other input's watermark, for example a column that `timestamp_seconds` computes before the join, or use `try_cast` for a cast that can fail."
         ]
       }
     },
@@ -9335,6 +9458,11 @@
           "Its state is evicted by <column>, which the join condition bounds, not by its event time, so add a range condition that bounds the event time of that input by the other input's watermark, or a watermark in the join keys."
         ]
       },
+      "EVICTED_BY_ANOTHER_KEY" : {
+        "message" : [
+          "Its state is evicted by its join key <key>, which the other input's watermark bounds, not by its event time, so move the other input's watermark to its side of the equality on which this input's watermark is set."
+        ]
+      },
       "NESTED_EVENT_TIME" : {
         "message" : [
           "Its event time is only inside a struct, array or map column, which state eviction does not use, so keep it as a top-level column of that input and bound it by a range condition on the other input's watermark, or add a watermark in the join keys."
@@ -9353,6 +9481,34 @@
       "Stream-stream <joinType> join between two streaming DataFrame/Datasets is not supported: its range condition <comparison> uses the column <column> more than once, so Spark derives no bound on the join state from it. Write each time column once in the range condition, for example `a > b + 5` instead of `a + a > b + b + 10`, or add a watermark to the join keys."
     ],
     "sqlState" : "0A000"
+  },
+  "STREAM_STREAM_JOIN_STATE_ORDER_CHANGED" : {
+    "message" : [
+      "Cannot restart the stream-stream join from the checkpoint because of the order of the state format version 4 state of the <side> input. The query orders that state by <queryOrderKind> <queryOrderBy> at position <queryOrderPosition>, where the position of a JOIN_KEY counts the join keys and that of an EVENT_TIME the input's columns."
+    ],
+    "subClass" : {
+      "EVENT_TIME" : {
+        "message" : [
+          "The checkpoint orders it by EVENT_TIME <checkpointOrderBy> at position <checkpointOrderPosition>: the watermark or the join keys changed the order, and the query would read and evict the stored rows by the wrong timestamps. Revert the watermark change or start the query from a new checkpoint."
+        ]
+      },
+      "JOIN_KEY" : {
+        "message" : [
+          "The checkpoint orders it by JOIN_KEY <checkpointOrderBy> at position <checkpointOrderPosition>: the watermark or the join keys changed the order, and the query would read and evict the stored rows by the wrong timestamps. Revert the watermark change or start the query from a new checkpoint."
+        ]
+      },
+      "RANDOM_BUCKETS" : {
+        "message" : [
+          "The checkpoint orders it by RANDOM_BUCKETS, as that input had no watermark and no join key carried one: the watermark or the join keys changed the order, and the query would read and evict the stored rows by the wrong timestamps. Revert the watermark change or start the query from a new checkpoint."
+        ]
+      },
+      "UNRECOGNIZED" : {
+        "message" : [
+          "The checkpoint records its order as <checkpointRecord>, which a later version of Spark wrote and this version does not recognize, so it cannot tell whether the query keeps that order. Restart the query with the version of Spark that wrote the checkpoint, or start the query from a new checkpoint."
+        ]
+      }
+    },
+    "sqlState" : "55019"
   },
   "STREAM_STREAM_JOIN_STATE_TIMESTAMP_COLUMN_CHANGED" : {
     "message" : [
@@ -10613,6 +10769,11 @@
           "MATERIALIZED CTE <cteName> in a correlated subquery."
         ]
       },
+      "MATERIALIZED_CTE_IN_TIME_TRAVEL_TIMESTAMP" : {
+        "message" : [
+          "MATERIALIZED CTE <cteName> evaluated for the timestamp of a time travel that references a CTE of an enclosing query. Such a timestamp is evaluated on its own, apart from the rest of the query. Remove MATERIALIZED, or define every CTE that the timestamp references in the WITH clause of its scalar subquery."
+        ]
+      },
       "MATERIALIZED_CTE_WITH_OUTER_REFERENCE" : {
         "message" : [
           "MATERIALIZED CTE referencing the outer query column <colName>."
@@ -11054,6 +11215,18 @@
     ],
     "sqlState" : "0A000"
   },
+  "UNSUPPORTED_JSON_MAP_KEY_TYPE" : {
+    "message" : [
+      "Cannot write a map whose key type is <keyType> to JSON: a key of this type cannot be written as a JSON object name yet. Cast the map keys to STRING first."
+    ],
+    "sqlState" : "0A000"
+  },
+  "UNSUPPORTED_JSON_VALUE_TYPE" : {
+    "message" : [
+      "Cannot write a value of type <dataType> to JSON. Cast it to STRING first."
+    ],
+    "sqlState" : "0A000"
+  },
   "UNSUPPORTED_MERGE_ACTION_VALUE" : {
     "message" : [
       "MERGE operation contains an unsupported <actionName> value."
@@ -11383,6 +11556,12 @@
   "UNSUPPORTED_TYPED_LITERAL" : {
     "message" : [
       "Literals of the type <unsupportedType> are not supported. Supported types are <supportedTypes>."
+    ],
+    "sqlState" : "0A000"
+  },
+  "UNSUPPORTED_UUID_TYPE" : {
+    "message" : [
+      "The data type UUID is not supported."
     ],
     "sqlState" : "0A000"
   },

@@ -36,9 +36,11 @@ import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, StructType}
 import org.apache.spark.storage.StorageLevel
+import org.apache.spark.tags.SlowSQLTest
 import org.apache.spark.udf.worker.UDFWorkerSpecification
 import org.apache.spark.util.sketch.BloomFilter
 
+@SlowSQLTest
 class InjectRuntimeFilterSuite extends SharedSparkSession
   with AdaptiveSparkPlanHelper {
 
@@ -2415,6 +2417,30 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
       }
     } finally {
       conf.setConf(StaticSQLConf.UNIFIED_UDF_EXECUTION_ENABLED, unifiedUDFExecution)
+    }
+  }
+
+  test("do not add bloom filter that reads a file") {
+    // A runtime filter's subquery would evaluate the creation side again, and read its files
+    // again. No file is read here, as only the optimized plans are checked.
+    def read(column: String): String =
+      s"length(try_cast(cast(named_struct('uri', concat('file:///no/such/dir/', $column), " +
+        "'offset', cast(null as bigint), 'size', cast(null as bigint), " +
+        "'content_type', cast(null as string), 'checksum', cast(null as string)) as file) " +
+        "as string))"
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true",
+      SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "3000",
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "2000") {
+      val queries = Seq(
+        // In a filter of the creation side.
+        s"select * from bf1 join bf2 on bf1.c1 = bf2.c2 where ${read("bf2.a2")} = 62",
+        // In the key of the creation side, in the join condition.
+        s"select * from bf1 join bf2 on bf1.c1 = ${read("bf2.c2")} where bf2.a2 = 62",
+        // In the key of the application side.
+        s"select * from bf1 join bf2 on ${read("bf1.c1")} = bf2.c2 where bf2.a2 = 62",
+        "select * from bf1 join bf2 on bf1.c1 = bf2.c2 where bf2.a2 = 62")
+      assert(queries.map(q => getNumBloomFilters(sql(q).queryExecution.optimizedPlan)) ==
+        Seq(0, 0, 0, 1))
     }
   }
 

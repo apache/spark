@@ -38,6 +38,7 @@ import org.apache.spark.sql.streaming._
 import org.apache.spark.sql.streaming.OutputMode.{Append, Update}
 import org.apache.spark.sql.test.TestSparkSession
 import org.apache.spark.sql.types.StructType
+import org.apache.spark.tags.SlowSQLTest
 
 object CkptIdCollectingStateStoreWrapper {
   // Internal list to hold checkpoint IDs (strings)
@@ -276,6 +277,7 @@ class CkptIdCollectingStateStoreProviderWrapper extends StateStoreProvider {
     innerProvider.supportedInstanceMetrics
 }
 
+@SlowSQLTest
 class RocksDBStateStoreCheckpointFormatV2Suite extends StreamTest
   with AlsoTestWithRocksDBFeatures {
   import testImplicits._
@@ -1578,5 +1580,6 @@ class RocksDBStateStoreCheckpointFormatV2Suite extends StreamTest
  * Test suite that runs all RocksDBStateStoreCheckpointFormatV2Suite tests
  * with row checksum enabled.
  */
+@SlowSQLTest
 class RocksDBStateStoreCheckpointFormatV2SuiteWithRowChecksum
   extends RocksDBStateStoreCheckpointFormatV2Suite with EnableStateStoreRowChecksum

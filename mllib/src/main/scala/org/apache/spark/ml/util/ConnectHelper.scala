@@ -107,11 +107,23 @@ private[spark] class ConnectHelper(
       maxPatternLength: Int,
       maxLocalProjDBSize: Long,
       sequenceCol: String): DataFrame = {
+    prefixSpanFindFrequentSequentialPatterns(
+      dataset, minSupport, maxPatternLength, maxLocalProjDBSize, sequenceCol, "MEMORY_AND_DISK")
+  }
+
+  def prefixSpanFindFrequentSequentialPatterns(
+      dataset: DataFrame,
+      minSupport: Double,
+      maxPatternLength: Int,
+      maxLocalProjDBSize: Long,
+      sequenceCol: String,
+      intermediateStorageLevel: String): DataFrame = {
     val prefixSpan = new PrefixSpan()
       .setMinSupport(minSupport)
       .setMaxPatternLength(maxPatternLength)
       .setMaxLocalProjDBSize(maxLocalProjDBSize)
       .setSequenceCol(sequenceCol)
+      .setIntermediateStorageLevel(intermediateStorageLevel)
     prefixSpan.findFrequentSequentialPatterns(dataset)
   }
 

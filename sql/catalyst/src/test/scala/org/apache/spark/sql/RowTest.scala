@@ -27,6 +27,7 @@ import org.scalatest.matchers.should.Matchers._
 import org.apache.spark.{SparkIllegalArgumentException, SparkRuntimeException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{GenericRow, GenericRowWithSchema}
+import org.apache.spark.sql.catalyst.util.GenericArrayData
 import org.apache.spark.sql.types._
 import org.apache.spark.util.ArrayImplicits._
 
@@ -119,6 +120,31 @@ class RowTest extends AnyFunSpec with Matchers {
 
     it("equality check for internal rows") {
       internalRow shouldEqual internalRow2
+    }
+
+    it("SPARK-62964: internal rows and array data distinguish -0.0 from 0.0 and keep NaNs equal") {
+      Seq[(Any, Any, Any, Any)](
+        (-0.0f, 0.0f, Float.NaN, java.lang.Float.intBitsToFloat(0x7fc00001)),
+        (-0.0d, 0.0d, Double.NaN, java.lang.Double.longBitsToDouble(0x7ff8000000000001L))
+      ).foreach { case (negZero, posZero, nan, otherNaN) =>
+        InternalRow(negZero) should not equal InternalRow(posZero)
+        InternalRow(posZero) shouldEqual InternalRow(posZero)
+        InternalRow(nan) shouldEqual InternalRow(otherNaN)
+        InternalRow(nan).hashCode shouldEqual InternalRow(otherNaN).hashCode
+
+        new GenericArrayData(Array(negZero)) should not equal new GenericArrayData(Array(posZero))
+        new GenericArrayData(Array(posZero)) shouldEqual new GenericArrayData(Array(posZero))
+        new GenericArrayData(Array(nan)) shouldEqual new GenericArrayData(Array(otherNaN))
+        new GenericArrayData(Array(nan)).hashCode shouldEqual
+          new GenericArrayData(Array(otherNaN)).hashCode
+      }
+
+      val floatNaN: Any = Float.NaN
+      val doubleNaN: Any = Double.NaN
+      InternalRow(floatNaN) should not equal InternalRow(doubleNaN)
+      InternalRow(doubleNaN) should not equal InternalRow(floatNaN)
+      new GenericArrayData(Array(floatNaN)) should not equal new GenericArrayData(Array(doubleNaN))
+      new GenericArrayData(Array(doubleNaN)) should not equal new GenericArrayData(Array(floatNaN))
     }
   }
 

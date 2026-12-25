@@ -312,7 +312,12 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
    * unquoted struct field names that need escaping.
    */
   def getRawType(metadata: Metadata): Option[DataType] = {
-    getRawTypeString(metadata).map(CatalystSqlParser.parseDataType)
+    getRawTypeString(metadata).map(parseRawType)
+  }
+
+  /** Parses a type string that was stored in the metadata of a column. */
+  private[sql] def parseRawType(raw: String): DataType = {
+    StoredSqlText.withStoredText(CatalystSqlParser.parseDataType(raw))
   }
 
   // `catalogString` leaves struct field names unquoted (as Hive expects), so use the physical
@@ -322,7 +327,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   private[sql] def getRawType(dataType: => DataType, metadata: Metadata): Option[DataType] = {
     getRawTypeString(metadata).map { raw =>
       val dt = dataType
-      val parsed = CatalystSqlParser.parseDataType(quoteRawFieldNames(dt, raw))
+      val parsed = parseRawType(quoteRawFieldNames(dt, raw))
       mergeParsedRawType(dt, parsed)
     }
   }
@@ -740,13 +745,16 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     // cleanAttrMetadata, so a second application of the rule finds no raw type and leaves the plan
     // alone. Keying off attr.dataType instead would re-pad an already-padded scan on every pass and
     // break the Once strategy's idempotence check.
+    // The padding keeps the type of `attr`, which the plan above it was resolved against: under
+    // first-class CHAR/VARCHAR typing, a column that the relation keeps as STRING with CHAR/VARCHAR
+    // metadata, such as one whose catalog schema stores it so, is padded as STRING.
     getRawType(attr.dataType, attr.metadata).map { dt =>
       val mode = if (SQLConf.get.charVarcharStandardSemantics) {
         CharVarcharReadMode.Check
       } else {
         CharVarcharReadMode.Padding
       }
-      lazy val firstClassTypes = SQLConf.get.charVarcharFirstClassTypes
+      lazy val firstClassTypes = hasCharVarchar(attr.dataType)
       addPaddingForScan(attr, dt, mode, firstClassTypes, trustsNestedNotNull(SQLConf.get))
     }.getOrElse(attr)
   }

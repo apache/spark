@@ -280,11 +280,13 @@ case class DefaultValueExpression(
 
   // Convert the default expression to ColumnDefaultValue, which is required by DS v2 APIs. The
   // V2 expression describes the default rather than a source evaluation, so it keeps its
-  // time-zone-dependent casts and datetime fields (`checkTimeZone = false`).
+  // time-zone-dependent casts and datetime fields (`checkTimeZone = false`) and its rounded
+  // decimal arithmetic (`checkResultScale = false`).
   def toV2(statement: String, colName: String): ColumnDefaultValue = child match {
     case Literal(value, dataType) =>
       val currentDefault =
-        analyzedChild.flatMap(new V2ExpressionBuilder(_, checkTimeZone = false).build())
+        analyzedChild.flatMap(
+          new V2ExpressionBuilder(_, checkTimeZone = false, checkResultScale = false).build())
       val existsDefault = LiteralValue(value, dataType)
       new ColumnDefaultValue(originalSQL, currentDefault.orNull, existsDefault)
     case _ =>
@@ -295,7 +297,8 @@ case class DefaultValueExpression(
   def toV2CurrentDefault(statement: String, colName: String): DefaultValue = child match {
     case Literal(_, _) =>
       val currentDefault =
-        analyzedChild.flatMap(new V2ExpressionBuilder(_, checkTimeZone = false).build())
+        analyzedChild.flatMap(
+          new V2ExpressionBuilder(_, checkTimeZone = false, checkResultScale = false).build())
       new DefaultValue(originalSQL, currentDefault.orNull)
     case _ =>
       throw QueryCompilationErrors.defaultValueNotConstantError(statement, colName, originalSQL)

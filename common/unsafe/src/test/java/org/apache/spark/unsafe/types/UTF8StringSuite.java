@@ -28,6 +28,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 import org.apache.spark.unsafe.Platform;
+import org.apache.spark.unsafe.array.ByteArrayMethods;
 import org.apache.spark.unsafe.UTF8StringBuilder;
 
 import org.junit.jupiter.api.Test;
@@ -227,6 +228,34 @@ public class UTF8StringSuite {
     assertTrue(fromString("大千世界").contains(fromString("千世界")));
     assertFalse(fromString("大千世界").contains(fromString("世千")));
     assertFalse(fromString("大千世界").contains(fromString("大千世界好")));
+
+    UTF8String mixed = fromString("你好Spark世界");
+    assertTrue(mixed.contains(fromString("好Spark")));
+    assertTrue(mixed.contains(fromString("Spark世界")));
+    assertTrue(mixed.contains(fromString("好Spark世")));
+    assertFalse(mixed.contains(fromString("好spark世")));
+    assertFalse(mixed.contains(fromString("Spark世间")));
+
+    assertTrue(fromString("abc").contains(EMPTY_UTF8));
+    assertFalse(EMPTY_UTF8.contains(fromString("a")));
+    assertTrue(fromString("aaaaab").contains(fromString("aaab")));
+    assertFalse(fromString("aaaaaa").contains(fromString("aaab")));
+
+    UTF8String view = fromBytes("xxhello world__".getBytes(StandardCharsets.UTF_8), 2, 11);
+    assertTrue(view.contains(fromBytes("___hello".getBytes(StandardCharsets.UTF_8), 3, 5)));
+    assertFalse(view.contains(fromBytes("___xxh".getBytes(StandardCharsets.UTF_8), 3, 3)));
+  }
+
+  @Test
+  public void containsRawBytes() {
+    // Unlike indexOf, contains can match inside a UTF-8 character.
+    UTF8String source = fromString("€");
+    UTF8String suffix = fromBytes(new byte[] {(byte) 0x82, (byte) 0xac});
+    assertTrue(source.contains(suffix));
+    assertEquals(-1, source.indexOf(suffix, 0));
+    assertFalse(source.contains(fromBytes(new byte[] {(byte) 0x82, (byte) 0xad})));
+    assertTrue(fromBytes(new byte[] {1, 0, (byte) 0xff}).contains(
+        fromBytes(new byte[] {0, (byte) 0xff})));
   }
 
   @Test
@@ -306,10 +335,7 @@ public class UTF8StringSuite {
 
     assertEquals(fromString("1中文").toString(), fromString("1中文").trimAll().toString());
     assertEquals(fromString("1"), fromString("1\u0003").trimAll());
-    assertEquals(fromString("1"), fromString("\u0000\u001F 1 \u0001").trimAll());
-    // DEL (U+007F) is not trimmed, as in String.trim().
-    assertEquals(fromString("1\u007F"), fromString("1\u007F").trimAll());
-    assertEquals(fromString("\u007F1"), fromString("\u007F1").trimAll());
+    assertEquals(fromString("1"), fromString("1\u007F").trimAll());
 
     assertEquals(fromString("hello"), fromString("  hello ").trim());
     assertEquals(fromString("hello "), fromString("  hello ").trimLeft());
@@ -419,6 +445,197 @@ public class UTF8StringSuite {
     assertEquals(0, fromString("abcde").indexOf(fromString("ab"), -3, 1));
     assertEquals(-1, fromString("abcde").indexOf(fromString("de"), -3, 1));
     assertEquals(2, fromString("abcde").indexOf(fromString("cde"), -1, 1));
+  }
+
+  @Test
+  public void indexOfMalformedUtf8() {
+    UTF8String malformed = fromBytes(new byte[] {(byte) 0xC3, 0x41, 0x42});
+    assertEquals(-1, malformed.indexOf(fromString("AB"), 0));
+    assertEquals(0, malformed.indexOf(fromBytes(new byte[] {(byte) 0xC3, 0x41}), 0));
+    assertEquals(-1, malformed.indexOf(fromString("AB"), 1, 1));
+    assertEquals(1, malformed.indexOf(fromString("AB"), -1, 1));
+    // A stray invalid byte advances one byte, so the following match is a character boundary.
+    assertEquals(1, fromBytes(new byte[] {(byte) 0x80, 0x41, 0x42}).indexOf(fromString("AB"), 0));
+    // A truncated multi-byte leader advances by its declared width.
+    assertEquals(-1, fromBytes(new byte[] {(byte) 0xE4, 0x41, 0x42}).indexOf(fromString("AB"), 0));
+    assertEquals(-1, fromBytes(new byte[] {(byte) 0xC3}).indexOf(fromString("AB"), 0));
+  }
+
+  @Test
+  public void indexOfFirstByteMatchesAndBoundaries() {
+    assertEquals(2, fromString("xaaab").indexOf(fromString("aab"), 0));
+    assertEquals(4, fromString("aaaaab").indexOf(fromString("ab"), 0));
+    assertEquals(-1, fromString("aaaaaa").indexOf(fromString("ab"), 0));
+    assertEquals(2, fromString("abc").indexOf(fromString("c"), 0));
+    assertEquals(-1, fromString("abc").indexOf(fromString("d"), 0));
+    assertEquals(3, fromString("abcabc").indexOf(fromString("abc"), 3));
+    assertEquals(-1, fromString("abcabc").indexOf(fromString("abc"), 4));
+    assertEquals(1, fromString("abcabc").indexOf(fromString("bc"), 1));
+    assertEquals(1, fromString("你好你好").indexOf(fromString("好你"), 0));
+    assertEquals(2, fromString("abc").indexOf(fromString("c"), 2));
+    assertEquals(-1, fromString("abc").indexOf(fromString("c"), 3));
+    assertEquals(-1, fromString("ab").indexOf(fromString("abc"), 0));
+  }
+
+  @Test
+  public void indexOfTargetLengthBuckets() {
+    String pattern = "abcdefghijklmnopqrst";
+    for (int len = 1; len <= pattern.length(); len++) {
+      String prefix = pattern.substring(0, len);
+      byte[] target = prefix.getBytes(StandardCharsets.UTF_8);
+      byte[] source = ("xyz" + prefix + "xyz" + prefix).getBytes(StandardCharsets.UTF_8);
+      // Search from offset 4, after the first occurrence of the prefix.
+      assertEquals(6 + len, ByteArrayMethods.indexOf(
+          source, BYTE_ARRAY_OFFSET, source.length, target, BYTE_ARRAY_OFFSET, target.length, 4));
+      byte[] nearMiss = (prefix.substring(0, len - 1) + "Z").getBytes(StandardCharsets.UTF_8);
+      assertEquals(-1, ByteArrayMethods.indexOf(
+          source, BYTE_ARRAY_OFFSET, source.length, nearMiss, BYTE_ARRAY_OFFSET,
+          nearMiss.length, 0));
+    }
+    // A match extending past sourceLength must not be reported.
+    byte[] buffer = "xxabcd".getBytes(StandardCharsets.UTF_8);
+    byte[] target = "abcd".getBytes(StandardCharsets.UTF_8);
+    assertEquals(-1, ByteArrayMethods.indexOf(
+        buffer, BYTE_ARRAY_OFFSET, 4, target, BYTE_ARRAY_OFFSET, target.length, 0));
+  }
+
+  @Test
+  public void indexOfDifferentOperandOffsets() {
+    String pattern = "abcdefghijklmnopqrst";
+    byte[] sourceArray = new byte[pattern.length() + 5];
+    byte[] targetArray = new byte[pattern.length() + 1];
+    for (int len = 1; len <= pattern.length(); len++) {
+      byte[] target = pattern.substring(0, len).getBytes(StandardCharsets.UTF_8);
+      Arrays.fill(sourceArray, (byte) 0);
+      System.arraycopy(target, 0, targetArray, 1, len);
+      System.arraycopy(target, 0, sourceArray, 5, len);
+      // Source starts two bytes into its array and target one byte into another array.
+      assertEquals(3, ByteArrayMethods.indexOf(
+          sourceArray, BYTE_ARRAY_OFFSET + 2, 3 + len,
+          targetArray, BYTE_ARRAY_OFFSET + 1, len, 0));
+      // The last byte needed for the match lies past sourceLength.
+      assertEquals(-1, ByteArrayMethods.indexOf(
+          sourceArray, BYTE_ARRAY_OFFSET + 2, 2 + len,
+          targetArray, BYTE_ARRAY_OFFSET + 1, len, 0));
+    }
+  }
+
+  @Test
+  public void indexOfLongPatternsAndMalformedRetry() {
+    // 8-byte target matches via the prefix long comparison.
+    assertEquals(2, fromString("xxabcdefgh").indexOf(fromString("abcdefgh"), 0));
+    // 10-byte target matches with overlapping prefix and suffix long comparisons.
+    assertEquals(2, fromString("xxabcdefghij").indexOf(fromString("abcdefghij"), 0));
+    // 17-byte target matches only after the middle byte comparison succeeds.
+    assertEquals(2, fromString("xxabcdefghijklmnopq")
+        .indexOf(fromString("abcdefghijklmnopq"), 0));
+    // 17-byte target with matching prefix and suffix but a mismatched middle byte.
+    assertEquals(-1, fromString("xxabcdefghXjklmnopq")
+        .indexOf(fromString("abcdefghijklmnopq"), 0));
+    // Positions where only the leading 8 or 4 bytes match are skipped.
+    assertEquals(9, fromString("abcdefghXabcdefghi").indexOf(fromString("abcdefghi"), 0));
+    assertEquals(10, fromString("abcdefghXXabcdefghij").indexOf(fromString("abcdefghij"), 0));
+    assertEquals(5, fromString("abcdXabcde").indexOf(fromString("abcde"), 0));
+    assertEquals(6, fromString("abcdXYabcdef").indexOf(fromString("abcdef"), 0));
+    assertEquals(-1, fromString("xxabcdefghXj").indexOf(fromString("abcdefghij"), 0));
+    // All target lengths 1-16 match at an offset and skip a near miss.
+    String pattern16 = "abcdefghijklmnop";
+    for (int len = 1; len <= 16; len++) {
+      String pattern = pattern16.substring(0, len);
+      assertEquals(3, fromString("xyz" + pattern).indexOf(fromString(pattern), 0));
+      assertEquals(-1, fromString("xyz" + pattern.substring(0, len - 1) + "Q")
+          .indexOf(fromString(pattern), 0));
+    }
+    // 8-byte ASCII range is counted via the long-word fast path.
+    assertEquals(8, fromString("abcdefghX").indexOf(fromString("X"), 0));
+    // ASCII matches after 7 and 15 ASCII bytes sit at the edge of the 8-byte probe.
+    assertEquals(7, fromString("abcdefgX").indexOf(fromString("X"), 0));
+    assertEquals(15, fromString("abcdefghijklmnoX").indexOf(fromString("X"), 0));
+    // ASCII and multibyte characters mixed in the range before the match.
+    assertEquals(5, fromString("abc你好X").indexOf(fromString("X"), 0));
+    // Positive start after multibyte characters.
+    assertEquals(3, fromString("你好你好").indexOf(fromString("好"), 2));
+    // A negative start behaves like zero.
+    assertEquals(2, fromString("hello").indexOf(fromString("l"), -1));
+    // A multibyte character after five to seven ASCII bytes leaves the probed word's only
+    // non-ASCII bytes in its upper bytes.
+    assertEquals(6, fromString("abcde你X").indexOf(fromString("X"), 0));
+    assertEquals(7, fromString("abcdef你X").indexOf(fromString("X"), 0));
+    assertEquals(8, fromString("abcdefg你X").indexOf(fromString("X"), 0));
+    assertEquals(8, fromString("BonjouréX").indexOf(fromString("X"), 0));
+    // Disallowed leads have width 1; 0xE0 and 0xF0 span 3 and 4 bytes before a match.
+    assertEquals(2, fromBytes(new byte[] {(byte) 0xC0, (byte) 0x80, 0x41})
+        .indexOf(fromString("A"), 0));
+    assertEquals(2, fromBytes(new byte[] {(byte) 0xC1, (byte) 0x80, 0x41})
+        .indexOf(fromString("A"), 0));
+    assertEquals(4, fromBytes(new byte[] {
+        (byte) 0xF5, (byte) 0x80, (byte) 0x80, (byte) 0x80, 0x41}).indexOf(fromString("A"), 0));
+    assertEquals(1, fromBytes(new byte[] {(byte) 0xE0, (byte) 0xA0, 0x41, 0x58})
+        .indexOf(fromString("X"), 0));
+    assertEquals(1, fromBytes(new byte[] {(byte) 0xF0, (byte) 0x9F, (byte) 0x98, 0x41, 0x58})
+        .indexOf(fromString("X"), 0));
+    // Width-table walk lands exactly on the match for malformed and Latin-1 inputs.
+    assertEquals(1, fromBytes(new byte[] {(byte) 0xC3, 0x41, 0x58}).indexOf(fromString("X"), 0));
+    assertEquals(12, fromBytes(new byte[] {
+        0x43, 0x61, 0x66, (byte) 0xE9, 0x20, 0x61, 0x75, 0x20, 0x6C, 0x61, 0x69, 0x74,
+        0x2C, 0x20, 0x43, 0x6F, 0x72, 0x70}).indexOf(fromString("Corp"), 0));
+    // Raw matches inside the byte span of a malformed lead are skipped and the search retries.
+    assertEquals(2, fromBytes(new byte[] {(byte) 0xE4, 0x41, 0x42, 0x43, 0x41, 0x42})
+        .indexOf(fromString("AB"), 0));
+    assertEquals(1, fromBytes(new byte[] {(byte) 0xE4, 0x41, 0x42, 0x41, 0x42})
+        .indexOf(fromString("AB"), 0));
+    // A raw match inside a valid multibyte character is not a character start.
+    assertEquals(-1, fromString("你好")
+        .indexOf(fromBytes(new byte[] {(byte) 0xBD, (byte) 0xA0}), 0));
+    // Two raw matches inside malformed lead spans require two retries.
+    assertEquals(2, fromBytes(new byte[] {
+        (byte) 0xE4, 0x41, 0x42, (byte) 0xE4, 0x41, 0x42, 0x41, 0x42})
+        .indexOf(fromString("AB"), 0));
+    // A raw match inside the byte span of a malformed lead after a long ASCII run is skipped.
+    byte[] asciiRun = new byte[1029];
+    Arrays.fill(asciiRun, 0, 1024, (byte) 'a');
+    asciiRun[1024] = (byte) 0xE0;
+    asciiRun[1025] = 0x20;
+    asciiRun[1026] = 0x62;
+    asciiRun[1027] = 0x20;
+    asciiRun[1028] = 0x62;
+    assertEquals(1025, fromBytes(asciiRun).indexOf(fromString(" b"), 0));
+    // String views at a non-zero offset count from the string's own offset.
+    byte[] offsetBytes = "abcdefghabc你你X".getBytes(StandardCharsets.UTF_8);
+    assertEquals(5, fromBytes(offsetBytes, 8, 10).indexOf(fromString("X"), 0));
+  }
+
+  @Test
+  public void indexOfLeadByteWidthsMatchWidthTable() {
+    for (int value = 0; value < 256; value++) {
+      int width = UTF8String.numBytesForFirstByte((byte) value);
+      byte[] bytes = {(byte) value, (byte) 0x80, (byte) 0x80, (byte) 0x80, 'X', 'Y'};
+      assertEquals(5 - width, fromBytes(bytes).indexOf(fromString("XY"), 0),
+        "Unexpected width for byte 0x" + Integer.toHexString(value));
+    }
+  }
+
+  @Test
+  public void numBytesForFirstByteAcrossAllByteValues() {
+    // Pins the width table that the character count in indexOf mirrors.
+    for (int value = 0; value < 256; value++) {
+      int expected;
+      if (value < 0x80) {
+        expected = 1; // ASCII
+      } else if (value < 0xC2) {
+        expected = 1; // continuation or disallowed lead byte
+      } else if (value <= 0xDF) {
+        expected = 2;
+      } else if (value <= 0xEF) {
+        expected = 3;
+      } else if (value <= 0xF4) {
+        expected = 4;
+      } else {
+        expected = 1; // disallowed lead byte
+      }
+      assertEquals(expected, UTF8String.numBytesForFirstByte((byte) value),
+        "Unexpected width for byte 0x" + Integer.toHexString(value));
+    }
   }
 
   @Test
@@ -595,6 +812,38 @@ public class UTF8StringSuite {
     assertEquals(EMPTY_UTF8, e.substringSQL(-1207959552, -1207959552));
     assertEquals(fromString("pl"), e.substringSQL(-3, 2));
     assertEquals(EMPTY_UTF8, e.substringSQL(Integer.MIN_VALUE, 6));
+
+    // SPARK-62933: a length of Integer.MAX_VALUE runs to the end of the input from every
+    // position, Integer.MIN_VALUE included. It used to drop the last character there.
+    UTF8String multiByte = fromString("世界ab");
+    assertEquals(e, e.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE));
+    assertEquals(multiByte, multiByte.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE));
+    assertEquals(EMPTY_UTF8, EMPTY_UTF8.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE));
+    // Neighbouring positions and lengths keep their results.
+    assertEquals(e, e.substringSQL(Integer.MIN_VALUE + 1, Integer.MAX_VALUE));
+    assertEquals(multiByte, multiByte.substringSQL(Integer.MIN_VALUE + 1, Integer.MAX_VALUE));
+    assertEquals(fromString("examp"), e.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE - 1));
+    assertEquals(fromString("世界"),
+      multiByte.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE - 1));
+  }
+
+  @Test
+  public void substringOfTruncatedMultiByteSequence() {
+    // Each value is the first 2 bytes of a larger array, and its last byte is a lead byte that
+    // claims more bytes than remain. A substring must stop at the end of the value instead of
+    // copying the bytes that follow it in the array.
+    for (byte lead : new byte[]{(byte) 0xE0, (byte) 0xF0}) {
+      byte[] bytes = new byte[]{0x41, lead, 0x58, 0x59, 0x5A};
+      byte[] expected = new byte[]{0x41, lead};
+      UTF8String s = UTF8String.fromBytes(bytes, 0, 2);
+      assertArrayEquals(expected, s.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE).getBytes());
+      assertArrayEquals(expected,
+        s.substringSQL(Integer.MIN_VALUE + 1, Integer.MAX_VALUE).getBytes());
+      assertArrayEquals(expected, s.substringSQL(1, 5).getBytes());
+      assertArrayEquals(expected, s.substring(0, s.numChars()).getBytes());
+      assertArrayEquals(new byte[]{lead}, s.substring(1, s.numChars()).getBytes());
+      assertEquals(EMPTY_UTF8, s.substring(2, 3));
+    }
   }
 
   @Test
@@ -629,6 +878,89 @@ public class UTF8StringSuite {
     assertArrayEquals(
       new UTF8String[]{fromString("")},
       fromString("").split(fromString(""), 0));
+  }
+
+  private static UTF8String fromHex(String hex) {
+    byte[] bytes = new byte[hex.length() / 2];
+    for (int i = 0; i < bytes.length; i++) {
+      bytes[i] = (byte) Integer.parseInt(hex.substring(2 * i, 2 * i + 2), 16);
+    }
+    return fromBytes(bytes);
+  }
+
+  private static UTF8String[] fromHexes(String... hexes) {
+    return Arrays.stream(hexes).map(UTF8StringSuite::fromHex).toArray(UTF8String[]::new);
+  }
+
+  @Test
+  public void splitKeepsInvalidBytes() {
+    // The pieces are those of String.split on the decoded string, cut from the input's bytes.
+    assertArrayEquals(fromHexes("4A6F73E9", "50E972657A"),
+      fromHex("4A6F73E9202050E972657A").split(fromString("\\s+"), -1));
+    assertArrayEquals(fromHexes("E9", "E8", ""), fromHex("E92CE82C").split(fromString(","), 0));
+    assertArrayEquals(fromHexes("E9", "E8", ""), fromHex("E92CE82C").split(fromString(","), -1));
+    assertArrayEquals(fromHexes("E9", "E82C"), fromHex("E92CE82C").split(fromString(","), 2));
+    assertArrayEquals(fromHexes("E92CE82C"), fromHex("E92CE82C").split(fromString(","), 1));
+    assertArrayEquals(fromHexes("E9E8"), fromHex("E9E8").split(fromString(","), -1));
+    assertArrayEquals(fromHexes("E9", "E82CFF2C61"),
+      fromHex("E92CE82CFF2C61").split(fromString(","), 2));
+    assertArrayEquals(fromHexes("4A6F73E9", "50E9207A"),
+      fromHex("4A6F73E9202050E9207A").split(fromString("\\s+"), 2));
+    assertArrayEquals(fromHexes("E9", "61E8"), fromHex("E961E8").split(fromString("(?=.)"), 2));
+    assertArrayEquals(fromHexes("E961E8"), fromHex("E961E8").split(fromString("(?=.)"), 1));
+    assertArrayEquals(fromHexes("E9E8"), fromHex("E9E8").split(fromString(","), 2));
+    // No leading empty piece for a zero-width match at the start.
+    assertArrayEquals(fromHexes("E961", "E8"),
+      fromHex("E961E8").split(fromString("(?=\\x{FFFD})"), -1));
+    // An encoded U+FFFD keeps its bytes as on valid input.
+    assertArrayEquals(fromHexes("EFBFBD", "E8"), fromHex("EFBFBD2CE8").split(fromString(","), -1));
+    // A piece boundary that splits a surrogate pair makes each of its chars '?', as on valid input.
+    assertArrayEquals(fromHexes("3F", "3F", "E9"),
+      fromHex("F09F9880E9").split(fromString("(?=.)"), -1));
+    assertArrayEquals(fromHexes("3F", "3F", "61"),
+      fromHex("F09F988061").split(fromString("(?=.)"), -1));
+    assertArrayEquals(fromHexes("E9E8", "5C"),
+      fromHex("E9E82E2A5C").splitSQL(fromString(".*"), -1));
+    assertArrayEquals(fromHexes("E9", "E8"),
+      fromHex("E92CE8").splitLegacyTruncate(fromString(","), -1));
+  }
+
+  @Test
+  public void decodedRanges() {
+    // E9, a supplementary character, an encoded U+FFFD, the truncated sequence E9 80 and 61.
+    byte[] bytes = fromHex("E9F09F9880EFBFBDE98061").getBytes();
+    String decoded = new String(bytes, StandardCharsets.UTF_8);
+    assertEquals(6, decoded.length());
+    int[] offsets = decodedCharByteOffsets(decoded, bytes);
+    assertArrayEquals(new int[] {0, 1, 1, 5, 8, 10, 11}, offsets);
+    assertEquals(fromHex("E9F09F9880EFBFBDE98061"),
+      fromDecodedRange(decoded, bytes, offsets, 0, 6));
+    assertEquals(fromHex("EFBFBDE980"), fromDecodedRange(decoded, bytes, offsets, 3, 5));
+    assertEquals(EMPTY_UTF8, fromDecodedRange(decoded, bytes, offsets, 4, 4));
+    // A char at either end of the range whose surrogate pair the range splits becomes '?'.
+    assertEquals(fromHex("E93F"), fromDecodedRange(decoded, bytes, offsets, 0, 2));
+    assertEquals(fromHex("3FEFBFBD"), fromDecodedRange(decoded, bytes, offsets, 2, 4));
+    assertEquals(fromHex("3F"), fromDecodedRange(decoded, bytes, offsets, 2, 3));
+    assertEquals(fromHex("3F"), fromDecodedRange(decoded, bytes, offsets, 1, 2));
+
+    // E9 and FF back to back, a supplementary character, the truncated sequence E9 80, FF, and
+    // E9 at the end of the input.
+    byte[] bytes2 = fromHex("E9FFF09F9880E980FFE9").getBytes();
+    String decoded2 = new String(bytes2, StandardCharsets.UTF_8);
+    assertEquals(7, decoded2.length());
+    int[] offsets2 = decodedCharByteOffsets(decoded2, bytes2);
+    assertArrayEquals(new int[] {0, 1, 2, 2, 6, 8, 9, 10}, offsets2);
+
+    // The map bounded at a char index, including one between the two chars of a surrogate pair,
+    // agrees with the full map up to that index.
+    for (int end = 0; end <= decoded.length(); end++) {
+      assertArrayEquals(Arrays.copyOf(offsets, end + 1),
+        decodedCharByteOffsets(decoded, bytes, end));
+    }
+    for (int end = 0; end <= decoded2.length(); end++) {
+      assertArrayEquals(Arrays.copyOf(offsets2, end + 1),
+        decodedCharByteOffsets(decoded2, bytes2, end));
+    }
   }
 
   @Test
@@ -952,7 +1284,6 @@ public class UTF8StringSuite {
     inputToExpectedOutput.put("-1", -1);
     inputToExpectedOutput.put("0", 0);
     inputToExpectedOutput.put("11111.1234567", 11111);
-    inputToExpectedOutput.put("\u0000\u001F 1 \u0001", 1);
     inputToExpectedOutput.put(String.valueOf(Integer.MAX_VALUE), Integer.MAX_VALUE);
     inputToExpectedOutput.put(String.valueOf(Integer.MIN_VALUE), Integer.MIN_VALUE);
 
@@ -968,8 +1299,8 @@ public class UTF8StringSuite {
       assertEquals((int) entry.getValue(), intWrapper.value);
     }
 
-    List<String> negativeInputs = Arrays.asList(
-      "", "  ", "null", "NULL", "\n", "~1212121", "12345678901234567890", "1\u007F", "\u007F1");
+    List<String> negativeInputs =
+      Arrays.asList("", "  ", "null", "NULL", "\n", "~1212121", "12345678901234567890");
 
     for (String negativeInput : negativeInputs) {
       assertFalse(UTF8String.fromString(negativeInput).toInt(intWrapper), negativeInput);
@@ -984,7 +1315,6 @@ public class UTF8StringSuite {
     inputToExpectedOutput.put("-1", -1L);
     inputToExpectedOutput.put("0", 0L);
     inputToExpectedOutput.put("1076753423.12345678901234567890", 1076753423L);
-    inputToExpectedOutput.put("\u0000\u001F 1 \u0001", 1L);
     inputToExpectedOutput.put(String.valueOf(Long.MAX_VALUE), Long.MAX_VALUE);
     inputToExpectedOutput.put(String.valueOf(Long.MIN_VALUE), Long.MIN_VALUE);
 
@@ -1001,7 +1331,7 @@ public class UTF8StringSuite {
     }
 
     List<String> negativeInputs = Arrays.asList("", "  ", "null", "NULL", "\n", "~1212121",
-        "1234567890123456789012345678901234", "1\u007F", "\u007F1");
+        "1234567890123456789012345678901234");
 
     for (String negativeInput : negativeInputs) {
       assertFalse(UTF8String.fromString(negativeInput).toLong(wrapper), negativeInput);

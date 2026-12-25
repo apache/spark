@@ -48,7 +48,7 @@ object GenerateUnsafeProjection extends CodeGenerator[Seq[Expression], UnsafePro
     case _: AnyTimestampNanoType => true
     case _: AtomicType => true
     case _: CalendarIntervalType => true
-    case t: StructType => t.forall(field => canSupport(field.dataType))
+    case StructLike(fields) => fields.forall(field => canSupport(field.dataType))
     case t: ArrayType if canSupport(t.elementType) => true
     case MapType(kt, vt, _) if canSupport(kt) && canSupport(vt) => true
     case _ => false
@@ -112,7 +112,7 @@ object GenerateUnsafeProjection extends CodeGenerator[Seq[Expression], UnsafePro
       // Match the data type the same way `writeElement` does, so types that are stored as nested
       // rows keep the if/else form.
       dt match {
-        case _: StructType | _: ArrayType | _: MapType | NullType => None
+        case StructLike(_) | _: ArrayType | _: MapType | NullType => None
         // Framework types with a row representation are written by `writeElement` through that
         // representation (e.g. as an InternalRow), so keep the if/else form for them.
         case _ if TypeOps(dt).flatMap(_.rowRepresentationType).isDefined => None
@@ -338,9 +338,9 @@ object GenerateUnsafeProjection extends CodeGenerator[Seq[Expression], UnsafePro
       index: String,
       dt: DataType,
       writer: String): String = dt match {
-    case t: StructType =>
+    case StructLike(fields) =>
       writeStructToBuffer(
-        ctx, input, index, t.map(e => Schema(e.dataType, e.nullable)), writer)
+        ctx, input, index, fields.map(e => Schema(e.dataType, e.nullable)).toIndexedSeq, writer)
 
     case ArrayType(et, en) =>
       val previousCursor = ctx.freshName("previousCursor")
