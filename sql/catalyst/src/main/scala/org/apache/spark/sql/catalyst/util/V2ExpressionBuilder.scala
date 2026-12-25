@@ -494,9 +494,11 @@ class V2ExpressionBuilder(
     case aggregate.Max(PushableExpression(expr)) => Some(new Max(expr))
     case count: aggregate.Count if count.children.length == 1 =>
       count.children.head match {
-        // COUNT(any literal) is the same as COUNT(*), but only without DISTINCT:
-        // COUNT(DISTINCT <literal>) counts a single value.
+        // COUNT(<non-null literal>) is the same as COUNT(*). COUNT(DISTINCT <non-null literal>)
+        // is 1 in every non-empty group, so it is pushed as COUNT(DISTINCT 1) whatever the
+        // literal. NullPropagation normally folds a COUNT of null literals to 0 before push-down.
         case Literal(_, _) if !isDistinct => Some(new CountStar())
+        case Literal(v, _) if v != null => Some(new Count(LiteralValue(1, IntegerType), true))
         case PushableExpression(expr) => Some(new Count(expr, isDistinct))
         case _ => None
       }

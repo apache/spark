@@ -2793,18 +2793,21 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       .option("upperBound", "2")
       .option("numPartitions", "2")
       .table("h2.test.employee")
-    // COUNT(<literal>) is COUNT(*), but COUNT(DISTINCT <literal>) is 1 in a non-empty group.
+    // COUNT(<non-null literal>) is COUNT(*), and COUNT(DISTINCT <non-null literal>) is 1 in a
+    // non-empty group, so it is pushed as COUNT(DISTINCT 1).
     // Each case: the query, its answer and the pushed aggregates (None: nothing is pushed).
     Seq(
       (sql("SELECT COUNT(1), COUNT(DISTINCT 1) FROM h2.test.employee"), Seq(Row(5, 1)),
         Some("COUNT(*), COUNT(DISTINCT 1)")),
       (sql("SELECT DEPT, COUNT(DISTINCT 'x') FROM h2.test.employee GROUP BY DEPT"),
-        Seq(Row(1, 1), Row(2, 1), Row(6, 1)), Some("COUNT(DISTINCT 'x')")),
-      (sql("SELECT COUNT(DISTINCT true) FROM h2.test.employee"), Seq(Row(1)),
-        Some("COUNT(DISTINCT TRUE)")),
+        Seq(Row(1, 1), Row(2, 1), Row(6, 1)), Some("COUNT(DISTINCT 1)")),
+      (sql("SELECT COUNT(DISTINCT true), COUNT(DISTINCT false) FROM h2.test.employee"),
+        Seq(Row(1, 1)), Some("COUNT(DISTINCT 1), COUNT(DISTINCT 1)")),
+      (sql("SELECT COUNT(DISTINCT '') FROM h2.test.employee"), Seq(Row(1)),
+        Some("COUNT(DISTINCT 1)")),
       // Constant folding turns the CASE of this parameterized query into the literal 'x'.
       (spark.sql("SELECT COUNT(DISTINCT CASE WHEN :p = 'all' THEN 'x' END) FROM h2.test.employee",
-        Map("p" -> "all")), Seq(Row(1)), Some("COUNT(DISTINCT 'x')")),
+        Map("p" -> "all")), Seq(Row(1)), Some("COUNT(DISTINCT 1)")),
       // A partitioned scan can push COUNT down only partially, which DISTINCT rules out.
       (partitioned.agg(count_distinct(lit(1))), Seq(Row(1)), None)
     ).foreach { case (df, expected, pushed) =>
