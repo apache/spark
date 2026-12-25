@@ -61,8 +61,7 @@ import org.apache.spark.util.ArrayImplicits._
  *   ArrayType -> scala.collection.Seq or Array
  *   MapType -> scala.collection.Map
  *   StructType -> org.apache.spark.sql.Row
- *   SqlObjectType -> org.apache.spark.sql.Row (explicit OBJECT schema only; inferred
- *     case-class/bean schemas remain STRUCT)
+ *   SqlObjectType -> org.apache.spark.sql.Row
  * }}}
  */
 object RowEncoder extends DataTypeErrorsBase {
@@ -152,8 +151,6 @@ object RowEncoder extends DataTypeErrorsBase {
           encoderForDataType(valueType, lenient, charVarcharFirstClassTypes),
           valueContainsNull)
       case o: SqlObjectType =>
-        // Carry the validated SqlObjectType instead of rebuilding it, so collecting or decoding
-        // pretyped values under another session's resolver does not revalidate attribute names.
         ObjectRowEncoder(encoderFields(o.fields, lenient, charVarcharFirstClassTypes), o)
       case StructType(fields) =>
         AgnosticRowEncoder(encoderFields(fields, lenient, charVarcharFirstClassTypes))

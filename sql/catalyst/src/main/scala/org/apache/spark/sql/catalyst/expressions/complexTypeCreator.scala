@@ -687,10 +687,9 @@ object CreateSqlObjectExpressionBuilder extends ExpressionBuilder {
 }
 
 /**
- * A flag-neutral, internal, type-preserving creator for pretyped OBJECT values. It evaluates
- * exactly like its struct-shaped child but reports the declared [[SqlObjectType]], so
- * explicit-schema encoders serialize Rows into OBJECT-typed values without reusing the
- * flag-gated `object()` constructor. The child's row layout is identical to STRUCT.
+ * Gives the struct `child` the type `objectType`, which has the same fields and the same row
+ * layout. The encoder of an OBJECT uses it to serialize a Row. It does not check whether the OBJECT
+ * type is enabled, so that existing values can be read while it is disabled.
  */
 case class CreateObjectValue(child: Expression, objectType: SqlObjectType)
   extends UnaryExpression with NonSQLExpression {

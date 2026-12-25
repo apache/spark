@@ -654,7 +654,7 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(accessWithHint.canonicalized == accessWithoutHint.canonicalized)
   }
 
-  test("GetStructField over OBJECT: STRUCT layout with OBJECT type identity") {
+  test("SPARK-63310: GetStructField over OBJECT: STRUCT layout with OBJECT type identity") {
     // OBJECT shares the STRUCT row layout, so GetStructField reads fields with STRUCT semantics
     // while the value keeps its declared OBJECT type.
     val objectType = SqlObjectType(Array(

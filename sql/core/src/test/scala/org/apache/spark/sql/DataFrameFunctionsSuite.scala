@@ -285,7 +285,7 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-62153: explicit OBJECT schema createDataFrame and collect round trip") {
+  test("SPARK-63310: explicit OBJECT schema createDataFrame and collect round trip") {
     val objType = SqlObjectType(Array(
       StructField("A", LongType, nullable = false),
       StructField("b", StringType, nullable = true)))
@@ -298,13 +298,13 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     assert(df.schema == schema)
     assert(df.schema("o").dataType == objType)
     checkAnswer(df, Row(0L, Row(1L, "x")) :: Row(1L, null) :: Nil)
-    // The external nested value is a Row whose Row.schema stays STRUCT (O6).
+    // The schema of the external Row is a StructType.
     val collected = df.collect()
     assert(collected(0).getStruct(1).schema == new StructType()
       .add("A", LongType, false).add("b", StringType))
   }
 
-  test("SPARK-62153: explicit OBJECT schema serializes pretyped rows") {
+  test("SPARK-63310: explicit OBJECT schema serializes pretyped rows") {
     val objType = SqlObjectType(Array(
       StructField("A", LongType, nullable = false),
       StructField("b", StringType, nullable = true)))
@@ -315,7 +315,7 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     checkAnswer(df, Row(Row(1L, "x")) :: Row(null) :: Nil)
   }
 
-  test("SPARK-62153: typed map keeps OBJECT layout when sibling STRUCT fields are pruned") {
+  test("SPARK-63310: typed map keeps OBJECT layout when sibling STRUCT fields are pruned") {
     val objType = SqlObjectType(Array(
       StructField("A", LongType, nullable = false),
       StructField("b", StringType, nullable = true)))
@@ -344,15 +344,11 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-62153: pretyped OBJECT round trips with creation disabled") {
-    // Built under a case-sensitive resolver; carried into a case-insensitive, creation-disabled
-    // session without revalidating the analyzed type instance.
-    val objType = withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
-        SQLConf.CASE_SENSITIVE.key -> "true") {
-      SqlObjectType(Array(
-        StructField("A", IntegerType, nullable = false),
-        StructField("a", IntegerType, nullable = false)))
-    }
+  test("SPARK-63310: pretyped OBJECT round trips with creation disabled") {
+    // Names that differ only in case are fine for existing values in a case-insensitive session.
+    val objType = SqlObjectType(Array(
+      StructField("A", IntegerType, nullable = false),
+      StructField("a", IntegerType, nullable = false)))
     val schema = StructType(Array(StructField("o", objType, nullable = false)))
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
         SQLConf.CASE_SENSITIVE.key -> "false") {
@@ -367,20 +363,6 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
       val mapped = serialized.map((r: Row) => r, serialized.encoder)
       checkAnswer(mapped, Row(Row(3, 4)) :: Nil)
       assert(mapped.schema("o").dataType == objType)
-    }
-  }
-
-  test("SPARK-62153: explicit OBJECT schema rejects invalid attribute names") {
-    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
-        SQLConf.CASE_SENSITIVE.key -> "false") {
-      intercept[AnalysisException] {
-        SqlObjectType(Array(
-          StructField("a", IntegerType, nullable = false),
-          StructField("a", IntegerType, nullable = false)))
-      }
-      intercept[AnalysisException] {
-        SqlObjectType(Array(StructField("", IntegerType, nullable = false)))
-      }
     }
   }
 

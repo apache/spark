@@ -192,7 +192,7 @@ object ObjectSerializerPruning extends Rule[LogicalPlan] {
     val prunedStructTypes = collectStructType(prunedDataType, ArrayBuffer.empty[StructType])
       .iterator
 
-    // SPARK-62153: `collectStructType` does not enter OBJECT types, so the serializer of an OBJECT
+    // `collectStructType` does not enter OBJECT types, so the serializer of an OBJECT
     // (a `CreateObjectValue`) is kept opaque here too. Otherwise its inner `CreateNamedStruct`
     // would be paired with the pruned type of a later STRUCT while the node keeps reporting its
     // declared OBJECT type. This is `transformDown` that does not descend into those subtrees.

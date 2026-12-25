@@ -85,7 +85,7 @@ class ObjectSerializerPruningSuite extends PlanTest {
     }
   }
 
-  test("SPARK-62153: OBJECT serializer subtrees stay opaque while STRUCT siblings are pruned") {
+  test("SPARK-63310: OBJECT serializer subtrees stay opaque while STRUCT siblings are pruned") {
     val objType = SqlObjectType(Array(
       StructField("A", LongType, nullable = false), StructField("b", StringType)))
     val z = StructType.fromDDL("q int, r string")

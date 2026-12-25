@@ -162,10 +162,8 @@ object AgnosticEncoders {
   case class RowEncoder(override val fields: Seq[EncoderField]) extends BaseRowEncoder
 
   /**
-   * Encoder for Row values declared with an explicit OBJECT schema. The external value is still a
-   * Row whose `schema` is the STRUCT-shaped `StructType` (O6), while `dataType` carries the
-   * already validated [[SqlObjectType]] instance so engine and encoder types keep OBJECT identity
-   * without revalidating it under another session's resolver.
+   * Encoder for the values of an OBJECT. The external value is a Row whose `schema` is a
+   * `StructType` with the same fields, while `dataType` is the [[SqlObjectType]].
    */
   case class ObjectRowEncoder(
       override val fields: Seq[EncoderField],
