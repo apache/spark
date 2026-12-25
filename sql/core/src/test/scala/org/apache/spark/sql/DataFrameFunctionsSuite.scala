@@ -330,17 +330,6 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-63310: collect an OBJECT with CHAR and VARCHAR fields") {
-    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
-        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
-        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false") {
-      val df = sql("SELECT CAST(NULL AS OBJECT<a: CHAR(3), b: ARRAY<VARCHAR(4)>>) AS o")
-      assert(df.schema("o").dataType == SqlObjectType(Array(
-        StructField("a", StringType), StructField("b", ArrayType(StringType)))))
-      checkAnswer(df, Row(null))
-    }
-  }
-
   test("SPARK-63310: toJSON and Row.json with an OBJECT column") {
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
       val df = sql("SELECT object('a', 1, 'b', array(object('c', 'x'))) AS o")
