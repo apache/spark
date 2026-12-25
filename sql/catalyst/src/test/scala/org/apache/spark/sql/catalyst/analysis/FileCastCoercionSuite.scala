@@ -256,8 +256,9 @@ class FileCastCoercionSuite extends AnalysisTest {
         struct, Literal(null, struct.dataType))
       val rewritten = FileTypeCastUtils.rewriteFiles(
         source, new StructType().add("f", StringType), failOnError = true).get
-      // A rule that rebuilds the With with `copy` drops any tree node tag on it.
-      val rebuilt = rewritten.transform { case w: With => w.copy(child = w.child) }
+      // Build a fresh With outside a tree transform, which does not copy the old node's tags.
+      val withExpr = rewritten.asInstanceOf[KeepWithInPlace].child.asInstanceOf[With]
+      val rebuilt = KeepWithInPlace(With(withExpr.child, withExpr.defs))
       val plan = Project(
         Seq(Alias(ArrayTransform(files, LambdaFunction(rebuilt, Seq(x))), "c")()),
         LocalRelation(files))

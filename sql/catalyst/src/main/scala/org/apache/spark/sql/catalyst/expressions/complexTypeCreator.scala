@@ -800,6 +800,22 @@ private case class UpdateFieldsExpression(
     }.toArray)
   }
 
+  /** Returns one output field without evaluating the other copied or updated fields. */
+  def extractField(ordinal: Int): Expression = {
+    val sourceOrdinal = indexedOrdinals(ordinal)
+    if (sourceOrdinal >= 0) {
+      GetStructField(structExpr, sourceOrdinal)
+    } else {
+      val updatedIndex = outputOrdinals.take(ordinal).count(_ < 0)
+      val expr = indexedUpdatedValues(updatedIndex)
+      if (structExpr.nullable) {
+        If(IsNull(structExpr), Literal(null, expr.dataType), expr)
+      } else {
+        expr
+      }
+    }
+  }
+
   override def eval(input: InternalRow): Any = {
     val sourceRow = if (needsSource) {
       structExpr.eval(input).asInstanceOf[InternalRow]
@@ -1053,6 +1069,18 @@ case class UpdateFields(structExpr: Expression, fieldOps: Seq[StructFieldsOperat
 }
 
 object UpdateFields {
+  /** Extracts one field from the expression built for an update, if possible. */
+  private[sql] def extractField(structExpr: Expression, ordinal: Int): Option[Expression] = {
+    structExpr match {
+      case update: UpdateFieldsExpression => Some(update.extractField(ordinal))
+      case withExpr: With =>
+        extractField(withExpr.child, ordinal).map(child => withExpr.copy(child = child))
+      case inPlace: KeepWithInPlace =>
+        extractField(inPlace.child, ordinal).map(child => inPlace.copy(child = child))
+      case _ => None
+    }
+  }
+
   /** Describes where an output field gets its value without creating an expression for a copy. */
   private sealed trait FieldSource
 

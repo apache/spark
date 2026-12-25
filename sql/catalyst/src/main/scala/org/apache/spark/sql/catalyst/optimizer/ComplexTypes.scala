@@ -62,6 +62,8 @@ object SimplifyExtractValueOps extends Rule[LogicalPlan] {
               expr
             }
         }
+      case g @ GetStructField(child, ordinal, _) =>
+        UpdateFields.extractField(child, ordinal).getOrElse(g)
       // Remove redundant array indexing.
       case GetArrayStructFields(CreateArray(elems, useStringTypeWhenEmpty), field, ordinal, _, _) =>
         // Instead of selecting the field on the entire array, select it from each member

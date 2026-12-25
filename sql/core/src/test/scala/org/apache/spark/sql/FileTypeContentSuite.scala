@@ -1078,6 +1078,67 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
     }
   }
 
+  test("field extraction from a cast struct reads only the selected FILE") {
+    def checkRows(df: DataFrame, expected: Seq[Row]): Unit = {
+      val actual = df.collect().toSeq
+      RowComparisonUtils.sameRows(expected, actual).foreach(fail(_))
+    }
+    withTempDir { dir =>
+      val selected = new File(dir, "selected.txt")
+      val ignored = new File(dir, "ignored.txt")
+      Files.write(selected.toPath, utf8("ab"))
+      val structType = new StructType()
+        .add("f", FileType.external)
+        .add("g", FileType.external)
+        .add("i", IntegerType)
+      val schema = new StructType().add("s", structType)
+      withDriverAccessFs {
+        withTempView("nested_files") {
+          val rows = Seq(
+            Row(Row(
+              ref(FileTypeDriverAccessFileSystem.uriOf(selected)),
+              ref(FileTypeDriverAccessFileSystem.uriOf(ignored)),
+              7)),
+            Row(null))
+          spark.createDataFrame(rows.asJava, schema).createOrReplaceTempView("nested_files")
+          Seq("false", "true").foreach { singlePass =>
+            Seq("false", "true").foreach { codegen =>
+              withSQLConf(
+                  SQLConf.FILE_TYPE_ENABLED.key -> "true",
+                  SQLConf.ANSI_ENABLED.key -> "true",
+                  SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+                  SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+                  SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen,
+                  SQLConf.CODEGEN_FACTORY_MODE.key ->
+                    (if (codegen == "true") "CODEGEN_ONLY" else "NO_CODEGEN")) {
+                withClue(s"single-pass=$singlePass, codegen=$codegen: ") {
+                  val intField = sql("SELECT CAST(s AS STRUCT<f: BINARY, g: BINARY, i: INT>).i " +
+                    "FROM nested_files")
+                  assert(loadsIn(intField.queryExecution.optimizedPlan).isEmpty,
+                    intField.queryExecution.optimizedPlan.toString)
+                  FileTypeDriverAccessFileSystem.clear()
+                  checkRows(intField, Seq(Row(7), Row(null)))
+                  assert(FileTypeDriverAccessFileSystem.opensOf(selected) === 0)
+                  assert(FileTypeDriverAccessFileSystem.opensOf(ignored) === 0)
+
+                  val fileField = sql("SELECT CAST(s AS STRUCT<f: BINARY, g: BINARY, i: INT>).f " +
+                    "FROM nested_files")
+                  assert(loadsIn(fileField.queryExecution.optimizedPlan).size === 1,
+                    fileField.queryExecution.optimizedPlan.toString)
+                  FileTypeDriverAccessFileSystem.clear()
+                  checkRows(fileField, Seq(Row(utf8("ab")), Row(null)))
+                  assert(FileTypeDriverAccessFileSystem.opensOf(selected) === 1,
+                    fileField.queryExecution.executedPlan.toString)
+                  assert(FileTypeDriverAccessFileSystem.opensOf(ignored) === 0)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("casts of nested FILE values read each file") {
     def checkRows(df: DataFrame, expected: Row): Unit = {
       // checkAnswer creates a Dataset operator unsupported by the single-pass analyzer.
