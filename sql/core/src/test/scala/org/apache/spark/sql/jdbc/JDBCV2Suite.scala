@@ -2786,6 +2786,38 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     checkAnswer(df, Seq(Row(3)))
   }
 
+  test("scan with aggregate push-down: COUNT(DISTINCT literal)") {
+    val partitioned = spark.read
+      .option("partitionColumn", "dept")
+      .option("lowerBound", "0")
+      .option("upperBound", "2")
+      .option("numPartitions", "2")
+      .table("h2.test.employee")
+    // COUNT(<literal>) is COUNT(*), but COUNT(DISTINCT <literal>) is 1 in a non-empty group.
+    // Each case: the query, its answer and the pushed aggregates (None: nothing is pushed).
+    Seq(
+      (sql("SELECT COUNT(1), COUNT(DISTINCT 1) FROM h2.test.employee"), Seq(Row(5, 1)),
+        Some("COUNT(*), COUNT(DISTINCT 1)")),
+      (sql("SELECT DEPT, COUNT(DISTINCT 'x') FROM h2.test.employee GROUP BY DEPT"),
+        Seq(Row(1, 1), Row(2, 1), Row(6, 1)), Some("COUNT(DISTINCT 'x')")),
+      (sql("SELECT COUNT(DISTINCT true) FROM h2.test.employee"), Seq(Row(1)),
+        Some("COUNT(DISTINCT TRUE)")),
+      // Constant folding turns the CASE of this parameterized query into the literal 'x'.
+      (spark.sql("SELECT COUNT(DISTINCT CASE WHEN :p = 'all' THEN 'x' END) FROM h2.test.employee",
+        Map("p" -> "all")), Seq(Row(1)), Some("COUNT(DISTINCT 'x')")),
+      // A partitioned scan can push COUNT down only partially, which DISTINCT rules out.
+      (partitioned.agg(count_distinct(lit(1))), Seq(Row(1)), None)
+    ).foreach { case (df, expected, pushed) =>
+      checkAnswer(df, expected)
+      checkAggregateRemoved(df, removed = pushed.isDefined)
+      pushed match {
+        case Some(aggs) => checkPushedInfo(df, s"PushedAggregates: [$aggs]")
+        case None => assert(
+          scanOf(df).scan.asInstanceOf[V1ScanWrapper].pushedDownOperators.aggregation.isEmpty)
+      }
+    }
+  }
+
   test("scan with aggregate push-down: SUM without filer and group by") {
     val df = sql("SELECT SUM(SALARY) FROM h2.test.employee")
     checkAggregateRemoved(df)
