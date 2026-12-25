@@ -170,10 +170,8 @@ def _make_pretty_examples(jspark, infos):
 
     pretty_output = ""
     for info in infos:
-        # `object` is skipped because `showString` cannot display OBJECT values yet: a Dataset with
-        # an OBJECT column has no Row encoder.
         if (info.examples.startswith("\n    Examples:") and info.name.lower() not in
-                ("from_avro", "to_avro", "from_protobuf", "to_protobuf", "measure", "object")):
+                ("from_avro", "to_avro", "from_protobuf", "to_protobuf", "measure")):
             output = []
             output.append("-- %s" % info.name)
             query_examples = filter(lambda x: x.startswith("      > "), info.examples.split("\n"))
