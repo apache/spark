@@ -19,8 +19,8 @@ package org.apache.spark.streaming.kafka010.mocks
 
 import java.util.concurrent.{ScheduledFuture, TimeUnit}
 
-import kafka.utils.Scheduler
 import org.apache.kafka.common.utils.Time
+import org.apache.kafka.server.util.Scheduler
 import org.jmock.lib.concurrent.DeterministicScheduler
 
 /**
@@ -44,9 +44,9 @@ private[kafka010] class MockScheduler(val time: Time) extends Scheduler {
 
   def isStarted: Boolean = true
 
-  def startup(): Unit = {}
+  override def startup(): Unit = {}
 
-  def shutdown(): Unit = synchronized {
+  override def shutdown(): Unit = synchronized {
     scheduler.runUntilIdle()
   }
 
@@ -54,19 +54,17 @@ private[kafka010] class MockScheduler(val time: Time) extends Scheduler {
     scheduler.tick(duration, timeUnit)
   }
 
-  def schedule(
+  override def schedule(
       name: String,
-      fun: () => Unit,
-      delay: Long = 0,
-      period: Long = -1,
-      unit: TimeUnit = TimeUnit.MILLISECONDS): ScheduledFuture[_] = synchronized {
-    val runnable = new Runnable {
-      override def run(): Unit = fun()
-    }
-    if (period >= 0) {
-      scheduler.scheduleAtFixedRate(runnable, delay, period, unit)
+      runnable: Runnable,
+      delayMs: Long,
+      periodMs: Long): ScheduledFuture[_] = synchronized {
+    if (periodMs > 0) {
+      scheduler.scheduleAtFixedRate(runnable, delayMs, periodMs, TimeUnit.MILLISECONDS)
     } else {
-      scheduler.schedule(runnable, delay, unit)
+      scheduler.schedule(runnable, delayMs, TimeUnit.MILLISECONDS)
     }
   }
+
+  override def resizeThreadPool(newSize: Int): Unit = {}
 }

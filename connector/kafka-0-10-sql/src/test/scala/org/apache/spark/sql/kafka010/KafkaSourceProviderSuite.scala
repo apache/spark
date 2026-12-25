@@ -21,6 +21,7 @@ import java.util.Locale
 
 import scala.collection.JavaConverters._
 
+import org.apache.kafka.clients.consumer.ConsumerConfig
 import org.mockito.Mockito.{mock, when}
 
 import org.apache.spark.{SparkConf, SparkEnv, SparkFunSuite}
@@ -34,6 +35,14 @@ class KafkaSourceProviderSuite extends SparkFunSuite {
   override protected def afterEach(): Unit = {
     SparkEnv.set(null)
     super.afterEach()
+  }
+
+  test("executor consumers should not create topics unless the user asks for it") {
+    val key = ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG
+    val defaultParams = KafkaSourceProvider.kafkaParamsForExecutors(Map.empty, "group")
+    assert(defaultParams.get(key) === "false")
+    val userParams = KafkaSourceProvider.kafkaParamsForExecutors(Map(key -> "true"), "group")
+    assert(userParams.get(key) === "true")
   }
 
   test("batch mode - options should be handled as case-insensitive") {

@@ -89,7 +89,7 @@ object BuildCommons {
 
   // Google Protobuf version used for generating the protobuf.
   // SPARK-41247: needs to be consistent with `protobuf.version` in `pom.xml`.
-  val protoVersion = "3.23.4"
+  val protoVersion = "3.25.5"
   // GRPC version used for Spark Connect.
   val grpcVersion = "1.56.0"
 }
@@ -1105,7 +1105,22 @@ object DependencyOverrides {
     dependencyOverrides += "xerces" % "xercesImpl" % "2.12.2",
     dependencyOverrides += "jline" % "jline" % "2.14.6",
     dependencyOverrides += "org.apache.avro" % "avro" % "1.11.5",
-    dependencyOverrides += "org.apache.commons" % "commons-compress" % "1.23.0")
+    dependencyOverrides += "org.apache.commons" % "commons-compress" % "1.26.0",
+    dependencyOverrides += "commons-io" % "commons-io" % "2.16.1",
+    // Needs to be consistent with the jettison and jdom2 versions in `pom.xml`.
+    dependencyOverrides += "org.codehaus.jettison" % "jettison" % "1.5.4",
+    dependencyOverrides += "org.jdom" % "jdom2" % "2.0.6.1",
+    // Keep every netty module on one version. sbt ignores the netty exclusion on ZooKeeper and
+    // would pick a newer, mixed netty version. Do not use netty 4.1.101 or newer with gRPC 1.56:
+    // its HTTP/2 decoder calls Http2Headers.isEmpty(), which gRPC 1.56 does not implement.
+    // Needs to be consistent with `netty.version` in `pom.xml`.
+    dependencyOverrides ++= Seq(
+      "netty-all", "netty-buffer", "netty-codec", "netty-codec-http", "netty-codec-http2",
+      "netty-codec-socks", "netty-common", "netty-handler", "netty-handler-proxy",
+      "netty-resolver", "netty-transport", "netty-transport-classes-epoll",
+      "netty-transport-classes-kqueue", "netty-transport-native-epoll",
+      "netty-transport-native-kqueue", "netty-transport-native-unix-common"
+    ).map(m => "io.netty" % m % "4.1.100.Final"))
 }
 
 /**
@@ -1128,7 +1143,10 @@ object ExcludedDependencies {
     excludeDependencies ++= Seq(
       ExclusionRule(organization = "com.sun.jersey"),
       ExclusionRule("javax.servlet", "javax.servlet-api"),
-      ExclusionRule("javax.ws.rs", "jsr311-api"))
+      ExclusionRule("javax.ws.rs", "jsr311-api"),
+      // ZooKeeper 3.8+ depends on logback, which conflicts with Spark's log4j2 SLF4J binding.
+      // Maven excludes it on the ZooKeeper dependency, but sbt only supports global exclusions.
+      ExclusionRule(organization = "ch.qos.logback"))
   )
 }
 
@@ -1568,6 +1586,12 @@ object TestSettings {
   lazy val settings = Seq (
     // Fork new JVMs for tests and set Java options for those
     fork := true,
+    // The DB2 JDBC driver bundles an old, unshaded lz4-java. Put it last on the test classpath, so
+    // that it does not shadow the lz4-java that Spark uses.
+    (Test / fullClasspath) := {
+      val (db2Driver, others) = (Test / fullClasspath).value.partition(_.data.getName.startsWith("jcc-"))
+      others ++ db2Driver
+    },
     // Setting SPARK_DIST_CLASSPATH is a simple way to make sure any child processes
     // launched by the tests have access to the correct test-time classpath.
     (Test / envVars) ++= Map(

@@ -677,6 +677,11 @@ private[kafka010] object KafkaSourceProvider extends Logging {
       // So that consumers in executors does not commit offsets unnecessarily
       .set(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false")
 
+      // Executors only read partitions that the driver has found. Since Kafka 3.5, closing a
+      // consumer can request metadata for its topic, and the broker would then create the topic
+      // again if it has been deleted.
+      .setIfUnset(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG, "false")
+
       // If buffer config is not set, set it to reasonable value to work around
       // buffer issues (see KAFKA-3135)
       .setIfUnset(ConsumerConfig.RECEIVE_BUFFER_CONFIG, 65536: java.lang.Integer)
