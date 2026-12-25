@@ -197,8 +197,8 @@ private[deploy] object HadoopFSDelegationTokenProvider extends Logging {
         } catch {
           case NonFatal(e) =>
             logWarning(
-              s"Failed to get filesystem for URI $uri, skipping delegation" +
-                s" token acquisition for this filesystem: ${e.getMessage}")
+              log"Failed to get filesystem for URI ${MDC(URI, uri)}, skipping" +
+                log" delegation token acquisition: ${MDC(REASON, e.getMessage)}")
             None
         }
       }.toSet
