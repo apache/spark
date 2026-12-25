@@ -166,7 +166,6 @@ case class AdaptiveSparkPlanExec(
       // decision under the same value the exchanges were planned against.
       new SnapshotUnionPreparationConf(unionConf),
       ensureRequirements,
-      CheckFileWritesBelowRange,
       // Must run after `EnsureRequirements`, whose exchanges it moves, and before
       // `StampUnionDecisions`, which would freeze a rebuilt union's partitioning before the
       // rewrite can take it. It shares the instance above, which carries the root distribution
@@ -176,6 +175,9 @@ case class AdaptiveSparkPlanExec(
       // partitioning decision, so every rule below and the execution itself read the answer the
       // exchanges above it were planned against.
       new StampUnionDecisions(unionConf),
+      // Rejects a file write below a sampled range shuffle before any job runs. It must see the
+      // exchanges of `EnsureRequirements`, and stays out of the rules that must follow it directly.
+      CheckFileWritesBelowRange,
       // This rule must be run after `EnsureRequirements`.
       InsertSortForLimitAndOffset,
       AdjustShuffleExchangePosition,
