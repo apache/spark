@@ -42,6 +42,7 @@ import org.apache.spark.connect.proto.CreateDataFrameViewCommand
 import org.apache.spark.internal.Logging
 import org.apache.spark.ml.linalg.SQLDataTypes
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.connect.SparkConnectTestUtils
@@ -145,7 +146,7 @@ class SparkConnectServiceSuite
     }
   }
 
-  test("SPARK-62990: analyze checks typed and inferred VECTOR schemas without collecting rows") {
+  test("SPARK-62990: SCHEMA preserves VECTOR metadata but rejects disabled data operations") {
     val connect = new MockRemoteSession()
     val schema = new StructType().add("items", ArrayType(VectorDataType(FloatType, 3)))
     val input = connect.range(None, 0L, None, None)
@@ -161,27 +162,61 @@ class SparkConnectServiceSuite
       DataTypeProtoConverter.toCatalystType(response.getSchema.getSchema)
     }
 
+    def checkDisabled(relation: proto.Relation): Unit = {
+      checkError(
+        exception = intercept[SparkException](analyze(relation)),
+        condition = "FEATURE_NOT_ENABLED",
+        sqlState = Some("56038"),
+        parameters = Map(
+          "featureName" -> "VECTOR data type",
+          "configKey" -> SQLConf.VECTOR_TYPE_ENABLED.key,
+          "configValue" -> "true"))
+    }
+
     withTempView("vector_view") {
       withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
         assert(analyze(typed) == schema)
         spark.range(0).to(schema).createOrReplaceTempView("vector_view")
       }
       withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
-        val ordinary = new StructType().add("items", ArrayType(FloatType))
-        assert(analyze(input.to(ordinary)) == ordinary)
-        val local = proto.Relation
+        assert(analyze(typed) == schema)
+        assert(analyze(connect.table("vector_view")) == schema)
+      }
+    }
+
+    withSQLConf(
+      SQLConf.VECTOR_TYPE_ENABLED.key -> "false",
+      SQLConf.FILE_TYPE_ENABLED.key -> "false",
+      SQLConf.USE_V1_SOURCE_LIST.key -> "json") {
+      val ordinary = new StructType().add("items", ArrayType(FloatType))
+      assert(analyze(input.to(ordinary)) == ordinary)
+
+      def local(userSchema: StructType): proto.Relation = {
+        proto.Relation
           .newBuilder()
-          .setLocalRelation(proto.LocalRelation.newBuilder().setSchema(schema.json))
+          .setLocalRelation(proto.LocalRelation.newBuilder().setSchema(userSchema.json))
           .build()
-        Seq(typed, connect.table("vector_view"), local).foreach { relation =>
-          checkError(
-            exception = intercept[SparkException](analyze(relation)),
-            condition = "FEATURE_NOT_ENABLED",
-            parameters = Map(
-              "featureName" -> "VECTOR data type",
-              "configKey" -> SQLConf.VECTOR_TYPE_ENABLED.key,
-              "configValue" -> "true"))
+      }
+      assert(analyze(local(ordinary)) == ordinary)
+      checkDisabled(local(schema))
+      checkError(
+        exception = intercept[AnalysisException](analyze(local(schema.add("f", FileType())))),
+        condition = "UNSUPPORTED_FILE_TYPE")
+
+      withTempDir { path =>
+        def read(userSchema: StructType): proto.Relation = {
+          val source = proto.Read.DataSource
+            .newBuilder()
+            .setFormat("json")
+            .setSchema(userSchema.json)
+            .addPaths(path.getPath)
+          proto.Relation
+            .newBuilder()
+            .setRead(proto.Read.newBuilder().setDataSource(source))
+            .build()
         }
+        assert(analyze(read(ordinary)) == ordinary)
+        checkDisabled(read(schema))
       }
     }
   }

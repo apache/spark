@@ -74,6 +74,8 @@ Before the first code edit or running test in a session, ensure a clean working 
   requires it.
 - Spark Connect protocol is defined in proto files under `sql/connect/common/src/main/protobuf/`.
   Read the README there before modifying proto definitions.
+- Keep Spark Connect schema parsing and metadata responses type-agnostic. Do not duplicate SQL
+  parser or engine feature checks in schema transport.
 - A change that needs a version (`@since`, config `.version("...")`, a `MimaExcludes` entry): read
   `.agents/versioning.md` first. It is usually not `master`'s version.
 

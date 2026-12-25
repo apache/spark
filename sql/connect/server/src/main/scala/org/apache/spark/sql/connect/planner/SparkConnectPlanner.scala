@@ -91,12 +91,6 @@ import org.apache.spark.util.Utils
 
 object SparkConnectPlanner {
 
-  private[connect] def decodeDataType(t: proto.DataType, session: SparkSession): DataType = {
-    val dataType = DataTypeProtoConverter.toCatalystType(t)
-    TypeUtils.failIfVectorTypeDisabled(dataType, session.sessionState.conf)
-    dataType
-  }
-
   /**
    * Context for transforming the relation returned by a pipeline flow during its analysis.
    *
@@ -919,7 +913,7 @@ class SparkConnectPlanner private (
         InternalOutputModes(rel.getOutputMode)
       }
 
-      val stateSchema = SparkConnectPlanner.decodeDataType(rel.getStateSchema, session) match {
+      val stateSchema = DataTypeProtoConverter.toCatalystType(rel.getStateSchema) match {
         case s: StructType => s
         case other =>
           throw InvalidInputErrors.invalidSchemaTypeNonStruct(other)
@@ -1604,7 +1598,7 @@ class SparkConnectPlanner private (
     t.getKindCase match {
       case proto.DataType.KindCase.UNPARSED =>
         parseDatatypeString(t.getUnparsed.getDataTypeString)
-      case _ => SparkConnectPlanner.decodeDataType(t, session)
+      case _ => DataTypeProtoConverter.toCatalystType(t)
     }
   }
 
@@ -1726,12 +1720,9 @@ class SparkConnectPlanner private (
     }
   }
 
-  private def toStructTypeOrWrap(dt: DataType): StructType = {
-    TypeUtils.failIfVectorTypeDisabled(dt, session.sessionState.conf)
-    dt match {
-      case s: StructType => s
-      case d => StructType(Seq(StructField("value", d)))
-    }
+  private def toStructTypeOrWrap(dt: DataType): StructType = dt match {
+    case s: StructType => s
+    case d => StructType(Seq(StructField("value", d)))
   }
 
   private def normalizeLocalRelationType(dt: DataType): DataType = dt match {
@@ -1798,6 +1789,7 @@ class SparkConnectPlanner private (
     // A FILE in uploaded data or in the requested schema needs the same flag as in a query.
     (structType +: schemaOpt.toSeq).foreach(
       TypeUtils.failIfFileTypeDisabled(_, session.sessionState.conf))
+    schemaOpt.foreach(TypeUtils.failIfVectorTypeDisabled(_, session.sessionState.conf))
 
     val attributes = DataTypeUtils.toAttributes(structType)
     val initialProjection = UnsafeProjection.create(attributes, attributes)
@@ -1839,9 +1831,7 @@ class SparkConnectPlanner private (
       schema,
       StructType.fromDDL,
       fallbackParser = DataType.fromJson) match {
-      case s: StructType =>
-        TypeUtils.failIfVectorTypeDisabled(s, session.sessionState.conf)
-        s
+      case s: StructType => s
       case other => throw InvalidInputErrors.invalidSchemaStringNonStructType(schema, other)
     }
   }
@@ -1950,7 +1940,7 @@ class SparkConnectPlanner private (
     def dataFrameReader = {
       val reader = session.read
       if (rel.hasSchema) {
-        SparkConnectPlanner.decodeDataType(rel.getSchema, session) match {
+        DataTypeProtoConverter.toCatalystType(rel.getSchema) match {
           case s: StructType => reader.schema(s)
           case other => throw InvalidInputErrors.invalidSchemaTypeNonStruct(other)
         }
