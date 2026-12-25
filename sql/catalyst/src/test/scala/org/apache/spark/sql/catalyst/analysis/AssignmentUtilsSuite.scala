@@ -28,62 +28,36 @@ import org.apache.spark.sql.types.{CharType, IntegerType, MetadataBuilder, Strin
 
 class AssignmentUtilsSuite extends PlanTest {
 
-  private val pk = AttributeReference("pk", IntegerType, nullable = false)()
-
-  // A CHAR/VARCHAR type string that does not parse. The INSERT action must not read it, so a
-  // column with it shows that the alignment does not parse the type of the column.
-  private val unparsableType = "varchar(10"
-
-  /** A nullable target column of the STRING type, with `rawType` as its CHAR/VARCHAR type. */
-  private def column(
-      name: String,
-      rawType: String,
-      default: Option[String] = None): AttributeReference = {
-    val metadata = new MetadataBuilder().putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, rawType)
-    default.foreach(metadata.putString(CURRENT_DEFAULT_COLUMN_METADATA_KEY, _))
-    AttributeReference(name, StringType, metadata = metadata.build())()
-  }
-
-  /** The value that the INSERT action `INSERT (pk) VALUES (1)` of a MERGE fills in for `col`. */
-  private def filledValue(col: AttributeReference): Expression = {
-    val aligned = AssignmentUtils.alignInsertAssignments(
-      Seq(pk, col),
-      Seq(Assignment(pk, Literal(1))),
-      ansiStoreAssignmentCastCheck = AnsiStoreAssignmentCastCheck.ANALYSIS)
-    assert(aligned.map(_.key) == Seq(pk, col))
-    aligned(1).value match {
-      case a: Alias if a.name == col.name => a.child
-      case other => fail(s"The value of ${col.name} is not aliased as the column: $other")
-    }
-  }
-
-  test("a MERGE INSERT fills the null of an omitted column without a default unchecked") {
-    assert(filledValue(column("n", unparsableType)) == Literal(null, StringType))
-    assert(filledValue(column("n", "varchar(10)")) == Literal(null, StringType))
-    assert(filledValue(column("n", "char(10)")) == Literal(null, StringType))
-  }
-
-  test("a MERGE INSERT fills the default of an omitted column unchecked when the check is off") {
-    Seq(
-      "spark.sql.legacy.defaultColumn.skipMergeInsertLengthCheck",
-      "spark.sql.legacy.charVarcharAsString").foreach { key =>
-      withSQLConf(key -> "true") {
-        Seq(unparsableType, "varchar(10)", "char(10)").foreach { rawType =>
-          withClue(s"$key, $rawType") {
-            assert(filledValue(column("d", rawType, Some("'abc'"))) == Literal("abc"))
-          }
+  test("MERGE INSERT checks an omitted CHAR or VARCHAR column's default unless the check is off") {
+    val pk = AttributeReference("pk", IntegerType, nullable = false)()
+    // A CHAR/VARCHAR type that does not parse: the alignment must not parse the type of a column
+    // that it does not check.
+    val unparsable = "varchar(10"
+    val checked = Map("varchar(10)" -> VarcharType(10), "char(10)" -> CharType(10))
+    for {
+      key <- Seq("", "spark.sql.legacy.defaultColumn.skipMergeInsertLengthCheck",
+        "spark.sql.legacy.charVarcharAsString")
+      rawType <- unparsable +: checked.keys.toSeq
+      default <- Seq(None, Some("'abc'"))
+      if key.nonEmpty || default.isEmpty || rawType != unparsable
+    } withClue(s"$key, $rawType, $default") {
+      // A column without a default is filled with a null, which needs no check.
+      val expected = default.fold[Expression](Literal(null, StringType)) { _ =>
+        if (key.isEmpty) CharVarcharUtils.stringLengthCheck(Literal("abc"), checked(rawType))
+        else Literal("abc")
+      }
+      val metadata = new MetadataBuilder().putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, rawType)
+      default.foreach(metadata.putString(CURRENT_DEFAULT_COLUMN_METADATA_KEY, _))
+      val col = AttributeReference("col", StringType, metadata = metadata.build())()
+      withSQLConf(Seq(key -> "true").filter(_._1.nonEmpty): _*) {
+        // The INSERT action `INSERT (pk) VALUES (1)` of a MERGE.
+        AssignmentUtils.alignInsertAssignments(Seq(pk, col), Seq(Assignment(pk, Literal(1))),
+          ansiStoreAssignmentCastCheck = AnsiStoreAssignmentCastCheck.ANALYSIS) match {
+          case Seq(Assignment(`pk`, _), Assignment(`col`, Alias(value, "col"))) =>
+            assert(value == expected)
+          case other => fail(s"Not aligned as (pk, col) with the value aliased as col: $other")
         }
       }
-    }
-  }
-
-  test("a MERGE INSERT checks the length of the default of an omitted CHAR or VARCHAR column") {
-    Seq("varchar(10)" -> VarcharType(10), "char(10)" -> CharType(10)).foreach {
-      case (rawType, dataType) =>
-        withClue(rawType) {
-          assert(filledValue(column("d", rawType, Some("'abc'"))) ==
-            CharVarcharUtils.stringLengthCheck(Literal("abc"), dataType))
-        }
     }
   }
 }
