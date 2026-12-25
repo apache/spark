@@ -298,6 +298,8 @@ class ExpressionInfoSuite extends SharedSparkSession {
       // The INTERPOLATE examples require their feature flag.
       clonedSpark.conf.set(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key, true)
       clonedSpark.conf.set(SQLConf.UUID_TYPE_ENABLED.key, true)
+      // The OBJECT constructor example requires its feature flag.
+      clonedSpark.conf.set(SQLConf.OBJECT_TYPE_ENABLED.key, true)
       val info = clonedSpark.sessionState.catalog.lookupFunctionInfo(funcId)
       val className = info.getClassName
       if (!ignoreSet.contains(className)) {
