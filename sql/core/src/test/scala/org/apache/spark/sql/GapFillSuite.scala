@@ -443,6 +443,59 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("each value column of the generator reads its own fields of the window function") {
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
+      // GapFillRows finds the fields of a column from its own list of columns, where a NULL or
+      // CONSTANT column has no field, and GapFillNeighbors builds the struct from the FFILL,
+      // BFILL and LINEAR columns alone. Each method is tried in each position, in two column
+      // orders of the input, and a few lists repeat a method.
+      val input = "SELECT * FROM VALUES ('p1', TIMESTAMP_NTZ '2026-01-01 00:00:00', " +
+        "1, 2L, 3.0D, 4.0F, 5S) AS t(p, ts, a, b, c, d, e)"
+      val inputs = Seq(input, s"SELECT c, a, ts, e, p, d, b FROM ($input)")
+      val methods = Seq("FFILL", "BFILL", "LINEAR", "CONSTANT 0", "NULL")
+      val lists = methods.permutations.toSeq ++ Seq(
+        Seq("LINEAR", "LINEAR", "NULL", "BFILL", "BFILL"),
+        Seq("CONSTANT 0", "NULL", "CONSTANT 0", "NULL", "FFILL"),
+        Seq("NULL", "NULL", "NULL", "NULL", "NULL"))
+      for {
+        from <- inputs
+        list <- lists
+      } {
+        val fills = Seq("a", "b", "c", "d", "e").zip(list).collect {
+          case (column, method) if method != "NULL" => s"$column $method"
+        }
+        val fill = if (fills.isEmpty) "" else fills.mkString(" FILL (", ", ", ")")
+        val query = s"SELECT * FROM ($from) " +
+          s"GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES$fill)"
+        val execution = sql(query).queryExecution
+        Seq(execution.analyzed, execution.optimizedPlan).foreach { plan =>
+          val generator = generateOf(plan).generator.asInstanceOf[GapFillRows]
+          val Seq(function) = windowsOf(plan).flatMap(_.windowExpressions.flatMap(_.collect {
+            case neighbors: GapFillNeighbors => neighbors
+          }))
+          // The struct that the generator reads is the one that the window function writes.
+          assert(generator.neighbors.dataType == function.dataType, query)
+          val withFields = generator.valueColumns.zip(generator.fillMethods).zipWithIndex.filter {
+            case ((_, method), _) => GapFillNeighbors.hasValueFields(method)
+          }
+          // The window function reads these columns with these methods, in the same order.
+          assert(function.valueColumns.map(_.canonicalized) ==
+            withFields.map(_._1._1.canonicalized), query)
+          assert(function.fillMethods == withFields.map(_._1._2), query)
+          // The field that the generator reads first for each of them is the first field of
+          // that column in the struct. Its name ends in the index of that column among the
+          // columns of the window function.
+          val fields = GapFillNeighbors.firstValueFields(generator.fillMethods)
+          val names = function.dataType.fieldNames
+          withFields.zipWithIndex.foreach { case (((_, method), column), index) =>
+            val name = if (method == GapFillMethod.BackwardFill) "next" else "last"
+            assert(names(fields(column)) == s"${name}_$index", query)
+          }
+        }
+      }
+    }
+  }
+
   test("only a plan that holds GAP FILL has the GAP FILL generator tree pattern") {
     withReadings {
       // EvalGapFillCurrentTimeValues prunes on this pattern, so other generators skip the rule.
