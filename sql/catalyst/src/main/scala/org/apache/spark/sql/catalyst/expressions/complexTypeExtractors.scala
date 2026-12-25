@@ -231,7 +231,7 @@ case class GetStructField(child: Expression, ordinal: Int, name: Option[String] 
   // The child can also be an OBJECT, which has the row layout of a STRUCT. `inputTypes` does not
   // list it, so that the error messages do not change.
   override def checkInputDataTypes(): TypeCheckResult = child.dataType match {
-    case StructLike(_) | _: FileType => TypeCheckResult.TypeCheckSuccess
+    case _: SqlObjectType => TypeCheckResult.TypeCheckSuccess
     case _ => super.checkInputDataTypes()
   }
 
@@ -242,7 +242,7 @@ case class GetStructField(child: Expression, ordinal: Int, name: Option[String] 
     case _: FileType => FileType.asStruct
     case other =>
       throw SparkException.internalError(
-        s"GetStructField requires a StructType or FileType child, but got " +
+        s"GetStructField requires a StructType, SqlObjectType or FileType child, but got " +
         s"${other.catalogString}. The child type may have been changed by a plan transformation.")
   }
 

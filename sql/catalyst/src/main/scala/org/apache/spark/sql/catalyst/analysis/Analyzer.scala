@@ -4730,7 +4730,7 @@ class Analyzer(
       }
     }
 
-    private def fail(schema: StructType, maxOrdinal: Int): Unit = {
+    private def fail(schema: DataType, maxOrdinal: Int): Unit = {
       throw QueryCompilationErrors.fieldNumberMismatchForDeserializerError(schema, maxOrdinal)
     }
 
@@ -4771,7 +4771,12 @@ class Analyzer(
           val schema = getFields.head.childSchema
           val ordinals = getFields.map(_.ordinal).distinct.sorted
           if (ordinals != schema.indices) {
-            fail(schema, ordinals.last)
+            // Name an OBJECT as such. A FILE is reported as a struct, which lists its fields.
+            val reportedType = getFields.head.child.dataType match {
+              case o: SqlObjectType => o
+              case _ => schema
+            }
+            fail(reportedType, ordinals.last)
           }
         }
     }

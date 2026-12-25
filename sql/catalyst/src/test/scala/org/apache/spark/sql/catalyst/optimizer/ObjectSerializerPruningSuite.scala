@@ -100,7 +100,9 @@ class ObjectSerializerPruningSuite extends PlanTest {
       new StructType().add("z1", z).add("o", objType).add("z2", z) ->
         new StructType().add("z1", prunedZ).add("o", objType).add("z2", prunedZ),
       new StructType().add("m", mapType).add("z", z) ->
-        new StructType().add("m", mapType).add("z", prunedZ)
+        new StructType().add("m", mapType).add("z", prunedZ),
+      new StructType().add("m", MapType(objType, StringType)).add("z", z) ->
+        new StructType().add("m", MapType(objType, StringType)).add("z", prunedZ)
     ).foreach { case (s, prunedS) =>
       val serializer = ExpressionEncoder(new StructType().add("s", s)).serializer.head
       val pruned = ObjectSerializerPruning.pruneSerializer(serializer, prunedS)

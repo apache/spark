@@ -241,7 +241,7 @@ class EncoderResolutionSuite extends PlanTest {
       checkError(
         exception = intercept[AnalysisException](encoder.resolveAndBind(attrs)),
         condition = "UNSUPPORTED_DESERIALIZER.FIELD_NUMBER_MISMATCH",
-        parameters = Map("schema" -> "\"STRUCT<x: BIGINT, y: STRING, z: INT>\"",
+        parameters = Map("schema" -> "\"OBJECT<x: BIGINT, y: STRING, z: INT>\"",
           "ordinal" -> "2"))
     }
   }
