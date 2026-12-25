@@ -22,6 +22,7 @@ import java.nio.file.{AccessDeniedException, Files}
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{EtagSource, FileStatus, Path, PathIsDirectoryException}
+import org.apache.logging.log4j.Level
 
 import org.apache.spark.{SparkFunSuite, SparkRuntimeException, SparkThrowable, TaskContext}
 import org.apache.spark.sql.types.{FileRef, FileRefInternals}
@@ -230,6 +231,25 @@ class FileRefIOSuite extends SparkFunSuite {
     }
     // Outside a task the file stays until the JVM exits.
     assert(ref(null, inline = digits).asLocalFile().exists())
+  }
+
+  test("asLocalFile task cleanup tolerates a deleted file") {
+    withDigits { uri =>
+      val context = TaskContext.empty()
+      val appender = new LogAppender("FileRef task completion")
+      appender.setThreshold(Level.ERROR)
+      TaskContext.setTaskContext(context)
+      try {
+        withLogAppender(appender, level = Some(Level.ERROR)) {
+          val file = ref(uri).asLocalFile()
+          Files.delete(file.toPath)
+          context.markTaskCompleted(None)
+        }
+        assert(appender.loggingEvents.isEmpty)
+      } finally {
+        TaskContext.unset()
+      }
+    }
   }
 
   test("fromBytes and fromLocalFile write a new file and return a reference to it") {

@@ -161,8 +161,9 @@ public final class FileRef implements Serializable {
 
   /**
    * Returns a local file with the referenced bytes, the ones {@link #open()} returns. The file is a
-   * copy, which the caller may read but must not change. It is deleted when the task that called
-   * this method completes, or, outside a task, when the JVM exits.
+   * copy owned by Spark. Callers may read it but must not modify or delete it. The file is deleted
+   * when the task that called this method completes, or, outside a task, when the JVM exits. Do not
+   * use it after that.
    *
    * <p>Fails as {@link #open()} does.
    */
