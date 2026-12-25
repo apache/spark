@@ -572,12 +572,17 @@ example, in
 the watermark follows only the rows for `dog`. A filter written on an input before a join is
 applied before that input's watermark. A join keeps two kinds of conditions after the watermark:
 
-- a part of the join's condition that reads the input whose rows without a match the query
+- a part of the join's condition that reads the input whose rows without a match the join
   returns, such as the left input of a left outer join or of a left anti join;
 - a `where` after an outer join on the columns of an input that the join fills with nulls, such
-  as the right input of a left outer join, unless the `where` drops the rows that have those
-  nulls. Then Spark runs the join as an inner join, or a full outer join as a left or right outer
-  join, and treats the join's condition and the `where` as it does for that join.
+  as the right input of a left outer join.
+
+When such a `where` drops the rows that have those nulls in a way that Spark can tell, for
+example with an AND-ed part that compares one of those columns with a value, Spark runs the join
+as an inner join, or a full outer join as a left or right outer join, and treats the join's
+condition and the `where` as it does for that join. Spark cannot tell this when the `where` drops
+those rows only through a Python UDF that Spark runs in Python, and it does not do this for an
+as-of join.
 
 Such a watermark is never later than one that follows every row, so no additional rows are
 dropped as late, but output and state cleanup can be delayed. Under the default `min` policy
