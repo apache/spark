@@ -214,6 +214,6 @@ ExplainCommand 'Project ['object(a, 1, n, 'object(x, y)) AS o#x], ExtendedMode
 
 
 -- !query
-EXPLAIN SELECT typeof(CAST(NULL AS OBJECT<firstname STRING, lastname STRING>)) AS t
+EXPLAIN EXTENDED SELECT CAST(NULL AS OBJECT<firstname STRING, `last name` STRING>) AS o
 -- !query analysis
-ExplainCommand 'Project ['typeof(cast(null as object<firstname:string,lastname:string>)) AS t#x], SimpleMode
+ExplainCommand Project [cast(null as object<firstname:string,last name:string>) AS o#x], ExtendedMode

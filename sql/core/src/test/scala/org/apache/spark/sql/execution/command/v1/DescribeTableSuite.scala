@@ -699,6 +699,17 @@ trait DescribeTableSuiteBase extends command.DescribeTableSuiteBase
     }
   }
 
+  test("SPARK-62159: DESCRIBE a view with quoted OBJECT attributes and a CHAR attribute") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+      withView("v") {
+        spark.sql("CREATE VIEW v AS SELECT CAST(NULL AS OBJECT<`a b`: CHAR(3)>) AS o")
+        checkAnswer(spark.sql("DESCRIBE v"), Row("o", "object<a b:char(3)>", null))
+      }
+    }
+  }
+
   test("DESCRIBE AS JSON complex types") {
     withNamespaceAndTable("ns", "table") { t =>
       val tableCreationStr =

@@ -259,10 +259,23 @@ Project [[1,[y]] AS o#x]
 
 
 -- !query
-EXPLAIN SELECT typeof(CAST(NULL AS OBJECT<firstname STRING, lastname STRING>)) AS t
+EXPLAIN EXTENDED SELECT CAST(NULL AS OBJECT<firstname STRING, `last name` STRING>) AS o
 -- !query schema
 struct<plan:string>
 -- !query output
+== Parsed Logical Plan ==
+Project [cast(null as object<firstname:string,last name:string>) AS o#x]
++- OneRowRelation
+
+== Analyzed Logical Plan ==
+o: object<firstname:string,last name:string>
+Project [cast(null as object<firstname:string,last name:string>) AS o#x]
++- OneRowRelation
+
+== Optimized Logical Plan ==
+Project [null AS o#x]
++- OneRowRelation
+
 == Physical Plan ==
-*Project [object<firstname:string,lastname:string> AS t#x]
+*Project [null AS o#x]
 +- *Scan OneRowRelation[]
