@@ -17,21 +17,23 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis.ExpressionBuilder
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{AbstractDataType, AnyDataType, DataType, NumericType}
+import org.apache.spark.sql.types.{AbstractDataType, AnyDataType, BooleanType, DataType, NumericType}
 
 /**
  * A window function of the INTERPOLATE family. It returns the value of its argument, and fills a
- * NULL value from the rows around it in the window order. One window frame evaluates all the
- * INTERPOLATE functions of a window.
+ * NULL value from the rows around it in the window order. INTERPOLATE_FFILL is a running
+ * aggregate, see [[InterpolateFFill]]. The other functions are
+ * [[InterpolateWholePartitionFunction]].
  *
  * `order` holds the one ORDER BY expression of the window. The analyzer adds it once it has
  * checked the call, see [[org.apache.spark.sql.catalyst.analysis.InterpolateResolution]]. A row
  * with a NULL ORDER BY value keeps its value and is never used to fill other rows.
  */
-abstract class InterpolateFunction extends WindowFunction with Unevaluable {
+sealed trait InterpolateFunction extends WindowFunction {
   def child: Expression
   def order: Seq[Expression]
   def withOrder(order: Seq[Expression]): InterpolateFunction
@@ -40,20 +42,50 @@ abstract class InterpolateFunction extends WindowFunction with Unevaluable {
   override def dataType: DataType = child.dataType
   override def nullable: Boolean = true
   override def sql: String = s"$prettyName(${child.sql})"
-
-  // A fill can come from any row of the partition.
-  override def frame: WindowFrame = InterpolateFunction.frame
 }
 
-object InterpolateFunction {
-  val frame: SpecifiedWindowFrame =
+/**
+ * An INTERPOLATE function whose fill can come from a row after the current row, so its frame is
+ * the whole partition.
+ */
+sealed trait InterpolateWholePartitionFunction extends InterpolateFunction with Unevaluable {
+  override val frame: WindowFrame =
     SpecifiedWindowFrame(RowFrame, UnboundedPreceding, UnboundedFollowing)
 }
 
-/** INTERPOLATE_FFILL(expr) fills a NULL value with the last value before it, in window order. */
+/**
+ * INTERPOLATE_FFILL(expr) fills a NULL value with the last value before it, in window order. It is
+ * a running aggregate, an [[AggregateWindowFunction]], so it reads only the rows up to the
+ * current row.
+ *
+ * A source is a row with a value and a non-NULL ORDER BY value. The buffer holds the value of the
+ * current row, whether its ORDER BY value is NULL, and the value of the last source before it.
+ * Each update reads `child` and `order` once, so a nondeterministic argument gives one value for
+ * the row.
+ */
 case class InterpolateFFill(child: Expression, order: Seq[Expression] = Nil)
-  extends InterpolateFunction {
+  extends AggregateWindowFunction with InterpolateFunction {
   override def prettyName: String = "interpolate_ffill"
+
+  private lazy val value = AttributeReference("value", child.dataType)()
+  private lazy val orderIsNull = AttributeReference("orderIsNull", BooleanType, nullable = false)()
+  private lazy val last = AttributeReference("last", child.dataType)()
+
+  override lazy val aggBufferAttributes: Seq[AttributeReference] = Seq(value, orderIsNull, last)
+
+  override lazy val initialValues: Seq[Expression] = Seq(
+    Literal.create(null, child.dataType), Literal.TrueLiteral, Literal.create(null, child.dataType))
+
+  // An update reads the buffer of the row before, so `last` takes that row when it is a source.
+  override lazy val updateExpressions: Seq[Expression] = Seq(
+    child,
+    IsNull(order.headOption.getOrElse(throw SparkException.internalError(
+      s"$prettyName has no ORDER BY expression. The analyzer adds it."))),
+    If(And(IsNotNull(value), Not(orderIsNull)), value, last))
+
+  // A row with a value or with a NULL ORDER BY value keeps its value.
+  override lazy val evaluateExpression: Expression =
+    If(And(IsNull(value), Not(orderIsNull)), last, value)
 
   override def withOrder(order: Seq[Expression]): InterpolateFFill = copy(order = order)
 
@@ -64,7 +96,7 @@ case class InterpolateFFill(child: Expression, order: Seq[Expression] = Nil)
 
 /** INTERPOLATE_BFILL(expr) fills a NULL value with the first value after it, in window order. */
 case class InterpolateBFill(child: Expression, order: Seq[Expression] = Nil)
-  extends InterpolateFunction {
+  extends InterpolateWholePartitionFunction {
   override def prettyName: String = "interpolate_bfill"
 
   override def withOrder(order: Seq[Expression]): InterpolateBFill = copy(order = order)
@@ -79,7 +111,7 @@ case class InterpolateBFill(child: Expression, order: Seq[Expression] = Nil)
  * before and after it, in window order. The value is numeric.
  */
 case class InterpolateLinear(child: Expression, order: Seq[Expression] = Nil)
-  extends InterpolateFunction with ExpectsInputTypes {
+  extends InterpolateWholePartitionFunction with ExpectsInputTypes {
   override def prettyName: String = "interpolate_linear"
 
   override def inputTypes: Seq[AbstractDataType] = NumericType +: order.map(_ => AnyDataType)
@@ -115,8 +147,8 @@ abstract class InterpolateFunctionBuilder extends ExpressionBuilder {
     _FUNC_(expr) - Returns `expr` if it is not NULL. Otherwise returns the last non-NULL value of
       `expr` before the row in the window order, or NULL if there is none. The window must have
       exactly one ORDER BY expression, of type TIMESTAMP, TIMESTAMP_NTZ or DATE, and no frame
-      other than ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING, which it gets when
-      none is written. A row with a NULL ORDER BY value keeps its value and is not used to fill
+      other than ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW, which it gets when none is
+      written. A row with a NULL ORDER BY value keeps its value and is not used to fill
       other rows. When several rows share an ORDER BY value, it is not defined which of them a
       fill uses.
   """,
