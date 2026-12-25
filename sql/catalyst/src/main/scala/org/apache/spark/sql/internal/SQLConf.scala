@@ -1006,11 +1006,13 @@ object SQLConf {
   val OBJECT_TYPE_ENABLED =
     buildConf("spark.sql.objectType.enabled")
       .internal()
-      .doc("When true, enables OBJECT in SQL type declarations, CAST targets and schema strings " +
-        "written as DDL or JSON. This setting does not affect reading a stored schema from its " +
-        "JSON form. While it is on, the lexer treats a '<' after OBJECT as opening a type list, " +
-        "so SQL that compares an identifier named object with '<' and later uses a shift '>>' " +
-        "or '>>>', with no '>' comparison in between, fails to parse.")
+      .doc("When true, enables the object constructor function, and OBJECT in SQL type " +
+        "declarations, CAST targets and schema strings written as DDL or JSON. This setting does " +
+        "not affect reading a stored schema from its JSON form. While it is off, a user function " +
+        "named object takes precedence over the constructor. While it is on, the lexer treats a " +
+        "'<' after OBJECT as opening a type list, so SQL that compares an identifier named " +
+        "object with '<' and later uses a shift '>>' or '>>>', with no '>' comparison in " +
+        "between, fails to parse.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
