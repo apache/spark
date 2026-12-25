@@ -78,12 +78,12 @@ class PlanRewriter(
    * child is analyzed is skipped with its child: [[Resolver.lookupMetadataAndResolve]] has already
    * rewritten the view body, its subqueries included, with the configs stored in the view, and
    * rewriting them again with the current configs could pad their string comparisons differently,
-   * e.g. under `spark.sql.legacy.noCharPaddingInMixedInList`, and leave their outer references
-   * and names stale. The fixed-point Analyzer mostly leaves them too, as its rules skip analyzed
-   * plans, but it rebuilds the view body and pads those subqueries with the current configs when
-   * the view reads a relation that the rest of the query also reads, e.g. in an EXISTS over that
-   * relation or on the right side of a join with it. Single-pass keeps the stored configs there
-   * as well, so dual run reports a plan mismatch in that case.
+   * e.g. under `spark.sql.legacy.noCharPaddingInMixedInList`. The fixed-point Analyzer mostly
+   * leaves them too, as its rules skip analyzed plans, but it rebuilds the view body and pads
+   * those subqueries with the current configs when the view reads a relation that the rest of the
+   * query also reads, e.g. in an EXISTS over that relation or on the right side of a join with it.
+   * Single-pass keeps the stored configs there as well, so dual run reports a plan mismatch in
+   * that case.
    */
   private def hasSubqueriesToRewrite(node: TreePatternBits): Boolean = node match {
     case view: View if view.child.analyzed => false

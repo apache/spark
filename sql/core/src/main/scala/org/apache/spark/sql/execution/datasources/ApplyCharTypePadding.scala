@@ -60,9 +60,7 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
   }
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    // standardSemantics takes precedence over legacy charVarcharAsString. The single-pass
-    // resolver makes the same decision when it pads the comparisons with an outer reference of a
-    // subquery it resolves.
+    // standardSemantics takes precedence over legacy charVarcharAsString.
     val padCharCol = ApplyCharTypePaddingHelper.stringComparisonPadCharCol(conf) match {
       case Some(padCharCol) => padCharCol
       case None => return plan

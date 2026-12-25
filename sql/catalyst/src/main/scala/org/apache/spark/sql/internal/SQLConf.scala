@@ -9792,8 +9792,7 @@ object SQLConf {
         "of the list pad them in different ways, e.g. if the list mixes a CHAR column of " +
         "another length with a STRING column or a string literal, in which case it is not " +
         "padded at all. It can then return other results than `value = e1 OR value = e2 OR " +
-        "...`, but an unaliased subquery whose correlated condition is such an IN keeps its " +
-        "column name, e.g. `exists(c)` rather than `exists(c, c)`.")
+        "...`.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
