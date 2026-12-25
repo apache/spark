@@ -3586,9 +3586,22 @@ def _skip_inferred_rows(
     is skipped if each of its fields already had a value of the same Python type, and that type
     alone decides the inferred DataType.
     """
-    simple_types = _type_mappings.keys() - {Geography, Geometry}
-    if prefer_timestamp_ntz:
-        simple_types.discard(datetime.datetime)  # Also depends on tzinfo.
+    # Listed one by one, so that a type added to _type_mappings is not skipped by accident.
+    simple_types = {
+        type(None),
+        bool,
+        int,
+        float,
+        str,
+        bytes,
+        bytearray,
+        decimal.Decimal,
+        datetime.date,
+        datetime.time,
+        datetime.timedelta,
+    }
+    if not prefer_timestamp_ntz:
+        simple_types.add(datetime.datetime)  # Otherwise it also depends on tzinfo.
     if names is None:
         names = []
     seen: Set[Tuple[str, type]] = set()
