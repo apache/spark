@@ -332,19 +332,6 @@ object SerializerBuildHelper {
     }
   }
 
-  /**
-   * Serializes a Row into a value of the declared OBJECT type. The struct-shape serializer is
-   * wrapped by the flag-neutral, internal [[exprs.CreateObjectValue]], so explicit-schema
-   * serializers keep OBJECT type identity instead of degrading to STRUCT. This must not reuse the
-   * flag-gated `object()` constructor, so that collecting, decoding and serializing pretyped
-   * OBJECT values also work while OBJECT creation is disabled.
-   */
-  def createSerializerForTypedObject(
-      inputObject: Expression,
-      fields: Seq[(String, Expression)],
-      objectType: SqlObjectType): Expression =
-    exprs.CreateObjectValue(createSerializerForObject(inputObject, fields), objectType)
-
   def createSerializerForUserDefinedType(
       inputObject: Expression,
       udt: UserDefinedType[_],
@@ -472,7 +459,8 @@ object SerializerBuildHelper {
       createSerializerForObject(input, serializerFieldsForRow(input, fields))
 
     case AgnosticEncoders.ObjectRowEncoder(fields, objectType) =>
-      createSerializerForTypedObject(input, serializerFieldsForRow(input, fields), objectType)
+      exprs.CreateObjectValue(
+        createSerializerForObject(input, serializerFieldsForRow(input, fields)), objectType)
 
     case JavaBeanEncoder(_, fields) =>
       val serializedFields = fields.map { f =>

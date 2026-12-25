@@ -4758,7 +4758,7 @@ class Analyzer(
      * Tuple fields, and throw an exception if they do not match.
      */
     private def validateNestedTupleFields(deserializer: Expression): Unit = {
-      val structChildToOrdinals = deserializer
+      deserializer
         // There are 2 kinds of `GetStructField`:
         //   1. resolved from `UnresolvedExtractValue`, and it will have a `name` property.
         //   2. created when we build deserializer expression for nested tuple, no `name` property.
@@ -4766,23 +4766,14 @@ class Analyzer(
         // `GetStructField` without the name property.
         .collect { case g: GetStructField if g.name.isEmpty => g }
         .groupBy(_.child)
-        .transform((_, v) => v.map(_.ordinal).distinct.sorted)
-
-      structChildToOrdinals.foreach { case (expr, ordinals) =>
-        // OBJECT children share the STRUCT layout, so validate against their fields too.
-        val schema = expr.dataType match {
-          case StructLike(fields) => StructType(fields)
-          // A FILE is physically a struct of FileType.FIELDS.
-          case _: FileType => FileType.asStruct
-          case other =>
-            throw SparkException.internalError(
-              s"GetStructField requires a StructType or FileType child, but got " +
-                s"${other.catalogString}.")
+        .values
+        .foreach { getFields =>
+          val schema = getFields.head.childSchema
+          val ordinals = getFields.map(_.ordinal).distinct.sorted
+          if (ordinals != schema.indices) {
+            fail(schema, ordinals.last)
+          }
         }
-        if (ordinals != schema.indices) {
-          fail(schema, ordinals.last)
-        }
-      }
     }
   }
 

@@ -138,7 +138,7 @@ private[hive] class SparkGetColumnsOperation(
       Some(dt.defaultSize)
     case c: CharType => Some(c.length)
     case v: VarcharType => Some(v.length)
-    case StructType(fields) =>
+    case StructLike(fields) =>
       val sizeArr = fields.map(f => getColumnSize(f.dataType))
       if (sizeArr.contains(None)) {
         None

@@ -228,9 +228,8 @@ case class GetStructField(child: Expression, ordinal: Int, name: Option[String] 
   override def inputTypes: Seq[AbstractDataType] =
     Seq(TypeCollection(StructType, FileType()), IntegralType)
 
-  // Layout support: OBJECT shares the STRUCT row layout, so a field can be read from an OBJECT
-  // child with STRUCT semantics. This widens the check without changing the reported input types
-  // of the original `TypeCollection`, whose error text other diagnostics rely on.
+  // The child can also be an OBJECT, which has the row layout of a STRUCT. `inputTypes` does not
+  // list it, so that the error messages do not change.
   override def checkInputDataTypes(): TypeCheckResult = child.dataType match {
     case StructLike(_) | _: FileType => TypeCheckResult.TypeCheckSuccess
     case _ => super.checkInputDataTypes()
