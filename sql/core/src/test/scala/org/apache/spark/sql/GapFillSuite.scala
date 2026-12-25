@@ -2119,6 +2119,11 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true",
       SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
       checkOverflow(nearMaxRows("INTERVAL 1 DAY"))
+      // The same for a later row. The first row is far from the limit, and MAX GAP drops the gap
+      // before the late row, so the error comes from the search for the bin of the late row.
+      checkOverflow("SELECT * FROM VALUES (TIMESTAMP '2026-01-01 00:00:00'), " +
+        "(timestamp_micros(9223372036854775806)) AS t(ts) " +
+        "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 1 DAY MAX GAP INTERVAL 1 DAY)")
     }
   }
 
