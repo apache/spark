@@ -442,8 +442,7 @@ private class UserDefinedPythonDataSourceRunner(
     if (!schema.isInstanceOf[StructType]) {
       throw QueryCompilationErrors.schemaIsNotStructTypeError(schemaStr, schema)
     }
-    // A FILE in the schema of a Python data source needs the same flag as in a query.
-    TypeUtils.failIfFileTypeDisabled(schema, SQLConf.get)
+    TypeUtils.failIfPythonTypeDisabled(schema, SQLConf.get)
 
     PythonDataSourceCreationResult(
       dataSource = pickledDataSourceInstance,
