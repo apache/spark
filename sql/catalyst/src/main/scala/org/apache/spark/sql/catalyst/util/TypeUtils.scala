@@ -80,17 +80,23 @@ object TypeUtils extends QueryErrorsBase {
     }
   }
 
+  private def isValidMapKeyType(keyType: DataType): Boolean = {
+    !keyType.existsRecursively {
+      case _: MapType | _: VariantType | _: FileType | _: VectorDataType => true
+      case _ => false
+    }
+  }
+
   def checkForMapKeyType(keyType: DataType): TypeCheckResult = {
-    if (keyType.existsRecursively(dt => dt.isInstanceOf[MapType] || dt.isInstanceOf[VariantType] ||
-      dt.isInstanceOf[FileType])) {
+    if (isValidMapKeyType(keyType)) {
+      TypeCheckResult.TypeCheckSuccess
+    } else {
       DataTypeMismatch(
         errorSubClass = "INVALID_MAP_KEY_TYPE",
         messageParameters = Map(
           "keyType" -> toSQLType(keyType)
         )
       )
-    } else {
-      TypeCheckResult.TypeCheckSuccess
     }
   }
 
@@ -130,7 +136,7 @@ object TypeUtils extends QueryErrorsBase {
    * as sets or maps.
    */
   def typeWithProperEquals(dataType: DataType): Boolean = dataType match {
-    case BinaryType => false
+    case BinaryType | UuidType => false
     case s: StringType => s.supportsBinaryEquality
     case _: AtomicType => true
     case _ => false
@@ -158,6 +164,27 @@ object TypeUtils extends QueryErrorsBase {
     }
   }
 
+  /**
+   * Fails with UNSUPPORTED_FILE_TYPE when `dataType` holds a FILE and the FILE type is disabled.
+   * This check is also used on its own for Spark Connect local data.
+   */
+  def failIfFileTypeDisabled(dataType: DataType, conf: SQLConf): Unit = {
+    if (!conf.isFileTypeEnabled && dataType.existsRecursively(_.isInstanceOf[FileType])) {
+      throw QueryCompilationErrors.unsupportedFileTypeError()
+    }
+  }
+
+  private[sql] def failIfVectorTypeDisabled(dataType: DataType, conf: SQLConf): Unit = {
+    if (!conf.isVectorTypeEnabled && dataType.existsRecursively(_.isInstanceOf[VectorDataType])) {
+      failIfFileTypeDisabled(dataType, conf)
+      throw DataTypeErrors.vectorTypeNotEnabledError()
+    }
+  }
+
+  private[sql] def failIfPythonTypeDisabled(dataType: DataType, conf: SQLConf): Unit = {
+    checkPreviewTypes(dataType, conf, checkUuid = false)
+  }
+
   def failUnsupportedDataType(dataType: DataType, conf: SQLConf): Unit = {
     if (!conf.isTimeTypeEnabled && dataType.existsRecursively(_.isInstanceOf[TimeType])) {
       throw QueryCompilationErrors.unsupportedTimeTypeError()
@@ -165,13 +192,36 @@ object TypeUtils extends QueryErrorsBase {
     if (!conf.timestampNanosTypesEnabled && containsTimestampNanosType(dataType)) {
       throw DataTypeErrors.timestampNanosTypesNotEnabledError()
     }
-    if (!conf.isFileTypeEnabled && dataType.existsRecursively(_.isInstanceOf[FileType])) {
-      throw QueryCompilationErrors.unsupportedFileTypeError()
-    }
+    checkPreviewTypes(dataType, conf, checkUuid = true)
     if (!conf.geospatialEnabled && dataType.existsRecursively(isGeoSpatialType)) {
       throw new org.apache.spark.sql.AnalysisException(
         errorClass = "UNSUPPORTED_FEATURE.GEOSPATIAL_DISABLED",
         messageParameters = scala.collection.immutable.Map.empty)
+    }
+  }
+
+  private def checkPreviewTypes(dataType: DataType, conf: SQLConf, checkUuid: Boolean): Unit = {
+    val fileTypeDisabled = !conf.isFileTypeEnabled
+    lazy val vectorTypeDisabled = !conf.isVectorTypeEnabled
+    lazy val uuidDisabled = checkUuid && !conf.isUuidTypeEnabled
+    // When FILE is disabled, reuse its traversal for VECTOR and UUID so ordinary schemas
+    // need neither an extra traversal nor a lookup of the other two settings.
+    def isDisabledPreviewType(t: DataType): Boolean = t match {
+      case _: FileType => fileTypeDisabled
+      case _: VectorDataType => vectorTypeDisabled
+      case _: UuidType => uuidDisabled
+      case _ => false
+    }
+    if ((fileTypeDisabled || vectorTypeDisabled || uuidDisabled) &&
+        dataType.existsRecursively(isDisabledPreviewType)) {
+      // Preserve error precedence regardless of the order of fields in the schema.
+      if (fileTypeDisabled && dataType.existsRecursively(_.isInstanceOf[FileType])) {
+        throw QueryCompilationErrors.unsupportedFileTypeError()
+      }
+      if (vectorTypeDisabled && dataType.existsRecursively(_.isInstanceOf[VectorDataType])) {
+        throw DataTypeErrors.vectorTypeNotEnabledError()
+      }
+      throw QueryCompilationErrors.unsupportedUuidTypeError()
     }
   }
 

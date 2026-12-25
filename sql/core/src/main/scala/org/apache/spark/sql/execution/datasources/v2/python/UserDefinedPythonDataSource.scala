@@ -34,7 +34,7 @@ import org.apache.spark.sql.catalyst.expressions.PythonUDF
 import org.apache.spark.sql.catalyst.expressions.variant.VariantExpressionEvalUtils
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
+import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, TypeUtils}
 import org.apache.spark.sql.connector.distributions.{Distribution, Distributions}
 import org.apache.spark.sql.connector.expressions.{Expressions, FieldReference, NamedReference, NullOrdering, SortDirection, SortOrder => V2SortOrder}
 import org.apache.spark.sql.connector.expressions.filter.{Predicate => V2Predicate}
@@ -391,6 +391,8 @@ private class UserDefinedPythonDataSourceRunner(
 
   override val workerModule = "pyspark.sql.worker.create_data_source"
 
+  override protected def endsOnInterrupt: Boolean = true
+
   override protected def runnerConf: Map[String, String] = {
     super.runnerConf ++ SQLConf.get.pythonDataSourceProfiler.map(p =>
       Map(SQLConf.PYTHON_DATA_SOURCE_PROFILER.key -> p)
@@ -440,6 +442,7 @@ private class UserDefinedPythonDataSourceRunner(
     if (!schema.isInstanceOf[StructType]) {
       throw QueryCompilationErrors.schemaIsNotStructTypeError(schemaStr, schema)
     }
+    TypeUtils.failIfPythonTypeDisabled(schema, SQLConf.get)
 
     PythonDataSourceCreationResult(
       dataSource = pickledDataSourceInstance,
@@ -520,6 +523,8 @@ private class UserDefinedPythonDataSourceFilterPushdownRunner(
 
   // See the logic in `pyspark.sql.worker.data_source_pushdown_filters.py`.
   override val workerModule = "pyspark.sql.worker.data_source_pushdown_filters"
+
+  override protected def endsOnInterrupt: Boolean = true
 
   override protected def runnerConf: Map[String, String] = {
     super.runnerConf ++ SQLConf.get.pythonDataSourceProfiler.map(p =>
@@ -769,6 +774,8 @@ private[python] class UserDefinedPythonDataSourceLookupPlanRunner(
 
   // See the logic in `pyspark.sql.worker.plan_data_source_lookup.py`.
   override val workerModule = "pyspark.sql.worker.plan_data_source_lookup"
+
+  override protected def endsOnInterrupt: Boolean = true
 
   /** The inputs of the planning call, which decide its result. */
   def cacheKey: PythonLookupPlanKey = PythonLookupPlanKey(
@@ -1043,6 +1050,8 @@ private class UserDefinedPythonDataSourceReadRunner(
 
   // See the logic in `pyspark.sql.worker.plan_data_source_read.py`.
   override val workerModule = "pyspark.sql.worker.plan_data_source_read"
+
+  override protected def endsOnInterrupt: Boolean = true
 
   override protected def runnerConf: Map[String, String] = {
     super.runnerConf ++ SQLConf.get.pythonDataSourceProfiler.map(p =>

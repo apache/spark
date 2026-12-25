@@ -254,8 +254,10 @@ case class DropTableCommand(
       }
 
       try {
-        sparkSession.sharedState.cacheManager.uncacheQuery(
-          sparkSession.table(tableName), cascade = true)
+        // Like UNCACHE TABLE, this also removes the entries that read the table through a relation
+        // of other CHAR/VARCHAR typing, which do not match the plan of this read.
+        CommandUtils.uncacheTableOrView(
+          sparkSession, sparkSession.table(tableName).queryExecution.analyzed, cascade = true)
       } catch {
         case NonFatal(e) => log.warn(e.toString, e)
       }
@@ -620,8 +622,16 @@ case class AlterTableAddPartitionCommand(
     // Also the request to metastore times out when adding lot of partitions in one shot.
     // we should split them into smaller batches
     val batchSize = sparkSession.sessionState.conf.getConf(SQLConf.ADD_PARTITION_BATCH_SIZE)
+    var added = false
     parts.iterator.grouped(batchSize).foreach { batch =>
-      catalog.createPartitions(table.identifier, batch, ignoreIfExists = ifNotExists)
+      try {
+        catalog.createPartitions(table.identifier, batch, ignoreIfExists = ifNotExists)
+      } catch {
+        case NonFatal(e) if added =>
+          DDLUtils.tryRefreshTable(sparkSession, table.identifier.quotedString)
+          throw e
+      }
+      added = true
     }
 
     sparkSession.catalog.refreshTable(table.identifier.quotedString)
@@ -795,57 +805,56 @@ case class RepairTableCommand(
       dropPartitions(catalog, fs)
     } else 0
     val addedAmount = if (enableAddPartitions) {
-      val threshold = spark.sparkContext.conf.get(RDD_PARALLEL_LISTING_THRESHOLD)
-      val pathFilter = getPathFilter(hadoopConf)
+      try {
+        val threshold = spark.sparkContext.conf.get(RDD_PARALLEL_LISTING_THRESHOLD)
+        val pathFilter = getPathFilter(hadoopConf)
 
-      val evalPool = ThreadUtils.newForkJoinPool("RepairTableCommand", 8)
-      val partitionSpecsAndLocs: Seq[(TablePartitionSpec, Path)] =
-        try {
-          scanPartitions(spark, fs, pathFilter, root, Map(), table.partitionColumnNames, threshold,
-            spark.sessionState.conf.resolver, new ForkJoinTaskSupport(evalPool))
-        } finally {
-          evalPool.shutdown()
-        }
-      val notNullColumns = table.partitionSchema.filterNot(_.nullable).map(_.name).toSet
-      val nullValueColumns = partitionSpecsAndLocs.flatMap { case (spec, _) =>
-        val columns = spec.collect {
-          case (k, ExternalCatalogUtils.DEFAULT_PARTITION_NAME) if notNullColumns(k) => k
-        }
-        if (columns.isEmpty || catalog.listPartitionNames(table.identifier, Some(spec)).nonEmpty) {
-          Nil
+        val evalPool = ThreadUtils.newForkJoinPool("RepairTableCommand", 8)
+        val partitionSpecsAndLocs: Seq[(TablePartitionSpec, Path)] =
+          try {
+            scanPartitions(spark, fs, pathFilter, root, Map(), table.partitionColumnNames,
+              threshold, spark.sessionState.conf.resolver, new ForkJoinTaskSupport(evalPool))
+          } finally {
+            evalPool.shutdown()
+          }
+        val notNullColumns = table.partitionSchema.filterNot(_.nullable).map(_.name).toSet
+        val nullValueColumns = partitionSpecsAndLocs.flatMap { case (spec, _) =>
+          val columns = spec.collect {
+            case (k, ExternalCatalogUtils.DEFAULT_PARTITION_NAME) if notNullColumns(k) => k
+          }
+          if (columns.isEmpty ||
+              catalog.listPartitionNames(table.identifier, Some(spec)).nonEmpty) {
+            Nil
+          } else {
+            columns
+          }
+        }.toSet
+        DDLUtils.verifyNotNullPartitionColumns(spark, table, nullValueColumns)
+        val total = partitionSpecsAndLocs.length
+        logInfo(log"Found ${MDC(LogKeys.NUM_PARTITIONS, total)} partitions " +
+          log"in ${MDC(LogKeys.PATH, root)}")
+
+        val partitionStats = if (spark.sessionState.conf.gatherFastStats) {
+          gatherPartitionStats(spark, partitionSpecsAndLocs, fs, pathFilter, threshold)
         } else {
-          columns
+          Map.empty[Path, PartitionStatistics]
         }
-      }.toSet
-      DDLUtils.verifyNotNullPartitionColumns(spark, table, nullValueColumns)
-      val total = partitionSpecsAndLocs.length
-      logInfo(log"Found ${MDC(LogKeys.NUM_PARTITIONS, total)} partitions " +
-        log"in ${MDC(LogKeys.PATH, root)}")
+        logInfo(log"Finished to gather the fast stats for all " +
+          log"${MDC(LogKeys.NUM_PARTITIONS, total)} partitions.")
 
-      val partitionStats = if (spark.sessionState.conf.gatherFastStats) {
-        gatherPartitionStats(spark, partitionSpecsAndLocs, fs, pathFilter, threshold)
-      } else {
-        Map.empty[Path, PartitionStatistics]
+        addPartitions(spark, table, partitionSpecsAndLocs, partitionStats)
+        total
+      } catch {
+        case NonFatal(e) if droppedAmount > 0 =>
+          DDLUtils.tryRefreshTable(spark, tableIdentWithDB)
+          throw e
       }
-      logInfo(log"Finished to gather the fast stats for all " +
-        log"${MDC(LogKeys.NUM_PARTITIONS, total)} partitions.")
-
-      addPartitions(spark, table, partitionSpecsAndLocs, partitionStats)
-      total
     } else 0
     // Updates the table to indicate that its partition metadata is stored in the Hive metastore.
     // This is always the case for Hive format tables, but is not true for Datasource tables created
     // before Spark 2.1 unless they are converted via `msck repair table`.
     spark.sessionState.catalog.alterTable(table.copy(tracksPartitionsInCatalog = true))
-    try {
-      spark.catalog.refreshTable(tableIdentWithDB)
-    } catch {
-      case NonFatal(e) =>
-        logError(log"Cannot refresh the table '${MDC(LogKeys.TABLE_NAME, tableIdentWithDB)}'. " +
-          log"A query of the table might return wrong result if the table was cached. " +
-          log"To avoid such issue, you should uncache the table manually via the UNCACHE TABLE " +
-          log"command after table recovering will complete fully.", e)
-    }
+    DDLUtils.tryRefreshTable(spark, tableIdentWithDB)
     logInfo(log"Recovered all partitions: " +
       log"added (${MDC(LogKeys.NUM_ADDED_PARTITIONS, addedAmount)}), " +
       log"dropped (${MDC(LogKeys.NUM_DROPPED_PARTITIONS, droppedAmount)}).")
@@ -967,7 +976,13 @@ case class RepairTableCommand(
           table.storage.copy(locationUri = Some(location.toUri)),
           params)
       }
-      spark.sessionState.catalog.createPartitions(tableName, parts, ignoreIfExists = true)
+      try {
+        spark.sessionState.catalog.createPartitions(tableName, parts, ignoreIfExists = true)
+      } catch {
+        case NonFatal(e) if done > 0 =>
+          DDLUtils.tryRefreshTable(spark, table.identifier.quotedString)
+          throw e
+      }
       done += parts.length
       logDebug(s"Recovered ${parts.length} partitions ($done/$total so far)")
     }
@@ -1148,6 +1163,21 @@ object DDLUtils extends Logging {
       spark.table(table.identifier.quotedString).schema
         .find(f => !f.nullable && nullValueColumns.contains(f.name))
         .foreach(f => throw notNullAssertViolation(s"\n${f.name}\n"))
+    }
+  }
+
+  /**
+   * Refreshes the table, and logs an error instead of throwing it when the refresh fails.
+   */
+  def tryRefreshTable(spark: SparkSession, tableName: String): Unit = {
+    try {
+      spark.catalog.refreshTable(tableName)
+    } catch {
+      case NonFatal(e) =>
+        logError(log"Cannot refresh the table '${MDC(LogKeys.TABLE_NAME, tableName)}'. " +
+          log"A query of the table might return wrong result if the table was cached. " +
+          log"To avoid such issue, you should uncache the table manually via the UNCACHE TABLE " +
+          log"command.", e)
     }
   }
 

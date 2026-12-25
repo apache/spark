@@ -60,9 +60,12 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
   }
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    // standardSemantics takes precedence over legacy charVarcharAsString.
-    if (conf.charVarcharAsString && !conf.charVarcharStandardSemantics) {
-      return plan
+    // standardSemantics takes precedence over legacy charVarcharAsString. The single-pass
+    // resolver makes the same decision when it pads the comparisons with an outer reference of a
+    // subquery it resolves.
+    val padCharCol = ApplyCharTypePaddingHelper.stringComparisonPadCharCol(conf) match {
+      case Some(padCharCol) => padCharCol
+      case None => return plan
     }
 
     if (conf.charVarcharStandardSemantics && !conf.readSideCharPadding) {
@@ -86,10 +89,9 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
         val flagOn = conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED)
         val newPlan = padRelations(plan, mode, scanOwned = flagOn)
         padRowLevelConditions(padDeleteConditions(
-          ApplyCharTypePaddingHelper.paddingForStringComparison(newPlan, padCharCol = false)))
+          ApplyCharTypePaddingHelper.paddingForStringComparison(newPlan, padCharCol)))
       case None =>
-        ApplyCharTypePaddingHelper.paddingForStringComparison(
-          plan, padCharCol = !conf.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_PREDICATE))
+        ApplyCharTypePaddingHelper.paddingForStringComparison(plan, padCharCol)
     }
   }
 
@@ -168,9 +170,13 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
           raw.copyTagsFrom(r)
           raw
         }
+        // Like the padding of other relations, it keeps the type of the column, which the plan
+        // above it was resolved against: under first-class CHAR/VARCHAR typing, a column that the
+        // relation keeps as STRING with CHAR/VARCHAR metadata is padded as STRING.
         val (read, mapping) = ApplyCharTypePaddingHelper.readSidePadding(r, cleanedRelation,
           attr => CharVarcharUtils.getRawType(attr.metadata).map { raw =>
-            CharVarcharUtils.addPaddingForScan(attr, raw, mode, r.readPolicy.firstClassTypes,
+            lazy val firstClassTypes = CharVarcharUtils.hasCharVarchar(attr.dataType)
+            CharVarcharUtils.addPaddingForScan(attr, raw, mode, firstClassTypes,
               r.readPolicy.trustNestedNotNull)
           }.getOrElse(attr))
         read match {

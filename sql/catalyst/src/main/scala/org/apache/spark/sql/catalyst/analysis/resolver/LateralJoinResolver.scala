@@ -190,8 +190,10 @@ class LateralJoinResolver(resolver: Resolver, expressionResolver: ExpressionReso
    * `isSubqueryRoot = true`, resolve the inner plan, collect outer references, then pop all
    * scopes.
    *
-   * Outer references are collected using [[SubExprUtils.getOuterReferences]]. Only one level of
-   * correlation is supported.
+   * Outer references are collected using [[SubExprUtils.getOuterReferences]], after the string
+   * comparisons with CHAR columns that contain an outer reference are padded, see
+   * [[SubqueryExpressionResolver.padStringComparisons]]. Only one level of correlation is
+   * supported.
    *
    * The subquery mapping is collected on pop (`collectChildMapping = true`) so the caller can fold
    * the right output IDs into the parent mapping via
@@ -215,7 +217,9 @@ class LateralJoinResolver(resolver: Resolver, expressionResolver: ExpressionReso
     )
 
     try {
-      val resolvedPlan = resolver.resolve(unresolvedLateralJoin.right.plan)
+      val resolvedPlan = SubqueryExpressionResolver.padStringComparisons(
+        resolver.resolve(unresolvedLateralJoin.right.plan)
+      )
       val rightOutput = scopes.current.output
       val outerReferences = SubExprUtils.getOuterReferences(resolvedPlan)
 

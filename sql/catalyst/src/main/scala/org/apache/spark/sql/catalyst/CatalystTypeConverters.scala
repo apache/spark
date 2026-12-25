@@ -30,7 +30,7 @@ import scala.language.existentials
 import org.apache.spark.SparkIllegalArgumentException
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.types.ops.TypeOps
+import org.apache.spark.sql.catalyst.types.ops.{FileTypeOps, TypeOps, UuidTypeOps}
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -83,7 +83,7 @@ object CatalystTypeConverters {
       case udt: UserDefinedType[_] => UDTConverter(udt)
       case arrayType: ArrayType => ArrayConverter(arrayType.elementType)
       case mapType: MapType => MapConverter(mapType.keyType, mapType.valueType)
-      case structType: StructType => StructConverter(structType)
+      case StructLike(fields) => StructConverter(dataType, fields)
       case c: CharType => new CharConverter(c.length)
       case v: VarcharType => new VarcharConverter(v.length)
       case _: StringType => StringConverter
@@ -106,6 +106,12 @@ object CatalystTypeConverters {
       case DoubleType => DoubleConverter
       case DayTimeIntervalType(_, endField) => DurationConverter(endField)
       case YearMonthIntervalType(_, endField) => PeriodConverter(endField)
+      // VECTOR has no physical representation yet. Only nulls can cross this boundary.
+      case vector: VectorDataType =>
+        new IdentityConverter(vector) {
+          override def toCatalystImpl(scalaValue: Any): Any =
+            throwInvalidExternalValue(scalaValue, vector.sql)
+        }
       case dataType: DataType => IdentityConverter(dataType)
     }
     converter.asInstanceOf[CatalystTypeConverter[Any, Any, Any]]
@@ -282,9 +288,14 @@ object CatalystTypeConverters {
   }
 
   private case class StructConverter(
-      structType: StructType) extends CatalystTypeConverter[Any, Row, InternalRow] {
+      dataType: DataType,
+      fields: Array[StructField]) extends CatalystTypeConverter[Any, Row, InternalRow] {
 
-    private[this] val converters = structType.fields.map { f => getConverterForType(f.dataType) }
+    private[this] val converters = fields.map { f => getConverterForType(f.dataType) }
+    private[this] val schema = dataType match {
+      case structType: StructType => structType
+      case _ => StructType(fields)
+    }
 
     override def toCatalystImpl(scalaValue: Any): InternalRow = scalaValue match {
       case row: Row =>
@@ -297,15 +308,15 @@ object CatalystTypeConverters {
         new GenericInternalRow(ar)
 
       case p: Product =>
-        val ar = new Array[Any](structType.size)
+        val ar = new Array[Any](fields.length)
         val iter = p.productIterator
         var idx = 0
-        while (idx < structType.size) {
+        while (idx < fields.length) {
           ar(idx) = converters(idx).toCatalyst(iter.next())
           idx += 1
         }
         new GenericInternalRow(ar)
-      case other => throwInvalidExternalValue(other, structType.catalogString)
+      case other => throwInvalidExternalValue(other, dataType.catalogString)
     }
 
     override def toScala(row: InternalRow): Row = {
@@ -318,12 +329,12 @@ object CatalystTypeConverters {
           ar(idx) = converters(idx).toScala(row, idx)
           idx += 1
         }
-        new GenericRowWithSchema(ar, structType)
+        new GenericRowWithSchema(ar, schema)
       }
     }
 
     override def toScalaImpl(row: InternalRow, column: Int): Row =
-      toScala(row.getStruct(column, structType.size))
+      toScala(row.getStruct(column, fields.length))
   }
 
   private class CharConverter(length: Int) extends CatalystTypeConverter[Any, String, UTF8String] {
@@ -617,6 +628,8 @@ object CatalystTypeConverters {
    *  This is used to create an RDD or test results with correct types for Catalyst.
    */
   def convertToCatalyst(a: Any): Any = a match {
+    // With the preview off, preserve external UUIDs (e.g. UDT filter values) unchanged.
+    case u: java.util.UUID if SQLConf.get.isUuidTypeEnabled => UuidTypeOps.toCatalyst(u)
     case s: String => StringConverter.toCatalyst(s)
     case c: Char => StringConverter.toCatalyst(c.toString)
     case d: Date => DateConverter.toCatalyst(d)
@@ -638,6 +651,9 @@ object CatalystTypeConverters {
     case arr: Array[Byte] => arr
     case g: org.apache.spark.sql.types.Geometry => STUtils.stGeomFromWKB(g.getBytes, g.getSrid)
     case g: org.apache.spark.sql.types.Geography => STUtils.stGeogFromWKB(g.getBytes, g.getSrid)
+    // A FILE value read through a Row encoder, such as a transformWithState state value that the
+    // state server sends to Python, is a FileRef; Catalyst stores it as the row of its fields.
+    case f: org.apache.spark.sql.types.FileRef => FileTypeOps.fromFileRef(f)
     case arr: Array[Char] => StringConverter.toCatalyst(arr)
     case arr: Array[_] => new GenericArrayData(arr.map(convertToCatalyst))
     case map: Map[_, _] =>

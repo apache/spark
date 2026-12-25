@@ -716,7 +716,7 @@ abstract class HashExpression[E] extends Expression {
     case CalendarIntervalType => genHashCalendarInterval(input, result)
     case _: DayTimeIntervalType => genHashLong(input, result)
     case _: YearMonthIntervalType => genHashInt(input, result)
-    case BinaryType => genHashBytes(input, result)
+    case BinaryType | UuidType => genHashBytes(input, result)
     case VariantType => genHashVariant(input, result)
     case st: StringType => genHashString(ctx, st, input, result)
     case ArrayType(et, containsNull) => genHashForArray(ctx, input, result, et, containsNull)

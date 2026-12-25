@@ -24,12 +24,12 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
 import org.apache.spark.sql.catalyst.analysis.ResolveWithCTE.checkIfSelfReferenceIsPlacedCorrectly
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, FileTypeDeduplicatingAggregates, ListAgg, Measure}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, CollectWithOrdering, FileTypeDeduplicatingAggregates, Measure}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.streaming.WriteToStream
 import org.apache.spark.sql.catalyst.trees.TreeNode
-import org.apache.spark.sql.catalyst.trees.TreePattern.{LATERAL_COLUMN_ALIAS_REFERENCE, PLAN_EXPRESSION, UNRESOLVED_WINDOW_EXPRESSION}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{GENERATOR, LATERAL_COLUMN_ALIAS_REFERENCE, PLAN_EXPRESSION, PYTHON_UDF, UNRESOLVED_WINDOW_EXPRESSION}
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, MetadataColumnHelper, StoredExpressionText, StringUtils, TypeUtils}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, LookupCatalog, SupportsWrite, TableCapability}
 import org.apache.spark.sql.connector.catalog.constraints.Check
@@ -156,6 +156,21 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
         r.partitionExpressions.find(e => hasVariantType(e.dataType))
       case _ => None
     }
+
+  // The FILE grouping key of a stateful processor (transformWithState in Scala, Java and
+  // Python, transformWithStateInPandas, applyInPandasWithState, and mapGroupsWithState and
+  // flatMapGroupsWithState in Scala and Java), if any.
+  protected def fileTransformWithStateKey(plan: LogicalPlan): Option[Attribute] = plan match {
+    case t: TransformWithState =>
+      t.groupingAttributes.find(a => hasFileType(a.dataType))
+    case t: TransformWithStateInPySpark =>
+      t.child.output.take(t.groupingAttributesLen).find(a => hasFileType(a.dataType))
+    case f: FlatMapGroupsInPandasWithState =>
+      f.groupingAttributes.find(a => hasFileType(a.dataType))
+    case f: FlatMapGroupsWithState =>
+      f.groupingAttributes.find(a => hasFileType(a.dataType))
+    case _ => None
+  }
 
   // Covers both REPARTITION / DISTRIBUTE BY and the REBALANCE hint.
   protected def fileExprInPartitionExpression(plan: LogicalPlan): Option[Expression] =
@@ -713,9 +728,9 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               errorClass = "WINDOW_FUNCTION_WITHOUT_OVER_CLAUSE",
               messageParameters = Map("funcName" -> toSQLExpr(w)))
 
-          case agg @ AggregateExpression(listAgg: ListAgg, _, _, _, _)
-            if agg.isDistinct && listAgg.hasDistinctOrderAmbiguity =>
-              listAgg.throwDistinctOrderError()
+          case agg @ AggregateExpression(collect: CollectWithOrdering, _, _, _, _)
+            if agg.isDistinct && collect.hasDistinctOrderAmbiguity =>
+              collect.throwDistinctOrderError()
 
           case expr @ FileTypeDeduplicatingAggregates.RejectedDistinct(mismatch) =>
             expr.dataTypeMismatch(expr, mismatch)
@@ -1308,6 +1323,16 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
                 "expr" -> toSQLExpr(variantExpr),
                 "dataType" -> toSQLType(variantExpr.dataType)))
 
+          // FILE has no defined equality, so, as in GROUP BY, it cannot be the grouping key of
+          // a stateful processor.
+          case t if fileTransformWithStateKey(t).isDefined =>
+            val key = fileTransformWithStateKey(t).get
+            t.failAnalysis(
+              errorClass = "GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE",
+              messageParameters = Map(
+                "sqlExpr" -> toSQLExpr(key),
+                "dataType" -> toSQLType(key.dataType)))
+
           // FILE is not comparable, so it cannot be a partitioning/DISTRIBUTE BY key.
           case o if fileExprInPartitionExpression(o).isDefined =>
             val fileExpr = fileExprInPartitionExpression(o).get
@@ -1378,6 +1403,7 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
     }
     checkCollectedMetrics(plan)
     checkFileTypeInUserDefinedRoutines(plan)
+    checkPythonFunctionTypes(plan)
     extendedCheckRules.foreach(_(plan))
     plan.foreachUp {
       case o if !o.resolved =>
@@ -1405,6 +1431,33 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
    * `checkAnalysis0`, sub-plans that are already analyzed are skipped, as they were checked when
    * they were analyzed.
    */
+  /**
+   * Checks for disabled FILE and VECTOR types in Python function results, including the rows
+   * returned by map and grouped functions, the buffer schema of a Python aggregator, and the
+   * element schema of a Python UDTF. Check during analysis so the session analyzing the query
+   * supplies the settings, regardless of where the function call was built. As in `checkAnalysis0`,
+   * skip already analyzed sub-plans.
+   */
+  private def checkPythonFunctionTypes(plan: LogicalPlan): Unit = {
+    val conf = SQLConf.get
+    def check(operator: LogicalPlan): Unit = if (!operator.analyzed) {
+      operator.expressions.foreach(_.foreach {
+        case udf: PythonUDF => TypeUtils.failIfPythonTypeDisabled(udf.dataType, conf)
+        case udaf: PythonUDAF => TypeUtils.failIfPythonTypeDisabled(udaf.dataType, conf)
+        case agg: PythonAggregate =>
+          TypeUtils.failIfPythonTypeDisabled(agg.dataType, conf)
+          TypeUtils.failIfPythonTypeDisabled(agg.bufferSchema, conf)
+        case udtf: PythonUDTF => TypeUtils.failIfPythonTypeDisabled(udtf.elementSchema, conf)
+        case _ =>
+      })
+      operator.children.foreach(check)
+    }
+    if (plan.containsAnyPattern(PYTHON_UDF, GENERATOR) &&
+        (!conf.isFileTypeEnabled || !conf.isVectorTypeEnabled)) {
+      check(plan)
+    }
+  }
+
   private def checkFileTypeInUserDefinedRoutines(plan: LogicalPlan): Unit = {
     def check(operator: LogicalPlan): Unit = if (!operator.analyzed) {
       operator.expressions.foreach(_.foreach {

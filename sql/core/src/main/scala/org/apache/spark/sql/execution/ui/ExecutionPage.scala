@@ -153,25 +153,36 @@ class ExecutionPage(parent: SQLTab) extends WebUIPage("execution") with Logging 
       graph: SparkPlanGraph): Seq[Node] = {
 
     <div>
-      <div>
+      <div class="d-flex align-items-center gap-3 mb-2">
         <span data-action="togglePlanViz">
-          <h4>
+          <h4 class="mb-0">
             <span id="plan-viz-graph-arrow" class="arrow-open"></span>
             <a>Plan Visualization</a>
           </h4>
         </span>
+        <div id="plan-viz-mode-group" class="btn-group btn-group-sm"
+             role="group" aria-label="Plan visualization mode">
+          <button type="button" class="btn btn-outline-secondary active"
+                  data-viz-mode="compact" aria-pressed="true"
+                  title="Compact nodes with zoom, search and detail side panel">Compact</button>
+          <button type="button" class="btn btn-outline-secondary"
+                  data-viz-mode="detailed" aria-pressed="false"
+                  title="Compact viewport with metric tables inside nodes">Detailed</button>
+          <button type="button" class="btn btn-outline-secondary"
+                  data-viz-mode="classic" aria-pressed="false"
+                  title="Classic view: full names and metrics in nodes, full-size graph">
+            Classic</button>
+        </div>
       </div>
 
       <div id="plan-viz-content" class="row">
         <div id="plan-viz-graph-col" class="col-12">
           <div id="plan-viz-graph">
-            <div>
-              <input type="checkbox" id="stageId-and-taskId-checkbox"></input>
-              <span>Show the Stage ID and Task ID that corresponds to the max metric</span>
-            </div>
-            <div>
-              <input type="checkbox" id="detailed-labels-checkbox"></input>
-              <span>Show metrics in graph nodes (detailed mode)</span>
+            <div class="form-check">
+              <input class="form-check-input" type="checkbox"
+                     id="stageId-and-taskId-checkbox"></input>
+              <label class="form-check-label" for="stageId-and-taskId-checkbox">
+                Show the Stage ID and Task ID that corresponds to the max metric</label>
             </div>
             <div id="plan-viz-zoom-toolbar" class="plan-viz-zoom-toolbar">
               <div id="plan-viz-search-collapsed" class="btn-group btn-group-sm me-2"

@@ -147,6 +147,47 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
     }
   }
 
+  test("variant_get and colon paths with [*]") {
+    withTempView("wildcard_v") {
+      Seq(
+        (1, """{"a":[{"b":1},{"c":2},{"b":3}]}""", "$.a[*].b"),
+        (2, """{"a":[{"b":"x"},{"b":null}]}""", "$.a[*]"),
+        (3, """{"a":5}""", "$.a[*]"),
+        (4, """[[1,2],[3]]""", "$[*][*]"),
+        (5, null, "$[*]")
+      ).toDF("id", "json", "path").select($"id", parse_json($"json").as("v"), $"path")
+        .createOrReplaceTempView("wildcard_v")
+      Seq("CODEGEN_ONLY", "NO_CODEGEN").foreach { codegenMode =>
+        withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> codegenMode) {
+          val colon = sql(
+            """SELECT to_json(v:a[*].b), v:a[*].b::string, v:a[*]['b']::array<string>,
+              |  to_json(v:[*][*]), v:[*][0]::array<int>
+              |FROM wildcard_v ORDER BY id""".stripMargin)
+          assert(sql("SELECT v:a[*].b, v:a[*] FROM wildcard_v").columns.toSeq == Seq("b", "a"))
+          checkAnswer(colon, Seq(
+            Row("[1,3]", "[1,3]", Seq("1", "3"), null, null),
+            Row("""["x",null]""", """["x",null]""", Seq("x", null), null, null),
+            Row(null, null, null, null, null),
+            Row(null, null, null, "[1,2,3]", Seq(1, 3)),
+            Row(null, null, null, null, null)))
+          checkAnswer(
+            sql(
+              """SELECT to_json(variant_get(v, '$.a[*].b')),
+                |  try_variant_get(v, '$.a[*].b', 'array<int>'),
+                |  try_variant_get(v, '$.a[*].b', 'int'),
+                |  to_json(variant_get(v, path))
+                |FROM wildcard_v ORDER BY id""".stripMargin),
+            Seq(
+              Row("[1,3]", Seq(1, 3), null, "[1,3]"),
+              Row("""["x",null]""", Seq(null, null), null, """[{"b":"x"},{"b":null}]"""),
+              Row(null, null, null, null),
+              Row(null, null, null, "[1,2,3]"),
+              Row(null, null, null, null)))
+        }
+      }
+    }
+  }
+
   test("variant colon paths retain the parse-time legacy mode") {
     for (legacy <- Seq(false, true); singlePass <- Seq(false, true)) {
       val plan = withSQLConf(

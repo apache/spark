@@ -249,16 +249,16 @@ class TimeTypeParquetOpsSuite extends SparkFunSuite {
     // `true` (SPARK-53368) is what writers such as Apache Arrow emit. TimeType is zone-less, so the
     // raw micros-of-day is pushed identically for either flag.
     assert(ParquetTypeOps.filterOpsFor(
-      LogicalTypeAnnotation.timeType(false, TimeUnit.MICROS), INT64).isDefined)
+      LogicalTypeAnnotation.timeType(false, TimeUnit.MICROS), INT64, 0).isDefined)
     assert(ParquetTypeOps.filterOpsFor(
-      LogicalTypeAnnotation.timeType(true, TimeUnit.MICROS), INT64).isDefined)
+      LogicalTypeAnnotation.timeType(true, TimeUnit.MICROS), INT64, 0).isDefined)
     // A different unit, primitive, or annotation kind is not a pushable TimeType encoding, so no
     // framework filter ops is returned (pushdown falls through).
     assert(ParquetTypeOps.filterOpsFor(
-      LogicalTypeAnnotation.timeType(false, TimeUnit.NANOS), INT64).isEmpty)
+      LogicalTypeAnnotation.timeType(false, TimeUnit.NANOS), INT64, 0).isEmpty)
     assert(ParquetTypeOps.filterOpsFor(
-      LogicalTypeAnnotation.timeType(false, TimeUnit.MICROS), INT32).isEmpty)
-    assert(ParquetTypeOps.filterOpsFor(null, INT64).isEmpty)
+      LogicalTypeAnnotation.timeType(false, TimeUnit.MICROS), INT32, 0).isEmpty)
+    assert(ParquetTypeOps.filterOpsFor(null, INT64, 0).isEmpty)
   }
 
   // ---------- helper ----------

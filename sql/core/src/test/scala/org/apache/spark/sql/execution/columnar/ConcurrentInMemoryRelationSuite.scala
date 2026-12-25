@@ -36,10 +36,8 @@ import org.apache.spark.util.{ThreadUtils, Utils}
  * Regression test for SPARK-57547: concurrent first-touch of one cold table cache must not let
  * duplicate partition computes silently drop rows.
  *
- * AQE creates a separate `TableCacheQueryStageExec` for every reference to the same cache (table
- * cache stages are never reused), and each one submits its own build job over the shared cache RDD.
- * A query that references a cached relation several times therefore first-touches the cold cache
- * from several jobs at once. Spark has no global cross-executor "compute this partition once"
+ * AQE shares a cache build within a query, but concurrent queries can still submit separate build
+ * jobs over the shared cache RDD. Spark has no global cross-executor "compute this partition once"
  * barrier, so the same partition can be computed by multiple executors. If the cache decided it was
  * "loaded" from a raw task-completion count (the legacy behavior), those duplicate completions
  * could push the count to the partition count while a row-producing partition was still being
@@ -91,8 +89,8 @@ class ConcurrentInMemoryRelationSuite extends SparkFunSuite with LocalSparkConte
    * neither is pruned as an empty task), but only the `skewKey` bucket produces OUTPUT rows -- so
    * one partition is row-producing and the other produces zero rows. A two-stage gate blocks every
    * partition's build inside `mapPartitions` until released. `numReferences` threads each submit
-   * their own build job over the shared cache RDD (exactly as per-reference
-   * `TableCacheQueryStageExec`s do); on `local-cluster[4,1,...]` (= numReferences x cachePartitions
+   * their own build job over the shared cache RDD, as concurrent queries can do.
+   * On `local-cluster[4,1,...]` (= numReferences x cachePartitions
    * task slots, one task per executor) the empty-output partition is computed by both references on
    * two distinct executors.
    *
