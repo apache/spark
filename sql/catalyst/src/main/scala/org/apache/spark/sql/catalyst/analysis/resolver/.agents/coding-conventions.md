@@ -102,10 +102,11 @@ analyzers. Dual-run mode is the parity check that finds divergences. This has tw
     - `OperatorResolutionContextStack` for ordinal references.
     - `ExpressionTreeTraversalStack` for referenced attributes.
     - `NameScope` for column visibility and lateral column alias resolution.
-- **No thread locals.** Pass state through a state-management class:
+- **No new thread-local state.** Pass new state through a state-management class:
   `ExpressionResolutionContext`, `OperatorResolutionContextStack`, `ExpressionTreeTraversalStack`,
-  `NameScope` and others. The fixed-point analyzer uses `ThreadLocal[AnalysisContext]`. The
-  resolver does not.
+  `NameScope` and others. The resolver uses the existing `ThreadLocal[AnalysisContext]` of the
+  fixed-point analyzer in a few places, for example for the catalog and namespace of a view
+  (`ViewResolver`). Do not add new uses.
 - **Validate inline in the responsible resolver.**
   - A parent operator relies on validated children. Keep the error precedence of the fixed-point
     analyzer.

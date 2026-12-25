@@ -29,7 +29,7 @@ Single pass:
 - Never use recursive fields (`.output`, `.references`, `.expressions` and similar) or `collect`
   on existing plan nodes. Store state. `transform`, `foreach` and manual recursion are a last
   resort. A new tree can be traversed.
-- Do not use thread locals. Pass state through a state-management class
+- Do not add thread-local state. Pass new state through a state-management class
   (`ExpressionResolutionContext`, `OperatorResolutionContextStack`, `NameScope` and others).
 - Resolve a synthesized sub-plan inline. No later pass visits it.
 - A timezone-aware node in a synthesized sub-plan must get the session timezone at construction

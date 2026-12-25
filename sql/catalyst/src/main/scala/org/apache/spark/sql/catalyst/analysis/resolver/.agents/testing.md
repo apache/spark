@@ -162,11 +162,11 @@ withSQLConf(
   `PlanLogger` of single-pass. You can compare the two streams directly.
 - Only the single-pass `PlanLogger` emits `EXPRESSION_TREE_CHANGE_LOG_LEVEL` and
   `NAME_RESOLUTION_LOG_LEVEL`. They show what single-pass did at the divergence.
-- Select the log that fits the divergence: `nameResolutionLog` for `UNRESOLVED_COLUMN`,
-  `expressionTreeChangeLog` for type-coercion or alias differences, `planChangeLog` for
+- Select the log that fits the divergence: the name-resolution log for `UNRESOLVED_COLUMN`, the
+  expression-tree log for type-coercion or alias differences, the plan-change log for
   operator-shape differences.
-- Compare the two `planChangeLog` streams side by side. Read the single-pass expression-tree
-  stream and name-resolution stream. This is much more exact than a comparison of plan strings
+- Compare the two plan-change streams side by side. Read the single-pass expression-tree stream
+  and name-resolution stream. This is much more exact than a comparison of plan strings
   by eye.
 
 **4. Fix on the single-pass side only.** Compare the single-pass cause with what legacy did at

@@ -41,7 +41,8 @@ read and keeps both analyzers on the same metadata.
 ### Guards
 
 - **ResolverGuard** is a structural check on operators and expressions. Feature config flags gate
-  some of its checks. It does not resolve relation metadata. It is cheap and runs first.
+  some of its checks. It does not resolve relation metadata. It runs before single-pass
+  resolution.
 - **ExplicitlyUnsupportedResolverFeature** is the runtime fallback for known coverage gaps that
   the guard cannot see in the unresolved plan. Resolution finds these gaps after single-pass work
   started. A fallback at that time can add table metadata lookups and CPU/RAM work before
@@ -95,18 +96,18 @@ These are the key classes. The list is not complete.
   - A new frame is pushed for each expression tree. That is usually one frame for each operator,
     but nested subqueries add more frames.
   - `withNewTraversal()` propagates some parameters on push (e.g., `defaultCollation` for views).
-  - Examples of use: `sessionLocalTimeZone`, so that `CURRENT_TIMESTAMP` resolves correctly.
-    `referencedAttributes`, which `tryAddReferencedAttribute()` collects and
-    `getLastReferencedAttributes()` reads after resolution. This prevents a second traversal to
-    find the attributes that a filter or sort refers to.
+  - Examples of use: `sessionLocalTimeZone`, the timezone that resolution gives to
+    timezone-aware expressions. `referencedAttributes`, which `tryAddReferencedAttribute()`
+    collects and `getLastReferencedAttributes()` reads after resolution. This prevents a second
+    traversal to find the attributes that a filter or sort refers to.
 - **OperatorResolutionContextStack** is a stack of contexts, one for each operator. It propagates
   information up and down the operator tree during resolution.
   - `push()` propagates some parameters on push (e.g., `isResolvingTreeUnderHaving`).
   - Some state propagates from the child to the parent on pop (e.g., `hasGroupingAnalytics`).
-  - Examples of use: `ordinalReplacementExpressions`, which `AggregateResolver` sets before it
-    resolves expressions and `OrdinalResolver` reads, so that `GROUP BY 1` resolves to the
-    correct SELECT expression. `baseOperator`, which keeps the original Aggregate before LCA
-    wraps it with a Project, for post-hoc validation.
-    `subqueryOuterAggregateExpressionsAliased`, which accumulates during resolution: a child
-    subquery adds aggregate expressions to the map of the parent, so that they go to the nearest
-    outer Aggregate.
+  - Examples of the state of each context (`OperatorResolutionContext`):
+    `ordinalReplacementExpressions`, which `AggregateResolver` sets before it resolves
+    expressions and `OrdinalResolver` reads, so that `GROUP BY 1` resolves to the correct SELECT
+    expression. `baseOperator`, which keeps the original operator (for example an Aggregate) when
+    a Project goes on top of it, to validate the original operator. A child subquery adds its
+    aggregate expressions to the context of the outer operator
+    (`addSubqueryAggregateExpression`), so that they go to the nearest outer Aggregate.

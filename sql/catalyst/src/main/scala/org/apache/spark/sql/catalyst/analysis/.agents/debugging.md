@@ -15,8 +15,9 @@ The common bug classes and their sources:
 - **Rule-order regressions.** A change of the rule order causes regressions.
 - **Nested views and large plans.** The `ResolveRelations` rule runs the analyzer recursively for
   each view body. The long-term fix is the single-pass resolver.
-- **DataFrame expression-ID volatility.** IDs are volatile. They differ between Spark Connect,
-  which sends unresolved plans, and classic Spark, which analyzes each DataFrame eagerly.
+- **DataFrame plans differ by client.** Spark Connect sends unresolved plans and resolves columns
+  by plan ID. Classic Spark analyzes each DataFrame eagerly, so its plans carry expression IDs
+  that an earlier analysis assigned.
 - **ANSI mode.** ANSI mode is on by default (`spark.sql.ansi.enabled`). A query can fail with ANSI
   mode and pass without it because of stricter casts.
 
@@ -61,8 +62,8 @@ the parser can reject.
 - In Spark Connect, `SparkConnectPlanner` sets a `PLAN_ID_TAG` (`Long`) on each plan node. An
   `UnresolvedAttribute` carries the plan ID of its node, and the analyzer uses these IDs to
   resolve columns.
-- A common failure: a rule replaces a node (e.g. `Pivot` with `Project`/`Aggregate`) and does not
-  copy the tag. Then a later `withColumn` that refers to columns by name fails to resolve.
+- If a rule replaces a node and does not copy the tag, a later reference to a column of that
+  DataFrame can fail to resolve.
 - When a rule replaces a node, copy the tags with `copyTagsFrom` or `mergeTagsFrom`.
 - For an issue that only Spark Connect shows, write the regression test in
   `ClientE2ETestSuite`.
