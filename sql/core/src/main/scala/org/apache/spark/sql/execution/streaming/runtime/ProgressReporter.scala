@@ -458,6 +458,10 @@ abstract class ProgressContext(
         case node: StreamSourceAwareSparkPlan if node.getStream.isDefined =>
           val numRows = node.metrics.get("numOutputRows").map(_.value).getOrElse(0L)
           node.getStream.get -> numRows
+      }.filter { case (stream, _) =>
+        // SPARK-63113: the relation that replaces a source without data names the source too.
+        // Such a source has no new data and no input rows.
+        sources.contains(stream)
       }
 
     val capturedSources = sourceToInputRowsTuples.map(_._1).toSet

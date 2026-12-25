@@ -35,11 +35,11 @@ import org.apache.spark.metrics.source.CodegenMetrics
 import org.apache.spark.rdd.{MapPartitionsWithEvaluatorRDD, RDD}
 import org.apache.spark.sql.{DataFrame, Dataset, Row, SaveMode}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, Cast, CodegenObjectFactoryMode, Expression, IsNotNull, Literal, TransformExpression, Unnest, With}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, CaseWhen, Cast, CodegenObjectFactoryMode, Expression, IsNotNull, Literal, TransformExpression, Unnest, With}
 import org.apache.spark.sql.catalyst.expressions.codegen.{ByteCodeStats, CodeAndComment, CodegenContext, CodeGenerator, ExprCode, ExprValue, GlobalValue, JavaCode, WholeStageSplit, WholeStageSplitKey}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, LeftSingle}
-import org.apache.spark.sql.catalyst.plans.logical.{Generate, MergeRows, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, Generate, MergeRows, Project}
 import org.apache.spark.sql.catalyst.plans.logical.MergeRows.{Keep, Update}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.classic
@@ -4664,16 +4664,20 @@ class WholeStageCodegenSuite extends SharedSparkSession
         }
       }
     }
-    // `(a + c) + b` in the IF branch of the first conjunct is `(a + b) + c`, common to the next
-    // two conjuncts, under the canonicalization of `+`, but holds no `a + b`, common to the last
-    // three. `a + b` is evaluated before the first conjunct, which the function of `(a + b) + c`
-    // reads, not before the second, or `(a + b) + c` would read the previous row's `a + b`, -5,
-    // and drop the last row. The filter runs through the generated predicate both when the
-    // optimizer filters the local data, with `ConvertToLocalRelation`, which the shared session
-    // excludes, and in `FilterExec` without whole-stage codegen.
-    val localData = "SELECT a FROM VALUES (3, 3, 1, 1, 0), (-5, 0, 1, 1, 0), (3, 3, 1, 1, 1) " +
-      "AS t(a, b, c, d, x) WHERE IF(x > 0, a + c + b, d) > 0 AND a + b + c > 1 AND " +
-      "a + b + c < 10 AND a + b > 5"
+    // `(a + b) + c` on the right side of the OR in the first conjunct is common to the next two
+    // conjuncts, which hold `(a + c) + b`, equal to it under the canonicalization of `+`, but not
+    // `a + b`, which is common to the first copy, the one that `EquivalentExpressions` keeps, and
+    // the last two conjuncts. `a + b` is evaluated before the second conjunct, which the function
+    // of `(a + b) + c` reads, not before the fourth, or `(a + b) + c` would read the previous
+    // row's `a + b`. The middle row passes the first conjunct on `d > 100`, without evaluating
+    // `a + b + c` there, and is dropped at the second, after `a + b` holds -5, so the last row,
+    // which passes every conjunct, would be dropped if it read that state. The filter runs
+    // through the generated predicate both when the optimizer filters the local data, with
+    // `ConvertToLocalRelation`, which the shared session excludes, and in `FilterExec` without
+    // whole-stage codegen.
+    val localData = "SELECT a FROM VALUES (3, 3, 1, 1), (-5, 0, 1, 101), (3, 3, 1, 1) " +
+      "AS t(a, b, c, d) WHERE (d > 100 OR a + b + c > 0) AND a + c + b > 1 AND a + c + b < 10 " +
+      "AND a + b > 5 AND a + b < 100"
     Seq(
       SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "",
       SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false").foreach { conf =>
@@ -4697,6 +4701,153 @@ class WholeStageCodegenSuite extends SharedSparkSession
             .where("x > (SELECT max(k) - 20 FROM u) AND y + 1 > 0 AND y + 1 < 100")
             .selectExpr("count(*)"),
           Row(10))
+      }
+    }
+  }
+
+  test("SPARK-60774: a filter does not evaluate a common subexpression before a conjunct " +
+      "that holds it only where it may not be evaluated") {
+    withTable("t") {
+      sql("CREATE TABLE t USING parquet AS SELECT * FROM VALUES " +
+        "(NULL, 2147483647), (1, 5), (0, 0) AS v(a, y)")
+      // `y + 1` is common to the last two conjuncts, and the first one holds it only in the THEN
+      // branch of its CASE WHEN, which the first row does not take. So `y + 1` is evaluated
+      // before the second conjunct, not before the first, and does not overflow on the first
+      // row, which the FALSE first conjunct drops, as `And.eval` does. The second row takes the
+      // branch, which evaluates `y + 1` itself, as its state is not evaluated yet there. With
+      // whole-stage codegen off, the condition is evaluated by a generated predicate with
+      // subexpression elimination. In the second query the CASE WHEN is itself common, to the
+      // first and the last conjuncts, and its state would evaluate `y + 1` first, so `y + 1` is
+      // not eliminated. Its ELSE is not foldable, so `PushFoldableIntoBranches` does not push
+      // the comparisons into the branches, and the optimized condition holds it twice.
+      withNullConjunctConfs(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true",
+          SQLConf.SUBEXPRESSION_ELIMINATION_FILTER_EXEC_ENABLED.key -> "true") { _ =>
+        val query = "SELECT a FROM t WHERE (CASE WHEN a > 0 THEN y + 1 ELSE 0 END) > 0 AND " +
+          "y + 1 > 0 AND y + 1 > -1"
+        checkAnswer(sql(query), Row(1))
+        // With a split threshold of 1, the states of whole-stage codegen become fields, so a
+        // conjunct that read a state evaluated only after it would read the previous row's value
+        // instead of failing to compile, and the second row would be dropped.
+        withSQLConf(SQLConf.CODEGEN_METHOD_SPLIT_THRESHOLD.key -> "1") {
+          checkAnswer(sql(query), Row(1))
+        }
+        val df = sql("SELECT a FROM t WHERE (CASE WHEN a > 0 THEN y + 1 ELSE -y END) > 0 AND " +
+          "y + 1 > 0 AND y + 1 > -1 AND (CASE WHEN a > 0 THEN y + 1 ELSE -y END) < 100")
+        val caseWhens = df.queryExecution.optimizedPlan.collect { case f: Filter =>
+          f.condition.collect { case c: CaseWhen => c.canonicalized }
+        }.flatten
+        assert(caseWhens.size === 2 && caseWhens.distinct.size === 1, caseWhens)
+        checkAnswer(df, Row(1))
+      }
+    }
+  }
+
+  test("SPARK-60774: a filter evaluates a common subexpression that every branch holds " +
+      "once, and does not evaluate one that TryEval or a lambda holds before a conjunct") {
+    withTable("p", "t1", "t2") {
+      sql("CREATE TABLE p USING parquet AS SELECT id, cast(id AS string) AS s FROM range(10)")
+      sql("CREATE TABLE t1 USING parquet AS SELECT * FROM VALUES " +
+        "(CAST(NULL AS INT), 2147483647, DATE'9999-12-31', 0, INTERVAL '1' DAY), " +
+        "(1, 5, DATE'2020-01-01', 5, INTERVAL '2' DAY) AS v(a, y, d, k, iv)")
+      sql("CREATE TABLE t2 USING parquet AS SELECT * FROM VALUES " +
+        "(CAST(NULL AS INT), 2147483647, array(1, 2)), " +
+        "(1, 5, array(1, 2, 3, 4, 5, 6)) AS v(a, y, arr)")
+      val calls = spark.sparkContext.longAccumulator("g")
+      withUserDefinedFunction("g" -> true) {
+        spark.udf.register("g", (s: String) => { calls.add(1); s.toInt })
+        Seq(true, false).foreach { codegen =>
+          // The call counts below hold only with subexpression elimination on, in the filter of
+          // whole-stage codegen too: without it `g(s)` runs at every occurrence.
+          withSQLConf(
+              SQLConf.ANSI_ENABLED.key -> "true",
+              SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false",
+              SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true",
+              SQLConf.SUBEXPRESSION_ELIMINATION_FILTER_EXEC_ENABLED.key -> "true",
+              SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
+            withClue(s"wholeStage=$codegen: ") {
+              // The CASE WHEN has `g(s)` in every branch, so it always evaluates it, and the
+              // filter evaluates it once per row, before the first conjunct, for all 3 uses.
+              // The other filter has it in a branch that only half of the rows take, which
+              // does not count: on a row that takes it, `g(s)` is evaluated again before the
+              // second conjunct, the first that always evaluates it, and the last conjunct reads
+              // the state.
+              Seq(
+                "(CASE WHEN id % 2 = 0 THEN g(s) + 1 ELSE g(s) + 2 END) > 0 AND g(s) > -1" -> 10,
+                "(CASE WHEN id > 4 THEN g(s) ELSE 0 END) + id > 0 AND g(s) > 0 AND g(s) > -1" ->
+                  14).foreach { case (condition, expectedCalls) =>
+                calls.reset()
+                sql(s"SELECT count(*) FROM p WHERE $condition").collect()
+                assert(calls.value === expectedCalls, condition)
+              }
+              // `TryEval` catches the error of its child, so `d + y` and `iv / k`, common to the
+              // last two conjuncts, are not evaluated before the first one, outside of it.
+              checkAnswer(
+                sql("SELECT a FROM t1 WHERE coalesce(try_add(d, y), DATE'1970-01-01') > " +
+                  "DATE'2000-01-01' AND date_add(d, y) < DATE'9999-01-01' AND " +
+                  "date_add(d, y) > DATE'1900-01-01'"),
+                Row(1))
+              checkAnswer(
+                sql("SELECT a FROM t1 WHERE coalesce(try_divide(iv, k), INTERVAL '-1' DAY) > " +
+                  "INTERVAL '0' DAY AND iv / k > INTERVAL '0' DAY AND " +
+                  "iv / k < INTERVAL '100' DAY"),
+                Row(1))
+              // The body of a lambda function does not count as a reference to `y + 1`: only
+              // the arguments that the function always evaluates do, so the first conjunct, which
+              // is FALSE on both rows, does not evaluate `y + 1` for the first row.
+              checkAnswer(
+                sql("SELECT a FROM t2 WHERE exists(filter(arr, x -> x > 5), x -> x > y + 1) " +
+                  "AND y + 1 > 0 AND y + 1 > -1"),
+                Seq.empty)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-60774: a filter reads the states of nested common subexpressions that a state " +
+      "evaluates, also through a reordered copy") {
+    withTable("p") {
+      sql("CREATE TABLE p USING parquet AS " +
+        "SELECT id, cast(id AS string) AS s, 1 AS b, 2 AS c, 3 AS d FROM range(10)")
+      val calls = spark.sparkContext.longAccumulator("g")
+      withUserDefinedFunction("g" -> true) {
+        spark.udf.register("g", (s: String) => { calls.add(1); s.toInt })
+        // `g(s) + b`, `(g(s) + b) + c` and `((g(s) + b) + c) + d` are common subexpressions, each
+        // first held by the right side of an OR, which does not always evaluate it, so their
+        // occurrences there are evaluated where they are, calling `g` three times a row. The
+        // fourth conjunct is the first that always evaluates the outer one, through a reordered
+        // copy, equal to it under the canonicalization of `+`, that holds neither inner one. The
+        // state of the outer one is that of its first copy, `((g(s) + c) + b) + d`, which holds
+        // `(g(s) + c) + b`, a copy of `(g(s) + b) + c` without `g(s) + b`. Evaluating that state
+        // evaluates the state of `(g(s) + b) + c`, and that one the state of `g(s) + b`, so `g` is
+        // called once more, and the CASE WHEN of the last conjunct reads the state of `g(s) + b`
+        // instead of calling `g` again on the five rows that take its branch. `g(s)` itself is
+        // held only by the first copy of `g(s) + b`, so it is not common. With a split threshold
+        // of 1 the states are fields, so a conjunct that read a state evaluated after it would
+        // read the previous row's value.
+        val condition = "(id > 100 OR (g(s) + b) + c > -1) AND " +
+          "(id > 100 OR ((g(s) + c) + b) + d > -1) AND " +
+          "(id > 100 OR g(s) + b > -1) AND " +
+          "((g(s) + d) + c) + b > 0 AND " +
+          "(CASE WHEN id > 4 THEN g(s) + b ELSE -1 END) < 100"
+        for (codegen <- Seq(true, false); threshold <- Seq("1024", "1")) {
+          withSQLConf(
+              SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false",
+              SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true",
+              SQLConf.SUBEXPRESSION_ELIMINATION_FILTER_EXEC_ENABLED.key -> "true",
+              SQLConf.CODEGEN_METHOD_SPLIT_THRESHOLD.key -> threshold,
+              SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
+            withClue(s"wholeStage=$codegen, methodSplitThreshold=$threshold: ") {
+              calls.reset()
+              val ids = sql(s"SELECT id FROM p WHERE $condition").collect().map(_.getLong(0))
+              assert(ids.sorted === (0L until 10L))
+              assert(calls.value === 40)
+            }
+          }
+        }
       }
     }
   }
@@ -4849,7 +5000,10 @@ class WholeStageCodegenSuite extends SharedSparkSession
       mergeRows(spark.range(10).selectExpr("CAST(id AS INT) AS t", "CAST(id AS INT) AS s"))
     def df: DataFrame = merged.selectExpr(s"${largeCaseWhen("s", 2000)} AS v")
     withSplitAlways {
-      withSQLConf(SQLConf.WHOLESTAGE_SPLIT_CONSUME_FUNC_BY_OPERATOR.key -> "false") {
+      // ANSI overflow checks make the generated code large enough to force a nested class.
+      withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.WHOLESTAGE_SPLIT_CONSUME_FUNC_BY_OPERATOR.key -> "false") {
         val code = genCode(df)
         code.foreach(CodeGenerator.compile)
         val qualifiedCall = "\\w*nestedClassInstance_\\d+\\.\\w*mergeProcessRow_\\d+\\(".r

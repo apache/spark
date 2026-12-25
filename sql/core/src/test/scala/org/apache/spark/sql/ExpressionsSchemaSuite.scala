@@ -138,7 +138,8 @@ class ExpressionsSchemaSuite extends SharedSparkSession {
             withSQLConf(
                 SQLConf.PARSE_SQL_ENABLED.key -> true.toString,
                 SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> true.toString,
-                SQLConf.UUID_TYPE_ENABLED.key -> true.toString) {
+                SQLConf.UUID_TYPE_ENABLED.key -> true.toString,
+                SQLConf.OBJECT_TYPE_ENABLED.key -> true.toString) {
               val df = spark.sql(sql)
               val escapedSql = sql.replaceAll("\\|", "&#124;")
               val schema = df.schema.catalogString.replaceAll("\\|", "&#124;")

@@ -312,32 +312,41 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
    * unquoted struct field names that need escaping.
    */
   def getRawType(metadata: Metadata): Option[DataType] = {
-    getRawTypeString(metadata).map(CatalystSqlParser.parseDataType)
+    getRawTypeString(metadata).map(parseRawType)
   }
 
-  // `catalogString` leaves struct field names unquoted (as Hive expects), so use the physical
-  // schema to quote field names before parsing the annotation, and restore physical leaf types
-  // that `parseDataType` drops or re-interprets: TimestampType (which would otherwise follow
-  // `spark.sql.timestampType`) and UserDefinedType.
+  /** Parses a type string that was stored in the metadata of a column. */
+  private[sql] def parseRawType(raw: String): DataType = {
+    StoredSqlText.withStoredText(CatalystSqlParser.parseDataType(raw))
+  }
+
+  // `catalogString` leaves struct field names (as Hive expects) and object field names unquoted,
+  // so use the physical schema to quote field names before parsing the annotation, and restore
+  // physical leaf types that `parseDataType` drops or re-interprets: TimestampType (which would
+  // otherwise follow `spark.sql.timestampType`) and UserDefinedType.
   private[sql] def getRawType(dataType: => DataType, metadata: Metadata): Option[DataType] = {
     getRawTypeString(metadata).map { raw =>
       val dt = dataType
-      val parsed = CatalystSqlParser.parseDataType(quoteRawFieldNames(dt, raw))
+      val parsed = parseRawType(quoteRawFieldNames(dt, raw))
       mergeParsedRawType(dt, parsed)
     }
   }
 
   private def mergeParsedRawType(physical: DataType, parsed: DataType): DataType = {
+    def mergeFields(pFields: Array[StructField], rFields: Array[StructField]) =
+      rFields.zip(pFields).map { case (rf, pf) =>
+        if (rf.name == pf.name) rf.copy(dataType = mergeParsedRawType(pf.dataType, rf.dataType))
+        else rf
+      }
     (physical, parsed) match {
       case (TimestampType, TimestampNTZType) => TimestampType
       case (p: TimestampLTZNanosType, r: TimestampNTZNanosType) if p.precision == r.precision => p
       case (p: UserDefinedType[_], r)
           if DataType.equalsIgnoreNullability(p.sqlType, mergeParsedRawType(p.sqlType, r)) => p
       case (StructType(pFields), StructType(rFields)) if pFields.length == rFields.length =>
-        StructType(rFields.zip(pFields).map { case (rf, pf) =>
-          if (rf.name == pf.name) rf.copy(dataType = mergeParsedRawType(pf.dataType, rf.dataType))
-          else rf
-        })
+        StructType(mergeFields(pFields, rFields))
+      case (SqlObjectType(pFields), SqlObjectType(rFields)) if pFields.length == rFields.length =>
+        SqlObjectType(mergeFields(pFields, rFields))
       case (ArrayType(pEt, _), a @ ArrayType(rEt, _)) =>
         a.copy(elementType = mergeParsedRawType(pEt, rEt))
       case (MapType(pKt, pVt, _), m @ MapType(rKt, rVt, _)) =>
@@ -381,12 +390,13 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     restore(dataType, getRawType(dataType, metadata))
   }
 
-  // Annotations record `catalogString` with unquoted struct field names, e.g. struct<a.b:char(5)>.
-  // Only rewrite an exact catalogString-shaped declaration: the physical schema supplies the field
-  // boundaries, even if a name contains special characters, backticks, or SQL reserved keywords
-  // under `spark.sql.ansi.enforceReservedKeywords`. Already quoted SQL is left alone.
+  // Annotations record `catalogString` with unquoted struct and object field names, e.g.
+  // struct<a.b:char(5)>. Only rewrite an exact catalogString-shaped declaration: the physical
+  // schema supplies the field boundaries, even if a name contains special characters, backticks,
+  // or SQL reserved keywords under `spark.sql.ansi.enforceReservedKeywords`. Already quoted SQL is
+  // left alone.
   private def quoteRawFieldNames(dataType: => DataType, raw: String): String = {
-    if (!raw.contains("struct<")) return raw
+    if (!raw.contains("struct<") && !raw.contains("object<")) return raw
     val dt = dataType
     val result = new java.lang.StringBuilder(raw.length)
     var pos = 0
@@ -398,8 +408,8 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     }
     def copy(token: String): Boolean = take(token, token)
     def visit(t: DataType): Boolean = t match {
-      case StructType(fields) =>
-        copy("struct<") && fields.indices.forall { i =>
+      case StructLike(fields) =>
+        copy(t.typeName + "<") && fields.indices.forall { i =>
           val field = fields(i)
           (i == 0 || copy(",")) &&
             take(field.name + ":", QuotingUtils.quoteIdentifier(field.name) + ":") &&

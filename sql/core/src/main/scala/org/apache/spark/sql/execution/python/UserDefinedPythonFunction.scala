@@ -397,7 +397,7 @@ class UserDefinedPythonTableFunctionAnalyzeRunner(
       throw QueryCompilationErrors.charVarcharNotSupportedInPython(
         "Python UDTF return types", schema.catalogString)
     }
-    TypeUtils.failIfFileTypeDisabled(schema, SQLConf.get)
+    TypeUtils.failIfPythonTypeDisabled(schema, SQLConf.get)
 
     // Receive the pickled AnalyzeResult buffer, if any.
     val pickledAnalyzeResult: Array[Byte] = PythonWorkerUtils.readBytes(dataIn)
