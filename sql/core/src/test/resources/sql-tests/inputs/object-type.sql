@@ -32,3 +32,9 @@ SELECT typeof(CAST(NULL AS OBJECT<a INT, a INT>));
 
 -- ASSERT: disabling OBJECT does not affect STRUCT.
 SELECT typeof(CAST(NULL AS STRUCT<A INT, a INT, `` INT>));
+
+-- ASSERT: DESCRIBE and EXPLAIN show the OBJECT type and its attributes.
+SET spark.sql.objectType.enabled=true;
+DESCRIBE QUERY SELECT object('a', 1, 'n', object('x', 'y')) AS o;
+EXPLAIN EXTENDED SELECT object('a', 1, 'n', object('x', 'y')) AS o;
+EXPLAIN SELECT typeof(CAST(NULL AS OBJECT<firstname STRING, lastname STRING>)) AS t;
