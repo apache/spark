@@ -50,7 +50,8 @@ import org.apache.spark.tags.StreamingSQLTest
  *  - the restart case: the stateful operators in every micro-batch, and the value of the conf that
  *    the checkpoint records, with no comparison of rows.
  * The cases that assert kept stateful operators or joins pin the conf to false, except the first
- * run of the restart case, which reads its default to check the value that a new query records.
+ * run of the restart case, which reads its default to check the value that a new query records,
+ * and the limits case also pins `canRemoveStreamingLimit` to false.
  */
 @StreamingSQLTest
 class StreamingUnionStatefulChildrenSuite extends StreamTest {
@@ -274,8 +275,9 @@ class StreamingUnionStatefulChildrenSuite extends StreamTest {
     // a and b are limited, which makes each a stateful operator (SPARK-63143), and were equal
     // plans before the change in a micro-batch in which neither has data; c drives such
     // micro-batches. Both fixes are needed:
-    // without the first, the optimizer removes each limit over its empty relation, and without
-    // the second, RemoveNoopUnion merges the two equal children.
+    // without the first, the optimizer removes each limit over its empty relation, which holds
+    // only while `canRemoveStreamingLimit` is false, as the case pins it, and without the
+    // second, RemoveNoopUnion merges the two equal children.
     val query = (in: Inputs) => in("a-").limit(3).union(in("b-").limit(3)).union(in("c"))
       .dropDuplicates("k").select($"k", $"t1".cast("long"), $"t2".cast("long"))
     val batches = Seq(
@@ -287,7 +289,8 @@ class StreamingUnionStatefulChildrenSuite extends StreamTest {
     // ConvertToLocalRelation, which the tests exclude by default, can also evaluate a limit over
     // an empty relation.
     Seq(ConvertToLocalRelation.ruleName, "").foreach { excludedRules =>
-      val result = newQuery(query, batches, SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> excludedRules)
+      val result = newQuery(query, batches, SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> excludedRules,
+        SQLConf.CAN_REMOVE_STREAMING_LIMIT.key -> "false")
       // The two limits and the deduplication in every micro-batch.
       assert(result.statefulPerBatch.forall(_ == 3), (excludedRules, result.statefulPerBatch))
       assert(visible(result.rows) === batchAnswer(query, batches), excludedRules)
