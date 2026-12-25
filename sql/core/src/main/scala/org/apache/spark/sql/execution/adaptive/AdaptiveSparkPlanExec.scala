@@ -890,8 +890,9 @@ case class AdaptiveSparkPlanExec(
   }
 
   /**
-   * Runs this plan as `doExecute` does, and also returns the final plan of this run, which produced
-   * the RDD. Another run of this plan, e.g. by another action of the same Dataset, can replace
+   * Runs this plan as `execute()` does, except that it neither reads nor fills the RDD that
+   * `execute()` caches, and also returns the final plan of this run, which produced the RDD.
+   * Another run of this plan, e.g. by another action of the same Dataset, can replace
    * `executedPlan` and reset `isFinalPlan` meanwhile.
    */
   private[sql] def executeWithFinalPlan(): (RDD[InternalRow], SparkPlan) = executeQuery {

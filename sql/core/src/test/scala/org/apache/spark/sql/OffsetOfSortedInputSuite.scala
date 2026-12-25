@@ -20,6 +20,10 @@ package org.apache.spark.sql
 import java.util.concurrent.{CompletableFuture, CountDownLatch, TimeUnit}
 
 import scala.PartialFunction.cond
+import scala.util.Try
+
+import org.scalactic.source.Position
+import org.scalatest.Tag
 
 import org.apache.spark.{SparkConf, TaskContext}
 import org.apache.spark.internal.config.SHUFFLE_MANAGER
@@ -45,6 +49,14 @@ import org.apache.spark.tags.ExtendedSQLTest
  */
 abstract class OffsetOfSortedInputSuiteBase extends QueryTest with AdaptiveSparkPlanHelper {
   import testImplicits._
+
+  // Several checks rely on InsertSortForLimitAndOffset sorting the single-partition read of a
+  // non-root OFFSET again by row position, which these two confs can turn off.
+  override protected def test(testName: String, testTags: Tag*)(testFun: => Any)
+      (implicit pos: Position): Unit = super.test(testName, testTags: _*) {
+    withSQLConf(SQLConf.ORDERING_AWARE_LIMIT_OFFSET.key -> "true",
+      SQLConf.LEGACY_ORDERING_AWARE_LIMIT_OFFSET_IGNORE_SORTED_INPUT.key -> "false")(testFun)
+  }
 
   private val numRows = 40L
   // The keys `a` are a permutation of 0 until 40, as 7 and 40 are coprime.
@@ -100,7 +112,10 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest with AdaptiveSpark
     val plan = df.queryExecution.optimizedPlan
     assert(cond(plan)(pf), s"$what:\n$plan")
   }
-  // The rows first: in local mode, an OFFSET below the sort would read the blocks in order too.
+  // The rows first: in local mode the default shuffle reader fetches the blocks in map order, so
+  // an OFFSET below the sort can return the expected rows too, and only the plan check fails. When
+  // InsertSortForLimitAndOffset does not sort the read of a local sort again, the physical
+  // RemoveRedundantSorts drops that sort under the shuffle, and the OFFSET can skip other rows.
   private def checkOffsetAtRoot(df: DataFrame, expected: Seq[Row]): Unit = {
     assert(df.collect().toSeq === expected)
     assertPlan(df, "The sort above the offset should be removed") { case _: Offset => true }
@@ -151,7 +166,10 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest with AdaptiveSpark
     }
   // The query of a planned write, with the sort that the write adds above it, if any.
   private def plannedWriteQuery(write: QueryExecution): LogicalPlan =
-    write.optimizedPlan.asInstanceOf[V1WriteCommand].query.asInstanceOf[WriteFiles].child
+    write.optimizedPlan.asInstanceOf[V1WriteCommand].query match {
+      case w: WriteFiles => w.child
+      case other => fail(s"Expected a planned write:\n$other")
+    }
   private def assertSortsByPAboveOffset(write: QueryExecution): Unit = {
     val query = plannedWriteQuery(write)
     assert(cond(query) {
@@ -261,7 +279,13 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest with AdaptiveSpark
         sc.setLocalProperty(holdKey, "1")
         held.collect().toSeq
       }, (r: Runnable) => new Thread(r).start())
-      val checkpointed = try checkpoint(held, reliable) finally {
+      val checkpointed = try checkpoint(held, reliable) catch {
+        case e: Throwable =>
+          // Free the collect wherever it waits, and wait for it, before rethrowing.
+          latches.foreach(_.countDown())
+          Try(collected.get(60, TimeUnit.SECONDS))
+          throw e
+      } finally {
         sc.setLocalProperty(holdKey, null)
         latches(2).countDown()
       }
@@ -494,7 +518,9 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest with AdaptiveSpark
 
   test("a sort above an offset of rows filtered by an IN or correlated EXISTS subquery stays") {
     // Over a range, the OFFSET reads the rows by row position, so with a broadcast join, which
-    // keeps the partitions, it skips the first even id; over the checkpoint, which is not pinned.
+    // keeps the partitions, it skips the first even id. Over the checkpoint, whose scan reports no
+    // range partitioning, InsertSortForLimitAndOffset does not sort that read again, so which even
+    // ids the OFFSET skips is not pinned.
     val checkpointed = withRangePartitions(sortedThenProjected(input).localCheckpoint())
     val queries: Seq[(String, () => DataFrame)] = Seq(
       "IN" -> (() => sql("SELECT id FROM (SELECT id FROM range(0, 100, 1, 4) " +

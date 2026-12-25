@@ -212,10 +212,10 @@ object LogicalRDD extends Logging {
    * Create a new LogicalRDD based on existing Dataset. Stats and constraints are inherited from
    * origin Dataset, and so is the layout of the rows across the partitions, see `partitionLayout`.
    * `rdd` must be the result of executing the plan of `originDataset`. `producedBy` is the plan
-   * whose execution produced `rdd`, for an adaptive plan the final plan of that run, which tells
-   * how the rows are laid out. Without it, the final plan comes from the executed plan of
-   * `originDataset`, if that has run adaptively, so a caller whose plan another action can run
-   * meanwhile must pass it.
+   * whose execution produced `rdd`, which tells how the rows are laid out: for an adaptive plan,
+   * the final plan of that run, not the AdaptiveSparkPlanExec, which reports no partitioning.
+   * Without it, the final plan comes from the executed plan of `originDataset`, if that has run
+   * adaptively, so a caller whose plan another action can run meanwhile must pass it.
    */
   private[sql] def fromDataset(
       rdd: RDD[InternalRow],

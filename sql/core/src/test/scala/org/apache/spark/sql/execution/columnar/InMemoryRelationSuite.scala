@@ -106,7 +106,8 @@ class InMemoryRelationSuite extends SparkFunSuite
         assert(unordered.outputOrdering.isEmpty &&
           rangeKeys(unordered).contains((Seq(Set("a")), true)))
         assert(relation(input.coalesce(1)).partitionLayout.contains(Offset.OnePartition))
-        // Dataset.cache plans the cached query in a session with some configs off.
+        // Dataset.cache plans the cached query in a session with some configs off, and so does the
+        // CacheManager when it rebuilds the entry, as after a write to the data that it reads.
         Seq(input.orderBy("a") -> true, input.sortWithinPartitions("a") -> false).foreach {
           case (df, holds) =>
             val cached = df.cache()
@@ -115,6 +116,11 @@ class InMemoryRelationSuite extends SparkFunSuite
                 .collectFirst { case r: InMemoryRelation => r }.get
               assert(r.outputOrdering.nonEmpty && r.partitionLayout.nonEmpty &&
                 holdsAcross(r) == holds, r)
+              val cacheManager = spark.sharedState.cacheManager
+              cacheManager.recacheByPlan(spark, cached.logicalPlan)
+              val rebuilt = cacheManager.lookupCachedData(cached).get.cachedRepresentation
+              assert((rebuilt.cacheBuilder ne r.cacheBuilder) &&
+                rangeKeys(rebuilt) == rangeKeys(r) && holdsAcross(rebuilt) == holds, rebuilt)
             } finally cached.unpersist(blocking = true)
         }
       }

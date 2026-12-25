@@ -1836,9 +1836,11 @@ case class Expand(
  * that InsertSortForLimitAndOffset does not sort again, such as that of an offset of a local sort
  * by a strict prefix of the keys of a range repartition, or that of an offset over a checkpoint
  * or a foreachBatch DataFrame whose layout comes from the plan that produced its rows, and every
- * such read when spark.sql.orderingAwareLimitOffset is false; (2) the read of a root offset over
- * a child with more than one partition that runs through CollectLimitExec.doExecute rather than
- * executeCollect, such as for a cache build, Dataset.checkpoint or Dataset.localCheckpoint.
+ * such read when spark.sql.orderingAwareLimitOffset is false, or when the rule would sort it by row
+ * position and spark.sql.legacy.orderingAwareLimitOffset.ignoreSortedInputWithoutGlobalSort is
+ * true; (2) the read of a root offset over a child with more than one partition that runs through
+ * CollectLimitExec.doExecute rather than executeCollect, such as for a cache build,
+ * Dataset.checkpoint or Dataset.localCheckpoint.
  */
 case class Offset(offsetExpr: Expression, child: LogicalPlan)
   extends UnaryNode with AliasAwareQueryOutputOrdering[LogicalPlan] {
@@ -1981,6 +1983,10 @@ object Offset {
     case Offset(IntegerLiteral(offset), _) if offset > 0 => Some(OnePartition)
     // Both require all the rows of their child in one partition, as AllTuples, and return it.
     case a: Aggregate if a.groupingExpressions.isEmpty => Some(OnePartition)
+    // TODO: Once EliminateSorts removes the only local sorts that read the columns of such a
+    // window, ColumnPruning removes the window in the RewriteSubquery batch, after
+    // RemoveRedundantSorts and V1Writes have read the ordering of an offset above it, so the rows
+    // can come back out of the requested order. Keeping this case correct is left to a follow-up.
     case w: Window if w.partitionSpec.isEmpty => Some(OnePartition)
     case Sort(order, true, _, _) => Some(RangeKeys(order, exact = false))
     case r: RepartitionByExpression if r.partitionExpressions.nonEmpty &&

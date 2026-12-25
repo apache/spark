@@ -2021,8 +2021,10 @@ class DatasetSuite extends SharedSparkSession
       spark.sparkContext.setCheckpointDir(dir.getCanonicalPath)
       try {
         Seq(true, false).foreach { reliable =>
+          // With AQE, coalescing reads the 20 rows of a global sort as one partition.
           def checkpoint(df: classic.DataFrame, aqe: Boolean): LogicalRDD =
-            withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+            withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+                SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "true") {
               val cp = if (reliable) df.checkpoint() else df.localCheckpoint()
               cp.logicalPlan.asInstanceOf[LogicalRDD]
             }
