@@ -27,7 +27,7 @@ import scala.util.control.NonFatal
 
 import org.apache.commons.lang3.exception.ExceptionUtils
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileStatus, GlobPattern, Path}
+import org.apache.hadoop.fs.{FileStatus, Path}
 import org.apache.hadoop.hive.ql.io.sarg.SearchArgument
 import org.apache.hadoop.hive.serde2.io.DateWritable
 import org.apache.hadoop.io.{BooleanWritable, ByteWritable, DoubleWritable, FloatWritable, IntWritable, LongWritable, ShortWritable, WritableComparable}
@@ -41,14 +41,14 @@ import org.apache.spark.deploy.SparkHadoopUtil
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.PATH
 import org.apache.spark.sql.{SPARK_VERSION_METADATA_KEY, SparkSession}
-import org.apache.spark.sql.catalyst.{FileSourceOptions, InternalRow}
+import org.apache.spark.sql.catalyst.{ArchivePathFilter, FileSourceOptions, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.caseSensitiveResolution
 import org.apache.spark.sql.catalyst.expressions.JoinedRow
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.util.{quoteIdentifier, CaseInsensitiveMap, CharVarcharUtils}
 import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, Count, CountStar, Max, Min}
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.execution.datasources.{AggregatePushDownUtils, SchemaMergeUtils, SupportsArchiveFormat}
+import org.apache.spark.sql.execution.datasources.{AggregatePushDownUtils, DataSourceUtils, SchemaMergeUtils, SupportsArchiveFormat}
 import org.apache.spark.sql.execution.datasources.orc.types.ops.OrcTypeOps
 import org.apache.spark.sql.execution.datasources.v2.V2ColumnUtils
 import org.apache.spark.sql.internal.SQLConf
@@ -253,7 +253,7 @@ object OrcUtils extends Logging {
       ignoreCorruptFiles: Boolean,
       ignoreMissingFiles: Boolean,
       stopAtFirst: Boolean,
-      archivePathFilter: Option[GlobPattern]): Seq[StructType] = {
+      archivePathFilter: Option[ArchivePathFilter]): Seq[StructType] = {
     val tempDir = Utils.createTempDir(Utils.getLocalDir(SparkEnv.get.conf), "orc-archive-infer")
     // localizeEntries eagerly opens the first entry, so build it inside the try; the finally must
     // still delete tempDir when a corrupt archive throws there.
@@ -275,6 +275,16 @@ object OrcUtils extends Logging {
       case e: Exception if ignoreMissingFiles &&
           ExceptionUtils.getThrowables(e).exists(_.isInstanceOf[FileNotFoundException]) =>
         logWarning(log"Skipped missing archive during inference: ${MDC(PATH, archive.getPath)}", e)
+        Seq.empty
+      // Under ignoreCorruptFiles, skip what the shared corrupt-file predicate skips, as the other
+      // formats' archive inference does: some unreadable archives and nested entries fail without
+      // an IOException at their root, such as CANNOT_READ_NESTED_TAR_ARCHIVE,
+      // CANNOT_READ_ZIP_ENTRY, or a tar header that fails to parse with an
+      // IllegalArgumentException. The predicate never skips MAX_ARCHIVE_DEPTH_EXCEEDED.
+      case e: Exception if ignoreCorruptFiles &&
+          DataSourceUtils.shouldIgnoreCorruptFileException(e, skipUpgradeErrors = true) =>
+        logWarning(log"Skipped the corrupt archive during inference: " +
+          log"${MDC(PATH, archive.getPath)}", e)
         Seq.empty
       case e: Exception if {
             val root = Utils.getRootCause(e)

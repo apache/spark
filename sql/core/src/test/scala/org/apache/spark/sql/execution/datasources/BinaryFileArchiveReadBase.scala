@@ -22,6 +22,8 @@ import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 
+import org.apache.commons.compress.archivers.tar.TarConstants
+
 import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException}
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.internal.SQLConf
@@ -230,6 +232,38 @@ trait BinaryFileArchiveReadBase extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("wholeFile=false with keepNestedArchivesAsEntries reads a nested archive as one entry") {
+    val ext = archiveExtensions.head
+    withTempDir { dir =>
+      val inner = new File(dir, s"inner.$ext")
+      writeArchive(inner, Seq("a.bin" -> bytes("a")))
+      val innerBytes = Files.readAllBytes(inner.toPath)
+      val archive = new File(dir, s"archive.$ext")
+      writeArchive(archive, Seq(s"inner.$ext" -> innerBytes, "old.zip" -> bytes("not a zip")))
+      def readContent(options: Map[String, String]): Seq[(String, Seq[Byte])] =
+        read(archive.getCanonicalPath, Map("wholeFile" -> "false") ++ options)
+          .select("path", "content").collect().toSeq
+          .map(r => r.getString(0).split("!/", 2).last -> r.getAs[Array[Byte]](1).toSeq)
+          .sortBy(_._1)
+      withSQLConf(
+          SQLConf.LEGACY_ARCHIVE_READER_KEEP_NESTED_ARCHIVES_AS_ENTRIES.key -> "true") {
+        // Each archive-named entry is one row of its own bytes, matched by the glob by its name.
+        assert(readContent(Map.empty) ==
+          Seq(s"inner.$ext" -> innerBytes.toSeq, "old.zip" -> bytes("not a zip").toSeq))
+        assert(readContent(Map("archivePathFilter" -> "inner.*")) ==
+          Seq(s"inner.$ext" -> innerBytes.toSeq))
+        // No nested archive is opened, so the depth limit never applies.
+        withSQLConf(SQLConf.ARCHIVE_READER_MAX_NESTING_DEPTH.key -> "1") {
+          assert(readContent(Map.empty).map(_._1) == Seq(s"inner.$ext", "old.zip"))
+        }
+      }
+      // By default the nested archive is opened, and the unreadable old.zip fails the read.
+      intercept[SparkException](readContent(Map.empty))
+      assert(readContent(Map("archivePathFilter" -> s"inner.$ext!/*")) ==
+        Seq(s"inner.$ext!/a.bin" -> bytes("a").toSeq))
+    }
+  }
+
   Seq(true, false).foreach { ignoreCorrupt =>
     test(s"wholeFile=false ignoreCorruptFiles=$ignoreCorrupt controls skipping a corrupt archive") {
       withArchiveFile(corruptArchiveExtension) { archive =>
@@ -290,6 +324,48 @@ class BinaryFileTarArchiveReadSuite extends BinaryFileArchiveReadBase with TarAr
           parameters = Map(
             "path" -> ".*/archive\\.tar!/sparse\\.bin", "len" -> "1024", "maxLength" -> "512"))
       }
+    }
+  }
+
+  test("wholeFile=false uses the real size of a sparse tar entry inside a nested tar") {
+    withTempDir { dir =>
+      val inner = new File(dir, "inner.tar")
+      writeSparseTar(inner)
+      val archive = new File(dir, "archive.tar")
+      writeArchive(archive, Seq("inner.tar" -> Files.readAllBytes(inner.toPath)))
+      assert(inner.delete())
+      val df = spark.read.format("binaryFile").option("wholeFile", "false")
+        .load(archive.getCanonicalPath)
+      val content = new Array[Byte](1020) ++ "tail".getBytes(StandardCharsets.US_ASCII)
+      checkAnswer(df.select("length", "content"), Row(1024L, content))
+      assert(df.select("path").head().getString(0).endsWith("archive.tar!/inner.tar!/sparse.bin"))
+    }
+  }
+
+  test("wholeFile=false reads a link entry named like an archive as an empty entry") {
+    withTempDir { dir =>
+      val archive = new File(dir, "archive.tar")
+      writeTarWithLinks(archive,
+        Seq("a.bin" -> "a".getBytes(StandardCharsets.UTF_8), "copy.zip" -> Array.emptyByteArray),
+        links = Map("copy.zip" -> TarConstants.LF_LINK))
+      val rows = spark.read.format("binaryFile").option("wholeFile", "false")
+        .load(archive.getCanonicalPath).select("path", "content").collect()
+        .map(r => r.getString(0).split("!/").last -> r.getAs[Array[Byte]](1).toSeq).toMap
+      assert(rows == Map("a.bin" -> "a".getBytes(StandardCharsets.UTF_8).toSeq, "copy.zip" -> Nil))
+    }
+  }
+
+  test("archivePathFilter matches a link entry named like an archive by its own name") {
+    withTempDir { dir =>
+      val archive = new File(dir, "archive.tar")
+      writeTarWithLinks(archive,
+        Seq("a.bin" -> "a".getBytes(StandardCharsets.UTF_8), "latest.zip" -> Array.emptyByteArray),
+        links = Map("latest.zip" -> TarConstants.LF_SYMLINK))
+      // `*.bin` can match beneath an archive, so only the link check keeps latest.zip unopened.
+      val df = spark.read.format("binaryFile")
+        .options(Map("wholeFile" -> "false", "archivePathFilter" -> "*.bin"))
+        .load(archive.getCanonicalPath)
+      assert(df.select("path").collect().map(_.getString(0).split("!/").last).toSeq == Seq("a.bin"))
     }
   }
 }

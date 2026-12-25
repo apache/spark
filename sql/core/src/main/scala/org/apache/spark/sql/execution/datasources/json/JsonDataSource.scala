@@ -23,7 +23,7 @@ import scala.util.control.NonFatal
 
 import com.fasterxml.jackson.core.{JsonFactory, JsonParser}
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileStatus, GlobPattern, Path}
+import org.apache.hadoop.fs.{FileStatus, Path}
 import org.apache.hadoop.io.Text
 import org.apache.hadoop.mapreduce.Job
 import org.apache.hadoop.mapreduce.lib.input.FileInputFormat
@@ -35,7 +35,7 @@ import org.apache.spark.internal.LogKeys.PATH
 import org.apache.spark.paths.SparkPath
 import org.apache.spark.rdd.{BinaryFileRDD, RDD}
 import org.apache.spark.sql.{Dataset, Encoders, SparkSession}
-import org.apache.spark.sql.catalyst.{FileSourceOptions, InternalRow}
+import org.apache.spark.sql.catalyst.{ArchivePathFilter, FileSourceOptions, InternalRow}
 import org.apache.spark.sql.catalyst.json.{CreateJacksonParser, JacksonParser, JsonInferSchema, JSONOptions}
 import org.apache.spark.sql.catalyst.util.{CompressionCodecs, FailureSafeParser}
 import org.apache.spark.sql.classic.ClassicConversions.castToImpl
@@ -74,14 +74,15 @@ abstract class JsonDataSource extends Serializable with Logging with SupportsArc
     schema: StructType): Iterator[InternalRow]
 
   /**
-   * Streams an archive entry by entry through the JSON parser without unpacking it to disk. The
-   * whole archive is a single split (see `JsonFileFormat.isSplitable`); each entry's bytes are
-   * parsed exactly like a standalone JSON file via [[readStream]], so this is mode-agnostic
-   * (line-delimited and multi-line both flow through `readStream`). Each entry is parsed with its
-   * own parser -- matching the per-file parser of a non-archive read -- and unlike CSV there is no
-   * per-entry header to rebuild. Kept apart from [[readFile]] because only the V1 `JsonFileFormat`
-   * read path supports archives; the V2 data source calls [[readFile]] directly and is
-   * intentionally left untouched.
+   * Streams an archive entry by entry through the JSON parser without unpacking it to disk, except
+   * that a nested .zip or .7z archive is copied to a temp file in Spark's local directory while it
+   * is read. The whole archive is a single split (see `JsonFileFormat.isSplitable`); each entry's
+   * bytes are parsed exactly like a standalone JSON file via [[readStream]], so this is
+   * mode-agnostic (line-delimited and multi-line both flow through `readStream`). Each entry is
+   * parsed with its own parser -- matching the per-file parser of a non-archive read -- and unlike
+   * CSV there is no per-entry header to rebuild. Kept apart from [[readFile]] because only the V1
+   * `JsonFileFormat` read path supports archives; the V2 data source calls [[readFile]] directly
+   * and is intentionally left untouched.
    *
    * @param parser builds a fresh JSON parser for each entry.
    * @param archivePathFilter optional glob matched against the entry's full path
@@ -91,7 +92,7 @@ abstract class JsonDataSource extends Serializable with Logging with SupportsArc
       file: PartitionedFile,
       parser: () => JacksonParser,
       schema: StructType,
-      archivePathFilter: Option[GlobPattern]): Iterator[InternalRow] =
+      archivePathFilter: Option[ArchivePathFilter]): Iterator[InternalRow] =
     SupportsArchiveFormat.readArchiveEntries(
         file.toPath, conf, archivePathFilter = archivePathFilter) { (_, in) =>
       readStream(in, parser(), schema)
@@ -274,12 +275,12 @@ object MultiLineJsonDataSource extends JsonDataSource {
 
   /**
    * Infers a multi-line JSON schema when at least one input is an archive. Each archive entry
-   * (streamed via `SupportsArchiveFormat`, never unpacked to disk) and each loose file is one whole
-   * JSON document, and all feed a single [[JsonInferSchema]] pass -- exactly as a directory of the
-   * same files would infer. Single-line archive inference does not come here: the Text data source
-   * reads archives directly, so it flows through [[TextInputJsonDataSource.infer]] like any
-   * directory read. Corrupt/missing inputs are skipped when the ignore flags are set (see
-   * [[skipInputOnError]]).
+   * (streamed via `SupportsArchiveFormat`; a nested .zip or .7z archive is copied to a temp file in
+   * Spark's local directory while it is read) and each loose file is one whole JSON document, and
+   * all feed a single [[JsonInferSchema]] pass -- exactly as a directory of the same files would
+   * infer. Single-line archive inference does not come here: the Text data source reads archives
+   * directly, so it flows through [[TextInputJsonDataSource.infer]] like any directory read.
+   * Corrupt/missing inputs are skipped when the ignore flags are set (see [[skipInputOnError]]).
    */
   private def inferWithArchives(
       sparkSession: SparkSession,
@@ -346,7 +347,8 @@ object MultiLineJsonDataSource extends JsonDataSource {
         logWarning(log"Skipped missing input: ${MDC(PATH, inputPath)}", e)
         Iterator.empty
       case e: FileNotFoundException => throw e
-      case e @ (_: RuntimeException | _: IOException) if ignoreCorruptFiles =>
+      case e @ (_: RuntimeException | _: IOException) if ignoreCorruptFiles &&
+          DataSourceUtils.shouldIgnoreCorruptFileException(e, skipUpgradeErrors = true) =>
         logWarning(log"Skipped the corrupted input: ${MDC(PATH, inputPath)}", e)
         Iterator.empty
       case NonFatal(e) =>

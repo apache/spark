@@ -923,6 +923,12 @@
     ],
     "sqlState" : "22007"
   },
+  "CANNOT_READ_NESTED_TAR_ARCHIVE" : {
+    "message" : [
+      "Cannot read archive entry <entry> in archive <path> as a tar archive: it holds <size> bytes, fewer than one 512-byte tar header. The archive may be corrupted."
+    ],
+    "sqlState" : "KD003"
+  },
   "CANNOT_READ_VIEW_AS_STREAM" : {
     "message" : [
       "Cannot read the view <viewName> as a stream:"
@@ -7069,6 +7075,12 @@
       "Invalid destination <tableName> with multiple flows: <flows>."
     ],
     "sqlState" : "42000"
+  },
+  "MAX_ARCHIVE_DEPTH_EXCEEDED" : {
+    "message" : [
+      "Cannot read archive entry <entry> in archive <path>: it is nested deeper than the maximum archive nesting depth (<maxDepth>). To read it, set <config> to a larger value."
+    ],
+    "sqlState" : "54000"
   },
   "MEMORY_SINK_QUERY_NAME_MISSING" : {
     "message" : [
