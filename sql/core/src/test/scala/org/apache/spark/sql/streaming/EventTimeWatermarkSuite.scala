@@ -1059,6 +1059,31 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
     assert(output === Seq((100000L, 3L)))
   }
 
+  test("SPARK-63110: aggregation in foreachBatch that runs a batch in a job of another " +
+      "session keeps the allowMultiple value of the query") {
+    val key = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key
+    val input = MemoryStream[Int]
+    // Two event time columns, which only the legacy mode allows.
+    val counts = input.toDF()
+      .select(timestamp_seconds($"value").as("t"))
+      .withWatermark("t", "10 seconds")
+      .select($"t", $"t".as("t2"))
+      .groupBy($"t", $"t2")
+      .agg(count("*").as("count"))
+      .select($"t".cast("long"), $"count")
+    // The legacy mode for the query, and the other value for the tasks of each batch.
+    val output = outputOfForeachBatchInAnotherSession(
+        counts, key, queryValue = "false", sessionValue = "true") { query =>
+      Seq(100, 100, 200, 300).foreach { t =>
+        input.addData(t)
+        query.processAllAvailable()
+      }
+    }.map(row => (row.getLong(0), row.getLong(1)))
+    // With the value of `spark`, the tasks would fail the query with MULTIPLE_EVENT_TIME_COLUMNS.
+    // The watermark of 190 after the batch at 200 closes the group at 100.
+    assert(output.contains((100L, 2L)))
+  }
+
   test("test no-data flag") {
     val flagKey = SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key
 
