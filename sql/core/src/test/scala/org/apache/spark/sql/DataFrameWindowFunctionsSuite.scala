@@ -25,9 +25,10 @@ import org.apache.spark.sql.catalyst.optimizer.TransposeWindow
 import org.apache.spark.sql.catalyst.plans.logical.{Window => LogicalWindow}
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.catalyst.trees.UnaryLike
+import org.apache.spark.sql.execution.{FilterExec, InputAdapter, ProjectExec, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, Exchange, ShuffleExchangeExec}
-import org.apache.spark.sql.execution.window.WindowExec
+import org.apache.spark.sql.execution.window.{WindowExec, WindowGroupLimitExec}
 import org.apache.spark.sql.expressions.{Aggregator, MutableAggregationBuffer, UserDefinedAggregateFunction, Window}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
@@ -1764,6 +1765,217 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
           }
         }
       }
+    }
+  }
+
+  test("SPARK-61729: Eliminate redundant Window/Filter for top-1 row_number dedup end-to-end") {
+    val df = Seq(
+      ("a", Some(1), "x1"),
+      ("a", Some(2), "x2"),
+      ("A", Some(3), "x3"),
+      ("b", Some(1), "y1"),
+      ("b", Some(1), "y1"), // tied order key via a duplicate row, so the winner is unambiguous
+      ("c", None, "z1"), // NULL order key, ranked first by asc_nulls_first
+      ("c", Some(1), "z2")
+    ).toDF("k", "ts", "tag")
+
+    def dedup(keyCol: Column): DataFrame = {
+      val w = Window.partitionBy(keyCol).orderBy($"ts".asc_nulls_first)
+      df.withColumn("rn", row_number().over(w)).where($"rn" === 1)
+    }
+
+    // UTF8_BINARY: "a" and "A" are different partitions.
+    val binary = dedup($"k")
+    checkAnswer(binary,
+      Seq(
+        Row("a", 1, "x1", 1),
+        Row("A", 3, "x3", 1),
+        Row("b", 1, "y1", 1),
+        Row("c", null, "z1", 1)))
+    assert(!stripAQEPlan(binary.queryExecution.executedPlan).exists(_.isInstanceOf[WindowExec]))
+
+    // UTF8_LCASE is not binary-stable: elimination is skipped and WindowExec merges "a" and "A".
+    val collated = dedup(collate($"k", "UTF8_LCASE"))
+    checkAnswer(collated,
+      Seq(
+        Row("a", 1, "x1", 1),
+        Row("b", 1, "y1", 1),
+        Row("c", null, "z1", 1)))
+    assert(stripAQEPlan(collated.queryExecution.executedPlan).exists(_.isInstanceOf[WindowExec]))
+  }
+
+  test("SPARK-61729: top-1 row_number dedup over FLOAT/DOUBLE partition keys normalizes " +
+      "0.0/-0.0/NaN") {
+    def checkDedup(df: DataFrame, expected: Seq[Row]): Unit = {
+      val w = Window.partitionBy($"k").orderBy($"ts")
+      val dedup = df.withColumn("rn", row_number().over(w)).where($"rn" === 1)
+      checkAnswer(dedup, expected)
+      assert(!stripAQEPlan(dedup.queryExecution.executedPlan).exists(_.isInstanceOf[WindowExec]))
+    }
+
+    // Construct distinct Double NaN bit patterns directly (-Double.NaN has the same bits).
+    val negDoubleNaN = java.lang.Double.longBitsToDouble(0xfff8000000000000L)
+    val payloadDoubleNaN = java.lang.Double.longBitsToDouble(0x7ff8000000000001L)
+    assert(Seq(Double.NaN, negDoubleNaN, payloadDoubleNaN)
+      .map(java.lang.Double.doubleToRawLongBits).distinct.size == 3)
+    val doubleData = Seq(
+      (0.0, 1, "p1"),
+      (-0.0, 2, "p2"),
+      (Double.NaN, 1, "n1"),
+      (negDoubleNaN, 2, "n2"),
+      (payloadDoubleNaN, 3, "n3"),
+      (1.0, 1, "q1")
+    ).toDF("k", "ts", "tag")
+    checkDedup(doubleData,
+      Seq(
+        Row(0.0, 1, "p1", 1), // 0.0 and -0.0 are one SQL-equal group; ts=1 wins
+        Row(Double.NaN, 1, "n1", 1), // all NaN bit patterns are one SQL-equal group
+        Row(1.0, 1, "q1", 1)))
+
+    // Construct distinct Float NaN bit patterns directly (Double->Float can canonicalize NaNs).
+    val negFloatNaN = java.lang.Float.intBitsToFloat(0xffc00000)
+    val payloadFloatNaN = java.lang.Float.intBitsToFloat(0x7fc00001)
+    assert(Seq(Float.NaN, negFloatNaN, payloadFloatNaN)
+      .map(java.lang.Float.floatToRawIntBits).distinct.size == 3)
+    val floatData = Seq(
+      (0.0f, 1, "p1"),
+      (-0.0f, 2, "p2"),
+      (Float.NaN, 1, "n1"),
+      (negFloatNaN, 2, "n2"),
+      (payloadFloatNaN, 3, "n3"),
+      (1.0f, 1, "q1")
+    ).toDF("k", "ts", "tag")
+    checkDedup(floatData,
+      Seq(
+        Row(0.0f, 1, "p1", 1),
+        Row(Float.NaN, 1, "n1", 1),
+        Row(1.0f, 1, "q1", 1)))
+  }
+
+  test("SPARK-61729: top-1 row_number dedup keeps a deterministic extra conjunct correct " +
+      "inside an IN subquery") {
+    withTempView("t_outer", "t_inner") {
+      Seq(1, 2, 3, 4).toDF("a").createOrReplaceTempView("t_outer")
+      Seq(
+        (1, 1, 5), // key 1's top-ranked row fails v > 6
+        (1, 2, 10), // key 1's second-ranked row would pass, but rn must be 1
+        (2, 1, 10), // key 2's top-ranked row passes
+        (3, 1, 10) // key 3's only row passes
+      ).toDF("k", "ts", "v").createOrReplaceTempView("t_inner")
+
+      val df = sql(
+        """
+          |SELECT a FROM t_outer WHERE a IN (
+          |  SELECT k FROM (
+          |    SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY ts) AS rn FROM t_inner
+          |  ) WHERE rn = 1 AND v > 6
+          |)
+          |""".stripMargin)
+
+      checkAnswer(df, Seq(Row(2), Row(3)))
+      // The IN subquery becomes a left semi join whose deduplicated side can be broadcast, so
+      // the WindowExec check must descend into query stages (stripAQEPlan's plain `exists`
+      // stops at the top AdaptiveSparkPlanExec/ResultQueryStageExec and would never see it).
+      assert(!exists(df.queryExecution.executedPlan)(_.isInstanceOf[WindowExec]))
+    }
+  }
+
+  test("SPARK-61729: top-1 row_number dedup does not leave stacked ProjectExec operators") {
+    def stripCodegen(plan: SparkPlan): SparkPlan = plan.transformUp {
+      case WholeStageCodegenExec(child) => child
+      case InputAdapter(child) => child
+    }
+
+    withTempView("t_dedup") {
+      Seq(
+        ("a", 1, "x1"),
+        ("a", 2, "x2"),
+        ("b", 1, "y1"),
+        ("b", 3, "y2"),
+        ("c", 0, "z0")
+      ).toDF("k", "ts", "tag").createOrReplaceTempView("t_dedup")
+
+      // Drop rn and prune ts -> single ProjectExec over WindowGroupLimitExec (no Project->Project).
+      val pruned = sql(
+        """
+          |SELECT k, tag FROM (
+          |  SELECT k, ts, tag, row_number() OVER (PARTITION BY k ORDER BY ts) AS rn FROM t_dedup
+          |) WHERE rn = 1
+          |""".stripMargin)
+      checkAnswer(pruned, Seq(Row("a", "x1"), Row("b", "y1"), Row("c", "z0")))
+      val prunedPlan = stripCodegen(stripAQEPlan(pruned.queryExecution.executedPlan))
+      assert(!exists(prunedPlan)(_.isInstanceOf[WindowExec]))
+      assert(prunedPlan match {
+        case ProjectExec(_, _: WindowGroupLimitExec) => true
+        case _ => false
+      })
+
+      // Drop rn and keep all child columns -> no-op Project is removed completely.
+      val noop = sql(
+        """
+          |SELECT k, ts, tag FROM (
+          |  SELECT k, ts, tag, row_number() OVER (PARTITION BY k ORDER BY ts) AS rn FROM t_dedup
+          |) WHERE rn = 1
+          |""".stripMargin)
+      checkAnswer(noop, Seq(Row("a", 1, "x1"), Row("b", 1, "y1"), Row("c", 0, "z0")))
+      val noopPlan = stripCodegen(stripAQEPlan(noop.queryExecution.executedPlan))
+      assert(!exists(noopPlan)(_.isInstanceOf[WindowExec]))
+      assert(noopPlan.isInstanceOf[WindowGroupLimitExec])
+
+      // Drop rn with a deterministic extra conjunct -> single ProjectExec over FilterExec over
+      // WindowGroupLimitExec.
+      val withFilter = sql(
+        """
+          |SELECT k, tag FROM (
+          |  SELECT k, ts, tag, row_number() OVER (PARTITION BY k ORDER BY ts) AS rn FROM t_dedup
+          |) WHERE rn = 1 AND ts > 0
+          |""".stripMargin)
+      checkAnswer(withFilter, Seq(Row("a", "x1"), Row("b", "y1")))
+      val withFilterPlan = stripCodegen(stripAQEPlan(withFilter.queryExecution.executedPlan))
+      assert(!exists(withFilterPlan)(_.isInstanceOf[WindowExec]))
+      assert(withFilterPlan match {
+        case ProjectExec(_, FilterExec(_, _: WindowGroupLimitExec)) => true
+        case _ => false
+      })
+
+      // Keep rn while pruning other columns -> single ProjectExec over WindowGroupLimitExec.
+      val keepRn = sql(
+        """
+          |SELECT k, rn FROM (
+          |  SELECT k, ts, tag, row_number() OVER (PARTITION BY k ORDER BY ts) AS rn FROM t_dedup
+          |) WHERE rn = 1
+          |""".stripMargin)
+      checkAnswer(keepRn, Seq(Row("a", 1), Row("b", 1), Row("c", 1)))
+      val keepRnPlan = stripCodegen(stripAQEPlan(keepRn.queryExecution.executedPlan))
+      assert(!exists(keepRnPlan)(_.isInstanceOf[WindowExec]))
+      assert(keepRnPlan match {
+        case ProjectExec(_, _: WindowGroupLimitExec) => true
+        case _ => false
+      })
+    }
+  }
+
+  test("SPARK-61729: top-1 row_number dedup does not cause ANSI compile-time error on " +
+      "unreached compound rn expressions") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      // Empty non-LocalRelation input: 10 / (rn - 1) is never evaluated at runtime.
+      val emptyBase = spark.range(10).select($"id".as("k"), $"id".as("ts")).where($"k" % 2 === 3)
+      val w = Window.partitionBy($"k").orderBy($"ts")
+      val projDf = emptyBase
+        .withColumn("rn", row_number().over(w))
+        .where($"rn" <= 1)
+        .select($"k", (lit(10) / ($"rn" - 1)).as("d"))
+      checkAnswer(projDf, Seq.empty)
+      assert(!exists(projDf.queryExecution.executedPlan)(_.isInstanceOf[WindowExec]))
+
+      // Non-empty input where ts < 0 short-circuits before 10 / (rn - 1) > 0.
+      val nonEmptyBase = spark.range(10).select($"id".as("k"), $"id".as("ts"))
+      val filterDf = nonEmptyBase
+        .withColumn("rn", row_number().over(w))
+        .where($"rn" <= 1 && $"ts" < 0 && (lit(10) / ($"rn" - 1)) > 0)
+        .select($"k")
+      checkAnswer(filterDf, Seq.empty)
+      assert(!exists(filterDf.queryExecution.executedPlan)(_.isInstanceOf[WindowExec]))
     }
   }
 
