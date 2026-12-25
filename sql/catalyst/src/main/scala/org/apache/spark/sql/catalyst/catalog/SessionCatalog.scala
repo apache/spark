@@ -2997,7 +2997,8 @@ class SessionCatalog(
           val function = try {
             loadPersistentScalarFunction(name)
           } catch {
-            case _: NoSuchFunctionException if disabledObjectBuiltin(name.funcName) =>
+            case _: NoSuchFunctionException if disabledObjectBuiltin(name.funcName) &&
+                sessionFunctionKindsInResolutionOrder.contains(Builtin) =>
               throw DataTypeErrors.objectTypeNotEnabledError()
           }
           function.invoke(children)
@@ -3022,9 +3023,10 @@ class SessionCatalog(
    * catalog = system. The pattern is matched against funcName for backward compatibility.
    */
   private def listBuiltinAndTempFunctions(pattern: String): Seq[FunctionIdentifier] = {
-    val functions = (functionRegistry.listFunction() ++ tableFunctionRegistry.listFunction())
+    // An extension can register a table function under the identifier of the disabled builtin.
+    val scalarFunctions = functionRegistry.listFunction().filterNot(disabledObjectBuiltin(_))
+    val functions = (scalarFunctions ++ tableFunctionRegistry.listFunction())
       .filter(_.catalog.exists(_.equalsIgnoreCase(CatalogManager.SYSTEM_CATALOG_NAME)))
-      .filterNot(disabledObjectBuiltin(_))
     val matched = StringUtils.filterPattern(functions.map(_.funcName), pattern).toSet
     functions.filter(f => matched.contains(f.funcName))
   }

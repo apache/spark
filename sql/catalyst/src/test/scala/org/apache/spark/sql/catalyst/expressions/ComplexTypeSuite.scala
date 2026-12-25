@@ -1050,6 +1050,7 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
         CreateSqlObject(Seq(Literal(""), Literal(1))) -> "OBJECT_EMPTY_ATTRIBUTE_NAME"
       ).foreach { case (expr, condition) =>
         assert(intercept[AnalysisException](expr.checkInputDataTypes()).getCondition == condition)
+        expr.dataType // Does not throw.
       }
       // Copies keep the case sensitivity that the expression was built with.
       val caseSensitive = CreateSqlObject(mixedCase, caseSensitive = true)

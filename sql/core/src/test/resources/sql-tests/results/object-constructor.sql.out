@@ -190,9 +190,9 @@ org.apache.spark.sql.AnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 1,
+    "startIndex" : 8,
     "stopIndex" : 20,
-    "fragment" : "SELECT object('', 1)"
+    "fragment" : "object('', 1)"
   } ]
 }
 
@@ -213,9 +213,9 @@ org.apache.spark.sql.AnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 1,
+    "startIndex" : 8,
     "stopIndex" : 29,
-    "fragment" : "SELECT object('a', 1, 'a', 2)"
+    "fragment" : "object('a', 1, 'a', 2)"
   } ]
 }
 
@@ -236,9 +236,9 @@ org.apache.spark.sql.AnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 1,
+    "startIndex" : 8,
     "stopIndex" : 29,
-    "fragment" : "SELECT object('A', 1, 'a', 2)"
+    "fragment" : "object('A', 1, 'a', 2)"
   } ]
 }
 
@@ -259,9 +259,9 @@ org.apache.spark.sql.AnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 1,
+    "startIndex" : 8,
     "stopIndex" : 29,
-    "fragment" : "SELECT object(1 AS A, 2 AS a)"
+    "fragment" : "object(1 AS A, 2 AS a)"
   } ]
 }
 
@@ -282,9 +282,9 @@ org.apache.spark.sql.AnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 1,
+    "startIndex" : 8,
     "stopIndex" : 22,
-    "fragment" : "SELECT object(1 AS ``)"
+    "fragment" : "object(1 AS ``)"
   } ]
 }
 

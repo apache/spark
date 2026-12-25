@@ -408,6 +408,14 @@ class FunctionQualificationSuite extends SharedSparkSession {
           sql("SET PATH = spark_catalog.default")
           assert(intercept[AnalysisException](sql("SELECT object('a', 1)"))
             .getCondition == "UNRESOLVED_ROUTINE")
+          Seq("false", "true").foreach { enabled =>
+            withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> enabled) {
+              val e = intercept[AnalysisException] {
+                sql("SELECT * FROM VALUES (1) AS t(a) LATERAL VIEW object('a', 1) v AS x")
+              }
+              assert(e.getCondition == "ROUTINE_NOT_FOUND")
+            }
+          }
         } finally {
           sql("SET PATH = DEFAULT_PATH")
         }

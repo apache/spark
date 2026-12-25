@@ -502,9 +502,9 @@ object ResolveDefaultColumns extends QueryErrorsBase
    * value, which is an instant, as its wall clock in the session time zone without an offset: a
    * session in another time zone reads it as another instant, and a wall clock that the end of
    * daylight saving time repeats denotes two instants. So a TIMESTAMP or TIMESTAMP_LTZ(p) value,
-   * also in an array, a struct or a map, is rendered in UTC with the offset `Z`, which the parser
-   * keeps regardless of the session time zone and `spark.sql.timestampType`. Any other value is
-   * rendered by `Literal.sql`.
+   * also in an array, a struct, an object or a map, is rendered in UTC with the offset `Z`, which
+   * the parser keeps regardless of the session time zone and `spark.sql.timestampType`. Any other
+   * value is rendered by `Literal.sql`.
    */
   def existenceDefaultSQL(value: Expression): String = value match {
     case l: ExprLiteral if l.value == null || !containsLocalTimestamp(l.dataType) => l.sql

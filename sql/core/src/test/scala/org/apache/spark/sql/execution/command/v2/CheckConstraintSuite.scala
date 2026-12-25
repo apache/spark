@@ -1060,6 +1060,27 @@ class CheckConstraintSuite extends QueryTest with CommandSuiteBase with DDLComma
     }
   }
 
+  test("SPARK-62157: OBJECT constructor of a check constraint is not shadowed") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.PATH_ENABLED.key -> "false") {
+      withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { t =>
+        sql(s"CREATE TABLE $t (id INT) $defaultUsing")
+        sql(s"ALTER TABLE $t ADD CONSTRAINT c1 CHECK (typeof(object('a', id)) = 'object<a:int>')")
+        spark.udf.register("object", (_: String, _: Int) => "shadow")
+        try {
+          withSQLConf(SQLConf.SESSION_FUNCTION_RESOLUTION_ORDER.key -> "first") {
+            checkAnswer(sql("SELECT object('a', 1)"), Row("shadow"))
+            sql(s"INSERT INTO $t VALUES (1)")
+            checkAnswer(spark.table(t), Row(1))
+          }
+        } finally {
+          sql("DROP TEMPORARY FUNCTION object")
+        }
+      }
+    }
+  }
+
   test("SPARK-59243: Nested JSON constructors of a check constraint are not shadowed") {
     Seq(
       "json_array" -> """json_array(json_array(s)) <> '[["bad"]]'""",

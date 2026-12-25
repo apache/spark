@@ -615,7 +615,13 @@ case class CreateSqlObject(
           e.eval(EmptyRow) != null)) {
       SqlObjectType(Array.empty[StructField])
     } else {
-      SqlObjectType(struct.dataType.fields)
+      val fields = struct.dataType.fields
+      // The type itself rejects these names. `checkInputDataTypes` reports them.
+      if (fields.exists(_.name.isEmpty) || fields.map(_.name).distinct.length != fields.length) {
+        SqlObjectType(Array.empty[StructField])
+      } else {
+        SqlObjectType(fields)
+      }
     }
   }
 
@@ -626,8 +632,11 @@ case class CreateSqlObject(
     }
     val result = struct.checkInputDataTypes()
     if (result.isSuccess) {
-      // Building the type rejects empty and repeated names.
-      dataType.checkAttributeNames(caseSensitive)
+      // Building the type rejects empty and repeated names. The errors take their query context
+      // from the current origin, which can be that of an enclosing operator.
+      CurrentOrigin.withOrigin(origin) {
+        SqlObjectType(struct.dataType.fields).checkAttributeNames(caseSensitive)
+      }
     }
     result
   }
