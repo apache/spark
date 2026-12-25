@@ -700,12 +700,16 @@ class ChooseJiraAssigneeTests(unittest.TestCase):
         self.assertIsInstance(outcome, EOFError)
         self.assertEqual(user_input.call_count, 1)
 
-    def test_declining_the_contributor_grant_exits(self):
+    def test_declining_the_contributor_grant_asks_for_another_assignee(self):
         client = self._unassignable_client()
-        outcome, user_input, _ = self._choose(["0", "n"], Jira(client))
-        self.assertIsInstance(outcome, SystemExit)
-        self.assertIn("cannot be assigned, add to contributors role", user_input.call_args[0][0])
+        outcome, user_input, _ = self._choose(["0", "n", ""], Jira(client))
+        self.assertIsNone(outcome)
+        prompts = [c[0][0] for c in user_input.call_args_list]
+        self.assertEqual(len(prompts), 3)
+        self.assertIn("cannot be assigned, add to contributors role", prompts[1])
+        self.assertIn("blank to leave unassigned", prompts[2])
         client.project_role.assert_not_called()
+        self.assertEqual(client._session.put.call_count, 1)
 
     def test_accepting_the_contributor_grant_adds_the_user_and_assigns(self):
         client = self._unassignable_client()

@@ -4172,10 +4172,11 @@ def choose_jira_assignee(issue):
                 try:
                     jira_ops.assign(issue.key, assignee.name)
                 except UnassignableUser:
-                    continue_maybe(
-                        "User '%s' cannot be assigned, add to contributors role and try again?"
-                        % assignee.name
-                    )
+                    # Declining asks for another assignee (blank leaves it unassigned): the pushes
+                    # are done, and exiting here would skip resolving this and any later JIRA.
+                    prompt = "User '%s' cannot be assigned, add to contributors role and try again?"
+                    if get_input(prompt % assignee.name + " (y/N): ", ["y", "n", ""]) != "y":
+                        continue
                     jira_ops.grant_contributor(assignee.name)
                     jira_ops.assign(issue.key, assignee.name)
                 return assignee
