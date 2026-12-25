@@ -118,9 +118,7 @@ class ThriftServerQueryTestSuite extends SQLQueryTestSuite with SharedThriftServ
     "pipe-operators.sql",
     // VARIANT type
     "variant/named-function-arguments.sql",
-    "variant-field-extractions.sql",
-    // Returns OBJECT values, which cannot be collected as rows yet
-    "object-constructor.sql"
+    "variant-field-extractions.sql"
   )
 
   override def runQueries(

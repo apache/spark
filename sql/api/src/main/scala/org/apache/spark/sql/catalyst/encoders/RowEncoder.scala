@@ -21,7 +21,7 @@ import scala.collection.mutable
 import scala.reflect.classTag
 
 import org.apache.spark.sql.{AnalysisException, Row}
-import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.{BinaryEncoder, BoxedBooleanEncoder, BoxedByteEncoder, BoxedDoubleEncoder, BoxedFloatEncoder, BoxedIntEncoder, BoxedLongEncoder, BoxedShortEncoder, CalendarIntervalEncoder, CharEncoder, DateEncoder, DayTimeIntervalEncoder, EncoderField, GeographyEncoder, GeometryEncoder, InstantEncoder, IterableEncoder, JavaDecimalEncoder, LocalDateEncoder, LocalDateTimeEncoder, MapEncoder, NullEncoder, RowEncoder => AgnosticRowEncoder, StringEncoder, TimestampEncoder, UDTEncoder, VarcharEncoder, VariantEncoder, YearMonthIntervalEncoder}
+import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.{BinaryEncoder, BoxedBooleanEncoder, BoxedByteEncoder, BoxedDoubleEncoder, BoxedFloatEncoder, BoxedIntEncoder, BoxedLongEncoder, BoxedShortEncoder, CalendarIntervalEncoder, CharEncoder, DateEncoder, DayTimeIntervalEncoder, EncoderField, GeographyEncoder, GeometryEncoder, InstantEncoder, IterableEncoder, JavaDecimalEncoder, LocalDateEncoder, LocalDateTimeEncoder, MapEncoder, NullEncoder, ObjectRowEncoder, RowEncoder => AgnosticRowEncoder, StringEncoder, TimestampEncoder, UDTEncoder, VarcharEncoder, VariantEncoder, YearMonthIntervalEncoder}
 import org.apache.spark.sql.catalyst.types.ops.TypeApiOps
 import org.apache.spark.sql.errors.DataTypeErrorsBase
 import org.apache.spark.sql.internal.SqlApiConf
@@ -61,9 +61,21 @@ import org.apache.spark.util.ArrayImplicits._
  *   ArrayType -> scala.collection.Seq or Array
  *   MapType -> scala.collection.Map
  *   StructType -> org.apache.spark.sql.Row
+ *   SqlObjectType -> org.apache.spark.sql.Row
  * }}}
  */
 object RowEncoder extends DataTypeErrorsBase {
+  private def encoderFields(
+      fields: Array[StructField],
+      lenient: Boolean,
+      charVarcharFirstClassTypes: Boolean) = fields.map { field =>
+    EncoderField(
+      field.name,
+      encoderForDataType(field.dataType, lenient, charVarcharFirstClassTypes),
+      field.nullable,
+      field.metadata)
+  }.toImmutableArraySeq
+
   def encoderFor(schema: StructType): AgnosticEncoder[Row] = {
     encoderFor(schema, lenient = false)
   }
@@ -138,14 +150,10 @@ object RowEncoder extends DataTypeErrorsBase {
           encoderForDataType(keyType, lenient, charVarcharFirstClassTypes),
           encoderForDataType(valueType, lenient, charVarcharFirstClassTypes),
           valueContainsNull)
+      case o: SqlObjectType =>
+        ObjectRowEncoder(encoderFields(o.fields, lenient, charVarcharFirstClassTypes), o)
       case StructType(fields) =>
-        AgnosticRowEncoder(fields.map { field =>
-          EncoderField(
-            field.name,
-            encoderForDataType(field.dataType, lenient, charVarcharFirstClassTypes),
-            field.nullable,
-            field.metadata)
-        }.toImmutableArraySeq)
+        AgnosticRowEncoder(encoderFields(fields, lenient, charVarcharFirstClassTypes))
       case g: GeographyType => GeographyEncoder(g)
       case g: GeometryType => GeometryEncoder(g)
 

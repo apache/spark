@@ -687,6 +687,25 @@ object CreateSqlObjectExpressionBuilder extends ExpressionBuilder {
 }
 
 /**
+ * Gives the struct `child` the type `objectType`, which has the same fields and the same row
+ * layout. The encoder of an OBJECT uses it to serialize a Row. It does not check whether the OBJECT
+ * type is enabled, so that existing values can be read while it is disabled.
+ */
+case class CreateObjectValue(child: Expression, objectType: SqlObjectType)
+  extends UnaryExpression with NonSQLExpression {
+
+  override def dataType: DataType = objectType
+
+  override def eval(input: InternalRow): Any = child.eval(input)
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
+    defineCodeGen(ctx, ev, c => c)
+
+  override protected def withNewChildInternal(
+      newChild: Expression): CreateObjectValue = copy(child = newChild)
+}
+
+/**
  * Creates a map after splitting the input text into key/value pairs using delimiters
  */
 // scalastyle:off line.size.limit
