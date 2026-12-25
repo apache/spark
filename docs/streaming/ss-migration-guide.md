@@ -126,17 +126,21 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     give the same rows, for example with `rand() >= 0`. Then every stream-stream left semi join of
     the query that has a union on its left side is planned as one join over the union, where Spark
     4.4 and 4.3 plan one join per union input. It is also planned as one join when an input of the
-    union holds a stream-stream inner, left outer or right outer join, or a streaming aggregation
-    that groups by a column, including `distinct`, which the split join can be pushed through: below
-    a join, its output has no cutoff on the event time that the semi join reads, and the query would
-    fail to start, and below an aggregation, the join can move below it in a micro-batch in which
-    the right input has no data, which fails the query. An input of the union with a full outer join
-    is split.
-  - The query decides this once, when it first starts, and the checkpoint records it. So the
-    number of joins stays the same in every micro-batch and across restarts, also when the
-    query changes later. If a restarted query adds a non-deterministic expression, such as
-    `rand()`, to the right input of a join that was split, the copies can give different rows,
-    as in Spark 4.3. After such a change, start the query from a new checkpoint location.
+    union holds a stream-stream inner, left outer or right outer join, which the split join can be
+    pushed through: below a join, its output has no cutoff on the event time that the semi join
+    reads, and the query would fail to start. An input of the union with a full outer join, or with
+    a streaming aggregation that groups by a column, including `distinct`, is split. Only when
+    `spark.sql.optimizer.canPushStatefulJoinThroughStreamingAggregate` is `true` does the query
+    keep one join for such an aggregation, as a split join can then move below it in a micro-batch
+    in which the right input has no data, which fails the query.
+  - The query decides this once, when it first starts, and the checkpoint records it. So whether the
+    join is split stays the same in every micro-batch and across restarts, also when the query
+    changes later. A query whose join is split plans one join per union input, so adding or removing
+    an input of the union, like adding or removing a left semi join over a union, changes its
+    stateful operators and needs a new checkpoint location. If a restarted query adds a
+    non-deterministic expression, such as `rand()`, to the right input of a join that was split, the
+    copies can give different rows, as in Spark 4.3. After such a change, start the query from a new
+    checkpoint location.
   - Each join judges its union input by that input's own watermark, and Spark 4.4 runs such a
     query without the start-time checks below, so some new queries that ran on Spark 4.4 now fail
     when they start. A stateful operator after the join that reads a column that only some union

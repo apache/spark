@@ -38,6 +38,10 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     union
   }
 
+  // Whether a new query keeps one join for the stream-stream left semi join in `plan`.
+  private def cannotSplit(plan: LogicalPlan, canPushThroughAggregate: Boolean = false): Boolean =
+    PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(plan, canPushThroughAggregate)
+
   object Optimize extends RuleExecutor[LogicalPlan] {
     val batches =
       Batch("Subqueries", Once,
@@ -447,9 +451,9 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
         assert(staysAboveUnion(Optimize.execute(query(right))), right)
       }
     }
-    assert(PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(
+    assert(cannotSplit(
       query(streamingRight.where(Rand(Literal(1L)) > 0.5))))
-    assert(!PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(
+    assert(!cannotSplit(
       query(streamingRight)))
     // A Union input that holds a stream-stream join that the split semi join would be pushed
     // through: the query keeps one join. A full outer join, or a stream-static join, is not.
@@ -458,25 +462,31 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       .join(streamingRight, joinType = LeftSemi,
         condition = Some($"a" === streamingRight.output.head)).analyze
     Seq[JoinType](Inner, LeftOuter, RightOuter).foreach { joinType =>
-      assert(PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(withInput(
+      assert(cannotSplit(withInput(
         left2.join(other, joinType, Some($"x" === $"y")).select($"x".as("x")))), joinType)
     }
-    assert(!PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(withInput(
+    assert(!cannotSplit(withInput(
       left2.join(other, FullOuter, Some($"x" === $"y")).select($"x".as("x")))))
-    assert(!PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(withInput(
+    assert(!cannotSplit(withInput(
       left2.join(testRelation1.select($"d".as("z")), Inner, Some($"x" === $"z"))
         .select($"x".as("x")))))
-    // A Union input that holds a streaming aggregation, also below a projection: a split semi join
-    // would move below it in a micro-batch in which the right input has no data. A batch
-    // aggregation of a static relation is not a streaming one.
+    // A Union input that holds a streaming aggregation, also below a projection: when the query
+    // allows a stateful join below an aggregation, a split semi join would move below it in a
+    // micro-batch in which the right input has no data. By default a stateful join stays above
+    // a streaming aggregate (SPARK-63142), so the query splits. A batch aggregation of a static
+    // relation is not a streaming one.
     val streamingAgg = LocalRelation(Seq($"x".int, $"y".int), isStreaming = true)
       .groupBy($"x")($"x".as("x"), count($"y").as("n"))
-    assert(PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(withInput(
-      streamingAgg.select($"x".as("x")))))
-    assert(PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(withInput(streamingAgg
-      .select($"x".as("x"), $"n").where($"n" > 0).select($"x".as("x")))))
-    assert(!PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(withInput(
-      testRelation1.groupBy($"d")($"d".as("x"), count($"d").as("n")).select($"x".as("x")))))
+    val aggInputs = Seq(
+      streamingAgg.select($"x".as("x")),
+      streamingAgg.select($"x".as("x"), $"n").where($"n" > 0).select($"x".as("x")))
+    aggInputs.foreach { input =>
+      assert(cannotSplit(withInput(input), canPushThroughAggregate = true), input)
+      assert(!cannotSplit(withInput(input)), input)
+    }
+    assert(!cannotSplit(withInput(
+      testRelation1.groupBy($"d")($"d".as("x"), count($"d").as("n")).select($"x".as("x"))),
+      canPushThroughAggregate = true))
   }
 
   test("SPARK-62903: canCopyRightInput rejects windows, operators that run user code and CTE " +
@@ -494,6 +504,36 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     }
   }
 
+  test("SPARK-62903: canCopyRightInput accepts generators, Expand, rebalance, hints, Intersect " +
+      "and Except with deterministic expressions") {
+    val streamingRight = LocalRelation(Seq($"d".int), isStreaming = true)
+    val batchRight = LocalRelation(Seq($"d".int))
+    val generated = AttributeReference("g", IntegerType)()
+    def generate(generator: Generator): LogicalPlan =
+      Generate(generator, Nil, outer = false, None, Seq(generated), streamingRight)
+    def expand(value: Expression): LogicalPlan = Expand(
+      Seq(Seq(streamingRight.output.head, Literal(1)), Seq(value, Literal(2))),
+      Seq(AttributeReference("d2", IntegerType)(), AttributeReference("gid", IntegerType)()),
+      streamingRight)
+    val array = CreateArray(Seq(streamingRight.output.head, Literal(5)))
+    val sameRows = Seq[LogicalPlan](
+      generate(Explode(array)),
+      expand(streamingRight.output.head + 1),
+      RebalancePartitions(Seq(streamingRight.output.head), streamingRight),
+      ResolvedHint(streamingRight, HintInfo()),
+      Intersect(streamingRight, batchRight, isAll = false),
+      Except(streamingRight, batchRight, isAll = false))
+    sameRows.foreach { right =>
+      assert(PushDownLeftSemiAntiJoin.canCopyRightInput(right), right)
+    }
+    // The same Generate and Expand with a non-deterministic expression fail the check.
+    Seq[LogicalPlan](
+      generate(Explode(CreateArray(Seq(Cast(Rand(Literal(1L)) * 10, IntegerType))))),
+      expand(Cast(Rand(Literal(1L)) * 10, IntegerType))).foreach { right =>
+      assert(!PushDownLeftSemiAntiJoin.canCopyRightInput(right), right)
+    }
+  }
+
   test("SPARK-62903: a stream-stream left semi join without a Union has nothing to split") {
     val left1 = LocalRelation(Seq($"a".int), isStreaming = true)
     val left2 = LocalRelation(Seq($"x".int), isStreaming = true)
@@ -502,16 +542,17 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     def semi(left: LogicalPlan, right: LogicalPlan): LogicalPlan = left
       .join(right, joinType = LeftSemi, condition = Some(left.output.head === $"d")).analyze
     // The right input fails the copy check, which only matters when the join has a Union.
-    assert(!PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(
+    assert(!cannotSplit(
       semi(left1, differentRows)))
-    assert(PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(
+    assert(cannotSplit(
       semi(userUnion(left1, left2), differentRows)))
     // A Union of batch relations has nothing to split either.
-    assert(!PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(semi(
+    assert(!cannotSplit(semi(
       Union(Seq(LocalRelation(Seq($"a".int)), LocalRelation(Seq($"x".int)))), differentRows)))
   }
 
-  test("SPARK-62903: a DISTINCT of a stream in a Union input cannot be split") {
+  test("SPARK-62903: a DISTINCT of a stream in a Union input is split unless a join can move " +
+      "below an aggregate") {
     val left1 = LocalRelation(Seq($"a".int), isStreaming = true)
     val streamingRight = LocalRelation(Seq($"d".int), isStreaming = true)
     val streamingInput = LocalRelation(Seq($"x".int), isStreaming = true)
@@ -523,12 +564,11 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     Seq[LogicalPlan](
       Distinct(streamingInput),
       Distinct(streamingInput).select($"x".as("x"))).foreach { input =>
-      assert(PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(withInput(input)),
-        input)
+      assert(cannotSplit(withInput(input), canPushThroughAggregate = true), input)
+      assert(!cannotSplit(withInput(input)), input)
     }
     // A Distinct of a static relation is not a streaming aggregation.
-    assert(!PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(
-      withInput(Distinct(staticInput))))
+    assert(!cannotSplit(withInput(Distinct(staticInput)), canPushThroughAggregate = true))
   }
 
   test("Unary: LeftSemi join pushdown") {

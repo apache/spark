@@ -665,29 +665,6 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     }
   }
 
-  test("a union input that is a streaming aggregation keeps one join in every micro-batch") {
-    // A split semi join would reach the Aggregate case of PushDownLeftSemiAntiJoin, which pushes
-    // a join below an aggregate when the right input's plan can be broadcast. That holds in a
-    // micro-batch in which r has no data, as its plan is then an empty relation, so the stateful
-    // operators would differ from one micro-batch to the next, and the query would fail to load
-    // its state (CANNOT_LOAD_STATE_STORE). One join over the union runs, as before.
-    val query = (in: Inputs) => in("a").groupBy($"k", $"t1").agg(count(lit(1)).as("n"))
-      .union(in("b").groupBy($"k", $"t2").agg(count(lit(1)).as("n")))
-      .join(in("r"), expr("k = rk AND t1 = rt"), "left_semi")
-      .select($"k", $"t1".cast("long"), $"n")
-    val batches = Seq(
-      Batch(a = Seq((8, 200L, 200L)), b = Seq((9, 0L, 200L)), r = Seq((7, 200L, 0L))),
-      // r has no data.
-      Batch(a = Seq((6, 210L, 210L)), b = Seq((2, 0L, 210L))),
-      Batch(a = Seq((3, 220L, 220L)), b = Seq((4, 0L, 220L)), r = Seq((3, 220L, 0L))),
-      Batch(a = Seq((5, 230L, 230L)), b = Seq((1, 0L, 230L)))) ++ flush
-    val result = newQuery(query, batches)
-    // Two aggregations and one join in every micro-batch.
-    assert(result.joinsPerBatch.forall(_ == 1), result.joinsPerBatch)
-    assert(result.statefulPerBatch.forall(_ == 3), result.statefulPerBatch)
-    assert(visible(result.rows).toSet.subsetOf(batchAnswer(query, batches).toSet), result.rows)
-  }
-
   private val splitKey = SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION.key
 
   private def recordedSplit(checkpoint: File): Option[String] = {
@@ -701,6 +678,76 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     in("b").createOrReplaceTempView("b_v")
     in("r").createOrReplaceTempView("r_v")
     spark.sql(sql)
+  }
+
+  // The micro-batches of the aggregation tests: r has no data in the second and the fourth one,
+  // and a's and b's aggregations emit their rows when the later keys move the watermarks.
+  private val aggBatches = Seq(
+    Batch(a = Seq((8, 200L, 200L)), b = Seq((9, 0L, 200L)),
+      r = Seq((7, 200L, 0L), (9, 200L, 0L))),
+    // r has no data.
+    Batch(a = Seq((6, 210L, 210L)), b = Seq((2, 0L, 210L))),
+    Batch(a = Seq((3, 220L, 220L)), b = Seq((4, 0L, 220L)), r = Seq((3, 220L, 0L))),
+    // r has no data.
+    Batch(a = Seq((5, 230L, 230L)), b = Seq((1, 0L, 230L)))) ++ flush
+
+  private val aggregateKey = SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE.key
+
+  private val aggregations = (in: Inputs) => in("a").groupBy($"k", $"t1")
+    .agg(count(lit(1)).as("n"))
+    .union(in("b").groupBy($"k", $"t2").agg(count(lit(1)).as("n")))
+    .join(in("r"), expr("k = rk AND t1 = rt"), "left_semi")
+    .select($"k", $"t1".cast("long"), $"n")
+
+  test("a union input that is a streaming aggregation is split, also when r has no data") {
+    // The Aggregate case of PushDownLeftSemiAntiJoin moves a stateful join below an aggregate
+    // only when the query allows it (SPARK-63142), so a micro-batch in which r has no data, and
+    // its plan is an empty relation that can be broadcast, does not move a split join below its
+    // aggregation, and the stateful operators do not change between micro-batches.
+    val result = newQuery(aggregations, aggBatches)
+    // Two aggregations and two joins in every micro-batch.
+    assert(result.joinsPerBatch.forall(_ == 2), result.joinsPerBatch)
+    assert(result.statefulPerBatch.forall(_ == 4), result.statefulPerBatch)
+    assert(visible(result.rows) === batchAnswer(aggregations, aggBatches))
+    assert(visible(result.rows).contains("[9,200,1]"), result.rows)
+    assert(visible(result.rows).contains("[3,220,1]"), result.rows)
+  }
+
+  test("a union input that is a streaming aggregation keeps one join when a join can move " +
+      "below an aggregation") {
+    // The split join would reach the Aggregate case in a micro-batch in which r has no data, so
+    // the query keeps one join over the union, as before, and runs.
+    val result = newQuery(aggregations, aggBatches, aggregateKey -> "true")
+    assert(result.joinsPerBatch.forall(_ == 1), result.joinsPerBatch)
+    assert(result.statefulPerBatch.forall(_ == 3), result.statefulPerBatch)
+    assert(visible(result.rows).toSet.subsetOf(batchAnswer(aggregations, aggBatches).toSet),
+      result.rows)
+  }
+
+  test("a query that kept one join over aggregations restarts with one join and finds the " +
+      "rows that wait for r") {
+    withTempDir { dir =>
+      val streams = Streams()
+      // r's rows for (3, 100) and (9, 100) wait in the join. a's and b's aggregations of these
+      // keys emit their rows in the first micro-batch after the restart, when the watermark has
+      // passed 100, and the rows meet the waiting rows of r.
+      val first = Seq(
+        Batch(a = Seq((3, 100L, 100L)), b = Seq((9, 0L, 100L)),
+          r = Seq((3, 100L, 0L), (9, 100L, 0L))))
+      val second = Seq(
+        Batch(a = Seq((50, 200L, 200L)), b = Seq((60, 0L, 200L)), r = Seq((70, 200L, 0L))))
+      withBaseConfs(aggregateKey -> "true") {
+        val written = run(aggregations, streams, first, Some(dir.getCanonicalPath))
+        assert(written.joinsPerBatch.forall(_ == 1), written.joinsPerBatch)
+      }
+      assert(recordedSplit(dir) === Some("false"))
+      // The restart has the default confs, and the checkpoint keeps its one join.
+      withBaseConfs() {
+        val restarted = run(aggregations, streams, second, Some(dir.getCanonicalPath))
+        assert(restarted.joinsPerBatch.forall(_ == 1), restarted.joinsPerBatch)
+        assert(visible(restarted.rows).toSet === Set("[3,100,1]", "[9,100,1]"), restarted.rows)
+      }
+    }
   }
 
   test("a left semi join without a union does not make the join over a union keep one join") {
@@ -723,24 +770,23 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     }
   }
 
-  test("a SQL DISTINCT union input keeps one join in every micro-batch") {
+  test("a SQL DISTINCT union input is split, and keeps one join when a join can move below " +
+      "an aggregation") {
     // A SQL `SELECT DISTINCT` is a Distinct in the analyzed plan, and an aggregation in the
-    // optimized plan, where a split semi join would move below it in a micro-batch in which r has
-    // no data, and the query would fail to load its state (CANNOT_LOAD_STATE_STORE).
+    // optimized plan. Only when the query allows a stateful join below an aggregation would a
+    // split semi join move below it in a micro-batch in which r has no data, and the query would
+    // fail to load its state (CANNOT_LOAD_STATE_STORE).
     withTempView("a_v", "b_v", "r_v") {
       val query = sqlQuery(
         """SELECT u.k, u.t1 FROM
           |  (SELECT DISTINCT k, t1 FROM a_v UNION ALL SELECT DISTINCT k, t2 FROM b_v) u
           |LEFT SEMI JOIN r_v ON u.k = r_v.rk AND u.t1 = r_v.rt""".stripMargin) _
-      val batches = Seq(
-        Batch(a = Seq((8, 200L, 200L)), b = Seq((9, 0L, 200L)), r = Seq((7, 200L, 0L))),
-        // r has no data.
-        Batch(a = Seq((6, 210L, 210L)), b = Seq((2, 0L, 210L))),
-        Batch(a = Seq((3, 220L, 220L)), b = Seq((4, 0L, 220L)), r = Seq((3, 220L, 0L))),
-        Batch(a = Seq((5, 230L, 230L)), b = Seq((1, 0L, 230L)))) ++ flush
-      val result = newQuery(query, batches)
-      assert(result.joinsPerBatch.forall(_ == 1), result.joinsPerBatch)
-      assert(visible(result.rows).toSet.subsetOf(batchAnswer(query, batches).toSet), result.rows)
+      val split = newQuery(query, aggBatches)
+      assert(split.joinsPerBatch.forall(_ == 2), split.joinsPerBatch)
+      assert(visible(split.rows) === batchAnswer(query, aggBatches))
+      val one = newQuery(query, aggBatches, aggregateKey -> "true")
+      assert(one.joinsPerBatch.forall(_ == 1), one.joinsPerBatch)
+      assert(visible(one.rows).toSet.subsetOf(batchAnswer(query, aggBatches).toSet), one.rows)
     }
   }
 
@@ -755,21 +801,39 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
           |LEFT SEMI JOIN r ON u.k = r.rk AND r.rt < u.t2""".stripMargin) _
       val result = checkSplit(rightInCte, allBatches, joins = 2)
       assert(visible(result.rows).contains("[1,150,400]"), result.rows)
-      // A union input that is a streaming aggregation in a CTE is not hidden by the reference.
+      // A union input that is a streaming aggregation in a CTE is not hidden by the reference: it
+      // is split by default, and keeps one join when a join can move below an aggregation.
       val aggregateInCte = sqlQuery(
         """WITH ga AS (SELECT k, t1, count(*) AS n FROM a_v GROUP BY k, t1),
           |     gb AS (SELECT k, t2, count(*) AS n FROM b_v GROUP BY k, t2)
           |SELECT u.k, u.t1, u.n FROM
           |  (SELECT k, t1, n FROM ga UNION ALL SELECT k, t2, n FROM gb) u
           |LEFT SEMI JOIN r_v ON u.k = r_v.rk AND u.t1 = r_v.rt""".stripMargin) _
-      val batches = Seq(
-        Batch(a = Seq((8, 200L, 200L)), b = Seq((9, 0L, 200L)), r = Seq((7, 200L, 0L))),
-        // r has no data.
-        Batch(a = Seq((6, 210L, 210L)), b = Seq((2, 0L, 210L))),
-        Batch(a = Seq((3, 220L, 220L)), b = Seq((4, 0L, 220L)), r = Seq((3, 220L, 0L))),
-        Batch(a = Seq((5, 230L, 230L)), b = Seq((1, 0L, 230L)))) ++ flush
-      val aggregates = newQuery(aggregateInCte, batches)
-      assert(aggregates.joinsPerBatch.forall(_ == 1), aggregates.joinsPerBatch)
+      val aggregates = newQuery(aggregateInCte, aggBatches)
+      assert(aggregates.joinsPerBatch.forall(_ == 2), aggregates.joinsPerBatch)
+      assert(visible(aggregates.rows) === batchAnswer(aggregateInCte, aggBatches))
+      val one = newQuery(aggregateInCte, aggBatches, aggregateKey -> "true")
+      assert(one.joinsPerBatch.forall(_ == 1), one.joinsPerBatch)
+    }
+  }
+
+  test("a right input with a generator is copied: one join per union input") {
+    val query = (in: Inputs) => {
+      // The generator runs before the watermark of the right input.
+      val right = in("raw-r").select($"k".as("rk"), timestamp_seconds($"s1").as("rt"),
+        explode(array(lit(1), lit(2))).as("e")).select($"rk", $"rt")
+        .withWatermark("rt", "0 seconds")
+      in("a").union(in("b")).join(right, expr("k = rk AND rt < t2"), "left_semi")
+        .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+    }
+    withTempDir { dir =>
+      withBaseConfs() {
+        val result = run(query, Streams(), allBatches, Some(dir.getCanonicalPath))
+        assert(result.joinsPerBatch.forall(_ == 2), result.joinsPerBatch)
+        assert(visible(result.rows) === batchAnswer(query, allBatches))
+        assert(visible(result.rows).contains("[1,150,400]"), result.rows)
+      }
+      assert(recordedSplit(dir) === Some("true"))
     }
   }
 
@@ -898,6 +962,7 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
           .format("memory").queryName("left_semi_union_file_sources")
           .option("checkpointLocation", new File(dir, "checkpoint").getCanonicalPath).start()
         try {
+          var written = 0
           (warmup :+ lateByT1).zipWithIndex.foreach { case (batch, i) =>
             Seq("a" -> batch.a, "b" -> batch.b, "r" -> batch.r).foreach { case (n, rows) =>
               if (rows.nonEmpty) {
@@ -906,10 +971,12 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
                 }.mkString("\n"))
               }
             }
+            written += batch.a.size + batch.b.size + batch.r.size
             q.processAllAvailable()
             checkSources(q.asInstanceOf[StreamingQueryWrapper].streamingQuery)
-            assert(q.lastProgress.sources.map(_.numInputRows).sum ===
-              batch.a.size + batch.b.size + batch.r.size)
+            // The files of an iteration can be read over two micro-batches, so count the rows of
+            // every micro-batch so far, which are each read once.
+            assert(q.recentProgress.flatMap(_.sources).map(_.numInputRows).sum === written)
           }
           assert(spark.table("left_semi_union_file_sources").collect().map(_.toString)
             .contains("[1,150,400]"))

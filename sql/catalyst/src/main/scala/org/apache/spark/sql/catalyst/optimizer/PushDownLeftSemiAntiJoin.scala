@@ -148,9 +148,10 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
     // return a Union in the plan of a micro-batch, and its number of children can differ between
     // micro-batches. The streaming query decides once, when it first starts, whether the copies of
     // the right input give the same rows, or differ only as in Spark 4.3, and whether a Union input
-    // holds a stream-stream join or a streaming aggregation that the split join would be pushed
-    // through (see [[hasStatefulLeftSemiJoinThatCannotBeSplit]]), and the checkpoint records the
-    // decision in the conf. This rule follows the conf only: the plan of a micro-batch holds the
+    // holds a stream-stream join, or a streaming aggregation when the query allows a stateful join
+    // below one, that the split join would be pushed through (see
+    // [[hasStatefulLeftSemiJoinThatCannotBeSplit]]), and the checkpoint records the decision in
+    // the conf. This rule follows the conf only: the plan of a micro-batch holds the
     // batch timestamp, the batch of each source and, for a source without data, an empty relation
     // in place of the operators above it, so a decision made here could differ between
     // micro-batches and change the number of joins.
@@ -211,8 +212,8 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
    * that the optimizer does not inline. This also rejects right inputs whose copies would give the
    * same rows, such as `rand() >= 0` or a typed `map` of a pure function, because the check can't
    * tell them from the ones whose copies differ. Accepting them, for example an expression that
-   * Spark can prove constant or a UDF that the user declares deterministic, is deferred to a
-   * follow-up.
+   * Spark can prove constant, is deferred to a follow-up. A Scala or Python UDF with deterministic
+   * arguments passes the check in an operator listed above unless it is marked non-deterministic.
    */
   def canCopyRightInput(plan: LogicalPlan): Boolean = !plan.exists {
     case _: CTERelationRef => true
@@ -235,22 +236,28 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
    *    through. Below that join, the join's output has no cutoff on the event time that the semi
    *    join's condition reads, and the query fails to start
    *    (`STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF`).
-   *  - a streaming aggregation. The Aggregate case of this rule pushes a join below an aggregate
-   *    when the join can be planned as a broadcast hash join, which holds in a micro-batch in
-   *    which the right input has no data, as its batch plan is then an empty relation. The
-   *    stateful operators of the query would then differ from one micro-batch to the next, and the
-   *    query fails to load its state (`CANNOT_LOAD_STATE_STORE`). A SQL `DISTINCT` or `UNION` is
-   *    still a `Distinct` in the analyzed plan, which the optimizer replaces with an aggregation
-   *    before this rule runs in a micro-batch, so it counts as one.
+   *  - a streaming aggregation, only when `canPushThroughAggregate` is true, the value of
+   *    [[SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE]] for the query. The Aggregate
+   *    case of this rule then pushes a join below an aggregate when the join can be planned as a
+   *    broadcast hash join, which holds in a micro-batch in which the right input has no data, as
+   *    its batch plan is then an empty relation. The stateful operators of the query would then
+   *    differ from one micro-batch to the next, and the query fails to load its state
+   *    (`CANNOT_LOAD_STATE_STORE`). A SQL `DISTINCT` or `UNION` is still a `Distinct` in the
+   *    analyzed plan, which the optimizer replaces with an aggregation before this rule runs in a
+   *    micro-batch, so it counts as one. Without the setting, a stateful join stays above a
+   *    streaming aggregate in every micro-batch (SPARK-63142), so a split join is safe there.
    */
-  private def hasUnionInputThatCannotBeSplit(plan: LogicalPlan): Boolean = plan.exists {
+  private def hasUnionInputThatCannotBeSplit(
+      plan: LogicalPlan,
+      canPushThroughAggregate: Boolean): Boolean = plan.exists {
     case u: Union => u.children.exists(_.exists {
       case j: Join => j.isStateful && (j.joinType match {
         case Inner | LeftOuter | RightOuter => true
         case _ => false
       })
-      case a: Aggregate => a.isStreaming && a.groupingExpressions.nonEmpty
-      case d: Distinct => d.isStreaming
+      case a: Aggregate =>
+        canPushThroughAggregate && a.isStreaming && a.groupingExpressions.nonEmpty
+      case d: Distinct => canPushThroughAggregate && d.isStreaming
       case _ => false
     })
     case _ => false
@@ -264,16 +271,19 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
   /**
    * Whether `plan` has a stream-stream left semi join that a new query keeps as one join over a
    * streaming Union, because a split would not be safe: its right input fails
-   * [[canCopyRightInput]], or a Union input of its left side holds a stream-stream join or a
-   * streaming aggregation that the split semi join can be pushed through (see
-   * [[hasUnionInputThatCannotBeSplit]]). A join whose left side has no streaming Union has
-   * nothing to split, so its right input does not matter. `plan` is the analyzed plan of a new
-   * streaming query, with its CTEs inlined. Such a query keeps every stream-stream left semi join
-   * above a streaming Union.
+   * [[canCopyRightInput]], or a Union input of its left side holds a stream-stream join, or a
+   * streaming aggregation when `canPushThroughAggregate` is true, that the split semi join can be
+   * pushed through (see [[hasUnionInputThatCannotBeSplit]]). A join whose left side has no
+   * streaming Union has nothing to split, so its right input does not matter. `plan` is the
+   * analyzed plan of a new streaming query, with its CTEs inlined. Such a query keeps every
+   * stream-stream left semi join above a streaming Union.
    */
-  def hasStatefulLeftSemiJoinThatCannotBeSplit(plan: LogicalPlan): Boolean = plan.exists {
+  def hasStatefulLeftSemiJoinThatCannotBeSplit(
+      plan: LogicalPlan,
+      canPushThroughAggregate: Boolean): Boolean = plan.exists {
     case j: Join => j.joinType == LeftSemi && j.isStateful && hasStreamingUnion(j.left) &&
-      (!canCopyRightInput(j.right) || hasUnionInputThatCannotBeSplit(j.left))
+      (!canCopyRightInput(j.right) ||
+        hasUnionInputThatCannotBeSplit(j.left, canPushThroughAggregate))
     case _ => false
   }
 
