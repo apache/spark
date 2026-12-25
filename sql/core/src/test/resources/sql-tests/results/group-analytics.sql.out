@@ -2572,12 +2572,9 @@ b
 
 
 -- !query
-CREATE TEMPORARY VIEW regionSales AS SELECT * FROM VALUES
-  ('east', 'q1', 100), ('east', 'q2', 50),
-  ('west', 'q1', 80), ('west', 'q2', 40),
-  ('north', 'q1', 60),
-  ('south', 'q1', 30), ('south', 'q2', 10)
-  AS regionSales(region, quarter, amount)
+CREATE TEMPORARY VIEW regionSales AS SELECT * FROM VALUES ('east', 'q1', 100), ('east', 'q2', 50),
+  ('west', 'q1', 80), ('west', 'q2', 40), ('north', 'q1', 60), ('south', 'q1', 30),
+  ('south', 'q2', 10) AS regionSales(region, quarter, amount)
 -- !query schema
 struct<>
 -- !query output
@@ -2585,12 +2582,8 @@ struct<>
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
-       COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING region IS NOT NULL
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region) HAVING region IS NOT NULL
 ORDER BY rnk
 -- !query schema
 struct<region:string,revenue:bigint,rnk:int,cnt:bigint>
@@ -2602,12 +2595,8 @@ south	40	4	4
 
 
 -- !query
-SELECT region, MAX(amount) AS max_amount,
-       RANK() OVER (ORDER BY MAX(amount) DESC) AS rnk,
-       COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY CUBE(region)
-HAVING max_amount < 100
+SELECT region, MAX(amount) AS max_amount, RANK() OVER (ORDER BY MAX(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY CUBE(region) HAVING max_amount < 100
 ORDER BY rnk
 -- !query schema
 struct<region:string,max_amount:int,rnk:int,cnt:bigint>
@@ -2618,13 +2607,9 @@ south	30	3	3
 
 
 -- !query
-SELECT region, quarter, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
-       COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY GROUPING SETS ((region), (quarter))
-HAVING region IS NOT NULL
-ORDER BY rnk
+SELECT region, quarter, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY GROUPING SETS ((region), (quarter))
+HAVING region IS NOT NULL ORDER BY rnk
 -- !query schema
 struct<region:string,quarter:string,revenue:bigint,rnk:int,cnt:bigint>
 -- !query output
@@ -2635,12 +2620,8 @@ south	NULL	40	4	4
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
-       COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING COUNT(*) > 1L
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region) HAVING COUNT(*) > 1L
 ORDER BY rnk
 -- !query schema
 struct<region:string,revenue:bigint,rnk:int,cnt:bigint>
@@ -2653,12 +2634,9 @@ south	40	4	4
 
 -- !query
 SELECT region, quarter, SUM(amount) AS revenue,
-       RANK() OVER (PARTITION BY region ORDER BY SUM(amount) DESC) AS rnk_in_region,
-       COUNT(*) OVER (PARTITION BY region) AS cnt_in_region,
-       SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY ROLLUP(region, quarter)
-HAVING quarter IS NOT NULL
+  RANK() OVER (PARTITION BY region ORDER BY SUM(amount) DESC) AS rnk_in_region,
+  COUNT(*) OVER (PARTITION BY region) AS cnt_in_region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales GROUP BY ROLLUP(region, quarter) HAVING quarter IS NOT NULL
 ORDER BY region, quarter
 -- !query schema
 struct<region:string,quarter:string,revenue:bigint,rnk_in_region:int,cnt_in_region:bigint,total:bigint>
@@ -2673,13 +2651,8 @@ west	q2	40	2	2	370
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING region IS NOT NULL
-QUALIFY rnk <= 2
-ORDER BY rnk
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY ROLLUP(region) HAVING region IS NOT NULL QUALIFY rnk <= 2 ORDER BY rnk
 -- !query schema
 struct<region:string,revenue:bigint,rnk:int>
 -- !query output
@@ -2688,13 +2661,9 @@ west	120	2
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
-       COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING region IN (SELECT region FROM regionSales WHERE amount >= 60)
-ORDER BY rnk
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region)
+HAVING region IN (SELECT region FROM regionSales WHERE amount >= 60) ORDER BY rnk
 -- !query schema
 struct<region:string,revenue:bigint,rnk:int,cnt:bigint>
 -- !query output
@@ -2704,12 +2673,8 @@ north	60	3	3
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       LAG(SUM(amount)) OVER (ORDER BY region) AS prev_revenue
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING region IS NOT NULL
-ORDER BY region
+SELECT region, SUM(amount) AS revenue, LAG(SUM(amount)) OVER (ORDER BY region) AS prev_revenue
+FROM regionSales GROUP BY ROLLUP(region) HAVING region IS NOT NULL ORDER BY region
 -- !query schema
 struct<region:string,revenue:bigint,prev_revenue:bigint>
 -- !query output
@@ -2720,12 +2685,8 @@ west	120	40
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
-       COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING GROUPING_ID() = 0L
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region) HAVING GROUPING_ID() = 0L
 ORDER BY rnk
 -- !query schema
 struct<region:string,revenue:bigint,rnk:int,cnt:bigint>
@@ -2737,11 +2698,8 @@ south	40	4	4
 
 
 -- !query
-SELECT DISTINCT COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING region IS NOT NULL
-ORDER BY cnt
+SELECT DISTINCT COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region)
+HAVING region IS NOT NULL ORDER BY cnt
 -- !query schema
 struct<cnt:bigint>
 -- !query output
@@ -2749,11 +2707,8 @@ struct<cnt:bigint>
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING rnk <= 2
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY ROLLUP(region) HAVING rnk <= 2
 -- !query schema
 struct<>
 -- !query output
@@ -2768,19 +2723,16 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 142,
-    "stopIndex" : 144,
+    "startIndex" : 135,
+    "stopIndex" : 137,
     "fragment" : "rnk"
   } ]
 }
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY region
-HAVING rnk <= 2
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY ROLLUP(region) HAVING rnk <= 2 ORDER BY rnk
 -- !query schema
 struct<>
 -- !query output
@@ -2795,19 +2747,40 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 134,
-    "stopIndex" : 136,
+    "startIndex" : 135,
+    "stopIndex" : 137,
     "fragment" : "rnk"
   } ]
 }
 
 
 -- !query
-SELECT region, SUM(amount) AS _w0,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING rnk <= 2
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY region HAVING rnk <= 2
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`rnk`",
+    "proposal" : "`revenue`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 127,
+    "stopIndex" : 129,
+    "fragment" : "rnk"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS _w0, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales
+GROUP BY ROLLUP(region) HAVING rnk <= 2
 -- !query schema
 struct<>
 -- !query output
@@ -2822,18 +2795,39 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 138,
-    "stopIndex" : 140,
+    "startIndex" : 131,
+    "stopIndex" : 133,
     "fragment" : "rnk"
   } ]
 }
 
 
 -- !query
-SELECT SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING nosuch > 1
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY region HAVING rnkk <= 2
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`rnkk`",
+    "proposal" : "`revenue`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 127,
+    "stopIndex" : 130,
+    "fragment" : "rnkk"
+  } ]
+}
+
+
+-- !query
+SELECT SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region HAVING nosuch > 1
 -- !query schema
 struct<>
 -- !query output
@@ -2855,10 +2849,8 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, SUM(amount) / SUM(SUM(amount)) OVER () AS share
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING _w0 > 100
+SELECT region, SUM(amount) / SUM(SUM(amount)) OVER () AS share FROM regionSales
+GROUP BY ROLLUP(region) HAVING _w0 > 100
 -- !query schema
 struct<>
 -- !query output
@@ -2881,10 +2873,8 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, SUM(amount) / SUM(SUM(amount)) OVER () AS share
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING nosuch > 1
+SELECT region, SUM(amount) / SUM(SUM(amount)) OVER () AS share FROM regionSales
+GROUP BY ROLLUP(region) HAVING nosuch > 1
 -- !query schema
 struct<>
 -- !query output
@@ -2907,9 +2897,7 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, SUM(amount) / SUM(SUM(amount)) OVER () AS share
-FROM regionSales
-GROUP BY region
+SELECT region, SUM(amount) / SUM(SUM(amount)) OVER () AS share FROM regionSales GROUP BY region
 HAVING _w0 > 100
 -- !query schema
 struct<>
@@ -2933,9 +2921,7 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, SUM(amount) / SUM(SUM(amount)) OVER () AS share
-FROM regionSales
-GROUP BY region
+SELECT region, SUM(amount) / SUM(SUM(amount)) OVER () AS share FROM regionSales GROUP BY region
 HAVING nosuch > 1
 -- !query schema
 struct<>
@@ -2959,10 +2945,8 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, SUM(amount) / SUM(SUM(amount)) OVER () AS share
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING SUM(amount) > 100
+SELECT region, SUM(amount) / SUM(SUM(amount)) OVER () AS share FROM regionSales
+GROUP BY ROLLUP(region) HAVING SUM(amount) > 100
 -- !query schema
 struct<region:string,share:double>
 -- !query output
@@ -2972,9 +2956,7 @@ west	0.1875
 
 
 -- !query
-SELECT region, SUM(amount) / SUM(SUM(amount)) OVER () AS share
-FROM regionSales
-GROUP BY region
+SELECT region, SUM(amount) / SUM(SUM(amount)) OVER () AS share FROM regionSales GROUP BY region
 HAVING SUM(amount) > 100
 -- !query schema
 struct<region:string,share:double>
@@ -2984,12 +2966,8 @@ west	0.4444444444444444
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING rnk <= 2L
-ORDER BY region
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY ROLLUP(region) HAVING rnk <= 2L ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -3004,20 +2982,16 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 142,
-    "stopIndex" : 144,
+    "startIndex" : 135,
+    "stopIndex" : 137,
     "fragment" : "rnk"
   } ]
 }
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING rnk <= 2 AND COUNT(*) > 1L
-ORDER BY region
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY ROLLUP(region) HAVING rnk <= 2 AND COUNT(*) > 1L ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -3032,20 +3006,16 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 142,
-    "stopIndex" : 144,
+    "startIndex" : 135,
+    "stopIndex" : 137,
     "fragment" : "rnk"
   } ]
 }
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING RNK <= 2
-ORDER BY region
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY ROLLUP(region) HAVING RNK <= 2 ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -3060,20 +3030,16 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 142,
-    "stopIndex" : 144,
+    "startIndex" : 135,
+    "stopIndex" : 137,
     "fragment" : "RNK"
   } ]
 }
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY region
-HAVING RNK <= 2
-ORDER BY region
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY region HAVING RNK <= 2 ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -3088,20 +3054,16 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 134,
-    "stopIndex" : 136,
+    "startIndex" : 127,
+    "stopIndex" : 129,
     "fragment" : "RNK"
   } ]
 }
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS _w0
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING _w0 <= 2
-ORDER BY region
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY region HAVING _w0 > 100 ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -3116,20 +3078,16 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 142,
-    "stopIndex" : 144,
+    "startIndex" : 127,
+    "stopIndex" : 129,
     "fragment" : "_w0"
   } ]
 }
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS _w0
-FROM regionSales
-GROUP BY region
-HAVING _w0 <= 2
-ORDER BY region
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS _w0
+FROM regionSales GROUP BY ROLLUP(region) HAVING _w0 <= 2 ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -3144,20 +3102,40 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 134,
-    "stopIndex" : 136,
+    "startIndex" : 135,
+    "stopIndex" : 137,
     "fragment" : "_w0"
   } ]
 }
 
 
 -- !query
-SELECT region, SUM(amount) AS _w0,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING _w0 > 100
-ORDER BY region
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS _w0
+FROM regionSales GROUP BY region HAVING _w0 <= 2 ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`revenue`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 127,
+    "stopIndex" : 129,
+    "fragment" : "_w0"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS _w0, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales
+GROUP BY ROLLUP(region) HAVING _w0 > 100 ORDER BY region
 -- !query schema
 struct<region:string,_w0:bigint,rnk:int>
 -- !query output
@@ -3167,12 +3145,8 @@ west	120	3
 
 
 -- !query
-SELECT region, SUM(amount) AS _w0,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY region
-HAVING _w0 > 100
-ORDER BY region
+SELECT region, SUM(amount) AS _w0, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales
+GROUP BY region HAVING _w0 > 100 ORDER BY region
 -- !query schema
 struct<region:string,_w0:bigint,rnk:int>
 -- !query output
@@ -3182,11 +3156,8 @@ west	120	2
 
 -- !query
 SELECT region, SUM(amount) AS _w0, MAX(amount) AS _w0_1,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY region
-HAVING _w0 > 100 AND _w0_1 > 50
-ORDER BY region
+  RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales GROUP BY region
+HAVING _w0 > 100 AND _w0_1 > 50 ORDER BY region
 -- !query schema
 struct<region:string,_w0:bigint,_w0_1:int,rnk:int>
 -- !query output
@@ -3195,11 +3166,8 @@ west	120	80	2
 
 
 -- !query
-SELECT _w0, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM (SELECT region AS _w0, amount FROM regionSales)
-GROUP BY ROLLUP(_w0)
-HAVING _w0 IS NOT NULL
+SELECT _w0, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM (SELECT region AS _w0, amount FROM regionSales) GROUP BY ROLLUP(_w0) HAVING _w0 IS NOT NULL
 ORDER BY _w0
 -- !query schema
 struct<_w0:string,revenue:bigint,rnk:int>
@@ -3211,11 +3179,8 @@ west	120	2
 
 
 -- !query
-SELECT _w0, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM (SELECT region AS _w0, amount FROM regionSales)
-GROUP BY _w0
-HAVING _w0 IS NOT NULL
+SELECT _w0, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM (SELECT region AS _w0, amount FROM regionSales) GROUP BY _w0 HAVING _w0 IS NOT NULL
 ORDER BY _w0
 -- !query schema
 struct<_w0:string,revenue:bigint,rnk:int>
@@ -3227,12 +3192,9 @@ west	120	2
 
 
 -- !query
-SELECT _w0, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM (SELECT region AS _w0, amount FROM regionSales)
-GROUP BY ROLLUP(_w0)
-HAVING upper(_w0) IS NOT NULL
-ORDER BY rnk
+SELECT _w0, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM (SELECT region AS _w0, amount FROM regionSales) GROUP BY ROLLUP(_w0)
+HAVING upper(_w0) IS NOT NULL ORDER BY rnk
 -- !query schema
 struct<_w0:string,revenue:bigint,rnk:int>
 -- !query output
@@ -3243,11 +3205,8 @@ south	40	4
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
-       ROW_NUMBER() OVER (ORDER BY MAX(amount)) AS rn
-FROM regionSales
-GROUP BY ROLLUP(region)
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  ROW_NUMBER() OVER (ORDER BY MAX(amount)) AS rn FROM regionSales GROUP BY ROLLUP(region)
 HAVING _W0 > 100
 -- !query schema
 struct<>
@@ -3263,19 +3222,16 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 197,
-    "stopIndex" : 199,
+    "startIndex" : 185,
+    "stopIndex" : 187,
     "fragment" : "_W0"
   } ]
 }
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
-       ROW_NUMBER() OVER (ORDER BY MAX(amount)) AS rn
-FROM regionSales
-GROUP BY ROLLUP(region)
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  ROW_NUMBER() OVER (ORDER BY MAX(amount)) AS rn FROM regionSales GROUP BY ROLLUP(region)
 HAVING _w1 > 100
 -- !query schema
 struct<>
@@ -3291,20 +3247,16 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 197,
-    "stopIndex" : 199,
+    "startIndex" : 185,
+    "stopIndex" : 187,
     "fragment" : "_w1"
   } ]
 }
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
-       ROW_NUMBER() OVER (ORDER BY MAX(amount)) AS rn
-FROM regionSales
-GROUP BY region
-HAVING _W0 > 100
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  ROW_NUMBER() OVER (ORDER BY MAX(amount)) AS rn FROM regionSales GROUP BY region HAVING _W0 > 100
 -- !query schema
 struct<>
 -- !query output
@@ -3319,20 +3271,16 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 189,
-    "stopIndex" : 191,
+    "startIndex" : 177,
+    "stopIndex" : 179,
     "fragment" : "_W0"
   } ]
 }
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
-       ROW_NUMBER() OVER (ORDER BY MAX(amount)) AS rn
-FROM regionSales
-GROUP BY region
-HAVING _w1 > 100
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  ROW_NUMBER() OVER (ORDER BY MAX(amount)) AS rn FROM regionSales GROUP BY region HAVING _w1 > 100
 -- !query schema
 struct<>
 -- !query output
@@ -3347,19 +3295,16 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 189,
-    "stopIndex" : 191,
+    "startIndex" : 177,
+    "stopIndex" : 179,
     "fragment" : "_w1"
   } ]
 }
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS _w0
-FROM regionSales
-GROUP BY region
-HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.amount > _w0)
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS _w0
+FROM regionSales GROUP BY region HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.amount > _w0)
 ORDER BY region
 -- !query schema
 struct<>
@@ -3375,20 +3320,16 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 187,
-    "stopIndex" : 189,
+    "startIndex" : 180,
+    "stopIndex" : 182,
     "fragment" : "_w0"
   } ]
 }
 
 
 -- !query
-SELECT region, SUM(amount) AS _w0,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY region
-HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.amount > _w0)
-ORDER BY region
+SELECT region, SUM(amount) AS _w0, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales
+GROUP BY region HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.amount > _w0) ORDER BY region
 -- !query schema
 struct<region:string,_w0:bigint,rnk:int>
 -- !query output
@@ -3397,11 +3338,8 @@ south	40	2
 
 
 -- !query
-SELECT region, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING IDENTIFIER('_w0') > 100
-ORDER BY region
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING IDENTIFIER('_w0') > 100 ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -3424,11 +3362,8 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING IDENTIFIER('_w0') > 100
-ORDER BY region
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY ROLLUP(region)
+HAVING IDENTIFIER('_w0') > 100 ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -3467,11 +3402,8 @@ struct<>
 
 
 -- !query
-SELECT region, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING IDENTIFIER(colName) > 100
-ORDER BY region
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING IDENTIFIER(colName) > 100 ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -3494,11 +3426,8 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING IDENTIFIER(colName) > 100
-ORDER BY region
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY ROLLUP(region)
+HAVING IDENTIFIER(colName) > 100 ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -3521,11 +3450,8 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING IDENTIFIER(concat(colPrefix, '0')) > 100
-ORDER BY region
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING IDENTIFIER(concat(colPrefix, '0')) > 100 ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -3548,11 +3474,8 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING IDENTIFIER(concat(colPrefix, '0')) > 100
-ORDER BY region
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY ROLLUP(region)
+HAVING IDENTIFIER(concat(colPrefix, '0')) > 100 ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -3744,9 +3667,7 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
 HAVING IDENTIFIER(:c) > 100
 -- !query schema
 struct<>
@@ -3769,9 +3690,7 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY ROLLUP(region)
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY ROLLUP(region)
 HAVING IDENTIFIER(:c) > 100
 -- !query schema
 struct<>
@@ -3840,11 +3759,8 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT * FROM VALUES (1) AS o(x)
-WHERE EXISTS (SELECT region, SUM(SUM(amount)) OVER () AS total
-              FROM regionSales
-              GROUP BY region
-              HAVING IDENTIFIER(:c) > 100)
+SELECT * FROM VALUES (1) AS o(x) WHERE EXISTS (SELECT region, SUM(SUM(amount)) OVER () AS total
+  FROM regionSales GROUP BY region HAVING IDENTIFIER(:c) > 100)
 -- !query schema
 struct<>
 -- !query output
@@ -3858,18 +3774,15 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 190,
-    "stopIndex" : 191,
+    "startIndex" : 150,
+    "stopIndex" : 151,
     "fragment" : ":c"
   } ]
 }
 
 
 -- !query
-SELECT region, SUM(amount) AS total
-FROM regionSales
-GROUP BY region
-HAVING IDENTIFIER(:c) > 100
+SELECT region, SUM(amount) AS total FROM regionSales GROUP BY region HAVING IDENTIFIER(:c) > 100
 -- !query schema
 struct<>
 -- !query output
@@ -3899,11 +3812,8 @@ struct<>
 
 
 -- !query
-SELECT region, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.amount < IDENTIFIER('_w0'))
-ORDER BY region
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.amount < IDENTIFIER('_w0')) ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -3926,11 +3836,8 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.amount < IDENTIFIER('_w0'))
-ORDER BY region
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.amount < IDENTIFIER('_w0')) ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -3953,9 +3860,7 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
 HAVING EXISTS (SELECT 1 FROM IDENTIFIER('explode')(array(_w0)) AS t(v) WHERE v > 100)
 ORDER BY region
 -- !query schema
@@ -3979,9 +3884,7 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
 HAVING EXISTS (SELECT 1 FROM IDENTIFIER('explode')(array(region)) AS t(v) WHERE v = 'east')
 ORDER BY region
 -- !query schema
@@ -3991,11 +3894,8 @@ east	150
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING IDENTIFIER('revenue') > 100
-ORDER BY region
+SELECT region, SUM(amount) AS revenue, SUM(SUM(amount)) OVER () AS total FROM regionSales
+GROUP BY region HAVING IDENTIFIER('revenue') > 100 ORDER BY region
 -- !query schema
 struct<region:string,revenue:bigint,total:bigint>
 -- !query output
@@ -4004,11 +3904,8 @@ west	120	270
 
 
 -- !query
-SELECT region, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING IDENTIFIER('region') IS NOT NULL
-ORDER BY region
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY ROLLUP(region)
+HAVING IDENTIFIER('region') IS NOT NULL ORDER BY region
 -- !query schema
 struct<region:string,total:bigint>
 -- !query output
@@ -4019,11 +3916,8 @@ west	370
 
 
 -- !query
-SELECT region, SUM(amount) AS _w0, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING IDENTIFIER('_w0') > 100
-ORDER BY region
+SELECT region, SUM(amount) AS _w0, SUM(SUM(amount)) OVER () AS total FROM regionSales
+GROUP BY ROLLUP(region) HAVING IDENTIFIER('_w0') > 100 ORDER BY region
 -- !query schema
 struct<region:string,_w0:bigint,total:bigint>
 -- !query output
@@ -4041,11 +3935,8 @@ spark.sql.optionalReferences.enabled	true
 
 
 -- !query
-SELECT region, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING IDENTIFIER(coalesce(nosuch?, '_w0')) > 100
-ORDER BY region
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING IDENTIFIER(coalesce(nosuch?, '_w0')) > 100 ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -4076,11 +3967,8 @@ struct<>
 
 
 -- !query
-SELECT region, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING IDENTIFIER(coalesce(v?, 'x')) > 100
-ORDER BY region
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING IDENTIFIER(coalesce(v?, 'x')) > 100 ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -4283,11 +4171,8 @@ struct<>
 
 
 -- !query
-SELECT region, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING exists(array(100), x -> x < _w0)
-ORDER BY region
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING exists(array(100), x -> x < _w0) ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -4304,17 +4189,14 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "objectName" : "",
     "startIndex" : 1,
     "stopIndex" : 121,
-    "fragment" : "SELECT region, SUM(SUM(amount)) OVER () AS total\nFROM regionSales\nGROUP BY region\nHAVING exists(array(100), x -> x < _w0)"
+    "fragment" : "SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region\nHAVING exists(array(100), x -> x < _w0)"
   } ]
 }
 
 
 -- !query
-SELECT region, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING exists(array(100), x -> x < _w0)
-ORDER BY region
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY ROLLUP(region)
+HAVING exists(array(100), x -> x < _w0) ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -4331,18 +4213,15 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "objectName" : "",
     "startIndex" : 1,
     "stopIndex" : 129,
-    "fragment" : "SELECT region, SUM(SUM(amount)) OVER () AS total\nFROM regionSales\nGROUP BY ROLLUP(region)\nHAVING exists(array(100), x -> x < _w0)"
+    "fragment" : "SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY ROLLUP(region)\nHAVING exists(array(100), x -> x < _w0)"
   } ]
 }
 
 
 -- !query
 SELECT region, SUM(amount) AS _w0, MAX(amount) AS amount,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING _w0 > 100L AND amount > 50
-ORDER BY region
+  RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales GROUP BY ROLLUP(region)
+HAVING _w0 > 100L AND amount > 50 ORDER BY region
 -- !query schema
 struct<region:string,_w0:bigint,amount:int,rnk:int>
 -- !query output
@@ -4353,11 +4232,8 @@ west	120	80	3
 
 -- !query
 SELECT region, SUM(amount) AS _w0, MAX(amount) AS amount,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING _w0 > 100 AND amount > 50
-ORDER BY region
+  RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales GROUP BY ROLLUP(region)
+HAVING _w0 > 100 AND amount > 50 ORDER BY region
 -- !query schema
 struct<region:string,_w0:bigint,amount:int,rnk:int>
 -- !query output
@@ -4376,11 +4252,8 @@ struct<>
 
 -- !query
 SELECT region, SUM(amount) AS revenue, MAX(amount) AS amount,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING _w0 = 1 AND amount > 50
-ORDER BY region
+  RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales GROUP BY ROLLUP(region)
+HAVING _w0 = 1 AND amount > 50 ORDER BY region
 -- !query schema
 struct<region:string,revenue:bigint,amount:int,rnk:int>
 -- !query output
@@ -4399,11 +4272,8 @@ struct<>
 
 
 -- !query
-SELECT MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
-FROM (SELECT region AS _w0, amount FROM regionSales)
-GROUP BY _w0
-HAVING MAX(amount) > 0
-ORDER BY _w0
+SELECT MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM (SELECT region AS _w0, amount
+  FROM regionSales) GROUP BY _w0 HAVING MAX(amount) > 0 ORDER BY _w0
 -- !query schema
 struct<m:int,total:bigint>
 -- !query output
@@ -4414,11 +4284,8 @@ struct<m:int,total:bigint>
 
 
 -- !query
-SELECT MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
-FROM (SELECT region AS _w0, amount FROM regionSales)
-GROUP BY ROLLUP(_w0)
-HAVING _w0 IS NOT NULL
-ORDER BY _w0
+SELECT MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM (SELECT region AS _w0, amount
+  FROM regionSales) GROUP BY ROLLUP(_w0) HAVING _w0 IS NOT NULL ORDER BY _w0
 -- !query schema
 struct<m:int,total:bigint>
 -- !query output
@@ -4429,11 +4296,8 @@ struct<m:int,total:bigint>
 
 
 -- !query
-SELECT MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
-FROM (SELECT length(region) AS _w0, amount FROM regionSales)
-GROUP BY _w0
-HAVING MAX(amount) > 0
-QUALIFY _w0 = 4
+SELECT MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM (SELECT length(region) AS _w0,
+  amount FROM regionSales) GROUP BY _w0 HAVING MAX(amount) > 0 QUALIFY _w0 = 4
 -- !query schema
 struct<m:int,total:bigint>
 -- !query output
@@ -4441,11 +4305,8 @@ struct<m:int,total:bigint>
 
 
 -- !query
-SELECT MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
-FROM (SELECT length(region) AS _w0, amount FROM regionSales)
-GROUP BY ROLLUP(_w0)
-HAVING _w0 IS NOT NULL
-QUALIFY _w0 = 4
+SELECT MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM (SELECT length(region) AS _w0,
+  amount FROM regionSales) GROUP BY ROLLUP(_w0) HAVING _w0 IS NOT NULL QUALIFY _w0 = 4
 -- !query schema
 struct<m:int,total:bigint>
 -- !query output
@@ -4453,11 +4314,8 @@ struct<m:int,total:bigint>
 
 
 -- !query
-SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING MAX(amount) > 0
-ORDER BY _w0
+SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING MAX(amount) > 0 ORDER BY _w0
 -- !query schema
 struct<>
 -- !query output
@@ -4480,11 +4338,8 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING region IS NOT NULL
-ORDER BY _w0
+SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM regionSales
+GROUP BY ROLLUP(region) HAVING region IS NOT NULL ORDER BY _w0
 -- !query schema
 struct<>
 -- !query output
@@ -4507,11 +4362,8 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING MAX(amount) > 0
-QUALIFY _w0 > 100
+SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING MAX(amount) > 0 QUALIFY _w0 > 100
 -- !query schema
 struct<>
 -- !query output
@@ -4534,11 +4386,8 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING region IS NOT NULL
-QUALIFY _w0 > 100
+SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM regionSales
+GROUP BY ROLLUP(region) HAVING region IS NOT NULL QUALIFY _w0 > 100
 -- !query schema
 struct<>
 -- !query output
@@ -4561,11 +4410,8 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING MAX(amount) > 0
-SORT BY _w0
+SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING MAX(amount) > 0 SORT BY _w0
 -- !query schema
 struct<>
 -- !query output
@@ -4588,11 +4434,8 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING MAX(amount) > 0
-DISTRIBUTE BY _w0
+SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING MAX(amount) > 0 DISTRIBUTE BY _w0
 -- !query schema
 struct<>
 -- !query output
@@ -4615,11 +4458,8 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING MAX(amount) > 0
-CLUSTER BY _w0
+SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING MAX(amount) > 0 CLUSTER BY _w0
 -- !query schema
 struct<>
 -- !query output
@@ -4643,10 +4483,7 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 -- !query
 SELECT region, MAX(amount) AS m, SUM(amount) AS s, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING MAX(amount) > 0
-ORDER BY s
+FROM regionSales GROUP BY region HAVING MAX(amount) > 0 ORDER BY s
 -- !query schema
 struct<region:string,m:int,s:bigint,total:bigint>
 -- !query output
@@ -4657,11 +4494,8 @@ east	100	150	370
 
 
 -- !query
-SELECT region, SUM(amount) AS _w0, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING MAX(amount) > 0
-QUALIFY _w0 > 100
+SELECT region, SUM(amount) AS _w0, SUM(SUM(amount)) OVER () AS total FROM regionSales
+GROUP BY region HAVING MAX(amount) > 0 QUALIFY _w0 > 100
 -- !query schema
 struct<region:string,_w0:bigint,total:bigint>
 -- !query output
@@ -4670,11 +4504,8 @@ west	120	370
 
 
 -- !query
-SELECT region, SUM(amount) AS _w0, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING region IS NOT NULL
-QUALIFY _w0 > 100
+SELECT region, SUM(amount) AS _w0, SUM(SUM(amount)) OVER () AS total FROM regionSales
+GROUP BY ROLLUP(region) HAVING region IS NOT NULL QUALIFY _w0 > 100
 -- !query schema
 struct<region:string,_w0:bigint,total:bigint>
 -- !query output
@@ -4684,9 +4515,7 @@ west	120	370
 
 -- !query
 SELECT MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
-FROM (SELECT region AS _w0, amount FROM regionSales)
-GROUP BY _w0
-ORDER BY _w0
+FROM (SELECT region AS _w0, amount FROM regionSales) GROUP BY _w0 ORDER BY _w0
 -- !query schema
 struct<m:int,total:bigint>
 -- !query output
@@ -4698,9 +4527,7 @@ struct<m:int,total:bigint>
 
 -- !query
 SELECT MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
-FROM (SELECT length(region) AS _w0, amount FROM regionSales)
-GROUP BY _w0
-QUALIFY _w0 = 4
+FROM (SELECT length(region) AS _w0, amount FROM regionSales) GROUP BY _w0 QUALIFY _w0 = 4
 -- !query schema
 struct<>
 -- !query output
@@ -4723,10 +4550,8 @@ org.apache.spark.sql.AnalysisException
 
 
 -- !query
-SELECT region, SUM(amount) AS _w0, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-QUALIFY _w0 > 100
+SELECT region, SUM(amount) AS _w0, SUM(SUM(amount)) OVER () AS total FROM regionSales
+GROUP BY region QUALIFY _w0 > 100
 -- !query schema
 struct<>
 -- !query output
@@ -4757,11 +4582,8 @@ spark.sql.legacy.keepInputColumnCoercionOnReResolution	true
 
 
 -- !query
-SELECT region, MAX(amount) AS amount, COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING amount > 50
-ORDER BY region
+SELECT region, MAX(amount) AS amount, COUNT(*) OVER () AS cnt FROM regionSales
+GROUP BY ROLLUP(region) HAVING amount > 50 ORDER BY region
 -- !query schema
 struct<region:string,amount:int,cnt:bigint>
 -- !query output
@@ -4772,11 +4594,8 @@ west	80	4
 
 
 -- !query
-SELECT region, SUM(SUM(amount)) OVER () AS amount
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING amount > 100
-ORDER BY region
+SELECT region, SUM(SUM(amount)) OVER () AS amount FROM regionSales GROUP BY ROLLUP(region)
+HAVING amount > 100 ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -4800,11 +4619,8 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 -- !query
 SELECT region, SUM(amount) AS _w0, MAX(amount) AS amount,
-       RANK() OVER (ORDER BY MIN(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING _w0 > 100 AND amount > 50
-ORDER BY region
+  RANK() OVER (ORDER BY MIN(amount) DESC) AS rnk FROM regionSales GROUP BY ROLLUP(region)
+HAVING _w0 > 100 AND amount > 50 ORDER BY region
 -- !query schema
 struct<region:string,_w0:bigint,amount:int,rnk:int>
 -- !query output
@@ -4830,12 +4646,8 @@ struct<>
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING rnk <= 2
-ORDER BY region
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY ROLLUP(region) HAVING rnk <= 2 ORDER BY region
 -- !query schema
 struct<region:string,revenue:bigint,rnk:int>
 -- !query output
@@ -4847,12 +4659,8 @@ west	120	3
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY region
-HAVING rnk <= 2
-ORDER BY region
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY region HAVING rnk <= 2 ORDER BY region
 -- !query schema
 struct<region:string,revenue:bigint,rnk:int>
 -- !query output
@@ -4888,10 +4696,8 @@ west	120	3
 
 -- !query
 SELECT * FROM VALUES (3) AS o(rnk)
-WHERE EXISTS (SELECT region, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-              FROM regionSales
-              GROUP BY ROLLUP(region)
-              HAVING rnk <= 2)
+WHERE EXISTS (SELECT region, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales
+  GROUP BY ROLLUP(region) HAVING rnk <= 2)
 -- !query schema
 struct<rnk:int>
 -- !query output
@@ -4900,10 +4706,8 @@ struct<rnk:int>
 
 -- !query
 SELECT * FROM VALUES (1) AS o(rnk)
-WHERE EXISTS (SELECT region, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-              FROM regionSales
-              GROUP BY ROLLUP(region)
-              HAVING rnk <= 2)
+WHERE EXISTS (SELECT region, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales
+  GROUP BY ROLLUP(region) HAVING rnk <= 2)
 -- !query schema
 struct<rnk:int>
 -- !query output
@@ -4911,11 +4715,8 @@ struct<rnk:int>
 
 
 -- !query
-SELECT region, LAG(SUM(amount)) OVER (ORDER BY region) AS current_date
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING current_date IS NULL
-ORDER BY region
+SELECT region, LAG(SUM(amount)) OVER (ORDER BY region) AS current_date FROM regionSales
+GROUP BY ROLLUP(region) HAVING current_date IS NULL ORDER BY region
 -- !query schema
 struct<region:string,current_date:bigint>
 -- !query output
@@ -4923,11 +4724,8 @@ struct<region:string,current_date:bigint>
 
 
 -- !query
-SELECT region, LAG(SUM(amount)) OVER (ORDER BY region) AS current_date
-FROM regionSales
-GROUP BY region
-HAVING current_date IS NULL
-ORDER BY region
+SELECT region, LAG(SUM(amount)) OVER (ORDER BY region) AS current_date FROM regionSales
+GROUP BY region HAVING current_date IS NULL ORDER BY region
 -- !query schema
 struct<region:string,current_date:bigint>
 -- !query output
@@ -4935,11 +4733,8 @@ struct<region:string,current_date:bigint>
 
 
 -- !query
-SELECT region, SUM(SUM(amount)) OVER () AS amount
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING amount > 100
-ORDER BY region
+SELECT region, SUM(SUM(amount)) OVER () AS amount FROM regionSales GROUP BY ROLLUP(region)
+HAVING amount > 100 ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -4962,11 +4757,8 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, SUM(SUM(amount)) OVER () AS amount
-FROM regionSales
-GROUP BY region
-HAVING amount > 100
-ORDER BY region
+SELECT region, SUM(SUM(amount)) OVER () AS amount FROM regionSales GROUP BY region
+HAVING amount > 100 ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -4989,11 +4781,8 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region, SUM(SUM(amount)) OVER () AS amount
-FROM regionSales
-GROUP BY CUBE(region)
-HAVING amount > 100 AND COUNT(*) > 1L
-ORDER BY region
+SELECT region, SUM(SUM(amount)) OVER () AS amount FROM regionSales GROUP BY CUBE(region)
+HAVING amount > 100 AND COUNT(*) > 1L ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -5016,12 +4805,8 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT region AS r, SUM(amount) AS s,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS region
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING region IS NOT NULL
-ORDER BY r
+SELECT region AS r, SUM(amount) AS s, RANK() OVER (ORDER BY SUM(amount) DESC) AS region
+FROM regionSales GROUP BY ROLLUP(region) HAVING region IS NOT NULL ORDER BY r
 -- !query schema
 struct<r:string,s:bigint,region:int>
 -- !query output
@@ -5032,12 +4817,8 @@ west	120	2
 
 
 -- !query
-SELECT region AS r, SUM(amount) AS s,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS region
-FROM regionSales
-GROUP BY region
-HAVING region IS NOT NULL
-ORDER BY r
+SELECT region AS r, SUM(amount) AS s, RANK() OVER (ORDER BY SUM(amount) DESC) AS region
+FROM regionSales GROUP BY region HAVING region IS NOT NULL ORDER BY r
 -- !query schema
 struct<r:string,s:bigint,region:int>
 -- !query output
@@ -5049,11 +4830,8 @@ west	120	2
 
 -- !query
 SELECT region, SUM(amount) AS revenue, revenue * 2 AS doubled,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING region IS NOT NULL
-ORDER BY rnk
+  RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales GROUP BY ROLLUP(region)
+HAVING region IS NOT NULL ORDER BY rnk
 -- !query schema
 struct<>
 -- !query output
@@ -5069,11 +4847,8 @@ org.apache.spark.sql.AnalysisException
 
 -- !query
 SELECT region, SUM(amount) AS revenue, revenue * 2 AS doubled,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY region
-HAVING region IS NOT NULL
-ORDER BY rnk
+  RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales GROUP BY region
+HAVING region IS NOT NULL ORDER BY rnk
 -- !query schema
 struct<>
 -- !query output
@@ -5089,11 +4864,8 @@ org.apache.spark.sql.AnalysisException
 
 -- !query
 SELECT region, SUM(amount) AS revenue, revenue * 2 AS doubled,
-       RANK() OVER (PARTITION BY region ORDER BY SUM(amount)) AS r
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING region IS NOT NULL
-ORDER BY region
+  RANK() OVER (PARTITION BY region ORDER BY SUM(amount)) AS r FROM regionSales
+GROUP BY ROLLUP(region) HAVING region IS NOT NULL ORDER BY region
 -- !query schema
 struct<>
 -- !query output
@@ -5108,10 +4880,8 @@ org.apache.spark.sql.AnalysisException
 
 
 -- !query
-SELECT explode(array(region)) AS col, COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING col IS NOT NULL
+SELECT explode(array(region)) AS col, COUNT(*) OVER () AS cnt FROM regionSales
+GROUP BY ROLLUP(region) HAVING col IS NOT NULL
 -- !query schema
 struct<col:string,cnt:bigint>
 -- !query output
@@ -5122,10 +4892,8 @@ west	5
 
 
 -- !query
-SELECT explode(array(region)) AS col, COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING cnt > 3
+SELECT explode(array(region)) AS col, COUNT(*) OVER () AS cnt FROM regionSales
+GROUP BY ROLLUP(region) HAVING cnt > 3
 -- !query schema
 struct<col:string,cnt:bigint>
 -- !query output
@@ -5137,12 +4905,8 @@ west	5
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
-       COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING GROUPING(region) = 0
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region) HAVING GROUPING(region) = 0
 ORDER BY rnk
 -- !query schema
 struct<region:string,revenue:bigint,rnk:int,cnt:bigint>
@@ -5154,12 +4918,8 @@ south	40	4	4
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
-       COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING GROUPING(region) = 1
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region) HAVING GROUPING(region) = 1
 ORDER BY rnk
 -- !query schema
 struct<region:string,revenue:bigint,rnk:int,cnt:bigint>
@@ -5168,13 +4928,9 @@ NULL	370	1	1
 
 
 -- !query
-SELECT region, quarter, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
-       COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY CUBE(region, quarter)
-HAVING GROUPING_ID(region, quarter) = 1
-ORDER BY rnk
+SELECT region, quarter, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY CUBE(region, quarter)
+HAVING GROUPING_ID(region, quarter) = 1 ORDER BY rnk
 -- !query schema
 struct<region:string,quarter:string,revenue:bigint,rnk:int,cnt:bigint>
 -- !query output
@@ -5185,13 +4941,9 @@ south	NULL	40	4	4
 
 
 -- !query
-SELECT region, quarter, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
-       COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY CUBE(region, quarter)
-HAVING GROUPING_ID(region, quarter) = 2
-ORDER BY rnk
+SELECT region, quarter, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY CUBE(region, quarter)
+HAVING GROUPING_ID(region, quarter) = 2 ORDER BY rnk
 -- !query schema
 struct<region:string,quarter:string,revenue:bigint,rnk:int,cnt:bigint>
 -- !query output
@@ -5200,13 +4952,9 @@ NULL	q2	100	2	2
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
-       COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING GROUPING(region) = 0 AND MAX(amount) > 50
-ORDER BY rnk
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region)
+HAVING GROUPING(region) = 0 AND MAX(amount) > 50 ORDER BY rnk
 -- !query schema
 struct<region:string,revenue:bigint,rnk:int,cnt:bigint>
 -- !query output
@@ -5216,13 +4964,9 @@ north	60	3	3
 
 
 -- !query
-SELECT region, quarter, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
-       COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY GROUPING SETS ((region), (quarter))
-HAVING GROUPING(region) = 0
-ORDER BY rnk
+SELECT region, quarter, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY GROUPING SETS ((region), (quarter))
+HAVING GROUPING(region) = 0 ORDER BY rnk
 -- !query schema
 struct<region:string,quarter:string,revenue:bigint,rnk:int,cnt:bigint>
 -- !query output
@@ -5233,12 +4977,8 @@ south	NULL	40	4	4
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING GROUPING(region) = 0
-ORDER BY GROUPING(region), rnk
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY ROLLUP(region) HAVING GROUPING(region) = 0 ORDER BY GROUPING(region), rnk
 -- !query schema
 struct<region:string,revenue:bigint,rnk:int>
 -- !query output
@@ -5249,10 +4989,8 @@ south	40	4
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING GROUPING(quarter) = 0
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales
+GROUP BY ROLLUP(region) HAVING GROUPING(quarter) = 0
 -- !query schema
 struct<>
 -- !query output
@@ -5268,11 +5006,9 @@ org.apache.spark.sql.AnalysisException
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSales r
-GROUP BY ROLLUP(region)
-HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
-ORDER BY region
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r
+GROUP BY ROLLUP(region) HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND
+  s.amount > 50) ORDER BY region
 -- !query schema
 struct<region:string,revenue:bigint,cnt:bigint>
 -- !query output
@@ -5282,11 +5018,9 @@ west	120	3
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSales r
-GROUP BY ROLLUP(region)
-HAVING NOT EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
-ORDER BY region
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r
+GROUP BY ROLLUP(region) HAVING NOT EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND
+  s.amount > 50) ORDER BY region
 -- !query schema
 struct<region:string,revenue:bigint,cnt:bigint>
 -- !query output
@@ -5295,11 +5029,9 @@ south	40	2
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSales r
-GROUP BY ROLLUP(region)
-HAVING region IN (SELECT s.region FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
-ORDER BY region
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r
+GROUP BY ROLLUP(region) HAVING region IN (SELECT s.region FROM regionSales s
+  WHERE s.region = r.region AND s.amount > 50) ORDER BY region
 -- !query schema
 struct<region:string,revenue:bigint,cnt:bigint>
 -- !query output
@@ -5310,10 +5042,8 @@ west	120	3
 
 -- !query
 SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY CUBE(region)
-HAVING EXISTS (SELECT 1 FROM VALUES ('east'), ('west') AS t(r) WHERE t.r = region)
-ORDER BY region
+FROM regionSales GROUP BY CUBE(region)
+HAVING EXISTS (SELECT 1 FROM VALUES ('east'), ('west') AS t(r) WHERE t.r = region) ORDER BY region
 -- !query schema
 struct<region:string,revenue:bigint,cnt:bigint>
 -- !query output
@@ -5322,10 +5052,8 @@ west	120	2
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSales r
-GROUP BY ROLLUP(region)
-HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = MAX(r.region))
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r
+GROUP BY ROLLUP(region) HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = MAX(r.region))
 ORDER BY region
 -- !query schema
 struct<region:string,revenue:bigint,cnt:bigint>
@@ -5338,12 +5066,9 @@ west	120	5
 
 
 -- !query
-SELECT region, SUM(amount) AS s, COUNT(*) OVER () AS cnt
-FROM regionSales r
-GROUP BY ROLLUP(region)
-HAVING EXISTS (SELECT 1 FROM regionSales s
-               WHERE (s.region = r.region OR r.region IS NULL) AND s.region >= MAX(r.region))
-ORDER BY region
+SELECT region, SUM(amount) AS s, COUNT(*) OVER () AS cnt FROM regionSales r GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE (s.region = r.region OR r.region IS NULL) AND
+  s.region >= MAX(r.region)) ORDER BY region
 -- !query schema
 struct<region:string,s:bigint,cnt:bigint>
 -- !query output
@@ -5356,10 +5081,8 @@ west	120	5
 
 -- !query
 SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSales r
-GROUP BY ROLLUP(region)
-HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
-ORDER BY rg
+FROM regionSales r GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50) ORDER BY rg
 -- !query schema
 struct<rg:string,revenue:bigint,cnt:bigint>
 -- !query output
@@ -5369,11 +5092,9 @@ west	120	3
 
 
 -- !query
-SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSales r
-GROUP BY ROLLUP(region)
-HAVING NOT EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
-ORDER BY rg
+SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r
+GROUP BY ROLLUP(region) HAVING NOT EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND
+  s.amount > 50) ORDER BY rg
 -- !query schema
 struct<rg:string,revenue:bigint,cnt:bigint>
 -- !query output
@@ -5382,10 +5103,8 @@ south	40	2
 
 
 -- !query
-SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSales r
-GROUP BY ROLLUP(region)
-HAVING r.region IN (SELECT s.region FROM regionSales s WHERE s.amount > 50)
+SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r
+GROUP BY ROLLUP(region) HAVING r.region IN (SELECT s.region FROM regionSales s WHERE s.amount > 50)
 ORDER BY rg
 -- !query schema
 struct<rg:string,revenue:bigint,cnt:bigint>
@@ -5396,11 +5115,9 @@ west	120	3
 
 
 -- !query
-SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSales r
-GROUP BY ROLLUP(region)
-HAVING 'q1' IN (SELECT s.quarter FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
-ORDER BY rg
+SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r
+GROUP BY ROLLUP(region) HAVING 'q1' IN (SELECT s.quarter FROM regionSales s
+  WHERE s.region = r.region AND s.amount > 50) ORDER BY rg
 -- !query schema
 struct<rg:string,revenue:bigint,cnt:bigint>
 -- !query output
@@ -5411,10 +5128,8 @@ west	120	3
 
 -- !query
 SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSales r
-GROUP BY CUBE(region)
-HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
-ORDER BY rg
+FROM regionSales r GROUP BY CUBE(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50) ORDER BY rg
 -- !query schema
 struct<rg:string,revenue:bigint,cnt:bigint>
 -- !query output
@@ -5424,11 +5139,9 @@ west	120	3
 
 
 -- !query
-SELECT region AS rg, quarter, SUM(amount) AS s, COUNT(*) OVER () AS cnt
-FROM regionSales r
-GROUP BY CUBE(region, quarter)
-HAVING quarter = (SELECT MIN(s.quarter) FROM regionSales s WHERE s.region = r.region)
-ORDER BY rg, quarter
+SELECT region AS rg, quarter, SUM(amount) AS s, COUNT(*) OVER () AS cnt FROM regionSales r
+GROUP BY CUBE(region, quarter) HAVING quarter = (SELECT MIN(s.quarter) FROM regionSales s
+  WHERE s.region = r.region) ORDER BY rg, quarter
 -- !query schema
 struct<rg:string,quarter:string,s:bigint,cnt:bigint>
 -- !query output
@@ -5439,12 +5152,9 @@ west	q1	80	4
 
 
 -- !query
-SELECT region AS r, SUM(amount) AS s,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING EXISTS (SELECT 1 FROM regionSales t WHERE t.region = regionSales.region AND t.amount > 50)
-ORDER BY r
+SELECT region AS r, SUM(amount) AS s, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY ROLLUP(region) HAVING EXISTS (SELECT 1 FROM regionSales t
+  WHERE t.region = regionSales.region AND t.amount > 50) ORDER BY r
 -- !query schema
 struct<r:string,s:bigint,rnk:int>
 -- !query output
@@ -5455,11 +5165,8 @@ west	120	2
 
 -- !query
 SELECT region AS rg, quarter AS q, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSales r
-GROUP BY CUBE(region, quarter)
-HAVING EXISTS (SELECT 1 FROM regionSales s
-               WHERE s.region = r.region AND s.quarter = r.quarter AND s.amount >= MAX(r.amount))
-ORDER BY rg, q
+FROM regionSales r GROUP BY CUBE(region, quarter) HAVING EXISTS (SELECT 1 FROM regionSales s
+  WHERE s.region = r.region AND s.quarter = r.quarter AND s.amount >= MAX(r.amount)) ORDER BY rg, q
 -- !query schema
 struct<rg:string,q:string,revenue:bigint,cnt:bigint>
 -- !query output
@@ -5473,12 +5180,10 @@ west	q2	40	7
 
 
 -- !query
-SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSales r
-GROUP BY ROLLUP(region)
-HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50) AND
-  NOT EXISTS (SELECT 1 FROM regionSales t WHERE t.region = r.region AND t.quarter = 'q2')
-ORDER BY rg
+SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r
+GROUP BY ROLLUP(region) HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region
+  AND s.amount > 50) AND NOT EXISTS (SELECT 1 FROM regionSales t WHERE t.region = r.region AND
+  t.quarter = 'q2') ORDER BY rg
 -- !query schema
 struct<rg:string,revenue:bigint,cnt:bigint>
 -- !query output
@@ -5494,11 +5199,9 @@ struct<>
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSalesPq r
-GROUP BY ROLLUP(region)
-HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount > 90 AND
-  EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSalesPq r
+GROUP BY ROLLUP(region) HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount > 90
+  AND EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
 ORDER BY region
 -- !query schema
 struct<region:string,revenue:bigint,cnt:bigint>
@@ -5511,11 +5214,9 @@ west	120	5
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSalesPq r
-GROUP BY ROLLUP(region)
-HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount >= MAX(r.amount) AND
-  EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSalesPq r
+GROUP BY ROLLUP(region) HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount >= MAX(r.amount)
+  AND EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
 ORDER BY region
 -- !query schema
 struct<region:string,revenue:bigint,cnt:bigint>
@@ -5528,11 +5229,9 @@ west	120	5
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSalesPq r
-GROUP BY ROLLUP(region)
-HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.region = r.region AND
-  EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSalesPq r
+GROUP BY ROLLUP(region) HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.region = r.region
+  AND EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
 ORDER BY region
 -- !query schema
 struct<region:string,revenue:bigint,cnt:bigint>
@@ -5543,9 +5242,8 @@ west	120	3
 
 
 -- !query
-CREATE TEMPORARY VIEW outerT AS SELECT * FROM VALUES
-  ('east', 100L), ('west', 1000L), ('north', 10L)
-  AS outerT(x, y)
+CREATE TEMPORARY VIEW outerT AS SELECT *
+FROM VALUES ('east', 100L), ('west', 1000L), ('north', 10L) AS outerT(x, y)
 -- !query schema
 struct<>
 -- !query output
@@ -5562,10 +5260,8 @@ spark.sql.optimizer.decorrelateInnerQuery.enabled	false
 
 -- !query
 SELECT x, y FROM outerT WHERE EXISTS (
-  SELECT region, COUNT(*) OVER () AS cnt
-  FROM regionSales GROUP BY ROLLUP(region)
-  HAVING region > outerT.x)
-ORDER BY x
+  SELECT region, COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region)
+  HAVING region > outerT.x) ORDER BY x
 -- !query schema
 struct<>
 -- !query output
@@ -5580,17 +5276,15 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "objectType" : "",
     "objectName" : "",
     "startIndex" : 42,
-    "stopIndex" : 149,
-    "fragment" : "SELECT region, COUNT(*) OVER () AS cnt\n  FROM regionSales GROUP BY ROLLUP(region)\n  HAVING region > outerT.x"
+    "stopIndex" : 147,
+    "fragment" : "SELECT region, COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region)\n  HAVING region > outerT.x"
   } ]
 }
 
 
 -- !query
 SELECT x, y FROM outerT WHERE EXISTS (
-  SELECT region, COUNT(*) OVER () AS cnt
-  FROM regionSales GROUP BY region
-  HAVING region > outerT.x)
+  SELECT region, COUNT(*) OVER () AS cnt FROM regionSales GROUP BY region HAVING region > outerT.x)
 ORDER BY x
 -- !query schema
 struct<>
@@ -5606,18 +5300,16 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "objectType" : "",
     "objectName" : "",
     "startIndex" : 42,
-    "stopIndex" : 141,
-    "fragment" : "SELECT region, COUNT(*) OVER () AS cnt\n  FROM regionSales GROUP BY region\n  HAVING region > outerT.x"
+    "stopIndex" : 137,
+    "fragment" : "SELECT region, COUNT(*) OVER () AS cnt FROM regionSales GROUP BY region HAVING region > outerT.x"
   } ]
 }
 
 
 -- !query
 SELECT x, y FROM outerT WHERE x IN (
-  SELECT IF(COUNT(*) OVER () > 0, region, NULL) AS m
-  FROM regionSales GROUP BY ROLLUP(region)
-  HAVING region >= outerT.x)
-ORDER BY x
+  SELECT IF(COUNT(*) OVER () > 0, region, NULL) AS m FROM regionSales GROUP BY ROLLUP(region)
+  HAVING region >= outerT.x) ORDER BY x
 -- !query schema
 struct<>
 -- !query output
@@ -5632,18 +5324,16 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "objectType" : "",
     "objectName" : "",
     "startIndex" : 40,
-    "stopIndex" : 160,
-    "fragment" : "SELECT IF(COUNT(*) OVER () > 0, region, NULL) AS m\n  FROM regionSales GROUP BY ROLLUP(region)\n  HAVING region >= outerT.x"
+    "stopIndex" : 158,
+    "fragment" : "SELECT IF(COUNT(*) OVER () > 0, region, NULL) AS m FROM regionSales GROUP BY ROLLUP(region)\n  HAVING region >= outerT.x"
   } ]
 }
 
 
 -- !query
 SELECT x, region, cnt FROM outerT, LATERAL (
-  SELECT region, COUNT(*) OVER () AS cnt
-  FROM regionSales GROUP BY ROLLUP(region)
-  HAVING region > outerT.x)
-ORDER BY x, region
+  SELECT region, COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region)
+  HAVING region > outerT.x) ORDER BY x, region
 -- !query schema
 struct<>
 -- !query output
@@ -5658,8 +5348,8 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "objectType" : "",
     "objectName" : "",
     "startIndex" : 48,
-    "stopIndex" : 155,
-    "fragment" : "SELECT region, COUNT(*) OVER () AS cnt\n  FROM regionSales GROUP BY ROLLUP(region)\n  HAVING region > outerT.x"
+    "stopIndex" : 153,
+    "fragment" : "SELECT region, COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region)\n  HAVING region > outerT.x"
   } ]
 }
 
@@ -5682,10 +5372,8 @@ spark.sql.optimizer.decorrelateExistsSubqueryLegacyIncorrectCountHandling.enable
 
 -- !query
 SELECT x, y FROM outerT WHERE EXISTS (
-  SELECT region, COUNT(*) OVER () AS cnt
-  FROM regionSales GROUP BY ROLLUP(region)
-  HAVING region > outerT.x)
-ORDER BY x
+  SELECT region, COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region)
+  HAVING region > outerT.x) ORDER BY x
 -- !query schema
 struct<>
 -- !query output
@@ -5700,18 +5388,16 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "objectType" : "",
     "objectName" : "",
     "startIndex" : 42,
-    "stopIndex" : 149,
-    "fragment" : "SELECT region, COUNT(*) OVER () AS cnt\n  FROM regionSales GROUP BY ROLLUP(region)\n  HAVING region > outerT.x"
+    "stopIndex" : 147,
+    "fragment" : "SELECT region, COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region)\n  HAVING region > outerT.x"
   } ]
 }
 
 
 -- !query
 SELECT x, y FROM outerT WHERE x IN (
-  SELECT IF(COUNT(*) OVER () > 0, region, NULL) AS m
-  FROM regionSales GROUP BY ROLLUP(region)
-  HAVING region >= outerT.x)
-ORDER BY x
+  SELECT IF(COUNT(*) OVER () > 0, region, NULL) AS m FROM regionSales GROUP BY ROLLUP(region)
+  HAVING region >= outerT.x) ORDER BY x
 -- !query schema
 struct<>
 -- !query output
@@ -5726,8 +5412,8 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "objectType" : "",
     "objectName" : "",
     "startIndex" : 40,
-    "stopIndex" : 160,
-    "fragment" : "SELECT IF(COUNT(*) OVER () > 0, region, NULL) AS m\n  FROM regionSales GROUP BY ROLLUP(region)\n  HAVING region >= outerT.x"
+    "stopIndex" : 158,
+    "fragment" : "SELECT IF(COUNT(*) OVER () > 0, region, NULL) AS m FROM regionSales GROUP BY ROLLUP(region)\n  HAVING region >= outerT.x"
   } ]
 }
 
@@ -5741,11 +5427,8 @@ struct<>
 
 
 -- !query
-SELECT SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount)) AS rnk
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING GROUPING(region) = 0
-ORDER BY rnk
+SELECT SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount)) AS rnk FROM regionSales
+GROUP BY ROLLUP(region) HAVING GROUPING(region) = 0 ORDER BY rnk
 -- !query schema
 struct<revenue:bigint,rnk:int>
 -- !query output
@@ -5756,9 +5439,7 @@ struct<revenue:bigint,rnk:int>
 
 
 -- !query
-SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSales r
-GROUP BY ROLLUP(region)
+SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r GROUP BY ROLLUP(region)
 HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
 ORDER BY revenue
 -- !query schema
@@ -5770,11 +5451,8 @@ struct<revenue:bigint,cnt:bigint>
 
 
 -- !query
-SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSales r
-GROUP BY ROLLUP(region)
-HAVING (SELECT MAX(s.amount) FROM regionSales s WHERE s.region = r.region) > 50
-ORDER BY revenue
+SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r GROUP BY ROLLUP(region)
+HAVING (SELECT MAX(s.amount) FROM regionSales s WHERE s.region = r.region) > 50 ORDER BY revenue
 -- !query schema
 struct<revenue:bigint,cnt:bigint>
 -- !query output
@@ -5784,12 +5462,9 @@ struct<revenue:bigint,cnt:bigint>
 
 
 -- !query
-SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSales r
-GROUP BY ROLLUP(region)
+SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r GROUP BY ROLLUP(region)
 HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50) AND
-  COUNT(*) > 1L
-ORDER BY revenue
+  COUNT(*) > 1L ORDER BY revenue
 -- !query schema
 struct<revenue:bigint,cnt:bigint>
 -- !query output
@@ -5798,12 +5473,8 @@ struct<revenue:bigint,cnt:bigint>
 
 
 -- !query
-SELECT SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
-       COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY GROUPING SETS (())
-HAVING GROUPING_ID() = 0L
+SELECT SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY GROUPING SETS (()) HAVING GROUPING_ID() = 0L
 -- !query schema
 struct<revenue:bigint,rnk:int,cnt:bigint>
 -- !query output
@@ -5811,12 +5482,8 @@ struct<revenue:bigint,rnk:int,cnt:bigint>
 
 
 -- !query
-SELECT SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
-       COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY GROUPING SETS (())
-HAVING GROUPING_ID() = 0
+SELECT SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY GROUPING SETS (()) HAVING GROUPING_ID() = 0
 -- !query schema
 struct<revenue:bigint,rnk:int,cnt:bigint>
 -- !query output
@@ -5824,9 +5491,7 @@ struct<revenue:bigint,rnk:int,cnt:bigint>
 
 
 -- !query
-SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY GROUPING SETS (())
+SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales GROUP BY GROUPING SETS (())
 HAVING GROUPING_ID() = 0L AND MAX(amount) > 50
 -- !query schema
 struct<revenue:bigint,cnt:bigint>
@@ -5835,9 +5500,7 @@ struct<revenue:bigint,cnt:bigint>
 
 
 -- !query
-SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY GROUPING SETS (())
+SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales GROUP BY GROUPING SETS (())
 ORDER BY GROUPING_ID()
 -- !query schema
 struct<revenue:bigint,cnt:bigint>
@@ -5846,11 +5509,8 @@ struct<revenue:bigint,cnt:bigint>
 
 
 -- !query
-SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSales
-WHERE amount > 1000
-GROUP BY GROUPING SETS (())
-HAVING GROUPING_ID() = 0L
+SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales WHERE amount > 1000
+GROUP BY GROUPING SETS (()) HAVING GROUPING_ID() = 0L
 -- !query schema
 struct<revenue:bigint,cnt:bigint>
 -- !query output
@@ -5858,12 +5518,8 @@ NULL	1
 
 
 -- !query
-SELECT SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
-       COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY GROUPING SETS (())
-HAVING SUM(amount) > 100L
+SELECT SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY GROUPING SETS (()) HAVING SUM(amount) > 100L
 -- !query schema
 struct<revenue:bigint,rnk:int,cnt:bigint>
 -- !query output
@@ -5879,11 +5535,8 @@ struct<>
 
 
 -- !query
-SELECT plus_one(SUM(amount)) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount)) AS rnk
-FROM regionSales
-GROUP BY GROUPING SETS (())
-HAVING GROUPING_ID() = 0L
+SELECT plus_one(SUM(amount)) AS revenue, RANK() OVER (ORDER BY SUM(amount)) AS rnk FROM regionSales
+GROUP BY GROUPING SETS (()) HAVING GROUPING_ID() = 0L
 -- !query schema
 struct<revenue:bigint,rnk:int>
 -- !query output
@@ -5891,11 +5544,8 @@ struct<revenue:bigint,rnk:int>
 
 
 -- !query
-SELECT SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount)) AS rnk
-FROM regionSales
-GROUP BY GROUPING SETS (())
-QUALIFY GROUPING_ID() = 0
+SELECT SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount)) AS rnk FROM regionSales
+GROUP BY GROUPING SETS (()) QUALIFY GROUPING_ID() = 0
 -- !query schema
 struct<revenue:bigint,rnk:int>
 -- !query output
@@ -5903,11 +5553,8 @@ struct<revenue:bigint,rnk:int>
 
 
 -- !query
-SELECT plus_one(SUM(amount)) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount)) AS rnk
-FROM regionSales
-GROUP BY GROUPING SETS (())
-QUALIFY GROUPING_ID() = 0
+SELECT plus_one(SUM(amount)) AS revenue, RANK() OVER (ORDER BY SUM(amount)) AS rnk FROM regionSales
+GROUP BY GROUPING SETS (()) QUALIFY GROUPING_ID() = 0
 -- !query schema
 struct<revenue:bigint,rnk:int>
 -- !query output
@@ -5915,11 +5562,8 @@ struct<revenue:bigint,rnk:int>
 
 
 -- !query
-SELECT SUM(amount) AS revenue, revenue * 2 AS doubled,
-       RANK() OVER (ORDER BY SUM(amount)) AS rnk
-FROM regionSales
-GROUP BY GROUPING SETS (())
-QUALIFY GROUPING_ID() = 0
+SELECT SUM(amount) AS revenue, revenue * 2 AS doubled, RANK() OVER (ORDER BY SUM(amount)) AS rnk
+FROM regionSales GROUP BY GROUPING SETS (()) QUALIFY GROUPING_ID() = 0
 -- !query schema
 struct<revenue:bigint,doubled:bigint,rnk:int>
 -- !query output
@@ -5935,10 +5579,8 @@ struct<>
 
 
 -- !query
-SELECT one() AS x, COUNT(*) OVER () AS cnt
-FROM VALUES (1), (2), (3) AS t(c)
-GROUP BY GROUPING SETS (())
-HAVING GROUPING_ID() = 0L
+SELECT one() AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (()) HAVING GROUPING_ID() = 0L
 -- !query schema
 struct<x:int,cnt:bigint>
 -- !query output
@@ -5946,10 +5588,8 @@ struct<x:int,cnt:bigint>
 
 
 -- !query
-SELECT one() AS x, COUNT(*) OVER () AS cnt
-FROM VALUES (1), (2), (3) AS t(c)
-GROUP BY GROUPING SETS (())
-QUALIFY GROUPING_ID() = 0L
+SELECT one() AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (()) QUALIFY GROUPING_ID() = 0L
 -- !query schema
 struct<x:int,cnt:bigint>
 -- !query output
@@ -5957,9 +5597,7 @@ struct<x:int,cnt:bigint>
 
 
 -- !query
-SELECT one() AS x
-FROM VALUES (1), (2), (3) AS t(c)
-GROUP BY GROUPING SETS (())
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) GROUP BY GROUPING SETS (())
 ORDER BY GROUPING_ID()
 -- !query schema
 struct<x:int>
@@ -5968,10 +5606,8 @@ struct<x:int>
 
 
 -- !query
-SELECT one() AS x, COUNT(*) OVER () AS cnt
-FROM VALUES (1), (2), (3) AS t(c)
-GROUP BY GROUPING SETS (())
-ORDER BY GROUPING_ID()
+SELECT one() AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (()) ORDER BY GROUPING_ID()
 -- !query schema
 struct<x:int,cnt:bigint>
 -- !query output
@@ -5979,9 +5615,7 @@ struct<x:int,cnt:bigint>
 
 
 -- !query
-SELECT one() AS x
-FROM VALUES (1), (2), (3) AS t(c)
-GROUP BY GROUPING SETS (())
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) GROUP BY GROUPING SETS (())
 HAVING GROUPING_ID() = 0L
 -- !query schema
 struct<x:int>
@@ -5990,8 +5624,7 @@ struct<x:int>
 
 
 -- !query
-SELECT one() AS x, COUNT(*) OVER () AS cnt
-FROM VALUES (1), (2), (3) AS t(c)
+SELECT one() AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
 GROUP BY GROUPING SETS (())
 -- !query schema
 struct<x:int,cnt:bigint>
@@ -6000,9 +5633,7 @@ struct<x:int,cnt:bigint>
 
 
 -- !query
-SELECT one() AS x
-FROM VALUES (1), (2), (3) AS t(c)
-HAVING true
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) HAVING true
 -- !query schema
 struct<x:int>
 -- !query output
@@ -6010,11 +5641,8 @@ struct<x:int>
 
 
 -- !query
-SELECT one() AS x, COUNT(*) OVER () AS cnt
-FROM VALUES (1), (2), (3) AS t(c)
-WHERE c > 5
-GROUP BY GROUPING SETS (())
-HAVING GROUPING_ID() = 0L
+SELECT one() AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c) WHERE c > 5
+GROUP BY GROUPING SETS (()) HAVING GROUPING_ID() = 0L
 -- !query schema
 struct<x:int,cnt:bigint>
 -- !query output
@@ -6022,10 +5650,7 @@ struct<x:int,cnt:bigint>
 
 
 -- !query
-SELECT one() AS x
-FROM VALUES (1), (2), (3) AS t(c)
-WHERE c > 5
-GROUP BY GROUPING SETS (())
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) WHERE c > 5 GROUP BY GROUPING SETS (())
 HAVING GROUPING_ID() = 0L
 -- !query schema
 struct<x:int>
@@ -6034,10 +5659,7 @@ struct<x:int>
 
 
 -- !query
-SELECT one() AS x
-FROM VALUES (1), (2), (3) AS t(c)
-WHERE c > 5
-HAVING true
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) WHERE c > 5 HAVING true
 -- !query schema
 struct<x:int>
 -- !query output
@@ -6053,9 +5675,7 @@ struct<>
 
 
 -- !query
-SELECT -one() AS x, upper(plus_one(one())) AS y
-FROM VALUES (1), (2), (3) AS t(c)
-HAVING true
+SELECT -one() AS x, upper(plus_one(one())) AS y FROM VALUES (1), (2), (3) AS t(c) HAVING true
 -- !query schema
 struct<x:int,y:string>
 -- !query output
@@ -6063,8 +5683,7 @@ struct<x:int,y:string>
 
 
 -- !query
-SELECT one() AS x, RANK() OVER (ORDER BY one()) AS r
-FROM VALUES (1), (2), (3) AS t(c)
+SELECT one() AS x, RANK() OVER (ORDER BY one()) AS r FROM VALUES (1), (2), (3) AS t(c)
 GROUP BY GROUPING SETS (())
 -- !query schema
 struct<x:int,r:int>
@@ -6073,9 +5692,7 @@ struct<x:int,r:int>
 
 
 -- !query
-SELECT one_or() AS x
-FROM VALUES (1), (2), (3) AS t(c)
-HAVING true
+SELECT one_or() AS x FROM VALUES (1), (2), (3) AS t(c) HAVING true
 -- !query schema
 struct<x:int>
 -- !query output
@@ -6083,9 +5700,7 @@ struct<x:int>
 
 
 -- !query
-SELECT one() AS x, COUNT(*) OVER () + 1 AS cnt
-FROM VALUES (1), (2), (3) AS t(c)
-HAVING true
+SELECT one() AS x, COUNT(*) OVER () + 1 AS cnt FROM VALUES (1), (2), (3) AS t(c) HAVING true
 -- !query schema
 struct<x:int,cnt:bigint>
 -- !query output
@@ -6093,9 +5708,7 @@ struct<x:int,cnt:bigint>
 
 
 -- !query
-SELECT one() AS x
-FROM VALUES (1), (2), (3) AS t(c)
-HAVING one() + 1 > 0
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) HAVING one() + 1 > 0
 -- !query schema
 struct<x:int>
 -- !query output
@@ -6111,9 +5724,7 @@ struct<>
 
 
 -- !query
-SELECT 1 AS x, COUNT(*) OVER () AS cnt
-FROM VALUES (1), (2), (3) AS t(c)
-GROUP BY GROUPING SETS (())
+SELECT 1 AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c) GROUP BY GROUPING SETS (())
 HAVING GROUPING_ID() = 0L
 -- !query schema
 struct<x:int,cnt:bigint>
@@ -6122,10 +5733,8 @@ struct<x:int,cnt:bigint>
 
 
 -- !query
-SELECT one() AS x, SUM(c) AS s, COUNT(*) OVER () AS cnt
-FROM VALUES (1), (2), (3) AS t(c)
-GROUP BY GROUPING SETS (())
-HAVING GROUPING_ID() = 0L
+SELECT one() AS x, SUM(c) AS s, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (()) HAVING GROUPING_ID() = 0L
 -- !query schema
 struct<x:int,s:bigint,cnt:bigint>
 -- !query output
@@ -6133,8 +5742,7 @@ struct<x:int,s:bigint,cnt:bigint>
 
 
 -- !query
-SELECT one() AS x, GROUPING_ID() AS g, COUNT(*) OVER () AS cnt
-FROM VALUES (1), (2), (3) AS t(c)
+SELECT one() AS x, GROUPING_ID() AS g, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
 GROUP BY GROUPING SETS (())
 -- !query schema
 struct<x:int,g:bigint,cnt:bigint>
@@ -6143,10 +5751,8 @@ struct<x:int,g:bigint,cnt:bigint>
 
 
 -- !query
-SELECT plus_one(1) AS x, COUNT(*) OVER () AS cnt
-FROM VALUES (1), (2), (3) AS t(c)
-GROUP BY GROUPING SETS (())
-HAVING GROUPING_ID() = 0L
+SELECT plus_one(1) AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (()) HAVING GROUPING_ID() = 0L
 -- !query schema
 struct<x:bigint,cnt:bigint>
 -- !query output
@@ -6154,9 +5760,7 @@ struct<x:bigint,cnt:bigint>
 
 
 -- !query
-SELECT one() + 1 AS x
-FROM VALUES (1), (2), (3) AS t(c)
-HAVING true
+SELECT one() + 1 AS x FROM VALUES (1), (2), (3) AS t(c) HAVING true
 -- !query schema
 struct<x:int>
 -- !query output
@@ -6164,9 +5768,7 @@ struct<x:int>
 
 
 -- !query
-SELECT one() AS x
-FROM VALUES (1), (2), (3) AS t(c)
-HAVING SUM(c) > 0
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) HAVING SUM(c) > 0
 -- !query schema
 struct<x:int>
 -- !query output
@@ -6174,8 +5776,7 @@ struct<x:int>
 
 
 -- !query
-SELECT one() AS x, RANK() OVER (ORDER BY one() + 1) AS r
-FROM VALUES (1), (2), (3) AS t(c)
+SELECT one() AS x, RANK() OVER (ORDER BY one() + 1) AS r FROM VALUES (1), (2), (3) AS t(c)
 HAVING true
 -- !query schema
 struct<x:int,r:int>
@@ -6184,9 +5785,7 @@ struct<x:int,r:int>
 
 
 -- !query
-SELECT lpad(one(), one()) AS x
-FROM VALUES (1), (2), (3) AS t(c)
-HAVING true
+SELECT lpad(one(), one()) AS x FROM VALUES (1), (2), (3) AS t(c) HAVING true
 -- !query schema
 struct<x:string>
 -- !query output
@@ -6194,9 +5793,7 @@ struct<x:string>
 
 
 -- !query
-CREATE TEMPORARY VIEW t2 AS SELECT * FROM VALUES
-  ('east', 1), ('east', 2), ('west', 3)
-  AS t2(k, v)
+CREATE TEMPORARY VIEW t2 AS SELECT * FROM VALUES ('east', 1), ('east', 2), ('west', 3) AS t2(k, v)
 -- !query schema
 struct<>
 -- !query output
@@ -6204,8 +5801,7 @@ struct<>
 
 
 -- !query
-SELECT x, (SELECT one() FROM t2 WHERE t2.k = outerT.x HAVING true) AS v
-FROM outerT ORDER BY x
+SELECT x, (SELECT one() FROM t2 WHERE t2.k = outerT.x HAVING true) AS v FROM outerT ORDER BY x
 -- !query schema
 struct<x:string,v:int>
 -- !query output
@@ -6215,8 +5811,7 @@ west	1
 
 
 -- !query
-SELECT x, (SELECT 1 FROM t2 WHERE t2.k = outerT.x HAVING true) AS v
-FROM outerT ORDER BY x
+SELECT x, (SELECT 1 FROM t2 WHERE t2.k = outerT.x HAVING true) AS v FROM outerT ORDER BY x
 -- !query schema
 struct<x:string,v:int>
 -- !query output
@@ -6237,8 +5832,7 @@ west
 
 
 -- !query
-SELECT x FROM outerT WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.k = outerT.x HAVING true)
-ORDER BY x
+SELECT x FROM outerT WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.k = outerT.x HAVING true) ORDER BY x
 -- !query schema
 struct<x:string>
 -- !query output
@@ -6266,8 +5860,7 @@ struct<x:string>
 
 
 -- !query
-SELECT x FROM outerT WHERE 1 IN (SELECT one() FROM t2 WHERE t2.k = outerT.x HAVING true)
-ORDER BY x
+SELECT x FROM outerT WHERE 1 IN (SELECT one() FROM t2 WHERE t2.k = outerT.x HAVING true) ORDER BY x
 -- !query schema
 struct<x:string>
 -- !query output
@@ -6277,8 +5870,7 @@ west
 
 
 -- !query
-SELECT x FROM outerT WHERE 1 IN (SELECT 1 FROM t2 WHERE t2.k = outerT.x HAVING true)
-ORDER BY x
+SELECT x FROM outerT WHERE 1 IN (SELECT 1 FROM t2 WHERE t2.k = outerT.x HAVING true) ORDER BY x
 -- !query schema
 struct<x:string>
 -- !query output
@@ -6334,9 +5926,7 @@ spark.sql.legacy.sqlFunctions.dropEmptyGlobalAggregate	true
 
 
 -- !query
-SELECT one() AS x
-FROM VALUES (1), (2), (3) AS t(c)
-HAVING true
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) HAVING true
 -- !query schema
 struct<x:int>
 -- !query output
@@ -6346,10 +5936,7 @@ struct<x:int>
 
 
 -- !query
-SELECT one() AS x
-FROM VALUES (1), (2), (3) AS t(c)
-WHERE c > 5
-HAVING true
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) WHERE c > 5 HAVING true
 -- !query schema
 struct<x:int>
 -- !query output
@@ -6357,9 +5944,7 @@ struct<x:int>
 
 
 -- !query
-SELECT -one() AS x, upper(plus_one(one())) AS y
-FROM VALUES (1), (2), (3) AS t(c)
-HAVING true
+SELECT -one() AS x, upper(plus_one(one())) AS y FROM VALUES (1), (2), (3) AS t(c) HAVING true
 -- !query schema
 struct<x:int,y:string>
 -- !query output
@@ -6369,9 +5954,7 @@ struct<x:int,y:string>
 
 
 -- !query
-SELECT one() AS x, COUNT(*) OVER () AS cnt
-FROM VALUES (1), (2), (3) AS t(c)
-HAVING true
+SELECT one() AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c) HAVING true
 -- !query schema
 struct<x:int,cnt:bigint>
 -- !query output
@@ -6409,9 +5992,7 @@ org.apache.spark.SparkException
 
 
 -- !query
-SELECT one() AS x
-FROM VALUES (1), (2), (3) AS t(c)
-GROUP BY GROUPING SETS (())
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) GROUP BY GROUPING SETS (())
 -- !query schema
 struct<x:int>
 -- !query output
@@ -6419,8 +6000,7 @@ struct<x:int>
 
 
 -- !query
-SELECT one() AS x, COUNT(*) OVER () AS cnt
-FROM VALUES (1), (2), (3) AS t(c)
+SELECT one() AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
 GROUP BY GROUPING SETS (())
 -- !query schema
 struct<x:int,cnt:bigint>
@@ -6429,8 +6009,7 @@ struct<x:int,cnt:bigint>
 
 
 -- !query
-SELECT one() AS x, RANK() OVER (ORDER BY one()) AS r
-FROM VALUES (1), (2), (3) AS t(c)
+SELECT one() AS x, RANK() OVER (ORDER BY one()) AS r FROM VALUES (1), (2), (3) AS t(c)
 GROUP BY GROUPING SETS (())
 -- !query schema
 struct<x:int,r:int>
@@ -6439,9 +6018,7 @@ struct<x:int,r:int>
 
 
 -- !query
-SELECT one() AS x
-FROM VALUES (1), (2), (3) AS t(c)
-GROUP BY GROUPING SETS (())
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) GROUP BY GROUPING SETS (())
 HAVING GROUPING_ID() = 0L
 -- !query schema
 struct<x:int>
@@ -6450,10 +6027,8 @@ struct<x:int>
 
 
 -- !query
-SELECT one() AS x, COUNT(*) OVER () AS cnt
-FROM VALUES (1), (2), (3) AS t(c)
-GROUP BY GROUPING SETS (())
-HAVING GROUPING_ID() = 0L
+SELECT one() AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (()) HAVING GROUPING_ID() = 0L
 -- !query schema
 struct<x:int,cnt:bigint>
 -- !query output
@@ -6461,9 +6036,7 @@ struct<x:int,cnt:bigint>
 
 
 -- !query
-SELECT one() AS x
-FROM VALUES (1), (2), (3) AS t(c)
-GROUP BY GROUPING SETS (())
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) GROUP BY GROUPING SETS (())
 ORDER BY GROUPING_ID()
 -- !query schema
 struct<x:int>
@@ -6472,10 +6045,8 @@ struct<x:int>
 
 
 -- !query
-SELECT one() AS x, COUNT(*) OVER () AS cnt
-FROM VALUES (1), (2), (3) AS t(c)
-GROUP BY GROUPING SETS (())
-ORDER BY GROUPING_ID()
+SELECT one() AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (()) ORDER BY GROUPING_ID()
 -- !query schema
 struct<x:int,cnt:bigint>
 -- !query output
@@ -6483,10 +6054,8 @@ struct<x:int,cnt:bigint>
 
 
 -- !query
-SELECT one() AS x, COUNT(*) OVER () AS cnt
-FROM VALUES (1), (2), (3) AS t(c)
-GROUP BY GROUPING SETS (())
-QUALIFY GROUPING_ID() = 0L
+SELECT one() AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (()) QUALIFY GROUPING_ID() = 0L
 -- !query schema
 struct<x:int,cnt:bigint>
 -- !query output
@@ -6494,11 +6063,8 @@ struct<x:int,cnt:bigint>
 
 
 -- !query
-SELECT plus_one(SUM(amount)) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount)) AS rnk
-FROM regionSales
-GROUP BY GROUPING SETS (())
-HAVING GROUPING_ID() = 0L
+SELECT plus_one(SUM(amount)) AS revenue, RANK() OVER (ORDER BY SUM(amount)) AS rnk FROM regionSales
+GROUP BY GROUPING SETS (()) HAVING GROUPING_ID() = 0L
 -- !query schema
 struct<revenue:bigint,rnk:int>
 -- !query output
@@ -6506,11 +6072,8 @@ struct<revenue:bigint,rnk:int>
 
 
 -- !query
-SELECT plus_one(SUM(amount)) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount)) AS rnk
-FROM regionSales
-GROUP BY GROUPING SETS (())
-QUALIFY GROUPING_ID() = 0
+SELECT plus_one(SUM(amount)) AS revenue, RANK() OVER (ORDER BY SUM(amount)) AS rnk FROM regionSales
+GROUP BY GROUPING SETS (()) QUALIFY GROUPING_ID() = 0
 -- !query schema
 struct<revenue:bigint,rnk:int>
 -- !query output
@@ -6518,9 +6081,7 @@ struct<revenue:bigint,rnk:int>
 
 
 -- !query
-SELECT 1 AS x, COUNT(*) OVER () AS cnt
-FROM VALUES (1), (2), (3) AS t(c)
-GROUP BY GROUPING SETS (())
+SELECT 1 AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c) GROUP BY GROUPING SETS (())
 HAVING GROUPING_ID() = 0L
 -- !query schema
 struct<x:int,cnt:bigint>
@@ -6537,9 +6098,7 @@ struct<>
 
 
 -- !query
-SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSales
-HAVING GROUPING_ID() = 0L
+SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales HAVING GROUPING_ID() = 0L
 -- !query schema
 struct<>
 -- !query output
@@ -6559,9 +6118,7 @@ spark.sql.analyzer.singlePassResolver.enabledTentatively	false
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue
-FROM regionSales r
-GROUP BY ROLLUP(region)
+SELECT region, SUM(amount) AS revenue FROM regionSales r GROUP BY ROLLUP(region)
 HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
 ORDER BY region
 -- !query schema
@@ -6573,9 +6130,7 @@ west	120
 
 
 -- !query
-SELECT SUM(amount) AS revenue
-FROM regionSales
-GROUP BY GROUPING SETS (())
+SELECT SUM(amount) AS revenue FROM regionSales GROUP BY GROUPING SETS (())
 HAVING GROUPING_ID() = 0L AND MAX(amount) > 50
 -- !query schema
 struct<revenue:bigint>
@@ -6584,11 +6139,8 @@ struct<revenue:bigint>
 
 
 -- !query
-SELECT region AS rg, SUM(amount) AS revenue
-FROM regionSales r
-GROUP BY ROLLUP(region)
-HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
-ORDER BY rg
+SELECT region AS rg, SUM(amount) AS revenue FROM regionSales r GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50) ORDER BY rg
 -- !query schema
 struct<rg:string,revenue:bigint>
 -- !query output
@@ -6598,9 +6150,7 @@ west	120
 
 
 -- !query
-SELECT region AS rg, SUM(amount) AS revenue
-FROM regionSales r
-GROUP BY ROLLUP(region)
+SELECT region AS rg, SUM(amount) AS revenue FROM regionSales r GROUP BY ROLLUP(region)
 HAVING NOT EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
 ORDER BY rg
 -- !query schema
@@ -6611,11 +6161,8 @@ south	40
 
 
 -- !query
-SELECT region AS rg, SUM(amount) AS revenue
-FROM regionSales r
-GROUP BY ROLLUP(region)
-HAVING r.region IN (SELECT s.region FROM regionSales s WHERE s.amount > 50)
-ORDER BY rg
+SELECT region AS rg, SUM(amount) AS revenue FROM regionSales r GROUP BY ROLLUP(region)
+HAVING r.region IN (SELECT s.region FROM regionSales s WHERE s.amount > 50) ORDER BY rg
 -- !query schema
 struct<rg:string,revenue:bigint>
 -- !query output
@@ -6625,11 +6172,8 @@ west	120
 
 
 -- !query
-SELECT region AS rg, SUM(amount) AS revenue
-FROM regionSales r
-GROUP BY CUBE(region)
-HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
-ORDER BY rg
+SELECT region AS rg, SUM(amount) AS revenue FROM regionSales r GROUP BY CUBE(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50) ORDER BY rg
 -- !query schema
 struct<rg:string,revenue:bigint>
 -- !query output
@@ -6639,9 +6183,7 @@ west	120
 
 
 -- !query
-SELECT region AS r, SUM(amount) AS s
-FROM regionSales
-GROUP BY ROLLUP(region)
+SELECT region AS r, SUM(amount) AS s FROM regionSales GROUP BY ROLLUP(region)
 HAVING EXISTS (SELECT 1 FROM regionSales t WHERE t.region = regionSales.region AND t.amount > 50)
 ORDER BY r
 -- !query schema
@@ -6653,9 +6195,7 @@ west	120
 
 
 -- !query
-SELECT region AS rg, SUM(amount) AS revenue
-FROM regionSales r
-GROUP BY ROLLUP(region)
+SELECT region AS rg, SUM(amount) AS revenue FROM regionSales r GROUP BY ROLLUP(region)
 HAVING 'q1' IN (SELECT s.quarter FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
 ORDER BY rg
 -- !query schema
@@ -6667,12 +6207,9 @@ west	120
 
 
 -- !query
-SELECT region AS rg, quarter AS q, SUM(amount) AS revenue
-FROM regionSales r
-GROUP BY CUBE(region, quarter)
-HAVING EXISTS (SELECT 1 FROM regionSales s
-               WHERE s.region = r.region AND s.quarter = r.quarter AND s.amount >= MAX(r.amount))
-ORDER BY rg, q
+SELECT region AS rg, quarter AS q, SUM(amount) AS revenue FROM regionSales r
+GROUP BY CUBE(region, quarter) HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region
+  AND s.quarter = r.quarter AND s.amount >= MAX(r.amount)) ORDER BY rg, q
 -- !query schema
 struct<rg:string,q:string,revenue:bigint>
 -- !query output
@@ -6686,9 +6223,7 @@ west	q2	40
 
 
 -- !query
-SELECT region AS rg, SUM(amount) AS revenue
-FROM regionSales r
-GROUP BY ROLLUP(region)
+SELECT region AS rg, SUM(amount) AS revenue FROM regionSales r GROUP BY ROLLUP(region)
 HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50) AND
   NOT EXISTS (SELECT 1 FROM regionSales t WHERE t.region = r.region AND t.quarter = 'q2')
 ORDER BY rg
@@ -6699,11 +6234,8 @@ north	60
 
 
 -- !query
-SELECT region, SUM(amount) AS s
-FROM regionSales r
-GROUP BY ROLLUP(region)
-HAVING region = (SELECT MAX(s.region) FROM regionSales s WHERE s.region = r.region)
-ORDER BY region
+SELECT region, SUM(amount) AS s FROM regionSales r GROUP BY ROLLUP(region)
+HAVING region = (SELECT MAX(s.region) FROM regionSales s WHERE s.region = r.region) ORDER BY region
 -- !query schema
 struct<region:string,s:bigint>
 -- !query output
@@ -6714,9 +6246,7 @@ west	120
 
 
 -- !query
-SELECT region AS rg, quarter, SUM(amount) AS s
-FROM regionSales r
-GROUP BY CUBE(region, quarter)
+SELECT region AS rg, quarter, SUM(amount) AS s FROM regionSales r GROUP BY CUBE(region, quarter)
 HAVING quarter = (SELECT MIN(s.quarter) FROM regionSales s WHERE s.region = r.region)
 ORDER BY rg, quarter
 -- !query schema
@@ -6729,11 +6259,8 @@ west	q1	80
 
 
 -- !query
-SELECT region, SUM(amount) AS s
-FROM regionSales r
-GROUP BY ROLLUP(region)
-HAVING EXISTS (SELECT 1 FROM regionSales s
-               WHERE (s.region = r.region OR r.region IS NULL) AND s.region >= MAX(r.region))
+SELECT region, SUM(amount) AS s FROM regionSales r GROUP BY ROLLUP(region) HAVING EXISTS (SELECT 1
+  FROM regionSales s WHERE (s.region = r.region OR r.region IS NULL) AND s.region >= MAX(r.region))
 ORDER BY region
 -- !query schema
 struct<region:string,s:bigint>
@@ -6746,12 +6273,9 @@ west	120
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue
-FROM regionSalesPq r
-GROUP BY ROLLUP(region)
-HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount > 90 AND
-  EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
-ORDER BY region
+SELECT region, SUM(amount) AS revenue FROM regionSalesPq r GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount > 90 AND EXISTS (SELECT 1
+  FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2')) ORDER BY region
 -- !query schema
 struct<region:string,revenue:bigint>
 -- !query output
@@ -6763,12 +6287,9 @@ west	120
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue
-FROM regionSalesPq r
-GROUP BY ROLLUP(region)
-HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount >= MAX(r.amount) AND
-  EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
-ORDER BY region
+SELECT region, SUM(amount) AS revenue FROM regionSalesPq r GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount >= MAX(r.amount) AND EXISTS (SELECT 1
+  FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2')) ORDER BY region
 -- !query schema
 struct<region:string,revenue:bigint>
 -- !query output
@@ -6780,12 +6301,9 @@ west	120
 
 
 -- !query
-SELECT region, SUM(amount) AS revenue
-FROM regionSalesPq r
-GROUP BY ROLLUP(region)
-HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.region = r.region AND
-  EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
-ORDER BY region
+SELECT region, SUM(amount) AS revenue FROM regionSalesPq r GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.region = r.region AND EXISTS (SELECT 1
+  FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2')) ORDER BY region
 -- !query schema
 struct<region:string,revenue:bigint>
 -- !query output
@@ -6795,9 +6313,7 @@ west	120
 
 
 -- !query
-SELECT SUM(amount) AS revenue, revenue * 2 AS doubled
-FROM regionSales
-GROUP BY GROUPING SETS (())
+SELECT SUM(amount) AS revenue, revenue * 2 AS doubled FROM regionSales GROUP BY GROUPING SETS (())
 HAVING GROUPING_ID() = 0L
 -- !query schema
 struct<revenue:bigint,doubled:bigint>
@@ -6806,9 +6322,7 @@ struct<revenue:bigint,doubled:bigint>
 
 
 -- !query
-SELECT SUM(amount) AS revenue, revenue * 2 AS doubled
-FROM regionSales
-GROUP BY GROUPING SETS (())
+SELECT SUM(amount) AS revenue, revenue * 2 AS doubled FROM regionSales GROUP BY GROUPING SETS (())
 ORDER BY GROUPING_ID()
 -- !query schema
 struct<revenue:bigint,doubled:bigint>
@@ -6817,9 +6331,7 @@ struct<revenue:bigint,doubled:bigint>
 
 
 -- !query
-SELECT plus_one(SUM(amount)) AS revenue
-FROM regionSales
-GROUP BY GROUPING SETS (())
+SELECT plus_one(SUM(amount)) AS revenue FROM regionSales GROUP BY GROUPING SETS (())
 HAVING GROUPING_ID() = 0L
 -- !query schema
 struct<revenue:bigint>
@@ -6828,9 +6340,7 @@ struct<revenue:bigint>
 
 
 -- !query
-SELECT plus_one(SUM(amount)) AS revenue
-FROM regionSales
-GROUP BY GROUPING SETS (())
+SELECT plus_one(SUM(amount)) AS revenue FROM regionSales GROUP BY GROUPING SETS (())
 ORDER BY GROUPING_ID()
 -- !query schema
 struct<revenue:bigint>
@@ -6839,9 +6349,7 @@ struct<revenue:bigint>
 
 
 -- !query
-SELECT explode(array(SUM(amount))) AS revenue
-FROM regionSales
-GROUP BY GROUPING SETS (())
+SELECT explode(array(SUM(amount))) AS revenue FROM regionSales GROUP BY GROUPING SETS (())
 ORDER BY GROUPING_ID()
 -- !query schema
 struct<revenue:bigint>
@@ -6851,785 +6359,6 @@ struct<revenue:bigint>
 
 -- !query
 RESET spark.sql.analyzer.singlePassResolver.enabledTentatively
--- !query schema
-struct<>
--- !query output
-
-
-
--- !query
-SET spark.sql.analyzer.havingBeforeWindowFunctions.enabled=false
--- !query schema
-struct<key:string,value:string>
--- !query output
-spark.sql.analyzer.havingBeforeWindowFunctions.enabled	false
-
-
--- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
-       COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING region IS NOT NULL
-ORDER BY rnk
--- !query schema
-struct<region:string,revenue:bigint,rnk:int,cnt:bigint>
--- !query output
-east	150	2	5
-west	120	3	5
-north	60	4	5
-south	40	5	5
-
-
--- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING rnk <= 2
-ORDER BY rnk
--- !query schema
-struct<region:string,revenue:bigint,rnk:int>
--- !query output
-NULL	370	1
-east	150	2
-
-
--- !query
-SELECT region AS r, SUM(amount) AS s,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS region
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING region IS NOT NULL
-ORDER BY r
--- !query schema
-struct<r:string,s:bigint,region:int>
--- !query output
-east	150	2
-north	60	4
-south	40	5
-west	120	3
-
-
--- !query
-SELECT * FROM VALUES (3) AS o(rnk)
-WHERE EXISTS (SELECT region, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-              FROM regionSales
-              GROUP BY ROLLUP(region)
-              HAVING rnk <= 2)
--- !query schema
-struct<rnk:int>
--- !query output
-3
-
-
--- !query
-SELECT region, LAG(SUM(amount)) OVER (ORDER BY region) AS current_date
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING current_date IS NULL
-ORDER BY region
--- !query schema
-struct<region:string,current_date:bigint>
--- !query output
-NULL	NULL
-
-
--- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY region
-HAVING _w0 > 100
-ORDER BY region
--- !query schema
-struct<region:string,revenue:bigint,rnk:int>
--- !query output
-east	150	1
-west	120	2
-
-
--- !query
-SELECT region, SUM(amount) AS _w0,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY region
-HAVING _w0 > 100
-ORDER BY region
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "AMBIGUOUS_REFERENCE",
-  "sqlState" : "42704",
-  "messageParameters" : {
-    "name" : "`_w0`",
-    "referenceNames" : "[`_w0`, `_w0`]"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 130,
-    "stopIndex" : 132,
-    "fragment" : "_w0"
-  } ]
-}
-
-
--- !query
-SELECT region, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING IDENTIFIER('_w0') > 100
-ORDER BY region
--- !query schema
-struct<region:string,total:bigint>
--- !query output
-east	270
-west	270
-
-
--- !query
-SELECT region, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING exists(array(100), x -> x < _w0)
-ORDER BY region
--- !query schema
-struct<region:string,total:bigint>
--- !query output
-east	270
-west	270
-
-
--- !query
-SELECT region, SUM(amount) AS _w0, MAX(amount) AS amount,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING _w0 > 100L AND amount > 50
-ORDER BY region
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "AMBIGUOUS_REFERENCE",
-  "sqlState" : "42704",
-  "messageParameters" : {
-    "name" : "`_w0`",
-    "referenceNames" : "[`_w0`, `_w0`]"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 161,
-    "stopIndex" : 163,
-    "fragment" : "_w0"
-  } ]
-}
-
-
--- !query
-SELECT region, SUM(amount) AS _w0, MAX(amount) AS amount,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING _w0 > 100 AND amount > 50
-ORDER BY region
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "AMBIGUOUS_REFERENCE",
-  "sqlState" : "42704",
-  "messageParameters" : {
-    "name" : "`_w0`",
-    "referenceNames" : "[`_w0`, `_w0`]"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 161,
-    "stopIndex" : 163,
-    "fragment" : "_w0"
-  } ]
-}
-
-
--- !query
-DECLARE OR REPLACE VARIABLE _w0 INT DEFAULT 1
--- !query schema
-struct<>
--- !query output
-
-
-
--- !query
-SELECT region, SUM(amount) AS revenue, MAX(amount) AS amount,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING _w0 = 1 AND amount > 50
-ORDER BY region
--- !query schema
-struct<region:string,revenue:bigint,amount:int,rnk:int>
--- !query output
-
-
-
--- !query
-DROP TEMPORARY VARIABLE _w0
--- !query schema
-struct<>
--- !query output
-
-
-
--- !query
-SELECT MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
-FROM (SELECT region AS _w0, amount FROM regionSales)
-GROUP BY _w0
-HAVING MAX(amount) > 0
-ORDER BY _w0
--- !query schema
-struct<m:int,total:bigint>
--- !query output
-30	370
-60	370
-80	370
-100	370
-
-
--- !query
-SELECT MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
-FROM (SELECT length(region) AS _w0, amount FROM regionSales)
-GROUP BY _w0
-HAVING MAX(amount) > 0
-QUALIFY _w0 = 4
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "_w0",
-    "proposal" : "m, total"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 1,
-    "stopIndex" : 171,
-    "fragment" : "SELECT MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total\nFROM (SELECT length(region) AS _w0, amount FROM regionSales)\nGROUP BY _w0\nHAVING MAX(amount) > 0\nQUALIFY _w0 = 4"
-  } ]
-}
-
-
--- !query
-SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING MAX(amount) > 0
-ORDER BY _w0
--- !query schema
-struct<region:string,m:int,total:bigint>
--- !query output
-south	30	370
-north	60	370
-west	80	370
-east	100	370
-
-
--- !query
-SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING region IS NOT NULL
-ORDER BY _w0
--- !query schema
-struct<region:string,m:int,total:bigint>
--- !query output
-south	30	740
-north	60	740
-west	80	740
-east	100	740
-
-
--- !query
-SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING MAX(amount) > 0
-QUALIFY _w0 > 100
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "_w0",
-    "proposal" : "regionsales.region, m, total"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 1,
-    "stopIndex" : 140,
-    "fragment" : "SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total\nFROM regionSales\nGROUP BY region\nHAVING MAX(amount) > 0\nQUALIFY _w0 > 100"
-  } ]
-}
-
-
--- !query
-SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING region IS NOT NULL
-QUALIFY _w0 > 100
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "_w0",
-    "proposal" : "regionsales.region, m, total"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 1,
-    "stopIndex" : 151,
-    "fragment" : "SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total\nFROM regionSales\nGROUP BY ROLLUP(region)\nHAVING region IS NOT NULL\nQUALIFY _w0 > 100"
-  } ]
-}
-
-
--- !query
-SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING MAX(amount) > 0
-SORT BY _w0
--- !query schema
-struct<region:string,m:int,total:bigint>
--- !query output
-east	100	370
-north	60	370
-south	30	370
-west	80	370
-
-
--- !query
-SELECT region, SUM(amount) AS _w0, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING MAX(amount) > 0
-QUALIFY _w0 > 100
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "AMBIGUOUS_REFERENCE",
-  "sqlState" : "42704",
-  "messageParameters" : {
-    "name" : "`_w0`",
-    "referenceNames" : "[`_w0`, `_w0`]"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 134,
-    "stopIndex" : 136,
-    "fragment" : "_w0"
-  } ]
-}
-
-
--- !query
-SELECT region, SUM(amount) AS _w0, SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING region IS NOT NULL
-QUALIFY _w0 > 100
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "AMBIGUOUS_REFERENCE",
-  "sqlState" : "42704",
-  "messageParameters" : {
-    "name" : "`_w0`",
-    "referenceNames" : "[`_w0`, `_w0`]"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 145,
-    "stopIndex" : 147,
-    "fragment" : "_w0"
-  } ]
-}
-
-
--- !query
-SELECT region, SUM(amount) AS revenue,
-       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-FROM regionSales
-GROUP BY region
-HAVING rnkk <= 2
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`rnkk`",
-    "proposal" : "`_w0`, `revenue`, `regionsales`.`region`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 134,
-    "stopIndex" : 137,
-    "fragment" : "rnkk"
-  } ]
-}
-
-
--- !query
-SELECT SUM(SUM(amount)) OVER () AS total
-FROM regionSales
-GROUP BY region
-HAVING nosuch > 1
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`nosuch`",
-    "proposal" : "`_w0`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 82,
-    "stopIndex" : 87,
-    "fragment" : "nosuch"
-  } ]
-}
-
-
--- !query
-SELECT region, SUM(amount) AS revenue, revenue * 2 AS doubled,
-       RANK() OVER (PARTITION BY region ORDER BY SUM(amount)) AS r
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING region IS NOT NULL
-ORDER BY region
--- !query schema
-struct<region:string,revenue:bigint,doubled:bigint,r:int>
--- !query output
-east	150	300	1
-north	60	120	1
-south	40	80	1
-west	120	240	1
-
-
--- !query
-SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSales r
-GROUP BY ROLLUP(region)
-HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
-ORDER BY rg
--- !query schema
-struct<rg:string,revenue:bigint,cnt:bigint>
--- !query output
-east	150	5
-north	60	5
-west	120	5
-
-
--- !query
-SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSalesPq r
-GROUP BY ROLLUP(region)
-HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount > 90 AND
-  EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
-ORDER BY region
--- !query schema
-struct<region:string,revenue:bigint,cnt:bigint>
--- !query output
-NULL	370	5
-east	150	5
-north	60	5
-south	40	5
-west	120	5
-
-
--- !query
-SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSalesPq r
-GROUP BY ROLLUP(region)
-HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount >= MAX(r.amount) AND
-  EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
-ORDER BY region
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "INVALID_WHERE_CONDITION",
-  "sqlState" : "42903",
-  "messageParameters" : {
-    "condition" : "\"((amount >= max(outer(r.amount))) AND exists(region))\"",
-    "expressionList" : "max(outer(r.amount))"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 124,
-    "stopIndex" : 276,
-    "fragment" : "SELECT 1 FROM regionSalesPq s WHERE s.amount >= MAX(r.amount) AND\n  EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2')"
-  } ]
-}
-
-
--- !query
-SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
-FROM regionSalesPq r
-GROUP BY ROLLUP(region)
-HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.region = r.region AND
-  EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
-ORDER BY region
--- !query schema
-struct<region:string,revenue:bigint,cnt:bigint>
--- !query output
-east	150	5
-south	40	5
-west	120	5
-
-
--- !query
-SET spark.sql.optimizer.decorrelateInnerQuery.enabled=false
--- !query schema
-struct<key:string,value:string>
--- !query output
-spark.sql.optimizer.decorrelateInnerQuery.enabled	false
-
-
--- !query
-SELECT x, y FROM outerT WHERE EXISTS (
-  SELECT region, COUNT(*) OVER () AS cnt
-  FROM regionSales GROUP BY ROLLUP(region)
-  HAVING region > outerT.x)
-ORDER BY x
--- !query schema
-struct<x:string,y:bigint>
--- !query output
-east	100
-north	10
-
-
--- !query
-SELECT x, y FROM outerT WHERE x IN (
-  SELECT IF(COUNT(*) OVER () > 0, region, NULL) AS m
-  FROM regionSales GROUP BY ROLLUP(region)
-  HAVING region >= outerT.x)
-ORDER BY x
--- !query schema
-struct<x:string,y:bigint>
--- !query output
-east	100
-north	10
-west	1000
-
-
--- !query
-SELECT x, region, cnt FROM outerT, LATERAL (
-  SELECT region, COUNT(*) OVER () AS cnt
-  FROM regionSales GROUP BY ROLLUP(region)
-  HAVING region > outerT.x)
-ORDER BY x, region
--- !query schema
-struct<x:string,region:string,cnt:bigint>
--- !query output
-east	north	5
-east	south	5
-east	west	5
-north	south	5
-north	west	5
-
-
--- !query
-RESET spark.sql.optimizer.decorrelateInnerQuery.enabled
--- !query schema
-struct<>
--- !query output
-
-
-
--- !query
-SET spark.sql.optimizer.decorrelateExistsSubqueryLegacyIncorrectCountHandling.enabled=true
--- !query schema
-struct<key:string,value:string>
--- !query output
-spark.sql.optimizer.decorrelateExistsSubqueryLegacyIncorrectCountHandling.enabled	true
-
-
--- !query
-SELECT x, y FROM outerT WHERE EXISTS (
-  SELECT region, COUNT(*) OVER () AS cnt
-  FROM regionSales GROUP BY ROLLUP(region)
-  HAVING region > outerT.x)
-ORDER BY x
--- !query schema
-struct<x:string,y:bigint>
--- !query output
-east	100
-north	10
-
-
--- !query
-SELECT x, y FROM outerT WHERE x IN (
-  SELECT IF(COUNT(*) OVER () > 0, region, NULL) AS m
-  FROM regionSales GROUP BY ROLLUP(region)
-  HAVING region >= outerT.x)
-ORDER BY x
--- !query schema
-struct<x:string,y:bigint>
--- !query output
-east	100
-north	10
-west	1000
-
-
--- !query
-RESET spark.sql.optimizer.decorrelateExistsSubqueryLegacyIncorrectCountHandling.enabled
--- !query schema
-struct<>
--- !query output
-
-
-
--- !query
-SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false
--- !query schema
-struct<key:string,value:string>
--- !query output
-spark.sql.analyzer.singlePassResolver.enabledTentatively	false
-
-
--- !query
-SELECT region, SUM(amount) AS revenue
-FROM regionSalesPq r
-GROUP BY ROLLUP(region)
-HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount > 90 AND
-  EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
-ORDER BY region
--- !query schema
-struct<region:string,revenue:bigint>
--- !query output
-NULL	370
-east	150
-north	60
-south	40
-west	120
-
-
--- !query
-RESET spark.sql.analyzer.singlePassResolver.enabledTentatively
--- !query schema
-struct<>
--- !query output
-
-
-
--- !query
-BEGIN
-  DECLARE rnk INT DEFAULT 1;
-  SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
-  FROM regionSales GROUP BY ROLLUP(region) HAVING rnk <= 2 ORDER BY region;
-END
--- !query schema
-struct<region:string,revenue:bigint,rnk:int>
--- !query output
-NULL	370	1
-east	150	2
-
-
--- !query
-SET spark.sql.legacy.keepInputColumnCoercionOnReResolution=true
--- !query schema
-struct<key:string,value:string>
--- !query output
-spark.sql.legacy.keepInputColumnCoercionOnReResolution	true
-
-
--- !query
-SELECT region, MAX(amount) AS amount, COUNT(*) OVER () AS cnt
-FROM regionSales
-GROUP BY ROLLUP(region)
-HAVING amount > 50
-ORDER BY region
--- !query schema
-struct<region:string,amount:int,cnt:bigint>
--- !query output
-NULL	100	5
-east	100	5
-north	60	5
-west	80	5
-
-
--- !query
-RESET spark.sql.legacy.keepInputColumnCoercionOnReResolution
--- !query schema
-struct<>
--- !query output
-
-
-
--- !query
-SELECT one() AS x, COUNT(*) OVER () AS cnt
-FROM VALUES (1), (2), (3) AS t(c)
-GROUP BY GROUPING SETS (())
-HAVING GROUPING_ID() = 0L
--- !query schema
-struct<x:int,cnt:bigint>
--- !query output
-1	1
-
-
--- !query
-SELECT one() AS x, COUNT(*) OVER () AS cnt
-FROM VALUES (1), (2), (3) AS t(c)
-GROUP BY GROUPING SETS (())
-QUALIFY GROUPING_ID() = 0L
--- !query schema
-struct<x:int,cnt:bigint>
--- !query output
-1	1
-
-
--- !query
-RESET spark.sql.analyzer.havingBeforeWindowFunctions.enabled
 -- !query schema
 struct<>
 -- !query output

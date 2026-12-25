@@ -19,6 +19,8 @@ package org.apache.spark.sql.execution
 
 import org.apache.spark.TestUtils.assertSpilled
 import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.catalyst.util.WINDOW_INPUT_BELOW_HAVING
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.{WINDOW_EXEC_BUFFER_IN_MEMORY_THRESHOLD, WINDOW_EXEC_BUFFER_SPILL_THRESHOLD}
 import org.apache.spark.sql.test.SharedSparkSession
 
@@ -596,6 +598,27 @@ class SQLWindowFunctionSuite extends SharedSparkSession {
         spark.sql(namedParamSql, Map("param1" -> "abc")).collect()
       }
       assert(e.errorClass.contains("DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_UNACCEPTED_TYPE"))
+    }
+  }
+
+  test("window functions above HAVING: written output columns stay readable by name") {
+    // Once optimized, x reduces to the column generated for SUM(v), and s.total is built from it.
+    val cases = Seq(
+      "IF(1 = 1, SUM(v), MAX(SUM(v)) OVER ()) AS x, COUNT(*) OVER () AS c" ->
+        "SELECT x FROM parquet.`%s`",
+      "named_struct('total', SUM(v), 'rnk', RANK() OVER (ORDER BY SUM(v))) AS s" ->
+        "SELECT t FROM (SELECT s.total AS t FROM parquet.`%s`)")
+    withSQLConf(SQLConf.HAVING_BEFORE_WINDOW_FUNCTIONS.key -> "true",
+        SQLConf.PLAN_CHANGE_VALIDATION.key -> "true") {
+      cases.foreach { case (items, read) =>
+        withTempPath { dir =>
+          val path = dir.getCanonicalPath
+          sql(s"SELECT k, $items FROM VALUES (1, 10), (2, 20) AS t(k, v) GROUP BY k HAVING k > 0")
+            .write.parquet(path)
+          assert(!spark.read.parquet(path).schema.json.contains(WINDOW_INPUT_BELOW_HAVING))
+          checkAnswer(sql(read.format(path)), Seq(Row(10L), Row(20L)))
+        }
+      }
     }
   }
 }

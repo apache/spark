@@ -3122,9 +3122,8 @@ class SubquerySuite extends SharedSparkSession
 
   test("correlated subqueries in HAVING over ROLLUP keep their outer references over a view " +
       "whose references share expression IDs") {
-    // The fixed-point analyzer, also for the queries without a window function, which the
-    // single-pass resolver would resolve otherwise. HAVING is evaluated before the window
-    // functions, as the queries with a window function expect.
+    // The fixed-point analyzer, which would otherwise not resolve the queries without a window
+    // function, and HAVING before the window functions, which the queries with one expect.
     withSQLConf(
       SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
       SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
@@ -3135,46 +3134,28 @@ class SubquerySuite extends SharedSparkSession
         Seq(("east", "q1", 100), ("east", "q2", 50), ("west", "q1", 80), ("west", "q2", 40),
           ("north", "q1", 60), ("south", "q1", 30), ("south", "q2", 10))
           .toDF("region", "quarter", "amount").createOrReplaceTempView("sales")
-        Seq("", ", COUNT(*) OVER () AS cnt").foreach { window =>
+        val withQ2Row =
+          "AND EXISTS (SELECT 1 FROM sales u WHERE u.region = s.region AND u.quarter = 'q2')"
+        val r50 = "s.region = r.region AND s.amount > 50"
+        val all = Seq((null, 370L), ("east", 150L), ("north", 60L), ("south", 40L), ("west", 120L))
+        // (SELECT list, NOT, subquery condition, groups that pass). A nested subquery's outer
+        // reference refers to the subquery around it, also with the expression ID of an outer
+        // column (every group passes through s = (east, q1, 100); with s.region = r.region, the
+        // regions with a q2 row), and r.region to the grouping column, also under an alias.
+        val cases = Seq(
+          ("region", "", s"s.amount > 90 $withQ2Row", all),
+          ("region", "", s"s.amount >= MAX(r.amount) $withQ2Row", all),
+          ("region", "", s"s.region = r.region $withQ2Row",
+            Seq(("east", 150L), ("south", 40L), ("west", 120L))),
+          ("region AS rg", "", r50, Seq(("east", 150L), ("north", 60L), ("west", 120L))),
+          ("region AS rg", "NOT ", r50, Seq((null, 370L), ("south", 40L))))
+        for (window <- Seq("", ", COUNT(*) OVER () AS cnt"); (sel, neg, cond, groups) <- cases) {
           // The window function counts the groups that HAVING keeps.
-          def expected(groups: (String, Long)*): Seq[Row] = groups.map {
-            case (region, revenue) if window.isEmpty => Row(region, revenue)
-            case (region, revenue) => Row(region, revenue, groups.length.toLong)
-          }
-          // The outer reference of a nested subquery refers to the subquery around it, also when
-          // it has the expression ID of a column of the outer query. Every group passes, through
-          // s = (east, q1, 100).
-          Seq("s.amount > 90", "s.amount >= MAX(r.amount)").foreach { condition =>
-            checkAnswer(
-              sql(s"SELECT region, SUM(amount) AS revenue$window FROM sales r " +
-                s"GROUP BY ROLLUP(region) HAVING EXISTS (SELECT 1 FROM sales s WHERE $condition " +
-                "AND EXISTS (SELECT 1 FROM sales u WHERE u.region = s.region AND " +
-                "u.quarter = 'q2'))"),
-              expected((null, 370L), ("east", 150L), ("north", 60L), ("south", 40L),
-                ("west", 120L)))
-          }
-          // The same when the subquery around it refers to the grouping column too: only the
-          // outer reference of the subquery around it maps to the grouping column. The groups
-          // that pass are the regions with a q2 row.
+          val cnt = if (window.isEmpty) Nil else Seq(groups.length.toLong)
           checkAnswer(
-            sql(s"SELECT region, SUM(amount) AS revenue$window FROM sales r " +
-              "GROUP BY ROLLUP(region) HAVING EXISTS (SELECT 1 FROM sales s " +
-              "WHERE s.region = r.region AND EXISTS (SELECT 1 FROM sales u " +
-              "WHERE u.region = s.region AND u.quarter = 'q2'))"),
-            expected(("east", 150L), ("south", 40L), ("west", 120L)))
-          // A correlated subquery refers to the grouping column, which the SELECT list has only
-          // under an alias.
-          checkAnswer(
-            sql(s"SELECT region AS rg, SUM(amount) AS revenue$window FROM sales r " +
-              "GROUP BY ROLLUP(region) " +
-              "HAVING EXISTS (SELECT 1 FROM sales s WHERE s.region = r.region AND s.amount > 50)"),
-            expected(("east", 150L), ("north", 60L), ("west", 120L)))
-          checkAnswer(
-            sql(s"SELECT region AS rg, SUM(amount) AS revenue$window FROM sales r " +
-              "GROUP BY ROLLUP(region) " +
-              "HAVING NOT EXISTS (SELECT 1 FROM sales s WHERE s.region = r.region AND " +
-              "s.amount > 50)"),
-            expected((null, 370L), ("south", 40L)))
+            sql(s"SELECT $sel, SUM(amount) AS revenue$window FROM sales r GROUP BY ROLLUP(region)" +
+              s" HAVING ${neg}EXISTS (SELECT 1 FROM sales s WHERE $cond)"),
+            groups.map { case (region, revenue) => Row.fromSeq(Seq(region, revenue) ++ cnt) })
         }
       }
     }

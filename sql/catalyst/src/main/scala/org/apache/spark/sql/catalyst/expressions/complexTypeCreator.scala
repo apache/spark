@@ -485,13 +485,14 @@ case class CreateNamedStruct(children: Seq[Expression]) extends Expression with 
   override lazy val dataType: StructType = {
     val fields = names.zip(valExprs).map {
       case (name, expr) =>
-        val metadata = expr match {
+        // A field never keeps `WINDOW_INPUT_BELOW_HAVING`, which marks only a generated column.
+        val metadata = (expr match {
           case ne: NamedExpression => ne.metadata
           case gsf: GetStructField => gsf.metadata
           // A field that is known not to be NULL keeps the metadata of the field it reads.
           case KnownNotNull(gsf: GetStructField) => gsf.metadata
           case _ => Metadata.empty
-        }
+        }).withKeyRemoved(WINDOW_INPUT_BELOW_HAVING)
         // A null field name is invalid input (checkInputDataTypes flags it as UNEXPECTED_NULL),
         // but dataType is evaluated eagerly by the encoder before type checking; keep it null-safe
         // and preserve the null name rather than throwing a NullPointerException (SPARK-57736).
