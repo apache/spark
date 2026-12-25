@@ -104,7 +104,9 @@ private[sql] object PipelinedShuffleEligibility extends Logging {
   /** Visit original node IDs before rebuilding nested exchanges. */
   def markExchanges(plan: SparkPlan)(selected: ShuffleExchangeExec => Boolean): SparkPlan = {
     plan.transformDown {
-      case s: ShuffleExchangeExec if !s.pipelined && selected(s) => s.withPipelinedShuffle
+      case s: ShuffleExchangeExec
+          if !s.pipelined && s.shuffleOrigin != ORDERED_LIMIT && selected(s) =>
+        s.withPipelinedShuffle
     }
   }
 

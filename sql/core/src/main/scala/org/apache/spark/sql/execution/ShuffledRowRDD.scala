@@ -18,9 +18,13 @@
 package org.apache.spark.sql.execution
 
 import java.util.Arrays
+import java.util.concurrent.atomic.AtomicBoolean
 
 import org.apache.spark._
+import org.apache.spark.internal.{config, Logging}
+import org.apache.spark.internal.LogKeys.CLASS_NAME
 import org.apache.spark.rdd.RDD
+import org.apache.spark.shuffle.ShuffleManager
 import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLShuffleReadMetricsReporter}
@@ -64,10 +68,16 @@ case class CoalescedMapperPartitionSpec(
     endMapIndex: Int,
     numReducers: Int) extends ShufflePartitionSpec
 
+// A partition that reads the map outputs of reducer 0 of a single-partition shuffle in map index
+// order, with one reader per map output and up to `maxMapOutputsInFlight` fetched at a time.
+case class OrderedMapOutputsPartitionSpec(
+    numMaps: Int,
+    maxMapOutputsInFlight: Int) extends ShufflePartitionSpec
+
 /**
  * The [[Partition]] used by [[ShuffledRowRDD]].
  */
-private final case class ShuffledRowRDDPartition(
+private[execution] final case class ShuffledRowRDDPartition(
   index: Int, spec: ShufflePartitionSpec) extends Partition
 
 /**
@@ -137,8 +147,8 @@ class ShuffledRowRDD(
   /**
    * The reduce partition this RDD's partition reads, taken from its spec rather than assumed to be
    * the partition index: only a width-1 `CoalescedPartitionSpec` and a
-   * `PartialReducerPartitionSpec`
-   * name a single reducer. A coalesced range covers several, and a `PartialMapperPartitionSpec`
+   * `PartialReducerPartitionSpec` name a single reducer. An `OrderedMapOutputsPartitionSpec`
+   * reads reducer 0. A coalesced range covers several, and a `PartialMapperPartitionSpec`
    * reads a mapper range rather than one reducer, so both report None (the scheduler then keeps
    * every reduce partition live instead of dropping records). See
    * `org.apache.spark.rdd.ShuffleReducePartitionMapping`.
@@ -150,6 +160,7 @@ class ShuffledRowRDD(
       partitionSpecs(partitionIndex) match {
         case CoalescedPartitionSpec(start, end, _) if end - start == 1 => Some(start)
         case PartialReducerPartitionSpec(reducerIndex, _, _, _) => Some(reducerIndex)
+        case _: OrderedMapOutputsPartitionSpec => Some(0)
         case _ => None
       }
     }
@@ -169,7 +180,10 @@ class ShuffledRowRDD(
   override def getDependencies: Seq[Dependency[_]] = List(dependency)
 
   override val partitioner: Option[Partitioner] =
-    if (partitionSpecs.forall(_.isInstanceOf[CoalescedPartitionSpec])) {
+    if (partitionSpecs.length == 1 &&
+        partitionSpecs.head.isInstanceOf[OrderedMapOutputsPartitionSpec]) {
+      Some(new CoalescedPartitioner(dependency.partitioner, Array(0)))
+    } else if (partitionSpecs.forall(_.isInstanceOf[CoalescedPartitionSpec])) {
       val indices = partitionSpecs.map(_.asInstanceOf[CoalescedPartitionSpec].startReducerIndex)
       // TODO this check is based on assumptions of callers' behavior but is sufficient for now.
       if (indices.toSet.size == partitionSpecs.length) {
@@ -204,6 +218,9 @@ class ShuffledRowRDD(
 
       case CoalescedMapperPartitionSpec(startMapIndex, endMapIndex, numReducers) =>
         tracker.getMapLocation(dependency, startMapIndex, endMapIndex)
+
+      case _: OrderedMapOutputsPartitionSpec =>
+        tracker.getPreferredLocationsForShuffle(dependency, 0)
     }
   }
 
@@ -211,51 +228,160 @@ class ShuffledRowRDD(
     val tempMetrics = context.taskMetrics().createTempShuffleReadMetrics()
     // `SQLShuffleReadMetricsReporter` will update its own metrics for SQL exchange operator,
     // as well as the `tempMetrics` for basic shuffle metrics.
-    val sqlMetricsReporter = new SQLShuffleReadMetricsReporter(tempMetrics, metrics)
-    val reader = split.asInstanceOf[ShuffledRowRDDPartition].spec match {
+    val spec = split.asInstanceOf[ShuffledRowRDDPartition].spec
+    val sqlMetricsReporter = spec match {
+      case _: OrderedMapOutputsPartitionSpec =>
+        // The readers' fetch callbacks update the remote request durations on Netty threads,
+        // each holding only its own reader's lock, so those updates are serialized here.
+        new SQLShuffleReadMetricsReporter(tempMetrics, metrics) {
+          override def incRemoteReqsDuration(v: Long): Unit =
+            synchronized { super.incRemoteReqsDuration(v) }
+          override def incRemoteMergedReqsDuration(v: Long): Unit =
+            synchronized { super.incRemoteMergedReqsDuration(v) }
+        }
+      case _ => new SQLShuffleReadMetricsReporter(tempMetrics, metrics)
+    }
+    spec match {
       case CoalescedPartitionSpec(startReducerIndex, endReducerIndex, _) =>
-        SparkEnv.get.shuffleManagerFor(dependency).getReader(
+        SparkEnv.get.shuffleManagerFor(dependency).getReader[Int, InternalRow](
           dependency.shuffleHandle,
           startReducerIndex,
           endReducerIndex,
           context,
-          sqlMetricsReporter)
+          sqlMetricsReporter).read().map(_._2)
 
       case PartialReducerPartitionSpec(reducerIndex, startMapIndex, endMapIndex, _) =>
-        SparkEnv.get.shuffleManagerFor(dependency).getReader(
+        SparkEnv.get.shuffleManagerFor(dependency).getReader[Int, InternalRow](
           dependency.shuffleHandle,
           startMapIndex,
           endMapIndex,
           reducerIndex,
           reducerIndex + 1,
           context,
-          sqlMetricsReporter)
+          sqlMetricsReporter).read().map(_._2)
 
       case PartialMapperPartitionSpec(mapIndex, startReducerIndex, endReducerIndex) =>
-        SparkEnv.get.shuffleManagerFor(dependency).getReader(
+        SparkEnv.get.shuffleManagerFor(dependency).getReader[Int, InternalRow](
           dependency.shuffleHandle,
           mapIndex,
           mapIndex + 1,
           startReducerIndex,
           endReducerIndex,
           context,
-          sqlMetricsReporter)
+          sqlMetricsReporter).read().map(_._2)
 
       case CoalescedMapperPartitionSpec(startMapIndex, endMapIndex, numReducers) =>
-        SparkEnv.get.shuffleManagerFor(dependency).getReader(
+        SparkEnv.get.shuffleManagerFor(dependency).getReader[Int, InternalRow](
           dependency.shuffleHandle,
           startMapIndex,
           endMapIndex,
           0,
           numReducers,
           context,
-          sqlMetricsReporter)
+          sqlMetricsReporter).read().map(_._2)
+
+      case OrderedMapOutputsPartitionSpec(numMaps, maxMapOutputsInFlight) =>
+        // The sizes bound the bytes read ahead. Empty map outputs are not listed, and keep size 0.
+        val mapSizes = new Array[Long](numMaps)
+        SparkEnv.get.mapOutputTracker
+          .getMapSizesByExecutorId(dependency.shuffleId, 0, numMaps, 0, 1)
+          .foreach { case (_, blocks) =>
+            blocks.foreach { case (_, size, mapIndex) => mapSizes(mapIndex) += size }
+          }
+        val conf = SparkEnv.get.conf
+        // Note: we use getSizeAsMb when no suffix is provided for backwards compatibility
+        val maxBytesInFlight = conf.get(config.REDUCER_MAX_SIZE_IN_FLIGHT) * 1024 * 1024
+        // Each map output is read with at most one request, so this keeps the task within
+        // spark.reducer.maxReqsInFlight when positive. With a nonpositive limit, the fetcher
+        // still allows its first request.
+        // TODO: spark.reducer.maxBlocksInFlightPerAddress is enforced by each reader on its own,
+        // not across them, so the task can have more blocks in flight from one remote address
+        // than it allows. Counting the open readers of remote map outputs per address, taken
+        // from the map statuses looked up above, would enforce it.
+        val maxInFlight = math.max(1, math.min(maxMapOutputsInFlight,
+          conf.get(config.REDUCER_MAX_REQS_IN_FLIGHT)))
+        val shuffleManager = SparkEnv.get.shuffleManagerFor(dependency)
+        new OrderedGatherIterator(mapSizes, maxBytesInFlight, maxInFlight, mapIndex => {
+          metrics.get(ShuffledRowRDD.NUM_MAP_OUTPUTS_FETCHED_IN_ORDER).foreach(_ += 1)
+          shuffleManager
+            .getReader[Int, InternalRow](
+              dependency.shuffleHandle, mapIndex, mapIndex + 1, 0, 1, context, sqlMetricsReporter)
+            .read()
+            .map(_._2)
+        })
     }
-    reader.read().asInstanceOf[Iterator[Product2[Int, InternalRow]]].map(_._2)
   }
 
   override def clearDependencies(): Unit = {
     super.clearDependencies()
     dependency = null
+  }
+}
+
+private[execution] object ShuffledRowRDD extends Logging {
+  val NUM_MAP_OUTPUTS_FETCHED_IN_ORDER = "numMapOutputsFetchedInOrder"
+
+  /** Returns a single-partition shuffle read in map index order. */
+  def orderedGather(
+      dependency: ShuffleDependency[Int, InternalRow, InternalRow],
+      metrics: Map[String, SQLMetric],
+      maxMapOutputsInFlight: Int): ShuffledRowRDD = {
+    // With more than one output partition, each would only hold part of every map output.
+    require(dependency.partitioner.numPartitions == 1,
+      "The ordered gather requires a single-partition shuffle")
+    // Each map output is read on its own, which never reads merged map outputs, so merging them
+    // would be wasted work.
+    dependency.setShuffleMergeAllowed(false)
+    // Read on the driver: the dependency does not keep its parent RDD in the task.
+    val numMaps = dependency.rdd.getNumPartitions
+    new ShuffledRowRDD(dependency, metrics,
+      Array(OrderedMapOutputsPartitionSpec(numMaps, maxMapOutputsInFlight)))
+  }
+
+  /**
+   * Whether the ordered gather can read the shuffles of `shuffleManager`. It reads each map output
+   * with its own reader over a one-map index range, which the sort shuffle supports. A shuffle
+   * manager that ignored the map index range would return every row once per map output.
+   */
+  def supportsOrderedGather(shuffleManager: ShuffleManager): Boolean =
+    shuffleManager.isInstanceOf[SortShuffleManager]
+
+  /**
+   * Builds the single-partition shuffle read. When `ordered` is true and the blocking shuffle
+   * manager supports it (see `supportsOrderedGather`), it reads the map outputs in map index
+   * order, with `orderedGather`. Otherwise it reads them in arrival order, and when `ordered`
+   * was wanted, logs that it is unsupported (see `logArrivalOrderGather`). `metrics` is passed to
+   * the read as is.
+   */
+  def gather(
+      dependency: ShuffleDependency[Int, InternalRow, InternalRow],
+      metrics: Map[String, SQLMetric],
+      maxMapOutputsInFlight: Int,
+      ordered: Boolean): ShuffledRowRDD = {
+    val shuffleManager = SparkEnv.get.blockingShuffleManager
+    if (ordered && supportsOrderedGather(shuffleManager)) {
+      orderedGather(dependency, metrics, maxMapOutputsInFlight)
+    } else {
+      if (ordered) {
+        logArrivalOrderGather(shuffleManager)
+      }
+      new ShuffledRowRDD(dependency, metrics)
+    }
+  }
+
+  // Whether `logArrivalOrderGather` has logged. The shuffle manager is the same for every query of
+  // the JVM, so its warning says the same each time.
+  private[execution] val arrivalOrderGatherLogged = new AtomicBoolean(false)
+
+  /**
+   * Logs, once per JVM, that the `CollectLimitExec` gather returns the child partitions in arrival
+   * order, since the ordered gather cannot read the shuffles of `shuffleManager`.
+   */
+  def logArrivalOrderGather(shuffleManager: ShuffleManager): Unit = {
+    if (arrivalOrderGatherLogged.compareAndSet(false, true)) {
+      logWarning(log"The CollectLimitExec gather returns the child partitions in arrival order: " +
+        log"the ordered gather only reads the shuffles of the sort shuffle manager, not of " +
+        log"${MDC(CLASS_NAME, shuffleManager.getClass.getName)}. This warning is logged once.")
+    }
   }
 }

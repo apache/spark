@@ -23,13 +23,13 @@ import org.apache.spark.SparkFunSuite
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
-import org.apache.spark.sql.catalyst.plans.physical.RoundRobinPartitioning
+import org.apache.spark.sql.catalyst.plans.physical.{RoundRobinPartitioning, SinglePartition}
 import org.apache.spark.sql.execution.{CoalesceExec, CollectLimitExec, CollectTailExec, LocalTableScanExec, SparkPlan, TakeOrderedAndProjectExec, UnionExec}
 import org.apache.spark.sql.execution.joins.CartesianProductExec
 import org.apache.spark.sql.execution.python.AttachDistributedSequenceExec
 import org.apache.spark.sql.types.LongType
 
-class EnablePipelinedShuffleSuite extends SparkFunSuite {
+class EnablePipelinedShuffleSuite extends SparkFunSuite with PipelinedShuffleTestSession {
 
   import EnablePipelinedShuffle.readsShuffleThroughUnsupportedConsumer
 
@@ -40,6 +40,23 @@ class EnablePipelinedShuffleSuite extends SparkFunSuite {
 
   private def attach(child: SparkPlan, cache: Boolean): SparkPlan =
     AttachDistributedSequenceExec(AttributeReference("sequence", LongType)(), child, cache)
+
+  test("an ordered limit keeps the entire non-AQE plan regular") {
+    withPipelinedSession("ordered-limit-pipeline", aqe = false) { spark =>
+      val leaf = spark.range(0, 8, 1, 2).queryExecution.sparkPlan
+      val candidate = ShuffleExchangeExec(RoundRobinPartitioning(2), leaf)
+      assert(EnablePipelinedShuffle(candidate).asInstanceOf[ShuffleExchangeExec].pipelined)
+      val ordered = ShuffleExchangeExec(SinglePartition, candidate, ORDERED_LIMIT)
+      val result = EnablePipelinedShuffle(ordered)
+      assert(result.collect { case s: ShuffleExchangeExec => s.pipelined } === Seq(false, false))
+    }
+  }
+
+  test("ordered limit exchanges are never marked as pipelined") {
+    val ordered = ShuffleExchangeExec(SinglePartition, leaf, ORDERED_LIMIT)
+    val result = PipelinedShuffleEligibility.markExchanges(ordered)(_ => true)
+    assert(!result.asInstanceOf[ShuffleExchangeExec].pipelined)
+  }
 
   test("distributed sequence rejects a shuffle input only when caching is enabled") {
     assert(!readsShuffleThroughUnsupportedConsumer(shuffle(leaf)))

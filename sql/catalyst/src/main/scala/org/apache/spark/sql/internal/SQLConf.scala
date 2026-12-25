@@ -10550,6 +10550,37 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val COLLECT_LIMIT_ORDERED_GATHER_ENABLED =
+    buildConf("spark.sql.execution.collectLimit.orderedGather.enabled")
+      .internal()
+      .doc("When true, the executor-side CollectLimitExec gather returns the child partitions in " +
+        "partition index order before applying LIMIT and OFFSET when the child is a global sort, " +
+        "a cached global sort, or a range-partitioned sorted input, through order-keeping " +
+        "operators, as for a non-root LIMIT/OFFSET. Each non-empty map output is read by its " +
+        "own shuffle reader, and the next map outputs are fetched while one is returned: up to " +
+        "spark.reducer.maxSizeInFlight bytes ahead of it, and up to " +
+        "spark.sql.execution.collectLimit.orderedGather.maxMapOutputsInFlight map outputs. " +
+        "Only used with the sort shuffle manager. With another shuffle manager, such as a " +
+        "shuffle plugin, the gather returns the partitions in arrival order, as when this is " +
+        "false, and logs a warning once.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
+  val COLLECT_LIMIT_ORDERED_GATHER_MAX_MAP_OUTPUTS_IN_FLIGHT =
+    buildConf("spark.sql.execution.collectLimit.orderedGather.maxMapOutputsInFlight")
+      .internal()
+      .doc("The maximum number of map outputs that the ordered CollectLimitExec gather reads at " +
+        "a time, counting the one being returned. Each is read with at most one request, so " +
+        "spark.reducer.maxReqsInFlight also caps it. spark.reducer.maxBlocksInFlightPerAddress " +
+        "is not applied across them.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .intConf
+      .checkValue(_ > 0, "value should be positive")
+      .createWithDefault(100)
+
   val LAZY_SET_OPERATOR_OUTPUT = buildConf("spark.sql.lazySetOperatorOutput.enabled")
     .internal()
     .doc(

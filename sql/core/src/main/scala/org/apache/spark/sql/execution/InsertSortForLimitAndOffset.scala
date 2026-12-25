@@ -31,14 +31,19 @@ import org.apache.spark.sql.execution.python.{EvalPythonExec, EvalPythonUDTFExec
 import org.apache.spark.sql.internal.SQLConf
 
 /**
- * When LIMIT/OFFSET is the root node, Spark plans it as CollectLimitExec which preserves the data
- * ordering. However, when OFFSET/LIMIT is not the root node, Spark uses GlobalLimitExec which
- * shuffles all the data into one partition and then gets a slice of it. Unfortunately, the shuffle
- * reader fetches shuffle blocks in a random order and can not preserve the data ordering, which
- * violates the requirement of LIMIT/OFFSET.
+ * When LIMIT/OFFSET is the root node, Spark plans it as CollectLimitExec, which preserves the data
+ * ordering when collected on the driver, and on the executors with its ordered gather
+ * (`spark.sql.execution.collectLimit.orderedGather.enabled`). However, when OFFSET/LIMIT is not
+ * the root node, Spark uses GlobalLimitExec which shuffles all the data into one partition and
+ * then gets a slice of it. Unfortunately, the shuffle reader fetches shuffle blocks in a random
+ * order and can not preserve the data ordering, which violates the requirement of LIMIT/OFFSET.
  *
  * This rule inserts an extra local sort before LIMIT/OFFSET to preserve the data ordering.
- * TODO: add a order preserving mode in the shuffle reader.
+ * TODO: read the shuffle of GlobalLimitExec in map index order, as the ordered gather of
+ * CollectLimitExec does (SPARK-61296), and keep this sort as the fallback for when that read is
+ * unavailable: the shuffle is read in arrival order when
+ * `spark.sql.execution.collectLimit.orderedGather.enabled` is false or the blocking shuffle
+ * manager is not a `SortShuffleManager`.
  */
 object InsertSortForLimitAndOffset extends Rule[SparkPlan] {
   override def apply(plan: SparkPlan): SparkPlan = {
@@ -196,15 +201,25 @@ object InsertSortForLimitAndOffset extends Rule[SparkPlan] {
    * Whether the rows of a plan are in a total order when read partition by partition: below a
    * chain of operators that keep each partition's rows in order, and the partitions, there is a
    * global [[SortExec]], the scan of a cache of such a plan, or a plan that [[isGloballySorted]].
+   * This check is independent of the non-root ordering-aware LIMIT/OFFSET flags; the root uses
+   * its own `spark.sql.execution.collectLimit.orderedGather.enabled` flag. The root's use ignores
+   * the generator legacy flag, which backs out the non-root generator rewrite that the root never
+   * does (`applyGenerateFlag = false`); the non-root rewrite applies it.
+   *
+   * TODO: a DSv2 source that fully accepts a pushed-down TopN over several partitions, but not
+   * the OFFSET, is not detected, since the pushed sort is not reported as the scan's ordering.
    */
-  private def readsSortedInput(plan: SparkPlan): Boolean = plan match {
+  private[execution] def readsSortedInput(
+      plan: SparkPlan,
+      applyGenerateFlag: Boolean = true): Boolean = plan match {
     case s: SortExec if s.global => true
-    case s: InMemoryTableScanExec if readsSortedInput(cachedPlan(s)) => true
+    case s: InMemoryTableScanExec if readsSortedInput(cachedPlan(s), applyGenerateFlag) => true
     case TableCacheQueryStageExec(_, s: InMemoryTableScanExec)
-        if readsSortedInput(cachedPlan(s)) => true
-    case r: ResultQueryStageExec => readsSortedInput(r.plan)
+        if readsSortedInput(cachedPlan(s), applyGenerateFlag) => true
+    case r: ResultQueryStageExec => readsSortedInput(r.plan, applyGenerateFlag)
     case p if isGloballySorted(p) => true
-    case p => orderPreservingChild(p).exists(readsSortedInput)
+    case p => orderPreservingChild(p, applyGenerateFlag)
+      .exists(readsSortedInput(_, applyGenerateFlag))
   }
 
   // For an adaptive cached plan, its current plan, which has the exchanges also before the cache
@@ -218,18 +233,23 @@ object InsertSortForLimitAndOffset extends Rule[SparkPlan] {
   /**
    * The child of an operator that keeps the rows of each partition in order, and the partitions.
    * Generators and Python UDTFs pass under the same conditions as in
-   * [[extractOrderingAndPropagateOrderingColumns]].
+   * [[extractOrderingAndPropagateOrderingColumns]], except that with `applyGenerateFlag` false
+   * (the root ordered gather) they pass whatever the generator legacy flag is.
    */
-  private def orderPreservingChild(plan: SparkPlan): Option[SparkPlan] = plan match {
+  private def orderPreservingChild(
+      plan: SparkPlan,
+      applyGenerateFlag: Boolean = true): Option[SparkPlan] = plan match {
     case p @ (_: LocalLimitExec | _: WholeStageCodegenExec | _: InputAdapter |
         _: ColumnarToRowExec | _: FilterExec | _: ProjectExec | _: EvalPythonExec) =>
       Some(p.children.head)
     case g: GenerateExec
-        if !conf.getConf(SQLConf.LEGACY_ORDERING_AWARE_LIMIT_OFFSET_IGNORE_GENERATE) &&
+        if !(applyGenerateFlag &&
+            conf.getConf(SQLConf.LEGACY_ORDERING_AWARE_LIMIT_OFFSET_IGNORE_GENERATE)) &&
           !(g.requiredChildOutput.isEmpty && g.generator.mayProduceRowsOnTerminate) =>
       Some(g.child)
     case p: EvalPythonUDTFExec
-        if !conf.getConf(SQLConf.LEGACY_ORDERING_AWARE_LIMIT_OFFSET_IGNORE_GENERATE) =>
+        if !(applyGenerateFlag &&
+            conf.getConf(SQLConf.LEGACY_ORDERING_AWARE_LIMIT_OFFSET_IGNORE_GENERATE)) =>
       Some(p.child)
     case _ => None
   }

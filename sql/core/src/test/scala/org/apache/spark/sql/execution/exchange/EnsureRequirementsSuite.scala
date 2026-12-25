@@ -714,6 +714,20 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-61296: ordered limit exchange is not retargeted for co-partitioning") {
+    withSQLConf(SQLConf.SHUFFLE_PARTITIONS.key -> "20") {
+      val left = DummySparkPlan(outputPartitioning = HashPartitioning(exprA :: Nil, 10))
+      val ordered = ShuffleExchangeExec(SinglePartition, DummySparkPlan(), ORDERED_LIMIT)
+      val join = SortMergeJoinExec(exprA :: Nil, exprC :: Nil, Inner, None, left, ordered)
+      val planned = EnsureRequirements(join)
+      val shuffles = planned.collect { case s: ShuffleExchangeExec => s }
+      val preserved = shuffles.filter(_.shuffleOrigin == ORDERED_LIMIT)
+      assert(preserved.size === 1)
+      assert(preserved.head.outputPartitioning === SinglePartition)
+      assert(shuffles.exists(_.child eq preserved.head), planned)
+    }
+  }
+
   test("SPARK-40703: shuffle for SinglePartitionShuffleSpec") {
     withSQLConf(SQLConf.SHUFFLE_PARTITIONS.key -> 20.toString) {
       // We should re-shuffle the side with single partition when the other side is
