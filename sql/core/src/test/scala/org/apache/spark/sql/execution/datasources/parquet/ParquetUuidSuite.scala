@@ -31,6 +31,7 @@ import org.apache.parquet.hadoop.example.{ExampleParquetWriter, GroupReadSupport
 import org.apache.parquet.io.api.Binary
 import org.apache.parquet.schema.{LogicalTypeAnnotation, MessageType, Types}
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.{BINARY, FIXED_LEN_BYTE_ARRAY, INT32}
+import org.apache.parquet.schema.Type.Repetition
 
 import org.apache.spark.{SparkException, SparkThrowable}
 import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
@@ -523,31 +524,43 @@ class ParquetUuidSuite extends QueryTest with ParquetTest with SharedSparkSessio
     }
   }
 
-  for (isList <- Seq(false, true)) {
-    val kind = if (isList) "list" else "map"
-    test(s"SPARK-62609: a malformed $kind must not block a UUID sibling") {
-      val collection = if (isList) {
+  for ((layout, collection) <- Seq(
+      "list with a non-repeated element" ->
         Types.optionalGroup().as(LogicalTypeAnnotation.listType())
-          .optional(INT32).named("element").named("c")
-      } else {
+          .optional(INT32).named("element").named("c"),
+      "map without a value" ->
         Types.optionalGroup().as(LogicalTypeAnnotation.mapType()).repeatedGroup()
-          .required(INT32).named("key").named("key_value").named("c")
+          .required(INT32).named("key").named("key_value").named("c"),
+      "map with a primitive entry" ->
+        Types.optionalGroup().as(LogicalTypeAnnotation.mapType())
+          .repeated(INT32).named("key_value").named("c"))) {
+    val isList = collection.getLogicalTypeAnnotation == LogicalTypeAnnotation.listType()
+    val kind = if (isList) "list" else "map"
+    gridTest(s"SPARK-62609: a malformed $layout must not block a UUID sibling")(
+        Seq(IntegerType, new StructType().add("a", IntegerType))) { childType =>
+      val message = s"Invalid $kind type"
+      def checkInvalidColumn(read: => Unit): Unit = {
+        val e = intercept[SparkException](read)
+        val causes = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).toList
+        assert(causes.exists(t => Option(t.getMessage).exists(_.contains(message))),
+          causes.mkString(" caused by "))
       }
+
       val physical = Types.buildMessage().addField(collection)
         .optional(FIXED_LEN_BYTE_ARRAY).length(16).as(LogicalTypeAnnotation.uuidType()).named("id")
         .named("root")
       val stored = binarySchema.add("c",
-        if (isList) ArrayType(IntegerType) else MapType(IntegerType, IntegerType))
+        if (isList) ArrayType(childType) else MapType(IntegerType, childType))
       withTempPath { file =>
         val path = new Path(file.toURI)
         writeWithFooter(path, physical, stored) { row =>
           row.add("id", Binary.fromConstantByteArray(bytes(id)))
         }
         val footer = readAllFootersWithoutSummaryFiles(path, spark.sessionState.newHadoopConf())
-        val message = s"Invalid $kind type"
         for (enabled <- Seq(false, true)) {
           withSQLConf(
               SQLConf.UUID_TYPE_ENABLED.key -> enabled.toString,
+              SQLConf.IGNORE_CORRUPT_FILES.key -> "false",
               SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "true") {
             val expected = (if (enabled) uuidSchema else binarySchema)
               .add("c", stored("c").dataType)
@@ -556,12 +569,17 @@ class ParquetUuidSuite extends QueryTest with ParquetTest with SharedSparkSessio
               val df = spark.read.parquet(file.getPath)
               assert(df.schema == expected)
               checkAnswer(df.select("id"), Row(if (enabled) id else bytes(id)))
-              val e = intercept[SparkException] { df.select("c").collect() }
-              val causes = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).toList
-              assert(causes.exists {
-                case a: AnalysisException => a.getMessage.contains(message)
-                case _ => false
-              }, causes.mkString(" caused by "))
+              checkInvalidColumn(df.select("c").collect())
+              if (childType.isInstanceOf[StructType]) {
+                // Clipping failures for a corrupt map are skippable, unlike invalid lists.
+                val tolerant = spark.read.option("ignoreCorruptFiles", "true")
+                  .schema(stored).parquet(file.getPath).select("c")
+                if (isList) {
+                  checkInvalidColumn(tolerant.collect())
+                } else {
+                  assert(tolerant.collect().isEmpty)
+                }
+              }
             }
             // Without a stored schema, conversion must still validate the physical layout.
             val e = intercept[AnalysisException] {
@@ -569,6 +587,60 @@ class ParquetUuidSuite extends QueryTest with ParquetTest with SharedSparkSessio
             }
             assert(e.getMessage.contains(message))
           }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: clipping a nested map still ignores extra entry fields") {
+    val valueType = new StructType().add("a", IntegerType)
+    val schema = new StructType().add("c", MapType(IntegerType, valueType))
+    for (repetition <- Seq(Repetition.REPEATED, Repetition.REQUIRED)) {
+      val physical = Types.buildMessage().optionalGroup().as(LogicalTypeAnnotation.mapType())
+        .group(repetition).required(INT32).named("key")
+        .optionalGroup().optional(INT32).named("a").named("value")
+        .optional(INT32).named("extra").named("key_value").named("c").named("root")
+      withTempPath { file =>
+        val writer = ExampleParquetWriter.builder(new Path(file.toURI)).withType(physical).build()
+        try {
+          val row = new SimpleGroupFactory(physical).newGroup()
+          val entry = row.addGroup("c").addGroup("key_value")
+          entry.add("key", 1)
+          entry.addGroup("value").add("a", 2)
+          entry.add("extra", 3)
+          writer.write(row)
+        } finally {
+          writer.close()
+        }
+        def checkMap(): Unit = {
+          checkAnswer(spark.read.schema(schema).parquet(file.getPath), Row(Map(1 -> Row(2))))
+        }
+        withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "true") {
+          if (repetition == Repetition.REPEATED) {
+            withAllParquetReaders { checkMap() }
+          } else {
+            // Only the row reader supports a non-repeated entry group.
+            withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false") { checkMap() }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: a missing UUID-backed UDT alone triggers footer reconciliation") {
+    val physical = Types.buildMessage().optional(INT32).named("n").named("root")
+    val stored = new StructType().add("u", new ParquetUuidTestUDT).add("n", IntegerType)
+    val expected = new StructType().add("u", BinaryType).add("n", IntegerType)
+    withTempPath { file =>
+      val path = new Path(file.toURI)
+      writeWithFooter(path, physical, stored)(_.add("n", 7))
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+        val footers = readAllFootersWithoutSummaryFiles(path, spark.sessionState.newHadoopConf())
+        assert(ParquetFileFormat.readSchema(footers, spark).contains(expected))
+        withAllParquetReaders {
+          val df = spark.read.parquet(file.getPath)
+          assert(df.schema == expected)
+          checkAnswer(df, Row(null, 7))
         }
       }
     }

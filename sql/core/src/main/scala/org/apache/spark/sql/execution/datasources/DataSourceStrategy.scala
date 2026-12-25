@@ -329,8 +329,10 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
     def currentSettings: UuidInferenceSettings =
       ParquetFileFormat.uuidInferenceSettings(sparkSession.sessionState.conf)
     val cached = catalog.getCachedTable(qualifiedTableName) match {
-      // A different field match can expose a UUID annotation even if the cached schema
-      // contains only strings. Re-read the footer when either lookup rule changes.
+      // Re-read the footer when case sensitivity or field-ID reads change: a different match
+      // can expose a UUID annotation even if the cached schema contains only strings. A UUID
+      // preview change also counts, but we record the preview only when the cached schema
+      // contains UUID with the preview on or BINARY with it off.
       case stale: LogicalRelation if table.schema.isEmpty &&
           stale.getTagValue(inferredParquetSettings).exists(_.isStale(currentSettings)) =>
         null

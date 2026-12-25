@@ -336,11 +336,9 @@ object ParquetReadSupport extends Logging {
           "Logical type annotation of annotated Parquet lists must be ListLogicalTypeAnnotation: " +
           parquetList.toString)
 
-      assert(
+      ParquetSchemaConverter.checkConversionRequirement(
         parquetList.getFieldCount == 1 && parquetList.getType(0).isRepetition(Repetition.REPEATED),
-        "Invalid Parquet schema. " +
-          "LIST-annotated group should only have exactly one repeated field: " +
-          parquetList)
+        s"Invalid list type $parquetList")
 
       // Precondition of this method, should only be called for lists with nested element types.
       assert(!parquetList.getType(0).isPrimitive)
@@ -406,6 +404,12 @@ object ParquetReadSupport extends Logging {
     // Precondition of this method, only handles maps with nested key types or value types.
     assert(isClippedAsGroup(keyType) || isClippedAsGroup(valueType))
 
+    // Clipping only needs the key and value, and can discard extra fields. Keep the failure
+    // a runtime exception so ignoreCorruptFiles still skips maps we cannot clip.
+    if (parquetMap.getFieldCount == 0 || parquetMap.getType(0).isPrimitive ||
+        parquetMap.getType(0).asGroupType().getFieldCount < 2) {
+      throw new RuntimeException(s"Invalid map type: $parquetMap")
+    }
     val repeatedGroup = parquetMap.getType(0).asGroupType()
     val parquetKeyType = repeatedGroup.getType(0)
     val parquetValueType = repeatedGroup.getType(1)
