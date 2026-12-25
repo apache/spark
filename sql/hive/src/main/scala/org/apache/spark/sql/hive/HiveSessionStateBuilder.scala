@@ -41,7 +41,7 @@ import org.apache.spark.sql.execution.datasources.v2.TableCapabilityCheck
 import org.apache.spark.sql.execution.streaming.runtime.ResolveWriteToStream
 import org.apache.spark.sql.hive.HiveShim.HiveFunctionWrapper
 import org.apache.spark.sql.hive.client.HiveClient
-import org.apache.spark.sql.hive.execution.PruneHiveTablePartitions
+import org.apache.spark.sql.hive.execution.{InsertIntoHiveTable, PruneHiveTablePartitions}
 import org.apache.spark.sql.internal.{BaseSessionStateBuilder, SessionResourceLoader, SessionState, SparkUDFExpressionBuilder, SQLConf}
 import org.apache.spark.util.Utils
 
@@ -168,6 +168,12 @@ class HiveSessionStateBuilder(
         CheckViewReferences +:
         ViewSyncSchemaToMetaStore +:
         customCheckRules
+
+    // The check follows the CTE references of every clause, including those in the query that
+    // InsertIntoDataSourceCommand or InsertIntoDataSourceDirCommand holds outside of its children,
+    // so it needs the CTE definitions.
+    override val extendedCheckRulesBeforeCTEInlining: Seq[LogicalPlan => Unit] =
+      Seq(new MultiInsertReadAfterWriteCheck(session, { case i: InsertIntoHiveTable => i.table }))
   }
 
   override def customEarlyScanPushDownRules: Seq[Rule[LogicalPlan]] =

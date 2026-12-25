@@ -691,6 +691,8 @@ class Analyzer(
       override val extendedResolutionRules: Seq[Rule[LogicalPlan]] = self.extendedResolutionRules
       override val postHocResolutionRules: Seq[Rule[LogicalPlan]] = self.postHocResolutionRules
       override val extendedCheckRules: Seq[LogicalPlan => Unit] = self.extendedCheckRules
+      override val extendedCheckRulesBeforeCTEInlining: Seq[LogicalPlan => Unit] =
+        self.extendedCheckRulesBeforeCTEInlining
       override val singlePassResolverExtensions: Seq[ResolverExtension] =
         self.singlePassResolverExtensions
       override val singlePassMetadataResolverExtensions: Seq[ResolverExtension] =

@@ -54,6 +54,18 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
    */
   val extendedCheckRules: Seq[LogicalPlan => Unit] = Nil
 
+  /**
+   * Override to provide additional checks for correct analysis that need every CTE definition.
+   * The rules above get a copy of the plan in which the CTEs are inlined, and that copy has no
+   * definition of a CTE that the inlining put into its references. A reference in a plan that a
+   * node holds outside of its children, such as the query of InsertIntoDataSourceCommand or
+   * InsertIntoDataSourceDirCommand, is not inlined, so in that copy it has no body when the
+   * inlining put its CTE into another reference and dropped the definition. These rules get the
+   * analyzed plan itself, in which every CTE definition is in its `WithCTE` node. They are
+   * evaluated after all the other checks.
+   */
+  val extendedCheckRulesBeforeCTEInlining: Seq[LogicalPlan => Unit] = Nil
+
   // Error that is not supposed to throw immediately on triggering, e.g. certain internal errors.
   // The error will be thrown at the end of the whole check analysis process, if no other error
   // occurs.
@@ -367,6 +379,14 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
     MaterializedCTECheck(plan)
     // So are the lookup sides of external lookup joins that read MATERIALIZED CTEs.
     CheckExternalLookupJoin.checkKeptCTEs(plan)
+    // And the extended check rules that need every CTE definition. Their errors carry the plan,
+    // as those of the other extended check rules do.
+    try {
+      extendedCheckRulesBeforeCTEInlining.foreach(_(plan))
+    } catch {
+      case e: AnalysisException =>
+        throw new ExtendedAnalysisException(e, plan)
+    }
     plan.setAnalyzed()
   }
 
