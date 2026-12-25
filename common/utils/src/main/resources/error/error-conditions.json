@@ -8597,6 +8597,12 @@
     ],
     "sqlState" : "07501"
   },
+  "SQL_STORED_PROCEDURES_NESTED_CALLS_LIMIT_EXCEEDED" : {
+    "message" : [
+      "Maximum number of nested procedure calls has been exceeded with procedure <procedureName>. The maximum allowed number of nested procedure calls is <limit>."
+    ],
+    "sqlState" : "54000"
+  },
   "STAGE_MATERIALIZATION_MULTIPLE_FAILURES" : {
     "message" : [
       "Multiple failures (<failureCount>) in stage materialization: <failureDetails>"
@@ -11714,6 +11720,13 @@
       "To tolerate the error on drop use DROP VARIABLE IF EXISTS."
     ],
     "sqlState" : "42883"
+  },
+  "VARIABLE_TYPE_CHANGED" : {
+    "message" : [
+      "The type of the variable <variableName> changed from <resolvedType> to <currentType> after the statement was analyzed, so the variable cannot be assigned.",
+      "Run the statement again."
+    ],
+    "sqlState" : "42K09"
   },
   "VARIANT_CONSTRUCTOR_SIZE_LIMIT" : {
     "message" : [

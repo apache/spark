@@ -7392,6 +7392,16 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val SQL_STORED_PROCEDURES_NESTED_CALLS_LIMIT =
+    buildConf("spark.sql.sqlStoredProcedure.nestedCallsLimit")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .doc("Maximum nested SQL procedure calls. Values from 1 to 64 set the limit; " +
+        "non-positive values and values above 64 use the hard limit of 64 calls.")
+      .version("4.5.0")
+      .intConf
+      .createWithDefault(64)
+
   val SQL_SCRIPTING_CONTINUE_HANDLER_ENABLED =
     buildConf("spark.sql.scripting.continueHandlerEnabled")
       .internal()
