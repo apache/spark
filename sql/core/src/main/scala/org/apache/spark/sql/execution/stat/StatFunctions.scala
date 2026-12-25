@@ -171,8 +171,9 @@ object StatFunctions extends Logging {
       StringType,
       "crossTabulatePivotValue",
       Seq(ExpressionUtils.expression(col(col2).cast("string")))))
-    // For FILE only, a value whose STRING cast is NULL shares the null row or column with a NULL
-    // FILE. For other types, retain the existing rule based on whether the input itself is NULL.
+    // For FILE only, a value whose STRING cast is NULL shares the null row or column with a
+    // NULL FILE. For other types, retain the existing rule based on whether the input itself is
+    // NULL, so that crosstab of other types keeps its existing results.
     def key(name: String, value: Column): Column = {
       if (df.resolve(name).dataType.isInstanceOf[FileType]) {
         coalesce(value, lit("null"))
@@ -181,10 +182,11 @@ object StatFunctions extends Logging {
       }
     }
     val groupName = s"${col1}_$col2"
-    val pivotName = if (groupName == "pivot") "pivot_value" else "pivot"
+    // collectPivotValues sorts by the pivot expression again after distinct(), which would read
+    // each file again. Projecting the keys first avoids that extra read.
     val projected = df.select(
       key(col1, col(col1).cast("string")).as(groupName),
-      key(col2, pivotValue).as(pivotName))
+      key(col2, pivotValue).as("pivot"))
     // Use the projection's attributes rather than parsing names that can contain dots or quotes.
     val Seq(groupColumn, pivotColumn) = projected.queryExecution.analyzed.output.map(
       ExpressionUtils.column)
