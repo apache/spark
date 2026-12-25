@@ -221,9 +221,9 @@ class JacksonGenerator(
         gen.writeNumber(row.getDecimal(ordinal, dt.precision, dt.scale).toJavaBigDecimal)
 
     case st: StructType =>
-      val writer = new StructWriter(st)
+      val structWriter = new StructWriter(st)
       (row: SpecializedGetters, ordinal: Int) =>
-        writeObject(writer.writeFields(row.getStruct(ordinal, st.length)))
+        writeObject(structWriter.writeFields(row.getStruct(ordinal, st.length)))
 
     case at: ArrayType =>
       val elementWriter = makeWriter(at.elementType)
