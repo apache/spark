@@ -25,7 +25,7 @@ import org.apache.spark.sql.connector.catalog.{Column, Identifier, InMemoryTable
 import org.apache.spark.sql.connector.catalog.constraints.Constraint
 import org.apache.spark.sql.connector.catalog.constraints.Constraint.ValidationStatus
 import org.apache.spark.sql.connector.distributions.Distributions
-import org.apache.spark.sql.connector.expressions.{FieldReference, SortDirection}
+import org.apache.spark.sql.connector.expressions.{FieldReference, NamedReference, SortDirection}
 import org.apache.spark.sql.execution.{SortExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.exchange.{ShuffleExchangeLike, ValidateRequirements}
@@ -82,6 +82,22 @@ class FunctionalDependencyConstraintSuite
     plan
   }
 
+  /**
+   * Checks the shuffles of `second` applied on top of `first`, with functional dependencies off
+   * and on. The optimizer merges two repartitions or sorts that follow each other, whatever the
+   * dependencies, so a column it cannot move goes in between.
+   */
+  private def checkRedundantShuffle(first: DataFrame)(second: DataFrame => DataFrame): Unit = {
+    Seq("false" -> 2, "true" -> 1).foreach { case (fd, shuffles) =>
+      withSQLConf(SQLConf.FUNCTIONAL_DEPENDENCY_OPTIMIZATION_ENABLED.key -> fd) {
+        val df = second(first.withColumn("row", monotonically_increasing_id()))
+        val plan = assertValidPlan(df)
+        assert(collectShuffles(plan).size == shuffles, s"FD=$fd:\n$plan")
+        checkAnswer(df.drop("row"), second(first).collect().toSeq)
+      }
+    }
+  }
+
   test("unvalidated RELY FD removes extra shuffle for groupBy and repartition") {
     val fdPostUser = Constraint.functionalDependency(
         "fd_post_user",
@@ -125,13 +141,8 @@ class FunctionalDependencyConstraintSuite
 
         // 2. repartition(user_id) -> repartition(post_id):
         //    redundant repartition shuffle is removed before distribution/ordering rules.
-        withSQLConf(SQLConf.FUNCTIONAL_DEPENDENCY_OPTIMIZATION_ENABLED.key -> "true") {
-          val df = spark.table(t).repartition(4, $"user_id").repartition(4, $"post_id")
-          val plan = assertValidPlan(df)
-          assert(collectShuffles(plan).size == 1,
-            s"Expected redundant repartition shuffle to be eliminated:\n$plan")
-          assert(df.count() == 5)
-        }
+        checkRedundantShuffle(spark.table(t).repartition(4, $"user_id"))(
+          _.repartition(4, $"post_id"))
 
         // 3. repartition(user_id) -> Window.partitionBy(post_id):
         withSQLConf(SQLConf.FUNCTIONAL_DEPENDENCY_OPTIMIZATION_ENABLED.key -> "true") {
@@ -219,27 +230,18 @@ class FunctionalDependencyConstraintSuite
           SQLConf.SHUFFLE_PARTITIONS.key -> "4",
           SQLConf.FUNCTIONAL_DEPENDENCY_OPTIMIZATION_ENABLED.key -> "true") {
         // Range-partitioned by ts ASC satisfies OrderedDistribution(dt ASC) via ts -> dt ASC.
-        val dfAsc = spark.table(t)
-          .repartitionByRange(4, $"ts".asc)
-          .repartitionByRange(4, $"dt".asc)
-        val planAsc = assertValidPlan(dfAsc)
-        assert(collectShuffles(planAsc).size == 1,
-          s"Expected redundant range shuffle to be eliminated:\n$planAsc")
+        checkRedundantShuffle(spark.table(t).repartitionByRange(4, $"ts".asc))(
+          _.repartitionByRange(4, $"dt".asc))
 
         // Range-partitioned by ts ASC satisfies OrderedDistribution(rev_dt DESC)
         // via ts -> rev_dt DESC.
-        val dfDesc = spark.table(t)
-          .repartitionByRange(4, $"ts".asc)
-          .repartitionByRange(4, $"rev_dt".desc)
-        val planDesc = assertValidPlan(dfDesc)
-        assert(collectShuffles(planDesc).size == 1,
-          s"Expected redundant range shuffle to be eliminated:\n$planDesc")
+        checkRedundantShuffle(spark.table(t).repartitionByRange(4, $"ts".asc))(
+          _.repartitionByRange(4, $"rev_dt".desc))
 
         // Global orderBy(ts ASC) followed by orderBy(dt ASC) avoids a second range shuffle.
+        checkRedundantShuffle(spark.table(t).orderBy($"ts".asc))(_.orderBy($"dt".asc))
         val dfOrder = spark.table(t).orderBy($"ts".asc).orderBy($"dt".asc)
         val planOrder = assertValidPlan(dfOrder)
-        assert(collectShuffles(planOrder).size == 1,
-          s"Expected second global sort shuffle to be eliminated:\n$planOrder")
         assert(collectSorts(planOrder).size >= 1)
         checkAnswer(dfOrder.select($"dt"), Seq(Row(1), Row(1), Row(2), Row(3)))
       }
@@ -374,6 +376,63 @@ class FunctionalDependencyConstraintSuite
           assert(broadcastJoins.map(_.buildSide) == Seq(buildSide), plan)
           assert(!broadcastJoins.head.children.exists(_.output.exists(_.name == "sk")), plan)
         }
+      }
+    }
+  }
+
+  test("FD holds under the new names when a projection renames its columns") {
+    withCustomerTables { (customers, sales, _) =>
+      // The join is laid out on the new name of `sk`, and the rows are grouped by one of `id`.
+      Seq("id AS i, sk AS s", "id AS i, sk AS s, sk AS s2", "id AS i, sk AS s2, sk AS s",
+          "id, id AS i, sk, sk AS s").foreach { columns =>
+        checkShuffles(
+          s"SELECT c.i, SUM(f.amount) FROM (SELECT $columns FROM $customers) c " +
+            s"JOIN $sales f ON c.s = f.customer_sk GROUP BY c.i",
+          fdOff = 3, fdOn = 2)(_ => ())
+      }
+      // `sk` does not determine `id`, whatever the two are called.
+      checkShuffles(
+        s"SELECT c.s, SUM(f.amount) FROM (SELECT id AS i, sk AS s FROM $customers) c " +
+          s"JOIN $sales f ON c.i = f.customer_sk + 100 GROUP BY c.s",
+        fdOff = 3, fdOn = 3)(_ => ())
+    }
+  }
+
+  test("FD with several source columns needs all of them") {
+    // `a` and `b` determine `c` together, neither does alone, and each of them can be NULL.
+    val fd = Constraint.functionalDependency(
+        "fd_ab_c",
+        Array[NamedReference](FieldReference(Seq("a")), FieldReference(Seq("b"))),
+        FieldReference(Seq("c")))
+      .validationStatus(ValidationStatus.UNVALIDATED)
+      .rely(true)
+      .build()
+    val factCols = Array("a", "b", "c", "v").map(Column.create(_, IntegerType))
+    withFdTable("facts", factCols, Array(fd)) { facts =>
+      withFdTable("dims", Array(Column.create("k", IntegerType)), Array.empty) { dims =>
+        sql(s"INSERT INTO $facts SELECT if(a = 3, NULL, a), if(b = 4, NULL, b), a * 5 + b, v " +
+          "FROM (SELECT id % 4 AS a, (id DIV 4) % 5 AS b, id AS v FROM range(200))")
+        sql(s"INSERT INTO $dims SELECT id FROM range(18)")
+
+        def query(columns: String, joinKey: String, keys: String): String =
+          s"SELECT $keys, SUM(f.v) FROM (SELECT v, $columns FROM $facts) f " +
+            s"JOIN $dims d ON f.$joinKey = d.k GROUP BY $keys"
+
+        Seq(
+          query("a, b, c", "c", "f.a, f.b"),
+          query("a, b, c", "c", "f.b, f.a"),
+          // All three are renamed below the shuffle on the new name of `c`.
+          query("a AS x, b AS y, c AS z", "z", "f.x, f.y"),
+          // One source is known by its old name and one by its new name.
+          query("a, a AS x, b AS y, c AS z", "z", "f.a, f.y")
+        ).foreach(checkShuffles(_, fdOff = 3, fdOn = 2)(_ => ()))
+
+        Seq(
+          query("a, b, c", "c", "f.a"),
+          query("a, b, c", "c", "f.b"),
+          // Two names of `a` do not make up for `b`.
+          query("a, a AS x, b, c", "c", "f.a, f.x")
+        ).foreach(checkShuffles(_, fdOff = 3, fdOn = 3)(_ => ()))
       }
     }
   }

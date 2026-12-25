@@ -2766,16 +2766,17 @@ class KeyGroupedPartitioningSuite
   }
 
   /**
-   * Creates `customers(sk, id, name)` with a functional dependency between `source` and `target`.
+   * Creates `customers(sk, id, name)` with a functional dependency from `sources` to `target`.
    * Each `id` has one `sk`, buckets hold several customers, and every customer has two rows.
    */
   private def createCustomersWithFD(
       partitions: Array[Transform],
-      source: String = "id",
+      sources: Seq[String] = Seq("id"),
       target: String = "sk",
       rely: Boolean = true,
       numRowsPerSplit: Int = Int.MaxValue): Unit = {
-    val fd = Constraint.functionalDependency("fd_customers", column(source), column(target))
+    val fd = Constraint.functionalDependency(
+        "fd_customers", sources.map(column(_): NamedReference).toArray, column(target))
       .validationStatus(ValidationStatus.UNVALIDATED)
       .rely(rely)
       .build()
@@ -2851,6 +2852,17 @@ class KeyGroupedPartitioningSuite
           assert(collectAllGroupPartitions(plan).nonEmpty == (rowsPerSplit == 1), plan)
         }
       }
+    }
+
+    test("SPARK-62827: functional dependency with several source columns on a bucketed column, " +
+        s"$splits per bucket") {
+      createCustomersWithFD(
+        Array(bucket(4, "sk")), sources = Seq("id", "name"), numRowsPerSplit = rowsPerSplit)
+      checkFDShuffles(
+        "SELECT id, name, MAX(sk), COUNT(*) FROM testcat.ns.customers GROUP BY id, name",
+        fdOff = 1, fdOn = 0)()
+      // `id` alone is not declared to determine `sk`.
+      checkFDShuffles(customersByIdQueries.head, fdOff = 1, fdOn = 1)()
     }
 
     test("SPARK-62827: functional dependency applies on top of a storage-partitioned join, " +
@@ -2931,7 +2943,7 @@ class KeyGroupedPartitioningSuite
     }
 
     // `sk -> id` says nothing about rows that share an id.
-    createCustomersWithFD(Array(bucket(4, "sk")), source = "sk", target = "id")
+    createCustomersWithFD(Array(bucket(4, "sk")), sources = Seq("sk"), target = "id")
     checkKept()
 
     // Not trusted.

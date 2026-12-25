@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.connector.catalog.constraints;
 
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
 
@@ -28,12 +30,14 @@ import org.apache.spark.sql.connector.expressions.SortDirection;
 /**
  * A FUNCTIONAL DEPENDENCY constraint.
  * <p>
- * A FUNCTIONAL DEPENDENCY constraint declares that rows with equal values for a {@link #source()}
- * column must have equal values for a {@link #target()} column. Comparisons are null-safe
+ * A FUNCTIONAL DEPENDENCY constraint declares that rows with equal values for all the
+ * {@link #sources()} columns must have equal values for the {@link #target()} column. With several
+ * source columns, only all of them together determine the target. Comparisons are null-safe
  * ({@code null} equals {@code null}).
  * <p>
- * When {@link #direction()} is set, the constraint also declares an ordering relationship for any
- * two rows ordered ascending by {@link #source()} with nulls first:
+ * When {@link #direction()} is set, which takes a single source column, the constraint also
+ * declares an ordering relationship for any two rows ordered ascending by the source with nulls
+ * first:
  * <ul>
  *   <li>{@link SortDirection#ASCENDING}: a smaller source value implies a smaller or equal target
  *       value (ordered ascending with nulls first).</li>
@@ -50,29 +54,29 @@ import org.apache.spark.sql.connector.expressions.SortDirection;
 @Evolving
 public class FunctionalDependency extends BaseConstraint {
 
-  private final NamedReference source;
+  private final NamedReference[] sources;
   private final NamedReference target;
   private final SortDirection direction;
 
   private FunctionalDependency(
       String name,
-      NamedReference source,
+      NamedReference[] sources,
       NamedReference target,
       SortDirection direction,
       boolean enforced,
       ValidationStatus validationStatus,
       boolean rely) {
     super(name, enforced, validationStatus, rely);
-    this.source = source;
+    this.sources = sources;
     this.target = target;
     this.direction = direction;
   }
 
   /**
-   * Returns the determining column of this functional dependency.
+   * Returns the columns that together determine {@link #target()}.
    */
-  public NamedReference source() {
-    return source;
+  public NamedReference[] sources() {
+    return sources;
   }
 
   /**
@@ -83,7 +87,7 @@ public class FunctionalDependency extends BaseConstraint {
   }
 
   /**
-   * Returns the ordering direction of {@link #target()} relative to {@link #source()}, or
+   * Returns the ordering direction of {@link #target()} relative to the source column, or
    * {@code null} if no ordering relationship is declared.
    */
   public SortDirection direction() {
@@ -93,9 +97,10 @@ public class FunctionalDependency extends BaseConstraint {
   @Override
   protected String definition() {
     if (direction != null) {
-      return String.format("FUNCTIONAL DEPENDENCY (%s -> %s %s)", source, target, direction);
+      return String.format(
+          "FUNCTIONAL DEPENDENCY (%s -> %s %s)", toDDL(sources), target, direction);
     } else {
-      return String.format("FUNCTIONAL DEPENDENCY (%s -> %s)", source, target);
+      return String.format("FUNCTIONAL DEPENDENCY (%s -> %s)", toDDL(sources), target);
     }
   }
 
@@ -105,7 +110,7 @@ public class FunctionalDependency extends BaseConstraint {
     if (other == null || getClass() != other.getClass()) return false;
     FunctionalDependency that = (FunctionalDependency) other;
     return Objects.equals(name(), that.name()) &&
-        Objects.equals(source, that.source) &&
+        Arrays.equals(sources, that.sources) &&
         Objects.equals(target, that.target) &&
         Objects.equals(direction, that.direction) &&
         enforced() == that.enforced() &&
@@ -116,18 +121,19 @@ public class FunctionalDependency extends BaseConstraint {
   @Override
   public int hashCode() {
     return Objects.hash(
-        name(), source, target, direction, enforced(), validationStatus(), rely());
+        name(), Arrays.hashCode(sources), target, direction, enforced(), validationStatus(),
+        rely());
   }
 
   public static class Builder extends BaseConstraint.Builder<Builder, FunctionalDependency> {
 
-    private final NamedReference source;
+    private final NamedReference[] sources;
     private final NamedReference target;
     private SortDirection direction;
 
-    Builder(String name, NamedReference source, NamedReference target) {
+    Builder(String name, NamedReference[] sources, NamedReference target) {
       super(name);
-      this.source = source;
+      this.sources = sources;
       this.target = target;
       enforced(false);
     }
@@ -148,7 +154,12 @@ public class FunctionalDependency extends BaseConstraint {
 
     @Override
     public FunctionalDependency build() {
-      if (source == null) {
+      if (sources == null || sources.length == 0) {
+        throw new SparkIllegalArgumentException(
+            "INTERNAL_ERROR",
+            Map.of("message", "Source columns can't be null or empty in FUNCTIONAL DEPENDENCY"));
+      }
+      if (Arrays.stream(sources).anyMatch(Objects::isNull)) {
         throw new SparkIllegalArgumentException(
             "INTERNAL_ERROR",
             Map.of("message", "Source column can't be null in FUNCTIONAL DEPENDENCY"));
@@ -158,14 +169,24 @@ public class FunctionalDependency extends BaseConstraint {
             "INTERNAL_ERROR",
             Map.of("message", "Target column can't be null in FUNCTIONAL DEPENDENCY"));
       }
-      if (source.equals(target)) {
+      if (Arrays.asList(sources).contains(target)) {
         throw new SparkIllegalArgumentException(
             "INTERNAL_ERROR",
             Map.of("message", "Source and target columns must not be equal in " +
                 "FUNCTIONAL DEPENDENCY"));
       }
+      if (new HashSet<>(Arrays.asList(sources)).size() != sources.length) {
+        throw new SparkIllegalArgumentException(
+            "INTERNAL_ERROR",
+            Map.of("message", "Source columns must not repeat in FUNCTIONAL DEPENDENCY"));
+      }
+      if (direction != null && sources.length > 1) {
+        throw new SparkIllegalArgumentException(
+            "INTERNAL_ERROR",
+            Map.of("message", "An ordered FUNCTIONAL DEPENDENCY must have a single source column"));
+      }
       return new FunctionalDependency(
-          name(), source, target, direction, enforced(), validationStatus(), rely());
+          name(), sources, target, direction, enforced(), validationStatus(), rely());
     }
   }
 }

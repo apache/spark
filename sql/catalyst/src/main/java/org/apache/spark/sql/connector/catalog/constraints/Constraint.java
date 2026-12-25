@@ -114,7 +114,7 @@ public interface Constraint {
   }
 
   /**
-   * Instantiates a builder for a FUNCTIONAL DEPENDENCY constraint.
+   * Instantiates a builder for a FUNCTIONAL DEPENDENCY constraint with one determining column.
    *
    * @param name the constraint name
    * @param source the determining column
@@ -126,7 +126,23 @@ public interface Constraint {
       String name,
       NamedReference source,
       NamedReference target) {
-    return new FunctionalDependency.Builder(name, source, target);
+    return functionalDependency(name, new NamedReference[] {source}, target);
+  }
+
+  /**
+   * Instantiates a builder for a FUNCTIONAL DEPENDENCY constraint.
+   *
+   * @param name the constraint name
+   * @param sources the columns that together determine the target
+   * @param target the determined column
+   * @return a FUNCTIONAL DEPENDENCY constraint builder
+   * @since 4.5.0
+   */
+  static FunctionalDependency.Builder functionalDependency(
+      String name,
+      NamedReference[] sources,
+      NamedReference target) {
+    return new FunctionalDependency.Builder(name, sources, target);
   }
 
   /**

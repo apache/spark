@@ -17,37 +17,56 @@
 
 package org.apache.spark.sql.execution.exchange
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, Descending, NullsFirst, NullsLast, SortDirection, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, Descending, Expression, NullsFirst, NullsLast, SortDirection, SortOrder}
 import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.plans.{InnerLike, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, Distribution, HashPartitioning, HashPartitioningLike, OrderedDistribution, Partitioning, PartitioningCollection, RangePartitioning}
 import org.apache.spark.sql.connector.catalog.constraints.Constraint.ValidationStatus
 import org.apache.spark.sql.connector.catalog.constraints.FunctionalDependency
-import org.apache.spark.sql.connector.expressions.{SortDirection => V2SortDirection}
+import org.apache.spark.sql.connector.expressions.{NamedReference, SortDirection => V2SortDirection}
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.{AQEShuffleReadExec, BroadcastQueryStageExec, ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
-import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, GroupPartitionsExec}
+import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, GroupPartitionsExec, PackScanPartitionsExec}
 import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec}
 import org.apache.spark.sql.execution.window.WindowExecBase
 import org.apache.spark.sql.internal.SQLConf
 
 /**
- * A resolved, explicit functional dependency `source -> target` between two output attributes of a
- * physical plan, with an optional ordering direction matching Iceberg's functional dependency
- * constraint semantics.
+ * A column of a functional dependency, as the attributes that hold its value on a plan: the one of
+ * the scan and one for each alias a projection gave it. An attribute is kept when the plan no
+ * longer outputs it, since a layout further down can still be on it.
+ */
+private[exchange] case class DependencyColumn(names: Seq[Attribute]) {
+  def matches(e: Expression): Boolean = names.exists(_.semanticEquals(e))
+}
+
+/**
+ * A resolved, explicit functional dependency `sources -> target` between columns of a physical
+ * plan, with an optional ordering direction matching Iceberg's functional dependency constraint
+ * semantics.
  *
  * Comparisons are null-safe (`null` equals `null`):
- * - Equal `source` values imply equal `target` values.
+ * - Equal values of all the `sources` together imply equal `target` values.
  * - When `direction` is `Some(Ascending)`, ordering by `source ASC NULLS FIRST` implies ordering
  *   by `target ASC NULLS FIRST` (and `source DESC NULLS LAST` implies `target DESC NULLS LAST`).
  * - When `direction` is `Some(Descending)`, ordering by `source ASC NULLS FIRST` implies ordering
  *   by `target DESC NULLS LAST` (and `source DESC NULLS LAST` implies `target ASC NULLS FIRST`).
+ * A dependency with a direction has a single source.
  */
 private[exchange] case class ResolvedFunctionalDependency(
-    source: Attribute,
-    target: Attribute,
-    direction: Option[SortDirection])
+    sources: Seq[DependencyColumn],
+    target: DependencyColumn,
+    direction: Option[SortDirection]) {
+
+  /** Applies `f` to the names of each column. `None` when a column is left without one. */
+  def mapNames(f: Seq[Attribute] => Seq[Attribute]): Option[ResolvedFunctionalDependency] = {
+    val mapped = copy(
+      sources = sources.map(c => DependencyColumn(f(c.names))),
+      target = DependencyColumn(f(target.names)))
+    Option.when((mapped.target +: mapped.sources).forall(_.names.nonEmpty))(mapped)
+  }
+}
 
 /**
  * Helper used by [[EnsureRequirements]] and [[ValidateRequirements]] to check whether a physical
@@ -76,16 +95,20 @@ private[exchange] object FunctionalDependencyHelper {
       val constraints = Option(scan.table.constraints()).getOrElse(Array.empty)
       constraints.iterator.collect {
         case fd: FunctionalDependency if isTrusted(fd) =>
+          // Every source column is needed, so there is no dependency when the scan lacks one.
+          val sources = fd.sources().toSeq.map(c => resolveReference(c, scan.output, resolver))
           for {
-            sourceAttr <- resolveReference(fd.source().fieldNames(), scan.output, resolver)
-            targetAttr <- resolveReference(fd.target().fieldNames(), scan.output, resolver)
-            if !sourceAttr.semanticEquals(targetAttr)
+            targetAttr <- resolveReference(fd.target(), scan.output, resolver)
+            if sources.forall(_.exists(!_.semanticEquals(targetAttr)))
           } yield {
             val dir = Option(fd.direction()).map {
               case V2SortDirection.ASCENDING => Ascending
               case V2SortDirection.DESCENDING => Descending
             }
-            ResolvedFunctionalDependency(sourceAttr, targetAttr, dir)
+            ResolvedFunctionalDependency(
+              sources.flatten.map(a => DependencyColumn(Seq(a))),
+              DependencyColumn(Seq(targetAttr)),
+              dir)
           }
       }.flatten.toSeq
 
@@ -94,32 +117,21 @@ private[exchange] object FunctionalDependencyHelper {
       if (childFDs.isEmpty) {
         Seq.empty
       } else {
-        val aliasMap = p.projectList.collect {
+        val aliases = p.projectList.collect {
           case a @ Alias(attr: Attribute, _) => attr.exprId -> a.toAttribute
-        }
-        val aliased = aliasMap.flatMap { case (origId, aliasAttr) =>
-          childFDs.flatMap { fd =>
-            val srcMatch = fd.source.exprId == origId
-            val tgtMatch = fd.target.exprId == origId
-            if (srcMatch && tgtMatch) {
-              None
-            } else if (srcMatch) {
-              Some(fd.copy(source = aliasAttr))
-            } else if (tgtMatch) {
-              Some(fd.copy(target = aliasAttr))
-            } else {
-              None
-            }
-          }
-        }
-        (childFDs ++ aliased).distinct
+        }.groupMap(_._1)(_._2)
+        childFDs.flatMap(_.mapNames { names =>
+          (names ++ names.flatMap(n => aliases.getOrElse(n.exprId, Seq.empty))).distinct
+        })
       }
 
+    // Some of these nodes are only put in after `EnsureRequirements`. They have to keep the
+    // dependencies it relied on, or `ValidateRequirements` rejects the plan.
     case _: FilterExec | _: SortExec | _: ShuffleExchangeLike | _: BroadcastExchangeLike |
         _: BaseAggregateExec | _: WindowExecBase | _: LocalLimitExec | _: GlobalLimitExec |
         _: SampleExec | _: CoalesceExec | _: InputAdapter | _: WholeStageCodegenExec |
         _: ColumnarToRowTransition | _: RowToColumnarTransition | _: AQEShuffleReadExec |
-        _: GroupPartitionsExec =>
+        _: GroupPartitionsExec | _: PackScanPartitionsExec =>
       collectFDs(plan.children.head)
 
     case s: ShuffleQueryStageExec =>
@@ -134,12 +146,7 @@ private[exchange] object FunctionalDependencyHelper {
         Seq.empty
       } else {
         val attrMap = r.child.output.map(_.exprId).zip(r.output).toMap
-        childFDs.flatMap { fd =>
-          for {
-            src <- attrMap.get(fd.source.exprId)
-            tgt <- attrMap.get(fd.target.exprId)
-          } yield fd.copy(source = src, target = tgt)
-        }
+        childFDs.flatMap(_.mapNames(_.flatMap(n => attrMap.get(n.exprId))))
       }
 
     case j: BaseJoinExec =>
@@ -160,9 +167,10 @@ private[exchange] object FunctionalDependencyHelper {
   }
 
   private def resolveReference(
-      fieldNames: Array[String],
+      column: NamedReference,
       output: Seq[Attribute],
       resolver: (String, String) => Boolean): Option[Attribute] = {
+    val fieldNames = column.fieldNames()
     if (fieldNames == null || fieldNames.length != 1) {
       None
     } else {
@@ -250,10 +258,11 @@ private[exchange] object FunctionalDependencyHelper {
     if (required.requireAllClusterKeys) {
       None
     } else {
-      val determined = collectFunctionalDependencies(plan).collect {
-        case fd if required.isClusterKey(fd.source) && !required.isClusterKey(fd.target) =>
-          fd.target
-      }
+      val determined = collectFunctionalDependencies(plan)
+        .filter(_.sources.forall(_.names.exists(required.isClusterKey)))
+        .flatMap(_.target.names)
+        .filterNot(required.isClusterKey)
+        .distinct
       Option.when(determined.nonEmpty)(required.copy(
         clustering = required.clustering ++ determined, allowNullKeySpreading = false))
     }
@@ -368,8 +377,8 @@ private[exchange] object FunctionalDependencyHelper {
       fds: Seq[ResolvedFunctionalDependency]): Option[ResolvedFunctionalDependency] = {
     fds.find { fd =>
       fd.direction.exists { dir =>
-        actual.children.exists(_.semanticEquals(fd.source)) &&
-          required.child.semanticEquals(fd.target) &&
+        actual.children.exists(fd.sources.head.matches) &&
+          fd.target.matches(required.child) &&
           directionMatches(dir, actual, required)
       }
     }
@@ -396,8 +405,10 @@ private[exchange] object FunctionalDependencyHelper {
   private def isBidirectional(
       fd: ResolvedFunctionalDependency,
       fds: Seq[ResolvedFunctionalDependency]): Boolean = {
+    // A dependency that needs a second column to get back to the source is not the reverse one.
     fds.exists { rev =>
-      rev.source.semanticEquals(fd.target) && rev.target.semanticEquals(fd.source)
+      rev.sources.forall(_.names.exists(fd.target.matches)) &&
+        rev.target.names.exists(fd.sources.head.matches)
     }
   }
 }

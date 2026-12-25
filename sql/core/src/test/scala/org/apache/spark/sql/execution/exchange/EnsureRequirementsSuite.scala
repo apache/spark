@@ -3948,6 +3948,46 @@ class EnsureRequirementsSuite extends SharedSparkSession {
       assert(ValidateRequirements.validate(planned))
     }
   }
+
+  test("SPARK-62827: an ordered FD followed by more sort keys needs the exact reverse FD") {
+    import java.util.Collections
+    import org.apache.spark.sql.connector.catalog.{Column, InMemoryTable}
+    import org.apache.spark.sql.connector.catalog.constraints.Constraint
+    import org.apache.spark.sql.connector.expressions.{FieldReference, NamedReference}
+    import org.apache.spark.sql.connector.expressions.{SortDirection => V2SortDir}
+
+    val Seq(ts, dt, x) = Seq("ts", "dt", "x").map(AttributeReference(_, IntegerType)())
+    def ref(name: String): NamedReference = FieldReference(Seq(name))
+    def asc(attrs: Attribute*): Seq[SortOrder] =
+      attrs.map(SortOrder(_, Ascending, NullsFirst, Seq.empty))
+
+    // Sorted by `ts, x`, the rows are sorted by `dt, x` only if one `dt` has a single `ts`.
+    Seq(Seq("dt") -> 1, Seq("dt", "x") -> 2).foreach { case (reverseSources, numSorts) =>
+      val constraints = Array[Constraint](
+        Constraint.functionalDependency("fd", ref("ts"), ref("dt"))
+          .direction(V2SortDir.ASCENDING).rely(true).build(),
+        Constraint.functionalDependency("reverse", reverseSources.map(ref).toArray, ref("ts"))
+          .rely(true).build())
+      val scan = BatchScanExec(
+        output = Seq(ts, dt, x),
+        scan = null,
+        runtimeFilters = Seq.empty,
+        table = new InMemoryTable(
+          name = "fd_reverse_test",
+          columns = Array("ts", "dt", "x").map(Column.create(_, IntegerType)),
+          partitioning = Array.empty,
+          properties = Collections.emptyMap(),
+          constraints = constraints))
+      val plan = DummySparkPlan(
+        children = Seq(SortExec(asc(ts, x), global = false, child = scan)),
+        requiredChildDistribution = Seq(UnspecifiedDistribution),
+        requiredChildOrdering = Seq(asc(dt, x)))
+      withSQLConf(SQLConf.FUNCTIONAL_DEPENDENCY_OPTIMIZATION_ENABLED.key -> "true") {
+        val planned = EnsureRequirements.apply(plan)
+        assert(planned.collect { case s: SortExec => s }.size == numSorts, planned)
+      }
+    }
+  }
 }
 
 private case class DummyLeafSafeForKWayMerge(

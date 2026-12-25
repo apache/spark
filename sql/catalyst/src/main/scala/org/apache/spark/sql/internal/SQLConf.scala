@@ -2233,6 +2233,7 @@ object SQLConf {
         "(validated or unvalidated with RELY) from data source tables to eliminate " +
         "unnecessary shuffles and sorts during physical planning.")
       .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
 
