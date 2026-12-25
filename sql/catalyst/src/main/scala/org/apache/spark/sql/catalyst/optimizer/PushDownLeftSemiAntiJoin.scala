@@ -214,6 +214,9 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
    * tell them from the ones whose copies differ. Accepting them, for example an expression that
    * Spark can prove constant, is deferred to a follow-up. A Scala or Python UDF with deterministic
    * arguments passes the check in an operator listed above unless it is marked non-deterministic.
+   * The plans of the subquery expressions of an operator are checked too: each split join gets
+   * its own copy of such a plan, so a window or an operator that runs user code in it fails the
+   * check as it does in the right input's own tree.
    */
   def canCopyRightInput(plan: LogicalPlan): Boolean = !plan.exists {
     case _: CTERelationRef => true
@@ -223,18 +226,26 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
         _: View | _: ResolvedHint | _: Deduplicate | _: DeduplicateWithinWatermark | _: Join |
         _: Sort | _: Distinct | _: Intersect | _: Except | _: Sample | _: GlobalLimit |
         _: LocalLimit | _: Aggregate) =>
-      !p.expressions.forall(_.deterministic)
+      !p.expressions.forall(_.deterministic) || p.expressions.exists(_.exists {
+        case s: SubqueryExpression => !canCopyRightInput(s.plan)
+        case _ => false
+      })
     case _ => true
   }
 
   /**
-   * Whether a stream-stream left semi join in `plan` has a Union input that holds an operator
-   * that a split semi join can be pushed through, with a result that one join over the Union
-   * does not have. The check matches such an operator anywhere in a Union input, also below an
-   * operator that the semi join is not pushed through, such as a watermark or a deduplication:
-   *  - a stream-stream join of a type that [[PushLeftSemiLeftAntiThroughJoin]] pushes a semi join
-   *    through. Below that join, the join's output has no cutoff on the event time that the semi
-   *    join's condition reads, and the query fails to start
+   * Whether `plan`, the left input of one stream-stream left semi join, has a Union input that
+   * holds an operator that a split semi join can be pushed through, with a result that one join
+   * over the Union does not have. The check matches such an operator anywhere in a Union input,
+   * also below an operator that the semi join is not pushed through, such as a watermark or a
+   * deduplication:
+   *  - a stream-stream inner, left outer, right outer or full outer join. The split semi join is
+   *    pushed below such a join by [[PushLeftSemiLeftAntiThroughJoin]], after
+   *    `EliminateOuterJoin` has narrowed a full outer join with the not-null filter that the semi
+   *    join's condition gives. Below the join, the split semi join evicts the input by the column
+   *    that its condition bounds, and when that is not the event time by which the join drops the
+   *    input's late rows, the output of the split semi join has no cutoff on that event time, and
+   *    the query fails when its first micro-batch is planned
    *    (`STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF`).
    *  - a streaming aggregation, only when `canPushThroughAggregate` is true, the value of
    *    [[SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE]] for the query. The Aggregate
@@ -252,7 +263,7 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
       canPushThroughAggregate: Boolean): Boolean = plan.exists {
     case u: Union => u.children.exists(_.exists {
       case j: Join => j.isStateful && (j.joinType match {
-        case Inner | LeftOuter | RightOuter => true
+        case Inner | LeftOuter | RightOuter | FullOuter => true
         case _ => false
       })
       case a: Aggregate =>

@@ -645,13 +645,15 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
   }
 
   test("a union input that is a stream-stream join keeps one join, as before") {
-    // A split semi join would be pushed below the input's join, whose output has no cutoff on t2,
-    // and the new query would fail at start with STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF.
-    // One join over the union runs, as before, and finds b's row by its own t2.
+    // A split semi join would be pushed below the input's join, also for a full outer join, which
+    // the semi join's condition narrows to an outer join. The split semi join would evict a by t2
+    // while the input's join drops a's late rows by t1, and the new query would fail when its
+    // first micro-batch is planned with STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF. One join
+    // over the union runs, as before, and finds b's row by its own t2.
     val mirrored = (warmup ++ Seq(lateByT1) ++ flush).map { batch =>
       batch.copy(c = batch.a.map { case (k, _, t) => (k, 0L, t) })
     }
-    Seq("inner", "left_outer").foreach { joinType =>
+    Seq("inner", "left_outer", "full_outer").foreach { joinType =>
       val query = semi("k = rk AND rt < t2", in => {
         val c = in("c").select($"k".as("ck"), $"t2".as("ct2")).withWatermark("ct2", "0 seconds")
         in("a").join(c, expr("k = ck AND ct2 >= t1 - interval 1000 seconds AND ct2 <= t1"),
@@ -834,6 +836,29 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
         assert(visible(result.rows).contains("[1,150,400]"), result.rows)
       }
       assert(recordedSplit(dir) === Some("true"))
+    }
+  }
+
+  test("a right input with a subquery over a ranked static table keeps one join") {
+    // The subquery holds a window function, and each split join would get its own copy of it, so
+    // the copies could give different rows.
+    withTempView("a_v", "b_v", "r_v", "s_v") {
+      Seq((1, 1), (2, 2)).toDF("sk", "sv")
+        .withColumn("rn", row_number().over(org.apache.spark.sql.expressions.Window.orderBy("sv")))
+        .createOrReplaceTempView("s_v")
+      val query = sqlQuery(
+        """SELECT k, CAST(t1 AS BIGINT) AS t1, CAST(t2 AS BIGINT) AS t2 FROM
+          |  (SELECT * FROM a_v UNION ALL SELECT * FROM b_v) u
+          |LEFT SEMI JOIN
+          |  (SELECT * FROM r_v WHERE rk IN (SELECT sk FROM s_v WHERE rn > 0)) r
+          |ON u.k = r.rk AND r.rt < u.t2""".stripMargin) _
+      withTempDir { dir =>
+        withBaseConfs() {
+          val result = run(query, Streams(), warmup, Some(dir.getCanonicalPath))
+          assert(result.joinsPerBatch.forall(_ == 1), result.joinsPerBatch)
+        }
+        assert(recordedSplit(dir) === Some("false"))
+      }
     }
   }
 

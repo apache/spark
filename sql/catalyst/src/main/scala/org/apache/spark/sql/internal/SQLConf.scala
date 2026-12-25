@@ -8195,8 +8195,8 @@ object SQLConf {
         "when the right input of such a join can give different rows in each copy that the " +
         "joins would read, apart from the cases that Spark 4.3 also lets differ, such as a " +
         "limit, a sample or an order-dependent aggregate, which record true, or when a Union " +
-        "input holds a stream-stream inner, left outer or right outer join, or a grouped " +
-        "streaming aggregation, including DISTINCT, while " +
+        "input holds a stream-stream inner, left outer, right outer or full outer join, or a " +
+        "grouped streaming aggregation, including DISTINCT, while " +
         s"${CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE.key} is true. A streaming query " +
         "restarted from a checkpoint written before this flag existed reads it as false and " +
         "keeps the plan that " +

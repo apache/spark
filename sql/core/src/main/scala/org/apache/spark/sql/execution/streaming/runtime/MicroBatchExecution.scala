@@ -610,6 +610,7 @@ class MicroBatchExecution(
     val split = SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION
     val aggregate = SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE
     if (initialLatestOffsetSeq.isEmpty && streamConf.getConf(split) &&
+        !streamConf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION) &&
         PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(
           InlineCTE(alwaysInline = true).apply(analyzedPlan),
           streamConf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE))) {

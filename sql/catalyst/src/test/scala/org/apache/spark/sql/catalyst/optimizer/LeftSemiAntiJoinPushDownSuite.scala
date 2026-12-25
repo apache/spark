@@ -456,17 +456,16 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     assert(!cannotSplit(
       query(streamingRight)))
     // A Union input that holds a stream-stream join that the split semi join would be pushed
-    // through: the query keeps one join. A full outer join, or a stream-static join, is not.
+    // through: the query keeps one join. A full outer join becomes an outer join once the semi
+    // join's condition gives it a not-null filter, so it counts too. A stream-static join does not.
     val other = LocalRelation(Seq($"y".int), isStreaming = true)
     def withInput(input: LogicalPlan): LogicalPlan = Union(Seq(left1, input))
       .join(streamingRight, joinType = LeftSemi,
         condition = Some($"a" === streamingRight.output.head)).analyze
-    Seq[JoinType](Inner, LeftOuter, RightOuter).foreach { joinType =>
+    Seq[JoinType](Inner, LeftOuter, RightOuter, FullOuter).foreach { joinType =>
       assert(cannotSplit(withInput(
         left2.join(other, joinType, Some($"x" === $"y")).select($"x".as("x")))), joinType)
     }
-    assert(!cannotSplit(withInput(
-      left2.join(other, FullOuter, Some($"x" === $"y")).select($"x".as("x")))))
     assert(!cannotSplit(withInput(
       left2.join(testRelation1.select($"d".as("z")), Inner, Some($"x" === $"z"))
         .select($"x".as("x")))))
@@ -501,6 +500,24 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       CTERelationRef(0L, _resolved = true, streamingRight.output, isStreaming = true)
     ).foreach { right =>
       assert(!PushDownLeftSemiAntiJoin.canCopyRightInput(right), right)
+    }
+    // The plans of subquery expressions are checked as well: each split join gets its own copy of
+    // such a plan.
+    val staticKeys = LocalRelation(Seq($"s".int))
+    val ranked = staticKeys.window(Seq(rowNumber.as("rn")), Nil, Seq($"s".asc))
+    val mapped = MapPartitions(identity, objectAttr, staticKeys)
+    def inSubquery(subquery: LogicalPlan): LogicalPlan = streamingRight.where(
+      InSubquery(Seq(streamingRight.output.head), ListQuery(subquery)))
+    def exists(subquery: LogicalPlan): LogicalPlan =
+      streamingRight.where(Exists(subquery))
+    Seq(inSubquery(ranked), inSubquery(mapped), exists(ranked), exists(mapped)).foreach { right =>
+      assert(!PushDownLeftSemiAntiJoin.canCopyRightInput(right), right)
+    }
+    // A subquery over a static relation through projections, filters and a deterministic
+    // aggregation passes.
+    val plain = staticKeys.where($"s" > 0).select($"s".as("s")).groupBy($"s")($"s")
+    Seq(inSubquery(plain), exists(plain)).foreach { right =>
+      assert(PushDownLeftSemiAntiJoin.canCopyRightInput(right), right)
     }
   }
 
