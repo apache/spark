@@ -17,7 +17,7 @@
 package org.apache.spark.sql.catalyst.expressions.fileref
 
 import java.io.{ByteArrayInputStream, File, InputStream, IOException, OutputStream, UncheckedIOException}
-import java.nio.file.{AccessDeniedException, Files, StandardCopyOption}
+import java.nio.file.{AccessDeniedException, Files}
 
 import scala.util.control.NonFatal
 
@@ -59,10 +59,7 @@ class HadoopFileRefStorageProvider extends FileRefStorageProvider {
           }
         case FileContentSource.Located(uri, request) =>
           Utils.tryWithResource(storage().openFileContent(uri, request)) { in =>
-            try Files.copy(in, target.toPath, StandardCopyOption.REPLACE_EXISTING) catch {
-              case e: IOException =>
-                throw QueryExecutionErrors.loadFileContentFailedToReadError(uri, e)
-            }
+            copyToLocal(in, uri, target)
           }
       }
       target
@@ -94,8 +91,9 @@ class HadoopFileRefStorageProvider extends FileRefStorageProvider {
     }
   }
 
-  // Writes a new file, which is never overwritten, and infers the content type of it from
-  // `header`, its first bytes, and the name of the path when `contentType` is null.
+  // Writes a new file put-if-absent, as FileStorageInterface.writeFile describes, and infers the
+  // content type of it from `header`, its first bytes, and the name of the path when `contentType`
+  // is null.
   private def write(
       path: String,
       contentType: String,
@@ -129,6 +127,33 @@ private object HadoopFileRefStorageProvider {
   // The number of bytes at the start of a file that the content type is inferred from.
   private val HEADER_SIZE = 512
 
+  // The size of the chunks that a local copy of a stored file is written in.
+  private val COPY_CHUNK_SIZE = 8192
+
+  // Copies `in` to `target`. A failure to read `in` is a failed read of `uri`, which keeps the
+  // error condition of the read. A failure to write the local copy is an UncheckedIOException, as
+  // for inline bytes, so that a full local disk is not reported as a failure of the source.
+  private def copyToLocal(in: InputStream, uri: String, target: File): Unit = {
+    val chunk = new Array[Byte](COPY_CHUNK_SIZE)
+    try {
+      Utils.tryWithResource(Files.newOutputStream(target.toPath)) { out =>
+        var count = readChunk(in, chunk, uri)
+        while (count >= 0) {
+          out.write(chunk, 0, count)
+          count = readChunk(in, chunk, uri)
+        }
+      }
+    } catch {
+      case e: IOException => throw new UncheckedIOException(e)
+    }
+  }
+
+  private def readChunk(in: InputStream, chunk: Array[Byte], uri: String): Int = {
+    try in.read(chunk) catch {
+      case e: IOException => throw QueryExecutionErrors.loadFileContentFailedToReadError(uri, e)
+    }
+  }
+
   private def checkDestinationPath(path: String): Unit = {
     if (path == null || path.isEmpty) {
       throw QueryExecutionErrors.fileRefInvalidDestinationPathError(
@@ -148,7 +173,8 @@ private object HadoopFileRefStorageProvider {
 
   // The directory of the local files of this JVM, deleted when it exits. It is under a local
   // directory of Spark, which on an executor is one of the directories of the application.
-  private lazy val localDir: File = {
+  // Visible to the tests, which make it read-only to fail the creation of a local file.
+  private[fileref] lazy val localDir: File = {
     val conf = Option(SparkEnv.get).map(_.conf).getOrElse(new SparkConf(false))
     Utils.createTempDir(Utils.getLocalDir(conf), "fileref")
   }

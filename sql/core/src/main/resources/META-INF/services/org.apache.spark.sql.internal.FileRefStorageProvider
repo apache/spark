@@ -15,4 +15,6 @@
 # limitations under the License.
 #
 
+# Registered in spark-sql, not spark-catalyst: the Spark Connect shell keeps spark-catalyst on
+# its class path without spark-sql, and there FileRef has no storage.
 org.apache.spark.sql.catalyst.expressions.fileref.HadoopFileRefStorageProvider

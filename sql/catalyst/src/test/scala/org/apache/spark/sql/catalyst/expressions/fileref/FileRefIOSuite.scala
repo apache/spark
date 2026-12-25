@@ -16,8 +16,9 @@
  */
 package org.apache.spark.sql.catalyst.expressions.fileref
 
-import java.io.{File, IOException}
+import java.io.{File, IOException, UncheckedIOException}
 import java.nio.charset.StandardCharsets
+import java.net.URLClassLoader
 import java.nio.file.{AccessDeniedException, Files}
 
 import org.apache.hadoop.conf.Configuration
@@ -216,6 +217,39 @@ class FileRefIOSuite extends SparkFunSuite {
     }
   }
 
+  test("asLocalFile copies a file longer than one chunk") {
+    withTempDir { dir =>
+      val bytes = Array.tabulate[Byte](20000)(i => (i % 251).toByte)
+      val file = new File(dir, "large.bin")
+      Files.write(file.toPath, bytes)
+      val copy = ref(file.toURI.toString).asLocalFile()
+      assert(Files.readAllBytes(copy.toPath).toSeq === bytes.toSeq)
+    }
+  }
+
+  test("a local copy that cannot be created fails as an UncheckedIOException") {
+    withDigits { uri =>
+      // The local copies are made in one directory of this JVM. It is made read-only while the
+      // copy fails, and restored after. The test is skipped where the process can write it anyway,
+      // such as when it runs as root.
+      val copyDir = HadoopFileRefStorageProvider.localDir
+      copyDir.mkdirs()
+      copyDir.setWritable(false)
+      try {
+        assume(!copyDir.canWrite(), "The process can write a read-only directory.")
+        val failures = Seq[() => Any](
+          () => ref(uri).asLocalFile(),
+          () => ref(null, inline = digits).asLocalFile())
+        failures.foreach { fail =>
+          val e = intercept[UncheckedIOException](fail())
+          assert(e.getCause.isInstanceOf[IOException])
+        }
+      } finally {
+        copyDir.setWritable(true)
+      }
+    }
+  }
+
   test("asLocalFile in a task deletes the file when the task completes") {
     withDigits { uri =>
       val context = TaskContext.empty()
@@ -406,5 +440,16 @@ class FileRefIOSuite extends SparkFunSuite {
     // Without a SparkContext the configuration is made from the settings.
     assert(TaskContext.get() === null)
     assert(FileRefStorageScope.hadoopConf() !== null)
+  }
+
+  test("the spark-catalyst classes alone register no storage") {
+    // The Spark Connect shell keeps spark-catalyst on its class path without spark-sql, so the
+    // registration of the storage must come from spark-sql. Only the class path of spark-catalyst
+    // is searched here; the test resources of this module are not on it.
+    val catalyst = classOf[HadoopFileRefStorageProvider].getProtectionDomain.getCodeSource
+    val registration = "META-INF/services/org.apache.spark.sql.internal.FileRefStorageProvider"
+    Utils.tryWithResource(new URLClassLoader(Array(catalyst.getLocation), null)) { loader =>
+      assert(loader.getResource(registration) === null)
+    }
   }
 }

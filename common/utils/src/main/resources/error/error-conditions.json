@@ -3441,7 +3441,7 @@
     "subClass" : {
       "DESTINATION_EXISTS" : {
         "message" : [
-          "A file already exists at the path. A FileRef never overwrites a file."
+          "A file already exists at the path, and the write leaves it unchanged."
         ]
       },
       "FAILED_TO_WRITE_FILE" : {

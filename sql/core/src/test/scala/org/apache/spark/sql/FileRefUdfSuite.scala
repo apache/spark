@@ -248,6 +248,16 @@ class FileRefUdfSuite extends QueryTest with SharedSparkSession {
         readDf.explain()
         val copy = new File(readDf.collect().head.getString(0))
         assert(!copy.exists())
+
+        // A filter over the local relation, whose condition calls a UDF that writes a file.
+        val filtered = new File(dir, "filtered.txt")
+        val filterWrite = udf((name: String) =>
+          FileRef.fromBytes(utf8(name), filtered.toURI.toString))
+        val filterDf = Seq("filter").toDF("name").filter(filterWrite(col("name")).isNotNull)
+        filterDf.explain()
+        assert(!filtered.exists())
+        assert(filterDf.collect().toSeq === Seq(Row("filter")))
+        assert(filtered.exists())
       }
     }
   }
@@ -310,6 +320,28 @@ class FileRefUdfSuite extends QueryTest with SharedSparkSession {
         val copy = FileRef.fromLocalFile(local, s"$SCHEME://${dir.getAbsolutePath}/b")
         assert(copy.size === 4L && copy.checksum === "ETAG:\"etag-4\"")
       }
+    }
+  }
+
+  test("the I/O methods on the driver use the Hadoop configuration of the SparkContext") {
+    // The scheme is known only to the configuration of the SparkContext. The task fallback is
+    // made from the SQL settings and the SparkConf, so it does not know the scheme either.
+    val hadoopConf = spark.sparkContext.hadoopConfiguration
+    hadoopConf.set(s"fs.$SCHEME.impl", classOf[EtagFileSystem].getName)
+    hadoopConf.set(s"fs.$SCHEME.impl.disable.cache", "true")
+    try {
+      withTempDir { dir =>
+        val path = s"$SCHEME://${dir.getAbsolutePath}/a.txt"
+        val written = FileRef.fromBytes(utf8("0123456789"), path)
+        assert(written === new FileRef(path, null, 10L, "text/plain", "ETAG:\"etag-10\""))
+        assert(Utils.tryWithResource(written.open())(in => text(in.readAllBytes())) ===
+          "0123456789")
+        val local = written.asLocalFile()
+        assert(text(Files.readAllBytes(local.toPath)) === "0123456789")
+      }
+    } finally {
+      hadoopConf.unset(s"fs.$SCHEME.impl")
+      hadoopConf.unset(s"fs.$SCHEME.impl.disable.cache")
     }
   }
 

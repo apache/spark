@@ -187,8 +187,8 @@ object LoadFileContent {
   /**
    * Whether evaluating `e` reads a file: it contains a FILE cast or a resolved Scala or Java UDF
    * whose arguments or result hold a FILE. A planner that evaluates a deterministic expression on
-   * the driver while a query is analyzed, optimized or explained checks this first, so that no file
-   * read there. What each does with such an expression:
+   * the driver while a query is analyzed, optimized or explained checks this first, so that no
+   * file is read there. What each does with such an expression:
    *  - Partition pruning of V1 and V2 file sources and of Hive tables, DSv2 partition
    *    predicates, metadata-only queries, `ConvertToLocalRelation` and outer join elimination
    *    leave the read to the tasks: the filter or projection stays where it is, and the query
@@ -218,7 +218,7 @@ object LoadFileContent {
   def readsFileInExpression(e: Expression): Boolean =
     e.containsAnyPattern(LOAD_FILE_CONTENT, SCALA_UDF) && e.exists {
       case _: LoadFileContent => true
-      case udf: ScalaUDF => hasFileUdf(udf)
+      case udf: ScalaUDF if udf.resolved => ScalaUDF.holdsFile(udf)
       case _ => false
     }
 

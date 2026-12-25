@@ -97,19 +97,26 @@ trait FileStorageInterface extends Closeable {
   /**
    * The metadata of the file at `path`. Throws the Hadoop FileSystem exceptions unmapped:
    * FileNotFoundException, AccessDeniedException / AccessControlException,
-   * PathIsDirectoryException for a directory and InvalidFilePathException for a path Hadoop cannot
-   * parse; callers map them
-   * to their own error conditions.
+   * PathIsDirectoryException for a directory and IllegalArgumentException for a path Hadoop
+   * cannot parse. Callers map them to their own error conditions.
    */
   def getFileMetadata(path: String): FileMetadata
 
   /**
    * Writes a file at `path` with `write` and returns its metadata. With `overwrite` false the
-   * write is put-if-absent: an existing file is kept and FileAlreadyExistsException is thrown.
-   * On failure, an abortable stream is aborted. With non-abortable streams, failed put-if-absent
-   * writes are removed on HDFS and the built-in local file systems on a best-effort basis. Other
-   * writes may leave partial content, and writes may be visible before they finish. Exceptions
-   * are thrown unmapped, as for getFileMetadata.
+   * write is put-if-absent where the file system checks for an existing file and creates the new
+   * one in one atomic step, as the Hadoop FileSystem specification expects and HDFS does: an
+   * existing file is kept and FileAlreadyExistsException is thrown. An object store that publishes
+   * a file only when its stream is closed, such as S3A, can let two overlapping put-if-absent
+   * writes of one path both succeed, the one closed later replacing the other's file, and whether
+   * it detects an existing file depends on its connector and settings.
+   *
+   * On failure before the stream is closed, an abortable stream is aborted. With non-abortable
+   * streams, failed put-if-absent writes are removed on HDFS and the built-in local file systems
+   * on a best-effort basis. A failure of the metadata lookup after the stream is closed is handled
+   * the same way, since the file is complete and can no longer be aborted; on other file systems
+   * the file stays. Other writes may leave partial content, and writes may be visible before they
+   * finish. Exceptions are thrown unmapped, as for getFileMetadata.
    */
   def writeFile(path: String, overwrite: Boolean)(write: OutputStream => Unit): FileMetadata
 
@@ -205,32 +212,40 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
       write: OutputStream => Unit): FileMetadata = {
     val hadoopPath = new Path(path)
     val fs = hadoopPath.getFileSystem(hadoopConf)
+    // HDFS and the built-in local file systems check for a conflict at create time. Do not
+    // delete on overwrite or elsewhere: the path might hold an old or competing upload.
+    val createsEagerly = fs.getUri.getScheme == "hdfs" ||
+      fs.getClass == classOf[LocalFileSystem] || fs.getClass == classOf[RawLocalFileSystem]
     val out = fs.create(hadoopPath, overwrite)
     var closing = false
+    var closed = false
     try {
       write(out)
       closing = true
       out.close()
+      closed = true
+      getFileMetadata(path)
     } catch {
       case e: Throwable =>
-        if (out.hasCapability(StreamCapabilities.ABORTABLE_STREAM)) {
+        if (closed) {
+          // The file is complete, so it cannot be aborted any more. Only a put-if-absent file
+          // that the create checked for is removed; the others stay.
+          if (!overwrite && createsEagerly) {
+            try fs.delete(hadoopPath, false) catch { case NonFatal(_) => }
+          }
+        } else if (out.hasCapability(StreamCapabilities.ABORTABLE_STREAM)) {
           // Closing can publish an incomplete upload. Aborting discards it instead.
           try out.abort() catch { case NonFatal(_) => }
         } else {
           if (!closing) {
             try out.close() catch { case NonFatal(_) => }
           }
-          // HDFS and the built-in local file systems check for a conflict at create time. Do not
-          // delete on overwrite or elsewhere: the path might hold an old or competing upload.
-          val createsEagerly = fs.getUri.getScheme == "hdfs" ||
-            fs.getClass == classOf[LocalFileSystem] || fs.getClass == classOf[RawLocalFileSystem]
           if (!overwrite && createsEagerly) {
             try fs.delete(hadoopPath, false) catch { case NonFatal(_) => }
           }
         }
         throw e
     }
-    getFileMetadata(path)
   }
 
   // TODO: whether the uri of a FILE value is an encoded URI or a Hadoop path string is left to

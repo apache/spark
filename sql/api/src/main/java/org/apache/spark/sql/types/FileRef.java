@@ -165,7 +165,8 @@ public final class FileRef implements Serializable {
    * when the task that called this method completes, or, outside a task, when the JVM exits. Do not
    * use it after that.
    *
-   * <p>Fails as {@link #open()} does.
+   * <p>Fails as {@link #open()} does. A failure to create or write the local copy, such as a full
+   * local disk, throws an {@link java.io.UncheckedIOException}.
    */
   public File asLocalFile() {
     return storage("asLocalFile").asLocalFile(this);
@@ -187,8 +188,13 @@ public final class FileRef implements Serializable {
   /**
    * Writes {@code bytes} to a new file at {@code destinationPath} and returns a reference to it.
    *
-   * <p>An existing file is never overwritten: the call fails with
-   * {@code FILE_TYPE_WRITE_ERROR.DESTINATION_EXISTS} and leaves it as it is. The reference has
+   * <p>Where the file system checks for an existing file and creates the new one in one atomic
+   * step, as the Hadoop FileSystem specification expects and HDFS does, an existing file is never
+   * overwritten: the call fails with {@code FILE_TYPE_WRITE_ERROR.DESTINATION_EXISTS} and leaves it
+   * as it is. An object store that publishes a file only when its write completes, such as S3A,
+   * can let two calls that write one destination at the same time both succeed, and the file of
+   * the one that finishes later then replaces the other's. Whether such a store detects an existing
+   * file at all depends on its connector and settings. The reference has
    * {@code destinationPath} as its {@code uri}, the length of the file as its {@code size}, the
    * object-store etag of the file, when the file system reports one, as its {@code checksum}, and
    * {@code contentType} as its content type.

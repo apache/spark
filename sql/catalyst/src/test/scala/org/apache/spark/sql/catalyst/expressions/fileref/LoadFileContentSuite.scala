@@ -277,6 +277,17 @@ class LoadFileContentSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(!LoadFileContent.readsFile(plainUdf))
     assert(!LoadFileContent.readsFile(unresolvedUdf))
 
+    // A resolved FILE UDF nested in the arguments of a UDF without FILE types, and among the
+    // arguments of an unresolved UDF.
+    val nestedArgument = ScalaUDF((_: Any) => "x", StringType, Seq(fileArgument))
+    val unresolvedParent = ScalaUDF((_: Any, _: Any) => "x", StringType,
+      Seq(fileResult, UnresolvedAttribute("g")))
+    assert(!unresolvedParent.resolved)
+    for (udf <- Seq(nestedArgument, unresolvedParent)) {
+      assert(LoadFileContent.readsFile(udf))
+      assert(LoadFileContent.readsFileInExpression(udf))
+    }
+
     val subqueryUdf = ScalaUDF((_: Any) => "x", StringType,
       Seq(Literal.create(null, FileType())))
     val subquery = ScalarSubquery(Project(Seq(Alias(subqueryUdf, "s")()), LocalRelation()))

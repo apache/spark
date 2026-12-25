@@ -21,7 +21,7 @@ import java.net.URI
 import java.nio.file.Files
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{Abortable, FileAlreadyExistsException, FileSystem, FSDataOutputStream, Path, RawLocalFileSystem, StreamCapabilities}
+import org.apache.hadoop.fs.{Abortable, FileAlreadyExistsException, FileStatus, FileSystem, FSDataOutputStream, Path, RawLocalFileSystem, StreamCapabilities}
 
 import org.apache.spark.SparkFunSuite
 
@@ -80,6 +80,49 @@ class HadoopFileStorageWriteSuite extends SparkFunSuite {
     }
   }
 
+  test("a failed metadata lookup after close removes an eager put-if-absent file") {
+    val conf = new Configuration()
+    conf.setClass("fs.hdfs.impl", classOf[EagerFileSystem], classOf[RawLocalFileSystem])
+    conf.setBoolean("fs.hdfs.impl.disable.cache", true)
+    val storage = new HadoopFileStorage(conf)
+    withTempDir { dir =>
+      val file = new File(dir, "failed.status-fails")
+      val e = intercept[IOException] {
+        storage.writeFile(s"hdfs://test${file.getAbsolutePath}", overwrite = false)(_.write(1))
+      }
+      assert(e.getMessage === "status failed")
+      // The complete file is removed, so a retry does not find DESTINATION_EXISTS.
+      assert(!file.exists())
+    }
+  }
+
+  test("a failed metadata lookup after close keeps the file on other file systems") {
+    withTempDir { dir =>
+      val file = new File(dir, "kept.status-fails")
+      val e = intercept[IOException] {
+        bufferedStorage.writeFile(storagePath(file), overwrite = false)(_.write(1))
+      }
+      assert(e.getMessage === "status failed")
+      assert(Files.readAllBytes(file.toPath).toSeq === Seq[Byte](1))
+    }
+  }
+
+  test("a failed metadata lookup after close keeps the old file on an eager overwrite") {
+    val conf = new Configuration()
+    conf.setClass("fs.hdfs.impl", classOf[EagerFileSystem], classOf[RawLocalFileSystem])
+    conf.setBoolean("fs.hdfs.impl.disable.cache", true)
+    val storage = new HadoopFileStorage(conf)
+    withTempDir { dir =>
+      val file = new File(dir, "overwrite.status-fails")
+      Files.write(file.toPath, Array[Byte](1))
+      val e = intercept[IOException] {
+        storage.writeFile(s"hdfs://test${file.getAbsolutePath}", overwrite = true)(_.write(2))
+      }
+      assert(e.getMessage === "status failed")
+      assert(Files.readAllBytes(file.toPath).toSeq === Seq[Byte](2))
+    }
+  }
+
   test("a non-abortable conditional create can find a collision on close") {
     withTempDir { dir =>
       val file = new File(dir, "existing.non-abortable")
@@ -105,6 +148,8 @@ object HadoopFileStorageWriteSuite {
   private def storagePath(file: File): String = s"$Scheme:${file.getAbsolutePath}"
 
   // Exercises the HDFS cleanup decision with an eager local create, without starting a NameNode.
+  // A destination whose name ends with `.status-fails` has a metadata lookup that fails after the
+  // file is created, as a file system does when the file is not visible to a lookup.
   class EagerFileSystem extends RawLocalFileSystem {
     override def getUri: URI = URI.create("hdfs://test/")
 
@@ -113,12 +158,23 @@ object HadoopFileStorageWriteSuite {
 
     override def delete(path: Path, recursive: Boolean): Boolean =
       FileSystem.getLocal(getConf).getRawFileSystem.delete(new Path(path.toUri.getPath), recursive)
+
+    override def getFileStatus(path: Path): FileStatus = {
+      if (path.getName.endsWith(".status-fails")) throw new IOException("status failed")
+      super.getFileStatus(path)
+    }
   }
 
   // Models connectors that publish or check for a collision only on close, without requiring an
-  // object store. The destination name selects an injected close failure or a non-abortable stream.
+  // object store. The destination name selects an injected close failure, a non-abortable stream
+  // or a failing metadata lookup, as in EagerFileSystem.
   class BufferedFileSystem extends RawLocalFileSystem {
     override def getUri: URI = URI.create(s"$Scheme:///")
+
+    override def getFileStatus(path: Path): FileStatus = {
+      if (path.getName.endsWith(".status-fails")) throw new IOException("status failed")
+      super.getFileStatus(path)
+    }
 
     override def create(path: Path, overwrite: Boolean): FSDataOutputStream = {
       val buffer = new ByteArrayOutputStream()
