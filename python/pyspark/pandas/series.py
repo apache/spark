@@ -1586,7 +1586,7 @@ class Series(Frame, IndexOpsMixin, Generic[T]):
         """
         if name is not None:
             renamed = self.rename(name)
-        elif self._column_label is None:
+        elif self.name is None:
             renamed = self.rename(DEFAULT_SERIES_NAME)
         else:
             renamed = self
