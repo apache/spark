@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.streaming.WriteToStream
 import org.apache.spark.sql.catalyst.trees.TreeNode
-import org.apache.spark.sql.catalyst.trees.TreePattern.{LATERAL_COLUMN_ALIAS_REFERENCE, PLAN_EXPRESSION, UNRESOLVED_WINDOW_EXPRESSION}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{LATERAL_COLUMN_ALIAS_REFERENCE, METRIC_VIEW_PLACEHOLDER, PLAN_EXPRESSION, UNRESOLVED_WINDOW_EXPRESSION}
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, MetadataColumnHelper, StoredExpressionText, StringUtils, TypeUtils}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, LookupCatalog, SupportsWrite, TableCapability}
 import org.apache.spark.sql.connector.catalog.constraints.Check
@@ -716,7 +716,10 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               errorClass = "UNSUPPORTED_GROUPING_EXPRESSION", messageParameters = Map.empty))
           // `ResolveMetricView` replaces each `measure()` that reads a measure of a metric view, so
           // a remaining one cannot be evaluated. Like `Grouping`, it has a lower priority.
-          case m: Measure =>
+          // The ones in a waiting aggregate remain because a HAVING or ORDER BY clause above it
+          // failed to resolve, so the error of that clause is reported instead.
+          case m: Measure
+              if !CheckAnalysis.waitingMetricViewAggregates(plan).exists(_ eq operator) =>
             if (stagedError.isEmpty) stagedError = Some(() => m.failAnalysis(
               errorClass = "INVALID_MEASURE_FUNCTION_USAGE",
               messageParameters = Map("sqlExpr" -> toSQLExpr(m))))
@@ -1549,6 +1552,30 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
         expression.exists(_.isInstanceOf[ScalarSubquery])
       }
     }
+  }
+}
+
+object CheckAnalysis {
+  /**
+   * Returns each aggregate that `ResolveMetricView` keeps on its metric view until
+   * `ResolveAggregateFunctions` has resolved the HAVING clause, which is a `Filter` when the
+   * aggregate has a window function, or the ORDER BY clause above it. Such a clause resolves its
+   * columns with the output of the metric view, and its aggregate functions, e.g. `measure()`, are
+   * added to the aggregate. The lateral column aliases of an aggregate with a HAVING clause must be
+   * resolved as well, because `ResolveMetricView` may move the clause.
+   */
+  def waitingMetricViewAggregates(plan: LogicalPlan): Seq[Aggregate] = {
+    def isPending(e: Expression): Boolean =
+      !e.resolved || AggregateExpression.containsAggregate(e)
+    plan.collect {
+      case UnresolvedHaving(_, a: Aggregate) => a
+      case Filter(cond, a: Aggregate) if isPending(cond) => a
+      case Sort(order, _, a: Aggregate, _) if order.exists(isPending) => a
+      case Sort(order, _, Filter(_, a: Aggregate), _) if order.exists(isPending) => a
+      case f: Filter if UnresolvedHaving.isHaving(f) &&
+          f.containsPattern(LATERAL_COLUMN_ALIAS_REFERENCE) => f
+    }.flatMap(_.collectFirst { case a: Aggregate => a })
+      .filter(_.containsPattern(METRIC_VIEW_PLACEHOLDER))
   }
 }
 

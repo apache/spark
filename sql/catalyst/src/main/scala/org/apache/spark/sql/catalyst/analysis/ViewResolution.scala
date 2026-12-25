@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
+import scala.util.{Success, Try}
+
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
@@ -38,6 +40,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Intersect,
   Join,
   LocalLimit,
+  LocalRelation,
   LogicalPlan,
   Offset,
   Project,
@@ -57,7 +60,7 @@ import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2RelationBase
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.metricview.logical.MetricViewPlaceholder
+import org.apache.spark.sql.metricview.logical.{DimensionInputColumn, MeasureInputColumn, MetricViewMeasures, MetricViewPlaceholder}
 import org.apache.spark.sql.types.{
   ArrayType,
   CharType,
@@ -137,7 +140,57 @@ object ViewResolution {
     val newChild = resolveInViewContext(
       metricView.metadata, isTempView = false, metricView, metricView.child, resolveChild)
     checkAnalysis(newChild)
-    metricView.copy(child = newChild)
+    resolveMeasures(metricView.copy(child = newChild), resolveChild)
+  }
+
+  /**
+   * Resolves the measures of a metric view over the columns that they can read: the dimensions, and
+   * the source columns that no dimension hides. The metric view outputs the types that they have
+   * now, which can differ from the stored ones, e.g. after the type of a source column changed.
+   * A measure that does not resolve is left as it is, so that only a query that reads it fails.
+   * Each read of the metric view gets its own attributes, as a query can have more than one.
+   */
+  private def resolveMeasures(
+      metricView: MetricViewPlaceholder,
+      resolveChild: LogicalPlan => LogicalPlan): MetricViewPlaceholder = {
+    val columns = metricView.outputMetrics.map(_.newInstance()).zip(metricView.inputColumns)
+    val dimensions = columns.collect { case (a, _: DimensionInputColumn) => a }
+    val resolver = SQLConf.get.resolver
+    val sourceColumns = metricView.child.output
+      .filterNot(a => dimensions.exists(d => resolver(d.name, a.name)))
+      .map(a => Alias(a, a.name)().toAttribute)
+    val view = LocalRelation(sourceColumns ++ dimensions)
+
+    // Returns each measure resolved, with the temporary functions that it calls. If a measure fails
+    // or calls such a function, resolves them one by one to know which one does.
+    def resolve(measures: Seq[Expression]): Seq[(Expression, Seq[String])] = {
+      val (result, tempFunctions) = AnalysisContext.withOwnTempFunctions {
+        Try(resolveChild(MetricViewMeasures(measures, view)))
+      }
+      result match {
+        case Success(MetricViewMeasures(resolved, _))
+            if tempFunctions.isEmpty || measures.length == 1 =>
+          resolved.map(_ -> tempFunctions)
+        case _ if measures.length > 1 => measures.flatMap(m => resolve(Seq(m)))
+        case _ => measures.map(_ -> Nil)
+      }
+    }
+
+    val measures = columns.collect { case (a, m: MeasureInputColumn) => a.exprId -> m.expr }
+    val resolvedMeasures = measures.map(_._1).zip(resolve(measures.map(_._2))).toMap
+    val (outputMetrics, inputColumns) = columns.map {
+      case (a, m: MeasureInputColumn) =>
+        resolvedMeasures(a.exprId) match {
+          case (expr, _) if !expr.resolved => (a, m)
+          case (expr, tempFunctions) if expr.references.subsetOf(view.outputSet) =>
+            (a.withDataType(expr.dataType), m.copy(expr = expr, tempFunctions = tempFunctions))
+          // `expr` reads a column that a rule added to the plan, e.g. the one of `window()`.
+          case (expr, _) => (a.withDataType(expr.dataType), m)
+        }
+      case other => other
+    }.unzip
+    metricView.copy(
+      inputColumns = inputColumns, outputMetrics = outputMetrics, sourceColumns = sourceColumns)
   }
 
   /**
