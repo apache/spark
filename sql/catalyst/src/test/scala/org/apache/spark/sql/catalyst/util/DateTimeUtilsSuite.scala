@@ -2375,8 +2375,8 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
         timeBucketFromTimestampDTInterval(MICROS_PER_DAY, Long.MaxValue - 1, 0L, zone)
       }
     }
-    // A bucket under a day is an internal error, since only GAP FILL calls this search, and only
-    // with a bucket of a day or more.
+    // A bucket under a day is an internal error, since only GAP FILL calls
+    // `timeBucketAndNextFromTimestampDTInterval`, and only with a bucket of a day or more.
     checkError(
       exception = intercept[SparkException] {
         timeBucketAndNextFromTimestampDTInterval(MICROS_PER_HOUR, 0L, 0L, la)
