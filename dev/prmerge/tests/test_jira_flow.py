@@ -665,19 +665,22 @@ class ChooseJiraAssigneeTests(unittest.TestCase):
         """Run choose_jira_assignee with the reporter, self.bob, as the only candidate.
 
         Returns (outcome, input mock, stdout): the outcome is the chosen user, or the EOFError or
-        SystemExit that ended the prompt. A prompt after the answers ran out fails the test.
+        SystemExit that ended the prompt. A prompt after the answers ran out fails the test, and so
+        does an error the retry loop caught and reported, or a call to clean_up: the retry after
+        such an error asks for an assignee again, as a declined grant does, so the answers alone
+        cannot tell the two apart.
         """
         issue = SimpleNamespace(
             key="SPARK-1234",
             fields=SimpleNamespace(reporter=self.bob, comment=SimpleNamespace(comments=[])),
         )
-        output = io.StringIO()
+        output, errors, clean_up = io.StringIO(), io.StringIO(), Mock()
         with (
-            patch.dict(script.choose_jira_assignee.__globals__, jira_ops=writer, clean_up=Mock()),
+            patch.dict(script.choose_jira_assignee.__globals__, jira_ops=writer, clean_up=clean_up),
             # KeyboardInterrupt is the one exception the retry loop has always let through.
             patch("builtins.input", side_effect=[*answers, KeyboardInterrupt]) as user_input,
             redirect_stdout(output),
-            redirect_stderr(io.StringIO()),
+            redirect_stderr(errors),
         ):
             try:
                 outcome = script.choose_jira_assignee(issue)
@@ -685,6 +688,9 @@ class ChooseJiraAssigneeTests(unittest.TestCase):
                 self.fail("prompted again after the answers ran out")
             except (EOFError, SystemExit) as e:
                 outcome = e
+        self.assertEqual(errors.getvalue(), "")
+        self.assertNotIn("Error assigning JIRA", output.getvalue())
+        clean_up.assert_not_called()
         return outcome, user_input, output.getvalue()
 
     def _unassignable_client(self):
