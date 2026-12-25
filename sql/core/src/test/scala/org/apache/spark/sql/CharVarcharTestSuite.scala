@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql
 
+import java.io.File
+import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.util.Try
@@ -24,9 +26,14 @@ import scala.util.Try
 import org.apache.logging.log4j.Level
 
 import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException, SparkThrowable}
-import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.catalyst.{InternalRow, QualifiedTableName, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
-import org.apache.spark.sql.catalyst.analysis.resolver.ResolverGuard
+import org.apache.spark.sql.catalyst.analysis.resolver.{
+  ExplicitlyUnsupportedResolverFeature,
+  ResolutionGap,
+  ResolverGuard
+}
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{
   Alias, ArrayJoin, Attribute, AttributeReference, Cast, Concat, EqualTo, Expression, GreaterThan,
@@ -39,20 +46,36 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, V2ExpressionBuilder}
 import org.apache.spark.sql.classic.Dataset
-import org.apache.spark.sql.connector.SchemaRequiredDataSource
-import org.apache.spark.sql.connector.catalog.{
-  CatalogV2Util, InMemoryPartitionTableCatalog, InMemoryRowLevelOperationTableCatalog, InMemoryTable
+import org.apache.spark.sql.connector.{
+  RangeInputPartition, SchemaRequiredDataSource, SimpleBatchTable, SimpleScanBuilder,
+  V2InMemoryRelationCatalog
 }
-import org.apache.spark.sql.execution.datasources.{ApplyCharTypePadding, LogicalRelation}
+import org.apache.spark.sql.connector.catalog.{
+  CatalogManager, CatalogV2Util, Identifier, InMemoryPartitionTableCatalog,
+  InMemoryRowLevelOperationTableCatalog, InMemoryTable, Table, TableProvider
+}
+import org.apache.spark.sql.connector.expressions.Transform
+import org.apache.spark.sql.connector.read.{
+  InputPartition, PartitionReader, PartitionReaderFactory, ScanBuilder
+}
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
+import org.apache.spark.sql.execution.command.DropTableCommand
+import org.apache.spark.sql.execution.datasources.{
+  ApplyCharTypePadding, CatalogFileIndex, FileIndex, HadoopFsRelation, InMemoryFileIndex,
+  LogicalRelation
+}
 import org.apache.spark.sql.execution.datasources.v2.{
   DataSourceV2Relation, DataSourceV2ScanRelation, PushDownUtils
 }
 import org.apache.spark.sql.functions
-import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.sources.SimpleInsertSource
+import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
+import org.apache.spark.sql.sources.{
+  BaseRelation, InsertableRelation, SchemaRelationProvider, SimpleInsertSource, TableScan
+}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
-import org.apache.spark.tags.DataSourceV2Test
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.apache.spark.tags.{DataSourceV2Test, SlowSQLTest}
 import org.apache.spark.unsafe.types.UTF8String
 
 // The base trait for char/varchar tests that need to be run with different table implementations.
@@ -831,6 +854,153 @@ trait CharVarcharTestSuite extends QueryTest {
     }
   }
 
+  test("SPARK-62675: char type comparison with a subquery that returns a constant string") {
+    def checkTable(): Unit = {
+      // A subquery that returns a constant string is padded like the string literal, so each
+      // condition returns the same rows as the condition with the literal.
+      Seq(
+        "c = (SELECT 'US')" -> "c = 'US'",
+        "(SELECT 'US') = c" -> "'US' = c",
+        "c <> (SELECT 'US')" -> "c <> 'US'",
+        "c < (SELECT 'US')" -> "c < 'US'",
+        "c = (SELECT v FROM (SELECT 'US' AS v) s)" -> "c = 'US'",
+        "c = (SELECT 'US    ')" -> "c = 'US    '",
+        "c = (SELECT CAST(NULL AS STRING))" -> "c = CAST(NULL AS STRING)",
+        "c IN ('XX', (SELECT 'US'))" -> "c IN ('XX', 'US')",
+        "c IN ((SELECT 'US'), (SELECT 'DE'))" -> "c IN ('US', 'DE')",
+        "c IN ('XX', (SELECT 'US    '))" -> "c IN ('XX', 'US    ')",
+        "c NOT IN ('XX', (SELECT 'US'))" -> "c NOT IN ('XX', 'US')",
+        "c IN (SELECT 'US' AS v)" -> "c IN ('US')",
+        "c IN (SELECT 'US    ' AS v)" -> "c IN ('US    ')",
+        "c NOT IN (SELECT 'US' AS v)" -> "c NOT IN ('US')",
+        "c = (WITH k AS (SELECT 'US' AS v) SELECT v FROM k)" -> "c = 'US'",
+        "c = (SELECT 'US' FROM (SELECT 1) s)" -> "c = 'US'",
+        "c = (SELECT v FROM (SELECT 'US' AS v, 1 AS x) s)" -> "c = 'US'",
+        "c IN ('DE', (SELECT 'US' FROM (SELECT 1) s))" -> "c IN ('DE', 'US')",
+        "c IN (SELECT 'US' AS v FROM (SELECT 1) s)" -> "c IN ('US')",
+        "c = (SELECT 'US' LIMIT 1)" -> "c = 'US'",
+        "c = (SELECT 'US' AS v ORDER BY v)" -> "c = 'US'",
+        "c = (SELECT DISTINCT 'US')" -> "c = 'US'",
+        "c = (SELECT 'US' WHERE true)" -> "c = 'US'",
+        "c IN ('DE', (SELECT 'US' LIMIT 1))" -> "c IN ('DE', 'US')",
+        "c IN (SELECT 'US' AS v LIMIT 1)" -> "c IN ('US')",
+        "c = (SELECT regexp_replace('UXS', 'X', ''))" -> "c = 'US'",
+        "c IN ('US', (SELECT CAST(NULL AS STRING)))" -> "c IN ('US', CAST(NULL AS STRING))",
+        "c IN (SELECT CAST(NULL AS STRING))" -> "c IN (CAST(NULL AS STRING))",
+        "c = (SELECT v AS w FROM (SELECT 'US' AS v) s)" -> "c = 'US'",
+        "c = (SELECT w FROM (SELECT 'US') s(w))" -> "c = 'US'",
+        "c = (WITH k(w) AS (SELECT 'US') SELECT w FROM k)" -> "c = 'US'",
+        // A constant subquery is padded with the string literals when the list mixes padding.
+        "c IN (s, (SELECT 'US'))" -> "c IN (s, 'US')",
+        "c IN ((SELECT 'US'), s, 'XX')" -> "c IN ('US', s, 'XX')",
+        "c NOT IN (s, (SELECT 'US'))" -> "c NOT IN (s, 'US')"
+      ).foreach { case (cond, literalCond) =>
+        withClue(cond) {
+          checkAnswer(
+            sql(s"SELECT id FROM t WHERE $cond"),
+            sql(s"SELECT id FROM t WHERE $literalCond"))
+        }
+      }
+      checkAnswer(sql("SELECT id FROM t WHERE c = (SELECT 'US')"), Seq(Row(1), Row(3)))
+      checkAnswer(sql("SELECT id FROM t WHERE c <> (SELECT 'US')"), Row(2))
+      // The literal element of the list is padded too.
+      checkAnswer(
+        sql("SELECT id FROM t WHERE c IN ('DE', (SELECT 'US'))"),
+        Seq(Row(1), Row(2), Row(3)))
+      checkAnswer(sql("SELECT id FROM t WHERE c NOT IN ('DE', (SELECT 'US'))"), Nil)
+      checkAnswer(
+        sql("SELECT id FROM t WHERE c = (SELECT 'US' FROM (SELECT 1) s)"),
+        Seq(Row(1), Row(3)))
+
+      // A constant read through a CTE.
+      Seq(
+        "c = (SELECT v FROM k)",
+        "c IN ('XX', (SELECT v FROM k))",
+        "c IN (SELECT v FROM k)").foreach { cond =>
+        withClue(cond) {
+          checkAnswer(
+            sql(s"WITH k AS (SELECT 'US' AS v) SELECT id FROM t WHERE $cond"),
+            Seq(Row(1), Row(3)))
+        }
+      }
+      checkAnswer(
+        sql("WITH k AS (SELECT 'US' AS v) SELECT id FROM t WHERE c NOT IN (SELECT v FROM k)"),
+        Row(2))
+
+      // A constant read from a CTE column other than the first.
+      Seq(
+        "c = (SELECT cc FROM p)" -> Seq(Row(1), Row(3)),
+        "c IN ('XX', (SELECT cc FROM p))" -> Seq(Row(1), Row(3)),
+        "c IN (SELECT cc FROM p)" -> Seq(Row(1), Row(3)),
+        "c NOT IN (SELECT cc FROM p)" -> Seq(Row(2))).foreach { case (cond, expected) =>
+        withClue(cond) {
+          checkAnswer(
+            sql(s"WITH p AS (SELECT 1 AS n, 'US' AS cc) SELECT id FROM t WHERE $cond"),
+            expected)
+        }
+      }
+
+      // A constant read through a view.
+      Seq("spark_catalog.default.v_us", "tv_us").foreach { view =>
+        Seq(
+          s"c = (SELECT v FROM $view)",
+          s"c IN ('XX', (SELECT v FROM $view))",
+          s"c IN (SELECT v FROM $view)").foreach { cond =>
+          withClue(cond) {
+            checkAnswer(sql(s"SELECT id FROM t WHERE $cond"), Seq(Row(1), Row(3)))
+          }
+        }
+      }
+
+      // The subquery is padded when it runs if the optimizer keeps it.
+      Seq(
+        "c = (SELECT v FROM k)",
+        "c IN ('XX', (SELECT v FROM k))",
+        "c IN (SELECT v FROM k)").foreach { cond =>
+        withClue(cond) {
+          checkAnswer(
+            sql(s"WITH k AS MATERIALIZED (SELECT 'US' AS v) SELECT id FROM t WHERE $cond"),
+            Seq(Row(1), Row(3)))
+        }
+      }
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key ->
+          "org.apache.spark.sql.catalyst.optimizer.OptimizeOneRowRelationSubquery") {
+        Seq(
+          "c = (SELECT 'US')",
+          "c IN ('XX', (SELECT 'US'))",
+          "c IN (SELECT 'US' AS v)").foreach { cond =>
+          withClue(cond) {
+            checkAnswer(sql(s"SELECT id FROM t WHERE $cond"), Seq(Row(1), Row(3)))
+          }
+        }
+      }
+
+      // A subquery that returns a STRING column is compared without padding, like the column.
+      Seq(
+        "c = (SELECT s FROM t WHERE id = 1)",
+        "c = s",
+        "c IN (SELECT s FROM t)").foreach { cond =>
+        withClue(cond) {
+          checkAnswer(sql(s"SELECT id FROM t WHERE $cond"), Nil)
+        }
+      }
+    }
+
+    withTable("t") {
+      withView("spark_catalog.default.v_us", "tv_us") {
+        sql(s"CREATE TABLE t(id INT, c CHAR(5), s STRING) USING $format")
+        sql("INSERT INTO t VALUES (1, 'US', 'US'), (2, 'DE', 'DE'), (3, 'US', 'US')")
+        sql("CREATE VIEW spark_catalog.default.v_us AS SELECT 'US' AS v")
+        sql("CREATE TEMPORARY VIEW tv_us AS SELECT 'US' AS v")
+        checkTable()
+        // Without read-side padding the column is padded in the predicate instead of at scan.
+        withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+          checkTable()
+        }
+      }
+    }
+  }
+
   test("char type comparison: partition pruning") {
     withTable("t") {
       sql(s"CREATE TABLE t(i INT, c1 CHAR(2), c2 VARCHAR(5)) USING $format PARTITIONED BY (c1, c2)")
@@ -1079,6 +1249,144 @@ trait CharVarcharTestSuite extends QueryTest {
     }
   }
 
+  test("SPARK-62939: char type comparison: IN subquery returning a CHAR column") {
+    // `v IN (SELECT c FROM ...)` must return what `EXISTS (SELECT 1 FROM ... WHERE c = v)` returns,
+    // where the equality pads the shorter CHAR column to the length of the longer one. A STRING
+    // column returned by the subquery is compared unpadded, as `c = s` is. Each IN query is
+    // checked against its EXISTS query, with <IN> and <EXISTS> both negated or neither. No column
+    // holds NULL, so NOT IN returns what NOT EXISTS returns.
+    val inAndExists: Seq[(String, String)] = Seq(
+      // A CHAR(5) value and a CHAR(8) column, and the other way around.
+      "SELECT id FROM t5 WHERE c5 <IN> (SELECT c8 FROM t8)" ->
+        "SELECT id FROM t5 WHERE <EXISTS> (SELECT 1 FROM t8 WHERE t8.c8 = t5.c5)",
+      "SELECT id FROM t8 WHERE c8 <IN> (SELECT c5 FROM t5)" ->
+        "SELECT id FROM t8 WHERE <EXISTS> (SELECT 1 FROM t5 WHERE t5.c5 = t8.c8)",
+      // Multiple columns, each padded with the column at its position.
+      "SELECT id FROM t5 WHERE (c5, s) <IN> (SELECT c8, s FROM t8)" ->
+        "SELECT id FROM t5 WHERE <EXISTS> (SELECT 1 FROM t8 WHERE t8.c8 = t5.c5 AND t8.s = t5.s)",
+      "SELECT id FROM t8 WHERE (s, c8) <IN> (SELECT s, c5 FROM t5)" ->
+        "SELECT id FROM t8 WHERE <EXISTS> (SELECT 1 FROM t5 WHERE t5.s = t8.s AND t5.c5 = t8.c8)",
+      "SELECT id FROM t5 WHERE (c5, c5) <IN> (SELECT c8, k FROM t8)" ->
+        "SELECT id FROM t5 WHERE <EXISTS> (SELECT 1 FROM t8 WHERE t8.c8 = t5.c5 AND t8.k = t5.c5)",
+      // A correlated subquery.
+      "SELECT id FROM t5 WHERE c5 <IN> (SELECT c8 FROM t8 WHERE t8.id = t5.id)" ->
+        "SELECT id FROM t5 WHERE <EXISTS> (SELECT 1 FROM t8 WHERE t8.id = t5.id AND t8.c8 = t5.c5)",
+      // A correlated subquery whose correlation reads the padded column.
+      "SELECT id FROM t8 WHERE c8 <IN> (SELECT c5 FROM t5 WHERE t5.c5 = t8.c8)" ->
+        "SELECT id FROM t8 WHERE <EXISTS> (SELECT 1 FROM t5 WHERE t5.c5 = t8.c8)",
+      // A value that is an outer reference.
+      ("SELECT id FROM t5 WHERE EXISTS (SELECT 1 FROM t8 WHERE t8.id = t5.id AND " +
+        "t5.c5 <IN> (SELECT c8 FROM t8))") ->
+        ("SELECT id FROM t5 WHERE EXISTS (SELECT 1 FROM t8 WHERE t8.id = t5.id) AND " +
+        "<EXISTS> (SELECT 1 FROM t8 WHERE t8.c8 = t5.c5)"),
+      // A STRING column, compared unpadded.
+      "SELECT id FROM t5 WHERE c5 <IN> (SELECT k FROM t8)" ->
+        "SELECT id FROM t5 WHERE <EXISTS> (SELECT 1 FROM t8 WHERE t8.k = t5.c5)",
+      // A CHAR column of the same length.
+      "SELECT id FROM t5 WHERE c5 <IN> (SELECT c5 FROM t5 x WHERE x.id = 1)" ->
+        "SELECT id FROM t5 WHERE <EXISTS> (SELECT 1 FROM t5 x WHERE x.id = 1 AND x.c5 = t5.c5)")
+
+    Seq("true", "false").foreach { readSidePadding =>
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> readSidePadding) {
+        withTable("t5", "t8") {
+          sql(s"CREATE TABLE t5(id INT, c5 CHAR(5), s STRING) USING $format")
+          sql("INSERT INTO t5 VALUES (1, 'AB1', 'x'), (2, 'CD22', 'y'), (3, 'EF333', 'z')")
+          sql(s"CREATE TABLE t8(id INT, c8 CHAR(8), s STRING, k STRING) USING $format")
+          sql("INSERT INTO t8 VALUES (1, 'AB1', 'x', 'AB1  '), (2, 'EF333', 'q', 'CD22'), " +
+            "(3, 'EF333', 'z', 'EF333'), (4, 'ZZ9', 'w', 'ZZ9')")
+
+          checkAnswer(sql("SELECT id FROM t5 WHERE c5 IN (SELECT c8 FROM t8)"), Seq(Row(1), Row(3)))
+          checkAnswer(sql("SELECT id FROM t5 WHERE c5 NOT IN (SELECT c8 FROM t8)"), Row(2))
+          checkAnswer(sql("SELECT id FROM t8 WHERE c8 IN (SELECT c5 FROM t5)"),
+            Seq(Row(1), Row(2), Row(3)))
+          checkAnswer(sql("SELECT id FROM t8 WHERE c8 NOT IN (SELECT c5 FROM t5)"), Row(4))
+          checkAnswer(sql("SELECT id FROM t5 WHERE (c5, s) IN (SELECT c8, s FROM t8)"),
+            Seq(Row(1), Row(3)))
+          checkAnswer(sql("SELECT id FROM t5 WHERE c5 IN (SELECT k FROM t8)"), Seq(Row(1), Row(3)))
+          checkAnswer(sql("SELECT id, c5 IN (SELECT c8 FROM t8) FROM t5"),
+            Seq(Row(1, true), Row(2, false), Row(3, true)))
+
+          inAndExists.foreach { case (in, exists) =>
+            Seq(("IN", "EXISTS"), ("NOT IN", "NOT EXISTS")).foreach { case (inKw, existsKw) =>
+              checkAnswer(
+                sql(in.replace("<IN>", inKw)),
+                sql(exists.replace("<EXISTS>", existsKw)))
+            }
+          }
+
+          // The single-pass resolver pads the same way: the dual run fails if the plans of the
+          // two analyzers differ.
+          withSQLConf(
+              SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+              SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+            inAndExists.map(_._1.replace("<IN>", "IN")).foreach { query =>
+              val parsed = spark.sessionState.sqlParser.parsePlan(query)
+              val unsupportedReason = new ResolverGuard(spark.sessionState.catalogManager)
+                .apply(parsed).planUnsupportedReason
+              assert(unsupportedReason.isEmpty, s"$query: $unsupportedReason")
+              sql(query).collect()
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62939: char type comparison: IN subquery over CHAR values stored without padding") {
+    // Values stored without padding, as another writer may store them, are padded when they are
+    // compared, also with read-side padding off, where both CHAR columns of a comparison are
+    // padded. Each IN query is checked against its EXISTS query, as in the test above.
+    val inAndExists: Seq[(String, String)] = Seq(
+      // CHAR columns of the same length, the value stored without padding.
+      "SELECT id FROM u5 WHERE c5 <IN> (SELECT c5 FROM p5)" ->
+        "SELECT id FROM u5 WHERE <EXISTS> (SELECT 1 FROM p5 WHERE p5.c5 = u5.c5)",
+      // A longer subquery column stored without padding.
+      "SELECT id FROM p5 WHERE c5 <IN> (SELECT c8 FROM u8)" ->
+        "SELECT id FROM p5 WHERE <EXISTS> (SELECT 1 FROM u8 WHERE u8.c8 = p5.c5)",
+      // A longer value stored without padding.
+      "SELECT id FROM u8 WHERE c8 <IN> (SELECT c5 FROM p5)" ->
+        "SELECT id FROM u8 WHERE <EXISTS> (SELECT 1 FROM p5 WHERE p5.c5 = u8.c8)")
+
+    Seq("true", "false").foreach { readSidePadding =>
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> readSidePadding) {
+        withTable("u5", "p5", "u8") {
+          sql(s"CREATE TABLE u5(id INT, c5 CHAR(5)) USING $format")
+          sql(s"CREATE TABLE p5(id INT, c5 CHAR(5)) USING $format")
+          sql(s"CREATE TABLE u8(id INT, c8 CHAR(8)) USING $format")
+          withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+            sql("INSERT INTO u5 VALUES (1, 'AB1'), (2, 'CD22')")
+            sql("INSERT INTO u8 VALUES (1, 'AB1'), (2, 'ZZ9')")
+          }
+          sql("INSERT INTO u5 VALUES (3, 'AB1')")
+          sql("INSERT INTO p5 VALUES (1, 'AB1'), (2, 'EF333')")
+
+          checkAnswer(sql("SELECT id FROM u5 WHERE c5 IN (SELECT c5 FROM p5)"), Seq(Row(1), Row(3)))
+          checkAnswer(sql("SELECT id FROM u5 WHERE c5 NOT IN (SELECT c5 FROM p5)"), Row(2))
+          checkAnswer(sql("SELECT id FROM p5 WHERE c5 IN (SELECT c8 FROM u8)"), Row(1))
+          checkAnswer(sql("SELECT id FROM p5 WHERE c5 NOT IN (SELECT c8 FROM u8)"), Row(2))
+          checkAnswer(sql("SELECT id FROM u8 WHERE c8 IN (SELECT c5 FROM p5)"), Row(1))
+          checkAnswer(sql("SELECT id FROM u8 WHERE c8 NOT IN (SELECT c5 FROM p5)"), Row(2))
+
+          inAndExists.foreach { case (in, exists) =>
+            Seq(("IN", "EXISTS"), ("NOT IN", "NOT EXISTS")).foreach { case (inKw, existsKw) =>
+              checkAnswer(
+                sql(in.replace("<IN>", inKw)),
+                sql(exists.replace("<EXISTS>", existsKw)))
+            }
+          }
+
+          // Checked last: a read with the legacy config would change how these queries read the
+          // tables.
+          withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+            checkAnswer(sql("SELECT c5 FROM u5"), Seq(Row("AB1"), Row("CD22"), Row("AB1  ")))
+            checkAnswer(sql("SELECT c8 FROM u8"), Seq(Row("AB1"), Row("ZZ9")))
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-60876: char type comparison: outer reference returned by a LATERAL subquery") {
     withTable("t1", "t2") {
       sql(s"CREATE TABLE t1(c CHAR(5), s STRING, v VARCHAR(3)) USING $format")
@@ -1252,6 +1560,101 @@ trait CharVarcharTestSuite extends QueryTest {
              |if(true, '0'::$typ(5), 1),
              |if(false, '0'::$typ(5), 1)
           """.stripMargin), Row(true, 5, 6, 7, 0, 2.0, 58, 0, 1))
+      }
+    }
+  }
+
+  test("SPARK-62940: read-side CHAR padding keeps the column type when the CHAR/VARCHAR type " +
+    "configs change after the table is resolved") {
+    // The literals compared with c either fill the CHAR length or match no row whether or not they
+    // are padded, and the join compares c with the STRING column s, which a comparison does not
+    // pad, so the results do not depend on whether a comparison pads its shorter side.
+    def checkQueries(): Unit = {
+      checkAnswer(sql("SELECT id FROM t WHERE c = 'abcde'"), Row(2))
+      checkAnswer(sql("SELECT id FROM t WHERE c IN ('abcde', 'xyz')"), Row(2))
+      checkAnswer(sql("SELECT t1.id, t2.id FROM t t1 JOIN t t2 ON t1.c = t2.s"), Row(2, 2))
+      checkAnswer(
+        sql("SELECT c, count(*) FROM t GROUP BY c HAVING c <> 'abcde'"), Row("ab   ", 1))
+      checkAnswer(
+        sql("SELECT CASE WHEN id = 1 THEN c ELSE 'none' END FROM t"),
+        Seq(Row("ab   "), Row("none")))
+      checkAnswer(sql("SELECT concat(c, '|') FROM t"), Seq(Row("ab   |"), Row("abcde|")))
+    }
+    val typesAsString = Seq(
+      SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+      SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false")
+    val typesAsStringNoPadding = typesAsString :+ (SQLConf.READ_SIDE_CHAR_PADDING.key -> "false")
+    val charAsType = Seq(
+      Seq(
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true"),
+      Seq(
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "false"))
+    // The table is resolved with CHAR as STRING and read with CHAR as a type, through a relation
+    // that the session catalog or CACHE TABLE cached and that is rebuilt with the current types.
+    for {
+      resolveConfs <- Seq(typesAsString, typesAsStringNoPadding)
+      readConfs <- charAsType
+      cacheTable <- Seq(false, true)
+    } {
+      withTable("t") {
+        withSQLConf(resolveConfs: _*) {
+          sql(s"CREATE TABLE t(id INT, c CHAR(5), s STRING) USING $format")
+          sql("INSERT INTO t VALUES (1, 'ab', 'ab'), (2, 'abcde', 'abcde')")
+          checkAnswer(sql("SELECT id FROM t WHERE c = 'abcde'"), Row(2))
+          if (cacheTable) sql("CACHE TABLE t")
+        }
+        withSQLConf(readConfs: _*) {
+          checkQueries()
+        }
+      }
+    }
+  }
+
+  protected val charAsString = Seq(
+    SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+    SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false")
+  protected val preserveCharType = Seq(
+    SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+    SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false")
+  protected val standardSemantics = Seq(
+    SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+    SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true")
+
+  // The schema and rows of a query, or the condition of the error it fails with.
+  protected def readOutcome(query: String): Either[String, (StructType, Set[Row])] = {
+    try {
+      val df = sql(query)
+      Right((df.schema, df.collect().toSet))
+    } catch {
+      case e: Exception with SparkThrowable => Left(e.getCondition)
+    }
+  }
+
+  protected def readsCachedData(query: String): Boolean =
+    sql(query).queryExecution.withCachedData.exists(_.isInstanceOf[InMemoryRelation])
+
+  test("SPARK-62940: a persisted view body reads a table with the CHAR/VARCHAR typing of the " +
+    "view, also after a direct read of the table in the same query") {
+    withTable("t") {
+      withView("spark_catalog.default.v") {
+        withSQLConf(charAsString: _*) {
+          sql(s"CREATE TABLE t(id INT, c CHAR(5)) USING $format")
+          sql("INSERT INTO t VALUES (1, 'ab')")
+        }
+        withSQLConf(standardSemantics: _*) {
+          sql("CREATE VIEW spark_catalog.default.v AS SELECT id, c = 'ab' AS eq FROM t")
+        }
+        withSQLConf(charAsString: _*) {
+          // For a DSv2 table, the view fails to read in this session, alone or not.
+          val alone = readOutcome("SELECT eq FROM spark_catalog.default.v")
+          // The direct read comes first, so its relation is in the per-query cache when the view
+          // body is resolved.
+          val joined = readOutcome(
+            "SELECT v.eq FROM t JOIN spark_catalog.default.v v ON t.id = v.id")
+          assert(joined.map(_._2) === alone.map(_._2))
+        }
       }
     }
   }
@@ -1447,6 +1850,7 @@ trait CharVarcharTestSuite extends QueryTest {
 }
 
 // Some basic char/varchar tests which doesn't rely on table implementation.
+@SlowSQLTest
 class BasicCharVarcharTestSuite extends SharedSparkSession {
   import testImplicits._
 
@@ -4627,10 +5031,537 @@ class BasicCharVarcharTestSuite extends SharedSparkSession {
   }
 }
 
+@SlowSQLTest
 class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSparkSession {
   override def format: String = "parquet"
   override protected def sparkConf: SparkConf = {
     super.sparkConf.set(SQLConf.USE_V1_SOURCE_LIST, "parquet")
+  }
+
+  test("SPARK-62675: char type comparison with a constant subquery over unpadded values") {
+    withTempPath { dir =>
+      withTable("t") {
+        sql("SELECT * FROM VALUES (1, 'US'), (2, 'DE'), (3, 'US') AS v(id, c)")
+          .write.format(format).save(dir.toString)
+        sql(s"CREATE TABLE t (id INT, c CHAR(5)) USING $format LOCATION '$dir'")
+        withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+          Seq(
+            "c = (SELECT 'US')" -> "c = 'US'",
+            "c IN ('XX', (SELECT 'US'))" -> "c IN ('XX', 'US')",
+            "c IN (SELECT 'US' AS v)" -> "c IN ('US')",
+            "c NOT IN (SELECT 'US' AS v)" -> "c NOT IN ('US')"
+          ).foreach { case (cond, literalCond) =>
+            withClue(cond) {
+              val expected = sql(s"SELECT id FROM t WHERE $literalCond")
+              checkAnswer(sql(s"SELECT id FROM t WHERE $cond"), expected)
+              assert(expected.count() == (if (cond.contains("NOT IN")) 1 else 2))
+            }
+          }
+          // A list whose only element is a subquery that is not recognized as a constant is
+          // compared as the comparison with that subquery is.
+          checkAnswer(
+            sql("SELECT id FROM t WHERE c IN ((SELECT 'US' FROM t WHERE id = 1))"),
+            sql("SELECT id FROM t WHERE c = (SELECT 'US' FROM t WHERE id = 1)"))
+        }
+      }
+    }
+  }
+
+  private def cachedRelation(table: String): LogicalPlan = {
+    spark.sessionState.catalog.getCachedTable(
+      QualifiedTableName(CatalogManager.SESSION_CATALOG_NAME, "default", table))
+  }
+
+  test("SPARK-62940: a V1 table's cached relation is rebuilt when the CHAR/VARCHAR typing " +
+    "configs change") {
+    // (configs the relation is cached with, configs it is read with, the type a read of c has)
+    val cases = Seq(
+      (charAsString, preserveCharType, CharType(5)),
+      (charAsString, standardSemantics :+ (SQLConf.READ_SIDE_CHAR_PADDING.key -> "false"),
+        CharType(5)),
+      (preserveCharType, charAsString, StringType),
+      (standardSemantics, charAsString, StringType))
+    val queries = Seq(
+      "SELECT c FROM t",
+      "SELECT v, st FROM t",
+      "SELECT id FROM t WHERE c = 'ab'",
+      "SELECT c FROM t UNION ALL SELECT d FROM u")
+    for ((cacheConfs, readConfs, readType) <- cases; query <- queries) {
+      withTable("t", "u") {
+        withSQLConf(cacheConfs: _*) {
+          sql(s"CREATE TABLE t(id INT, c CHAR(5), v VARCHAR(5), st STRUCT<c: CHAR(5)>) " +
+            s"USING $format")
+          sql(s"CREATE TABLE u(d CHAR(7)) USING $format")
+          sql("INSERT INTO t VALUES (1, 'ab', 'ab', named_struct('c', 'ab')), " +
+            "(2, 'abcde', 'abcde', named_struct('c', 'abcde'))")
+          // The INSERT invalidates the cached relation; this read caches it.
+          sql("SELECT * FROM t").collect()
+          assert(cachedRelation("t") != null)
+        }
+        withSQLConf(readConfs: _*) {
+          val df = sql(query)
+          val (schema, rows) = (df.schema, df.collect().toSeq)
+          if (query == "SELECT c FROM t") {
+            assert(schema.map(_.dataType) === Seq(readType))
+            assert(rows.map(_.getString(0)).toSet === Set("ab   ", "abcde"))
+          }
+          if (query == "SELECT v, st FROM t") {
+            val expected = if (readType == StringType) {
+              Seq(StringType, new StructType().add("c", StringType))
+            } else {
+              Seq(VarcharType(5), new StructType().add("c", CharType(5)))
+            }
+            assert(schema.map(_.dataType) === expected)
+          }
+          // The read gives what a read after REFRESH TABLE gives.
+          sql("REFRESH TABLE t")
+          val fresh = sql(query)
+          assert(schema === fresh.schema, query)
+          checkAnswer(fresh, rows)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: a V1 union of a CHAR(5) read through a stale cached relation with a " +
+    "CHAR(7) column pads to seven characters") {
+    withTable("t", "u") {
+      withSQLConf(charAsString: _*) {
+        sql(s"CREATE TABLE t(c CHAR(5)) USING $format")
+        sql(s"CREATE TABLE u(d CHAR(7)) USING $format")
+        sql("INSERT INTO t VALUES ('ab')")
+        sql("SELECT * FROM t").collect()
+      }
+      withSQLConf(preserveCharType: _*) {
+        val df = sql("SELECT c FROM t UNION ALL SELECT d FROM u")
+        assert(df.schema.map(_.dataType) === Seq(CharType(7)))
+        checkAnswer(df, Row("ab     "))
+      }
+    }
+  }
+
+  test("SPARK-62940: a V1 table's cached relation is reused while its CHAR/VARCHAR typing " +
+    "matches the configs") {
+    withTable("t", "plain") {
+      withSQLConf(charAsString: _*) {
+        sql(s"CREATE TABLE t(c CHAR(5)) USING $format")
+        sql(s"CREATE TABLE plain(s STRING) USING $format")
+        sql("SELECT * FROM t").collect()
+        sql("SELECT * FROM plain").collect()
+        val cached = cachedRelation("t")
+        sql("SELECT * FROM t").collect()
+        assert(cachedRelation("t") eq cached)
+      }
+      val plainCached = cachedRelation("plain")
+      withSQLConf(preserveCharType: _*) {
+        sql("SELECT * FROM t").collect()
+        val rebuilt = cachedRelation("t")
+        assert(rebuilt.output.map(_.dataType) === Seq(CharType(5)))
+        // A rebuilt relation is not rebuilt again on the next read.
+        sql("SELECT * FROM t").collect()
+        assert(cachedRelation("t") eq rebuilt)
+        // A table without CHAR/VARCHAR columns keeps its cached relation.
+        sql("SELECT * FROM plain").collect()
+        assert(cachedRelation("plain") eq plainCached)
+      }
+    }
+  }
+
+  test("SPARK-62940: a V1 table whose catalog schema keeps CHAR as STRING keeps its cached " +
+    "relation under first-class CHAR/VARCHAR typing") {
+    withTable("src", "t") {
+      withSQLConf(charAsString: _*) {
+        sql(s"CREATE TABLE src(c CHAR(5)) USING $format")
+        spark.catalog.createTable("t", format, spark.table("src").schema, Map.empty[String, String])
+        sql("INSERT INTO t VALUES ('ab')")
+      }
+      val field = spark.sessionState.catalog.getTableRawMetadata(TableIdentifier("t")).schema("c")
+      assert(field.dataType === StringType)
+      assert(CharVarcharUtils.getRawType(field.metadata) === Some(CharType(5)))
+      withSQLConf(preserveCharType: _*) {
+        // The read-side padding still applies, in the STRING type of the column.
+        checkAnswer(sql("SELECT * FROM t"), Row("ab   "))
+        val cached = cachedRelation("t")
+        assert(cached.output.map(_.dataType) === Seq(StringType))
+        checkAnswer(sql("SELECT * FROM t"), Row("ab   "))
+        assert(cachedRelation("t") eq cached)
+        // The read reports the column as STRING, the type the plan above it is resolved against.
+        assert(sql("SELECT c FROM t").schema.map(_.dataType) === Seq(StringType))
+        checkAnswer(sql("SELECT count(*) FROM t WHERE c = 'ab   '"), Row(1))
+      }
+    }
+  }
+
+  test("SPARK-62940: reads that alternate between a persisted view of other CHAR/VARCHAR typing " +
+    "and the session's keep the cached relation's file index") {
+    // A table without partitions, and one partitioned by a column that is not CHAR/VARCHAR, whose
+    // partitions the catalog tracks.
+    for (partitioned <- Seq(false, true)) {
+      withTable("t") {
+        withView("v") {
+          withSQLConf(charAsString: _*) {
+            if (partitioned) {
+              sql(s"CREATE TABLE t(id INT, c CHAR(5), p INT) USING $format PARTITIONED BY (p)")
+              sql("INSERT INTO t VALUES (1, 'ab', 1), (2, 'abcde', 2)")
+            } else {
+              sql(s"CREATE TABLE t(id INT, c CHAR(5)) USING $format")
+              sql("INSERT INTO t VALUES (1, 'ab'), (2, 'abcde')")
+            }
+            sql("CREATE VIEW v AS SELECT * FROM t")
+          }
+          def fileIndex: FileIndex = cachedRelation("t") match {
+            case LogicalRelation(fs: HadoopFsRelation, _, _, _, _, _) => fs.location
+          }
+          val queries = Seq(
+            "SELECT * FROM v",
+            "SELECT * FROM t",
+            "SELECT a.id, b.c FROM v a JOIN t b ON a.id = b.id")
+          withSQLConf(preserveCharType: _*) {
+            sql("SELECT * FROM v").collect()
+            val index = fileIndex
+            assert(index.isInstanceOf[CatalogFileIndex] === partitioned, index)
+            val outcomes = (1 to 2).flatMap(_ => queries.map { q =>
+              val outcome = readOutcome(q)
+              assert(fileIndex eq index, s"$q, partitioned=$partitioned")
+              q -> outcome
+            })
+            assert(outcomes.forall(_._2.isRight), outcomes)
+            // Every read gives what a read after REFRESH TABLE gives.
+            outcomes.foreach { case (q, outcome) =>
+              sql("REFRESH TABLE t")
+              assert(readOutcome(q) === outcome, s"$q, partitioned=$partitioned")
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: a V1 table whose partitions the catalog tracks is read with the current " +
+    "CHAR/VARCHAR typing") {
+    withTable("t") {
+      withSQLConf(charAsString: _*) {
+        sql(s"CREATE TABLE t(id INT, c CHAR(5), pc CHAR(3)) USING $format PARTITIONED BY (pc)")
+        sql("INSERT INTO t VALUES (1, 'ab', 'x'), (2, 'abcde', 'yz')")
+        sql("SELECT * FROM t").collect()
+      }
+      withSQLConf(preserveCharType: _*) {
+        val queries = Seq("SELECT * FROM t", "SELECT id FROM t WHERE pc = 'x  '")
+        val outcomes = queries.map(q => q -> readOutcome(q))
+        assert(outcomes.head._2.map(_._1.map(_.dataType)) ===
+          Right(Seq(IntegerType, CharType(5), CharType(3))))
+        outcomes.foreach { case (q, outcome) =>
+          sql("REFRESH TABLE t")
+          assert(readOutcome(q) === outcome, q)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: a V1 table with a CHAR/VARCHAR partition column whose partitions the " +
+    "catalog does not track is read with the current CHAR/VARCHAR typing") {
+    withTable("t") {
+      withSQLConf(
+          (charAsString :+ (SQLConf.HIVE_MANAGE_FILESOURCE_PARTITIONS.key -> "false")): _*) {
+        sql(s"CREATE TABLE t(id INT, c CHAR(5), pc CHAR(3)) USING $format PARTITIONED BY (pc)")
+        sql("INSERT INTO t VALUES (1, 'ab', 'x'), (2, 'abcde', 'yz')")
+      }
+      withSQLConf(charAsString: _*) {
+        sql("SELECT * FROM t").collect()
+        // The cached relation lists the table's location, not the catalog's partitions.
+        cachedRelation("t") match {
+          case LogicalRelation(fs: HadoopFsRelation, _, _, _, _, _) =>
+            assert(fs.location.isInstanceOf[InMemoryFileIndex], fs.location)
+        }
+      }
+      withSQLConf(preserveCharType: _*) {
+        val queries = Seq("SELECT * FROM t", "SELECT id FROM t WHERE pc = 'x  '")
+        val outcomes = queries.map(q => q -> readOutcome(q))
+        assert(outcomes.head._2.map(_._1.map(_.dataType)) ===
+          Right(Seq(IntegerType, CharType(5), CharType(3))))
+        outcomes.foreach { case (q, outcome) =>
+          sql("REFRESH TABLE t")
+          assert(readOutcome(q) === outcome, q)
+        }
+      }
+    }
+  }
+
+  // A V1 table `t` that a test caches with CACHE TABLE: the columns of its DDL, the configs it is
+  // cached and read with besides the CHAR/VARCHAR typing, the VALUES of its rows, the rows that
+  // `query` reads from it, a function that builds a row of a file added outside Spark from a
+  // one-row DataFrame, and the rows `query` then reads. A partitioned table has one partition,
+  // which the file is added to.
+  private case class CachedCharTable(
+      columns: String,
+      confs: Seq[(String, String)],
+      values: String,
+      query: String,
+      rows: Seq[Row],
+      added: DataFrame => DataFrame,
+      rowsWithAdded: Seq[Row],
+      partitionedBy: Option[String] = None) {
+    def create(format: String): String = s"CREATE TABLE t($columns) USING $format" +
+      partitionedBy.fold("")(c => s" PARTITIONED BY ($c)")
+  }
+
+  private def cachedCharTables: Seq[CachedCharTable] = {
+    val padding = SQLConf.READ_SIDE_CHAR_PADDING.key -> "true"
+    val noPadding = SQLConf.READ_SIDE_CHAR_PADDING.key -> "false"
+    Seq(
+      // The analyzed read of the table is its relation.
+      CachedCharTable("v VARCHAR(10)", Seq(noPadding), "('a'), ('b')", "SELECT * FROM t",
+        Seq(Row("a"), Row("b")), _.selectExpr("'z' AS v"), Seq(Row("a"), Row("b"), Row("z"))),
+      // The analyzed read of the table is its relation under the read-side padding projection.
+      CachedCharTable("c CHAR(5)", Seq(padding), "('a'), ('b')", "SELECT * FROM t",
+        Seq(Row("a    "), Row("b    ")), _.selectExpr("'z' AS c"),
+        Seq(Row("a    "), Row("b    "), Row("z    "))),
+      // A CHAR/VARCHAR partition column, whose partitions the catalog tracks, so that the table is
+      // resolved again under other typing, with another file index.
+      CachedCharTable("id INT, c CHAR(5), pc CHAR(3)", Seq(noPadding), "(1, 'ab', 'x')",
+        "SELECT id FROM t", Seq(Row(1)), _.selectExpr("2 AS id", "'zz' AS c"), Seq(Row(1), Row(2)),
+        partitionedBy = Some("pc")))
+  }
+
+  // Adds a file to the table `t` outside Spark, so no write re-caches its entries by their path.
+  private def addFileOutsideSpark(table: CachedCharTable): Unit = {
+    val catalog = spark.sessionState.catalog
+    val location = new File(table.partitionedBy match {
+      case Some(_) => catalog.listPartitions(TableIdentifier("t")).head.location
+      case None => catalog.getTableMetadata(TableIdentifier("t")).location
+    })
+    withTempPath { dir =>
+      table.added(spark.range(1).toDF()).write.format(format).save(dir.toString)
+      dir.listFiles().filter(_.getName.endsWith(s".$format")).foreach { f =>
+        Files.copy(f.toPath, new File(location, s"external-${f.getName}").toPath)
+      }
+    }
+  }
+
+  test("SPARK-62940: TRUNCATE TABLE and REFRESH TABLE under any CHAR/VARCHAR typing rebuild the " +
+    "CACHE TABLE entry of a V1 table") {
+    for (table <- cachedCharTables; command <- Seq("TRUNCATE TABLE", "REFRESH TABLE");
+        typing <- Seq(preserveCharType, standardSemantics, charAsString)) {
+      val clue = s"$command with ${typing.mkString(", ")} of t(${table.columns})"
+      withTable("t") {
+        withSQLConf((charAsString ++ table.confs): _*) {
+          sql(table.create(format))
+          sql(s"INSERT INTO t VALUES ${table.values}")
+          sql("SELECT * FROM t").collect()
+          sql("CACHE TABLE t")
+          assert(readsCachedData(table.query), clue)
+        }
+        withSQLConf((typing ++ table.confs): _*) {
+          // Under other typing, the read does not match the entry by plan.
+          assert(readsCachedData(table.query) === (typing == charAsString), clue)
+          if (command == "REFRESH TABLE") addFileOutsideSpark(table)
+          sql(s"$command t")
+        }
+        withSQLConf((charAsString ++ table.confs): _*) {
+          assert(spark.sharedState.cacheManager.numCachedEntries === 1, clue)
+          assert(readsCachedData(table.query), clue)
+          val expected = if (command == "TRUNCATE TABLE") Nil else table.rowsWithAdded
+          checkAnswer(sql(table.query), expected)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: UNCACHE TABLE under any CHAR/VARCHAR typing removes the CACHE TABLE entry " +
+    "of a V1 table") {
+    val uncaches = Seq[(String, () => Unit)](
+      "UNCACHE TABLE" -> (() => sql("UNCACHE TABLE t")),
+      "spark.catalog.uncacheTable" -> (() => spark.catalog.uncacheTable("t")))
+    for (table <- cachedCharTables.take(2); (name, uncache) <- uncaches;
+        typing <- Seq(preserveCharType, standardSemantics, charAsString)) {
+      val clue = s"$name with ${typing.mkString(", ")} of t(${table.columns})"
+      withTable("t") {
+        withSQLConf((charAsString ++ table.confs): _*) {
+          sql(table.create(format))
+          sql(s"INSERT INTO t VALUES ${table.values}")
+          sql("SELECT * FROM t").collect()
+          sql("CACHE TABLE t")
+          assert(readsCachedData(table.query), clue)
+        }
+        withSQLConf((typing ++ table.confs): _*) {
+          // Under other typing, the read does not match the entry by plan.
+          assert(readsCachedData(table.query) === (typing == charAsString), clue)
+          uncache()
+          assert(!spark.catalog.isCached("t"), clue)
+        }
+        withSQLConf((charAsString ++ table.confs): _*) {
+          assert(!spark.catalog.isCached("t"), clue)
+          assert(spark.sharedState.cacheManager.numCachedEntries === 0, clue)
+          assert(!readsCachedData(table.query), clue)
+          checkAnswer(sql(table.query), table.rows)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: REFRESH TABLE and UNCACHE TABLE under other CHAR/VARCHAR typing rebuild and " +
+    "remove a CACHE TABLE entry that reads a V1 table only inside a subquery") {
+    val cachedQuery = "SELECT id FROM u WHERE id IN (SELECT id FROM t)"
+    def isRelationOfT(plan: LogicalPlan): Boolean = plan match {
+      case r: LogicalRelation => r.catalogTable.exists(_.identifier.table == "t")
+      case _ => false
+    }
+    val tables = Seq(
+      // A table that keeps its file index under other typing, read under the read-side padding
+      // projection.
+      CachedCharTable("id INT, c CHAR(5)", Seq(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true"),
+        "(1, 'ab')", "SELECT id FROM t", Seq(Row(1)), _.selectExpr("2 AS id", "'zz' AS c"),
+        Seq(Row(1), Row(2))),
+      // A CHAR partition column, whose partitions the catalog tracks, so that the table is
+      // resolved again under other typing, with another file index.
+      cachedCharTables(2))
+    val commands = Seq[(String, () => Unit)](
+      "REFRESH TABLE" -> (() => sql("REFRESH TABLE t")),
+      "UNCACHE TABLE" -> (() => sql("UNCACHE TABLE t")),
+      "spark.catalog.uncacheTable" -> (() => spark.catalog.uncacheTable("t")))
+    for (table <- tables; (name, command) <- commands) {
+      val clue = s"$name of t(${table.columns})"
+      val refresh = name == "REFRESH TABLE"
+      withTable("t", "u") {
+        withTempView("x") {
+          withSQLConf((charAsString ++ table.confs): _*) {
+            sql(table.create(format))
+            sql(s"INSERT INTO t VALUES ${table.values}")
+            // `u` holds every id of `t`, also after the file is added, so `x` reads the rows that
+            // `table.query` reads.
+            sql(s"CREATE TABLE u(id INT) USING $format")
+            sql("INSERT INTO u VALUES (1), (2)")
+            sql(s"CACHE TABLE x AS $cachedQuery")
+            val entry = spark.sharedState.cacheManager.lookupCachedData(spark.table("x"))
+            assert(entry.isDefined, clue)
+            // The entry reads `t` only inside a subquery.
+            assert(!entry.get.plan.exists(isRelationOfT), clue)
+            assert(entry.get.plan.exists(_.subqueries.exists(_.exists(isRelationOfT))), clue)
+            checkAnswer(spark.table("x"), table.rows)
+          }
+          withSQLConf((preserveCharType ++ table.confs): _*) {
+            // Under other typing, the query does not match the entry by plan.
+            assert(!readsCachedData(cachedQuery), clue)
+            if (refresh) addFileOutsideSpark(table)
+            command()
+          }
+          withSQLConf((charAsString ++ table.confs): _*) {
+            if (refresh) {
+              assert(spark.sharedState.cacheManager.numCachedEntries === 1, clue)
+              assert(readsCachedData("SELECT * FROM x"), clue)
+              checkAnswer(spark.table("x"), table.rowsWithAdded)
+            } else {
+              assert(spark.sharedState.cacheManager.numCachedEntries === 0, clue)
+              assert(!spark.catalog.isCached("x"), clue)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: the legacy DROP TABLE under any CHAR/VARCHAR typing removes the CACHE TABLE " +
+    "entry of a V1 table") {
+    val legacy = SQLConf.LEGACY_USE_V1_COMMAND.key -> "true"
+    // Whether the statement, analyzed without running it, is the legacy DropTableCommand.
+    def isDropTableCommand(sqlText: String): Boolean = spark.sessionState.analyzer
+      .execute(spark.sessionState.sqlParser.parsePlan(sqlText)).isInstanceOf[DropTableCommand]
+    for (table <- cachedCharTables.take(2);
+        typing <- Seq(preserveCharType, standardSemantics, charAsString)) {
+      val clue = s"DROP TABLE with ${typing.mkString(", ")} of t(${table.columns})"
+      withTable("t") {
+        withSQLConf((charAsString ++ table.confs :+ legacy): _*) {
+          sql(table.create(format))
+          sql(s"INSERT INTO t VALUES ${table.values}")
+          sql("CACHE TABLE t")
+          assert(readsCachedData(table.query), clue)
+        }
+        withSQLConf((typing ++ table.confs :+ legacy): _*) {
+          assert(isDropTableCommand("DROP TABLE t"), clue)
+          sql("DROP TABLE t")
+        }
+        assert(spark.sharedState.cacheManager.numCachedEntries === 0, clue)
+      }
+    }
+    // A cached view is removed by plan, as before.
+    withTable("t") {
+      withView("v") {
+        withSQLConf((charAsString :+ legacy): _*) {
+          sql(s"CREATE TABLE t(c CHAR(5)) USING $format")
+          sql("CREATE VIEW v AS SELECT * FROM t")
+          sql("CACHE TABLE v")
+          assert(spark.sharedState.cacheManager.numCachedEntries === 1)
+          assert(isDropTableCommand("DROP VIEW v"))
+          sql("DROP VIEW v")
+          assert(spark.sharedState.cacheManager.numCachedEntries === 0)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: an INSERT under other CHAR/VARCHAR typing refreshes the CACHE TABLE entry " +
+    "of a non-file V1 table") {
+    val key = "insert-under-other-typing"
+    KeyedInsertRelation.rows.remove(key)
+    withTable("t") {
+      withSQLConf(preserveCharType: _*) {
+        sql(s"CREATE TABLE t(id INT, c CHAR(5)) USING ${classOf[KeyedInsertSource].getName} " +
+          s"OPTIONS (key '$key')")
+        sql("INSERT INTO t VALUES (1, 'a'), (2, 'b')")
+      }
+      withSQLConf(charAsString: _*) {
+        sql("CACHE TABLE t")
+        checkAnswer(sql("SELECT id FROM t"), Seq(Row(1), Row(2)))
+      }
+      withSQLConf(preserveCharType: _*) {
+        sql("INSERT INTO t VALUES (3, 'x')")
+      }
+      withSQLConf(charAsString: _*) {
+        assert(readsCachedData("SELECT id FROM t"))
+        checkAnswer(sql("SELECT id FROM t"), Seq(Row(1), Row(2), Row(3)))
+      }
+    }
+  }
+
+  test("SPARK-62940: a V1 file table's CACHE TABLE entry is used again once the CHAR/VARCHAR " +
+    "typing returns") {
+    val padding = SQLConf.READ_SIDE_CHAR_PADDING.key -> "true"
+    for (partitioned <- Seq(false, true)) {
+      val clue = s"partitioned=$partitioned"
+      withTable("t") {
+        withSQLConf((charAsString :+ padding): _*) {
+          if (partitioned) {
+            sql(s"CREATE TABLE t(id INT, c CHAR(5), p INT) USING $format PARTITIONED BY (p)")
+            sql("INSERT INTO t VALUES (1, 'ab', 1), (2, 'abcde', 2)")
+          } else {
+            sql(s"CREATE TABLE t(id INT, c CHAR(5)) USING $format")
+            sql("INSERT INTO t VALUES (1, 'ab'), (2, 'abcde')")
+          }
+          // The INSERT invalidates the cached relation; this read caches it.
+          sql("SELECT * FROM t").collect()
+          // A partitioned table's partitions are tracked by the catalog.
+          cachedRelation("t") match {
+            case LogicalRelation(fs: HadoopFsRelation, _, _, _, _, _) =>
+              assert(fs.location.isInstanceOf[CatalogFileIndex] === partitioned, clue)
+              assert(fs.location.isInstanceOf[InMemoryFileIndex] === !partitioned, clue)
+            case other => fail(s"$clue: not a file relation: $other")
+          }
+          sql("CACHE TABLE t")
+          assert(readsCachedData("SELECT * FROM t"), clue)
+        }
+        withSQLConf((preserveCharType :+ padding): _*) {
+          // The read re-types the session catalog's cached relation.
+          val df = sql("SELECT id, c FROM t")
+          assert(df.schema.map(_.dataType) === Seq(IntegerType, CharType(5)), clue)
+          df.collect()
+        }
+        // Back to the typing the entry was cached with, with no command in between.
+        withSQLConf((charAsString :+ padding): _*) {
+          assert(readsCachedData("SELECT * FROM t"), clue)
+          checkAnswer(sql("SELECT id, c FROM t"), Seq(Row(1, "ab   "), Row(2, "abcde")))
+        }
+      }
+    }
   }
 
   test("create table w/ location and fit length values") {
@@ -5004,12 +5935,413 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
       }
     }
   }
+
+  // A file source test, because the single-pass analyzer does not resolve Data Source V2 tables.
+  test("char type comparison: unaliased subquery whose correlated IN list is split") {
+    withTable("n1", "n2", "st", "stb") {
+      sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
+      sql(s"CREATE TABLE st(c STRUCT<f: CHAR(2)>, c5 STRUCT<f: CHAR(5)>, s STRUCT<f: STRING>) " +
+        s"USING $format")
+      sql(s"CREATE TABLE stb(c STRUCT<f: CHAR(2)>) USING $format")
+      sql("INSERT INTO n1 VALUES ('a')")
+      sql("INSERT INTO n2 VALUES ('a', 'a')")
+      sql("INSERT INTO st VALUES (struct('a'), struct('a'), struct('a'))")
+      sql("INSERT INTO stb SELECT named_struct('f', 'a')")
+      // The split IN refers to the outer `n1.c` once per IN, and an unaliased subquery is named
+      // after its outer references. The column of the last subquery keeps the name of its
+      // unpadded IN.
+      val condition = "n1.c IN (n2.c5, n2.s)"
+      val unaliased = s"SELECT EXISTS (SELECT 1 FROM n2 WHERE $condition), " +
+        s"(SELECT count(*) FROM n2 WHERE $condition), (SELECT $condition FROM n2) FROM n1"
+      val n1 = spark.createDataFrame(spark.table("n1").collectAsList(), spark.table("n1").schema)
+      val unaliasedColumn = functions.expr("EXISTS (SELECT 1 FROM n2 WHERE c IN (n2.c5, n2.s))")
+      Seq(
+        "false" ->
+          (Seq("exists(c, c)", "scalarsubquery(c, c)", "scalarsubquery(c, c)"), Row(true, 1, true)),
+        "true" -> (Seq("exists(c)", "scalarsubquery(c)", "scalarsubquery(c)"), Row(false, 0, false))
+      ).foreach { case (legacy, (names, row)) =>
+        withSQLConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST.key -> legacy) {
+          // The single-pass analyzer names the columns as the fixed-point analyzer does, without
+          // falling back to it.
+          Seq("false", "true").foreach { singlePass =>
+            withSQLConf(
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+                SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+              val df = sql(unaliased)
+              assert(df.columns.toSeq === names, s"legacy=$legacy, singlePass=$singlePass")
+              assert(df.collect().toSeq === Seq(row))
+              // An unaliased column of a DataFrame is named after its SQL too.
+              assert(n1.select(unaliasedColumn).columns.toSeq === names.take(1))
+            }
+          }
+        }
+      }
+
+      // While it resolves a subquery, the single-pass analyzer pads only its comparisons with an
+      // outer reference, and not the plans of the subqueries nested in it, but it names the
+      // columns and returns the rows as the fixed-point analyzer does. In `nested`, the IN of the
+      // inner EXISTS, whose value is the middle `m.c`, is split.
+      val nested = "SELECT EXISTS (SELECT 1 FROM n1 AS m WHERE m.c = n1.c AND " +
+        "EXISTS (SELECT 1 FROM n2 WHERE m.c IN (n2.c5, n2.s))) FROM n1"
+      // An uncorrelated comparison in a correlated subquery, and an uncorrelated subquery.
+      val uncorrelated = s"SELECT EXISTS (SELECT 1 FROM n2 WHERE $condition AND n2.c5 = 'a'), " +
+        "(SELECT count(*) FROM n2, n1 AS x WHERE x.c = n2.c5) FROM n1"
+      Seq(
+        nested -> (Seq("exists(c)"), Row(true)),
+        uncorrelated -> (Seq("exists(c, c)", "scalarsubquery()"), Row(true, 1))
+      ).foreach { case (query, (names, row)) =>
+        Seq("false", "true").foreach { singlePass =>
+          withSQLConf(
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+              SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+            val df = sql(query)
+            assert(df.columns.toSeq === names, s"$query, singlePass=$singlePass")
+            assert(df.collect().toSeq === Seq(row), s"$query, singlePass=$singlePass")
+          }
+        }
+      }
+
+      val mixedWithLiteral =
+        "SELECT c FROM n1 WHERE EXISTS (SELECT 1 FROM n2 WHERE n1.c IN (n2.c5, 'a', n2.s))"
+      // Padding a struct that is an outer reference refers to it more than once.
+      val structQueries = Seq(
+        "SELECT 1 FROM st WHERE EXISTS (SELECT 1 FROM st AS st2 WHERE st.c = st2.c5)",
+        "SELECT 1 FROM st WHERE EXISTS (SELECT 1 FROM st AS st2 WHERE st.c IN (st2.c5, st2.s))")
+      val splitLateral = s"SELECT * FROM n1, LATERAL (SELECT 1 FROM n2 WHERE $condition)"
+      val dualRunQueries =
+        Seq(unaliased, nested, uncorrelated, mixedWithLiteral, splitLateral) ++ structQueries
+      // The single-pass analyzer pads the correlated comparisons the same way: the dual run
+      // fails if the plans of the two analyzers differ.
+      def checkInDualRun(queries: Seq[String]): Unit = withSQLConf(
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+          SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+        queries.foreach { query =>
+          val parsed = spark.sessionState.sqlParser.parsePlan(query)
+          val unsupportedReason = new ResolverGuard(spark.sessionState.catalogManager)
+            .apply(parsed).planUnsupportedReason
+          assert(unsupportedReason.isEmpty, s"$query: $unsupportedReason")
+          sql(query).collect()
+        }
+      }
+      checkInDualRun(dualRunQueries)
+      // The dual run returns the plan of the fixed-point analyzer without comparing the plans if
+      // the single-pass analyzer does not support a query while it resolves it, so the queries
+      // that the dual run alone runs above also run in the single-pass analyzer alone.
+      checkAnswerInEachAnalyzer(mixedWithLiteral, Row("a "))
+      checkAnswerInEachAnalyzer(splitLateral, Row("a ", 1))
+      structQueries.foreach(checkAnswerInEachAnalyzer(_, Row(1)))
+
+      // With the read-side padding off, a correlated comparison of CHAR columns of the same
+      // length is padded too, and padding a struct that is an outer reference refers to it
+      // twice. Whether the fixed-point analyzer still sees one column on both sides of a
+      // comparison of two reads of a table when it pads the subquery and collects its outer
+      // references depends on when it gives the reads new expression IDs: it names the outer
+      // column once in `self` and in `lateral` over `stb`, but twice in `lateral` over `st`. The
+      // single-pass analyzer falls back to it for every correlated comparison that pads two
+      // columns of the same type if the padding of the outer column refers to it more than once,
+      // as for these structs, also of two tables and in a LATERAL subquery. It pads an IN list
+      // without falling back, whatever the types of its columns.
+      val self = "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE st.c = st2.c) FROM st"
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+        checkAnswerInEachAnalyzer(self, Row(true), Seq("exists(c)"))
+      }
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+        val lateral = "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE l.c = st2.c) " +
+          "FROM %s AS x, LATERAL (SELECT c FROM st) AS l"
+        Seq(
+          self -> (Seq("exists(c)"), Row(true)),
+          "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE st2.c = st.c) FROM st" ->
+            (Seq("exists(c)"), Row(true)),
+          "SELECT (SELECT count(*) FROM st AS st2 WHERE st.c = st2.c) FROM st" ->
+            (Seq("scalarsubquery(c)"), Row(1)),
+          "SELECT EXISTS (SELECT 1 FROM stb WHERE st.c IN (SELECT st2.c FROM st AS st2)) FROM st" ->
+            (Seq("exists(c)"), Row(true)),
+          lateral.format("st") -> (Seq("exists(c, c)"), Row(true)),
+          lateral.format("stb") -> (Seq("exists(c)"), Row(true)),
+          "SELECT EXISTS (SELECT 1 FROM stb WHERE st.c = stb.c) FROM st" ->
+            (Seq("exists(c, c)"), Row(true)),
+          "SELECT 1 FROM st WHERE EXISTS (SELECT 1 FROM stb WHERE st.c = stb.c)" ->
+            (Seq("1"), Row(1)),
+          "SELECT one FROM st, LATERAL (SELECT 1 AS one FROM st AS st2 WHERE st.c = st2.c)" ->
+            (Seq("one"), Row(1))
+        ).foreach { case (query, (names, row)) =>
+          checkAnswerInEachAnalyzer(
+            query, row, names, Some(ResolutionGap.CorrelatedPaddingOfSameTypedColumns))
+        }
+        checkAnswerInEachAnalyzer(
+          "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE st.c IN (st2.c, st2.s)) FROM st",
+          Row(true), Seq("exists(c, c, c)"))
+        // It still pads the correlated comparisons of columns of different types, and of CHAR
+        // columns of the same type, such as `m.c = n1.c` in `nested`, whose padding refers to the
+        // outer column once.
+        structQueries.foreach(checkAnswerInEachAnalyzer(_, Row(1)))
+        checkAnswerInEachAnalyzer(unaliased, Row(true, 1, true),
+          Seq("exists(c, c)", "scalarsubquery(c, c)", "scalarsubquery(c, c)"))
+        checkAnswerInEachAnalyzer(nested, Row(true), Seq("exists(c)"))
+        checkAnswerInEachAnalyzer(
+          uncorrelated, Row(true, 1), Seq("exists(c, c)", "scalarsubquery()"))
+        checkAnswerInEachAnalyzer(mixedWithLiteral, Row("a "))
+        checkAnswerInEachAnalyzer(splitLateral, Row("a ", 1))
+        checkInDualRun(dualRunQueries)
+      }
+
+      // With CHAR and VARCHAR read as STRING, neither analyzer pads or splits the IN. This runs
+      // last: the dual run of `unaliased` reports a plan mismatch after it.
+      withSQLConf(
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+        checkAnswerInEachAnalyzer(
+          s"SELECT EXISTS (SELECT 1 FROM n2 WHERE $condition) FROM n1",
+          Row(false),
+          Seq("exists(c)"))
+      }
+    }
+  }
+
+  test("char type comparison: correlated padding that refers to the outer column once") {
+    withTable("n1", "n3", "ar", "arb", "t1", "t2", "t3") {
+      sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE n3(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE ar(a ARRAY<CHAR(2)>) USING $format")
+      sql(s"CREATE TABLE arb(a ARRAY<CHAR(2)>) USING $format")
+      Seq("t1", "t2", "t3").foreach(t => sql(s"CREATE TABLE $t(k INT, c CHAR(5)) USING $format"))
+      sql("INSERT INTO n1 VALUES ('a')")
+      sql("INSERT INTO n3 VALUES ('a')")
+      sql("INSERT INTO ar VALUES (array('a'))")
+      sql("INSERT INTO arb VALUES (array('a'))")
+      Seq("t1", "t2", "t3").foreach(t => sql(s"INSERT INTO $t VALUES (1, 'a')"))
+      def check(query: String, row: Row, names: Seq[String]): Unit = {
+        // Check that the single-pass analyzer pads a comparison: without the padding, the other
+        // checks pass too.
+        withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true",
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+          val analyzed = sql(query).queryExecution.analyzed
+          val padded = analyzed.collectWithSubqueries {
+            case p if p.expressions.exists(_.exists(_.isInstanceOf[StringRPad])) => p
+          }
+          assert(padded.nonEmpty, s"$query is not padded:\n$analyzed")
+        }
+        checkAnswerInEachAnalyzer(query, row, names)
+      }
+      // With the read-side padding off, a correlated comparison of two columns of the same CHAR
+      // type is padded too. The padding of a CHAR or an array column refers to the outer column
+      // once, so the single-pass analyzer pads it without falling back to the fixed-point
+      // analyzer, also for another read of the same table.
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+        Seq(
+          "SELECT c FROM n1 WHERE EXISTS (SELECT 1 FROM n3 WHERE n3.c = n1.c)" ->
+            (Seq("c"), Row("a ")),
+          "SELECT EXISTS (SELECT 1 FROM n1 AS m WHERE m.c = n1.c) FROM n1" ->
+            (Seq("exists(c)"), Row(true)),
+          "SELECT EXISTS (SELECT 1 FROM n3 WHERE n1.c IN (SELECT m.c FROM n1 AS m)) FROM n1" ->
+            (Seq("exists(c)"), Row(true)),
+          "SELECT EXISTS (SELECT 1 FROM arb WHERE arb.a = ar.a) FROM ar" ->
+            (Seq("exists(a)"), Row(true)),
+          // The IN subquery holds no outer reference of the EXISTS, only its list query refers to
+          // `t2`, so it is padded after resolution.
+          "SELECT EXISTS (SELECT 1 FROM t2 WHERE t2.c IN " +
+            "(SELECT t3.c FROM t3 WHERE t3.k = t2.k)) FROM t1" -> (Seq("exists()"), Row(true))
+        ).foreach { case (query, (names, row)) => check(query, row, names) }
+      }
+      // Such an IN subquery over columns of different types is padded after resolution too, also
+      // with the read-side padding on.
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+        check(
+          "SELECT EXISTS (SELECT 1 FROM t2 WHERE t2.c IN (SELECT n3.c FROM n3 WHERE t2.k = 1)) " +
+            "FROM t1",
+          Row(true),
+          Seq("exists()"))
+      }
+    }
+  }
+
+  test("char type comparison: correlated IN list with a subquery that returns a constant") {
+    withTable("n1", "n2") {
+      sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
+      sql("INSERT INTO n1 VALUES ('a')")
+      sql("INSERT INTO n2 VALUES ('a', 'a')")
+      // While it resolves a subquery, the single-pass analyzer recognizes a subquery that returns
+      // a constant string in its correlated comparisons as the fixed-point analyzer does. A list
+      // that mixes such a subquery with a STRING column is split, so the unaliased subquery is
+      // named after the outer column of each IN. The legacy config keeps the list unsplit and
+      // unpadded.
+      val mixed = "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c IN ((SELECT 'a'), n2.s)) FROM n1"
+      Seq(
+        "false" -> (Seq("exists(c, c)"), Row(true)),
+        "true" -> (Seq("exists(c)"), Row(false))
+      ).foreach { case (legacy, (names, row)) =>
+        withSQLConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST.key -> legacy) {
+          checkAnswerInEachAnalyzer(mixed, row, names)
+        }
+      }
+      // Both analyzers look up the CTE that a constant subquery reads in the plan of the
+      // subquery they resolve, which does not hold a CTE defined outside of it. So they do not
+      // split this list while they resolve the subquery, and pad it after resolution.
+      checkAnswerInEachAnalyzer(
+        "WITH k AS (SELECT 'a' AS v) " +
+          "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c IN ((SELECT v FROM k), n2.s)) FROM n1",
+        Row(true),
+        Seq("exists(c)"))
+      // A constant subquery compared with an outer CHAR column is padded like a string literal.
+      checkAnswerInEachAnalyzer(
+        "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c = (SELECT 'a  ')) FROM n1",
+        Row(true),
+        Seq("exists(c)"))
+    }
+  }
+
+  test("char type comparison: mixed IN list config with struct and array values") {
+    withTable("st", "ar") {
+      sql(s"CREATE TABLE st(c STRUCT<f: CHAR(2)>, c5 STRUCT<f: CHAR(5)>, s STRUCT<f: STRING>) " +
+        s"USING $format")
+      sql(s"CREATE TABLE ar(a ARRAY<CHAR(2)>, a5 ARRAY<CHAR(5)>, s ARRAY<STRING>) USING $format")
+      sql("INSERT INTO st VALUES (struct('a'), struct('a'), struct('a'))")
+      sql("INSERT INTO ar VALUES (array('a'), array('a'), array('a'))")
+      val structValue =
+        "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE st.c IN (st2.c5, st2.s)) FROM st"
+      val arrayValue =
+        "SELECT EXISTS (SELECT 1 FROM ar AS ar2 WHERE ar.a IN (ar2.a5, ar2.s)) FROM ar"
+      // Without the config, the IN is split, so the value is padded for `c5` and matches it. The
+      // config keeps the IN as it is, which matches no element.
+      Seq(
+        "false" -> Seq(
+          structValue -> (Seq("exists(c, c, c)"), Row(true)),
+          arrayValue -> (Seq("exists(a, a)"), Row(true))),
+        "true" -> Seq(
+          structValue -> (Seq("exists(c)"), Row(false)),
+          arrayValue -> (Seq("exists(a)"), Row(false)))
+      ).foreach { case (legacy, queries) =>
+        withSQLConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST.key -> legacy) {
+          queries.foreach { case (query, (names, row)) =>
+            checkAnswerInEachAnalyzer(query, row, names)
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Checks the answer of a query in the fixed-point analyzer, in the single-pass analyzer alone
+   * and tentatively, and in dual run, which fails if the plans of the two analyzers differ. The
+   * single-pass analyzer alone runs before the others: it fails rather than fall back to the
+   * fixed-point analyzer, so the other modes run it too. If `expectedColumns` is not empty, it
+   * also checks the column names of the query in each of them. If `singlePassGap` is set, the
+   * single-pass analyzer alone fails with it instead, and the other modes fall back to the
+   * fixed-point analyzer.
+   */
+  private def checkAnswerInEachAnalyzer(
+      query: String,
+      expected: Row,
+      expectedColumns: Seq[String] = Nil,
+      singlePassGap: Option[ResolutionGap] = None): Unit = {
+    Seq(
+      "single-pass" -> Seq(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false"),
+      "tentative" -> Seq(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false"),
+      "dual run" -> Seq(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+        SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0"),
+      "fixed-point" -> Seq(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false")
+    ).foreach { case (analyzer, analyzerConf) =>
+      withSQLConf(analyzerConf: _*) {
+        if (analyzer == "single-pass" && singlePassGap.nonEmpty) {
+          val e = intercept[ExplicitlyUnsupportedResolverFeature](sql(query))
+          assert(e.resolutionGap === singlePassGap.get, s"$query in $analyzer")
+        } else {
+          val df = sql(query)
+          if (expectedColumns.nonEmpty) {
+            assert(df.columns.toSeq === expectedColumns, s"$query in $analyzer")
+          }
+          // Not `checkAnswer`, whose plans the single-pass analyzer does not resolve.
+          assert(df.collect().toSeq === Seq(expected), s"$query in $analyzer")
+        }
+      }
+    }
+  }
+
+  // When the query reads only the view, as here, both analyzers pad the subqueries of the view
+  // body with the value of spark.sql.legacy.noCharPaddingInMixedInList stored in the view, unless
+  // the session that reads it sets the config.
+  test("char type comparison: subqueries of a view keep its mixed IN list config") {
+    withTable("n1", "n2") {
+      sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
+      sql("INSERT INTO n1 VALUES ('a')")
+      sql("INSERT INTO n2 VALUES ('a', 'a')")
+      val legacyKey = SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST.key
+      withView("v") {
+        withSQLConf(legacyKey -> "true") {
+          sql("CREATE VIEW v AS SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c IN (n2.c5, n2.s)) " +
+            "AS e FROM n1")
+        }
+        // A view follows the value of the session only if the session sets it.
+        assert(!spark.sessionState.conf.contains(legacyKey))
+        // The IN is not split, as with the config set to true.
+        checkAnswerInEachAnalyzer("SELECT e FROM v", Row(false))
+        withSQLConf(legacyKey -> "false") {
+          // The IN is split, as the session sets the config to false.
+          checkAnswerInEachAnalyzer("SELECT e FROM v", Row(true))
+        }
+      }
+    }
+  }
+
+  test("char type comparison: subqueries of a view keep its read-side padding config") {
+    withTable("n1", "n2") {
+      sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE n2(c2 CHAR(2)) USING $format")
+      sql("INSERT INTO n1 VALUES ('a')")
+      sql("INSERT INTO n2 VALUES ('a')")
+      withView("v") {
+        withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+          sql("CREATE VIEW v AS SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c = n2.c2) AS e FROM n1")
+        }
+        withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+          checkAnswerInEachAnalyzer("SELECT e FROM v", Row(true))
+        }
+      }
+    }
+  }
+
+  test("char type comparison: split IN lists in the EXISTS and LATERAL subqueries of a view") {
+    withTable("n1", "n2") {
+      sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
+      sql("INSERT INTO n1 VALUES ('a')")
+      sql("INSERT INTO n2 VALUES ('a', 'a')")
+      withView("v") {
+        val condition = "n1.c IN (n2.c5, n2.s)"
+        sql(s"CREATE VIEW v AS SELECT EXISTS (SELECT 1 FROM n2 WHERE $condition) AS e, x.k " +
+          s"FROM n1, LATERAL (SELECT 1 AS k FROM n2 WHERE $condition) x")
+        // The IN is split, so the EXISTS and the LATERAL subquery each match a row.
+        checkAnswerInEachAnalyzer("SELECT e, k FROM v", Row(true, 1))
+      }
+    }
+  }
 }
 
 /**
  * Runs the file source tests with the scan that normalizes the CHAR and VARCHAR values it
  * returns, see spark.sql.charVarchar.readSideInScan.enabled.
  */
+@SlowSQLTest
 class FileSourceCharVarcharScanTestSuite extends FileSourceCharVarcharTestSuite {
   override protected def sparkConf: SparkConf = {
     super.sparkConf.set(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key, "true")
@@ -5024,6 +6356,138 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
     super.sparkConf
       .set("spark.sql.catalog.testcat", classOf[InMemoryPartitionTableCatalog].getName)
       .set(SQLConf.DEFAULT_CATALOG.key, "testcat")
+  }
+
+  test("SPARK-62940: a DSv2 table cached under other CHAR/VARCHAR typing is read with the " +
+    "current types") {
+    val cacheConfs = charAsString :+ (SQLConf.READ_SIDE_CHAR_PADDING.key -> "false")
+    withTable("t", "fresh") {
+      withSQLConf(cacheConfs: _*) {
+        Seq("t", "fresh").foreach { name =>
+          sql(s"CREATE TABLE $name(id INT, c CHAR(5)) USING $format")
+          sql(s"INSERT INTO $name VALUES (1, 'ab'), (2, 'abcde')")
+        }
+        sql("CACHE TABLE t")
+        assert(readsCachedData("SELECT * FROM t"))
+      }
+      val queries = Seq(
+        "SELECT c FROM %s",
+        "SELECT id FROM %s WHERE c = 'ab'",
+        "SELECT c FROM %s UNION ALL SELECT CAST('x' AS CHAR(7))")
+      val readConfs = Seq(
+        preserveCharType,
+        standardSemantics,
+        standardSemantics :+ (SQLConf.READ_SIDE_CHAR_PADDING.key -> "false"))
+      for (confs <- readConfs; query <- queries) {
+        withSQLConf(confs: _*) {
+          // A copy of the table that was never cached gives the result of a fresh read.
+          assert(readOutcome(query.format("t")) === readOutcome(query.format("fresh")),
+            (confs, query))
+        }
+      }
+      withSQLConf(preserveCharType: _*) {
+        assert(sql("SELECT c FROM t").schema.map(_.dataType) === Seq(CharType(5)))
+      }
+      // Under unchanged configs, the read still uses the cached data.
+      withSQLConf(cacheConfs: _*) {
+        assert(readsCachedData("SELECT * FROM t"))
+      }
+    }
+  }
+
+  test("SPARK-62940: a DSv2 table whose catalog schema keeps CHAR as STRING, cached with CACHE " +
+    "TABLE under other CHAR/VARCHAR typing, reads like a never-cached copy, and as STRING " +
+    "without scan-side reads") {
+    // The catalog schema stores c as STRING with its CHAR(5) declaration, as a table created from
+    // the DataFrame schema of a CHAR table does, and the table reports that schema as its columns.
+    val annotated = new MetadataBuilder()
+      .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, "char(5)").build()
+    val schema = new StructType().add("id", IntegerType).add("c", StringType, true, annotated)
+    val (t, fresh) = ("spark_catalog.default.t", "spark_catalog.default.fresh")
+    val cacheConfs = charAsString :+ (SQLConf.READ_SIDE_CHAR_PADDING.key -> "false")
+    def relationOf(query: String): DataSourceV2Relation = sql(query).queryExecution.analyzed
+      .collectFirst { case r: DataSourceV2Relation => r }.get
+    withTable(t, fresh) {
+      val cachedTable = withSQLConf(cacheConfs: _*) {
+        Seq(t, fresh).foreach { name =>
+          spark.catalog.createTable(name, classOf[CatalogSchemaSource].getName, schema,
+            Map.empty[String, String])
+        }
+        sql(s"CACHE TABLE $t")
+        assert(readsCachedData(s"SELECT * FROM $t"))
+        relationOf(s"SELECT * FROM $t").table
+      }
+      val queries = Seq("SELECT c FROM %s", "SELECT id FROM %s WHERE c = 'ab'")
+      for (typing <- Seq(preserveCharType, standardSemantics); inScan <- Seq(false, true)) {
+        withSQLConf((typing :+
+            (SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString)): _*) {
+          // The read takes the table of the CACHE TABLE entry.
+          assert(relationOf(s"SELECT * FROM $t").table eq cachedTable, (typing, inScan))
+          queries.foreach { query =>
+            // A copy of the table that was never cached gives the result of a fresh read.
+            assert(readOutcome(query.format(t)) === readOutcome(query.format(fresh)),
+              (typing, inScan, query))
+          }
+          if (!inScan) {
+            assert(sql(s"SELECT c FROM $t").schema.map(_.dataType) === Seq(StringType))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: a v2 view without CHAR/VARCHAR columns is loaded once in a query that " +
+    "references it under two CHAR/VARCHAR typings, each with its own plan of the view") {
+    val catalogName = "view_typing_relcat"
+    withSQLConf(s"spark.sql.catalog.$catalogName" -> classOf[V2InMemoryRelationCatalog].getName) {
+      val catalog = spark.sessionState.catalogManager.catalog(catalogName)
+        .asInstanceOf[V2InMemoryRelationCatalog]
+      val view = s"$catalogName.ns.v"
+      withView(view, "spark_catalog.default.pv") {
+        withSQLConf(charAsString: _*) {
+          sql(s"CREATE VIEW $view AS SELECT 1 AS x")
+        }
+        withSQLConf(standardSemantics: _*) {
+          sql(s"CREATE VIEW spark_catalog.default.pv AS SELECT x FROM $view")
+        }
+        // The persisted view body is analyzed under standard semantics, saved with the view.
+        val saved = spark.sessionState.catalog
+          .getTableMetadata(TableIdentifier("pv", Some("default"))).viewSQLConfigs
+        assert(saved.get(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key).contains("true"), saved)
+        withSQLConf(charAsString: _*) {
+          catalog.resetLoadRelationCalls()
+          val df = sql(s"SELECT a.x FROM $view a JOIN spark_catalog.default.pv b ON a.x = b.x")
+          assert(catalog.loadRelationCalls === Seq(Identifier.of(Array("ns"), "v")))
+          checkAnswer(df, Row(1))
+        }
+      }
+      // Under spark.sql.legacy.useCurrentConfigsForView, the text of a view is parsed under the
+      // configs of the referencing context, which type its CAST to CHAR. A temp view body is
+      // analyzed under its captured configs, here first-class typing.
+      val castView = s"$catalogName.ns.cast_v"
+      withView(castView) {
+        withTempView("tv") {
+          withSQLConf((charAsString :+
+              (SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "true")): _*) {
+            sql(s"CREATE VIEW $castView AS SELECT length(CAST('ab' AS CHAR(5))) AS n")
+            withSQLConf(preserveCharType: _*) {
+              sql(s"CREATE TEMP VIEW tv AS SELECT n FROM $castView")
+            }
+            checkAnswer(sql("SELECT n FROM tv"), Row(5))
+            checkAnswer(sql(s"SELECT n FROM $castView"), Row(2))
+            for ((query, expected) <- Seq(
+                s"SELECT v.n, t.n FROM $castView v CROSS JOIN tv t" -> Row(2, 5),
+                s"SELECT t.n, v.n FROM tv t CROSS JOIN $castView v" -> Row(5, 2))) {
+              catalog.resetLoadRelationCalls()
+              val df = sql(query)
+              assert(catalog.loadRelationCalls === Seq(Identifier.of(Array("ns"), "cast_v")),
+                query)
+              checkAnswer(df, expected)
+            }
+          }
+        }
+      }
+    }
   }
 
   test("SPARK-62573: V2 writes check the declared VARCHAR length of a UNION") {
@@ -5780,5 +7244,140 @@ class DSV2CharVarcharScanTestSuite extends DSV2CharVarcharTestSuite {
         assert(refreshed.getTagValue(LogicalPlan.PLAN_ID_TAG).contains(17L))
       }
     }
+  }
+}
+
+/**
+ * A DSv2 source that accepts the schema its catalog stores and reports it as the columns of its
+ * table, which holds the rows (1, "ab   ") and (2, "abcde") in an INT and a string column.
+ */
+class CatalogSchemaSource extends TableProvider {
+  override def supportsExternalMetadata(): Boolean = true
+
+  override def inferSchema(options: CaseInsensitiveStringMap): StructType =
+    throw new IllegalArgumentException("requires a user-supplied schema")
+
+  override def getTable(
+      schema: StructType,
+      partitioning: Array[Transform],
+      properties: java.util.Map[String, String]): Table = {
+    val tableSchema = schema
+    new SimpleBatchTable {
+      override def schema(): StructType = tableSchema
+
+      override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
+        new SimpleScanBuilder {
+          override def readSchema(): StructType = tableSchema
+
+          override def planInputPartitions(): Array[InputPartition] =
+            Array(RangeInputPartition(0, 2))
+
+          override def createReaderFactory(): PartitionReaderFactory = CatalogSchemaReaderFactory
+        }
+    }
+  }
+}
+
+object CatalogSchemaReaderFactory extends PartitionReaderFactory {
+  private val rows = Seq(1 -> "ab   ", 2 -> "abcde")
+
+  override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
+    val RangeInputPartition(start, end) = partition
+    new PartitionReader[InternalRow] {
+      private var current = start - 1
+
+      override def next(): Boolean = {
+        current += 1
+        current < end
+      }
+
+      override def get(): InternalRow = {
+        val (id, c) = rows(current)
+        InternalRow(id, UTF8String.fromString(c))
+      }
+
+      override def close(): Unit = {}
+    }
+  }
+}
+
+/**
+ * CHAR/VARCHAR reads of V1 tables with a time-to-live of the session catalog's cached relations.
+ */
+class FileSourceCharVarcharCacheTTLSuite extends QueryTest with SharedSparkSession {
+  override protected def sparkConf: SparkConf = super.sparkConf
+    .set(SQLConf.USE_V1_SOURCE_LIST, "parquet")
+    .set(StaticSQLConf.METADATA_CACHE_TTL_SECONDS.key, "1")
+
+  test("SPARK-62940: reads that alternate between CHAR/VARCHAR typings do not keep a V1 table's " +
+    "cached relation past its time-to-live") {
+    val charAsString = Seq(
+      SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+      SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false")
+    val preserveCharType = Seq(
+      SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+      SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false")
+    withTable("t") {
+      withSQLConf(charAsString: _*) {
+        sql("CREATE TABLE t(id INT, c CHAR(5)) USING parquet")
+        sql("INSERT INTO t VALUES (1, 'ab')")
+        // Caches the relation, which lists the table's files.
+        sql("SELECT * FROM t").collect()
+      }
+      // A file added outside Spark is listed only once the cached relation has expired.
+      val location = new File(
+        spark.sessionState.catalog.getTableMetadata(TableIdentifier("t")).location)
+      withTempPath { dir =>
+        spark.range(1).selectExpr("2 AS id", "'zz' AS c").write.parquet(dir.toString)
+        dir.listFiles().filter(_.getName.endsWith(".parquet")).foreach { f =>
+          Files.copy(f.toPath, new File(location, s"external-${f.getName}").toPath)
+        }
+      }
+      // Reads under both typings, more often than the time-to-live, for three times its length.
+      val deadline = System.nanoTime() + 3L * 1000 * 1000 * 1000
+      var i = 0
+      while (System.nanoTime() < deadline) {
+        withSQLConf((if (i % 2 == 0) preserveCharType else charAsString): _*) {
+          sql("SELECT * FROM t").collect()
+        }
+        Thread.sleep(200)
+        i += 1
+      }
+      withSQLConf(charAsString: _*) {
+        checkAnswer(sql("SELECT id FROM t"), Seq(Row(1), Row(2)))
+      }
+    }
+  }
+}
+
+/** A V1 source whose relation compares by its schema and key, and keeps its rows by key. */
+class KeyedInsertSource extends SchemaRelationProvider {
+  override def createRelation(
+      sqlContext: SQLContext,
+      parameters: Map[String, String],
+      schema: StructType): BaseRelation = {
+    KeyedInsertRelation(schema, parameters("key"))(sqlContext.sparkSession)
+  }
+}
+
+object KeyedInsertRelation {
+  val rows = new java.util.concurrent.ConcurrentHashMap[String, Seq[Row]]()
+}
+
+case class KeyedInsertRelation(userSpecifiedSchema: StructType, key: String)(
+    @transient val sparkSession: SparkSession)
+  extends BaseRelation with TableScan with InsertableRelation {
+
+  override def sqlContext: SQLContext = sparkSession.sqlContext
+
+  override def schema: StructType = userSpecifiedSchema
+
+  override def buildScan(): RDD[Row] =
+    sparkSession.sparkContext.parallelize(KeyedInsertRelation.rows.getOrDefault(key, Nil))
+
+  override def insert(data: DataFrame, overwrite: Boolean): Unit = {
+    val inserted = data.collect().toSeq
+    KeyedInsertRelation.rows.merge(
+      key, inserted, (old, rows) => if (overwrite) rows else old ++ rows)
   }
 }

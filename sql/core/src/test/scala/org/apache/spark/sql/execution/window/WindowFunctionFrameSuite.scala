@@ -17,17 +17,21 @@
 
 package org.apache.spark.sql.execution.window
 
-import java.lang.management.ManagementFactory
+import java.io.{Closeable, File}
+import java.nio.file.Files
+import java.time.Duration
 
-import com.sun.management.UnixOperatingSystemMXBean
+import scala.collection.mutable.ArrayBuffer
+import scala.util.Try
 
 import org.apache.spark.{LocalSparkContext, SparkConf, SparkContext, SparkException, SparkFunSuite}
 import org.apache.spark.internal.config.UNSAFE_SORTER_SPILL_READ_AHEAD_ENABLED
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, GenericInternalRow, InterpolateBFill, InterpolateFFill, InterpolateFunction, InterpolateLinear, Lag, Literal, MutableProjection, NamedExpression, NthValue, OffsetWindowFunction, SortOrder, SpecificInternalRow, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, GapFillNeighbors, GenericInternalRow, InterpolateBFill, InterpolateFFill, InterpolateFunction, InterpolateLinear, Lag, Literal, MutableProjection, NamedExpression, NthValue, OffsetWindowFunction, SortOrder, SpecificInternalRow, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.plans.logical.GapFillMethod
 import org.apache.spark.sql.execution.ExternalAppendOnlyUnsafeRowArray
 import org.apache.spark.sql.execution.metric.SQLMetric
-import org.apache.spark.sql.types.{DataType, DateType, IntegerType}
+import org.apache.spark.sql.types.{DataType, DateType, IntegerType, TimestampNTZType}
 
 /**
  * Tests for the window partition-size guard. Most frames track the per-row index and window
@@ -261,52 +265,283 @@ class WindowFunctionFrameSuite extends SparkFunSuite with LocalSparkContext {
   }
 
   test("an INTERPOLATE frame closes its spill readers when the last row is written") {
-    assume(openFileCount().isDefined, "needs a JVM that counts its open files")
+    assume(openSpillFileCount().isDefined, "needs /proc/self/fd to list the open files")
     // Without read-ahead, each spill reader holds one open file and no extra thread.
     sc = new SparkContext("local", "WindowFunctionFrameSuite",
       new SparkConf(false).set(UNSAFE_SORTER_SPILL_READ_AHEAD_ENABLED, false))
     // One task, since a task closes the spill readers that are still open only when it ends.
-    val openedFiles = sc.parallelize(Seq(0), 1)
+    val (openedWhileScanning, openedFiles) = sc.parallelize(Seq(0), 1)
       .mapPartitions(_ => Iterator.single(bfillWithoutNextPartition()))
       .collect().head
-    // The partition spills into about 20 files, and the BFILL scan stops in the first one. The
-    // frame must release its readers after the last row, before any next partition is prepared.
-    assert(openedFiles < 5, s"the frame left $openedFiles more files open")
+    // The partition spills into 19 files. An iterator opens the spill file that holds its start
+    // row when it is created, and later files only when it reaches them, so each BFILL scan, which
+    // starts and stops in the first file, holds one open file. The count sees them while the scans
+    // are open.
+    assert(openedWhileScanning >= bfillFunctions, s"only $openedWhileScanning spill files open")
+    // The frame must release the readers of all its functions after the last row, before any next
+    // partition is prepared, so a close that skips any of the 10 functions fails too.
+    assert(openedFiles <= 0, s"the frame left $openedFiles more spill files open")
   }
 
   test("an INTERPOLATE frame closes the spill readers of a partition it leaves early") {
-    assume(openFileCount().isDefined, "needs a JVM that counts its open files")
+    assume(openSpillFileCount().isDefined, "needs /proc/self/fd to list the open files")
     // Without read-ahead, each spill reader holds one open file and no extra thread.
     sc = new SparkContext("local", "WindowFunctionFrameSuite",
       new SparkConf(false).set(UNSAFE_SORTER_SPILL_READ_AHEAD_ENABLED, false))
     // One task, since a task closes the spill readers that are still open only when it ends.
-    val (fills, openedFiles) = sc.parallelize(Seq(0), 1)
+    val (fills, openedWhileLeaving, openedFiles) = sc.parallelize(Seq(0), 1)
       .mapPartitions(_ => Iterator.single(spilledBFill()))
       .collect().head
     // The only NULL value of each partition, in its first row, gets the value of the second row.
-    assert(fills.forall(_ == (1 +: (1 until spilledRows))))
-    // Each partition spills into several files, and the BFILL scan stops in the first one. Readers
-    // left open would keep those files open until the task ended.
-    assert(openedFiles < spilledPartitions, s"the frame left $openedFiles more files open")
+    // The frame leaves each partition before its last row.
+    assert(fills.forall(_ == (1 +: (1 until spilledRows - 1))))
+    // Each partition spills into several files, and the BFILL scan holds the first one open. The
+    // count sees it when the frame leaves the first partition.
+    assert(openedWhileLeaving >= 1, s"only $openedWhileLeaving spill files open")
+    // Since no last row is written, only the next partition can close the scan's reader. Readers
+    // left open would keep one spill file of every partition open until the task ended.
+    assert(openedFiles <= 0, s"the frame left $openedFiles more spill files open")
+  }
+
+  test("a GAP FILL frame closes the spill readers of a partition it leaves early") {
+    assume(openSpillFileCount().isDefined, "needs /proc/self/fd to list the open files")
+    // Without read-ahead, each spill reader holds one open file and no extra thread.
+    sc = new SparkContext("local", "WindowFunctionFrameSuite",
+      new SparkConf(false).set(UNSAFE_SORTER_SPILL_READ_AHEAD_ENABLED, false))
+    // The first row of each partition keeps its own value for FFILL and as the last LINEAR value,
+    // and gets the value of the second row for BFILL.
+    Seq(GapFillMethod.ForwardFill -> 0, GapFillMethod.BackwardFill -> 1,
+        GapFillMethod.Linear -> 0).foreach {
+      case (method, firstValue) =>
+        // One task, since a task closes the spill readers that are still open only when it ends.
+        val (fills, openedFiles) = sc.parallelize(Seq(0), 1)
+          .mapPartitions(_ => Iterator.single(spilledGapFill(method)))
+          .collect().head
+        assert(fills.forall(_ == firstValue), method)
+        // Each partition spills into several files. The frame leaves each partition in its
+        // middle, where its iterator one row ahead, and for BFILL or LINEAR the scan of the
+        // column, still hold a spill file open, so only the next partition can close them.
+        // Readers left open would keep spill files of every partition open until the task ended.
+        assert(openedFiles <= 0, s"$method: the frame left $openedFiles more spill files open")
+    }
+  }
+
+  test("a GAP FILL frame writes the BFILL and LINEAR fields of every row with one scan each") {
+    sc = new SparkContext("local", "WindowFunctionFrameSuite", new SparkConf(false))
+    val (fills, starts) = sc.parallelize(Seq(0), 1)
+      .mapPartitions(_ => Iterator.single(gapFillLateGap()))
+      .collect().head
+    // Both columns are NULL in rows 151 to 154, so rows 150 to 154 get row 155 as the next value.
+    // The fields are the BFILL value, then the last value and time and the next value and time of
+    // LINEAR. Every row with a time gets its fields, also a row after which GAP FILL adds no row.
+    assert(fills(150) == Seq(155, 150, 150 * minute, 155, 164 * minute))
+    assert(fills(152) == Seq(155, 150, 150 * minute, 155, 164 * minute))
+    assert(fills(10) == Seq(11, 10, 10 * minute, 11, 11 * minute))
+    // The last row has no row after it.
+    assert(fills(199) == Seq(null, 199, 208 * minute, null, null))
+    // Each scan starts after the first row and only moves forward, so each column reads the
+    // partition once more.
+    assert(starts == Seq(1, 1))
+  }
+
+  test("a GAP FILL frame closes its iterators after the last row of a partition") {
+    sc = new SparkContext("local", "WindowFunctionFrameSuite", new SparkConf(false))
+    val (opened, closed) = sc.parallelize(Seq(0), 1)
+      .mapPartitions(_ => Iterator.single(gapFillIterators()))
+      .collect().head
+    // The iterator one row ahead and the scans of the BFILL and the LINEAR column are closed
+    // after the last row is written, before any next partition is prepared.
+    assert(opened == 3)
+    assert(closed == 3)
+  }
+
+  test("a scan finds the next source after the row it is asked for, also after skipped rows") {
+    sc = new SparkContext("local", "WindowFunctionFrameSuite", new SparkConf(false))
+    val found = sc.parallelize(Seq(0), 1)
+      .mapPartitions(_ => Iterator.single(scanSkippingRows()))
+      .collect().head
+    // Rows 2, 4 and 8 have a value. After row 0, the next source is row 2. Rows 1 to 5 are
+    // skipped, so after row 6 the next source is row 8, not row 4. After row 8 there is none.
+    assert(found == Seq(Some(2), Some(8), None))
   }
 }
 
 object WindowFunctionFrameSuite {
   val spilledPartitions = 20
   val spilledRows = 50
+  val bfillFunctions = 10
+  val minute: Long = Duration.ofMinutes(1).toNanos / 1000
 
-  def openFileCount(): Option[Long] = ManagementFactory.getOperatingSystemMXBean match {
-    case unix: UnixOperatingSystemMXBean => Some(unix.getOpenFileDescriptorCount)
-    case _ => None
+  /**
+   * The number of spill files (temp_local_ blocks) this JVM has open, if it can list its open
+   * files. Only spill files count, since other threads open files too.
+   */
+  def openSpillFileCount(): Option[Int] =
+    Option(new File("/proc/self/fd").listFiles()).map(_.count { fd =>
+      // A file closed after the listing has no link left to read.
+      Try(Files.readSymbolicLink(fd.toPath).toString).toOption.exists(_.contains("temp_local_"))
+    })
+
+  /**
+   * Computes the GAP FILL window function of `spilledPartitions` partitions of `spilledRows` rows
+   * with one value column that `method` fills, in one buffer that spills every 10 rows. The first
+   * row of each partition is followed by a gap. The frame leaves each partition in its middle, so
+   * only the next `prepare` can release the spill readers of the frame: its iterator one row ahead,
+   * and the scan of a BFILL or LINEAR column. The rows are read with an
+   * iterator that is closed before the next partition, so only the readers of the frame count.
+   * Returns the value field of the first row of each partition, and how many more spill files the
+   * JVM has open after the frame moved past the last partition than before the first one, while
+   * the task still runs.
+   */
+  def spilledGapFill(method: GapFillMethod): (Seq[Int], Int) = {
+    val t = AttributeReference("t", TimestampNTZType)()
+    val v = AttributeReference("v", IntegerType)()
+    val function = GapFillNeighbors(t, Seq(v), Seq(method),
+      binWidth = Literal(Duration.ofMinutes(1)), alignTo = Literal(0L, TimestampNTZType),
+      rangeStart = None, rangeEnd = None, maxGap = None, timeZoneId = None)
+    val result = new SpecificInternalRow(Seq(function.dataType))
+    val frame = new GapFillNeighborsWindowFunctionFrame(result, 0, Array(function), Seq(t, v),
+      (expressions, schema) => MutableProjection.create(expressions, schema))
+    val rows = new ExternalAppendOnlyUnsafeRowArray(1, Long.MaxValue, 10, Long.MaxValue)
+    val toUnsafeRow = UnsafeProjection.create(Array[DataType](TimestampNTZType, IntegerType))
+    val valueField = GapFillNeighbors.firstValueFields(function.fillMethods).head
+    val before = openSpillFileCount().get
+    try {
+      val fills = (0 until spilledPartitions).map { _ =>
+        rows.clear()
+        val spilledBefore = rows.spillSize
+        (0 until spilledRows).foreach { i =>
+          // A gap of 10 minutes after the first row, then one row each minute.
+          val time = if (i == 0) 0L else (9 + i) * minute
+          rows.add(toUnsafeRow(new GenericInternalRow(Array[Any](time, i))))
+        }
+        // The test needs spill readers, so every partition must write to disk.
+        assert(rows.spillSize > spilledBefore, "a partition did not spill")
+        frame.prepare(rows)
+        val iterator = rows.generateIterator()
+        try {
+          (0 until spilledRows / 2).map { i =>
+            frame.write(i, iterator.next())
+            result.getStruct(0, function.dataType.length).getInt(valueField)
+          }.head
+        } finally {
+          iterator match {
+            case closeable: Closeable => closeable.close()
+            case _ =>
+          }
+        }
+      }
+      // Move the frame past the last partition, as the window operator does for the next one.
+      rows.clear()
+      frame.prepare(rows)
+      (fills, openSpillFileCount().get - before)
+    } finally {
+      rows.clear()
+    }
+  }
+
+  /**
+   * Computes the GAP FILL window function of one partition of 50 rows with one BFILL and one LINEAR
+   * column, in a buffer that spills every 10 rows. Returns how many iterators the frame opened on
+   * the buffer and how many of them it closed when the last row was written.
+   */
+  def gapFillIterators(): (Int, Int) = {
+    val t = AttributeReference("t", TimestampNTZType)()
+    val v = AttributeReference("v", IntegerType)()
+    val w = AttributeReference("w", IntegerType)()
+    val function = GapFillNeighbors(t, Seq(v, w),
+      Seq(GapFillMethod.BackwardFill, GapFillMethod.Linear),
+      binWidth = Literal(Duration.ofMinutes(1)), alignTo = Literal(0L, TimestampNTZType),
+      rangeStart = None, rangeEnd = None, maxGap = None, timeZoneId = None)
+    val result = new SpecificInternalRow(Seq(function.dataType))
+    val frame = new GapFillNeighborsWindowFunctionFrame(result, 0, Array(function), Seq(t, v, w),
+      (expressions, schema) => MutableProjection.create(expressions, schema))
+    var opened = 0
+    var closed = 0
+    // A real buffer whose iterators also count their closes, which the result does not show.
+    val rows = new ExternalAppendOnlyUnsafeRowArray(1, Long.MaxValue, 10, Long.MaxValue) {
+      override def generateIterator(startIndex: Int): Iterator[UnsafeRow] = {
+        val inner = super.generateIterator(startIndex)
+        opened += 1
+        new Iterator[UnsafeRow] with Closeable {
+          override def hasNext: Boolean = inner.hasNext
+          override def next(): UnsafeRow = inner.next()
+          override def close(): Unit = {
+            closed += 1
+            inner match {
+              case closeable: Closeable => closeable.close()
+              case _ =>
+            }
+          }
+        }
+      }
+    }
+    val toUnsafeRow =
+      UnsafeProjection.create(Array[DataType](TimestampNTZType, IntegerType, IntegerType))
+    val numRows = 50
+    try {
+      (0 until numRows).foreach { i =>
+        // One row every two minutes, and a value in every seventh row.
+        val value = if (i % 7 == 0) Integer.valueOf(i) else null
+        rows.add(toUnsafeRow(new GenericInternalRow(Array[Any](i * 2 * minute, value, value))))
+      }
+      assert(rows.spillSize > 0, "the partition did not spill")
+      // The iterator that reads the rows is opened before the counts start, so that only the
+      // iterators of the frame count.
+      val iterator = rows.generateIterator()
+      opened = 0
+      closed = 0
+      frame.prepare(rows)
+      (0 until numRows).foreach(i => frame.write(i, iterator.next()))
+      val counts = (opened, closed)
+      iterator match {
+        case closeable: Closeable => closeable.close()
+        case _ =>
+      }
+      counts
+    } finally {
+      rows.clear()
+    }
+  }
+
+  /**
+   * Scans 10 rows in which only rows 2, 4 and 8 have a value, for the next source after row 0,
+   * then row 6, then row 8, and returns what each search found.
+   */
+  def scanSkippingRows(): Seq[Option[Int]] = {
+    val v = AttributeReference("v", IntegerType)()
+    val scan = new ForwardSourceScan(MutableProjection.create(Seq(v), Seq(v)), !_.isNullAt(0),
+      valueField = 0, valueType = IntegerType, timeField = -1, timeIsDate = false)
+    val rows = new ExternalAppendOnlyUnsafeRowArray(100, Long.MaxValue, 100, Long.MaxValue)
+    val toUnsafeRow = UnsafeProjection.create(Array[DataType](IntegerType))
+    try {
+      (0 until 10).foreach { i =>
+        val value = if (i == 2 || i == 4 || i == 8) Integer.valueOf(i) else null
+        rows.add(toUnsafeRow(new GenericInternalRow(Array[Any](value))))
+      }
+      scan.prepare(rows)
+      Seq(0L, 6L, 8L).map { index =>
+        scan.findAfter(index)
+        Option(scan.value).map(_.asInstanceOf[Int])
+      }
+    } finally {
+      scan.close()
+      rows.clear()
+    }
   }
 
   /**
    * Fills `spilledPartitions` partitions of `spilledRows` rows with an INTERPOLATE_BFILL frame,
    * in one buffer that spills every 10 rows. Only the first row of each partition has a NULL
-   * value. Returns the result of each partition, and how many more files the JVM has open after
-   * the frame moved past the last partition than before the first one, while the task still runs.
+   * value. The frame leaves each partition before its last row, so only the close in `prepare`
+   * can release the readers. The window operators write every row of a partition before they
+   * prepare the next one, so that close guards a caller that leaves a partition early. The rows
+   * are read with an iterator that is closed before the next partition, so only the readers of
+   * the frame count. Returns the result of each partition, how many more spill files the JVM has
+   * open when the frame leaves the first partition, and how many after the frame moved past the
+   * last partition, each compared with before the first one, while the task still runs.
    */
-  def spilledBFill(): (Seq[Seq[Int]], Long) = {
+  def spilledBFill(): (Seq[Seq[Int]], Int, Int) = {
     val v = AttributeReference("v", IntegerType)()
     val t = AttributeReference("t", IntegerType)()
     val result = new SpecificInternalRow(Seq(IntegerType))
@@ -315,7 +550,8 @@ object WindowFunctionFrameSuite {
       (expressions, schema) => MutableProjection.create(expressions, schema))
     val rows = new ExternalAppendOnlyUnsafeRowArray(1, Long.MaxValue, 10, Long.MaxValue)
     val toUnsafeRow = UnsafeProjection.create(Array[DataType](IntegerType, IntegerType))
-    val before = openFileCount().get
+    val before = openSpillFileCount().get
+    var openedWhileLeaving = -1
     try {
       val fills = (0 until spilledPartitions).map { _ =>
         rows.clear()
@@ -328,37 +564,48 @@ object WindowFunctionFrameSuite {
         assert(rows.spillSize > spilledBefore, "a partition did not spill")
         frame.prepare(rows)
         val iterator = rows.generateIterator()
-        (0 until spilledRows).map { i =>
-          frame.write(i, iterator.next())
-          result.getInt(0)
+        val partitionFills = try {
+          (0 until spilledRows - 1).map { i =>
+            frame.write(i, iterator.next())
+            result.getInt(0)
+          }
+        } finally {
+          iterator match {
+            case closeable: Closeable => closeable.close()
+            case _ =>
+          }
         }
+        if (openedWhileLeaving < 0) openedWhileLeaving = openSpillFileCount().get - before
+        partitionFills
       }
       // Move the frame past the last partition, as the window operator does for the next one.
       rows.clear()
       frame.prepare(rows)
-      (fills, openFileCount().get - before)
+      (fills, openedWhileLeaving, openSpillFileCount().get - before)
     } finally {
       rows.clear()
     }
   }
 
   /**
-   * Fills one partition of 200 rows with an INTERPOLATE_BFILL frame, in a buffer that spills
-   * every 10 rows. Only the first row has a NULL value. Returns how many more files the JVM has
-   * open after the last row is written than before the partition was buffered, while the task
-   * still runs and before any next partition is prepared.
+   * Fills one partition of 200 rows with a frame of `bfillFunctions` INTERPOLATE_BFILL functions,
+   * in a buffer that spills every 10 rows. Only the first row has a NULL value, so each function
+   * starts its own scan there. Returns how many more spill files the JVM has open after the first
+   * row is written, while the scans are open, and after the last row is written, each compared
+   * with before the partition was buffered, while the task still runs and before any next
+   * partition is prepared.
    */
-  def bfillWithoutNextPartition(): Long = {
+  def bfillWithoutNextPartition(): (Int, Int) = {
     val v = AttributeReference("v", IntegerType)()
     val t = AttributeReference("t", IntegerType)()
-    val result = new SpecificInternalRow(Seq(IntegerType))
+    val result = new SpecificInternalRow(Seq.fill(bfillFunctions)(IntegerType))
     val frame = new InterpolateWindowFunctionFrame(result, 0,
-      Array[InterpolateFunction](InterpolateBFill(v, Seq(t))), Seq(v, t),
+      Array.fill[InterpolateFunction](bfillFunctions)(InterpolateBFill(v, Seq(t))), Seq(v, t),
       (expressions, schema) => MutableProjection.create(expressions, schema))
     val rows = new ExternalAppendOnlyUnsafeRowArray(1, Long.MaxValue, 10, Long.MaxValue)
     val toUnsafeRow = UnsafeProjection.create(Array[DataType](IntegerType, IntegerType))
     val numRows = 200
-    val before = openFileCount().get
+    val before = openSpillFileCount().get
     try {
       (0 until numRows).foreach { i =>
         val value = if (i == 0) null else Integer.valueOf(i)
@@ -367,11 +614,71 @@ object WindowFunctionFrameSuite {
       assert(rows.spillSize > 0, "the partition did not spill")
       frame.prepare(rows)
       val iterator = rows.generateIterator()
+      var openedWhileScanning = -1
       (0 until numRows).foreach { i =>
         frame.write(i, iterator.next())
-        assert(result.getInt(0) == (if (i == 0) 1 else i), s"row $i")
+        (0 until bfillFunctions).foreach { f =>
+          assert(result.getInt(f) == (if (i == 0) 1 else i), s"row $i, function $f")
+        }
+        if (i == 0) openedWhileScanning = openSpillFileCount().get - before
       }
-      openFileCount().get - before
+      (openedWhileScanning, openSpillFileCount().get - before)
+    } finally {
+      rows.clear()
+    }
+  }
+
+  /**
+   * Computes the GAP FILL window function of one partition of 200 rows with one BFILL and one
+   * LINEAR column, in a buffer that spills every 10 rows. Only row 150 is followed by a gap, and
+   * both columns are NULL in rows 151 to 154. Returns the BFILL and LINEAR fields of each row, and
+   * the start row of each iterator that the frame creates after it is prepared.
+   */
+  def gapFillLateGap(): (Seq[Seq[Any]], Seq[Int]) = {
+    val t = AttributeReference("t", TimestampNTZType)()
+    val v = AttributeReference("v", IntegerType)()
+    val w = AttributeReference("w", IntegerType)()
+    val function = GapFillNeighbors(t, Seq(v, w),
+      Seq(GapFillMethod.BackwardFill, GapFillMethod.Linear),
+      binWidth = Literal(Duration.ofMinutes(1)), alignTo = Literal(0L, TimestampNTZType),
+      rangeStart = None, rangeEnd = None, maxGap = None, timeZoneId = None)
+    val result = new SpecificInternalRow(Seq(function.dataType))
+    val frame = new GapFillNeighborsWindowFunctionFrame(result, 0, Array(function), Seq(t, v, w),
+      (expressions, schema) => MutableProjection.create(expressions, schema))
+    val starts = ArrayBuffer[Int]()
+    // A real buffer that also records the start row of each iterator, which the result alone does
+    // not show.
+    val rows = new ExternalAppendOnlyUnsafeRowArray(1, Long.MaxValue, 10, Long.MaxValue) {
+      override def generateIterator(startIndex: Int): Iterator[UnsafeRow] = {
+        starts += startIndex
+        super.generateIterator(startIndex)
+      }
+    }
+    val toUnsafeRow =
+      UnsafeProjection.create(Array[DataType](TimestampNTZType, IntegerType, IntegerType))
+    val numRows = 200
+    try {
+      (0 until numRows).foreach { i =>
+        // One row each minute, with a gap of 10 minutes after row 150.
+        val time = (if (i <= 150) i else i + 9) * minute
+        val value = if (i > 150 && i < 155) null else Integer.valueOf(i)
+        rows.add(toUnsafeRow(new GenericInternalRow(Array[Any](time, value, value))))
+      }
+      assert(rows.spillSize > 0, "the partition did not spill")
+      val iterator = rows.generateIterator()
+      frame.prepare(rows)
+      starts.clear()
+      // The struct starts with the time of the next row and whether the row is the first one, and
+      // the value fields of both columns follow up to the end of the struct.
+      val firstValueField = GapFillNeighbors.firstValueFields(function.fillMethods).head
+      val fills = (0 until numRows).map { i =>
+        frame.write(i, iterator.next())
+        val struct = result.getStruct(0, function.dataType.length)
+        (firstValueField until function.dataType.length).map { field =>
+          if (struct.isNullAt(field)) null else struct.get(field, function.dataType(field).dataType)
+        }
+      }
+      (fills, starts.toSeq)
     } finally {
       rows.clear()
     }

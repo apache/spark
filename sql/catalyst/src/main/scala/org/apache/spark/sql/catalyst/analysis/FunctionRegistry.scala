@@ -36,6 +36,7 @@ import org.apache.spark.sql.catalyst.expressions.variant._
 import org.apache.spark.sql.catalyst.expressions.xml._
 import org.apache.spark.sql.catalyst.plans.logical.{FunctionBuilderBase, Generate, LogicalPlan, OneRowRelation, PythonWorkerLogs, Range}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.catalyst.types.ops.UuidTypeOps
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
@@ -1043,6 +1044,10 @@ object FunctionRegistry {
     expression[AssertTrue]("assert_true"),
     expressionBuilder("raise_error", RaiseErrorExpressionBuilder),
     expression[Uuid]("uuid"),
+    uuidExpression[UuidV4]("uuidv4"),
+    uuidExpression[UuidV7]("uuidv7"),
+    uuidExpression[UuidExtractVersion]("uuid_extract_version"),
+    uuidExpression[UuidExtractTimestamp]("uuid_extract_timestamp"),
     expression[AesEncrypt]("aes_encrypt"),
     expression[AesDecrypt]("aes_decrypt"),
     expression[Hmac]("hmac"),
@@ -1271,6 +1276,45 @@ object FunctionRegistry {
     registerInternalExpression[VectorDotProduct]("ml_vector_dot_product")
     registerInternalExpression[VectorPosExplode]("ml_vector_posexplode")
     registerInternalExpression[VectorToArray]("vector_to_array")
+    registerRowValueComparisons()
+  }
+
+  /**
+   * The parser compares and null-tests row value constructors with these, e.g. `(a, b) < (x, y)`
+   * is `row_value_lt(a, b, x, y)`, `(a, b) = (x, y)` is `row_value_eq(a, b, x, y)`,
+   * `(a, b) IS NULL` is `row_value_fields_is_null(a, b)`, and `(t.*, c) = (x, y, z)` is
+   * `row_values_compare('=', (t.*, c), (x, y, z))` once the star is expanded.
+   */
+  private def registerRowValueComparisons(): Unit = {
+    def register(name: String, builder: Seq[Expression] => Expression): Unit = {
+      internal.registerFunction(
+        FunctionIdentifier(name),
+        new ExpressionInfo(classOf[RowValueComparison].getCanonicalName, name),
+        builder)
+    }
+    import RowValueComparison._
+    comparisonFunctionNames.foreach { case (symbol, name) =>
+      register(name, fields => fromFunctionArguments(symbol, fields))
+    }
+    Seq(fieldsIsNullFunctionName -> true, fieldsIsNotNullFunctionName -> false).foreach {
+      case (name, isNull) => register(name, fields => fromNullTestArguments(isNull, fields))
+    }
+    register(compareRowsFunctionName, {
+      case Seq(Literal(symbol, _: StringType), left, right)
+          if symbol != null && symbols.contains(symbol.toString) =>
+        compareRows(symbol.toString, left, right)
+      case arguments =>
+        throw QueryCompilationErrors.wrongNumArgsError(
+          compareRowsFunctionName, Seq(3), arguments.length)
+    })
+    Seq(isNullFunctionName -> true, isNotNullFunctionName -> false).foreach {
+      case (name, isNull) =>
+        register(name, {
+          case Seq(row) => nullTest(isNull, row)
+          case arguments => throw QueryCompilationErrors.wrongNumArgsError(
+            name, Seq(1), arguments.length)
+        })
+    }
   }
 
   registerInternalExpressions()
@@ -1302,6 +1346,17 @@ object FunctionRegistry {
     "||" -> makeExprInfoForVirtualOperator("||",
       "expr1 || expr2 - Returns the concatenation of `expr1` and `expr2`.")
   )
+
+  // Check at lookup, not when initializing the shared registry. The extractors do not
+  // return UUID, so checking just the result type would miss them.
+  private def uuidExpression[T <: Expression : ClassTag](name: String): FunctionRegistryEntry = {
+    val (_, (info, builder)) = expression[T](name)
+    val checked: FunctionBuilder = args => {
+      UuidTypeOps.checkEnabled()
+      builder(args)
+    }
+    (name, (info, checked))
+  }
 
   /**
    * Create a SQL function builder and corresponding `ExpressionInfo`.

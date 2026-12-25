@@ -17,8 +17,10 @@
 
 package org.apache.spark.sql.connect.planner
 
-import java.io.ByteArrayInputStream
+import java.io.{ByteArrayInputStream, File}
+import java.net.URI
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.jdk.CollectionConverters._
 
@@ -26,9 +28,10 @@ import com.google.protobuf.{Any, ByteString, StringValue}
 import org.apache.arrow.vector.ipc.ArrowStreamReader
 import org.apache.arrow.vector.types.pojo.ArrowType
 
-import org.apache.spark.{SparkException, SparkFunSuite}
+import org.apache.spark.{SparkException, SparkFunSuite, TestUtils}
 import org.apache.spark.connect.proto
 import org.apache.spark.connect.proto.Expression.{Alias, ExpressionString, UnresolvedStar}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{NamedStreamingRelation, NameStreamingSources, RelationTimeTravel, UnresolvedAlias, UnresolvedFunction, UnresolvedRelation}
@@ -44,7 +47,9 @@ import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connect.SparkConnectTestUtils
 import org.apache.spark.sql.connect.common.InvalidPlanInput
 import org.apache.spark.sql.connect.common.LiteralValueProtoConverter.toLiteralProto
+import org.apache.spark.sql.connect.service.SessionHolder
 import org.apache.spark.sql.execution.arrow.ArrowConverters
+import org.apache.spark.sql.functions.{col, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
@@ -1587,4 +1592,132 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     val hintMode = manager.lookupDataSource("hint_mode")
     assert(hintMode.implementsLookupReader && hintMode.implementsReader)
   }
+
+  private def runCheckpoint(
+      sessionHolder: SessionHolder,
+      relation: proto.Relation,
+      relationId: String,
+      local: Boolean): Unit = {
+    val command = proto.Command
+      .newBuilder()
+      .setCheckpointCommand(
+        proto.CheckpointCommand
+          .newBuilder()
+          .setRelation(relation)
+          .setLocal(local)
+          .setEager(true)
+          .setRelationId(relationId))
+      .build()
+    val executeHolder = SparkConnectTestUtils.createDummyExecuteHolder(sessionHolder, command)
+    new SparkConnectPlanner(executeHolder).processWithoutResponseObserverForTesting(command)
+  }
+
+  private def checkDuplicateCheckpointId(
+      sessionHolder: SessionHolder,
+      relation: proto.Relation,
+      relationId: String,
+      local: Boolean): Unit = {
+    checkError(
+      exception = intercept[InvalidPlanInput] {
+        runCheckpoint(sessionHolder, relation, relationId, local)
+      },
+      condition = "CONNECT_INVALID_PLAN.DATAFRAME_ALREADY_EXISTS",
+      parameters = Map("dfId" -> relationId, "sessionId" -> sessionHolder.sessionId))
+  }
+
+  private def withCheckpointDir(f: File => Unit): Unit = {
+    val sc = spark.sparkContext
+    val previous = sc.checkpointDir
+    withTempDir { dir =>
+      try {
+        sc.setCheckpointDir(dir.getCanonicalPath)
+        f(new File(new URI(sc.getCheckpointDir.get).getPath))
+      } finally {
+        sc.checkpointDir = previous
+      }
+    }
+  }
+
+  Seq(true, false).foreach { local =>
+    val kind = if (local) "local" else "reliable"
+
+    test(s"SPARK-63158: $kind checkpoint with an ID in use fails without running a job") {
+      withCheckpointDir { checkpointDir =>
+        val sc = spark.sparkContext
+        val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+        val relation = proto.Relation
+          .newBuilder()
+          .setRange(proto.Range.newBuilder().setStart(0).setEnd(10).setStep(1))
+          .build()
+
+        val jobs = new AtomicInteger()
+        val listener = new SparkListener {
+          override def onJobStart(jobStart: SparkListenerJobStart): Unit = {
+            jobs.incrementAndGet()
+          }
+        }
+        def numJobs: Int = {
+          sc.listenerBus.waitUntilEmpty()
+          jobs.get()
+        }
+
+        TestUtils.withListener(sc, listener) { _ =>
+          runCheckpoint(sessionHolder, relation, "id", local)
+          val checkpointed = sessionHolder.getDataFrameOrThrow("id")
+          val jobsBefore = numJobs
+          assert(jobsBefore > 0)
+          val filesBefore = checkpointDir.list().toSet
+          assert(filesBefore.isEmpty == local)
+
+          checkDuplicateCheckpointId(sessionHolder, relation, "id", local)
+          assert(numJobs == jobsBefore)
+          assert(checkpointDir.list().toSet == filesBefore)
+          assert(sessionHolder.getDataFrameOrThrow("id") eq checkpointed)
+        }
+      }
+    }
+  }
+
+  test("SPARK-63158: checkpoint with an ID in use fails before transforming the relation") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    val cached = spark.range(1).toDF()
+    sessionHolder.cacheDataFrameById("id", cached)
+    // Transforming this relation fails with CONNECT_INVALID_PLAN.DATAFRAME_NOT_FOUND.
+    val relation = proto.Relation
+      .newBuilder()
+      .setCachedRemoteRelation(proto.CachedRemoteRelation.newBuilder().setRelationId("missing"))
+      .build()
+
+    checkDuplicateCheckpointId(sessionHolder, relation, "id", local = true)
+    assert(sessionHolder.getDataFrameOrThrow("id") eq cached)
+  }
+
+  test("SPARK-63158: checkpoint does not replace a DataFrame cached while it runs") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    val winner = spark.range(1).toDF()
+    // The task runs in this JVM, so it can cache the ID after the checkpoint has started.
+    SparkConnectPlannerSuite.taskHook = () => sessionHolder.cacheDataFrameById("id", winner)
+    try {
+      val callHook = udf { (i: Long) =>
+        SparkConnectPlannerSuite.taskHook()
+        i
+      }
+      val input = spark.range(0, 1, 1, 1).select(callHook(col("id")))
+      sessionHolder.cacheDataFrameById("input", input)
+      val relation = proto.Relation
+        .newBuilder()
+        .setCachedRemoteRelation(proto.CachedRemoteRelation.newBuilder().setRelationId("input"))
+        .build()
+
+      checkDuplicateCheckpointId(sessionHolder, relation, "id", local = true)
+      assert(sessionHolder.getDataFrameOrThrow("id") eq winner)
+    } finally {
+      SparkConnectPlannerSuite.taskHook = () => ()
+    }
+  }
+}
+
+object SparkConnectPlannerSuite {
+  // Called from a task, which can not capture non-serializable state in its closure.
+  @volatile private var taskHook: () => Unit = () => ()
 }

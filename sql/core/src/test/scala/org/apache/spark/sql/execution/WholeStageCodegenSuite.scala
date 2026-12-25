@@ -53,7 +53,8 @@ import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNes
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegerType, LongType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegerType, LongType, SqlObjectType, StringType, StructField, StructType}
+import org.apache.spark.tags.SlowSQLTest
 
 // Nested-struct fixtures for the SPARK-51356 test below. They are top-level so the Dataset
 // encoders resolve without an outer scope.
@@ -62,10 +63,23 @@ case class Spark51356Mid(c: Spark51356Inner = null)
 case class Spark51356Outer(b: Spark51356Mid = null)
 
 // Disable AQE because the WholeStageCodegenExec is added when running QueryStageExec
+@SlowSQLTest
 class WholeStageCodegenSuite extends SharedSparkSession
   with DisableAdaptiveExecutionSuite {
 
   import testImplicits._
+
+  test("OBJECT nested fields count toward whole-stage limit") {
+    val nested = SqlObjectType(Array(StructField("a", IntegerType),
+      StructField("b", SqlObjectType(Array(StructField("c", IntegerType))))))
+    val schema = StructType(Seq(StructField("object", nested)))
+    withSQLConf(SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "1") {
+      assert(WholeStageCodegenExec.isTooManyFields(spark.sessionState.conf, schema))
+    }
+    withSQLConf(SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "2") {
+      assert(!WholeStageCodegenExec.isTooManyFields(spark.sessionState.conf, schema))
+    }
+  }
 
   test("range/filter should be combined") {
     val df = spark.range(10).filter("id = 1").selectExpr("id + 1")
@@ -3993,8 +4007,10 @@ class WholeStageCodegenSuite extends SharedSparkSession
         stop = query.indexOf(fragment) + fragment.length - 1))
   }
 
-  private def checkCastInvalidInput(query: String): Unit = {
-    val start = query.lastIndexOf("cast(s AS INT)")
+  // The error is raised by the last `cast(s AS INT)` of the query, or by the first with `first`.
+  private def checkCastInvalidInput(query: String, first: Boolean = false): Unit = {
+    val start =
+      if (first) query.indexOf("cast(s AS INT)") else query.lastIndexOf("cast(s AS INT)")
     checkError(
       exception = intercept[SparkNumberFormatException] {
         sql(query).collect()
@@ -4269,6 +4285,75 @@ class WholeStageCodegenSuite extends SharedSparkSession
           checkAnswer(sql(query), Row(1))
         } else {
           checkArithmeticOverflow(query)
+        }
+      }
+    }
+  }
+
+  test("SPARK-60377: a check on an expression that can raise is not generated before an " +
+      "earlier conjunct") {
+    withNullConjunctTable(Int.MaxValue) {
+      // `cast(s AS INT)` raises on the first row of `t`, where `coalesce(b, cast(s AS INT))` is 1
+      // without evaluating the cast. With codegen on, a check on an expression is generated
+      // before the first conjunct that contains the expression (SPARK-51356), but a check on an
+      // expression that can raise only when it is written before the conjunct, as `And.eval`
+      // evaluates it first then too, and together with the checks before it, in their order.
+      // Written after the conjunct, a check on `cast(s AS INT)` is generated after all the
+      // conjuncts, so it does not raise on a row that the conjunct drops. No conjunct can be
+      // NULL, so the NULL-conjunct flag does not change the placement. Codegen gives the same
+      // results as codegen off with and without `evaluateNotNullChecksInOrder`.
+      //
+      // The common `coalesce(b, 0) * 2` takes the CSE path of FilterExec.
+      def query(table: String, cse: Boolean, conjuncts: String*): String = {
+        val common = if (cse) Seq("coalesce(b, 0) * 2 > 0", "coalesce(b, 0) * 2 > -1") else Nil
+        s"SELECT s FROM $table WHERE " + (common ++ conjuncts).mkString(" AND ")
+      }
+      val check = "cast(s AS INT) IS NOT NULL"
+      // Both rows of `t` fail `drops` and pass `keeps`.
+      val drops = "coalesce(b, cast(s AS INT)) < 0"
+      val keeps = "coalesce(b, cast(s AS INT)) < 2"
+      def multiplyExactCount(filterExecCSE: Boolean): Int = {
+        withSQLConf(
+            SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.SUBEXPRESSION_ELIMINATION_FILTER_EXEC_ENABLED.key -> filterExecCSE.toString) {
+          val plan = sql(query("t", cse = true, drops, check))
+          "multiplyExact".r.findAllIn(codegenString(plan.queryExecution.executedPlan)).length
+        }
+      }
+      assert(multiplyExactCount(filterExecCSE = true) < multiplyExactCount(filterExecCSE = false))
+
+      withTable("r") {
+        // On the first row, `a[i]` is NULL, so `coalesce(a[i], cast(s AS INT))` evaluates the
+        // cast, which raises. The second row passes `a[i] IS NOT NULL` and the conjunct.
+        sql("CREATE TABLE r USING parquet AS SELECT * FROM VALUES " +
+          "(array(CAST(NULL AS INT)), 0, 1, 'x'), (array(1), 0, 1, '1') AS v(a, i, b, s)")
+        for (codegen <- Seq(true, false); cse <- Seq(true, false); inOrder <- Seq(true, false)) {
+          withSQLConf(
+              SQLConf.ANSI_ENABLED.key -> "true",
+              SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false",
+              SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> inOrder.toString,
+              SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
+              SQLConf.SUBEXPRESSION_ELIMINATION_FILTER_EXEC_ENABLED.key -> cse.toString) {
+            withClue(s"wholeStage=$codegen, cse=$cse, inOrder=$inOrder: ") {
+              // The conjunct drops both rows before the check written after it.
+              checkAnswer(sql(query("t", cse, drops, check)), Seq.empty)
+              // The conjunct keeps both rows, and the check raises on the first one.
+              checkCastInvalidInput(query("t", cse, keeps, check))
+              // The check written first raises on the first row before the conjunct drops it.
+              checkCastInvalidInput(query("t", cse, check, drops), first = true)
+              // `x IS NOT NULL`, which no conjunct references, drops the first row before the
+              // check written after it raises on it.
+              checkAnswer(sql(query("t", cse, "x IS NOT NULL", check, drops)), Seq.empty)
+              // `y + 1 IS NOT NULL`, which can raise itself, is evaluated before the check written
+              // after it, so its overflow on the first row is raised, as with codegen off.
+              checkArithmeticOverflow(query("t", cse, "y + 1 IS NOT NULL", check, drops))
+              // The check written first drops the first row before the conjunct raises on it,
+              // though `a[i]` can raise, on an index out of bounds.
+              checkAnswer(
+                sql(query("r", cse, "a[i] IS NOT NULL", "coalesce(a[i], cast(s AS INT)) > 0")),
+                Row("1"))
+            }
+          }
         }
       }
     }
@@ -4764,7 +4849,10 @@ class WholeStageCodegenSuite extends SharedSparkSession
       mergeRows(spark.range(10).selectExpr("CAST(id AS INT) AS t", "CAST(id AS INT) AS s"))
     def df: DataFrame = merged.selectExpr(s"${largeCaseWhen("s", 2000)} AS v")
     withSplitAlways {
-      withSQLConf(SQLConf.WHOLESTAGE_SPLIT_CONSUME_FUNC_BY_OPERATOR.key -> "false") {
+      // ANSI overflow checks make the generated code large enough to force a nested class.
+      withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.WHOLESTAGE_SPLIT_CONSUME_FUNC_BY_OPERATOR.key -> "false") {
         val code = genCode(df)
         code.foreach(CodeGenerator.compile)
         val qualifiedCall = "\\w*nestedClassInstance_\\d+\\.\\w*mergeProcessRow_\\d+\\(".r
@@ -4777,7 +4865,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
   test("SPARK-60760: Lambda variable names are not in the generated code") {
     val name = "lambdaName*/b"
     withTempView("t") {
-      spark.range(3).selectExpr("array(id, id + 1) AS a").createOrReplaceTempView("t")
+      spark.range(3).selectExpr("array(id, id + 1) AS a", "map('x', id, 'y', id + 1) AS m")
+        .createOrReplaceTempView("t")
       Seq(
         s"transform(a, (e, `$name`) -> e + `$name`)" ->
           Seq(Row(Seq(0, 2)), Row(Seq(1, 3)), Row(Seq(2, 4))),
@@ -4786,7 +4875,9 @@ class WholeStageCodegenSuite extends SharedSparkSession
         s"aggregate(a, 0L, (`$name`, e) -> `$name` + e, acc -> acc)" ->
           Seq(Row(1), Row(3), Row(5)),
         s"aggregate(a, 0L, (acc, e) -> acc + e, `$name` -> `$name`)" ->
-          Seq(Row(1), Row(3), Row(5))
+          Seq(Row(1), Row(3), Row(5)),
+        s"map_filter(m, (`$name`, v) -> v > 0)" ->
+          Seq(Row(Map("y" -> 1)), Row(Map("x" -> 1, "y" -> 2)), Row(Map("x" -> 2, "y" -> 3)))
       ).foreach { case (expr, expected) =>
         val df = sql(s"SELECT $expr AS r FROM t")
         genCode(df).foreach(code => assert(!code.body.contains("lambdaName")))

@@ -22,7 +22,9 @@ import java.util.HexFormat
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
-import org.apache.spark.sql.types.{BinaryType, DataType, IntegerType, StringType}
+import org.apache.spark.sql.catalyst.types.ops.TypeOps
+import org.apache.spark.sql.catalyst.util.UuidUtils
+import org.apache.spark.sql.types.{BinaryType, DataType, IntegerType, StringType, UuidType}
 import org.apache.spark.util.ArrayImplicits._
 
 /**
@@ -402,6 +404,13 @@ private[sql] final case class LiteralValue[T](value: T, dataType: DataType) exte
           assert(value.isInstanceOf[Array[Byte]])
           val bytes = value.asInstanceOf[Array[Byte]]
           "0x" + HexFormat.of().withUpperCase().formatHex(bytes)
+        case UuidType =>
+          // SQL supplies internal bytes, while Expressions.literal retains the JVM value.
+          val bytes = value match {
+            case uuid: java.util.UUID => UuidUtils.toBytes(uuid)
+            case _ => value
+          }
+          TypeOps(UuidType).get.toSQLValue(bytes)
         case _ => s"$value"
       }
     }

@@ -30,7 +30,7 @@ import org.apache.parquet.schema.Type.Repetition._
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.VariantMetadata
-import org.apache.spark.sql.execution.datasources.parquet.types.ops.ParquetTypeOps
+import org.apache.spark.sql.execution.datasources.parquet.types.ops.{ParquetTypeOps, UuidTypeParquetOps}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.types.{EdgeInterpolationAlgorithm => SparkEdgeInterpolationAlgorithm}
@@ -54,6 +54,7 @@ import org.apache.spark.sql.types.{EdgeInterpolationAlgorithm => SparkEdgeInterp
  *                      schema with Parquet schema.
  * @param inferTimestampNTZ Whether TimestampNTZType type is enabled.
  * @param nanosAsLong Whether timestamps with nanos are converted to long.
+ * @param uuidTypeEnabled Whether to infer Parquet UUID as UUID rather than BINARY.
  */
 class ParquetToSparkSchemaConverter(
     assumeBinaryIsString: Boolean = SQLConf.PARQUET_BINARY_AS_STRING.defaultValue.get,
@@ -68,7 +69,8 @@ class ParquetToSparkSchemaConverter(
     val respectUnknownTypeAnnotation: Boolean =
       SQLConf.PARQUET_READER_RESPECT_UNKNOWN_TYPE_ANNOTATION.defaultValue.get,
     val timeIsAdjustedToUTC: Boolean =
-      SQLConf.PARQUET_TIME_TYPE_ALLOW_IS_ADJUSTED_TO_UTC_READ.defaultValue.get) {
+      SQLConf.PARQUET_TIME_TYPE_ALLOW_IS_ADJUSTED_TO_UTC_READ.defaultValue.get,
+    uuidTypeEnabled: Boolean = SQLConf.UUID_TYPE_ENABLED.defaultValue.get) {
 
   def this(conf: SQLConf) = this(
     assumeBinaryIsString = conf.isParquetBinaryAsString,
@@ -80,7 +82,8 @@ class ParquetToSparkSchemaConverter(
     useFieldId = conf.parquetFieldIdReadEnabled,
     ignoreVariantAnnotation = conf.parquetIgnoreVariantAnnotation,
     respectUnknownTypeAnnotation = conf.parquetReaderRespectUnknownTypeAnnotation,
-    timeIsAdjustedToUTC = conf.parquetTimeTypeAllowIsAdjustedToUtcRead)
+    timeIsAdjustedToUTC = conf.parquetTimeTypeAllowIsAdjustedToUtcRead,
+    uuidTypeEnabled = conf.isUuidTypeEnabled)
 
   def this(conf: Configuration) = this(
     assumeBinaryIsString = conf.get(SQLConf.PARQUET_BINARY_AS_STRING.key).toBoolean,
@@ -99,7 +102,8 @@ class ParquetToSparkSchemaConverter(
       SQLConf.PARQUET_READER_RESPECT_UNKNOWN_TYPE_ANNOTATION.defaultValue.get),
     timeIsAdjustedToUTC = conf.getBoolean(
       SQLConf.PARQUET_TIME_TYPE_ALLOW_IS_ADJUSTED_TO_UTC_READ.key,
-      SQLConf.PARQUET_TIME_TYPE_ALLOW_IS_ADJUSTED_TO_UTC_READ.defaultValue.get))
+      SQLConf.PARQUET_TIME_TYPE_ALLOW_IS_ADJUSTED_TO_UTC_READ.defaultValue.get),
+    uuidTypeEnabled = conf.getBoolean(SQLConf.UUID_TYPE_ENABLED.key, false))
 
   /**
    * Converts Parquet [[MessageType]] `parquetSchema` to a Spark SQL [[StructType]].
@@ -108,6 +112,58 @@ class ParquetToSparkSchemaConverter(
     val column = new ColumnIOFactory().getColumnIO(parquetSchema)
     val converted = convertInternal(column)
     converted.sparkType.asInstanceOf[StructType]
+  }
+
+  private def inferredUuidType(t: Type): DataType = {
+    if (!UuidTypeParquetOps.isUuid(t)) {
+      throw QueryCompilationErrors.illegalParquetTypeError(t.toString)
+    }
+    if (uuidTypeEnabled) UuidType else BinaryType
+  }
+
+  /**
+   * Raw-file inference must use the physical UUID annotation even when a writer preserved
+   * stale Spark metadata. Only reconcile UUID leaves: re-inferring their siblings could lose
+   * metadata, narrow numeric types or the original interpretation of an INT96 timestamp.
+   */
+  private[parquet] def reconcileUuidTypes(schema: StructType, file: MessageType): StructType = {
+    if (ParquetSchemaConverter.findUuid(file).isEmpty && !schema.existsRecursively(_ == UuidType)) {
+      return schema
+    }
+
+    def reconcile(stored: DataType, t: Type): DataType = (stored, t) match {
+      case (a: ArrayType, g: GroupType)
+          if g.getLogicalTypeAnnotation.isInstanceOf[ListLogicalTypeAnnotation] =>
+        val repeated = g.getType(0)
+        val element = if (isElementType(repeated, g.getName)) {
+          repeated
+        } else {
+          repeated.asGroupType().getType(0)
+        }
+        a.copy(elementType = reconcile(a.elementType, element))
+      case (a: ArrayType, _) if t.isRepetition(REPEATED) =>
+        a.copy(elementType = reconcile(a.elementType, t))
+      case (m: MapType, g: GroupType) =>
+        val entry = g.getType(0).asGroupType()
+        m.copy(keyType = reconcile(m.keyType, entry.getType(0)),
+          valueType = reconcile(m.valueType, entry.getType(1)))
+      case (s: StructType, g: GroupType) =>
+        StructType(s.map { field =>
+          if (g.containsField(field.name)) {
+            field.copy(dataType = reconcile(field.dataType, g.getType(field.name)))
+          } else {
+            field
+          }
+        })
+      case (UuidType, _) => inferredUuidType(t)
+      case (udt: UserDefinedType[_], _) if udt.sqlType == UuidType &&
+          t.getLogicalTypeAnnotation == LogicalTypeAnnotation.uuidType() =>
+        if (inferredUuidType(t) == UuidType) udt else BinaryType
+      case _ if t.getLogicalTypeAnnotation == LogicalTypeAnnotation.uuidType() =>
+        inferredUuidType(t)
+      case _ => stored
+    }
+    reconcile(schema, file).asInstanceOf[StructType]
   }
 
   /**
@@ -233,12 +289,14 @@ class ParquetToSparkSchemaConverter(
       case groupColumn: GroupColumnIO if targetType.contains(VariantType) =>
         if (SQLConf.get.getConf(SQLConf.VARIANT_ALLOW_READING_SHREDDED)) {
           // We need the underlying file type regardless of the config.
+          ParquetSchemaConverter.checkNoUuidInVariant(groupColumn.getType)
           val col = convertGroupField(groupColumn, ignoreVariantAnnotation = true)
           col.copy(sparkType = VariantType, variantFileType = Some(col))
         } else {
           convertVariantField(groupColumn)
         }
       case groupColumn: GroupColumnIO if targetType.exists(VariantMetadata.isVariantStruct) =>
+        ParquetSchemaConverter.checkNoUuidInVariant(groupColumn.getType)
         val col = convertGroupField(groupColumn, ignoreVariantAnnotation = true)
         col.copy(sparkType = targetType.get, variantFileType = Some(col))
       case groupColumn: GroupColumnIO =>
@@ -265,6 +323,12 @@ class ParquetToSparkSchemaConverter(
 
     def illegalType() =
       throw QueryCompilationErrors.illegalParquetTypeError(typeString)
+
+    // Check malformed annotations even if a requested read type bypasses type inference.
+    if (typeAnnotation == LogicalTypeAnnotation.uuidType()) {
+      val inferred = inferredUuidType(parquetType)
+      return ParquetColumn(sparkReadType.getOrElse(inferred), primitiveColumn)
+    }
 
     // When maxPrecision = -1, we skip precision range check, and always respect the precision
     // specified in field.getDecimalMetadata.  This is useful when interpreting decimal types stored
@@ -430,8 +494,22 @@ class ParquetToSparkSchemaConverter(
         .getOrElse(converted.sparkType)
     }
 
-    Option(field.getLogicalTypeAnnotation).fold(
-      convertInternal(groupColumn, sparkReadType.map(_.asInstanceOf[StructType]))) {
+    Option(field.getLogicalTypeAnnotation).fold {
+      sparkReadType match {
+        case Some(requestedType @ StructLike(fields)) =>
+          val converted = convertInternal(groupColumn, Some(StructType(fields)))
+          requestedType match {
+            case _: SqlObjectType =>
+              val convertedFields = converted.sparkType.asInstanceOf[StructType].fields
+              converted.copy(sparkType = SqlObjectType(convertedFields))
+            case _ => converted
+          }
+        case None => convertInternal(groupColumn)
+        case Some(other) =>
+          // Keep rejecting a non-struct read type for a group, as the cast did before.
+          convertInternal(groupColumn, Some(other.asInstanceOf[StructType]))
+      }
+    } {
       case v: VariantLogicalTypeAnnotation if v.getSpecVersion == 1 =>
         if (ignoreVariantAnnotation) {
           convertInternal(groupColumn)
@@ -441,6 +519,7 @@ class ParquetToSparkSchemaConverter(
             s"Invalid Spark read type: expected $field to be variant type but found " +
               s"${if (sparkReadType.isEmpty) { "None" } else {sparkReadType.get.sql} }")
           if (SQLConf.get.getConf(SQLConf.VARIANT_ALLOW_READING_SHREDDED)) {
+            ParquetSchemaConverter.checkNoUuidInVariant(field)
             val col = convertInternal(groupColumn)
             col.copy(sparkType = VariantType, variantFileType = Some(col))
           } else {
@@ -932,7 +1011,7 @@ class SparkToParquetSchemaConverter(
         }
         group.named(field.name)
 
-      case StructType(fields) =>
+      case StructLike(fields) =>
         fields.foldLeft(Types.buildGroup(repetition)) { (builder, field) =>
           builder.addField(convertField(field, inShredded))
         }.named(field.name)
@@ -955,6 +1034,27 @@ private[sql] object ParquetSchemaConverter {
   val EMPTY_MESSAGE: MessageType =
     Types.buildMessage().named(ParquetSchemaConverter.SPARK_PARQUET_SCHEMA_NAME)
 
+  private[parquet] def findUuid(t: Type): Option[Type] = {
+    if (t.isPrimitive) {
+      Option.when(t.getLogicalTypeAnnotation == LogicalTypeAnnotation.uuidType())(t)
+    } else {
+      val fields = t.asGroupType().getFields.iterator()
+      while (fields.hasNext) {
+        val uuid = findUuid(fields.next())
+        if (uuid.isDefined) return uuid
+      }
+      None
+    }
+  }
+
+  // Shredded Variant reconstruction does not support UUID. Falling back to BINARY here
+  // would silently change the Variant value's type, even with the UUID preview disabled.
+  private[parquet] def checkNoUuidInVariant(t: Type): Unit = {
+    findUuid(t).foreach { uuid =>
+      throw QueryCompilationErrors.illegalParquetTypeError(uuid.toString)
+    }
+  }
+
   def checkConversionRequirement(f: => Boolean, message: String): Unit = {
     if (!f) {
       throw new AnalysisException(
@@ -970,7 +1070,7 @@ private[sql] object ParquetSchemaConverter {
    */
   def isComplexType(dataType: DataType): Boolean = {
     dataType match {
-      case _: ArrayType | _: MapType | _: StructType => true
+      case _: ArrayType | _: MapType | StructLike(_) => true
       case _ => false
     }
   }

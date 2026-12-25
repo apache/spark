@@ -242,6 +242,26 @@ class CheckConstraintSuite extends QueryTest with CommandSuiteBase with DDLComma
     }
   }
 
+  test("SPARK-62678: CREATE TABLE stores the predicate of a row value comparison by its fields") {
+    // As for the comparisons of the fields written out, so that a write checks the predicate.
+    withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
+      Seq(
+        "(a, b) IS NOT NULL" -> "a IS NOT NULL AND b IS NOT NULL",
+        "(a, b) <> (1, 2)" -> "NOT (a = 1 AND b = 2)").foreach { case (rowValues, fields) =>
+        val predicates = Seq(rowValues, fields).map { cond =>
+          var predicate: AnyRef = null
+          withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { t =>
+            sql(s"CREATE TABLE $t (a INT, b INT, CONSTRAINT c1 CHECK ($cond)) $defaultUsing")
+            predicate = getCheckConstraint(loadTable(nonPartitionCatalog, "ns", "tbl")).predicate()
+          }
+          predicate
+        }
+        assert(predicates.head != null, rowValues)
+        assert(predicates.head == predicates(1), rowValues)
+      }
+    }
+  }
+
   test("SPARK-59962: Check added by ALTER TABLE reading a computed value twice") {
     // NULLIF reads `id + 1` twice. A predicate stored with a column pre-evaluated under the ALTER
     // TABLE would make every later write fail to resolve it.
@@ -2446,6 +2466,46 @@ class CheckConstraintSuite extends QueryTest with CommandSuiteBase with DDLComma
     val catalogKey = s"spark.sql.catalog.$catalog"
     assert(StoredExpressionText.fixedConf(SQLConf.get).getConfString(catalogKey) ==
       SQLConf.get.getConfString(catalogKey))
+  }
+
+  test("SPARK-62156: a constraint with case-sensitive OBJECT attributes is read in any session") {
+    Seq("true", "false").foreach { useCurrentConfigs =>
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "false",
+          SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_CHECK_CONSTRAINT.key -> useCurrentConfigs) {
+        withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { t =>
+          sql(s"CREATE TABLE $t (id INT) $defaultUsing")
+          // The constraint has only the text of its condition, as in a catalog that stores no
+          // connector expression.
+          val check = Constraint.check("c1")
+            .predicateSql("id > 0 AND CAST(NULL AS OBJECT<x: INT, X: INT>) IS NULL").build()
+          spark.sessionState.catalogManager.catalog(nonPartitionCatalog).asInstanceOf[TableCatalog]
+            .alterTable(Identifier.of(Array("ns"), "tbl"), TableChange.addConstraint(check, null))
+          sql(s"INSERT INTO $t VALUES (1)")
+          val e = intercept[SparkRuntimeException](sql(s"INSERT INTO $t VALUES (-1)"))
+          assert(e.getCondition == "CHECK_CONSTRAINT_VIOLATION")
+          checkAnswer(spark.table(t), Row(1))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62156: constraint mentioning object keeps session case sensitivity for regex") {
+    withSQLConf(
+        SQLConf.CASE_SENSITIVE.key -> "false",
+        SQLConf.SUPPORT_QUOTED_REGEX_COLUMN_NAME.key -> "true",
+        SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_CHECK_CONSTRAINT.key -> "true") {
+      withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { t =>
+        sql(s"CREATE TABLE $t (id INT) $defaultUsing")
+        val check = Constraint.check("c1")
+          .predicateSql("size(array(`(ID)`)) = 1 OR 'object' = 'x'").build()
+        spark.sessionState.catalogManager.catalog(nonPartitionCatalog).asInstanceOf[TableCatalog]
+          .alterTable(Identifier.of(Array("ns"), "tbl"), TableChange.addConstraint(check, null))
+        sql(s"INSERT INTO $t VALUES (1)")
+        checkAnswer(spark.table(t), Row(1))
+      }
+    }
   }
 
   test("SPARK-61893: a writer with first-class CHAR/VARCHAR types reads a constraint") {

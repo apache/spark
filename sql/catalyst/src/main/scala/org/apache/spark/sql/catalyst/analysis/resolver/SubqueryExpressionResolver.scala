@@ -17,7 +17,8 @@
 
 package org.apache.spark.sql.catalyst.analysis.resolver
 
-import org.apache.spark.sql.catalyst.analysis.UnresolvedInlineTable
+import org.apache.spark.sql.catalyst.SQLConfHelper
+import org.apache.spark.sql.catalyst.analysis.{ApplyCharTypePaddingHelper, UnresolvedInlineTable}
 import org.apache.spark.sql.catalyst.expressions.{
   Exists,
   Expression,
@@ -102,10 +103,13 @@ class SubqueryExpressionResolver(expressionResolver: ExpressionResolver, resolve
     val coercedInSubquery = coerceExpressionTypes(
       expression = resolvedInSubquery,
       expressionTreeTraversal = traversals.current
-    ).asInstanceOf[InSubquery]
+    )
 
-    operatorResolutionContextStack.current.subqueryExpressionsToValidate
-      .add(coercedInSubquery.query)
+    // Type coercion can rewrite the IN subquery inside another expression, e.g. to compare
+    // decimals exactly.
+    coercedInSubquery.collectFirst { case inSubquery: InSubquery => inSubquery.query }.foreach {
+      query => operatorResolutionContextStack.current.subqueryExpressionsToValidate.add(query)
+    }
 
     coercedInSubquery
   }
@@ -159,7 +163,8 @@ class SubqueryExpressionResolver(expressionResolver: ExpressionResolver, resolve
    *    under the subquery root.
    *  - Fresh [[SubqueryRegistry]] scope to isolate the subquery expression plan resolution.
    *  - Fresh [[OperatorResolutionContext]] in order to preserve the context of the outer operator.
-   * Collect outer references from the resolved subquery plan to use them as the subquery
+   * Collect outer references from the resolved subquery plan, after padding its string
+   * comparisons with CHAR columns that contain an outer reference, to use them as the subquery
    * expression's `outerAttrs`. They are also registered as referenced attributes in the parent's
    * traversal context, so that operators like HAVING can find them via
    * [[NameScope.resolveMissingAttributesByHiddenOutput]] without a separate traversal.
@@ -178,7 +183,9 @@ class SubqueryExpressionResolver(expressionResolver: ExpressionResolver, resolve
     operatorResolutionContextStack.push(unresolvedSubqueryPlan, isSubqueryRoot = true)
 
     val resolvedSubqueryExpressionPlan = try {
-      val resolvedPlan = resolver.resolve(unresolvedSubqueryPlan)
+      val resolvedPlan = SubqueryExpressionResolver.padStringComparisons(
+        resolver.resolve(unresolvedSubqueryPlan)
+      )
 
       val outerReferences = processOuterReferences(resolvedPlan)
 
@@ -212,4 +219,43 @@ class SubqueryExpressionResolver(expressionResolver: ExpressionResolver, resolve
     SubExprUtils.getOuterReferences(resolvedPlan)
   }
 
+}
+
+object SubqueryExpressionResolver extends SQLConfHelper {
+
+  /**
+   * Pads the string comparisons with CHAR columns that contain an outer reference in a resolved
+   * subquery plan. The padding can refer to an outer reference more than once, e.g.
+   * `n1.c IN (n2.c5, n2.s)` becomes `rpad(n1.c, 5) IN (n2.c5) OR n1.c IN (n2.s)`, so it runs
+   * before the outer references of the subquery are collected, which also name the subquery, e.g.
+   * `exists(c, c)`, and after the subquery names its own columns, which keep the names of their
+   * unpadded comparisons. Only these comparisons can change the outer references, so the others
+   * are left to the post-resolution rules, and the plans of nested subqueries are not visited
+   * again, as they were padded when they were resolved.
+   *
+   * A comparison that pads two columns of the same type falls back to the fixed-point Analyzer if
+   * the padding of a side that is an outer reference refers to its column more than once, e.g.
+   * `t.c = t2.c` in `SELECT EXISTS (SELECT 1 FROM t AS t2 WHERE t.c = t2.c) FROM t` with
+   * read-side padding off and a nullable struct column `c`, whose padding refers to `t.c` in its
+   * NULL check and in its fields. The fixed-point Analyzer can still see one attribute on both
+   * sides of such a comparison when it pads the subquery and collects its outer references, as it
+   * can give the read of `t` in the subquery new expression IDs only afterwards, and then it
+   * leaves the comparison to the post-resolution rules. Padding it here can then change the outer
+   * references, e.g. to `exists(c, c)` instead of `exists(c)`. The single-pass analyzer cannot
+   * tell another read of the outer table from another table, so it also falls back for such a
+   * comparison of two different tables, which both analyzers pad the same way. A padding that
+   * refers to the outer column once, such as that of a CHAR or an array column, leaves the outer
+   * references as they are, so the comparison is padded here. So is `value IN (list)`, whatever
+   * the types of its columns, as both analyzers pad it whatever their expression IDs.
+   */
+  def padStringComparisons(resolvedPlan: LogicalPlan): LogicalPlan = {
+    ApplyCharTypePaddingHelper.paddingForCorrelatedStringComparison(
+      plan = resolvedPlan,
+      conf = conf,
+      onSameTypedColumnsPadded = () =>
+        throw new ExplicitlyUnsupportedResolverFeature(
+          ResolutionGap.CorrelatedPaddingOfSameTypedColumns
+        )
+    )
+  }
 }

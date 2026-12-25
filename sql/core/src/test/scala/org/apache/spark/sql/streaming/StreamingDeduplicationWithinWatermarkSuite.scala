@@ -749,6 +749,34 @@ class StreamingDeduplicationWithinWatermarkSuite extends StateStoreMetricsTest
     }
   }
 
+  test("SPARK-63077: dropDuplicatesWithinWatermark in foreachBatch that runs a batch in a job of " +
+      "another session keeps a key whose window end is NULL") {
+    val key = SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key
+    val input = MemoryStream[(String, Int, Boolean)]
+    val start = timestamp_seconds($"_2")
+    val windowCol = struct(start.as("start"),
+      when($"_3", lit(null).cast("timestamp"))
+        .otherwise(start + expr("INTERVAL 10 SECONDS")).as("end"))
+    val result = input.toDF()
+      .select($"_1".as("id"), windowCol.as("w"))
+      .withWatermark("w", "10 seconds")
+      .dropDuplicatesWithinWatermark("id")
+      .select($"id")
+    val t = 1700000000
+    // A new query records true in its checkpoint, and the tasks of each batch get false.
+    val output = outputOfForeachBatchInAnotherSession(
+        result, key, queryValue = "true", sessionValue = "false") { query =>
+      Seq(("a", t + 100, false), ("n", t + 100, true), ("n", t + 101, true),
+          ("b", t + 1000, false), ("n", t + 1001, true)).foreach { row =>
+        input.addData(row)
+        query.processAllAvailable()
+      }
+    }.map(row => row.getString(0))
+    // No watermark passes a NULL end, so the key of "n" never expires, and its duplicates are
+    // dropped.
+    assert(output === Seq("a", "n", "b"))
+  }
+
   test("SPARK-62479: dropDuplicatesWithinWatermark reads a NULL window as time 0") {
     withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
       val input = MemoryStream[(String, Int, Boolean)]
