@@ -100,9 +100,8 @@ These rules apply to both analyzers.
 ### Cost
 
 - **Do not add avoidable work to a hot path.** Analyzer work scales with the plan depth, the
-  expression count, the schema width, the references, and the fixed-point iterations. Size the
-  work for a query with about 10,000 output columns. Trace the work from the caller through the
-  helpers.
+  expression count, the schema width, the references, and the fixed-point iterations. Trace the
+  work from the caller through the helpers.
   - Do not replace a keyed lookup, a cached result, or a batched operation with a scan or a call
     for each item. Nested `find`, `exists`, or `contains` calls change N lookups into N * M
     comparisons.

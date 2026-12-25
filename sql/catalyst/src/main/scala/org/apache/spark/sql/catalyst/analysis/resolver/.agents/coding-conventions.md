@@ -134,8 +134,8 @@ analyzers. Dual-run mode is the parity check that finds divergences. This has tw
   - The fixed-point analyzer fills `timeZoneId` on a `TimeZoneAwareExpression` with the
     `ResolveTimeZone` rule, and it resolves datetime arithmetic in multiple iterations. A
     synthesized sub-plan gets none of that.
-  - Give each timezone-aware node that you construct (`Cast`, `TimeAdd` and others) the session
-    timezone. Do it at construction:
+  - Give each timezone-aware node that you construct (`Cast`, `TimestampAddInterval` and others)
+    the session timezone. Do it at construction:
     `Cast(child = child, dataType = dataType, timeZoneId = Some(conf.sessionLocalTimeZone))`.
     Or give it the timezone with
     `TimezoneAwareExpressionResolver.resolveTimezone(expression, conf.sessionLocalTimeZone)`.
@@ -221,9 +221,10 @@ analyzers. Dual-run mode is the parity check that finds divergences. This has tw
     producer in the plan. It does not change the ID mechanics.
 - **Read the full Scaladoc of `ExpressionIdAssigner` before you change ID assignment.**
   `ExpressionIdAssigner` is not trivial. The behavior of `mapExpression` for each case is subtle:
-  `Alias` and `AttributeReference`, the `allowUpdates`/`alwaysUpdate`/`alwaysMaintain` flags, and
-  the scope timeline of `mappingStack`. Analogy gives wrong answers here. Read the source. Do
-  not work from memory.
+  `Alias` and `AttributeReference`, the `alwaysUpdateAlias`, `allowUpdatesForAttributeReferences`,
+  `alwaysUpdateAttributeReferences` and `alwaysMaintainAttributeReferences` flags, and the scope
+  timeline of `mappingStack`. Analogy gives wrong answers here. Read the source. Do not work from
+  memory.
 - **Do not bypass `ExpressionIdAssigner`.** When you change an `ExprId` with `withExprId`,
   `newInstance()`, or `NamedExpression.newExprId`, record the change in the mapping of the
   assigner.

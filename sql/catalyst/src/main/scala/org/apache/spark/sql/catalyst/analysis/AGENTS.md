@@ -48,8 +48,7 @@ Behavior and design:
   contexts keep routing only.
 - Put a new guard or validation above the dispatch, so that it covers each arm. A new computed
   fact must reach each consumer.
-- Do not add repeated scans, copies, or unused eager work to a hot path. Size the work for about
-  10,000 output columns.
+- Do not add repeated scans, copies, or unused eager work to a hot path.
 - Handle an `Option` with an explicit `Some`/`None` match. Do not use `map`, `fold`, `foreach`, or
   `toSeq` on it.
 - A fixed-point rule must converge. Do not make a new `Alias` or `ExprId` for the same fragment
