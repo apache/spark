@@ -3860,9 +3860,10 @@ def reconcile_jira_affects_versions(
                 f"Specified version(s) [{', '.join(new_names)}] not found in the available "
                 f"versions, try again (or {skip_hint})."
             )
-        except KeyboardInterrupt:
+        except EOFError:
+            # No more input: a retry would read EOF again and loop forever.
             raise
-        except BaseException:
+        except Exception:
             traceback.print_exc()
             print(f"Error setting affects version(s), try again (or {skip_hint}).")
 
@@ -4020,9 +4021,10 @@ def resolve_jira_issue(
                     "Specified version(s) [%s] not found in the available versions, try "
                     "again (or leave blank and fix manually)." % (", ".join(fix_versions))
                 )
-        except KeyboardInterrupt:
+        except EOFError:
+            # No more input: a retry would read EOF again and loop forever.
             raise
-        except BaseException:
+        except Exception:
             traceback.print_exc()
             print("Error setting fix version(s), try again (or leave blank and fix manually)")
 
@@ -4131,6 +4133,10 @@ def remove_jira_fix_versions(issue, merge_branches):
         jira_ops.remove_fix_versions(issue, removals)
 
 
+class UnassignableUser(Exception):
+    """JIRA refuses this user as the issue's assignee, e.g. one not in the contributors role."""
+
+
 def choose_jira_assignee(issue):
     """
     Prompt the user to choose who to assign the issue to in jira, given a list of candidates,
@@ -4165,24 +4171,19 @@ def choose_jira_assignee(issue):
                     assignee = asf_jira.user(raw_assignee)
                 try:
                     jira_ops.assign(issue.key, assignee.name)
-                except Exception as e:
-                    if (
-                        e.__class__.__name__ == "JIRAError"
-                        and ("'%s' cannot be assigned" % assignee.name)
-                        in getattr(e, "response").text
-                    ):
-                        continue_maybe(
-                            "User '%s' cannot be assigned, add to contributors role and try again?"
-                            % assignee.name
-                        )
-                        jira_ops.grant_contributor(assignee.name)
-                        jira_ops.assign(issue.key, assignee.name)
-                    else:
-                        raise e
+                except UnassignableUser:
+                    # Declining asks for another assignee (blank leaves it unassigned): the pushes
+                    # are done, and exiting here would skip resolving this and any later JIRA.
+                    prompt = "User '%s' cannot be assigned, add to contributors role and try again?"
+                    if get_input(prompt % assignee.name + " (y/N): ", ["y", "n", ""]) != "y":
+                        continue
+                    jira_ops.grant_contributor(assignee.name)
+                    jira_ops.assign(issue.key, assignee.name)
                 return assignee
-        except KeyboardInterrupt:
+        except EOFError:
+            # No more input: a retry would read EOF again and loop forever.
             raise
-        except BaseException:
+        except Exception:
             traceback.print_exc()
             print("Error assigning JIRA, try again (or leave blank and fix manually)")
 
@@ -4258,7 +4259,15 @@ class Jira:
         # users and blindly picks the first of 20 candidates when unmatched; here the assignee is
         # already resolved, so PUT it directly.
         url = getattr(self._client, "_get_latest_url")(f"issue/{issue_key}/assignee")
-        getattr(self._client, "_session").put(url, data=json.dumps({"name": assignee}))
+        try:
+            getattr(self._client, "_session").put(url, data=json.dumps({"name": assignee}))
+        except Exception as e:
+            if (
+                e.__class__.__name__ == "JIRAError"
+                and ("'%s' cannot be assigned" % assignee) in getattr(e, "response").text
+            ):
+                raise UnassignableUser(assignee) from e
+            raise
         return True
 
     def grant_contributor(self, user):
@@ -4269,6 +4278,12 @@ class Jira:
 
 class DryRunJira(Jira):
     """Logs the intended JIRA writes instead of calling the API; reads still go through."""
+
+    def __init__(self, client):
+        super().__init__(client)
+        # Users this run would have added to the contributors role, so the assign that follows a
+        # rehearsed grant goes through as it would for real.
+        self._granted = set()
 
     def update_components(self, issue, new_names):
         print("DRY-RUN: would set JIRA %s components to: %s" % (issue.key, ", ".join(new_names)))
@@ -4297,10 +4312,21 @@ class DryRunJira(Jira):
         print("DRY-RUN: would reopen JIRA %s." % issue.key)
 
     def assign(self, issue_key, assignee):
+        # Ask JIRA read-only whether the PUT would be refused, so a dry run reaches the same
+        # contributors-role prompt as a real one. The search matches name prefixes, hence the
+        # exact-name check and a page size above the default 50.
+        if assignee not in self._granted and not any(
+            user.name == assignee
+            for user in self._client.search_assignable_users_for_issues(
+                assignee, issueKey=issue_key, maxResults=1000
+            )
+        ):
+            raise UnassignableUser(assignee)
         print("DRY-RUN: would assign JIRA %s to '%s'." % (issue_key, assignee))
         return True
 
     def grant_contributor(self, user):
+        self._granted.add(user)
         print("DRY-RUN: would add user '%s' to the SPARK contributors role." % user)
 
 

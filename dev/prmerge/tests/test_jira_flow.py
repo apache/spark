@@ -21,7 +21,7 @@ Tests for how the merge script checks and updates JIRA tickets.
 
 import io
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 from urllib.error import HTTPError, URLError
@@ -594,6 +594,162 @@ class ReconcileAffectsVersionsTests(unittest.TestCase):
             script.reconcile_jira_affects_versions(issue, ["4.4.0"], {"5.0.0", "4.4.0"}, ["4.4.0"])
         self.assertEqual(writer.mock_calls, [])
         self.assertEqual(user_input.call_count, 1)
+
+    def test_eof_stops_instead_of_retrying(self):
+        issue = SimpleNamespace(
+            key="SPARK-1",
+            fields=SimpleNamespace(versions=[SimpleNamespace(name="5.0.0")]),
+        )
+        with (
+            patch.dict(script.reconcile_jira_affects_versions.__globals__, jira_ops=Mock()),
+            patch("builtins.input", side_effect=[EOFError, KeyboardInterrupt]) as user_input,
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            try:
+                with self.assertRaises(EOFError):
+                    script.reconcile_jira_affects_versions(
+                        issue, ["4.4.0"], {"5.0.0", "4.4.0"}, ["4.4.0"]
+                    )
+            except KeyboardInterrupt:
+                self.fail("prompted again after the answers ran out")
+        self.assertEqual(user_input.call_count, 1)
+
+
+class ResolveJiraIssueTests(unittest.TestCase):
+    def test_eof_at_the_fix_version_prompt_stops_instead_of_retrying(self):
+        issue = Mock(key="SPARK-1234")
+        issue.fields.status.name = "Open"
+        client = Mock()
+        client.project_versions.return_value = _catalog()
+        with (
+            patch.dict(
+                script.resolve_jira_issue.__globals__,
+                asf_jira=client,
+                jira_ops=Mock(),
+                get_jira_issue=Mock(return_value=issue),
+                reconcile_jira_components=Mock(),
+            ),
+            patch("builtins.input", side_effect=[EOFError, KeyboardInterrupt]) as user_input,
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            try:
+                with self.assertRaises(EOFError):
+                    script.resolve_jira_issue(_BRANCHES, _COMMENT, "SPARK-1234")
+            except KeyboardInterrupt:
+                self.fail("prompted again after the answers ran out")
+        self.assertIn("fix version(s)", user_input.call_args[0][0])
+        self.assertEqual(user_input.call_count, 1)
+
+
+class JIRAError(Exception):
+    """Stands in for python-jira's JIRAError, which the script matches by class name."""
+
+    def __init__(self, text):
+        super().__init__(text)
+        self.response = SimpleNamespace(text=text)
+
+
+def _user(name):
+    user = Mock(key=name, displayName=name)
+    user.name = name
+    return user
+
+
+class ChooseJiraAssigneeTests(unittest.TestCase):
+    def setUp(self):
+        self.bob = _user("bob")
+
+    def _choose(self, answers, writer):
+        """Run choose_jira_assignee with the reporter, self.bob, as the only candidate.
+
+        Returns (outcome, input mock, stdout): the outcome is the chosen user, or the EOFError or
+        SystemExit that ended the prompt. A prompt after the answers ran out fails the test, and so
+        does an error the retry loop caught and reported, or a call to clean_up: the retry after
+        such an error asks for an assignee again, as a declined grant does, so the answers alone
+        cannot tell the two apart.
+        """
+        issue = SimpleNamespace(
+            key="SPARK-1234",
+            fields=SimpleNamespace(reporter=self.bob, comment=SimpleNamespace(comments=[])),
+        )
+        output, errors, clean_up = io.StringIO(), io.StringIO(), Mock()
+        with (
+            patch.dict(script.choose_jira_assignee.__globals__, jira_ops=writer, clean_up=clean_up),
+            # KeyboardInterrupt is the one exception the retry loop has always let through.
+            patch("builtins.input", side_effect=[*answers, KeyboardInterrupt]) as user_input,
+            redirect_stdout(output),
+            redirect_stderr(errors),
+        ):
+            try:
+                outcome = script.choose_jira_assignee(issue)
+            except KeyboardInterrupt:
+                self.fail("prompted again after the answers ran out")
+            except (EOFError, SystemExit) as e:
+                outcome = e
+        self.assertEqual(errors.getvalue(), "")
+        self.assertNotIn("Error assigning JIRA", output.getvalue())
+        clean_up.assert_not_called()
+        return outcome, user_input, output.getvalue()
+
+    def _unassignable_client(self):
+        client = Mock()
+        client._session.put.side_effect = [
+            JIRAError("User 'bob' cannot be assigned issues."),
+            None,
+        ]
+        return client
+
+    def test_eof_at_the_assignee_prompt_stops_instead_of_retrying(self):
+        outcome, user_input, _ = self._choose([EOFError], Jira(Mock()))
+        self.assertIsInstance(outcome, EOFError)
+        self.assertEqual(user_input.call_count, 1)
+
+    def test_declining_the_contributor_grant_asks_for_another_assignee(self):
+        client = self._unassignable_client()
+        outcome, user_input, _ = self._choose(["0", "n", ""], Jira(client))
+        self.assertIsNone(outcome)
+        prompts = [c[0][0] for c in user_input.call_args_list]
+        self.assertEqual(len(prompts), 3)
+        self.assertIn("cannot be assigned, add to contributors role", prompts[1])
+        self.assertIn("blank to leave unassigned", prompts[2])
+        client.project_role.assert_not_called()
+        self.assertEqual(client._session.put.call_count, 1)
+
+    def test_accepting_the_contributor_grant_adds_the_user_and_assigns(self):
+        client = self._unassignable_client()
+        outcome, _, _ = self._choose(["0", "y"], Jira(client))
+        self.assertIs(outcome, self.bob)
+        client.project_role.return_value.add_user.assert_called_once_with("bob")
+        self.assertEqual(client._session.put.call_count, 2)
+
+    def test_dry_run_asks_the_grant_prompt_for_an_unassignable_user(self):
+        client = Mock()
+        client.search_assignable_users_for_issues.return_value = [_user("bobby")]
+        outcome, user_input, output = self._choose(["0", "y"], DryRunJira(client))
+        self.assertIs(outcome, self.bob)
+        self.assertIn("cannot be assigned, add to contributors role", user_input.call_args[0][0])
+        self.assertIn("DRY-RUN: would add user 'bob' to the SPARK contributors role.", output)
+        self.assertIn("DRY-RUN: would assign JIRA SPARK-1234 to 'bob'.", output)
+        # One lookup: the assign after the rehearsed grant does not search again.
+        client.search_assignable_users_for_issues.assert_called_once_with(
+            "bob", issueKey="SPARK-1234", maxResults=1000
+        )
+        client.project_role.assert_not_called()
+        client._session.put.assert_not_called()
+
+    def test_dry_run_assigns_an_assignable_user_without_the_grant_prompt(self):
+        client = Mock()
+        client.search_assignable_users_for_issues.return_value = [_user("bob")]
+        outcome, user_input, output = self._choose(["0"], DryRunJira(client))
+        self.assertIs(outcome, self.bob)
+        self.assertEqual(user_input.call_count, 1)
+        self.assertIn("DRY-RUN: would assign JIRA SPARK-1234 to 'bob'.", output)
+        client.search_assignable_users_for_issues.assert_called_once_with(
+            "bob", issueKey="SPARK-1234", maxResults=1000
+        )
+        client._session.put.assert_not_called()
 
 
 class JiraProbeTests(unittest.TestCase):
