@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions.{Add, Alias, AttributeReference, Literal}
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftSemi}
@@ -34,6 +35,11 @@ class UserStreamingUnionTagSuite extends PlanTest {
 
   private def streaming(name: String): LocalRelation =
     LocalRelation(Seq(AttributeReference(s"${name}k", IntegerType)()), Nil, isStreaming = true)
+
+  // A relation with rows, so that a limit over it is pushed into it.
+  private def streamingRows(name: String): LocalRelation =
+    LocalRelation(Seq(AttributeReference(s"${name}k", IntegerType)()),
+      Seq(InternalRow(1), InternalRow(2), InternalRow(3)), isStreaming = true)
 
   private def tagged(p: LogicalPlan): LogicalPlan = { p.setTagValue(tag, true); p }
 
@@ -71,7 +77,7 @@ class UserStreamingUnionTagSuite extends PlanTest {
   test("tagUnionsToSplit follows a CTE reference into its definition") {
     val (a, b, r) = (streaming("a"), streaming("b"), streaming("r"))
     val definition = CTERelationDef(Union(renamed(a), renamed(b)))
-    def reference = CTERelationRef(definition.id, _resolved = true, definition.output,
+    def reference: LogicalPlan = CTERelationRef(definition.id, _resolved = true, definition.output,
       isStreaming = true)
     val plan = WithCTE(
       Union(semi(reference, r), semi(reference, r)),
@@ -113,11 +119,15 @@ class UserStreamingUnionTagSuite extends PlanTest {
     val noopUnion = unions(noop).head
     assert(noopUnion.children.size == 2)
     assert(noopUnion.getTagValue(tag).contains(true))
-    // A LocalLimit over a tagged Union.
-    val limited = LimitPushDown(LocalLimit(Literal(1), tagged(Union(a, renamed(b)))))
-    assert(unions(limited).head.getTagValue(tag).contains(true))
+    // A LocalLimit over a tagged Union is pushed into its children, which builds a new Union.
+    val (c, d) = (streamingRows("c"), streamingRows("d"))
+    val limited = LimitPushDown(LocalLimit(Literal(1), tagged(Union(c, renamed(d)))))
+    val limitedUnion = unions(limited).head
+    assert(limitedUnion.children.forall(_.isInstanceOf[LocalLimit]), limited)
+    assert(limitedUnion.getTagValue(tag).contains(true))
     // Without a tag, none is added.
-    val untagged = LimitPushDown(LocalLimit(Literal(1), Union(a, renamed(b))))
+    val untagged = LimitPushDown(LocalLimit(Literal(1), Union(c, renamed(d))))
+    assert(unions(untagged).head.children.forall(_.isInstanceOf[LocalLimit]), untagged)
     assert(unions(untagged).head.getTagValue(tag).isEmpty)
   }
 }

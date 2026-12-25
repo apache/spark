@@ -165,21 +165,21 @@ class StreamingUserUnionTagSuite extends StreamTest {
   test("a source's Union is flattened into the user's Union when the query splits no join") {
     withSQLConf(noDataBatches) {
       // A query without a left semi join: its source returns a Union of two parts in each batch.
+      // All the data is there before the query starts, so the only batch has the two parts.
       val source = new DetSource(spark, i => Seq(Seq(10 * i + 1), Seq(10 * i + 2)))
+      source.available = 1
       val other = MemoryStream[Int]
+      other.addData(5)
       val otherDf = other.toDF().select($"value".as("k"), timestamp_seconds($"value").as("t"))
       val q = df(source).union(otherDf).select($"k" + 1 as "k1")
         .writeStream.format("memory").queryName("flat_union").start()
       try {
-        source.available = 1
-        other.addData(5)
         q.processAllAvailable()
         val last = exec(q).lastExecution
         // One Union with the two parts and the other input, and no Union below it.
-        val nested = last.optimizedPlan.collect {
-          case u: Union if u.children.exists(_.isInstanceOf[Union]) => u
-        }
-        assert(nested.isEmpty, last.optimizedPlan)
+        val unions = last.optimizedPlan.collect { case u: Union => u }
+        assert(unions.size === 1, last.optimizedPlan)
+        assert(unions.head.children.size === 3, last.optimizedPlan)
         val codegenUnions = last.executedPlan.collect {
           case w: WholeStageCodegenExec => w.child.collect { case u: UnionExec => u }
         }.flatten
