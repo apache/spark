@@ -104,10 +104,11 @@ package object expressions  {
     // the DataFrame API) are unaddressable by any column reference, whose name parts are never
     // null. Exclude them from the case-insensitive name maps below so that grouping by the
     // lower-cased name does not throw a NullPointerException during resolution (SPARK-57725).
-    // The columns that `ExtractWindowExpressions` generates for the window functions above a
-    // HAVING clause (see `WINDOW_INPUT_BELOW_HAVING`) are internal, and no column reference may
-    // resolve to them, so exclude them from the name maps too. The flag that allows only
-    // qualified access cannot carry this: it applies only to metadata columns, and
+    // The columns that `ExtractWindowExpressions` marks with `WINDOW_INPUT_BELOW_HAVING`, which it
+    // adds to an Aggregate with a HAVING clause for the window functions above it, are internal,
+    // and no column reference may resolve to them, so exclude them from the name maps too. The
+    // other columns that it generates are not marked and stay in these maps. The flag that allows
+    // only qualified access cannot carry this: it applies only to metadata columns, and
     // `AttributeSeq.fromNormalOutput` removes it.
     // Filter attrsArray (not attrs) to avoid re-traversing a possibly linked-list attrs.
     @transient private lazy val namedAttrs: Seq[Attribute] =

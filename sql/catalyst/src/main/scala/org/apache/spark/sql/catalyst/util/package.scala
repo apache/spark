@@ -239,7 +239,9 @@ package object util extends Logging {
    * `AttributeSeq` leaves these columns out, so no column reference resolves to them, and
    * CheckAnalysis leaves them out of the proposals of an UNRESOLVED_COLUMN error. An alias of such
    * a column and a struct field built from one do not inherit the entry, so it does not reach the
-   * output columns of a query, nor a file or catalog schema written from them.
+   * output columns of a query, nor a file or catalog schema written from them. The other columns
+   * that the analyzer generates for window functions, such as `_we0`, do not get the entry (see
+   * the TODO in the HAVING case of `ExtractWindowExpressions`).
    */
   val WINDOW_INPUT_BELOW_HAVING = "__window_input_below_having"
 

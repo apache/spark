@@ -4569,6 +4569,14 @@ class Analyzer(
         // `WINDOW_INPUT_BELOW_HAVING`: name lookup leaves them out, so that no column reference
         // resolves to them, and the error for a column that cannot be resolved does not propose
         // them. The window operators reference them by attribute.
+        // TODO: Also leave the other columns generated for window functions out of name lookup,
+        //   and the marked columns out of star expansion. A name in a later clause, such as
+        //   ORDER BY, can still resolve to the `_weN` columns that `addWindow` creates for a
+        //   window function inside a larger expression, also in this HAVING case, to the columns
+        //   that the Project case below extracts, such as those for the window functions of a
+        //   QUALIFY clause above this HAVING, and to the columns that the Aggregate case without
+        //   HAVING extracts. A star in the HAVING condition expands to the marked columns,
+        //   because star expansion does not use the name lookup that leaves them out.
         val markExtracted = conf.getConf(SQLConf.HAVING_BEFORE_WINDOW_FUNCTIONS)
         val (windowExpressions, aggregateExpressions) =
           extract(aggregateExprs, groupingExprs, markExtracted = markExtracted)
