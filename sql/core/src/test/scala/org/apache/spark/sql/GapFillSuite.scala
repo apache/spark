@@ -457,16 +457,22 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         Seq("LINEAR", "LINEAR", "NULL", "BFILL", "BFILL"),
         Seq("CONSTANT 0", "NULL", "CONSTANT 0", "NULL", "FFILL"),
         Seq("NULL", "NULL", "NULL", "NULL", "NULL"))
-      for {
+      val queries = for {
         from <- inputs
         list <- lists
-      } {
+      } yield {
         val fills = Seq("a", "b", "c", "d", "e").zip(list).collect {
           case (column, method) if method != "NULL" => s"$column $method"
         }
         val fill = if (fills.isEmpty) "" else fills.mkString(" FILL (", ", ", ")")
-        val query = s"SELECT * FROM ($from) " +
+        s"SELECT * FROM ($from) " +
           s"GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES$fill)"
+      }
+      // The query above GAP FILL drops the FFILL column a but keeps the later FFILL column e, so
+      // a column pruning that drops a from only one of the two nodes fails here.
+      val pruned = s"SELECT p, ts, e FROM ($input) GAP FILL (PARTITION BY p ORDER BY ts " +
+        "BIN WIDTH INTERVAL 15 MINUTES FILL (a FFILL, e FFILL))"
+      (queries :+ pruned).foreach { query =>
         val execution = sql(query).queryExecution
         Seq(execution.analyzed, execution.optimizedPlan).foreach { plan =>
           val generator = generateOf(plan).generator.asInstanceOf[GapFillRows]
@@ -492,6 +498,39 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
             assert(names(fields(column)) == s"${name}_$index", query)
           }
         }
+      }
+    }
+  }
+
+  test("the GAP FILL generator rejects a window function struct of other value columns") {
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
+      val generator = generateOf(sql("SELECT * FROM VALUES ('p1', " +
+        "TIMESTAMP_NTZ '2026-01-01 00:00:00', 1, 5S) AS t(p, ts, a, e) GAP FILL (PARTITION BY p " +
+        "ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES FILL (a FFILL, e FFILL))")
+        .queryExecution.analyzed).generator.asInstanceOf[GapFillRows]
+      val withoutA = generator.copy(
+        valueColumns = generator.valueColumns.tail, fillMethods = generator.fillMethods.tail)
+      val onlyE = GapFillNeighbors.structType(
+        TimestampNTZType, withoutA.valueColumns.map(_.dataType), withoutA.fillMethods)
+      val both = "STRUCT<next_time: TIMESTAMP_NTZ, first: BOOLEAN NOT NULL, last_0: INT, " +
+        "last_1: SMALLINT>"
+      val single = "STRUCT<next_time: TIMESTAMP_NTZ, first: BOOLEAN NOT NULL, last_0: SMALLINT>"
+      // Each iterator checks the struct once, so the generator of the query itself passes.
+      generator.newIterator()
+      // The generator drops the FFILL column a and the window function keeps it, and the other
+      // way round. Both columns have a field of their own type, so either way the types differ.
+      Seq(
+        (withoutA, single, both),
+        (generator.copy(neighbors =
+          generator.neighbors.asInstanceOf[AttributeReference].withDataType(onlyE)), both, single)
+      ).foreach { case (broken, needed, given) =>
+        checkError(
+          exception = intercept[SparkException](broken.newIterator()),
+          condition = "INTERNAL_ERROR",
+          sqlState = "XX000",
+          parameters = Map("message" ->
+            (s"The GAP FILL generator needs a struct of type $needed, but its window function " +
+              s"gives $given.")))
       }
     }
   }

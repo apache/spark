@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.expressions
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.CollectionHasAsScala
 
-import org.apache.spark.{QueryContext, TaskContext}
+import org.apache.spark.{QueryContext, SparkException, TaskContext}
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, GeneratorBuilder, MultiAlias}
@@ -583,8 +583,22 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
   }
   // The first struct field of `neighbors` of each column.
   private val fields: Array[Int] = GapFillNeighbors.firstValueFields(generator.fillMethods)
-  private val fieldTypes =
-    generator.neighbors.dataType.asInstanceOf[StructType].fields.map(_.dataType)
+  private val fieldTypes = {
+    // The fields of each column come from the methods of this generator alone, so `neighbors`
+    // must be the struct of its FFILL, BFILL and LINEAR columns, in this order. This checks it
+    // once per iterator. Two such columns with the same method and type cannot be told apart.
+    val withFields = generator.valueColumns.zip(generator.fillMethods).filter {
+      case (_, method) => GapFillNeighbors.hasValueFields(method)
+    }
+    val expected = GapFillNeighbors.structType(generator.timeColumn.dataType,
+      withFields.map(_._1.dataType), withFields.map(_._2))
+    val neighborsType = generator.neighbors.dataType
+    if (!DataType.equalsIgnoreNullability(neighborsType, expected)) {
+      throw SparkException.internalError(s"The GAP FILL generator needs a struct of type " +
+        s"${expected.sql}, but its window function gives ${neighborsType.sql}.")
+    }
+    neighborsType.asInstanceOf[StructType].fields.map(_.dataType)
+  }
   // A DATE time is a number of days.
   private val timeIsDate = bins.isDate
   private val binStartIndex = valueField(numValues)
