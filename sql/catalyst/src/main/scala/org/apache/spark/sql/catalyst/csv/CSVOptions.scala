@@ -363,10 +363,7 @@ class CSVOptions(
   def needHeaderForSingleVariantColumn: Boolean =
     singleVariantColumn.isDefined && headerFlag
 
-  /**
-   * The delimiter for a parser or writer. An empty delimiter is rejected only here, so a query
-   * that builds no parser or writer, for example one over no rows, keeps working.
-   */
+  /** The delimiter for a parser or writer. It is never empty. */
   private def nonEmptyDelimiter: String = {
     if (delimiter.isEmpty) {
       throw QueryExecutionErrors.emptyDelimiterError()

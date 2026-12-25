@@ -2478,6 +2478,26 @@ abstract class CSVSuite
     }
   }
 
+  test("CSV multiLine schema inference wraps the empty delimiter error in FAILED_READ_FILE") {
+    withTempDir { dir =>
+      val file = new File(dir, "data.csv")
+      Files.write(file.toPath, "1,2".getBytes(StandardCharsets.UTF_8))
+      val e = intercept[SparkException] {
+        spark.read.option("multiLine", "true").option("sep", "").csv(file.getCanonicalPath)
+      }
+      checkError(
+        exception = e,
+        condition = "FAILED_READ_FILE.NO_HINT",
+        sqlState = "KD001",
+        parameters = Map("path" -> s"file:${file.getCanonicalPath}"))
+      checkError(
+        exception = e.getCause.asInstanceOf[SparkIllegalArgumentException],
+        condition = "INVALID_DELIMITER_VALUE.EMPTY_STRING",
+        sqlState = "42602",
+        parameters = Map.empty[String, String])
+    }
+  }
+
   test("CSV read with an empty delimiter succeeds when it parses no file") {
     withTempDir { dir =>
       checkAnswer(spark.read.option("sep", "").schema("a INT").csv(dir.getCanonicalPath), Nil)
