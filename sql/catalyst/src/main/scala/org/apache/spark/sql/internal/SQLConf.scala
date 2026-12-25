@@ -3322,6 +3322,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val V2_BUCKETING_SPJ_ADVISOR_ENABLED =
+    buildConf("spark.sql.sources.v2.bucketing.spjAdvisor.enabled")
+      .doc("When true, if a join is a candidate for a storage-partitioned join but Spark cannot " +
+        "apply it and falls back to a shuffle, Spark records why as a structured reason code and " +
+        "shows it in a \"Storage-partitioned join not applied\" section of EXPLAIN FORMATTED, " +
+        "with a suggested repair where the cause is known. This is a diagnostic surface only and " +
+        "never changes the chosen plan.")
+      .version("5.0.0")
+      .booleanConf
+      .createWithDefault(true)
+
   val V2_BUCKETING_PARTITION_FILTER_ENABLED =
     buildConf("spark.sql.sources.v2.bucketing.partition.filter.enabled")
       .doc(s"Whether to filter partitions when running storage-partition join. " +
@@ -11838,6 +11849,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def v2BucketingAllowCompatibleTransforms: Boolean =
     getConf(SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS)
+
+  def v2BucketingSpjAdvisorEnabled: Boolean =
+    getConf(SQLConf.V2_BUCKETING_SPJ_ADVISOR_ENABLED)
 
   def v2BucketingAllowSorting: Boolean =
     getConf(SQLConf.V2_BUCKETING_SORTING_ENABLED)
