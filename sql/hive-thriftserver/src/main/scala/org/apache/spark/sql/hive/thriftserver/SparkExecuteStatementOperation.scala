@@ -357,7 +357,7 @@ object SparkExecuteStatementOperation {
     case _: YearMonthIntervalType => TTypeId.INTERVAL_YEAR_MONTH_TYPE
     case _: ArrayType => TTypeId.ARRAY_TYPE
     case _: MapType => TTypeId.MAP_TYPE
-    case _: StructType => TTypeId.STRUCT_TYPE
+    case _: StructType | _: SqlObjectType => TTypeId.STRUCT_TYPE
     case other =>
       throw new IllegalArgumentException(s"Unrecognized type name: ${other.catalogString}")
   }

@@ -204,7 +204,7 @@ private[hive] class SparkGetColumnsOperation(
     case TimestampType | TimestampNTZType => java.sql.Types.TIMESTAMP
     case _: ArrayType => java.sql.Types.ARRAY
     case _: MapType => java.sql.Types.JAVA_OBJECT
-    case _: StructType => java.sql.Types.STRUCT
+    case _: StructType | _: SqlObjectType => java.sql.Types.STRUCT
     // Hive's year-month and day-time intervals are mapping to java.sql.Types.OTHER
     case _: CalendarIntervalType | _: AnsiIntervalType =>
       java.sql.Types.OTHER
