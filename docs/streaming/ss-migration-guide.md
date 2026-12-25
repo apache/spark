@@ -79,13 +79,14 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   that hold stateful operators, such as joins or deduplications, over different sources, when the
   sources that they do not share have no data in a micro-batch. Earlier, the optimizer saw them as
   equal plans in such a micro-batch, so the number of stateful operators changed between
-  micro-batches, and the query could fail, for example with `CANNOT_LOAD_STATE_STORE`. This applies
-  to a streaming union directly under a deduplication, such as `dropDuplicates`,
-  `dropDuplicatesWithinWatermark`, `distinct()`, SQL `UNION` or `SELECT DISTINCT`: for example, to
-  stream-stream joins of each input with one shared right input, unioned under `dropDuplicates`.
-  Inputs over the same source are merged in every micro-batch, as before. Queries restarted from
-  existing checkpoints keep the earlier behavior, so they can still fail. To get the fix, start the
-  query with a new checkpoint location.
+  micro-batches, and the query could fail, for example with `CANNOT_LOAD_STATE_STORE`, or silently
+  miss rows, for example when a join has no watermark. This applies to a streaming union directly
+  under a deduplication, such as `dropDuplicates`, `dropDuplicatesWithinWatermark`, `distinct()`,
+  SQL `UNION` or `SELECT DISTINCT`: for example, to stream-stream joins of each input with one
+  shared right input, unioned under `dropDuplicates`. Inputs over the same source are merged in
+  every micro-batch, as before. Queries restarted from existing checkpoints keep the earlier
+  behavior, so they can still fail or silently miss rows. To get the fix, start the query with a
+  new checkpoint location.
 
 - Since Spark 4.5, a `TRY_CAST` of a map whose key cast Spark does not know to keep distinct keys
   distinct, and whose keys can be compared, is nullable, as the cast returns `NULL` when two keys
