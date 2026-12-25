@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.catalog.UserDefinedFunction._
 import org.apache.spark.sql.catalyst.expressions.{Cast, Expression, ExpressionInfo, ScalarSubquery}
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, OneRowRelation, Project}
+import org.apache.spark.sql.catalyst.util.StoredSqlText
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.types.{DataType, ExplicitUTF8BinaryStringType, StructType}
 
@@ -279,10 +280,15 @@ object SQLFunction {
       parser: ParserInterface): SQLFunction = {
     val isTableFunc = props(IS_TABLE_FUNC).toBoolean
     val collation = props.get(COLLATION)
-    val returnType = parseReturnTypeText(props(RETURN_TYPE), isTableFunc, parser, collation)
+    val returnType = StoredSqlText.withStoredText {
+      parseReturnTypeText(props(RETURN_TYPE), isTableFunc, parser, collation)
+    }
+    val inputParam = props.get(INPUT_PARAM).map { text =>
+      StoredSqlText.withStoredText(parseRoutineParam(text, parser, collation))
+    }
     SQLFunction(
       name = identifier,
-      inputParam = props.get(INPUT_PARAM).map(parseRoutineParam(_, parser, collation)),
+      inputParam = inputParam,
       returnType = returnType.get,
       exprText = props.get(EXPRESSION),
       queryText = props.get(QUERY),
@@ -300,6 +306,13 @@ object SQLFunction {
     parser.parseExpression(text)
   }
 
+  /** Binding to a parameter or declared result type is an assignment, not a user-written cast. */
+  private[sql] def bindingCast(child: Expression, target: DataType): Cast = {
+    val cast = Cast(child, target)
+    cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
+    cast
+  }
+
   /**
    * Pads `arguments` with the trailing parameters' declared defaults so the result aligns
    * one-to-one with `param`'s fields, parsing each default and casting it to the parameter type.
@@ -313,7 +326,7 @@ object SQLFunction {
     arguments ++ param.takeRight(param.size - arguments.size).map { field =>
       field.getDefault() match {
         case Some(default) =>
-          Cast(parseDefault(default, parser), field.dataType)
+          bindingCast(parseDefault(default, parser), field.dataType)
         case None =>
           throw QueryCompilationErrors.wrongNumArgsError(
             functionName, param.size.toString, arguments.size)

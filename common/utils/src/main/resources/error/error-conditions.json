@@ -2766,7 +2766,7 @@
   "DUPLICATED_MAP_KEY" : {
     "message" : [
       "Duplicate map key <key> was found, please check the input data.",
-      "If you want to remove the duplicated keys, you can set <mapKeyDedupPolicy> to \"LAST_WIN\" so that the key inserted at last takes precedence."
+      "If you want to remove the duplicated keys, you can set <mapKeyDedupPolicy> to \"LAST_WIN\" so that the first of the equal keys is kept with the value inserted last."
     ],
     "sqlState" : "23505"
   },
@@ -3476,6 +3476,12 @@
     ],
     "sqlState" : "0A000"
   },
+  "GAP_FILL_DATETIME_OVERFLOW" : {
+    "message" : [
+      "GAP FILL cannot compute a bin start because the computation overflows the range of supported datetime values."
+    ],
+    "sqlState" : "22008"
+  },
   "GAP_FILL_DUPLICATE_FILL_COLUMN" : {
     "message" : [
       "Column <columnName> appears multiple times in the GAP FILL FILL clause."
@@ -3541,6 +3547,12 @@
       "The time column in GAP FILL must be TIMESTAMP, TIMESTAMP_NTZ, or DATE. Column <columnName> has type <columnType>."
     ],
     "sqlState" : "42K09"
+  },
+  "GAP_FILL_TOO_MANY_ROWS" : {
+    "message" : [
+      "One input row would add <numRows> rows, over the GAP FILL limit of <limit>. Use a wider BIN WIDTH, a shorter RANGE BETWEEN, or add or shorten MAX GAP."
+    ],
+    "sqlState" : "54000"
   },
   "GENERATED_COLUMN_WITH_DEFAULT_VALUE" : {
     "message" : [
@@ -4460,7 +4472,7 @@
   },
   "INVALID_BUCKET_COLUMN_DATA_TYPE" : {
     "message" : [
-      "Cannot use <type> for bucket column. Collated data types are not supported for bucketing."
+      "Cannot use <type> for bucket column. Collated data types and OBJECT types are not supported for bucketing."
     ],
     "sqlState" : "42601"
   },
@@ -6252,6 +6264,11 @@
           "option or property key <key> is invalid; only <supported> are supported"
         ]
       },
+      "ORDER_BY_IN_ARGUMENTS_AND_WITHIN_GROUP" : {
+        "message" : [
+          "The function <funcName> cannot have both an ORDER BY in its argument list and WITHIN GROUP (ORDER BY ...). Use one of them."
+        ]
+      },
       "REPETITIVE_WINDOW_DEFINITION" : {
         "message" : [
           "The definition of window <windowName> is repetitive."
@@ -6542,7 +6559,7 @@
   "INVALID_VARIANT_GET_PATH" : {
     "message" : [
       "The path `<path>` is not a valid variant extraction path in `<functionName>`.",
-      "A valid path should start with `$` and is followed by zero or more segments like `[123]`, `.name`, `['name']`, or `[\"name\"]`."
+      "A valid path should start with `$` and is followed by zero or more segments like `[123]`, `[*]`, `.name`, `['name']`, or `[\"name\"]`."
     ],
     "sqlState" : "22023"
   },
@@ -6616,7 +6633,7 @@
   },
   "INVALID_WITHIN_GROUP_EXPRESSION" : {
     "message" : [
-      "Invalid function <funcName> with WITHIN GROUP."
+      "Invalid ordering for the function <funcName>."
     ],
     "subClass" : {
       "DISTINCT_UNSUPPORTED" : {
@@ -6626,12 +6643,12 @@
       },
       "MISMATCH_WITH_DISTINCT_INPUT" : {
         "message" : [
-          "The function is invoked with DISTINCT and WITHIN GROUP but expressions <funcArg> and <orderingExpr> do not match. The WITHIN GROUP ordering expression must be picked from the function inputs."
+          "The function is invoked with DISTINCT and ORDER BY but expressions <funcArg> and <orderingExpr> do not match. The ORDER BY expression must be picked from the function inputs."
         ]
       },
       "MISMATCH_WITH_DISTINCT_INPUT_UNSAFE_CAST" : {
         "message" : [
-          "The function <funcName> with DISTINCT and WITHIN GROUP (ORDER BY) is not supported for <inputType> input. Explicitly cast the input to <castType> before passing it to both the function argument and ORDER BY expression."
+          "The function <funcName> with DISTINCT and ORDER BY is not supported for <inputType> input. Explicitly cast the input to <castType> before passing it to both the function argument and ORDER BY expression."
         ]
       },
       "WITHIN_GROUP_MISSING" : {
@@ -7701,6 +7718,18 @@
     ],
     "sqlState" : "42826"
   },
+  "OBJECT_DUPLICATE_ATTRIBUTE" : {
+    "message" : [
+      "Duplicate attribute name <attributeName> in <objectType>. OBJECT attribute names must be unique."
+    ],
+    "sqlState" : "42711"
+  },
+  "OBJECT_EMPTY_ATTRIBUTE_NAME" : {
+    "message" : [
+      "The attribute at position <attributePosition> in <objectType> has an empty name. OBJECT attribute names must not be empty."
+    ],
+    "sqlState" : "42602"
+  },
   "OPERATION_CANCELED" : {
     "message" : [
       "Operation has been canceled."
@@ -8065,6 +8094,24 @@
       "Not enough memory to grow pointer array"
     ],
     "sqlState" : "82002"
+  },
+  "PROCEDURE_CREATION_PARAMETER_NOT_NULL_DEFAULT" : {
+    "message" : [
+      "The NOT NULL parameter <parameterName> cannot have a NULL default value."
+    ],
+    "sqlState" : "42601"
+  },
+  "PROCEDURE_CREATION_PARAMETER_OUT_INOUT_WITH_DEFAULT" : {
+    "message" : [
+      "The parameter <parameterName> is defined with parameter mode <parameterMode>.  OUT and INOUT parameter cannot be omitted when invoking a routine and therefore do not support a DEFAULT expression. To proceed, remove the DEFAULT clause or change the parameter mode to IN."
+    ],
+    "sqlState" : "42601"
+  },
+  "PROCEDURE_NOT_SUPPORTED" : {
+    "message" : [
+      "SQL stored procedures are not supported."
+    ],
+    "sqlState" : "0A000"
   },
   "PROTOBUF_DEPENDENCY_NOT_FOUND" : {
     "message" : [
@@ -8556,6 +8603,12 @@
       "SQL Scripts in EXECUTE IMMEDIATE commands are not allowed. Please ensure that the SQL query provided (<sqlString>) is not SQL Script. Make sure the sql_string is a well-formed SQL statement and does not contain BEGIN and END."
     ],
     "sqlState" : "07501"
+  },
+  "SQL_STORED_PROCEDURES_NESTED_CALLS_LIMIT_EXCEEDED" : {
+    "message" : [
+      "Maximum number of nested procedure calls has been exceeded with procedure <procedureName>. The maximum allowed number of nested procedure calls is <limit>."
+    ],
+    "sqlState" : "54000"
   },
   "STAGE_MATERIALIZATION_MULTIPLE_FAILURES" : {
     "message" : [
@@ -10722,6 +10775,11 @@
           "MATERIALIZED CTE <cteName> in a correlated subquery."
         ]
       },
+      "MATERIALIZED_CTE_IN_TIME_TRAVEL_TIMESTAMP" : {
+        "message" : [
+          "MATERIALIZED CTE <cteName> evaluated for the timestamp of a time travel that references a CTE of an enclosing query. Such a timestamp is evaluated on its own, apart from the rest of the query. Remove MATERIALIZED, or define every CTE that the timestamp references in the WITH clause of its scalar subquery."
+        ]
+      },
       "MATERIALIZED_CTE_WITH_OUTER_REFERENCE" : {
         "message" : [
           "MATERIALIZED CTE referencing the outer query column <colName>."
@@ -11163,6 +11221,18 @@
     ],
     "sqlState" : "0A000"
   },
+  "UNSUPPORTED_JSON_MAP_KEY_TYPE" : {
+    "message" : [
+      "Cannot write a map whose key type is <keyType> to JSON: a key of this type cannot be written as a JSON object name yet. Cast the map keys to STRING first."
+    ],
+    "sqlState" : "0A000"
+  },
+  "UNSUPPORTED_JSON_VALUE_TYPE" : {
+    "message" : [
+      "Cannot write a value of type <dataType> to JSON. Cast it to STRING first."
+    ],
+    "sqlState" : "0A000"
+  },
   "UNSUPPORTED_MERGE_ACTION_VALUE" : {
     "message" : [
       "MERGE operation contains an unsupported <actionName> value."
@@ -11495,6 +11565,12 @@
     ],
     "sqlState" : "0A000"
   },
+  "UNSUPPORTED_UUID_TYPE" : {
+    "message" : [
+      "The data type UUID is not supported."
+    ],
+    "sqlState" : "0A000"
+  },
   "UNSUPPORTED_XML_CHAR_VARCHAR_MAP_KEY" : {
     "message" : [
       "The XML name <key> is not a valid key for the map key type <dataType>.",
@@ -11651,6 +11727,13 @@
       "To tolerate the error on drop use DROP VARIABLE IF EXISTS."
     ],
     "sqlState" : "42883"
+  },
+  "VARIABLE_TYPE_CHANGED" : {
+    "message" : [
+      "The type of the variable <variableName> changed from <resolvedType> to <currentType> after the statement was analyzed, so the variable cannot be assigned.",
+      "Run the statement again."
+    ],
+    "sqlState" : "42K09"
   },
   "VARIANT_CONSTRUCTOR_SIZE_LIMIT" : {
     "message" : [

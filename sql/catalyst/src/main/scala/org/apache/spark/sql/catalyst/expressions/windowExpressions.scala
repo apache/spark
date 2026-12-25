@@ -1239,9 +1239,11 @@ case class NullIndex(input: Expression)
  * whose method is FFILL, BFILL or LINEAR, it has `last_k`, the last non-NULL value up to and
  * including the row, for FFILL and LINEAR, and `next_k`, the first non-NULL value after the row,
  * for BFILL and LINEAR. For LINEAR, `last_time_k` and `next_time_k` follow the value with its
- * time. Only rows with a time give values. The values of a row next to which GAP FILL adds no
- * row can be NULL, because [[GapFillRows]] does not read them. The clause values are those of
- * [[GapFillRows]]. Its frame is the whole series, and it reads the time from `timeColumn`.
+ * time. Only rows with a time give values, and the values of a row without a time are NULL.
+ * [[GapFillRows]] decides which rows it adds, and reads the values of a row only when it adds rows
+ * next to that row.
+ * The clause values are those of [[GapFillRows]]. Its frame is the whole series, and it reads the
+ * time from `timeColumn`.
  */
 case class GapFillNeighbors(
     timeColumn: Expression,
@@ -1261,17 +1263,10 @@ case class GapFillNeighbors(
   override def dataType: StructType = {
     val timeType = timeColumn.dataType
     val fields = valueColumns.zip(fillMethods).zipWithIndex.flatMap {
-      case ((column, GapFillMethod.ForwardFill), k) =>
-        Seq(StructField(s"last_$k", column.dataType))
-      case ((column, GapFillMethod.BackwardFill), k) =>
-        Seq(StructField(s"next_$k", column.dataType))
-      // LINEAR
-      case ((column, _), k) => Seq(
-        StructField(s"last_$k", column.dataType),
-        StructField(s"last_time_$k", timeType),
-        StructField(s"next_$k", column.dataType),
-        StructField(s"next_time_$k", timeType))
+      case ((column, method), columnIndex) =>
+        GapFillNeighbors.valueFields(method, columnIndex, column.dataType, timeType)
     }
+    // The positions of these fields are named in the companion object.
     StructType(StructField("next_time", timeType) +:
       StructField("first", BooleanType, nullable = false) +: fields)
   }
@@ -1280,6 +1275,10 @@ case class GapFillNeighbors(
 
   override def frame: WindowFrame =
     SpecifiedWindowFrame(RowFrame, UnboundedPreceding, UnboundedFollowing)
+
+  override def toString: String = GapFillRows.clauseArgs(timeColumn, valueColumns, fillMethods,
+    binWidth, alignTo, rangeStart, rangeEnd, maxGap, timeZoneId)
+    .mkString(s"$prettyName(", ", ", ")")
 
   override protected def withNewChildrenInternal(
       newChildren: IndexedSeq[Expression]): GapFillNeighbors = {
@@ -1294,4 +1293,70 @@ case class GapFillNeighbors(
       rangeEnd = rangeEnd.map(_ => values.next()),
       maxGap = maxGap.map(_ => values.next()))
   }
+}
+
+object GapFillNeighbors {
+  /** The field of the [[GapFillNeighbors]] struct with the time of the next row. */
+  val NEXT_TIME_FIELD: Int = 0
+
+  /** The field of the [[GapFillNeighbors]] struct that says whether the row before has no time. */
+  val FIRST_FIELD: Int = 1
+
+  /** The first field of the [[GapFillNeighbors]] struct with a value, right after `first`. */
+  val FIRST_VALUE_FIELD: Int = FIRST_FIELD + 1
+
+  /** The offset of `last_time_k` from the first field of a LINEAR column, `last_k`. */
+  val LAST_TIME_OFFSET: Int = 1
+
+  /** The offset of `next_k` from the first field of a LINEAR column. */
+  val NEXT_OFFSET: Int = 2
+
+  /** The offset of `next_time_k` from the first field of a LINEAR column. */
+  val NEXT_TIME_OFFSET: Int = 3
+
+  /**
+   * Returns the fields in the [[GapFillNeighbors]] struct of the value column at `columnIndex`,
+   * which `method` fills and which has the type `valueType`, with times of type `timeType`. The
+   * field names end in `columnIndex`. A NULL or CONSTANT column reads no value around its row, so
+   * it has no field. Each field of a LINEAR column is placed at its offset from `last_k`,
+   * [[LAST_TIME_OFFSET]], [[NEXT_OFFSET]] or [[NEXT_TIME_OFFSET]], so those offsets set the order.
+   */
+  private def valueFields(
+      method: GapFillMethod,
+      columnIndex: Int,
+      valueType: DataType,
+      timeType: DataType): Seq[StructField] = method match {
+    case GapFillMethod.ForwardFill => Seq(StructField(s"last_$columnIndex", valueType))
+    case GapFillMethod.BackwardFill => Seq(StructField(s"next_$columnIndex", valueType))
+    case GapFillMethod.Linear =>
+      val fields = new Array[StructField](NEXT_TIME_OFFSET + 1)
+      fields(0) = StructField(s"last_$columnIndex", valueType)
+      fields(LAST_TIME_OFFSET) = StructField(s"last_time_$columnIndex", timeType)
+      fields(NEXT_OFFSET) = StructField(s"next_$columnIndex", valueType)
+      fields(NEXT_TIME_OFFSET) = StructField(s"next_time_$columnIndex", timeType)
+      fields.toSeq
+    case GapFillMethod.Null | _: GapFillMethod.Constant => Seq.empty
+  }
+
+  /**
+   * Returns the first field of each value column in the [[GapFillNeighbors]] struct, in the order
+   * of `fillMethods`: `last_k` for FFILL and LINEAR, and `next_k` for BFILL. The value fields
+   * come after `next_time` and `first`. A NULL or CONSTANT column has no field, so its entry is
+   * not a field of that column and must not be read. It is the first field of the next column
+   * that has fields, or one past the last field when no such column comes after it.
+   */
+  def firstValueFields(fillMethods: Seq[GapFillMethod]): Array[Int] =
+    fillMethods.scanLeft(FIRST_VALUE_FIELD)((field, method) => field + numFields(method))
+      .init.toArray
+
+  /**
+   * Whether a value column that `method` fills has fields in the [[GapFillNeighbors]] struct, so
+   * that the window function reads its values around each row.
+   */
+  def hasValueFields(method: GapFillMethod): Boolean = numFields(method) > 0
+
+  // Returns the number of fields of a value column that `method` fills. The number does not
+  // depend on the types, so any types give it.
+  private def numFields(method: GapFillMethod): Int =
+    valueFields(method, 0, NullType, NullType).length
 }

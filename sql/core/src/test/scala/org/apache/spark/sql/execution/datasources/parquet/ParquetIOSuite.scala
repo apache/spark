@@ -17,12 +17,13 @@
 
 package org.apache.spark.sql.execution.datasources.parquet
 
-import java.io.ByteArrayInputStream
+import java.io.{ByteArrayInputStream, IOException}
 import java.math.{BigDecimal => JBigDecimal}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
 import java.time.{LocalDateTime, LocalTime}
 import java.util.{Arrays, Locale}
+import java.util.concurrent.ConcurrentHashMap
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -32,8 +33,10 @@ import scala.reflect.runtime.universe.TypeTag
 import com.google.common.primitives.UnsignedLong
 import org.apache.commons.lang3.exception.ExceptionUtils
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileSystem, Path}
+import org.apache.hadoop.fs.{Abortable, FileSystem, FSDataOutputStream, LocalFileSystem, Path, StreamCapabilities}
+import org.apache.hadoop.fs.permission.FsPermission
 import org.apache.hadoop.mapreduce.{JobContext, TaskAttemptContext}
+import org.apache.hadoop.util.Progressable
 import org.apache.parquet.bytes.BytesUtils
 import org.apache.parquet.column.{Encoding, ParquetProperties}
 import org.apache.parquet.column.ParquetProperties.WriterVersion.PARQUET_1_0
@@ -50,11 +53,12 @@ import org.apache.parquet.io.api.{Binary, RecordConsumer}
 import org.apache.parquet.schema.{MessageType, MessageTypeParser}
 import org.apache.parquet.schema.PrimitiveComparator.UNSIGNED_LEXICOGRAPHICAL_BINARY_COMPARATOR
 import org.mockito.ArgumentCaptor
-import org.mockito.Mockito.{mock, times, verify}
+import org.mockito.Mockito.{inOrder, mock, times, verify}
 import org.scalatest.concurrent.{Signaler, ThreadSignaler}
 import org.scalatest.time.{Seconds, Span}
 
-import org.apache.spark.{SPARK_VERSION_SHORT, SparkException, SparkRuntimeException, TestUtils}
+import org.apache.spark.{SPARK_VERSION_SHORT, SparkException, SparkRuntimeException, SparkUpgradeException, TestUtils}
+import org.apache.spark.paths.SparkPath
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.InternalRow
@@ -62,17 +66,20 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, GenericInternalRow,
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeConstants, DateTimeUtils, GenericArrayData}
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.localTime
 import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
-import org.apache.spark.sql.execution.datasources.SQLHadoopMapReduceCommitProtocol
+import org.apache.spark.sql.execution.datasources.{
+  FileFormat, PartitionedFile, SQLHadoopMapReduceCommitProtocol}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+import org.apache.spark.tags.SlowSQLTest
 import org.apache.spark.unsafe.Platform
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * A test suite that tests basic Parquet I/O.
  */
+@SlowSQLTest
 class ParquetIOSuite extends ParquetTest with SharedSparkSession {
   import testImplicits._
 
@@ -294,6 +301,435 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
 
     override protected def getWriteSupport(conf: Configuration): WriteSupport[InternalRow] =
       new ParquetWriteSupport
+  }
+
+  test("OBJECT nested nullable rows use STRUCT Parquet group layout") {
+    val innerObject = SqlObjectType(Array(StructField("leaf", IntegerType)))
+    val outerObject = SqlObjectType(Array(StructField("nested", innerObject)))
+    val objectSchema = StructType(Seq(StructField("outer", outerObject)))
+    val innerStruct = StructType(Seq(StructField("leaf", IntegerType)))
+    val outerStruct = StructType(Seq(StructField("nested", innerStruct)))
+    val structSchema = StructType(Seq(StructField("outer", outerStruct)))
+    val rows = Seq(
+      InternalRow(null),
+      InternalRow(InternalRow(null)),
+      InternalRow(InternalRow(InternalRow(null))),
+      InternalRow(InternalRow(InternalRow(7))))
+
+    def verifyWrites(schema: StructType, objectTypeEnabled: Boolean): Unit = {
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> objectTypeEnabled.toString) {
+        val support = new ParquetWriteSupport
+        support.init(parquetWriterConf(schema))
+        rows.zipWithIndex.foreach { case (row, index) =>
+          // Mock RecordConsumer to record the calls the write support makes, so the test can
+          // check their group and field nesting in order without writing a Parquet file.
+          val consumer = mock(classOf[RecordConsumer])
+          support.prepareForWrite(consumer)
+          support.write(row)
+
+          val ordered = inOrder(consumer)
+          ordered.verify(consumer).startMessage()
+          if (index >= 1) {
+            ordered.verify(consumer).startField("outer", 0)
+            ordered.verify(consumer).startGroup()
+          }
+          if (index >= 2) {
+            ordered.verify(consumer).startField("nested", 0)
+            ordered.verify(consumer).startGroup()
+          }
+          if (index >= 3) {
+            ordered.verify(consumer).startField("leaf", 0)
+            ordered.verify(consumer).addInteger(7)
+            ordered.verify(consumer).endField("leaf", 0)
+          }
+          if (index >= 2) {
+            ordered.verify(consumer).endGroup()
+            ordered.verify(consumer).endField("nested", 0)
+          }
+          if (index >= 1) {
+            ordered.verify(consumer).endGroup()
+            ordered.verify(consumer).endField("outer", 0)
+          }
+          ordered.verify(consumer).endMessage()
+          ordered.verifyNoMoreInteractions()
+        }
+      }
+    }
+
+    verifyWrites(objectSchema, objectTypeEnabled = true)
+    verifyWrites(structSchema, objectTypeEnabled = false)
+
+    val parquetSchema =
+      """message root {
+        |  optional group outer {
+        |    optional group nested {
+        |      optional int32 leaf;
+        |    }
+        |  }
+        |}
+        |""".stripMargin
+    val expected = Seq(
+      Row(null),
+      Row(Row(null)),
+      Row(Row(Row(null))),
+      Row(Row(Row(7))))
+
+    import ParquetCompatibilityTest._
+    withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "nested-object.parquet").toString
+      writeDirect(path, parquetSchema,
+        { rc => rc.message {} },
+        { rc => rc.message {
+          rc.field("outer", 0) {
+            rc.group {}
+          }
+        } },
+        { rc => rc.message {
+          rc.field("outer", 0) {
+            rc.group {
+              rc.field("nested", 0) {
+                rc.group {}
+              }
+            }
+          }
+        } },
+        { rc => rc.message {
+          rc.field("outer", 0) {
+            rc.group {
+              rc.field("nested", 0) {
+                rc.group {
+                  rc.field("leaf", 0) {
+                    rc.addInteger(7)
+                  }
+                }
+              }
+            }
+          }
+        } })
+
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+        withAllParquetReaders {
+          val conf = spark.sessionState.newHadoopConf()
+          val reader = new ParquetFileFormat().buildReaderWithPartitionValues(
+            spark,
+            structSchema,
+            new StructType(),
+            objectSchema,
+            Nil,
+            Map(FileFormat.OPTION_RETURNING_BATCH -> "false"),
+            conf)
+          val filePath = new Path(path)
+          val file = PartitionedFile(
+            InternalRow.empty,
+            SparkPath.fromPathString(path),
+            0,
+            filePath.getFileSystem(conf).getFileStatus(filePath).getLen)
+          val rows = reader(file).map(_.copy()).toSeq
+          val actual = rows.map { row =>
+            Row(if (row.isNullAt(0)) null else {
+              val outer = row.getStruct(0, 1)
+              Row(if (outer.isNullAt(0)) null else {
+                val nested = outer.getStruct(0, 1)
+                Row(if (nested.isNullAt(0)) null else nested.getInt(0))
+              })
+            })
+          }
+          assert(actual === expected)
+        }
+        val inferred = spark.read.parquet(path).schema
+        assert(inferred === structSchema)
+        val inferredOuter = inferred("outer").dataType.asInstanceOf[StructType]
+        assert(inferredOuter("nested").dataType.isInstanceOf[StructType])
+      }
+
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+        withAllParquetReaders {
+          val result = spark.read.schema(structSchema).parquet(path)
+          assert(result.schema === structSchema)
+          checkAnswer(result, expected)
+        }
+      }
+    }
+  }
+
+  test("row-based Parquet reader handles legacy 2-level LIST of OBJECT elements") {
+    import ParquetCompatibilityTest._
+    val flatLegacySchema =
+      """message root {
+        |  optional group l (LIST) {
+        |    repeated group element {
+        |      required binary str (UTF8);
+        |      required int32 num;
+        |    }
+        |  }
+        |}
+        |""".stripMargin
+    val nestedLegacySchema =
+      """message root {
+        |  optional group l (LIST) {
+        |    repeated group element {
+        |      optional group inner {
+        |        required binary str (UTF8);
+        |      }
+        |      required int32 num;
+        |    }
+        |  }
+        |}
+        |""".stripMargin
+
+    def readListRows(path: String, requestedSchema: StructType): Seq[InternalRow] = {
+      val conf = spark.sessionState.newHadoopConf()
+      val filePath = new Path(path)
+      val file = PartitionedFile(
+        InternalRow.empty,
+        SparkPath.fromPathString(path),
+        0,
+        filePath.getFileSystem(conf).getFileStatus(filePath).getLen)
+      val reader = new ParquetFileFormat().buildReaderWithPartitionValues(
+        spark,
+        requestedSchema,
+        new StructType(),
+        requestedSchema,
+        Nil,
+        Map(FileFormat.OPTION_RETURNING_BATCH -> "false"),
+        conf)
+      reader(file).map(_.copy()).toSeq
+    }
+
+    withTempDir { dir =>
+      val flatPath = new Path(dir.toURI.toString, "legacy-list-flat.parquet").toString
+      writeDirect(flatPath, flatLegacySchema, { rc =>
+        rc.message {
+          rc.field("l", 0) {
+            rc.group {
+              rc.field("element", 0) {
+                rc.group {
+                  rc.field("str", 0) { rc.addBinary(Binary.fromString("a")) }
+                  rc.field("num", 1) { rc.addInteger(1) }
+                }
+                rc.group {
+                  rc.field("str", 0) { rc.addBinary(Binary.fromString("b")) }
+                  rc.field("num", 1) { rc.addInteger(2) }
+                }
+              }
+            }
+          }
+        }
+      })
+
+      val nestedPath = new Path(dir.toURI.toString, "legacy-list-nested.parquet").toString
+      writeDirect(nestedPath, nestedLegacySchema, { rc =>
+        rc.message {
+          rc.field("l", 0) {
+            rc.group {
+              rc.field("element", 0) {
+                rc.group {
+                  rc.field("inner", 0) {
+                    rc.group {
+                      rc.field("str", 0) { rc.addBinary(Binary.fromString("x")) }
+                    }
+                  }
+                  rc.field("num", 1) { rc.addInteger(1) }
+                }
+              }
+            }
+          }
+        }
+      })
+
+      withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false") {
+        val flatStructReq = StructType(Seq(
+          StructField("l", ArrayType(StructType(Seq(StructField("str", StringType)))))))
+        val flatObjectReq = StructType(Seq(
+          StructField("l", ArrayType(SqlObjectType(Array(StructField("str", StringType)))))))
+        def extractFlat(rows: Seq[InternalRow]): Seq[Seq[String]] = rows.map { r =>
+          val arr = r.getArray(0)
+          (0 until arr.numElements()).map(i => arr.getStruct(i, 1).getString(0))
+        }
+        assert(extractFlat(readListRows(flatPath, flatObjectReq)) ===
+          extractFlat(readListRows(flatPath, flatStructReq)))
+        assert(extractFlat(readListRows(flatPath, flatObjectReq)) === Seq(Seq("a", "b")))
+
+        val innerStruct = StructType(Seq(StructField("str", StringType)))
+        val innerObject = SqlObjectType(Array(StructField("str", StringType)))
+        val nestedStructReq = StructType(Seq(
+          StructField("l", ArrayType(StructType(Seq(StructField("inner", innerStruct)))))))
+        val nestedObjectOuterReq = StructType(Seq(
+          StructField("l", ArrayType(SqlObjectType(Array(StructField("inner", innerStruct)))))))
+        val nestedObjectInnerReq = StructType(Seq(
+          StructField("l", ArrayType(StructType(Seq(StructField("inner", innerObject)))))))
+        val nestedObjectBothReq = StructType(Seq(
+          StructField("l", ArrayType(SqlObjectType(Array(StructField("inner", innerObject)))))))
+        def extractNested(rows: Seq[InternalRow]): Seq[Seq[String]] = rows.map { r =>
+          val arr = r.getArray(0)
+          (0 until arr.numElements()).map(i => arr.getStruct(i, 1).getStruct(0, 1).getString(0))
+        }
+        val expectedNested = extractNested(readListRows(nestedPath, nestedStructReq))
+        assert(expectedNested === Seq(Seq("x")))
+        assert(extractNested(readListRows(nestedPath, nestedObjectOuterReq)) === expectedNested)
+        assert(extractNested(readListRows(nestedPath, nestedObjectInnerReq)) === expectedNested)
+        assert(extractNested(readListRows(nestedPath, nestedObjectBothReq)) === expectedNested)
+
+        // OBJECT nested under ARRAY and MAP fields of an OBJECT element in a legacy 2-level list.
+        val arrayInObjSchema =
+          """message root {
+            |  optional group l (LIST) {
+            |    repeated group element {
+            |      optional group inner (LIST) {
+            |        repeated group list {
+            |          optional group element {
+            |            required binary str (UTF8);
+            |          }
+            |        }
+            |      }
+            |      required int32 num;
+            |    }
+            |  }
+            |}
+            |""".stripMargin
+        val arrayInObjPath = new Path(dir.toURI.toString, "legacy-list-array-obj.parquet").toString
+        writeDirect(arrayInObjPath, arrayInObjSchema, { rc =>
+          rc.message {
+            rc.field("l", 0) {
+              rc.group {
+                rc.field("element", 0) {
+                  rc.group {
+                    rc.field("inner", 0) {
+                      rc.group {
+                        rc.field("list", 0) {
+                          rc.group {
+                            rc.field("element", 0) {
+                              rc.group {
+                                rc.field("str", 0) { rc.addBinary(Binary.fromString("x")) }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                    rc.field("num", 1) { rc.addInteger(1) }
+                  }
+                }
+              }
+            }
+          }
+        })
+        val arrayInObjReq = StructType(Seq(StructField(
+          "l", ArrayType(SqlObjectType(Array(StructField("inner", ArrayType(innerObject))))))))
+        val arrayInObjRows = readListRows(arrayInObjPath, arrayInObjReq)
+        assert(arrayInObjRows.head.getArray(0).getStruct(0, 1).getArray(0)
+          .getStruct(0, 1).getString(0) === "x")
+
+        val mapInObjSchema =
+          """message root {
+            |  optional group l (LIST) {
+            |    repeated group element {
+            |      optional group m (MAP) {
+            |        repeated group key_value {
+            |          required binary key (UTF8);
+            |          optional group value {
+            |            required binary str (UTF8);
+            |          }
+            |        }
+            |      }
+            |      required int32 num;
+            |    }
+            |  }
+            |}
+            |""".stripMargin
+        val mapInObjPath = new Path(dir.toURI.toString, "legacy-list-map-obj.parquet").toString
+        writeDirect(mapInObjPath, mapInObjSchema, { rc =>
+          rc.message {
+            rc.field("l", 0) {
+              rc.group {
+                rc.field("element", 0) {
+                  rc.group {
+                    rc.field("m", 0) {
+                      rc.group {
+                        rc.field("key_value", 0) {
+                          rc.group {
+                            rc.field("key", 0) { rc.addBinary(Binary.fromString("k")) }
+                            rc.field("value", 1) {
+                              rc.group {
+                                rc.field("str", 0) { rc.addBinary(Binary.fromString("x")) }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                    rc.field("num", 1) { rc.addInteger(1) }
+                  }
+                }
+              }
+            }
+          }
+        })
+        val mapInObjReq = StructType(Seq(StructField(
+          "l",
+          ArrayType(SqlObjectType(Array(StructField("m", MapType(StringType, innerObject))))))))
+        val mapInObjRows = readListRows(mapInObjPath, mapInObjReq)
+        assert(mapInObjRows.head.getArray(0).getStruct(0, 1).getMap(0)
+          .valueArray().getStruct(0, 1).getString(0) === "x")
+      }
+    }
+  }
+
+  test("Parquet field-ID read fails when only OBJECT fields carry field IDs and file has none") {
+    import ParquetCompatibilityTest._
+    val parquetSchema =
+      """message root {
+        |  optional group o {
+        |    optional int32 x;
+        |  }
+        |}
+        |""".stripMargin
+    val idMeta = new MetadataBuilder().putLong(ParquetUtils.FIELD_ID_METADATA_KEY, 1L).build()
+    val objectSchema = StructType(Seq(
+      StructField("o", SqlObjectType(Array(StructField("x", IntegerType, true, idMeta))))))
+    val fileStructSchema = StructType(Seq(
+      StructField("o", StructType(Seq(StructField("x", IntegerType))))))
+
+    withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "no-field-id.parquet").toString
+      writeDirect(path, parquetSchema, { rc =>
+        rc.message {
+          rc.field("o", 0) {
+            rc.group {
+              rc.field("x", 0) { rc.addInteger(42) }
+            }
+          }
+        }
+      })
+
+      withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.PARQUET_FIELD_ID_READ_ENABLED.key -> "true",
+        SQLConf.IGNORE_MISSING_PARQUET_FIELD_ID.key -> "false",
+        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false") {
+        val conf = spark.sessionState.newHadoopConf()
+        val filePath = new Path(path)
+        val file = PartitionedFile(
+          InternalRow.empty,
+          SparkPath.fromPathString(path),
+          0,
+          filePath.getFileSystem(conf).getFileStatus(filePath).getLen)
+        val reader = new ParquetFileFormat().buildReaderWithPartitionValues(
+          spark,
+          fileStructSchema,
+          new StructType(),
+          objectSchema,
+          Nil,
+          Map(FileFormat.OPTION_RETURNING_BATCH -> "false"),
+          conf)
+        val e = intercept[Exception] {
+          reader(file).toSeq
+        }
+        assert(e.getMessage.contains("Spark read schema expects field Ids"))
+      }
+    }
   }
 
   test("SPARK-60321: string writer reuses the backing array of a UTF8String slice") {
@@ -2056,6 +2492,8 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
         (StructField("v", IntegerType, nullable = false), null, "\nv\n"),
         (StructField("v", new StructType().add("x", IntegerType, nullable = false)),
           InternalRow(null), "\nv\nx\n"),
+        (StructField("v", SqlObjectType(Array(StructField("x", IntegerType, nullable = false)))),
+          InternalRow(null), "\nv\nx\n"),
         (StructField("v", ArrayType(IntegerType, containsNull = false)),
           new GenericArrayData(Array[Any](null)), "\nv\nelement\n"),
         (StructField("v", MapType(IntegerType, IntegerType, valueContainsNull = false)),
@@ -2865,6 +3303,68 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62917: Close the output stream when a Parquet write task fails") {
+    withSQLConf(
+      "fs.file.impl" -> classOf[OutputStreamTrackingFileSystem].getName,
+      "fs.file.impl.disable.cache" -> "true",
+      SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "EXCEPTION") {
+      withTempPath { dir =>
+        val e = intercept[SparkException] {
+          Seq(java.sql.Date.valueOf("1001-01-01")).toDF("dt").write.parquet(dir.getCanonicalPath)
+        }
+        assert(e.getCause.isInstanceOf[SparkUpgradeException])
+        val streams = OutputStreamTrackingFileSystem.closedByPath.asScala
+          .filter(_._1.toUri.getPath.startsWith(dir.getCanonicalPath))
+        assert(streams.nonEmpty)
+        assert(streams.filterNot(_._2).isEmpty)
+      }
+    }
+  }
+
+  test("SPARK-62917: Close all concurrent writers when an aborted stream fails to close") {
+    Seq(0, 1).foreach { failing =>
+      withSQLConf(
+        "fs.file.impl" -> classOf[CloseFailingFileSystem].getName,
+        "fs.file.impl.disable.cache" -> "true",
+        CloseFailingFileSystem.FAILING_PATH_KEY -> s"/p=$failing/",
+        SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS.key -> "2",
+        SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "EXCEPTION") {
+        withTempPath { dir =>
+          val df = Seq(
+            (0, java.sql.Date.valueOf("2020-01-01")),
+            (1, java.sql.Date.valueOf("2020-01-01")),
+            (failing, java.sql.Date.valueOf("1001-01-01"))).toDF("p", "dt").coalesce(1)
+          val e = intercept[SparkException] {
+            df.write.partitionBy("p").parquet(dir.getCanonicalPath)
+          }
+          assert(e.getCause.isInstanceOf[SparkUpgradeException])
+          val streams = OutputStreamTrackingFileSystem.closedByPath.asScala
+            .filter(_._1.toUri.getPath.startsWith(dir.getCanonicalPath))
+          assert(streams.size == 2)
+          assert(streams.filterNot(_._2).isEmpty)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62917: Abort an abortable output stream when a Parquet write task fails") {
+    withSQLConf(
+      "fs.file.impl" -> classOf[AbortableFileSystem].getName,
+      "fs.file.impl.disable.cache" -> "true",
+      SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "EXCEPTION") {
+      withTempPath { dir =>
+        val e = intercept[SparkException] {
+          Seq(java.sql.Date.valueOf("1001-01-01")).toDF("dt").write.parquet(dir.getCanonicalPath)
+        }
+        assert(e.getCause.isInstanceOf[SparkUpgradeException])
+        val streams = AbortableFileSystem.endByPath.asScala
+          .filter(_._1.toUri.getPath.startsWith(dir.getCanonicalPath))
+        assert(streams.nonEmpty)
+        assert(streams.values.forall(_ == "abort"))
+      }
+    }
+  }
+
   private def binaryCaptureSchema: StructType = new StructType()
     .add("value", BinaryType)
     .add("elements", ArrayType(BinaryType))
@@ -2981,6 +3481,92 @@ class TaskCommitFailureParquetOutputCommitter(outputPath: Path, context: TaskAtt
   override def commitTask(context: TaskAttemptContext): Unit = {
     sys.error("Intentional exception for testing purposes")
   }
+}
+
+/** A local file system that records whether each output stream it creates is closed. */
+class OutputStreamTrackingFileSystem extends LocalFileSystem {
+  override def create(
+      f: Path,
+      permission: FsPermission,
+      overwrite: Boolean,
+      bufferSize: Int,
+      replication: Short,
+      blockSize: Long,
+      progress: Progressable): FSDataOutputStream = {
+    val out = super.create(f, permission, overwrite, bufferSize, replication, blockSize, progress)
+    OutputStreamTrackingFileSystem.closedByPath.put(f, false)
+    new FSDataOutputStream(out, null) {
+      override def close(): Unit = {
+        super.close()
+        OutputStreamTrackingFileSystem.closedByPath.put(f, true)
+      }
+    }
+  }
+}
+
+object OutputStreamTrackingFileSystem {
+  val closedByPath = new ConcurrentHashMap[Path, Boolean]()
+}
+
+/** A tracking file system whose streams fail after closing when their path has the given part. */
+class CloseFailingFileSystem extends OutputStreamTrackingFileSystem {
+  override def create(
+      f: Path,
+      permission: FsPermission,
+      overwrite: Boolean,
+      bufferSize: Int,
+      replication: Short,
+      blockSize: Long,
+      progress: Progressable): FSDataOutputStream = {
+    val out = super.create(f, permission, overwrite, bufferSize, replication, blockSize, progress)
+    if (f.toString.contains(getConf.get(CloseFailingFileSystem.FAILING_PATH_KEY))) {
+      new FSDataOutputStream(out, null) {
+        override def close(): Unit = {
+          super.close()
+          throw new IOException(s"Failed to close $f")
+        }
+      }
+    } else {
+      out
+    }
+  }
+}
+
+object CloseFailingFileSystem {
+  val FAILING_PATH_KEY = "test.closeFailingFileSystem.failingPath"
+}
+
+/** A local file system whose streams can be aborted, like S3A's, and record how they end. */
+class AbortableFileSystem extends LocalFileSystem {
+  override def create(
+      f: Path,
+      permission: FsPermission,
+      overwrite: Boolean,
+      bufferSize: Int,
+      replication: Short,
+      blockSize: Long,
+      progress: Progressable): FSDataOutputStream = {
+    val out = super.create(f, permission, overwrite, bufferSize, replication, blockSize, progress)
+    new FSDataOutputStream(out, null) {
+      override def hasCapability(capability: String): Boolean =
+        capability == StreamCapabilities.ABORTABLE_STREAM || super.hasCapability(capability)
+
+      override def close(): Unit = {
+        super.close()
+        AbortableFileSystem.endByPath.put(f, "close")
+      }
+
+      override def abort(): Abortable.AbortableResult = {
+        getWrappedStream.close()
+        AbortableFileSystem.endByPath.put(f, "abort")
+        null
+      }
+    }
+  }
+}
+
+object AbortableFileSystem {
+  val endByPath = new ConcurrentHashMap[Path, String]()
 }
 
 case class VerifyNoAdditionalScanOutputExec(override val child: SparkPlan) extends UnaryExecNode {

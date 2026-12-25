@@ -36,9 +36,11 @@ import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, StructType}
 import org.apache.spark.storage.StorageLevel
+import org.apache.spark.tags.SlowSQLTest
 import org.apache.spark.udf.worker.UDFWorkerSpecification
 import org.apache.spark.util.sketch.BloomFilter
 
+@SlowSQLTest
 class InjectRuntimeFilterSuite extends SharedSparkSession
   with AdaptiveSparkPlanHelper {
 

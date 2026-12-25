@@ -3570,6 +3570,167 @@ class HiveDDLSuite
     }
   }
 
+  test("SPARK-62609: UUID is not Hive compatible, including in nested types") {
+    // Hive can reject the first CREATE VIEW and trigger a fallback, masking a bad classification.
+    Seq(UuidType, ArrayType(UuidType), MapType(UuidType, StringType),
+      MapType(StringType, UuidType), new StructType().add("id", UuidType)).foreach { dt =>
+      assert(!HiveExternalCatalog.isHiveCompatibleDataType(dt), dt.sql)
+    }
+    val compatible = MapType(StringType, ArrayType(IntegerType))
+    assert(HiveExternalCatalog.isHiveCompatibleDataType(compatible))
+  }
+
+  test("SPARK-62609: Hive views preserve UUID metadata with the preview disabled") {
+    val catalog = spark.sharedState.externalCatalog.unwrapped.asInstanceOf[HiveExternalCatalog]
+    def rawSchema: StructType = catalog.getRawTable("default", "v_uuid").schema
+    withView("v_uuid") {
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+        sql("CREATE VIEW v_uuid AS SELECT CAST(NULL AS UUID) AS u")
+        assert(rawSchema == HiveExternalCatalog.EMPTY_DATA_SCHEMA)
+        sql("ALTER VIEW v_uuid AS SELECT CAST(NULL AS UUID) AS u, 1 AS i")
+        assert(rawSchema == HiveExternalCatalog.EMPTY_DATA_SCHEMA)
+      }
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+        val columns = sql("DESCRIBE TABLE v_uuid").collect()
+          .map(r => r.getString(0) -> r.getString(1)).toMap
+        assert(columns("u") == "uuid")
+        assert(columns("i") == "int")
+        sql("DROP VIEW v_uuid")
+        assert(!spark.sessionState.catalog.tableExists(TableIdentifier("v_uuid")))
+      }
+    }
+  }
+
+  test("SPARK-62155: OBJECT is not Hive compatible, including in nested types") {
+    val obj = SqlObjectType(Array(StructField("a", IntegerType)))
+    Seq(obj, ArrayType(obj), MapType(obj, StringType),
+      MapType(StringType, obj), new StructType().add("o", obj)).foreach { dt =>
+      assert(!HiveExternalCatalog.isHiveCompatibleDataType(dt), dt.sql)
+    }
+    val compatible = MapType(StringType, ArrayType(IntegerType))
+    assert(HiveExternalCatalog.isHiveCompatibleDataType(compatible))
+  }
+
+  test("SPARK-62155: Hive views preserve nested OBJECT metadata with the flag disabled") {
+    val catalog = spark.sharedState.externalCatalog.unwrapped.asInstanceOf[HiveExternalCatalog]
+    def rawSchema: StructType = catalog.getRawTable("default", "v_object").schema
+    withView("v_object") {
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+        sql(
+          """CREATE VIEW v_object AS
+            |SELECT CAST(NULL AS STRUCT<o: OBJECT<a: INT>>) AS s,
+            |       CAST(NULL AS ARRAY<OBJECT<a: INT>>) AS a""".stripMargin)
+        assert(rawSchema == HiveExternalCatalog.EMPTY_DATA_SCHEMA)
+        sql(
+          """ALTER VIEW v_object AS
+            |SELECT CAST(NULL AS STRUCT<o: OBJECT<a: INT>>) AS s,
+            |       CAST(NULL AS ARRAY<OBJECT<a: INT>>) AS a,
+            |       1 AS i""".stripMargin)
+        assert(rawSchema == HiveExternalCatalog.EMPTY_DATA_SCHEMA)
+      }
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+        val columns = sql("DESCRIBE TABLE v_object").collect()
+          .map(r => r.getString(0) -> r.getString(1)).toMap
+        assert(columns("s") == "struct<o:object<a:int>>")
+        assert(columns("a") == "array<object<a:int>>")
+        assert(columns("i") == "int")
+        sql("DROP VIEW v_object")
+        assert(!spark.sessionState.catalog.tableExists(TableIdentifier("v_object")))
+      }
+    }
+  }
+
+  test("SPARK-62156: Hive views with case-sensitive OBJECT attributes stay accessible") {
+    withView("v_object_case") {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "true") {
+        sql(
+          """CREATE VIEW v_object_case AS
+            |SELECT CAST(NULL AS STRUCT<o: OBJECT<a: INT, A: INT>>) AS s""".stripMargin)
+      }
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "false") {
+        val columns = sql("DESCRIBE TABLE v_object_case").collect()
+          .map(r => r.getString(0) -> r.getString(1)).toMap
+        assert(columns("s") == "struct<o:object<a:int,A:int>>")
+        // The view body is analyzed with the case sensitivity captured when it was created.
+        checkAnswer(sql("SELECT s IS NULL FROM v_object_case"), Row(true))
+        sql("DROP VIEW v_object_case")
+        assert(!spark.sessionState.catalog.tableExists(TableIdentifier("v_object_case")))
+      }
+    }
+  }
+
+  test("SPARK-62156: Hive views with case-sensitive OBJECT and CHAR attributes stay accessible") {
+    val query = "SELECT CAST(NULL AS OBJECT<a: CHAR(3), A: INT>) AS o"
+    Seq("true", "false").foreach { preserve =>
+      withView("v_object_char") {
+        withSQLConf(
+            SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+            SQLConf.CASE_SENSITIVE.key -> "true",
+            SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> preserve) {
+          sql(s"CREATE VIEW v_object_char AS $query")
+        }
+        withSQLConf(
+            SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+            SQLConf.CASE_SENSITIVE.key -> "false") {
+          checkAnswer(sql("SELECT o IS NULL FROM v_object_char"), Row(true))
+          withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+            val columns = sql("DESCRIBE TABLE v_object_char").collect()
+              .map(r => r.getString(0) -> r.getString(1)).toMap
+            assert(columns("o") == "object<a:char(3),A:int>")
+          }
+          sql("DROP VIEW v_object_char")
+          assert(!spark.sessionState.catalog.tableExists(TableIdentifier("v_object_char")))
+          // A new view is still checked.
+          val e = intercept[AnalysisException](sql(s"CREATE VIEW v_object_char AS $query"))
+          assert(e.getCondition == "OBJECT_DUPLICATE_ATTRIBUTE")
+        }
+      }
+    }
+  }
+
+  // The Hive catalog returns only the text of a default. The in-memory catalog also keeps the
+  // parsed expression, so it would not parse the text again.
+  test("SPARK-62156: column defaults with case-sensitive OBJECT attributes stay usable") {
+    def create(table: String): String =
+      s"CREATE TABLE $table (id INT, b BOOLEAN DEFAULT " +
+        "(CAST(NULL AS OBJECT<a: INT, A: INT>) IS NULL)) USING parquet"
+    withTable("t_object_default", "t_object_default2") {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "true") {
+        sql(create("t_object_default"))
+      }
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "false") {
+        sql("INSERT INTO t_object_default (id) VALUES (1)")
+        sql("INSERT INTO t_object_default VALUES (2, DEFAULT)")
+        checkAnswer(sql("SELECT * FROM t_object_default"), Seq(Row(1, true), Row(2, true)))
+        // The default of a new table is still checked.
+        val e = intercept[AnalysisException](sql(create("t_object_default2")))
+        assert(e.getCondition == "OBJECT_DUPLICATE_ATTRIBUTE")
+      }
+    }
+  }
+
+  test("SPARK-62609: Hive serde tables reject UUID partitions before creation") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTable("t_uuid") {
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("CREATE TABLE t_uuid (id INT) PARTITIONED BY (p UUID) STORED AS PARQUET")
+          },
+          condition = "INVALID_PARTITION_COLUMN_DATA_TYPE",
+          parameters = Map("type" -> "\"UUID\""))
+        assert(!spark.catalog.tableExists("t_uuid"))
+      }
+    }
+  }
+
   test("SPARK-60493: Disallow Hive incompatible partition column types in Hive serde tables") {
     val tbl = "tbl_with_incompatible_partition"
     def checkUnsupported(columnType: String)(createTable: => Unit): Unit = {

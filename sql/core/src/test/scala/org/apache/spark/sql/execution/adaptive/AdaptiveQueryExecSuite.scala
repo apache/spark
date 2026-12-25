@@ -1648,43 +1648,67 @@ class AdaptiveQueryExecSuite
     }
   }
 
-  test("SPARK-62957: Exchange reuse across lazy table cache query stages") {
+  private def checkCacheBuildJobs(query: String, tables: String*): SparkPlan = {
+    val cacheBuilders = tables.map { table =>
+      spark.sharedState.cacheManager.lookupCachedData(spark.table(table))
+        .get.cachedRepresentation.cacheBuilder
+    }
+    cacheBuilders.foreach(b => assert(!b.isCachedColumnBuffersLoaded))
+    val cacheBuildJobs = cacheBuilders.map { builder =>
+      builder.cachedColumnBuffers.id -> new AtomicInteger()
+    }.toMap
+    assert(cacheBuildJobs.size == tables.size)
+
+    val listener = new SparkListener {
+      override def onJobStart(jobStart: SparkListenerJobStart): Unit = {
+        // Only count jobs whose result stage targets the cache RDD itself.
+        for {
+          stage <- jobStart.stageInfos if stage.shuffleDepId.isEmpty
+          rdd <- stage.rddInfos.headOption
+          count <- cacheBuildJobs.get(rdd.id)
+        } count.incrementAndGet()
+      }
+    }
+    spark.sparkContext.addSparkListener(listener)
+    try {
+      val (_, plan) = runAdaptiveAndVerifyResult(query)
+      cacheBuildJobs.foreach { case (id, count) =>
+        assert(count.get() == 1, s"Expected one cache build job for RDD $id")
+      }
+      cacheBuilders.foreach(b => assert(b.isCachedColumnBuffersLoaded))
+      plan
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
+    }
+  }
+
+  test("SPARK-63168: Share the cache build across lazy table cache query stages") {
     withSQLConf(
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
         SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
         SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
-      withTempView("cached") {
-        sql("CACHE LAZY TABLE cached AS SELECT id % 3 AS k FROM range(0, 6, 1, 2)")
-        val cacheBuilder = spark.sharedState.cacheManager.lookupCachedData(spark.table("cached"))
-          .get.cachedRepresentation.cacheBuilder
-        assert(!cacheBuilder.isCachedColumnBuffersLoaded)
+      def checkQuery(query: String, expectReuse: Boolean): Unit = withTempView("cached") {
+        sql("CACHE LAZY TABLE cached AS SELECT id % 3 AS k, id % 2 AS v FROM range(0, 6, 1, 2)")
+        val plan = checkCacheBuildJobs(query, "cached")
+        val cacheStages = collect(plan) { case s: TableCacheQueryStageExec => s }
+        assert(cacheStages.size == (if (expectReuse) 1 else 2), plan)
+        assert(findReusedExchange(plan).size == (if (expectReuse) 1 else 0), plan)
+      }
 
-        val cacheRDDId = cacheBuilder.cachedColumnBuffers.id
-        val cacheBuildJobs = new AtomicInteger()
-        val listener = new SparkListener {
-          override def onJobStart(jobStart: SparkListenerJobStart): Unit = {
-            // Only count jobs whose result stage targets the cache RDD itself.
-            val buildsCache = jobStart.stageInfos.exists { stage =>
-              stage.shuffleDepId.isEmpty && stage.rddInfos.headOption.exists(_.id == cacheRDDId)
-            }
-            if (buildsCache) {
-              cacheBuildJobs.incrementAndGet()
-            }
-          }
-        }
-        spark.sparkContext.addSparkListener(listener)
-        try {
-          val (_, plan) = runAdaptiveAndVerifyResult(
-            "SELECT l.k, r.k FROM cached l JOIN cached r ON l.k = r.k")
+      // SPARK-62957: Only identical scans can also share the exchange.
+      checkQuery("SELECT l.k, r.k FROM cached l JOIN cached r ON l.k = r.k", expectReuse = true)
+      checkQuery("SELECT l.k, r.v FROM cached l JOIN cached r ON l.k = r.v", expectReuse = false)
+    }
+  }
 
-          // TODO(SPARK-45443): Both cache stages should share a single cache-build job.
-          assert(cacheBuildJobs.get() == 2)
-          assert(cacheBuilder.isCachedColumnBuffersLoaded)
-          assert(collect(plan) { case s: TableCacheQueryStageExec => s }.size == 1, plan)
-          assert(findReusedExchange(plan).size == 1, plan)
-        } finally {
-          spark.sparkContext.removeSparkListener(listener)
-        }
+  test("SPARK-63168: Build distinct lazy table caches in separate jobs") {
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      withTempView("t1", "t2") {
+        sql("CACHE LAZY TABLE t1 AS SELECT id % 3 AS k FROM range(0, 6, 1, 2)")
+        sql("CACHE LAZY TABLE t2 AS SELECT id % 2 AS k FROM range(0, 4, 1, 2)")
+        checkCacheBuildJobs("SELECT t1.k, t2.k FROM t1 JOIN t2 ON t1.k = t2.k", "t1", "t2")
       }
     }
   }

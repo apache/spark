@@ -452,10 +452,10 @@ object SchemaConverters extends Logging {
           .items(toAvroType(et, containsNull, recordName, nameSpace))
       case MapType(kt: StringType, vt, valueContainsNull) =>
         avroMapSchema(kt, toAvroType(vt, valueContainsNull, recordName, nameSpace))
-      case st: StructType =>
+      case StructLike(fields) =>
         val childNameSpace = if (nameSpace != "") s"$nameSpace.$recordName" else recordName
         val fieldsAssembler = builder.record(recordName).namespace(nameSpace).fields()
-        st.foreach { f =>
+        fields.foreach { f =>
           val fieldAvroType =
             toAvroType(f.dataType, f.nullable, f.name, childNameSpace)
           fieldsAssembler.name(f.name).`type`(fieldAvroType).noDefault()
@@ -480,6 +480,11 @@ object SchemaConverters extends Logging {
       schema
     }
   }
+
+  // State schema evolution compares Avro types. Use a stable named fixed type, distinct from
+  // both BYTES and STRING, and reuse its definition when a schema has multiple UUID fields.
+  private lazy val stateUuidSchema = LogicalTypes.uuid().addToSchema(
+    SchemaBuilder.fixed("org.apache.spark.sql.streaming.state.UUID").size(16))
 
   /**
    * Main entry point for converting a Spark SQL StructType to an Avro schema.
@@ -514,9 +519,9 @@ object SchemaConverters extends Logging {
     val builder = SchemaBuilder.builder()
 
     def processStructFields(
-        st: StructType,
+        fields: Array[StructField],
         fieldsAssembler: FieldAssembler[Schema]): Unit = {
-      st.foreach { field =>
+      fields.foreach { field =>
         val innerType = toAvroTypeWithDefaults(
           field.dataType,
           recordName = field.name,
@@ -537,9 +542,9 @@ object SchemaConverters extends Logging {
     }
 
     val baseSchema = catalystType match {
-      case st: StructType =>
+      case StructLike(fields) =>
         val fieldsAssembler = builder.record(recordName).namespace(namespace).fields()
-        processStructFields(st, fieldsAssembler)
+        processStructFields(fields, fieldsAssembler)
         val recordSchema = fieldsAssembler.endRecord()
         // For struct types, wrap in union with null
         if (nestingLevel > 0) {
@@ -578,6 +583,9 @@ object SchemaConverters extends Logging {
         avroType.addToSchema(SchemaBuilder.fixed(name).size(fixedSize))
 
       case BinaryType => builder.bytesType()
+
+      // Include null here as UUIDs can also be array elements and map values.
+      case UuidType => Schema.createUnion(nullSchema, stateUuidSchema)
 
       case ArrayType(elementType, _) =>
         val arraySchema = builder.array()

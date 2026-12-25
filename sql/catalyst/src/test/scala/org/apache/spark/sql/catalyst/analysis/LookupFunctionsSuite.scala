@@ -23,8 +23,8 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, TableIdentifier}
-import org.apache.spark.sql.catalyst.catalog.{CatalogDatabase, InMemoryCatalog, SessionCatalog}
-import org.apache.spark.sql.catalyst.expressions.{Alias, ExpressionInfo}
+import org.apache.spark.sql.catalyst.catalog.{CatalogDatabase, CatalogFunction, FunctionExpressionBuilder, InMemoryCatalog, SessionCatalog}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, ExpressionInfo, Literal}
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.connector.catalog.{CatalogManager, CatalogPlugin, DefaultCatalogManager, FunctionCatalog, Identifier}
@@ -119,6 +119,69 @@ class LookupFunctionsSuite extends PlanTest {
     analyzer.LookupFunctions.apply(plan)
 
     assert(customerFunctionReg.getLookupFunctionCalledTimes == 2)
+  }
+
+  test("SPARK-62157: disabled OBJECT adds no catalog lookups to a user function") {
+    // Analyzes a plan that calls `name` `numCalls` times, and returns the numbers of
+    // `functionExists` and `databaseExists` calls.
+    def countLookups(
+        name: String, order: String, temporary: Boolean, numCalls: Int): (Int, Int) = {
+      var functionExistsCalls = 0
+      var databaseExistsCalls = 0
+      val externalCatalog = new InMemoryCatalog {
+        override def functionExists(db: String, funcName: String): Boolean = {
+          functionExistsCalls += 1
+          super.functionExists(db, funcName)
+        }
+        override def databaseExists(db: String): Boolean = {
+          databaseExistsCalls += 1
+          super.databaseExists(db)
+        }
+      }
+      val catalog = new SessionCatalog(
+        externalCatalog,
+        FunctionRegistry.builtin.clone(),
+        TableFunctionRegistry.builtin.clone()) {
+        // The default builder of this module cannot create functions from a class.
+        private[sql] override val functionExpressionBuilder: FunctionExpressionBuilder =
+          (_: String, _: Class[_], _: Seq[Expression]) => Literal(1)
+      }
+      catalog.createDatabase(
+        CatalogDatabase("default", "", new URI("loc"), Map.empty), ignoreIfExists = false)
+      val db = if (temporary) None else Some("default")
+      val function = CatalogFunction(FunctionIdentifier(name, db), "java.lang.String", Nil)
+      if (temporary) {
+        catalog.registerFunction(function, overrideIfExists = false,
+          functionBuilder = Some((_: Seq[Expression]) => Literal(1)))
+      } else {
+        catalog.createFunction(function, ignoreIfExists = false)
+      }
+      val analyzer = new Analyzer(
+        new DefaultCatalogManager(new CustomV2SessionCatalog(catalog), catalog))
+      val calls = (1 to numCalls).map { i =>
+        Alias(UnresolvedFunction(name, Seq(Literal(i)), isDistinct = false), s"c$i")()
+      }
+      functionExistsCalls = 0
+      databaseExistsCalls = 0
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
+          SQLConf.PATH_ENABLED.key -> "false",
+          SQLConf.SESSION_FUNCTION_RESOLUTION_ORDER.key -> order) {
+        assert(analyzer.execute(Project(calls, OneRowRelation())).resolved)
+      }
+      (functionExistsCalls, databaseExistsCalls)
+    }
+
+    for (order <- Seq("first", "second", "last"); temporary <- Seq(false, true)) {
+      withClue(s"order=$order temporary=$temporary: ") {
+        val counts = countLookups("object", order, temporary, numCalls = 8)
+        assert(counts == countLookups("object_control", order, temporary, numCalls = 8))
+        if (!temporary) {
+          // The existence check does not depend on the number of calls.
+          assert(counts._1 == countLookups("object", order, temporary, numCalls = 1)._1)
+        }
+      }
+    }
   }
 
   test("resolveFunctionName looks up scalar metadata before table metadata") {

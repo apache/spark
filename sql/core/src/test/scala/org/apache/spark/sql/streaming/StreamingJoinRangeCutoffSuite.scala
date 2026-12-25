@@ -23,16 +23,19 @@ import org.apache.hadoop.fs.Path
 import org.apache.logging.log4j.Level
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
+import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
 import org.apache.spark.sql.execution.streaming.checkpointing.{OffsetMap, OffsetSeq, OffsetSeqLog}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.tags.StreamingSQLTest
 
 /**
  * Range conditions of stream-stream joins only bound the state of one input when they can be
  * rearranged to `stateTime > otherTime + c`, where otherTime is the other input's watermark.
  */
+@StreamingSQLTest
 class StreamingJoinRangeCutoffSuite extends StreamTest {
   import testImplicits._
 
@@ -128,6 +131,93 @@ class StreamingJoinRangeCutoffSuite extends StreamTest {
           // The watermark is 39, so no right row can match lt = 20 any more.
           AddData(rightInput, (9, 41L)),
           CheckNewAnswer(Row(1, 20L, null)))
+      }
+    }
+
+    test(s"SPARK-62899: a bare TIMESTAMP literal conjunct does not cap the any-sign cutoff, " +
+        s"V$version") {
+      withJoinStateVersion(version) {
+        withSQLConf(legacyConf -> "true", SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+          val (leftInput, rightInput, left, right) = inputs()
+          val condition = expr("leftKey = rightKey AND lt > rt - INTERVAL 5 SECONDS AND " +
+            "lt > TIMESTAMP '1970-01-01 00:00:10 UTC'")
+          val joined = left.join(right, condition, "left_outer")
+            .select($"leftKey", $"lt".cast("long"), $"rt".cast("long"))
+          testStream(joined)(
+            StreamProgressLockedActions(Seq(
+              AddData(leftInput, (1, 20L)), AddData(rightInput, (9, 20L)))),
+            CheckNewAnswer(),
+            StreamProgressLockedActions(Seq(
+              AddData(leftInput, (8, 40L)), AddData(rightInput, (9, 40L)))),
+            CheckNewAnswer(),
+            // The watermark is 39, so no right row can match lt = 20 any more.
+            AddData(rightInput, (9, 41L)),
+            CheckNewAnswer(Row(1, 20L, null)))
+        }
+      }
+    }
+
+    Seq(
+      "constant" -> "CAST(lt AS DOUBLE) > CAST(TIMESTAMP '1970-01-01 00:00:10 UTC' AS DOUBLE)",
+      "wider window" -> ("CAST(lt AS DOUBLE) > CAST(rt AS DOUBLE) - " +
+        "CAST(TIMESTAMP '1970-01-01 00:01:00 UTC' AS DOUBLE)")
+    ).foreach { case (label, extraConjunct) =>
+      test(s"SPARK-62899: pre-4.5 checkpoint keeps earlier cutoff for $label cast literal, " +
+          s"V$version") {
+        withJoinStateVersion(version) {
+          withSQLConf(
+              SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS.key ->
+                "true",
+              SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key -> "true",
+              SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key -> "true",
+              SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> ConstantFolding.ruleName,
+              SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+            val (leftInput, rightInput, left, right) = inputs()
+            val condition =
+              expr(s"leftKey = rightKey AND lt > rt - INTERVAL 5 SECONDS AND $extraConjunct")
+            val joined = left.join(right, condition, "left_outer")
+              .select($"leftKey", $"lt".cast("long"), $"rt".cast("long"))
+            testStream(joined)(
+              StreamProgressLockedActions(Seq(
+                AddData(leftInput, (1, 20L)), AddData(rightInput, (9, 20L)))),
+              CheckNewAnswer(),
+              StreamProgressLockedActions(Seq(
+                AddData(leftInput, (8, 40L)), AddData(rightInput, (9, 40L)))),
+              CheckNewAnswer(),
+              // The watermark is 39, so the range conjunct's cutoff is 34.
+              AddData(rightInput, (9, 41L)),
+              CheckNewAnswer(Row(1, 20L, null)))
+          }
+        }
+      }
+    }
+
+    test(s"SPARK-62899: pre-4.5 checkpoint keeps match for falling cast literal conjunct, " +
+        s"V$version") {
+      withJoinStateVersion(version) {
+        withSQLConf(
+            SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS.key ->
+              "true",
+            SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key -> "true",
+            SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key -> "true",
+            SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> ConstantFolding.ruleName,
+            SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+          val (leftInput, rightInput, left, right) = inputs()
+          val condition = expr("leftKey = rightKey AND " +
+            "CAST(lt AS LONG) + CAST(rt AS LONG) > " +
+            "CAST(TIMESTAMP '1970-01-01 00:01:40 UTC' AS LONG)")
+          val joined = left.join(right, condition)
+            .select($"leftKey", $"lt".cast("long"), $"rt".cast("long"))
+          testStream(joined)(
+            StreamProgressLockedActions(Seq(
+              AddData(leftInput, (1, 5L)), AddData(rightInput, (9, 5L)))),
+            CheckNewAnswer(),
+            StreamProgressLockedActions(Seq(
+              AddData(leftInput, (8, 21L)), AddData(rightInput, (9, 21L)))),
+            CheckNewAnswer(),
+            AddData(rightInput, (8, 80L)),
+            CheckNewAnswer(Row(8, 21L, 80L)))
+        }
       }
     }
 
