@@ -1152,8 +1152,7 @@ case class AdaptiveSparkPlanExec(
       }
 
     case i: InMemoryTableScanLike =>
-      // There is no reuse for `InMemoryTableScanLike`, which is different from `Exchange`.
-      // If we hit it the first time, we should always create a new query stage.
+      // Each scan needs its own output and predicates even when it shares the cache build.
       val newStage = newQueryStage(i)
       CreateStageResult(
         newPlan = newStage,
@@ -1242,7 +1241,7 @@ case class AdaptiveSparkPlanExec(
           throw SparkException.internalError(
             "Custom AQE rules cannot transform table scan node to something else.")
         }
-        TableCacheQueryStageExec(currentStageId, newPlan)
+        TableCacheQueryStageExec(currentStageId, newPlan, context)
     }
     currentStageId += 1
     setLogicalLinkForNewQueryStage(queryStage, plan)
@@ -1528,6 +1527,13 @@ case class AdaptiveExecutionContext(session: SparkSession, qe: QueryExecution) {
    */
   val stageCache: TrieMap[SparkPlan, ExchangeQueryStageExec] =
     new TrieMap[SparkPlan, ExchangeQueryStageExec]()
+
+  // A cache build reads the entire base RDD, independent of scan projections and predicates.
+  // Share a single cache build per RDD within the query, even if the cache
+  // cannot be fully populated (e.g. MEMORY_ONLY under memory pressure).
+  // Missing partitions are recomputed on demand by the underlying RDD.
+  // A rebuilt cache gets a new RDD id and therefore a new build job.
+  private[adaptive] val cacheBuilds = new ConcurrentHashMap[Int, Future[Unit]]()
 
   /**
    * Registry of the shared inner [[AdaptiveSparkPlanExec]] for each reused CTE, keyed by `cteId`.

@@ -17,6 +17,7 @@
 
 package org.apache.spark.ml.clustering
 
+import scala.collection.mutable
 import scala.util.Random
 
 import org.dmg.pmml.PMML
@@ -29,8 +30,10 @@ import org.apache.spark.ml.util.{DefaultReadWriteTest, MLTest, MLTestingUtils, P
 import org.apache.spark.ml.util.TestingUtils._
 import org.apache.spark.mllib.clustering.{DistanceMeasure, KMeans => MLlibKMeans, KMeansModel => MLlibKMeansModel}
 import org.apache.spark.mllib.linalg.{Vectors => MLlibVectors}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted}
 import org.apache.spark.sql.{DataFrame, Dataset, Row, SparkSession}
 import org.apache.spark.sql.types.{StructField, StructType}
+import org.apache.spark.storage.StorageLevel
 
 private[clustering] case class TestRow(features: Vector)
 
@@ -162,6 +165,52 @@ class KMeansSuite extends MLTest with DefaultReadWriteTest with PMMLReadWriteTes
     }
     intercept[IllegalArgumentException] {
       new KMeans().setIntermediateStorageLevel("no_such_a_level")
+    }
+  }
+
+  for {
+    solver <- Seq(KMeans.ROW, KMeans.BLOCK)
+    initMode <- Seq(KMeans.RANDOM, KMeans.K_MEANS_PARALLEL)
+    storageLevel <- Seq("MEMORY_AND_DISK", "DISK_ONLY")
+    cachedInput <- Seq(false, true)
+  } {
+    test(s"SPARK-63192: intermediateStorageLevel=$storageLevel, solver=$solver, " +
+        s"initMode=$initMode, cachedInput=$cachedInput") {
+      val df = Seq(
+        Vectors.dense(0.0, 0.0), Vectors.dense(0.0, 1.0), Vectors.dense(1.0, 0.0),
+        Vectors.dense(9.0, 9.0), Vectors.dense(9.0, 10.0), Vectors.dense(10.0, 9.0)
+      ).map(Tuple1.apply).toDF("features")
+      if (cachedInput) {
+        df.persist(StorageLevel.MEMORY_ONLY)
+        df.count()
+      }
+      val inputRDDs = sc.getPersistentRDDs.keySet
+      val storageLevels = mutable.ArrayBuffer.empty[StorageLevel]
+      val listener = new SparkListener {
+        override def onStageCompleted(event: SparkListenerStageCompleted): Unit = {
+          storageLevels ++= event.stageInfo.rddInfos
+            .filterNot(info => inputRDDs.contains(info.id))
+            .map(_.storageLevel).filter(_ != StorageLevel.NONE)
+        }
+      }
+      sc.addSparkListener(listener)
+      try {
+        val model = new KMeans().setK(2).setSeed(1).setMaxIter(10)
+          .setSolver(solver).setInitMode(initMode)
+          .setIntermediateStorageLevel(storageLevel).fit(df)
+        val centers = model.clusterCenters.sortBy(_(0))
+        assert(centers.length === 2)
+        assert(centers(0) ~== Vectors.dense(1.0 / 3, 1.0 / 3) absTol 1e-6)
+        assert(centers(1) ~== Vectors.dense(28.0 / 3, 28.0 / 3) absTol 1e-6)
+        sc.listenerBus.waitUntilEmpty()
+        assert(storageLevels.toSet === Set(StorageLevel.fromString(storageLevel)))
+        assert(sc.getPersistentRDDs.keySet === inputRDDs)
+        assert(df.storageLevel ===
+          (if (cachedInput) StorageLevel.MEMORY_ONLY else StorageLevel.NONE))
+      } finally {
+        sc.removeSparkListener(listener)
+        df.unpersist()
+      }
     }
   }
 

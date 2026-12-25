@@ -21,6 +21,7 @@ import org.antlr.v4.runtime.{CharStreams, CommonToken, CommonTokenStream, Parser
 import org.antlr.v4.runtime.tree.TerminalNodeImpl
 
 import org.apache.spark.{SparkArithmeticException, SparkException, SparkFunSuite, SparkIllegalArgumentException}
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
 import org.apache.spark.sql.errors.DataTypeErrors
@@ -163,9 +164,202 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
   )
 
   unsupported("it is not a data type")
-  unsupported("object<a: int>")
   unsupported("struct<x+y: int, 1.1:timestamp>")
   unsupported("struct<x: int")
+
+  test("SPARK-62155: parse OBJECT types") {
+    val ab = SqlObjectType(Array(StructField("a", IntegerType), StructField("b", StringType)))
+    val y = SqlObjectType(Array(StructField("y", IntegerType)))
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      // Colon, colon-free, mixed and whitespace forms are equivalent.
+      Seq(
+        "object<a int, b string>",
+        "OBJECT<a: INT, b: STRING>",
+        "Object<a: int, b string>",
+        "object<a int, b: string>",
+        "object<a : int, b :string>",
+        "object < a int , b string >",
+        "object /* c */ <a int, -- c\n b string>").foreach { s =>
+        assert(parse(s) === ab, s)
+      }
+      assert(parse("object<>") === SqlObjectType(Array.empty))
+      assert(parse("OBJECT< >") === SqlObjectType(Array.empty))
+      assert(parse("object<`x y`: int not null comment 'c', `a``b` string>") ===
+        SqlObjectType(Array(
+          StructField("x y", IntegerType, nullable = false).withComment("c"),
+          StructField("a`b", StringType))))
+      // Nesting in OBJECT, STRUCT, ARRAY and MAP keys and values, including '>>' and '>>>'.
+      assert(parse("object<o object<y int>>") === SqlObjectType(Array(StructField("o", y))))
+      assert(parse("object<o: object<e: object<>>>") === SqlObjectType(Array(
+        StructField("o", SqlObjectType(Array(StructField("e", SqlObjectType(Array.empty))))))))
+      assert(parse("struct<o: object<y int>>") === StructType(Seq(StructField("o", y))))
+      assert(parse("array<object<y int>>") === ArrayType(y))
+      assert(parse("map<object<y int>, object<y int>>") === MapType(y, y))
+      assert(parse("object<a array<array<object<y int>>>>") ===
+        SqlObjectType(Array(StructField("a", ArrayType(ArrayType(y))))))
+      // Whatever the lexer hides between OBJECT and '<' does not affect closing nested types.
+      // scalastyle:off nonascii
+      val separators = Seq("\u00A0", "\u2007", "\u202F", "/* x /* y */ */", "-- c\r")
+      // scalastyle:on nonascii
+      separators.foreach { sep =>
+        assert(parse(s"object$sep<o object$sep<y int>>") ===
+          SqlObjectType(Array(StructField("o", y))), sep)
+        assert(parse(s"array<object$sep<o object$sep<y int>>>") ===
+          ArrayType(SqlObjectType(Array(StructField("o", y)))), sep)
+      }
+      // `sql` round trip.
+      val t = parse(
+        "object<`a b`: int not null comment 'c', o: object<y: array<int>>, e: object<>>")
+      assert(parse(t.sql) === t)
+      // STRUCT is unchanged.
+      assert(parse("struct<a int, b: string>") ===
+        StructType(Seq(StructField("a", IntegerType), StructField("b", StringType))))
+      // DataType.fromDDL and StructType.fromDDL.
+      assert(DataType.fromDDL("object<a int, b string>") === ab)
+      assert(StructType.fromDDL("o object<a: int, b: string>") ===
+        StructType(Seq(StructField("o", ab))))
+    }
+  }
+
+  test("SPARK-62155: malformed OBJECT types") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      Seq(
+        "object<a:>",
+        "object<: int>",
+        "object<a::int>",
+        "object<a: : int>",
+        "object<a int b string>",
+        "object<a int,>",
+        "object<a int").foreach { s =>
+        // Rejected by the parser; the exact error class is not part of the contract.
+        intercept(s)
+      }
+      // A bare OBJECT, like a bare STRUCT, is not a valid type: a bare STRUCT is rejected as an
+      // incomplete type, and a bare OBJECT as an unsupported type.
+      intercept("object")
+      intercept[Exception](DataType.fromDDL("object"))
+    }
+  }
+
+  test("SPARK-62155: OBJECT types are gated by SQL conf") {
+    assert(SQLConf.OBJECT_TYPE_ENABLED.defaultValue === Some(false))
+    def checkDisabled(f: => Any): Unit = checkError(
+      exception = intercept[SparkException](f),
+      condition = "FEATURE_NOT_ENABLED",
+      parameters = Map(
+        "featureName" -> "OBJECT type",
+        "configKey" -> "spark.sql.objectType.enabled",
+        "configValue" -> "true"))
+    val gated = Seq(
+      "object<a: int>", "object<>", "array<object<a int>>", "struct<o: object<a int>>",
+      "map<string, object<a int>>")
+    // Explicitly disabled, then the default.
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      gated.foreach(s => checkDisabled(CatalystSqlParser.parseDataType(s)))
+      checkDisabled(DataType.fromDDL("object<a int>"))
+      checkDisabled(StructType.fromDDL("o object<a int>"))
+      assert(parse("struct<a: int>") === StructType(Seq(StructField("a", IntegerType))))
+    }
+    assert(!SQLConf.get.contains(SQLConf.OBJECT_TYPE_ENABLED.key))
+    gated.foreach(s => checkDisabled(CatalystSqlParser.parseDataType(s)))
+    checkDisabled(DataType.fromDDL("object<a int>"))
+  }
+
+  test("SPARK-62156: OBJECT attribute names must be non-empty and unique") {
+    // `fragment` is the OBJECT that the error points at, by default the whole input.
+    def checkInvalid(
+        sql: String,
+        fragment: String,
+        condition: String,
+        sqlState: String,
+        parameters: Map[String, String],
+        parser: String => DataType): Unit = {
+      val expected = Option(fragment).getOrElse(sql)
+      val start = sql.indexOf(expected)
+      checkError(
+        exception = intercept[AnalysisException](parser(sql)),
+        condition = condition,
+        sqlState = sqlState,
+        parameters = parameters,
+        context = ExpectedContext(
+          fragment = expected, start = start, stop = start + expected.length - 1))
+    }
+    def checkDuplicate(
+        sql: String,
+        name: String,
+        objectType: String,
+        fragment: String = null,
+        parser: String => DataType = parse): Unit = checkInvalid(
+      sql, fragment, "OBJECT_DUPLICATE_ATTRIBUTE", "42711",
+      Map("attributeName" -> s"`$name`", "objectType" -> ("\"" + objectType + "\"")), parser)
+    def checkEmpty(
+        sql: String,
+        position: Int,
+        objectType: String,
+        fragment: String = null,
+        parser: String => DataType = parse): Unit = checkInvalid(
+      sql, fragment, "OBJECT_EMPTY_ATTRIBUTE_NAME", "42602",
+      Map("attributePosition" -> position.toString, "objectType" -> ("\"" + objectType + "\"")),
+      parser)
+    val dupType = "OBJECT<a: INT, A: STRING>"
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      // Both spellings, nested OBJECTs and OBJECTs nested in other types.
+      checkDuplicate("object<a int, A string>", "A", dupType)
+      checkDuplicate("OBJECT<a: INT, A: STRING>", "A", dupType)
+      checkDuplicate("object<a int, b int, a: int>", "a", "OBJECT<a: INT, b: INT, a: INT>")
+      checkDuplicate("object<o: object<a int, A string>>", "A", dupType,
+        fragment = "object<a int, A string>")
+      checkDuplicate("object<o object<x int>, O object<y int>>", "O",
+        "OBJECT<o: OBJECT<x: INT>, O: OBJECT<y: INT>>")
+      checkDuplicate("struct<s: array<object<a int, A string>>>", "A", dupType,
+        fragment = "object<a int, A string>")
+      checkDuplicate("map<string, object<a: int, A: string>>", "A", dupType,
+        fragment = "object<a: int, A: string>")
+      checkDuplicate("object<a int, A string>", "A", dupType, parser = DataType.fromDDL)
+      checkDuplicate("o object<a: int, A: string>", "A", dupType,
+        fragment = "object<a: int, A: string>", parser = StructType.fromDDL)
+      // Quoted empty identifiers, in both spellings.
+      checkEmpty("object<`` int>", 1, "OBJECT<``: INT>")
+      checkEmpty("object<a: int, ``: string>", 2, "OBJECT<a: INT, ``: STRING>")
+      checkEmpty("object<o: object<``: int>>", 1, "OBJECT<``: INT>",
+        fragment = "object<``: int>")
+      checkEmpty("object<a int, `` int>", 2, "OBJECT<a: INT, ``: INT>",
+        parser = DataType.fromDDL)
+      // OBJECT<> is allowed.
+      assert(parse("object<>") === SqlObjectType(Array.empty))
+      assert(parse("object<o: object<>, p object<>>") === SqlObjectType(Array(
+        StructField("o", SqlObjectType(Array.empty)),
+        StructField("p", SqlObjectType(Array.empty)))))
+      // STRUCT is unchanged.
+      assert(parse("struct<a int, A string, a: int, ``: int>").asInstanceOf[StructType]
+        .fieldNames.toSeq === Seq("a", "A", "a", ""))
+    }
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "true") {
+      assert(parse("object<a int, A: string>") === SqlObjectType(Array(
+        StructField("a", IntegerType), StructField("A", StringType))))
+      assert(DataType.fromDDL("object<o: object<a int, A int>>").isInstanceOf[SqlObjectType])
+      checkDuplicate("object<A: int, A string>", "A", "OBJECT<A: INT, A: STRING>")
+      checkEmpty("object<``: int>", 1, "OBJECT<``: INT>")
+    }
+    // The feature flag is checked before the attribute names.
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      Seq("object<a int, A int>", "object<`` int>").foreach { s =>
+        checkError(
+          exception = intercept[SparkException](parse(s)),
+          condition = "FEATURE_NOT_ENABLED",
+          parameters = Map(
+            "featureName" -> "OBJECT type",
+            "configKey" -> "spark.sql.objectType.enabled",
+            "configValue" -> "true"))
+      }
+    }
+  }
 
   test("Do not print empty parentheses for no params") {
     checkError(

@@ -32,7 +32,7 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
 
-  test("SPARK-62609: file writes reject UUID schemas until value support is implemented") {
+  test("SPARK-62609: only Parquet accepts UUID data columns with the preview enabled") {
     val types = Seq(
       UuidType,
       ArrayType(UuidType),
@@ -40,7 +40,10 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
       MapType(StringType, UuidType),
       new StructType().add("id", UuidType))
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
-      for (format <- Seq("JSON", "CSV", "XML", "Parquet", "ORC"); dataType <- types) {
+      for (dataType <- types) {
+        DataSource.validateSchema("Parquet", new StructType().add("id", dataType), SQLConf.get)
+      }
+      for (format <- Seq("JSON", "CSV", "XML", "ORC"); dataType <- types) {
         checkError(
           exception = intercept[AnalysisException] {
             DataSource.validateSchema(format, new StructType().add("id", dataType), SQLConf.get)
@@ -71,26 +74,26 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("SPARK-62609: V1 CREATE TABLE rejects a UUID data column before catalog registration") {
+  test("SPARK-62609: V1 CREATE TABLE still rejects UUID for unsupported formats") {
     withSQLConf(
         SQLConf.UUID_TYPE_ENABLED.key -> "true",
-        SQLConf.USE_V1_SOURCE_LIST.key -> "parquet") {
+        SQLConf.USE_V1_SOURCE_LIST.key -> "json") {
       withTable("t") {
         checkError(
           exception = intercept[AnalysisException] {
-            sql("CREATE TABLE t (id BIGINT, u UUID) USING parquet")
+            sql("CREATE TABLE t (id BIGINT, u UUID) USING json")
           },
           condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
           parameters = Map(
             "columnName" -> "`u`",
             "columnType" -> "\"UUID\"",
-            "format" -> "Parquet"))
+            "format" -> "JSON"))
         assert(!spark.catalog.tableExists("t"))
       }
     }
   }
 
-  test("SPARK-62609: V2 Parquet batch writes reject UUID data columns") {
+  test("SPARK-62609: V2 Parquet batch writes accept UUID data columns only with the preview") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       withTempPath { dir =>
         // DataFrameWriter falls back to V1 for file sources, so use the V2 write builder directly.
@@ -100,14 +103,17 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
           classOf[ParquetFileFormat])
         val info = LogicalWriteInfoImpl("query-id", schema, options)
         val write = table.newWriteBuilder(info).build()
-        checkError(
-          exception = intercept[AnalysisException](write.toBatch()),
-          condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
-          parameters = Map(
-            "columnName" -> "`u`",
-            "columnType" -> "\"UUID\"",
-            "format" -> "Parquet"))
-        assert(!dir.exists())
+        withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+          checkError(
+            exception = intercept[AnalysisException](write.toBatch()),
+            condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+            parameters = Map(
+              "columnName" -> "`u`",
+              "columnType" -> "\"UUID\"",
+              "format" -> "Parquet"))
+          assert(!dir.exists())
+        }
+        assert(table.newWriteBuilder(info).build().toBatch() != null)
       }
     }
   }
@@ -164,10 +170,22 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("SPARK-62609: V1 ALTER TABLE ADD COLUMNS rejects UUID before changing the table") {
+  test("SPARK-62609: V1 Parquet tables can add missing UUID columns") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       withTable("t") {
         sql("CREATE TABLE t (id BIGINT) USING parquet")
+        sql("INSERT INTO t VALUES (1)")
+        sql("ALTER TABLE t ADD COLUMNS (ids ARRAY<UUID>)")
+        assert(spark.table("t").schema("ids").dataType == ArrayType(UuidType))
+        checkAnswer(spark.table("t"), Row(1L, null))
+      }
+    }
+  }
+
+  test("SPARK-62609: V1 ALTER TABLE ADD COLUMNS still rejects UUID for JSON") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTable("t") {
+        sql("CREATE TABLE t (id BIGINT) USING json")
         sql("INSERT INTO t VALUES (1)")
         checkError(
           exception = intercept[AnalysisException] {
@@ -177,7 +195,7 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
           parameters = Map(
             "columnName" -> "`ids`",
             "columnType" -> "\"ARRAY<UUID>\"",
-            "format" -> "parquet"))
+            "format" -> "json"))
         assert(spark.table("t").schema === new StructType().add("id", LongType))
         checkAnswer(spark.table("t"), Row(1L))
       }
