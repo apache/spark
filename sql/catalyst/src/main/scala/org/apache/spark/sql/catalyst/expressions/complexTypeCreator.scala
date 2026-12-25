@@ -650,9 +650,13 @@ case class CreateSqlObject(
   usage = "_FUNC_(name1, value1, ...) - Creates an object with the given names and values.",
   arguments = """
     Arguments:
-      * nameN - A non-null, nonempty foldable STRING expression naming the attribute.
-      * valueN - An expression of any type providing the attribute value. Values may also be
-          given as `valueN AS nameN`, or no arguments may be supplied for an empty object.
+      * nameN - A non-null, nonempty foldable STRING expression naming the attribute. Names must
+          be unique; names that differ only in case count as the same unless
+          spark.sql.caseSensitive is true.
+      * valueN - An expression of any type providing the attribute value. Values may instead be
+          given as `valueN AS identN`, where identN is an identifier, not a STRING expression,
+          and must then be given that way for every argument; identN follows the same
+          uniqueness rule as nameN. With no arguments, the function returns an empty object.
   """,
   examples = """
     Examples:
@@ -660,6 +664,9 @@ case class CreateSqlObject(
        {"a":1,"b":2}
       > SELECT _FUNC_(1 AS a, 2 AS b);
        {"a":1,"b":2}
+  """,
+  note = """
+    It requires spark.sql.objectType.enabled=true.
   """,
   since = "4.5.0",
   group = "struct_funcs")

@@ -52,7 +52,7 @@ import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, StoredSqlText, Stri
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.connector.catalog.functions.UnboundFunction
-import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
+import org.apache.spark.sql.errors.{DataTypeErrors, QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.StaticSQLConf.GLOBAL_TEMP_DATABASE
 import org.apache.spark.sql.internal.connector.V1Function
@@ -197,21 +197,19 @@ class SessionCatalog(
     }
 
   /**
-   * True if `name` is the OBJECT constructor and the type is disabled. The builtin then must not
-   * hide a routine of that name that a user created before the builtin was added.
+   * True if `name` is the OBJECT constructor and the type is disabled. Function lookups and
+   * listings then treat the builtin as absent, so that it does not hide a routine of that name that
+   * a user created before the builtin was added. A call that finds no such routine reports the
+   * disabled feature, see `FunctionResolution.checkObjectConstructorEnabled`.
    */
   private[sql] def disabledObjectBuiltin(name: String): Boolean = {
     name.equalsIgnoreCase("object") && !conf.objectTypeEnabled && isStockBuiltinFunction(name)
   }
 
-  private def scalarFunctionKindsInResolutionOrder(name: String): Seq[SessionFunctionKind] = {
-    val kinds = sessionFunctionKindsInResolutionOrder
-    if (disabledObjectBuiltin(name)) {
-      kinds.filterNot(_ == Builtin) ++ kinds.filter(_ == Builtin)
-    } else {
-      kinds
-    }
-  }
+  /** Like the overload for a name, for an identifier that may be that of another function. */
+  private[sql] def disabledObjectBuiltin(ident: FunctionIdentifier): Boolean =
+    disabledObjectBuiltin(ident.funcName) &&
+      ident == FunctionRegistry.builtinFunctionIdentifier(ident.funcName)
 
   /**
    * True iff the effective SQL PATH searches `system.session` before `system.builtin`. Used
@@ -2715,12 +2713,7 @@ class SessionCatalog(
 
     val tableFunction = registry eq tableFunctionRegistry
     operatorResult.orElse {
-      val kinds = if (tableFunction) {
-        sessionFunctionKindsInResolutionOrder
-      } else {
-        scalarFunctionKindsInResolutionOrder(name)
-      }
-      kinds.iterator
+      sessionFunctionKindsInResolutionOrder.iterator
         .flatMap(kind => lookupFunctionInfo(kind, name, tableFunction))
         .nextOption()
     }
@@ -2748,6 +2741,7 @@ class SessionCatalog(
   def lookupFunctionInfoByIdentifier(
       ident: FunctionIdentifier,
       tableFunction: Boolean): Option[ExpressionInfo] = {
+    if (!tableFunction && disabledObjectBuiltin(ident)) return None
     val registry = if (tableFunction) tableFunctionRegistry else functionRegistry
     val result = registry.lookupFunction(ident)
     if (isTempFunctionIdentifier(ident)) {
@@ -2764,7 +2758,7 @@ class SessionCatalog(
   def resolveScalarFunctionByIdentifier(
       ident: FunctionIdentifier,
       arguments: Seq[Expression]): Option[Expression] = {
-    if (!functionRegistry.functionExists(ident)) {
+    if (!functionRegistry.functionExists(ident) || disabledObjectBuiltin(ident)) {
       None
     } else if (isTempFunctionIdentifier(ident)) {
       synchronized {
@@ -2826,7 +2820,7 @@ class SessionCatalog(
    * Resolution order follows the configured path (e.g. builtin then session).
    */
   def resolveBuiltinOrTempFunction(name: String, arguments: Seq[Expression]): Option[Expression] =
-    scalarFunctionKindsInResolutionOrder(name).iterator
+    sessionFunctionKindsInResolutionOrder.iterator
       .flatMap(kind => resolveScalarFunction(kind, name, arguments))
       .nextOption()
 
@@ -2999,7 +2993,15 @@ class SessionCatalog(
   def lookupFunction(name: FunctionIdentifier, children: Seq[Expression]): Expression = {
     if (name.database.isEmpty) {
       resolveBuiltinOrTempFunction(name.funcName, children)
-        .getOrElse(loadPersistentScalarFunction(name).invoke(children))
+        .getOrElse {
+          val function = try {
+            loadPersistentScalarFunction(name)
+          } catch {
+            case _: NoSuchFunctionException if disabledObjectBuiltin(name.funcName) =>
+              throw DataTypeErrors.objectTypeNotEnabledError()
+          }
+          function.invoke(children)
+        }
     } else {
       loadPersistentScalarFunction(name).invoke(children)
     }
@@ -3022,6 +3024,7 @@ class SessionCatalog(
   private def listBuiltinAndTempFunctions(pattern: String): Seq[FunctionIdentifier] = {
     val functions = (functionRegistry.listFunction() ++ tableFunctionRegistry.listFunction())
       .filter(_.catalog.exists(_.equalsIgnoreCase(CatalogManager.SYSTEM_CATALOG_NAME)))
+      .filterNot(disabledObjectBuiltin(_))
     val matched = StringUtils.filterPattern(functions.map(_.funcName), pattern).toSet
     functions.filter(f => matched.contains(f.funcName))
   }

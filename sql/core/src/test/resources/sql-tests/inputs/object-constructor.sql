@@ -23,7 +23,7 @@ SELECT object(1 AS A, 2 AS a);
 SELECT object(1 AS ``);
 SELECT object(k, 1) FROM VALUES ('a') AS t(k);
 
--- ASSERT ERROR: alias and alternating forms cannot be mixed.
+-- ASSERT ERROR: mixed alias and alternating forms, multi-name alias, star and named arguments.
 SELECT object('a', 1 AS b);
 SELECT object(1 AS a, 2);
 SELECT object(1 AS (a, b));

@@ -115,13 +115,14 @@ org.apache.spark.SparkException
 -- !query
 SELECT object(*) FROM VALUES (3, 4) AS t(a, b)
 -- !query analysis
-org.apache.spark.sql.AnalysisException
+org.apache.spark.SparkException
 {
-  "errorClass" : "INVALID_USAGE_OF_STAR_OR_REGEX",
-  "sqlState" : "42000",
+  "errorClass" : "FEATURE_NOT_ENABLED",
+  "sqlState" : "56038",
   "messageParameters" : {
-    "elem" : "'*'",
-    "prettyName" : "expression `object`"
+    "configKey" : "spark.sql.objectType.enabled",
+    "configValue" : "true",
+    "featureName" : "OBJECT type"
   }
 }
 

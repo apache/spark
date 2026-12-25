@@ -22,7 +22,7 @@ import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.expressions.{Expression, ExpressionInfo, Literal}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.Range
-import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
+import org.apache.spark.sql.connector.catalog.{InMemoryCatalog, InMemoryTableCatalog}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.IntegerType
@@ -178,63 +178,41 @@ class FunctionQualificationSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-62157: persistent OBJECT precedes a temporary table function on PATH") {
-    withSQLConf(
-        SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
-        SQLConf.PATH_ENABLED.key -> "true",
-        SQLConf.SESSION_FUNCTION_RESOLUTION_ORDER.key -> "second",
-        SQLConf.ANSI_ENABLED.key -> "true",
-        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
-        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
-      withDatabase("object_path_scalar") {
-        sql("CREATE DATABASE object_path_scalar")
-        try {
-          sql("CREATE FUNCTION object_path_scalar.object(a INT) RETURNS INT RETURN a + 100")
-          sql("CREATE TEMPORARY FUNCTION object() RETURNS TABLE(x INT) RETURN SELECT 1")
-          sql("SET PATH = system.builtin, spark_catalog.object_path_scalar, system.session")
-          checkAnswer(sql("SELECT object(1)"), Row(101))
-          sql("SET PATH = system.builtin, system.session, spark_catalog.object_path_scalar")
-          val e = intercept[AnalysisException] { sql("SELECT object(1)") }
-          assert(e.getCondition == "NOT_A_SCALAR_FUNCTION")
-        } finally {
-          sql("SET PATH = DEFAULT_PATH")
-          sql("DROP TEMPORARY FUNCTION IF EXISTS object")
-          sql("DROP FUNCTION IF EXISTS object_path_scalar.object")
+  test("SPARK-62157: disabled OBJECT resolves like any other name of a user function") {
+    // Creates a persistent scalar function and a temporary table function called `name`, and
+    // returns what calling and describing it gives for several PATHs.
+    def outcomes(name: String): Seq[Either[String, Seq[String]]] = {
+      def run(query: String): Either[String, Seq[String]] = try {
+        Right(sql(query).collect().toSeq.map(_.toString.replace(name, "f")))
+      } catch {
+        case e: AnalysisException => Left(e.getCondition)
+      }
+      try {
+        sql(s"CREATE FUNCTION object_path_db.$name(a INT) RETURNS INT RETURN a + 100")
+        sql(s"CREATE TEMPORARY FUNCTION $name() RETURNS TABLE(x INT) RETURN SELECT 1")
+        Seq(
+          "system.builtin, spark_catalog.object_path_db, system.session",
+          "system.builtin, system.session, spark_catalog.object_path_db",
+          "system.session, spark_catalog.object_path_db, system.builtin",
+          "spark_catalog.object_path_db",
+          "spark_catalog.default").flatMap { path =>
+          sql(s"SET PATH = $path")
+          Seq(s"SELECT $name(1) AS c", s"SELECT * FROM $name()", s"DESCRIBE FUNCTION $name")
+            .map(run)
         }
+      } finally {
+        sql("SET PATH = DEFAULT_PATH")
+        sql(s"DROP TEMPORARY FUNCTION IF EXISTS $name")
+        sql(s"DROP FUNCTION IF EXISTS object_path_db.$name")
       }
     }
-  }
-
-  test("SPARK-62157: DESCRIBE FUNCTION uses the persistent OBJECT PATH winner") {
-    withSQLConf(
-        SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
-        SQLConf.PATH_ENABLED.key -> "true",
-        SQLConf.SESSION_FUNCTION_RESOLUTION_ORDER.key -> "second",
-        SQLConf.ANSI_ENABLED.key -> "true",
-        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
-        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
-      withDatabase("object_path_metadata") {
-        sql("CREATE DATABASE object_path_metadata")
-        try {
-          sql("CREATE FUNCTION object_path_metadata.object(a INT) RETURNS INT " +
-            "COMMENT 'path winner' RETURN a + 100")
-          sql("CREATE TEMPORARY FUNCTION object() RETURNS TABLE(x INT) RETURN SELECT 1")
-          sql("SET PATH = system.builtin, spark_catalog.object_path_metadata, system.session")
-          val expected = sql("DESCRIBE FUNCTION object_path_metadata.object").collect().toSeq
-          assert(expected.exists(_.getString(0).contains("object_path_metadata.object")))
-          checkAnswer(sql("DESCRIBE FUNCTION object"), expected)
-          sql("SET PATH = system.session, spark_catalog.object_path_metadata, system.builtin")
-          val temp = sql("DESCRIBE FUNCTION system.session.object").collect().toSeq
-          checkAnswer(sql("DESCRIBE FUNCTION object"), temp)
-          sql("SET PATH = spark_catalog.default")
-          val e = intercept[AnalysisException] { sql("DESCRIBE FUNCTION object") }
-          assert(e.getCondition == "UNRESOLVED_ROUTINE")
-        } finally {
-          sql("SET PATH = DEFAULT_PATH")
-          sql("DROP TEMPORARY FUNCTION IF EXISTS object")
-          sql("DROP FUNCTION IF EXISTS object_path_metadata.object")
+    withDisabledObject {
+      withSQLConf(SQLConf.PATH_ENABLED.key -> "true") {
+        withDatabase("object_path_db") {
+          sql("CREATE DATABASE object_path_db")
+          val expected = outcomes("control")
+          assert(expected.exists(_.isRight) && expected.exists(_.isLeft))
+          assert(outcomes("object") == expected)
         }
       }
     }
@@ -282,10 +260,10 @@ class FunctionQualificationSuite extends SharedSparkSession {
           sql("SELECT system.builtin.object('a', 1)")
         }
         assert(qualified.getCondition == "FEATURE_NOT_ENABLED")
-        val star = intercept[AnalysisException] {
+        val star = intercept[SparkException] {
           sql("SELECT object(*) FROM VALUES (1, 2) AS t(a, b)")
         }
-        assert(star.getCondition == "INVALID_USAGE_OF_STAR_OR_REGEX")
+        assert(star.getCondition == "FEATURE_NOT_ENABLED")
         assert(intercept[SparkException](sql("SELECT object(1 AS a)"))
           .getCondition == "FEATURE_NOT_ENABLED")
       }
@@ -319,6 +297,120 @@ class FunctionQualificationSuite extends SharedSparkSession {
         }
       } finally {
         sql("DROP TEMPORARY FUNCTION IF EXISTS object")
+      }
+    }
+  }
+
+  private def withDisabledObject(f: => Unit): Unit = {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
+        SQLConf.SESSION_FUNCTION_RESOLUTION_ORDER.key -> "second",
+        SQLConf.PATH_ENABLED.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      try f finally {
+        sql("DROP TEMPORARY FUNCTION IF EXISTS object")
+        sql("DROP FUNCTION IF EXISTS default.object")
+      }
+    }
+  }
+
+  test("SPARK-62157: disabled OBJECT does not affect replacing user functions") {
+    withDisabledObject {
+      sql("CREATE FUNCTION default.object(a INT) RETURNS INT RETURN a + 100")
+      withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true") {
+        checkAnswer(sql("SELECT object(1)"), Row(101))
+      }
+      val cyclic = intercept[AnalysisException] {
+        sql("CREATE OR REPLACE FUNCTION default.object(a INT) RETURNS INT RETURN object(a) + 1")
+      }
+      assert(cyclic.getCondition == "CYCLIC_FUNCTION_REFERENCE")
+      sql("CREATE OR REPLACE TEMPORARY FUNCTION object(a INT) RETURNS INT RETURN a + 10")
+      checkAnswer(sql("SELECT object(1)"), Row(11))
+      sql("CREATE OR REPLACE TEMPORARY FUNCTION object(a INT) RETURNS INT RETURN a + 20")
+      checkAnswer(sql("SELECT object(1)"), Row(21))
+    }
+  }
+
+  test("SPARK-62157: disabled OBJECT in LATERAL VIEW") {
+    withDisabledObject {
+      val e = intercept[SparkException] {
+        sql("SELECT * FROM VALUES (1) AS t(a) LATERAL VIEW object('a', 1) v AS x")
+      }
+      assert(e.getCondition == "FEATURE_NOT_ENABLED")
+    }
+  }
+
+  test("SPARK-62157: disabled OBJECT is not listed or described") {
+    def listed: Seq[(String, Boolean)] = spark.catalog.listFunctions().collect().toSeq
+      .filter(_.name == "object").map(f => (f.database, f.isTemporary))
+    val show = "SHOW FUNCTIONS LIKE 'object'"
+    val showSystem = "SHOW SYSTEM FUNCTIONS LIKE 'object'"
+    withSQLConf("spark.sql.catalog.object_cat" -> classOf[InMemoryCatalog].getName) {
+      withDisabledObject {
+        sql("CREATE NAMESPACE object_cat.ns")
+        assert(listed.isEmpty)
+        checkAnswer(sql(show), Nil)
+        checkAnswer(sql("SHOW FUNCTIONS IN object_cat.ns LIKE 'object'"), Nil)
+        assert(!spark.catalog.functionExists("object"))
+        assert(intercept[AnalysisException](sql("DESCRIBE FUNCTION object"))
+          .getCondition == "UNRESOLVED_ROUTINE")
+
+        sql("CREATE TEMPORARY FUNCTION object(a INT) RETURNS INT RETURN a")
+        assert(listed == Seq((null, true)))
+        checkAnswer(sql(show), Row("object"))
+        checkAnswer(sql(showSystem), Nil)
+        assert(spark.catalog.functionExists("object"))
+        sql("DROP TEMPORARY FUNCTION object")
+
+        sql("CREATE FUNCTION default.object(a INT) RETURNS INT RETURN a")
+        assert(listed == Seq(("default", false)))
+        checkAnswer(sql(show), Row("spark_catalog.default.object"))
+        assert(spark.catalog.functionExists("object"))
+        sql("DROP FUNCTION default.object")
+
+        withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+          assert(listed.size == 1)
+          checkAnswer(sql(showSystem), Row("object"))
+          checkAnswer(sql("SHOW FUNCTIONS IN object_cat.ns LIKE 'object'"), Row("object"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62157: disabled OBJECT in a view uses the view's namespace") {
+    withDisabledObject {
+      withDatabase("object_view_db") {
+        sql("CREATE DATABASE object_view_db")
+        sql("CREATE FUNCTION default.object(a INT) RETURNS INT RETURN a + 100")
+        sql("CREATE FUNCTION object_view_db.object(a INT) RETURNS INT RETURN a + 200")
+        try {
+          sql("USE object_view_db")
+          sql("CREATE VIEW object_view_db.v AS SELECT object(1) AS x")
+          sql("USE default")
+          checkAnswer(sql("SELECT object(1), x, object(2) FROM object_view_db.v"),
+            Row(101, 201, 102))
+        } finally {
+          sql("USE default")
+          sql("DROP VIEW IF EXISTS object_view_db.v")
+          sql("DROP FUNCTION IF EXISTS object_view_db.object")
+        }
+      }
+    }
+  }
+
+  test("SPARK-62157: disabled OBJECT is not reported if the PATH leaves out builtins") {
+    withDisabledObject {
+      withSQLConf(SQLConf.PATH_ENABLED.key -> "true") {
+        try {
+          sql("SET PATH = spark_catalog.default")
+          assert(intercept[AnalysisException](sql("SELECT object('a', 1)"))
+            .getCondition == "UNRESOLVED_ROUTINE")
+        } finally {
+          sql("SET PATH = DEFAULT_PATH")
+        }
       }
     }
   }
