@@ -679,15 +679,18 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
   }
 
   test("extraction that cannot fail or is always evaluated is hoisted out of a conditional") {
-    // A `try_variant_get` cannot fail, and the first condition of a CASE WHEN and the first operand
-    // of an AND are evaluated on every row, so hoisting any of them below the aggregate keeps the
-    // query's result and `v` is shredded with no full-variant slot.
+    // A `try_variant_get` cannot fail, and neither can a strict extraction or cast into the
+    // default STRING type. The first condition of a CASE WHEN and the first operand of an AND are
+    // evaluated on every row. So hoisting any of them below the aggregate keeps the query's result
+    // and `v` is shredded with no full-variant slot.
     withVariantParquetData(
       "k string, v variant",
       "('a', parse_json('{\"price\": 10}'))",
       "('b', parse_json('{\"price\": 20}'))") {
       Seq(
         "max(case when k = 'a' then try_variant_get(v, '$.price', 'int') end)" -> Row(10),
+        "max(case when k = 'a' then variant_get(v, '$.price', 'string') end)" -> Row("10"),
+        "max(case when k = 'b' then cast(v as string) end)" -> Row("{\"price\":20}"),
         "max(case when variant_get(v, '$.price', 'int') > 15 then k end)" -> Row("b"),
         "max(if(variant_get(v, '$.price', 'int') > 15 and k = 'b', 1, 0))" -> Row(1)
       ).foreach { case (agg, expected) =>
@@ -695,6 +698,38 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
         checkAnswer(df, expected)
         assertShreddedStruct(scanColumnType(df.queryExecution.optimizedPlan, "v"))
       }
+    }
+  }
+
+  test("guarded extraction that the operator also evaluates unguarded reuses its alias") {
+    // Each query evaluates a strict extraction both where nothing guards it and in a guarded
+    // position: a CASE WHEN branch, or the function of an aggregate with a FILTER. The unguarded
+    // copy is hoisted, and the guarded copy reuses its alias, so the variant is shredded with no
+    // full-variant slot. The hoisted Project evaluates the extraction on every row either way.
+    withVariantParquetData(
+      "k string, v variant",
+      "('a', parse_json('{\"price\": 10}'))",
+      "('b', parse_json('{\"price\": 20}'))") {
+      val price = "variant_get(v, '$.price', 'int')"
+      Seq(
+        s"select max($price), max(case when k = 'a' then $price end) from T" -> Seq(Row(20, 10)),
+        s"select max($price), max($price) filter (where k = 'a') from T" -> Seq(Row(20, 10)),
+        s"select k from T order by $price desc, case when k = 'a' then $price end" ->
+          Seq(Row("b"), Row("a"))
+      ).foreach { case (query, expected) =>
+        val df = sql(query)
+        checkAnswer(df, expected)
+        assertShreddedStruct(scanColumnType(df.queryExecution.optimizedPlan, "v"))
+      }
+    }
+    withVariantParquetTables(
+      factTable(),
+      VariantTable("DIM", "k int, name string", Seq("(1, 'x')", "(2, 'y')"))) {
+      val qty = "variant_get(ss.data, '$.qty', 'int')"
+      val df = sql(s"select ss.k, $qty as q, case when d.name = 'y' then $qty end as c " +
+        "from SS ss join DIM d on ss.k = d.k")
+      checkAnswer(df, Seq(Row(1, 10, null), Row(1, 30, null), Row(2, 20, 20)))
+      assertShreddedStruct(scanColumnType(df.queryExecution.optimizedPlan, "data"))
     }
   }
 
