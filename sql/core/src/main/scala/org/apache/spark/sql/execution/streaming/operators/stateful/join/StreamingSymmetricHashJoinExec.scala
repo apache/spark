@@ -247,8 +247,8 @@ case class StreamingSymmetricHashJoinExec(
     SerializableConfiguration.broadcast(
       sparkContext,
       SessionState.newHadoopConf(sparkContext.hadoopConfiguration, conf))
-  // Read when the plan is built on the driver. The joiners in tasks use this value, as a job that
-  // runs them need not have the confs of the query.
+  // The confs below are read when the plan is built on the driver. The joiners in tasks use
+  // these values, as a job that runs them need not have the confs of the query.
   private val allowMultipleStatefulOperators =
     conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
 
