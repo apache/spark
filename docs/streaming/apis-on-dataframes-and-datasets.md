@@ -569,10 +569,15 @@ filter, a part of a join condition, or a condition that Spark derives itself, su
 `isnotnull` on the key of an inner join. The watermark then follows only the rows that pass. For
 example, in
 `words.withWatermark("timestamp", "10 minutes").where("word = 'dog' AND timestamp > '2026-12-01'")`,
-the watermark follows only the rows for `dog`. It does not happen to a part of an outer join's
-condition that reads the input whose rows without a match the join returns, such as the left
-input of a left outer join. A filter on that input, written before the join or as a `where` on its
-columns after the join, is still applied before the watermark.
+the watermark follows only the rows for `dog`. A filter written on an input before a join is
+applied before that input's watermark. A join keeps two kinds of conditions after the watermark:
+
+- a part of the join's condition that reads the input whose rows without a match the query
+  returns, such as the left input of a left outer join or of a left anti join;
+- a `where` after an outer join on the columns of an input that the join fills with nulls, such
+  as the right input of a left outer join, unless the `where` drops the rows that have those
+  nulls. Then Spark runs the join as an inner join, or a full outer join as a left or right outer
+  join, and treats the join's condition and the `where` as it does for that join.
 
 Such a watermark is never later than one that follows every row, so no additional rows are
 dropped as late, but output and state cleanup can be delayed. Under the default `min` policy
@@ -580,14 +585,17 @@ for [multiple watermarks](#policy-for-handling-multiple-watermarks), an input wh
 pass can hold back the whole query.
 
 If the watermark should follow only the rows that pass a filter, write the filter before
-`withWatermark`, so that the query states it. Do not move a part of an outer join's condition
-this way if it reads the input whose rows without a match the join returns, such as the left
-input of a left outer join, as that changes the result: the rows that fail it are dropped
-instead of being returned with nulls. If the watermark should follow every row, make sure that
-rows that pass keep arriving on each input, or consider the `max` policy, which drops more late
-rows from the slower inputs. The checkpoint fixes the policy: a query that restarts from its
-checkpoint keeps the policy it ran with, whatever the session sets, so changing the policy
-requires starting the query with a new checkpoint, which gives up its state and progress.
+`withWatermark`, so that the query states it. Do not move a condition of a join, or a `where`
+after an outer join, onto an input this way, as that can change the result. A part of an outer or
+left anti join's condition that reads the input whose rows without a match the query returns
+drops the rows that fail it, instead of the join returning them, with nulls for an outer join. A
+`where` on the columns of an input that the join fills with nulls makes the join return, with
+nulls, rows of the other input that the `where` removed. If the watermark should follow every
+row, make sure that rows that pass keep arriving on each input, or consider the `max` policy,
+which drops more late rows from the slower inputs. The checkpoint fixes the policy: a query that
+restarts from its checkpoint keeps the policy it ran with, whatever the session sets, so changing
+the policy requires starting the query with a new checkpoint, which gives up its state and
+progress.
 
 #### Types of time windows
 
