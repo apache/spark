@@ -801,6 +801,7 @@ class DataFrame(Frame, Generic[T]):
 
             exprs = [F.lit(None).cast(StringType()).alias(SPARK_DEFAULT_INDEX_NAME)]
             new_column_labels = []
+            pssers = []
             for label in self._internal.column_labels:
                 psser = self._psser_for(label)
 
@@ -810,19 +811,30 @@ class DataFrame(Frame, Generic[T]):
                 keep_column = not numeric_only or is_numeric_or_boolean
 
                 if keep_column:
-                    if not skipna and get_option("compute.eager_check") and psser.hasnans:
-                        scol = F.first(F.lit(np.nan))
-                    else:
-                        scol = sfun(psser)
-
-                    if min_count > 0:
-                        scol = F.when(Frame._count_expr(psser) >= min_count, scol)
-
-                    exprs.append(scol.alias(name_like_string(label)))
+                    pssers.append(psser)
                     new_column_labels.append(label)
 
-            if len(exprs) == 1:
+            if len(pssers) == 0:
                 return Series([], dtype="float64")
+
+            hasnans = [False] * len(pssers)
+            if not skipna and get_option("compute.eager_check"):
+                # Check all the columns in one Spark job, rather than one per column.
+                hasnans = _reduce_spark_multi(
+                    self._internal.spark_frame,
+                    [F.max(psser.isnull().spark.column) for psser in pssers],
+                )
+
+            for label, psser, hasnan in zip(new_column_labels, pssers, hasnans):
+                if hasnan:
+                    scol = F.first(F.lit(np.nan))
+                else:
+                    scol = sfun(psser)
+
+                if min_count > 0:
+                    scol = F.when(Frame._count_expr(psser) >= min_count, scol)
+
+                exprs.append(scol.alias(name_like_string(label)))
 
             sdf = self._internal.spark_frame.select(*exprs)
 
