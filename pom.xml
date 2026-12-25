@@ -2811,7 +2811,6 @@
                 <!-- Only for scaladoc, they would also make the compile goals fork a JVM per module -->
                 <jvmArgs>
                   <jvmArg>-Xss128m</jvmArg>
-                  <jvmArg>-Xms4g</jvmArg>
                   <jvmArg>-Xmx4g</jvmArg>
                   <jvmArg>-XX:MaxMetaspaceSize=2g</jvmArg>
                   <jvmArg>-XX:ReservedCodeCacheSize=${CodeCacheSize}</jvmArg>
