@@ -72,6 +72,16 @@ class ProtobufSerdeSuite extends SharedSparkSession with ProtobufTestBase {
     }
   }
 
+  test("SPARK-60537: a descriptor must not expose messages from unrelated proto files") {
+    // SimpleMessageJavaTypes belongs to functions_suite.proto, not serde_suite.proto.
+    checkError(
+      exception = intercept[AnalysisException] {
+        ProtobufUtils.buildDescriptor("SimpleMessageJavaTypes", Some(testFileDesc))
+      },
+      condition = "PROTOBUF_MESSAGE_NOT_FOUND",
+      parameters = Map("messageName" -> "SimpleMessageJavaTypes"))
+  }
+
   test("SPARK-59112: serialize CHAR/VARCHAR with Protobuf string-family converters") {
     val stringDescriptor =
       ProtobufUtils.buildDescriptor("SimpleMessageJavaTypes", Some(functionsDesc)).descriptor
