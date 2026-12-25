@@ -53,6 +53,7 @@ class PythonDataSourceV2 extends NamedTableProvider {
       shortName: String,
       options: CaseInsensitiveStringMap,
       userSpecifiedSchema: Option[StructType]): PythonDataSourceCreationResult = {
+    userSpecifiedSchema.foreach(TypeUtils.failIfVectorTypeDisabled(_, SQLConf.get))
     if (dataSourceInPython == null) {
       dataSourceInPython = source.createDataSourceInPython(shortName, options, userSpecifiedSchema)
     }
@@ -127,7 +128,6 @@ class PythonDataSourceV2 extends NamedTableProvider {
       schema: StructType,
       partitioning: Array[Transform],
       properties: java.util.Map[String, String]): Table = {
-    TypeUtils.failIfVectorTypeDisabled(schema, SQLConf.get)
     new PythonTable(this, shortName, schema)
   }
 

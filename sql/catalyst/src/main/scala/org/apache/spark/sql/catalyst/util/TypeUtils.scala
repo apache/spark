@@ -202,20 +202,25 @@ object TypeUtils extends QueryErrorsBase {
 
   private def checkPreviewTypes(dataType: DataType, conf: SQLConf, checkUuid: Boolean): Unit = {
     val fileTypeDisabled = !conf.isFileTypeEnabled
-    def uuidDisabled: Boolean = checkUuid && !conf.isUuidTypeEnabled
+    lazy val vectorTypeDisabled = !conf.isVectorTypeEnabled
+    lazy val uuidDisabled = checkUuid && !conf.isUuidTypeEnabled
     // When FILE is disabled, reuse its traversal for VECTOR and UUID so ordinary schemas
     // need neither an extra traversal nor a lookup of the other two settings.
     def isDisabledPreviewType(t: DataType): Boolean = t match {
       case _: FileType => fileTypeDisabled
-      case _: VectorDataType => !conf.isVectorTypeEnabled
+      case _: VectorDataType => vectorTypeDisabled
       case _: UuidType => uuidDisabled
       case _ => false
     }
-    if ((fileTypeDisabled || !conf.isVectorTypeEnabled || uuidDisabled) &&
+    if ((fileTypeDisabled || vectorTypeDisabled || uuidDisabled) &&
         dataType.existsRecursively(isDisabledPreviewType)) {
       // Preserve error precedence regardless of the order of fields in the schema.
-      failIfFileTypeDisabled(dataType, conf)
-      failIfVectorTypeDisabled(dataType, conf)
+      if (fileTypeDisabled && dataType.existsRecursively(_.isInstanceOf[FileType])) {
+        throw QueryCompilationErrors.unsupportedFileTypeError()
+      }
+      if (vectorTypeDisabled && dataType.existsRecursively(_.isInstanceOf[VectorDataType])) {
+        throw DataTypeErrors.vectorTypeNotEnabledError()
+      }
       throw QueryCompilationErrors.unsupportedUuidTypeError()
     }
   }

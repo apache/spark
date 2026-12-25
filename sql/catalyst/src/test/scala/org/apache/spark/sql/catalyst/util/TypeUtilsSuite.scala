@@ -238,13 +238,39 @@ class TypeUtilsSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
-  test("SPARK-62609: skip the UUID setting for ordinary schemas when FILE is disabled") {
+  test("SPARK-63230: a concurrent SET cannot turn a FILE or VECTOR error into a UUID error") {
+    val checks = Seq[(DataType, SQLConf) => Unit](
+      TypeUtils.failIfPythonTypeDisabled, TypeUtils.failUnsupportedDataType)
+    for (check <- checks; (dt, expected) <- Seq(
+        FileType() -> "UNSUPPORTED_FILE_TYPE",
+        VectorDataType(FloatType, 3) -> "FEATURE_NOT_ENABLED")) {
+      val conf = new SQLConf {
+        private var fileReads = 0
+        private var vectorReads = 0
+        override def isFileTypeEnabled: Boolean = {
+          fileReads += 1
+          fileReads > 1
+        }
+        override def isVectorTypeEnabled: Boolean = {
+          vectorReads += 1
+          vectorReads > 1
+        }
+      }
+      val error = intercept[SparkThrowable](check(new StructType().add("v", dt), conf))
+      assert(error.getCondition === expected)
+    }
+  }
+
+  test("SPARK-62609: skip VECTOR and UUID settings for ordinary schemas when FILE is disabled") {
     // The default FILE check already walks this schema.
     val conf = new SQLConf {
+      override def isVectorTypeEnabled: Boolean = fail("unexpected VECTOR setting lookup")
       override def isUuidTypeEnabled: Boolean = fail("unexpected UUID setting lookup")
     }
     conf.setConf(SQLConf.FILE_TYPE_ENABLED, false)
-    TypeUtils.failUnsupportedDataType(new StructType().add("a", ArrayType(StringType)), conf)
+    val schema = new StructType().add("a", ArrayType(StringType))
+    TypeUtils.failUnsupportedDataType(schema, conf)
+    TypeUtils.failIfPythonTypeDisabled(schema, conf)
   }
 
   test("SPARK-62609: disabled types are reported in FILE, VECTOR, UUID order") {

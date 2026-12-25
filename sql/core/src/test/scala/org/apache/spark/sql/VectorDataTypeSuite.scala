@@ -26,18 +26,20 @@ import org.apache.spark.sql.catalyst.analysis.CreateTableValidation
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.{AddColumns, CreateTable, LocalRelation, ReplaceColumns}
 import org.apache.spark.sql.connector.ReserveSchemaNullabilityCatalog
-import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, InMemoryRelationCatalog, InMemoryTableCatalog, Table}
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, InMemoryRelationCatalog, InMemoryTableCatalog, SupportsWrite}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
+import org.apache.spark.sql.connector.write.LogicalWriteInfoImpl
 import org.apache.spark.sql.errors.QueryErrorsBase
 import org.apache.spark.sql.execution.arrow.ArrowConverters
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
-import org.apache.spark.sql.execution.datasources.v2.python.PythonDataSourceV2
+import org.apache.spark.sql.execution.datasources.v2.python.{PythonDataSourceV2, UserDefinedPythonDataSource}
 import org.apache.spark.sql.execution.python.{DummyUDF, UserDefinedPythonFunction, UserDefinedPythonTableFunction}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions.{lit, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.Utils
 
 class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryErrorsBase {
@@ -215,26 +217,61 @@ class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryEr
     }
   }
 
-  test("Python data sources check VECTOR in a supplied schema") {
+  test("SPARK-63230: Python table metadata remains available when VECTOR is disabled") {
+    spark.dataSource.registerPython("vecsrc", UserDefinedPythonDataSource(
+      new DummyUDF, implementsLookupReader = false, implementsReader = true))
+    withSQLConf(
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "true",
+        SQLConf.PYTHON_FILTER_PUSHDOWN_ENABLED.key -> "false") {
+      withTable("points") {
+        sql("CREATE TABLE points (v VECTOR(3, FLOAT)) USING vecsrc")
+        val planned = sql("SELECT * FROM points").queryExecution.optimizedPlan
+        assert(planned.schema("v").dataType == VectorDataType(FloatType, 3))
+        withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+          sql("DESCRIBE TABLE points")
+          sql("DESCRIBE TABLE EXTENDED points")
+          sql("DESCRIBE TABLE EXTENDED points v")
+          sql("SHOW CREATE TABLE points")
+          sql("ALTER TABLE points ADD COLUMNS (id INT)")
+          checkVectorDisabled(sql("SELECT * FROM points").collect())
+          checkVectorDisabled(sql("SELECT id FROM points").collect())
+          sql("DROP TABLE points")
+          assert(!spark.catalog.tableExists("points"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-63230: Python data sources check VECTOR when planning reads and writes") {
     val provider = new PythonDataSourceV2
     provider.setShortName("python")
     val schema = new StructType().add("v", ArrayType(VectorDataType(DoubleType, 3)))
-    def table(input: StructType): Table = {
-      provider.getTable(input, Array.empty, Collections.emptyMap())
+    val options = CaseInsensitiveStringMap.empty()
+    def read(input: StructType): Unit = {
+      provider.getOrCreateDataSourceInPython("python", options, Some(input))
+    }
+    def write(input: StructType): Unit = {
+      val table = provider.getTable(schema, Array.empty, Collections.emptyMap())
+      assert(table.columns().head.dataType() == schema.head.dataType)
+      table.asInstanceOf[SupportsWrite].newWriteBuilder(LogicalWriteInfoImpl("id", input, options))
     }
     withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
-      assert(table(schema).columns().head.dataType() == schema.head.dataType)
+      write(schema)
     }
     withSQLConf(
         SQLConf.VECTOR_TYPE_ENABLED.key -> "false",
         SQLConf.FILE_TYPE_ENABLED.key -> "false") {
-      checkVectorDisabled(table(schema))
       val fileOnly = new StructType().add("f", FileType())
-      assert(table(fileOnly).columns().head.dataType() == FileType())
-      checkError(
-        exception = intercept[AnalysisException](table(schema.add("f", FileType()))),
-        condition = "UNSUPPORTED_FILE_TYPE",
-        parameters = Map.empty)
+      val table = provider.getTable(fileOnly, Array.empty, Collections.emptyMap())
+      assert(table.columns().head.dataType() == FileType())
+      write(fileOnly)
+      Seq[StructType => Unit](read, write).foreach { plan =>
+        checkVectorDisabled(plan(schema))
+        checkError(
+          exception = intercept[AnalysisException](plan(schema.add("f", FileType()))),
+          condition = "UNSUPPORTED_FILE_TYPE",
+          parameters = Map.empty)
+      }
     }
   }
 
