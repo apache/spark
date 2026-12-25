@@ -293,8 +293,9 @@ class WindowFunctionFrameSuite extends SparkFunSuite with LocalSparkContext {
       .mapPartitions(_ => Iterator.single(spilledBFill()))
       .collect().head
     // The only NULL value of each partition, in its first row, gets the value of the second row.
-    // The frame leaves each partition before its last row.
-    assert(fills.forall(_ == (1 +: (1 until spilledRows - 1))))
+    // The frame leaves each partition before its last row. The diff shows which partition differs.
+    val expected = 1 +: (1 until spilledRows - 1)
+    assert(fills === Seq.fill(spilledPartitions)(expected))
     // Each partition spills into several files, and the BFILL scan holds the first one open. The
     // count sees it when the frame leaves the first partition.
     assert(openedWhileLeaving >= 1, s"only $openedWhileLeaving spill files open")
