@@ -49,7 +49,8 @@ import org.apache.spark.tags.StreamingSQLTest
  *    micro-batch, and the rows against fixed values (the copies case checks only their number);
  *  - the restart case: the stateful operators in every micro-batch, and the value of the conf that
  *    the checkpoint records, with no comparison of rows.
- * The cases that assert kept stateful operators or joins pin the conf to false.
+ * The cases that assert kept stateful operators or joins pin the conf to false, except the first
+ * run of the restart case, which reads its default to check the value that a new query records.
  */
 @StreamingSQLTest
 class StreamingUnionStatefulChildrenSuite extends StreamTest {
@@ -190,19 +191,15 @@ class StreamingUnionStatefulChildrenSuite extends StreamTest {
       sources: Seq[WrappedSource],
       queryName: String,
       micro: Seq[Seq[Int]],
-      confs: Seq[(String, String)] = Nil,
-      checkpoint: Option[File] = None,
       dedupSelf: Boolean = false): (Seq[Int], Seq[Int]) = {
     var result: (Seq[Int], Seq[Int]) = null
-    withSQLConf((key -> "false") +: confs: _*) {
+    withSQLConf(key -> "false") {
       val children = sources.map { source =>
         Dataset.ofRows(spark, StreamingExecutionRelation(source, spark)).dropDuplicates("k")
       }
       val unioned = if (dedupSelf) children.head +: children else children
-      val writer = unioned.reduce(_ union _).dropDuplicates("k").writeStream.format("memory")
-        .queryName(queryName).outputMode("append")
-      val query = checkpoint.map(c => writer.option("checkpointLocation", c.getCanonicalPath))
-        .getOrElse(writer).start()
+      val query = unioned.reduce(_ union _).dropDuplicates("k").writeStream.format("memory")
+        .queryName(queryName).outputMode("append").start()
       val operators = ArrayBuffer[Int]()
       try {
         micro.foreach { added =>
