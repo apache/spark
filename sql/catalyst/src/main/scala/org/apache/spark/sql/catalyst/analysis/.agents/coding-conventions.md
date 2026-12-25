@@ -44,14 +44,18 @@ you change.
 
 ## Name lookup
 
-Use `IdentifierMap` for each keyed or repeated name lookup. It gives O(1) case-correct matching.
-Use `conf.resolver` only to compare two names one time. A scan of a collection with
-`conf.resolver` costs O(N) for each lookup. Never compare lowercased strings. Use `Identifier` or
-`IdentifierMap`.
+The fixed-point analyzer supports `spark.sql.caseSensitive=true`. The single-pass resolver does
+not: `ResolverGuard.detectUnsupportedConf` rejects case-sensitive analysis. Match names as
+follows:
 
-- `IdentifierMap` is case-insensitive. Do not use it for a lookup that is case-sensitive by
-  contract. `ResolverGuard.detectUnsupportedConf` rejects case-sensitive analysis for the
-  single-pass resolver at this time, but a shared fixed-point helper can support both modes.
+- Single-pass code uses `IdentifierMap` for each keyed or repeated lookup. It gives O(1)
+  matching, and it is always case-insensitive. A scan of a collection with `conf.resolver` costs
+  O(N) for each lookup.
+- A comparison of two names one time uses `conf.resolver`.
+- Fixed-point code and shared helpers use `conf.resolver`, or a map whose key is lowercased only
+  when `conf.caseSensitiveAnalysis` is false (e.g. `SuppliedVariableRegistry.variableNameKey`).
+  Do not use `IdentifierMap` there.
+- Never compare lowercased strings.
 - For scoped columns, use the existing scope lookup API (`NameScope`). It keeps visibility,
   qualification, ambiguity checks, and output order. A membership map does not replace it.
 - Do not replace an existing identifier index with a sequence and a comparator. A helper with a

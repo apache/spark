@@ -28,8 +28,15 @@ a different strategy, identical output. It resolves the plan bottom-up in one pa
                          Each operator resolver calls ExpressionResolver for its expressions and
                          manages NameScope, ExpressionIdAssigner, and the context stacks.
 
-4. POST-RESOLUTION
-   PlanRewriter          cleanup rules (PruneMetadataColumns, CleanupAliases, etc.)
+4. POST-RESOLUTION (ResolverRunner.runResolution)
+   PlanRewriter          applies PruneMetadataColumns, CleanupAliases, PullOutNondeterministic
+                         and the session's singlePassPostHocResolutionRules
+   ResolutionValidator   validates the resolved plan when
+                         spark.sql.analyzer.singlePassResolver.validationEnabled is true
+                         (the default)
+   ResolutionCheckRunner runs singlePassExtendedResolutionChecks, also on subqueries, when
+                         spark.sql.analyzer.singlePassResolver.runExtendedResolutionChecks
+                         is true (the default)
 ```
 
 In dual-run mode, `spark.sql.analyzer.singlePassResolver.relationBridging.enabled` (default `true`)
@@ -41,8 +48,9 @@ read and keeps both analyzers on the same metadata.
 ### Guards
 
 - **ResolverGuard** is a structural check on operators and expressions. Feature config flags gate
-  some of its checks. It does not resolve relation metadata. It runs before single-pass
-  resolution.
+  some of its checks. It does not resolve relation metadata. In tentative mode and in dual-run
+  mode, it runs before single-pass resolution. Single-pass-only mode does not run it on the main
+  query.
 - **ExplicitlyUnsupportedResolverFeature** is the runtime fallback for known coverage gaps that
   the guard cannot see in the unresolved plan. Resolution finds these gaps after single-pass work
   started. A fallback at that time can add table metadata lookups and CPU/RAM work before

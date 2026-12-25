@@ -64,7 +64,8 @@ analyzers. Dual-run mode is the parity check that finds divergences. This has tw
     a different fallback-only workaround.
   - Keep the unchanged fallback handling, the early rejection of existing unsupported inputs, and
     the exception class. No cleanup of historical uses is necessary. A test-only reference or the
-    removal of a throw is not a violation.
+    removal of a throw is not a violation of this rule. Do not remove a fail-safe throw for
+    single-pass-only mode (see "Guards").
 - **Question the intent of new coverage.** Before you add single-pass coverage, ask what need it
   serves and if its mechanism is idiomatic for single-pass. New coverage must resolve bottom-up
   with resolver state. Do not move fixed-point machinery into the resolver to get parity.
@@ -115,10 +116,10 @@ analyzers. Dual-run mode is the parity check that finds divergences. This has tw
     if inline validation would add substantial complexity to the resolvers. Keep the error
     precedence, and explain why the extra traversal is justified.
   - This exception applies to validation only. Never add a pass that repairs the plan.
-- **The post-resolution pass runs cleanup rules only.** `PlanRewriter` applies the
-  post-resolution rules (e.g., `PruneMetadataColumns`, `CleanupAliases`). Do not add resolution,
-  name repair, validation, or fallback checks to it. Do that work inline, in the resolver that
-  owns the operator or expression.
+- **Add only cleanup rules to `PlanRewriter`.** It applies the post-resolution rewrite rules
+  (e.g., `PruneMetadataColumns`, `CleanupAliases`). Do not add resolution, name repair,
+  validation, or fallback checks to it. Do that work inline, in the resolver that owns the
+  operator or expression.
 - **Audit legacy analyzer code that you reuse.** Extract the logic into separate methods or
   files. Never invoke a Catalyst rule directly. Make sure that the extracted code does no hidden
   tree traversal and uses no thread-local state. Legacy code was written for the fixed-point
@@ -134,20 +135,25 @@ analyzers. Dual-run mode is the parity check that finds divergences. This has tw
     `ResolveTimeZone` rule, and it resolves datetime arithmetic in multiple iterations. A
     synthesized sub-plan gets none of that.
   - Give each timezone-aware node that you construct (`Cast`, `TimeAdd` and others) the session
-    timezone. Do it at construction (`Cast(child, tpe, Some(conf.sessionLocalTimeZone))`) or with
-    `TimezoneAwareExpressionResolver.resolveTimezone(expr, conf.sessionLocalTimeZone)`.
+    timezone. Do it at construction:
+    `Cast(child = child, dataType = dataType, timeZoneId = Some(conf.sessionLocalTimeZone))`.
+    Or give it the timezone with
+    `TimezoneAwareExpressionResolver.resolveTimezone(expression, conf.sessionLocalTimeZone)`.
   - A `TimeZoneAwareExpression` with an empty `timeZoneId` reports `resolved = false`. Then
     `ExpressionResolutionValidator` fails ("Timezone expression must have a timezone"), and the
     `Alias.toAttribute` of an enclosing alias gives an `UnresolvedAttribute` that fails in
     `ExpressionIdAssigner`.
-- **Resolution reads pre-resolved metadata. It does not fetch metadata.**
+- **Resolution reads pre-resolved relation metadata. It does not fetch relation metadata.**
   - `Resolver` dispatch, operator resolvers, expression resolvers, and the feature resolvers that
-    they call must not call `RelationMetadataProvider.resolve`, `MetadataResolver`,
-    `substituteAndResolveMetadata`, or the catalog.
-  - Read the metadata that an earlier phase resolved, for example with
-    `getRelationWithResolvedMetadata`. `MetadataResolver` gets the metadata before the main pass.
+    they call must not call `RelationMetadataProvider.resolve`, `MetadataResolver` or
+    `substituteAndResolveMetadata`.
+  - Read the relation metadata (tables and views) that an earlier phase resolved, for example
+    with `getRelationWithResolvedMetadata`. `MetadataResolver` gets it before the main pass.
   - Exception: resolution can resolve the metadata of a view body when it enters that body.
     `ViewResolver` does this through `Resolver.lookupMetadataAndResolve`.
+  - The rule is about relation metadata only. Function and table-valued function lookups go
+    through `FunctionResolution`, and session-variable lookups go through `VariableResolution`,
+    during the main pass.
 - **No `Try` and no `catch` that hides exceptions in resolution code.**
   - `Try(...).toOption` or `catch { case NonFatal(_) => ... }` can change an internal error into
     `None` or into a fallback before `HybridAnalyzer` sees it.
@@ -192,7 +198,7 @@ analyzers. Dual-run mode is the parity check that finds divergences. This has tw
   - For an outer-query alias that is mapped later in the outer context, use `newOuterAlias`. It
     builds the `Alias` and intentionally skips the registration.
   - When the producer is an operator output without an alias (e.g. an `Expand` output attribute),
-    register it with `mapExpression(attr, allowUpdatesForAttributeReferences = true)`.
+    register it with `mapExpression(attribute, allowUpdatesForAttributeReferences = true)`.
     `GroupingAnalyticsResolver.handleExpandBelowAggregate` uses this idiom. It keeps a unique ID
     and assigns a new ID only on a collision. It records the old-to-new mapping so that consumers
     follow.
@@ -210,8 +216,8 @@ analyzers. Dual-run mode is the parity check that finds divergences. This has tw
     operator is not built yet. Use the bare attribute with the flag only for operator outputs
     that have no alias (such as `Expand`).
   - For a fresh ID, `mapExpression(alias)` and
-    `mapExpression(attr, allowUpdatesForAttributeReferences = true)` have the same effect on
-    `currentMapping` and `globalExpressionIds`. The choice decides which node becomes the
+    `mapExpression(attribute, allowUpdatesForAttributeReferences = true)` have the same effect
+    on `currentMapping` and `globalExpressionIds`. The choice decides which node becomes the
     producer in the plan. It does not change the ID mechanics.
 - **Read the full Scaladoc of `ExpressionIdAssigner` before you change ID assignment.**
   `ExpressionIdAssigner` is not trivial. The behavior of `mapExpression` for each case is subtle:
@@ -234,10 +240,13 @@ analyzers. Dual-run mode is the parity check that finds divergences. This has tw
   resolvers and preprocessors must not refer to guard-only sets, such as supported-feature lists
   and builtin-function-name sets. Put shared data on a domain-neutral owner, and let the guard
   depend on that owner.
-- **A `*Resolver` file does not repeat a `ResolverGuard` check.** A plan that the guard rejects
-  goes to fixed-point before resolution. Thus a resolver can assume input that the guard
-  accepted. Do not check the rejected shape or its coverage flag again there. The guard runs on
-  the main query in dual-run mode and in tentative mode. `ViewResolver` runs it on view bodies.
+- **A `*Resolver` file does not repeat a `ResolverGuard` check.** In dual-run mode and in
+  tentative mode, a plan that the guard rejects goes to fixed-point before resolution. Thus a
+  resolver can assume input that the guard accepted. Do not check the rejected shape or its
+  coverage flag again there. `ViewResolver` runs the guard on view bodies.
+  - Single-pass-only mode (`spark.sql.analyzer.singlePassResolver.enabled`) runs no guard on the
+    main query. Keep an existing fail-safe that rejects an unsupported shape, such as the `Some`
+    branch of `FunctionResolver.checkSupportedFunctionType`.
 
 ### Reuse and structure
 

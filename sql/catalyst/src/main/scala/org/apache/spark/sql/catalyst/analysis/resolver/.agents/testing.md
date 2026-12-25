@@ -38,7 +38,8 @@ never replaces a dual-run failure.
 
 ## What to Test When Adding Features
 
-These rules apply to single-pass test changes in all of the repository.
+These rules apply to the tests of a single-pass change in this package, also when the test file
+is in a different module.
 
 | Behavior needing coverage | Test location |
 |---|---|

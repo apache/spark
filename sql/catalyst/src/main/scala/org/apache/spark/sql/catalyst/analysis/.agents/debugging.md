@@ -22,7 +22,7 @@ The common bug classes and their sources:
   mode and pass without it because of stricter casts.
 
 To see the rule transformations of the fixed-point analyzer, enable plan-change logging in a
-test:
+temporary repro, and remove the override before you commit:
 
 ```scala
 withSQLConf(SQLConf.PLAN_CHANGE_LOG_LEVEL.key -> "ERROR") { ... } // operator-level rule deltas
@@ -32,8 +32,8 @@ withSQLConf(SQLConf.PLAN_CHANGE_LOG_LEVEL.key -> "ERROR") { ... } // operator-le
 - Only the `PlanLogger` of the single-pass resolver emits the expression-tree log
   (`EXPRESSION_TREE_CHANGE_LOG_LEVEL`) and the name-resolution log (`NAME_RESOLUTION_LOG_LEVEL`).
   `PlanLogger` also emits its own plan-change stream.
-- To compare the two analyzers, set all three confs in a dual-run test. See "Dual-run divergence"
-  below.
+- To compare the two analyzers, set all three confs in a temporary dual-run repro, and remove the
+  overrides before you commit. See "Dual-run divergence" below.
 
 ## Debugging a parser issue
 

@@ -9,10 +9,11 @@ read `resolver/AGENTS.md`.
 
 Verification:
 
-- For a failing test, CI failure or runtime error, make the first tool call a verification. Fetch
-  the log or run the repro. Source inspection is not verification. Write no prose before that call.
-- Run a repro first. Its failure output must be in the conversation before you read source,
-  analyze the bug, or propose a fix.
+- After the root pre-flight checks, verify a failing test, CI failure or runtime error before you
+  analyze it. Run the repro. For a CI failure, follow the root CI-failure runbook. Source
+  inspection is not verification. Write no analysis before the verification.
+- The repro output, or for a CI failure the annotations and failed-step logs, must be in the
+  conversation before you read source, analyze the bug, or propose a fix.
 - Start a bug-fix plan with `## Repro`: the exact command and the observed output. A plan without
   a repro is invalid. Say so and ask.
 - Cite `Evidence: <file:line | tool output | log URL>` before a root cause or a plan. Label other
@@ -28,15 +29,19 @@ Behavior and design:
 
 - Match legacy behavior. Do not match legacy bugs. If a fixed-point rejection looks like an
   artifact, tell the user. If you are not sure, ask. To copy a legacy bug is worse than to ask.
-- Include single-pass resolver support for a new analyzer feature or fix in the same PR.
+- Include single-pass resolver support for a new analyzer feature or fix in the same PR. A
+  fallback or a guard rejection is not support.
 - Do not add or broaden a production use of `ExplicitlyUnsupportedResolverFeature` without the
   explicit approval of the user. See `resolver/AGENTS.md`.
 - Reject a syntax constraint in the parser when the parser can find it. Do not defer it to
   analysis.
 - An analyzer rule that replaces a plan node must copy its tags with `copyTagsFrom` or
   `mergeTagsFrom`.
-- Use `IdentifierMap` for keyed or repeated name lookup. Never compare lowercased strings.
-- Do not use inline comments, inline imports, or abbreviated identifiers in new Scala code here.
+- In single-pass code, use `IdentifierMap` for a keyed or repeated name lookup. Fixed-point code
+  and shared helpers also run with `spark.sql.caseSensitive=true`, so they match names with
+  `conf.resolver`. Never compare lowercased strings.
+- Do not use inline comments, inline imports, or abbreviated identifiers in new and changed Scala
+  code here.
 - Fix the component that owns the broken contract. Do not add an analyzer workaround for a
   consumer bug.
 - Put feature policy, rewrites and state in feature-owned files. Generic dispatch, registries and
@@ -56,8 +61,10 @@ Tests:
 
 - Prefer golden file tests to Scala suites.
 - A major analyzer change must have SQL golden tests and Python DataFrame API golden tests.
-- A new feature must have classic DataFrame coverage and Spark Connect DataFrame coverage.
-- Regenerate the Python DataFrame golden outputs (`.py.out`). Never edit them by hand.
+- A new feature that the DataFrame API can build must have classic DataFrame coverage and Spark
+  Connect DataFrame coverage. A golden SQL test is not classic DataFrame coverage.
+- Regenerate the Python DataFrame golden outputs (`.py.out`) one module at a time. Never edit them
+  by hand.
 - An assertion on emitted text must compare the full string. Never use `contains`, `startsWith`,
   `endsWith`, regex, or substring checks.
 - A new test helper must explain why the existing helpers are not sufficient.

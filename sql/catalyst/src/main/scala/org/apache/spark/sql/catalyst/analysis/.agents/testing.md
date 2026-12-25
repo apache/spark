@@ -18,15 +18,19 @@
      cover. It skips the API-constructed Connect plan nodes that this framework exists to
      exercise.
    - A test module is in `inputs/`, and its golden output is in `results/<module>.py.out`.
-     Regenerate the output with `regenerate.sh`, which sets `SPARK_GENERATE_GOLDEN_FILES=1`.
-     Never edit it by hand. `df_golden.py` explains how to add a module.
+     Regenerate the output of one module: set `SPARK_GENERATE_GOLDEN_FILES=1` and run
+     `python/run-tests --testnames pyspark.sql.tests.df_golden.inputs.test_<topic>`.
+     `regenerate.sh` regenerates every module. Never edit the output by hand. `df_golden.py`
+     explains how to add a module.
 
-3. **A new feature needs classic DataFrame coverage and Spark Connect DataFrame coverage.** The
-   same DataFrame program can pass in classic Spark and fail through Spark Connect, and the
-   reverse. Connect serializes the plan and tags nodes with `PLAN_ID_TAG`. This exercises a
-   different resolution path. Cover both:
-   - **Classic**: a golden SQL test (preferred), or a `sql/core` DataFrame suite (e.g.
-     `DataFrameSuite`) that runs in-process through `SharedSparkSession`.
+3. **A new feature that the DataFrame API can build needs classic DataFrame coverage and Spark
+   Connect DataFrame coverage.** The same DataFrame program can pass in classic Spark and fail
+   through Spark Connect, and the reverse. Connect serializes the plan and tags nodes with
+   `PLAN_ID_TAG`. This exercises a different resolution path. Cover both:
+   - **Classic**: a `sql/core` DataFrame suite (e.g. `DataFrameSuite`) that builds the plan with
+     the DataFrame API in-process through `SharedSparkSession`. A golden SQL test covers the SQL
+     path. It is not classic DataFrame coverage: it builds its plan with the parser, and the
+     DataFrame golden framework runs over Spark Connect only.
    - **Spark Connect (E2E)**: a test that starts a real Connect server. These locations are valid:
      - **Scala**: `ClientE2ETestSuite`, or a focused Connect suite in
        `sql/connect/client/jvm/src/test/scala/org/apache/spark/sql/connect/` (e.g. the Connect

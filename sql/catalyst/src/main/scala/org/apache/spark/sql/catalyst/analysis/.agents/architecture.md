@@ -37,10 +37,11 @@ The main areas of this package:
 
 The single-pass resolver is in `resolver/`. It must produce the same resolved logical plan as the
 fixed-point analyzer: a different strategy, identical output. It resolves the plan bottom-up in
-one pass. An upper node depends on lower nodes that are fully resolved and validated. Thus
+one pass. An upper node depends on lower nodes that are fully resolved and validated. Thus most
 validation runs inline, and there is no `CheckAnalysis` step. The single-pass resolver keeps
-state structures (`NameScope`, `ExpressionIdAssigner`, context stacks) for O(1) lookups. It does
-not traverse the plan again.
+state structures (`NameScope`, `ExpressionIdAssigner`, context stacks) for O(1) lookups. After
+the main pass, a plan rewriter and, unless internal confs disable them, a validator and post-hoc
+checks traverse the resolved plan.
 
 `HybridAnalyzer` selects the analyzer from the configuration and the plan. `ResolverGuard`
 decides if single-pass can resolve a plan. An unsupported plan goes to the fixed-point analyzer.
