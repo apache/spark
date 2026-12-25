@@ -3578,6 +3578,44 @@ def _infer_schema(
     return StructType(fields)
 
 
+def _skip_inferred_rows(
+    data: Iterable[Any], names: Optional[List[str]], prefer_timestamp_ntz: bool
+) -> Iterator[Any]:
+    """
+    Yield only the rows that can still change the schema merged from the rows before them. A row
+    is skipped if each of its fields already had a value of the same Python type, and that type
+    alone decides the inferred DataType.
+    """
+    simple_types = _type_mappings.keys() - {Geography, Geometry}
+    if prefer_timestamp_ntz:
+        simple_types.discard(datetime.datetime)  # Also depends on tzinfo.
+    if names is None:
+        names = []
+    seen: Set[Tuple[str, type]] = set()
+    keys: Any
+    values: Any
+    for row in data:
+        if isinstance(row, dict):
+            keys, values = row.keys(), row.values()
+        elif isinstance(row, (tuple, list)):
+            if hasattr(row, "__fields__"):
+                keys = row.__fields__
+            else:
+                keys = getattr(row, "_fields", names)
+            values = row
+            if keys is names:  # Generate the missing names like _infer_schema.
+                names.extend("_%d" % i for i in range(len(names) + 1, len(row) + 1))
+        else:
+            yield row
+            continue
+        if not seen or not seen.issuperset(zip(keys, map(type, values))):
+            yield row
+            fields = list(zip(keys, map(type, values)))
+            # With duplicate names, merging an equal row again can still change the schema.
+            if len({name for name, _ in fields}) == len(fields):
+                seen.update(f for f in fields if f[1] in simple_types)
+
+
 def _has_nulltype(dt: DataType) -> bool:
     """Return whether there is a NullType in `dt` or not"""
     if isinstance(dt, StructType):
