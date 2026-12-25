@@ -32,6 +32,7 @@ import org.apache.spark.sql.catalyst.{QualifiedTableName, TableIdentifier}
 import org.apache.spark.sql.catalyst.catalog._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.execution.datasources._
@@ -114,9 +115,12 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
             if (useCached) {
               Some(logical)
             } else {
-              // If the cached relation is not updated, we invalidate it right away.
-              catalogProxy.invalidateCachedTable(tableIdentifier)
-              None
+              retypedCached(logical, relation, pathsInMetastore, schemaInMetastore, expectedSchema,
+                partitionSchema).orElse {
+                // If the cached relation is not updated, we invalidate it right away.
+                catalogProxy.invalidateCachedTable(tableIdentifier)
+                None
+              }
             }
           case _ =>
             logWarningUnexpectedFileFormat(tableIdentifier, expectedFileFormat,
@@ -128,6 +132,47 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
         logWarningUnexpectedFileFormat(tableIdentifier, expectedFileFormat, other.toString)
         catalogProxy.invalidateCachedTable(tableIdentifier)
         None
+    }
+  }
+
+  /**
+   * The cached `logical` relation with the CHAR/VARCHAR typing of `schemaInMetastore`, if the two
+   * differ in nothing else: the relation was cached under other CHAR/VARCHAR typing
+   * (spark.sql.preserveCharVarcharTypeInfo or spark.sql.charVarchar.standardSemantics.enabled),
+   * such as by a reference to the table in a persisted view of other typing. The returned relation
+   * keeps the cached file index and its listing, as `FindDataSourceTable` does for data source
+   * tables, and the cached relation stays in the cache. A relation whose partition columns are
+   * typed otherwise is not derived, since its file index reports the partition schema.
+   */
+  private def retypedCached(
+      logical: LogicalRelation,
+      relation: HadoopFsRelation,
+      pathsInMetastore: Seq[Path],
+      schemaInMetastore: StructType,
+      expectedSchema: StructType,
+      partitionSchema: Option[StructType]): Option[LogicalRelation] = {
+    val fields = new FindDataSourceTable.FieldLookup(schemaInMetastore, sessionState.conf.resolver)
+    def retype(schema: StructType): StructType = StructType(schema.map { field =>
+      fields.find(field.name) match {
+        case Some(f) if CharVarcharUtils.getRawTypeString(f.metadata).isDefined =>
+          CharVarcharUtils.charVarcharField(field,
+            firstClassTypes = CharVarcharUtils.hasCharVarchar(f.dataType),
+            restoreDeclaredTypes = true)
+        case _ => field
+      }
+    })
+    logical.catalogTable.filter { _ =>
+      relation.location.rootPaths.toSet == pathsInMetastore.toSet &&
+        relation.bucketSpec.isEmpty &&
+        relation.partitionSchema == partitionSchema.getOrElse(StructType(Nil))
+    }.map { table =>
+      LogicalRelation(
+        relation.copy(dataSchema = retype(relation.dataSchema))(sparkSession),
+        table.copy(schema = retype(table.schema)))
+    }.filter { retyped =>
+      // The checks of `getCached` for a cached relation it reuses, against the re-typed relation.
+      DataTypeUtils.sameType(retyped.schema, schemaInMetastore) &&
+        retyped.catalogTable.exists(t => DataType.equalsStructurally(t.schema, expectedSchema))
     }
   }
 

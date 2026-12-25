@@ -274,9 +274,8 @@ case class CachedRDDBuilder(
   private var hasStrictFileSourceReads = true
 
   // The cache's materialization bookkeeping: a partition-keyed accumulator storing
-  // (rowCount, sizeInBytes) per partition. AQE creates a separate cache scan stage per reference to
-  // the same cache and each submits its own build job, so the same partition can be computed by
-  // several concurrent jobs (and speculative tasks); Spark has no global cross-executor "compute
+  // (rowCount, sizeInBytes) per partition. Concurrent queries building the same cache (and
+  // speculative tasks) can compute the same partition. Spark has no global cross-executor "compute
   // this partition once" barrier (only a per-executor write lock). Keying by partition id
   // (last-write-wins) means those duplicate completions cannot mark the cache loaded before every
   // partition has been computed -- which otherwise let AQE read rowCount 0 on a non-empty cache and

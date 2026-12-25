@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenContext
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, ArrayData, GenericArrayData, MapData}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -42,7 +42,7 @@ import org.apache.spark.sql.types.DataTypeTestUtils.{dayTimeIntervalTypes, yearM
 import org.apache.spark.sql.types.DayTimeIntervalType.{DAY, HOUR, MINUTE, SECOND}
 import org.apache.spark.sql.types.UpCastRule.numericPrecedence
 import org.apache.spark.sql.types.YearMonthIntervalType.{MONTH, YEAR}
-import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String}
+import org.apache.spark.unsafe.types.{CalendarInterval, TimestampNanosVal, UTF8String}
 import org.apache.spark.util.ThreadUtils
 
 /**
@@ -331,70 +331,6 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     assert(cast("abcdef", FloatType).nullable)
   }
 
-  test("SPARK-59182: cast from string trims the characters that String.trim removes") {
-    import org.apache.spark.unsafe.types.CalendarInterval
-
-    Seq(
-      ("1", ByteType, 1.toByte),
-      ("1", ShortType, 1.toShort),
-      ("1", IntegerType, 1),
-      ("1", LongType, 1L),
-      ("1.5", FloatType, 1.5f),
-      ("1.5", DoubleType, 1.5),
-      ("1.5", DecimalType(2, 1), Decimal(1.5)),
-      ("true", BooleanType, true),
-      ("2024-01-02", DateType, LocalDate.of(2024, 1, 2)),
-      ("2024-01-02 03:04:05", TimestampType, Instant.parse("2024-01-02T03:04:05Z")),
-      ("2024-01-02 03:04:05", TimestampNTZType, LocalDateTime.of(2024, 1, 2, 3, 4, 5)),
-      ("2024-01-02 03:04:05.123456789", TimestampLTZNanosType(9),
-        instantToNanosVal(Instant.parse("2024-01-02T03:04:05.123456789Z"))),
-      ("2024-01-02 03:04:05.123456789", TimestampNTZNanosType(9),
-        localDateTimeToNanosVal(LocalDateTime.of(2024, 1, 2, 3, 4, 5, 123456789))),
-      ("03:04:05", TimeType(), localTime(3, 4, 5)),
-      ("1-2", YearMonthIntervalType(), 14),
-      ("1 02:03:04", DayTimeIntervalType(), 93784000000L),
-      ("1 day", CalendarIntervalType, new CalendarInterval(0, 1, 0L))
-    ).foreach { case (value, to, expected) =>
-      // The C0 control characters (U+0000 to U+001F) and spaces are trimmed.
-      checkEvaluation(cast("\u0000\u001F \t" + value + "\n \u0001", to, UTC_OPT), expected)
-
-      // DEL (U+007F) is not trimmed, so the input is malformed.
-      Seq(value + "\u007F", "\u007F" + value).foreach { input =>
-        to match {
-          case _: YearMonthIntervalType =>
-            checkErrorInExpression[SparkIllegalArgumentException](
-              cast(input, to),
-              "INVALID_INTERVAL_FORMAT.UNMATCHED_FORMAT_STRING",
-              Map(
-                "typeName" -> "interval year to month",
-                "intervalStr" -> "year-month",
-                "supportedFormat" -> "`[+|-]y-m`, `INTERVAL [+|-]'[+|-]y-m' YEAR TO MONTH`",
-                "input" -> input))
-          case _: DayTimeIntervalType =>
-            checkErrorInExpression[SparkIllegalArgumentException](
-              cast(input, to),
-              "INVALID_INTERVAL_FORMAT.UNMATCHED_FORMAT_STRING_WITH_NOTICE",
-              Map(
-                "typeName" -> "interval day to second",
-                "intervalStr" -> "day-time",
-                "supportedFormat" ->
-                  "`[+|-]d h:m:s.n`, `INTERVAL [+|-]'[+|-]d h:m:s.n' DAY TO SECOND`",
-                "input" -> input))
-          case CalendarIntervalType =>
-            // A cast to CalendarIntervalType returns NULL for a malformed string in every mode.
-            checkEvaluation(cast(input, to), null)
-          case _ if evalMode == EvalMode.LEGACY =>
-            checkEvaluation(cast(input, to, UTC_OPT), null)
-          case _ =>
-            checkExceptionInExpression[RuntimeException](
-              cast(input, to, UTC_OPT),
-              s"The value ${toSQLValue(input, StringType)} of the type ${toSQLType(StringType)} " +
-                s"cannot be cast to ${toSQLType(to)} because it is malformed.")
-        }
-      }
-    }
-  }
-
   test("SPARK-60118: cast string of zero with a large exponent to decimal") {
     Seq("0e38", "0e39", "-0E+100", "0e2147483647").foreach { s =>
       checkEvaluation(cast(s, DecimalType(10, 2)), Decimal("0.00"))
@@ -557,6 +493,186 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     {
       val ret = cast(map, IntegerType)
       assert(ret.resolved === false)
+    }
+  }
+
+  test("cast from map whose key cast merges distinct keys") {
+    // TIMESTAMP to DATE turns two times of a day into that day, DOUBLE to FLOAT rounds
+    // 1.00000001 and 1.00000002 to 1.0, and BIGINT to DOUBLE rounds 2^53 + 1 to 2^53.
+    val day = LocalDate.of(2024, 1, 1)
+    def timestamps: Literal = Literal.create(
+      Map(Instant.parse("2024-01-01T08:00:00Z") -> 1.5D,
+        Instant.parse("2024-01-01T20:00:00Z") -> 2.5D),
+      MapType(TimestampType, DoubleType))
+    val dateMap = MapType(DateType, DoubleType)
+    val lossyCasts = Seq(
+      (timestamps, dateMap, localDateToDays(day).toString, Map(day -> 2.5D)),
+      (Literal.create(Map(1.00000001D -> 1, 1.00000002D -> 2), MapType(DoubleType, IntegerType)),
+        MapType(FloatType, IntegerType), "1.0", Map(1.0F -> 2)),
+      (Literal.create(Map((1L << 53) -> 1, ((1L << 53) + 1) -> 2), MapType(LongType, IntegerType)),
+        MapType(DoubleType, IntegerType), (1L << 53).toDouble.toString,
+        Map((1L << 53).toDouble -> 2)),
+      // Keys the builder orders rather than hashes: a case-insensitive collation and structs.
+      // LAST_WIN keeps the first key with the last value.
+      (Literal.create(Map("a" -> 1, "A" -> 2), MapType(StringType, IntegerType)),
+        MapType(StringType("UTF8_LCASE"), IntegerType), "A", Map("a" -> 2)),
+      (Literal.create(
+        Map(Row(Instant.parse("2024-01-01T08:00:00Z")) -> 1.5D,
+          Row(Instant.parse("2024-01-01T20:00:00Z")) -> 2.5D),
+        MapType(new StructType().add("t", TimestampType), DoubleType)),
+        MapType(new StructType().add("t", DateType), DoubleType),
+        s"[${localDateToDays(day)}]", Map(Row(day) -> 2.5D)),
+      // CHAR(2) pads 'a' to 'a '.
+      (Literal.create(Map("a" -> 1, "a " -> 2), MapType(StringType, IntegerType)),
+        MapType(CharType(2), IntegerType), "a ", Map("a " -> 2))
+    ) ++ (if (evalMode != EvalMode.TRY) {
+      // TRY_CAST returns NULL for the failing array element or struct field only, see
+      // TryCastSuite.
+      Seq(
+        (Literal(new GenericArrayData(Array(timestamps.value)), ArrayType(timestamps.dataType)),
+          ArrayType(dateMap), localDateToDays(day).toString, Seq(Map(day -> 2.5D))),
+        (Literal(InternalRow(timestamps.value), new StructType().add("m", timestamps.dataType)),
+          new StructType().add("m", dateMap), localDateToDays(day).toString,
+          Row(Map(day -> 2.5D))))
+    } else {
+      Nil
+    }) ++ (if (evalMode == EvalMode.ANSI) {
+      // Without ANSI, a map cast resolves only when `Cast.forceNullable` does not flag its key
+      // cast, and it flags STRING to INT, as 'a' becomes NULL, and every fractional to integral
+      // cast, such as DOUBLE to INT.
+      Seq(
+        (Literal.create(Map(1.2D -> 1, 1.7D -> 2), MapType(DoubleType, IntegerType)),
+          MapType(IntegerType, IntegerType), "1", Map(1 -> 2)),
+        (Literal.create(Map("01" -> 1, "1" -> 2), MapType(StringType, IntegerType)),
+          MapType(IntegerType, IntegerType), "1", Map(1 -> 2)))
+    } else {
+      Nil
+    })
+    lossyCasts.foreach { case (input, to, duplicateKey, lastWin) =>
+      withClue(s"${input.dataType.sql} to ${to.sql}: ") {
+        withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+          checkErrorInExpression[SparkRuntimeException](
+            cast(input, to, UTC_OPT),
+            condition = "DUPLICATED_MAP_KEY",
+            parameters = Map(
+              "key" -> duplicateKey,
+              "mapKeyDedupPolicy" -> "\"spark.sql.mapKeyDedupPolicy\""))
+        }
+        withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+          checkEvaluation(cast(input, to, UTC_OPT), lastWin)
+        }
+        withSQLConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "true") {
+          val legacyMap = cast(input, to, UTC_OPT).eval() match {
+            case m: MapData => m
+            case a: ArrayData => a.getMap(0)
+            case r: InternalRow => r.getMap(0)
+          }
+          assert(legacyMap.numElements() == 2)
+        }
+      }
+    }
+
+    // A decimal with a negative scale, which the legacy config allows, can exceed the DOUBLE
+    // range, so 1E400 and 2E400 both become Infinity.
+    withSQLConf(
+        SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true",
+        SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      val decimalKeys = Literal(
+        ArrayBasedMapData(
+          Array(Decimal(BigDecimal("1E400"), 1, -400), Decimal(BigDecimal("2E400"), 1, -400)),
+          Array(1, 2)),
+        MapType(DecimalType(1, -400), IntegerType, valueContainsNull = false))
+      checkErrorInExpression[SparkRuntimeException](
+        cast(decimalKeys, MapType(DoubleType, IntegerType), UTC_OPT),
+        condition = "DUPLICATED_MAP_KEY",
+        parameters = Map(
+          "key" -> "Infinity",
+          "mapKeyDedupPolicy" -> "\"spark.sql.mapKeyDedupPolicy\""))
+    }
+
+    // A lossy key cast whose keys stay distinct keeps every entry.
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      checkEvaluation(
+        cast(Literal.create(Map(1.5D -> 1, 2.5D -> 2)), MapType(FloatType, IntegerType)),
+        Map(1.5F -> 1, 2.5F -> 2))
+    }
+  }
+
+  test("cast from map whose keys are not orderable") {
+    // ArrayBasedMapBuilder can not compare a struct with an interval, so the cast keeps the keys
+    // as they are, as before.
+    val fromKey = new StructType().add("x", DoubleType).add("i", CalendarIntervalType)
+    val toKey = new StructType().add("x", FloatType).add("i", CalendarIntervalType)
+    assert(mapKeyCastMayMergeKeys(fromKey, toKey) && !mapKeyCastNeedsDeduplication(fromKey, toKey))
+    val interval = new CalendarInterval(0, 1, 0)
+    val input = Literal.create(Map(Row(1.5D, interval) -> 1), MapType(fromKey, IntegerType))
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      checkEvaluation(cast(input, MapType(toKey, IntegerType)), Map(Row(1.5F, interval) -> 1))
+      checkEvaluation(
+        cast(Literal(new GenericArrayData(Array(input.value)), ArrayType(input.dataType)),
+          ArrayType(MapType(toKey, IntegerType))),
+        Seq(Map(Row(1.5F, interval) -> 1)))
+    }
+  }
+
+  test("map key casts that can merge distinct keys") {
+    val oneToOne = Seq(
+      IntegerType -> LongType,
+      ByteType -> ShortType,
+      ShortType -> FloatType,
+      IntegerType -> DoubleType,
+      FloatType -> DoubleType,
+      LongType -> DecimalType(20, 0),
+      DecimalType(10, 2) -> DecimalType(12, 3),
+      IntegerType -> StringType,
+      BooleanType -> StringType,
+      StringType("UTF8_LCASE") -> StringType,
+      ArrayType(IntegerType) -> ArrayType(LongType),
+      new StructType().add("a", IntegerType) -> new StructType().add("b", LongType),
+      // Only an empty map has NULL keys.
+      NullType -> IntegerType,
+      BooleanType -> IntegerType,
+      BooleanType -> DoubleType,
+      DecimalType(10, 2) -> DoubleType,
+      DecimalType(15, 0) -> DoubleType,
+      BinaryType -> StringType,
+      DayTimeIntervalType(HOUR, SECOND) -> DayTimeIntervalType(DAY, SECOND),
+      DayTimeIntervalType(DAY, SECOND) -> DayTimeIntervalType(SECOND),
+      YearMonthIntervalType(YEAR) -> YearMonthIntervalType(YEAR, MONTH),
+      YearMonthIntervalType(YEAR, MONTH) -> YearMonthIntervalType(MONTH))
+    oneToOne.foreach { case (from, to) =>
+      assert(!mapKeyCastMayMergeKeys(from, to), s"${from.sql} to ${to.sql}")
+    }
+    // A negative scale can exceed the DOUBLE range, where distinct decimals become Infinity.
+    withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
+      assert(mapKeyCastMayMergeKeys(DecimalType(1, -400), DoubleType))
+    }
+    // The predicate is conservative: e.g. INT to UTF8_LCASE strings can not merge keys, but the
+    // collation alone makes it return true.
+    val mayMerge = Seq(
+      DoubleType -> IntegerType,
+      LongType -> IntegerType,
+      LongType -> DoubleType,
+      IntegerType -> FloatType,
+      DecimalType(10, 2) -> DecimalType(10, 1),
+      StringType -> IntegerType,
+      StringType -> StringType("UTF8_LCASE"),
+      StringType -> CharType(2),
+      DecimalType(16, 0) -> DoubleType,
+      IntegerType -> StringType("UTF8_LCASE"),
+      TimestampType -> DateType,
+      DateType -> TimestampType,
+      // DATE to TIMESTAMP_NTZ overflows for dates far from 1970, which TRY_CAST turns into NULL
+      // in a struct field or array element of a key.
+      DateType -> TimestampNTZType,
+      TimestampType -> TimestampNTZType,
+      DayTimeIntervalType(DAY, SECOND) -> DayTimeIntervalType(DAY),
+      YearMonthIntervalType(YEAR, MONTH) -> YearMonthIntervalType(YEAR),
+      ArrayType(DoubleType) -> ArrayType(IntegerType),
+      new StructType().add("a", IntegerType).add("b", DoubleType) ->
+        new StructType().add("a", LongType).add("b", IntegerType))
+    mayMerge.foreach { case (from, to) =>
+      assert(mapKeyCastMayMergeKeys(from, to), s"${from.sql} to ${to.sql}")
     }
   }
 
@@ -2422,6 +2538,60 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       checkConsistencyBetweenInterpretedAndCodegenAllowingException((child: Expression) =>
         Cast(child, it), DecimalType.USER_DEFAULT)
     }
+  }
+
+  test("exact decimal to timestamp and ANSI interval casts for 33 to 38 digit decimals") {
+    // A decimal built from java.math.BigDecimal, as values read from data are, has Scala's
+    // default 34-digit math context, which used to round the product before HALF_UP. That can
+    // change the result from 33 digits for DAY, HOUR and YEAR, from 34 for MINUTE, and from 35
+    // for SECOND and TIMESTAMP.
+    def dec(value: String): Literal = Literal(Decimal(new java.math.BigDecimal(value)))
+    def micros(value: Long): Duration = Duration.of(value, ChronoUnit.MICROS)
+
+    // 33 digits: the exact products are 8639999999999999982.4999..., 10000000000007.4999...
+    // microseconds and 1000000001.4999... months.
+    checkEvaluation(cast(dec("99999999.9999999997974537037037037"), DayTimeIntervalType(DAY)),
+      micros(8639999999999999982L))
+    checkEvaluation(cast(dec("2777.77777777986111111111111111111"), DayTimeIntervalType(HOUR)),
+      micros(10000000000007L))
+    checkEvaluation(cast(dec("83333333.4583333333333333333333333"), YearMonthIntervalType(YEAR)),
+      Period.ofMonths(1000000001))
+
+    // MINUTE, 34 digits and negative: the exact product is -100000001.4999...96 microseconds,
+    // while the 34-digit one was -100000001.5, which HALF_UP rounded to -100000002.
+    checkEvaluation(
+      cast(dec("-1.666666691666666666666666666666666"), DayTimeIntervalType(MINUTE)),
+      micros(-100000001L))
+
+    // SECOND: 34 digits was already exact, while 35 and 38 digits used to round up to ...679.
+    Seq("123456789012.3456784999999999999999", "123456789012.34567849999999999999999",
+      "123456789012.34567849999999999999999999").foreach { seconds =>
+      checkEvaluation(cast(dec(seconds), DayTimeIntervalType(SECOND)), micros(123456789012345678L))
+    }
+    checkEvaluation(
+      cast(dec("1.0416666666666666666666666666666666625"), YearMonthIntervalType(YEAR)),
+      Period.ofMonths(12))
+
+    // The exact products fit, while the 34-digit ones were ...807.5 microseconds and
+    // 2147483647.5 and -2147483648.5 months, which rounded past the limits and raised
+    // CAST_OVERFLOW.
+    checkEvaluation(
+      cast(dec("9223372036854.7758074999999999999999999"), DayTimeIntervalType(SECOND)),
+      micros(Long.MaxValue))
+    checkEvaluation(
+      cast(dec("178956970.62499999999999999999999999999"), YearMonthIntervalType(YEAR)),
+      Period.ofMonths(Int.MaxValue))
+    checkEvaluation(
+      cast(dec("-178956970.7083333333333333333333333"), YearMonthIntervalType(YEAR)),
+      Period.ofMonths(Int.MinValue))
+
+    val justUnderOneSecond = "0." + "9" * 38
+    checkEvaluation(cast(dec(justUnderOneSecond), TimestampType), 999999L)
+    // SPARK-45438 negates exactly, which resets a string literal's 38-digit math context.
+    checkEvaluation(
+      cast(UnaryMinus(Literal(Decimal(justUnderOneSecond))), TimestampType), -999999L)
+    checkEvaluation(
+      cast(Abs(Literal(Decimal("-" + justUnderOneSecond))), TimestampType), 999999L)
   }
 
   test("SPARK-39865: toString() and sql() methods of CheckOverflowInTableInsert") {

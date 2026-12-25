@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.expressions.{Cast, Expression, UpCast}
 import org.apache.spark.sql.catalyst.expressions.objects.LambdaVariable
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{AtomicType, DataType, DecimalType, StringType}
+import org.apache.spark.sql.types.{AtomicType, DataType, DecimalType, StringType, UuidType}
 
 object UpCastResolution extends SQLConfHelper {
   def resolve(unresolvedUpCast: UpCast): Expression = unresolvedUpCast match {
@@ -47,7 +47,7 @@ object UpCastResolution extends SQLConfHelper {
 
     case UpCast(child, target: AtomicType, _)
         if conf.getConf(SQLConf.LEGACY_LOOSE_UPCAST) &&
-        child.dataType.isInstanceOf[StringType] =>
+        child.dataType.isInstanceOf[StringType] && target != UuidType =>
       Cast(child, target.asNullable)
 
     case unresolvedUpCast @ UpCast(child, _, walkedTypePath)

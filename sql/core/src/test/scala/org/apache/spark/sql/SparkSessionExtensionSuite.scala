@@ -457,6 +457,26 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
     }
   }
 
+  test("SPARK-62157: an injected table function named object is listed") {
+    val (_, info, builder) = MyExtensions.myTableFunction
+    val extensions = create { extensions =>
+      extensions.injectTableFunction((FunctionIdentifier("object"), info, builder))
+    }
+    withSession(extensions) { session =>
+      Seq("false", "true").foreach { enabled =>
+        session.conf.set(SQLConf.OBJECT_TYPE_ENABLED.key, enabled)
+        assert(session.sql("SELECT * FROM object()").collect().length == 2)
+        assert(session.sql("SHOW FUNCTIONS LIKE 'object'").collect().toSeq == Seq(Row("object")))
+        assert(session.catalog.listFunctions().collect().count(_.name == "object") == 1)
+      }
+      session.conf.set(SQLConf.OBJECT_TYPE_ENABLED.key, "false")
+      val catalog = session.sessionState.catalog
+      assert(catalog.listFunctions("default", "object") ==
+        Seq((FunctionIdentifier("object"), "SYSTEM")))
+      assert(catalog.lookupFunctionInfo(FunctionIdentifier("object")).getClassName == "noClass")
+    }
+  }
+
   case class MyHintRule(spark: SparkSession) extends Rule[LogicalPlan] {
     val MY_HINT_NAME = Set("CONVERT_TO_EMPTY")
 
