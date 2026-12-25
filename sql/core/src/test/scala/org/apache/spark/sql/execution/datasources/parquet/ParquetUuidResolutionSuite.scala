@@ -18,18 +18,23 @@
 package org.apache.spark.sql.execution.datasources.parquet
 
 import java.io.File
+import java.util.UUID
 
 import org.apache.hadoop.fs.{FileStatus, Path}
+import org.apache.parquet.io.api.Binary
+import org.apache.parquet.schema.{LogicalTypeAnnotation, Types}
+import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.{BINARY, FIXED_LEN_BYTE_ARRAY}
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row, SparkSession}
 import org.apache.spark.sql.catalyst.{QualifiedTableName, TableIdentifier}
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
+import org.apache.spark.sql.catalyst.util.UuidUtils
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.Trigger
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{BinaryType, DataType, StructType, UuidType}
+import org.apache.spark.sql.types.{BinaryType, DataType, MetadataBuilder, StringType, StructType, UuidType}
 import org.apache.spark.util.LexicalThreadLocal
 
 class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedSparkSession {
@@ -83,6 +88,92 @@ class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedS
           }
         }
       }
+  }
+
+  gridTest("a cached Parquet relation follows field ID reads")(Seq(BinaryType, StringType)) {
+    storedType =>
+      // One field matches by ID and another by name. Either one can be UUID-annotated.
+      val uuidMatchesById = storedType == BinaryType
+      val uuidName = if (uuidMatchesById) "new_name" else "x"
+      val binaryName = if (uuidMatchesById) "old_name" else "y"
+      val name = if (uuidMatchesById) binaryName else uuidName
+      val physical = Types.buildMessage()
+        .optional(FIXED_LEN_BYTE_ARRAY).length(16).as(LogicalTypeAnnotation.uuidType())
+        .id(if (uuidMatchesById) 42 else 43).named(uuidName)
+        .optional(BINARY).id(if (uuidMatchesById) 43 else 42).named(binaryName).named("root")
+      val metadata = new MetadataBuilder().putLong(ParquetUtils.FIELD_ID_METADATA_KEY, 42).build()
+      val stored = new StructType().add(name, storedType, nullable = true, metadata = metadata)
+      val uuid = UUID.fromString(id)
+      val plain = Binary.fromString("plain")
+      withTempDir { dir =>
+        val path = new Path(new Path(dir.toURI), "part")
+        ParquetUuidSuite.writeWithFooter(path, physical, stored) { row =>
+          row.add(uuidName, Binary.fromConstantByteArray(UuidUtils.toBytes(uuid)))
+          row.add(binaryName, plain)
+        }
+        withTable("src") {
+          createInferredTable(dir)
+          withAllParquetReaders {
+            for (useId <- Seq(true, false)) {
+              withSQLConf(
+                  preview -> "true",
+                  SQLConf.PARQUET_FIELD_ID_READ_ENABLED.key -> useId.toString) {
+                val df = spark.table("src").select(name)
+                val expectUuid = useId == uuidMatchesById
+                assert(df.schema(name).dataType == (if (expectUuid) UuidType else storedType))
+                val other = if (storedType == BinaryType) plain.getBytes else "plain"
+                checkAnswer(df, Row(if (expectUuid) uuid else other))
+              }
+            }
+          }
+        }
+      }
+  }
+
+  test("a cached Parquet relation follows case sensitivity") {
+    val physical = Types.buildMessage()
+      .optional(FIXED_LEN_BYTE_ARRAY).length(16).as(LogicalTypeAnnotation.uuidType())
+      .named("ID").named("root")
+    val stored = new StructType().add("id", BinaryType)
+    val uuid = UUID.fromString(id)
+    withTempDir { dir =>
+      val path = new Path(new Path(dir.toURI), "part")
+      ParquetUuidSuite.writeWithFooter(path, physical, stored) { row =>
+        row.add("ID", Binary.fromConstantByteArray(UuidUtils.toBytes(uuid)))
+      }
+      withTable("src") {
+        createInferredTable(dir)
+        withAllParquetReaders {
+          for (sensitive <- Seq(false, true)) {
+            withSQLConf(preview -> "true", SQLConf.CASE_SENSITIVE.key -> sensitive.toString) {
+              val df = spark.table("src")
+              assert(df.schema("id").dataType == (if (sensitive) BinaryType else UuidType))
+              checkAnswer(df, Row(if (sensitive) null else uuid))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("a preview change reuses a cached Parquet schema without UUID or BINARY") {
+    withTempPath { dir =>
+      sql("SELECT 1 AS n").write.parquet(dir.getPath)
+      withTable("src") {
+        createInferredTable(dir)
+        val catalog = spark.sessionState.catalog
+        val name = QualifiedTableName("spark_catalog", "default", "src")
+        withSQLConf(preview -> "true") {
+          checkAnswer(spark.table("src"), Row(1))
+          val cached = catalog.getCachedTable(name)
+          assert(cached != null)
+          withSQLConf(preview -> "false") {
+            checkAnswer(spark.table("src"), Row(1))
+            assert(catalog.getCachedTable(name) eq cached)
+          }
+        }
+      }
+    }
   }
 
   private def providerChangingPreviewTo(enabled: Boolean): String = {
@@ -162,7 +253,10 @@ class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedS
 
   test("nested Parquet inference restores the outer UUID record after a failure") {
     def infer(enabled: Boolean): Unit = {
-      withSQLConf(preview -> enabled.toString) {
+      withSQLConf(
+          preview -> enabled.toString,
+          SQLConf.CASE_SENSITIVE.key -> (!enabled).toString,
+          SQLConf.PARQUET_FIELD_ID_READ_ENABLED.key -> enabled.toString) {
         ParquetFileFormat.readSchema(Seq.empty, spark)
       }
     }
@@ -175,7 +269,8 @@ class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedS
       }
       infer(true)
     }
-    assert(settings == Set(true))
+    assert(settings == Set(ParquetFileFormat.UuidInferenceSettings(
+      uuidTypeEnabled = true, caseSensitive = false, useFieldId = true)))
   }
 
   test("a persistent view populates the cache with the session's UUID inference setting") {
