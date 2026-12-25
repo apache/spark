@@ -91,6 +91,12 @@ import org.apache.spark.util.Utils
 
 object SparkConnectPlanner {
 
+  private[connect] def decodeDataType(t: proto.DataType, session: SparkSession): DataType = {
+    val dataType = DataTypeProtoConverter.toCatalystType(t)
+    TypeUtils.failIfVectorTypeDisabled(dataType, session.sessionState.conf)
+    dataType
+  }
+
   /**
    * Context for transforming the relation returned by a pipeline flow during its analysis.
    *
@@ -913,7 +919,7 @@ class SparkConnectPlanner private (
         InternalOutputModes(rel.getOutputMode)
       }
 
-      val stateSchema = DataTypeProtoConverter.toCatalystType(rel.getStateSchema) match {
+      val stateSchema = SparkConnectPlanner.decodeDataType(rel.getStateSchema, session) match {
         case s: StructType => s
         case other =>
           throw InvalidInputErrors.invalidSchemaTypeNonStruct(other)
@@ -1598,7 +1604,7 @@ class SparkConnectPlanner private (
     t.getKindCase match {
       case proto.DataType.KindCase.UNPARSED =>
         parseDatatypeString(t.getUnparsed.getDataTypeString)
-      case _ => DataTypeProtoConverter.toCatalystType(t)
+      case _ => SparkConnectPlanner.decodeDataType(t, session)
     }
   }
 
@@ -1720,9 +1726,12 @@ class SparkConnectPlanner private (
     }
   }
 
-  private def toStructTypeOrWrap(dt: DataType): StructType = dt match {
-    case s: StructType => s
-    case d => StructType(Seq(StructField("value", d)))
+  private def toStructTypeOrWrap(dt: DataType): StructType = {
+    TypeUtils.failIfVectorTypeDisabled(dt, session.sessionState.conf)
+    dt match {
+      case s: StructType => s
+      case d => StructType(Seq(StructField("value", d)))
+    }
   }
 
   private def normalizeLocalRelationType(dt: DataType): DataType = dt match {
@@ -1830,7 +1839,9 @@ class SparkConnectPlanner private (
       schema,
       StructType.fromDDL,
       fallbackParser = DataType.fromJson) match {
-      case s: StructType => s
+      case s: StructType =>
+        TypeUtils.failIfVectorTypeDisabled(s, session.sessionState.conf)
+        s
       case other => throw InvalidInputErrors.invalidSchemaStringNonStructType(schema, other)
     }
   }
@@ -1939,7 +1950,7 @@ class SparkConnectPlanner private (
     def dataFrameReader = {
       val reader = session.read
       if (rel.hasSchema) {
-        DataTypeProtoConverter.toCatalystType(rel.getSchema) match {
+        SparkConnectPlanner.decodeDataType(rel.getSchema, session) match {
           case s: StructType => reader.schema(s)
           case other => throw InvalidInputErrors.invalidSchemaTypeNonStruct(other)
         }

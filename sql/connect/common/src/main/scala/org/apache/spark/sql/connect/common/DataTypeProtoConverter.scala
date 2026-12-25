@@ -22,6 +22,7 @@ import scala.jdk.CollectionConverters._
 import org.apache.spark.connect.proto
 import org.apache.spark.sql.catalyst.util.CollationFactory
 import org.apache.spark.sql.connect.common.types.ops.ConnectTypeOps
+import org.apache.spark.sql.errors.DataTypeErrors
 import org.apache.spark.sql.types._
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.SparkClassUtils
@@ -64,6 +65,12 @@ object DataTypeProtoConverter {
         toCatalystDayTimeIntervalType(t.getDayTimeInterval)
 
       case proto.DataType.KindCase.ARRAY => toCatalystArrayType(t.getArray)
+      case proto.DataType.KindCase.VECTOR =>
+        val vector = t.getVector
+        if (!vector.hasElementType) {
+          throw DataTypeErrors.missingVectorCoordinateTypeError()
+        }
+        VectorDataType(toCatalystType(vector.getElementType), vector.getDimension)
       case proto.DataType.KindCase.STRUCT => toCatalystStructType(t.getStruct)
       case proto.DataType.KindCase.MAP => toCatalystMapType(t.getMap)
       case proto.DataType.KindCase.VARIANT => VariantType
@@ -278,6 +285,16 @@ object DataTypeProtoConverter {
               .setStartField(startField)
               .setEndField(endField)
               .build())
+          .build()
+
+      case VectorDataType(elementType, dimension) =>
+        proto.DataType
+          .newBuilder()
+          .setVector(
+            proto.DataType.Vector
+              .newBuilder()
+              .setElementType(toConnectProtoTypeInternal(elementType, bytesToBinary))
+              .setDimension(dimension))
           .build()
 
       case ArrayType(elementType: DataType, containsNull: Boolean) =>

@@ -27,6 +27,7 @@ import org.apache.spark.internal.LogKeys.BYTE_SIZE
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.encoders.RowEncoder
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.classic.{DataFrame, Dataset}
 import org.apache.spark.sql.connect.common.{DataTypeProtoConverter, InvalidPlanInput, StorageLevelProtoConverter}
 import org.apache.spark.sql.connect.planner.SparkConnectPlanner
@@ -96,6 +97,7 @@ private[connect] class SparkConnectAnalyzeHandler(
       case proto.AnalyzePlanRequest.AnalyzeCase.SCHEMA =>
         val rel = transformRelationPlan(request.getSchema.getPlan)
         val schema = getDataFrameWithoutExecuting(rel).schema
+        TypeUtils.failIfVectorTypeDisabled(schema, session.sessionState.conf)
         builder.setSchema(
           proto.AnalyzePlanResponse.Schema
             .newBuilder()

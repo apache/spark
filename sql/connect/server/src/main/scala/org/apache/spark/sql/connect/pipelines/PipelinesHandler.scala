@@ -36,7 +36,7 @@ import org.apache.spark.sql.catalyst.analysis.{OptionalReferences, PlanWithUnres
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.plans.logical.{Command, CreateNamespace, CreateTable, CreateTableAsSelect, CreateView, DescribeRelation, DescribeTablePartition, DropView, ExecutableDuringAnalysis, InsertIntoDir, InsertIntoStatement, LogicalPlan, RenameTable, ShowColumns, ShowCreateTable, ShowFunctions, ShowTableProperties, ShowTables, ShowViews, Union, UnresolvedInsert, UnresolvedWith}
 import org.apache.spark.sql.classic.ClassicConversions._
-import org.apache.spark.sql.connect.common.DataTypeProtoConverter
+import org.apache.spark.sql.connect.planner.SparkConnectPlanner
 import org.apache.spark.sql.connect.service.SessionHolder
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.command.{ShowCatalogsCommand, ShowNamespacesCommand}
@@ -285,8 +285,8 @@ private[connect] object PipelinesHandler extends Logging {
             specifiedSchema = tableDetails.getSchemaCase match {
               case proto.PipelineCommand.DefineOutput.TableDetails.SchemaCase.SCHEMA_DATA_TYPE =>
                 Some(
-                  DataTypeProtoConverter
-                    .toCatalystType(tableDetails.getSchemaDataType)
+                  SparkConnectPlanner
+                    .decodeDataType(tableDetails.getSchemaDataType, sessionHolder.session)
                     .asInstanceOf[StructType])
               case proto.PipelineCommand.DefineOutput.TableDetails.SchemaCase.SCHEMA_STRING =>
                 Some(StructType.fromDDL(tableDetails.getSchemaString))

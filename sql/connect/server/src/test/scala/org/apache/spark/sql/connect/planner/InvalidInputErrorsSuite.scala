@@ -17,10 +17,11 @@
 
 package org.apache.spark.sql.connect.planner
 
+import org.apache.spark.SparkIllegalArgumentException
 import org.apache.spark.connect.proto
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.catalyst.plans.PlanTest
-import org.apache.spark.sql.connect.common.{DataTypeProtoConverter, InvalidPlanInput}
+import org.apache.spark.sql.connect.common.{DataTypeProtoConverter, InvalidPlanInput, ProtoDataTypes}
 import org.apache.spark.sql.connect.planner.{InvalidInputErrors, SparkConnectPlanTest}
 import org.apache.spark.sql.types._
 
@@ -136,6 +137,55 @@ class InvalidInputErrorsSuite extends PlanTest with SparkConnectPlanTest {
       if (testCase.expectedErrorCondition.startsWith("CONNECT_INVALID_PLAN")) {
         assert(exception.getSqlState == "56K00")
       }
+    }
+  }
+
+  test("SPARK-62990: VECTOR requires a supported coordinate type and a valid dimension") {
+    def decode(vector: proto.DataType.Vector.Builder): DataType = {
+      val dataType = proto.DataType.newBuilder().setVector(vector).build()
+      DataTypeProtoConverter.toCatalystType(dataType)
+    }
+
+    val dimensions = Seq(None, Some(0), Some(-1), Some(16385))
+    dimensions.foreach { dimension =>
+      val vector = proto.DataType.Vector.newBuilder().setElementType(ProtoDataTypes.FloatType)
+      dimension.foreach(vector.setDimension)
+      checkError(
+        exception = intercept[SparkIllegalArgumentException](decode(vector)),
+        condition = "INVALID_VECTOR_TYPE.DIMENSION",
+        parameters =
+          Map("dimension" -> dimension.getOrElse(0).toString, "maxDimension" -> "16384"))
+    }
+
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        decode(proto.DataType.Vector.newBuilder().setDimension(3))
+      },
+      condition = "INVALID_VECTOR_TYPE.COORDINATE_TYPE_MISSING",
+      parameters = Map.empty[String, String])
+
+    checkError(
+      exception = intercept[InvalidPlanInput] {
+        decode(
+          proto.DataType.Vector
+            .newBuilder()
+            .setElementType(proto.DataType.getDefaultInstance)
+            .setDimension(3))
+      },
+      condition = "CONNECT_INVALID_PLAN.DATA_TYPE_UNSUPPORTED_PROTO_TO_CATALYST",
+      parameters = Map("kindCase" -> "KIND_NOT_SET"))
+
+    Seq(IntegerType, ArrayType(FloatType), VectorDataType(DoubleType, 2)).foreach { invalid =>
+      val vector = proto.DataType.Vector
+        .newBuilder()
+        .setDimension(3)
+        .setElementType(DataTypeProtoConverter.toConnectProtoType(invalid))
+      checkError(
+        exception = intercept[SparkIllegalArgumentException](decode(vector)),
+        condition = "INVALID_VECTOR_TYPE.COORDINATE_TYPE",
+        parameters = Map(
+          "coordinateType" -> s"\"${invalid.sql}\"",
+          "supportedTypes" -> "\"FLOAT\", \"DOUBLE\""))
     }
   }
 
