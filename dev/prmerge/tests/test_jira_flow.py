@@ -722,6 +722,10 @@ class ChooseJiraAssigneeTests(unittest.TestCase):
         self.assertIn("cannot be assigned, add to contributors role", user_input.call_args[0][0])
         self.assertIn("DRY-RUN: would add user 'bob' to the SPARK contributors role.", output)
         self.assertIn("DRY-RUN: would assign JIRA SPARK-1234 to 'bob'.", output)
+        # One lookup: the assign after the rehearsed grant does not search again.
+        client.search_assignable_users_for_issues.assert_called_once_with(
+            "bob", issueKey="SPARK-1234", maxResults=1000
+        )
         client.project_role.assert_not_called()
         client._session.put.assert_not_called()
 
@@ -732,6 +736,9 @@ class ChooseJiraAssigneeTests(unittest.TestCase):
         self.assertIs(outcome, self.bob)
         self.assertEqual(user_input.call_count, 1)
         self.assertIn("DRY-RUN: would assign JIRA SPARK-1234 to 'bob'.", output)
+        client.search_assignable_users_for_issues.assert_called_once_with(
+            "bob", issueKey="SPARK-1234", maxResults=1000
+        )
         client._session.put.assert_not_called()
 
 
