@@ -2127,6 +2127,37 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("with day bins on an exact grid GAP FILL fails on the times where TIME_BUCKET fails") {
+    // In UTC, `GapFillBins.binOf` finds the bin of a time without the calendar search of
+    // TIME_BUCKET, so this ties the two: both fail exactly on the times whose next bucket start
+    // does not fit in a long, which are those from the start of the last such bucket on. Each
+    // time is a bin start, so GAP FILL adds no bin start before it, which would be after the
+    // year 9999 and fail for that reason.
+    val lastBucketStart = Long.MaxValue / MICROS_PER_DAY * MICROS_PER_DAY
+    val epoch = "TIMESTAMP '1970-01-01 00:00:00'"
+    def isOverflow(e: Throwable): Boolean = Iterator.iterate(e)(_.getCause)
+      .takeWhile(_ != null).exists(_.isInstanceOf[ArithmeticException])
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true",
+      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      Seq(lastBucketStart - 2 * MICROS_PER_DAY, lastBucketStart - MICROS_PER_DAY,
+          lastBucketStart).foreach { time =>
+        val timeBucketFails = try {
+          sql(s"SELECT unix_micros(time_bucket(INTERVAL 1 DAY, timestamp_micros($time), " +
+            s"$epoch))").collect()
+          false
+        } catch {
+          case e: Exception if isOverflow(e) => true
+        }
+        assert(timeBucketFails == (time >= lastBucketStart), time)
+        // One row on a bin start, so GAP FILL adds no row and outputs no bin start, and only
+        // finds the bin.
+        val gapFill = s"SELECT unix_micros(ts) FROM VALUES (timestamp_micros($time)) AS t(ts) " +
+          s"GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 1 DAY ALIGN TO $epoch)"
+        if (timeBucketFails) checkOverflow(gapFill) else checkAnswer(sql(gapFill), Row(time))
+      }
+    }
+  }
+
   test("a next bin start that does not fit in a long raises no error with bins under a day") {
     // The check of the added rows finds no bin start after the first row, so GAP FILL gives
     // only the input rows.
