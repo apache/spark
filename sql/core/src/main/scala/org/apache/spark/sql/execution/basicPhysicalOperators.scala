@@ -205,9 +205,9 @@ trait GeneratePredicateHelper extends PredicateHelper {
   }
 
   /**
-   * Generates the states of the common subexpressions analyzed in `equivalentExpressions` to
-   * eliminate, for `generatePredicateCode`, with the code of the input columns hidden so no state
-   * carries a column's code. Generating a state reads the columns it needs from `ctx.currentVars`,
+   * Generates the states of the common subexpressions `commonExprs` to eliminate, for
+   * `generatePredicateCode`, with the code of the input columns hidden so no state carries a
+   * column's code. Generating a state reads the columns it needs from `ctx.currentVars`,
    * taking their code into the state's own code (or, when the states are split into functions,
    * into `exprCodesNeedEvaluate`). If it took a column's code, `generatePredicateCode` could no
    * longer load the column itself: a conjunct before the first state that references the column
@@ -225,12 +225,12 @@ trait GeneratePredicateHelper extends PredicateHelper {
    */
   protected def subExprStatesToEliminate(
       ctx: CodegenContext,
-      equivalentExpressions: EquivalentExpressions,
+      commonExprs: Seq[Expression],
       input: Seq[ExprCode]): Map[ExpressionEquals, SubExprEliminationState] = {
     val savedVars = ctx.currentVars
     ctx.currentVars = input.map(_.copy(code = EmptyBlock)).toIndexedSeq
     try {
-      val subExprs = ctx.subexpressionEliminationForWholeStageCodegen(equivalentExpressions)
+      val subExprs = ctx.commonSubexpressionEliminationForWholeStageCodegen(commonExprs)
       assert(subExprs.exprCodesNeedEvaluate.isEmpty,
         "the states must not carry the code of an input column, see subExprStatesToEliminate")
       subExprs.states
@@ -321,7 +321,7 @@ trait GeneratePredicateHelper extends PredicateHelper {
    * caller must have generated them with the code of the input columns hidden (see
    * `subExprStatesToEliminate`), so no state carries a column's code; this code then loads each
    * column itself, before the first check or conjunct that reads it, and a state after the loads
-   * of the conjunct that first references it (4).
+   * of the first conjunct that always evaluates it (4).
    *
    * The conjuncts are generated one by one, loading a column only when it is needed, so that a
    * FALSE conjunct skips the rest. This is very perf sensitive. The invariants:
@@ -335,10 +335,14 @@ trait GeneratePredicateHelper extends PredicateHelper {
    *     are evaluated in the order of the condition, as `And.eval` does (SPARK-60315): the ones
    *     written before a conjunct go before it, see `precedingNotNullChecks`, and (2) does not
    *     move a check written after it.
-   *  4. A common subexpression is evaluated right before the first conjunct that references it,
-   *     so not on a row that an earlier conjunct drops, and after the checks of that conjunct:
-   *     its state is computed with the checked columns non-nullable, and would otherwise hold
-   *     the NULL of such a column, which the code reading the state does not expect.
+   *  4. A common subexpression is evaluated right before the first conjunct that always
+   *     evaluates it, see `CodegenContext.firstReferencingExpression`, so not on a row that an
+   *     earlier conjunct drops, and after the checks of that conjunct: its state is computed with
+   *     the checked columns non-nullable, and would otherwise hold the NULL of such a column,
+   *     which the code reading the state does not expect. A conjunct reads only the states
+   *     evaluated before it, and evaluates its other occurrences itself, such as one in a branch
+   *     of its CASE WHEN, so that it does not raise an error there on a row where the branch is
+   *     not taken (SPARK-60774).
    *  5. The checks are bound with the nullability the child produced, unlike the states, so they
    *     are generated without the states.
    *  6. The checks left are generated after all the conjuncts.
@@ -356,13 +360,30 @@ trait GeneratePredicateHelper extends PredicateHelper {
     // The IsNotNull checks are never NULL, so only `otherPreds` can need the flag.
     val nullFlag = nullConjunctFlag(ctx, otherPreds, boundOtherPreds, notNullPreds)
 
-    // The states by the index of the first conjunct that references them. Evaluating a state
-    // evaluates the states it depends on first and clears the code of each, so a state that an
-    // earlier conjunct evaluated is not evaluated again.
-    val statesByFirstUse: Map[Int, Seq[SubExprEliminationState]] =
-      subExprStates.toSeq.groupBy { case (subExpr, _) =>
-        ctx.firstReferencingExpression(boundOtherPreds, subExpr)
-      }.map { case (k, states) => k -> states.map(_._2) }
+    // The states by the index of the first conjunct that always evaluates them. Evaluating a
+    // state evaluates the states it depends on first and clears the code of each, so a state
+    // that an earlier conjunct evaluated is not evaluated again.
+    val subExprsByFirstUse: Map[Int, Seq[ExpressionEquals]] =
+      subExprStates.keys.toSeq.groupBy(ctx.firstReferencingExpression(boundOtherPreds, _))
+    // The subexpressions whose states are evaluated before a conjunct: those of the conjunct
+    // itself and of the earlier ones, and the subexpressions they contain, whose states they
+    // evaluate first.
+    val evaluatedSubExprs = mutable.HashSet.empty[ExpressionEquals]
+    // Marks `subExpr` and, recursively, the subexpressions whose states its state evaluates first:
+    // those its expression contains, as `commonSubexpressionEliminationForWholeStageCodegen` finds
+    // the children of a state, so the closure is the one `evaluateSubExprEliminationState` walks.
+    // One hop is not enough: a state can hold the state of a subexpression through a copy of it
+    // that lacks a subexpression the latter holds, e.g. `(a + c) + b` for `(a + b) + c` under the
+    // canonicalization of a commutative operator.
+    def markEvaluated(subExpr: ExpressionEquals): Unit = {
+      if (evaluatedSubExprs.add(subExpr)) {
+        subExprStates.keys.foreach { dep =>
+          if (dep != subExpr && subExpr.e.exists(e => ExpressionEquals(e) == dep)) {
+            markEvaluated(dep)
+          }
+        }
+      }
+    }
 
     /** Generates code with `states` as the common subexpressions that it reads. */
     def withSubExprStates(states: Map[ExpressionEquals, SubExprEliminationState])(
@@ -383,7 +404,7 @@ trait GeneratePredicateHelper extends PredicateHelper {
     /**
      * Generates code for `c`, given as `bound` after binding against the attributes whose
      * nullability it is generated with, after `subExprsCode`, the code of the states it is the
-     * first to reference. A NULL value sets `flag`, or drops the row if None.
+     * first to always evaluate. A NULL value sets `flag`, or drops the row if None.
      */
     def genPredicate(
         c: Expression,
@@ -459,13 +480,15 @@ trait GeneratePredicateHelper extends PredicateHelper {
           genNotNull(p)
       }.mkString("\n").trim
 
-      val subExprsCode = statesByFirstUse.get(k).map { states =>
-        ctx.evaluateSubExprEliminationState(states) + "\n"
-      }.getOrElse("")
+      val firstUses = subExprsByFirstUse.getOrElse(k, Nil)
+      val subExprsCode = if (firstUses.isEmpty) "" else {
+        ctx.evaluateSubExprEliminationState(firstUses.map(subExprStates)) + "\n"
+      }
+      firstUses.foreach(markEvaluated)
 
       // Here we use *this* operator's output with this output's nullability since we already
       // enforced them with the IsNotNull checks above.
-      val predicate = withSubExprStates(subExprStates) {
+      val predicate = withSubExprStates(subExprStates.filter(s => evaluatedSubExprs(s._1))) {
         genPredicate(c, bound, nullFlag, subExprsCode)
       }
       s"""
@@ -514,8 +537,8 @@ case class FilterExec(condition: Expression, child: SparkPlan)
     otherPreds.map(BindReferences.bindReference(_, output))
 
   // CSE analysis of `boundOtherPreds`, built once and reused. `doConsume` consults it to decide
-  // whether any common subexpression is worth eliminating; when one is, the same analysis is
-  // handed to `subexpressionEliminationForWholeStageCodegen` rather than rebuilt. `@transient`
+  // whether any common subexpression is worth eliminating; when one is, the same analysis
+  // provides the subexpressions to eliminate rather than being rebuilt. `@transient`
   // because `EquivalentExpressions` is not serializable (and this is driver-only codegen state).
   @transient private lazy val otherPredsEquivalentExpressions: EquivalentExpressions = {
     val equivalentExpressions = new EquivalentExpressions
@@ -545,8 +568,8 @@ case class FilterExec(condition: Expression, child: SparkPlan)
 
     // Eliminate the common subexpressions of `otherPreds` only when one of them is not cheap,
     // per `CollapseProject.isCheap`. Kept inline, a state computes the repeated expression once,
-    // before the first conjunct that references it, instead of at each occurrence, so it adds no
-    // local variable, but when the code of the states together exceeds `methodSplitThreshold`
+    // before the first conjunct that always evaluates it, instead of at each occurrence, so it adds
+    // no local variable, but when the code of the states together exceeds `methodSplitThreshold`
     // and the parameters of each fit in a Java method, each common subexpression becomes a
     // method with up to two mutable fields, which is known only once the states are generated,
     // after this gate. Sharing a cheap subexpression, such as the struct field of
@@ -554,12 +577,17 @@ case class FilterExec(condition: Expression, child: SparkPlan)
     // A column that conjuncts share is never a common subexpression, as `EquivalentExpressions`
     // skips leaf expressions. `subexpressionElimination.filterExec.enabled` turns this off
     // independently of subexpression elimination elsewhere.
+    // Only the common subexpressions that `conjunctSubexpressionsToEliminate` keeps are eliminated
+    // and count here: e.g., one that no conjunct always evaluates is evaluated where it occurs
+    // (SPARK-60774).
+    lazy val commonExprs = ctx.conjunctSubexpressionsToEliminate(
+      boundOtherPreds, otherPredsEquivalentExpressions.getCommonSubexpressions)
     val eliminateSubExprs = conf.subexpressionEliminationEnabled &&
       conf.subexpressionEliminationFilterExecEnabled && otherPreds.nonEmpty &&
-      otherPredsEquivalentExpressions.getCommonSubexpressions.exists(!CollapseProject.isCheap(_))
+      commonExprs.exists(!CollapseProject.isCheap(_))
 
     val subExprStates = if (eliminateSubExprs) {
-      subExprStatesToEliminate(ctx, otherPredsEquivalentExpressions, input)
+      subExprStatesToEliminate(ctx, commonExprs, input)
     } else {
       Map.empty[ExpressionEquals, SubExprEliminationState]
     }
