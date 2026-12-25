@@ -151,14 +151,27 @@ class GroupedData:
     agg.__doc__ = PySparkGroupedData.agg.__doc__
 
     def _numeric_agg(self, function: str, cols: Sequence[str]) -> "DataFrame":
+        from pyspark.errors.exceptions.connect import AnalysisException
+        from pyspark.sql.connect.column import Column as ConnectColumn
         from pyspark.sql.connect.dataframe import DataFrame
+        from pyspark.sql.connect.expressions import UnresolvedNumericAggregate
         from pyspark.sql.connect.types import verify_numeric_col_name
 
         assert isinstance(function, str) and function in ["min", "max", "avg", "sum"]
 
         assert isinstance(cols, list) and all(isinstance(c, str) for c in cols)
 
-        schema = self._df.schema
+        try:
+            schema = self._df.schema
+        except AnalysisException as e:
+            # Pipeline query functions cannot read the schema. Let the server select and check
+            # the columns at resolution. Pivots still need the schema, so they keep the eager path.
+            if (
+                e.getCondition() != "ATTEMPT_ANALYSIS_IN_PIPELINE_QUERY_FUNCTION"
+                or self._group_type == "pivot"
+            ):
+                raise
+            return self.agg(ConnectColumn(UnresolvedNumericAggregate(function, cols)))
 
         if len(cols) > 0:
             invalid_cols = [c for c in cols if not verify_numeric_col_name(c, schema)]
