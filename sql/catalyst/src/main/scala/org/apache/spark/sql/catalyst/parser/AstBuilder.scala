@@ -2888,10 +2888,14 @@ class AstBuilder extends DataTypeAstBuilder
    * - TABLESAMPLE SYSTEM(x PERCENT): Sample by data-source-dependent blocks or file splits.
    * - TABLESAMPLE(BUCKET x OUT OF y) [REPEATABLE (z)]: Sample the table down to a 'x' divided by
    * 'y' fraction with seed 'z'.
+   * - TABLESAMPLE(BUCKET x OUT OF y ON column): Keep the rows of bucket 'x' when the values of
+   * the column are hashed into 'y' buckets.
    */
   private def withSample(ctx: SampleContext, query: LogicalPlan): LogicalPlan = withOrigin(ctx) {
     val isSystem = ctx.sampleType != null &&
       ctx.sampleType.getType == SqlBaseParser.SYSTEM
+    val isBernoulli = ctx.sampleType != null &&
+      ctx.sampleType.getType == SqlBaseParser.BERNOULLI
 
     // Create a sampled plan if we need one.
     def sample(fraction: Double, seed: Option[Long]): Sample = {
@@ -2904,6 +2908,19 @@ class AstBuilder extends DataTypeAstBuilder
       }
       val method = if (isSystem) SampleMethod.System else SampleMethod.Bernoulli
       Sample(0.0, fraction, withReplacement = false, seed, query, method)
+    }
+
+    def sampleByBucketOn(ctx: SampleByBucketContext): LogicalPlan = {
+      val (x, y) = (ctx.numerator.getText, ctx.denominator.getText)
+      val numBuckets = y.toIntOption.getOrElse(0)
+      val bucket = x.toIntOption.getOrElse(0)
+      if (bucket < 1 || bucket > numBuckets) {
+        throw QueryParsingErrors.invalidTableSampleBucketError(x, y, ctx)
+      }
+      val column = withOrigin(ctx.identifier) {
+        UnresolvedAttribute(Seq(getIdentifierText(ctx.identifier)))
+      }
+      UnresolvedBucketSample(bucket, numBuckets, column, query)
     }
 
     if (ctx.sampleMethod() == null) {
@@ -2951,13 +2968,18 @@ class AstBuilder extends DataTypeAstBuilder
         if (isSystem) {
           throw QueryParsingErrors.tableSampleSystemSampleMethodError("BUCKET", ctx)
         }
-        if (ctx.identifier != null) {
-          throw QueryParsingErrors.tableSampleByBytesUnsupportedError(
-            "BUCKET x OUT OF y ON column", ctx)
-        } else {
+        if (ctx.identifier == null) {
           throw QueryParsingErrors.tableSampleByBytesUnsupportedError(
             "BUCKET x OUT OF y ON function()", ctx)
         }
+        if (isBernoulli) {
+          throw QueryParsingErrors.tableSampleByBytesUnsupportedError(
+            "BERNOULLI BUCKET x OUT OF y ON column", ctx)
+        }
+        if (seed.isDefined) {
+          throw QueryParsingErrors.tableSampleBucketOnRepeatableError(ctx)
+        }
+        sampleByBucketOn(ctx)
 
       case ctx: SampleByBucketContext =>
         if (isSystem) {
@@ -2993,9 +3015,18 @@ class AstBuilder extends DataTypeAstBuilder
     val ttCtx = ctx.temporalTableIdentifierReference
     val relation = createUnresolvedRelation(ttCtx.identifierReference, Option(ctx.optionsClause))
     val withTimeTravelSpec = withTableTimeTravel(relation, ttCtx, ctx.temporalClause)
-    val table = mayApplyAliasPlan(ctx.tableAlias, withTimeTravelSpec)
-    val sample = table.optionalMap(ctx.sample)(withSample)
+    val sample = if (ctx.sample != null && isSampleOnColumn(ctx.sample)) {
+      // ON names a column of the table, so the sample is applied before an alias list renames it.
+      mayApplyAliasPlan(ctx.tableAlias, withSample(ctx.sample, withTimeTravelSpec))
+    } else {
+      mayApplyAliasPlan(ctx.tableAlias, withTimeTravelSpec).optionalMap(ctx.sample)(withSample)
+    }
     sample.optionalMap(ctx.watermarkClause)(withWatermark)
+  }
+
+  private def isSampleOnColumn(ctx: SampleContext): Boolean = ctx.sampleMethod match {
+    case bucket: SampleByBucketContext => bucket.identifier != null
+    case _ => false
   }
 
   /**

@@ -2230,6 +2230,10 @@ class Analyzer(
       case d: DataFrameDropColumns if !d.resolved =>
         resolveDataFrameDropColumns(d)
 
+      // The column of a TABLESAMPLE clause must be in the output of the sampled relation.
+      case s: UnresolvedBucketSample =>
+        s.child.resolve(s.column.nameParts, resolver).map(s.toFilter).getOrElse(s)
+
       // A GAP FILL clause column must name a column, not a session variable or a function.
       case g: UnresolvedGapFill =>
         GapFillResolution.resolveExpressions(

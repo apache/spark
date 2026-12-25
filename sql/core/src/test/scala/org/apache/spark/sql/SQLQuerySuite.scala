@@ -6330,6 +6330,69 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     }
   }
 
+  test("SPARK-14166: TABLESAMPLE BUCKET ON column assigns each row by the value of the column") {
+    withTable("t") {
+      spark.range(0, 1000, 1, 4)
+        .selectExpr("IF(id % 200 = 0, NULL, concat('k', id % 200)) AS k", "id AS v")
+        .write.format("parquet").saveAsTable("t")
+      val buckets = (1 to 5).map { x =>
+        sql(s"SELECT * FROM t TABLESAMPLE (BUCKET $x OUT OF 5 ON k)")
+      }
+      // Each row is in one bucket, and rows with the same value, or with NULL, share a bucket.
+      checkAnswer(buckets.reduce(_ union _), spark.table("t"))
+      val keys = buckets.flatMap(_.select("k").distinct().collect())
+      assert(keys.length == 200 && keys.distinct.length == 200)
+      buckets.zipWithIndex.foreach { case (bucket, i) =>
+        // The bucket is the one that a hash partitioning by the column gives the row.
+        checkAnswer(
+          bucket,
+          spark.table("t").repartition(5, $"k").where(spark_partition_id() === i))
+        // Neither the order of the rows nor their partitions change it.
+        checkAnswer(
+          bucket,
+          sql("SELECT * FROM (SELECT * FROM t ORDER BY v DESC) " +
+            s"TABLESAMPLE (BUCKET ${i + 1} OUT OF 5 ON k)"))
+      }
+    }
+  }
+
+  test("SPARK-14166: TABLESAMPLE BUCKET ON column takes a column of the sampled relation") {
+    withTable("t") {
+      spark.range(100).selectExpr("id", "id % 7 AS name").write.format("parquet").saveAsTable("t")
+      val sample = "TABLESAMPLE (BUCKET 1 OUT OF 2 ON id)"
+      val expected = sql(s"SELECT * FROM t $sample")
+      assert(expected.count() > 0 && expected.count() < 100)
+      Seq("t", "(SELECT * FROM t)").foreach { relation =>
+        checkAnswer(sql(s"SELECT * FROM $relation $sample AS x(name, id)"), expected)
+      }
+      withSessionVariable("var") {
+        sql("DECLARE VARIABLE var = 1")
+        Seq(
+          s"SELECT * FROM (SELECT name FROM t) $sample",
+          s"FROM t |> SELECT name |> $sample",
+          "SELECT * FROM t TABLESAMPLE (BUCKET 1 OUT OF 2 ON var)",
+          "SELECT * FROM t TABLESAMPLE (BUCKET 1 OUT OF 2 ON current_date)",
+          "SELECT * FROM range(3) AS o(x) " +
+            "WHERE EXISTS (SELECT * FROM t TABLESAMPLE (BUCKET 1 OUT OF 2 ON x))"
+        ).foreach { query =>
+          val e = intercept[AnalysisException](sql(query))
+          assert(e.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION", query)
+        }
+      }
+    }
+  }
+
+  test("SPARK-14166: TABLESAMPLE BUCKET ON column keeps strings that a collation equates " +
+      "in one bucket") {
+    val names = "SELECT concat(p, id) COLLATE UTF8_LCASE AS k " +
+      "FROM range(50) CROSS JOIN VALUES ('a'), ('A') AS t(p)"
+    val counts = (1 to 4).flatMap { x =>
+      sql(s"SELECT lower(k), count(*) FROM ($names) TABLESAMPLE (BUCKET $x OUT OF 4 ON k) " +
+        "GROUP BY lower(k)").collect()
+    }
+    assert(counts.length == 50 && counts.forall(_.getLong(1) == 2))
+  }
+
   test("SPARK-62092: a limit pushed into an outer join keeps the top rows of ORDER BY LIMIT") {
     // sorted_t has four files of 250 values each, in descending order, so no file starts with 0
     // to 4. A local limit in place of LIMIT 5 would keep the first rows of each file.

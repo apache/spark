@@ -6364,6 +6364,12 @@
     },
     "sqlState" : "42823"
   },
+  "INVALID_TABLESAMPLE_BUCKET" : {
+    "message" : [
+      "TABLESAMPLE cannot return bucket <bucket> out of <numBuckets>. The number of buckets must be from 1 to <maxNumBuckets>, and the bucket from 1 to the number of buckets."
+    ],
+    "sqlState" : "22023"
+  },
   "INVALID_TABLESAMPLE_FRACTION" : {
     "message" : [
       "Sampling fraction (<fraction>) must be on interval [0, 1]."
@@ -10995,6 +11001,11 @@
       "STORE_BACKEND_NOT_SUPPORTED_FOR_TWS" : {
         "message" : [
           "Store backend <stateStoreProvider> is not supported by TransformWithState operator. Please use RocksDBStateStoreProvider."
+        ]
+      },
+      "TABLESAMPLE_BUCKET_ON_REPEATABLE" : {
+        "message" : [
+          "TABLESAMPLE (BUCKET x OUT OF y ON column) does not support the REPEATABLE clause. A seed has no effect on this sample."
         ]
       },
       "TABLESAMPLE_METHOD" : {
