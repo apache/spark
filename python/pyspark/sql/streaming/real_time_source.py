@@ -17,7 +17,7 @@
 
 import time
 from collections.abc import Iterator
-from typing import TYPE_CHECKING, Any, Tuple
+from typing import TYPE_CHECKING, Any, Tuple, cast
 
 from pyspark.errors import PySparkTypeError
 
@@ -103,7 +103,7 @@ class _RealTimePartitionReader:
                     # reader's iterator instead of forwarding to it, then re-raises the same
                     # exception. Later records are delegated by yield from.
                     try:
-                        yield first
+                        yield cast(Tuple, first)
                     except BaseException:
                         close = getattr(poll_records, "close", None)
                         if close is not None:
