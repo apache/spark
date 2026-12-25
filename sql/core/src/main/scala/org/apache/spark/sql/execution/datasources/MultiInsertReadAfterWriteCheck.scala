@@ -61,7 +61,8 @@ import org.apache.spark.sql.sources.{BaseRelation, InsertableRelation}
  * file source table. A read with time travel (VERSION AS OF or TIMESTAMP AS OF) has it too:
  * whether such a read can see what an earlier clause wrote depends on how the connector loads the
  * version, which the check cannot tell. A DSv2 read of a file source table, which a DataFrame read
- * of files by path gives and which a catalog plugin can return for an identifier, also has the
+ * of files by path gives when the internal spark.sql.sources.useV1SourceList leaves the format
+ * out and which a catalog plugin can return for an identifier, also has the
  * root paths of its file index, as a V1 file source read has: Spark plans an insert into such a
  * table as a file source insert without a table, which has only the key of its output path. Any
  * other DSv2 read without a catalog identifier, for example of a connector by path, has no key,
@@ -166,8 +167,11 @@ class MultiInsertReadAfterWriteCheck(
 
   // The table that a clause writes. These clauses have no write target, on purpose: INSERT
   // OVERWRITE DIRECTORY (InsertIntoDataSourceDirCommand, InsertIntoHiveDirCommand), whose queries
-  // are still checked as reads; a V2 write to a relation without a catalog and an identifier; and
-  // an insert command that a connector plans itself.
+  // are still checked as reads; a V2 write to a relation without a catalog and an identifier; an
+  // insert into a stand-in relation of parse_sql (InsertIntoSuppliedRelation), which parse_sql
+  // only analyzes; and an insert command that a connector plans itself. A read of a stand-in, a
+  // LocalRelation, has no key either, so parse_sql in ANALYZE mode does not report the error of
+  // this check for a multi-insert whose clauses read and write stand-ins.
   private def writeTarget(clause: LogicalPlan): Option[WriteTarget] = clause match {
     case i: InsertIntoHadoopFsRelationCommand =>
       val nameParts = i.catalogTable.map(catalogTableNameParts)
