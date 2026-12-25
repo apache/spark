@@ -22,7 +22,6 @@ import java.time.ZoneId
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.mutable
-import scala.jdk.CollectionConverters._
 import scala.util.{Failure, Try}
 
 import org.apache.commons.lang3.exception.ExceptionUtils
@@ -36,8 +35,9 @@ import org.apache.parquet.filter2.predicate.{FilterApi, FilterPredicate}
 import org.apache.parquet.format.converter.ParquetMetadataConverter.SKIP_ROW_GROUPS
 import org.apache.parquet.hadoop._
 import org.apache.parquet.hadoop.util.HadoopInputFile
+import org.apache.parquet.schema.MessageType
 
-import org.apache.spark.{SparkEnv, TaskContext}
+import org.apache.spark.{SparkContext, SparkEnv, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{PATH, SCHEMA}
 import org.apache.spark.sql.SparkSession
@@ -50,12 +50,13 @@ import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, DateTimeUtils, Re
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources._
 import org.apache.spark.sql.execution.datasources.parquet.types.ops.ParquetTypeOps
+import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.vectorized.{ConstantColumnVector, OffHeapColumnVector, OnHeapColumnVector}
 import org.apache.spark.sql.internal.{SessionStateHelper, SQLConf}
 import org.apache.spark.sql.internal.SQLConf._
 import org.apache.spark.sql.sources._
 import org.apache.spark.sql.types._
-import org.apache.spark.util.{SerializableConfiguration, ThreadUtils, Utils}
+import org.apache.spark.util.{LexicalThreadLocal, SerializableConfiguration, ThreadUtils, Utils}
 
 class ParquetFileFormat
   extends FileFormat
@@ -65,8 +66,7 @@ class ParquetFileFormat
   with Logging
   with Serializable {
 
-  // Reads every archive entry, matching a directory scan (Parquet part-files are often
-  // extensionless).
+  // Parquet part-files are often extensionless, so read every archive entry.
   override protected def archiveEntryFilter(name: String): Boolean = true
 
   override def shortName(): String = "parquet"
@@ -162,6 +162,7 @@ class ParquetFileFormat
     hadoopConf.setBoolean(
       SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key,
       sqlConf.timestampNanosTypesEnabled)
+    hadoopConf.setBoolean(SQLConf.UUID_TYPE_ENABLED.key, sqlConf.isUuidTypeEnabled)
     hadoopConf.setBoolean(
       SQLConf.PARQUET_READER_RESPECT_UNKNOWN_TYPE_ANNOTATION.key,
       sqlConf.parquetReaderRespectUnknownTypeAnnotation)
@@ -190,6 +191,64 @@ class ParquetFileFormat
       filters: Seq[Filter],
       options: Map[String, String],
       hadoopConf: Configuration): PartitionedFile => Iterator[InternalRow] = {
+    buildParquetReader(
+      sparkSession, dataSchema, partitionSchema, requiredSchema, filters, Nil, options, hadoopConf,
+      Map.empty)
+  }
+
+  /**
+   * The conf is read here, the way `supportBatch` reads its own. Subclasses answer false, since one
+   * may customize reading through `buildReaderWithPartitionValues`, which a scan with storage
+   * filters would bypass.
+   */
+  override def supportsStorageFilterPushdown(sparkSession: SparkSession): Boolean =
+    getSqlConf(sparkSession).parquetStorageFilterPushdownEnabled && isExactlyParquetFileFormat
+
+  /**
+   * Whether this is `ParquetFileFormat` itself rather than a subclass, which both storage-filter
+   * entry points ask. Private, so overriding one entry point does not opt a subclass in.
+   */
+  private def isExactlyParquetFileFormat: Boolean = getClass == classOf[ParquetFileFormat]
+
+  override def supportsStorageFilter(expr: Expression): Boolean =
+    ParquetStorageFilter.isSupportedStorageFilter(expr)
+
+  /** See `StorageFilterMetrics` for what each of these counts. */
+  override def storageFilterMetrics(sparkContext: SparkContext): Map[String, SQLMetric] =
+    StorageFilterMetrics.create(sparkContext)
+
+  override def buildReaderWithStorageFilters(
+      sparkSession: SparkSession,
+      dataSchema: StructType,
+      partitionSchema: StructType,
+      requiredSchema: StructType,
+      filters: Seq[Filter],
+      storageFilters: Seq[Expression],
+      options: Map[String, String],
+      hadoopConf: Configuration,
+      storageFilterMetrics: Map[String, SQLMetric])
+    : Option[PartitionedFile => Iterator[InternalRow]] = {
+    // Asked again, since this entry point is reachable without the planner, and `None` sends the
+    // caller to the builder a subclass overrides.
+    if (!isExactlyParquetFileFormat) {
+      None
+    } else {
+      Some(buildParquetReader(sparkSession, dataSchema, partitionSchema, requiredSchema, filters,
+        storageFilters, options, hadoopConf, storageFilterMetrics))
+    }
+  }
+
+  /** The implementation behind both public entry points above. */
+  private def buildParquetReader(
+      sparkSession: SparkSession,
+      dataSchema: StructType,
+      partitionSchema: StructType,
+      requiredSchema: StructType,
+      filters: Seq[Filter],
+      storageFilters: Seq[Expression],
+      options: Map[String, String],
+      hadoopConf: Configuration,
+      storageFilterMetrics: Map[String, SQLMetric]): PartitionedFile => Iterator[InternalRow] = {
     val sqlConf = getSqlConf(sparkSession)
     setupHadoopConf(hadoopConf, sqlConf, requiredSchema)
 
@@ -229,6 +288,20 @@ class ParquetFileFormat
     val datetimeRebaseModeInRead = parquetOptions.datetimeRebaseModeInRead
     val int96RebaseModeInRead = parquetOptions.int96RebaseModeInRead
     val archiveFormatEnabled = parquetOptions.archiveFormatEnabled
+
+    // Late materialization needs the vectorized reader, which is decided again from the live conf
+    // here. So a flip after planning leaves the filters out, and the post-scan Filter holds them.
+    val storageFilterOpt: Option[ParquetStorageFilter] = if (storageFilters.isEmpty) {
+      None
+    } else if (!enableVectorizedReader) {
+      logInfo(log"Not honoring storage filters for schema " +
+        log"${MDC(SCHEMA, resultSchema.catalogString)}: the vectorized Parquet reader is disabled")
+      None
+    } else {
+      Some(ParquetStorageFilter.create(storageFilters, requiredSchema,
+        StorageFilterMetrics.fromMap(storageFilterMetrics),
+        sqlConf.parquetStorageFilterPushdownMaxSplicedRowGroupBytes))
+    }
 
     // Should always be set by FileSourceScanExec creating this.
     // Check conf before checking option, to allow working around an issue by changing conf.
@@ -282,7 +355,8 @@ class ParquetFileFormat
             pushDownInFilterThreshold,
             isCaseSensitive,
             datetimeRebaseSpec,
-            variantExtractionSchema = variantExtractionSchema)
+            variantExtractionSchema = variantExtractionSchema,
+            readSchema = Some(requiredSchema))
           filters
             // Collects all converted Parquet filter predicates. Notice that not all predicates
             // can be converted (`ParquetFilters.createFilter` returns an `Option`). That's why
@@ -321,7 +395,7 @@ class ParquetFileFormat
           buildVectorizedIterator(
             hadoopAttemptContext, split, file.partitionValues, partitionSchema, convertTz,
             datetimeRebaseSpec, int96RebaseSpec, enableOffHeapColumnVector, returningBatch,
-            capacity, openedFooter, shouldCloseInputStream)
+            capacity, openedFooter, shouldCloseInputStream, storageFilterOpt)
         } else {
           logDebug(s"Falling back to parquet-mr")
           buildRowBasedIterator(
@@ -335,8 +409,6 @@ class ParquetFileFormat
       }
     }
 
-    // An archive is read by unpacking each Parquet entry to a local temp file and reading it with
-    // the plain reader (readSingleFile); readLocalizedEntries owns the unpack/iterate/cleanup.
     def readArchiveFile(file: PartitionedFile): Iterator[InternalRow] =
       readLocalizedEntries(
           file, broadcastedHadoopConf.value.value, "parquet-archive",
@@ -366,17 +438,32 @@ class ParquetFileFormat
       returningBatch: Boolean,
       batchSize: Int,
       openedFooter: OpenedParquetFooter,
-      shouldCloseInputStream: AtomicBoolean): Iterator[InternalRow] = {
+      shouldCloseInputStream: AtomicBoolean,
+      storageFilter: Option[ParquetStorageFilter]): Iterator[InternalRow] = {
     // scalastyle:on argcount
     assert(openedFooter.inputStreamOpt.isPresent)
-    val vectorizedReader = new VectorizedParquetRecordReader(
-      convertTz.orNull,
-      datetimeRebaseSpec.mode.toString,
-      datetimeRebaseSpec.timeZone,
-      int96RebaseSpec.mode.toString,
-      int96RebaseSpec.timeZone,
-      enableOffHeapColumnVector && TaskContext.get() != null,
-      batchSize)
+    // The storage-filter read path lives in a subclass, so the plain reader carries none of it.
+    val vectorizedReader = storageFilter match {
+      case None =>
+        new VectorizedParquetRecordReader(
+          convertTz.orNull,
+          datetimeRebaseSpec.mode.toString,
+          datetimeRebaseSpec.timeZone,
+          int96RebaseSpec.mode.toString,
+          int96RebaseSpec.timeZone,
+          enableOffHeapColumnVector && TaskContext.get() != null,
+          batchSize)
+      case Some(filter) =>
+        new LateMaterializationParquetRecordReader(
+          convertTz.orNull,
+          datetimeRebaseSpec.mode.toString,
+          datetimeRebaseSpec.timeZone,
+          int96RebaseSpec.mode.toString,
+          int96RebaseSpec.timeZone,
+          enableOffHeapColumnVector && TaskContext.get() != null,
+          batchSize,
+          filter)
+    }
     // SPARK-37089: We cannot register a task completion listener to close this iterator here
     // because downstream exec nodes have already registered their listeners. Since listeners
     // are executed in reverse order of registration, a listener registered here would close the
@@ -498,6 +585,24 @@ object ParquetFileFormat extends Logging {
   val ROW_INDEX_FIELD = FileSourceGeneratedMetadataStructField(
     ROW_INDEX, ROW_INDEX_TEMPORARY_COLUMN_NAME, LongType, nullable = false)
 
+  // Record the session setting where inference reads it on the driver, before any footer job.
+  // A nested table lookup gets its own record, which is not inherited by child threads.
+  private object UuidInference extends LexicalThreadLocal[mutable.Set[Boolean]] {
+    def bind(settings: mutable.Set[Boolean]): Handle = createHandle(Some(settings))
+  }
+
+  private[datasources] def withUuidInferenceSettings[T](f: => T): (T, Set[Boolean]) = {
+    val settings = mutable.Set.empty[Boolean]
+    val result = UuidInference.bind(settings).runWith(f)
+    (result, settings.toSet)
+  }
+
+  private def uuidInferenceEnabled(conf: SQLConf): Boolean = {
+    val enabled = conf.isUuidTypeEnabled
+    UuidInference.get().foreach(_ += enabled)
+    enabled
+  }
+
   private[parquet] def readSchema(
       footers: Seq[Footer], sparkSession: SparkSession): Option[StructType] = {
 
@@ -510,44 +615,16 @@ object ParquetFileFormat extends Logging {
       timestampNanosTypesEnabled = sqlConf.timestampNanosTypesEnabled,
       respectUnknownTypeAnnotation =
         sqlConf.parquetReaderRespectUnknownTypeAnnotation,
-      timeIsAdjustedToUTC = sqlConf.parquetTimeTypeAllowIsAdjustedToUtcRead)
+      timeIsAdjustedToUTC = sqlConf.parquetTimeTypeAllowIsAdjustedToUtcRead,
+      uuidTypeEnabled = uuidInferenceEnabled(sqlConf))
 
-    val seen = mutable.HashSet[String]()
+    val seen = mutable.HashSet[(String, MessageType)]()
     val finalSchemas: Seq[StructType] = footers.flatMap { footer =>
       val metadata = footer.getParquetMetadata.getFileMetaData
-      val serializedSchema = metadata
-        .getKeyValueMetaData
-        .asScala.toMap
-        .get(ParquetReadSupport.SPARK_METADATA_KEY)
-      if (serializedSchema.isEmpty) {
-        // Falls back to Parquet schema if no Spark SQL schema found.
-        Some(converter.convert(metadata.getSchema))
-      } else if (!seen.contains(serializedSchema.get)) {
-        seen += serializedSchema.get
-
-        // Don't throw even if we failed to parse the serialized Spark schema. Just fallback to
-        // whatever is available.
-        Some(Try(DataType.fromJson(serializedSchema.get))
-          .recover { case _: Throwable =>
-            logInfo(
-              "Serialized Spark schema in Parquet key-value metadata is not in JSON format, " +
-                "falling back to the deprecated DataType.fromCaseClassString parser.")
-            LegacyTypeStringParser.parseString(serializedSchema.get)
-          }
-          .recover { case cause: Throwable =>
-            logWarning(
-              log"""Failed to parse serialized Spark schema in Parquet key-value metadata:
-                 |\t${MDC(SCHEMA, serializedSchema)}
-               """.stripMargin,
-              cause)
-          }
-          .map(_.asInstanceOf[StructType])
-          .getOrElse {
-            // Falls back to Parquet schema if Spark SQL schema can't be parsed.
-            converter.convert(metadata.getSchema)
-          })
-      } else {
-        None
+      val serializedSchema = metadata.getKeyValueMetaData.get(ParquetReadSupport.SPARK_METADATA_KEY)
+      // Equal Spark metadata does not imply equal UUID annotations in the physical schema.
+      Option.when(serializedSchema == null || seen.add(serializedSchema -> metadata.getSchema)) {
+        readSchemaFromFooter(footer, converter)
       }
     }
 
@@ -583,8 +660,7 @@ object ParquetFileFormat extends Logging {
         // ParquetFileReader.readFooter throws RuntimeException, instead of IOException,
         // when it can't read the footer.
         if (archiveEnabled && SupportsArchiveFormat.isArchivePath(currentFile.getPath)) {
-          // An archive is one file here; read each of its Parquet entries' footers (the archive is
-          // atomic under ignoreCorruptFiles, see readArchiveFooters).
+          // An archive is atomic under ignoreCorruptFiles: one corrupt entry skips all of it.
           readArchiveFooters(conf, currentFile, archivePathFilter)
         } else {
           Seq(new Footer(currentFile.getPath,
@@ -668,6 +744,7 @@ object ParquetFileFormat extends Logging {
     val inferTimestampNTZ = sqlConf.parquetInferTimestampNTZEnabled
     val nanosAsLong = sqlConf.legacyParquetNanosAsLong
     val timestampNanosTypesEnabled = sqlConf.timestampNanosTypesEnabled
+    val uuidTypeEnabled = uuidInferenceEnabled(sqlConf)
     val respectUnknownTypeAnnotation =
       sqlConf.parquetReaderRespectUnknownTypeAnnotation
     val timeIsAdjustedToUTC = sqlConf.parquetTimeTypeAllowIsAdjustedToUtcRead
@@ -682,7 +759,8 @@ object ParquetFileFormat extends Logging {
         nanosAsLong = nanosAsLong,
         timestampNanosTypesEnabled = timestampNanosTypesEnabled,
         respectUnknownTypeAnnotation = respectUnknownTypeAnnotation,
-        timeIsAdjustedToUTC = timeIsAdjustedToUTC)
+        timeIsAdjustedToUTC = timeIsAdjustedToUTC,
+        uuidTypeEnabled = uuidTypeEnabled)
 
       // readParquetFootersInParallel reads archivePathFilter from the conf (its signature is fixed
       // by SchemaMergeUtils' schemaReader type), so put the option there.
@@ -705,11 +783,9 @@ object ParquetFileFormat extends Logging {
   def readSchemaFromFooter(
       footer: Footer, converter: ParquetToSparkSchemaConverter): StructType = {
     val fileMetaData = footer.getParquetMetadata.getFileMetaData
-    fileMetaData
-      .getKeyValueMetaData
-      .asScala.toMap
-      .get(ParquetReadSupport.SPARK_METADATA_KEY)
+    Option(fileMetaData.getKeyValueMetaData.get(ParquetReadSupport.SPARK_METADATA_KEY))
       .flatMap(deserializeSchemaString)
+      .map(converter.reconcileUuidTypes(_, fileMetaData.getSchema))
       .getOrElse(converter.convert(fileMetaData.getSchema))
   }
 

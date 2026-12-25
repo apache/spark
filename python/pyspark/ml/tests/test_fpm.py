@@ -18,6 +18,7 @@
 import tempfile
 
 import pyspark.sql.functions as sf
+from pyspark.errors import IllegalArgumentException
 from pyspark.ml.fpm import (
     FPGrowth,
     FPGrowthModel,
@@ -41,14 +42,21 @@ class FPMTestsMixin:
             ["items"],
         ).select(sf.split("items", " ").alias("items"))
 
-        fp = FPGrowth(minSupport=0.2, minConfidence=0.7)
+        self.assertEqual(FPGrowth().getIntermediateStorageLevel(), "MEMORY_AND_DISK")
+        fp = FPGrowth(minSupport=0.2, minConfidence=0.7, intermediateStorageLevel="DISK_ONLY")
         fp.setNumPartitions(1)
         self.assertEqual(fp.getMinSupport(), 0.2)
         self.assertEqual(fp.getMinConfidence(), 0.7)
         self.assertEqual(fp.getNumPartitions(), 1)
+        self.assertEqual(fp.getIntermediateStorageLevel(), "DISK_ONLY")
+        fp.setParams(intermediateStorageLevel="MEMORY_ONLY")
+        self.assertEqual(fp.getIntermediateStorageLevel(), "MEMORY_ONLY")
+        fp.setIntermediateStorageLevel("DISK_ONLY")
+        self.assertEqual(fp.getIntermediateStorageLevel(), "DISK_ONLY")
 
         model = fp.fit(df)
         self.assertEqual(fp.uid, model.uid)
+        self.assertEqual(model.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(model.freqItemsets.columns, ["items", "freq"])
         self.assertEqual(model.freqItemsets.count(), 54)
 
@@ -66,10 +74,12 @@ class FPMTestsMixin:
         with tempfile.TemporaryDirectory(prefix="fp_growth") as d:
             fp.write().overwrite().save(d)
             fp2 = FPGrowth.load(d)
+            self.assertEqual(fp2.getIntermediateStorageLevel(), "DISK_ONLY")
             self.assertEqual(str(fp), str(fp2))
 
             model.write().overwrite().save(d)
             model2 = FPGrowthModel.load(d)
+            self.assertEqual(model2.getIntermediateStorageLevel(), "DISK_ONLY")
             self.assertEqual(str(model), str(model2))
 
     def test_prefix_span(self):
@@ -83,7 +93,19 @@ class FPMTestsMixin:
             ]
         )
 
-        ps = PrefixSpan()
+        self.assertEqual(PrefixSpan().getIntermediateStorageLevel(), "MEMORY_AND_DISK")
+        ps = PrefixSpan(intermediateStorageLevel="DISK_ONLY")
+        self.assertEqual(ps.getIntermediateStorageLevel(), "DISK_ONLY")
+        ps.setParams(intermediateStorageLevel="MEMORY_ONLY")
+        self.assertEqual(ps.getIntermediateStorageLevel(), "MEMORY_ONLY")
+        ps.setIntermediateStorageLevel("DISK_ONLY")
+        self.assertEqual(ps.getIntermediateStorageLevel(), "DISK_ONLY")
+        self.assertEqual(ps.copy().getIntermediateStorageLevel(), "DISK_ONLY")
+        # Python accepts any level, so this error verifies forwarding to the JVM.
+        with self.assertRaisesRegex(
+            IllegalArgumentException, "intermediateStorageLevel given invalid value NONE"
+        ):
+            PrefixSpan(intermediateStorageLevel="NONE").findFrequentSequentialPatterns(df).collect()
         ps.setMinSupport(0.5)
         ps.setMaxPatternLength(5)
 

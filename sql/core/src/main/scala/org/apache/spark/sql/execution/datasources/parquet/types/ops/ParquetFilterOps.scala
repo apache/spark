@@ -26,6 +26,8 @@ import org.apache.parquet.filter2.predicate.SparkFilterApi.longColumn
 import org.apache.parquet.schema.LogicalTypeAnnotation
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 
+import org.apache.spark.sql.types.DataType
+
 /**
  * Optional Parquet filter-pushdown support for a Types Framework type.
  *
@@ -59,8 +61,25 @@ private[parquet] trait ParquetFilterOps {
   /** The Parquet primitive type of the column this ops handles. */
   def primitiveTypeName: PrimitiveTypeName
 
+  /** The required FIXED_LEN_BYTE_ARRAY width, or zero for other primitives. */
+  def typeLength: Int = 0
+
+  /** Whether to decline even null filters when field IDs can redirect a name-based lookup. */
+  def requiresNameMapping: Boolean = false
+
   /** Whether `value` (a non-null external filter value) is pushable for this type. */
   def acceptsValue(value: Any): Boolean
+
+  /**
+   * Whether a predicate with a value is pushable for a column of this encoding that is read as
+   * `readType`, the Spark type in the read schema. Parquet evaluates a pushed down predicate
+   * against the stored values, so this is false when the reader changes them for `readType`, e.g.
+   * truncates them to a lower precision.
+   */
+  def acceptsReadType(readType: DataType): Boolean = true
+
+  /** Whether a null check is safe even when the reader changes the stored values. */
+  def acceptsNullFilter(readType: => Option[DataType]): Boolean = true
 
   def makeEq(columnPath: Array[String], value: Any): FilterPredicate
   def makeNotEq(columnPath: Array[String], value: Any): FilterPredicate

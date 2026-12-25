@@ -17,10 +17,11 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
-import java.time.{LocalDate, LocalDateTime, ZoneId}
+import java.time.{LocalDate, LocalDateTime, LocalTime, ZoneId}
 
 import scala.collection.immutable.HashSet
 
+import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans.DslLogicalPlan
 import org.apache.spark.sql.catalyst.expressions._
@@ -30,8 +31,8 @@ import org.apache.spark.sql.catalyst.optimizer.UnwrapCastInBinaryComparison._
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
-import org.apache.spark.sql.catalyst.util.SparkDateTimeUtils
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.catalyst.util.{DateTimeTestUtils, SparkDateTimeUtils}
+import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.types._
 
 class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelper {
@@ -43,7 +44,8 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
   }
 
   val testRelation: LocalRelation = LocalRelation($"a".short, $"b".float,
-    $"c".decimal(5, 2), $"d".boolean, $"e".timestamp, $"f".timestampNTZ, $"g".date)
+    $"c".decimal(5, 2), $"d".boolean, $"e".timestamp, $"f".timestampNTZ, $"g".date,
+    AttributeReference("h", TimeType(6))())
   val f: BoundReference = $"a".short.canBeNull.at(0)
   val f2: BoundReference = $"b".float.canBeNull.at(1)
   val f3: BoundReference = $"c".decimal(5, 2).canBeNull.at(2)
@@ -51,6 +53,7 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
   val f5: BoundReference = $"e".timestamp.notNull.at(4)
   val f6: BoundReference = $"f".timestampNTZ.canBeNull.at(5)
   val f7: BoundReference = $"g".date.canBeNull.at(6)
+  val f8: BoundReference = AttributeReference("h", TimeType(6))().canBeNull.at(7)
 
   test("unwrap casts when literal == max") {
     val v = Short.MaxValue
@@ -444,6 +447,103 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
     doTest(tsNTZLit2, timePartsAllZero = false)
   }
 
+  test("SPARK-62378: Support unwrap string type to date type") {
+    val maxDateLit = Literal.create(LocalDate.of(9999, 12, 31), DateType)
+    val dateToStrCast = Cast(f7, StringType)
+    val dateLit = Literal.create(LocalDate.of(2023, 1, 1), DateType)
+
+    assertEquivalent(dateToStrCast > "2023-01-01",
+      And(f7 > dateLit, LessThanOrEqual(f7, maxDateLit)))
+    assertEquivalent(dateToStrCast >= "2023-01-01",
+      And(f7 >= dateLit, LessThanOrEqual(f7, maxDateLit)))
+    assertEquivalent(dateToStrCast < "2023-01-01",
+      Or(f7 < dateLit, GreaterThan(f7, maxDateLit)))
+    assertEquivalent(dateToStrCast <= "2023-01-01",
+      Or(f7 <= dateLit, GreaterThan(f7, maxDateLit)))
+    assertEquivalent("2023-01-01" >= dateToStrCast,
+      Or(f7 <= dateLit, GreaterThan(f7, maxDateLit)))
+    assertEquivalent(dateToStrCast === "2023-01-01", f7 === dateLit)
+    assertEquivalent(dateToStrCast <=> "2023-01-01", f7 <=> dateLit)
+
+    // Non-canonical, unparseable, and null literals must stay untouched.
+    for (lit <- Seq(Literal("2023-1-1"), Literal("foobar"), Literal.create(null, StringType))) {
+      for (original <- Seq(dateToStrCast <= lit, dateToStrCast === lit)) {
+        assertEquivalent(original, original)
+      }
+    }
+
+    // Expensive or nondeterministic fromExp: decline range predicates, still rewrite `=`/`<=>`.
+    val nondeterministicDate = PythonUDF(
+      "udf", null, DateType, Seq(f7), PythonEvalType.SQL_BATCHED_UDF, udfDeterministic = false)
+    for ((expr, evaluate) <- Seq((DateAdd(f7, Literal(1)), true), (nondeterministicDate, false))) {
+      val castExpr = Cast(expr, StringType)
+      assertEquivalent(castExpr > "2023-01-01", castExpr > "2023-01-01", evaluate = evaluate)
+      assertEquivalent(castExpr <= "2023-01-01", castExpr <= "2023-01-01", evaluate = evaluate)
+      assertEquivalent(castExpr === "2023-01-01", expr === dateLit, evaluate = evaluate)
+      assertEquivalent(castExpr <=> "2023-01-01", expr <=> dateLit, evaluate = evaluate)
+    }
+
+    // Runtime evaluation on out-of-range (> 9999 and < 0), in-range, and null column values.
+    val rows = Seq(
+      LocalDate.of(9999, 12, 31).plusDays(100).toEpochDay.toInt,
+      LocalDate.of(-10, 1, 1).toEpochDay.toInt,
+      LocalDate.of(2023, 1, 1).toEpochDay.toInt,
+      null
+    ).map(d => create_row(null, null, null, null, null, null, d, null))
+    for (original <- Seq(
+        dateToStrCast <= "2024-01-01",
+        dateToStrCast > "2024-01-01",
+        dateToStrCast === "2024-01-01",
+        dateToStrCast <=> "2024-01-01")) {
+      val optimized = Optimize.execute(testRelation.where(original).analyze)
+        .asInstanceOf[Filter].condition
+      rows.foreach(r => checkEvaluation(optimized, original.eval(r), r))
+    }
+  }
+
+  test("SPARK-62378: unwrap string to date fallback guards") {
+    val g = testRelation.output(6).asInstanceOf[AttributeReference]
+    val dateToStrCast = Cast(g, StringType)
+
+    def assertNotRewritten(lit: String): Unit = {
+      for (original <- Seq(
+          dateToStrCast < lit,
+          dateToStrCast <= lit,
+          dateToStrCast > lit,
+          dateToStrCast >= lit,
+          dateToStrCast === lit,
+          dateToStrCast <=> lit)) {
+        assertEquivalent(original, original, evaluate = false)
+      }
+    }
+
+    // Out-of-range literals (including Int.MinValue days, where toJavaDate overflows).
+    assert(Cast(Literal("-5877641-06-23"), DateType, ansiEnabled = false).eval() == Int.MinValue)
+    Seq("+10000-04-09", "0000-01-01", "-0005-01-01", "-5877641-06-23").foreach(assertNotRewritten)
+
+    // 1582-10-05..1582-10-14 Julian/Gregorian cutover gap (adjacent days still rewrite).
+    (5 to 14).map(d => f"1582-10-$d%02d").foreach(assertNotRewritten)
+    assertEquivalent(Cast(f7, StringType) === "1582-10-04",
+      f7 === Literal.create(LocalDate.of(1582, 10, 4), DateType))
+    assertEquivalent(Cast(f7, StringType) === "1582-10-15",
+      f7 === Literal.create(LocalDate.of(1582, 10, 15), DateType))
+
+    // Day skipped by the JVM default time zone (Pacific/Apia skipped 2011-12-30).
+    DateTimeTestUtils.withDefaultTimeZone(ZoneId.of("Pacific/Apia")) {
+      assertNotRewritten("2011-12-30")
+      assertEquivalent(Cast(f7, StringType) === "2011-12-29",
+        f7 === Literal.create(LocalDate.of(2011, 12, 29), DateType))
+      assertEquivalent(Cast(f7, StringType) === "2011-12-31",
+        f7 === Literal.create(LocalDate.of(2011, 12, 31), DateType))
+    }
+
+    // LEGACY timeParserPolicy breaks both ordering and injectivity, so skip every operator.
+    withSQLConf(SQLConf.LEGACY_TIME_PARSER_POLICY.key -> LegacyBehaviorPolicy.LEGACY.toString) {
+      assertNotRewritten("2024-01-01")
+      assertNotRewritten("1582-10-15")
+    }
+  }
+
   test("SPARK-46502: Support unwrap timestamp_ntz to timestamp type") {
     def doTest(tsLit: Literal): Unit = {
       val tz = Some(conf.sessionLocalTimeZone)
@@ -502,12 +602,71 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
     doTest(tsNtzLit4)
   }
 
+  test("SPARK-60355: Support unwrap time type to time type with a larger precision") {
+    // The literal is representable as TIME(6), so the cast is moved to the literal side.
+    Seq(time("12:00:00.1", 9), time("00:00:00", 9), time("23:59:59.999999", 7)).foreach { lit =>
+      val v = Literal(lit.value, f8.dataType)
+      assertEquivalent(Cast(f8, lit.dataType) > lit, f8 > v)
+      assertEquivalent(Cast(f8, lit.dataType) >= lit, f8 >= v)
+      assertEquivalent(Cast(f8, lit.dataType) === lit, f8 === v)
+      assertEquivalent(Cast(f8, lit.dataType) <=> lit, f8 <=> v)
+      assertEquivalent(Cast(f8, lit.dataType) <= lit, f8 <= v)
+      assertEquivalent(Cast(f8, lit.dataType) < lit, f8 < v)
+      assertEquivalent(lit < Cast(f8, lit.dataType), v < f8)
+    }
+
+    // The literal has more fractional digits than TIME(6), so it is truncated to TIME(6), which
+    // rounds it down.
+    Seq(
+      time("12:00:00.100000001", 9) -> time("12:00:00.1", 6),
+      time("23:59:59.999999999", 9) -> time("23:59:59.999999", 6),
+      time("12:00:00.1000005", 7) -> time("12:00:00.1", 6)
+    ).foreach { case (lit, v) =>
+      assertEquivalent(Cast(f8, lit.dataType) > lit, f8 > v)
+      assertEquivalent(Cast(f8, lit.dataType) >= lit, f8 > v)
+      assertEquivalent(Cast(f8, lit.dataType) === lit, falseIfNotNull(f8))
+      assertEquivalent(Cast(f8, lit.dataType) <=> lit, FalseLiteral)
+      assertEquivalent(Cast(f8, lit.dataType) <= lit, f8 <= v)
+      assertEquivalent(Cast(f8, lit.dataType) < lit, f8 <= v)
+      assertEquivalent(lit < Cast(f8, lit.dataType), v < f8)
+    }
+
+    // Neither a null literal nor a cast to a smaller precision is unwrapped.
+    Seq(
+      Cast(f8, TimeType(9)) === Literal(null, TimeType(9)),
+      Cast(f8, TimeType(3)) === time("12:00:00.1", 3)
+    ).foreach { e =>
+      assertEquivalent(e, e)
+    }
+
+    checkInAndInSet(
+      In(Cast(f8, TimeType(9)),
+        Seq(time("12:00:00.1", 9), time("12:00:00.100000001", 9), time("00:00:00", 9))),
+      f8.in(time("12:00:00.1", 6), time("00:00:00", 6)))
+    checkInAndInSet(
+      In(Cast(f8, TimeType(9)), Seq(time("12:00:00.100000001", 9))),
+      falseIfNotNull(f8))
+    val nullLit = Literal(null, TimeType(9))
+    checkInAndInSet(
+      In(Cast(f8, TimeType(9)), Seq(nullLit, time("12:00:00.1", 9))),
+      f8.in(nullLit.cast(TimeType(6)), time("12:00:00.1", 6)))
+  }
+
   private val ts1 = LocalDateTime.of(2023, 1, 1, 23, 59, 59, 99999000)
   private val ts2 = LocalDateTime.of(2023, 1, 1, 23, 59, 59, 999998000)
   private val ts3 = LocalDateTime.of(9999, 12, 31, 23, 59, 59, 999999999)
   private val ts4 = LocalDateTime.of(1, 1, 1, 0, 0, 0, 0)
 
   private val dt1 = java.sql.Date.valueOf("2023-01-01")
+
+  private val tm1 = LocalTime.of(12, 0, 0, 100000000)
+  private val tm2 = LocalTime.of(12, 0, 0, 100001000)
+  private val tm3 = LocalTime.of(23, 59, 59, 999999000)
+  private val tm4 = LocalTime.MIDNIGHT
+  private val tm5 = LocalTime.of(12, 0, 0, 99999000)
+
+  private def time(s: String, precision: Int): Literal =
+    Literal(LocalTime.parse(s).toNanoOfDay, TimeType(precision))
 
   private def castInt(e: Expression): Expression = Cast(e, IntegerType)
   private def castDouble(e: Expression): Expression = Cast(e, DoubleType)
@@ -530,16 +689,18 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
 
     if (evaluate) {
       Seq(
-        (100.toShort, 3.14.toFloat, decimal2(100), true, ts1, ts1, dt1),
-        (-300.toShort, 3.1415927.toFloat, decimal2(-3000.50), false, ts2, ts2, dt1),
-        (null, Float.NaN, decimal2(12345.6789), null, null, null, null),
-        (null, null, null, null, null, null, null),
-        (Short.MaxValue, Float.PositiveInfinity, decimal2(Short.MaxValue), true, ts3, ts3, dt1),
-        (Short.MinValue, Float.NegativeInfinity, decimal2(Short.MinValue), false, ts4, ts4, dt1),
-        (0.toShort, Float.MaxValue, decimal2(0), null, null, null, null),
-        (0.toShort, Float.MinValue, decimal2(0.01), null, null, null, null)
+        (100.toShort, 3.14.toFloat, decimal2(100), true, ts1, ts1, dt1, tm1),
+        (-300.toShort, 3.1415927.toFloat, decimal2(-3000.50), false, ts2, ts2, dt1, tm2),
+        (null, Float.NaN, decimal2(12345.6789), null, null, null, null, null),
+        (null, null, null, null, null, null, null, null),
+        (Short.MaxValue, Float.PositiveInfinity, decimal2(Short.MaxValue), true, ts3, ts3, dt1,
+          tm3),
+        (Short.MinValue, Float.NegativeInfinity, decimal2(Short.MinValue), false, ts4, ts4, dt1,
+          tm4),
+        (0.toShort, Float.MaxValue, decimal2(0), null, null, null, null, tm5),
+        (0.toShort, Float.MinValue, decimal2(0.01), null, null, null, null, null)
       ).foreach(v => {
-        val row = create_row(v._1, v._2, v._3, v._4, v._5, v._6, v._7)
+        val row = create_row(v._1, v._2, v._3, v._4, v._5, v._6, v._7, v._8)
         checkEvaluation(e1, e2.eval(row), row)
       })
     }

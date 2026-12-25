@@ -30,7 +30,7 @@ import org.apache.spark.sql.connector.catalog.TableChange.ColumnPosition.{after,
 import org.apache.spark.sql.connector.expressions.{ApplyTransform, BucketTransform, ClusterByTransform, DaysTransform, FieldReference, HoursTransform, IdentityTransform, LiteralValue, MonthsTransform, Transform, YearsTransform}
 import org.apache.spark.sql.connector.expressions.LogicalExpressions.bucket
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DataType, Decimal, IntegerType, LongType, StringType, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampType, TimeType}
+import org.apache.spark.sql.types.{DataType, Decimal, IntegerType, LongType, SqlObjectType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampType, TimeType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.storage.StorageLevelMapper
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
@@ -46,7 +46,11 @@ class DDLParserSuite extends AnalysisTest {
     // We don't care the write privileges in this suite.
     val parsed = parsePlan(sql).transform {
       case u: UnresolvedRelation => u.clearWritePrivileges
-      case u: UnresolvedInsertTarget => UnresolvedRelation(u.multipartIdentifier, u.options)
+      case i: InsertIntoStatement =>
+        i.table match {
+          case u: UnresolvedRelation => i.copy(table = u.clearWritePrivileges)
+          case _ => i
+        }
       case o: OverwriteByExpression =>
         o.table match {
           case u: UnresolvedRelation => o.copy(table = u.clearWritePrivileges)
@@ -86,6 +90,35 @@ class DDLParserSuite extends AnalysisTest {
       exception = parseException(sql),
       condition = "PARSE_SYNTAX_ERROR",
       parameters = Map("error" -> "':'", "hint" -> ""))
+  }
+
+  test("SPARK-62155: OBJECT columns in CREATE TABLE") {
+    val sql = "CREATE TABLE my_tab(o OBJECT<a: INT NOT NULL, b STRING>, e OBJECT<>) USING parquet"
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val expectedTableSpec = TableSpec(
+        Seq("my_tab"),
+        Some(Seq(
+          ColumnDefinition("o", SqlObjectType(Array(
+            StructField("a", IntegerType, nullable = false), StructField("b", StringType)))),
+          ColumnDefinition("e", SqlObjectType(Array.empty)))),
+        Seq.empty[Transform],
+        Map.empty[String, String],
+        Some("parquet"),
+        OptionList(Seq.empty),
+        None,
+        None,
+        None)
+      testCreateOrReplaceDdl(sql, expectedTableSpec, expectedIfNotExists = false)
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[SparkException](parsePlan(sql)),
+        condition = "FEATURE_NOT_ENABLED",
+        parameters = Map(
+          "featureName" -> "OBJECT type",
+          "configKey" -> "spark.sql.objectType.enabled",
+          "configValue" -> "true"))
+    }
   }
 
   test("SPARK-57164: nanos timestamp types in CREATE TABLE / ALTER TABLE columns") {
@@ -276,6 +309,20 @@ class DDLParserSuite extends AnalysisTest {
     Seq(createSql, replaceSql).foreach { sql =>
       testCreateOrReplaceDdl(sql, expectedTableSpec, expectedIfNotExists = false)
     }
+  }
+
+  test("CLUSTERED BY reports overflow in the number of buckets") {
+    val buckets = "CLUSTERED BY (a) INTO 2147483648 BUCKETS"
+    checkError(
+      exception = parseException(s"CREATE TABLE t(a INT) USING parquet $buckets"),
+      condition = "INVALID_NUMERIC_LITERAL_RANGE",
+      sqlState = "22003",
+      parameters = Map(
+        "rawStrippedQualifier" -> "2147483648",
+        "minValue" -> Int.MinValue.toString,
+        "maxValue" -> Int.MaxValue.toString,
+        "typeName" -> "int"),
+      context = ExpectedContext(fragment = buckets, start = 36, stop = 75))
   }
 
   test("create/replace table - with cluster by") {
@@ -1492,15 +1539,25 @@ class DDLParserSuite extends AnalysisTest {
     val sql4 = "ALTER TABLE table_name CHANGE COLUMN a.b.c new_name INT"
     checkError(
       exception = parseException(sql4),
-      condition = "_LEGACY_ERROR_TEMP_0034",
-      parameters = Map(
-        "operation" -> "Renaming column",
-        "command" -> "ALTER COLUMN",
-        "msg" -> ", please run RENAME COLUMN instead"),
+      condition = "UNSUPPORTED_CHANGE_COLUMN.RENAME",
+      sqlState = "0A000",
+      parameters = Map.empty,
       context = ExpectedContext(
         fragment = sql4,
         start = 0,
         stop = 54))
+
+    // NOT NULL not supported in hive style ALTER COLUMN.
+    val sqlNotNull = "ALTER TABLE table_name CHANGE COLUMN a.b.c c INT NOT NULL"
+    checkError(
+      exception = parseException(sqlNotNull),
+      condition = "UNSUPPORTED_CHANGE_COLUMN.NOT_NULL",
+      sqlState = "0A000",
+      parameters = Map.empty,
+      context = ExpectedContext(
+        fragment = sqlNotNull,
+        start = 0,
+        stop = 56))
 
     // ALTER COLUMN for a partition is not supported.
     val sql5 = "ALTER TABLE table_name PARTITION (a='1') CHANGE COLUMN a.b.c c INT"
@@ -1563,8 +1620,9 @@ class DDLParserSuite extends AnalysisTest {
     val sql6 = "ALTER TABLE table_name REPLACE COLUMNS (x string NOT NULL)"
     checkError(
       exception = parseException(sql6),
-      condition = "_LEGACY_ERROR_TEMP_0034",
-      parameters = Map("operation" -> "NOT NULL", "command" -> "REPLACE COLUMNS", "msg" -> ""),
+      condition = "UNSUPPORTED_REPLACE_COLUMNS.NOT_NULL",
+      sqlState = "0A000",
+      parameters = Map.empty,
       context = ExpectedContext(
         fragment = sql6,
         start = 0,
@@ -1573,11 +1631,9 @@ class DDLParserSuite extends AnalysisTest {
     val sql7 = "ALTER TABLE table_name REPLACE COLUMNS (x string FIRST)"
     checkError(
       exception = parseException(sql7),
-      condition = "_LEGACY_ERROR_TEMP_0034",
-      parameters = Map(
-        "operation" -> "Column position",
-        "command" -> "REPLACE COLUMNS",
-        "msg" -> ""),
+      condition = "UNSUPPORTED_REPLACE_COLUMNS.COLUMN_POSITION",
+      sqlState = "0A000",
+      parameters = Map.empty,
       context = ExpectedContext(
         fragment = sql7,
         start = 0,
@@ -1586,11 +1642,9 @@ class DDLParserSuite extends AnalysisTest {
     val sql8 = "ALTER TABLE table_name REPLACE COLUMNS (a.b.c string)"
     checkError(
       exception = parseException(sql8),
-      condition = "_LEGACY_ERROR_TEMP_0034",
-      parameters = Map(
-        "operation" -> "Replacing with a nested column",
-        "command" -> "REPLACE COLUMNS",
-        "msg" -> ""),
+      condition = "UNSUPPORTED_REPLACE_COLUMNS.NESTED_COLUMN",
+      sqlState = "0A000",
+      parameters = Map("columnName" -> "`a`.`b`.`c`"),
       context = ExpectedContext(
         fragment = sql8,
         start = 0,
@@ -1625,7 +1679,7 @@ class DDLParserSuite extends AnalysisTest {
       "INSERT INTO testcat.ns1.ns2.tbl SELECT * FROM source"
     ).foreach { sql =>
       parseCompare(sql,
-        UnresolvedInsert(
+        InsertIntoStatement(
           UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
           Map.empty,
           Nil,
@@ -1640,7 +1694,7 @@ class DDLParserSuite extends AnalysisTest {
       "INSERT INTO testcat.ns1.ns2.tbl (a, b) SELECT * FROM source"
     ).foreach { sql =>
       parseCompare(sql,
-        UnresolvedInsert(
+        InsertIntoStatement(
           UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
           Map.empty,
           Seq("a", "b"),
@@ -1651,7 +1705,7 @@ class DDLParserSuite extends AnalysisTest {
 
   test("insert table: append from another catalog") {
     parseCompare("INSERT INTO TABLE testcat.ns1.ns2.tbl SELECT * FROM testcat2.db.tbl",
-      UnresolvedInsert(
+      InsertIntoStatement(
         UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
         Map.empty,
         Nil,
@@ -1666,7 +1720,7 @@ class DDLParserSuite extends AnalysisTest {
         |PARTITION (p1 = 3, p2)
         |SELECT * FROM source
       """.stripMargin,
-      UnresolvedInsert(
+      InsertIntoStatement(
         UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
         Map("p1" -> Some("3"), "p2" -> None),
         Nil,
@@ -1681,7 +1735,7 @@ class DDLParserSuite extends AnalysisTest {
         |PARTITION (p1 = 3, p2) (a, b)
         |SELECT * FROM source
       """.stripMargin,
-      UnresolvedInsert(
+      InsertIntoStatement(
         UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
         Map("p1" -> Some("3"), "p2" -> None),
         Seq("a", "b"),
@@ -1695,7 +1749,7 @@ class DDLParserSuite extends AnalysisTest {
       "INSERT OVERWRITE testcat.ns1.ns2.tbl SELECT * FROM source"
     ).foreach { sql =>
       parseCompare(sql,
-        UnresolvedInsert(
+        InsertIntoStatement(
           UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
           Map.empty,
           Nil,
@@ -1710,7 +1764,7 @@ class DDLParserSuite extends AnalysisTest {
       "INSERT OVERWRITE testcat.ns1.ns2.tbl (a, b) SELECT * FROM source"
     ).foreach { sql =>
       parseCompare(sql,
-        UnresolvedInsert(
+        InsertIntoStatement(
           UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
           Map.empty,
           Seq("a", "b"),
@@ -1726,7 +1780,7 @@ class DDLParserSuite extends AnalysisTest {
         |PARTITION (p1 = 3, p2)
         |SELECT * FROM source
       """.stripMargin,
-      UnresolvedInsert(
+      InsertIntoStatement(
         UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
         Map("p1" -> Some("3"), "p2" -> None),
         Nil,
@@ -1741,7 +1795,7 @@ class DDLParserSuite extends AnalysisTest {
         |PARTITION (p1 = 3, p2) (a, b)
         |SELECT * FROM source
       """.stripMargin,
-      UnresolvedInsert(
+      InsertIntoStatement(
         UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
         Map("p1" -> Some("3"), "p2" -> None),
         Seq("a", "b"),
@@ -1756,7 +1810,7 @@ class DDLParserSuite extends AnalysisTest {
         |PARTITION (p1 = 3) IF NOT EXISTS
         |SELECT * FROM source
       """.stripMargin,
-      UnresolvedInsert(
+      InsertIntoStatement(
         UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
         Map("p1" -> Some("3")),
         Nil,
@@ -1806,7 +1860,7 @@ class DDLParserSuite extends AnalysisTest {
       "INSERT INTO testcat.ns1.ns2.tbl BY NAME SELECT * FROM source"
     ).foreach { sql =>
       parseCompare(sql,
-        UnresolvedInsert(
+        InsertIntoStatement(
           UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
           Map.empty,
           Nil,
@@ -1819,7 +1873,7 @@ class DDLParserSuite extends AnalysisTest {
       "INSERT OVERWRITE testcat.ns1.ns2.tbl BY NAME SELECT * FROM source"
     ).foreach { sql =>
       parseCompare(sql,
-        UnresolvedInsert(
+        InsertIntoStatement(
           UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
           Map.empty,
           Nil,
@@ -1842,7 +1896,7 @@ class DDLParserSuite extends AnalysisTest {
   test("insert table: REPLACE WHERE with BY NAME") {
     parseCompare(
       "INSERT INTO testcat.ns1.ns2.tbl BY NAME REPLACE WHERE a > 5 SELECT * FROM source",
-      UnresolvedInsert(
+      InsertIntoStatement(
         table = UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
         partitionSpec = Map.empty,
         userSpecifiedCols = Nil,
@@ -1857,7 +1911,7 @@ class DDLParserSuite extends AnalysisTest {
   test("insert table: REPLACE WHERE without BY NAME") {
     parseCompare(
       "INSERT INTO testcat.ns1.ns2.tbl REPLACE WHERE a > 5 SELECT * FROM source",
-      UnresolvedInsert(
+      InsertIntoStatement(
         table = UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
         partitionSpec = Map.empty,
         userSpecifiedCols = Nil,
@@ -1906,7 +1960,7 @@ class DDLParserSuite extends AnalysisTest {
   test("insert table: REPLACE WHERE with column list") {
     parseCompare(
       "INSERT INTO testcat.ns1.ns2.tbl (a, b) REPLACE WHERE a > 5 SELECT * FROM source",
-      UnresolvedInsert(
+      InsertIntoStatement(
         table = UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
         partitionSpec = Map.empty,
         userSpecifiedCols = Seq("a", "b"),
@@ -1957,7 +2011,7 @@ class DDLParserSuite extends AnalysisTest {
     parseCompare(
       "INSERT WITH SCHEMA EVOLUTION INTO testcat.ns1.ns2.tbl (a, b) " +
         "REPLACE WHERE a > 5 SELECT * FROM source",
-      UnresolvedInsert(
+      InsertIntoStatement(
         table = UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
         partitionSpec = Map.empty,
         userSpecifiedCols = Seq("a", "b"),
@@ -1974,7 +2028,7 @@ class DDLParserSuite extends AnalysisTest {
     parseCompare(
       "INSERT INTO testcat.ns1.ns2.tbl WITH (key = 'value') (a, b) " +
         "REPLACE WHERE a > 5 SELECT * FROM source",
-      UnresolvedInsert(
+      InsertIntoStatement(
         table = UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl"), opts),
         partitionSpec = Map.empty,
         userSpecifiedCols = Seq("a", "b"),
@@ -2006,7 +2060,7 @@ class DDLParserSuite extends AnalysisTest {
 
       parseCompare(
         sql = insertSQLStmt,
-        expected = UnresolvedInsert(
+        expected = InsertIntoStatement(
           table = UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
           partitionSpec = Map.empty,
           userSpecifiedCols = userSpecifiedCols,
@@ -2027,7 +2081,7 @@ class DDLParserSuite extends AnalysisTest {
 
         parseCompare(
           sql = insertSQLStmt,
-          expected = UnresolvedInsert(
+          expected = InsertIntoStatement(
             table = UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
             partitionSpec = Map.empty,
             userSpecifiedCols = userSpecifiedCols,
@@ -2055,7 +2109,7 @@ class DDLParserSuite extends AnalysisTest {
 
         parseCompare(
           sql = insertSQLStmt,
-          expected = UnresolvedInsert(
+          expected = InsertIntoStatement(
             table = UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
             partitionSpec = Map.empty,
             userSpecifiedCols = Seq.empty,
@@ -2081,7 +2135,7 @@ class DDLParserSuite extends AnalysisTest {
 
       parseCompare(
         sql = insertSQLStmt,
-        expected = UnresolvedInsert(
+        expected = InsertIntoStatement(
           table = UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
           partitionSpec = Map.empty,
           userSpecifiedCols = Seq.empty,
@@ -2101,7 +2155,7 @@ class DDLParserSuite extends AnalysisTest {
 
       parseCompare(
         sql = insertSQLStmt,
-        expected = UnresolvedInsert(
+        expected = InsertIntoStatement(
           table = UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
           partitionSpec = Map.empty,
           userSpecifiedCols = Seq.empty,
@@ -2123,7 +2177,7 @@ class DDLParserSuite extends AnalysisTest {
 
       parseCompare(
         sql = insertSQLStmt,
-        expected = UnresolvedInsert(
+        expected = InsertIntoStatement(
           table = UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
           partitionSpec = Map.empty,
           userSpecifiedCols = Seq.empty,
@@ -2143,7 +2197,7 @@ class DDLParserSuite extends AnalysisTest {
 
       parseCompare(
         sql = insertSQLStmt,
-        expected = UnresolvedInsert(
+        expected = InsertIntoStatement(
           table = UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
           partitionSpec = Map.empty,
           userSpecifiedCols = Seq.empty,
@@ -2163,7 +2217,7 @@ class DDLParserSuite extends AnalysisTest {
     val table = "testcat.ns1.ns2.tbl"
     parseCompare(
       sql = s"INSERT INTO $table REPLACE ON col1 = col2 SELECT * FROM source",
-      expected = UnresolvedInsert(
+      expected = InsertIntoStatement(
         table = UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
         partitionSpec = Map.empty,
         userSpecifiedCols = Seq.empty,
@@ -2197,7 +2251,7 @@ class DDLParserSuite extends AnalysisTest {
         s"""INSERT INTO $table AS t
            |REPLACE ON (t.a = s.b)
            |(SELECT * FROM source) AS s""".stripMargin,
-      expected = UnresolvedInsert(
+      expected = InsertIntoStatement(
         table = UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
         partitionSpec = Map.empty,
         userSpecifiedCols = Seq.empty,
@@ -2224,7 +2278,7 @@ class DDLParserSuite extends AnalysisTest {
         s"""INSERT INTO $table AS t
            |REPLACE USING (col1, col2)
            |(SELECT * FROM source) AS s""".stripMargin,
-      expected = UnresolvedInsert(
+      expected = InsertIntoStatement(
         table = UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
         partitionSpec = Map.empty,
         userSpecifiedCols = Seq.empty,
@@ -2244,7 +2298,7 @@ class DDLParserSuite extends AnalysisTest {
         """INSERT INTO testcat.ns1.ns2.tbl
           |REPLACE WHERE a > 5
           |(SELECT * FROM source) AS s""".stripMargin,
-      expected = UnresolvedInsert(
+      expected = InsertIntoStatement(
         table = UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
         partitionSpec = Map.empty,
         userSpecifiedCols = Nil,
@@ -2260,7 +2314,7 @@ class DDLParserSuite extends AnalysisTest {
     parseCompare(
       sql = s"INSERT INTO $table AS t REPLACE ON t.a = s.a AND t.b = s.b " +
         "(SELECT * FROM source) AS s",
-      expected = UnresolvedInsert(
+      expected = InsertIntoStatement(
         table = UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
         partitionSpec = Map.empty,
         userSpecifiedCols = Seq.empty,
@@ -2285,7 +2339,7 @@ class DDLParserSuite extends AnalysisTest {
     val table = "testcat.ns1.ns2.tbl"
     parseCompare(
       sql = s"INSERT INTO $table AS t REPLACE USING (id) SELECT * FROM source",
-      expected = UnresolvedInsert(
+      expected = InsertIntoStatement(
         table = UnresolvedRelation(Seq("testcat", "ns1", "ns2", "tbl")),
         partitionSpec = Map.empty,
         userSpecifiedCols = Seq.empty,
@@ -3079,8 +3133,9 @@ class DDLParserSuite extends AnalysisTest {
     val sql = "CACHE TABLE a.b.c AS SELECT * FROM testData"
     checkError(
       exception = parseException(sql),
-      condition = "_LEGACY_ERROR_TEMP_0037",
-      parameters = Map("quoted" -> "a.b"),
+      condition = "INVALID_SQL_SYNTAX.MULTI_PART_NAME",
+      sqlState = "42000",
+      parameters = Map("statement" -> "CACHE TABLE ... AS SELECT", "name" -> "`a`.`b`.`c`"),
       context = ExpectedContext(
         fragment = sql,
         start = 0,
@@ -3380,8 +3435,8 @@ class DDLParserSuite extends AnalysisTest {
   }
 
   test("SPARK-33474: Support typed literals as partition spec values") {
-    def insertPartitionPlan(part: String, optimizeInsertIntoCmds: Boolean): UnresolvedInsert = {
-      UnresolvedInsert(
+    def insertPartitionPlan(part: String, optimizeInsertIntoCmds: Boolean): InsertIntoStatement = {
+      InsertIntoStatement(
         UnresolvedRelation(Seq("t")),
         Map("part" -> Some(part)),
         Seq.empty[String],
@@ -3532,7 +3587,7 @@ class DDLParserSuite extends AnalysisTest {
           UnresolvedAttribute("DEFAULT"))))))
     parseCompare(
       "INSERT INTO t PARTITION(part = date'2019-01-02') VALUES ('a', DEFAULT)",
-      UnresolvedInsert(
+      InsertIntoStatement(
         UnresolvedRelation(Seq("t")),
         Map("part" -> Some("2019-01-02")),
         userSpecifiedCols = Seq.empty[String],

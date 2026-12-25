@@ -113,6 +113,12 @@
     ],
     "sqlState": "42K09"
   },
+  "CANNOT_INFER_TYPE_FOR_MIXED_VALUES": {
+    "message": [
+      "Cannot infer a Spark data type for column `<column_name>` because it contains values of mixed types: <data_types>. All values in a column or an index must be compatible with a single data type. Convert them to a common type first, for example with pandas' astype()."
+    ],
+    "sqlState": "42K09"
+  },
   "CANNOT_MERGE_TYPE": {
     "message": [
       "Can not merge type `<data_type1>` and `<data_type2>`."
@@ -154,6 +160,11 @@
       "Cannot <condition1> without <condition2>."
     ]
   },
+  "CHAR_VARCHAR_NOT_SUPPORTED_IN_PYTHON": {
+    "message": [
+      "CHAR/VARCHAR is not supported in <feature>. Use STRING in the declaration. Data type: <data_type>."
+    ]
+  },
   "CLASSIC_OPERATION_NOT_SUPPORTED_ON_DF": {
     "message": [
       "Calling property or member '<member>' is not supported in PySpark Classic, please use Spark Connect instead."
@@ -192,14 +203,29 @@
       "Remote client cannot create a SparkContext. Create SparkSession instead."
     ]
   },
+  "DATA_SOURCE_EMPTY_DISTRIBUTION": {
+    "message": [
+      "<type>.requiredDistribution() returned a <distribution> with an empty '<field>'. Provide at least one entry, or return UnspecifiedDistribution() to require no particular distribution."
+    ]
+  },
   "DATA_SOURCE_EXTRANEOUS_FILTERS": {
     "message": [
-      "<type>.pushFilters() returned filters that are not part of the input. Make sure that each returned filter is one of the input filters by reference."
+      "<type>.pushFilters() returned filters that are not part of the input. Make sure that each returned filter is one of the input filters by reference. Input filters: <input>. Extraneous filters: <extraneous>."
+    ]
+  },
+  "DATA_SOURCE_INVALID_COLUMN_PATH": {
+    "message": [
+      "<type> returned an invalid column reference: <column>. A column must be a non-empty tuple of strings, for example ('col1',) for `col1` or ('a', 'b') for `a.b`."
     ]
   },
   "DATA_SOURCE_INVALID_RETURN_TYPE": {
     "message": [
       "Unsupported return type ('<type>') from Python data source '<name>'. Expected types: <supported_types>."
+    ]
+  },
+  "DATA_SOURCE_LOOKUP_UNEXPECTED_MESSAGE": {
+    "message": [
+      "The Python data source lookup worker got an unexpected message from Spark: <message>."
     ]
   },
   "DATA_SOURCE_PUSHDOWN_DISABLED": {
@@ -209,12 +235,17 @@
   },
   "DATA_SOURCE_RETURN_SCHEMA_MISMATCH": {
     "message": [
-      "Return schema mismatch in the result from 'read' method. Expected: <expected> columns, Found: <actual> columns. Make sure the returned values match the required output schema."
+      "Return schema mismatch in the result from '<method>' method. Expected: <expected> columns, Found: <actual> columns. Make sure the returned values match the required output schema."
     ]
   },
   "DATA_SOURCE_TYPE_MISMATCH": {
     "message": [
       "Expected <expected>, but got <actual>."
+    ]
+  },
+  "DATA_SOURCE_WRITE_REQUIREMENTS_DISABLED": {
+    "message": [
+      "<type> implements <method>() but write distribution and ordering is disabled because configuration '<conf>' is false. Set it to true to enable it."
     ]
   },
   "DECORATOR_ARGUMENT_NOT_CALLABLE": {
@@ -452,6 +483,11 @@
       "Invalid number of dataframes in group <dataframes_in_group>."
     ]
   },
+  "INVALID_OPERATION_UUID_ID": {
+    "message": [
+      "Parameter value <arg_name> must be a valid UUID format: <origin>"
+    ]
+  },
   "INVALID_PANDAS_UDF": {
     "message": [
       "Invalid function: <detail>"
@@ -588,6 +624,39 @@
       "Local relation size (<actualSize> bytes) exceeds the limit (<sizeLimit> bytes)."
     ],
     "sqlState": "54000"
+  },
+  "MALFORMED_FILE_REF": {
+    "message": [
+      "FileType value is malformed."
+    ],
+    "sub_class": {
+      "MISSING_URI_KEY": {
+        "message": [
+          "The dict is missing the required 'uri' key."
+        ]
+      },
+      "UNKNOWN_FIELD": {
+        "message": [
+          "The dict has unknown keys: <fields>. The FILE fields are: <expected>."
+        ]
+      },
+      "URI_NOT_STRING": {
+        "message": [
+          "The 'uri' field must be a string, but got <actualType>."
+        ]
+      },
+      "WRONG_ARITY": {
+        "message": [
+          "Expected <expected> fields, but got <actual>."
+        ]
+      },
+      "WRONG_TYPE": {
+        "message": [
+          "Expected <expected>, but got <actualType>."
+        ]
+      }
+    },
+    "sqlState": "22023"
   },
   "MALFORMED_GEOGRAPHY": {
     "message": [
@@ -821,6 +890,18 @@
     "message": [
       "Column <col_name> must be one of <valid_types> for plotting, got <col_type>."
     ]
+  },
+  "PROTOBUF_DESCRIPTOR_FILE_NOT_FOUND": {
+    "message": [
+      "Error reading Protobuf descriptor file at path: <filePath>."
+    ],
+    "sqlState": "42K0G"
+  },
+  "PROTOBUF_DESCRIPTOR_FILE_READ_FAILED": {
+    "message": [
+      "Failed to read Protobuf descriptor file at path: <filePath>. <error>"
+    ],
+    "sqlState": "42K0G"
   },
   "PROTOCOL_ERROR": {
     "message": [
@@ -1151,6 +1232,12 @@
       "<data_type> is not supported in conversion to Arrow."
     ]
   },
+  "UNSUPPORTED_FILTER": {
+    "message": [
+      "Unsupported filter <name>."
+    ],
+    "sqlState": "0A000"
+  },
   "UNSUPPORTED_JOIN_TYPE": {
     "message": [
       "Unsupported join type: '<typ>'. Supported join types include: <supported>."
@@ -1196,6 +1283,11 @@
       "Unsupported pipelines dataset type: <dataset_type>."
     ]
   },
+  "UNSUPPORTED_PIPELINES_OUTPUT_TYPE": {
+    "message": [
+      "Unsupported pipelines output type: <output_type>."
+    ]
+  },
   "UNSUPPORTED_PLOT_BACKEND": {
     "message": [
       "`<backend>` is not supported, it should be one of the values from <supported_backends>"
@@ -1215,6 +1307,12 @@
     "message": [
       "Unsupported signature: <signature>."
     ]
+  },
+  "USER_SPECIFIED_SCHEMA_NOT_SUPPORTED": {
+    "message": [
+      "`<operation>` does not support a user-specified schema. Remove the call of schema() from the reader."
+    ],
+    "sqlState": "0A000"
   },
   "VALUE_ALLOWED": {
     "message": [
@@ -1236,6 +1334,11 @@
       "Value for `<arg_name>` must be between <min> and <max>."
     ]
   },
+  "VALUE_NOT_FINITE": {
+    "message": [
+      "Value for `<arg_name>` must be finite, got '<arg_value>'."
+    ]
+  },
   "VALUE_NOT_NON_EMPTY_STR": {
     "message": [
       "Value for `<arg_name>` must be a non-empty string, got '<arg_value>'."
@@ -1255,6 +1358,12 @@
     "message": [
       "Value for `<arg_name>` must be between <lower_bound> and <upper_bound> (inclusive), got <actual>"
     ]
+  },
+  "VARIANT_SIZE_LIMIT": {
+    "message": [
+      "Cannot build variant bigger than <sizeLimit> bytes."
+    ],
+    "sqlState": "22023"
   },
   "WKB_PARSE_ERROR" : {
     "message" : [

@@ -135,6 +135,12 @@ class PrefixSpan private (
    */
   @Since("1.5.0")
   def run[Item: ClassTag](data: RDD[Array[Array[Item]]]): PrefixSpanModel[Item] = {
+    run(data, StorageLevel.MEMORY_AND_DISK)
+  }
+
+  private[spark] def run[Item: ClassTag](
+      data: RDD[Array[Array[Item]]],
+      intermediateStorageLevel: StorageLevel): PrefixSpanModel[Item] = {
     if (data.getStorageLevel == StorageLevel.NONE) {
       logWarning("Input data is not cached.")
     }
@@ -151,7 +157,7 @@ class PrefixSpan private (
     // Keep only frequent items from input sequences and convert them to internal storage.
     val itemToInt = Utils.toMapWithIndex(freqItems)
     val dataInternalRepr = toDatabaseInternalRepr(data, itemToInt)
-      .persist(StorageLevel.MEMORY_AND_DISK)
+      .persist(intermediateStorageLevel)
 
     val results = genFreqPatterns(dataInternalRepr, minCount, maxPatternLength, maxLocalProjDBSize)
 

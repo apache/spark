@@ -36,6 +36,7 @@ import org.apache.spark.sql.catalyst.expressions.variant._
 import org.apache.spark.sql.catalyst.expressions.xml._
 import org.apache.spark.sql.catalyst.plans.logical.{FunctionBuilderBase, Generate, LogicalPlan, OneRowRelation, PythonWorkerLogs, Range}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.catalyst.types.ops.UuidTypeOps
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
@@ -476,8 +477,10 @@ object FunctionRegistry {
     expression[Expm1]("expm1"),
     expressionBuilder("floor", FloorExpressionBuilder),
     expression[Factorial]("factorial"),
+    expression[Gcd]("gcd"),
     expression[Hex]("hex"),
     expression[Hypot]("hypot"),
+    expression[Lcm]("lcm"),
     expression[Logarithm]("log"),
     expression[Log10]("log10"),
     expression[Log1p]("log1p"),
@@ -515,6 +518,8 @@ object FunctionRegistry {
     expression[TryMod]("try_mod"),
     expression[TrySubtract]("try_subtract"),
     expression[TryMultiply]("try_multiply"),
+    expression[TryAbs]("try_abs"),
+    expression[TryNegative]("try_negative"),
     expression[Unhex]("unhex")
   )
 
@@ -650,7 +655,7 @@ object FunctionRegistry {
     expressionBuilder("now", NowExpressionBuilder),
     expression[Quarter]("quarter"),
     expressionBuilder("second", SecondExpressionBuilder),
-    expression[ParseToTimestamp]("to_timestamp"),
+    expressionBuilder("to_timestamp", ParseToTimestampExpressionBuilder),
     expression[ParseToDate]("to_date"),
     expression[TimeDiff]("time_diff"),
     expression[ToTime]("to_time"),
@@ -718,6 +723,7 @@ object FunctionRegistry {
     expression[XxHash64]("xxhash64"),
     expression[Xxh364]("xxh3_64"),
     expression[Xxh3128]("xxh3_128"),
+    expression[FarmFingerprint]("farm_fingerprint"),
     expression[Sha1]("sha", true),
     expression[Sha1]("sha1"),
     expression[Sha2]("sha2")
@@ -901,7 +907,10 @@ object FunctionRegistry {
     expression[Rank]("rank"),
     expression[DenseRank]("dense_rank"),
     expression[PercentRank]("percent_rank"),
-    expressionBuilder("counter_diff", CounterDiffExpressionBuilder)
+    expressionBuilder("counter_diff", CounterDiffExpressionBuilder),
+    expressionBuilder("interpolate_ffill", InterpolateFFillExpressionBuilder),
+    expressionBuilder("interpolate_bfill", InterpolateBFillExpressionBuilder),
+    expressionBuilder("interpolate_linear", InterpolateLinearExpressionBuilder)
   )
 
   private def generatorExpressions: Seq[FunctionRegistryEntry] = Seq(
@@ -941,15 +950,16 @@ object FunctionRegistry {
     expression[StructsToCsv]("to_csv")
   )
 
-  // Built-in forms of the SQL:2016 JSON constructor and path functions. `AstBuilder` routes the
-  // eligible flat clause-free calls here so a same-named routine can shadow them. Clause-bearing
-  // forms, and the nested/implicit-JSON clause-free forms (routing deferred to SPARK-59243), are
-  // still built directly by the grammar.
+  // Built-in forms of the SQL:2016 JSON constructor and path functions. `AstBuilder` routes
+  // clause-free calls here so a same-named routine can shadow them; a call with a nested JSON
+  // producer argument routes as a `RoutedJsonConstructor`. Calls with a clause or explicit
+  // FORMAT JSON always mean the built-in.
   private val routedSqlJsonFunctionEntries: Seq[FunctionRegistryEntry] = Seq(
     expressionBuilder("json_value", JsonValueExpressionBuilder),
     expressionBuilder("json_query", JsonQueryExpressionBuilder),
     expressionBuilder("json_exists", JsonExistsExpressionBuilder),
-    expressionBuilder("json_array", JsonArrayExpressionBuilder)
+    expressionBuilder("json_array", JsonArrayExpressionBuilder),
+    expressionBuilder("json_object", JsonObjectExpressionBuilder)
   )
 
   private def jsonExpressions: Seq[FunctionRegistryEntry] = Seq(
@@ -1034,6 +1044,10 @@ object FunctionRegistry {
     expression[AssertTrue]("assert_true"),
     expressionBuilder("raise_error", RaiseErrorExpressionBuilder),
     expression[Uuid]("uuid"),
+    uuidExpression[UuidV4]("uuidv4"),
+    uuidExpression[UuidV7]("uuidv7"),
+    uuidExpression[UuidExtractVersion]("uuid_extract_version"),
+    uuidExpression[UuidExtractTimestamp]("uuid_extract_timestamp"),
     expression[AesEncrypt]("aes_encrypt"),
     expression[AesDecrypt]("aes_decrypt"),
     expression[Hmac]("hmac"),
@@ -1228,7 +1242,12 @@ object FunctionRegistry {
 
   private def registerInternalExpressions(): Unit = {
     registerInternalExpression[Product]("product")
-    registerInternalExpression[BloomFilterAggregate]("bloom_filter_agg")
+    // `DataFrameStatFunctions.bloomFilter` gets the bloom filter of the size it asks for. The max
+    // numbers of items and bits of runtime bloom filters do not cap it.
+    val (bloomFilterInfo, bloomFilterBuilder) =
+      FunctionRegistryBase.build[BloomFilterAggregate]("bloom_filter_agg", None)
+    internal.registerFunction(FunctionIdentifier("bloom_filter_agg"), bloomFilterInfo,
+      bloomFilterBuilder.andThen(_.copy(capped = false)))
     registerInternalExpression[CollectTopK]("collect_top_k")
     registerInternalExpression[TimestampAdd]("timestampadd")
     registerInternalExpression[TimestampDiff]("timestampdiff")
@@ -1242,6 +1261,7 @@ object FunctionRegistry {
     registerInternalExpression[MonotonicallyIncreasingID]("distributed_id", setAlias = true)
     registerInternalExpression[DistributedSequenceID]("distributed_sequence_id")
     registerInternalExpression[PandasProduct]("pandas_product")
+    registerInternalExpression[PandasMod]("pandas_mod")
     registerInternalExpression[PandasStddev]("pandas_stddev")
     registerInternalExpression[PandasVariance]("pandas_var")
     registerInternalExpression[PandasSkewness]("pandas_skew")
@@ -1255,6 +1275,46 @@ object FunctionRegistry {
     registerInternalExpression[VectorScaleShift]("ml_vector_scale_shift")
     registerInternalExpression[VectorDotProduct]("ml_vector_dot_product")
     registerInternalExpression[VectorPosExplode]("ml_vector_posexplode")
+    registerInternalExpression[VectorToArray]("vector_to_array")
+    registerRowValueComparisons()
+  }
+
+  /**
+   * The parser compares and null-tests row value constructors with these, e.g. `(a, b) < (x, y)`
+   * is `row_value_lt(a, b, x, y)`, `(a, b) = (x, y)` is `row_value_eq(a, b, x, y)`,
+   * `(a, b) IS NULL` is `row_value_fields_is_null(a, b)`, and `(t.*, c) = (x, y, z)` is
+   * `row_values_compare('=', (t.*, c), (x, y, z))` once the star is expanded.
+   */
+  private def registerRowValueComparisons(): Unit = {
+    def register(name: String, builder: Seq[Expression] => Expression): Unit = {
+      internal.registerFunction(
+        FunctionIdentifier(name),
+        new ExpressionInfo(classOf[RowValueComparison].getCanonicalName, name),
+        builder)
+    }
+    import RowValueComparison._
+    comparisonFunctionNames.foreach { case (symbol, name) =>
+      register(name, fields => fromFunctionArguments(symbol, fields))
+    }
+    Seq(fieldsIsNullFunctionName -> true, fieldsIsNotNullFunctionName -> false).foreach {
+      case (name, isNull) => register(name, fields => fromNullTestArguments(isNull, fields))
+    }
+    register(compareRowsFunctionName, {
+      case Seq(Literal(symbol, _: StringType), left, right)
+          if symbol != null && symbols.contains(symbol.toString) =>
+        compareRows(symbol.toString, left, right)
+      case arguments =>
+        throw QueryCompilationErrors.wrongNumArgsError(
+          compareRowsFunctionName, Seq(3), arguments.length)
+    })
+    Seq(isNullFunctionName -> true, isNotNullFunctionName -> false).foreach {
+      case (name, isNull) =>
+        register(name, {
+          case Seq(row) => nullTest(isNull, row)
+          case arguments => throw QueryCompilationErrors.wrongNumArgsError(
+            name, Seq(1), arguments.length)
+        })
+    }
   }
 
   registerInternalExpressions()
@@ -1286,6 +1346,17 @@ object FunctionRegistry {
     "||" -> makeExprInfoForVirtualOperator("||",
       "expr1 || expr2 - Returns the concatenation of `expr1` and `expr2`.")
   )
+
+  // Check at lookup, not when initializing the shared registry. The extractors do not
+  // return UUID, so checking just the result type would miss them.
+  private def uuidExpression[T <: Expression : ClassTag](name: String): FunctionRegistryEntry = {
+    val (_, (info, builder)) = expression[T](name)
+    val checked: FunctionBuilder = args => {
+      UuidTypeOps.checkEnabled()
+      builder(args)
+    }
+    (name, (info, checked))
+  }
 
   /**
    * Create a SQL function builder and corresponding `ExpressionInfo`.
@@ -1374,7 +1445,9 @@ object FunctionRegistry {
       if (argSize != 1) {
         throw QueryCompilationErrors.wrongNumArgsError(name, Seq(1), argSize)
       }
-      Cast(args.head, dataType)
+      val cast = Cast(args.head, dataType)
+      cast.setTagValue(Cast.FUNCTION_CAST, ())
+      cast
     }
     val clazz = scala.reflect.classTag[Cast].runtimeClass
     val usage = "_FUNC_(expr) - Casts the value `expr` to the target data type `_FUNC_`."

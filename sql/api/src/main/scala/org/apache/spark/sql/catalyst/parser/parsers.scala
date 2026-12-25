@@ -57,6 +57,22 @@ abstract class AbstractParser extends DataTypeParserInterface with Logging {
   protected def astBuilder: DataTypeAstBuilder
 
   protected def parse[T](command: String)(toResult: SqlBaseParser => T): T = {
+    val currentOrigin = CurrentOrigin.get
+    currentOrigin.positionMapper match {
+      case Some(mapper) if mapper.substitutedText != command =>
+        val originalOrigin = currentOrigin.copy(
+          startIndex = currentOrigin.startIndex.map(mapper.mapToOriginal),
+          stopIndex = currentOrigin.stopIndex.map(mapper.mapStopToOriginal),
+          sqlText = Some(mapper.originalText),
+          positionMapper = None)
+        CurrentOrigin.withOrigin(originalOrigin) {
+          parseCommand(command)(toResult)
+        }
+      case _ => parseCommand(command)(toResult)
+    }
+  }
+
+  private def parseCommand[T](command: String)(toResult: SqlBaseParser => T): T = {
     logDebug(s"Parsing command: $command")
 
     val lexer = new SqlBaseLexer(new UpperCaseCharStream(CharStreams.fromString(command)))
@@ -69,16 +85,26 @@ abstract class AbstractParser extends DataTypeParserInterface with Logging {
     // Use shared parser configuration to ensure consistency.
     AbstractParser.configureParser(parser, command, tokenStream, conf)
 
+    // Error positions are reported in original SQL coordinates when parameters were substituted,
+    // so show the original text as the command to keep the "== SQL ==" arrow on the right line.
+    val reportedCommand = CurrentOrigin.get.positionMapper match {
+      case Some(mapper) if mapper.substitutedText == command => mapper.originalText
+      case _ => command
+    }
+
     try {
       AbstractParser.executeWithTwoStageStrategy(parser, tokenStream, toResult)
     } catch {
       case e: ParseException if e.command.isDefined =>
+        if (e.command.contains(command) && reportedCommand != command) {
+          throw e.withCommand(reportedCommand)
+        }
         throw e
       case e: ParseException =>
-        throw e.withCommand(command)
+        throw e.withCommand(reportedCommand)
       case e: SparkThrowable with WithOrigin =>
         throw new ParseException(
-          command = Option(command),
+          command = Option(reportedCommand),
           start = e.origin,
           errorClass = e.getCondition,
           messageParameters = e.getMessageParameters.asScala.toMap,
@@ -152,19 +178,54 @@ case object ParseErrorListener extends BaseErrorListener {
       e: RecognitionException): Unit = {
     val start = offendingSymbol match {
       case token: CommonToken =>
-        Origin(Some(line), Some(token.getCharPositionInLine))
+        SparkParserUtils.position(token)
       case _ =>
-        Origin(Some(line), Some(charPositionInLine))
+        SparkParserUtils.position(line, charPositionInLine)
+    }
+    val queryContext = offendingSymbol match {
+      case token: Token =>
+        originalTokenContext(token, start).getOrElse(ParseException.getQueryContext())
+      case _ => ParseException.getQueryContext()
     }
     e match {
       case sre: SparkRecognitionException if sre.errorClass.isDefined =>
-        throw new ParseException(None, start, sre.errorClass.get, sre.messageParameters)
+        throw new ParseException(
+          None,
+          start,
+          sre.errorClass.get,
+          sre.messageParameters,
+          queryContext)
       case _ =>
         throw new ParseException(
           command = None,
           start = start,
           errorClass = "PARSE_SYNTAX_ERROR",
-          messageParameters = Map("error" -> msg, "hint" -> ""))
+          messageParameters = Map("error" -> msg, "hint" -> ""),
+          queryContext = queryContext)
+    }
+  }
+
+  /**
+   * When the statement was parsed after a parameter substitution, build a query context that
+   * covers the offending token in the original SQL text. A token inside a substituted value maps
+   * to the whole parameter marker. Returns None when no value was substituted, so that a
+   * statement that was parsed as written keeps the query context of the current origin, or when
+   * the mapped range is not a valid range of the original text.
+   */
+  private def originalTokenContext(token: Token, start: Origin): Option[Array[QueryContext]] = {
+    val currentOrigin = CurrentOrigin.get
+    currentOrigin.positionMapper.filter(_.hasSubstitutions).flatMap { mapper =>
+      val originalStart = mapper.mapToOriginal(token.getStartIndex)
+      val originalStop = math.max(originalStart, mapper.mapStopToOriginal(token.getStopIndex))
+      val context = SQLQueryContext(
+        start.line,
+        start.startPosition,
+        Some(originalStart),
+        Some(originalStop),
+        Some(mapper.originalText),
+        currentOrigin.objectType,
+        currentOrigin.objectName)
+      Some(context).filter(_.isValid).map(c => Array[QueryContext](c))
     }
   }
 }
@@ -179,7 +240,9 @@ class ParseException private (
     val start: Origin,
     errorClass: Option[String] = None,
     messageParameters: Map[String, String] = Map.empty,
-    queryContext: Array[QueryContext] = ParseException.getQueryContext())
+    queryContext: Array[QueryContext] = ParseException.getQueryContext(),
+    sqlState: Option[String] = None,
+    isMessageRendered: Boolean = false)
     extends AnalysisException(
       message,
       start.line,
@@ -187,7 +250,8 @@ class ParseException private (
       None,
       errorClass,
       messageParameters,
-      queryContext) {
+      queryContext,
+      sqlState) {
 
   def this(errorClass: String, messageParameters: Map[String, String], ctx: ParserRuleContext) =
     this(
@@ -228,7 +292,9 @@ class ParseException private (
       messageParameters,
       queryContext)
 
-  override def getMessage: String = {
+  override def getMessage: String = if (isMessageRendered) message else composeMessage()
+
+  private def composeMessage(): String = {
     val builder = new StringBuilder
     builder ++= "\n" ++= message
     if (queryContext.nonEmpty) {
@@ -278,6 +344,28 @@ object ParseException {
   def getQueryContext(): Array[QueryContext] = {
     Some(CurrentOrigin.get.context).collect { case b: SQLQueryContext if b.isValid => b }.toArray
   }
+
+  /**
+   * Creates a [[ParseException]] whose `getMessage` returns `renderedMessage` unchanged. The
+   * Spark Connect client uses it for a server error that its own definitions cannot render, for
+   * example because they lack the condition or the template uses a parameter the server did not
+   * send.
+   */
+  private[sql] def withRenderedMessage(
+      renderedMessage: String,
+      errorClass: String,
+      messageParameters: Map[String, String],
+      queryContext: Array[QueryContext],
+      sqlState: Option[String]): ParseException =
+    new ParseException(
+      command = None,
+      message = renderedMessage,
+      start = Origin(),
+      errorClass = Some(errorClass),
+      messageParameters = messageParameters,
+      queryContext = queryContext,
+      sqlState = sqlState,
+      isMessageRendered = true)
 }
 
 /**
@@ -462,6 +550,34 @@ object AbstractParser extends Logging {
   private val DRIVER_MEMORY = Runtime.getRuntime.maxMemory()
 
   /**
+   * Runs `body`, which parses `text`, under an origin whose position mapper, if any, belongs to
+   * `text`.
+   *
+   * A parse that runs under the origin of another statement, such as the nested parse of an
+   * `IDENTIFIER` string or a `spark.sql` call made by code that runs while a parameterized
+   * statement is being processed, must not map its own positions through that statement's mapper.
+   * If the current origin carries a mapper whose substituted text is a different string, `body`
+   * runs under the current origin in original SQL coordinates, without the mapper: start through
+   * `mapToOriginal`, the inclusive stop through `mapStopToOriginal`, and the original text.
+   * Errors then refer to the enclosing node of the original SQL, as for any nested parse.
+   * Otherwise `body` runs unchanged, in particular the parse of the mapper's own substituted
+   * text.
+   */
+  private[sql] def withOriginOfText[T](text: String)(body: => T): T = {
+    val currentOrigin = CurrentOrigin.get
+    currentOrigin.positionMapper match {
+      case Some(mapper) if mapper.substitutedText != text =>
+        val originalOrigin = currentOrigin.copy(
+          startIndex = currentOrigin.startIndex.map(mapper.mapToOriginal),
+          stopIndex = currentOrigin.stopIndex.map(mapper.mapStopToOriginal),
+          sqlText = Some(mapper.originalText),
+          positionMapper = None)
+        CurrentOrigin.withOrigin(originalOrigin)(body)
+      case _ => body
+    }
+  }
+
+  /**
    * Configures an ANTLR SqlBaseParser with the standard Spark SQL settings. This ensures all
    * parsers (main parser, identifier parser, parameter substitution parser) use identical ANTLR
    * configuration to prevent drift and inconsistencies.
@@ -499,6 +615,22 @@ object AbstractParser extends Logging {
     parser.parameter_substitution_enabled = !conf.legacyParameterSubstitutionConstantsOnly
     parser.legacy_identifier_clause_only = conf.legacyIdentifierClauseOnly
     parser.single_character_pipe_operator_enabled = conf.singleCharacterPipeOperatorEnabled
+    parser.file_type_enabled = conf.isFileTypeEnabled
+    parser.vector_type_enabled = conf.isVectorTypeEnabled
+    tokenStream.getTokenSource match {
+      case lexer: SqlBaseLexer => configureLexer(lexer, conf)
+      case _ =>
+    }
+  }
+
+  /**
+   * Configures the settings of `lexer` that decide which tokens it creates. Call it before the
+   * lexer creates a token after the first one.
+   */
+  def configureLexer(lexer: SqlBaseLexer, conf: SqlApiConf): Unit = {
+    lexer.optional_references_enabled = conf.optionalReferencesEnabled
+    lexer.double_quoted_identifiers = conf.doubleQuotedIdentifiers
+    lexer.object_type_enabled = conf.objectTypeEnabled
   }
 
   /**

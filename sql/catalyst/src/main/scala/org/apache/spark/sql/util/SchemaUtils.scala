@@ -97,6 +97,11 @@ private[spark] object SchemaUtils {
         fields.foreach { field =>
           checkSchemaColumnNameDuplication(field.dataType, caseSensitiveAnalysis)
         }
+      case objectType: SqlObjectType =>
+        objectType.checkAttributeNames(caseSensitiveAnalysis)
+        objectType.fields.foreach { field =>
+          checkSchemaColumnNameDuplication(field.dataType, caseSensitiveAnalysis)
+        }
       case _ =>
     }
   }

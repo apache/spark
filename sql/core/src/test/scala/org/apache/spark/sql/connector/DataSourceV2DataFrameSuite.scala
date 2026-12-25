@@ -28,7 +28,9 @@ import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SaveMode, Sessio
 import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException
-import org.apache.spark.sql.catalyst.plans.logical.{AppendData, CreateTableAsSelect, LogicalPlan, ReplaceTableAsSelect}
+import org.apache.spark.sql.catalyst.expressions.{Cast, Contains, Expression, Or => CatalystOr, RLike}
+import org.apache.spark.sql.catalyst.plans.logical.{AppendData, CreateTableAsSelect, Filter, LogicalPlan, ReplaceTableAsSelect}
+import org.apache.spark.sql.catalyst.util.{GenericArrayData, V2ExpressionBuilder}
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, CachingInMemoryTableCatalog, CatalogV2Util, Column, ColumnDefaultValue, DefaultValue, GenerationExpression, Identifier, InMemoryBaseTable, InMemoryTableCatalog, MixedColumnIdTableCatalog, NullColumnIdInMemoryTableCatalog, NullTableIdAndNullColumnIdInMemoryTableCatalog, NullTableIdInMemoryTableCatalog, SupportsV1OverwriteWithSaveAsTable, TableCatalog, TableInfo, TypeChangeResetsColIdTableCatalog}
 import org.apache.spark.sql.connector.catalog.TableChange
 import org.apache.spark.sql.connector.catalog.TableChange.{AddColumn, UpdateColumnDefaultValue}
@@ -41,11 +43,14 @@ import org.apache.spark.sql.execution.ExplainUtils.stripAQEPlan
 import org.apache.spark.sql.execution.datasources.v2.{AlterTableExec, CreateTableExec, DataSourceV2Relation, DataSourceV2ScanRelation, ReplaceTableExec}
 import org.apache.spark.sql.functions.{lit, sum}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, CalendarIntervalType, DoubleType, IntegerType, LongType, StringType, StructType, TimestampType}
+import org.apache.spark.sql.sources.{Filter => V2Filter, IsNotNull, Or, StringContains}
+import org.apache.spark.sql.types.{BooleanType, CalendarIntervalType, DateType, DoubleType, IntegerType, LongType, StringType, StructType, TimestampType}
 import org.apache.spark.sql.util.QueryExecutionListener
 import org.apache.spark.sql.util.SchemaUtils
+import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.unsafe.types.UTF8String
 
+@DataSourceV2Test
 class DataSourceV2DataFrameSuite
   extends InsertIntoTests(supportsDynamicOverwrite = true, includeSQLOnlyTests = false)
   with SessionQueryTest
@@ -248,21 +253,16 @@ class DataSourceV2DataFrameSuite
           Array.empty[Transform], Collections.emptyMap[String, String])
         val df = sql(s"select interval 1 millisecond as i")
         val v2Writer = df.writeTo("testcat.table_name")
-        checkError(
-          exception = intercept[AnalysisException](v2Writer.append()),
-          condition = "_LEGACY_ERROR_TEMP_1183",
-          parameters = Map.empty
-        )
-        checkError(
-          exception = intercept[AnalysisException](v2Writer.overwrite(df("i"))),
-          condition = "_LEGACY_ERROR_TEMP_1183",
-          parameters = Map.empty
-        )
-        checkError(
-          exception = intercept[AnalysisException](v2Writer.overwritePartitions()),
-          condition = "_LEGACY_ERROR_TEMP_1183",
-          parameters = Map.empty
-        )
+        Seq(
+          () => v2Writer.append(),
+          () => v2Writer.overwrite(df("i")),
+          () => v2Writer.overwritePartitions()).foreach { write =>
+          checkError(
+            exception = intercept[AnalysisException](write()),
+            condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+            sqlState = "0A000",
+            parameters = Map("columnName" -> "`i`", "columnType" -> "\"INTERVAL\""))
+        }
       }
     }
   }
@@ -1139,6 +1139,74 @@ class DataSourceV2DataFrameSuite
     }
   }
 
+  test("SPARK-60451: default values and generated columns on a special datetime value") {
+    // Evaluating a cast does not give the value of a special value such as 'today' or 'epoch'. As
+    // with `current_date()`, columns on one that reads the current date have no V2 expression, so
+    // writes read their SQL text. 'epoch' has a fixed value.
+    val t = "testcat.ns.t"
+    Seq(true, false).foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi.toString) {
+        withTable(t) {
+          sql(s"""CREATE TABLE $t (
+                 |  id INT,
+                 |  d DATE DEFAULT CAST('today' AS DATE),
+                 |  e DATE DEFAULT CAST('epoch' AS DATE),
+                 |  g DATE GENERATED ALWAYS AS (CAST('today' AS DATE)),
+                 |  f DATE DEFAULT CAST('epoch' AS DATE) + 1
+                 |) USING foo""".stripMargin)
+          val cols = catalog("testcat").loadTable(Identifier.of(Array("ns"), "t")).columns()
+          assert(cols(1).defaultValue().getExpression == null, ansi)
+          assert(cols(2).defaultValue().getExpression == LiteralValue(0, DateType), ansi)
+          assert(cols(3).columnGenerationExpression().getExpression == null, ansi)
+          assert(cols(4).defaultValue().getExpression == LiteralValue(1, DateType), ansi)
+          sql(s"INSERT INTO $t (id) VALUES (1)")
+          // The date can change between the INSERT and the SELECT.
+          checkAnswer(
+            sql(s"SELECT datediff(current_date(), d) IN (0, 1), e, " +
+              s"datediff(current_date(), g) IN (0, 1), f FROM $t"),
+            Row(true, java.sql.Date.valueOf("1970-01-01"), true,
+              java.sql.Date.valueOf("1970-01-02")))
+          // ALTER TABLE builds the V2 expression of a new default value the same way. The test
+          // catalog drops it when it rebuilds an altered column, so check the changes it receives.
+          val alterExec = executeAndKeepPhysicalPlan[AlterTableExec] {
+            sql(s"ALTER TABLE $t ALTER COLUMN e SET DEFAULT CAST('tomorrow' AS DATE)")
+          }
+          checkDefaultValues(
+            alterExec.changes.map(_.asInstanceOf[UpdateColumnDefaultValue]).toArray,
+            Array(new DefaultValue("CAST('tomorrow' AS DATE)", null)))
+          val addExec = executeAndKeepPhysicalPlan[AlterTableExec] {
+            sql(s"ALTER TABLE $t ADD COLUMN h DATE DEFAULT CAST('today' AS DATE)")
+          }
+          assert(addExec.changes.map(_.asInstanceOf[AddColumn].defaultValue().getExpression) ==
+            Seq(null), ansi)
+        }
+      }
+    }
+  }
+
+  test("SPARK-60451: a pushed filter does not give a value to a cast of 'epoch' that fails") {
+    // The string is constant only after the optimizer substitutes `s`, so `SpecialDatetimeValues`
+    // keeps the cast, and Spark fails to evaluate it under ANSI mode. The filter is not pushed.
+    val t = "testcat.ns.t"
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable(t) {
+        sql(s"CREATE TABLE $t (id INT, d DATE) USING foo")
+        Seq(
+          "d >= CASE WHEN id > 0 THEN CAST(s AS DATE) ELSE DATE'2000-01-01' END",
+          "CASE WHEN id > 0 THEN upper(CAST(CAST(s AS DATE) AS STRING)) ELSE 'x' END = 'X'"
+        ).foreach { cond =>
+          val plan = sql(s"SELECT * FROM (SELECT id, d, 'epoch' AS s FROM $t) WHERE $cond")
+            .queryExecution.optimizedPlan
+          val conditions = plan.collect { case f: Filter => f.condition }
+          assert(conditions.exists(_.exists(_.isInstanceOf[Cast])), cond)
+          conditions.foreach { c =>
+            assert(new V2ExpressionBuilder(c, true).buildPredicate().isEmpty, cond)
+          }
+        }
+      }
+    }
+  }
+
   test("create/replace table with generated columns should have V2 Expression") {
     val tableName = "testcat.ns1.ns2.tbl"
     withTable(tableName) {
@@ -1551,7 +1619,7 @@ class DataSourceV2DataFrameSuite
   // Unlike the disabled case above, this behavior is not parameterized over ANSI: reserved keyword
   // enforcement (enforceReservedKeywords = ansiEnabled && ENFORCE_RESERVED_KEYWORDS) can only be on
   // when ANSI is enabled. With ANSI disabled the conf is a no-op.
-  test("generation expression resolves a reserved keyword to the function when " +
+  test("generation expression with a reserved keyword is rejected when " +
     "enforceReservedKeywords is enabled") {
     val tableName = "testcat.ns1.ns2.tbl"
     withSQLConf(
@@ -1559,21 +1627,26 @@ class DataSourceV2DataFrameSuite
         SQLConf.ENFORCE_RESERVED_KEYWORDS.key -> "true") {
       withTable(tableName) {
         // With reserved keyword enforcement on, the unquoted `current_date` in the generation
-        // expression binds to the built-in CURRENT_DATE function rather than the same-named
-        // column. This matches the SQL standard.
-        val createExec = executeAndKeepPhysicalPlan[CreateTableExec] {
-          sql(
-            s"""CREATE TABLE $tableName (
-               |  `current_date` DATE,
-               |  c2 DATE GENERATED ALWAYS AS (current_date)
-               |) USING foo""".stripMargin)
-        }
-        val genExpr = createExec.columns.find(_.name == "c2").get.columnGenerationExpression()
-        assert(genExpr != null)
-        assert(genExpr.getSql == "current_date")
-        // CURRENT_DATE has no V2 representation, so the connector falls back to the SQL form. A
-        // non-null field reference here would mean the column incorrectly took priority.
-        assert(genExpr.getExpression == null)
+        // expression binds to the built-in CURRENT_DATE function. A write reads the stored text
+        // without the enforcement and would bind it to the same-named column instead.
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql(
+              s"""CREATE TABLE $tableName (
+                 |  `current_date` DATE,
+                 |  c2 DATE GENERATED ALWAYS AS (current_date)
+                 |) USING foo""".stripMargin)
+          },
+          condition = "UNSUPPORTED_EXPRESSION_GENERATED_COLUMN",
+          parameters = Map(
+            "fieldName" -> "c2",
+            "expressionStr" -> "current_date",
+            "reason" -> ("a write reads it with the default values of the parser configs, " +
+              "such as spark.sql.parser.escapedStringLiterals and " +
+              "spark.sql.ansi.enforceReservedKeywords, and this session reads it differently")))
+
+        // CURDATE is not a reserved keyword, so it reads as the function in both cases.
+        sql(s"CREATE TABLE $tableName (c2 DATE GENERATED ALWAYS AS (curdate())) USING foo")
       }
     }
   }
@@ -1589,6 +1662,43 @@ class DataSourceV2DataFrameSuite
     df.queryExecution.optimizedPlan.collectFirst {
       case scan: DataSourceV2ScanRelation => scan
     }.get
+  }
+
+  test("RLIKE simplification controls V2 filter translation and handoff") {
+    val tableName = "testcat.ns1.ns2.tbl"
+    withTable(tableName) {
+      sql(s"CREATE TABLE $tableName (id INT, value STRING) USING foo")
+      sql(s"INSERT INTO $tableName VALUES (1, 'foo'), (2, 'xxbarxx'), (3, 'baz'), (4, NULL)")
+
+      def query: DataFrame = spark.table(tableName).where("value RLIKE 'foo|bar'").select("id")
+      def pushedFilters(df: DataFrame): Seq[V2Filter] = scanRelationOf(df).scan match {
+        case scan: InMemoryBaseTable#InMemoryBatchScan => scan.pushedFilters.toSeq
+        case other => fail(s"unexpected scan type ${other.getClass.getName}")
+      }
+      def residualConditions(df: DataFrame): Seq[Expression] =
+        df.queryExecution.optimizedPlan.collect {
+          case Filter(condition, _) => condition
+        }
+
+      // This unpartitioned source records every offered filter but cannot evaluate these
+      // predicates, so both modes retain a Spark Filter above the scan.
+      val disabled = query
+      assert(pushedFilters(disabled).toSet == Set(IsNotNull("value")))
+      assert(residualConditions(disabled).exists(_.exists(_.isInstanceOf[RLike])))
+      checkAnswer(disabled, Seq(Row(1), Row(2)))
+
+      withSQLConf(SQLConf.RLIKE_SIMPLIFICATION_ENABLED.key -> "true") {
+        val enabled = query
+        assert(pushedFilters(enabled).toSet == Set(
+          IsNotNull("value"),
+          Or(StringContains("value", "foo"), StringContains("value", "bar"))))
+        assert(residualConditions(enabled).exists(_.exists {
+          case CatalystOr(_: Contains, _: Contains) => true
+          case _ => false
+        }))
+        checkAnswer(enabled, Seq(Row(1), Row(2)))
+      }
+    }
   }
 
   private def checkDefaultValues(
@@ -1906,7 +2016,32 @@ class DataSourceV2DataFrameSuite
     }
   }
 
-  test("refresh recreates a captured nested schema without nested pruning or filter pushdown") {
+  test("refresh checks only the captured CHAR/VARCHAR fields of an array element") {
+    val t = "testcat.ns1.ns2.tbl"
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true") {
+      withTable(t) {
+        sql(s"CREATE TABLE $t (id INT, n ARRAY<STRUCT<c: CHAR(3)>>) USING foo")
+        val captured = spark.table(t)
+        assert(captured.queryExecution.analyzed.resolved)
+
+        sql(s"ALTER TABLE $t ADD COLUMN n.element.bad VARCHAR(1)")
+        // Bypass write-side normalization so the fresh read has to reject this row.
+        val element = InternalRow(UTF8String.fromString("x"), UTF8String.fromString("long"))
+        val row = InternalRow(1, new GenericArrayData(Seq(element)))
+        externalAppend(catalog("testcat"), testIdent, row)
+
+        checkAnswer(captured, Row(1, Seq(Row("x  "))))
+        checkError(
+          exception = intercept[SparkRuntimeException] { spark.table(t).collect() },
+          condition = "EXCEED_LIMIT_LENGTH",
+          parameters = Map("limit" -> "1"))
+      }
+    }
+  }
+
+  test("refresh recreates a captured nested schema with nested pruning but no filter pushdown") {
     val t = "testcat.ns1.ns2.tbl"
     withTable(t) {
       sql(s"CREATE TABLE $t (id INT, person STRUCT<name: STRING, city: STRING>) USING foo")
@@ -1947,12 +2082,13 @@ class DataSourceV2DataFrameSuite
       assert(personFieldsRead(fresh) == Seq("name"))
       assert(filtersReachingSource(fresh).nonEmpty)
 
-      // Rebinding rebuilds the struct as `If(IsNull(person), null, CreateNamedStruct(...))`, which
-      // the extraction, schema-pruning and pushdown rules cannot see through, so the captured plan
-      // reads the whole current struct and its predicate never reaches the source. Results stay
-      // correct, only wider than necessary. Tighten both assertions to match `fresh` once the
-      // projection uses an optimizer-friendly null-preserving form.
-      assert(personFieldsRead(captured) == Seq("age", "name", "city"))
+      // Rebinding rebuilds the struct as `If(IsNull(person), null, CreateNamedStruct(...))` over
+      // `KnownNotNull(person)` field accesses. The field extraction folds through it to the plain
+      // `person.name`, so the captured plan prunes like `fresh`, but its predicate stays
+      // `if (isnull(person)) false else ...`, which pushdown cannot translate. Results stay
+      // correct. Tighten the second assertion to match `fresh` once the projection uses a
+      // null-preserving form that pushdown can see through.
+      assert(personFieldsRead(captured) == Seq("name"))
       assert(filtersReachingSource(captured).isEmpty)
     }
   }
@@ -3454,13 +3590,8 @@ class DataSourceV2DataFrameSuite
   }
 
   // Column ID tests: Write operations
-  //
-  // [[writeTo().append()]] eagerly executes the command during the
-  // [[commandExecuted]] phase, before the refresh phase runs. As a result,
-  // column ID validation does not apply to the source DataFrame in a
-  // [[writeTo]] path. The append succeeds without throwing a
-  // COLUMNS_MISMATCH error.
-  test("writeTo().append() does not throw column ID mismatch after drop+re-add column") {
+
+  test("writeTo().append() rejects stale source after drop+re-add column") {
     val t = "testcat.ns1.ns2.tbl"
     withTable(t) {
       sql(s"CREATE TABLE $t (id INT, salary INT) USING foo")
@@ -3470,9 +3601,13 @@ class DataSourceV2DataFrameSuite
       sql(s"ALTER TABLE $t DROP COLUMN salary")
       sql(s"ALTER TABLE $t ADD COLUMN salary INT")
 
-      // Command is eagerly executed before the refresh phase validates
-      // column IDs. No COLUMNS_MISMATCH exception is thrown.
-      source.writeTo(t).append()
+      checkError(
+        exception = intercept[AnalysisException] {
+          source.writeTo(t).append()
+        },
+        condition = "INCOMPATIBLE_TABLE_CHANGE_AFTER_ANALYSIS.COLUMNS_MISMATCH",
+        matchPVals = true,
+        parameters = Map("tableName" -> ".*", "errors" -> "(?s).*"))
     }
   }
 
@@ -4267,8 +4402,8 @@ class DataSourceV2DataFrameSuite
       // the command. If it did, it would fail with TableAlreadyExistsException.
       df.cache()
 
-      // The cached result should be empty (CTAS returns no rows)
-      checkAnswer(df, Seq.empty)
+      // The cached result should preserve the CTAS output without re-executing the command.
+      checkAnswer(df, Row(1L, 1L))
     }
   }
 

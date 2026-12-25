@@ -19,7 +19,8 @@ package org.apache.spark.sql.hive.execution
 
 import java.io.File
 import java.net.URI
-import java.time.LocalDateTime
+import java.nio.file.{Files, StandardCopyOption}
+import java.time.{LocalDateTime, LocalTime}
 import java.util.Locale
 
 import scala.jdk.CollectionConverters._
@@ -27,6 +28,8 @@ import scala.jdk.CollectionConverters._
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.format.converter.ParquetMetadataConverter.NO_FILTER
 import org.apache.parquet.hadoop.util.HadoopInputFile
+import org.json4s.{JBool, JString}
+import org.json4s.jackson.JsonMethods.parse
 import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.{spy, times, verify}
 
@@ -626,6 +629,76 @@ class HiveDDLSuite
           |""".stripMargin)
       sql("MSCK REPAIR TABLE t")
       checkAnswer(spark.table("t"), Row(LocalDateTime.of(2018, 11, 17, 13, 33, 33), "APACHE"))
+    }
+  }
+
+  test("SPARK-60492: Keep Hive incompatible partition columns in alterTable and renameTable") {
+    Seq(
+      ("TIMESTAMP_NTZ", "TIMESTAMP_NTZ '2018-11-17 13:33:33'",
+        LocalDateTime.of(2018, 11, 17, 13, 33, 33)),
+      ("TIME", "TIME '12:34:56'", LocalTime.of(12, 34, 56))
+    ).foreach { case (dataType, literal, value) =>
+      def checkTable(partitionColumnNames: Seq[String], expected: Row): Unit = {
+        val table = spark.sessionState.catalog.getTableMetadata(TableIdentifier("t2"))
+        assert(table.properties.get("k").contains("v"))
+        assert(table.partitionColumnNames == partitionColumnNames)
+        checkAnswer(spark.table("t2"), expected)
+      }
+      withTable("t", "t2") {
+        sql(s"CREATE TABLE t (i INT, pt $dataType) USING PARQUET PARTITIONED BY (pt)")
+        // This stores the data columns in Hive metastore as they are Hive compatible.
+        sql("ALTER TABLE t ADD COLUMNS (c STRING)")
+        sql("ALTER TABLE t SET TBLPROPERTIES ('k' = 'v')")
+        sql(s"INSERT INTO t SELECT 1, 'a', $literal")
+        sql("MSCK REPAIR TABLE t")
+        sql("ALTER TABLE t RENAME TO t2")
+        checkTable(Seq("pt"), Row(1, "a", value))
+      }
+      withTable("t", "t2") {
+        sql(s"CREATE TABLE t (i INT, P1 STRING, P2 $dataType) USING PARQUET " +
+          "PARTITIONED BY (P1, P2)")
+        sql("ALTER TABLE t SET TBLPROPERTIES ('k' = 'v')")
+        sql(s"INSERT INTO t SELECT 1, 'a', $literal")
+        sql("MSCK REPAIR TABLE t")
+        sql("ALTER TABLE t RENAME TO t2")
+        checkTable(Seq("P1", "P2"), Row(1, "a", value))
+      }
+      withTable("t", "t2") {
+        sql(s"CREATE TABLE t (i INT, P1 STRING, P2 $dataType) USING PARQUET " +
+          "PARTITIONED BY (P2, P1)")
+        sql("ALTER TABLE t SET TBLPROPERTIES ('k' = 'v')")
+        sql(s"INSERT INTO t SELECT 1, $literal, 'a'")
+        sql("MSCK REPAIR TABLE t")
+        sql("ALTER TABLE t RENAME TO t2")
+        checkTable(Seq("P2", "P1"), Row(1, value, "a"))
+      }
+    }
+  }
+
+  test("SPARK-60492: alterTable and renameTable of a partitioned table created by Spark 2.0") {
+    // Spark 2.0 or prior stores the partition columns of a data source table only in the table
+    // properties, not in Hive metastore.
+    withTable("t", "t2") {
+      val schema = new StructType().add("i", "int").add("p", "int")
+      hiveClient.createTable(CatalogTable(
+        identifier = TableIdentifier("t", Some("default")),
+        tableType = CatalogTableType.MANAGED,
+        storage = CatalogStorageFormat.empty.copy(properties = Map(
+          "path" -> spark.sessionState.catalog.defaultTablePath(TableIdentifier("t")).toString)),
+        schema = HiveExternalCatalog.EMPTY_DATA_SCHEMA,
+        provider = Some("json"),
+        properties = Map(
+          "spark.sql.sources.provider" -> "json",
+          "spark.sql.sources.schema.numParts" -> "1",
+          "spark.sql.sources.schema.part.0" -> schema.json,
+          "spark.sql.sources.schema.numPartCols" -> "1",
+          "spark.sql.sources.schema.partCol.0" -> "p")), ignoreIfExists = false)
+      sql("ALTER TABLE t SET TBLPROPERTIES ('k' = 'v')")
+      sql("ALTER TABLE t RENAME TO t2")
+      val table = spark.sessionState.catalog.getTableMetadata(TableIdentifier("t2"))
+      assert(table.properties.get("k").contains("v"))
+      assert(table.schema == schema)
+      assert(table.partitionColumnNames == Seq("p"))
     }
   }
 
@@ -2160,13 +2233,17 @@ class HiveDDLSuite
 
       Seq(4 -> "d").toDF("i", "j").write.saveAsTable("t1")
 
-      val e = intercept[AnalysisException] {
-        Seq(5 -> "e").toDF("i", "j")
-          .write.format("hive").mode("append").saveAsTable("t1")
-      }
-      assert(e.message.contains(
-        s"The format of the existing table $SESSION_CATALOG_NAME.default.t1 is "))
-      assert(e.message.contains("It doesn't match the specified format `HiveFileFormat`."))
+      checkError(
+        exception = intercept[AnalysisException] {
+          Seq(5 -> "e").toDF("i", "j")
+            .write.format("hive").mode("append").saveAsTable("t1")
+        },
+        condition = "TABLE_FORMAT_MISMATCH",
+        sqlState = "42KD7",
+        parameters = Map(
+          "tableName" -> s"`$SESSION_CATALOG_NAME`.`default`.`t1`",
+          "specifiedFormat" -> "'hive'",
+          "existingFormat" -> s"'${spark.sessionState.conf.defaultDataSourceName}'"))
     }
   }
 
@@ -2188,26 +2265,27 @@ class HiveDDLSuite
 
   test("read/write files with hive data source is not allowed") {
     withTempDir { dir =>
-      val e = intercept[AnalysisException] {
+      def checkHiveDataSourceFilesError(operation: String)(f: => Any): Unit = {
+        checkError(
+          exception = intercept[AnalysisException](f),
+          condition = "UNSUPPORTED_FEATURE.HIVE_DATA_SOURCE_FILES",
+          sqlState = "0A000",
+          parameters = Map("operation" -> operation))
+      }
+
+      checkHiveDataSourceFilesError("read") {
         spark.read.format("hive").load(dir.getAbsolutePath)
       }
-      assert(e.message.contains("Hive data source can only be used with tables"))
-
-      val e2 = intercept[AnalysisException] {
+      checkHiveDataSourceFilesError("write") {
         Seq(1 -> "a").toDF("i", "j").write.format("hive").save(dir.getAbsolutePath)
       }
-      assert(e2.message.contains("Hive data source can only be used with tables"))
-
-      val e3 = intercept[AnalysisException] {
+      checkHiveDataSourceFilesError("read") {
         spark.readStream.format("hive").load(dir.getAbsolutePath)
       }
-      assert(e3.message.contains("Hive data source can only be used with tables"))
-
-      val e4 = intercept[AnalysisException] {
+      checkHiveDataSourceFilesError("write") {
         spark.readStream.schema(new StructType()).parquet(dir.getAbsolutePath)
           .writeStream.format("hive").start(dir.getAbsolutePath)
       }
-      assert(e4.message.contains("Hive data source can only be used with tables"))
     }
   }
 
@@ -2891,6 +2969,26 @@ class HiveDDLSuite
     }
   }
 
+  test("parse_sql carries a Hive serde CTAS with a computed target without creating it") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val target = "IDENTIFIER('default.parse_sql_' || 'serde_ctas')"
+      val name = "default.parse_sql_serde_ctas"
+      val batch =
+        s"""CREATE TABLE $target STORED AS TEXTFILE AS SELECT array(1) AS items;
+           |CREATE TABLE IF NOT EXISTS $target STORED AS TEXTFILE AS SELECT 2 AS other;
+           |SELECT items FROM $name""".stripMargin
+      val json = spark.sql("SELECT parse_sql(:batch, 'ANALYZE')", Map("batch" -> batch))
+        .head().getString(0)
+      val statements = parse(json).children
+      assert(statements.map(_ \ "analyze_success") == List.fill(3)(JBool(true)), json)
+      assert(statements.head \ "select_list" == statements.last \ "select_list", json)
+      val dataType = (statements.last \ "select_list")(0) \ "type"
+      assert(dataType \ "element_type" \ "name" == JString("int"))
+      assert(dataType \ "element_nullable" == JBool(false))
+      assert(!spark.catalog.tableExists(name))
+    }
+  }
+
   test("Hive CTAS can't create partitioned table by specifying schema") {
     val sql1 =
       s"""CREATE TABLE t (a int)
@@ -3034,7 +3132,8 @@ class HiveDDLSuite
         exception = intercept[ParseException] {
           sql(sql3)
         },
-        condition = "_LEGACY_ERROR_TEMP_0047",
+        condition = "INVALID_SQL_SYNTAX.ROW_FORMAT_SERDE_WITHOUT_STORED_AS",
+        sqlState = "42000",
         parameters = Map.empty,
         context = ExpectedContext(fragment = sql3, start = 0, stop = 153)
       )
@@ -3248,11 +3347,11 @@ class HiveDDLSuite
     withUserDefinedFunction("f1" -> true) {
       sql("CREATE TEMPORARY FUNCTION f1 AS 'org.apache.hadoop.hive.ql.udf.UDFUUID'")
 
-      val udtfJar = TestUDTFJar.jar
+      // A copy unique to this test cannot be registered by an earlier test.
+      val udtfJar = File.createTempFile("SPARK-34261-", ".jar", Utils.createTempDir())
+      Files.copy(TestUDTFJar.jar.toPath, udtfJar.toPath, StandardCopyOption.REPLACE_EXISTING)
       val jarName = udtfJar.getName
       val jar = udtfJar.toURI.toString
-      spark.sparkContext.allAddedJars.keys.find(_.contains(jarName))
-        .foreach(k => spark.sparkContext.addedJars.get("default").foreach(_.remove(k)))
       assert(!spark.sparkContext.listJars().exists(_.contains(jarName)))
       val e = intercept[AnalysisException] {
         sql("CREATE TEMPORARY FUNCTION f1 AS " +
@@ -3292,6 +3391,90 @@ class HiveDDLSuite
           parameters = Map("tableName" -> s"`$SESSION_CATALOG_NAME`.`default`.`$tbl`")
         )
       }
+    }
+  }
+
+  test("SPARK-60545: Disallow TIMESTAMP_NTZ columns when the provider is Hive") {
+    val tbl = "tbl_with_timestamp_ntz"
+    def checkUnsupported(columnType: String)(createTable: => Unit): Unit = {
+      checkError(
+        exception = intercept[AnalysisException](createTable),
+        condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+        parameters = Map(
+          "columnName" -> "`c`",
+          "columnType" -> s""""$columnType"""",
+          "format" -> "Hive"))
+      assert(!spark.catalog.tableExists(tbl))
+    }
+    withTable(tbl, "src") {
+      withSQLConf(SQLConf.TIMESTAMP_TYPE.key -> "TIMESTAMP_NTZ") {
+        checkUnsupported("TIMESTAMP_NTZ") {
+          sql(s"CREATE TABLE $tbl (c TIMESTAMP) STORED AS PARQUET")
+        }
+        checkUnsupported("TIMESTAMP_NTZ") {
+          sql(s"CREATE TABLE $tbl STORED AS ORC AS SELECT TIMESTAMP'2026-01-01 00:00:00' AS c")
+        }
+      }
+      Seq(
+        "TIMESTAMP_NTZ",
+        "STRUCT<a: TIMESTAMP_NTZ>",
+        "ARRAY<TIMESTAMP_NTZ>",
+        "MAP<STRING, TIMESTAMP_NTZ>").foreach { dataType =>
+        checkUnsupported(dataType) {
+          sql(s"CREATE TABLE $tbl (c $dataType) STORED AS TEXTFILE")
+        }
+        checkUnsupported(dataType) {
+          sql(s"CREATE TABLE $tbl (pt INT, c $dataType) USING HIVE PARTITIONED BY (pt)")
+        }
+        checkUnsupported(dataType) {
+          sql(s"CREATE TABLE $tbl STORED AS PARQUET AS SELECT CAST(NULL AS $dataType) AS c")
+        }
+        checkUnsupported(dataType) {
+          sql(s"SELECT CAST(NULL AS $dataType) AS c").write.format("hive").saveAsTable(tbl)
+        }
+        sql(s"CREATE TABLE src (c $dataType) USING PARQUET")
+        checkUnsupported(dataType) {
+          sql(s"CREATE TABLE $tbl LIKE src STORED AS ORC")
+        }
+        sql("DROP TABLE src")
+      }
+    }
+  }
+
+  test("SPARK-60545: CREATE TABLE IF NOT EXISTS with TIMESTAMP_NTZ columns is a no-op for " +
+      "an existing Hive serde table") {
+    val tbl = "tbl_with_timestamp_ntz"
+    withTable(tbl) {
+      sql(s"CREATE TABLE $tbl (c TIMESTAMP) STORED AS PARQUET")
+      sql(s"INSERT INTO $tbl VALUES (TIMESTAMP'2026-01-01 00:00:00')")
+      withSQLConf(SQLConf.TIMESTAMP_TYPE.key -> "TIMESTAMP_NTZ") {
+        sql(s"CREATE TABLE IF NOT EXISTS $tbl (c TIMESTAMP) STORED AS PARQUET")
+        sql(s"CREATE TABLE IF NOT EXISTS $tbl STORED AS PARQUET " +
+          "AS SELECT TIMESTAMP'2026-01-01 00:00:00' AS c")
+      }
+      sql(s"CREATE TABLE IF NOT EXISTS $tbl (c TIMESTAMP_NTZ) STORED AS PARQUET")
+      assert(spark.table(tbl).schema === new StructType().add("c", TimestampType))
+      assert(spark.table(tbl).count() === 1)
+    }
+  }
+
+  test("SPARK-60545: saveAsTable with mode Overwrite keeps the existing table when the new " +
+      "Hive serde table has a TIMESTAMP_NTZ column") {
+    val tbl = "tbl_with_timestamp_ntz"
+    withTable(tbl) {
+      sql(s"CREATE TABLE $tbl (c INT) STORED AS PARQUET")
+      sql(s"INSERT INTO $tbl VALUES (1)")
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("SELECT TIMESTAMP_NTZ'2026-01-01 00:00:00' AS c")
+            .write.format("hive").mode(SaveMode.Overwrite).saveAsTable(tbl)
+        },
+        condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+        parameters = Map(
+          "columnName" -> "`c`",
+          "columnType" -> "\"TIMESTAMP_NTZ\"",
+          "format" -> "Hive"))
+      checkAnswer(spark.table(tbl), Row(1))
     }
   }
 
@@ -3361,10 +3544,14 @@ class HiveDDLSuite
   }
 
   test("SPARK-47101: comma is allowed in column name") {
-    val tbl = "t1"
-    withTable(tbl) {
-      sql("CREATE TABLE t1 STORED AS parquet SELECT id as `a,b` FROM range(1)")
-      checkAnswer(sql("SELECT * FROM t1"), Row(0))
+    // Single-pass does not yet apply Hive Parquet metastore conversion; pin to the fixed-point
+    // analyzer.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      val tbl = "t1"
+      withTable(tbl) {
+        sql("CREATE TABLE t1 STORED AS parquet SELECT id as `a,b` FROM range(1)")
+        checkAnswer(sql("SELECT * FROM t1"), Row(0))
+      }
     }
   }
 
@@ -3380,6 +3567,237 @@ class HiveDDLSuite
           "tableName" -> "spark_catalog.default.t",
           "partitionColumnName" -> "col")
       )
+    }
+  }
+
+  test("SPARK-62609: UUID is not Hive compatible, including in nested types") {
+    // Hive can reject the first CREATE VIEW and trigger a fallback, masking a bad classification.
+    Seq(UuidType, ArrayType(UuidType), MapType(UuidType, StringType),
+      MapType(StringType, UuidType), new StructType().add("id", UuidType)).foreach { dt =>
+      assert(!HiveExternalCatalog.isHiveCompatibleDataType(dt), dt.sql)
+    }
+    val compatible = MapType(StringType, ArrayType(IntegerType))
+    assert(HiveExternalCatalog.isHiveCompatibleDataType(compatible))
+  }
+
+  test("SPARK-62609: Hive views preserve UUID metadata with the preview disabled") {
+    val catalog = spark.sharedState.externalCatalog.unwrapped.asInstanceOf[HiveExternalCatalog]
+    def rawSchema: StructType = catalog.getRawTable("default", "v_uuid").schema
+    withView("v_uuid") {
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+        sql("CREATE VIEW v_uuid AS SELECT CAST(NULL AS UUID) AS u")
+        assert(rawSchema == HiveExternalCatalog.EMPTY_DATA_SCHEMA)
+        sql("ALTER VIEW v_uuid AS SELECT CAST(NULL AS UUID) AS u, 1 AS i")
+        assert(rawSchema == HiveExternalCatalog.EMPTY_DATA_SCHEMA)
+      }
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+        val columns = sql("DESCRIBE TABLE v_uuid").collect()
+          .map(r => r.getString(0) -> r.getString(1)).toMap
+        assert(columns("u") == "uuid")
+        assert(columns("i") == "int")
+        sql("DROP VIEW v_uuid")
+        assert(!spark.sessionState.catalog.tableExists(TableIdentifier("v_uuid")))
+      }
+    }
+  }
+
+  test("SPARK-62155: OBJECT is not Hive compatible, including in nested types") {
+    val obj = SqlObjectType(Array(StructField("a", IntegerType)))
+    Seq(obj, ArrayType(obj), MapType(obj, StringType),
+      MapType(StringType, obj), new StructType().add("o", obj)).foreach { dt =>
+      assert(!HiveExternalCatalog.isHiveCompatibleDataType(dt), dt.sql)
+    }
+    val compatible = MapType(StringType, ArrayType(IntegerType))
+    assert(HiveExternalCatalog.isHiveCompatibleDataType(compatible))
+  }
+
+  test("SPARK-62155: Hive views preserve nested OBJECT metadata with the flag disabled") {
+    val catalog = spark.sharedState.externalCatalog.unwrapped.asInstanceOf[HiveExternalCatalog]
+    def rawSchema: StructType = catalog.getRawTable("default", "v_object").schema
+    withView("v_object") {
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+        sql(
+          """CREATE VIEW v_object AS
+            |SELECT CAST(NULL AS STRUCT<o: OBJECT<a: INT>>) AS s,
+            |       CAST(NULL AS ARRAY<OBJECT<a: INT>>) AS a""".stripMargin)
+        assert(rawSchema == HiveExternalCatalog.EMPTY_DATA_SCHEMA)
+        sql(
+          """ALTER VIEW v_object AS
+            |SELECT CAST(NULL AS STRUCT<o: OBJECT<a: INT>>) AS s,
+            |       CAST(NULL AS ARRAY<OBJECT<a: INT>>) AS a,
+            |       1 AS i""".stripMargin)
+        assert(rawSchema == HiveExternalCatalog.EMPTY_DATA_SCHEMA)
+      }
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+        val columns = sql("DESCRIBE TABLE v_object").collect()
+          .map(r => r.getString(0) -> r.getString(1)).toMap
+        assert(columns("s") == "struct<o:object<a:int>>")
+        assert(columns("a") == "array<object<a:int>>")
+        assert(columns("i") == "int")
+        sql("DROP VIEW v_object")
+        assert(!spark.sessionState.catalog.tableExists(TableIdentifier("v_object")))
+      }
+    }
+  }
+
+  test("SPARK-62156: Hive views with case-sensitive OBJECT attributes stay accessible") {
+    withView("v_object_case") {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "true") {
+        sql(
+          """CREATE VIEW v_object_case AS
+            |SELECT CAST(NULL AS STRUCT<o: OBJECT<a: INT, A: INT>>) AS s""".stripMargin)
+      }
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "false") {
+        val columns = sql("DESCRIBE TABLE v_object_case").collect()
+          .map(r => r.getString(0) -> r.getString(1)).toMap
+        assert(columns("s") == "struct<o:object<a:int,A:int>>")
+        // The view body is analyzed with the case sensitivity captured when it was created.
+        checkAnswer(sql("SELECT s IS NULL FROM v_object_case"), Row(true))
+        sql("DROP VIEW v_object_case")
+        assert(!spark.sessionState.catalog.tableExists(TableIdentifier("v_object_case")))
+      }
+    }
+  }
+
+  test("SPARK-62156: Hive views with case-sensitive OBJECT and CHAR attributes stay accessible") {
+    val query = "SELECT CAST(NULL AS OBJECT<a: CHAR(3), A: INT>) AS o"
+    Seq("true", "false").foreach { preserve =>
+      withView("v_object_char") {
+        withSQLConf(
+            SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+            SQLConf.CASE_SENSITIVE.key -> "true",
+            SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> preserve) {
+          sql(s"CREATE VIEW v_object_char AS $query")
+        }
+        withSQLConf(
+            SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+            SQLConf.CASE_SENSITIVE.key -> "false") {
+          checkAnswer(sql("SELECT o IS NULL FROM v_object_char"), Row(true))
+          withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+            val columns = sql("DESCRIBE TABLE v_object_char").collect()
+              .map(r => r.getString(0) -> r.getString(1)).toMap
+            assert(columns("o") == "object<a:char(3),A:int>")
+          }
+          sql("DROP VIEW v_object_char")
+          assert(!spark.sessionState.catalog.tableExists(TableIdentifier("v_object_char")))
+          // A new view is still checked.
+          val e = intercept[AnalysisException](sql(s"CREATE VIEW v_object_char AS $query"))
+          assert(e.getCondition == "OBJECT_DUPLICATE_ATTRIBUTE")
+        }
+      }
+    }
+  }
+
+  // The Hive catalog returns only the text of a default. The in-memory catalog also keeps the
+  // parsed expression, so it would not parse the text again.
+  test("SPARK-62156: column defaults with case-sensitive OBJECT attributes stay usable") {
+    def create(table: String): String =
+      s"CREATE TABLE $table (id INT, b BOOLEAN DEFAULT " +
+        "(CAST(NULL AS OBJECT<a: INT, A: INT>) IS NULL)) USING parquet"
+    withTable("t_object_default", "t_object_default2") {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "true") {
+        sql(create("t_object_default"))
+      }
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "false") {
+        sql("INSERT INTO t_object_default (id) VALUES (1)")
+        sql("INSERT INTO t_object_default VALUES (2, DEFAULT)")
+        checkAnswer(sql("SELECT * FROM t_object_default"), Seq(Row(1, true), Row(2, true)))
+        // The default of a new table is still checked.
+        val e = intercept[AnalysisException](sql(create("t_object_default2")))
+        assert(e.getCondition == "OBJECT_DUPLICATE_ATTRIBUTE")
+      }
+    }
+  }
+
+  test("SPARK-62609: Hive serde tables reject UUID partitions before creation") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTable("t_uuid") {
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("CREATE TABLE t_uuid (id INT) PARTITIONED BY (p UUID) STORED AS PARQUET")
+          },
+          condition = "INVALID_PARTITION_COLUMN_DATA_TYPE",
+          parameters = Map("type" -> "\"UUID\""))
+        assert(!spark.catalog.tableExists("t_uuid"))
+      }
+    }
+  }
+
+  test("SPARK-60493: Disallow Hive incompatible partition column types in Hive serde tables") {
+    val tbl = "tbl_with_incompatible_partition"
+    def checkUnsupported(columnType: String)(createTable: => Unit): Unit = {
+      checkError(
+        exception = intercept[AnalysisException](createTable),
+        condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+        parameters = Map(
+          "columnName" -> "`pt`",
+          "columnType" -> s""""$columnType"""",
+          "format" -> "Hive"))
+      assert(!spark.catalog.tableExists(tbl))
+    }
+    withTable(tbl, "src") {
+      Seq(
+        "TIMESTAMP_NTZ",
+        "INTERVAL YEAR",
+        "INTERVAL DAY TO SECOND",
+        "TIMESTAMP_NTZ(9)",
+        "TIMESTAMP_LTZ(9)",
+        "TIME(6)").foreach { dataType =>
+        checkUnsupported(dataType) {
+          sql(s"CREATE TABLE $tbl (i INT) PARTITIONED BY (pt $dataType) STORED AS PARQUET")
+        }
+        checkUnsupported(dataType) {
+          sql(s"CREATE TABLE $tbl (i INT, pt $dataType) USING HIVE PARTITIONED BY (pt)")
+        }
+        checkUnsupported(dataType) {
+          sql(s"CREATE TABLE $tbl PARTITIONED BY (pt) STORED AS TEXTFILE " +
+            s"AS SELECT 1 AS i, CAST(NULL AS $dataType) AS pt")
+        }
+        checkUnsupported(dataType) {
+          sql(s"SELECT 1 AS i, CAST(NULL AS $dataType) AS pt")
+            .write.format("hive").partitionBy("pt").saveAsTable(tbl)
+        }
+        sql(s"CREATE TABLE src (i INT, pt $dataType) USING PARQUET PARTITIONED BY (pt)")
+        checkUnsupported(dataType) {
+          sql(s"CREATE TABLE $tbl LIKE src STORED AS ORC")
+        }
+        sql("DROP TABLE src")
+      }
+      withSQLConf(SQLConf.TIMESTAMP_TYPE.key -> "TIMESTAMP_NTZ") {
+        checkUnsupported("TIMESTAMP_NTZ") {
+          sql(s"CREATE TABLE $tbl (i INT) PARTITIONED BY (pt TIMESTAMP) STORED AS AVRO")
+        }
+      }
+    }
+  }
+
+  test("SPARK-60493: saveAsTable with mode Overwrite keeps the existing table when the new " +
+      "Hive serde table has a Hive incompatible partition column type") {
+    val tbl = "tbl_with_incompatible_partition"
+    withTable(tbl) {
+      sql(s"CREATE TABLE $tbl (i INT, pt INT) USING HIVE PARTITIONED BY (pt)")
+      sql(s"INSERT INTO $tbl PARTITION (pt = 2) VALUES (1)")
+      Seq("TIMESTAMP_NTZ", "INTERVAL YEAR", "TIMESTAMP_NTZ(9)", "TIME(6)").foreach { dataType =>
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql(s"SELECT 1 AS i, CAST(NULL AS $dataType) AS pt")
+              .write.format("hive").mode(SaveMode.Overwrite).partitionBy("pt").saveAsTable(tbl)
+          },
+          condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+          parameters = Map(
+            "columnName" -> "`pt`",
+            "columnType" -> s""""$dataType"""",
+            "format" -> "Hive"))
+        checkAnswer(spark.table(tbl), Row(1, 2))
+      }
     }
   }
 

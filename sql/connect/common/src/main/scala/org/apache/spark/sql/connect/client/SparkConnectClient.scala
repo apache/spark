@@ -19,6 +19,7 @@ package org.apache.spark.sql.connect.client
 
 import java.net.URI
 import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.{Files, Paths}
 import java.util.{Base64, Locale, UUID}
 import java.util.concurrent.{Executor, TimeUnit}
 
@@ -38,12 +39,13 @@ import org.apache.spark.annotation.{DeveloperApi, Experimental}
 import org.apache.spark.connect.proto
 import org.apache.spark.connect.proto.UserContext
 import org.apache.spark.internal.Logging
-import org.apache.spark.internal.LogKeys.{ERROR, RATIO, SIZE, TIME}
+import org.apache.spark.internal.LogKeys.{CONFIG, ERROR, RATIO, SIZE, TIME}
+import org.apache.spark.internal.config.ConfigReader
 import org.apache.spark.sql.connect.RuntimeConfig
 import org.apache.spark.sql.connect.common.ProtoUtils
 import org.apache.spark.sql.connect.common.config.ConnectCommon
 import org.apache.spark.sql.util.CloseableIterator
-import org.apache.spark.util.{SparkFileUtils, SparkSystemUtils}
+import org.apache.spark.util.{MavenUtils, SparkFileUtils, SparkSystemUtils}
 
 /**
  * Conceptually the remote spark session that communicates with the server.
@@ -60,8 +62,8 @@ private[sql] class SparkConnectClient(
   if (configuration.metadata.keys.exists(
       _.equalsIgnoreCase(SparkConnectClient.OPERATION_ID_HEADER))) {
     logWarning(
-      s"Connection option ${SparkConnectClient.OPERATION_ID_HEADER} is ignored because " +
-        "Spark Connect sets it for each ExecutePlan request.")
+      log"Connection option ${MDC(CONFIG, SparkConnectClient.OPERATION_ID_HEADER)} is ignored " +
+        log"because Spark Connect sets it for each ExecutePlan request.")
   }
 
   private[this] val bstub =
@@ -103,6 +105,10 @@ private[sql] class SparkConnectClient(
 
   private def supportsServerSideMavenArtifacts: Boolean =
     serverCapabilities.contains(SparkConnectClient.SERVER_SIDE_MAVEN_ARTIFACTS_CAPABILITY)
+
+  private def serverSideMavenResolutionEnabled: Boolean =
+    getArtifactConfigOption(ConnectCommon.CONNECT_SERVER_SIDE_MAVEN_RESOLUTION_ENABLED)
+      .exists(_.trim.toBoolean)
 
   // Cached plan compression options.
   private var _planCompressionOptions: Option[Option[PlanCompressionOptions]] = None
@@ -175,14 +181,47 @@ private[sql] class SparkConnectClient(
   }
 
   /**
-   * Returns true if the session is valid on both the client and the server. A session becomes
-   * invalid if the server side information about the client, e.g., session ID, does not
-   * correspond to the actual client state.
+   * Returns the locally tracked session validity without contacting the server. Response
+   * validation marks the session invalid if it changes, is closed by the server, or cannot be
+   * found after its server-side ID has been observed. Use [[validateSession]] to check whether
+   * the session is still available on the server.
    */
   private[sql] def isSessionValid: Boolean = {
-    // The last known state of the session is store in `responseValidator`, because it is where the
-    // client gets responses from the server.
     stubState.responseValidator.isSessionValid
+  }
+
+  /**
+   * Validates the session with a server request, unless the local state already marks it invalid.
+   * Initializes an unobserved session with Config; otherwise, GetStatus only looks up the
+   * session. Returns false if the session is locally invalid or server validation fails.
+   *
+   * @param timeout
+   *   Validation timeout in seconds. Zero uses the configured deadline for the validation RPC.
+   * @throws IllegalArgumentException
+   *   If the timeout is negative.
+   */
+  private[sql] def validateSession(timeout: Int): Boolean = {
+    require(timeout >= 0, "Validation timeout must not be negative.")
+
+    if (!isSessionValid) {
+      return false
+    }
+    try {
+      if (serverSideSessionId.isEmpty) {
+        val operation = proto.ConfigRequest.Operation
+          .newBuilder()
+          .setGet(proto.ConfigRequest.Get.getDefaultInstance)
+          .build()
+        bstub.validateSession(buildConfigRequest(operation), timeout)
+      } else {
+        bstub.validateSession(getStatusRequestBuilder().build(), timeout)
+      }
+      true
+    } catch {
+      case NonFatal(e) =>
+        logDebug("Failed to validate the server-side session.", e)
+        false
+    }
   }
 
   private[sql] val artifactManager: ArtifactManager = {
@@ -365,6 +404,11 @@ private[sql] class SparkConnectClient(
    *   A [[proto.ConfigResponse]] from the Spark Connect server.
    */
   def config(operation: proto.ConfigRequest.Operation): proto.ConfigResponse = {
+    bstub.config(buildConfigRequest(operation))
+  }
+
+  private def buildConfigRequest(
+      operation: proto.ConfigRequest.Operation): proto.ConfigRequest = {
     val request = proto.ConfigRequest
       .newBuilder()
       .setOperation(operation)
@@ -372,7 +416,7 @@ private[sql] class SparkConnectClient(
       .setClientType(userAgent)
       .setUserContext(userContext)
     serverSideSessionId.foreach(session => request.setClientObservedServerSideSessionId(session))
-    bstub.config(request.build())
+    request.build()
   }
 
   /**
@@ -541,15 +585,7 @@ private[sql] class SparkConnectClient(
       operationIds: Seq[String] = Seq.empty,
       operationExtensions: Seq[protobuf.Any] = Seq.empty,
       requestExtensions: Seq[protobuf.Any] = Seq.empty): proto.GetStatusResponse = {
-    val requestBuilder = proto.GetStatusRequest
-      .newBuilder()
-      .setUserContext(userContext)
-      .setSessionId(sessionId)
-      .setClientType(userAgent)
-
-    serverSideSessionId.foreach(session =>
-      requestBuilder.setClientObservedServerSideSessionId(session))
-
+    val requestBuilder = getStatusRequestBuilder()
     val opStatusRequest = proto.GetStatusRequest.OperationStatusRequest.newBuilder()
     operationIds.foreach(opStatusRequest.addOperationIds)
     operationExtensions.foreach(opStatusRequest.addExtensions)
@@ -558,6 +594,16 @@ private[sql] class SparkConnectClient(
     requestExtensions.foreach(requestBuilder.addExtensions)
 
     bstub.getStatus(requestBuilder.build())
+  }
+
+  private def getStatusRequestBuilder(): proto.GetStatusRequest.Builder = {
+    val builder = proto.GetStatusRequest
+      .newBuilder()
+      .setUserContext(userContext)
+      .setSessionId(sessionId)
+      .setClientType(userAgent)
+    serverSideSessionId.foreach(builder.setClientObservedServerSideSessionId)
+    builder
   }
 
   private[this] val tags = new InheritableThreadLocal[mutable.Set[String]] {
@@ -601,6 +647,55 @@ private[sql] class SparkConnectClient(
    */
   def preferredArrowChunkSize: Option[Int] = configuration.preferredArrowChunkSize
 
+  private def getArtifactConfigOption(key: String): Option[String] = {
+    try {
+      conf.getOption(key)
+    } catch {
+      case _: NoSuchElementException => None
+      case e: SparkThrowable
+          if e.getCondition == "SQL_CONF_NOT_FOUND"
+            || e.getCondition == "CONFIG_NOT_AVAILABLE" =>
+        None
+    }
+  }
+
+  private def localIvySettingsPath: Option[String] =
+    new ConfigReader((key: String) => getArtifactConfigOption(key))
+      .get(MavenUtils.JAR_IVY_SETTING_PATH_KEY)
+      .filter(_.trim.nonEmpty)
+      .flatMap { settingsPath =>
+        val localPath =
+          try {
+            val settingsUri = SparkFileUtils.resolveURI(settingsPath)
+            if (settingsUri.getScheme == "file") {
+              val path = Paths.get(settingsUri)
+              Option.when(Files.isRegularFile(path) && Files.isReadable(path))(
+                settingsUri.toString)
+            } else {
+              None
+            }
+          } catch {
+            case NonFatal(_) => None
+          }
+        if (localPath.isEmpty) {
+          logWarning(
+            "Client-side Maven resolution cannot use the session's spark.jars.ivySettings; " +
+              "using default Ivy settings. Provide a readable local file or enable " +
+              "spark.connect.session.serverSideMavenResolution.enabled for URIs without repos.")
+        }
+        localPath
+      }
+
+  private def ivySettingsPathForClientResolution(
+      uris: Seq[URI],
+      serverSideMavenArtifacts: Boolean): Option[String] = {
+    val resolvesIvyOnClient = uris.exists { uri =>
+      uri.getScheme == "ivy" &&
+      (!serverSideMavenArtifacts || !artifactManager.isServerSideMavenCandidate(uri))
+    }
+    if (resolvesIvyOnClient) localIvySettingsPath else None
+  }
+
   /**
    * Add a single artifact to the client session.
    *
@@ -615,8 +710,10 @@ private[sql] class SparkConnectClient(
    */
   def addArtifact(uri: URI): Unit = {
     val serverSide = artifactManager.isServerSideMavenCandidate(uri) &&
-      supportsServerSideMavenArtifacts
-    artifactManager.addArtifact(uri, serverSide)
+      supportsServerSideMavenArtifacts &&
+      serverSideMavenResolutionEnabled
+    val ivySettingsPath = ivySettingsPathForClientResolution(Seq(uri), serverSide)
+    artifactManager.addArtifact(uri, serverSide, ivySettingsPath)
   }
 
   /**
@@ -663,8 +760,10 @@ private[sql] class SparkConnectClient(
    */
   def addArtifacts(uri: Seq[URI]): Unit = {
     val serverSide = uri.exists(artifactManager.isServerSideMavenCandidate) &&
-      supportsServerSideMavenArtifacts
-    artifactManager.addArtifacts(uri, serverSide)
+      supportsServerSideMavenArtifacts &&
+      serverSideMavenResolutionEnabled
+    val ivySettingsPath = ivySettingsPathForClientResolution(uri, serverSide)
+    artifactManager.addArtifacts(uri, serverSide, ivySettingsPath)
   }
 
   /**

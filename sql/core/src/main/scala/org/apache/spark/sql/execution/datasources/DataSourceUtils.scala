@@ -24,6 +24,7 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
+import org.apache.parquet.io.ParquetDecodingException
 import org.json4s.{Formats, NoTypeHints}
 import org.json4s.jackson.Serialization
 
@@ -37,7 +38,7 @@ import org.apache.spark.sql.catalyst.util.RebaseDateTime.RebaseSpec
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
 import org.apache.spark.sql.execution.datasources.json.JsonFileFormat
-import org.apache.spark.sql.execution.datasources.parquet.ParquetOptions
+import org.apache.spark.sql.execution.datasources.parquet.{ParquetFileFormat, ParquetOptions}
 import org.apache.spark.sql.execution.datasources.xml.XmlFileFormat
 import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.sources.BaseRelation
@@ -132,6 +133,9 @@ object DataSourceUtils extends PredicateHelper {
    */
   def verifySchema(format: FileFormat, schema: StructType, readOnly: Boolean = false): Unit = {
     TypeUtils.failUnsupportedDataType(schema, SQLConf.get)
+    if (!readOnly && !format.isInstanceOf[ParquetFileFormat]) {
+      checkNoUuidWrite(format.toString, schema)
+    }
     schema.foreach { field =>
       val supported = if (readOnly) {
         format.supportReadDataType(field.dataType)
@@ -140,6 +144,16 @@ object DataSourceUtils extends PredicateHelper {
       }
       if (!supported) {
         throw QueryCompilationErrors.dataTypeUnsupportedByDataSourceError(format.toString, field)
+      }
+    }
+  }
+
+  // Only Parquet data columns have a UUID encoding. Partition paths are still text, and
+  // formats accepting arbitrary AtomicTypes must not silently write an all-null UUID column.
+  private[sql] def checkNoUuidWrite(format: String, schema: StructType): Unit = {
+    schema.foreach { field =>
+      if (field.dataType.existsRecursively(_.isInstanceOf[UuidType])) {
+        throw QueryCompilationErrors.dataTypeUnsupportedByDataSourceError(format, field)
       }
     }
   }
@@ -269,10 +283,23 @@ object DataSourceUtils extends PredicateHelper {
     QueryExecutionErrors.sparkUpgradeInWritingDatesError(format, config)
   }
 
-  def shouldIgnoreCorruptFileException(e: Throwable): Boolean = e match {
-    case _: RuntimeException | _: IOException | _: InternalError => true
-    case _ => false
-  }
+  /**
+   * Whether `ignoreCorruptFiles` may skip the rest of a file whose read raised `e`.
+   *
+   * @param skipUpgradeErrors whether a `SparkUpgradeException` also counts as file corruption,
+   *                          from `FileSourceOptions.ignoreCorruptFilesSkipsUpgradeErrors`.
+   */
+  def shouldIgnoreCorruptFileException(e: Throwable, skipUpgradeErrors: Boolean): Boolean =
+    e match {
+      // An upgrade error (e.g. an ancient datetime under an EXCEPTION rebase mode, or a datetime
+      // only the legacy parser accepts under the EXCEPTION time parser policy) is not file
+      // corruption, so by default it is raised rather than skipped along with the rest of the file.
+      case _: SparkUpgradeException => skipUpgradeErrors
+      case p: ParquetDecodingException if p.getCause.isInstanceOf[SparkUpgradeException] =>
+        skipUpgradeErrors
+      case _: RuntimeException | _: IOException | _: InternalError => true
+      case _ => false
+    }
 
   def createDateRebaseFuncInRead(
       rebaseMode: LegacyBehaviorPolicy.Value,

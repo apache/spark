@@ -43,7 +43,7 @@ import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException}
 import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.optimizer.InferFiltersFromConstraints
+import org.apache.spark.sql.catalyst.optimizer.{InferFiltersFromConstraints, OptimizeIn}
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.util.RebaseDateTime.RebaseSpec
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.parseColumnPath
@@ -57,6 +57,7 @@ import org.apache.spark.sql.internal.LegacyBehaviorPolicy.{CORRECTED, LEGACY}
 import org.apache.spark.sql.internal.SQLConf.ParquetOutputTimestampType.{INT96, TIMESTAMP_MICROS, TIMESTAMP_MILLIS}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.tags.ExtendedSQLTest
 import org.apache.spark.util.{AccumulatorContext, AccumulatorV2, Utils}
 import org.apache.spark.util.ArrayImplicits._
@@ -86,14 +87,16 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
       schema: MessageType,
       caseSensitive: Option[Boolean] = None,
       datetimeRebaseSpec: RebaseSpec = RebaseSpec(LegacyBehaviorPolicy.CORRECTED),
-      variantExtractionSchema: Option[StructType] = None
+      variantExtractionSchema: Option[StructType] = None,
+      readSchema: Option[StructType] = None
     ): ParquetFilters =
     new ParquetFilters(schema, conf.parquetFilterPushDownDate, conf.parquetFilterPushDownTimestamp,
       conf.parquetFilterPushDownDecimal, conf.parquetFilterPushDownStringPredicate,
       conf.parquetFilterPushDownInFilterThreshold,
       caseSensitive.getOrElse(conf.caseSensitiveAnalysis),
       datetimeRebaseSpec,
-      variantExtractionSchema = variantExtractionSchema)
+      variantExtractionSchema = variantExtractionSchema,
+      readSchema = readSchema)
 
   override def beforeEach(): Unit = {
     super.beforeEach()
@@ -261,6 +264,18 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
       checkFilterPredicate(booleanAttr === true, classOf[Eq[_]], resultFun(true))
       checkFilterPredicate(booleanAttr <=> true, classOf[Eq[_]], resultFun(true))
       checkFilterPredicate(booleanAttr =!= true, classOf[NotEq[_]], resultFun(false))
+
+      // Above and below the IN filter threshold, an IN on a BOOLEAN column is pushed as an OR of
+      // equalities (see `makeInPredicate`).
+      Seq(1, 10).foreach { threshold =>
+        withSQLConf(SQLConf.PARQUET_FILTER_PUSHDOWN_INFILTERTHRESHOLD.key -> s"$threshold") {
+          checkFilterPredicate(In(booleanAttr, Seq(Literal(true), Literal(false))),
+            classOf[Operators.Or], Seq(Row(resultFun(true)), Row(resultFun(false))))
+          checkFilterPredicate(
+            In(booleanAttr, Seq(Literal(true), Literal.create(null, BooleanType))),
+            classOf[Operators.Or], resultFun(true))
+        }
+      }
     }
   }
 
@@ -1894,6 +1909,92 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-60916: Pushdown IN predicate on a BOOLEAN column") {
+    withSQLConf(SQLConf.PARQUET_FILTER_PUSHDOWN_INFILTERTHRESHOLD.key -> "1") {
+      val parquetFilters = createParquetFilters(
+        new SparkToParquetSchemaConverter(conf).convert(StructType.fromDDL("b boolean")))
+
+      // An OR of equalities rather than `FilterApi.in`, which the bloom filter level of
+      // parquet-java cannot evaluate on a BOOLEAN column.
+      assertResult(Some(or(
+        FilterApi.eq(booleanColumn("b"), true: java.lang.Boolean),
+        FilterApi.eq(booleanColumn("b"), false: java.lang.Boolean)))) {
+        parquetFilters.createFilter(sources.In("b", Array(true, false, true)))
+      }
+
+      // The pushed filter must not be `eq(b, null)` (IS NULL) alone: the IN never keeps a NULL
+      // row, so IS NULL alone would drop the rows that are true.
+      assertResult(Some(or(
+        FilterApi.eq(booleanColumn("b"), null: java.lang.Boolean),
+        FilterApi.eq(booleanColumn("b"), true: java.lang.Boolean)))) {
+        parquetFilters.createFilter(sources.In("b", Array(true, null)))
+      }
+    }
+  }
+
+  test("SPARK-60916: IN with NULL on a BOOLEAN column above the IN filter threshold") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      // Two files: one without NULLs, and one with only a NULL.
+      sql("SELECT * FROM VALUES (true), (false) AS t(b)").coalesce(1)
+        .write.parquet(path)
+      sql("SELECT CAST(NULL AS BOOLEAN) AS b").write.mode("append").parquet(path)
+      Seq(1, 10).foreach { threshold =>
+        withSQLConf(SQLConf.PARQUET_FILTER_PUSHDOWN_INFILTERTHRESHOLD.key -> s"$threshold") {
+          val df = spark.read.parquet(path)
+          checkAnswer(df.where("b IN (true, NULL)"), Row(true))
+          checkAnswer(df.where("b IN (true, false, NULL)"), Seq(Row(true), Row(false)))
+        }
+      }
+    }
+  }
+
+  test("SPARK-60916: IN on a BOOLEAN column with a bloom filter above the IN filter threshold") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      sql("SELECT b, named_struct('x', b) AS s FROM VALUES (true), (false) AS t(b)").coalesce(1)
+        .write.option(ParquetOutputFormat.BLOOM_FILTER_ENABLED, true).parquet(path)
+      withSQLConf(
+          SQLConf.PARQUET_FILTER_PUSHDOWN_INFILTERTHRESHOLD.key -> "1",
+          ParquetInputFormat.BLOOM_FILTERING_ENABLED -> "true") {
+        withAllParquetReaders {
+          val df = spark.read.parquet(path)
+          Seq("b", "s.x").foreach { col =>
+            checkAnswer(df.where(s"$col IN (true, false)").select("b"), Seq(Row(true), Row(false)))
+            checkAnswer(df.where(s"$col IN (true, NULL)").select("b"), Row(true))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-60916: IN with only NULLs above the IN filter threshold") {
+    withSQLConf(SQLConf.PARQUET_FILTER_PUSHDOWN_INFILTERTHRESHOLD.key -> "1") {
+      val parquetFilters = createParquetFilters(new SparkToParquetSchemaConverter(conf)
+        .convert(StructType.fromDDL("b boolean, i int")))
+      // The IN matches no row, so its IS NULL disjunct alone is pushed, as below the threshold.
+      assertResult(Some(FilterApi.eq(booleanColumn("b"), null: java.lang.Boolean))) {
+        parquetFilters.createFilter(sources.In("b", Array(null, null)))
+      }
+      assertResult(Some(FilterApi.eq(intColumn("i"), null: Integer))) {
+        parquetFilters.createFilter(sources.In("i", Array(null, null)))
+      }
+    }
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      sql("SELECT * FROM VALUES (true, 1), (NULL, NULL) AS t(b, i)").coalesce(1)
+        .write.parquet(path)
+      // OptimizeIn would otherwise replace the IN with NULL.
+      withSQLConf(
+          SQLConf.PARQUET_FILTER_PUSHDOWN_INFILTERTHRESHOLD.key -> "1",
+          SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> OptimizeIn.ruleName) {
+        val df = spark.read.parquet(path)
+        checkAnswer(df.where("b IN (NULL, NULL)"), Seq.empty)
+        checkAnswer(df.where("i IN (NULL, NULL)"), Seq.empty)
+      }
+    }
+  }
+
   test("SPARK-25207: Case-insensitive field resolution for pushdown when reading parquet") {
     def testCaseInsensitiveResolution(
         schema: StructType,
@@ -2309,6 +2410,101 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-60358: filter pushdown - time read with a lower precision than the stored value") {
+    // A TIME(6) value 12:00:00.1005 read as TIME(3) is truncated to 12:00:00.100, while Parquet
+    // evaluates a pushed down predicate against the stored value. For example, a pushed down
+    // `t = 12:00:00.100` would skip the row group that holds the matching row.
+    import testImplicits._
+    def time(s: String): LocalTime = LocalTime.parse(s)
+    def time3(s: String): String = s"CAST('$s' AS TIME(3))"
+    def toTime3(dt: DataType): DataType = dt match {
+      case s: StructType => StructType(s.map(f => f.copy(dataType = toTime3(f.dataType))))
+      case _: TimeType => TimeType(3)
+      case other => other
+    }
+    val inputDF = Seq(Some(time("12:00:00.1005")), Some(time("12:00:01")), None).toDF()
+    withNestedDataFrame(inputDF).foreach { case (df, colName, resultFun) =>
+      withTempPath { dir =>
+        df.coalesce(1).write.parquet(dir.getCanonicalPath)
+        val readDF = spark.read.schema(toTime3(df.schema).asInstanceOf[StructType])
+          .parquet(dir.getCanonicalPath)
+        def check(condition: String, expected: Seq[String]): Unit = {
+          checkAnswer(readDF.where(condition), expected.map(s => Row(resultFun(time(s)))))
+        }
+        withAllParquetReaders {
+          check(s"$colName = ${time3("12:00:00.1")}", Seq("12:00:00.1"))
+          check(s"$colName <=> ${time3("12:00:00.1")}", Seq("12:00:00.1"))
+          check(s"$colName != ${time3("12:00:00.1")}", Seq("12:00:01"))
+          check(s"$colName < ${time3("12:00:01")}", Seq("12:00:00.1"))
+          check(s"$colName <= ${time3("12:00:00.1")}", Seq("12:00:00.1"))
+          check(s"$colName > ${time3("12:00:00.1")}", Seq("12:00:01"))
+          check(s"$colName >= ${time3("12:00:00.1")}", Seq("12:00:00.1", "12:00:01"))
+          Seq(1, 10).foreach { threshold =>
+            withSQLConf(SQLConf.PARQUET_FILTER_PUSHDOWN_INFILTERTHRESHOLD.key -> s"$threshold") {
+              check(s"$colName IN (${time3("12:00:00.1")}, ${time3("12:00:02")})",
+                Seq("12:00:00.1"))
+            }
+          }
+          checkAnswer(readDF.where(s"$colName IS NULL"), Row(resultFun(null)))
+          check(s"$colName IS NOT NULL", Seq("12:00:00.1", "12:00:01"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-60358: TIME(MICROS) predicates with a value are not pushed down for TIME(0-5)") {
+    // The reader truncates TIME(MICROS) values to a read precision below 6, so only IsNull and
+    // IsNotNull are pushed down then. Both isAdjustedToUTC flags of TIME(MICROS) are covered.
+    val schema = MessageTypeParser.parseMessageType(
+      """message root {
+        |  optional int64 t(TIME(MICROS,false));
+        |  optional group s {
+        |    optional int64 t(TIME(MICROS,true));
+        |  }
+        |}""".stripMargin)
+    val noon = LocalTime.NOON
+    (TimeType.MIN_PRECISION to TimeType.MAX_PRECISION).foreach { precision =>
+      val readSchema = new StructType()
+        .add("t", TimeType(precision))
+        .add("s", new StructType().add("t", TimeType(precision)))
+      val parquetFilters = createParquetFilters(schema, readSchema = Some(readSchema))
+      Seq("t", "s.t").foreach { name =>
+        Seq(sources.IsNull(name), sources.IsNotNull(name)).foreach { filter =>
+          assert(parquetFilters.createFilter(filter).isDefined, s"$filter, TIME($precision)")
+        }
+        Seq(
+          sources.EqualTo(name, noon),
+          sources.EqualNullSafe(name, noon),
+          sources.Not(sources.EqualTo(name, noon)),
+          sources.LessThan(name, noon),
+          sources.LessThanOrEqual(name, noon),
+          sources.GreaterThan(name, noon),
+          sources.GreaterThanOrEqual(name, noon),
+          sources.In(name, Array[Any](noon))
+        ).foreach { filter =>
+          assert(parquetFilters.createFilter(filter).isDefined ===
+            (precision >= TimeType.MICROS_PRECISION), s"$filter, TIME($precision)")
+        }
+      }
+    }
+    def checkReadSchema(readSchema: Option[StructType], name: String, pushed: Boolean): Unit = {
+      val parquetFilters =
+        createParquetFilters(schema, caseSensitive = Some(false), readSchema = readSchema)
+      assert(parquetFilters.createFilter(sources.IsNotNull(name)).isDefined)
+      assert(parquetFilters.createFilter(sources.EqualTo(name, noon)).isDefined === pushed,
+        s"$name, $readSchema")
+    }
+    // The read schema is resolved case-insensitively unless spark.sql.caseSensitive is true.
+    checkReadSchema(Some(new StructType().add("T", TimeType(6))), "T", pushed = true)
+    checkReadSchema(Some(new StructType().add("T", TimeType(3))), "T", pushed = false)
+    // A field without a read type, i.e. without a read schema, missing from the read schema, or
+    // ambiguous in case-insensitive mode, does not push down a predicate with a value either.
+    checkReadSchema(None, "t", pushed = false)
+    checkReadSchema(Some(new StructType().add("t", TimeType(6))), "s.t", pushed = false)
+    checkReadSchema(
+      Some(new StructType().add("t", TimeType(6)).add("T", TimeType(6))), "t", pushed = false)
+  }
+
   test("SPARK-57822: filter pushdown - nanosecond timestamps") {
     // The value that reaches `ParquetFilters.createFilter` for a nanosecond timestamp column is
     // the externalized Java time value (Instant for LTZ, LocalDateTime for NTZ), NOT a
@@ -2319,52 +2515,50 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
     withSQLConf(
         SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true",
         SQLConf.PARQUET_FILTER_PUSHDOWN_INFILTERTHRESHOLD.key -> "1") {
-      Seq(7, 8, 9).foreach { p =>
-        // NTZ column: filter values are LocalDateTime. Use a sub-microsecond fraction so the
-        // epoch-nanos encoding (not truncated micros) is exercised.
-        val ntzSchema = new SparkToParquetSchemaConverter(conf)
-          .convert(new StructType().add("c", TimestampNTZNanosType(p)))
-        val ntzFilters = createParquetFilters(ntzSchema)
-        val ntz = LocalDateTime.parse("2020-01-01T12:34:56.000000123")
-        val ntzHi = LocalDateTime.parse("2020-01-01T12:34:57.000000123")
-        assert(ntzFilters.createFilter(sources.IsNull("c")).exists(_.isInstanceOf[Eq[_]]))
-        assert(ntzFilters.createFilter(sources.IsNotNull("c")).exists(_.isInstanceOf[NotEq[_]]))
-        assert(ntzFilters.createFilter(sources.EqualTo("c", ntz)).exists(_.isInstanceOf[Eq[_]]))
-        assert(ntzFilters.createFilter(sources.EqualNullSafe("c", ntz))
-          .exists(_.isInstanceOf[Eq[_]]))
-        assert(ntzFilters.createFilter(sources.Not(sources.EqualTo("c", ntz)))
-          .exists(_.isInstanceOf[NotEq[_]]))
-        assert(ntzFilters.createFilter(sources.LessThan("c", ntz)).exists(_.isInstanceOf[Lt[_]]))
-        assert(ntzFilters.createFilter(sources.LessThanOrEqual("c", ntz))
-          .exists(_.isInstanceOf[LtEq[_]]))
-        assert(ntzFilters.createFilter(sources.GreaterThan("c", ntz)).exists(_.isInstanceOf[Gt[_]]))
-        assert(ntzFilters.createFilter(sources.GreaterThanOrEqual("c", ntz))
-          .exists(_.isInstanceOf[GtEq[_]]))
-        assert(ntzFilters.createFilter(sources.In("c", Array[Any](ntz, ntzHi)))
-          .exists(_.isInstanceOf[FilterIn[_]]))
+      // NTZ column: filter values are LocalDateTime. Use a sub-microsecond fraction so the
+      // epoch-nanos encoding (not truncated micros) is exercised.
+      val ntzReadSchema = new StructType().add("c", TimestampNTZNanosType(9))
+      val ntzSchema = new SparkToParquetSchemaConverter(conf).convert(ntzReadSchema)
+      val ntzFilters = createParquetFilters(ntzSchema, readSchema = Some(ntzReadSchema))
+      val ntz = LocalDateTime.parse("2020-01-01T12:34:56.000000123")
+      val ntzHi = LocalDateTime.parse("2020-01-01T12:34:57.000000123")
+      assert(ntzFilters.createFilter(sources.IsNull("c")).exists(_.isInstanceOf[Eq[_]]))
+      assert(ntzFilters.createFilter(sources.IsNotNull("c")).exists(_.isInstanceOf[NotEq[_]]))
+      assert(ntzFilters.createFilter(sources.EqualTo("c", ntz)).exists(_.isInstanceOf[Eq[_]]))
+      assert(ntzFilters.createFilter(sources.EqualNullSafe("c", ntz))
+        .exists(_.isInstanceOf[Eq[_]]))
+      assert(ntzFilters.createFilter(sources.Not(sources.EqualTo("c", ntz)))
+        .exists(_.isInstanceOf[NotEq[_]]))
+      assert(ntzFilters.createFilter(sources.LessThan("c", ntz)).exists(_.isInstanceOf[Lt[_]]))
+      assert(ntzFilters.createFilter(sources.LessThanOrEqual("c", ntz))
+        .exists(_.isInstanceOf[LtEq[_]]))
+      assert(ntzFilters.createFilter(sources.GreaterThan("c", ntz)).exists(_.isInstanceOf[Gt[_]]))
+      assert(ntzFilters.createFilter(sources.GreaterThanOrEqual("c", ntz))
+        .exists(_.isInstanceOf[GtEq[_]]))
+      assert(ntzFilters.createFilter(sources.In("c", Array[Any](ntz, ntzHi)))
+        .exists(_.isInstanceOf[FilterIn[_]]))
 
-        // LTZ column: filter values are Instant.
-        val ltzSchema = new SparkToParquetSchemaConverter(conf)
-          .convert(new StructType().add("c", TimestampLTZNanosType(p)))
-        val ltzFilters = createParquetFilters(ltzSchema)
-        val ltz = Instant.parse("2020-01-01T12:34:56.000000123Z")
-        val ltzHi = Instant.parse("2020-01-01T12:34:57.000000123Z")
-        assert(ltzFilters.createFilter(sources.IsNull("c")).exists(_.isInstanceOf[Eq[_]]))
-        assert(ltzFilters.createFilter(sources.IsNotNull("c")).exists(_.isInstanceOf[NotEq[_]]))
-        assert(ltzFilters.createFilter(sources.EqualTo("c", ltz)).exists(_.isInstanceOf[Eq[_]]))
-        assert(ltzFilters.createFilter(sources.EqualNullSafe("c", ltz))
-          .exists(_.isInstanceOf[Eq[_]]))
-        assert(ltzFilters.createFilter(sources.Not(sources.EqualTo("c", ltz)))
-          .exists(_.isInstanceOf[NotEq[_]]))
-        assert(ltzFilters.createFilter(sources.LessThan("c", ltz)).exists(_.isInstanceOf[Lt[_]]))
-        assert(ltzFilters.createFilter(sources.LessThanOrEqual("c", ltz))
-          .exists(_.isInstanceOf[LtEq[_]]))
-        assert(ltzFilters.createFilter(sources.GreaterThan("c", ltz)).exists(_.isInstanceOf[Gt[_]]))
-        assert(ltzFilters.createFilter(sources.GreaterThanOrEqual("c", ltz))
-          .exists(_.isInstanceOf[GtEq[_]]))
-        assert(ltzFilters.createFilter(sources.In("c", Array[Any](ltz, ltzHi)))
-          .exists(_.isInstanceOf[FilterIn[_]]))
-      }
+      // LTZ column: filter values are Instant.
+      val ltzReadSchema = new StructType().add("c", TimestampLTZNanosType(9))
+      val ltzSchema = new SparkToParquetSchemaConverter(conf).convert(ltzReadSchema)
+      val ltzFilters = createParquetFilters(ltzSchema, readSchema = Some(ltzReadSchema))
+      val ltz = Instant.parse("2020-01-01T12:34:56.000000123Z")
+      val ltzHi = Instant.parse("2020-01-01T12:34:57.000000123Z")
+      assert(ltzFilters.createFilter(sources.IsNull("c")).exists(_.isInstanceOf[Eq[_]]))
+      assert(ltzFilters.createFilter(sources.IsNotNull("c")).exists(_.isInstanceOf[NotEq[_]]))
+      assert(ltzFilters.createFilter(sources.EqualTo("c", ltz)).exists(_.isInstanceOf[Eq[_]]))
+      assert(ltzFilters.createFilter(sources.EqualNullSafe("c", ltz))
+        .exists(_.isInstanceOf[Eq[_]]))
+      assert(ltzFilters.createFilter(sources.Not(sources.EqualTo("c", ltz)))
+        .exists(_.isInstanceOf[NotEq[_]]))
+      assert(ltzFilters.createFilter(sources.LessThan("c", ltz)).exists(_.isInstanceOf[Lt[_]]))
+      assert(ltzFilters.createFilter(sources.LessThanOrEqual("c", ltz))
+        .exists(_.isInstanceOf[LtEq[_]]))
+      assert(ltzFilters.createFilter(sources.GreaterThan("c", ltz)).exists(_.isInstanceOf[Gt[_]]))
+      assert(ltzFilters.createFilter(sources.GreaterThanOrEqual("c", ltz))
+        .exists(_.isInstanceOf[GtEq[_]]))
+      assert(ltzFilters.createFilter(sources.In("c", Array[Any](ltz, ltzHi)))
+        .exists(_.isInstanceOf[FilterIn[_]]))
     }
   }
 
@@ -2373,12 +2567,12 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
     // pushed down: encoding them would throw, and a truncated encoding could silently mis-skip a
     // row group. Falling back to a full scan is always correct (SPARK-46092 rationale).
     withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
-      val ntzSchema = new SparkToParquetSchemaConverter(conf)
-        .convert(new StructType().add("c", TimestampNTZNanosType(9)))
-      val ntzFilters = createParquetFilters(ntzSchema)
-      val ltzSchema = new SparkToParquetSchemaConverter(conf)
-        .convert(new StructType().add("c", TimestampLTZNanosType(9)))
-      val ltzFilters = createParquetFilters(ltzSchema)
+      val ntzReadSchema = new StructType().add("c", TimestampNTZNanosType(9))
+      val ntzSchema = new SparkToParquetSchemaConverter(conf).convert(ntzReadSchema)
+      val ntzFilters = createParquetFilters(ntzSchema, readSchema = Some(ntzReadSchema))
+      val ltzReadSchema = new StructType().add("c", TimestampLTZNanosType(9))
+      val ltzSchema = new SparkToParquetSchemaConverter(conf).convert(ltzReadSchema)
+      val ltzFilters = createParquetFilters(ltzSchema, readSchema = Some(ltzReadSchema))
 
       // Out of range: must not push down.
       val ntzOverflow = LocalDateTime.parse("2300-01-01T00:00:00")
@@ -2430,10 +2624,14 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
       withSQLConf(
           SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true",
           SQLConf.PARQUET_FILTER_PUSHDOWN_INFILTERTHRESHOLD.key -> threshold) {
-        val ntzFilters = createParquetFilters(new SparkToParquetSchemaConverter(conf)
-          .convert(new StructType().add("c", TimestampNTZNanosType(9))))
-        val ltzFilters = createParquetFilters(new SparkToParquetSchemaConverter(conf)
-          .convert(new StructType().add("c", TimestampLTZNanosType(9))))
+        val ntzReadSchema = new StructType().add("c", TimestampNTZNanosType(9))
+        val ntzFilters = createParquetFilters(
+          new SparkToParquetSchemaConverter(conf).convert(ntzReadSchema),
+          readSchema = Some(ntzReadSchema))
+        val ltzReadSchema = new StructType().add("c", TimestampLTZNanosType(9))
+        val ltzFilters = createParquetFilters(
+          new SparkToParquetSchemaConverter(conf).convert(ltzReadSchema),
+          readSchema = Some(ltzReadSchema))
         val ntzIn = sources.In("c", Array[Any](
           LocalDateTime.parse("2020-01-01T00:00:00"), LocalDateTime.parse("2300-01-01T00:00:00")))
         val ltzIn = sources.In("c", Array[Any](
@@ -2452,6 +2650,90 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
         assert(ltzFilters.createFilter(sources.In("c", Array[Any](
           Instant.parse("2020-01-01T00:00:00Z"),
           Instant.parse("2021-01-01T00:00:00Z")))).isDefined)
+      }
+    }
+  }
+
+  test("SPARK-60380: filter pushdown - nanosecond timestamp read with a lower precision") {
+    // A TIMESTAMP(9) value 1970-01-01 00:00:00.123456789 read as TIMESTAMP(7) is truncated to
+    // 00:00:00.1234567, while Parquet evaluates a pushed down predicate against the stored value.
+    // For example, a pushed down `ts = 1970-01-01 00:00:00.1234567` would skip the row group that
+    // holds the matching row.
+    withSQLConf(
+        SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      Seq(
+        "TIMESTAMP_LTZ" -> ((s: String) => Instant.parse(s"1970-01-01T${s}Z")),
+        "TIMESTAMP_NTZ" -> ((s: String) => LocalDateTime.parse(s"1970-01-01T$s"))
+      ).foreach { case (tsType, toValue) =>
+        withTempPath { dir =>
+          sql(s"SELECT CAST(c AS $tsType(9)) AS ts FROM VALUES " +
+            "('1970-01-01 00:00:00.123456789'), ('1970-01-01 00:00:01'), (NULL) AS t(c)")
+            .coalesce(1).write.parquet(dir.getCanonicalPath)
+          Seq(7, 8).foreach { p =>
+            val readDF = spark.read.schema(s"ts $tsType($p)").parquet(dir.getCanonicalPath)
+            // The stored 00:00:00.123456789 is read as `v`, e.g. 00:00:00.1234567 for p = 7.
+            val v = "00:00:00." + "123456789".take(p)
+            def lit(s: String): String = s"CAST('1970-01-01 $s' AS $tsType($p))"
+            def check(condition: String, expected: Seq[String]): Unit = {
+              checkAnswer(readDF.where(condition), expected.map(s => Row(toValue(s))))
+            }
+            withAllParquetReaders {
+              check(s"ts = ${lit(v)}", Seq(v))
+              check(s"ts <=> ${lit(v)}", Seq(v))
+              check(s"ts != ${lit(v)}", Seq("00:00:01"))
+              check(s"ts < ${lit("00:00:01")}", Seq(v))
+              check(s"ts <= ${lit(v)}", Seq(v))
+              check(s"ts > ${lit(v)}", Seq("00:00:01"))
+              check(s"ts >= ${lit(v)}", Seq(v, "00:00:01"))
+              Seq(1, 10).foreach { threshold =>
+                withSQLConf(
+                    SQLConf.PARQUET_FILTER_PUSHDOWN_INFILTERTHRESHOLD.key -> s"$threshold") {
+                  check(s"ts IN (${lit(v)}, ${lit("00:00:02")})", Seq(v))
+                }
+              }
+              checkAnswer(readDF.where("ts IS NULL"), Row(null))
+              check("ts IS NOT NULL", Seq(v, "00:00:01"))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-60380: TIMESTAMP(NANOS) predicates with a value are not pushed down below " +
+      "precision 9") {
+    // The reader truncates TIMESTAMP(NANOS) values to a read precision below 9, so only IsNull and
+    // IsNotNull are pushed down then. Both LTZ (isAdjustedToUTC=true) and NTZ are covered.
+    val schema = MessageTypeParser.parseMessageType(
+      """message root {
+        |  optional int64 ltz(TIMESTAMP(NANOS,true));
+        |  optional int64 ntz(TIMESTAMP(NANOS,false));
+        |}""".stripMargin)
+    val ltz = Instant.parse("1970-01-01T00:00:00.1234567Z")
+    val ntz = LocalDateTime.parse("1970-01-01T00:00:00.1234567")
+    Seq(7, 8, 9).foreach { p =>
+      val readSchema = new StructType()
+        .add("ltz", TimestampLTZNanosType(p))
+        .add("ntz", TimestampNTZNanosType(p))
+      val parquetFilters = createParquetFilters(schema, readSchema = Some(readSchema))
+      Seq[(String, Any)]("ltz" -> ltz, "ntz" -> ntz).foreach { case (name, value) =>
+        Seq(sources.IsNull(name), sources.IsNotNull(name)).foreach { filter =>
+          assert(parquetFilters.createFilter(filter).isDefined, s"$filter, precision $p")
+        }
+        Seq(
+          sources.EqualTo(name, value),
+          sources.EqualNullSafe(name, value),
+          sources.Not(sources.EqualTo(name, value)),
+          sources.LessThan(name, value),
+          sources.LessThanOrEqual(name, value),
+          sources.GreaterThan(name, value),
+          sources.GreaterThanOrEqual(name, value),
+          sources.In(name, Array[Any](value))
+        ).foreach { filter =>
+          assert(parquetFilters.createFilter(filter).isDefined === (p == 9),
+            s"$filter, precision $p")
+        }
       }
     }
   }
@@ -2504,6 +2786,24 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
     // The leaf-is-null arm must be present (this is what keeps the guard sound and effective).
     assert(s.contains("eq(v.typed_value.a.typed_value, null)"),
       s"Expected an isNull(leaf) guard arm in $s")
+  }
+
+  gridTest("shredded variant filter: quoted paths use the captured parser mode")(
+      Seq(false, true)) { legacy =>
+    val leafType = new StructType().add("value", BinaryType).add("typed_value", LongType)
+    val keys = new StructType().add("a\nb", leafType).add("a\\nb", leafType)
+    val variant = new StructType().add("value", BinaryType).add("typed_value", keys)
+    val parquetSchema = new SparkToParquetSchemaConverter(conf)
+      .convert(new StructType().add("v", variant))
+    val metadata = VariantMetadata(
+      "$['a\\nb']", failOnError = true, "UTC", legacyPathBackslashAsLiteral = legacy).toMetadata
+    val extraction = variantExtractionSchema("v", StructField("0", LongType, metadata = metadata))
+    withSQLConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key -> (!legacy).toString) {
+      val pf = createParquetFilters(parquetSchema, variantExtractionSchema = Some(extraction))
+      val filter = pf.createFilter(sources.GreaterThan("v.`0`", 1L))
+      val key = if (legacy) "a\\nb" else "a\nb"
+      assert(filter.exists(_.toString.contains(s"gt(v.typed_value.$key.typed_value, 1)")))
+    }
   }
 
   test("shredded variant filter: without variantExtractionSchema the logical path is unknown") {
@@ -2924,7 +3224,8 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
     val microsExact = LocalTime.NOON.plusNanos(1000) // 12:00:00.000001, micros-representable
 
     def check(schema: MessageType): Unit = {
-      val filters = createParquetFilters(schema)
+      val readSchema = new StructType().add("t", TimeType(TimeType.MICROS_PRECISION))
+      val filters = createParquetFilters(schema, readSchema = Some(readSchema))
       Seq(
         sources.LessThan("t", subMicro),
         sources.LessThanOrEqual("t", subMicro),
@@ -2957,6 +3258,37 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
       """message root {
         |  optional int64 t(TIME(MICROS,true));
         |}""".stripMargin))
+  }
+
+  test("SPARK-60355: filter pushdown - time compared with a time of a larger precision") {
+    // Comparing a TIME(6) column with a TIME(9) literal casts the column to TIME(9).
+    // UnwrapCastInBinaryComparison moves the cast to the literal side, so the comparison is pushed
+    // down. A literal with sub-microsecond digits is truncated to TIME(6) and the comparison is
+    // adjusted, e.g. `t < 12:00:00.100000001` is pushed as `t <= 12:00:00.1`.
+    def time(s: String): LocalTime = LocalTime.parse(s)
+    def time9(s: String): Literal = Literal(time(s).toNanoOfDay, TimeType(9))
+    val data = Seq("12:00:00.099999", "12:00:00.1", "12:00:00.100001").map(s => Tuple1(time(s)))
+    withNestedParquetDataFrame(data) { case (inputDF, colName, resultFun) =>
+      implicit val df: DataFrame = inputDF
+
+      val tAttr = df(colName).expr
+      assert(df(colName).expr.dataType === TimeType())
+
+      checkFilterPredicate(tAttr === time9("12:00:00.1"), classOf[Eq[_]],
+        resultFun(time("12:00:00.1")))
+      checkFilterPredicate(tAttr <=> time9("12:00:00.1"), classOf[Eq[_]],
+        resultFun(time("12:00:00.1")))
+      checkFilterPredicate(time9("12:00:00.1") < tAttr, classOf[Gt[_]],
+        resultFun(time("12:00:00.100001")))
+      checkFilterPredicate(tAttr > time9("12:00:00.100000001"), classOf[Gt[_]],
+        resultFun(time("12:00:00.100001")))
+      checkFilterPredicate(tAttr < time9("12:00:00.100000001"), classOf[LtEq[_]],
+        Seq("12:00:00.099999", "12:00:00.1").map(s => Row(resultFun(time(s)))))
+      checkFilterPredicate(
+        In(tAttr, Seq("12:00:00.1", "12:00:00.100000001", "12:00:00.100001").map(time9)),
+        classOf[Operators.Or],
+        Seq("12:00:00.1", "12:00:00.100001").map(s => Row(resultFun(time(s)))))
+    }
   }
 }
 
@@ -3021,7 +3353,7 @@ class ParquetV1FilterSuite extends ParquetFilterSuite {
         if (nestedPredicatePushdown || !containsNestedColumnOrDot) {
           assert(selectedFilters.nonEmpty, "No filter is pushed down")
           val schema = new SparkToParquetSchemaConverter(conf).convert(df.schema)
-          val parquetFilters = createParquetFilters(schema)
+          val parquetFilters = createParquetFilters(schema, readSchema = Some(df.schema))
           // In this test suite, all the simple predicates are convertible here.
           assert(parquetFilters.convertibleFilters(selectedFilters) === selectedFilters)
           val pushedParquetFilters = selectedFilters.map { pred =>
@@ -3042,7 +3374,7 @@ class ParquetV1FilterSuite extends ParquetFilterSuite {
   }
 }
 
-@ExtendedSQLTest
+@DataSourceV2Test
 class ParquetV2FilterSuite extends ParquetFilterSuite {
   import testImplicits.ColumnConstructorExt
 
@@ -3083,7 +3415,7 @@ class ParquetV2FilterSuite extends ParquetFilterSuite {
           val pushedFilters = scan.pushedFilters
           assert(pushedFilters.nonEmpty, "No filter is pushed down")
           val schema = new SparkToParquetSchemaConverter(conf).convert(df.schema)
-          val parquetFilters = createParquetFilters(schema)
+          val parquetFilters = createParquetFilters(schema, readSchema = Some(df.schema))
           // In this test suite, all the simple predicates are convertible here.
           assert(
             parquetFilters.convertibleFilters(sourceFilters.toImmutableArraySeq) === pushedFilters)

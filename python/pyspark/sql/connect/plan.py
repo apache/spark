@@ -51,7 +51,6 @@ from pyspark.sql.column import Column
 from pyspark.sql.connect.conversion import storage_level_to_proto
 from pyspark.sql.connect.expressions import Expression, SubqueryExpression
 from pyspark.sql.connect.logging import logger
-from pyspark.sql.connect.proto import base_pb2 as spark_dot_connect_dot_base__pb2
 from pyspark.sql.connect.types import UnparsedDataType, pyspark_types_to_proto_types
 from pyspark.sql.types import DataType, StructType
 from pyspark.storagelevel import StorageLevel
@@ -421,15 +420,19 @@ class Read(LogicalPlan):
         table_name: str,
         options: Optional[Dict[str, str]] = None,
         is_streaming: Optional[bool] = None,
+        source_name: Optional[str] = None,
     ) -> None:
         super().__init__(None)
         self.table_name = table_name
         self.options = options or {}
         self._is_streaming = is_streaming
+        self._source_name = source_name
 
     def plan(self, session: "SparkConnectClient") -> proto.Relation:
         plan = self._create_proto_relation()
         plan.read.named_table.unparsed_identifier = self.table_name
+        if self._source_name is not None:
+            plan.read.named_table.source_name = self._source_name
         if self._is_streaming is not None:
             plan.read.is_streaming = self._is_streaming
         for k, v in self.options.items():
@@ -685,7 +688,6 @@ class WithColumns(LogicalPlan):
         metadata: Optional[Sequence[str]] = None,
     ) -> None:
         assert isinstance(columnNames, list)
-        assert len(columnNames) > 0
         assert all(isinstance(c, str) for c in columnNames)
 
         assert isinstance(columns, list)
@@ -767,22 +769,6 @@ class CachedRemoteRelation(LogicalPlan):
 
                 for attempt in session.client._retrying():
                     with attempt:
-                        # !!HACK ALERT!!
-                        # unary_stream does not work on Python's exit for an unknown reasons
-                        # Therefore, here we open unary_unary channel instead.
-                        # See also :class:`SparkConnectServiceStub`.
-                        request_serializer = (
-                            spark_dot_connect_dot_base__pb2.ExecutePlanRequest.SerializeToString
-                        )
-                        response_deserializer = (
-                            spark_dot_connect_dot_base__pb2.ExecutePlanResponse.FromString
-                        )
-                        channel = session.client._channel.unary_unary(
-                            "/spark.connect.SparkConnectService/ExecutePlan",
-                            request_serializer=request_serializer,
-                            response_deserializer=response_deserializer,
-                        )
-                        metadata = session.client._execute_plan_metadata(req.operation_id)
                         # Bound this blocking call with a client-side deadline. It is issued from a
                         # finalizer with no other timeout at any layer; without a deadline it can
                         # block forever if the response is never delivered, which stalls the
@@ -791,7 +777,7 @@ class CachedRemoteRelation(LogicalPlan):
                         # timeout here is non-fatal: the eviction is best effort and the server
                         # performs it independently, so on timeout we log and move on.
                         timeout = session.client._rpc_deadlines.release_relation
-                        channel(req, metadata=metadata, timeout=timeout)  # type: ignore[arg-type]
+                        session.client._execute_without_retry(req, timeout)
             except Exception as e:
                 logger.warning(f"RemoveRemoteCachedRelation failed with exception: {e}.")
 
@@ -1742,6 +1728,54 @@ class WithColumnsRenamed(LogicalPlan):
         return plan
 
 
+class BinBy(LogicalPlan):
+    """Logical plan for splitting timestamp ranges into fixed-width bins."""
+
+    def __init__(
+        self,
+        child: Optional[LogicalPlan],
+        range_start: Column,
+        range_end: Column,
+        bin_width: Column,
+        distribute_uniform: Sequence[Column],
+        align_to: Optional[Column] = None,
+        bin_start_name: Optional[str] = None,
+        bin_end_name: Optional[str] = None,
+        bin_distribute_ratio_name: Optional[str] = None,
+    ) -> None:
+        columns = [range_start, range_end, bin_width, *distribute_uniform]
+        if align_to is not None:
+            columns.append(align_to)
+        super().__init__(child, self._collect_references(columns))
+        self.range_start = range_start
+        self.range_end = range_end
+        self.bin_width = bin_width
+        self.distribute_uniform = distribute_uniform
+        self.align_to = align_to
+        self.bin_start_name = bin_start_name
+        self.bin_end_name = bin_end_name
+        self.bin_distribute_ratio_name = bin_distribute_ratio_name
+
+    def plan(self, session: "SparkConnectClient") -> proto.Relation:
+        assert self._child is not None
+        plan = self._create_proto_relation()
+        node = plan.bin_by
+        node.input.CopyFrom(self._child.plan(session))
+        node.range_start.CopyFrom(self.range_start.to_plan(session))
+        node.range_end.CopyFrom(self.range_end.to_plan(session))
+        node.bin_width.CopyFrom(self.bin_width.to_plan(session))
+        node.distribute_uniform.extend(col.to_plan(session) for col in self.distribute_uniform)
+        if self.align_to is not None:
+            node.align_to.CopyFrom(self.align_to.to_plan(session))
+        if self.bin_start_name is not None:
+            node.bin_start_name = self.bin_start_name
+        if self.bin_end_name is not None:
+            node.bin_end_name = self.bin_end_name
+        if self.bin_distribute_ratio_name is not None:
+            node.bin_distribute_ratio_name = self.bin_distribute_ratio_name
+        return self._with_relations(plan, session)
+
+
 class Unpivot(LogicalPlan):
     """Logical plan object for a unpivot operation."""
 
@@ -2336,11 +2370,13 @@ class Checkpoint(LogicalPlan):
         local: bool,
         eager: bool,
         storage_level: Optional[StorageLevel] = None,
+        relation_id: Optional[str] = None,
     ) -> None:
         super().__init__(child)
         self._local = local
         self._eager = eager
         self._storage_level = storage_level
+        self._relation_id = relation_id
 
     def command(self, session: "SparkConnectClient") -> proto.Command:
         cmd = proto.Command()
@@ -2352,6 +2388,8 @@ class Checkpoint(LogicalPlan):
         )
         if self._storage_level is not None:
             checkpoint_command.storage_level.CopyFrom(storage_level_to_proto(self._storage_level))
+        if self._relation_id is not None:
+            checkpoint_command.relation_id = self._relation_id
         cmd.checkpoint_command.CopyFrom(checkpoint_command)
         return cmd
 
@@ -3162,9 +3200,12 @@ class PythonDataSource:
         self._python_ver = python_ver
 
     def to_plan(self, session: "SparkConnectClient") -> proto.PythonDataSource:
+        from pyspark.sql.datasource import _lookup_support
+
         ds = proto.PythonDataSource()
         ds.command = CloudPickleSerializer().dumps(self._data_source)
         ds.python_ver = self._python_ver
+        ds.implements_lookup_reader, ds.implements_reader = _lookup_support(self._data_source)
         return ds
 
 

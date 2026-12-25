@@ -29,7 +29,6 @@ import org.apache.spark.sql.catalyst.util.LegacyDateFormats.FAST_DATE_FORMAT
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.VariantVal
-import org.apache.spark.util.ArrayImplicits._
 
 /**
  * `JackGenerator` can only be initialized with a `StructType`, a `MapType` or an `ArrayType`.
@@ -47,6 +46,10 @@ class JacksonGenerator(
   // we can directly access data in `ArrayData` without the help of `SpecificMutableRow`.
   private type ValueWriter = (SpecializedGetters, Int) => Unit
 
+  // A `MapKeyNamer` returns the JSON field name of the key at an ordinal of the key array of a map.
+  // Like a `ValueWriter`, it is made once for a type, the key type of the map.
+  private type MapKeyNamer = (ArrayData, Int) => String
+
   // `JackGenerator` can only be initialized with a `StructType`, a `MapType`, a `ArrayType` or a
   // `VariantType`.
   require(dataType.isInstanceOf[StructType] || dataType.isInstanceOf[MapType]
@@ -55,9 +58,8 @@ class JacksonGenerator(
       s"${MapType.simpleString}, ${ArrayType.simpleString} or ${VariantType.simpleString} but " +
       s"got ${dataType.catalogString}")
 
-  // `ValueWriter`s for all fields of the schema
-  private lazy val rootFieldWriters: Array[ValueWriter] = dataType match {
-    case st: StructType => st.map(_.dataType).map(makeWriter).toArray
+  private lazy val rootStructWriter: StructWriter = dataType match {
+    case st: StructType => new StructWriter(st)
     case _ => throw QueryExecutionErrors.initialTypeNotTargetDataTypeError(
       dataType, StructType.simpleString)
   }
@@ -71,6 +73,12 @@ class JacksonGenerator(
 
   private lazy val mapElementWriter: ValueWriter = dataType match {
     case mt: MapType => makeWriter(mt.valueType)
+    case _ => throw QueryExecutionErrors.initialTypeNotTargetDataTypeError(
+      dataType, MapType.simpleString)
+  }
+
+  private lazy val mapKeyNamer: MapKeyNamer = dataType match {
+    case mt: MapType => makeMapKeyNamer(mt.keyType)
     case _ => throw QueryExecutionErrors.initialTypeNotTargetDataTypeError(
       dataType, MapType.simpleString)
   }
@@ -208,14 +216,18 @@ class JacksonGenerator(
       (row: SpecializedGetters, ordinal: Int) =>
         gen.writeBinary(row.getBinary(ordinal))
 
+    case UuidType =>
+      (_: SpecializedGetters, _: Int) =>
+        throw QueryExecutionErrors.unsupportedJsonValueTypeError(dataType)
+
     case dt: DecimalType =>
       (row: SpecializedGetters, ordinal: Int) =>
         gen.writeNumber(row.getDecimal(ordinal, dt.precision, dt.scale).toJavaBigDecimal)
 
     case st: StructType =>
-      val fieldWriters = st.map(_.dataType).map(makeWriter)
+      val structWriter = new StructWriter(st)
       (row: SpecializedGetters, ordinal: Int) =>
-        writeObject(writeFields(row.getStruct(ordinal, st.length), st, fieldWriters))
+        writeObject(structWriter.writeFields(row.getStruct(ordinal, st.length)))
 
     case at: ArrayType =>
       val elementWriter = makeWriter(at.elementType)
@@ -223,9 +235,10 @@ class JacksonGenerator(
         writeArray(writeArrayData(row.getArray(ordinal), elementWriter))
 
     case mt: MapType =>
+      val keyNamer = makeMapKeyNamer(mt.keyType)
       val valueWriter = makeWriter(mt.valueType)
       (row: SpecializedGetters, ordinal: Int) =>
-        writeObject(writeMapData(row.getMap(ordinal), mt, valueWriter))
+        writeObject(writeMapData(row.getMap(ordinal), keyNamer, valueWriter))
 
     case VariantType =>
       (row: SpecializedGetters, ordinal: Int) => write(row.getVariant(ordinal))
@@ -249,26 +262,29 @@ class JacksonGenerator(
     gen.writeEndObject()
   }
 
-  private def writeFields(
-      row: InternalRow, schema: StructType, fieldWriters: Seq[ValueWriter]): Unit = {
-    val indices = if (options.sortKeys) {
-      schema.fieldNames.indices.sortBy(i => schema(i).name).toArray
+  private final class StructWriter(schema: StructType) {
+    private val fieldWriters = schema.fields.map(f => makeWriter(f.dataType))
+    private val indices = if (options.sortKeys) {
+      schema.fields.indices.sortBy(i => schema(i).name).toArray
     } else {
       null
     }
-    var j = 0
-    while (j < row.numFields) {
-      val i = if (indices != null) indices(j) else j
-      val field = schema(i)
-      if (!row.isNullAt(i)) {
-        gen.writeFieldName(field.name)
-        fieldWriters(i).apply(row, i)
-      } else if (!options.ignoreNullFields ||
-        (options.writeNullIfWithDefaultValue && field.getExistenceDefaultValue().isDefined)) {
-        gen.writeFieldName(field.name)
-        gen.writeNull()
+
+    def writeFields(row: InternalRow): Unit = {
+      var j = 0
+      while (j < row.numFields) {
+        val i = if (indices != null) indices(j) else j
+        val field = schema(i)
+        if (!row.isNullAt(i)) {
+          gen.writeFieldName(field.name)
+          fieldWriters(i).apply(row, i)
+        } else if (!options.ignoreNullFields ||
+          (options.writeNullIfWithDefaultValue && field.getExistenceDefaultValue().isDefined)) {
+          gen.writeFieldName(field.name)
+          gen.writeNull()
+        }
+        j += 1
       }
-      j += 1
     }
   }
 
@@ -292,18 +308,22 @@ class JacksonGenerator(
   }
 
   private def writeMapData(
-      map: MapData, mapType: MapType, fieldWriter: ValueWriter): Unit = {
+      map: MapData, keyNamer: MapKeyNamer, fieldWriter: ValueWriter): Unit = {
     val keyArray = map.keyArray()
     val valueArray = map.valueArray()
-    val indices = if (options.sortKeys) {
-      (0 until map.numElements()).sortBy(i => keyArray.get(i, mapType.keyType).toString).toArray
+    // With sortKeys, compute the name of each key once, before writing the map, and sort by the
+    // names: sorting by `keyNamer` would compute it for both keys of every comparison.
+    val names = if (options.sortKeys) {
+      Array.tabulate(map.numElements())(i => keyNamer(keyArray, i))
     } else {
       null
     }
+    val indices = if (names != null) names.indices.sortBy(i => names(i)).toArray else null
     var j = 0
     while (j < map.numElements()) {
       val i = if (indices != null) indices(j) else j
-      gen.writeFieldName(keyArray.get(i, mapType.keyType).toString)
+      val name = if (names != null) names(i) else keyNamer(keyArray, i)
+      gen.writeFieldName(name)
       if (!valueArray.isNullAt(i)) {
         fieldWriter.apply(valueArray, i)
       } else {
@@ -313,21 +333,44 @@ class JacksonGenerator(
     }
   }
 
+  // Makes the `MapKeyNamer` for a map with keys of `keyType`. A key is named by its `toString`,
+  // except for a BINARY key: the `toString` of a byte array is its JVM identity, so a BINARY key
+  // is written in base64, with the variant `writeBinary` uses, unless legacy naming is enabled.
+  // A key whose type contains UUID cannot be named yet: its `toString` would be a byte array's
+  // JVM identity too, so naming one fails with UNSUPPORTED_JSON_MAP_KEY_TYPE, which names the key
+  // type but not the key. The expressions reject such keys at analysis; this covers
+  // `Dataset.toJSON`, which has no check.
+  private def makeMapKeyNamer(keyType: DataType): MapKeyNamer = keyType match {
+    case _ if keyType.existsRecursively(_.isInstanceOf[UuidType]) =>
+      (_: ArrayData, _: Int) => throw QueryExecutionErrors.unsupportedJsonMapKeyTypeError(keyType)
+    case _: StringType =>
+      (keyArray: ArrayData, ordinal: Int) => keyArray.getUTF8String(ordinal).toString
+    case BinaryType if !options.legacyBinaryMapKeyToString =>
+      val base64 = Base64Variants.getDefaultVariant
+      (keyArray: ArrayData, ordinal: Int) => base64.encode(keyArray.getBinary(ordinal))
+    // The names of other key types are deliberately left unchanged for now, although some do not
+    // identify the key. A user-defined type over BINARY does not match the case above, so its key
+    // is still named by the JVM identity of a byte array, while its value is written in base64.
+    // An ARRAY or STRUCT key is named by the `toString` of its internal form, which differs
+    // between the generic and unsafe forms of the same key. A GEOMETRY or GEOGRAPHY key is named
+    // by a hash of its bytes, and a DATE or TIMESTAMP key by its internal day or microsecond
+    // count.
+    case _ =>
+      (keyArray: ArrayData, ordinal: Int) => keyArray.get(ordinal, keyType).toString
+  }
+
   def close(): Unit = gen.close()
 
   def flush(): Unit = gen.flush()
 
   /**
    * Transforms a single `InternalRow` to JSON object using Jackson.
-   * This api calling will be validated through accessing `rootFieldWriters`.
+   * Accessing `rootStructWriter` validates that the root type is a struct.
    *
    * @param row The row to convert
    */
   def write(row: InternalRow): Unit = {
-    writeObject(writeFields(
-      fieldWriters = rootFieldWriters.toImmutableArraySeq,
-      row = row,
-      schema = dataType.asInstanceOf[StructType]))
+    writeObject(rootStructWriter.writeFields(row))
   }
 
   /**
@@ -346,8 +389,8 @@ class JacksonGenerator(
   def write(map: MapData): Unit = {
     writeObject(writeMapData(
       fieldWriter = mapElementWriter,
-      map = map,
-      mapType = dataType.asInstanceOf[MapType]))
+      keyNamer = mapKeyNamer,
+      map = map))
   }
 
   def write(v: VariantVal): Unit = {
@@ -358,4 +401,28 @@ class JacksonGenerator(
     // Note that JSON uses writer with UTF-8 charset. This string will be written out as UTF-8.
     gen.writeRaw(lineSeparator)
   }
+
+  // --- Incremental object construction --------------------------------------------------------
+  // The whole-container `write(...)` methods above each serialize one row/array/map in a single
+  // call. The SQL/JSON constructors (JSON_OBJECT) instead assemble an object member by member --
+  // dynamic field names, per-member raw splicing, mixed value types -- so they drive the generator
+  // directly through the primitives below, writing every member into one generator lifecycle
+  // rather than serializing each member separately and splicing the text.
+
+  def writeStartObject(): Unit = gen.writeStartObject()
+
+  def writeEndObject(): Unit = gen.writeEndObject()
+
+  def writeFieldName(name: String): Unit = gen.writeFieldName(name)
+
+  def writeNull(): Unit = gen.writeNull()
+
+  // Splice already-JSON text as one value. Uses `writeRawValue` (not `writeRaw`) so the generator
+  // still registers that a value was written and commas the following member correctly.
+  def writeRawValue(json: String): Unit = gen.writeRawValue(json)
+
+  // A writer that renders one value of `dataType` into this generator, reading it from a
+  // `SpecializedGetters` at the given ordinal (e.g. a one-field carrier row). Build it once per
+  // value type and reuse it across rows.
+  def makeValueWriter(dataType: DataType): (SpecializedGetters, Int) => Unit = makeWriter(dataType)
 }

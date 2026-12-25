@@ -79,6 +79,9 @@ object PythonUDFWorkerSpecification {
     // framework.
     // TODO [SPARK-55278]: Enable this on the python code
     envVars.put("PYTHON_WORKER_UNIFIED_EXECUTION_ENABLED", "YES")
+    // TODO [SPARK-55278]: For a session with artifact isolation, also
+    // pass SPARK_GLOBAL_PYTHON_PATH, as PythonWorkerFactory does
+    // (SPARK-62000).
 
     // Build the ProcessCallable:
     //   command = [pythonExec, "-m", workerModule]

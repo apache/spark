@@ -23,6 +23,10 @@ import org.apache.spark.annotation.Evolving;
  * A physical representation of a data source scan for batch queries. This interface is used to
  * provide physical information, like how many partitions the scanned data has, and how to read
  * records from the partitions.
+ * <p>
+ * Spark can use one batch in place of another one that compares equal to it, for example when
+ * it reuses an exchange or a subquery. Two batches may therefore compare equal only when they
+ * return the same rows with the same read schema, see {@link Scan}.
  *
  * @since 3.0.0
  */
@@ -37,7 +41,9 @@ public interface Batch {
    * If the {@link Scan} supports filter pushdown, this Batch is likely configured with a filter
    * and is responsible for creating splits for that filter, which is not a full scan.
    * <p>
-   * This method will be called only once during a data source scan, to launch one Spark job.
+   * Spark may call this method more than once for the same scan, for instance when it plans the
+   * scan again for runtime filtering. A data source whose planning is costly can cache the
+   * partitions in its {@link Scan}, and plan them again once runtime filtering narrows the scan.
    */
   InputPartition[] planInputPartitions();
 

@@ -454,15 +454,16 @@ class DataStreamReader(OptionUtils):
     xml.__doc__ = PySparkDataStreamReader.xml.__doc__
 
     def table(self, tableName: str) -> "DataFrame":
-        return self._df(Read(tableName, self._options, is_streaming=True))
+        return self._df(
+            Read(tableName, self._options, is_streaming=True, source_name=self._source_name)
+        )
 
     table.__doc__ = PySparkDataStreamReader.table.__doc__
 
     def changes(self, tableName: str) -> "DataFrame":
         if self._schema:
             raise AnalysisException(
-                "User specified schema not supported with `changes`.",
-                errorClass="_LEGACY_ERROR_TEMP_1189",
+                errorClass="USER_SPECIFIED_SCHEMA_NOT_SUPPORTED",
                 messageParameters={"operation": "changes"},
             )
         return self._df(RelationChanges(tableName, self._options, is_streaming=True))

@@ -23,6 +23,7 @@ import java.util.Arrays
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.CatalystTypeConverters
 import org.apache.spark.sql.catalyst.expressions.{Cast, CodegenObjectFactoryMode, ExpressionEvalHelper, Literal, SpecificInternalRow}
+import org.apache.spark.sql.catalyst.expressions.aggregate.CollectList
 import org.apache.spark.sql.execution.datasources.parquet.ParquetTest
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
@@ -285,6 +286,41 @@ class UserDefinedTypeSuite extends SharedSparkSession with ParquetTest
     val result = agg.collect()
 
     assert(result.toSet === Set(FooWithDate(year, "FooFoo", 3), FooWithDate(year, "Foo", 1)))
+  }
+
+  test("SPARK-59717: group by a UserDefinedType column backed by a primitive type") {
+    UDTRegistration.register(classOf[Year].getName, classOf[YearUDT].getName)
+
+    val y1 = Year.of(2024)
+    val y2 = Year.of(2025)
+    val df = Seq((y1, 1), (y2, 2), (y1, 3)).toDF("y", "v")
+    Seq("false", "true").foreach { vectorized =>
+      withSQLConf(
+        SQLConf.ENABLE_TWOLEVEL_AGG_MAP.key -> "true",
+        SQLConf.ENABLE_VECTORIZED_HASH_MAP.key -> vectorized) {
+        checkAnswer(df.groupBy("y").agg(sum("v")), Row(y1, 4L) :: Row(y2, 2L) :: Nil)
+        checkAnswer(df.select("y").distinct(), Row(y1) :: Row(y2) :: Nil)
+      }
+    }
+  }
+
+  test("SPARK-62803: array_agg ordered by its own user-defined type value") {
+    UDTRegistration.register(classOf[Year].getName, classOf[YearUDT].getName)
+
+    val df = Seq(2025, 2023, 2024, 2023).map(y => (Year.of(y), y)).toDF("y", "v")
+    val ascending = Seq(2023, 2023, 2024, 2025).map(Year.of)
+    Seq(
+      "array_agg(y ORDER BY y)" -> ascending,
+      "array_agg(y) WITHIN GROUP (ORDER BY y DESC)" -> ascending.reverse,
+      "array_agg(DISTINCT y ORDER BY y)" -> ascending.distinct
+    ).foreach { case (agg, expected) =>
+      val query = df.selectExpr(agg)
+      // Ordered by the value itself, so the buffer sorts the UDT values by their SQL type.
+      val collectLists = query.queryExecution.analyzed.flatMap(_.expressions)
+        .flatMap(_.collect { case c: CollectList => c })
+      assert(collectLists.map(_.needSaveOrderValue) == Seq(false), query.queryExecution.analyzed)
+      checkAnswer(query, Row(expected))
+    }
   }
 
   test("Test unwrap_udt function") {

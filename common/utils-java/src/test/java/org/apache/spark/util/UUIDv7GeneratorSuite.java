@@ -31,6 +31,16 @@ class UUIDv7GeneratorSuite {
   }
 
   @Test
+  void testExplicitTimeAndRandomFields() {
+    long millis = 1645557742000L;
+    assertEquals(UUID.fromString("017f22e2-79b0-7000-8000-000000000000"),
+      UUIDv7Generator.generate(millis, 0, 0L));
+    assertEquals(UUID.fromString("017f22e2-79b0-7fff-bfff-ffffffffffff"),
+      UUIDv7Generator.generate(millis, -1, -1L));
+    assertEquals(millis - 1, extractTimestamp(UUIDv7Generator.generate(millis - 1, 0, 0L)));
+  }
+
+  @Test
   void testCorrectFormat() {
     UUID uuid = UUIDv7Generator.generate();
     String[] parts = uuid.toString().split("-");

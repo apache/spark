@@ -26,6 +26,7 @@ import scala.util.Random
 import org.apache.hadoop.conf.Configuration
 import org.scalactic.source.Position
 import org.scalatest.{BeforeAndAfter, PrivateMethodTester, Tag}
+import org.scalatest.concurrent.PatienceConfiguration.Timeout
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.time.SpanSugar._
 
@@ -789,6 +790,54 @@ class RocksDBStateStoreLockHardeningSuite extends SparkFunSuite
     }
   }
 
+  test("SPARK-62909: StateStore.stop does not block a task upgrading its read store to a " +
+    "write store") {
+    checkUnloadDoesNotBlockReadStoreUpgrade(StateStore.stop())
+  }
+
+  test("SPARK-62909: StateStore.unloadAll does not block a task upgrading its read store to a " +
+    "write store") {
+    checkUnloadDoesNotBlockReadStoreUpgrade(StateStore.unloadAll())
+  }
+
+  private def checkUnloadDoesNotBlockReadStoreUpgrade(unload: => Unit): Unit = {
+    // A task of a query that is being stopped can still hold the stamp of its read store when it
+    // calls StateStore.getWriteStore, which takes the loadedProviders lock. StateStore must not
+    // hold that lock while closing the provider waits for the stamp.
+    withSQLConf("spark.sql.streaming.stateStore.rocksdb.lockAcquireTimeoutMs" -> "10000") {
+      val storeProviderId = StateStoreProviderId(
+        StateStoreId(newDir(), Random.nextInt(), 0), UUID.randomUUID)
+      val storeConf = new StateStoreConf(SQLConf.get)
+      val hadoopConf = new Configuration()
+      val encoderSpec = NoPrefixKeyStateEncoderSpec(keySchema)
+
+      val store = StateStore.get(storeProviderId, keySchema, valueSchema, encoderSpec,
+        0, None, None, useColumnFamilies = false, storeConf, hadoopConf)
+      put(store, "a", 0, 1)
+      store.commit()
+      val readStore = StateStore.getReadOnly(storeProviderId, keySchema, valueSchema,
+        encoderSpec, 1, None, None, useColumnFamilies = false, storeConf, hadoopConf)
+
+      @volatile var unloadThread: Thread = null
+      val unloadFuture = Future {
+        unloadThread = Thread.currentThread()
+        unload
+      }
+      // Wait until StateStore is closing the provider, that is, waiting for the stamp.
+      eventually(Timeout(timeout)) {
+        assert(unloadThread != null && unloadThread.getStackTrace.exists { e =>
+          e.getClassName == classOf[RocksDBStateMachine].getName && e.getMethodName == "close"
+        })
+      }
+
+      val writeStore = StateStore.getWriteStore(readStore, storeProviderId, keySchema,
+        valueSchema, encoderSpec, 1, None, None, useColumnFamilies = false, storeConf, hadoopConf)
+      put(writeStore, "a", 0, 2)
+      assert(writeStore.commit() === 2)
+      awaitResult(unloadFuture, timeout)
+    }
+  }
+
   // Helper method to assert current thread has ownership
   def assertAcquiredThreadIsCurrentThread(provider: RocksDBStateStoreProvider): Unit = {
     val stateMachine = PrivateMethod[Any](Symbol("stateMachine"))
@@ -796,10 +845,10 @@ class RocksDBStateStoreLockHardeningSuite extends SparkFunSuite
     val threadInfo = stateMachineObj.asInstanceOf[RocksDBStateMachine].getAcquiredThreadInfo
     assert(threadInfo.isDefined,
       "acquired thread info should not be null after load")
-    val threadId = threadInfo.get.threadRef.get.get.getId
+    val threadId = threadInfo.get.threadRef.get.get.threadId
     assert(
-      threadId == Thread.currentThread().getId,
-      s"acquired thread should be current thread ${Thread.currentThread().getId} " +
+      threadId == Thread.currentThread().threadId,
+      s"acquired thread should be current thread ${Thread.currentThread().threadId} " +
         s"after load but was $threadId")
   }
 }

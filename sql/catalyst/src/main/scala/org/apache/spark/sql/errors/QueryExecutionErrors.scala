@@ -20,6 +20,7 @@ package org.apache.spark.sql.errors
 import java.io.{File, IOException}
 import java.lang.reflect.InvocationTargetException
 import java.net.{URISyntaxException, URL}
+import java.sql.SQLException
 import java.time.DateTimeException
 import java.util.Locale
 import java.util.concurrent.TimeoutException
@@ -34,6 +35,7 @@ import org.codehaus.commons.compiler.{CompileException, InternalCompilerExceptio
 import org.apache.spark._
 import org.apache.spark.launcher.SparkLauncher
 import org.apache.spark.memory.SparkOutOfMemoryError
+import org.apache.spark.network.util.ByteUnit
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.UnresolvedGenerator
@@ -45,8 +47,11 @@ import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.ValueInterval
 import org.apache.spark.sql.catalyst.plans.physical.KeyReducer
 import org.apache.spark.sql.catalyst.trees.{Origin, TreeNode}
-import org.apache.spark.sql.catalyst.util.{sideBySide, CharsetProvider, DateTimeUtils, FailFastMode, IntervalUtils, MapData}
-import org.apache.spark.sql.connector.catalog.{CatalogNotFoundException, Table, TableProvider}
+import org.apache.spark.sql.catalyst.util.{
+  sideBySide, CharsetProvider, CharVarcharUtils, DateFormatter, DateTimeUtils, DefaultDateFormatter,
+  FailFastMode, IntervalUtils, LegacyDateFormats, MapData
+}
+import org.apache.spark.sql.connector.catalog.{CatalogNotFoundException, CatalogPlugin, Identifier, Table, TableProvider}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.internal.SQLConf
@@ -103,31 +108,17 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     )
   }
 
-  def cannotChangeDecimalPrecisionError(
-      value: Decimal,
-      decimalPrecision: Int,
-      decimalScale: Int,
-      context: QueryContext = null): ArithmeticException = {
-    new SparkArithmeticException(
-      errorClass = "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION",
-      messageParameters = Map(
-        "value" -> value.toPlainString,
-        "precision" -> decimalPrecision.toString,
-        "scale" -> decimalScale.toString,
-        "config" -> toSQLConf(SQLConf.ANSI_ENABLED.key)),
-      context = getQueryContext(context),
-      summary = getSummary(context))
-  }
-
-  def invalidInputSyntaxForBooleanError(
+  def invalidInputSyntaxForCastError(
       s: UTF8String,
+      from: DataType,
+      to: DataType,
       context: QueryContext): SparkRuntimeException = {
     new SparkRuntimeException(
       errorClass = "CAST_INVALID_INPUT",
       messageParameters = Map(
         "expression" -> toSQLValue(s, StringType),
-        "sourceType" -> toSQLType(StringType),
-        "targetType" -> toSQLType(BooleanType),
+        "sourceType" -> toSQLType(from),
+        "targetType" -> toSQLType(to),
         "ansiConfig" -> toSQLConf("spark.sql.ansi.enabled")),
       context = getQueryContext(context),
       summary = getSummary(context))
@@ -180,6 +171,100 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       cause = null)
   }
 
+  def castToFileTypeNullUriError(sourceType: DataType): RuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "CAST_TO_FILE_TYPE.NULL_URI",
+      messageParameters = Map("sourceType" -> toSQLType(sourceType)))
+  }
+
+  def castToFileTypeDuplicateFieldError(
+      sourceType: DataType,
+      fieldName: String): RuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "CAST_TO_FILE_TYPE.DUPLICATE_FIELD",
+      messageParameters = Map(
+        "sourceType" -> toSQLType(sourceType),
+        "fieldName" -> toSQLId(fieldName)))
+  }
+
+  def loadFileContentTooLargeError(path: String, size: Long, maxBytes: Long): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.CONTENT_TOO_LARGE",
+      messageParameters = Map(
+        "path" -> path,
+        "size" -> size.toString,
+        "maxBytes" -> maxBytes.toString))
+  }
+
+  def loadFileContentFailedToReadError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.FAILED_TO_READ_FILE",
+      messageParameters = Map(
+        "path" -> path,
+        "cause" -> Option(cause.getMessage).getOrElse(cause.getClass.getName)),
+      cause = cause)
+  }
+
+  def loadFileContentNotExistsError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.FILE_NOT_EXISTS",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def loadFileContentInvalidByteRangeError(
+      path: String,
+      offset: Long,
+      length: Long,
+      fileLength: Long): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.INVALID_BYTE_RANGE",
+      messageParameters = Map(
+        "path" -> path,
+        "offset" -> offset.toString,
+        "length" -> length.toString,
+        "fileLength" -> fileLength.toString))
+  }
+
+  def loadFileContentInvalidFileReferenceError(): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.INVALID_FILE_REFERENCE",
+      messageParameters = Map.empty)
+  }
+
+  def loadFileContentNegativeByteRangeError(offset: Long, size: Long): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.NEGATIVE_BYTE_RANGE",
+      messageParameters = Map("offset" -> offset.toString, "size" -> size.toString))
+  }
+
+  def loadFileContentOffsetWithoutSizeError(offset: Long): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.OFFSET_WITHOUT_SIZE",
+      messageParameters = Map("offset" -> offset.toString))
+  }
+
+  def loadFileContentReadUnauthorizedError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.READ_UNAUTHORIZED",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def loadFileContentShortReadError(
+      path: String,
+      offset: Long,
+      expectedBytes: Long,
+      actualBytes: Long): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.SHORT_READ",
+      messageParameters = Map(
+        "path" -> path,
+        "offset" -> offset.toString,
+        "expectedBytes" -> expectedBytes.toString,
+        "actualBytes" -> actualBytes.toString))
+  }
+
   def cannotParseDecimalError(): Throwable = {
     new SparkRuntimeException(
       errorClass = "CANNOT_PARSE_DECIMAL",
@@ -196,6 +281,15 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
         "result" -> outputType,
         "reason" -> e.toString),
       cause = e)
+  }
+
+  def pythonUDFRowSizeExceededError(
+      maxRowSize: Long, actualRowSize: Long): RuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "UDF_LIMITS.ROW_SIZE",
+      messageParameters = Map(
+        "maxRowSize" -> maxRowSize.toString,
+        "actualRowSize" -> actualRowSize.toString))
   }
 
   def divideByZeroError(context: QueryContext): ArithmeticException = {
@@ -232,13 +326,15 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
   }
 
   def invalidArrayIndexError(
-      index: Int,
+      index: Long,
       numElements: Int,
       context: QueryContext): ArrayIndexOutOfBoundsException = {
     new SparkArrayIndexOutOfBoundsException(
       errorClass = "INVALID_ARRAY_INDEX",
       messageParameters = Map(
-        "indexValue" -> toSQLValue(index, IntegerType),
+        // Render the index as a number whatever its integral type, as for an INT index:
+        // `toSQLValue` would add the `L` suffix of a BIGINT literal.
+        "indexValue" -> index.toString,
         "arraySize" -> toSQLValue(numElements, IntegerType)),
       context = getQueryContext(context),
       summary = getSummary(context))
@@ -463,8 +559,9 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     SparkException.internalError(s"Can not interpolate ${arg.getClass.getName} into code block.")
   }
 
-  def customCollectionClsNotResolvedError(): SparkUnsupportedOperationException = {
-    new SparkUnsupportedOperationException("_LEGACY_ERROR_TEMP_2017")
+  def customCollectionClsNotResolvedError(): SparkException = {
+    SparkException.internalError(
+      "Cannot determine the data type of an unresolved MapObjects without a collection class.")
   }
 
   def classUnsupportedByMapObjectsError(cls: Class[_]): SparkRuntimeException = {
@@ -759,6 +856,19 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       cause = null)
   }
 
+  def storageFilterCheckedColumnMissingError(
+      factoryClass: String,
+      numScanColumns: Int,
+      numColumns: Int): Throwable = {
+    new SparkException(
+      errorClass = "DATA_SOURCE_STORAGE_FILTER_CHECKED_COLUMN_MISSING",
+      messageParameters = Map(
+        "class" -> factoryClass,
+        "numScanColumns" -> numScanColumns.toString,
+        "numColumns" -> numColumns.toString),
+      cause = null)
+  }
+
   def dataPathNotSpecifiedError(): SparkIllegalArgumentException = {
     new SparkIllegalArgumentException("_LEGACY_ERROR_TEMP_2047")
   }
@@ -800,6 +910,66 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       errorClass = "DATA_SOURCE_NOT_FOUND",
       messageParameters = Map("provider" -> provider),
       cause = error)
+  }
+
+  def nativeDataSourceError(
+      action: String, name: String, msg: String, cause: Throwable): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "NATIVE_DATA_SOURCE_ERROR",
+      messageParameters = Map("action" -> action, "name" -> name, "msg" -> msg),
+      cause = cause)
+  }
+
+  def invalidNativeDataSourcePackageError(
+      path: String,
+      subClass: String,
+      messageParameters: Map[String, String],
+      cause: Throwable = null): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = s"INVALID_NATIVE_DATA_SOURCE_PACKAGE.$subClass",
+      messageParameters = Map("path" -> path) ++ messageParameters,
+      cause = cause)
+  }
+
+  def nativeDataSourcePackageNotFoundError(
+      fileName: String, checksum: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "NATIVE_DATA_SOURCE_PACKAGE_NOT_FOUND",
+      messageParameters = Map("fileName" -> fileName, "checksum" -> checksum))
+  }
+
+  def invalidNativeDataSourceLibraryError(
+      path: String,
+      subClass: String,
+      messageParameters: Map[String, String],
+      cause: Throwable = null): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = s"INVALID_NATIVE_DATA_SOURCE_LIBRARY.$subClass",
+      messageParameters = Map("path" -> path) ++ messageParameters,
+      cause = cause)
+  }
+
+  def nativeDataSourceLibraryNotFoundError(
+      fileName: String, checksum: String, path: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "NATIVE_DATA_SOURCE_LIBRARY_NOT_FOUND",
+      messageParameters = Map("fileName" -> fileName, "checksum" -> checksum, "path" -> path))
+  }
+
+  def nativeDataSourceUnsupportedJavaVersionError(
+      required: Int, current: Int): SparkUnsupportedOperationException = {
+    new SparkUnsupportedOperationException(
+      errorClass = "NATIVE_DATA_SOURCE_UNSUPPORTED_JAVA_VERSION",
+      messageParameters = Map("required" -> required.toString, "current" -> current.toString))
+  }
+
+  def nativeDataSourceUnsupportedPlatformError(
+      platform: String, cause: Throwable): SparkUnsupportedOperationException = {
+    val e = new SparkUnsupportedOperationException(
+      errorClass = "NATIVE_DATA_SOURCE_UNSUPPORTED_PLATFORM",
+      messageParameters = Map("platform" -> platform, "reason" -> cause.toString))
+    e.initCause(cause)
+    e
   }
 
   def removedClassInSpark2Error(className: String, e: Throwable): SparkClassNotFoundException = {
@@ -949,10 +1119,41 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       cause = e)
   }
 
+  def decompressionCodecForArchiveUnsupportedError(
+      path: String): SparkUnsupportedOperationException = {
+    new SparkUnsupportedOperationException(
+      errorClass = "UNSUPPORTED_FEATURE.DECOMPRESSION_CODEC_FOR_ARCHIVE",
+      messageParameters = Map("option" -> toDSOption("decompression"), "path" -> path))
+  }
+
+  def archiveWithDataSourceV2UnsupportedError(
+      format: String, path: String): SparkUnsupportedOperationException = {
+    new SparkUnsupportedOperationException(
+      errorClass = "UNSUPPORTED_FEATURE.ARCHIVE_WITH_DATA_SOURCE_V2",
+      messageParameters = Map(
+        "path" -> path,
+        "format" -> format,
+        "config" -> toSQLConf(SQLConf.USE_V1_SOURCE_LIST.key)))
+  }
+
+  def decompressionCodecWithLegacyLineReaderError(): SparkUnsupportedOperationException = {
+    new SparkUnsupportedOperationException(
+      errorClass = "UNSUPPORTED_FEATURE.DECOMPRESSION_CODEC_WITH_LEGACY_LINE_READER",
+      messageParameters = Map(
+        "option" -> toDSOption("decompression"),
+        "config" -> toSQLConf(SQLConf.HADOOP_LINE_RECORD_READER_ENABLED.key)))
+  }
+
   def cannotReadZipEntry(entry: String, path: String): SparkRuntimeException = {
     new SparkRuntimeException(
       errorClass = "CANNOT_READ_ZIP_ENTRY",
       messageParameters = Map("entry" -> entry, "path" -> path))
+  }
+
+  def archiveEntrySizeMismatchError(status: FileStatus): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "ARCHIVE_ENTRY_SIZE_MISMATCH",
+      messageParameters = Map("path" -> status.getPath.toString, "size" -> status.getLen.toString))
   }
 
   def cannotCreateColumnarReaderError(): Throwable = {
@@ -1051,6 +1252,12 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
         "jdbcQueryString" -> jdbcQueryString))
   }
 
+  def jdbcWriteTableOptionMissingError(option: String): SparkIllegalArgumentException = {
+    new SparkIllegalArgumentException(
+      errorClass = "JDBC_WRITE_TABLE_OPTION_MISSING",
+      messageParameters = Map("option" -> toDSOption(option)))
+  }
+
   def emptyOptionError(optionName: String): SparkIllegalArgumentException = {
     new SparkIllegalArgumentException(
       errorClass = "_LEGACY_ERROR_TEMP_2080",
@@ -1111,6 +1318,39 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map("n" -> n.toString(), "jdbcNumPartitions" -> jdbcNumPartitions))
   }
 
+  def jdbcExternalEngineSyntaxError(
+      jdbcQuery: String,
+      cause: SQLException,
+      isSchemaResolution: Boolean): SparkException = {
+    jdbcExternalEngineError(
+      "JDBC_EXTERNAL_ENGINE_SYNTAX_ERROR", jdbcQuery, cause, isSchemaResolution)
+  }
+
+  def jdbcExternalEnginePermissionError(
+      jdbcQuery: String,
+      cause: SQLException,
+      isSchemaResolution: Boolean): SparkException = {
+    jdbcExternalEngineError(
+      "JDBC_EXTERNAL_ENGINE_PERMISSION_ERROR", jdbcQuery, cause, isSchemaResolution)
+  }
+
+  private def jdbcExternalEngineError(
+      condition: String,
+      jdbcQuery: String,
+      cause: SQLException,
+      isSchemaResolution: Boolean): SparkException = {
+    val subClass =
+      if (isSchemaResolution) "DURING_OUTPUT_SCHEMA_RESOLUTION" else "DURING_QUERY_EXECUTION"
+    new SparkException(
+      errorClass = s"$condition.$subClass",
+      messageParameters = Map(
+        "jdbcQuery" -> jdbcQuery,
+        "externalEngineError" -> cause.getMessage.replaceAll("\\.+$", ""),
+        "externalEngineSqlState" ->
+          Option(cause.getSQLState).filter(_.nonEmpty).getOrElse("unknown")),
+      cause = cause)
+  }
+
   def multiActionAlterError(tableName: String): Throwable = {
     new SparkSQLFeatureNotSupportedException(
       errorClass = "UNSUPPORTED_FEATURE.MULTI_ACTION_ALTER",
@@ -1156,6 +1396,16 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
         "matchedFields" -> matchedFields))
   }
 
+  def parquetFieldRequestedMoreThanOnceError(
+      requestedFields: Seq[String], parquetField: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE",
+      messageParameters = Map(
+        "requestedFields" -> requestedFields.map(f => toSQLId(Seq(f))).mkString(", "),
+        "parquetField" -> toSQLId(Seq(parquetField)),
+        "fieldIdReadConf" -> toSQLConf(SQLConf.PARQUET_FIELD_ID_READ_ENABLED.key)))
+  }
+
   def failedToMergeIncompatibleSchemasError(
       left: StructType, right: StructType, e: Throwable = null): Throwable = {
     new SparkException(
@@ -1170,6 +1420,17 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     new SparkUnsupportedOperationException(
       errorClass = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
       messageParameters = Map("tableName" -> toSQLId(tableName), "operation" -> ddl))
+  }
+
+  def unsupportedTableOperationError(
+      catalog: CatalogPlugin,
+      ident: Identifier,
+      operation: String): SparkUnsupportedOperationException = {
+    new SparkUnsupportedOperationException(
+      errorClass = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+      messageParameters = Map(
+        "tableName" -> toSQLId((catalog.name +: ident.namespace.toSeq) :+ ident.name),
+        "operation" -> operation))
   }
 
   def executeBroadcastTimeoutError(timeout: Long, ex: Option[TimeoutException]): Throwable = {
@@ -1702,6 +1963,14 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map("functionName" -> toSQLId(functionName), "path" -> toSQLValue(path)))
   }
 
+  // Returns the concrete `SparkRuntimeException` (not `Throwable`) so generated code can `throw` it
+  // without a checked-exception declaration (see `JsonObjectKeyGuard.doGenCode`).
+  def jsonObjectNullKeyError(): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "JSON_OBJECT_NULL_KEY",
+      messageParameters = Map.empty)
+  }
+
   def invalidKerberosConfigForHiveServer2Error(): Throwable = {
     new SparkException(
       errorClass = "_LEGACY_ERROR_TEMP_2179",
@@ -1813,18 +2082,6 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map(
         "version" -> version,
         "key" -> key))
-  }
-
-  def unsupportedHiveMetastoreVersionForJavaError(
-      version: String,
-      requiredJavaVersion: Int,
-      currentJavaVersion: Int): SparkUnsupportedOperationException = {
-    new SparkUnsupportedOperationException(
-      errorClass = "UNSUPPORTED_HIVE_METASTORE_VERSION_FOR_JAVA",
-      messageParameters = Map(
-        "version" -> version,
-        "requiredJavaVersion" -> requiredJavaVersion.toString,
-        "currentJavaVersion" -> currentJavaVersion.toString))
   }
 
   def loadHiveClientCausesNoClassDefFoundError(
@@ -2416,6 +2673,42 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       cause = null)
   }
 
+  def streamingScanMissingColumnsError(source: Seq[String], columns: Seq[String]): Throwable = {
+    new SparkException(
+      errorClass = "STREAMING_SCAN_MISSING_COLUMNS",
+      messageParameters = Map(
+        "columns" -> columns.map(column => toSQLId(Seq(column))).mkString(", "),
+        "source" -> toSQLId(source),
+        "config" -> toSQLConf(SQLConf.STREAMING_V2_COLUMN_PRUNING_ENABLED.key)),
+      cause = null)
+  }
+
+  def streamingScanFiltersChangedError(
+      source: Seq[String],
+      filters: Seq[Expression],
+      cause: Throwable = null): Throwable = {
+    new SparkException(
+      errorClass = "STREAMING_SCAN_FILTERS_CHANGED",
+      messageParameters = Map(
+        "filters" -> filters.map(toSQLExpr).mkString(", "),
+        "source" -> toSQLId(source),
+        "config" -> toSQLConf(SQLConf.STREAMING_V2_FILTER_PUSHDOWN_ENABLED.key)),
+      cause = cause)
+  }
+
+  def streamingScanInvalidReadSchemaError(
+      source: Seq[String],
+      reason: String,
+      cause: Throwable = null): Throwable = {
+    new SparkException(
+      errorClass = "STREAMING_SCAN_INVALID_READ_SCHEMA",
+      messageParameters = Map(
+        "source" -> toSQLId(source),
+        "reason" -> reason,
+        "config" -> toSQLConf(SQLConf.STREAMING_V2_COLUMN_PRUNING_ENABLED.key)),
+      cause = cause)
+  }
+
   def cannotPurgeAsBreakInternalStateError(): SparkUnsupportedOperationException = {
     new SparkUnsupportedOperationException(errorClass = "_LEGACY_ERROR_TEMP_2260")
   }
@@ -2450,17 +2743,15 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       cause = cause)
   }
 
-  def outputDataTypeUnsupportedByNodeWithoutSerdeError(
-      nodeName: String, dt: DataType): Throwable = {
-    new SparkException(
-      errorClass = "_LEGACY_ERROR_TEMP_2265",
-      messageParameters = Map(
-        "nodeName" -> nodeName,
-        "dt" -> dt.getClass.getSimpleName),
-      cause = null)
+  def scriptTransformWithoutSerdeUnsupportedTypeError(
+      dt: DataType): SparkUnsupportedOperationException = {
+    new SparkUnsupportedOperationException(
+      errorClass = "UNSUPPORTED_FEATURE.TRANSFORM_WITHOUT_SERDE_TYPE",
+      messageParameters = Map("dataType" -> toSQLType(dt)))
   }
 
-  def invalidStartIndexError(numRows: Int, startIndex: Int): SparkArrayIndexOutOfBoundsException = {
+  def invalidStartIndexError(
+      numRows: Long, startIndex: Int): SparkArrayIndexOutOfBoundsException = {
     new SparkArrayIndexOutOfBoundsException(
       errorClass = "_LEGACY_ERROR_TEMP_2266",
       messageParameters = Map(
@@ -2476,6 +2767,13 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       errorClass = "_LEGACY_ERROR_TEMP_2267",
       messageParameters = Map(
         "className" -> className))
+  }
+
+  def windowFunctionPartitionSizeExceedsLimitError(numRows: Long): SparkException = {
+    new SparkException(
+      errorClass = "WINDOW_FUNCTION_PARTITION_SIZE_EXCEEDS_LIMIT",
+      messageParameters = Map("numRows" -> numRows.toString()),
+      cause = null)
   }
 
   def doExecuteBroadcastNotImplementedError(
@@ -2725,6 +3023,69 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     )
   }
 
+  // SQLSTATE is 0A000 (feature-not-supported), not the 54006 of the value-side
+  // EXCEED_LIMIT_LENGTH: a too-long CHAR/VARCHAR value is truncatable overflow, but a JSON object
+  // name is a key that is never padded or trimmed, so an off-width name has no representation in
+  // a CHAR(n)/VARCHAR(n) map at all. It is a SparkRuntimeException (not
+  // SparkSQLFeatureNotSupportedException) because it is raised while parsing a row and must flow
+  // through Jackson's throw/catch parse-mode model (PERMISSIVE wraps it as a bad record, FAILFAST
+  // surfaces it).
+  def unsupportedJsonCharVarcharMapKey(
+      key: UTF8String, dataType: DataType): SparkRuntimeException = {
+    val displayKey = CharVarcharUtils.truncateMapKeyForError(key)
+    new SparkRuntimeException(
+      errorClass = "UNSUPPORTED_JSON_CHAR_VARCHAR_MAP_KEY",
+      messageParameters = Map(
+        "key" -> toSQLValue(displayKey, StringType),
+        "dataType" -> toSQLType(dataType)))
+  }
+
+  // A map key whose type contains UUID cannot be written as a JSON object name yet: its value
+  // is a byte array, whose `toString` is the array's JVM identity, so the message names only the
+  // key type and never renders the key.
+  def unsupportedJsonMapKeyTypeError(keyType: DataType): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "UNSUPPORTED_JSON_MAP_KEY_TYPE",
+      messageParameters = Map("keyType" -> toSQLType(keyType)))
+  }
+
+  def unsupportedJsonValueTypeError(dataType: DataType): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "UNSUPPORTED_JSON_VALUE_TYPE",
+      messageParameters = Map("dataType" -> toSQLType(dataType)))
+  }
+
+  /**
+   * Restricting CHAR/VARCHAR XML map keys is a parser limitation (SQLSTATE 0A000),
+   * but this is a SparkRuntimeException so XML parse modes can handle it: PERMISSIVE
+   * wraps a bad record and FAILFAST surfaces the failure.
+   */
+  def unsupportedXmlCharVarcharMapKey(
+      key: UTF8String, dataType: DataType): SparkRuntimeException = {
+    val displayKey = CharVarcharUtils.truncateMapKeyForError(key)
+    new SparkRuntimeException(
+      errorClass = "UNSUPPORTED_XML_CHAR_VARCHAR_MAP_KEY",
+      messageParameters = Map(
+        "key" -> toSQLValue(displayKey, StringType),
+        "dataType" -> toSQLType(dataType)))
+  }
+
+  /**
+   * Restricting CHAR/VARCHAR Avro map keys is a serde limitation (SQLSTATE 0A000),
+   * but this is a SparkRuntimeException so from_avro parse modes can handle it:
+   * PERMISSIVE nulls the record and FAILFAST surfaces the failure. Avro file scans
+   * do not apply per-row PERMISSIVE around this error.
+   */
+  def unsupportedAvroCharVarcharMapKey(
+      key: UTF8String, dataType: DataType): SparkRuntimeException = {
+    val displayKey = CharVarcharUtils.truncateMapKeyForError(key)
+    new SparkRuntimeException(
+      errorClass = "UNSUPPORTED_AVRO_CHAR_VARCHAR_MAP_KEY",
+      messageParameters = Map(
+        "key" -> toSQLValue(displayKey, StringType),
+        "dataType" -> toSQLType(dataType)))
+  }
+
   def timestampAddOverflowError(micros: Long, amount: Long, unit: String): ArithmeticException = {
     new SparkArithmeticException(
       errorClass = "DATETIME_OVERFLOW",
@@ -2733,6 +3094,81 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
           s"${toSQLValue(DateTimeUtils.microsToInstant(micros), TimestampType)}")),
       context = Array.empty,
       summary = "")
+  }
+
+  // A DATE as a SQL literal in the proleptic Gregorian calendar of DATE values, whatever
+  // `spark.sql.legacy.timeParserPolicy` is. Under LEGACY, `toSQLValue(_, DateType)` formats with
+  // the legacy formatter, whose rebasing to the Julian calendar overflows for the dates within
+  // about 44,500 days of the minimum DATE, so building the error would throw instead.
+  private def toSQLDate(days: Int): String = {
+    val formatter = new DefaultDateFormatter(
+      DateFormatter.defaultLocale, LegacyDateFormats.LENIENT_SIMPLE_DATE_FORMAT, isParsing = false)
+    s"DATE '${formatter.format(days)}'"
+  }
+
+  def dateAddDaysOverflowError(
+      days: Int,
+      numDays: Int,
+      context: QueryContext): SparkArithmeticException = {
+    new SparkArithmeticException(
+      errorClass = "DATETIME_OVERFLOW",
+      messageParameters = Map(
+        "operation" -> s"add ${toSQLValue(numDays, IntegerType)} days to ${toSQLDate(days)}"),
+      context = getQueryContext(context),
+      summary = getSummary(context))
+  }
+
+  def dateSubtractDaysOverflowError(
+      days: Int,
+      numDays: Int,
+      context: QueryContext): SparkArithmeticException = {
+    new SparkArithmeticException(
+      errorClass = "DATETIME_OVERFLOW",
+      messageParameters = Map(
+        "operation" ->
+          s"subtract ${toSQLValue(numDays, IntegerType)} days from ${toSQLDate(days)}"),
+      context = getQueryContext(context),
+      summary = getSummary(context))
+  }
+
+  def nextDayOverflowError(days: Int, dayOfWeek: String): SparkArithmeticException = {
+    new SparkArithmeticException(
+      errorClass = "DATETIME_OVERFLOW",
+      messageParameters = Map(
+        "operation" -> s"find the next $dayOfWeek after ${toSQLDate(days)}"),
+      context = Array.empty,
+      summary = "")
+  }
+
+  def lastDayOverflowError(days: Int): SparkArithmeticException = {
+    new SparkArithmeticException(
+      errorClass = "DATETIME_OVERFLOW",
+      messageParameters = Map(
+        "operation" -> s"find the last day of the month of ${toSQLDate(days)}"),
+      context = Array.empty,
+      summary = "")
+  }
+
+  def truncDateOverflowError(days: Int, unit: String): SparkArithmeticException = {
+    new SparkArithmeticException(
+      errorClass = "DATETIME_OVERFLOW",
+      messageParameters = Map(
+        "operation" -> s"truncate ${toSQLDate(days)} to $unit"),
+      context = Array.empty,
+      summary = "")
+  }
+
+  def subtractDatesOverflowError(
+      endDay: Int,
+      startDay: Int,
+      context: QueryContext): SparkArithmeticException = {
+    val end = toSQLDate(endDay)
+    val start = toSQLDate(startDay)
+    new SparkArithmeticException(
+      errorClass = "DATETIME_OVERFLOW",
+      messageParameters = Map("operation" -> s"subtract $start from $end"),
+      context = getQueryContext(context),
+      summary = getSummary(context))
   }
 
   def calendarIntervalArrowNanosOverflowError(
@@ -2748,7 +3184,10 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
   }
 
   def timestampNanosEpochNanosOverflowError(
-      value: TimestampNanosVal, isNtz: Boolean, sink: String): SparkArithmeticException = {
+      value: TimestampNanosVal,
+      isNtz: Boolean,
+      sink: String,
+      minInstant: String = "1677-09-21T00:12:43.145224192Z"): SparkArithmeticException = {
     // Render TIMESTAMP_NTZ values without a zone (LocalDateTime, no trailing `Z`); TIMESTAMP_LTZ
     // values are absolute instants and render as UTC with a trailing `Z`.
     val rendered =
@@ -2759,7 +3198,21 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map(
         "operation" -> (s"write the timestamp value $rendered as $sink " +
           "epoch-nanoseconds " +
-          "(supported range: 1677-09-21T00:12:43.145224192Z to 2262-04-11T23:47:16.854775807Z)")),
+          s"(supported range: $minInstant to 2262-04-11T23:47:16.854775807Z)")),
+      context = Array.empty,
+      summary = "")
+  }
+
+  def timestampNanosAddIntervalOverflowError(
+      start: TimestampNanosVal,
+      startType: DataType,
+      interval: Any,
+      intervalType: DataType): SparkArithmeticException = {
+    new SparkArithmeticException(
+      errorClass = "DATETIME_OVERFLOW",
+      messageParameters = Map(
+        "operation" ->
+          s"add ${toSQLValue(interval, intervalType)} to ${toSQLValue(start, startType)}"),
       context = Array.empty,
       summary = "")
   }
@@ -3194,6 +3647,12 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
         "invalidValue" -> pos.toString))
   }
 
+  def variantConstructorSizeLimitError(sizeLimit: Int): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "VARIANT_CONSTRUCTOR_SIZE_LIMIT",
+      messageParameters = Map("sizeLimit" -> s"${ByteUnit.BYTE.toMiB(sizeLimit)} MiB"))
+  }
+
   def variantSizeLimitError(sizeLimit: Int, functionName: String): Throwable = {
     new SparkRuntimeException(
       errorClass = "VARIANT_SIZE_LIMIT",
@@ -3301,6 +3760,12 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     )
   }
 
+  def invalidNotNullPartitionValueError(columnName: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "INVALID_NOT_NULL_PARTITION_VALUE",
+      messageParameters = Map("columnName" -> toSQLId(columnName)))
+  }
+
   def invalidDatetimeUnitError(
       functionName: String,
       invalidValue: String): Throwable = {
@@ -3376,6 +3841,23 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       errorClass = "NULL_DATA_SOURCE_OPTION",
       messageParameters = Map("option" -> option)
     )
+  }
+
+  def storagePartitionJoinKeyTypeMismatchError(
+      transform: String,
+      columnType: DataType,
+      inputTypes: Seq[DataType],
+      key: Expression,
+      cause: Throwable): Throwable = {
+    new SparkException(
+      errorClass = "STORAGE_PARTITION_JOIN_KEY_TYPE_MISMATCH",
+      messageParameters = Map(
+        "transform" -> transform,
+        "columnType" -> toSQLType(columnType),
+        "inputTypes" -> inputTypes.map(toSQLType).mkString("(", ", ", ")"),
+        "key" -> toSQLExpr(key),
+        "keyType" -> toSQLType(key.dataType)),
+      cause = cause)
   }
 
   def storagePartitionJoinIncompatibleReducedTypesError(
@@ -3598,5 +4080,93 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       errorClass = "BIN_BY_INVALID_RANGE",
       messageParameters = Map("rangeStart" -> rangeStart, "rangeEnd" -> rangeEnd)
     )
+  }
+
+  def binByOverflowError(): SparkArithmeticException = {
+    new SparkArithmeticException(
+      errorClass = "DATETIME_OVERFLOW",
+      messageParameters = Map("operation" -> "compute BIN BY bucket boundaries"),
+      context = Array.empty,
+      summary = "")
+  }
+
+  def gapFillOverflowError(context: QueryContext): SparkArithmeticException = {
+    new SparkArithmeticException(
+      errorClass = "GAP_FILL_DATETIME_OVERFLOW",
+      messageParameters = Map.empty,
+      context = getQueryContext(context),
+      summary = getSummary(context))
+  }
+
+  def gapFillTooManyRowsError(
+      numRows: Long,
+      limit: Long,
+      context: QueryContext): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "GAP_FILL_TOO_MANY_ROWS",
+      messageParameters = Map("numRows" -> numRows.toString, "limit" -> limit.toString),
+      context = getQueryContext(context),
+      summary = getSummary(context))
+  }
+
+  def invalidParseSqlContext(parameter: String, value: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT",
+      messageParameters = Map(
+        "functionName" -> toSQLId("parse_sql"),
+        "parameter" -> toSQLId(parameter),
+        "invalidValue" -> toSQLValue(value, StringType)))
+  }
+
+  /** A duplicate identity in a parse_sql context array. */
+  def invalidParseSqlContextDuplicate(parameter: String, value: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT",
+      messageParameters = Map(
+        "functionName" -> toSQLId("parse_sql"),
+        "parameter" -> toSQLId(parameter),
+        "invalidValue" ->
+          s"${toSQLValue(value, StringType)}, which has the same identity as an earlier entry"))
+  }
+
+  /** A NULL element or field of a parse_sql context argument. The value is named as is. */
+  def invalidParseSqlContextNull(parameter: String, nullPart: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT",
+      messageParameters = Map(
+        "functionName" -> toSQLId("parse_sql"),
+        "parameter" -> toSQLId(parameter),
+        "invalidValue" -> nullPart))
+  }
+
+  def parseSqlAnalyzeRequiresSession(): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "PARSE_SQL_ANALYZE_REQUIRES_SESSION",
+      messageParameters = Map("functionName" -> toSQLId("parse_sql")))
+  }
+
+  def parseSqlAnalyzeUnsupportedScript(): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "PARSE_SQL_ANALYZE_UNSUPPORTED_SCRIPT",
+      messageParameters = Map("functionName" -> toSQLId("parse_sql")))
+  }
+
+  def invalidDataSourceExternalLookupError(
+      table: String,
+      errorSubClass: String,
+      messageParameters: Map[String, String] = Map.empty): Throwable = {
+    new SparkRuntimeException(
+      errorClass = s"DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.$errorSubClass",
+      messageParameters = Map("table" -> toSQLFreeFormId(table)) ++ messageParameters)
+  }
+
+  /**
+   * A failure of a Python data source while a task runs, with the error class of
+   * [[QueryCompilationErrors.pythonDataSourceError]], which reports one during planning.
+   */
+  def pythonDataSourceExecutionError(action: String, tpe: String, msg: String): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "PYTHON_DATA_SOURCE_ERROR",
+      messageParameters = Map("action" -> action, "type" -> tpe, "msg" -> msg))
   }
 }

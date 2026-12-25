@@ -19,9 +19,10 @@
 Upgrading PySpark
 ==================
 
-Upgrading from PySpark 4.3 to 4.4
+Upgrading from PySpark 4.4 to 4.5
 ---------------------------------
-* In Spark 4.4, ``VariantVal.toJson`` and ``str(VariantVal)`` format doubles, floats, decimals and timestamps the same way as the ``to_json`` SQL function, and quote NaN and infinities (``"NaN"``, ``"Infinity"``) so that the output is always valid JSON. For example, ``10000000.0`` becomes ``1.0E7``, a decimal ``1.00`` becomes ``1``, and a timestamp fraction ``.500000`` becomes ``.5``. Update code that stores or compares these strings.
+* In Spark 4.5, pandas API on Spark raises ``PySparkTypeError`` with the error condition ``CANNOT_INFER_TYPE_FOR_MIXED_VALUES``, instead of PyArrow's ``ArrowInvalid`` or ``ArrowTypeError``, when PyArrow fails with one of those errors to infer the type of an object column or index whose non-null values have more than one Python type, such as ``bool`` and ``int``. Code that catches ``ValueError`` or the PyArrow exceptions for such data should catch ``TypeError`` or ``PySparkTypeError`` instead.
+* In Spark 4.5, ``VariantVal.toJson`` and ``str(VariantVal)`` format doubles, floats, decimals and timestamps the same way as the ``to_json`` SQL function, and quote NaN and infinities (``"NaN"``, ``"Infinity"``) so that the output is always valid JSON. For example, ``10000000.0`` becomes ``1.0E7``, a decimal ``1.00`` becomes ``1``, and a timestamp fraction ``.500000`` becomes ``.5``. Update code that stores or compares these strings.
 
 Upgrading from PySpark 4.2 to 4.3
 ---------------------------------

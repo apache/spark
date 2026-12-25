@@ -21,6 +21,7 @@ import java.nio.{ByteBuffer, ByteOrder}
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.types.{PhysicalArrayType, PhysicalDataType, PhysicalMapType, PhysicalStructType}
+import org.apache.spark.sql.catalyst.types.ops.TypeOps
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.columnar.ColumnBuilder._
 import org.apache.spark.sql.execution.columnar.compression.{AllCompressionSchemes, CompressibleColumnBuilder}
@@ -146,9 +147,9 @@ private[columnar] class CompactDecimalColumnBuilder(dataType: DecimalType)
 private[columnar] class DecimalColumnBuilder(dataType: DecimalType)
   extends ComplexColumnBuilder(new DecimalColumnStats(dataType), LARGE_DECIMAL(dataType))
 
-private[columnar] class StructColumnBuilder(dataType: StructType)
+private[columnar] class StructColumnBuilder(dataType: DataType, fields: Array[StructField])
   extends ComplexColumnBuilder(
-    new ObjectColumnStats(dataType), STRUCT(PhysicalStructType(dataType.fields)))
+    new ObjectColumnStats(dataType), STRUCT(PhysicalStructType(fields)))
 
 private[columnar] class ArrayColumnBuilder(dataType: ArrayType)
   extends ComplexColumnBuilder(
@@ -204,13 +205,17 @@ private[columnar] object ColumnBuilder {
       case dt: DecimalType if dt.precision <= Decimal.MAX_LONG_DIGITS =>
         new CompactDecimalColumnBuilder(dt)
       case dt: DecimalType => new DecimalColumnBuilder(dt)
-      case struct: StructType => new StructColumnBuilder(struct)
+      case StructLike(fields) => new StructColumnBuilder(dataType, fields)
       case array: ArrayType => new ArrayColumnBuilder(array)
       case map: MapType => new MapColumnBuilder(map)
       case udt: UserDefinedType[_] =>
         return apply(udt.sqlType, initialSize, columnName, useCompression)
-      case other =>
-        throw QueryExecutionErrors.notSupportTypeError(other)
+      // A framework type stored as a struct, such as FileType, is cached as its representation.
+      case other => TypeOps.rowRepresentation(other) match {
+        case Some(representation) =>
+          return apply(representation, initialSize, columnName, useCompression)
+        case None => throw QueryExecutionErrors.notSupportTypeError(other)
+      }
     }
 
     builder.initialize(initialSize, columnName, useCompression)

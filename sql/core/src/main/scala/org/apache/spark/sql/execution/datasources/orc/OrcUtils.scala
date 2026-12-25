@@ -28,6 +28,7 @@ import scala.util.control.NonFatal
 import org.apache.commons.lang3.exception.ExceptionUtils
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, GlobPattern, Path}
+import org.apache.hadoop.hive.ql.io.sarg.SearchArgument
 import org.apache.hadoop.hive.serde2.io.DateWritable
 import org.apache.hadoop.io.{BooleanWritable, ByteWritable, DoubleWritable, FloatWritable, IntWritable, LongWritable, ShortWritable, WritableComparable}
 import org.apache.hadoop.mapreduce.lib.input.FileSplit
@@ -142,6 +143,12 @@ object OrcUtils extends Logging {
         case Category.STRUCT => toStructType(orcType)
         case Category.LIST => toArrayType(orcType)
         case Category.MAP => toMapType(orcType)
+        // A Spark TIMESTAMP_LTZ column (catalyst type attribute `timestamp`) and a foreign ORC
+        // TIMESTAMP column (no attribute) are both read as TimestampType, so do not let the
+        // parser resolve `timestamp` by spark.sql.timestampType.
+        case Category.TIMESTAMP if Option(orcType.getAttributeValue(CATALYST_TYPE_ATTRIBUTE_NAME))
+            .forall(_ == TimestampType.typeName) =>
+          TimestampType
         case _ =>
           val catalystTypeAttrValue = orcType.getAttributeValue(CATALYST_TYPE_ATTRIBUTE_NAME)
           if (catalystTypeAttrValue != null) {
@@ -211,22 +218,25 @@ object OrcUtils extends Logging {
   def readOrcSchemasInParallel(
     files: Seq[FileStatus], conf: Configuration, ignoreCorruptFiles: Boolean,
     ignoreMissingFiles: Boolean): Seq[StructType] = {
-    // Read outside `parmap`: its worker threads do not inherit the caller's `SQLConf` thread-local,
-    // so `SQLConf.get` there would fall back to defaults and never take the archive branch.
-    val archiveEnabled = SQLConf.get.getConf(SQLConf.ARCHIVE_FORMAT_READER_ENABLED)
+    // The `parmap` workers do not inherit the task thread's `SQLConf` thread-local. Capture it so
+    // schema conversion observes settings such as first-class CHAR/VARCHAR instead of defaults.
+    val existingConf = SQLConf.get
+    val archiveEnabled = existingConf.getConf(SQLConf.ARCHIVE_FORMAT_READER_ENABLED)
     // The signature is fixed by `SchemaMergeUtils.mergeSchemasInParallel`'s `schemaReader` type,
     // so the glob comes from `conf`, which that caller builds with the user options via
     // `newHadoopConfWithOptions`.
     val archivePathFilter = Option(conf.get(FileSourceOptions.ARCHIVE_PATH_FILTER))
       .filter(_.nonEmpty).map(FileSourceOptions.compileArchivePathFilter)
     ThreadUtils.parmap(files, "readingOrcSchemas", 8) { currentFile =>
-      if (archiveEnabled && SupportsArchiveFormat.isArchivePath(currentFile.getPath)) {
-        readArchiveSchemas(conf, currentFile, ignoreCorruptFiles, ignoreMissingFiles,
-          archivePathFilter = archivePathFilter,
-          stopAtFirst = false)
-      } else {
-        OrcUtils.readSchema(currentFile.getPath, conf, ignoreCorruptFiles, ignoreMissingFiles)
-          .map(toCatalystSchema).toSeq
+      SQLConf.withExistingConf(existingConf) {
+        if (archiveEnabled && SupportsArchiveFormat.isArchivePath(currentFile.getPath)) {
+          readArchiveSchemas(conf, currentFile, ignoreCorruptFiles, ignoreMissingFiles,
+            archivePathFilter = archivePathFilter,
+            stopAtFirst = false)
+        } else {
+          OrcUtils.readSchema(currentFile.getPath, conf, ignoreCorruptFiles, ignoreMissingFiles)
+            .map(toCatalystSchema).toSeq
+        }
       }
     }.flatten
   }
@@ -234,7 +244,7 @@ object OrcUtils extends Logging {
   /**
    * Reads ORC entry schemas from one archive.
    *
-   * @param stopAtFirst when true, returns just the first entry's schema (sample-one); otherwise
+   * @param stopAtFirst when true, returns just the first schema found (sample-one); otherwise
    *                    reads every entry so a corrupt entry fails the whole archive.
    */
   private def readArchiveSchemas(
@@ -251,8 +261,7 @@ object OrcUtils extends Logging {
     try {
       entries = SupportsArchiveFormat.localizeEntries(
         archive.getPath, conf, tempDir, _ => true, archivePathFilter)
-      // With ignore flags off, a corrupt entry throws to the per-archive catch below. `.toList`
-      // reads every entry (whole archive atomic); `stopAtFirst` stays lazy and stops at the first.
+      // The ignore flags are off here so a corrupt entry throws to the per-archive catch below.
       val schemas = entries.flatMap { case (_, entryFile) =>
         try {
           readSchema(new Path(entryFile.toURI), conf, ignoreCorruptFiles = false,
@@ -261,7 +270,7 @@ object OrcUtils extends Logging {
       }
       if (stopAtFirst) schemas.take(1).toList else schemas.toList
     } catch {
-      // A corrupt container throws IOException at open; a corrupt entry footer throws
+      // A corrupt container throws IOException; a corrupt entry footer throws
       // cannotReadFooterForFileError, whose root cause is also an IOException.
       case e: Exception if ignoreMissingFiles &&
           ExceptionUtils.getThrowables(e).exists(_.isInstanceOf[FileNotFoundException]) =>
@@ -340,7 +349,8 @@ object OrcUtils extends Logging {
           throw QueryExecutionErrors.cannotConvertOrcTimestampNTZToTimestampLTZError()
         case (o, d) if isOrcTimestamp(o) && isOrcTimestamp(d) && !timestampReadCompatible(o, d) =>
           throw QueryExecutionErrors.cannotCastOrcTimestampError(o, d)
-        case (o: StructType, d: StructType) => checkTimestampCompatibility(o, d)
+        case (StructLike(o), StructLike(d)) =>
+          checkTimestampCompatibility(StructType(o), StructType(d))
         case (ArrayType(o, _), ArrayType(d, _)) => checkTypeCompatibility(o, d)
         case (MapType(ok, ov, _), MapType(dk, dv, _)) =>
           checkTypeCompatibility(ok, dk)
@@ -428,8 +438,8 @@ object OrcUtils extends Logging {
    * in ORC.
    */
   def getOrcSchemaString(dt: DataType): String = dt match {
-    case s: StructType =>
-      val fieldTypes = s.fields.map { f =>
+    case StructLike(fields) =>
+      val fieldTypes = fields.map { f =>
         s"${quoteIdentifier(f.name)}:${getOrcSchemaString(f.dataType)}"
       }
       s"struct<${fieldTypes.mkString(",")}>"
@@ -469,12 +479,10 @@ object OrcUtils extends Logging {
           val typeDesc = new TypeDescription(ops.orcCategory)
           typeDesc.setAttribute(CATALYST_TYPE_ATTRIBUTE_NAME, dt.typeName)
           Some(typeDesc)
-        // Write CHAR/VARCHAR as ORC STRING plus spark.sql.catalyst.type, not native
-        // ORC CHAR/VARCHAR. Native ORC maxLength would truncate/pad independently of
-        // Spark store assignment. Hive-written native CHAR still round-trips on read
-        // via toCatalystSchema. Unbounded STRING (including collated) stamps
-        // StringType.typeName ("string"), matching Avro: this PR does not round-trip
-        // collation on file-only reads.
+        // Spark CHAR/VARCHAR are stored as ORC STRING with spark.sql.catalyst.type metadata.
+        // Native ORC CHAR/VARCHAR from Hive files are recovered by toCatalystSchema. Unbounded
+        // STRING (including collated STRING) stamps StringType.typeName ("string"); collation
+        // is not recovered from file-only reads.
         case s: StringType =>
           val typeDesc = new TypeDescription(TypeDescription.Category.STRING)
           typeDesc.setAttribute(
@@ -486,9 +494,9 @@ object OrcUtils extends Logging {
     }
 
     dt match {
-      case s: StructType =>
+      case StructLike(fields) =>
         val result = new TypeDescription(TypeDescription.Category.STRUCT)
-        s.fields.foreach { f =>
+        fields.foreach { f =>
           getInnerTypeDecription(f.dataType) match {
             case Some(t) => result.addField(f.name, t)
             case None => result.addField(f.name, orcTypeDescription(f.dataType))
@@ -519,6 +527,31 @@ object OrcUtils extends Logging {
   }
 
   /**
+   * Returns an ORC reader schema that represents Spark CHAR/VARCHAR as STRING, including when
+   * first-class CHAR/VARCHAR types are enabled. Native ORC CHAR/VARCHAR semantics still apply
+   * when the file itself stores those types.
+   */
+  private def orcReadSchemaWithoutCharVarchar(dt: DataType): DataType = dt match {
+    case StructLike(fields) =>
+      val rewrittenFields = fields.map { f =>
+        f.copy(dataType = orcReadSchemaWithoutCharVarchar(f.dataType))
+      }
+      dt match {
+        case _: SqlObjectType => SqlObjectType(rewrittenFields)
+        case _: StructType => StructType(rewrittenFields)
+      }
+    case a: ArrayType =>
+      ArrayType(orcReadSchemaWithoutCharVarchar(a.elementType), a.containsNull)
+    case m: MapType =>
+      MapType(
+        orcReadSchemaWithoutCharVarchar(m.keyType),
+        orcReadSchemaWithoutCharVarchar(m.valueType),
+        m.valueContainsNull)
+    case _: CharType | _: VarcharType => StringType
+    case other => other
+  }
+
+  /**
    * Returns the result schema to read from ORC file. In addition, It sets
    * the schema string to 'orc.mapred.input.schema' so ORC reader can use later.
    *
@@ -536,11 +569,14 @@ object OrcUtils extends Logging {
       resultSchema: StructType,
       partitionSchema: StructType,
       conf: Configuration): String = {
-    val resultSchemaString = if (canPruneCols) {
-      OrcUtils.getOrcSchemaString(resultSchema)
+    val readSchema = if (canPruneCols) {
+      resultSchema
     } else {
-      OrcUtils.getOrcSchemaString(StructType(dataSchema.fields ++ partitionSchema.fields))
+      StructType(dataSchema.fields ++ partitionSchema.fields)
     }
+    // Spark CHAR/VARCHAR in the read schema are Catalyst constraints; ask ORC for STRING.
+    val resultSchemaString =
+      OrcUtils.getOrcSchemaString(orcReadSchemaWithoutCharVarchar(readSchema))
     OrcConf.MAPRED_INPUT_SCHEMA.setString(conf, resultSchemaString)
     resultSchemaString
   }
@@ -557,8 +593,8 @@ object OrcUtils extends Logging {
       nestedColumnEnabled: Boolean): Boolean = {
     dataType match {
       case _: AtomicType => true
-      case st: StructType if nestedColumnEnabled =>
-        st.forall(f => supportColumnarReads(f.dataType, nestedColumnEnabled))
+      case StructLike(fields) if nestedColumnEnabled =>
+        fields.forall(f => supportColumnarReads(f.dataType, nestedColumnEnabled))
       case ArrayType(elementType, _) if nestedColumnEnabled =>
         supportColumnarReads(elementType, nestedColumnEnabled)
       case MapType(keyType, valueType, _) if nestedColumnEnabled =>
@@ -702,7 +738,8 @@ object OrcUtils extends Logging {
       filePath: Path,
       conf: Configuration,
       fileSplit: FileSplit,
-      readerOptions: OrcFile.ReaderOptions): OrcMapreduceRecordReader[OrcStruct] = {
+      readerOptions: OrcFile.ReaderOptions,
+      searchArgument: Option[SearchArgument]): OrcMapreduceRecordReader[OrcStruct] = {
     val fs = filePath.getFileSystem(conf)
     val orcReader = OrcFile.createReader(
       filePath,
@@ -713,6 +750,11 @@ object OrcUtils extends Logging {
     val options = OrcMapredInputFormat
       .buildOptions(conf, orcReader, fileSplit.getStart, fileSplit.getLength)
       .useSelected(true)
+    // Set it directly rather than with `OrcInputFormat.setSearchArgument`, whose Kryo round trip
+    // truncates timestamp values to milliseconds.
+    searchArgument.foreach { sarg =>
+      options.searchArgument(sarg, orcReader.getSchema.getFieldNames.asScala.toArray)
+    }
     new OrcMapreduceRecordReader[OrcStruct](orcReader, options)
   }
 }

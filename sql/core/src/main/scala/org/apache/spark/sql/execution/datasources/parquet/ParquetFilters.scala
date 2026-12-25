@@ -61,7 +61,8 @@ class ParquetFilters(
     pushDownInFilterThreshold: Int,
     caseSensitive: Boolean,
     datetimeRebaseSpec: RebaseSpec,
-    variantExtractionSchema: Option[StructType] = None) {
+    variantExtractionSchema: Option[StructType] = None,
+    readSchema: Option[StructType] = None) {
   // Shredded-variant physical field-name constants.
   private val TYPED_VALUE = "typed_value"
   private val VALUE = "value"
@@ -124,6 +125,35 @@ class ParquetFilters(
   private case class ParquetPrimitiveField(
       fieldNames: Array[String],
       fieldType: ParquetSchemaType)
+
+  // A map which contains the field names in `readSchema` and the Spark data types that the fields
+  // are read as, keyed like `nameToParquetField`. A data type can differ from the type that the
+  // file was written with, e.g. under a user-specified schema. Only Types Framework predicates
+  // that need the requested type evaluate this map, see `valueMatchesParquetType`.
+  private lazy val nameToReadType: Map[String, DataType] = {
+    import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.MultipartIdentifierHelper
+    def getLeafFields(
+        fields: Seq[StructField],
+        parentFieldNames: Seq[String] = Seq.empty): Seq[(String, DataType)] = {
+      fields.flatMap { f =>
+        val fieldNames = parentFieldNames :+ f.name
+        f.dataType match {
+          case s: StructType => getLeafFields(s.fields.toImmutableArraySeq, fieldNames)
+          case dataType => Seq(fieldNames.quoted -> dataType)
+        }
+      }
+    }
+    val readTypes = readSchema.toSeq.flatMap(s => getLeafFields(s.fields.toImmutableArraySeq))
+    if (caseSensitive) {
+      readTypes.toMap
+    } else {
+      // Skip the names that are ambiguous in case-insensitive mode, like `nameToParquetField`.
+      CaseInsensitiveMap(readTypes
+        .groupBy(_._1.toLowerCase(Locale.ROOT))
+        .filter(_._2.size == 1)
+        .transform((_, v) => v.head._2))
+    }
+  }
 
   /**
    * Holds the mapping from a logical shredded-variant path (e.g. "v.`0`") to the physical
@@ -364,7 +394,7 @@ class ParquetFilters(
                   // `VariantPathParser.parse` returns None for an unparseable path; use it directly
                   // rather than `parsedPath()` (which throws) so a bad path is a clean no-push and
                   // we don't swallow unrelated exceptions.
-                  VariantPathParser.parse(meta.path) match {
+                  VariantPathParser.parse(meta.path, meta.legacyPathBackslashAsLiteral) match {
                     case None => Nil
                     case Some(segments) =>
                       // Only scalar object-extraction paths are eligible. Reject array-index paths
@@ -431,9 +461,15 @@ class ParquetFilters(
    * (TIME(MICROS) -> micros Long), which now lives in TimeTypeParquetOps.filterOps.
    */
   private object FrameworkFilterOps {
+    // A requested field (or a parent struct) can be matched by ID to a different file column.
+    // Name-based statistics then describe the wrong values, including the wrong null counts.
+    private lazy val hasFieldIds = readSchema.exists(ParquetUtils.hasFieldIds)
+
     def unapply(parquetSchemaType: ParquetSchemaType): Option[ParquetFilterOps] =
       ParquetTypeOps.filterOpsFor(
-        parquetSchemaType.logicalTypeAnnotation, parquetSchemaType.primitiveTypeName)
+        parquetSchemaType.logicalTypeAnnotation,
+        parquetSchemaType.primitiveTypeName,
+        parquetSchemaType.length).filterNot(ops => ops.requiresNameMapping && hasFieldIds)
   }
 
   private def dateToDays(date: Any): Int = {
@@ -763,6 +799,16 @@ class ParquetFilters(
   private val makeInPredicate:
     PartialFunction[ParquetSchemaType, (Array[String], Array[Any]) => FilterPredicate] = {
 
+    // An OR of equalities instead of `FilterApi.in`: the bloom filter level of parquet-java
+    // cannot hash a Boolean and fails on an `in` predicate (`BloomFilterImpl.visit(In)`), while
+    // it treats an `eq` predicate that it cannot hash as might match. A BOOLEAN column has at
+    // most two distinct values, so this is the same filter.
+    case ParquetBooleanType =>
+      (n: Array[String], values: Array[Any]) =>
+        values.distinct.map { value =>
+          FilterApi.eq(booleanColumn(n), value.asInstanceOf[JBoolean]): FilterPredicate
+        }.reduceLeft(FilterApi.or)
+
     case ParquetByteType | ParquetShortType | ParquetIntegerType =>
       (n: Array[String], values: Array[Any]) =>
         val set = new HashSet[Integer]()
@@ -919,12 +965,21 @@ class ParquetFilters(
   // Parquet's type in the given file should be matched to the value's type
   // in the pushed filter in order to push down the filter to Parquet.
   private def valueCanMakeFilterOn(name: String, value: Any): Boolean = {
-    valueMatchesParquetType(nameToParquetField(name).fieldType, value)
+    valueMatchesParquetType(nameToParquetField(name).fieldType, value, nameToReadType.get(name))
   }
 
   // The value's type must match the field's on-disk Parquet type for a filter to be pushed.
-  private def valueMatchesParquetType(fieldType: ParquetSchemaType, value: Any): Boolean = {
-    value == null || (fieldType match {
+  // `readType` is the Spark data type that the field is read as, if known. It is evaluated only for
+  // a Types Framework field.
+  private def valueMatchesParquetType(
+      fieldType: ParquetSchemaType, value: Any, readType: => Option[DataType]): Boolean = {
+    if (value == null) {
+      return fieldType match {
+        case FrameworkFilterOps(ops) => ops.acceptsNullFilter(readType)
+        case _ => true
+      }
+    }
+    fieldType match {
       case ParquetBooleanType => value.isInstanceOf[JBoolean]
       case ParquetIntegerType if value.isInstanceOf[Period] => true
       case ParquetByteType | ParquetShortType | ParquetIntegerType => value match {
@@ -952,7 +1007,12 @@ class ParquetFilters(
           case t: Timestamp => t.getNanos % NANOS_PER_MICROS == 0
           case _ => false
         }
-      case FrameworkFilterOps(ops) => ops.acceptsValue(value)
+      // The type that a Types Framework field is read as should not make the reader change the
+      // stored values, e.g. truncate TIME(MICROS) values to TIME(3), because Parquet evaluates the
+      // pushed filter against the stored values. A field without a known read type is not pushed
+      // down either. Null checks are handled separately above.
+      case FrameworkFilterOps(ops) =>
+        ops.acceptsValue(value) && readType.exists(ops.acceptsReadType)
       case ParquetSchemaType(decimalType: DecimalLogicalTypeAnnotation, INT32, _) =>
         isDecimalMatched(value, decimalType)
       case ParquetSchemaType(decimalType: DecimalLogicalTypeAnnotation, INT64, _) =>
@@ -961,7 +1021,7 @@ class ParquetFilters(
         ParquetSchemaType(decimalType: DecimalLogicalTypeAnnotation, FIXED_LEN_BYTE_ARRAY, _) =>
         isDecimalMatched(value, decimalType)
       case _ => false
-    })
+    }
   }
 
   // Decimal type must make sure that filter value's scale matched the file.
@@ -981,7 +1041,7 @@ class ParquetFilters(
   // must be non-null: shredded pushdown only handles comparison predicates.
   private def canMakeShreddedFilterOn(name: String, value: Any): Boolean = {
     value != null && nameToShreddedVariantField.get(name).exists { f =>
-      valueMatchesParquetType(f.leaf.fieldType, value)
+      valueMatchesParquetType(f.leaf.fieldType, value, readType = None)
     }
   }
 
@@ -1203,10 +1263,18 @@ class ParquetFilters(
             makeEq.lift(fieldType).map(_(fieldNames, v))
           }.reduceLeftOption(FilterApi.or)
         } else if (canPartialPushDownConjuncts) {
-          if (values.contains(null)) {
-            Seq(makeEq.lift(fieldType).map(_(fieldNames, null)),
-              makeInPredicate.lift(fieldType).map(_(fieldNames, values.filter(_ != null)))
-            ).flatten.reduceLeftOption(FilterApi.or)
+          val nonNullValues = values.filter(_ != null)
+          if (nonNullValues.isEmpty) {
+            // The IN matches no row, so pushing its IS NULL disjunct alone is safe, as below the
+            // threshold. `FilterApi.in` does not accept an empty set.
+            makeEq.lift(fieldType).map(_(fieldNames, null))
+          } else if (values.contains(null)) {
+            // The IN never keeps a NULL row, so its IS NULL disjunct alone would be stricter than
+            // the IN. Push it only together with the `in` disjunct, and push nothing otherwise.
+            for {
+              eqNull <- makeEq.lift(fieldType).map(_(fieldNames, null))
+              in <- makeInPredicate.lift(fieldType).map(_(fieldNames, nonNullValues))
+            } yield FilterApi.or(eqNull, in)
           } else {
             makeInPredicate.lift(fieldType).map(_(fieldNames, values))
           }

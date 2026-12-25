@@ -237,12 +237,15 @@ private[window] class WindowSegmentTree(
    * Exception-safe: if aggregation throws, previously built state is preserved.
    */
   def build(rows: ExternalAppendOnlyUnsafeRowArray): Unit = {
-    // rows.length is Int by design; check guards against future widening.
-    val n = rows.length
-    if (n < 0) {
+    // The segment tree indexes rows with 32-bit Ints. The window driver rejects partitions
+    // larger than Int.MaxValue rows first (see WindowEvaluatorFactoryBase.checkPartitionSizeLimit);
+    // this check is a defensive backstop.
+    val numRowsLong = rows.length
+    if (numRowsLong > Int.MaxValue) {
       throw SparkException.internalError(
-        s"WindowSegmentTree cannot hold more than Int.MaxValue rows, got $n")
+        s"WindowSegmentTree cannot hold more than Int.MaxValue rows, got $numRowsLong")
     }
+    val n = numRowsLong.toInt
     val nBlocks = if (n == 0) 0 else (n + blockSize - 1) / blockSize
     val newBlockAggs = computeBlockAggregates(rows, n, nBlocks)
 
@@ -342,25 +345,29 @@ private[window] class WindowSegmentTree(
     if (n == 0) return Array.empty
     val result = new Array[InternalRow](nBlocks)
     val iter = array.generateIterator()
-    var b = 0
-    while (b < nBlocks) {
-      val buf = newBuffer()
-      initProj.target(buf)(InternalRow.empty)
-      val start = b * blockSize
-      val end = math.min(start + blockSize, n)
-      var i = start
-      while (i < end) {
-        if (!iter.hasNext) {
-          throw SparkException.internalError("rowArray iterator exhausted unexpectedly")
+    try {
+      var b = 0
+      while (b < nBlocks) {
+        val buf = newBuffer()
+        initProj.target(buf)(InternalRow.empty)
+        val start = b * blockSize
+        val end = math.min(start + blockSize, n)
+        var i = start
+        while (i < end) {
+          if (!iter.hasNext) {
+            throw SparkException.internalError("rowArray iterator exhausted unexpectedly")
+          }
+          val row = iter.next()
+          updateProj.target(buf)(joinedRow(buf, row))
+          i += 1
         }
-        val row = iter.next()
-        updateProj.target(buf)(joinedRow(buf, row))
-        i += 1
+        result(b) = buf
+        b += 1
       }
-      result(b) = buf
-      b += 1
+      result
+    } finally {
+      WindowFunctionFrame.closeIterator(iter)
     }
-    result
   }
 
   /** Merge `src` buffer into `dst` buffer using mergeProj. */
@@ -455,17 +462,21 @@ private[window] class WindowSegmentTree(
     val leaves = new Array[InternalRow](blockRows)
     val iter = rowArray.generateIterator(blockStart)
     var i = 0
-    while (i < blockRows) {
-      if (!iter.hasNext) {
-        throw SparkException.internalError(
-          s"rowArray iterator exhausted at block $blockIdx row $i")
+    try {
+      while (i < blockRows) {
+        if (!iter.hasNext) {
+          throw SparkException.internalError(
+            s"rowArray iterator exhausted at block $blockIdx row $i")
+        }
+        val row = iter.next()
+        val buf = newBuffer()
+        initProj.target(buf)(InternalRow.empty)
+        updateProj.target(buf)(joinedRow(buf, row))
+        leaves(i) = buf
+        i += 1
       }
-      val row = iter.next()
-      val buf = newBuffer()
-      initProj.target(buf)(InternalRow.empty)
-      updateProj.target(buf)(joinedRow(buf, row))
-      leaves(i) = buf
-      i += 1
+    } finally {
+      WindowFunctionFrame.closeIterator(iter)
     }
 
     val allLevels = mutable.ArrayBuffer[Array[InternalRow]](leaves)

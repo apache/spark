@@ -17,19 +17,23 @@
 
 package org.apache.spark.ml.clustering
 
+import scala.collection.mutable
 import scala.util.Random
 
 import org.dmg.pmml.PMML
 import org.dmg.pmml.clustering.ClusteringModel
 
 import org.apache.spark.SparkException
-import org.apache.spark.ml.linalg.{Vector, Vectors}
+import org.apache.spark.ml.linalg.{Vector, Vectors, VectorUDT}
 import org.apache.spark.ml.param.ParamMap
 import org.apache.spark.ml.util.{DefaultReadWriteTest, MLTest, MLTestingUtils, PMMLReadWriteTest}
 import org.apache.spark.ml.util.TestingUtils._
 import org.apache.spark.mllib.clustering.{DistanceMeasure, KMeans => MLlibKMeans, KMeansModel => MLlibKMeansModel}
 import org.apache.spark.mllib.linalg.{Vectors => MLlibVectors}
-import org.apache.spark.sql.{DataFrame, Dataset, SparkSession}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted}
+import org.apache.spark.sql.{DataFrame, Dataset, Row, SparkSession}
+import org.apache.spark.sql.types.{StructField, StructType}
+import org.apache.spark.storage.StorageLevel
 
 private[clustering] case class TestRow(features: Vector)
 
@@ -68,6 +72,41 @@ class KMeansSuite extends MLTest with DefaultReadWriteTest with PMMLReadWriteTes
     assert(model.hasSummary)
     val copiedModel = model.copy(ParamMap.empty)
     assert(copiedModel.hasSummary)
+  }
+
+  test("SPARK-62121: auto solver prefers block solver for dense input") {
+    val schema = StructType(Array(StructField("features", new VectorUDT)))
+    val denseRows = spark.sparkContext.parallelize(
+      Seq.fill(100)(Row(Vectors.dense(Array.fill(10)(1.0)))))
+    val sparseRows = spark.sparkContext.parallelize(
+      Seq.fill(100)(Row(Vectors.sparse(10, Array(0), Array(1.0)))))
+    val dense = spark.createDataFrame(denseRows, schema)
+    val sparse = spark.createDataFrame(sparseRows, schema)
+
+    // Dense data has 1,000 non-zero entries (100 rows x 10 features), which is above
+    // the 50% density threshold of 500, so the block solver is preferred. Sparse data
+    // has only 100 non-zero entries, below the threshold, so the row solver is preferred.
+    val kmeans = new KMeans().setK(2)
+    assert(kmeans.preferBlockSolver(dense))
+    assert(!kmeans.preferBlockSolver(sparse))
+
+    // Explicit solver settings always win.
+    assert(!kmeans.setSolver(KMeans.ROW).preferBlockSolver(dense))
+    assert(kmeans.setSolver(KMeans.BLOCK).preferBlockSolver(sparse))
+  }
+
+  test("SPARK-62121: block solver handles fewer distinct points than k") {
+    val schema = StructType(Array(StructField("features", new VectorUDT)))
+    val rows = spark.sparkContext.parallelize(
+      Seq.fill(10)(Row(Vectors.dense(1.0, 2.0))))
+    val data = spark.createDataFrame(rows, schema)
+
+    // K-means initialization deduplicates centers, so a dataset with fewer distinct
+    // points than k yields fewer than k centers. The block solver must cope with that
+    // the same way the row solver does.
+    val blockModel = new KMeans().setK(3).setSolver(KMeans.BLOCK).fit(data)
+    val rowModel = new KMeans().setK(3).setSolver(KMeans.ROW).fit(data)
+    assert(blockModel.clusterCenters.length === rowModel.clusterCenters.length)
   }
 
   test("KMeansModel estimated size") {
@@ -126,6 +165,52 @@ class KMeansSuite extends MLTest with DefaultReadWriteTest with PMMLReadWriteTes
     }
     intercept[IllegalArgumentException] {
       new KMeans().setIntermediateStorageLevel("no_such_a_level")
+    }
+  }
+
+  for {
+    solver <- Seq(KMeans.ROW, KMeans.BLOCK)
+    initMode <- Seq(KMeans.RANDOM, KMeans.K_MEANS_PARALLEL)
+    storageLevel <- Seq("MEMORY_AND_DISK", "DISK_ONLY")
+    cachedInput <- Seq(false, true)
+  } {
+    test(s"SPARK-63192: intermediateStorageLevel=$storageLevel, solver=$solver, " +
+        s"initMode=$initMode, cachedInput=$cachedInput") {
+      val df = Seq(
+        Vectors.dense(0.0, 0.0), Vectors.dense(0.0, 1.0), Vectors.dense(1.0, 0.0),
+        Vectors.dense(9.0, 9.0), Vectors.dense(9.0, 10.0), Vectors.dense(10.0, 9.0)
+      ).map(Tuple1.apply).toDF("features")
+      if (cachedInput) {
+        df.persist(StorageLevel.MEMORY_ONLY)
+        df.count()
+      }
+      val inputRDDs = sc.getPersistentRDDs.keySet
+      val storageLevels = mutable.ArrayBuffer.empty[StorageLevel]
+      val listener = new SparkListener {
+        override def onStageCompleted(event: SparkListenerStageCompleted): Unit = {
+          storageLevels ++= event.stageInfo.rddInfos
+            .filterNot(info => inputRDDs.contains(info.id))
+            .map(_.storageLevel).filter(_ != StorageLevel.NONE)
+        }
+      }
+      sc.addSparkListener(listener)
+      try {
+        val model = new KMeans().setK(2).setSeed(1).setMaxIter(10)
+          .setSolver(solver).setInitMode(initMode)
+          .setIntermediateStorageLevel(storageLevel).fit(df)
+        val centers = model.clusterCenters.sortBy(_(0))
+        assert(centers.length === 2)
+        assert(centers(0) ~== Vectors.dense(1.0 / 3, 1.0 / 3) absTol 1e-6)
+        assert(centers(1) ~== Vectors.dense(28.0 / 3, 28.0 / 3) absTol 1e-6)
+        sc.listenerBus.waitUntilEmpty()
+        assert(storageLevels.toSet === Set(StorageLevel.fromString(storageLevel)))
+        assert(sc.getPersistentRDDs.keySet === inputRDDs)
+        assert(df.storageLevel ===
+          (if (cachedInput) StorageLevel.MEMORY_ONLY else StorageLevel.NONE))
+      } finally {
+        sc.removeSparkListener(listener)
+        df.unpersist()
+      }
     }
   }
 

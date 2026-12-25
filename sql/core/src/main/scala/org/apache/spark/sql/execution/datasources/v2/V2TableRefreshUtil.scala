@@ -20,19 +20,19 @@ package org.apache.spark.sql.execution.datasources.v2
 import scala.collection.mutable
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis.ChangelogCacheKey
 import org.apache.spark.sql.catalyst.plans.logical.{Command, LogicalPlan}
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.{Identifier, Table, TableCatalog, V2TableUtil}
 import org.apache.spark.sql.connector.catalog.CatalogV2Util
+import org.apache.spark.sql.connector.catalog.transactions.Transaction
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.util.SchemaValidationMode
 import org.apache.spark.sql.util.SchemaValidationMode.ALLOW_NEW_FIELDS
 import org.apache.spark.sql.util.SchemaValidationMode.PROHIBIT_CHANGES
 
-private[sql] object V2TableRefreshUtil extends SQLConfHelper with Logging {
+private[sql] object V2TableRefreshUtil extends Logging {
   private type CurrentTableKey = (TableCatalog, Identifier, CaseInsensitiveStringMap)
 
   /**
@@ -44,8 +44,10 @@ private[sql] object V2TableRefreshUtil extends SQLConfHelper with Logging {
    *  - Data columns: Verifies captured columns align with the current schema
    *  - Metadata columns: Checks metadata column consistency
    *
-   * Tables with time travel specifications and changelogs with an explicit ending bound are
-   * skipped because they reference captured historical data.
+   * Relations from the active transaction's catalog are left unchanged because their tables are
+   * pinned and tracked by the transaction. Tables with time travel specifications
+   * and changelogs with an explicit ending bound are also skipped. For other catalogs,
+   * open-ended changelogs are refreshed even when only versioned tables are refreshed.
    *
    * Schema validation mode depends on the underlying plan. Commands, for instance,
    * prohibit any schema changes while queries permit adding columns.
@@ -53,13 +55,16 @@ private[sql] object V2TableRefreshUtil extends SQLConfHelper with Logging {
    * @param spark the currently active Spark session
    * @param plan the logical plan to refresh
    * @param versionedOnly indicates whether to refresh only versioned tables
+   * @param transaction active transaction whose catalog relations must remain unchanged
    * @return plan with refreshed table metadata
    */
   def refresh(
       spark: SparkSession,
       plan: LogicalPlan,
-      versionedOnly: Boolean = false): LogicalPlan = {
-    refresh(spark, plan, versionedOnly, determineSchemaValidationMode(plan))
+      versionedOnly: Boolean = false,
+      transaction: Option[Transaction] = None): LogicalPlan = {
+    refresh(
+      spark, plan, versionedOnly, determineSchemaValidationMode(plan), transaction)
   }
 
   /**
@@ -71,27 +76,32 @@ private[sql] object V2TableRefreshUtil extends SQLConfHelper with Logging {
    *  - Data columns: Verifies captured columns align with the current schema
    *  - Metadata columns: Checks metadata column consistency
    *
-   * Tables with time travel specifications and changelogs with an explicit ending bound are
-   * skipped because they reference captured historical data.
+   * Relations from the active transaction's catalog are left unchanged because their tables are
+   * pinned and tracked by the transaction. Tables with time travel specifications
+   * and changelogs with an explicit ending bound are also skipped. For other catalogs,
+   * open-ended changelogs are refreshed even when only versioned tables are refreshed.
    *
    * @param spark the currently active Spark session
    * @param plan the logical plan to refresh
    * @param versionedOnly indicates whether to refresh only versioned tables
    * @param schemaValidationMode schema validation mode to use
+   * @param transaction active transaction whose catalog relations must remain unchanged
    * @return plan with refreshed table metadata
    */
   def refresh(
       spark: SparkSession,
       plan: LogicalPlan,
       versionedOnly: Boolean,
-      schemaValidationMode: SchemaValidationMode): LogicalPlan = {
+      schemaValidationMode: SchemaValidationMode,
+      transaction: Option[Transaction]): LogicalPlan = {
     val currentTables = mutable.HashMap.empty[CurrentTableKey, Table]
     val currentChangelogs = mutable.HashMap.empty[ChangelogCacheKey, ChangelogTable]
     plan transformWithSubqueries {
-      case r @ DataSourceV2Relation(changelog: ChangelogTable, _, _, _, _, _)
-          if changelog.isBounded => r
+      // Analysis has already loaded these relations through the transaction's pinning catalog.
+      case r: DataSourceV2Relation
+          if transaction.exists(txn => r.catalog.exists(_.name == txn.catalog.name)) => r
       case r @ ExtractV2CatalogAndIdentifier(catalog, ident)
-          if (r.isVersioned || !versionedOnly) && r.timeTravelSpec.isEmpty =>
+          if isRefreshEligible(r, versionedOnly) =>
         val currentTable = r.table match {
           case captured: ChangelogTable =>
             val stateOptions = CatalogV2Util.extractChangelogStateOptions(catalog, r.options)
@@ -114,15 +124,38 @@ private[sql] object V2TableRefreshUtil extends SQLConfHelper with Logging {
               }
             })
         }
-        validateTableIdentity(currentTable, r)
-        validateDataColumns(currentTable, r, schemaValidationMode)
-        validateMetadataColumns(currentTable, r, schemaValidationMode)
-        val refreshed = r.copy(table = currentTable)
-        if (schemaValidationMode == ALLOW_NEW_FIELDS) {
-          AnalyzedSchemaProjection.rebindToAnalyzedSchema(refreshed)
-        } else {
-          refreshed
-        }
+        validateAndRebind(currentTable, r, schemaValidationMode)
+    }
+  }
+
+  // Changelogs apply only to versioned sources, so an open-ended changelog is refreshed even
+  // when the refresh covers only versioned relations. A bounded changelog references captured
+  // historical data and is never refreshed.
+  private def isRefreshEligible(
+      relation: DataSourceV2Relation,
+      versionedOnly: Boolean): Boolean = relation.table match {
+    case changelog: ChangelogTable => !changelog.isBounded
+    case _ if relation.timeTravelSpec.nonEmpty => false
+    case _ => relation.isVersioned || !versionedOnly
+  }
+
+  private def validateAndRebind(
+      currentTable: Table,
+      relation: DataSourceV2Relation,
+      schemaValidationMode: SchemaValidationMode): LogicalPlan = {
+    validateTableIdentity(currentTable, relation)
+    validateDataColumns(currentTable, relation, schemaValidationMode)
+    validateMetadataColumns(currentTable, relation, schemaValidationMode)
+    val refreshed = relation.copy(table = currentTable)
+    if (schemaValidationMode == ALLOW_NEW_FIELDS) {
+      val rebound = AnalyzedSchemaProjection.rebindToAnalyzedSchema(refreshed)
+      if (relation.readPolicy.inScan) {
+        // Keep the captured read policy even if a cache rebuild analyzes the parent again.
+        rebound.setAnalyzed()
+      }
+      rebound
+    } else {
+      refreshed
     }
   }
 
@@ -133,7 +166,7 @@ private[sql] object V2TableRefreshUtil extends SQLConfHelper with Logging {
       table: Table,
       stateOptions: CaseInsensitiveStringMap): Option[DataSourceV2Relation] = {
     CatalogV2Util.lookupCachedRelationWithStateOptions(
-      spark.sharedState.relationCache, catalog, ident, table, stateOptions, conf)
+      spark.sharedState.relationCache, catalog, ident, table, stateOptions)
   }
 
   // it is not safe to allow any schema changes in commands (e.g. CTAS, RTAS, MERGE)

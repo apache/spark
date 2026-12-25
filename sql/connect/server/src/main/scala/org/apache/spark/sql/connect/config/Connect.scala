@@ -20,6 +20,7 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 import org.apache.spark.SparkEnv
+import org.apache.spark.internal.config.ConfigBindingPolicy
 import org.apache.spark.network.util.ByteUnit
 import org.apache.spark.sql.connect.common.config.ConnectCommon
 import org.apache.spark.sql.internal.SQLConf.buildConf
@@ -148,6 +149,7 @@ object Connect {
           "requests will be removed.")
       .version("4.0.0")
       .intConf
+      .checkValue(_ >= 0, "The closed sessions tombstones size must be non-negative.")
       .createWithDefaultString("1000")
 
   val CONNECT_SESSION_MANAGER_MAINTENANCE_INTERVAL =
@@ -180,6 +182,7 @@ object Connect {
       .doc("Maximum size of the cache of abandoned executions.")
       .version("3.5.0")
       .intConf
+      .checkValue(_ >= 0, "The abandoned tombstones size must be non-negative.")
       .createWithDefaultString("10000")
 
   val CONNECT_EXECUTE_REATTACHABLE_ENABLED =
@@ -343,6 +346,18 @@ object Connect {
       .timeConf(TimeUnit.MILLISECONDS)
       .createWithDefaultString("2s")
 
+  val CONNECT_SERVER_SIDE_MAVEN_RESOLUTION_ENABLED =
+    buildConf(ConnectCommon.CONNECT_SERVER_SIDE_MAVEN_RESOLUTION_ENABLED)
+      .doc(
+        "When true, the Spark Connect JVM client resolves eligible Maven dependencies on the " +
+          "server when it advertises support. Dependencies that specify repositories are always " +
+          "resolved on the client. When false, the JVM client resolves all Maven dependencies " +
+          "locally. This is a client routing preference, not a server-side enforcement setting.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val CONNECT_SESSION_PLAN_CACHE_SIZE =
     buildStaticConf("spark.connect.session.planCache.maxSize")
       .doc("Sets the maximum number of cached resolved logical plans in Spark Connect Session." +
@@ -383,6 +398,7 @@ object Connect {
       .version("4.1.0")
       .internal()
       .timeConf(TimeUnit.MINUTES)
+      .checkValue(_ >= 0, "The expiration time must be non-negative.")
       .createWithDefault(30)
 
   val CONNECT_AUTHENTICATE_TOKEN =
@@ -420,6 +436,7 @@ object Connect {
       .version("4.1.0")
       .internal()
       .bytesConf(ByteUnit.BYTE)
+      .checkValue(_ >= 0, "The max in-memory size must be non-negative.")
       // By default, 1/4 of total designated memory (the configured -Xmx).
       .createWithDefault(Runtime.getRuntime.maxMemory() / 4)
 
@@ -431,6 +448,7 @@ object Connect {
       .version("4.1.0")
       .internal()
       .timeConf(TimeUnit.MINUTES)
+      .checkValue(_ >= 0, "The offloading timeout must be non-negative.")
       .createWithDefault(15)
 
   val CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_MAX_MODEL_SIZE =

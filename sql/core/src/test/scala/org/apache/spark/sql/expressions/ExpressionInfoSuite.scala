@@ -83,7 +83,7 @@ class ExpressionInfoSuite extends SharedSparkSession {
 
     val validSources = Seq(
       "built-in", "hive", "python_udf", "scala_udf", "java_udf", "python_udtf", "internal",
-      "sql_udf")
+      "sql_udf", "v2_function")
     validSources.foreach { source =>
       val info = new ExpressionInfo(
         "testClass", null, "testName", null, "", "", "", "", "", "", source)
@@ -205,7 +205,8 @@ class ExpressionInfoSuite extends SharedSparkSession {
       "org.apache.spark.sql.catalyst.expressions.SQLKeywords",
       "org.apache.spark.sql.catalyst.expressions.SparkPartitionID",
       "org.apache.spark.sql.catalyst.expressions.SparkVersion",
-      "org.apache.spark.sql.catalyst.expressions.Uuid")
+      "org.apache.spark.sql.catalyst.expressions.Uuid",
+      "org.apache.spark.sql.catalyst.expressions.UuidV7")
 
     spark.sessionState.functionRegistry.listFunction().foreach { funcId =>
       val info = spark.sessionState.catalog.lookupFunctionInfo(funcId)
@@ -294,6 +295,9 @@ class ExpressionInfoSuite extends SharedSparkSession {
       clonedSpark.conf.set(SQLConf.COALESCE_PARTITIONS_ENABLED.key, false)
       // parse_sql examples require the experimental feature flag.
       clonedSpark.conf.set(SQLConf.PARSE_SQL_ENABLED.key, true)
+      // The INTERPOLATE examples require their feature flag.
+      clonedSpark.conf.set(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key, true)
+      clonedSpark.conf.set(SQLConf.UUID_TYPE_ENABLED.key, true)
       val info = clonedSpark.sessionState.catalog.lookupFunctionInfo(funcId)
       val className = info.getClassName
       if (!ignoreSet.contains(className)) {
@@ -323,7 +327,11 @@ class ExpressionInfoSuite extends SharedSparkSession {
     // Do not check these expressions, because these expressions override the eval method
     val ignoreSet = Set(
       // Throws an exception, even if input is null
-      classOf[RaiseError]
+      classOf[RaiseError],
+      // Skip evaluating the child when the scale is null, and return null for any null input
+      classOf[Round],
+      classOf[BRound],
+      classOf[Truncate]
     )
 
     val candidateExprsToCheck = spark.sessionState.functionRegistry.listFunction()
@@ -333,6 +341,8 @@ class ExpressionInfoSuite extends SharedSparkSession {
       .filterNot(classOf[NonSQLExpression].isAssignableFrom)
       // BinaryArithmetic overrides the eval method
       .filterNot(classOf[BinaryArithmetic].isAssignableFrom)
+      // NullOnErrorBinaryExpression overrides the eval method, for its TRY mode
+      .filterNot(classOf[NullOnErrorBinaryExpression].isAssignableFrom)
 
     exprTypesToCheck.foreach { superClass =>
       candidateExprsToCheck.filter(superClass.isAssignableFrom).foreach { clazz =>

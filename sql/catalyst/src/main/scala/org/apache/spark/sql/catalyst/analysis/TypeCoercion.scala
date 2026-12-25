@@ -52,6 +52,7 @@ object TypeCoercion extends TypeCoercionBase {
     ProcedureArgumentCoercion ::
     DefaultValueExpressionCoercion ::
     new CombinedTypeCoercionRule(
+      FileCastCoercionRule ::
       CollationTypeCasts ::
       InConversion ::
       PromoteStrings ::
@@ -110,6 +111,7 @@ object TypeCoercion extends TypeCoercionBase {
 
   /** Promotes all the way to StringType. */
   private def stringPromotion(dt1: DataType, dt2: DataType): Option[DataType] = (dt1, dt2) match {
+    case (UuidType, _) | (_, UuidType) => None
     // [SPARK-50060] If a binary operation contains two collated string types with different
     // collation IDs, we can't decide which collation ID the result should have.
     case (st1: StringType, st2: StringType) if st1.collationId != st2.collationId => None
@@ -123,7 +125,7 @@ object TypeCoercion extends TypeCoercionBase {
     // If a binary comparison contains interval type and string type, we can't decide which
     // interval type the string should be promoted as. There are many possible interval
     // types, such as year interval, month interval, day interval, hour interval, etc.
-    case _: YearMonthIntervalType | _: DayTimeIntervalType => false
+    case _: YearMonthIntervalType | _: DayTimeIntervalType | UuidType => false
     // There is no need to add `Cast` for comparison between strings.
     case _: StringType => false
     case _: AtomicType => true
@@ -213,6 +215,9 @@ object TypeCoercion extends TypeCoercionBase {
       // Cast null type (usually from null literals) into target types
       case (NullType, target) => target.defaultConcreteType
 
+      case (UuidType, _) => null
+      case (_, UuidType) => null
+
       case (s1: StringType, s2: StringType) =>
         if (s1.collationId == s2.collationId && StringHelper.isMoreConstrained(s1, s2)) {
           s2
@@ -231,7 +236,10 @@ object TypeCoercion extends TypeCoercionBase {
       // For any other numeric types, implicitly cast to each other, e.g. long -> int, int -> long
       case (_: NumericType, target: NumericType) => target
 
-      // Implicit cast between date time types
+      // Implicit cast between date time types. A nanos timestamp is never implicitly cast to a
+      // lower-precision timestamp or to TIME; a direct DATE target is still allowed.
+      case (_: DatetimeType, d @ (_: DatetimeType | AnyTimestampType))
+          if isNanosNarrowing(inType, d.defaultConcreteType) => null
       case (_: DatetimeType, d: DatetimeType) => d
       case (_: DatetimeType, AnyTimestampType) => AnyTimestampType.defaultConcreteType
 
@@ -251,7 +259,7 @@ object TypeCoercion extends TypeCoercionBase {
       // When we reach here, input type is not acceptable for any types in this type collection,
       // try to find the first one we can implicitly cast.
       case (_, TypeCollection(types)) =>
-        types.flatMap(implicitCast(inType, _)).headOption.orNull
+        pickTypeCollectionCast(inType, types.flatMap(implicitCast(inType, _))).orNull
 
       // Implicit cast between array types.
       //

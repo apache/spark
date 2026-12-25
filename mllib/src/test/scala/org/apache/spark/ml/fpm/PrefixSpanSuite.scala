@@ -16,7 +16,12 @@
  */
 package org.apache.spark.ml.fpm
 
+import scala.collection.mutable
+
+import org.apache.spark.ml.param.{ParamMap, ParamsSuite}
 import org.apache.spark.ml.util.MLTest
+import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted}
+import org.apache.spark.storage.StorageLevel
 
 class PrefixSpanSuite extends MLTest {
 
@@ -24,6 +29,20 @@ class PrefixSpanSuite extends MLTest {
 
   override def beforeAll(): Unit = {
     super.beforeAll()
+  }
+
+  test("params") {
+    val prefixSpan = new PrefixSpan()
+    ParamsSuite.checkParams(prefixSpan)
+    assert(prefixSpan.getIntermediateStorageLevel === "MEMORY_AND_DISK")
+    prefixSpan.setIntermediateStorageLevel("DISK_ONLY")
+    assert(prefixSpan.copy(ParamMap.empty).getIntermediateStorageLevel === "DISK_ONLY")
+    intercept[IllegalArgumentException] {
+      prefixSpan.setIntermediateStorageLevel("NONE")
+    }
+    intercept[IllegalArgumentException] {
+      prefixSpan.setIntermediateStorageLevel("invalid")
+    }
   }
 
   test("PrefixSpan projections with multiple partial starts") {
@@ -100,6 +119,41 @@ class PrefixSpanSuite extends MLTest {
       .as[(Seq[Seq[Int]], Long)].collect()
 
     compareResults[Int](smallTestDataExpectedResult, result)
+  }
+
+  for (storageLevel <- Seq("MEMORY_AND_DISK", "DISK_ONLY"); cachedInput <- Seq(false, true)) {
+    test(s"PrefixSpan intermediateStorageLevel=$storageLevel, cachedInput=$cachedInput") {
+      val df = smallTestData.toDF("sequence")
+      if (cachedInput) {
+        df.persist(StorageLevel.MEMORY_ONLY)
+        df.count()
+      }
+      val persistentRDDs = sc.getPersistentRDDs.keySet
+      val storageLevels = mutable.ArrayBuffer.empty[StorageLevel]
+      val listener = new SparkListener {
+        override def onStageCompleted(event: SparkListenerStageCompleted): Unit = {
+          storageLevels ++= event.stageInfo.rddInfos.map(_.storageLevel)
+        }
+      }
+      sc.addSparkListener(listener)
+      try {
+        val result = new PrefixSpan()
+          .setMinSupport(0.5)
+          .setMaxPatternLength(5)
+          .setIntermediateStorageLevel(storageLevel)
+          .findFrequentSequentialPatterns(df)
+          .as[(Seq[Seq[Int]], Long)].collect()
+        compareResults[Int](smallTestDataExpectedResult, result)
+        sc.listenerBus.waitUntilEmpty()
+        assert(storageLevels.contains(StorageLevel.fromString(storageLevel)))
+        assert(sc.getPersistentRDDs.keySet === persistentRDDs)
+        assert(df.storageLevel ===
+          (if (cachedInput) StorageLevel.MEMORY_ONLY else StorageLevel.NONE))
+      } finally {
+        sc.removeSparkListener(listener)
+        df.unpersist()
+      }
+    }
   }
 
   test("PrefixSpan input row with nulls") {

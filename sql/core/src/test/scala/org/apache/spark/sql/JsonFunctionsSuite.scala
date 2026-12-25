@@ -24,6 +24,7 @@ import java.util.Locale
 import scala.jdk.CollectionConverters._
 
 import com.fasterxml.jackson.core.StreamReadConstraints
+import com.fasterxml.jackson.databind.ObjectMapper
 
 import org.apache.spark.{SparkException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -900,6 +901,43 @@ class JsonFunctionsSuite extends SharedSparkSession {
       Row("""{"a":1}""") :: Nil)
   }
 
+  test("to_json - map with BINARY keys") {
+    val cafe = Array[Byte](0xCA.toByte, 0xFE.toByte)
+    // Equal keys in different rows get the same name.
+    val df = Seq(cafe, cafe.clone()).toDF("b").select(map($"b", lit(3)).as("m"))
+    checkAnswer(df.select(to_json($"m")), Row("""{"yv4=":3}""") :: Row("""{"yv4=":3}""") :: Nil)
+    assert(df.toJSON.collect().toSeq === Seq("""{"m":{"yv4=":3}}""", """{"m":{"yv4=":3}}"""))
+    // A key is encoded in base64, like a value.
+    checkAnswer(sql("SELECT to_json(map(X'CAFE', X'CAFE'))"), Row("""{"yv4=":"yv4="}"""))
+    checkAnswer(
+      sql("SELECT to_json(map(X'FF', 3, X'00', 1, X'7F', 2), map('sortKeys', 'true'))"),
+      Row("""{"/w==":3,"AA==":1,"fw==":2}"""))
+  }
+
+  test("JSON writers support legacy BINARY map key names") {
+    val mapper = new ObjectMapper()
+    for (legacy <- Seq(false, true)) {
+      withSQLConf(SQLConf.LEGACY_JSON_BINARY_MAP_KEY_TO_STRING.key -> legacy.toString) {
+        val bytes = Array[Byte](0xCA.toByte, 0xFE.toByte)
+        val df = Seq(bytes).toDF("b").select(map($"b", $"b").as("m"))
+        val maps = Seq(
+          mapper.readTree(df.select(to_json($"m")).as[String].head()),
+          mapper.readTree(df.toJSON.head()).get("m"),
+          mapper.readTree(df.selectExpr("JSON_ARRAY(m)").as[String].head()).get(0),
+          mapper.readTree(df.selectExpr("JSON_OBJECT('m' VALUE m)").as[String].head()).get("m"))
+        maps.foreach { m =>
+          val key = m.fieldNames().next()
+          if (legacy) {
+            assert(key.matches("\\[B@[0-9a-f]+"))
+          } else {
+            assert(key === "yv4=")
+          }
+          assert(m.get(key).asText() === "yv4=")
+        }
+      }
+    }
+  }
+
   test("to_json with option (timestampFormat)") {
     val df = Seq(Tuple1(Tuple1(java.sql.Timestamp.valueOf("2015-08-26 18:00:00.0")))).toDF("a")
     val options = Map("timestampFormat" -> "dd/MM/yyyy HH:mm")
@@ -1621,6 +1659,7 @@ class JsonFunctionsSuite extends SharedSparkSession {
     // Map "c2" has "k2" key that is a string, not an integer.
     val df = Seq("""{"c1": {"k1": 1, "k2": "A", "k3": 3}, "c2": "abc"}""").toDF("c0")
 
+    // SPARK-60229: draining the failed map keeps sibling c2 in both partial-results modes.
     withSQLConf(SQLConf.JSON_ENABLE_PARTIAL_RESULTS.key -> "true") {
       checkAnswer(
         df.select(from_json($"c0", st)),
@@ -1631,8 +1670,56 @@ class JsonFunctionsSuite extends SharedSparkSession {
     withSQLConf(SQLConf.JSON_ENABLE_PARTIAL_RESULTS.key -> "false") {
       checkAnswer(
         df.select(from_json($"c0", st)),
-        Row(Row(null, null))
+        Row(Row(null, "abc"))
       )
+    }
+  }
+
+  test("SPARK-60229: nested VARIANT failure does not steal sibling fields") {
+    withSQLConf(SQLConf.JSON_ENABLE_PARTIAL_RESULTS.key -> "false") {
+      def assertDuplicateKey(query: String): Unit = {
+        val exception = intercept[SparkException] {
+          sql(query).collect()
+        }
+        val cause = Iterator.iterate[Throwable](exception)(_.getCause)
+          .takeWhile(_ != null)
+          .collectFirst {
+            case e: SparkRuntimeException if e.getCondition == "VARIANT_DUPLICATE_KEY" => e
+          }
+          .getOrElse(fail("expected VARIANT_DUPLICATE_KEY cause", exception))
+        checkError(
+          exception = cause,
+          condition = "VARIANT_DUPLICATE_KEY",
+          parameters = Map("key" -> "k"))
+      }
+
+      val expected = Row(Row(null, 5))
+      // VARIANT struct field: duplicate key is inside nested object `a`, below `v`.
+      val structJson = """{"s":{"v":{"a":{"k":1,"k":2}},"b":7},"b":5}"""
+      val structSchema = "s STRUCT<v: VARIANT, b: INT>, b INT"
+      checkAnswer(sql(s"SELECT from_json('$structJson', '$structSchema')"), expected)
+      assertDuplicateKey(
+        s"SELECT from_json('$structJson', '$structSchema', map('mode', 'FAILFAST'))")
+
+      // VARIANT map value: same nested failure, drained through the map's END_OBJECT.
+      val mapJson = """{"s":{"x":{"a":{"k":1,"k":2}},"y":1},"b":5}"""
+      val mapSchema = "s MAP<STRING, VARIANT>, b INT"
+      checkAnswer(sql(s"SELECT from_json('$mapJson', '$mapSchema')"), expected)
+      assertDuplicateKey(
+        s"SELECT from_json('$mapJson', '$mapSchema', map('mode', 'FAILFAST'))")
+
+      // VARIANT array value: duplicate key is inside an object nested in that array.
+      val variantArrJson = """{"s":{"v":[{"a":{"k":1,"k":2}}],"b":7},"b":5}"""
+      checkAnswer(sql(s"SELECT from_json('$variantArrJson', '$structSchema')"), expected)
+      assertDuplicateKey(
+        s"SELECT from_json('$variantArrJson', '$structSchema', map('mode', 'FAILFAST'))")
+
+      // ARRAY<VARIANT> element: nested object failure must not steal sibling `b`.
+      val arrJson = """{"arr":[{"a":{"k":1,"k":2}}],"b":5}"""
+      val arrSchema = "arr ARRAY<VARIANT>, b INT"
+      checkAnswer(sql(s"SELECT from_json('$arrJson', '$arrSchema')"), expected)
+      assertDuplicateKey(
+        s"SELECT from_json('$arrJson', '$arrSchema', map('mode', 'FAILFAST'))")
     }
   }
 
@@ -1873,6 +1960,19 @@ class JsonFunctionsSuite extends SharedSparkSession {
 
         checkAnswer(df, Seq(Row("""{"a" 1, "b": 11}"""), Row(null)))
       }
+    }
+  }
+
+  test("SPARK-62960: from_json with a repeated field name and a corrupt record column") {
+    withSQLConf(SQLConf.COLUMN_NAME_OF_CORRUPT_RECORD.key -> "_corrupt_record") {
+      val df = Seq("""{"kwh": 10, "status": "ok"}""", """{"kwh": "x"}""").toDS()
+      def parse(schema: String): DataFrame =
+        df.selectExpr(s"from_json(value, '$schema') AS r").selectExpr("r.*")
+      // The corrupt record column does not change the values of the other fields.
+      checkAnswer(
+        parse("kwh INT, kwh INT, status STRING, _corrupt_record STRING")
+          .toDF("a", "b", "c", "d").select("a", "b", "c"),
+        parse("kwh INT, kwh INT, status STRING"))
     }
   }
 

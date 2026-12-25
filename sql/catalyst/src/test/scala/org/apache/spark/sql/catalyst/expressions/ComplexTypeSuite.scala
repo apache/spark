@@ -17,15 +17,17 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
-import org.apache.spark.{SPARK_DOC_ROOT, SparkFunSuite, SparkRuntimeException}
+import org.apache.spark.{SparkArrayIndexOutOfBoundsException, SparkFunSuite, SparkRuntimeException}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.Row
-import org.apache.spark.sql.catalyst.analysis.{TypeCheckResult, UnresolvedExtractValue}
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.analysis.{caseSensitiveResolution, Resolver, TypeCheckResult, UnresolvedExtractValue}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenContext
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.TypeUtils.ordinalNumber
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.{UTF8String, VariantVal}
@@ -87,6 +89,90 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("GetArrayItem with a BIGINT index outside the INT range with ANSI mode on") {
+    def outOfBounds(index: Long): String =
+      s"[INVALID_ARRAY_INDEX] The index $index is out of bounds. The array has 3 elements."
+
+    val array = Literal.create(Seq("a", "b", "c"), ArrayType(StringType))
+    val inputIndex = BoundReference(0, LongType, nullable = false)
+    // Narrowed to an INT, these indexes would be 0, 1, 2, Int.MinValue, Int.MaxValue, 0 and -1.
+    val indexes = Seq(
+      4294967296L, 4294967297L, -4294967294L, 2147483648L, -2147483649L, Long.MinValue,
+      Long.MaxValue)
+    indexes.foreach { index =>
+      // The index is a constant, or comes from the input row.
+      Seq(Literal(index), inputIndex).foreach { ordinal =>
+        checkExceptionInExpression[SparkArrayIndexOutOfBoundsException](
+          GetArrayItem(array, ordinal, failOnError = true), create_row(index), outOfBounds(index))
+      }
+    }
+
+    // The same holds for `array(...)[constant]`, whose nullability depends on the elements.
+    val elements = CreateArray(Seq(Literal(10), Literal.create(null, IntegerType), Literal(30)))
+    Seq(4294967296L, 4294967297L).foreach { index =>
+      checkExceptionInExpression[SparkArrayIndexOutOfBoundsException](
+        GetArrayItem(elements, Literal(index), failOnError = true), outOfBounds(index))
+    }
+
+    // A BIGINT index inside the INT range behaves as before.
+    checkEvaluation(GetArrayItem(array, Literal(1L), failOnError = true), "b")
+    checkExceptionInExpression[SparkArrayIndexOutOfBoundsException](
+      GetArrayItem(array, Literal(5L), failOnError = true), outOfBounds(5))
+  }
+
+  test("GetArrayItem with a BIGINT index outside the INT range with ANSI mode off") {
+    // With ANSI mode off, the index is narrowed to an INT before the bounds check, as
+    // `CAST(index AS INT)` narrows it.
+    val array = Literal.create(Seq("a", "b", "c"), ArrayType(StringType))
+    val inputIndex = BoundReference(0, LongType, nullable = false)
+    Seq(
+      4294967296L -> "a",
+      4294967297L -> "b",
+      -4294967294L -> "c",
+      2147483648L -> null,
+      -2147483649L -> null,
+      Long.MinValue -> "a",
+      Long.MaxValue -> null).foreach { case (index, expected) =>
+      // The index is a constant, or comes from the input row.
+      Seq(Literal(index), inputIndex).foreach { ordinal =>
+        checkEvaluation(
+          GetArrayItem(array, ordinal, failOnError = false), expected, create_row(index))
+      }
+    }
+
+    // The nullability of `array(...)[constant]` also follows the narrowed index.
+    val elements = CreateArray(Seq(Literal(10), Literal.create(null, IntegerType), Literal(30)))
+    Seq(4294967296L -> 10, 4294967297L -> null, -4294967294L -> 30, Long.MaxValue -> null)
+      .foreach { case (index, expected) =>
+        val item = GetArrayItem(elements, Literal(index), failOnError = false)
+        assert(item.nullable == (expected == null))
+        checkEvaluation(item, expected)
+      }
+
+    // A BIGINT index inside the INT range behaves as an INT index.
+    checkEvaluation(GetArrayItem(array, Literal(1L), failOnError = false), "b")
+    checkEvaluation(GetArrayItem(array, Literal(5L), failOnError = false), null)
+  }
+
+  test("GetArrayItem with an integral index from the input row with ANSI mode on") {
+    // Interpreted evaluation and generated code must agree for an index of each integral type.
+    val array = Literal.create(Seq("a", "b", "c"), ArrayType(StringType))
+    Seq[(DataType, Long => Any)](
+      (ByteType, (i: Long) => i.toByte),
+      (ShortType, (i: Long) => i.toShort),
+      (IntegerType, (i: Long) => i.toInt),
+      (LongType, (i: Long) => i)).foreach { case (indexType, convert) =>
+      val item = GetArrayItem(
+        array, BoundReference(0, indexType, nullable = false), failOnError = true)
+      checkEvaluation(item, "b", create_row(convert(1)))
+      Seq(-1L, 3L).foreach { index =>
+        checkExceptionInExpression[SparkArrayIndexOutOfBoundsException](
+          item, create_row(convert(index)),
+          s"[INVALID_ARRAY_INDEX] The index $index is out of bounds. The array has 3 elements.")
+      }
+    }
+  }
+
   test("SPARK-40066: GetMapValue returns null on invalid map value access") {
     Seq(true, false).foreach { ansiEnabled =>
       withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled.toString) {
@@ -105,6 +191,14 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(GetArrayItem(array, Literal(1)).nullable)
     assert(!GetArrayItem(array, Subtract(Literal(2), Literal(2))).nullable)
     assert(GetArrayItem(array, AttributeReference("ordinal", IntegerType)()).nullable)
+    // A null ordinal returns null even when neither the array nor its elements can be null.
+    val nonNullArray = CreateArray(a :: Nil)
+    val nullableOrdinal = AttributeReference("ordinal", IntegerType)()
+    val nonNullOrdinal = AttributeReference("ordinal", IntegerType, nullable = false)()
+    Seq(true, false).foreach { failOnError =>
+      assert(GetArrayItem(nonNullArray, nullableOrdinal, failOnError).nullable)
+      assert(GetArrayItem(nonNullArray, nonNullOrdinal, failOnError).nullable == !failOnError)
+    }
 
     // GetArrayStructFields case
     val f1 = StructField("a", IntegerType, nullable = false)
@@ -127,6 +221,27 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     val stArray4 = GetArrayStructFields(inputArray2, f2, 1, 2, inputArray2ContainsNull)
     assert(GetArrayItem(stArray4, Literal(0)).nullable)
     assert(GetArrayItem(stArray4, Literal(1)).nullable)
+  }
+
+  test("SPARK-60755: GetArrayItem on CreateArray generates code when the result is not nullable") {
+    val a = BoundReference(0, StringType, nullable = false)
+    val b = BoundReference(1, StringType, nullable = true)
+    val input = create_row("x", null)
+    Seq(true, false).foreach { ansiEnabled =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled.toString) {
+        // The array can contain NULL, but the selected element cannot.
+        checkEvaluation(GetArrayItem(CreateArray(Seq(a, b)), Literal(0)), "x", input)
+        // No element can be NULL.
+        checkEvaluation(GetArrayItem(CreateArray(Seq(a)), Literal(0)), "x", input)
+        // The index is invalid in every row.
+        if (ansiEnabled) {
+          checkExceptionInExpression[Exception](
+            GetArrayItem(CreateArray(Seq(b)), Literal(5)), input, "out of bounds")
+        } else {
+          checkEvaluation(GetArrayItem(CreateArray(Seq(b)), Literal(5)), null, input)
+        }
+      }
+    }
   }
 
   Seq((Int.MaxValue, "Linear Lookup"), (0, "Hash Lookup")).foreach { case (threshold, name) =>
@@ -368,6 +483,34 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  for (keyType <- Seq(FloatType, DoubleType);
+       zeros <- Seq(Seq(-0.0d), Seq(0.0d), Seq(-0.0d, 0.0d), Seq(0.0d, -0.0d))) {
+    test(s"map lookup uses SQL signed-zero equality: $keyType, $zeros") {
+      def key(value: Double): Any =
+        if (keyType == FloatType) (value.toFloat: Any) else value
+      val keys = (zeros ++ Seq(1.0d, Double.NaN)).map(key).toArray
+      val values = keys.indices.map(_ + 10).toArray
+      val map = Literal.create(new ArrayBasedMapData(
+        new GenericArrayData(keys), new GenericArrayData(values)),
+        MapType(keyType, IntegerType, valueContainsNull = false))
+      for (threshold <- Seq(0, Int.MaxValue)) {
+        withSQLConf(SQLConf.MAP_LOOKUP_HASH_THRESHOLD.key -> threshold.toString) {
+          val lookup = BoundReference(0, keyType, nullable = true)
+          val get = GetMapValue(map, lookup)
+          assert(get.usesFoldableHashLookup == (threshold == 0))
+          for (expression <- Seq(get, ElementAt(map, lookup, failOnError = false))) {
+            checkEvaluation(expression, 10, InternalRow(key(-0.0d)))
+            checkEvaluation(expression, 10, InternalRow(key(0.0d)))
+            checkEvaluation(expression, zeros.size + 10, InternalRow(key(1.0d)))
+            checkEvaluation(expression, zeros.size + 11, InternalRow(key(Double.NaN)))
+            checkEvaluation(expression, null, InternalRow(key(42.0d)))
+            checkEvaluation(expression, null, InternalRow(null))
+          }
+        }
+      }
+    }
+  }
+
   test("GetMapValue - non-foldable map always uses linear scan") {
     // With threshold=0, a foldable map would take the hash path. A non-foldable map (backed by
     // a row column) must still fall back to linear scan, because its hash index cannot be
@@ -497,6 +640,54 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     val prettySQL = toPrettySQL(getField)
     assert(prettySQL.contains("c2"))
     assert(prettySQL.contains("f1"))
+  }
+
+  test("GetStructField over FileType: childSchema, dataType, canonicalization") {
+    // A FILE is physically a struct of FileType.FIELDS, which childSchema unwraps. The name hint
+    // is dropped on canonicalization, so `f.uri` and `f.URI` are the same expression.
+    val fileAttr = AttributeReference("f", FileType.external)()
+    val accessWithHint = GetStructField(fileAttr, FileType.URI_INDEX, Some("uri"))
+    val accessWithoutHint = GetStructField(fileAttr, FileType.URI_INDEX)
+    assert(accessWithHint.childSchema == FileType.asStruct)
+    assert(accessWithHint.dataType == StringType)
+    assert(accessWithHint.checkInputDataTypes().isSuccess)
+    assert(accessWithHint.canonicalized == accessWithoutHint.canonicalized)
+  }
+
+  test("ExtractValue over FileType: the public fields by name") {
+    val file = Literal.create(
+      InternalRow(UTF8String.fromString("s3://bucket/a.pdf"), 10L, null,
+        UTF8String.fromString("application/pdf"), null, Array[Byte](1, 2)),
+      FileType())
+    def extract(name: String, resolver: Resolver = SQLConf.get.resolver): Expression =
+      ExtractValue(file, Literal(name), resolver)
+
+    checkEvaluation(extract("uri"), "s3://bucket/a.pdf")
+    checkEvaluation(extract("offset"), 10L)
+    checkEvaluation(extract("size"), null)
+    checkEvaluation(extract("content_type"), "application/pdf")
+    checkEvaluation(extract("checksum"), null)
+    checkEvaluation(extract("URI"), "s3://bucket/a.pdf")
+    assert(extract("offset").dataType == LongType)
+    assert(FileType.PUBLIC_FIELDS.forall(f => extract(f.name).nullable))
+
+    // The internal inline field cannot be accessed by name.
+    checkError(
+      exception = intercept[AnalysisException](extract("inline")),
+      condition = "FIELD_NOT_FOUND",
+      sqlState = Some("42704"),
+      parameters = Map(
+        "fieldName" -> "`inline`",
+        "fields" -> "`uri`, `offset`, `size`, `content_type`, `checksum`"))
+    // Field names are case-sensitive under a case-sensitive resolver.
+    checkError(
+      exception = intercept[AnalysisException](
+        extract("URI", caseSensitiveResolution)),
+      condition = "FIELD_NOT_FOUND",
+      sqlState = Some("42704"),
+      parameters = Map(
+        "fieldName" -> "`URI`",
+        "fields" -> "`uri`, `offset`, `size`, `content_type`, `checksum`"))
   }
 
   test("GetArrayStructFields") {
@@ -651,11 +842,12 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
         map3.checkInputDataTypes()
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`map`",
         "expectedNum" -> "2n (n > 0)",
         "actualNum" -> "3",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
 
     // The given keys of function map should all be the same type
@@ -806,11 +998,12 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
         namedStruct1.checkInputDataTypes()
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`named_struct`",
         "expectedNum" -> "2n (n > 0)",
         "actualNum" -> "3",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
   }
 
@@ -865,6 +1058,13 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     val b = AttributeReference("b", IntegerType)()
     checkMetadata(CreateStruct(Seq(a, b)))
     checkMetadata(CreateNamedStruct(Seq("a", a, "b", b)))
+  }
+
+  test("SPARK-61579: a field known not to be NULL keeps the metadata of the field it reads") {
+    val metadata = new MetadataBuilder().putString("comment", "zip").build()
+    val s = AttributeReference("s", new StructType().add("z", StringType, false, metadata))()
+    val struct = CreateNamedStruct(Seq(Literal("z"), KnownNotNull(GetStructField(s, 0))))
+    assert(struct.dataType === new StructType().add("z", StringType, false, metadata))
   }
 
   test("StringToMap") {
@@ -960,6 +1160,16 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
         )
       )
     )
+  }
+
+  test("str_to_map keeps invalid UTF-8 bytes in the keys and values") {
+    def fromHex(hex: String): UTF8String =
+      UTF8String.fromBytes(hex.grouped(2).map(Integer.parseInt(_, 16).toByte).toArray)
+    // The pair and key-value delimiters split the input as the split function does.
+    checkEvaluation(
+      new StringToMap($"s".string.at(0)),
+      Map(fromHex("6BE9") -> fromHex("76"), fromHex("6B") -> fromHex("E8")),
+      create_row(fromHex("6BE93A762C6B3AE8")))
   }
 
   test("SPARK-22693: CreateNamedStruct should not use global variables") {

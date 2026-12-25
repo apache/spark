@@ -47,7 +47,7 @@ import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.trees.TreePattern
 import org.apache.spark.sql.catalyst.trees.TreePattern.{LITERAL, NULL_LITERAL, TRUE_OR_FALSE_LITERAL}
 import org.apache.spark.sql.catalyst.types._
-import org.apache.spark.sql.catalyst.types.ops.TypeOps
+import org.apache.spark.sql.catalyst.types.ops.{TypeOps, UuidTypeOps}
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils.{instantToMicros, localTimeToNanos}
 import org.apache.spark.sql.catalyst.util.IntervalStringStyles.ANSI_STYLE
@@ -66,6 +66,9 @@ object Literal {
   val FalseLiteral: Literal = Literal(false, BooleanType)
 
   def apply(v: Any): Literal = v match {
+    case u: java.util.UUID =>
+      UuidTypeOps.checkEnabled()
+      Literal(UuidTypeOps.toCatalyst(u), UuidType)
     case i: Int => Literal(i, IntegerType)
     case l: Long => Literal(l, LongType)
     case d: Double => Literal(d, DoubleType)
@@ -125,6 +128,7 @@ object Literal {
     case JavaChar.TYPE => StringType
 
     // java classes
+    case _ if clz == classOf[java.util.UUID] => UuidType
     case _ if clz == classOf[LocalDate] => DateType
     case _ if clz == classOf[Date] => DateType
     case _ if clz == classOf[LocalTime] => TimeType()
@@ -166,6 +170,7 @@ object Literal {
 
   def create(v: Any, dataType: DataType): Literal = {
     dataType match {
+      case UuidType if v.isInstanceOf[java.util.UUID] => Literal(v)
       case _: YearMonthIntervalType if v.isInstanceOf[Period] =>
         Literal(CatalystTypeConverters.createToCatalystConverter(dataType)(v), dataType)
       case _: DayTimeIntervalType if v.isInstanceOf[Duration] =>
@@ -254,6 +259,7 @@ object Literal {
     def doValidate(v: Any, dataType: DataType): Boolean = dataType match {
       case _ if v == null => true
       case ObjectType(cls) => cls.isInstance(v)
+      case UuidType => v.isInstanceOf[Array[Byte]] && v.asInstanceOf[Array[Byte]].length == 16
       case udt: UserDefinedType[_] => doValidate(v, udt.sqlType)
       case dt => PhysicalDataType(dataType) match {
         case PhysicalArrayType(et, _) =>
@@ -368,6 +374,21 @@ object Literal {
         assert(!u.isInternal)
         FunctionRegistry.builtin.lookupFunction(
           FunctionIdentifier(u.nameParts.head), u.arguments)
+    }
+  }
+
+  /**
+   * Pads the fraction of a formatted time or timestamp `ts` with trailing zeros to `precision`
+   * digits, as the parser takes the precision of a literal from its fraction digits. A fraction
+   * with more digits is returned as is.
+   */
+  private[catalyst] def padToNanosPrecision(ts: String, precision: Int): String = {
+    val dotIdx = ts.indexOf('.')
+    if (dotIdx < 0) {
+      ts + "." + "0" * precision
+    } else {
+      val fracLen = ts.length - dotIdx - 1
+      if (fracLen < precision) ts + "0" * (precision - fracLen) else ts
     }
   }
 }
@@ -522,6 +543,7 @@ case class Literal (value: Any, dataType: DataType) extends LeafExpression {
 
   override def toString: String = value match {
     case null => "null"
+    case _ if dataType == UuidType => TypeOps(UuidType).get.format(value)
     case binary: Array[Byte] => "0x" + HexFormat.of().withUpperCase().formatHex(binary)
     case d: ArrayBasedMapData => s"map(${d.toString})"
     case other =>
@@ -544,6 +566,8 @@ case class Literal (value: Any, dataType: DataType) extends LeafExpression {
           toDayTimeIntervalString(value.asInstanceOf[Long], ANSI_STYLE, startField, endField)
         case YearMonthIntervalType(startField, endField) =>
           toYearMonthIntervalString(value.asInstanceOf[Int], ANSI_STYLE, startField, endField)
+        case _: FileType =>
+          TypeOps(dataType).get.format(value)
         case _ =>
           other.toString
       }
@@ -636,19 +660,6 @@ case class Literal (value: Any, dataType: DataType) extends LeafExpression {
     }
   }
 
-  private def padToNanosPrecision(ts: String, precision: Int): String = {
-    val dotIdx = ts.indexOf('.')
-    if (dotIdx < 0) {
-      ts + "." + "0" * precision
-    } else {
-      val fracLen = ts.length - dotIdx - 1
-      // fracLen can never exceed precision: formatNanos/formatWithoutTimeZoneNanos truncate
-      // the value to `precision` digits before formatting, and the fractionFormatter only
-      // strips trailing zeros (never adds digits); the else branch handles fracLen == precision.
-      if (fracLen < precision) ts + "0" * (precision - fracLen) else ts
-    }
-  }
-
   override def sql: String = (value, dataType) match {
     case (_, NullType | _: ArrayType | _: MapType | _: StructType) if value == null => "NULL"
     case _ if value == null => s"CAST(NULL AS ${dataType.sql})"
@@ -688,6 +699,13 @@ case class Literal (value: Any, dataType: DataType) extends LeafExpression {
     case (v: Decimal, t: DecimalType) => s"${v}BD"
     case (v: Int, DateType) =>
       s"DATE '$toString'"
+    // The parser derives TIME(7)..TIME(9) from the number of fractional digits (6 or fewer give
+    // TIME(6)), so render exactly `precision` digits: truncate the value like formatNanos does
+    // for the nanosecond timestamps, and pad back the trailing zeros the formatter strips.
+    case (v: Long, t: TimeType) if t.precision > TimeType.MICROS_PRECISION =>
+      val truncated = DateTimeUtils.truncateTimeToPrecision(v, t.precision)
+      val time = new FractionTimeFormatter().format(truncated)
+      s"TIME '${Literal.padToNanosPrecision(time, t.precision)}'"
     case (_: Long, _: TimeType) =>
       s"TIME '$toString'"
     case (v: Long, TimestampType) =>
@@ -697,9 +715,9 @@ case class Literal (value: Any, dataType: DataType) extends LeafExpression {
     // toString strips trailing zeros (display-only); pad back to exactly `precision` digits
     // here so the SQL literal round-trips correctly through the parser.
     case (_: TimestampNanosVal, t: TimestampNTZNanosType) =>
-      s"TIMESTAMP_NTZ '${padToNanosPrecision(toString, t.precision)}'"
+      s"TIMESTAMP_NTZ '${Literal.padToNanosPrecision(toString, t.precision)}'"
     case (_: TimestampNanosVal, t: TimestampLTZNanosType) =>
-      s"TIMESTAMP_LTZ '${padToNanosPrecision(toString, t.precision)}'"
+      s"TIMESTAMP_LTZ '${Literal.padToNanosPrecision(toString, t.precision)}'"
     case (i: CalendarInterval, CalendarIntervalType) =>
       s"INTERVAL '${i.toString}'"
     case (v: Array[Byte], BinaryType) => s"X'${HexFormat.of().withUpperCase().formatHex(v)}'"
@@ -733,6 +751,9 @@ case class Literal (value: Any, dataType: DataType) extends LeafExpression {
         }
       s"MAP(${keysAndValues.mkString(", ")})"
     case (v: VariantVal, variantType: VariantType) => s"PARSE_JSON('${v.toJson(timeZoneId)}')"
+    // FILE has no literal syntax; render the form of its SQL value, as for display.
+    case (_, ft: FileType) => TypeOps(ft).get.toSQLValue(value)
+    case (_, UuidType) => TypeOps(UuidType).get.toSQLValue(value)
     case _ => value.toString
   }
 }

@@ -20,6 +20,7 @@ package org.apache.spark.sql.catalyst.expressions.codegen
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.BindReferences.bindReferences
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
+import org.apache.spark.sql.catalyst.types.ops.TypeOps
 import org.apache.spark.sql.types._
 
 /**
@@ -36,12 +37,18 @@ object GenerateUnsafeProjection extends CodeGenerator[Seq[Expression], UnsafePro
   case class Schema(dataType: DataType, nullable: Boolean)
 
   /** Returns true iff we support this data type. */
-  def canSupport(dataType: DataType): Boolean = UserDefinedType.sqlType(dataType) match {
+  def canSupport(dataType: DataType): Boolean = {
+    val sqlType = UserDefinedType.sqlType(dataType)
+    TypeOps(sqlType).flatMap(_.rowRepresentationType).map(canSupport)
+      .getOrElse(canSupportDefault(sqlType))
+  }
+
+  private def canSupportDefault(dataType: DataType): Boolean = dataType match {
     case NullType => true
     case _: AnyTimestampNanoType => true
     case _: AtomicType => true
     case _: CalendarIntervalType => true
-    case t: StructType => t.forall(field => canSupport(field.dataType))
+    case StructLike(fields) => fields.forall(field => canSupport(field.dataType))
     case t: ArrayType if canSupport(t.elementType) => true
     case MapType(kt, vt, _) if canSupport(kt) && canSupport(vt) => true
     case _ => false
@@ -105,7 +112,10 @@ object GenerateUnsafeProjection extends CodeGenerator[Seq[Expression], UnsafePro
       // Match the data type the same way `writeElement` does, so types that are stored as nested
       // rows keep the if/else form.
       dt match {
-        case _: StructType | _: ArrayType | _: MapType | NullType => None
+        case StructLike(_) | _: ArrayType | _: MapType | NullType => None
+        // Framework types with a row representation are written by `writeElement` through that
+        // representation (e.g. as an InternalRow), so keep the if/else form for them.
+        case _ if TypeOps(dt).flatMap(_.rowRepresentationType).isDefined => None
         case DecimalType.Fixed(precision, scale) =>
           Some(s"$rowWriter.writeNullable($index, ${input.value}, ${input.isNull}, " +
             s"$precision, $scale);")
@@ -318,10 +328,19 @@ object GenerateUnsafeProjection extends CodeGenerator[Seq[Expression], UnsafePro
       input: String,
       index: String,
       dt: DataType,
+      writer: String): String =
+    TypeOps(dt).flatMap(_.rowRepresentationType).map(writeElement(ctx, input, index, _, writer))
+      .getOrElse(writeElementDefault(ctx, input, index, dt, writer))
+
+  private def writeElementDefault(
+      ctx: CodegenContext,
+      input: String,
+      index: String,
+      dt: DataType,
       writer: String): String = dt match {
-    case t: StructType =>
+    case StructLike(fields) =>
       writeStructToBuffer(
-        ctx, input, index, t.map(e => Schema(e.dataType, e.nullable)), writer)
+        ctx, input, index, fields.map(e => Schema(e.dataType, e.nullable)).toIndexedSeq, writer)
 
     case ArrayType(et, en) =>
       val previousCursor = ctx.freshName("previousCursor")
@@ -340,6 +359,8 @@ object GenerateUnsafeProjection extends CodeGenerator[Seq[Expression], UnsafePro
       s"$writer.write($index, $input, $precision, $scale);"
 
     case NullType => ""
+
+    case udt: UserDefinedType[_] => writeElement(ctx, input, index, udt.sqlType, writer)
 
     case _ => s"$writer.write($index, $input);"
   }

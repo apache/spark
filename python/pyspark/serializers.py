@@ -88,11 +88,12 @@ __all__ = [
 class SpecialLengths:
     END_OF_DATA_SECTION = -1
     PYTHON_EXCEPTION_THROWN = -2
-    TIMING_DATA = -3
+    METRICS_DATA = -3
     END_OF_STREAM = -4
     NULL = -5
     START_ARROW_STREAM = -6
     START_OF_INIT_MESSAGE = -8
+    START_OF_INIT_RESPONSE = -9
 
 
 class Serializer:
@@ -160,7 +161,7 @@ class FramedSerializer(Serializer):
         serialized = self.dumps(obj)
         if serialized is None:
             raise ValueError("serialized value should not be None")
-        if len(serialized) > (1 << 31):
+        if len(serialized) >= (1 << 31):
             raise ValueError("can not serialize object larger than 2G")
         write_int(len(serialized), stream)
         stream.write(serialized)
@@ -245,6 +246,8 @@ class AutoBatchedSerializer(BatchedSerializer):
     Choose the size of batch automatically based on the size of object
     """
 
+    _MAX_FRAME_SIZE = (1 << 31) - 1
+
     def __init__(self, serializer, bestSize=1 << 16):
         BatchedSerializer.__init__(self, serializer, self.UNKNOWN_BATCH_SIZE)
         self.bestSize = bestSize
@@ -258,14 +261,44 @@ class AutoBatchedSerializer(BatchedSerializer):
                 break
 
             bytes = self.serializer.dumps(vs)
-            write_int(len(bytes), stream)
-            stream.write(bytes)
-
             size = len(bytes)
+            fitted_batch_size = None
+            if size > self._MAX_FRAME_SIZE:
+                # Release the oversized payload before serializing smaller batches.
+                del bytes
+                fitted_batch_size = self._write_split_batch(vs, stream)
+            else:
+                write_int(size, stream)
+                stream.write(bytes)
+
             if size < best:
                 batch *= 2
             elif size > best * 10 and batch > 1:
                 batch //= 2
+            if fitted_batch_size is not None:
+                # Avoid another oversized batch when the next records are similar.
+                batch = min(batch, fitted_batch_size)
+
+    def _write_split_batch(self, values, stream):
+        if len(values) == 1:
+            raise ValueError("can not serialize object larger than 2G")
+        batch_size = len(values) // 2
+        offset = 0
+        while offset < len(values):
+            end = min(offset + batch_size, len(values))
+            bytes = self.serializer.dumps(values[offset:end])
+            size = len(bytes)
+            if size > self._MAX_FRAME_SIZE:
+                del bytes
+                if end - offset == 1:
+                    raise ValueError("can not serialize object larger than 2G")
+                # A short tail may contain fewer records than the nominal chunk size.
+                batch_size = (end - offset) // 2
+            else:
+                write_int(size, stream)
+                stream.write(bytes)
+                offset = end
+        return batch_size
 
     def __repr__(self):
         return "AutoBatchedSerializer(%s)" % self.serializer
@@ -365,7 +398,6 @@ if os.environ.get("PYSPARK_ENABLE_NAMEDTUPLE_PATCH") == "1":
             return (_restore, (name, fields, tuple(self)))
 
         cls.__reduce__ = __reduce__
-        cls._is_namedtuple_ = True
         return cls
 
     def _hijack_namedtuple():

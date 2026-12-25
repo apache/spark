@@ -39,7 +39,7 @@ import org.apache.spark.sql.LocalSparkSession.withSparkSession
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection, UnsafeRow}
-import org.apache.spark.sql.catalyst.util.quietly
+import org.apache.spark.sql.catalyst.util.{quietly, GenericArrayData, UuidUtils}
 import org.apache.spark.sql.execution.streaming.checkpointing.{CheckpointFileManager, ChecksumCheckpointFileManager, ChecksumFile}
 import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperatorStateInfo
 import org.apache.spark.sql.execution.streaming.runtime.StreamExecution
@@ -137,6 +137,7 @@ class RocksDBStateStoreSuite extends StateStoreSuiteBase[RocksDBStateStoreProvid
         (RocksDBConf.ROCKSDB_SQL_CONF_NAME_PREFIX + ".writeBufferSizeMB", "16"),
         (RocksDBConf.ROCKSDB_SQL_CONF_NAME_PREFIX + ".allowFAllocate", "false"),
         (RocksDBConf.ROCKSDB_SQL_CONF_NAME_PREFIX + ".compression", "zstd"),
+        (RocksDBConf.ROCKSDB_SQL_CONF_NAME_PREFIX + ".truncateLineageOnLoad", "false"),
         (SQLConf.STATE_STORE_ROCKSDB_FORMAT_VERSION.key, "4")
       )
       testConfs.foreach { case (k, v) => spark.conf.set(k, v) }
@@ -169,6 +170,7 @@ class RocksDBStateStoreSuite extends StateStoreSuiteBase[RocksDBStateStoreProvid
       assert(rocksDBConfInTask.writeBufferSizeMB == 16L)
       assert(rocksDBConfInTask.allowFAllocate == false)
       assert(rocksDBConfInTask.compression == "zstd")
+      assert(rocksDBConfInTask.truncateLineageOnLoad == false)
     }
   }
 
@@ -659,6 +661,44 @@ class RocksDBStateStoreSuite extends StateStoreSuiteBase[RocksDBStateStoreProvid
       }.toSeq
       assert(result === timerTimestamps.sorted)
       store.abort()
+    }
+  }
+
+  test("AvroStateEncoder - UUID state survives value schema evolution") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val provider = new TestStateSchemaProvider()
+      val key = new StructType().add("k", IntegerType)
+      val family = StateStore.DEFAULT_COL_FAMILY_NAME
+      def encoder(schema: StructType, version: Short): AvroStateEncoder = {
+        provider.captureSchema(family, key, schema, valueSchemaId = version)
+        new AvroStateEncoder(NoPrefixKeyStateEncoderSpec(key), schema, Some(provider), family)
+      }
+
+      val original = new StructType().add("id", UuidType)
+      val id = UuidUtils.toBytes(new UUID(Long.MinValue, -1L))
+      val writer = encoder(original, 0)
+      val project = UnsafeProjection.create(original)
+      val bytes = writer.encodeValue(project(InternalRow(id)))
+      val error = intercept[Exception] {
+        writer.encodeValue(project(InternalRow(id.dropRight(1))))
+      }
+      assert(error.getMessage.contains("cannot be written into FIXED type with size of 16 bytes"))
+
+      val evolved = original.add("ids", ArrayType(UuidType))
+      val reader = encoder(evolved, 1)
+      val old = reader.decodeValue(bytes)
+      assert(old.getBinary(0) === id)
+      assert(old.isNullAt(1))
+
+      val nil = UuidUtils.toBytes(new UUID(0L, 0L))
+      val row = UnsafeProjection.create(evolved)(
+        InternalRow(id, new GenericArrayData(Array[Any](nil, null, id))))
+      val current = reader.decodeValue(reader.encodeValue(row))
+      assert(current.getBinary(0) === id)
+      val ids = current.getArray(1)
+      assert(ids.getBinary(0) === nil)
+      assert(ids.isNullAt(1))
+      assert(ids.getBinary(2) === id)
     }
   }
 
@@ -3414,10 +3454,10 @@ class RocksDBStateStoreSuite extends StateStoreSuiteBase[RocksDBStateStoreProvid
     val threadInfo = stateMachineObj.asInstanceOf[RocksDBStateMachine].getAcquiredThreadInfo
     assert(threadInfo.isDefined,
       "acquired thread info should not be null after load")
-    val threadId = threadInfo.get.threadRef.get.get.getId
+    val threadId = threadInfo.get.threadRef.get.get.threadId
     assert(
-      threadId == Thread.currentThread().getId,
-      s"acquired thread should be curent thread ${Thread.currentThread().getId} " +
+      threadId == Thread.currentThread().threadId,
+      s"acquired thread should be current thread ${Thread.currentThread().threadId} " +
         s"after load but was $threadId")
   }
 
