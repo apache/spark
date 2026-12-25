@@ -562,46 +562,30 @@ then drops intermediate state of a window < watermark, and appends the final
 counts to the Result Table/sink. For example, the final counts of window `12:00 - 12:10` is
 appended to the Result Table only after the watermark is updated to `12:11`.
 
+##### Conditions applied before the watermark
+
 Spark can apply a condition before the watermark even when the query has it after
 `withWatermark`, for example so that the source reads less data. This can happen to any
 deterministic condition that does not reference the event-time column: an AND-ed part of a
 filter, a part of a join condition, or a condition that Spark derives itself, such as
-`isnotnull` on the key of an inner join. The watermark then follows only the rows that pass. For
-example, in
+`isnotnull` on the key of an inner join. Spark does not do this where it would change what a join
+returns, for example for a part of a left outer join's condition that reads the left input.
+
+The watermark then follows only the rows that pass. For example, in
 `words.withWatermark("timestamp", "10 minutes").where("word = 'dog' AND timestamp > '2026-12-01'")`,
-the watermark follows only the rows for `dog`. A filter written on an input before a join is
-treated the same way, whatever the type of the join. A join keeps two kinds of conditions after
-the watermark:
-
-- a part of the join's condition that reads the input whose rows without a match the join
-  returns, such as the left input of a left outer join or of a left anti join;
-- a `where` after an outer join on the columns of an input that the join fills with nulls, such
-  as the right input of a left outer join.
-
-When such a `where` drops the rows that have those nulls in a way that Spark can tell, for
-example with an AND-ed part that compares one of those columns with a value, Spark runs the join
-as an inner join, or a full outer join as a left or right outer join, and treats the join's
-condition and the `where` as it does for that join. Spark cannot tell this when the `where` drops
-those rows only through a Python UDF that Spark runs in Python, and it does not do this for an
-as-of join.
-
-Such a watermark is never later than one that follows every row, so no additional rows are
-dropped as late, but output and state cleanup can be delayed. Under the default `min` policy
-for [multiple watermarks](#policy-for-handling-multiple-watermarks), an input whose rows rarely
-pass can hold back the whole query.
+the watermark follows only the rows for `dog`. Such a watermark is never later than one that
+follows every row, so no additional rows are dropped as late, but output and state cleanup can be
+delayed. Under the default `min` policy for
+[multiple watermarks](#policy-for-handling-multiple-watermarks), an input whose rows rarely pass
+can hold back the whole query.
 
 If the watermark should follow only the rows that pass a filter, write the filter before
 `withWatermark`, so that the query states it. Do not move a condition of a join, or a `where` after
-an outer join, onto an input this way, as that can change the result. Moved onto the input whose
-rows without a match the query returns, a part of an outer or left anti join's condition that reads
-that input drops the rows that fail it, which the join otherwise returns, with nulls for an outer
-join. Moved onto an input that the join fills with nulls, a `where` on that input's columns makes
-the join return, with nulls, rows of the other input that the `where` after the join removed. If the
-query should not be held back by an input whose rows rarely pass, make sure that rows that pass keep
-arriving on each input, or, when several inputs have watermarks, consider the `max` policy, which
-drops more late rows from the slower inputs. The checkpoint fixes the policy: a query that restarts
-from its checkpoint keeps the policy it ran with, whatever the session sets, so changing the policy
-requires starting the query with a new checkpoint, which gives up its state and progress.
+an outer join, onto an input this way, as that can change the result. If the query should not be
+held back by an input whose rows rarely pass, make sure that rows that pass keep arriving on each
+input, or, when several inputs have watermarks, consider the `max` policy, which drops more late
+rows from the slower inputs. The checkpoint fixes the policy, so changing it requires starting the
+query with a new checkpoint, which gives up its state and progress.
 
 #### Types of time windows
 
@@ -1508,7 +1492,7 @@ generation of the outer result may get delayed if there no new data being receiv
 outer (both cases, left or right) output may get delayed.* The outer output can also be delayed
 while both inputs keep receiving data, when the rows of one input rarely pass a condition that
 Spark applies before its watermark; see
-[Handling Late Data and Watermarking](#handling-late-data-and-watermarking).
+[Conditions applied before the watermark](#conditions-applied-before-the-watermark).
 
 ##### Semi Joins with Watermarking
 A semi join returns values from the left side of the relation that has a match with the right.
@@ -1913,7 +1897,7 @@ accidentally dropped as too late if one of the streams falls behind the others
 the global watermark will safely move at the pace of the slowest stream and the query output will
 be delayed accordingly. An input stream can also fall behind the others while it keeps receiving
 data, when its rows rarely pass a condition that Spark applies before its watermark; see
-[Handling Late Data and Watermarking](#handling-late-data-and-watermarking).
+[Conditions applied before the watermark](#conditions-applied-before-the-watermark).
 
 However, in some cases, you may want to get faster results even if it means dropping data from the
 slowest stream. Since Spark 2.4, you can set the multiple watermark policy to choose
