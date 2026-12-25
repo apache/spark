@@ -476,11 +476,11 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * a comparison with an attribute of the same type (see [[isSameCollationAttrRefComparison]]),
    * one outside of a comparison, e.g. in `i IN (1, 2)`, is kept, and one in the correlation of a
    * subquery in a comparison is replaced. Unlike before SPARK-60983, an attribute that
-   * [[hasSignedZero]] marks is kept under an operator that can tell -0.0 from 0.0, which are
-   * equal, i.e. one that [[keepsEqualValues]] rejects, e.g. in `CAST(x * y AS STRING)` for
-   * `x = 0.0`, as [[replaceConstants]] keeps it there. [[replaceConstants]], run first, folds such
-   * an operator where it reaches it and all of its attributes get a constant, as it does for a
-   * column that can not fail, e.g. `CAST(x AS STRING)` (see its `foldOnly`).
+   * [[ExprUtils.hasSignedZero]] marks is kept under an operator that can tell -0.0 from 0.0,
+   * which are equal, i.e. one that [[keepsEqualValues]] rejects, e.g. in `CAST(x * y AS STRING)`
+   * for `x = 0.0`, as [[replaceConstants]] keeps it there. [[replaceConstants]], run first, folds
+   * such an operator where it reaches it and all of its attributes get a constant, as it does for
+   * a column that can not fail, e.g. `CAST(x AS STRING)` (see its `foldOnly`).
    */
   private def replaceConstantsInPlace(
       condition: Expression,
@@ -490,7 +490,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
     def replaceInComparison(b: BinaryComparison): Expression = {
       val canReplace = replaceableIn(b, constantsMap)
       val signed = AttributeSet(b.references.filter(a => canReplace(a) &&
-        hasSignedZero(constantsMap(a))))
+        ExprUtils.hasSignedZero(constantsMap(a))))
       // Replaces the attributes, but keeps those of `signed` under an operator that can tell
       // -0.0 from 0.0.
       def replace(e: Expression, keepsEqual: Boolean): Expression = e match {
@@ -503,18 +503,6 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
     condition.transformWithPruning(_.containsPattern(BINARY_COMPARISON)) {
       case b: BinaryComparison if !predicates.contains(b) => replaceInComparison(b)
     }
-  }
-
-  /**
-   * Whether `l` may equal a value that an operator can tell from it: a zero of a FLOAT or a
-   * DOUBLE, which equals the zero of the other sign, or any value of a type with a FLOAT or a
-   * DOUBLE in it, as this does not look into the value.
-   */
-  private def hasSignedZero(l: Literal): Boolean = (l.value, l.dataType) match {
-    case (null, _) => false
-    case (d: Double, DoubleType) => d == 0.0
-    case (f: Float, FloatType) => f == 0.0f
-    case (_, dt) => dt.existsRecursively(t => t == FloatType || t == DoubleType)
   }
 
   /**
@@ -578,7 +566,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * The rules that `spark.sql.optimizer.excludedRules` excludes. Unlike `Optimizer.batches`, this
    * does not leave out the non-excludable rules, none of which this rule checks.
    */
-  private def excludedRules: Set[String] =
+  private[optimizer] def excludedRules: Set[String] =
     conf.optimizerExcludedRules.toSeq.flatMap(Utils.stringToSeq).toSet
 
   /** The most times that [[simplify]] simplifies an expression. */

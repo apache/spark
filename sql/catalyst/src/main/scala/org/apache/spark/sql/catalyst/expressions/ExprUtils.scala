@@ -22,6 +22,7 @@ import java.util.Locale
 
 import scala.util.control.NonFatal
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
@@ -33,8 +34,8 @@ import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, CharVarcharUtils}
 import org.apache.spark.sql.errors.{DataTypeErrors, QueryCompilationErrors, QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.types.{AbstractMapType, StringTypeWithCollation}
-import org.apache.spark.sql.types.{DataType, FileType, MapType, SqlObjectType, StringType,
-  StructType, UuidType, VariantType}
+import org.apache.spark.sql.types.{DataType, DoubleType, FileType, FloatType, MapType,
+  SqlObjectType, StringType, StructType, UserDefinedType, UuidType, VariantType}
 import org.apache.spark.unsafe.types.UTF8String
 
 object ExprUtils extends EvalHelper with QueryErrorsBase {
@@ -332,4 +333,49 @@ object ExprUtils extends EvalHelper with QueryErrorsBase {
    * collation are guarded by the callers instead.
    */
   def isTotalOperator(e: Expression): Boolean = e.isTotal
+
+  /**
+   * Whether `dt` is a FLOAT or a DOUBLE, or has one in it, also in the SQL type of a
+   * user-defined type, e.g. one stored as an array of DOUBLE.
+   */
+  private[catalyst] def holdsFloating(dt: DataType): Boolean = dt.existsRecursively {
+    case u: UserDefinedType[_] => holdsFloating(u.sqlType)
+    case t => isFloatingScalar(t)
+  }
+
+  /** Whether `dt` is a FLOAT or a DOUBLE. */
+  private[catalyst] def isFloatingScalar(dt: DataType): Boolean =
+    dt == FloatType || dt == DoubleType
+
+  /** Whether `l` is a zero of a FLOAT or a DOUBLE, which equals the zero of the other sign. */
+  private[catalyst] def isFloatingZero(l: Literal): Boolean = (l.value, l.dataType) match {
+    case (d: Double, DoubleType) => d == 0.0
+    case (f: Float, FloatType) => f == 0.0f
+    case _ => false
+  }
+
+  /** The raw bits of `l`, a [[isFloatingZero]] literal, which tell -0.0 from 0.0. */
+  private[catalyst] def zeroBits(l: Literal): Long = l.value match {
+    case d: Double => java.lang.Double.doubleToRawLongBits(d)
+    case f: Float => java.lang.Float.floatToRawIntBits(f).toLong
+    case _ => throw SparkException.internalError(s"Not a FLOAT or DOUBLE zero: $l")
+  }
+
+  /** The zero of `l`, a [[isFloatingZero]] literal, with the other sign. */
+  private[catalyst] def negateZero(l: Literal): Literal = (l.value, l.dataType) match {
+    case (d: Double, DoubleType) => Literal(-d, DoubleType)
+    case (f: Float, FloatType) => Literal(-f, FloatType)
+    case _ => throw SparkException.internalError(s"Not a FLOAT or DOUBLE zero: $l")
+  }
+
+  /**
+   * Whether `l` may equal a value that an operator can tell from it: a zero of a FLOAT or a
+   * DOUBLE, or any value of a type with a FLOAT or a DOUBLE in it, as this does not look into
+   * the value.
+   */
+  private[catalyst] def hasSignedZero(l: Literal): Boolean = l.dataType match {
+    case _ if l.value == null => false
+    case DoubleType | FloatType => isFloatingZero(l)
+    case dt => holdsFloating(dt)
+  }
 }

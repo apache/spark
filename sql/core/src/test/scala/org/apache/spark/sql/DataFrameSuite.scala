@@ -32,7 +32,7 @@ import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.{InternalRow, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.MultiInstanceRelation
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Cast, EqualTo, ExpressionSet, GreaterThan, Literal, PythonUDF, ScalarSubquery}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Cast, Divide, EqualTo, ExpressionSet, GreaterThan, Literal, PythonUDF, ScalarSubquery}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, NullPropagation}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LeafNode, LocalRelation, LogicalPlan, OneRowRelation, Project}
@@ -3076,6 +3076,174 @@ class DataFrameSuite extends SharedSparkSession
           df.as("a").join(df.as("b"), $"a.x" === $"b.x" && $"b.y" === lit(10L) / $"a.y")
             .where($"a.y" === 0),
           Seq.empty)
+      }
+    }
+  }
+
+  test("SPARK-62902: a constraint that simplifies to one that cannot fail is inferred") {
+    withTempPath { dir =>
+      sql("SELECT * FROM VALUES (1, '1', 7L, 0, 1.0D, 0.0D), (2, 'x', 7L, 1, 0.0D, -0.0D), " +
+        "(3, '-0.0', 7L, 5, -0.0D, -0.0D), (4, '0.0', 7L, 0, 100.0D, 0.0D), " +
+        "(5, 'x', 1L, 0, 0.0D, 1.0D), (6, '0', 0L, 1, 1.0D, 0.0D), (7, '1', 7L, 1, 1.0D, 1.0D), " +
+        "(8, CAST(NULL AS STRING), 7L, CAST(NULL AS INT), CAST(NULL AS DOUBLE), 0.0D) " +
+        "AS t(rid, s, id, x, y, d)").coalesce(1).write.parquet(dir.getCanonicalPath)
+      withTempView("t") {
+        spark.read.parquet(dir.getCanonicalPath).createOrReplaceTempView("t")
+        // `x = 0` goes below the aggregate, so the rows where x is not 0 do not reach the
+        // condition, and the filter on `id`, the result of `max(id)`, stays above it. On rid 5
+        // (x = 0, y = 0.0, id = 1) the condition divides by zero. The binding `x = 0` turns
+        // `(10 / y > 1 AND x > 5) OR id >= 3` into `id >= 3`, which is inferred and drops that
+        // row before the division.
+        def query(condition: String): String =
+          "SELECT rid FROM (SELECT rid, s, max(id) AS id, x, y, d FROM t " +
+            s"GROUP BY rid, s, x, y, d) WHERE $condition"
+        val nz2 = query("((10 / y > 1 AND x > 5) OR id >= 3) AND x = 0")
+        // The same with the binding below a non-deterministic projection, which keeps it from
+        // the condition as well.
+        val nd = "SELECT rid FROM (SELECT * FROM (SELECT *, rand(1) AS r FROM t WHERE x = 0) " +
+          "WHERE r >= 0) WHERE ((10 / y > 1 AND x > 5) OR id >= 3)"
+        // `d = -0.0D` also holds for 0.0. Both signs of it simplify to the same constraint
+        // here, which holds for either.
+        val q1070 = query(
+          "((((CAST(d * y AS STRING) = '-0.0' OR coalesce(10 / y, CAST(id AS DOUBLE)) > " +
+          "0) AND (CAST(d AS STRING) = '-0.0' AND coalesce(CASE WHEN CAST(d AS STRING) = " +
+          "'0.0' THEN NULL ELSE -1.0D END, CAST(id AS DOUBLE), 10 / y) > 0)) OR (NOT (id " +
+          "< 3) OR d > 5.0D))) AND d = -0.0D")
+        // For q1240 and q0939 the two signs give different constraints, or one that can fail.
+        val q1240 = query(
+          "s = 'x' AND d = -0.0D AND ((NOT ((10 / (id - 7) > 0 AND id < 3)) AND ((10 / y " +
+          "> 1 AND coalesce(CASE WHEN CAST(d AS STRING) = '0.0' THEN NULL ELSE -1.0D " +
+          "END, CAST(id AS DOUBLE), 10 / y) > 0) OR (id < 3 OR coalesce(CASE WHEN CAST(d " +
+          "AS STRING) = '0.0' THEN NULL ELSE -1.0D END, CAST(id AS DOUBLE), 10 / y) > " +
+          "0))))")
+        val q0939 = query(
+          "((((10 / (id - 7) > 0 AND d > 5.0D) OR (id > 0 OR 10 / x > 1)) OR ((CAST(d * " +
+          "y AS STRING) = '-0.0' OR CAST(d AS STRING) = '-0.0') AND CAST(y AS STRING) = " +
+          "'0.0'))) AND s = 'x' AND d = -0.0D")
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+          Seq("true", "false").foreach { codegen =>
+            withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+              checkAnswer(sql(nz2), Seq(Row(1), Row(4)))
+              // BooleanSimplification drops the conjunct that `id >= 3` implies, so the division
+              // is gone from the plan.
+              val conditions = sql(nz2).queryExecution.optimizedPlan.collect {
+                case f: Filter => f.condition
+              }
+              assert(conditions.nonEmpty && !conditions.exists(_.exists(_.isInstanceOf[Divide])),
+                conditions)
+              checkAnswer(sql(nd), Seq(Row(1), Row(4)))
+              checkAnswer(sql(q1070), Seq(1, 2, 3, 4, 8).map(Row(_)))
+              Seq(q1240, q0939).foreach { q =>
+                val e = intercept[SparkArithmeticException](sql(q).collect())
+                checkError(e, condition = "DIVIDE_BY_ZERO",
+                  parameters = Map("config" -> "\"spark.sql.ansi.enabled\""),
+                  queryContext = Array(ExpectedContext(fragment = "10 / (id - 7)")))
+              }
+              withSQLConf(SQLConf.LEGACY_INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "true") {
+                checkAnswer(sql(nz2), Seq(Row(1), Row(4)))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62902: no filter is inferred from parts that differ only in the sign of a zero") {
+    withTempPath { dir =>
+      sql("SELECT * FROM VALUES (1, 7L, 0, 1.0D, 0.0D), (2, 7L, 1, 0.0D, -0.0D), " +
+        "(3, 7L, 5, -0.0D, -0.0D), (4, 7L, 0, 100.0D, 0.0D), (5, 1L, 0, 0.0D, 1.0D) " +
+        "AS t(rid, id, x, y, d)").coalesce(1).write.parquet(dir.getCanonicalPath)
+      withTempView("t") {
+        spark.read.parquet(dir.getCanonicalPath).createOrReplaceTempView("t")
+        // On rid 3 (y = -0.0, d = -0.0), `coalesce(y, 1.0D) - d` is 0.0 and
+        // `coalesce(y, 1.0D) - (-d)` is -0.0, so the first disjunct holds there. With `d = 0.0D`
+        // substituted, the two sides differ only in the sign of a zero, which a Literal takes as
+        // equal, so a rule that merges equal parts would turn it into FALSE, and the filter
+        // `x > 5` would drop that row.
+        def startsWithZero(e: String): String = s"startswith(CAST(coalesce(y, 1.0D) - $e AS " +
+          "STRING), '0')"
+        val zeroBinding = "SELECT rid FROM (SELECT *, rand(1) AS r FROM t WHERE d = 0.0D) " +
+          s"WHERE ((${startsWithZero("d")} AND NOT ${startsWithZero("(-d)")}) OR x > 5 OR " +
+          "(d > 1.0D AND 10 / y > 1)) AND r >= 0"
+        // The same with written zeros, which differ only in their signs once `id = 7` is
+        // substituted and folded.
+        val intBinding = "SELECT rid FROM (SELECT *, rand(1) AS r FROM t WHERE id = 7) " +
+          s"WHERE ((${startsWithZero("IF(id = 7, -0.0D, 1.0D)")} AND NOT " +
+          s"${startsWithZero("IF(id = 7, 0.0D, 2.0D)")}) OR x > 5 OR (id < 0 AND 10 / y > 1)) " +
+          "AND r >= 0"
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+          Seq("true", "false").foreach { codegen =>
+            withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+              checkAnswer(sql(zeroBinding), Seq(Row(3)))
+              checkAnswer(sql(intBinding), Seq(Row(3)))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62902: no filter is inferred with the sign of a zero that an aggregate drops") {
+    withTempPath { dir =>
+      sql("SELECT * FROM VALUES (1, -0.0D, 5, 1.0D), (2, 0.0D, 5, 1.0D), (3, -0.0D, 7, 2.0D), " +
+        "(4, 1.0D, 200, 2.0D) AS t(rid, d, x, y)").coalesce(1).write.parquet(dir.getCanonicalPath)
+      withTempView("t") {
+        spark.read.parquet(dir.getCanonicalPath).createOrReplaceTempView("t")
+        // The aggregate makes the key `d` of rid 1 0.0, so `CAST(d AS STRING) = '-0.0'`, which
+        // holds below it, does not hold above it: as a filter above the aggregate, the
+        // constraint of the Filter below with `x = 5` substituted would drop rid 1. In `failable`
+        // the constraint can fail, so only its simplified form could be added. Neither is added,
+        // as a cast of a DOUBLE to STRING can tell the signs of a zero apart
+        // (`Cast.isTotalCast`). The query reads `d` above the aggregate, so that the filter could
+        // be placed there.
+        def query(condition: String): String =
+          "SELECT rid, CAST(d AS STRING) FROM (SELECT *, rand(1) AS r FROM " +
+            "(SELECT rid, d, x, y FROM t WHERE " +
+            s"CAST(d AS STRING) = '-0.0' OR $condition GROUP BY rid, d, x, y)) " +
+            "WHERE x = 5 AND r >= 0"
+        val total = query("x > 100")
+        val failable = query("(x > 100 AND 10 / y > 1)")
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+          Seq("true", "false").foreach { codegen =>
+            withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+              checkAnswer(sql(total), Seq(Row(1, "0.0")))
+              checkAnswer(sql(failable), Seq(Row(1, "0.0")))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62902: no filter is simplified from a constraint that a union keeps") {
+    withTempPath { dir =>
+      sql("SELECT * FROM VALUES (1.0D, 1.0D, 5), (0.0D, 2.0D, 7) AS a(d, y, w)")
+        .coalesce(1).write.parquet(s"${dir.getCanonicalPath}/a")
+      sql("SELECT * FROM VALUES (0.0D, -0.0D, 1.0D, 0), (0.0D, 0.0D, 2.0D, 3) AS b(d, e, y, w)")
+        .coalesce(1).write.parquet(s"${dir.getCanonicalPath}/b")
+      withTempView("a", "b") {
+        Seq("a", "b").foreach { t =>
+          spark.read.parquet(s"${dir.getCanonicalPath}/$t").createOrReplaceTempView(t)
+        }
+        // The union keeps the constraint of `a`, which `b` infers through `d = e`, so it holds
+        // for the rows of `b` only up to the sign of a zero: for (0.0, -0.0, 1.0, 0) the
+        // condition of `b` holds, as `CAST(e AS STRING)` is '-0.0', while the constraint with
+        // `d` does not. With `d = 0.0D` above the union, both signs simplify the constraint to
+        // `w > 0`, which would drop that row.
+        val signs = "(10 / y > 1 AND CAST(%s AS STRING) = '-0.0' AND CAST(d AS STRING) = " +
+          "'0.0') OR w > 0"
+        val query = "SELECT d, y, w FROM (SELECT d, y, w, rand(1) AS r FROM (" +
+          s"SELECT d, y, w FROM a WHERE ${signs.format("d")} UNION ALL " +
+          s"SELECT d, y, w FROM b WHERE d = e AND (${signs.format("e")}))) " +
+          "WHERE r >= 0 AND d = 0.0D"
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+          Seq("true", "false").foreach { codegen =>
+            withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+              checkAnswer(sql(query), Seq(Row(0.0, 2.0, 7), Row(0.0, 1.0, 0), Row(0.0, 2.0, 3)))
+            }
+          }
+        }
       }
     }
   }
