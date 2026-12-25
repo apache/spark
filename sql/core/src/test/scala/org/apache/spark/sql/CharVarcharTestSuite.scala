@@ -35,11 +35,12 @@ import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate, Filter, LogicalPlan, OneRowRelation, Project
 }
-import org.apache.spark.sql.catalyst.trees.TreePattern
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.SchemaRequiredDataSource
-import org.apache.spark.sql.connector.catalog.{CatalogV2Util, InMemoryPartitionTableCatalog}
+import org.apache.spark.sql.connector.catalog.{
+  CatalogV2Util, InMemoryPartitionTableCatalog, InMemoryRowLevelOperationTableCatalog
+}
 import org.apache.spark.sql.execution.datasources.{ApplyCharTypePadding, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.{
   DataSourceV2Relation, DataSourceV2ScanRelation, PushDownUtils
@@ -745,8 +746,8 @@ trait CharVarcharTestSuite extends QueryTest {
         ("c IN (c5, s)", true),
         ("c IN (s, c5)", true),
         ("c IN (s)", false)))
-      // The padding of a struct refers to it once per field and in its NULL check, so a struct
-      // that is an outer reference is evaluated once and the padding refers to that.
+      // The padding of a struct refers to it once per field and in its NULL check, also when it is
+      // an outer reference.
       Seq("t.c = t2.c5", "t.c IN (t2.c5, t2.s)").foreach { cond =>
         checkAnswer(
           sql(s"SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM t AS t2 WHERE $cond)"),
@@ -4742,9 +4743,9 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
       sql("INSERT INTO st VALUES (struct('a'), struct('a'), struct('a'))")
       sql("INSERT INTO ar VALUES (array('a'), array('a'), array('a'))")
       val condition = "n1.c IN (n2.c5, n2.s)"
-      // An unaliased subquery is named after its outer references. The split IN refers to the
-      // outer `n1.c` once, as the IN that it splits does, so the subqueries keep their names,
-      // whether the IN is split or not.
+      // An unaliased subquery is named after its outer references, which are collected before
+      // the comparisons of the subquery are padded, so the subqueries keep their names, whether
+      // the IN is split or not.
       val unaliased = s"SELECT EXISTS (SELECT 1 FROM n2 WHERE $condition), " +
         s"(SELECT count(*) FROM n2 WHERE $condition), (SELECT $condition FROM n2) FROM n1"
       val n1 = spark.createDataFrame(spark.table("n1").collectAsList(), spark.table("n1").schema)
@@ -4782,7 +4783,7 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
     }
   }
 
-  test("char type comparison: padding refers to an outer column once") {
+  test("char type comparison: padding keeps the outer references of a subquery") {
     withTable("n1", "n2", "st") {
       sql(s"CREATE TABLE n1(c CHAR(2), d STRING) USING $format")
       sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
@@ -4801,18 +4802,14 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
         "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c IN (n2.c5, n2.s, n1.c)) FROM n1",
         Row(true),
         Seq("exists(c, c)"))
-      // The analyzed plan evaluates the outer column once in a `With` that the padding refers to,
-      // and the optimizer inlines it before it decorrelates the subquery.
-      Seq(
-        "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c IN (n2.c5, n2.s)) FROM n1",
-        "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE st.c = st2.c5) FROM st"
-      ).foreach { query =>
-        val qe = sql(query).queryExecution
-        def withExpressions(plan: LogicalPlan): Seq[LogicalPlan] = plan.collectWithSubqueries {
-          case p if p.expressions.exists(_.containsPattern(TreePattern.WITH_EXPRESSION)) => p
-        }
-        assert(withExpressions(qe.analyzed).nonEmpty, s"$query:\n${qe.analyzed}")
-        assert(withExpressions(qe.optimizedPlan).isEmpty, s"$query:\n${qe.optimizedPlan}")
+      // The padded equality of a struct that is an outer reference is still an equality. Without
+      // the decorrelation framework, the analyzer accepts a correlated predicate below an
+      // aggregate only if it is such an equality.
+      withSQLConf(SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "false") {
+        checkAnswerInEachAnalyzer(
+          "SELECT (SELECT count(*) FROM st AS st2 WHERE st.c = st2.c5) FROM st",
+          Row(1),
+          Seq("scalarsubquery(c)"))
       }
     }
   }
@@ -4858,6 +4855,24 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
     super.sparkConf
       .set("spark.sql.catalog.testcat", classOf[InMemoryPartitionTableCatalog].getName)
       .set(SQLConf.DEFAULT_CATALOG.key, "testcat")
+  }
+
+  test("char type comparison: UPDATE whose correlated IN list is split") {
+    withSQLConf(
+        "spark.sql.catalog.rowlevel" -> classOf[InMemoryRowLevelOperationTableCatalog].getName,
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+      withTable("rowlevel.t", "n2") {
+        sql("CREATE TABLE rowlevel.t(pk INT, c CHAR(2))")
+        sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
+        sql("INSERT INTO rowlevel.t VALUES (1, 'a'), (2, 'b')")
+        sql("INSERT INTO n2 VALUES ('a', 'zz')")
+        // The condition pads each reference to the target in place, also in a subquery that
+        // splits an IN, so the UPDATE reads the target once.
+        sql("UPDATE rowlevel.t SET pk = pk + 10 " +
+          "WHERE EXISTS (SELECT 1 FROM n2 WHERE t.c IN (n2.c5, n2.s))")
+        checkAnswer(spark.table("rowlevel.t"), Seq(Row(11, "a "), Row(2, "b ")))
+      }
+    }
   }
 
   test("SPARK-58794: VARCHAR widen and CHAR->VARCHAR under standardSemantics") {
