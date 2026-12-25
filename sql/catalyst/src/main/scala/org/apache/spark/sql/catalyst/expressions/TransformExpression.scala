@@ -38,6 +38,16 @@ import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.types.{AnsiIntervalType, ArrayType, DataType, DatetimeType, DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegerType, MapType, StructType, TimestampFamily, TimeType, UpCastRule, UserDefinedType, YearMonthIntervalType}
 
 /**
+ * Stands for a `FLOAT` or `DOUBLE` literal in an expression shape
+ * (`TransformExpression.expressionShape`), so that shapes compare the literal by its bits. A shape
+ * is only compared, never evaluated.
+ */
+private[sql] case class FloatingPointLiteralBits(bits: Long, dataType: DataType)
+  extends LeafExpression with Unevaluable {
+  override def nullable: Boolean = false
+}
+
+/**
  * The identity of a partition transform: what [[TransformExpression.isSameFunction]] compares, and
  * what [[TransformExpression.reducedWith]] stores to name the key space a reduce produced. Both
  * questions are answered by this one value, so "same function" and "same reduced key space" cannot
@@ -909,11 +919,19 @@ object TransformExpression extends Logging {
 
   /**
    * `e` with its one column replaced by a placeholder, so that `x + 1` and `y + 1` compare equal;
-   * None when `e` is unresolved, references other than one column, or is not deterministic.
+   * None when `e` is unresolved, references other than one column, or is not deterministic. A
+   * `FLOAT` or `DOUBLE` literal stands as its bits ([[FloatingPointLiteralBits]]), since `Literal`
+   * equality equates `0.0` with `-0.0`, and every NaN with every other (SPARK-62196), which the
+   * expression can tell apart, e.g. `CAST(0.0D / a AS STRING)` and `CAST(-0.0D / a AS STRING)`.
    */
   private[sql] def expressionShape(e: Expression): Option[Expression] =
     if (e.resolved && e.deterministic && e.references.size == 1) {
-      Some(QueryPlan.normalizeExpressions(e, e.references.toSeq))
+      Some(QueryPlan.normalizeExpressions(e, e.references.toSeq).transform {
+        case Literal(d: Double, DoubleType) =>
+          FloatingPointLiteralBits(java.lang.Double.doubleToRawLongBits(d), DoubleType)
+        case Literal(f: Float, FloatType) =>
+          FloatingPointLiteralBits(java.lang.Float.floatToRawIntBits(f), FloatType)
+      })
     } else {
       None
     }

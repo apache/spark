@@ -11698,6 +11698,50 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-50593: layouts over expressions that differ only in a signed zero are not paired") {
+    // Each broadcast join expands its scan's layout over `CAST(... / a AS STRING)`, one over 0.0D
+    // and one over -0.0D, which put a row under different keys: `0.0` and `-0.0` swap between
+    // them. Paired, the outer join would read the wrong partitions and lose both rows. Over the
+    // same literal on both sides, the layouts still pair with no shuffle.
+    val cols = Array(Column.create("k", StringType), Column.create("id", IntegerType))
+    val layouts = Seq(
+      "bucket" -> bucket(8, "k"),
+      "truncate" -> Expressions.apply("truncate", Expressions.column("k"), Expressions.literal(3)))
+    for ((kind, layout) <- layouts; side <- Seq("l1", "r1", "s1", "t1")) {
+      createTable(s"${side}_$kind", cols, Array(layout))
+      val keys = if (side == "l1" || side == "r1") {
+        "('0.0', 1), ('-0.0', 2)"
+      } else {
+        "('2.0', 1), ('-2.0', 2)"
+      }
+      sql(s"INSERT INTO testcat.ns.${side}_$kind VALUES $keys")
+    }
+    Seq("l2", "r2").foreach { table =>
+      createTable(table, Array(Column.create("a", IntegerType)), Array.empty)
+      sql(s"INSERT INTO testcat.ns.$table VALUES (1), (-1)")
+    }
+    def joined(left: String, leftKey: String, right: String, rightKey: String): DataFrame = sql(
+      s"""SELECT /*+ SHUFFLE_MERGE(R) */ L.a, L.id, R.id FROM
+         |(SELECT /*+ BROADCAST(l2) */ l2.a, t.id FROM testcat.ns.$left t
+         |  JOIN testcat.ns.l2 l2 ON t.k = CAST($leftKey AS STRING)) L
+         |JOIN
+         |(SELECT /*+ BROADCAST(r2) */ r2.a, t.id FROM testcat.ns.$right t
+         |  JOIN testcat.ns.r2 r2 ON t.k = CAST($rightKey AS STRING)) R
+         |ON L.a = R.a""".stripMargin)
+    for ((kind, _) <- layouts; aqe <- Seq("false", "true")) {
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+        val zeros = joined(s"l1_$kind", "0.0D / l2.a", s"r1_$kind", "-0.0D / r2.a")
+        checkAnswer(zeros, Seq(Row(1, 1, 2), Row(-1, 2, 1)))
+        assert(collectAllShuffles(stripAQEPlan(zeros.queryExecution.executedPlan)).size == 2,
+          s"$kind, AQE $aqe")
+        val same = joined(s"s1_$kind", "2.0D * l2.a", s"t1_$kind", "2.0D * r2.a")
+        checkAnswer(same, Seq(Row(1, 1, 1), Row(-1, 2, 2)))
+        assert(collectAllShuffles(stripAQEPlan(same.queryExecution.executedPlan)).isEmpty,
+          s"$kind, AQE $aqe")
+      }
+    }
+  }
+
   test("SPARK-50593: a truncate scan keeps SPJ through an alias of its column and a constant " +
       "of its width") {
     // `2 AS w` has the width's value, so an alias projection that mapped the width to `w` would

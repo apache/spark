@@ -496,6 +496,37 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("SPARK-50593: a float literal inside a column expression is compared by its bits") {
+    // `Literal` equality equates 0.0 with -0.0 and every NaN with every other, which
+    // `CAST(0.0D / a AS STRING)` and `CAST(-0.0D / a AS STRING)` tell apart.
+    def t(column: Expression): TransformExpression =
+      TransformExpression(new NamedFunction("test.truncate"), Seq(column, Literal(3)), BitSet(1))
+    def divided(value: Double, x: Expression): TransformExpression =
+      t(Cast(Divide(Literal(value), Cast(x, DoubleType)), StringType))
+    val otherNaN = java.lang.Double.longBitsToDouble(0x7ff8000000000001L)
+
+    assert(!divided(0.0, a).isSameFunction(divided(-0.0, b)))
+    assert(!divided(Double.NaN, a).isSameFunction(divided(otherNaN, b)))
+    assert(!t(Coalesce(Seq(Cast(a, FloatType), Literal(0.0f))))
+      .isSameFunction(t(Coalesce(Seq(Cast(b, FloatType), Literal(-0.0f))))))
+    val otherFloatNaN = java.lang.Float.intBitsToFloat(0x7fc00001)
+    assert(!t(Coalesce(Seq(Cast(a, FloatType), Literal(Float.NaN))))
+      .isSameFunction(t(Coalesce(Seq(Cast(b, FloatType), Literal(otherFloatNaN))))))
+    // Nor does a float literal match a `BIGINT` literal of its bits, which `hash` takes too.
+    assert(!t(Murmur3Hash(Seq(a, Literal(0.0)), 42))
+      .isSameFunction(t(Murmur3Hash(Seq(b, Literal(0L)), 42))))
+    // The same literal, and an expression without one, keep matching over another column.
+    assert(divided(-0.0, a).isSameFunction(divided(-0.0, b)))
+    assert(t(Add(a, Literal(1))).isSameFunction(t(Add(b, Literal(1)))))
+  }
+
+  test("SPARK-50593: a non-deterministic column expression has no identity") {
+    val random = Add(a, Cast(Rand(Literal(1L)), IntegerType))
+    val t = TransformExpression(
+      new NamedFunction("test.truncate"), Seq(random, Literal(3)), BitSet(1))
+    assert(t.functionId.isEmpty)
+  }
+
   test("SPARK-50593: parameter positions, not literals, say which arguments are parameters") {
     // `bucket(8, id)` over a literal key has the key in its column's place. Only the count is a
     // parameter, and a literal column gives the transform no identity of its own.
