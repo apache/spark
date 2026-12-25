@@ -98,48 +98,53 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     the single join for such a query, start it from a new checkpoint location.
 
 - Since Spark 4.5, a new streaming query plans a stream-stream left semi join whose left input
-  is a streaming union as one join per union input in every micro-batch, as Spark 4.3 does, so
-  each join drops late rows of its union input, and evicts its state, by that input's own
+  is a streaming union as one join per union input in every micro-batch, as Spark 4.4 and 4.3
+  do, so each join drops late rows of its union input, and evicts its state, by that input's own
   watermark (see [SPARK-62903](https://issues.apache.org/jira/browse/SPARK-62903)). The joins
   read the same source data, and the query keeps one offset-log entry per source. When the
   joins can't share one scan of the right input, for example when the union inputs filter on
   different keys, each join scans it, and the right input's `numInputRows` counts its rows once
   per join. The joined rows are not affected.
   - Each join reads its own copy of the right input, so the query plans one join per union input
-    only when the copies give the same rows, or differ only in the ways listed below, in which
-    Spark 4.3 also lets them differ. The right input can then hold projections, filters,
-    watermarks, unions, repartitions, sorts, `distinct`, `explode` and other generators, time
-    windows, views and hints, with deterministic expressions, over streaming sources or batch
-    data (in-memory data, files and tables, read by each join, as in Spark 4.3). It can also
-    hold `dropDuplicates`, `dropDuplicatesWithinWatermark`, aggregations, and a join of streams
-    or of a stream with a batch input: each join keeps its own copy of the state, so the state
-    is as large as one copy times the number of union inputs. It can also hold a limit or a
-    sample. The copies can keep different rows when a deduplication uses only some of the
-    columns and several rows with a key differ in the other columns, when a limit or a sample
-    keeps some of the rows, when an aggregate function depends on the order of its rows, such as
-    a sum of doubles, `first` or `collect_list` (not reproduced in a probe), when a table changes
-    between the reads of two joins, and when a source gives other rows on each scan. This is as
-    in Spark 4.3. The current
-    time and date, such as `current_timestamp()` and `current_date()`, count as deterministic,
-    since every copy reads the timestamp of the micro-batch. A right input with a window, an
-    operator that runs user code, such as a typed `map` or `mapInPandas`, or a non-deterministic
-    expression, such as `rand()`, `uuid()` or `input_file_name()`, is not copied. Then every
-    stream-stream left semi join of the query stays one join over the union. It also stays one
-    join when an input of the union holds a stream-stream inner or outer join, which the split
-    join would be pushed through: its output has no cutoff on the event time that the semi join
-    reads, and the query would fail to start.
+    only when the copies give the same rows, or differ only in the ways listed below, in which Spark
+    4.3 also lets them differ. The right input can then hold projections, filters, watermarks,
+    unions, repartitions, sorts, `distinct`, `explode` and other generators, time windows
+    (`window()`), views and hints, with deterministic expressions, over streaming sources or batch
+    data (in-memory data, files and tables, read by each join, as in Spark 4.3). It can also hold
+    `dropDuplicates`, `dropDuplicatesWithinWatermark`, aggregations, and a join of streams or of a
+    stream with a batch input: each join keeps its own copy of the state, so the state is as large
+    as one copy times the number of union inputs. It can also hold a limit or a sample. The copies
+    can keep different rows when a deduplication uses only some of the columns and several rows with
+    a key differ in the other columns, when a limit or a sample keeps some of the rows, when an
+    aggregate function depends on the order of its rows, such as a sum of doubles, `first` or
+    `collect_list` (not reproduced in a probe), when a table changes between the reads of two joins,
+    and when a source gives other rows on each scan. This is as in Spark 4.3. The current time and
+    date, such as `current_timestamp()` and `current_date()`, count as deterministic, since every
+    copy reads the timestamp of the micro-batch. A right input with a window function, an operator
+    that runs user code, such as a typed `map` or `mapInPandas`, or a non-deterministic expression,
+    such as `rand()`, `uuid()` or `input_file_name()`, is not copied, also when its copies would
+    give the same rows, for example with `rand() >= 0`. Then every stream-stream left semi join of
+    the query that has a union on its left side is planned as one join over the union, where Spark
+    4.4 and 4.3 plan one join per union input. It is also planned as one join when an input of the
+    union holds a stream-stream inner, left outer or right outer join, or a streaming aggregation
+    that groups by a column, including `distinct`, which the split join can be pushed through: below
+    a join, its output has no cutoff on the event time that the semi join reads, and the query would
+    fail to start, and below an aggregation, the join can move below it in a micro-batch in which
+    the right input has no data, which fails the query. An input of the union with a full outer join
+    is split.
   - The query decides this once, when it first starts, and the checkpoint records it. So the
     number of joins stays the same in every micro-batch and across restarts, also when the
     query changes later. If a restarted query adds a non-deterministic expression, such as
     `rand()`, to the right input of a join that was split, the copies can give different rows,
     as in Spark 4.3. After such a change, start the query from a new checkpoint location.
-  - Each join judges its union input by that input's own watermark, so some new queries that ran
-    as one join now fail when they start. A stateful operator after the join that reads a column
-    that only some union inputs watermark fails with
-    `STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF`. A join condition that bounds a union column
-    by a column of the right input without a watermark fails with
-    `STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE`. As one join, such a query could drop rows
-    of a union input that are on time by that input's own watermark, without an error.
+  - Each join judges its union input by that input's own watermark, and Spark 4.4 runs such a
+    query without the start-time checks below, so some new queries that ran on Spark 4.4 now fail
+    when they start. A stateful operator after the join that reads a column that only some union
+    inputs watermark fails with `STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF`. A join condition
+    that bounds a union column by a column of the right input without a watermark fails with
+    `STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE`. A query that keeps one join judges every
+    union input by the first input's watermark, so it can drop rows of another input that are on
+    time by their own watermark, without an error.
   - Queries restarted from existing checkpoints keep the plan rules of the Spark version that
     wrote them, including the cases in which that version fails.
 

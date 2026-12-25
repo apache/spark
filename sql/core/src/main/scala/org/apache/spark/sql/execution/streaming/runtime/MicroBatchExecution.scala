@@ -588,14 +588,14 @@ class MicroBatchExecution(
    * A new query splits a stream-stream left semi join over a streaming Union per Union child only
    * when the copies of the join's right input give the same rows, apart from the cases that
    * `canCopyRightInput` lists, and when no Union input holds a stream-stream join or a streaming
-   * aggregation that the split semi join would be pushed through (SPARK-62903). The query decides
+   * aggregation that the split semi join can be pushed through (SPARK-62903). The query decides
    * it once, from its analyzed plan, before the offset log records
    * `canPushStatefulLeftSemiJoinThroughStreamingUnion`: in a micro-batch in which a source has no
    * data, the optimizer can remove operators of the right input before it splits the join, or move
    * the join below an aggregation, so a decision made in each micro-batch could change the number
    * of joins or the order of the stateful operators. A query with such a join keeps every
-   * stream-stream left semi join above a streaming Union, as before Spark 4.5. On restart the
-   * checkpoint's value applies.
+   * stream-stream left semi join above a streaming Union, which plans one join where Spark 4.4
+   * and 4.3 split it. On restart the checkpoint's value applies.
    */
   private def applyLeftSemiJoinSplitGuardrail(streamConf: SQLConf): Unit = {
     val split = SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION
@@ -605,7 +605,7 @@ class MicroBatchExecution(
       logWarning(log"Setting ${MDC(CONFIG, split.key)} to false because a stream-stream left " +
         log"semi join over a streaming union can't be split safely: the copies of its right " +
         log"input can give different rows, or a union input holds a stream-stream join or a " +
-        log"streaming aggregation that a split join would be pushed through. The query keeps " +
+        log"streaming aggregation that a split join can be pushed through. The query keeps " +
         log"one join over a union, which judges every union input's rows by the first input's " +
         log"watermark, so it can drop rows that are on time by their own input's watermark.")
       streamConf.setConf(split, false)

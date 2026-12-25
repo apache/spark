@@ -688,6 +688,116 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     assert(visible(result.rows).toSet.subsetOf(batchAnswer(query, batches).toSet), result.rows)
   }
 
+  private val splitKey = SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION.key
+
+  private def recordedSplit(checkpoint: File): Option[String] = {
+    val offsetLog = new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath)
+    offsetLog.getLatest().get._2.metadataOpt.get.conf.get(splitKey)
+  }
+
+  // Registers the inputs as the views `a_v`, `b_v` and `r_v`, for a query in SQL.
+  private def sqlQuery(sql: String)(in: Inputs): DataFrame = {
+    in("a").createOrReplaceTempView("a_v")
+    in("b").createOrReplaceTempView("b_v")
+    in("r").createOrReplaceTempView("r_v")
+    spark.sql(sql)
+  }
+
+  test("a left semi join without a union does not make the join over a union keep one join") {
+    // The second join has a non-deterministic right input, which only matters for a join over a
+    // union: it has nothing to split, so the query records true and splits the first join.
+    val query = (in: Inputs) => {
+      val overUnion = in("a").union(in("b"))
+        .join(in("r"), expr("k = rk AND rt < t2"), "left_semi")
+      val single = in("a").join(in("r").filter(rand() > 0.5), expr("k = rk AND rt < t2"),
+        "left_semi")
+      overUnion.union(single).select($"k", $"t1".cast("long"), $"t2".cast("long"))
+    }
+    withTempDir { dir =>
+      withBaseConfs() {
+        val result = run(query, Streams(), warmup, Some(dir.getCanonicalPath))
+        // Two joins for the first, and one for the second.
+        assert(result.joinsPerBatch.forall(_ == 3), result.joinsPerBatch)
+      }
+      assert(recordedSplit(dir) === Some("true"))
+    }
+  }
+
+  test("a SQL DISTINCT union input keeps one join in every micro-batch") {
+    // A SQL `SELECT DISTINCT` is a Distinct in the analyzed plan, and an aggregation in the
+    // optimized plan, where a split semi join would move below it in a micro-batch in which r has
+    // no data, and the query would fail to load its state (CANNOT_LOAD_STATE_STORE).
+    withTempView("a_v", "b_v", "r_v") {
+      val query = sqlQuery(
+        """SELECT u.k, u.t1 FROM
+          |  (SELECT DISTINCT k, t1 FROM a_v UNION ALL SELECT DISTINCT k, t2 FROM b_v) u
+          |LEFT SEMI JOIN r_v ON u.k = r_v.rk AND u.t1 = r_v.rt""".stripMargin) _
+      val batches = Seq(
+        Batch(a = Seq((8, 200L, 200L)), b = Seq((9, 0L, 200L)), r = Seq((7, 200L, 0L))),
+        // r has no data.
+        Batch(a = Seq((6, 210L, 210L)), b = Seq((2, 0L, 210L))),
+        Batch(a = Seq((3, 220L, 220L)), b = Seq((4, 0L, 220L)), r = Seq((3, 220L, 0L))),
+        Batch(a = Seq((5, 230L, 230L)), b = Seq((1, 0L, 230L)))) ++ flush
+      val result = newQuery(query, batches)
+      assert(result.joinsPerBatch.forall(_ == 1), result.joinsPerBatch)
+      assert(visible(result.rows).toSet.subsetOf(batchAnswer(query, batches).toSet), result.rows)
+    }
+  }
+
+  test("a CTE in SQL is judged like the same query without it") {
+    withTempView("a_v", "b_v", "r_v") {
+      // The right input is a CTE reference: it is inlined before the copy check, so the join is
+      // split, and b's row, which is late by t1 but on time by its own t2, is joined.
+      val rightInCte = sqlQuery(
+        """WITH r AS (SELECT rk, rt FROM r_v WHERE rk > 0)
+          |SELECT k, CAST(t1 AS BIGINT) AS t1, CAST(t2 AS BIGINT) AS t2 FROM
+          |  (SELECT k, t1, t2 FROM a_v UNION ALL SELECT k, t1, t2 FROM b_v) u
+          |LEFT SEMI JOIN r ON u.k = r.rk AND r.rt < u.t2""".stripMargin) _
+      val result = checkSplit(rightInCte, allBatches, joins = 2)
+      assert(visible(result.rows).contains("[1,150,400]"), result.rows)
+      // A union input that is a streaming aggregation in a CTE is not hidden by the reference.
+      val aggregateInCte = sqlQuery(
+        """WITH ga AS (SELECT k, t1, count(*) AS n FROM a_v GROUP BY k, t1),
+          |     gb AS (SELECT k, t2, count(*) AS n FROM b_v GROUP BY k, t2)
+          |SELECT u.k, u.t1, u.n FROM
+          |  (SELECT k, t1, n FROM ga UNION ALL SELECT k, t2, n FROM gb) u
+          |LEFT SEMI JOIN r_v ON u.k = r_v.rk AND u.t1 = r_v.rt""".stripMargin) _
+      val batches = Seq(
+        Batch(a = Seq((8, 200L, 200L)), b = Seq((9, 0L, 200L)), r = Seq((7, 200L, 0L))),
+        // r has no data.
+        Batch(a = Seq((6, 210L, 210L)), b = Seq((2, 0L, 210L))),
+        Batch(a = Seq((3, 220L, 220L)), b = Seq((4, 0L, 220L)), r = Seq((3, 220L, 0L))),
+        Batch(a = Seq((5, 230L, 230L)), b = Seq((1, 0L, 230L)))) ++ flush
+      val aggregates = newQuery(aggregateInCte, batches)
+      assert(aggregates.joinsPerBatch.forall(_ == 1), aggregates.joinsPerBatch)
+    }
+  }
+
+  test("a right input with a typed map or a window function keeps one join") {
+    val mapped = (in: Inputs) => {
+      val right = in("raw-r").as[(Int, Long, Long)].map(identity).toDF("rk", "s1", "s2")
+        .select($"rk", timestamp_seconds($"s1").as("rt")).withWatermark("rt", "0 seconds")
+      in("a").union(in("b")).join(right, expr("k = rk AND rt < t2"), "left_semi")
+        .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+    }
+    val ranked = (in: Inputs) => {
+      val batch = Seq((1, 1), (2, 2)).toDF("sk", "sv")
+        .withColumn("rn", row_number().over(org.apache.spark.sql.expressions.Window.orderBy("sv")))
+      val right = in("r").join(batch, $"rk" === $"sk").select($"rk", $"rt", $"rn")
+      in("a").union(in("b")).join(right, expr("k = rk AND rt < t2"), "left_semi")
+        .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+    }
+    Seq("typed map" -> mapped, "window function" -> ranked).foreach { case (name, query) =>
+      withTempDir { dir =>
+        withBaseConfs() {
+          val result = run(query, Streams(), warmup, Some(dir.getCanonicalPath))
+          assert(result.joinsPerBatch.forall(_ == 1), (name, result.joinsPerBatch))
+        }
+        assert(recordedSplit(dir) === Some("false"), name)
+      }
+    }
+  }
+
   test("keeps one join across a restart") {
     val query = (in: Inputs) => in("a").union(in("b"))
       .join(in("r").filter(rand() > -1.0), expr("k = rk AND rt < t2"), "left_semi")
@@ -874,8 +984,9 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
       assert(!visible(result.rows).exists(_.startsWith("[1,")), result.rows)
       assert(batchAnswer(query, allBatches).contains("[1,150,400,1,350]"))
     }
-    // Right and full outer joins whose other input depends on the union's watermark fail at start
-    // as before; with an equality on t2 they run as one join.
+    // Right and full outer joins on `k = rk AND t1 = rt`, which equates the first input's t1, run
+    // as one join in every micro-batch, and b's row, which is on time by its own t2 but late by
+    // t1, is not joined.
     Seq("right_outer", "full_outer").foreach { joinType =>
       val query = (in: Inputs) => in("a").union(in("b"))
         .join(in("r"), expr("k = rk AND t1 = rt"), joinType)

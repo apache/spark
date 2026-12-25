@@ -104,8 +104,9 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
     // over a Union of the plan that the user wrote (see [[USER_STREAMING_UNION]]): a source can
     // return a Union in the plan of a micro-batch, and its number of children can differ between
     // micro-batches. The streaming query decides once, when it first starts, whether the copies of
-    // the right input give the same rows, or differ only as in Spark 4.3 (see
-    // [[hasStatefulLeftSemiJoinThatCannotBeSplit]]), and the checkpoint records the
+    // the right input give the same rows, or differ only as in Spark 4.3, and whether a Union input
+    // holds a stream-stream join or a streaming aggregation that the split join would be pushed
+    // through (see [[hasStatefulLeftSemiJoinThatCannotBeSplit]]), and the checkpoint records the
     // decision in the conf. This rule follows the conf only: the plan of a micro-batch holds the
     // batch timestamp, the batch of each source and, for a source without data, an empty relation
     // in place of the operators above it, so a decision made here could differ between
@@ -146,24 +147,29 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
    * semi join split per Union child can read its own copy of `plan` as the right input. The
    * copies can give different rows only in cases where Spark 4.3, which splits every such join,
    * does too, and where each copy still gives a valid answer: a limit or a sample, a
-   * deduplication on some of the columns (which of several rows with a key it keeps), and a
-   * static input that is not repeatable (a table that changes between two reads, or a source
-   * that gives other rows on each scan). Otherwise the check holds for operators that compute
-   * their output rows from the same input rows with deterministic expressions:
+   * deduplication on some of the columns (which of several rows with a key it keeps), an
+   * aggregate function that depends on the order of its input rows, such as a sum of doubles,
+   * `first` or `collect_list`, and a static input that is not repeatable (a table that changes
+   * between two reads, or a source that gives other rows on each scan). Otherwise the check holds
+   * for operators that compute their output rows from the same input rows with deterministic
+   * expressions:
    *  - projections, filters, watermarks, Unions, `Expand`, `Generate`, repartitions, sorts,
    *    `Distinct`, `Intersect`, `Except`, limits, samples, and the aliases, views and hints that
    *    analysis leaves;
    *  - stateful operators that build the same state from the same rows in the same micro-batches:
    *    deduplications (`dropDuplicates`, `dropDuplicatesWithinWatermark`), joins and
-   *    aggregations. An aggregate function that depends on the order of its input rows, such as
-   *    a sum of doubles, `first` or `collect_list`, can give different values in two copies, as
-   *    in Spark 4.3. That did not reproduce in a probe: `first` and `collect_list` over a
-   *    repartition, with exchange reuse off, gave the same rows in both copies;
+   *    aggregations. The order-dependent aggregate functions named above did not give different
+   *    values in a probe: `first` and `collect_list` over a repartition, with exchange reuse off,
+   *    gave the same rows in both copies;
    *  - streaming sources, and static leaves: in-memory relations and tables, as Spark 4.3 reads
    *    them in each copy.
    * Every other operator fails the check, among them windows, and object and Python operators
    * that run user code, and so do non-deterministic expressions in `plan`, and a CTE reference
-   * that the optimizer does not inline.
+   * that the optimizer does not inline. This also rejects right inputs whose copies would give the
+   * same rows, such as `rand() >= 0` or a typed `map` of a pure function, because the check can't
+   * tell them from the ones whose copies differ. Accepting them, for example an expression that
+   * Spark can prove constant or a UDF that the user declares deterministic, is deferred to a
+   * follow-up.
    */
   def canCopyRightInput(plan: LogicalPlan): Boolean = !plan.exists {
     case _: CTERelationRef => true
@@ -179,8 +185,9 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
 
   /**
    * Whether a stream-stream left semi join in `plan` has a Union input that holds an operator
-   * that a split semi join would be pushed through, with a result that one join over the Union
-   * does not have:
+   * that a split semi join can be pushed through, with a result that one join over the Union
+   * does not have. The check matches such an operator anywhere in a Union input, also below an
+   * operator that the semi join is not pushed through, such as a watermark or a deduplication:
    *  - a stream-stream join of a type that [[PushLeftSemiLeftAntiThroughJoin]] pushes a semi join
    *    through. Below that join, the join's output has no cutoff on the event time that the semi
    *    join's condition reads, and the query fails to start
@@ -189,7 +196,9 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
    *    when the join can be planned as a broadcast hash join, which holds in a micro-batch in
    *    which the right input has no data, as its batch plan is then an empty relation. The
    *    stateful operators of the query would then differ from one micro-batch to the next, and the
-   *    query fails to load its state (`CANNOT_LOAD_STATE_STORE`).
+   *    query fails to load its state (`CANNOT_LOAD_STATE_STORE`). A SQL `DISTINCT` or `UNION` is
+   *    still a `Distinct` in the analyzed plan, which the optimizer replaces with an aggregation
+   *    before this rule runs in a micro-batch, so it counts as one.
    */
   private def hasUnionInputThatCannotBeSplit(plan: LogicalPlan): Boolean = plan.exists {
     case u: Union => u.children.exists(_.exists {
@@ -198,8 +207,14 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
         case _ => false
       })
       case a: Aggregate => a.isStreaming && a.groupingExpressions.nonEmpty
+      case d: Distinct => d.isStreaming
       case _ => false
     })
+    case _ => false
+  }
+
+  private def hasStreamingUnion(plan: LogicalPlan): Boolean = plan.exists {
+    case u: Union => u.isStreaming
     case _ => false
   }
 
@@ -207,13 +222,14 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
    * Whether `plan` has a stream-stream left semi join that a new query keeps as one join over a
    * streaming Union, because a split would not be safe: its right input fails
    * [[canCopyRightInput]], or a Union input of its left side holds a stream-stream join or a
-   * streaming aggregation that the split semi join would be pushed through (see
-   * [[hasUnionInputThatCannotBeSplit]]). `plan` is the analyzed plan of a new streaming query,
-   * with its CTEs inlined. Such a query keeps every stream-stream left semi join above a
-   * streaming Union.
+   * streaming aggregation that the split semi join can be pushed through (see
+   * [[hasUnionInputThatCannotBeSplit]]). A join whose left side has no streaming Union has
+   * nothing to split, so its right input does not matter. `plan` is the analyzed plan of a new
+   * streaming query, with its CTEs inlined. Such a query keeps every stream-stream left semi join
+   * above a streaming Union.
    */
   def hasStatefulLeftSemiJoinThatCannotBeSplit(plan: LogicalPlan): Boolean = plan.exists {
-    case j: Join => j.joinType == LeftSemi && j.isStateful &&
+    case j: Join => j.joinType == LeftSemi && j.isStateful && hasStreamingUnion(j.left) &&
       (!canCopyRightInput(j.right) || hasUnionInputThatCannotBeSplit(j.left))
     case _ => false
   }

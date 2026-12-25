@@ -8049,12 +8049,15 @@ object SQLConf {
     buildConf("spark.sql.optimizer.canPushStatefulLeftSemiJoinThroughStreamingUnion")
       .internal()
       .doc("Allow PushDownLeftSemiAntiJoin to push a stream-stream left semi join below a " +
-        "streaming Union, which plans one stateful join per Union child, as Spark 4.3 does. " +
-        "Each join then drops late rows of its Union child, and evicts its state, by that " +
-        "child's own watermark. A new query records false when the right input of such a " +
-        "join can give different rows in each copy that the joins would read, and keeps one " +
-        "join. A streaming query restarted from a checkpoint written before this flag " +
-        "existed reads it as false and keeps the plan that " +
+        "streaming Union of the user's plan, which plans one stateful join per Union child, " +
+        "as Spark 4.3 does. Each join then drops late rows of its Union child, and evicts its " +
+        "state, by that child's own watermark. A new query records false, and keeps one join, " +
+        "when the right input of such a join can give different rows in each copy that the " +
+        "joins would read, apart from the cases that Spark 4.3 also lets differ, such as a " +
+        "limit, a sample or an order-dependent aggregate, which record true, or when a Union " +
+        "input holds a stream-stream inner, left outer or right outer join or a grouped " +
+        "streaming aggregation, including DISTINCT. A streaming query restarted from a " +
+        "checkpoint written before this flag existed reads it as false and keeps the plan that " +
         s"${CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key} gives it.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
