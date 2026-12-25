@@ -82,16 +82,22 @@ case class CollectLimitExec(
     })
 
   /**
-   * Whether the executor-side gather returns the child partitions in partition index order, so
-   * that LIMIT and OFFSET apply to the same rows as on the driver, which matters when the child is
-   * sorted and not planned as a top-K sort (see `SpecialLimits`). It uses the same sorted input
-   * detection as a non-root LIMIT/OFFSET and only supports the sort shuffle manager. Decided once,
-   * so that the metrics and the execution agree.
+   * Whether `doExecute` asks the executor-side gather for an ordered read: true when
+   * `spark.sql.execution.collectLimit.orderedGather.enabled` is on and the child reads sorted
+   * input, by the same sorted input detection as a non-root LIMIT/OFFSET. `ShuffledRowRDD.gather`
+   * still reads in arrival order, and logs a warning, when the blocking shuffle manager is not a
+   * `SortShuffleManager`.
    */
   private lazy val childOrderedForGather: Boolean =
     conf.getConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED) &&
       InsertSortForLimitAndOffset.readsSortedInput(child, applyGenerateFlag = false)
 
+  /**
+   * Whether the executor-side gather returns the child partitions in partition index order, so
+   * that LIMIT and OFFSET apply to the same rows as on the driver, which matters when the child is
+   * sorted and not planned as a top-K sort (see `SpecialLimits`). It only supports the sort shuffle
+   * manager. Decided once, so that the metrics and the execution agree.
+   */
   private lazy val orderedGather: Boolean = childOrderedForGather &&
     ShuffledRowRDD.supportsOrderedGather(SparkEnv.get.blockingShuffleManager)
 

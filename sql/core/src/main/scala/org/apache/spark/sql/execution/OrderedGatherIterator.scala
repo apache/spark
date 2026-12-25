@@ -29,12 +29,13 @@ import org.apache.spark.sql.errors.QueryExecutionErrors
  * Each map output is read by its own shuffle reader, which starts fetching it when it is opened.
  * So that map outputs are fetched in parallel, the readers of the next map outputs are opened
  * before their turn, up to `maxMapOutputsInFlight` map outputs, counting the one being returned,
- * and `maxBytesInFlight` bytes, not counting it: the map output being returned is already
- * fetched, as with `ShuffleBlockFetcherIterator`. At least one map output is opened ahead even if
- * it alone is larger than `maxBytesInFlight`, so that large map outputs are still fetched while
- * the one before them is returned. A map output that arrives before its turn waits in its reader.
- * Readers are only opened as rows are asked for, so a LIMIT that stops asking for rows reads at
- * most the map outputs in flight beyond it.
+ * and `maxBytesInFlight` bytes, not counting it, as `ShuffleBlockFetcherIterator` does not count
+ * the block it is returning. Unlike that block, the map output being returned may still be in
+ * flight, so the bytes being fetched at once can exceed `maxBytesInFlight` by its size. At least
+ * one map output is opened ahead even if it alone is larger than `maxBytesInFlight`, so that large
+ * map outputs are still fetched while the one before them is returned. A map output that arrives
+ * before its turn waits in its reader. Readers are only opened as rows are asked for, so a LIMIT
+ * that stops asking for rows reads at most the map outputs in flight beyond it.
  *
  * Map outputs of size 0 are not read. With the sort shuffle, the only shuffle it is used with
  * (see `CollectLimitExec`), a map output of size 0 has no block, so its reader would return no
