@@ -87,7 +87,9 @@ class DelegateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     def abs(propagateNull: Boolean): Expression =
       TestDelegate(Seq(i), cs => invokeMath("abs", cs, propagateNull))
     assert(abs(propagateNull = true).nullIntolerant)
-    // Without `propagateNull`, a null input reaches the method.
+    // Without `propagateNull`, `StaticInvoke` does not declare itself null-intolerant,
+    // although for a null primitive argument, such as this `int`, it still returns null without
+    // calling the method.
     assert(!abs(propagateNull = false).nullIntolerant)
     // Every node on the path counts, not only the root.
     assert(!TestDelegate(Seq(i), cs =>
