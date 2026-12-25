@@ -211,9 +211,11 @@ object LogicalRDD extends Logging {
   /**
    * Create a new LogicalRDD based on existing Dataset. Stats and constraints are inherited from
    * origin Dataset, and so is the layout of the rows across the partitions, see `partitionLayout`.
-   * `producedBy` is the physical plan of `originDataset` whose execution produced `rdd`, by default
-   * the executed plan of `originDataset`. `rdd` must be the result of executing it. When it is an
-   * adaptive plan, its final plan tells how the rows are laid out across the partitions.
+   * `rdd` must be the result of executing the plan of `originDataset`. `producedBy` is the plan
+   * whose execution produced `rdd`, for an adaptive plan the final plan of that run, which tells
+   * how the rows are laid out. Without it, the final plan comes from the executed plan of
+   * `originDataset`, if that has run adaptively, so a caller whose plan another action can run
+   * meanwhile must pass it.
    */
   private[sql] def fromDataset(
       rdd: RDD[InternalRow],
@@ -278,24 +280,25 @@ object LogicalRDD extends Logging {
 
     // How the rows are laid out across the partitions, when the partitioning does not show it. The
     // root of an adaptive execution is an AdaptiveSparkPlanExec, which reports no partitioning, so
-    // once the plan that produced the rows has run, the layout comes from its final plan, the way
-    // `partitionLayout` derives it from a partitioning: one partition, or the exact keys of the
-    // range partitioning leaf that agrees with the ordering, mapped onto `logicalPlan.output` by
-    // position. A coalesced read of a range partitioning reports it with fewer partitions, and a
-    // read that splits a skewed partition reports none.
-    lazy val finalLayout = producedBy.getOrElse(executedPlan) match {
-      case adaptive: AdaptiveSparkPlanExec if adaptive.isFinalPlan =>
-        val finalPlan = adaptive.executedPlan
-        if (finalPlan.outputPartitioning.numPartitions == 1) {
-          Some(Offset.OnePartition)
-        } else {
-          val (finalOrdering, finalLeaves) = orderingAndLeaves(finalPlan)
-          rangeLeaf(finalLeaves, finalOrdering)
-            .map(range => Offset.RangeKeys(range.ordering, exact = true))
-        }
+    // the layout comes from the plan that produced the rows, `producedBy`, or else from the final
+    // plan of the executed plan once that has run, the way `partitionLayout` derives it from a
+    // partitioning: one partition, or the exact keys of the range partitioning leaf that agrees
+    // with the ordering, mapped onto `logicalPlan.output` by position. A coalesced read of a range
+    // partitioning reports it with fewer partitions, and a read that splits a skewed partition
+    // reports none.
+    lazy val finalLayout = producedBy.orElse(executedPlan match {
+      case adaptive: AdaptiveSparkPlanExec if adaptive.isFinalPlan => Some(adaptive.executedPlan)
       case _ => None
+    }).flatMap { plan =>
+      if (plan.outputPartitioning.numPartitions == 1) {
+        Some(Offset.OnePartition)
+      } else {
+        val (finalOrdering, finalLeaves) = orderingAndLeaves(plan)
+        rangeLeaf(finalLeaves, finalOrdering)
+          .map(range => Offset.RangeKeys(range.ordering, exact = true))
+      }
     }
-    // Without such a final plan, or when it shows neither, the layout is the one that
+    // Without such a plan, or when it shows neither, the layout is the one that
     // `Offset.layout` derives from the optimized plan, as a cache records it, as after a Project
     // that does not output a later key of a global sort, which reports no partitioning while it
     // keeps the leading sort orders. The range keys refer to the output of the optimized plan, so

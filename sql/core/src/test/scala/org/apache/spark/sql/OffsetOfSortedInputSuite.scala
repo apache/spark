@@ -17,9 +17,11 @@
 
 package org.apache.spark.sql
 
+import java.util.concurrent.{CompletableFuture, CountDownLatch, TimeUnit}
+
 import scala.PartialFunction.cond
 
-import org.apache.spark.SparkConf
+import org.apache.spark.{SparkConf, TaskContext}
 import org.apache.spark.internal.config.SHUFFLE_MANAGER
 import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, IntegerLiteral, SortOrder}
 import org.apache.spark.sql.catalyst.optimizer.{EliminateOffsets, RemoveRedundantSorts}
@@ -32,7 +34,7 @@ import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.datasources.{V1WriteCommand, WriteFiles}
 import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
-import org.apache.spark.sql.functions.{array, count, explode, lit, when}
+import org.apache.spark.sql.functions.{array, count, explode, lit, udf, when}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.tags.ExtendedSQLTest
@@ -243,12 +245,40 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest with AdaptiveSpark
     }
   }
 
+  // The eager checkpoint of `ds` filtered by `hold` while a collect of it runs the same adaptive
+  // plan. Step 0 is the checkpoint job, step 1 the collect job, step 2 the checkpoint's return.
+  private def checkpointWhileCollecting(ds: DataFrame, reliable: Boolean): DataFrame = {
+    import OffsetOfSortedInputSuiteBase._
+    // Keep the shuffle of the sort, which the collect reads after the checkpoint has ended.
+    withSQLConf(SQLConf.CLASSIC_SHUFFLE_DEPENDENCY_FILE_CLEANUP_ENABLED.key -> "false") {
+      val held = ds.where(hold())
+      latches = Seq.fill(3)(new CountDownLatch(1))
+      val sc = spark.sparkContext
+      sc.setLocalProperty(holdKey, "0")
+      // On a new thread, which starts with the local properties of this one.
+      val collected = CompletableFuture.supplyAsync[Seq[Row]](() => {
+        assert(latches(0).await(60, TimeUnit.SECONDS), "The checkpoint job did not run")
+        sc.setLocalProperty(holdKey, "1")
+        held.collect().toSeq
+      }, (r: Runnable) => new Thread(r).start())
+      val checkpointed = try checkpoint(held, reliable) finally {
+        sc.setLocalProperty(holdKey, null)
+        latches(2).countDown()
+      }
+      QueryTest.sameRows(tiedRows(0), collected.get(60, TimeUnit.SECONDS)).foreach(fail(_))
+      checkpointed
+    }
+  }
+
   test("an offset of a local sort that extends the sort key over a checkpoint of a global sort " +
       "taken with AQE keeps the sort order") {
     // No partitioning or ordering, but from the final plan, without coalescing, 8 range partitions
-    // by `a`, across which the local sort by `a` and `b` holds; with the legacy flag, no layout.
-    for (legacy <- Seq(false, true); reliable <- Seq(true, false)) {
-      withClue(s"legacy=$legacy, reliable=$reliable: ") {
+    // by `a`, across which the local sort by `a` and `b` holds, also while a collect of the Dataset
+    // runs the same adaptive plan (`concurrent`); with the legacy flag, no layout. The latches of
+    // `hold` work only when the tasks run in the test JVM.
+    for (legacy <- Seq(false, true); reliable <- Seq(true, false); concurrent <- Seq(false, true)
+        if !concurrent || !legacy && spark.sparkContext.isLocal) {
+      withClue(s"legacy=$legacy, reliable=$reliable, concurrent=$concurrent: ") {
         withSQLConf(SQLConf.LEGACY_OFFSET_INHERITS_LOCAL_ORDERING.key -> legacy.toString) {
           withCheckpointDir {
             val checkpointed = withSQLConf(
@@ -256,7 +286,7 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest with AdaptiveSpark
                 SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
                 SQLConf.SHUFFLE_PARTITIONS.key -> "8") {
               val ds = tied.orderBy($"a")
-              if (reliable) ds.checkpoint() else ds.localCheckpoint()
+              if (concurrent) checkpointWhileCollecting(ds, reliable) else checkpoint(ds, reliable)
             }
             Seq(true, false).foreach { aqe =>
               withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
@@ -507,6 +537,22 @@ abstract class OffsetOfSortedInputSuiteBase extends QueryTest with AdaptiveSpark
       }
     }
   }
+}
+
+private object OffsetOfSortedInputSuiteBase {
+  val holdKey = "OffsetOfSortedInputSuiteBase.hold"
+  @volatile var latches = Seq.empty[CountDownLatch]
+  // True for every row. The tasks of the job whose `holdKey` is step 1, and the task of partition 0
+  // of the job with step 0, open the latch of their step and wait for that of the next one.
+  val hold = udf { () =>
+    val task = TaskContext.get()
+    Option(task.getLocalProperty(holdKey)).map(_.toInt).filter(_ > 0 || task.partitionId() == 0)
+      .foreach { step =>
+        latches(step).countDown()
+        assert(latches(step + 1).await(60, TimeUnit.SECONDS), s"Step ${step + 1} did not come")
+      }
+    true
+  }.asNondeterministic()
 }
 
 class OffsetOfSortedInputSuite extends OffsetOfSortedInputSuiteBase with SharedSparkSession
