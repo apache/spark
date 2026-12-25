@@ -44,7 +44,7 @@ ORDER BY ts
 Sort [ts#x ASC NULLS FIRST], true
 +- Project [ts#x, v#x, ffill#x, bfill#x, linear#x]
    +- Project [ts#x, v#x, ffill#x, bfill#x, linear#x, ffill#x, bfill#x, linear#x]
-      +- Window [interpolate_ffill(v#x, ts#x) windowspecdefinition(ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS ffill#x, interpolate_bfill(v#x, ts#x) windowspecdefinition(ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS bfill#x, interpolate_linear(v#x, ts#x) windowspecdefinition(ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS linear#x], [ts#x ASC NULLS FIRST]
+      +- Window [interpolate_ffill(v#x, ts#x) windowspecdefinition(ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS ffill#x, interpolate_bfill(v#x, ts#x) windowspecdefinition(ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS bfill#x, interpolate_linear(v#x, ts#x) windowspecdefinition(ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS linear#x], [ts#x ASC NULLS FIRST]
          +- Project [ts#x, v#x]
             +- SubqueryAlias t
                +- LocalRelation [ts#x, v#x]
@@ -60,7 +60,7 @@ ORDER BY device_id, ts
 Sort [device_id#x ASC NULLS FIRST, ts#x ASC NULLS FIRST], true
 +- Project [device_id#x, ts#x, v#x, ffill#x, bfill#x]
    +- Project [device_id#x, ts#x, v#x, ffill#x, bfill#x, ffill#x, bfill#x]
-      +- Window [interpolate_ffill(v#x, ts#x) windowspecdefinition(device_id#x, ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS ffill#x, interpolate_bfill(v#x, ts#x) windowspecdefinition(device_id#x, ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS bfill#x], [device_id#x], [ts#x ASC NULLS FIRST]
+      +- Window [interpolate_ffill(v#x, ts#x) windowspecdefinition(device_id#x, ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS ffill#x, interpolate_bfill(v#x, ts#x) windowspecdefinition(device_id#x, ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS bfill#x], [device_id#x], [ts#x ASC NULLS FIRST]
          +- Project [device_id#x, ts#x, v#x]
             +- SubqueryAlias readings
                +- View (`readings`, [device_id#x, ts#x, v#x])
@@ -82,7 +82,7 @@ Sort [device_id#x ASC NULLS FIRST, ts#x ASC NULLS FIRST], true
 +- Project [device_id#x, ts#x, v#x, ffill#x, bfill#x, linear#x]
    +- Project [device_id#x, ts#x, v#x, ffill#x, linear#x, bfill#x, ffill#x, bfill#x, linear#x]
       +- Window [interpolate_bfill(v#x, ts#x) windowspecdefinition(device_id#x, ts#x DESC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS bfill#x], [device_id#x], [ts#x DESC NULLS FIRST]
-         +- Window [interpolate_ffill(v#x, ts#x) windowspecdefinition(device_id#x, ts#x DESC NULLS LAST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS ffill#x, interpolate_linear(v#x, ts#x) windowspecdefinition(device_id#x, ts#x DESC NULLS LAST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS linear#x], [device_id#x], [ts#x DESC NULLS LAST]
+         +- Window [interpolate_ffill(v#x, ts#x) windowspecdefinition(device_id#x, ts#x DESC NULLS LAST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS ffill#x, interpolate_linear(v#x, ts#x) windowspecdefinition(device_id#x, ts#x DESC NULLS LAST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS linear#x], [device_id#x], [ts#x DESC NULLS LAST]
             +- Project [device_id#x, ts#x, v#x]
                +- SubqueryAlias readings
                   +- View (`readings`, [device_id#x, ts#x, v#x])
@@ -102,7 +102,7 @@ ORDER BY dt
 Sort [dt#x ASC NULLS FIRST], true
 +- Project [dt#x, v#x, ffill#x, bfill#x, linear#x]
    +- Project [dt#x, v#x, ffill#x, bfill#x, linear#x, ffill#x, bfill#x, linear#x]
-      +- Window [interpolate_ffill(v#x, dt#x) windowspecdefinition(dt#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS ffill#x, interpolate_bfill(v#x, dt#x) windowspecdefinition(dt#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS bfill#x, interpolate_linear(v#x, dt#x) windowspecdefinition(dt#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS linear#x], [dt#x ASC NULLS FIRST]
+      +- Window [interpolate_ffill(v#x, dt#x) windowspecdefinition(dt#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS ffill#x, interpolate_bfill(v#x, dt#x) windowspecdefinition(dt#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS bfill#x, interpolate_linear(v#x, dt#x) windowspecdefinition(dt#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS linear#x], [dt#x ASC NULLS FIRST]
          +- Project [dt#x, v#x]
             +- SubqueryAlias t
                +- LocalRelation [dt#x, v#x]
@@ -112,9 +112,9 @@ Sort [dt#x ASC NULLS FIRST], true
 SELECT INTERPOLATE_FFILL(v) OVER (PARTITION BY device_id ORDER BY ts)
 FROM readings WHERE device_id = 'p2'
 -- !query analysis
-Project [interpolate_ffill(v) OVER (PARTITION BY device_id ORDER BY ts ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)#x]
-+- Project [v#x, ts#x, device_id#x, interpolate_ffill(v) OVER (PARTITION BY device_id ORDER BY ts ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)#x, interpolate_ffill(v) OVER (PARTITION BY device_id ORDER BY ts ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)#x]
-   +- Window [interpolate_ffill(v#x, ts#x) windowspecdefinition(device_id#x, ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS interpolate_ffill(v) OVER (PARTITION BY device_id ORDER BY ts ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)#x], [device_id#x], [ts#x ASC NULLS FIRST]
+Project [interpolate_ffill(v) OVER (PARTITION BY device_id ORDER BY ts ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)#x]
++- Project [v#x, ts#x, device_id#x, interpolate_ffill(v) OVER (PARTITION BY device_id ORDER BY ts ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)#x, interpolate_ffill(v) OVER (PARTITION BY device_id ORDER BY ts ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)#x]
+   +- Window [interpolate_ffill(v#x, ts#x) windowspecdefinition(device_id#x, ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS interpolate_ffill(v) OVER (PARTITION BY device_id ORDER BY ts ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)#x], [device_id#x], [ts#x ASC NULLS FIRST]
       +- Project [v#x, ts#x, device_id#x]
          +- Filter (device_id#x = p2)
             +- SubqueryAlias readings
@@ -134,7 +134,7 @@ ORDER BY ts
 Sort [ts#x ASC NULLS FIRST], true
 +- Project [ts#x, ffill#x]
    +- Project [ts#x, _w0#x, ffill#x, ffill#x]
-      +- Window [interpolate_ffill(_w0#x, ts#x) windowspecdefinition(ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS ffill#x], [ts#x ASC NULLS FIRST]
+      +- Window [interpolate_ffill(_w0#x, ts#x) windowspecdefinition(ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS ffill#x], [ts#x ASC NULLS FIRST]
          +- Aggregate [ts#x], [ts#x, cast(max(v#x) as string) AS _w0#x]
             +- Filter (device_id#x = p1)
                +- SubqueryAlias readings
@@ -162,7 +162,7 @@ ORDER BY device_id
 Sort [device_id#x ASC NULLS FIRST], true
 +- Project [device_id#x, last_ts#x, v#x, ffill#x, bfill#x, linear#x]
    +- Project [device_id#x, last_ts#x, v#x, _w0#x, _w1#x, ffill#x, bfill#x, linear#x, ffill#x, bfill#x, linear#x]
-      +- Window [interpolate_ffill(_w0#x, _w1#x) windowspecdefinition(_w1#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS ffill#x, interpolate_bfill(_w0#x, _w1#x) windowspecdefinition(_w1#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS bfill#x, interpolate_linear(_w0#x, _w1#x) windowspecdefinition(_w1#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS linear#x], [_w1#x ASC NULLS FIRST]
+      +- Window [interpolate_ffill(_w0#x, _w1#x) windowspecdefinition(_w1#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS ffill#x, interpolate_bfill(_w0#x, _w1#x) windowspecdefinition(_w1#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS bfill#x, interpolate_linear(_w0#x, _w1#x) windowspecdefinition(_w1#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS linear#x], [_w1#x ASC NULLS FIRST]
          +- Aggregate [device_id#x], [device_id#x, max(ts#x) AS last_ts#x, max(v#x) AS v#x, max(v#x) AS _w0#x, max(ts#x) AS _w1#x]
             +- SubqueryAlias t
                +- LocalRelation [device_id#x, ts#x, v#x]
@@ -233,9 +233,31 @@ org.apache.spark.sql.AnalysisException
 
 
 -- !query
-SELECT INTERPOLATE_BFILL(v) OVER w
+SELECT INTERPOLATE_FFILL(v) OVER w
 FROM readings
 WINDOW w AS (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "WINDOW_FUNCTION_FRAME_NOT_ALLOWED",
+  "sqlState" : "42601",
+  "messageParameters" : {
+    "funcName" : "`interpolate_ffill`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 34,
+    "fragment" : "INTERPOLATE_FFILL(v) OVER w"
+  } ]
+}
+
+
+-- !query
+SELECT INTERPOLATE_BFILL(v)
+  OVER (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+FROM readings
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
@@ -248,15 +270,39 @@ org.apache.spark.sql.AnalysisException
     "objectType" : "",
     "objectName" : "",
     "startIndex" : 8,
-    "stopIndex" : 34,
-    "fragment" : "INTERPOLATE_BFILL(v) OVER w"
+    "stopIndex" : 106,
+    "fragment" : "INTERPOLATE_BFILL(v)\n  OVER (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
   } ]
 }
 
 
 -- !query
+SELECT device_id, ts, v,
+  INTERPOLATE_FFILL(v) OVER (PARTITION BY device_id ORDER BY ts
+    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS ffill,
+  INTERPOLATE_BFILL(v) OVER w AS bfill,
+  INTERPOLATE_LINEAR(v) OVER w AS linear
+FROM readings
+WINDOW w AS (PARTITION BY device_id ORDER BY ts
+  ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+ORDER BY device_id, ts
+-- !query analysis
+Sort [device_id#x ASC NULLS FIRST, ts#x ASC NULLS FIRST], true
++- Project [device_id#x, ts#x, v#x, ffill#x, bfill#x, linear#x]
+   +- Project [device_id#x, ts#x, v#x, ffill#x, bfill#x, linear#x, ffill#x, bfill#x, linear#x]
+      +- Window [interpolate_ffill(v#x, ts#x) windowspecdefinition(device_id#x, ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS ffill#x, interpolate_bfill(v#x, ts#x) windowspecdefinition(device_id#x, ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS bfill#x, interpolate_linear(v#x, ts#x) windowspecdefinition(device_id#x, ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS linear#x], [device_id#x], [ts#x ASC NULLS FIRST]
+         +- Project [device_id#x, ts#x, v#x]
+            +- SubqueryAlias readings
+               +- View (`readings`, [device_id#x, ts#x, v#x])
+                  +- Project [cast(device_id#x as string) AS device_id#x, cast(ts#x as timestamp_ntz) AS ts#x, cast(v#x as int) AS v#x]
+                     +- Project [device_id#x, ts#x, v#x]
+                        +- SubqueryAlias t
+                           +- LocalRelation [device_id#x, ts#x, v#x]
+
+
+-- !query
 SELECT INTERPOLATE_FFILL(v)
-  OVER (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+  OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
 FROM readings
 -- !query analysis
 org.apache.spark.sql.AnalysisException
@@ -270,34 +316,53 @@ org.apache.spark.sql.AnalysisException
     "objectType" : "",
     "objectName" : "",
     "startIndex" : 8,
-    "stopIndex" : 106,
-    "fragment" : "INTERPOLATE_FFILL(v)\n  OVER (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
+    "stopIndex" : 105,
+    "fragment" : "INTERPOLATE_FFILL(v)\n  OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
   } ]
 }
 
 
 -- !query
-SELECT device_id, ts, v,
-  INTERPOLATE_FFILL(v) OVER (PARTITION BY device_id ORDER BY ts
-    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS ffill,
-  INTERPOLATE_BFILL(v) OVER w AS bfill,
-  INTERPOLATE_LINEAR(v) OVER w AS linear
+SELECT INTERPOLATE_FFILL(v) OVER w, INTERPOLATE_BFILL(v) OVER w
 FROM readings
-WINDOW w AS (PARTITION BY device_id ORDER BY ts
-  ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
-ORDER BY device_id, ts
+WINDOW w AS (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
 -- !query analysis
-Sort [device_id#x ASC NULLS FIRST, ts#x ASC NULLS FIRST], true
-+- Project [device_id#x, ts#x, v#x, ffill#x, bfill#x, linear#x]
-   +- Project [device_id#x, ts#x, v#x, ffill#x, bfill#x, linear#x, ffill#x, bfill#x, linear#x]
-      +- Window [interpolate_ffill(v#x, ts#x) windowspecdefinition(device_id#x, ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS ffill#x, interpolate_bfill(v#x, ts#x) windowspecdefinition(device_id#x, ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS bfill#x, interpolate_linear(v#x, ts#x) windowspecdefinition(device_id#x, ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS linear#x], [device_id#x], [ts#x ASC NULLS FIRST]
-         +- Project [device_id#x, ts#x, v#x]
-            +- SubqueryAlias readings
-               +- View (`readings`, [device_id#x, ts#x, v#x])
-                  +- Project [cast(device_id#x as string) AS device_id#x, cast(ts#x as timestamp_ntz) AS ts#x, cast(v#x as int) AS v#x]
-                     +- Project [device_id#x, ts#x, v#x]
-                        +- SubqueryAlias t
-                           +- LocalRelation [device_id#x, ts#x, v#x]
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "WINDOW_FUNCTION_FRAME_NOT_ALLOWED",
+  "sqlState" : "42601",
+  "messageParameters" : {
+    "funcName" : "`interpolate_ffill`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 34,
+    "fragment" : "INTERPOLATE_FFILL(v) OVER w"
+  } ]
+}
+
+
+-- !query
+SELECT INTERPOLATE_BFILL(v) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+FROM readings
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "WINDOW_FUNCTION_FRAME_NOT_ALLOWED",
+  "sqlState" : "42601",
+  "messageParameters" : {
+    "funcName" : "`interpolate_bfill`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 95,
+    "fragment" : "INTERPOLATE_BFILL(v) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
+  } ]
+}
 
 
 -- !query
@@ -420,6 +485,27 @@ org.apache.spark.sql.AnalysisException
 
 
 -- !query
+SELECT INTERPOLATE_FFILL(v) RESPECT NULLS OVER (ORDER BY ts) FROM readings
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "prettyName" : "`interpolate_ffill`",
+    "syntax" : "RESPECT NULLS"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 60,
+    "fragment" : "INTERPOLATE_FFILL(v) RESPECT NULLS OVER (ORDER BY ts)"
+  } ]
+}
+
+
+-- !query
 SELECT INTERPOLATE_FFILL(DISTINCT v) OVER (ORDER BY ts) FROM readings
 -- !query analysis
 org.apache.spark.sql.AnalysisException
@@ -456,6 +542,26 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "startIndex" : 1,
     "stopIndex" : 41,
     "fragment" : "SELECT INTERPOLATE_BFILL(v) FROM readings"
+  } ]
+}
+
+
+-- !query
+SELECT INTERPOLATE_FFILL(v) FROM readings
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "WINDOW_FUNCTION_WITHOUT_OVER_CLAUSE",
+  "sqlState" : "42601",
+  "messageParameters" : {
+    "funcName" : "\"interpolate_ffill(v)\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 41,
+    "fragment" : "SELECT INTERPOLATE_FFILL(v) FROM readings"
   } ]
 }
 

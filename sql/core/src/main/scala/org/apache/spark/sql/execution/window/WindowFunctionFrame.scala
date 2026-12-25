@@ -841,45 +841,50 @@ private[window] final class ForwardSourceScan(
 }
 
 /**
- * The frame of the INTERPOLATE window functions. It fills the NULL values of every INTERPOLATE
- * function of a window, in the window order. The window operator reads each partition once and
- * calls the frame for each row, and each INTERPOLATE_BFILL or INTERPOLATE_LINEAR function reads
- * the partition once more with its own forward iterator, so a window with k BFILL or LINEAR
- * functions reads each partition at most 1 + k times.
+ * The frame of the INTERPOLATE_BFILL and INTERPOLATE_LINEAR window functions. It fills their NULL
+ * values in the window order. The window operator calls the frame for each row, and each function
+ * reads the partition at most once more with its own `ForwardSourceScan`, so a frame with k
+ * functions adds at most k reads of each partition.
  *
  * A source is a row with a value and a non-NULL ORDER BY value. A NULL value gets the value of
- * the nearest source before it in the window order for INTERPOLATE_FFILL, the value of the
- * nearest source after it for INTERPOLATE_BFILL, and the value on the line between both for
- * INTERPOLATE_LINEAR, see [[LinearInterpolation]]. It gets NULL when a source it needs does not
- * exist. A row with a NULL ORDER BY value keeps its value. Each BFILL or LINEAR function has an
- * iterator that only moves forward and finds the next source, so each row is read a fixed number
+ * the nearest source after it in the window order for INTERPOLATE_BFILL, and the value on the
+ * line between the nearest sources before and after it for INTERPOLATE_LINEAR, see
+ * [[LinearInterpolation]]. It gets NULL when a source it needs does not exist. A row with a NULL
+ * ORDER BY value keeps its value. A scan only moves forward, so each row is read a fixed number
  * of times, also when the buffer has spilled.
  *
  * @param target to write results to.
  * @param ordinal the position in `target` of the result of the first function.
- * @param functions the INTERPOLATE functions, with their ORDER BY expression.
+ * @param functions the INTERPOLATE_BFILL and INTERPOLATE_LINEAR functions, with their ORDER BY
+ *                  expression.
  * @param inputSchema required for creating a projection.
  * @param newMutableProjection function used to create the projections.
  */
 final class InterpolateWindowFunctionFrame(
     target: InternalRow,
     ordinal: Int,
-    functions: Array[InterpolateFunction],
+    functions: Array[InterpolateWholePartitionFunction],
     inputSchema: Seq[Attribute],
     newMutableProjection: (Seq[Expression], Seq[Attribute]) => MutableProjection)
   extends WindowFunctionFrame {
 
   private[this] val numFunctions = functions.length
-  private[this] val isBfill = functions.map(_.isInstanceOf[InterpolateBFill])
-  private[this] val isLinear = functions.map(_.isInstanceOf[InterpolateLinear])
+  // Whether each function is LINEAR. Otherwise it is BFILL.
+  private[this] val isLinear = functions.map(isLinearFunction)
   private[this] val timeIsDate = functions.map(_.order.head.dataType == DateType)
 
   // For each function, the value and whether the ORDER BY value is NULL. A LINEAR function also
   // has the ORDER BY value.
-  private[this] def inputsOf(function: InterpolateFunction): Seq[Expression] = {
+  private[this] def inputsOf(function: InterpolateWholePartitionFunction): Seq[Expression] = {
     val fields = Seq(function.child, IsNull(function.order.head))
-    if (function.isInstanceOf[InterpolateLinear]) fields :+ function.order.head else fields
+    if (isLinearFunction(function)) fields :+ function.order.head else fields
   }
+  /** The match names every kind of function, so the compiler warns when a kind is added. */
+  private[this] def isLinearFunction(function: InterpolateWholePartitionFunction): Boolean =
+    function match {
+      case _: InterpolateBFill => false
+      case _: InterpolateLinear => true
+    }
   // The first field of each function in the row projection. An ahead projection holds one
   // function, whose fields start at 0.
   private[this] val rowStart = functions.map(inputsOf(_).length).scanLeft(0)(_ + _).init
@@ -889,7 +894,7 @@ final class InterpolateWindowFunctionFrame(
   private[this] def orderIsNullField(start: Int): Int = start + 1
   /** The field that holds the ORDER BY value of that function, for LINEAR only. */
   private[this] def timeField(start: Int): Int = start + 2
-  private[this] def projection(fs: Seq[InterpolateFunction]): MutableProjection =
+  private[this] def projection(fs: Seq[InterpolateWholePartitionFunction]): MutableProjection =
     newMutableProjection(fs.flatMap(inputsOf), inputSchema)
   private[this] val rowInputs = projection(functions.toImmutableArraySeq)
 
@@ -907,19 +912,15 @@ final class InterpolateWindowFunctionFrame(
   /** Rows of the partition currently being processed. */
   private[this] var input: ExternalAppendOnlyUnsafeRowArray = null
 
-  // For each FFILL or LINEAR function, the value and the time of the last source so far.
+  // For each LINEAR function, the value and the time of the last source so far.
   private[this] val previous = new Array[Any](numFunctions)
   private[this] val previousTime = new Array[Long](numFunctions)
 
-  // For each BFILL or LINEAR function, the scan that finds the first source after the current
-  // row. Its projection holds that one function, whose fields start at 0.
+  // For each function, the scan that finds the first source after the current row. Its
+  // projection holds that one function, whose fields start at 0.
   private[this] val scans = functions.indices.map { i =>
-    if (isBfill(i) || isLinear(i)) {
-      new ForwardSourceScan(projection(Seq(functions(i))), isSource(_, 0), valueField(0),
-        functions(i).dataType, if (isLinear(i)) timeField(0) else -1, timeIsDate(i))
-    } else {
-      null
-    }
+    new ForwardSourceScan(projection(Seq(functions(i))), isSource(_, 0), valueField(0),
+      functions(i).dataType, if (isLinear(i)) timeField(0) else -1, timeIsDate(i))
   }.toArray
 
   override def prepare(rows: ExternalAppendOnlyUnsafeRowArray): Unit = {
@@ -929,7 +930,7 @@ final class InterpolateWindowFunctionFrame(
       previous(i) = null
       // The last row of the previous partition closed the scans, unless the partition was left
       // before its last row was written. Preparing a scan closes it first.
-      if (scans(i) != null) scans(i).prepare(rows)
+      scans(i).prepare(rows)
       i += 1
     }
   }
@@ -941,7 +942,7 @@ final class InterpolateWindowFunctionFrame(
   private[this] def closeScans(): Unit = {
     var i = 0
     while (i < numFunctions) {
-      if (scans(i) != null) scans(i).close()
+      scans(i).close()
       i += 1
     }
   }
@@ -972,20 +973,16 @@ final class InterpolateWindowFunctionFrame(
           inputs.getBoolean(orderIsNullField(start))) {
         // A row with a value or with a NULL ORDER BY value keeps its value.
         val value = inputs.get(valueField(start), functions(i).dataType)
-        if (!isBfill(i) && isSource(inputs, start)) {
+        if (isLinear(i) && isSource(inputs, start)) {
           previous(i) = InternalRow.copyValue(value)
-          if (isLinear(i)) {
-            previousTime(i) = time(inputs, i, start)
-          }
+          previousTime(i) = time(inputs, i, start)
         }
         value
-      } else if (isBfill(i)) {
+      } else if (!isLinear(i)) {
         scans(i).findAfter(index)
         scans(i).value
-      } else if (isLinear(i)) {
-        line(i, index, time(inputs, i, start))
       } else {
-        previous(i)
+        line(i, index, time(inputs, i, start))
       }
       target.update(ordinal + i, result)
       i += 1

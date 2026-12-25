@@ -24,8 +24,8 @@ import java.time.LocalDateTime
 
 import org.apache.spark.TestUtils.assertSpilled
 import org.apache.spark.sql.catalyst.analysis.WindowResolution
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeReference, CodegenObjectFactoryMode, InterpolateFFill, InterpolateFunction, Rand, RowFrame, SortOrder, SpecifiedWindowFrame, UnboundedFollowing, UnboundedPreceding, UnspecifiedFrame, WindowExpression, WindowSpecDefinition}
-import org.apache.spark.sql.catalyst.plans.logical.{Window => LogicalWindow}
+import org.apache.spark.sql.catalyst.expressions.{AggregateWindowFunction, Ascending, Attribute, AttributeReference, CodegenObjectFactoryMode, CurrentRow, InterpolateBFill, InterpolateFFill, InterpolateFunction, Rand, RowFrame, SortOrder, SpecifiedWindowFrame, UnboundedFollowing, UnboundedPreceding, UnspecifiedFrame, WindowExpression, WindowSpecDefinition}
+import org.apache.spark.sql.catalyst.plans.logical.{Window => LogicalWindow, WindowGroupLimit}
 import org.apache.spark.sql.catalyst.util.LinearInterpolation
 import org.apache.spark.sql.errors.QueryErrorsBase
 import org.apache.spark.sql.expressions.Window
@@ -68,8 +68,13 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
 
   private def quoted(text: String): String = "\"" + text + "\""
 
-  // The frame that the analyzer gives every INTERPOLATE call, as it shows in a column name.
-  private val frameSql = " ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
+  // The frame that the analyzer gives each INTERPOLATE call, as it shows in a column name. FFILL
+  // is a running aggregate, BFILL and LINEAR read the whole partition.
+  private val runningFrame = "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
+  private val wholePartition = "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"
+  private def frameOf(function: String): String =
+    if (function == "interpolate_ffill") runningFrame else wholePartition
+  private def frameSql(function: String): String = s" ${frameOf(function)})"
 
   private def checkAnalysisError(
       sqlText: String,
@@ -169,18 +174,21 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
           |FROM readings WHERE p = 'p1' WINDOW w AS (PARTITION BY p ORDER BY ts)""".stripMargin)
       // An unaliased call is named like every other window call, with its frame.
       assert(df.columns.toSeq == Seq(
-        "interpolate_ffill(v) OVER (PARTITION BY p ORDER BY ts ASC NULLS FIRST" + frameSql,
-        "interpolate_bfill(v) OVER (ORDER BY ts DESC NULLS LAST" + frameSql))
+        "interpolate_ffill(v) OVER (PARTITION BY p ORDER BY ts ASC NULLS FIRST" +
+          frameSql("interpolate_ffill"),
+        "interpolate_bfill(v) OVER (ORDER BY ts DESC NULLS LAST" +
+          frameSql("interpolate_bfill")))
       checkAnswer(df.select(df.columns.head), Seq(null, 90, 90, 90, 75, 75).map(Row(_)))
       // A DataFrame call and a call inside another expression show the same call text.
       val call = "interpolate_ffill(v) OVER (PARTITION BY p ORDER BY ts)"
-      val name = "interpolate_ffill(v) OVER (PARTITION BY p ORDER BY ts ASC NULLS FIRST" + frameSql
+      val name = "interpolate_ffill(v) OVER (PARTITION BY p ORDER BY ts ASC NULLS FIRST" +
+        frameSql("interpolate_ffill")
       assert(spark.table("readings").select(expr(call)).columns.toSeq == Seq(name))
       assert(sql(s"SELECT coalesce($call, 0) FROM readings").columns.toSeq ==
         Seq(s"coalesce($name, 0)"))
-      // The function holds the ORDER BY expression, and the window has the frame of the whole
-      // partition. The two calls have different window specs, so they are in two window
-      // operators.
+      // The function holds the ORDER BY expression, and the window has the frame of the function.
+      // FFILL is a running aggregate, BFILL reads the whole partition. The two calls have
+      // different window specs, so they are in two window operators.
       val windows = df.queryExecution.analyzed.collect { case w: LogicalWindow => w }
       assert(windows.length == 2)
       val calls = windows.flatMap(_.windowExpressions).flatMap(_.collect {
@@ -189,8 +197,9 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
       assert(calls.length == 2)
       calls.foreach { case (f, spec) =>
         assert(f.order.collect { case a: Attribute => a.name } == Seq("ts"))
-        assert(spec.frameSpecification ==
-          SpecifiedWindowFrame(RowFrame, UnboundedPreceding, UnboundedFollowing))
+        assert(f.isInstanceOf[AggregateWindowFunction] == f.isInstanceOf[InterpolateFFill])
+        assert(spec.frameSpecification == SpecifiedWindowFrame(RowFrame, UnboundedPreceding,
+          if (f.isInstanceOf[InterpolateFFill]) CurrentRow else UnboundedFollowing))
       }
       assert(calls.map(_._1.prettyName).sorted == Seq("interpolate_bfill", "interpolate_ffill"))
     }
@@ -202,7 +211,7 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
         sql("CREATE TABLE t USING parquet AS SELECT * FROM readings")
         // The column name of each unaliased call, which the error names.
         val names = Seq("interpolate_ffill", "interpolate_bfill").map { f =>
-          f -> s"$f(v) OVER (PARTITION BY p ORDER BY ts ASC NULLS FIRST$frameSql"
+          f -> s"$f(v) OVER (PARTITION BY p ORDER BY ts ASC NULLS FIRST${frameSql(f)}"
         }.toMap + ("lag" -> ("lag(v, 1, NULL) OVER (PARTITION BY p ORDER BY ts ASC NULLS FIRST " +
           "ROWS BETWEEN -1 FOLLOWING AND -1 FOLLOWING)"))
         Seq("interpolate_ffill", "interpolate_bfill", "lag").foreach { f =>
@@ -225,7 +234,8 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
         sql("CREATE TEMPORARY VIEW tv AS SELECT ts, " +
           "interpolate_ffill(v) OVER (PARTITION BY p ORDER BY ts) FROM readings")
         assert(spark.table("tv").columns.toSeq == Seq("ts",
-          "interpolate_ffill(v) OVER (PARTITION BY p ORDER BY ts ASC NULLS FIRST" + frameSql))
+          "interpolate_ffill(v) OVER (PARTITION BY p ORDER BY ts ASC NULLS FIRST" +
+            frameSql("interpolate_ffill")))
       }
     }
   }
@@ -277,19 +287,26 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
           (x => s"parse_json(CAST($x AS STRING))", r => s"to_json($r)"),
           (x => s"CAST($x AS STRING) COLLATE UTF8_LCASE", r => s"collation($r) || $r"))
         val w = "OVER (PARTITION BY p ORDER BY ts)"
-        types.foreach { case (value, show) =>
-          // A fill of the value is the value of the fill of x.
-          val rows = sql(
-            s"""SELECT ${show(s"interpolate_ffill(${value("x")}) $w")},
-               |  ${show(value(s"interpolate_ffill(x) $w"))},
-               |  ${show(s"interpolate_bfill(${value("x")}) $w")},
-               |  ${show(value(s"interpolate_bfill(x) $w"))}
-               |FROM source""".stripMargin).collect()
-          assert(rows.length == 200)
-          rows.foreach { r =>
-            assert(r.get(0) == r.get(1) && r.get(2) == r.get(3), s"${value("x")}: $r")
+        // FFILL runs as an aggregate and BFILL in the INTERPOLATE frame, with and without code
+        // generation.
+        val modes = Seq(CodegenObjectFactoryMode.FALLBACK, CodegenObjectFactoryMode.NO_CODEGEN)
+        modes.foreach { mode =>
+          withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> mode.toString) {
+            types.foreach { case (value, show) =>
+              // A fill of the value is the value of the fill of x.
+              val rows = sql(
+                s"""SELECT ${show(s"interpolate_ffill(${value("x")}) $w")},
+                   |  ${show(value(s"interpolate_ffill(x) $w"))},
+                   |  ${show(s"interpolate_bfill(${value("x")}) $w")},
+                   |  ${show(value(s"interpolate_bfill(x) $w"))}
+                   |FROM source""".stripMargin).collect()
+              assert(rows.length == 200)
+              rows.foreach { r =>
+                assert(r.get(0) == r.get(1) && r.get(2) == r.get(3), s"${value("x")}, $mode: $r")
+              }
+              assert(rows.count(!_.isNullAt(0)) > 50, s"${value("x")}, $mode")
+            }
           }
-          assert(rows.count(!_.isNullAt(0)) > 50, value("x"))
         }
         checkAnswer(
           sql(s"SELECT interpolate_ffill(NULL) $w, interpolate_bfill(NULL) $w FROM source"),
@@ -328,12 +345,23 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
       }
       def fills(): DataFrame = input.selectExpr("p", "id", s"interpolate_ffill(v) OVER ($w)",
         s"interpolate_bfill(v) OVER ($w)", s"interpolate_linear(v) OVER ($w)")
+      // FFILL alone, which runs as an aggregate without the INTERPOLATE frame.
+      def ffillOnly(): DataFrame =
+        input.selectExpr("p", "id", s"interpolate_ffill(v) OVER ($w)")
+      val expectedFfill = expected.map(r => Row(r(0), r(1), r(2)))
       checkAnswer(fills(), expected)
-      withSQLConf(
-          SQLConf.WINDOW_EXEC_BUFFER_IN_MEMORY_THRESHOLD.key -> "16",
-          SQLConf.WINDOW_EXEC_BUFFER_SPILL_THRESHOLD.key -> "64") {
-        assertSpilled(sparkContext, "interpolate") {
-          checkAnswer(fills(), expected)
+      checkAnswer(ffillOnly(), expectedFfill)
+      Seq(CodegenObjectFactoryMode.FALLBACK, CodegenObjectFactoryMode.NO_CODEGEN).foreach { mode =>
+        withSQLConf(
+            SQLConf.CODEGEN_FACTORY_MODE.key -> mode.toString,
+            SQLConf.WINDOW_EXEC_BUFFER_IN_MEMORY_THRESHOLD.key -> "16",
+            SQLConf.WINDOW_EXEC_BUFFER_SPILL_THRESHOLD.key -> "64") {
+          assertSpilled(sparkContext, s"interpolate, $mode") {
+            checkAnswer(fills(), expected)
+          }
+          assertSpilled(sparkContext, s"interpolate_ffill only, $mode") {
+            checkAnswer(ffillOnly(), expectedFfill)
+          }
         }
       }
     }
@@ -344,8 +372,8 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
       // Two partitions of 2000 rows with unique times. a has a STRING value every 7 rows. A
       // spilled row is read into a buffer that the next row reuses. b is short on the rows where
       // a has a value and long on the other rows, so on a row where a is NULL, the bytes of b
-      // cover the place where the bytes of a were. The frame must keep its own copy of each
-      // value, with and without code generation.
+      // cover the place where the bytes of a were. FFILL keeps its value in an aggregate buffer
+      // and BFILL in the INTERPOLATE frame, and both must keep their own copy of it.
       val input = spark.range(0, 4000, 1, 3).selectExpr("id % 2 AS p", "id",
         "timestamp_seconds(id) AS ts",
         "IF(id % 7 = 0, concat('a', id), NULL) COLLATE UTF8_LCASE AS a",
@@ -583,7 +611,8 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
           Seq("interpolate_ffill", "interpolate_linear", "interpolate_bfill")).foreach { order =>
         def fills(): DataFrame =
           input.selectExpr(Seq("p", "id") ++ order.map(f => s"$f(v) OVER ($w)"): _*)
-        // All calls are in one window operator, so one frame fills them.
+        // All calls are in one window operator. FFILL runs as an aggregate, and one frame fills
+        // the BFILL and LINEAR calls.
         assert(fills().queryExecution.analyzed.collect { case w: LogicalWindow => w }.length == 1)
         val expected = single(order.head).keys.toSeq.map { case (p, id) =>
           Row.fromSeq(Seq(p, id) ++ order.map(f => single(f)((p, id))))
@@ -683,12 +712,12 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
     }
   }
 
-  test("a written frame of the whole partition in rows is allowed, as LEAD and LAG allow theirs") {
+  test("a written frame is allowed only when it is the frame of the function, as for LAG") {
     withReadings {
-      val frame = "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"
       functions.foreach { f =>
         val expected = sql(s"SELECT p, ts, $f(v) OVER (PARTITION BY p ORDER BY ts) FROM readings")
           .collect().toSeq
+        val frame = frameOf(f)
         checkAnswer(
           sql(s"SELECT p, ts, $f(v) OVER (PARTITION BY p ORDER BY ts $frame) FROM readings"),
           expected)
@@ -696,24 +725,93 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
           sql(s"SELECT p, ts, $f(v) OVER w FROM readings WINDOW w AS (PARTITION BY p ORDER BY ts " +
             s"$frame)"),
           expected)
+        // The frame of the other functions is an error, also in a named window.
+        val other = if (frame == runningFrame) wholePartition else runningFrame
+        checkAnalysisError(s"SELECT $f(v) OVER (ORDER BY ts $other) FROM readings",
+          "WINDOW_FUNCTION_FRAME_NOT_ALLOWED", "42601", Map("funcName" -> toSQLId(f)),
+          s"$f(v) OVER (ORDER BY ts $other)")
+        checkAnalysisError(
+          s"SELECT $f(v) OVER w FROM readings WINDOW w AS (ORDER BY ts $other)",
+          "WINDOW_FUNCTION_FRAME_NOT_ALLOWED", "42601", Map("funcName" -> toSQLId(f)),
+          s"$f(v) OVER w")
       }
+      // A named window without a frame works for all three.
+      checkAnswer(
+        sql(s"""SELECT p, ts, interpolate_ffill(v) OVER w, interpolate_bfill(v) OVER w,
+               |  interpolate_linear(v) OVER w
+               |FROM readings WINDOW w AS (PARTITION BY p ORDER BY ts)""".stripMargin),
+        sql(s"""SELECT p, ts,
+               |  interpolate_ffill(v) OVER (PARTITION BY p ORDER BY ts $runningFrame),
+               |  interpolate_bfill(v) OVER (PARTITION BY p ORDER BY ts $wholePartition),
+               |  interpolate_linear(v) OVER (PARTITION BY p ORDER BY ts $wholePartition)
+               |FROM readings""".stripMargin).collect().toSeq)
     }
   }
 
-  test("resolveFrame gives the frame of the whole partition, before or after resolveOrder") {
+  test("FFILL is a running aggregate, alone or with a rank limit") {
+    withReadings {
+      val w = "PARTITION BY p ORDER BY ts"
+      // NULL ORDER BY rows keep their value and fill no row, also without BFILL in the window.
+      checkAnswer(
+        sql(s"SELECT p, ts, v, interpolate_ffill(v) OVER ($w) FROM readings"),
+        Seq(
+          Row("p1", ts(0), null, null), Row("p1", ts(15), 90, 90), Row("p1", ts(30), null, 90),
+          Row("p1", ts(45), null, 90), Row("p1", ts(60), 75, 75), Row("p1", ts(75), null, 75),
+          Row("p2", null, 20, 20), Row("p2", ts(0), null, null), Row("p2", ts(15), 10, 10)))
+      // With NULLS LAST, the NULL ORDER BY rows come after a source. A NULL value stays NULL.
+      checkAnswer(
+        sql(s"""SELECT p, ts, v, interpolate_ffill(v) OVER ($w NULLS LAST)
+               |FROM (SELECT * FROM readings WHERE p = 'p2' UNION ALL SELECT 'p2', NULL, NULL)
+               |""".stripMargin),
+        Seq(
+          Row("p2", ts(0), null, null), Row("p2", ts(15), 10, 10), Row("p2", null, 20, 20),
+          Row("p2", null, null, null)))
+      // A window with only running frames gets a group limit for a rank filter. FFILL reads
+      // only the rows up to the current row, so the limit keeps its fills.
+      val limited = sql(
+        s"""SELECT p, ts, v, interpolate_ffill(v) OVER w AS f FROM readings
+           |WINDOW w AS ($w) QUALIFY row_number() OVER w <= 4""".stripMargin)
+      assert(limited.queryExecution.optimizedPlan.collect {
+        case l: WindowGroupLimit => l
+      }.length == 1)
+      checkAnswer(limited, Seq(
+        Row("p1", ts(0), null, null), Row("p1", ts(15), 90, 90), Row("p1", ts(30), null, 90),
+        Row("p1", ts(45), null, 90),
+        Row("p2", null, 20, 20), Row("p2", ts(0), null, null), Row("p2", ts(15), 10, 10)))
+      // With BFILL in the window, the window reads the whole partition and gets no limit.
+      val whole = sql(
+        s"""SELECT p, ts, v, interpolate_ffill(v) OVER w AS f FROM readings
+           |WINDOW w AS ($w) QUALIFY row_number() OVER w <= 4
+           |  AND interpolate_bfill(v) OVER w IS NOT NULL""".stripMargin)
+      assert(whole.queryExecution.optimizedPlan.collect {
+        case l: WindowGroupLimit => l
+      }.isEmpty)
+      checkAnswer(whole, Seq(
+        Row("p1", ts(0), null, null), Row("p1", ts(15), 90, 90), Row("p1", ts(30), null, 90),
+        Row("p1", ts(45), null, 90),
+        Row("p2", null, 20, 20), Row("p2", ts(0), null, null), Row("p2", ts(15), 10, 10)))
+    }
+  }
+
+  test("resolveFrame gives the frame of the function, before or after resolveOrder") {
     val v = AttributeReference("v", IntegerType)()
     val ts = AttributeReference("ts", TimestampNTZType)()
-    val call = WindowExpression(InterpolateFFill(v),
-      WindowSpecDefinition(Nil, Seq(SortOrder(ts, Ascending)), UnspecifiedFrame))
-    val wholePartition = SpecifiedWindowFrame(RowFrame, UnboundedPreceding, UnboundedFollowing)
-    // The window spec has its frame before the call has its ORDER BY expression.
-    assert(WindowResolution.resolveFrame(call).windowSpec.frameSpecification == wholePartition)
-    val frameFirst = WindowResolution.resolveOrder(WindowResolution.resolveFrame(call))
-    assert(frameFirst == WindowResolution.resolveFrame(WindowResolution.resolveOrder(call)))
-    assert(frameFirst.windowSpec.frameSpecification == wholePartition)
-    assert(frameFirst.windowFunction.asInstanceOf[InterpolateFunction].order == Seq(ts))
-    // Running both again changes nothing.
-    assert(WindowResolution.resolveOrder(WindowResolution.resolveFrame(frameFirst)) == frameFirst)
+    Seq[(InterpolateFunction, SpecifiedWindowFrame)](
+      InterpolateFFill(v) -> SpecifiedWindowFrame(RowFrame, UnboundedPreceding, CurrentRow),
+      InterpolateBFill(v) -> SpecifiedWindowFrame(RowFrame, UnboundedPreceding, UnboundedFollowing)
+    ).foreach { case (function, frame) =>
+      val call = WindowExpression(function,
+        WindowSpecDefinition(Nil, Seq(SortOrder(ts, Ascending)), UnspecifiedFrame))
+      // The window spec has its frame before the call has its ORDER BY expression.
+      assert(WindowResolution.resolveFrame(call).windowSpec.frameSpecification == frame)
+      val frameFirst = WindowResolution.resolveOrder(WindowResolution.resolveFrame(call))
+      assert(frameFirst == WindowResolution.resolveFrame(WindowResolution.resolveOrder(call)))
+      assert(frameFirst.windowSpec.frameSpecification == frame)
+      assert(frameFirst.windowFunction.asInstanceOf[InterpolateFunction].order == Seq(ts))
+      // Running both again changes nothing.
+      assert(
+        WindowResolution.resolveOrder(WindowResolution.resolveFrame(frameFirst)) == frameFirst)
+    }
   }
 
   test("the errors of a call") {
@@ -725,8 +823,8 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
           "42601", Map("funcName" -> quoted(s"$f(v)")), s"SELECT $f(v) FROM readings")
         checkAnalysisError(call("OVER (PARTITION BY p)"), "WINDOW_FUNCTION_FRAME_NOT_ORDERED",
           "42601", Map("wf_name" -> f, "wf_expr" -> s"$f(readings.v)"))
-        // Every written frame other than the whole partition in rows, also the default frame and
-        // the whole partition in RANGE.
+        // Every written frame other than the frame of the function, also the default frame and
+        // the whole partition in RANGE. The frame of the other functions is checked above.
         Seq("ROWS BETWEEN 1 PRECEDING AND CURRENT ROW",
             "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
             "RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING").foreach { frame =>
