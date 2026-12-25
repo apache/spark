@@ -40,9 +40,16 @@ import org.apache.spark.tags.StreamingSQLTest
  * SPARK-63113: the plan that replaces a source without data in a micro-batch names the source, so
  * that stateful children of a streaming Union over different sources are not equal plans in a
  * micro-batch in which their sources have no data, and RemoveNoopUnion does not remove one of
- * them: it would change the stateful operators from one micro-batch to the next. Each case
- * compares the rows of the streaming query with the batch answer of the same query, and counts the
- * stateful operators and joins in each micro-batch.
+ * them: it would change the stateful operators from one micro-batch to the next. The cases check:
+ *  - the joins case: the rows against the batch answer of the same query, and the joins in every
+ *    micro-batch;
+ *  - the deduplications case, the non-deterministic stateless input case and the limits case: the
+ *    rows against the batch answer, and the stateful operators in every micro-batch;
+ *  - the v1 sources case and the copies of one source case: the stateful operators in every
+ *    micro-batch, and the rows against fixed values (the copies case checks only their number);
+ *  - the restart case: the stateful operators in every micro-batch, and the value of the conf that
+ *    the checkpoint records, with no comparison of rows.
+ * The cases that assert kept stateful operators or joins pin the conf to false.
  */
 @StreamingSQLTest
 class StreamingUnionStatefulChildrenSuite extends StreamTest {
@@ -58,11 +65,10 @@ class StreamingUnionStatefulChildrenSuite extends StreamTest {
       r: MemoryStream[Row3] = MemoryStream[Row3])
 
   private case class Batch(
-      a: Seq[Row3] = Nil, b: Seq[Row3] = Nil, c: Seq[Row3] = Nil, r: Seq[Row3] = Nil,
-      before: () => Unit = () => ())
+      a: Seq[Row3] = Nil, b: Seq[Row3] = Nil, c: Seq[Row3] = Nil, r: Seq[Row3] = Nil)
 
-  // The inputs of a query, by name: "a" on t1, "b" on t2, "c", "a-" and "b-" without a watermark,
-  // "r" on rt, and "raw-r" as its source gives it.
+  // The inputs of a query, by name: "a" on t1, "c", "a-" and "b-" without a watermark, and "r" on
+  // rt.
   private type Inputs = String => DataFrame
 
   private def inputs(a: DataFrame, b: DataFrame, c: DataFrame, r: DataFrame): Inputs = {
@@ -70,17 +76,12 @@ class StreamingUnionStatefulChildrenSuite extends StreamTest {
       .select($"k", timestamp_seconds($"s1").as("t1"), timestamp_seconds($"s2").as("t2"))
     Map(
       "a" -> side(a).withWatermark("t1", "0 seconds"),
-      "b" -> side(b).withWatermark("t2", "0 seconds"),
       "a-" -> side(a),
       "b-" -> side(b),
       "c" -> side(c),
-      "r" -> side(r).select($"k".as("rk"), $"t1".as("rt")).withWatermark("rt", "0 seconds"),
-      "raw-r" -> r.toDF("k", "s1", "s2"))
+      "r" -> side(r).select($"k".as("rk"), $"t1".as("rt")).withWatermark("rt", "0 seconds"))
   }
 
-  private val warmup = Seq(
-    Batch(a = Seq((8, 200L, 200L)), b = Seq((9, 0L, 200L)), r = Seq((7, 200L, 0L))),
-    Batch(a = Seq((6, 210L, 210L)), b = Seq((2, 0L, 210L)), r = Seq((10, 210L, 0L))))
   private val flush = Seq(
     Batch(a = Seq((-1, 5000L, 5000L)), b = Seq((-2, 0L, 5000L)), r = Seq((-4, 5000L, 0L))),
     Batch(a = Seq((-5, 6000L, 6000L)), b = Seq((-6, 0L, 6000L)), r = Seq((-8, 6000L, 0L))))
@@ -110,7 +111,7 @@ class StreamingUnionStatefulChildrenSuite extends StreamTest {
         val added = Seq(streams.a -> batch.a, streams.b -> batch.b, streams.c -> batch.c,
           streams.r -> batch.r)
           .collect { case (stream, data) if data.nonEmpty => AddDataMemory(stream, data) }
-        Seq(Execute { _ => batch.before() }, StreamProgressLockedActions(added),
+        Seq(StreamProgressLockedActions(added),
           ProcessAllAvailable(),
           Execute { q =>
             joins += streamingJoins(q)
@@ -140,7 +141,7 @@ class StreamingUnionStatefulChildrenSuite extends StreamTest {
   private def newQuery(
       query: Inputs => DataFrame, batches: Seq[Batch], confs: (String, String)*): Run = {
     var result: Run = null
-    withBaseConfs(confs: _*) {
+    withBaseConfs((key -> "false") +: confs: _*) {
       result = run(query, Streams(), batches, checkpoint = None)
     }
     result
@@ -193,7 +194,7 @@ class StreamingUnionStatefulChildrenSuite extends StreamTest {
       checkpoint: Option[File] = None,
       dedupSelf: Boolean = false): (Seq[Int], Seq[Int]) = {
     var result: (Seq[Int], Seq[Int]) = null
-    withSQLConf(confs: _*) {
+    withSQLConf((key -> "false") +: confs: _*) {
       val children = sources.map { source =>
         Dataset.ofRows(spark, StreamingExecutionRelation(source, spark)).dropDuplicates("k")
       }
@@ -252,8 +253,8 @@ class StreamingUnionStatefulChildrenSuite extends StreamTest {
 
   test("a non-deterministic stateless input does not change the stateful operators") {
     // c is stateless. A non-deterministic filter or column on it must not change what the query
-    // does with the equal plans of a and b, which have no data in a micro-batch in which only c
-    // does.
+    // does with a and b, which were equal plans before the change in a micro-batch in which only
+    // c has data.
     Seq[(String, DataFrame => DataFrame)](
       ("filter", _.filter(rand() >= 0)),
       ("uuid column", _.withColumn("u", expr("uuid()")).drop("u"))).foreach {
@@ -273,8 +274,9 @@ class StreamingUnionStatefulChildrenSuite extends StreamTest {
   }
 
   test("SPARK-63143: limits over union inputs without data are kept") {
-    // a and b are limited, which makes each a stateful operator (SPARK-63143), and equal plans in
-    // a micro-batch in which neither has data; c drives such micro-batches. Both fixes are needed:
+    // a and b are limited, which makes each a stateful operator (SPARK-63143), and were equal
+    // plans before the change in a micro-batch in which neither has data; c drives such
+    // micro-batches. Both fixes are needed:
     // without the first, the optimizer removes each limit over its empty relation, and without
     // the second, RemoveNoopUnion merges the two equal children.
     val query = (in: Inputs) => in("a-").limit(3).union(in("b-").limit(3)).union(in("c"))
@@ -330,7 +332,7 @@ class StreamingUnionStatefulChildrenSuite extends StreamTest {
   }
 
   // b and c declare no watermark, and have no data in the second and third micro-batches, so
-  // their stateful children of the Union are equal plans there.
+  // their stateful children of the Union were equal plans there before the change.
   private val noDataBatches = Seq(
     Batch(a = Seq((1, 100L, 100L)), b = Seq((2, 100L, 100L)), c = Seq((3, 100L, 100L)),
       r = Seq((1, 100L, 0L), (2, 100L, 0L), (3, 100L, 0L))),

@@ -1379,7 +1379,10 @@ class MicroBatchExecution(
           }
           Project(aliases, finalDataPlanWithStream)
         }.getOrElse {
-          // Don't track the source node which is known to produce zero rows.
+          // The relation names its source unless the query reads the conf of RemoveNoopUnion as
+          // true, so that RemoveNoopUnion keeps stateful children over different sources apart.
+          // ProgressReporter counts input rows only for sources with new data, so the name does
+          // not add rows for this source.
           LocalRelation(output, isStreaming = true,
             stream = if (nameEmptySource) Some(source) else None)
         }
@@ -1390,7 +1393,10 @@ class MicroBatchExecution(
           case OffsetHolder(start, end) =>
             r.copy(startOffset = Some(start), endOffset = end)
         }.getOrElse {
-          // Don't track the source node which is known to produce zero rows.
+          // The relation names its source unless the query reads the conf of RemoveNoopUnion as
+          // true, so that RemoveNoopUnion keeps stateful children over different sources apart.
+          // ProgressReporter counts input rows only for sources with new data, so the name does
+          // not add rows for this source.
           LocalRelation(r.output, isStreaming = true,
             stream = if (nameEmptySource) Some(r.stream) else None)
         }
