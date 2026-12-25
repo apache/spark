@@ -33,6 +33,7 @@ import org.apache.spark.sql.{AnalysisException, DataFrame, ExplainSuiteHelper, R
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableException, IndexAlreadyExistsException, NoSuchIndexException}
 import org.apache.spark.sql.catalyst.expressions.BloomFilterMightContain
+import org.apache.spark.sql.catalyst.optimizer.NullPropagation
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, Join, LocalLimit, Offset, Sort}
 import org.apache.spark.sql.connector.{IntegralAverage, NondeterministicIntegralAverage, StrLen}
 import org.apache.spark.sql.connector.catalog.{Catalogs, Identifier, TableCatalog}
@@ -2818,6 +2819,14 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
         case None => assert(
           scanOf(df).scan.asInstanceOf[V1ScanWrapper].pushedDownOperators.aggregation.isEmpty)
       }
+    }
+    // NullPropagation normally folds COUNT(DISTINCT NULL) to 0 before push-down. Without it,
+    // the NULL literal counts no value, so it must not be pushed as COUNT(DISTINCT 1).
+    withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> NullPropagation.ruleName) {
+      val df = sql("SELECT COUNT(DISTINCT NULL) FROM h2.test.employee")
+      checkAnswer(df, Seq(Row(0)))
+      checkAggregateRemoved(df)
+      checkPushedInfo(df, "PushedAggregates: [COUNT(DISTINCT NULL)]")
     }
   }
 
