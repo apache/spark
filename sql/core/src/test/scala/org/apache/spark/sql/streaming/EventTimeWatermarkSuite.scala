@@ -1080,8 +1080,9 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
       }
     }.map(row => (row.getLong(0), row.getLong(1)))
     // With the value of `spark`, the tasks would fail the query with MULTIPLE_EVENT_TIME_COLUMNS.
-    // The watermark of 190 after the batch at 200 closes the group at 100.
-    assert(output.contains((100L, 2L)))
+    // The watermark of 190 after the batch at 200 closes the group at 100, and the one of 290
+    // after the batch at 300 closes the group at 200.
+    assert(output === Seq((100L, 2L), (200L, 1L)))
   }
 
   test("test no-data flag") {
