@@ -5204,9 +5204,14 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     withTempDir { dir =>
       val binary1 = Hex.hex(UTF8String.fromString("Spark").getBytes).getBytes
       val binary2 = Hex.hex(UTF8String.fromString("SQL").getBytes).getBytes
+      // The writer escapes these characters in directory names, e.g. `c=team%3Acore`.
+      val binary3 = "team:core".getBytes(StandardCharsets.UTF_8)
+      val binary4 = "a/b%c=d".getBytes(StandardCharsets.UTF_8)
       val data = Seq[(Int, Boolean, Array[Byte])](
         (1, false, binary1),
-        (2, true, binary2)
+        (2, true, binary2),
+        (3, false, binary3),
+        (4, true, binary4)
       )
       data.toDF("a", "b", "c")
         .write
@@ -5216,11 +5221,12 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
       val res = spark.read
         .schema("a INT, b BOOLEAN, c BINARY")
         .parquet(dir.getCanonicalPath)
-      checkAnswer(res,
-        Seq(
-          Row(1, false, mutable.ArraySeq.make(binary1)),
-          Row(2, true, mutable.ArraySeq.make(binary2))
-        ))
+      val expected = data.map { case (a, b, c) => Row(a, b, mutable.ArraySeq.make(c)) }
+      checkAnswer(res, expected)
+      // A filter on the partition column prunes the partitions by their values.
+      data.zip(expected).foreach { case ((_, _, c), row) =>
+        checkAnswer(res.where(col("c") === c), row)
+      }
     }
   }
 

@@ -19,6 +19,7 @@ package org.apache.spark.sql.execution.datasources
 
 import java.lang.{Byte => JByte, Double => JDouble, Long => JLong, Short => JShort}
 import java.math.{BigDecimal => JBigDecimal}
+import java.nio.charset.StandardCharsets
 import java.time.ZoneId
 import java.util.Locale
 
@@ -600,7 +601,7 @@ object PartitioningUtils extends SQLConfHelper {
       Cast(Literal(unescapePathName(value)), dt, Some(zoneId.getId), ansiEnabled = true).eval()
     case it: AnsiIntervalType =>
       Cast(Literal(unescapePathName(value)), it, ansiEnabled = true).eval()
-    case BinaryType => value.getBytes()
+    case BinaryType => unescapePathName(value).getBytes(StandardCharsets.UTF_8)
     case BooleanType => value.toBoolean
     case dt => throw SparkException.internalError(s"Unsupported partition type: $dt")
   }
