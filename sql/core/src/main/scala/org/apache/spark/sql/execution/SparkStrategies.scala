@@ -52,6 +52,7 @@ import org.apache.spark.sql.execution.streaming.operators.stateful.transformwith
 import org.apache.spark.sql.execution.streaming.runtime.{StreamingExecutionRelation, StreamingRelation, StreamingRelationExec}
 import org.apache.spark.sql.execution.streaming.sources.MemoryPlan
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.metricview.logical.{MeasureInputColumn, MetricViewPlaceholder}
 import org.apache.spark.sql.streaming.OutputMode
 
 /**
@@ -1219,6 +1220,12 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
       case m: MergeIntoTable =>
         val tableName = extractTableNameForError(m.targetTable)
         throw QueryExecutionErrors.ddlUnsupportedTemporarilyError("MERGE INTO TABLE", tableName)
+      // Keep raw reads analyzable so a DataFrame caller can still add an aggregation.
+      case mv: MetricViewPlaceholder =>
+        val measure = mv.outputMetrics.zip(mv.inputColumns).collectFirst {
+          case (attr, _: MeasureInputColumn) => attr
+        }.getOrElse(mv.outputMetrics.head)
+        throw QueryCompilationErrors.invalidMeasureFunctionUsageError(measure)
       case logical.CollectMetrics(name, metrics, child, _) =>
         execution.CollectMetricsExec(name, metrics, planLater(child)) :: Nil
       case WriteFiles(child, fileFormat, partitionColumns, bucket, options, staticPartitions) =>

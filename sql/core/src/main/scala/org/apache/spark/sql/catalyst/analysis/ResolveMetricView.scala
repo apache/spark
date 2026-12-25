@@ -26,11 +26,13 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.METRIC_VIEW_PLACEHOLDER
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.metricview.logical.{DimensionInputColumn, InputColumn, MeasureInputColumn, MetricViewPlaceholder, ResolvedMetricView}
 import org.apache.spark.sql.types.DataType
 
 /**
- * Analysis rule for resolving metric view operations (CREATE and SELECT).
+ * Resolves creation-time metric-view definitions. [[LowerMetricViewMeasures]] calls the read
+ * planner after query binding, within analyzer resolution.
  *
  * == Background ==
  * A metric view is a special type of view that defines a semantic layer over raw data by
@@ -114,7 +116,7 @@ import org.apache.spark.sql.types.DataType
  * 2. Load and parse the stored metric view definition from catalog metadata
  * 3. Build a [[Project]] node that:
  *    - Projects dimension expressions: [region, upper(region) AS region_upper]
- *    - Includes non-conflicting source columns for measure aggregate functions to reference
+ *    - Keeps separate source attributes for measure aggregate functions to reference
  *    - Result: The metric view now exposes dimensions as queryable columns
  * 4. Locate [[Aggregate]] nodes containing MEASURE() function calls
  * 5. Substitute each MEASURE() call with its corresponding aggregate expression:
@@ -159,8 +161,8 @@ import org.apache.spark.sql.types.DataType
  *      WHERE product = 'product_1' GROUP BY region
  * }}}
  *
- * The rule operates on unresolved plans and transforms [[MetricViewPlaceholder]] nodes
- * into resolved logical plans that can be further optimized and executed.
+ * Read placeholders expose only public dimensions and measures while the query binds. The read
+ * planner expands them only after HAVING and ORDER BY have entered their aggregates.
  */
 case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
@@ -182,56 +184,189 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
           mvp.child
         )
 
-      // SELECT PATH: to read a metric view, user will use the `MEASURE` aggregate function
-      // to read the measures, so it'll lead to an Aggregate node. This way, we only need to
-      // Resolve the Aggregate node based on the metric view output and then replace
-      // the AttributeReference of the metric view output to the actual expressions.
-      case node @ MetricViewReadOperation(metricView) =>
-        // step 1: build typed dimension / measure columns from the placeholder's
-        // pre-parsed `inputColumns`. These were populated by `MetricViewPlanner` from the
-        // YAML descriptor so the resolver doesn't need to re-parse expressions here.
-        val (dimensions, measures) =
-          buildMetricViewColumns(metricView.outputMetrics, metricView.inputColumns)
-
-        // step 2: build the Project node containing the dimensions
-        val dimensionExprs = dimensions.map(_.namedExpr)
-        // Drop the source columns if it conflicts with dimensions
-        val sourceOutput = metricView.child.output
-        // 1. hide the column conflict with dimensions
-        // 2. add an alias to the source column so they are stable with DeduplicateRelation
-        // 3. metric view output should use the same exprId
-        val dimensionAttrs = metricView.outputMetrics.filter(a =>
-          dimensions.exists(_.exprId == a.exprId)
-        )
-        val sourceProjList = sourceOutput.filterNot { attr =>
-          // conflict with dimensions
-          dimensionAttrs
-            .resolve(Seq(attr.name), session.sessionState.conf.resolver)
-            .nonEmpty
-        }.map { attr =>
-          // add an alias to the source column so they are stable with DeduplicateRelation
-          Alias(attr, attr.name)()
-        }
-        val withDimensions = node.transformDownWithPruning(
-          _.containsPattern(METRIC_VIEW_PLACEHOLDER)) {
-          case mv: MetricViewPlaceholder
-            if mv.metadata.identifier == metricView.metadata.identifier =>
-            ResolvedMetricView(
-              mv.metadata.fullIdent,
-              Project(sourceProjList ++ dimensionExprs, mv.child)
-            )
-        }
-
-        // step 3: resolve the measure references in Aggregate node
-        withDimensions match {
-          case aggregate: Aggregate => transformAggregateWithMeasures(
-            aggregate,
-            measures
-          )
-          case other =>
-            throw SparkException.internalError("ran into unexpected node: " + other)
-        }
+      // HAVING can add a projection before ORDER BY has bound its aggregate inputs.
+      case sort @ Sort(_, _, project @ Project(output, filter @ Filter(_, agg: Aggregate)), _)
+          if output.forall(_.isInstanceOf[Attribute]) &&
+            AttributeSet(output).subsetOf(filter.outputSet) &&
+            MetricViewReadOperation.unapply(agg).nonEmpty =>
+        project.copy(child = sort.copy(child = filter))
     }
+  }
+
+  /** Expands standalone reads only after the calling rule has checked query binding. */
+  private[analysis] def lowerReads(plan: LogicalPlan): LogicalPlan = {
+    AnalysisHelper.allowInvokingTransformsInAnalyzer {
+      plan.resolveOperatorsUp {
+        case mv: MetricViewPlaceholder if !mv.isCreate && mv.resolved &&
+            !mv.inputColumns.exists(_.isInstanceOf[MeasureInputColumn]) =>
+          lowerRead(Project(mv.output, mv), mv)
+        case node @ MetricViewReadOperation(metricView) => lowerRead(node, metricView)
+      }
+    }
+  }
+
+  private def lowerRead(node: LogicalPlan, metricView: MetricViewPlaceholder): LogicalPlan = {
+    val columns = metricView.outputMetrics.zip(metricView.inputColumns).map {
+      case (attr, column) =>
+        Alias(UpCast(column.expr, attr.dataType), attr.name)(
+          exprId = attr.exprId,
+          qualifier = attr.qualifier,
+          explicitMetadata = Some(attr.metadata))
+    }
+    val dimensionIds = metricView.outputMetrics.zip(metricView.inputColumns).collect {
+      case (attr, _: DimensionInputColumn) => attr.exprId
+    }.toSet
+    val definition = Aggregate(
+      columns.filter(c => dimensionIds.contains(c.exprId)).map(_.toAttribute),
+      columns,
+      metricView.child)
+    // Resolve only the definition in its creation context, before grouping sets can replace
+    // dimension attributes with nullable grouping columns. The user query is already bound.
+    val analyzer = session.sessionState.analyzer
+    val boundDefinition = ViewResolution.resolveMetricView(
+      metricView.copy(child = definition),
+      resolveChild = { plan =>
+        // Column definitions allow session functions; source validation remains separate.
+        AnalysisContext.get.referredTempFunctionNames ++=
+          session.sessionState.catalog.listTemporaryFunctions().map(_.funcName)
+        analyzer.executeSameContext(plan)
+      },
+      checkAnalysis = analyzer.checkAnalysis).child
+
+    def referenceAggregate(plan: LogicalPlan): Aggregate = plan match {
+      case aggregate: Aggregate => aggregate
+      case alias: SubqueryAlias => referenceAggregate(alias.child)
+      case project: Project =>
+        val aggregate = referenceAggregate(project.child)
+        val definitions = AttributeMap(aggregate.output.zip(aggregate.aggregateExpressions.map {
+          case alias: Alias => alias.child
+          case other => other
+        }))
+        val expressions = project.projectList.map { expr =>
+          val child = expr match {
+            case alias: Alias => alias.child
+            case other => other
+          }
+          Alias(child.transformDown {
+            case attr: Attribute if definitions.contains(attr) => definitions(attr)
+          }, expr.name)(
+            exprId = expr.exprId,
+            qualifier = expr.qualifier,
+            explicitMetadata = Some(expr.metadata))
+        }
+        aggregate.copy(aggregateExpressions = expressions)
+      case _ =>
+        throw QueryCompilationErrors.invalidMeasureFunctionUsageError(
+          metricView.inputColumns.collectFirst {
+            case measure: MeasureInputColumn => measure.expr
+          }.getOrElse(metricView.inputColumns.head.expr))
+    }
+
+    val bound = referenceAggregate(boundDefinition)
+    val sourceColumns = bound.child.output.map(a => Alias(a, a.name)())
+    val sourceAttrs = sourceColumns.map(_.toAttribute)
+    val sourceMapping = AttributeMap(bound.child.output.zip(sourceAttrs))
+    val boundColumns = bound.aggregateExpressions.map { expr =>
+      expr.asInstanceOf[Alias].child.transform {
+        case a: Attribute if sourceMapping.contains(a) => sourceMapping(a)
+      }
+    }
+    val dimensions = metricView.outputMetrics.zip(boundColumns).collect {
+      case (attr, expr) if dimensionIds.contains(attr.exprId) =>
+        Alias(expr, attr.name)(
+          exprId = attr.exprId,
+          qualifier = attr.qualifier,
+          explicitMetadata = Some(attr.metadata))
+    }
+    val measures = mutable.Map.empty[ExprId, Expression]
+    metricView.outputMetrics.zip(boundColumns).foreach { case (attr, expr) =>
+      if (!dimensionIds.contains(attr.exprId)) measures(attr.exprId) = expr
+    }
+    val body = ResolvedMetricView(
+      metricView.metadata.fullIdent,
+      Project(sourceAttrs ++ dimensions, Project(sourceColumns, bound.child)))
+
+    def invalidMeasure(expr: Expression): Nothing =
+      throw QueryCompilationErrors.invalidMeasureFunctionUsageError(expr)
+
+    def rejectMeasures(expr: Expression): Unit = expr.foreach {
+      case a: Attribute if measures.contains(a.exprId) => invalidMeasure(a)
+      case _ =>
+    }
+
+    def appendSource(columns: Seq[NamedExpression]): Seq[NamedExpression] = {
+      val present = AttributeSet(columns.map(_.toAttribute))
+      columns ++ sourceAttrs.filterNot(present.contains)
+    }
+
+    def replaceInput(input: LogicalPlan): LogicalPlan = input match {
+      case mv: MetricViewPlaceholder if mv eq metricView => body
+      case p: Project =>
+        val child = replaceInput(p.child)
+        val kept = p.projectList.filterNot {
+          case a: Attribute if measures.contains(a.exprId) => true
+          case a @ Alias(ref: Attribute, _) if measures.contains(ref.exprId) =>
+            measures(a.exprId) = measures(ref.exprId)
+            true
+          case expr =>
+            rejectMeasures(expr)
+            false
+        }
+        p.copy(projectList = appendSource(kept), child = child)
+      case e: Expand =>
+        val child = replaceInput(e.child)
+        val kept = e.output.indices.filterNot { i =>
+          val owners = e.projections.flatMap { projection =>
+            projection(i) match {
+              case a: Attribute => measures.get(a.exprId)
+              case _ => None
+            }
+          }
+          if (owners.nonEmpty) {
+            measures(e.output(i).exprId) = owners.head
+            true
+          } else {
+            e.projections.foreach(p => rejectMeasures(p(i)))
+            false
+          }
+        }
+        val output = kept.map(e.output)
+        val added = sourceAttrs.filterNot(AttributeSet(output).contains)
+        e.copy(
+          projections = e.projections.map(p => kept.map(p) ++ added),
+          output = output ++ added,
+          child = child)
+      case f: Filter =>
+        val child = replaceInput(f.child)
+        rejectMeasures(f.condition)
+        f.copy(child = child)
+      case other => other.withNewChildren(other.children.map(replaceInput))
+    }
+
+    val lowered = node match {
+      case aggregate: Aggregate =>
+        val child = replaceInput(aggregate.child)
+        aggregate.groupingExpressions.foreach(rejectMeasures)
+        def replaceMeasure(expr: Expression): Expression = expr match {
+          case AggregateExpression(Measure(a: AttributeReference), _, false, None, _)
+              if measures.contains(a.exprId) => measures(a.exprId)
+          // Keep the complete invalid call for CheckAnalysis, including DISTINCT and FILTER.
+          case aggregate @ AggregateExpression(_: Measure, _, _, _, _) => aggregate
+          case a: Attribute if measures.contains(a.exprId) => invalidMeasure(a)
+          case other => other.mapChildren(replaceMeasure)
+        }
+        val expressions = aggregate.aggregateExpressions.map { expr =>
+          replaceMeasure(expr).asInstanceOf[NamedExpression]
+        }
+        aggregate.copy(aggregateExpressions = expressions, child = child)
+      case project: Project =>
+        val child = replaceInput(project.child)
+        project.projectList.foreach(rejectMeasures)
+        project.copy(child = child)
+      case other => throw SparkException.internalError("Unexpected metric view read: " + other)
+    }
+    // Keep later DataFrame analysis above the read, with the original public output identities.
+    Project(node.output, SubqueryAlias(metricView.metadata.fullIdent, lowered))
   }
 
   /**
@@ -250,54 +385,38 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
     }
     (dimensions.toSeq, measures.toSeq)
   }
-
-  /**
-   * Pairs each pre-parsed [[InputColumn]] with the matching output attribute (by position)
-   * so the resolver can replace `MEASURE(<measure-name>)` references with the original
-   * aggregate expression while preserving exprId and data type.
-   */
-  private def buildMetricViewColumns(
-      metricViewOutput: Seq[Attribute],
-      inputColumns: Seq[InputColumn]
-  ): (Seq[MetricViewDimension], Seq[MetricViewMeasure]) = {
-    val dimensions = new mutable.ArrayBuffer[MetricViewDimension]()
-    val measures = new mutable.ArrayBuffer[MetricViewMeasure]()
-    metricViewOutput.zip(inputColumns).foreach { case (attr, column) =>
-      column match {
-        case c: DimensionInputColumn =>
-          dimensions.append(MetricViewDimension(attr.name, c.expr, attr.exprId, attr.dataType))
-        case c: MeasureInputColumn =>
-          measures.append(MetricViewMeasure(attr.name, c.expr, attr.exprId, attr.dataType))
-      }
-    }
-    (dimensions.toSeq, measures.toSeq)
-  }
-
-  private def transformAggregateWithMeasures(
-      aggregate: Aggregate,
-      measures: Seq[MetricViewMeasure]): LogicalPlan = {
-    val measuresMap = measures.map(m => m.exprId -> m).toMap
-    val newAggExprs = aggregate.aggregateExpressions.map { expr =>
-      expr.transform {
-        // A `measure()` of a column that is not a measure, e.g. a dimension, is kept, so that
-        // `CheckAnalysis` reports it with INVALID_MEASURE_FUNCTION_USAGE.
-        case AggregateExpression(Measure(a: AttributeReference), _, _, _, _)
-          if measuresMap.contains(a.exprId) =>
-          measuresMap(a.exprId).expr
-      }.asInstanceOf[NamedExpression]
-    }
-    aggregate.copy(aggregateExpressions = newAggExprs)
-  }
 }
 
 object MetricViewReadOperation {
-  def unapply(plan: LogicalPlan): Option[MetricViewPlaceholder] = {
-    plan match {
-      case a: Aggregate if a.resolved && a.containsPattern(METRIC_VIEW_PLACEHOLDER) =>
-        collectMetricViewNode(a.child)
+  def unapply(plan: LogicalPlan): Option[MetricViewPlaceholder] = plan match {
+    case a: Aggregate if a.resolved => collectMetricViewNode(a.child)
+    case p: Project if p.resolved =>
+      collectMetricViewNode(p.child).filter { mv =>
+        val ids = measureIds(p.child, mv)
+        !p.projectList.exists(_.references.exists(a => ids.contains(a.exprId)))
+      }
+    case _ => None
+  }
+
+  private def measureIds(plan: LogicalPlan, mv: MetricViewPlaceholder): Set[ExprId] = {
+    val ids = mutable.Set.empty[ExprId]
+    mv.outputMetrics.zip(mv.inputColumns).foreach {
+      case (attr, _: MeasureInputColumn) => ids += attr.exprId
       case _ =>
-        None
     }
+    plan.foreachUp {
+      case p: Project => p.projectList.foreach {
+        case a @ Alias(ref: Attribute, _) if ids.contains(ref.exprId) => ids += a.exprId
+        case _ =>
+      }
+      case e: Expand => e.output.zipWithIndex.foreach { case (attr, i) =>
+        if (e.projections.exists(_(i).references.exists(a => ids.contains(a.exprId)))) {
+          ids += attr.exprId
+        }
+      }
+      case _ =>
+    }
+    ids.toSet
   }
 
   @scala.annotation.tailrec
@@ -307,7 +426,7 @@ object MetricViewReadOperation {
       case s: Expand => collectMetricViewNode(s.child)
       case s: Project => collectMetricViewNode(s.child)
       case s: SubqueryAlias => collectMetricViewNode(s.child)
-      case m: MetricViewPlaceholder => Some(m)
+      case m: MetricViewPlaceholder if !m.isCreate => Some(m)
       case _ => None
     }
   }

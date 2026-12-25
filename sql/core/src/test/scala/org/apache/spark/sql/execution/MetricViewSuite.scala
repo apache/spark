@@ -20,8 +20,16 @@ package org.apache.spark.sql.execution
 import java.util.Locale
 
 import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
+import org.apache.spark.sql.catalyst.QueryPlanningTracker
+import org.apache.spark.sql.catalyst.analysis.{LowerMetricViewMeasures, TempResolvedColumn}
+import org.apache.spark.sql.catalyst.expressions.{Alias, EqualTo, Literal, ScalarSubquery}
+import org.apache.spark.sql.catalyst.expressions.aggregate.Measure
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, OneRowRelation, Project}
+import org.apache.spark.sql.catalyst.trees.TreePattern.TEMP_RESOLVED_COLUMN
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
+import org.apache.spark.sql.functions.{col, expr, sum}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.metricview.logical.MetricViewPlaceholder
 import org.apache.spark.sql.metricview.serde.{AssetSource, Column, DimensionExpression, MeasureExpression, MetricView, MetricViewFactory, SQLSource}
 import org.apache.spark.sql.test.SharedSparkSession
 
@@ -813,4 +821,234 @@ abstract class MetricViewSuite extends QueryTest {
         queryContext = Array(ExpectedContext(fragment = "measure(region)", start = 7, stop = 21)))
     }
   }
+
+  test("SPARK-63039: later DataFrame operations cannot read hidden source columns") {
+    val metricView = MetricView(
+      "0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      val totals = Seq(
+        sql("SELECT region, measure(count_sum) AS total FROM test_metric_view GROUP BY region"),
+        spark.table(testMetricViewName).groupBy("region").agg(expr("measure(count_sum) AS total")))
+      totals.foreach { df =>
+        assert(df.queryExecution.analyzed.resolved)
+        checkAnswer(df.orderBy("total"), Seq(
+          Row("REGION_2", 30L), Row("region_2", 70L),
+          Row("REGION_1", 110L), Row("region_1", 150L)))
+        checkAnswer(df.filter("total > 100"), Seq(Row("region_1", 150L), Row("REGION_1", 110L)))
+        val sortError = intercept[AnalysisException] { df.orderBy(sum(col("count"))).collect() }
+        assert(sortError.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+        val filterError = intercept[AnalysisException] { df.filter("sum(count) > 100").collect() }
+        assert(filterError.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+      }
+    }
+  }
+
+
+  test("SPARK-63039: bind HAVING and ORDER BY before lowering measures") {
+    val metricView = MetricView(
+      "0.1", AssetSource(testTableName), Some("price >= 10"), testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      Seq("true", "false").foreach { ansi =>
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+          val source = s"(SELECT * FROM $testTableName WHERE price >= 10)"
+          Seq(
+            "SELECT region FROM test_metric_view GROUP BY region " +
+              "HAVING measure(count_sum) > 50 ORDER BY measure(count_sum) DESC, region",
+            "SELECT region, measure(count_sum) AS total FROM test_metric_view GROUP BY region " +
+              "HAVING measure(count_sum) > 50 ORDER BY measure(count_sum) DESC, region",
+            "SELECT region FROM test_metric_view GROUP BY region " +
+              "ORDER BY measure(count_sum) + 0.5 DESC, region"
+          ).foreach { query =>
+            val expected = query.replace("test_metric_view", source)
+              .replace("measure(count_sum)", "sum(count)")
+            val expectedRows = sql(expected).collect().toSeq
+            assert(sql(query).collect().toSeq == expectedRows)
+          }
+          checkAnswer(
+            sql("SELECT (SELECT measure(count_sum) FROM test_metric_view " +
+              "HAVING measure(count_sum) > 50 ORDER BY measure(price_avg))"),
+            Row(280L))
+        }
+      }
+    }
+  }
+
+  test("SPARK-63039: intermediate measure aliases and grouping sets retain ownership") {
+    val columns = testMetricViewColumns :+
+      Column("products", MeasureExpression("count(distinct product)"), 5)
+    val metricView = MetricView("0.1", AssetSource(testTableName), None, columns)
+    withMetricView(testMetricViewName, metricView) {
+      Seq("r", "ROLLUP(r)", "GROUPING SETS ((r), ())").foreach { grouping =>
+        checkAnswer(
+          sql("SELECT r, measure(revenue), measure(items) FROM " +
+            "(SELECT r, revenue, items, unused FROM " +
+            "(SELECT region AS r, count_sum AS revenue, products AS items, " +
+            "price_avg AS unused FROM test_metric_view)) GROUP BY " + grouping),
+          sql("SELECT r, sum(count), count(distinct product) FROM " +
+            "(SELECT region AS r, count, product FROM test_table) GROUP BY " + grouping))
+      }
+      checkAnswer(
+        spark.table(testMetricViewName).selectExpr("region AS r", "count_sum AS revenue")
+          .groupBy("r").agg(expr("measure(revenue)")),
+        sql("SELECT region, sum(count) FROM test_table GROUP BY region"))
+      checkAnswer(
+        sql("SELECT r, measure(count_sum) FROM " +
+          "(SELECT region AS r, count_sum, count_sum AS unused FROM test_metric_view) " +
+          "GROUP BY r"),
+        sql("SELECT region, sum(count) FROM test_table GROUP BY region"))
+    }
+  }
+
+  test("SPARK-63039: empty standalone reads preserve SUM and COUNT defaults") {
+    val metricView = MetricView("0.1", AssetSource(testTableName), None,
+      testMetricViewColumns :+ Column("rows", MeasureExpression("count(*)"), 5))
+    withMetricView(testMetricViewName, metricView) {
+      checkAnswer(
+        sql("SELECT measure(count_sum), measure(rows) FROM test_metric_view WHERE false"),
+        Row(null, 0L))
+      checkAnswer(
+        sql("SELECT region, measure(count_sum), measure(rows) " +
+          "FROM test_metric_view WHERE false GROUP BY region"),
+        Seq.empty)
+    }
+  }
+
+  test("SPARK-63039: dimension-only standalone reads lower completely") {
+    val metricView = MetricView(
+      "0.1", AssetSource(testTableName), Some("price >= 10"), testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      val df = sql("SELECT region_upper AS r FROM test_metric_view WHERE product <> 'product_1'")
+      checkAnswer(df, sql("SELECT upper(region) FROM test_table " +
+        "WHERE price >= 10 AND product <> 'product_1'"))
+      checkAnswer(df.distinct(), sql("SELECT DISTINCT upper(region) FROM test_table " +
+        "WHERE price >= 10 AND product <> 'product_1'"))
+      assert(!df.queryExecution.optimizedPlan.exists(_.isInstanceOf[MetricViewPlaceholder]))
+    }
+    val dimensions = MetricView("0.1", AssetSource(testTableName), None,
+      Seq(Column("region", DimensionExpression("upper(region)"), 0)))
+    withMetricView(testMetricViewName, dimensions) {
+      checkAnswer(spark.table(testMetricViewName), sql("SELECT upper(region) FROM test_table"))
+    }
+  }
+
+  test("SPARK-63039: standalone lowering preserves public output identity") {
+    val metricView = MetricView(
+      "0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      val bound = spark.table(testMetricViewName).queryExecution.analyzed
+      val region = bound.output.find(_.name == "region").get
+      val measure = bound.output.find(_.name == "count_sum").get
+      val total = Alias(
+        Measure(measure).toAggregateExpression(), "total")()
+      val aggregate = Aggregate(
+        Seq(region), Seq(region, total), bound)
+      val pending = TempResolvedColumn(Literal(1), Seq("pending"))
+      val withPendingFilter = Filter(EqualTo(pending, Literal(1)), aggregate)
+      val withPendingSubquery = Project(Seq(Alias(ScalarSubquery(
+        Project(Seq(Alias(pending, "pending")()), OneRowRelation())), "scalar")()), aggregate)
+      Seq(withPendingFilter, withPendingSubquery).foreach { plan =>
+        assert(plan.resolved)
+        assert(LowerMetricViewMeasures(spark)(plan).fastEquals(plan))
+      }
+      assert(withPendingSubquery.subqueriesAll.exists(_.containsPattern(TEMP_RESOLVED_COLUMN)))
+      val lowered = spark.sessionState.analyzer.executeAndCheck(
+        aggregate, new QueryPlanningTracker)
+      assert(lowered.output == aggregate.output)
+      assert(!lowered.exists(_.isInstanceOf[MetricViewPlaceholder]))
+      assert(!lowered.exists(_.expressions.exists(_.exists(_.isInstanceOf[Measure]))))
+    }
+  }
+
+  test("SPARK-63039: definition expressions retain the view creation context") {
+    val metricView = MetricView("0.1", AssetSource(testTableName), None, Seq(
+      Column("region", DimensionExpression("upper(REGION)"), 0),
+      Column("created_hour", DimensionExpression(
+        "hour(TIMESTAMP '2024-01-01 00:00:00 UTC')"), 1),
+      Column("total", MeasureExpression("sum(COUNT)"), 2)))
+    withSQLConf(
+      SQLConf.CASE_SENSITIVE.key -> "false",
+      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      createMetricView(testMetricViewName, metricView)
+    }
+    withView(testMetricViewName) {
+      withSQLConf(
+        SQLConf.CASE_SENSITIVE.key -> "true",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles",
+        SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false") {
+        checkAnswer(
+          sql("SELECT region, created_hour, measure(total) FROM test_metric_view " +
+            "GROUP BY region, created_hour"),
+          Seq(Row("REGION_1", 0, 260L), Row("REGION_2", 0, 100L)))
+      }
+    }
+  }
+
+  test("SPARK-63039: lowering preserves a correlated standalone scalar read") {
+    val metricView = MetricView(
+      "0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withSQLConf(SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "true") {
+      withMetricView(testMetricViewName, metricView) {
+        checkAnswer(
+          sql("SELECT t.region, (SELECT measure(count_sum) FROM test_metric_view m " +
+            "WHERE m.region = t.region) FROM (SELECT DISTINCT region FROM test_table) t"),
+          sql("SELECT region, sum(count) FROM test_table GROUP BY region"))
+      }
+    }
+  }
+
+  test("SPARK-63039: V1 writes lower a bound metric-view query") {
+    val metricView = MetricView(
+      "0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "parquet") {
+      withMetricView(testMetricViewName, metricView) {
+        withTable("mv_totals") {
+          val query = "SELECT region, measure(count_sum) AS total " +
+            "FROM test_metric_view GROUP BY region"
+          sql(s"CREATE TABLE mv_totals USING parquet AS $query")
+          checkAnswer(spark.table("mv_totals"),
+            sql("SELECT region, sum(count) FROM test_table GROUP BY region"))
+          sql(s"INSERT OVERWRITE TABLE mv_totals $query")
+          checkAnswer(spark.table("mv_totals"),
+            sql("SELECT region, sum(count) FROM test_table GROUP BY region"))
+          withTempDir { directory =>
+            sql(s"INSERT OVERWRITE DIRECTORY '${directory.toURI}' USING parquet $query")
+            checkAnswer(spark.read.parquet(directory.toString),
+              sql("SELECT region, sum(count) FROM test_table GROUP BY region"))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63039: unsupported measure reads fail analysis") {
+    val metricView = MetricView(
+      "0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      Seq(
+        "SELECT measure(count_sum) FROM test_metric_view CROSS JOIN test_table",
+        "SELECT sum(count_sum) FROM test_metric_view",
+        "SELECT region FROM test_metric_view GROUP BY region, count_sum",
+        "SELECT region FROM test_metric_view GROUP BY region HAVING measure(region) > 'a'"
+      ).foreach { query =>
+        val e = intercept[AnalysisException] { sql(query).collect() }
+        assert(e.getCondition == "INVALID_MEASURE_FUNCTION_USAGE")
+      }
+      Seq(
+        "SELECT region FROM test_metric_view WHERE count > 0",
+        "SELECT region FROM test_metric_view GROUP BY region ORDER BY sum(count)",
+        "SELECT region FROM test_metric_view GROUP BY region HAVING sum(count) > 0",
+        "SELECT region, measure(count_sum) FROM test_metric_view " +
+          "GROUP BY region HAVING typo > 1",
+        "SELECT region, measure(count_sum) FROM test_metric_view " +
+          "GROUP BY region ORDER BY typo",
+        "SELECT region, measure(count_sum) FROM test_metric_view GROUP BY region UNION ALL " +
+          "SELECT region, measure(count_sum) FROM test_metric_view " +
+          "GROUP BY region HAVING typo > 1"
+      ).foreach { query =>
+        val e = intercept[AnalysisException] { sql(query).collect() }
+        assert(e.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+      }
+    }
+  }
+
 }
