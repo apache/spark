@@ -20,7 +20,7 @@ package org.apache.spark.sql.execution.datasources
 import java.util.concurrent.atomic.AtomicBoolean
 
 import org.apache.spark.internal.LogKeys
-import org.apache.spark.sql.catalyst.analysis.ApplyCharTypePaddingHelper
+import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, ApplyCharTypePaddingHelper}
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, AttributeReference, Expression, NamedExpression, OuterReference, SubExprUtils, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{DeleteFromTable, LogicalPlan,
@@ -70,6 +70,21 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
       warnReadSidePaddingOverride()
     }
 
+    // A subquery is named after the outer references of its plan, e.g. `exists(c)`, which the
+    // analyzer collects when it has resolved the plan. The padding of a comparison can refer to an
+    // outer column more than once: an IN that is split refers to its value once per IN, and the
+    // padding of a struct refers to the struct once per field and in its NULL check. So while the
+    // analyzer resolves the plan of a subquery expression, the comparisons are left to the
+    // analysis of the query around the subquery, which pads them after the outer references are
+    // collected. The subquery is then named after its comparisons as they are written.
+    def padComparisons(plan: LogicalPlan): LogicalPlan = {
+      if (AnalysisContext.get.isSubqueryPlan) {
+        plan
+      } else {
+        ApplyCharTypePaddingHelper.paddingForStringComparison(plan, padCharCol)
+      }
+    }
+
     // fromConf re-reads configs that the checks above already read, so that this rule decides
     // through the same mode resolver as ResolveRowLevelCommandAssignments and the scan-side
     // normalization. That costs up to two in-memory config lookups per analysis; do not inline
@@ -86,10 +101,9 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
         // of its command, and this rule pads it in the same run.
         val flagOn = conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED)
         val newPlan = padRelations(plan, mode, scanOwned = flagOn)
-        padRowLevelConditions(padDeleteConditions(
-          ApplyCharTypePaddingHelper.paddingForStringComparison(newPlan, padCharCol)))
+        padRowLevelConditions(padDeleteConditions(padComparisons(newPlan)))
       case None =>
-        ApplyCharTypePaddingHelper.paddingForStringComparison(plan, padCharCol)
+        padComparisons(plan)
     }
   }
 

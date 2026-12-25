@@ -17,7 +17,6 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
-import scala.collection.mutable
 import scala.util.control.NonFatal
 
 import org.apache.spark.sql.catalyst.expressions.{
@@ -25,8 +24,6 @@ import org.apache.spark.sql.catalyst.expressions.{
   Attribute,
   BinaryComparison,
   Cast,
-  CommonExpressionDef,
-  CommonExpressionRef,
   Expression,
   ExprId,
   ExprUtils,
@@ -39,11 +36,8 @@ import org.apache.spark.sql.catalyst.expressions.{
   NamedExpression,
   Or,
   OuterReference,
-  ScalarSubquery,
-  SubExprUtils,
-  With
+  ScalarSubquery
 }
-import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans.logical.{
   CTERelationDef,
   CTERelationRef,
@@ -268,18 +262,8 @@ object ApplyCharTypePaddingHelper {
    * and the column of the same type that the subquery returns at its position, are padded only if
    * `padCharCol` is true and they have different expression IDs: a column compared with itself
    * needs no padding.
-   *
-   * The padding refers to the columns of an outer query as often, and in the same order, as the
-   * comparison does, see [[referToOuterColumnsOnce]].
    */
   private[sql] def singleNodePaddingForStringComparison(
-      expression: Expression,
-      padCharCol: Boolean,
-      constantString: ConstantString): Expression = {
-    referToOuterColumnsOnce(expression, padComparison(expression, padCharCol, constantString))
-  }
-
-  private def padComparison(
       expression: Expression,
       padCharCol: Boolean,
       constantString: ConstantString): Expression = {
@@ -316,7 +300,7 @@ object ApplyCharTypePaddingHelper {
           case other => other
         }
         val unpadded = b.withNewChildren(operands)
-        padComparison(unpadded, padCharCol, constantString) match {
+        singleNodePaddingForStringComparison(unpadded, padCharCol, constantString) match {
           case padded: BinaryComparison if !padded.fastEquals(unpadded) =>
             padded.withNewChildren(padded.children.zip(Seq(left, right)).map {
               case (child, field @ GroupedRowFieldOperand(operand)) =>
@@ -559,57 +543,6 @@ object ApplyCharTypePaddingHelper {
       }
       i.copy(values = newValues, query = newQuery)
     }
-  }
-
-  /**
-   * Returns `padded`, the padding of the comparison `original`, rewritten to refer to the columns
-   * of an outer query as often, and in the same order, as `original` does. The padding can refer
-   * to such a column more than once: an IN that is split refers to its value once per IN, e.g.
-   * `outer(c) IN (c5, s)` becomes `rpad(outer(c), 5) IN (c5) OR outer(c) IN (s)`, and the padding
-   * of a struct refers to the struct once per field and in its NULL check. A subquery is named
-   * after the outer references of its plan, e.g. `exists(c)`, so such a padding would rename an
-   * unaliased subquery, and the outer references and the name would depend on whether the
-   * comparison is padded before or after the outer references of the subquery are collected.
-   *
-   * So if the padding changes the outer references, each outer reference of `original`, or
-   * aggregate over one, as [[SubExprUtils.getOuterReferences]] collects them, is defined once in a
-   * [[With]] around the padding, in the order of `original`, and the padding refers to the
-   * definitions instead. The optimizer inlines the definitions before it decorrelates subqueries,
-   * see [[org.apache.spark.sql.catalyst.optimizer.RewriteWithExpression]].
-   */
-  private def referToOuterColumnsOnce(original: Expression, padded: Expression): Expression = {
-    if ((padded eq original) || !SubExprUtils.containsOuter(original) ||
-        SubExprUtils.getOuterReferences(padded) == SubExprUtils.getOuterReferences(original)) {
-      padded
-    } else {
-      val defs = outerUnits(original).map(CommonExpressionDef(_))
-      val defsByUnit = defs.groupBy(_.child.canonicalized)
-      // A unit that `original` holds more than once has a definition for each time, and the
-      // padding refers to them in turn, so that every definition is referred to.
-      val uses = mutable.HashMap.empty[Expression, Int]
-      def refer(e: Expression): Expression = e match {
-        case unit if isOuterUnit(unit) =>
-          defsByUnit.get(unit.canonicalized).map { unitDefs =>
-            val use = uses.getOrElse(unit.canonicalized, 0)
-            uses(unit.canonicalized) = use + 1
-            new CommonExpressionRef(unitDefs(use % unitDefs.length))
-          }.getOrElse(unit)
-        case other => other.mapChildren(refer)
-      }
-      With(refer(padded), defs)
-    }
-  }
-
-  // An outer reference, or an aggregate over outer references, which
-  // `SubExprUtils.getOuterReferences` collects as a whole.
-  private def isOuterUnit(e: Expression): Boolean = e match {
-    case _: OuterReference => true
-    case a: AggregateExpression => SubExprUtils.containsOuter(a)
-    case _ => false
-  }
-
-  private def outerUnits(e: Expression): Seq[Expression] = {
-    if (isOuterUnit(e)) Seq(e) else e.children.flatMap(outerUnits)
   }
 
   // How an element of `value IN (list)` is padded in its comparison with the value.
