@@ -309,10 +309,11 @@ class WindowFunctionFrameSuite extends SparkFunSuite with LocalSparkContext {
     // Without read-ahead, each spill reader holds one open file and no extra thread.
     sc = new SparkContext("local", "WindowFunctionFrameSuite",
       new SparkConf(false).set(UNSAFE_SORTER_SPILL_READ_AHEAD_ENABLED, false))
-    // Every row has a value, so each row that the frame writes keeps its own value, 1 to 25 in
-    // each partition, for FFILL and as the last LINEAR value, and gets the value of the next
-    // row, 2 to 26, for BFILL.
-    Seq(GapFillMethod.ForwardFill -> 0, GapFillMethod.BackwardFill -> 1,
+    // Row i has the value i + 1 when i is even and NULL when it is odd. For FFILL and as the last
+    // LINEAR value, an even row keeps its own value and an odd row gets the value of the row
+    // before, i. For BFILL, a row gets the first value after it: i + 3 for an even row and i + 2
+    // for an odd row. `next_time` is the time of the next row, which is 10 + i minutes.
+    Seq(GapFillMethod.ForwardFill -> 0, GapFillMethod.BackwardFill -> 2,
         GapFillMethod.Linear -> 0).foreach {
       case (method, offset) =>
         // One task, since a task closes the spill readers that are still open only when it ends.
@@ -321,7 +322,9 @@ class WindowFunctionFrameSuite extends SparkFunSuite with LocalSparkContext {
           .collect().head
         // A NULL field reads as None, so a frame that writes NULL in any row fails, and the diff
         // shows which partition differs.
-        val expected = (1 to spilledRows / 2).map(i => Some(i + offset))
+        val expected = (0 until spilledRows / 2).map { i =>
+          (Some(if (i % 2 == 0) i + 1 + offset else i + offset), Some((10L + i) * minute))
+        }
         assert(fills === Seq.fill(spilledPartitions)(expected), method)
         // Each partition spills into several files. The frame leaves each partition in its
         // middle, where its iterator one row ahead, and for BFILL or LINEAR the scan of the
@@ -394,13 +397,14 @@ object WindowFunctionFrameSuite {
    * only the next `prepare` can release the spill readers of the frame: its iterator one row ahead,
    * and the scan of a BFILL or LINEAR column. The rows are read with an
    * iterator that is closed before the next partition, so only the readers of the frame count.
-   * The value of row `i` of a partition is `i + 1`, so no value is 0, which `getInt` returns for a
-   * NULL field. Returns the value field of each row that the frame writes, which are the first
-   * `spilledRows / 2` rows of each partition, or None when it is NULL. It also returns how many
-   * more spill files the JVM has open after the frame moved past the last partition than before
-   * the first one, while the task still runs.
+   * The value of row `i` of a partition is `i + 1` when `i` is even and NULL when it is odd, so
+   * FFILL and LINEAR carry a value over each odd row, and no value is 0, which `getInt` returns
+   * for a NULL field. Returns the value field and the `next_time` field of each row that the frame
+   * writes, which are the first `spilledRows / 2` rows of each partition, with None for a NULL
+   * field. It also returns how many more spill files the JVM has open after the frame moved past
+   * the last partition than before the first one, while the task still runs.
    */
-  def spilledGapFill(method: GapFillMethod): (Seq[Seq[Option[Int]]], Int) = {
+  def spilledGapFill(method: GapFillMethod): (Seq[Seq[(Option[Int], Option[Long])]], Int) = {
     val t = AttributeReference("t", TimestampNTZType)()
     val v = AttributeReference("v", IntegerType)()
     val function = GapFillNeighbors(t, Seq(v), Seq(method),
@@ -420,7 +424,8 @@ object WindowFunctionFrameSuite {
         (0 until spilledRows).foreach { i =>
           // A gap of 10 minutes after the first row, then one row each minute.
           val time = if (i == 0) 0L else (9 + i) * minute
-          rows.add(toUnsafeRow(new GenericInternalRow(Array[Any](time, i + 1))))
+          val value = if (i % 2 == 1) null else i + 1
+          rows.add(toUnsafeRow(new GenericInternalRow(Array[Any](time, value))))
         }
         // The test needs spill readers, so every partition must write to disk.
         assert(rows.spillSize > spilledBefore, "a partition did not spill")
@@ -430,7 +435,9 @@ object WindowFunctionFrameSuite {
           (0 until spilledRows / 2).map { i =>
             frame.write(i, iterator.next())
             val struct = result.getStruct(0, function.dataType.length)
-            if (struct.isNullAt(valueField)) None else Some(struct.getInt(valueField))
+            val nextTimeField = GapFillNeighbors.NEXT_TIME_FIELD
+            (if (struct.isNullAt(valueField)) None else Some(struct.getInt(valueField)),
+              if (struct.isNullAt(nextTimeField)) None else Some(struct.getLong(nextTimeField)))
           }
         } finally {
           iterator match {
