@@ -251,16 +251,39 @@ case class EnsureRequirements(
       // The two checks below decide on a pair: the operator, and what each of its children has to
       // satisfy. Spark doesn't support multi-way join at the moment, so a parent that
       // co-partitions has exactly two children and both of them are in the decision.
+      // SPJ advisor (diagnostic only). When enabled, the rejecting code below records, at the point
+      // it decides not to apply a storage-partitioned join, the one reason it did not. That reason
+      // is the single source of truth (no separate re-evaluation that could drift), collected into
+      // this sink and, if a shuffle fallback results, attached to the join node as plan metadata
+      // and surfaced in EXPLAIN FORMATTED. It never changes which plan is chosen.
+      val spjReasons: Option[SpjReasonSink] =
+        if (conf.v2BucketingSpjAdvisorEnabled) Some(new SpjReasonSink) else None
       val linedUp = (parent, coPartitioned) match {
         case (Some(operator), Seq(Some(leftRequired), Some(rightRequired))) =>
           // key group compatibility check
           checkKeyGroupCompatible(
-            operator, children.head, leftRequired, children(1), rightRequired)
+            operator, children.head, leftRequired, children(1), rightRequired, spjReasons)
             // If key group check fails, check ShufflePartitionIdPassThrough compatibility. That
             // one reads the children once each has satisfied its distribution on its own.
             .orElse(Option.when(checkShufflePartitionIdPassThroughCompatible(
               resolved.head, leftRequired, resolved(1), rightRequired))(resolved))
         case _ => None
+      }
+      // Tag only a genuine fallback: SPJ (and the pass-through path) declined and a shuffle is
+      // about to co-partition the children. When the advisor is on but SPJ was applied (or the
+      // pass-through path lined the children up), clear any stale tag a previous pass may have
+      // copied onto this node, since tags ride plan rewrites (TreeNode.copyTagsFrom).
+      (parent, spjReasons) match {
+        case (Some(operator), Some(sink)) =>
+          sink.reason match {
+            case Some(reason) if linedUp.isEmpty =>
+              operator.setTagValue(SpjAdvisor.SPJ_NOT_APPLIED_TAG, reason)
+              logDebug(s"Storage-partitioned join was a candidate for ${operator.nodeName} but " +
+                s"was not applied. Reason: ${reason.code}.")
+            case _ =>
+              operator.unsetTagValue(SpjAdvisor.SPJ_NOT_APPLIED_TAG)
+          }
+        case _ =>
       }
       linedUp.getOrElse(shuffleToCoPartition(resolved, coPartitioned))
     }
@@ -634,15 +657,16 @@ case class EnsureRequirements(
       left: SparkPlan,
       leftRequired: ClusteredDistribution,
       right: SparkPlan,
-      rightRequired: ClusteredDistribution): Option[Seq[SparkPlan]] = {
+      rightRequired: ClusteredDistribution,
+      spjReasons: Option[SpjReasonSink] = None): Option[Seq[SparkPlan]] = {
     parent match {
       // A keyed alignment is planned for these two operators only. A `SortMergeAsOfJoinExec` is
       // a `ShuffledJoin` and gets none: its matches are read in the order within a partition,
       // which neither a spread side nor a repeating one preserves.
       case smj: SortMergeJoinExec =>
-        checkKeyGroupCompatible(left, leftRequired, right, rightRequired, smj.joinType)
+        checkKeyGroupCompatible(left, leftRequired, right, rightRequired, smj.joinType, spjReasons)
       case sj: ShuffledHashJoinExec =>
-        checkKeyGroupCompatible(left, leftRequired, right, rightRequired, sj.joinType)
+        checkKeyGroupCompatible(left, leftRequired, right, rightRequired, sj.joinType, spjReasons)
       case _ =>
         None
     }
@@ -653,7 +677,8 @@ case class EnsureRequirements(
       leftRequired: ClusteredDistribution,
       right: SparkPlan,
       rightRequired: ClusteredDistribution,
-      joinType: JoinType): Option[Seq[SparkPlan]] = {
+      joinType: JoinType,
+      spjReasons: Option[SpjReasonSink]): Option[Seq[SparkPlan]] = {
     // Plan from the children as their sources report them, stripping any grouping this rule put
     // there: the one the distribution step above just added, and on a re-run the aligned one an
     // earlier pass left behind. Everything below then lives in one index space, the source's raw
@@ -683,7 +708,18 @@ case class EnsureRequirements(
 
     val leftCandidates = candidatesFor(rawLeft, leftRequired)
     val rightCandidates = candidatesFor(rawRight, rightRequired)
-    if (leftCandidates.isEmpty || rightCandidates.isEmpty) return None
+    if (leftCandidates.isEmpty || rightCandidates.isEmpty) {
+      // Strict near-miss: report only when the other side actually advertises a key-grouped
+      // layout. Two non-key-grouped sides are an ordinary shuffle join, not an SPJ near-miss.
+      spjReasons.foreach { sink =>
+        if (leftCandidates.isEmpty && rightCandidates.nonEmpty) {
+          sink.record(SpjAdvisor.notKeyGrouped("left"))
+        } else if (rightCandidates.isEmpty && leftCandidates.nonEmpty) {
+          sink.record(SpjAdvisor.notKeyGrouped("right"))
+        }
+      }
+      return None
+    }
 
     // The two sides are co-partitioned as they stand when each spec still describes its own
     // source's layout, so no projection narrowed either. A side needing the plain grouping node
@@ -754,7 +790,10 @@ case class EnsureRequirements(
     // up at most one pair of the preferred matching, and the push branch below would return
     // `None` for a pair its final checks refused. Carrying one to the end would only log a
     // pushdown that does not happen.
-    if (bestPair.isEmpty) return None
+    if (bestPair.isEmpty) {
+      spjReasons.foreach(_.record(SpjAdvisor.keysIncompatible))
+      return None
+    }
     val (leftSpec, rightSpec) = bestPair.get
     val leftPartitioning = leftSpec.partitioning
     val rightPartitioning = rightSpec.partitioning
@@ -773,6 +812,7 @@ case class EnsureRequirements(
     // Neither route lines the two sides up, so there is no pairing to commit to. Asked here rather
     // than after the push branch, which is the only thing below that does any work.
     if (!compatibleAsIs && !pushCommonValues) {
+      spjReasons.foreach(_.record(SpjAdvisor.pushdownDisabled))
       return None
     }
     // What the push branch builds, when it runs. Empty otherwise, and then each side gets a plain
@@ -1057,7 +1097,14 @@ case class EnsureRequirements(
         logInfo("Pushing common partition values for storage-partitioned join")
       }
     }
-    Option.when(committed)(Seq(newLeft, newRight))
+    if (committed) {
+      Some(Seq(newLeft, newRight))
+    } else {
+      // A genuine SPJ near-miss: both sides agreed on a pairing, but a regrouped side gave up its
+      // keyed claim, so a shuffle is inserted. Record it so the advisor is not silent here.
+      spjReasons.foreach(_.record(SpjAdvisor.partitionKeysNotPreserved))
+      None
+    }
   }
 
   /**
