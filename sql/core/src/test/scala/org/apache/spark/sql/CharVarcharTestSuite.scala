@@ -25,9 +25,7 @@ import org.apache.logging.log4j.Level
 
 import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
-import org.apache.spark.sql.catalyst.analysis.resolver.{
-  ExplicitlyUnsupportedResolverFeature, ResolverGuard
-}
+import org.apache.spark.sql.catalyst.analysis.resolver.ResolverGuard
 import org.apache.spark.sql.catalyst.expressions.{
   Alias, ArrayJoin, Attribute, Concat, EqualTo, Expression, GreaterThan, In, InSet, Literal,
   ScalarSubquery, StringRPad, StringToMap, Upper
@@ -37,6 +35,7 @@ import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate, Filter, LogicalPlan, OneRowRelation, Project
 }
+import org.apache.spark.sql.catalyst.trees.TreePattern
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.SchemaRequiredDataSource
@@ -746,7 +745,8 @@ trait CharVarcharTestSuite extends QueryTest {
         ("c IN (c5, s)", true),
         ("c IN (s, c5)", true),
         ("c IN (s)", false)))
-      // Padding a struct that is an outer reference references it more than once.
+      // The padding of a struct refers to it once per field and in its NULL check, so a struct
+      // that is an outer reference is evaluated once and the padding refers to that.
       Seq("t.c = t2.c5", "t.c IN (t2.c5, t2.s)").foreach { cond =>
         checkAnswer(
           sql(s"SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM t AS t2 WHERE $cond)"),
@@ -4742,22 +4742,25 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
       sql("INSERT INTO st VALUES (struct('a'), struct('a'), struct('a'))")
       sql("INSERT INTO ar VALUES (array('a'), array('a'), array('a'))")
       val condition = "n1.c IN (n2.c5, n2.s)"
-      // An unaliased subquery is named after its outer references, which the split IN refers to
-      // once per IN. The column of the last subquery keeps the name of its unpadded IN.
+      // An unaliased subquery is named after its outer references. The split IN refers to the
+      // outer `n1.c` once, as the IN that it splits does, so the subqueries keep their names,
+      // whether the IN is split or not.
       val unaliased = s"SELECT EXISTS (SELECT 1 FROM n2 WHERE $condition), " +
         s"(SELECT count(*) FROM n2 WHERE $condition), (SELECT $condition FROM n2) FROM n1"
+      val n1 = spark.createDataFrame(spark.table("n1").collectAsList(), spark.table("n1").schema)
+      val unaliasedColumn = functions.expr("EXISTS (SELECT 1 FROM n2 WHERE c IN (n2.c5, n2.s))")
       val structValue =
         "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE st.c IN (st2.c5, st2.s)) FROM st"
       val arrayValue =
         "SELECT EXISTS (SELECT 1 FROM ar AS ar2 WHERE ar.a IN (ar2.a5, ar2.s)) FROM ar"
       // Without the config, the IN is split, so the value is padded for `c5` and matches it. The
-      // config keeps the IN as it is, which matches no element, and keeps the column names.
+      // config keeps the IN as it is, which matches no element.
       Seq(
         "false" -> Seq(
-          unaliased -> (Seq("exists(c, c)", "scalarsubquery(c, c)", "scalarsubquery(c, c)"),
+          unaliased -> (Seq("exists(c)", "scalarsubquery(c)", "scalarsubquery(c)"),
             Row(true, 1, true)),
-          structValue -> (Seq("exists(c, c, c)"), Row(true)),
-          arrayValue -> (Seq("exists(a, a)"), Row(true))),
+          structValue -> (Seq("exists(c)"), Row(true)),
+          arrayValue -> (Seq("exists(a)"), Row(true))),
         "true" -> Seq(
           unaliased -> (Seq("exists(c)", "scalarsubquery(c)", "scalarsubquery(c)"),
             Row(false, 0, false)),
@@ -4766,12 +4769,10 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
       ).foreach { case (legacy, queries) =>
         withSQLConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST.key -> legacy) {
           queries.foreach { case (query, (names, row)) =>
-            // The single-pass analyzer does not support a split IN that changes the name of an
-            // unaliased subquery, and falls back to the fixed-point analyzer in the tentative
-            // and dual-run modes. The config keeps the name, so it then resolves the query.
-            checkAnswerInEachAnalyzer(
-              query, row, names, singlePassSupported = legacy == "true")
+            checkAnswerInEachAnalyzer(query, row, names)
           }
+          // An unaliased column of a DataFrame is named after its SQL too.
+          assert(n1.select(unaliasedColumn).columns.toSeq === Seq("exists(c)"))
           val (in, notIn) = if (legacy == "true") (Nil, Seq(Row("a "))) else (Seq(Row("a ")), Nil)
           checkAnswer(sql(s"SELECT n1.c FROM n1, n2 WHERE $condition"), in)
           checkAnswer(sql("SELECT n1.c FROM n1, n2 WHERE n1.c NOT IN (n2.c5, n2.s)"), notIn)
@@ -4781,11 +4782,45 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
     }
   }
 
+  test("char type comparison: padding refers to an outer column once") {
+    withTable("n1", "n2", "st") {
+      sql(s"CREATE TABLE n1(c CHAR(2), d STRING) USING $format")
+      sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
+      sql(s"CREATE TABLE st(c STRUCT<f: CHAR(2)>, c5 STRUCT<f: CHAR(5)>) USING $format")
+      sql("INSERT INTO n1 VALUES ('a', 'x')")
+      sql("INSERT INTO n2 VALUES ('a', 'a')")
+      sql("INSERT INTO st VALUES (struct('a'), struct('a'))")
+      // An unaliased subquery is named after its outer references in order. They keep their order
+      // when the split IN also holds another outer column, and an outer column that the IN holds
+      // twice is named twice.
+      checkAnswerInEachAnalyzer(
+        "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c IN (n2.c5, n2.s, n1.d)) FROM n1",
+        Row(true),
+        Seq("exists(c, d)"))
+      checkAnswerInEachAnalyzer(
+        "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c IN (n2.c5, n2.s, n1.c)) FROM n1",
+        Row(true),
+        Seq("exists(c, c)"))
+      // The analyzed plan evaluates the outer column once in a `With` that the padding refers to,
+      // and the optimizer inlines it before it decorrelates the subquery.
+      Seq(
+        "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c IN (n2.c5, n2.s)) FROM n1",
+        "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE st.c = st2.c5) FROM st"
+      ).foreach { query =>
+        val qe = sql(query).queryExecution
+        def withExpressions(plan: LogicalPlan): Seq[LogicalPlan] = plan.collectWithSubqueries {
+          case p if p.expressions.exists(_.containsPattern(TreePattern.WITH_EXPRESSION)) => p
+        }
+        assert(withExpressions(qe.analyzed).nonEmpty, s"$query:\n${qe.analyzed}")
+        assert(withExpressions(qe.optimizedPlan).isEmpty, s"$query:\n${qe.optimizedPlan}")
+      }
+    }
+  }
+
   private def checkAnswerInEachAnalyzer(
       query: String,
       expected: Row,
-      expectedColumns: Seq[String],
-      singlePassSupported: Boolean): Unit = {
+      expectedColumns: Seq[String]): Unit = {
     Seq(
       "single-pass" -> Seq(
         SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true",
@@ -4806,14 +4841,10 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
         SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false")
     ).foreach { case (analyzer, analyzerConf) =>
       withSQLConf(analyzerConf: _*) {
-        if (analyzer == "single-pass" && !singlePassSupported) {
-          intercept[ExplicitlyUnsupportedResolverFeature](sql(query))
-        } else {
-          val df = sql(query)
-          assert(df.columns.toSeq === expectedColumns, s"$query in $analyzer")
-          // Not `checkAnswer`, whose plans the single-pass analyzer does not resolve.
-          assert(df.collect().toSeq === Seq(expected), s"$query in $analyzer")
-        }
+        val df = sql(query)
+        assert(df.columns.toSeq === expectedColumns, s"$query in $analyzer")
+        // Not `checkAnswer`, whose plans the single-pass analyzer does not resolve.
+        assert(df.collect().toSeq === Seq(expected), s"$query in $analyzer")
       }
     }
   }
