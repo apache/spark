@@ -981,7 +981,7 @@ object RemoveNoopUnion extends Rule[LogicalPlan] {
     if (uniqueChildren.size == 1) {
       u.children.head
     } else {
-      u.copy(children = uniqueChildren.toSeq)
+      PushDownLeftSemiAntiJoin.keepUserStreamingUnionTag(u, u.copy(children = uniqueChildren.toSeq))
     }
   }
 
@@ -1087,7 +1087,8 @@ object LimitPushDown extends Rule[LogicalPlan] {
     // pushdown Limit through it. Once we add UNION DISTINCT, however, we will not be able to
     // pushdown Limit.
     case LocalLimit(exp, u: Union) =>
-      LocalLimit(exp, u.copy(children = u.children.map(maybePushLocalLimit(exp, _))))
+      LocalLimit(exp, PushDownLeftSemiAntiJoin.keepUserStreamingUnionTag(
+        u, u.copy(children = u.children.map(maybePushLocalLimit(exp, _)))))
 
     // If limit node is present, we should propagate it down to UnionLoop, so that it is later
     // propagated to UnionLoopExec.
@@ -2769,14 +2770,15 @@ object CombineUnions extends Rule[LogicalPlan] {
     // Flatten Union or SequentialStreamingUnion.
     // This is safe because flattening preserves child ordering.
     case SequentialOrSimpleUnion(u) => flattenUnion(u, false)
-    case Distinct(SequentialOrSimpleUnion(u)) => Distinct(flattenUnion(u, true))
+    case Distinct(SequentialOrSimpleUnion(u)) =>
+      Distinct(PushDownLeftSemiAntiJoin.keepUserStreamingUnionTag(u, flattenUnion(u, true)))
     // Only handle distinct-like 'Deduplicate', where the keys == output
     case d @ Deduplicate(keys: Seq[Attribute], SequentialOrSimpleUnion(u), _)
         if AttributeSet(keys) == u.outputSet =>
-      d.copy(child = flattenUnion(u, true))
+      d.copy(child = PushDownLeftSemiAntiJoin.keepUserStreamingUnionTag(u, flattenUnion(u, true)))
     case d @ DeduplicateWithinWatermark(keys: Seq[Attribute], SequentialOrSimpleUnion(u), _)
       if AttributeSet(keys) == u.outputSet =>
-      d.copy(child = flattenUnion(u, true))
+      d.copy(child = PushDownLeftSemiAntiJoin.keepUserStreamingUnionTag(u, flattenUnion(u, true)))
   }
 
   private def flattenUnion(union: UnionBase, flattenDistinct: Boolean): UnionBase = {

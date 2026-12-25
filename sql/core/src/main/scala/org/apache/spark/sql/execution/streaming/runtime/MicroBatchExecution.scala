@@ -33,7 +33,7 @@ import org.apache.spark.sql.catalyst.analysis.{ResolveDeduplicate, V2Reference}
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, CurrentBatchTimestamp, CurrentDate, CurrentTimestamp, CurrentTimestampNanos, FileSourceMetadataAttribute, LocalTimestamp, LocalTimestampNanos}
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PushDownLeftSemiAntiJoin}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, AsOfJoin, Deduplicate, DeduplicateWithinWatermark, Distinct, FlatMapGroupsInPandasWithState, FlatMapGroupsWithState, GlobalLimit, Join, LeafNode, LocalRelation, LogicalPlan, Project, StreamSourceAwareLogicalPlan, TransformWithState, TransformWithStateInPySpark, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, AsOfJoin, Deduplicate, DeduplicateWithinWatermark, Distinct, FlatMapGroupsInPandasWithState, FlatMapGroupsWithState, GlobalLimit, Join, LeafNode, LocalRelation, LogicalPlan, Project, StreamSourceAwareLogicalPlan, TransformWithState, TransformWithStateInPySpark}
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, Unassigned, WriteToStream}
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
 import org.apache.spark.sql.catalyst.util.truncatedString
@@ -323,26 +323,33 @@ class MicroBatchExecution(
       withDedupKeys(analyzedPlan)
     }
 
+    // The plan of this run: a copy, so that the tags below stay off the DataFrame's own plan,
+    // which other starts read. A new query reads the confs after the guardrails above, and a
+    // restarted query the values that its offset log restores. A query that splits a stream-stream
+    // left semi join over a streaming Union tags the Unions that the split uses, before the
+    // start-time checks, so that they judge the joins that the micro-batches plan (SPARK-62903).
+    // A query that keeps one join, or restores the plan of a checkpoint that was written before
+    // SPARK-62478, tags nothing, so a source's Union is flattened into the user's Union.
+    val runPlan = planWithDedupKeys.clone()
+    val runConf = ExternalLookupJoinStartupCheck.startupConf(
+      sparkSessionForStream, initialLatestOffsetSeq.flatMap(_._2.metadataOpt))
+    if (runConf.getConf(SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION) &&
+        !runConf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION)) {
+      PushDownLeftSemiAntiJoin.tagUnionsToSplit(runPlan)
+    }
     // Before any source is created, so that a lookup join that cannot be planned stops the query
     // with no source to stop.
-    ExternalLookupJoinStartupCheck(sparkSessionForStream, planWithDedupKeys,
+    ExternalLookupJoinStartupCheck(sparkSessionForStream, runPlan,
       initialLatestOffsetSeq.flatMap(_._2.metadataOpt), triggerClock.getTimeMillis())
     // Before any source is created, so that a join that the check rejects stops the query at once.
     watermarkDirectionCheckedAtStart = StreamStreamJoinWatermarkDirectionStartupCheck(
-      sparkSessionForStream, planWithDedupKeys, initialLatestOffsetSeq.flatMap(_._2.metadataOpt),
+      sparkSessionForStream, runPlan, initialLatestOffsetSeq.flatMap(_._2.metadataOpt),
       triggerClock.getTimeMillis())
 
     import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Implicits._
     lazy val columnsAndFiltersOfSources = StreamingV2ScanPushDown.columnsAndFiltersOfSources(
-      sparkSessionForStream, planWithDedupKeys, initialLatestOffsetSeq.flatMap(_._2.metadataOpt))
-    // Tag the Unions of the plan that the user wrote, so that the optimizer splits a stream-stream
-    // left semi join only over them, and not over a Union that a source returns in the plan of a
-    // micro-batch (SPARK-62903). Replacing the sources below copies the tags.
-    planWithDedupKeys.foreach {
-      case u: Union => u.setTagValue(PushDownLeftSemiAntiJoin.USER_STREAMING_UNION, true)
-      case _ =>
-    }
-    val _logicalPlan = planWithDedupKeys.transform {
+      sparkSessionForStream, runPlan, initialLatestOffsetSeq.flatMap(_._2.metadataOpt))
+    val _logicalPlan = runPlan.transform {
       case streamingRelation @ StreamingRelation(
           dataSourceV1, sourceName, output, sourceIdentifyingName) =>
         toExecutionRelationMap.getOrElseUpdate(streamingRelation, {

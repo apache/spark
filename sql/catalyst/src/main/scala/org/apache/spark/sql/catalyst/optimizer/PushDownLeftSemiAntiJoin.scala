@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import scala.collection.mutable
+
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -41,12 +43,48 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
   /**
    * Marks a [[Union]] of the plan that a user wrote, as opposed to one that a streaming source
    * returns in the plan of a micro-batch, such as a source that reads a part of its data in each
-   * [[Union]] branch. A streaming query tags the Unions of its analyzed plan when it starts.
-   * Pushing a stream-stream left semi join through a Union plans one stateful join per Union
-   * child, so the split must not follow the number of branches that a source returns in a
-   * micro-batch (SPARK-62903).
+   * [[Union]] branch. Pushing a stream-stream left semi join through a Union plans one stateful
+   * join per Union child, so the split must not follow the number of branches that a source
+   * returns in a micro-batch (SPARK-62903).
+   *
+   * A streaming query tags the Unions that its decision to split uses, once, on the plan that
+   * the run owns, when it starts (see [[tagUnionsToSplit]]), and not at all when its decision
+   * keeps one join or restores the plan of a checkpoint that was written before SPARK-62478.
+   * A rule that builds a new Union below the node it returns, instead of rewriting the Union in
+   * place, must keep the tag with [[keepUserStreamingUnionTag]].
    */
   val USER_STREAMING_UNION: TreeNodeTag[Boolean] = TreeNodeTag[Boolean]("userStreamingUnion")
+
+  /**
+   * Tags every Union in the left input of every stream-stream left semi join of `plan`,
+   * following CTE references into their definitions, as the Unions that the join is split over.
+   * Other Unions stay untagged, so that a source's Union is flattened into them as before.
+   * `plan` must be a copy that the run owns, as the tags stay on its nodes.
+   */
+  def tagUnionsToSplit(plan: LogicalPlan): Unit = {
+    val defs = plan.collect { case d: CTERelationDef => d.id -> d }.toMap
+    val seen = mutable.Set[Long]()
+    def tagIn(p: LogicalPlan): Unit = p.foreach {
+      case u: Union => u.setTagValue(USER_STREAMING_UNION, true)
+      case ref: CTERelationRef if seen.add(ref.cteId) => defs.get(ref.cteId).foreach(d => tagIn(d))
+      case _ =>
+    }
+    plan.foreach {
+      case j: Join if j.joinType == LeftSemi && j.isStateful => tagIn(j.left)
+      case _ =>
+    }
+  }
+
+  /**
+   * Gives `to`, a Union that a rule built in place of the Union `from`, the user-union tag of
+   * `from`, and only that tag.
+   */
+  def keepUserStreamingUnionTag[T <: LogicalPlan](from: LogicalPlan, to: T): T = {
+    if (from.getTagValue(USER_STREAMING_UNION).contains(true)) {
+      to.setTagValue(USER_STREAMING_UNION, true)
+    }
+    to
+  }
 
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
     _.containsPattern(LEFT_SEMI_OR_ANTI_JOIN), ruleId) {
