@@ -597,11 +597,11 @@ rows without a match the query returns, a part of an outer or left anti join's c
 that input drops the rows that fail it, which the join otherwise returns, with nulls for an outer
 join. Moved onto an input that the join fills with nulls, a `where` on that input's columns makes
 the join return, with nulls, rows of the other input that the `where` after the join removed. If the
-watermark should follow every row, make sure that rows that pass keep arriving on each input, or
-consider the `max` policy, which drops more late rows from the slower inputs. The checkpoint fixes
-the policy: a query that restarts from its checkpoint keeps the policy it ran with, whatever the
-session sets, so changing the policy requires starting the query with a new checkpoint, which gives
-up its state and progress.
+query should not be held back by an input whose rows rarely pass, make sure that rows that pass keep
+arriving on each input, or, when several inputs have watermarks, consider the `max` policy, which
+drops more late rows from the slower inputs. The checkpoint fixes the policy: a query that restarts
+from its checkpoint keeps the policy it ran with, whatever the session sets, so changing the policy
+requires starting the query with a new checkpoint, which gives up its state and progress.
 
 #### Types of time windows
 
@@ -1505,7 +1505,10 @@ micro-batch, and the next micro-batch uses the updated watermark to clean up sta
 outer results. Since we trigger a micro-batch only when there is new data to be processed, the
 generation of the outer result may get delayed if there no new data being received in the stream.
 *In short, if any of the two input streams being joined does not receive data for a while, the
-outer (both cases, left or right) output may get delayed.*
+outer (both cases, left or right) output may get delayed.* The outer output can also be delayed
+while both inputs keep receiving data, when the rows of one input rarely pass a condition that
+Spark applies before its watermark; see
+[Handling Late Data and Watermarking](#handling-late-data-and-watermarking).
 
 ##### Semi Joins with Watermarking
 A semi join returns values from the left side of the relation that has a match with the right.
