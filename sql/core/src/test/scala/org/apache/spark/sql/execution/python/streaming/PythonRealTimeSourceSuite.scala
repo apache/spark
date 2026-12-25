@@ -127,6 +127,75 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     source
   }
 
+  test("RTM worker traceback environment follows the query SQL settings") {
+    registerSource(PythonRealTimeWorkerEnv.script)
+    Seq(false, true).foreach { hide =>
+      withSQLConf(
+        SQLConf.PYSPARK_HIDE_TRACEBACK.key -> hide.toString,
+        SQLConf.PYSPARK_SIMPLIFIED_TRACEBACK.key -> (!hide).toString,
+        SQLConf.PYSPARK_TRACEBACK_WITH_LOCALS.key -> (!hide).toString,
+        SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
+        SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0ms",
+        SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
+          "false") {
+        withTempDir { directory =>
+          val output = new File(directory, "output").getCanonicalPath
+          val query = spark.readStream.format(sourceName).load()
+            .writeStream.outputMode("update").option("mode", "atLeastOnce")
+            .option("checkpointLocation", new File(directory, "checkpoint").getCanonicalPath)
+            .foreach(new ForeachWriter[Row] {
+              override def open(partitionId: Long, epochId: Long): Boolean = true
+              override def process(row: Row): Unit = {
+                val values = (1 to 3).map(index => Option(row.getString(index)))
+                Files.writeString(new File(output).toPath, values.mkString(","))
+              }
+              override def close(errorOrNull: Throwable): Unit = {}
+            }).trigger(RealTimeTrigger("1 second")).start()
+          try {
+            val expected = if (hide) "Some(1),None,None" else "None,Some(1),Some(1)"
+            eventually(timeout(10.seconds)) {
+              assert(query.exception.isDefined ||
+                Files.readString(new File(output).toPath) == expected)
+            }
+            query.exception.foreach(throw _)
+          } finally query.stop()
+        }
+      }
+    }
+  }
+
+  test("RTM worker hides traceback while preserving the Python exception message") {
+    registerSource(sourceScript.replace(
+      "return iter([(self.start + i,) for i in (1, 2, 3)]), self.start + 3",
+      "raise ValueError('boom-e4')"))
+    Seq(true, false).foreach { hide =>
+      withSQLConf(
+        SQLConf.PYSPARK_HIDE_TRACEBACK.key -> hide.toString,
+        SQLConf.PYSPARK_SIMPLIFIED_TRACEBACK.key -> "false",
+        SQLConf.PYSPARK_TRACEBACK_WITH_LOCALS.key -> "false",
+        SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
+        SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0ms",
+        SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
+          "false") {
+        withTempDir { directory =>
+          val query = spark.readStream.format(sourceName).load()
+            .writeStream.outputMode("update").option("mode", "atLeastOnce")
+            .option("checkpointLocation", new File(directory, "checkpoint").getCanonicalPath)
+            .foreach(new ForeachWriter[Row] {
+              override def open(partitionId: Long, epochId: Long): Boolean = true
+              override def process(row: Row): Unit = {}
+              override def close(errorOrNull: Throwable): Unit = {}
+            }).trigger(RealTimeTrigger("1 second")).start()
+          try {
+            val error = intercept[StreamingQueryException] { query.awaitTermination(10000) }
+            assert(error.getMessage.contains("boom-e4"))
+            assert(error.getMessage.contains("Traceback (most recent call last)") == !hide)
+          } finally query.stop()
+        }
+      }
+    }
+  }
+
   for {
     realTime <- Seq(false, true)
     admissionControl <- Seq(false, true)

@@ -42,6 +42,7 @@ import org.apache.spark.resource.ResourceProfile.{EXECUTOR_CORES_LOCAL_PROPERTY,
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.v2.LowLatencyClock
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.ArrowUtils
 import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarBatch, ColumnVector}
@@ -138,6 +139,21 @@ class PythonRealTimeSourceRunner(
         ResourceProfile.numTasksBasedOnCores(BigDecimal(cores), context.cpuAmount()))
     BasePythonRunner.getWorkerMemoryMb(memory, slots).foreach { memoryMb =>
       envVars.put("PYSPARK_EXECUTOR_MEMORY_MB", memoryMb.toString)
+    }
+
+    if (conf.getOption("spark.executorEnv.OMP_NUM_THREADS").isEmpty) {
+      envVars.put("OMP_NUM_THREADS",
+        context.cpuAmount().setScale(0, BigDecimal.RoundingMode.CEILING).intValue.toString)
+    }
+    val sqlConf = SQLConf.get
+    if (sqlConf.pysparkHideTraceback) {
+      envVars.put("SPARK_HIDE_TRACEBACK", "1")
+    }
+    if (sqlConf.pysparkSimplifiedTraceback) {
+      envVars.put("SPARK_SIMPLIFIED_TRACEBACK", "1")
+    }
+    if (sqlConf.pysparkTracebackWithLocals) {
+      envVars.put("SPARK_TRACEBACK_WITH_LOCALS", "1")
     }
 
     envVars.put(WORKER_ROLE_ENV_VAR, "executor")
