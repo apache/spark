@@ -18,7 +18,6 @@
 package org.apache.spark.sql.execution.externalUDF
 
 import java.nio.charset.StandardCharsets
-import java.nio.file.Paths
 
 import org.apache.spark.{SparkConf, SparkUnsupportedOperationException}
 import org.apache.spark.sql.{AnalysisException, QueryTest}
@@ -38,10 +37,8 @@ import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, LongType, StringType, StructField,
   StructType}
-import org.apache.spark.udf.worker.{DirectWorker, ProcessCallable, UDFProtoCommunicationPattern,
-  UDFWorkerDataFormat, UDFWorkerProperties, UDFWorkerSpecification, UnixDomainSocket,
-  WorkerCapabilities, WorkerConnectionSpec, WorkerEnvironment}
-import org.apache.spark.udf.worker.grpc.testing.EchoGrpcWorkerMain
+import org.apache.spark.udf.worker.{DirectWorker, ProcessCallable, UDFWorkerProperties,
+  UDFWorkerSpecification, WorkerEnvironment}
 
 class PlanExternalUDFsSuite extends QueryTest with SharedSparkSession {
 
@@ -723,25 +720,8 @@ class PlanExternalUDFsSuite extends QueryTest with SharedSparkSession {
   }
 
   test("scalar external UDF returns rows from a direct gRPC worker process") {
-    assume(EchoGrpcWorkerMain.udsTransportAvailable,
-      "Netty UDS native transport (epoll on Linux or kqueue on macOS) is required")
-    val runner = ProcessCallable.newBuilder()
-      .addCommand(Paths.get(System.getProperty("java.home"), "bin", "java").toString)
-      .addCommand("-cp")
-      .addCommand(System.getProperty("java.class.path"))
-      .addCommand(classOf[EchoGrpcWorkerMain.type].getName.stripSuffix("$"))
-    val spec = UDFWorkerSpecification.newBuilder()
-      .setEnvironment(WorkerEnvironment.newBuilder())
-      .setCapabilities(WorkerCapabilities.newBuilder()
-        .addSupportedDataFormats(UDFWorkerDataFormat.ARROW)
-        .addSupportedCommunicationPatterns(UDFProtoCommunicationPattern.BIDIRECTIONAL_STREAMING))
-      .setDirect(DirectWorker.newBuilder()
-        .setRunner(runner)
-        .setProperties(UDFWorkerProperties.newBuilder()
-          .setConnection(WorkerConnectionSpec.newBuilder()
-            .setUnixDomainSocket(UnixDomainSocket.getDefaultInstance))
-          .setInitializationTimeoutMs(30000)))
-      .build()
+    assume(EchoExternalUDFWorker.available, EchoExternalUDFWorker.unavailableMessage)
+    val spec = EchoExternalUDFWorker.spec
     val range = Range(0, 6, 1, 2)
     val function = udf("identity", spec, Seq(singleOutput(range)), dataType = LongType)
     val resultAttr = AttributeReference("externalUDF", LongType, nullable = true)()

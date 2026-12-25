@@ -23,7 +23,7 @@ import java.util.Locale
 
 import org.scalatest.BeforeAndAfter
 
-import org.apache.spark.SparkException
+import org.apache.spark.{SparkException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.catalyst.expressions.{EqualTo, Expression, In, PredicateHelper, ScalaUDF}
 import org.apache.spark.sql.catalyst.optimizer.ConstantPropagation
@@ -35,8 +35,9 @@ import org.apache.spark.sql.connector.expressions.filter.PartitionPredicate
 import org.apache.spark.sql.execution.ExplainUtils.stripAQEPlan
 import org.apache.spark.sql.execution.FilterExec
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
+import org.apache.spark.sql.execution.externalUDF.ExternalUDFTestUtils
 import org.apache.spark.sql.functions.udf
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.tags.DataSourceV2Test
 
@@ -60,7 +61,7 @@ import org.apache.spark.tags.DataSourceV2Test
  */
 @DataSourceV2Test
 class DataSourceV2EnhancedPartitionFilterSuite
-  extends SharedSparkSession with BeforeAndAfter with PredicateHelper {
+  extends SharedSparkSession with BeforeAndAfter with PredicateHelper with ExternalUDFTestUtils {
 
   protected val v2Source = classOf[FakeV2ProviderWithCustomSchema].getName
   protected val partFilterTableName = "testpartfilter.t"
@@ -587,6 +588,39 @@ class DataSourceV2EnhancedPartitionFilterSuite
           assertPushedPartitionPredicates(df, 0)
           assertScanReturnsPartitionKeys(df, Set(helloUri, bye.toURI.toString))
         }
+      }
+    }
+  }
+
+  test("SPARK-63104: partition filter with an external UDF is not pushed as PartitionPredicate") {
+    // The source would evaluate a PartitionPredicate on the driver while the query is planned,
+    // and an external UDF runs only in a worker that the tasks start.
+    withExternalUDF("ext") {
+      withTable(partFilterTableName) {
+        sql(s"CREATE TABLE $partFilterTableName (part_col string, data string) " +
+          s"USING $v2Source PARTITIONED BY (part_col)")
+        sql(s"INSERT INTO $partFilterTableName VALUES ('a', 'x'), ('b', 'y')")
+
+        val df = sql(s"SELECT * FROM $partFilterTableName WHERE ext(part_col) = 1")
+        assertPushedPartitionPredicates(df, 0)
+        assertFiltersByExternalUDF(df.queryExecution.optimizedPlan)
+      }
+    }
+  }
+
+  test("SPARK-63104: partition filter with an external UDF needs the external UDF conf") {
+    withExternalUDF("ext", enabled = false) {
+      withTable(partFilterTableName) {
+        sql(s"CREATE TABLE $partFilterTableName (part_col string, data string) " +
+          s"USING $v2Source PARTITIONED BY (part_col)")
+        sql(s"INSERT INTO $partFilterTableName VALUES ('a', 'x'), ('b', 'y')")
+        checkError(
+          exception = intercept[SparkUnsupportedOperationException] {
+            sql(s"SELECT * FROM $partFilterTableName WHERE ext(part_col) = 1")
+              .queryExecution.optimizedPlan
+          },
+          condition = "UNSUPPORTED_FEATURE.EXTERNAL_UDF",
+          parameters = Map("config" -> s"\"${StaticSQLConf.UNIFIED_UDF_EXECUTION_ENABLED.key}\""))
       }
     }
   }

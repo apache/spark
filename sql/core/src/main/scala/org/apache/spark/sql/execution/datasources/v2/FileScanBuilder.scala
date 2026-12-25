@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution.datasources.v2
 import scala.collection.mutable
 
 import org.apache.spark.sql.{sources, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.{Expression, ExpressionSet, PythonUDF, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Expression, ExpressionSet, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.{ScanBuilder, SupportsPushDownRequiredColumns}
@@ -75,8 +75,7 @@ abstract class FileScanBuilder(
     val (partitionFilters, dataFilters) =
       DataSourceUtils.getPartitionFiltersAndDataFilters(partitionSchema, deterministicFilters)
     val (partitionFiltersToPush, postScanPartitionFilters) = partitionFilters.partition { f =>
-      // Python UDFs might exist because this rule is applied before ``ExtractPythonUDFs``.
-      !SubqueryExpression.hasSubquery(f) && !f.exists(_.isInstanceOf[PythonUDF]) &&
+      !SubqueryExpression.hasSubquery(f) && !DataSourceUtils.containsWorkerUDF(f) &&
         // The tasks read files, not the driver that lists the partitions.
         !LoadFileContent.readsFile(f)
     }
