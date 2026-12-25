@@ -2776,7 +2776,8 @@ object SQLConf {
 
   val ORC_IMPLEMENTATION = buildConf("spark.sql.orc.impl")
     .doc("When native, use the native version of ORC support instead of the ORC library in Hive. " +
-      "It is 'hive' by default prior to Spark 2.4.")
+      "It is 'hive' by default prior to Spark 2.4. Deprecated since Spark 4.5, together with " +
+      "the 'hive' implementation.")
     .version("2.3.0")
     .internal()
     .stringConf
@@ -11331,7 +11332,10 @@ object SQLConf {
       DeprecatedConfig(SHUFFLE_DEPENDENCY_FILE_CLEANUP_ENABLED.key, "4.1",
         s"Use '${CONNECT_SHUFFLE_DEPENDENCY_FILE_CLEANUP_ENABLED.key}' instead."),
       DeprecatedConfig(XML_VARIANT_RESPECT_INFER_SCHEMA.key, "4.4",
-        "Use the 'variantPrimitivesAsString' XML option instead.")
+        "Use the 'variantPrimitivesAsString' XML option instead."),
+      DeprecatedConfig(ORC_IMPLEMENTATION.key, "4.5",
+        "The Hive ORC implementation that its value 'hive' selects is deprecated as well. " +
+          "The default 'native' implementation is used when this config is not set.")
     )
 
     Map(configs.map { cfg => cfg.key -> cfg } : _*)

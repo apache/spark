@@ -7767,7 +7767,7 @@
   },
   "ORC_DATA_SOURCE_REQUIRES_HIVE_SUPPORT" : {
     "message" : [
-      "Hive built-in ORC data source must be used with Hive support enabled. Please use the native ORC data source by setting 'spark.sql.orc.impl' to 'native'."
+      "Hive built-in ORC data source must be used with Hive support enabled. Please use the 'orc' data source without setting 'spark.sql.orc.impl', so that the default native ORC implementation is used."
     ],
     "sqlState" : "0A000"
   },

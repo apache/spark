@@ -18,6 +18,7 @@
 package org.apache.spark.sql.execution.datasources
 
 import java.util.{Locale, ServiceConfigurationError, ServiceLoader}
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.regex.Pattern
 
 import scala.jdk.CollectionConverters._
@@ -25,11 +26,12 @@ import scala.util.{Failure, Success, Try}
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
+import org.apache.orc.OrcConf
 
 import org.apache.spark.SparkException
 import org.apache.spark.deploy.SparkHadoopUtil
 import org.apache.spark.internal.Logging
-import org.apache.spark.internal.LogKeys.{CLASS_NAME, DATA_SOURCE, DATA_SOURCES, PATHS}
+import org.apache.spark.internal.LogKeys.{CLASS_NAME, CONFIG, DATA_SOURCE, DATA_SOURCES, PATHS}
 import org.apache.spark.sql.{AnalysisException, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.{DataSourceOptions, FileSourceOptions}
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
@@ -700,6 +702,68 @@ object DataSource extends Logging {
     "org.apache.spark.sql.sources.HadoopFsRelationProvider",
     "org.apache.spark.Logging")
 
+  /**
+   * Whether the deprecation of the Hive ORC data source names, such as
+   * `org.apache.spark.sql.hive.orc`, has been logged. Visible for testing.
+   */
+  private[sql] val hiveOrcDataSourceDeprecationLogged = new AtomicBoolean(false)
+
+  private def logHiveOrcDataSourceDeprecation(provider: String): Unit = {
+    if (hiveOrcDataSourceDeprecationLogged.compareAndSet(false, true)) {
+      logWarning(log"The data source ${MDC(DATA_SOURCE, provider)} is deprecated since " +
+        log"Spark 4.5, together with the Hive ORC implementation that it selects regardless " +
+        log"of ${MDC(CONFIG, SQLConf.ORC_IMPLEMENTATION.key)}. Use the 'orc' data source " +
+        log"instead. Tables created with the deprecated provider keep using the Hive ORC " +
+        log"implementation until they are recreated with 'USING orc'.")
+    }
+  }
+
+  /**
+   * Whether the provider is a Hive ORC data source name, such as `org.apache.spark.sql.hive.orc`,
+   * which selects the Hive ORC implementation regardless of `spark.sql.orc.impl`.
+   */
+  private[sql] def isHiveOrcDataSourceName(provider: String): Boolean =
+    backwardCompatibilityMap.getOrElse(provider, provider) ==
+      "org.apache.spark.sql.hive.orc.OrcFileFormat"
+
+  /** Whether the provider is a name of the native or the Hive ORC data source. */
+  private[sql] def isOrcDataSourceName(provider: String): Boolean = {
+    val name = backwardCompatibilityMap.getOrElse(provider, provider)
+    name.equalsIgnoreCase("orc") ||
+      name == classOf[OrcFileFormat].getCanonicalName ||
+      name == classOf[OrcDataSourceV2].getCanonicalName ||
+      isHiveOrcDataSourceName(provider)
+  }
+
+  private[sql] def isNativeOrcFormat(format: Class[_]): Boolean =
+    format == classOf[OrcFileFormat] || format == classOf[OrcDataSourceV2]
+
+  /**
+   * SPARK-44677: whether a write that specifies the native ORC format can append to a table
+   * created with a Hive ORC data source name, for a seamless migration from the deprecated Hive
+   * ORC implementation. The append still writes with the table's format, so the caller should also
+   * check [[hasOrcEncryption]] and [[hasCaseInsensitiveDuplicateColumns]].
+   */
+  private[sql] def isHiveOrcMigrationAppend(
+      tableProvider: String, writeFormat: Class[_]): Boolean =
+    isHiveOrcDataSourceName(tableProvider) && isNativeOrcFormat(writeFormat)
+
+  /**
+   * Whether the table has non-partition columns whose names differ only in case. The Hive ORC
+   * reader matches top-level columns case-insensitively, so it returns wrong results for them.
+   */
+  private[sql] def hasCaseInsensitiveDuplicateColumns(table: CatalogTable): Boolean = {
+    val names = table.dataSchema.map(_.name.toLowerCase(Locale.ROOT))
+    names.distinct.length != names.length
+  }
+
+  /**
+   * Whether the conf has ORC column encryption. Only the native ORC writer applies it. The Hive
+   * ORC writer ignores it and writes the data in plain text.
+   */
+  private[sql] def hasOrcEncryption(hadoopConf: Configuration): Boolean =
+    Option(hadoopConf.get(OrcConf.ENCRYPTION.getAttribute)).exists(_.nonEmpty)
+
   /** Given a provider name, look up the data source class definition. */
   def lookupDataSource(provider: String, conf: SQLConf): Class[_] = {
     lookupDataSource(provider, conf, includeNativeDataSources = true)
@@ -727,6 +791,11 @@ object DataSource extends Logging {
       case "com.databricks.spark.avro" if conf.replaceDatabricksSparkAvroEnabled =>
         "org.apache.spark.sql.avro.AvroFileFormat"
       case name => name
+    }
+    // `orc` reaches the Hive ORC implementation through `spark.sql.orc.impl`, whose deprecation
+    // is logged when it is set.
+    if (isHiveOrcDataSourceName(provider)) {
+      logHiveOrcDataSourceDeprecation(provider)
     }
     val provider2 = s"$provider1.DefaultSource"
     val loader = Utils.getContextOrSparkClassLoader
