@@ -23,7 +23,6 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{InternalRow, SqlScriptingContextManager}
 import org.apache.spark.sql.catalyst.analysis.{AnalysisErrorAt, FakeLocalCatalog, FakeSystemCatalog}
-import org.apache.spark.sql.catalyst.catalog.VariableDefinition
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Cast, CursorReference, Expression, GenericInternalRow, Literal, VariableReference}
 import org.apache.spark.sql.errors.DataTypeErrorsBase
 import org.apache.spark.sql.errors.QueryCompilationErrors.unresolvedVariableError
@@ -89,16 +88,23 @@ case class FetchCursorExec(
     // Get InternalRow directly - no conversion needed
     val currentRow = iterator.next()
 
-    // SQL Standard special case: FETCH multiple columns INTO single STRUCT variable
-    if (shouldFetchIntoStruct(targetVariables, currentRow)) {
-      fetchIntoStruct(
-        targetVariables.head,
-        targetVariables.head.dataType.asInstanceOf[org.apache.spark.sql.types.StructType],
-        currentRow,
-        outputSchema)
-    } else {
-      // Regular case: one-to-one column-to-variable assignment
-      fetchIntoVariables(targetVariables, currentRow, outputSchema)
+    // Resolve every target against its live declaration, which may have been replaced since the
+    // plan was analyzed, and prepare every assignment before changing any variable.
+    val tempVariables = session.sessionState.catalogManager.tempVariableManager
+    tempVariables.synchronized {
+      val assignments =
+        // SQL Standard special case: FETCH multiple columns INTO single STRUCT variable
+        if (shouldFetchIntoStruct(targetVariables, currentRow)) {
+          Seq(fetchIntoStruct(
+            targetVariables.head,
+            targetVariables.head.dataType.asInstanceOf[org.apache.spark.sql.types.StructType],
+            currentRow,
+            outputSchema))
+        } else {
+          // Regular case: one-to-one column-to-variable assignment
+          fetchIntoVariables(targetVariables, currentRow, outputSchema)
+        }
+      assignments.foreach(_.apply())
     }
 
     Nil
@@ -118,13 +124,13 @@ case class FetchCursorExec(
   }
 
   /**
-   * Performs regular one-to-one assignment of cursor columns to variables.
+   * Prepares the regular one-to-one assignment of cursor columns to variables.
    * Applies ANSI store assignment rules with type casting.
    */
   private def fetchIntoVariables(
       targetVariables: Seq[VariableReference],
       currentRow: InternalRow,
-      outputSchema: Seq[Attribute]): Unit = {
+      outputSchema: Seq[Attribute]): Seq[() => Unit] = {
     // Validate arity
     if (targetVariables.length != currentRow.numFields) {
       throw new AnalysisException(
@@ -134,12 +140,12 @@ case class FetchCursorExec(
           "numExpr" -> currentRow.numFields.toString))
     }
 
-    // Assign each column to its corresponding variable
-    targetVariables.zipWithIndex.foreach { case (varRef, idx) =>
+    // Prepare the assignment of each column to its corresponding variable
+    targetVariables.zipWithIndex.map { case (varRef, idx) =>
       val sourceValue = currentRow.get(idx, outputSchema(idx).dataType)
       val castedValue = applyCastIfNeeded(sourceValue, outputSchema(idx), varRef.dataType)
 
-      assignToVariable(varRef, castedValue)
+      prepareAssignment(varRef, castedValue)
     }
   }
 
@@ -167,11 +173,13 @@ case class FetchCursorExec(
   }
 
   /**
-   * Assigns a value to a variable, handling case sensitivity properly.
+   * Prepares the assignment of a value to a variable, handling case sensitivity properly. The
+   * target is resolved against its live declaration, so the returned action must run in the same
+   * critical section.
    */
-  private def assignToVariable(
+  private def prepareAssignment(
       varRef: VariableReference,
-      value: Any): Unit = {
+      value: Any): () => Unit = {
     val namePartsCaseAdjusted = if (session.sessionState.conf.caseSensitiveAnalysis) {
       varRef.originalNameParts
     } else {
@@ -179,7 +187,7 @@ case class FetchCursorExec(
     }
 
     // Select the appropriate variable manager based on the catalog
-    // This logic matches SetVariableExec.setVariable()
+    // This logic matches SetVariableExec.prepareVariable()
     val tempVariableManager = session.sessionState.catalogManager.tempVariableManager
     val scriptingVariableManager = SqlScriptingContextManager.get().flatMap(_.getVariableManager)
 
@@ -203,28 +211,35 @@ case class FetchCursorExec(
       case c => throw SparkException.internalError("Unexpected catalog in FetchCursorExec: " + c)
     }
 
-    val varDef = VariableDefinition(
-      varRef.identifier,
-      varRef.varDef.defaultValueSQL,
-      Literal(value, varRef.dataType)
-    )
-
-    variableManager.set(namePartsCaseAdjusted, varDef, varRef.origin)
+    // A variable replaced with the same type keeps being assigned through its current definition.
+    val current = variableManager.get(namePartsCaseAdjusted).get
+    if (current.currentValue.dataType != varRef.dataType) {
+      throw new SparkException(
+        errorClass = "VARIABLE_TYPE_CHANGED",
+        messageParameters = Map(
+          "variableName" -> toSQLId(namePartsCaseAdjusted),
+          "resolvedType" -> toSQLType(varRef.dataType),
+          "currentType" -> toSQLType(current.currentValue.dataType)),
+        cause = null)
+    }
+    val varDef = current.withNewValue(varRef.identifier, Literal(value, varRef.dataType))
+    () => variableManager.set(namePartsCaseAdjusted, varDef, varRef.origin)
   }
 
   /**
-   * Fetches multiple cursor columns into a single STRUCT variable.
+   * Prepares the assignment of multiple cursor columns to a single STRUCT variable.
    * This is a SQL Standard special case that allows:
    *   FETCH cursor_with_multiple_columns INTO single_struct_variable
    *
    * Each cursor column is cast to the corresponding struct field type using
-   * ANSI store assignment rules.
+   * ANSI store assignment rules. The target is resolved against its live declaration, so the
+   * caller must apply the returned action in the same critical section, as `run` does.
    */
   private def fetchIntoStruct(
       targetVar: VariableReference,
       structType: org.apache.spark.sql.types.StructType,
       currentRow: InternalRow,
-      outputSchema: Seq[Attribute]): Unit = {
+      outputSchema: Seq[Attribute]): () => Unit = {
     // Validate struct field count matches cursor column count
     if (structType.length != currentRow.numFields) {
       throw new AnalysisException(
@@ -238,7 +253,7 @@ case class FetchCursorExec(
       val sourceValue = currentRow.get(idx, outputSchema(idx).dataType)
       applyCastIfNeeded(sourceValue, outputSchema(idx), field.dataType)
     }
-    assignToVariable(targetVar, new GenericInternalRow(fields))
+    prepareAssignment(targetVar, new GenericInternalRow(fields))
   }
 
   override def output: Seq[Attribute] = Nil

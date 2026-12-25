@@ -1009,11 +1009,13 @@ object SQLConf {
   val OBJECT_TYPE_ENABLED =
     buildConf("spark.sql.objectType.enabled")
       .internal()
-      .doc("When true, enables OBJECT in SQL type declarations, CAST targets and schema strings " +
-        "written as DDL or JSON. This setting does not affect reading a stored schema from its " +
-        "JSON form. While it is on, the lexer treats a '<' after OBJECT as opening a type list, " +
-        "so SQL that compares an identifier named object with '<' and later uses a shift '>>' " +
-        "or '>>>', with no '>' comparison in between, fails to parse.")
+      .doc("When true, enables the object constructor function, and OBJECT in SQL type " +
+        "declarations, CAST targets and schema strings written as DDL or JSON. This setting does " +
+        "not affect reading a stored schema from its JSON form. While it is off, a user function " +
+        "named object takes precedence over the constructor. While it is on, the lexer treats a " +
+        "'<' after OBJECT as opening a type list, so SQL that compares an identifier named " +
+        "object with '<' and later uses a shift '>>' or '>>>', with no '>' comparison in " +
+        "between, fails to parse.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -7383,6 +7385,16 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val SQL_STORED_PROCEDURES_NESTED_CALLS_LIMIT =
+    buildConf("spark.sql.sqlStoredProcedure.nestedCallsLimit")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .doc("Maximum nested SQL procedure calls. Values from 1 to 64 set the limit; " +
+        "non-positive values and values above 64 use the hard limit of 64 calls.")
+      .version("4.5.0")
+      .intConf
+      .createWithDefault(64)
+
   val SQL_SCRIPTING_CONTINUE_HANDLER_ENABLED =
     buildConf("spark.sql.scripting.continueHandlerEnabled")
       .internal()
@@ -7692,8 +7704,7 @@ object SQLConf {
   val GAP_FILL_ENABLED =
     buildConf("spark.sql.gapFillRelationOperator.enabled")
       .doc("Gate for the GAP FILL relation operator, which is under development. When false, " +
-        "GAP FILL queries are rejected during analysis. When true, a GAP FILL with a BFILL or " +
-        "LINEAR column is still rejected when it is planned.")
+        "GAP FILL queries are rejected during analysis.")
       .internal()
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
@@ -9770,6 +9781,22 @@ object SQLConf {
         "condition with the padded literals, as Spark 4.3 does. It then works with data sources " +
         "that do not support CHAR_READ_SIDE_PADDING, but keeps the rows whose CHAR values are " +
         "stored without padding.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST =
+    buildConf("spark.sql.legacy.noCharPaddingInMixedInList")
+      .internal()
+      .doc("When true, `value IN (list)` whose value is a CHAR column, or a struct or array " +
+        "column whose type contains CHAR, is padded as Spark 4.3 pads it, apart from the fixes " +
+        "of SPARK-59278 to the padding of struct values, if its comparisons with the elements " +
+        "of the list pad them in different ways, e.g. if the list mixes a CHAR column of " +
+        "another length with a STRING column or a string literal, in which case it is not " +
+        "padded at all. It can then return other results than `value = e1 OR value = e2 OR " +
+        "...`, but an unaliased subquery whose correlated condition is such an IN keeps its " +
+        "column name, e.g. `exists(c)` rather than `exists(c, c)`.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

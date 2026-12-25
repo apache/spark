@@ -56,7 +56,7 @@ import org.apache.spark.sql.internal.{SessionStateHelper, SQLConf}
 import org.apache.spark.sql.internal.SQLConf._
 import org.apache.spark.sql.sources._
 import org.apache.spark.sql.types._
-import org.apache.spark.util.{SerializableConfiguration, ThreadUtils, Utils}
+import org.apache.spark.util.{LexicalThreadLocal, SerializableConfiguration, ThreadUtils, Utils}
 
 class ParquetFileFormat
   extends FileFormat
@@ -585,20 +585,52 @@ object ParquetFileFormat extends Logging {
   val ROW_INDEX_FIELD = FileSourceGeneratedMetadataStructField(
     ROW_INDEX, ROW_INDEX_TEMPORARY_COLUMN_NAME, LongType, nullable = false)
 
+  private[datasources] case class UuidInferenceSettings(
+      uuidTypeEnabled: Boolean,
+      caseSensitive: Boolean,
+      useFieldId: Boolean)
+
+  private[datasources] def uuidInferenceSettings(conf: SQLConf): UuidInferenceSettings = {
+    UuidInferenceSettings(
+      conf.isUuidTypeEnabled, conf.caseSensitiveAnalysis, conf.parquetFieldIdReadEnabled)
+  }
+
+  // Record the settings used to match and type UUID fields on the driver, before any footer job.
+  // A nested table lookup gets its own record, which is not inherited by child threads.
+  private object UuidInference extends LexicalThreadLocal[mutable.Set[UuidInferenceSettings]] {
+    def bind(settings: mutable.Set[UuidInferenceSettings]): Handle = createHandle(Some(settings))
+  }
+
+  private[datasources] def withUuidInferenceSettings[T](
+      f: => T): (T, Set[UuidInferenceSettings]) = {
+    val settings = mutable.Set.empty[UuidInferenceSettings]
+    val result = UuidInference.bind(settings).runWith(f)
+    (result, settings.toSet)
+  }
+
+  private def recordUuidInferenceSettings(conf: SQLConf): UuidInferenceSettings = {
+    val settings = uuidInferenceSettings(conf)
+    UuidInference.get().foreach(_ += settings)
+    settings
+  }
+
   private[parquet] def readSchema(
       footers: Seq[Footer], sparkSession: SparkSession): Option[StructType] = {
 
     val sqlConf = SessionStateHelper.getSqlConf(sparkSession)
+    val settings = recordUuidInferenceSettings(sqlConf)
     val converter = new ParquetToSparkSchemaConverter(
       sqlConf.isParquetBinaryAsString,
       sqlConf.isParquetINT96AsTimestamp,
+      caseSensitive = settings.caseSensitive,
       inferTimestampNTZ = sqlConf.parquetInferTimestampNTZEnabled,
       nanosAsLong = sqlConf.legacyParquetNanosAsLong,
       timestampNanosTypesEnabled = sqlConf.timestampNanosTypesEnabled,
+      useFieldId = settings.useFieldId,
       respectUnknownTypeAnnotation =
         sqlConf.parquetReaderRespectUnknownTypeAnnotation,
       timeIsAdjustedToUTC = sqlConf.parquetTimeTypeAllowIsAdjustedToUtcRead,
-      uuidTypeEnabled = sqlConf.isUuidTypeEnabled)
+      uuidTypeEnabled = settings.uuidTypeEnabled)
 
     val seen = mutable.HashSet[(String, MessageType)]()
     val finalSchemas: Seq[StructType] = footers.flatMap { footer =>
@@ -723,10 +755,10 @@ object ParquetFileFormat extends Logging {
     val sqlConf = SessionStateHelper.getSqlConf(sparkSession)
     val assumeBinaryIsString = sqlConf.isParquetBinaryAsString
     val assumeInt96IsTimestamp = sqlConf.isParquetINT96AsTimestamp
+    val settings = recordUuidInferenceSettings(sqlConf)
     val inferTimestampNTZ = sqlConf.parquetInferTimestampNTZEnabled
     val nanosAsLong = sqlConf.legacyParquetNanosAsLong
     val timestampNanosTypesEnabled = sqlConf.timestampNanosTypesEnabled
-    val uuidTypeEnabled = sqlConf.isUuidTypeEnabled
     val respectUnknownTypeAnnotation =
       sqlConf.parquetReaderRespectUnknownTypeAnnotation
     val timeIsAdjustedToUTC = sqlConf.parquetTimeTypeAllowIsAdjustedToUtcRead
@@ -737,12 +769,14 @@ object ParquetFileFormat extends Logging {
       val converter = new ParquetToSparkSchemaConverter(
         assumeBinaryIsString = assumeBinaryIsString,
         assumeInt96IsTimestamp = assumeInt96IsTimestamp,
+        caseSensitive = settings.caseSensitive,
         inferTimestampNTZ = inferTimestampNTZ,
         nanosAsLong = nanosAsLong,
         timestampNanosTypesEnabled = timestampNanosTypesEnabled,
+        useFieldId = settings.useFieldId,
         respectUnknownTypeAnnotation = respectUnknownTypeAnnotation,
         timeIsAdjustedToUTC = timeIsAdjustedToUTC,
-        uuidTypeEnabled = uuidTypeEnabled)
+        uuidTypeEnabled = settings.uuidTypeEnabled)
 
       // readParquetFootersInParallel reads archivePathFilter from the conf (its signature is fixed
       // by SchemaMergeUtils' schemaReader type), so put the option there.

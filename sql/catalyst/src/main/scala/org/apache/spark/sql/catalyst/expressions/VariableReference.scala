@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.catalog.VariableDefinition
+import org.apache.spark.sql.catalyst.catalog.VariableDefinitionBase
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{TreePattern, VARIABLE_REFERENCE}
 import org.apache.spark.sql.catalyst.util.quoteIfNeeded
@@ -36,7 +36,7 @@ case class VariableReference(
     originalNameParts: Seq[String],
     catalog: CatalogPlugin,
     identifier: Identifier,
-    varDef: VariableDefinition,
+    varDef: VariableDefinitionBase,
     // This flag will be false if the `VariableReference` is used to manage the variable, like
     // setting a new value, where we shouldn't constant-fold it.
     canFold: Boolean = true)

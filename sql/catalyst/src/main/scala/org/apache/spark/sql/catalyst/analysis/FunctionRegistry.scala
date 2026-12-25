@@ -789,6 +789,7 @@ object FunctionRegistry {
   private def structExpressions: Seq[FunctionRegistryEntry] = Seq(
     // struct functions
     expression[CreateNamedStruct]("named_struct"),
+    expressionBuilder("object", CreateSqlObjectExpressionBuilder),
     CreateStruct.registryEntry
   )
 
@@ -982,9 +983,9 @@ object FunctionRegistry {
    * Names of the clause-free SQL/JSON functions that `AstBuilder` routes through
    * function resolution. This is the shared list backing the star owner check in
    * [[FunctionResolution.selectRoutedSqlJsonDirectStarOwner]], which derives its set from here
-   * so a newly routed function is covered automatically. It is NOT a single source of truth for
-   * the whole feature: two sibling lists still need a matching manual entry when a function is
-   * added or removed --
+   * so a newly routed function is covered automatically, and adds the OBJECT constructor.
+   * It is NOT a single source of truth for the whole feature: two sibling lists still need a
+   * matching manual entry when a function is added or removed --
    *   1. the routed grammar branches in `AstBuilder`, and
    *   2. the `ResolverGuard.isGenerallySupportedExpression` allowlist (keyed on the concrete
    *      expression classes), so the single-pass resolver accepts the routed expression.
