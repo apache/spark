@@ -880,7 +880,7 @@ case class UpdateNestedField(name: String, fieldOps: Seq[StructFieldsOperation])
  * copy source fields 0 and 2. The negative entries use `newB` and `newD`, in that order.
  *
  * If a nullable `structExpr` evaluates to null, the result is null and `updatedValues` are not
- * evaluated.
+ * evaluated. FILE cast rewrites also use this expression to preserve the source's nullability.
  */
 private case class UpdateFieldsExpression(
     structExpr: Expression,
@@ -921,6 +921,22 @@ private case class UpdateFieldsExpression(
           nullable = updatedValue.nullable)
       }
     }.toArray)
+  }
+
+  /** Returns one output field without evaluating the other copied or updated fields. */
+  def extractField(ordinal: Int): Expression = {
+    val sourceOrdinal = indexedOrdinals(ordinal)
+    if (sourceOrdinal >= 0) {
+      GetStructField(structExpr, sourceOrdinal)
+    } else {
+      val updatedIndex = outputOrdinals.take(ordinal).count(_ < 0)
+      val expr = indexedUpdatedValues(updatedIndex)
+      if (structExpr.nullable) {
+        If(IsNull(structExpr), Literal(null, expr.dataType), expr)
+      } else {
+        expr
+      }
+    }
   }
 
   override def eval(input: InternalRow): Any = {
@@ -1176,6 +1192,20 @@ case class UpdateFields(structExpr: Expression, fieldOps: Seq[StructFieldsOperat
 }
 
 object UpdateFields {
+  /** Extracts one field from the expression built for an update, if possible. */
+  private[sql] def extractField(structExpr: Expression, ordinal: Int): Option[Expression] = {
+    structExpr match {
+      // A non-deterministic source must not be evaluated again for the null check.
+      case update: UpdateFieldsExpression if update.structExpr.deterministic =>
+        Some(update.extractField(ordinal))
+      case withExpr: With =>
+        extractField(withExpr.child, ordinal).map(child => withExpr.copy(child = child))
+      case inPlace: KeepWithInPlace =>
+        extractField(inPlace.child, ordinal).map(child => inPlace.copy(child = child))
+      case _ => None
+    }
+  }
+
   /** Describes where an output field gets its value without creating an expression for a copy. */
   private sealed trait FieldSource
 

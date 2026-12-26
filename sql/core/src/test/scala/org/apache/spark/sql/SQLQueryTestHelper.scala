@@ -87,6 +87,10 @@ trait SQLQueryTestHelper extends SQLConfHelper with Logging {
       .replaceAll("cterelationref \\d+,", "cterelationref xxxx,")
   }
 
+  // Common expression IDs are allocated globally and differ between analyses.
+  protected def normalizeCommonExpressionIds(plan: String): String =
+    plan.replaceAll("CommonExpressionId\\(\\d+,", "CommonExpressionId(x,")
+
   /**
    * Analyzes a query and returns the result as (schema of the output, normalized resolved plan
    * tree string representation).
@@ -129,7 +133,7 @@ trait SQLQueryTestHelper extends SQLConfHelper with Logging {
       // Perform query analysis, but also get rid of the #1234 expression IDs that show up in the
       // resolved plans.
       withSQLConf(SQLConf.MAX_TO_STRING_FIELDS.key -> Int.MaxValue.toString) {
-        (schema, Seq(replaceNotIncludedMsg(analyzed.toString)))
+        (schema, Seq(replaceNotIncludedMsg(normalizeCommonExpressionIds(analyzed.toString))))
       }
     } else {
       // The analyzed plan is nondeterministic so elide it from the result to keep tests reliable.

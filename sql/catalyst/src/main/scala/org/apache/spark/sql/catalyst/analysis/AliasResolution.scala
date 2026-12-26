@@ -62,6 +62,10 @@ object AliasResolution {
       case e if !e.resolved => u
       case g: Generator => MultiAlias(g, Nil)
       case c @ Cast(ne: NamedExpression, _, _, _) => Alias(c, ne.name)()
+      case c: Cast if c.getTagValue(FileCastCoercion.ORIGINAL_CHILD)
+          .exists(_.isInstanceOf[NamedExpression]) =>
+        Alias(c, c.getTagValue(FileCastCoercion.ORIGINAL_CHILD).get
+          .asInstanceOf[NamedExpression].name)()
       // A cast of a FILE to BINARY or STRING reads the file, and is named like any other cast.
       case c @ Cast(LoadFileContent(ne: NamedExpression, _, _), _, _, _) => Alias(c, ne.name)()
       case e: ExtractValue if extractOnly(e) => Alias(e, toPrettySQL(e))()

@@ -29,8 +29,8 @@ import org.scalatest.matchers.should.Matchers._
 import org.apache.spark.{SparkArithmeticException, SparkException, SparkRuntimeException}
 import org.apache.spark.sql.IntegratedUDFTestUtils.{registerTestUDF, shouldTestPythonUDFs, TestPythonUDF}
 import org.apache.spark.sql.UpdateFieldsBenchmark._
-import org.apache.spark.sql.catalyst.expressions.{CaseWhen, GetStructField, InSet, Literal, NamedExpression,
-  UpdateFields, With, WithField}
+import org.apache.spark.sql.catalyst.expressions.{CaseWhen, GetStructField, InSet, KeepWithInPlace,
+  Literal, NamedExpression, UpdateFields, With, WithField}
 import org.apache.spark.sql.catalyst.trees.TreePattern.WITH_EXPRESSION
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{outstandingTimezonesIds, outstandingZoneIds}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -1207,6 +1207,16 @@ class ColumnExpressionSuite extends SharedSparkSession {
             "WHEN 0 THEN 0 WHEN 1 THEN 1 END) WHEN 0 THEN 'zero' WHEN 50 THEN 'all' " +
             "ELSE 'mixed' END AS v")
         checkAnswer(sums.where("v <> 'mixed'"), Nil)
+      }
+
+      // The With of the operand is marked to stay where the CASE is, also when the optimized plan
+      // is optimized again, as `UnionLoopExec` does with the steps of a recursive CTE.
+      val optimized = spark.range(3).selectExpr(caseOverRand).queryExecution.optimizedPlan
+      Seq(optimized, spark.sessionState.optimizer.execute(optimized)).foreach { p =>
+        assert(p.expressions.exists(_.exists {
+          case KeepWithInPlace(w: With) => w.child.isInstanceOf[CaseWhen]
+          case _ => false
+        }), s"expected the CASE in a With marked to stay in place in $p")
       }
 
       // A deterministic operand reads the same value at every WHEN, so it is left as it is, even
