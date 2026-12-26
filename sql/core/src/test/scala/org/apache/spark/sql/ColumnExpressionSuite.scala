@@ -1226,6 +1226,64 @@ class ColumnExpressionSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-63090: simple CASE reads a nondeterministic operand once when the optimizer " +
+      "rewrites it") {
+    def simpleCase(operand: String, values: Seq[String]): String = {
+      values.zipWithIndex.map { case (value, i) => s"WHEN $value THEN $i" }
+        .mkString(s"CASE $operand ", " ", " END AS v")
+    }
+    val flag = "rand(0) < 0.5"
+    val number = "CAST(rand(0) * 3 AS INT)"
+    withSQLConf(
+        SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true") {
+      onEachEvalPath {
+        Seq(
+          flag -> Seq("true", "false"),
+          s"($flag AND id >= 0)" -> Seq("true", "false"),
+          s"IF($flag, 1, 2)" -> Seq("1", "2"),
+          s"IF($flag, CAST(rand(1) * 2 AS INT), 2)" -> Seq("0", "1", "2"),
+          s"(CASE WHEN $flag THEN 1 ELSE 2 END)" -> Seq("1", "2"),
+          s"(CASE $flag WHEN true THEN 1 WHEN false THEN 2 END)" -> Seq("1", "2"),
+          s"decode($flag, true, 1, 2)" -> Seq("1", "2"),
+          s"upper(IF($flag, 'x', 'y'))" -> Seq("'X'", "'Y'"),
+          s"(IF($flag, NULL, 1) IS NULL)" -> Seq("true", "false"),
+          s"CAST($number AS BIGINT)" -> Seq("0L", "1L", "2L"),
+          s"named_struct('a', $number).a" -> Seq("0", "1", "2"),
+          // The lambda function is read per element, and the call around it once.
+          s"IF(exists(array(1, 2), x -> $flag), 1, 2)" -> Seq("1", "2"),
+          s"transform(array(1), x -> $number BETWEEN 0 AND 1)[0]" -> Seq("true", "false"),
+          // These read their input in a `With`.
+          s"($number BETWEEN 0 AND 1)" -> Seq("true", "false"),
+          s"coalesce(nullif($number, 0), 9)" -> Seq("9", "1", "2"),
+          // The function of an alias carries a tag of its own.
+          s"ifnull($number, 0)" -> Seq("0", "1", "2"),
+          s"lcase(IF($flag, 'X', 'Y'))" -> Seq("'x'", "'y'"),
+          // The subquery is replaced with its expression.
+          s"(SELECT $number)" -> Seq("0", "1", "2"),
+          s"(SELECT $number + id)" -> Seq("id", "id + 1", "id + 2")
+        ).foreach { case (operand, values) =>
+          withClue(s"$operand: ") {
+            val df = spark.range(0, 100, 1, 1)
+            // Computed in a projection below the CASE, the operand is read once.
+            val expected = df.selectExpr("id", s"$operand AS operand")
+              .selectExpr("id", simpleCase("operand", values))
+            assert(!expected.collect().exists(_.isNullAt(1)))
+            checkAnswer(df.selectExpr("id", simpleCase(operand, values)), expected)
+          }
+        }
+
+        // The operand is read where the CASE is: the AND never lets the row with b = 0 reach the
+        // CASE, so its division does not run.
+        checkAnswer(
+          sql("SELECT a FROM VALUES (1, 0), (2, 1) AS t(a, b) WHERE b <> 0 AND " +
+            "CASE (CAST(rand(0) * 2 AS INT) + a) DIV b BETWEEN 2 AND 3 WHEN true THEN true " +
+            "ELSE false END"),
+          Row(2))
+      }
+    }
+  }
+
   test("SPARK-62715: nested simple CASE reads the inner operand once when only some outer WHEN " +
       "values are literals") {
     withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
