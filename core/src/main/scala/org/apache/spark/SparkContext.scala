@@ -753,8 +753,9 @@ class SparkContext(config: SparkConf) extends Logging {
 
     // After application started, attach handlers to started server and start handler.
     _ui.foreach(_.attachAllHandlers())
-    // Attach the driver metrics servlet handler to the web ui after the metrics system is started.
-    _env.metricsSystem.getServletHandlers.foreach(handler => ui.foreach(_.attachHandler(handler)))
+    // Attach the driver metrics servlet handlers to the web UI after the metrics system is started.
+    // They are only built when there is a web UI.
+    _ui.foreach(_.attachMetricsHandlers(_env.metricsSystem))
 
     // Make sure the context is stopped if the user forgets about it. This avoids leaving
     // unfinished event logs around after the JVM exits cleanly. It doesn't help if the JVM

@@ -32,6 +32,7 @@ import org.apache.spark.{SecurityManager, SparkConf, SSLOptions}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.internal.config._
+import org.apache.spark.metrics.MetricsSystem
 import org.apache.spark.ui.JettyUtils._
 import org.apache.spark.util.Utils
 
@@ -107,6 +108,11 @@ private[spark] abstract class WebUI(
   def attachHandler(handler: ServletContextHandler): Unit = synchronized {
     handlers += handler
     serverInfo.foreach(_.addHandler(handler, securityManager))
+  }
+
+  /** Attaches the servlet handlers of a started metrics system to this UI. */
+  def attachMetricsHandlers(metricsSystem: MetricsSystem): Unit = {
+    metricsSystem.getServletHandlers.foreach(handler => attachHandler(handler))
   }
 
   /** Attaches a handler to this UI. */
