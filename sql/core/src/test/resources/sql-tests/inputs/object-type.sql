@@ -48,6 +48,10 @@ SELECT typeof(object_pick(object('Camel', 1, 'b', 2), 'camel'));
 SELECT object_pick(
   object('a', CAST(NULL AS INT), 'nested', object('x', 2)), 'nested', 'a');
 SELECT object_pick(CAST(NULL AS OBJECT<a INT, b STRING>), 'b');
+-- Attributes that ROLLUP makes nullable.
+SELECT object_pick(object('x', id, 'y', 1), 'y', 'x') FROM range(2)
+  GROUP BY ROLLUP(id) ORDER BY id;
+SELECT object_pick(object('s', s), 's') FROM VALUES ('q') t(s) GROUP BY ROLLUP(s) ORDER BY s;
 
 -- ASSERT ERROR: at least one key is required.
 SELECT object_pick(object('a', 1));

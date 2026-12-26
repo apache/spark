@@ -339,6 +339,26 @@ NULL
 
 
 -- !query
+SELECT object_pick(object('x', id, 'y', 1), 'y', 'x') FROM range(2)
+  GROUP BY ROLLUP(id) ORDER BY id
+-- !query schema
+struct<object_pick(object(x, id, y, 1), y, x):object<y:int,x:bigint>>
+-- !query output
+{"y":1,"x":null}
+{"y":1,"x":0}
+{"y":1,"x":1}
+
+
+-- !query
+SELECT object_pick(object('s', s), 's') FROM VALUES ('q') t(s) GROUP BY ROLLUP(s) ORDER BY s
+-- !query schema
+struct<object_pick(object(s, s), s):object<s:string>>
+-- !query output
+{"s":null}
+{"s":"q"}
+
+
+-- !query
 SELECT object_pick(object('a', 1))
 -- !query schema
 struct<>

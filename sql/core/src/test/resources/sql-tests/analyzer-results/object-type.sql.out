@@ -268,6 +268,30 @@ Project [object_pick(cast(null as object<a:int,b:string>), b) AS object_pick(CAS
 
 
 -- !query
+SELECT object_pick(object('x', id, 'y', 1), 'y', 'x') FROM range(2)
+  GROUP BY ROLLUP(id) ORDER BY id
+-- !query analysis
+Project [object_pick(object(x, id, y, 1), y, x)#x]
++- Sort [id#xL ASC NULLS FIRST], true
+   +- Aggregate [id#xL, spark_grouping_id#xL], [object_pick(object(x, id#xL, y, 1), y, x) AS object_pick(object(x, id, y, 1), y, x)#x, id#xL]
+      +- Expand [[id#xL, id#xL, 0], [id#xL, null, 1]], [id#xL, id#xL, spark_grouping_id#xL]
+         +- Project [id#xL, id#xL AS id#xL]
+            +- Range (0, 2, step=1)
+
+
+-- !query
+SELECT object_pick(object('s', s), 's') FROM VALUES ('q') t(s) GROUP BY ROLLUP(s) ORDER BY s
+-- !query analysis
+Project [object_pick(object(s, s), s)#x]
++- Sort [s#x ASC NULLS FIRST], true
+   +- Aggregate [s#x, spark_grouping_id#xL], [object_pick(object(s, s#x), s) AS object_pick(object(s, s), s)#x, s#x]
+      +- Expand [[s#x, s#x, 0], [s#x, null, 1]], [s#x, s#x, spark_grouping_id#xL]
+         +- Project [s#x, s#x AS s#x]
+            +- SubqueryAlias t
+               +- LocalRelation [s#x]
+
+
+-- !query
 SELECT object_pick(object('a', 1))
 -- !query analysis
 org.apache.spark.sql.AnalysisException

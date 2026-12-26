@@ -688,14 +688,23 @@ object CreateSqlObjectExpressionBuilder extends ExpressionBuilder {
 }
 
 /**
- * Gives the struct `child` the type `objectType`, which has the same fields and the same row
- * layout. The encoder of an OBJECT uses it to serialize a Row. It does not check whether the OBJECT
- * type is enabled, so that existing values can be read while it is disabled.
+ * Gives the struct `child` an OBJECT type with the field names and metadata of `objectType`.
+ * Field types follow the child, and a field is nullable if either side is, so that the type stays
+ * correct when the analyzer widens the child's nullability. The encoder of an OBJECT uses it to
+ * serialize a Row. It does not check whether the OBJECT type is enabled, so that existing values
+ * can be read while it is disabled.
  */
 case class CreateObjectValue(child: Expression, objectType: SqlObjectType)
   extends UnaryExpression with NonSQLExpression {
 
-  override def dataType: DataType = objectType
+  override def dataType: DataType = child.dataType match {
+    case StructType(current) if current.length == objectType.fields.length =>
+      SqlObjectType(objectType.fields.zip(current).map { case (f, c) =>
+        if (f.dataType == c.dataType && (f.nullable || !c.nullable)) f
+        else f.copy(dataType = c.dataType, nullable = f.nullable || c.nullable)
+      })
+    case _ => objectType
+  }
 
   override def eval(input: InternalRow): Any = child.eval(input)
 
@@ -717,6 +726,9 @@ case class CreateObjectValue(child: Expression, objectType: SqlObjectType)
     Examples:
       > SELECT _FUNC_(object('a', 1, 'b', 2), 'b', 'a');
        {"b":2,"a":1}
+  """,
+  note = """
+    It requires spark.sql.objectType.enabled=true.
   """,
   since = "4.5.0",
   group = "struct_funcs")
@@ -777,12 +789,12 @@ object ObjectPickExpressionBuilder extends ExpressionBuilder {
 
     val replacement = With(input) { case Seq(inputRef) =>
       val projected = CreateNamedStruct(selected.flatMap { case (ordinal, field) =>
-        Seq(Literal(field.name), GetStructField(inputRef, ordinal, Some(field.name)))
+        Seq(Literal(field.name), GetStructField(KnownNotNull(inputRef), ordinal, Some(field.name)))
       })
-      If(
-        IsNull(inputRef),
-        Literal.create(null, resultType),
-        CreateObjectValue(projected, resultType))
+      // The NULL check is inside `CreateObjectValue`, whose type follows its child: an attribute
+      // that the analyzer makes nullable later, e.g. for ROLLUP, is nullable in the result too.
+      val guarded = If(IsNotNull(inputRef), projected, Literal.create(null, projected.dataType))
+      CreateObjectValue(guarded, resultType)
     }
     ObjectPick(input, expressions.tail, replacement)
   }
