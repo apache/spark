@@ -4770,7 +4770,7 @@ def uuid(seed: Optional[Union[Column, int]] = None) -> Column:
 
 def uuidv4(seed: Optional[Union[Column, int]] = None) -> Column:
     if seed is None:
-        return _invoke_function("uuidv4")
+        seed = py_random.randint(0, sys.maxsize)
     return _invoke_function("uuidv4", lit(seed))
 
 

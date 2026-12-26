@@ -76,6 +76,22 @@ class FunctionsTestsMixin:
                 self.assertEqual(row[0], row[2])
                 self.assertEqual(row[3:], ("string", "uuid", "uuid", 4, 7, None, True))
 
+    def test_uuidv4_seed(self):
+        from pyspark.errors import AnalysisException
+
+        with self.sql_conf({"spark.sql.uuidType.enabled": "true"}):
+            df = self.spark.range(3, numPartitions=1)
+            with self.assertRaises(AnalysisException) as err:
+                df.select(F.uuidv4(F.lit(1) + F.lit(2))).collect()
+            self.assertEqual(err.exception.getCondition(), "INVALID_PARAMETER_VALUE.LONG")
+
+            value = F.uuidv4().cast("string")
+            generated = df.select(value, value)
+            rows = generated.collect()
+            self.assertEqual(rows, generated.collect())
+            for left, right in rows:
+                self.assertEqual(left, right)
+
     def test_uuid_extraction(self):
         with self.sql_conf({"spark.sql.uuidType.enabled": "true"}):
             df = self.spark.sql(

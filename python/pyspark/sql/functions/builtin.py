@@ -22,6 +22,7 @@ A collections of builtin functions
 import decimal
 import functools
 import inspect
+import random as py_random
 import sys
 import warnings
 from typing import (
@@ -15313,7 +15314,8 @@ def uuidv4(seed: Optional[Union[Column, int]] = None) -> Column:
     Parameters
     ----------
     seed : int or :class:`~pyspark.sql.Column`, optional
-        An integral seed or a foldable integral expression.
+        An integer or an INT or BIGINT literal column. Omitting the seed or passing
+        a literal NULL selects a random seed.
 
     Returns
     -------
@@ -15323,8 +15325,10 @@ def uuidv4(seed: Optional[Union[Column, int]] = None) -> Column:
     Notes
     -----
     Requires ``spark.sql.uuidType.enabled``. The function is non-deterministic.
-    With the same seed, partitioning and row order, casting the result to a string
-    produces the same sequence as :func:`uuid`.
+    In batch queries, the same seed, partitioning and row order produce the same
+    sequence as :func:`uuid` after casting to string. Streaming queries normally
+    choose a new seed for each call in each micro-batch.
+    To collect results in a client without UUID support, cast them to strings first.
 
     Examples
     --------
@@ -15334,7 +15338,10 @@ def uuidv4(seed: Optional[Union[Column, int]] = None) -> Column:
     >>> session.range(1).select(sf.uuid_extract_version(sf.uuidv4(42))).first()[0]
     4
     """
-    return call_function("uuidv4") if seed is None else call_function("uuidv4", lit(seed))
+    if seed is None:
+        # Choose the seed once so reusing this column reuses the same batch sequence.
+        seed = py_random.randint(0, sys.maxsize)
+    return call_function("uuidv4", lit(seed))
 
 
 @_try_remote_functions
@@ -15352,6 +15359,7 @@ def uuidv7() -> Column:
     -----
     Requires ``spark.sql.uuidType.enabled``. UUIDs generated in the same millisecond
     are not guaranteed to be ordered by generation time.
+    To collect results in a client without UUID support, cast them to strings first.
 
     Examples
     --------
