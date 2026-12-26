@@ -8244,7 +8244,9 @@ object SQLConf {
         "including DISTINCT, while " +
         s"${CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE.key} is true, or when " +
         s"${PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN.key} is true, which " +
-        "removes a Union input without data in a micro-batch. A streaming query " +
+        "removes a Union input without data in a micro-batch, or when the check of " +
+        "stream-stream joins that the first micro-batch runs rejects the plan that splits " +
+        "the join, which the query tests when it starts. A streaming query " +
         "restarted from a checkpoint written before this flag existed reads it as false and " +
         "keeps the plan that " +
         s"${CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key} gives it.")

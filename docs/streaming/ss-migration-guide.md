@@ -124,7 +124,10 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   read the same source data, and the query keeps one offset-log entry per source. When the
   joins can't share one scan of the right input, for example when the union inputs filter on
   different keys, each join scans it, and the right input's `numInputRows` counts its rows once
-  per join. The joined rows are not affected.
+  per join. The joined rows are not affected. `explain()` or `EXPLAIN` of a streaming DataFrame
+  that has not started shows such a join as one join over the union also when a query started from
+  it plans one join per union input, as that decision is made when the query starts; `explain()`
+  of the started query shows the joins that it runs.
   - Each join reads its own copy of the right input, so the query plans one join per union input
     only when the copies give the same rows, or differ only in the ways listed below, in which Spark
     4.3 also lets them differ. The right input can then hold projections, filters, watermarks,
@@ -156,7 +159,11 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     any type, or in a `LATERAL` subquery or a correlated scalar subquery over a static table: the
     split semi join could move onto the static side, where it outputs the static rows again in every
     micro-batch in which the right input has the key, and the rows of the other side are then output
-    again. A query that sets the internal
+    again. When a new query starts, Spark also checks the plan that splits the join: if the check
+    that stream-stream joins run when the first micro-batch is planned would reject it, such as a
+    stateful operator or a join after the semi join that drops late rows by a union column that only
+    some inputs watermark, the query is planned as one join over the union instead, and Spark logs a
+    warning with the cause. A query that sets the internal
     `spark.sql.optimizer.propagateEmptyRelationCanPruneStreamingUnionChildren` to `true`, which
     removes a union input without data in a micro-batch and so would change the joins between
     micro-batches, also keeps one join. An input of the union with a streaming aggregation that
@@ -182,7 +189,10 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     that bounds a union column by a column of the right input without a watermark fails when the
     query starts, with `STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE`. A stateful operator
     after the join that reads a column that only some union inputs watermark fails when the first
-    micro-batch is planned, with `STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF`. A query that keeps
+    micro-batch is planned, with `STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF`. A query that fails
+    this way has already written its first offset-log entry, which records that its join is split,
+    so a restart from the same checkpoint location splits it again: change the query as the error
+    message says. A query that keeps
     one join judges every union input by the first input's watermark, so it can drop rows of another
     input that are on time by their own watermark, without an error.
   - Queries restarted from existing checkpoints keep the plan rules of the Spark version that

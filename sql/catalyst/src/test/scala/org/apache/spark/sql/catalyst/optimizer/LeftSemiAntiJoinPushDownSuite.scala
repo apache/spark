@@ -431,9 +431,10 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
         condition = Some(streamingRight.output.head === $"f")),
       // An aggregation builds the same state from the same rows, as in Spark 4.3.
       streamingRight.groupBy($"d")(count($"d").as("c")),
-      streamingDoubles.groupBy($"k")(sum($"x").as("s"), min($"x").as("lo")),
+      streamingDoubles.groupBy($"k")(min($"x").as("lo")),
       // Aggregate functions that depend on the order of their rows can differ in two copies, as
-      // in Spark 4.3.
+      // in Spark 4.3, such as a sum of doubles.
+      streamingDoubles.groupBy($"k")(sum($"x").as("s")),
       streamingRight.groupBy($"d")($"d",
         Alias(First($"d", ignoreNulls = false).toAggregateExpression(), "f")()),
       streamingRight.groupBy($"d")($"d", Alias(CollectList($"d").toAggregateExpression(), "l")()))

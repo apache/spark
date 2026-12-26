@@ -330,6 +330,7 @@ class MicroBatchExecution(
     // start-time checks, so that they judge the joins that the micro-batches plan (SPARK-62903).
     // A query that keeps one join, or restores the plan of a checkpoint that was written before
     // SPARK-62478, tags nothing, so a source's Union is flattened into the user's Union.
+    applyLeftSemiJoinSplitStartupCheck(planWithDedupKeys)
     val runPlan = planWithDedupKeys.clone()
     val runConf = ExternalLookupJoinStartupCheck.startupConf(
       sparkSessionForStream, initialLatestOffsetSeq.flatMap(_._2.metadataOpt))
@@ -630,6 +631,37 @@ class MicroBatchExecution(
         log"one join over a union, which judges every union input's rows by the first input's " +
         log"watermark, so it can drop rows that are on time by their own input's watermark.")
       streamConf.setConf(split, false)
+    }
+  }
+
+  /**
+   * A new query that still splits a stream-stream left semi join over a streaming Union checks
+   * the plan that splits it when it starts, as its first micro-batch does, and keeps one join if
+   * the output watermark check of stream-stream joins rejects that plan
+   * (`LeftSemiJoinSplitStartupCheck`, SPARK-62903): a split join evicts its state by the column
+   * that its condition bounds, which is not the event time of a Union input that watermarks
+   * another column, so a join between the semi join and the Union, or a stateful operator after
+   * it, that drops late rows by the Union's column would stop the query at its first
+   * micro-batch, where one join runs. A restarted query keeps the value that its checkpoint
+   * records.
+   */
+  private def applyLeftSemiJoinSplitStartupCheck(plan: LogicalPlan): Unit = {
+    val split = SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION
+    val streamConf = sparkSessionForStream.sessionState.conf
+    if (initialLatestOffsetSeq.isEmpty && streamConf.getConf(split) &&
+        !streamConf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION) &&
+        PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinOverStreamingUnion(
+          InlineCTE(alwaysInline = true).apply(plan))) {
+      LeftSemiJoinSplitStartupCheck.rejectionOfSplit(
+        sparkSessionForStream, plan, triggerClock.getTimeMillis()).foreach { reason =>
+        logWarning(log"Setting ${MDC(CONFIG, split.key)} to false because the check of " +
+          log"stream-stream joins rejects the plan that splits a stream-stream left semi join " +
+          log"over a streaming union per union input: ${MDC(ANALYSIS_ERROR, reason)}. The " +
+          log"query keeps one join over a union, which judges every union input's rows by the " +
+          log"first input's watermark, so it can drop rows that are on time by their own " +
+          log"input's watermark.")
+        streamConf.setConf(split, false)
+      }
     }
   }
 

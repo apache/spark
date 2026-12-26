@@ -668,6 +668,45 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     }
   }
 
+  // A stream-stream join of x with the union, and the left semi join of that with r, with no
+  // select after it: b keeps its watermarked column t2 in its output. The split semi join would
+  // be pushed below the join onto the union and evict b by t1, which the join condition bounds,
+  // while the join drops late rows by t1 of a, so planning the first micro-batch would fail with
+  // STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF.EVICTED_BY_ANOTHER_COLUMN, where one join runs.
+  // The query checks the plan that splits the join when it starts, and keeps one join then.
+  for (joinType <- Seq("inner", "left_outer", "right_outer", "full_outer");
+      unionFirst <- Seq(false, true)) {
+    test(s"a $joinType join with the union ${if (unionFirst) "first" else "second"} between " +
+        "the left semi join and the union keeps one join") {
+      val query = (in: Inputs) => {
+        val x = in("c").select($"k".as("xk"), $"t1".as("xt")).withWatermark("xt", "0 seconds")
+        val union = in("a").union(in("b"))
+        val condition = expr(
+          "xk = k AND xt BETWEEN t1 - interval 100 seconds AND t1 + interval 100 seconds")
+        val joined = if (unionFirst) {
+          union.join(x, condition, joinType)
+        } else {
+          x.join(union, condition, joinType)
+        }
+        joined.join(in("r"), expr("k = rk AND rt < t1"), "left_semi")
+      }
+      val batches = Seq(
+        Batch(a = Seq((1, 100L, 100L)), b = Seq((1, 100L, 100L)), c = Seq((1, 100L, 100L)),
+          r = Seq((1, 90L, 0L))),
+        Batch(a = Seq((1, 150L, 150L)), b = Seq((1, 150L, 150L)), c = Seq((1, 150L, 150L)),
+          r = Seq((1, 140L, 0L))))
+      val result = newQuery(query, batches)
+      // The join above the union and one semi join.
+      assert(result.joinsPerBatch.forall(_ == 2), (joinType, result.joinsPerBatch))
+      assert(visible(result.rows).toSet.subsetOf(batchAnswer(query, batches).toSet),
+        (joinType, result.rows))
+      if (joinType == "inner") {
+        assert(visible(result.rows) === batchAnswer(query, batches))
+        assert(visible(result.rows).nonEmpty)
+      }
+    }
+  }
+
   private val splitKey = SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION.key
 
   private def recordedSplit(checkpoint: File): Option[String] = {
