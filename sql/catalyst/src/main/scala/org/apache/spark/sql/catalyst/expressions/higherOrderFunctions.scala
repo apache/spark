@@ -664,10 +664,16 @@ case class ArraySort(
       secondElemVar.value.set(o2)
       val cmp = f.eval(inputRow)
       if (!allowNullComparisonResult && cmp == null) {
-        throw QueryExecutionErrors.comparatorReturnsNull(o1.toString, o1.toString)
+        throw QueryExecutionErrors.comparatorReturnsNull(elementToString(o1), elementToString(o2))
       }
       cmp.asInstanceOf[Int]
     }
+  }
+
+  // Renders an element, which is a Catalyst internal value and can be null, for the error message.
+  private def elementToString(element: Any): String = {
+    val timeZoneId = Some(SQLConf.get.sessionLocalTimeZone)
+    ToPrettyString(Literal(element, elementType), timeZoneId).eval(InternalRow.empty).toString
   }
 
   override def nullSafeEval(inputRow: InternalRow, argumentValue: Any): Any = {
