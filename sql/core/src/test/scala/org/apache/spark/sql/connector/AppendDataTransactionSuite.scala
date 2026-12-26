@@ -22,11 +22,14 @@ import org.apache.spark.sql.Row
 import org.apache.spark.sql.connector.catalog.{
   Aborted,
   Committed,
+  Identifier,
   TableContext,
   TableWritePrivilege,
   TimeTravel,
   Txn,
+  TxnTable,
   TxnTableCatalog}
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.PartitionOverwriteMode
@@ -143,6 +146,59 @@ class AppendDataTransactionSuite extends RowLevelOperationSuiteBase {
         Row(1, 100, "hr"),
         Row(2, 200, "software"),
         Row(11, 100, "hr"))) // appended
+  }
+
+  test("SPARK-63014: metric view definition subqueries use the write transaction") {
+    val lookupName = "cat.ns1.lookup"
+    val lookupIdent = Identifier.of(namespace, "lookup")
+    withTable(tableNameAsString, sourceNameAsString, lookupName) {
+      withView("mv") {
+        sql(s"CREATE TABLE $tableNameAsString (kk INT, total BIGINT) USING foo")
+        sql(s"CREATE TABLE $sourceNameAsString (k INT, v INT) USING foo")
+        sql(s"INSERT INTO $sourceNameAsString VALUES (1, 10), (1, 20), (2, 40)")
+        sql(s"CREATE TABLE $lookupName (x INT) USING foo")
+        sql(s"INSERT INTO $lookupName VALUES (100)")
+        sql(s"""CREATE VIEW mv WITH METRICS LANGUAGE YAML AS $$$$
+          |version: "0.1"
+          |source: $sourceNameAsString
+          |dimensions:
+          |  - name: kk
+          |    expr: k + (SELECT max(x) FROM $lookupName)
+          |measures:
+          |  - name: total
+          |    expr: sum(v)
+          |$$$$""".stripMargin)
+
+        val parsed = spark.sessionState.sqlParser.parsePlan(
+          s"INSERT INTO $tableNameAsString SELECT kk, MEASURE(total) FROM mv GROUP BY kk")
+        val qe = spark.sessionState.executePlan(parsed)
+        val lookupTables = qe.analyzed.collectWithSubqueries {
+          case r: DataSourceV2Relation if r.table.name() == lookupName => r.table
+        }
+        val txn = catalog.transaction
+        try {
+          assert(lookupTables.nonEmpty)
+          assert(lookupTables.forall(_.isInstanceOf[TxnTable]))
+          assert(txn.catalog.txnTables.contains(lookupIdent))
+          val lookup = txn.catalog.txnTables(lookupIdent)
+          assert(lookupTables.forall(_ eq lookup))
+
+          qe.assertCommandExecuted()
+
+          assert(txn.currentState === Committed)
+          assert(txn.isClosed)
+          assert(txn.catalog.txnTables(lookupIdent) eq lookup)
+          assert(lookup.scanEvents.nonEmpty)
+          checkAnswer(sql(s"SELECT * FROM $tableNameAsString"),
+            Seq(Row(101, 30L), Row(102, 40L)))
+        } finally {
+          if (!txn.isClosed) {
+            txn.abort()
+            txn.close()
+          }
+        }
+      }
+    }
   }
 
   test("SQL INSERT INTO with transactional checks") {
