@@ -992,15 +992,13 @@ object SQLConf {
         "from a file. The limit bounds the bytes that the value asks for, which are its range, " +
         "or the whole file when it has no size. A larger request fails the cast, or gives NULL " +
         "for TRY_CAST, before any byte is read, and a range of a larger file that fits is read. " +
-        "The value must be positive and at most 2147483632 bytes, the largest byte array that " +
-        "Spark supports, which is also the default. The bytes that a FILE value stores inline " +
+        "A value above 2147483632 bytes, the largest byte array that Spark supports, which is " +
+        "also the default, is capped to it. With 0 only an empty file or range is read, and a " +
+        "negative value fails every read of a file. The bytes that a FILE value stores inline " +
         "are not limited.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .bytesConf(ByteUnit.BYTE)
-      .checkValue(v => v > 0 && v <= ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH,
-        "The value must be positive and at most the largest byte array, " +
-          s"${ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH} bytes.")
       .createWithDefault(ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH.toLong)
 
   val OBJECT_TYPE_ENABLED =

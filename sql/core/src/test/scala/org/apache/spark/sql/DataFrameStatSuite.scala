@@ -395,6 +395,16 @@ class DataFrameStatSuite extends SharedSparkSession {
       assert(ct4.schema.fieldNames.contains("null"))
       assert(ct4.schema.fieldNames.contains("a.b"))
       assert(ct4.collect().length === 4)
+      // A VARIANT JSON null casts to NULL but remains separate from a SQL NULL.
+      val v = sql("SELECT parse_json(j) AS v, 'a' AS l FROM VALUES ('null'), (NULL), ('1') AS t(j)")
+      checkAnswer(v.stat.crosstab("v", "l"), Seq(Row("1", 1L), Row("null", 1L), Row(null, 1L)))
+      val pivoted = v.stat.crosstab("l", "v")
+      assert(pivoted.columns.toSeq.sorted === Seq("1", "l_v", "null", "null"))
+      checkAnswer(pivoted, Row("a", 1L, 1L, 1L))
+      val quoted = Seq(("x", "p")).toDF("a.b", "back`tick")
+        .stat.crosstab("`a.b`", "`back``tick`")
+      assert(quoted.columns.toSeq === Seq("`a.b`_`back``tick`", "p"))
+      checkAnswer(quoted, Row("x", 1L))
     }
   }
 
