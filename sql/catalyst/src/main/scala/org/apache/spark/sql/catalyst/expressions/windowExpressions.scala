@@ -1260,16 +1260,8 @@ case class GapFillNeighbors(
     (timeColumn +: valueColumns) ++
       (binWidth +: alignTo +: (rangeStart ++ rangeEnd ++ maxGap).toSeq)
 
-  override def dataType: StructType = {
-    val timeType = timeColumn.dataType
-    val fields = valueColumns.zip(fillMethods).zipWithIndex.flatMap {
-      case ((column, method), columnIndex) =>
-        GapFillNeighbors.valueFields(method, columnIndex, column.dataType, timeType)
-    }
-    // The positions of these fields are named in the companion object.
-    StructType(StructField("next_time", timeType) +:
-      StructField("first", BooleanType, nullable = false) +: fields)
-  }
+  override def dataType: StructType =
+    GapFillNeighbors.structType(timeColumn.dataType, valueColumns.map(_.dataType), fillMethods)
 
   override def nullable: Boolean = false
 
@@ -1313,6 +1305,23 @@ object GapFillNeighbors {
 
   /** The offset of `next_time_k` from the first field of a LINEAR column. */
   val NEXT_TIME_OFFSET: Int = 3
+
+  /**
+   * Returns the type of the [[GapFillNeighbors]] struct of value columns of types `valueTypes`,
+   * which `fillMethods` fill, with times of type `timeType`.
+   */
+  def structType(
+      timeType: DataType,
+      valueTypes: Seq[DataType],
+      fillMethods: Seq[GapFillMethod]): StructType = {
+    val fields = valueTypes.zip(fillMethods).zipWithIndex.flatMap {
+      case ((valueType, method), columnIndex) =>
+        valueFields(method, columnIndex, valueType, timeType)
+    }
+    // The positions of these fields are named in this object.
+    StructType(StructField("next_time", timeType) +:
+      StructField("first", BooleanType, nullable = false) +: fields)
+  }
 
   /**
    * Returns the fields in the [[GapFillNeighbors]] struct of the value column at `columnIndex`,

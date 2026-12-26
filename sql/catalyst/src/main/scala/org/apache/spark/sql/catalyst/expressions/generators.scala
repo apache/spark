@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.expressions
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.CollectionHasAsScala
 
-import org.apache.spark.{QueryContext, TaskContext}
+import org.apache.spark.{QueryContext, SparkException, TaskContext}
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, GeneratorBuilder, MultiAlias}
@@ -372,14 +372,18 @@ case class ReplicateRows(children: Seq[Expression]) extends Generator with Codeg
  * rows, before any added row is made. It raises GAP_FILL_DATETIME_OVERFLOW when the bin of a time
  * cannot be computed in a long, as in TIME_BUCKET: when the time is further from ALIGN TO than a
  * long can hold, or when the bin number times the width or the bin start does not fit in a long.
- * It also raises it when a bin start that it outputs is outside the years 1 to 9999. With
+ * It also raises it when a bin start that it outputs is outside the years 1 to 9999.
+ *
+ * What happens when the start of the next bin does not fit in a long depends on the bins. With
  * TIMESTAMP or TIMESTAMP_NTZ bins of a day or more, the search for the bin of a time also computes
- * the start of the next bin, so that start must fit in a long too.
- * On an exact grid of such bins, that start is ALIGN TO plus the next bin number times the width.
- * Otherwise a next bin start too large for a long only ends the added rows, and so does a next
- * bin number too large for a long on a grid whose bins are not exact time apart. On an exact grid
- * (DATE bins, bins under a day, or a zone whose offset never changes) each later bin start is the
- * one before plus the width, so the numbers of later bins are not computed.
+ * the start of the next bin, as the search of TIME_BUCKET does. So it raises
+ * GAP_FILL_DATETIME_OVERFLOW when that start does not fit in a long. This is true on a grid whose
+ * bins are not exact time apart, as in a session time zone whose offset changes. It is also true
+ * on an exact grid of such bins, for example 1 DAY bins in UTC, where that start is ALIGN TO plus
+ * the next bin number times the width. With bins under a day, a next bin start that does not fit
+ * in a long raises no error. The check of the added rows then finds no bin start after the time,
+ * so no row is added after it. This can only happen for a time after the year 9999. A DATE bin
+ * start always fits in a long.
  */
 case class GapFillRows(
     neighbors: Expression,
@@ -579,8 +583,23 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
   }
   // The first struct field of `neighbors` of each column.
   private val fields: Array[Int] = GapFillNeighbors.firstValueFields(generator.fillMethods)
-  private val fieldTypes =
-    generator.neighbors.dataType.asInstanceOf[StructType].fields.map(_.dataType)
+  private val fieldTypes = {
+    // The fields of each column come from the methods of this generator alone, so `neighbors`
+    // must be the struct of its FFILL, BFILL and LINEAR columns, in the order of its value
+    // columns. This checks it once per iterator. Two such columns with the same method and type
+    // cannot be told apart.
+    val withFields = generator.valueColumns.zip(generator.fillMethods).filter {
+      case (_, method) => GapFillNeighbors.hasValueFields(method)
+    }
+    val expected = GapFillNeighbors.structType(generator.timeColumn.dataType,
+      withFields.map(_._1.dataType), withFields.map(_._2))
+    val neighborsType = generator.neighbors.dataType
+    if (!DataType.equalsIgnoreNullability(neighborsType, expected)) {
+      throw SparkException.internalError(s"The GAP FILL generator needs a struct of type " +
+        s"${expected.sql}, but its window function gives ${neighborsType.sql}.")
+    }
+    neighborsType.asInstanceOf[StructType].fields.map(_.dataType)
+  }
   // A DATE time is a number of days.
   private val timeIsDate = bins.isDate
   private val binStartIndex = valueField(numValues)
