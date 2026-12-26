@@ -52,9 +52,9 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
   private def semiJoinOverStaticJoin(
       a: MemoryStream[(Int, Long)],
       r: MemoryStream[(Int, Long)],
-      condition: String): DataFrame = {
-    val static = Seq((1, 100L)).toDF("sk", "sv")
-      .select($"sk", timestamp_seconds($"sv").as("st"))
+      condition: String,
+      static: DataFrame = Seq((1, 100L)).toDF("sk", "sv")
+        .select($"sk", timestamp_seconds($"sv").as("st"))): DataFrame = {
     val left = a.toDF().toDF("k", "ts")
       .join(static, $"k" === $"sk").select($"sk".as("k"), $"st".as("t"))
     val right = r.toDF().toDF("rk", "rts")
@@ -147,6 +147,44 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
           CheckNewAnswer((1, 100L)),
           semiJoinKeepsNoState(expected = true))
       }
+    }
+  }
+
+  test("SPARK-63326: a join whose equalities are all with constants keeps the earlier plan") {
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      val a = MemoryStream[(Int, Long)]
+      val r = MemoryStream[(Int, Long)]
+      // The static side defines both columns that the semi join reads as literals, so the
+      // optimizer moves the equalities into filters, and a stream-stream join that stays above
+      // would have no key and stop the query at its first micro-batch.
+      val static = spark.range(3)
+        .select(lit(1).as("sk"), timestamp_seconds(lit(100L)).as("st"))
+      testStream(semiJoinOverStaticJoin(a, r, withEquality, static))(
+        AddData(a, (1, 50L)),
+        AddData(r, (1, 100L)),
+        // The three rows of the static side match, as in Spark 4.4.
+        CheckNewAnswer((1, 100L), (1, 100L), (1, 100L)),
+        semiJoinKeepsNoState(expected = true))
+    }
+  }
+
+  test("SPARK-63326: a join with one key that is a constant and one that is not keeps " +
+      "the join above") {
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      val a = MemoryStream[(Int, Long)]
+      val r = MemoryStream[(Int, Long)]
+      // The time of the static side is a literal, and its key is not.
+      val static = Seq(1, 2, 3).toDF("sk")
+        .select($"sk", timestamp_seconds(lit(100L)).as("st"))
+      testStream(semiJoinOverStaticJoin(a, r, withEquality, static))(
+        AddData(a, (1, 50L)),
+        AddData(r, (1, 100L)),
+        CheckNewAnswer((1, 100L)),
+        AddData(r, (1, 100L)),
+        CheckNewAnswer(),
+        AddData(r, (1, 100L)),
+        CheckNewAnswer(),
+        semiJoinKeepsNoState(expected = false))
     }
   }
 

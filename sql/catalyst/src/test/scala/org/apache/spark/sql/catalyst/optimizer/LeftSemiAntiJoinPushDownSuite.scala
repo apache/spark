@@ -691,6 +691,27 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     comparePlans(Optimize.execute(query(withEquality)), query(withEquality))
   }
 
+  test("SPARK-63326: a stream-stream LeftSemi join whose equalities are with constants is " +
+      "still pushed to a static side") {
+    // The columns k and t of the static side are defined as literals, so the optimizer moves
+    // the equalities with them into filters: a join above would have no equality.
+    def constants: LogicalPlan = staticRelation($"d".int)
+      .select($"d", Literal(1).as("k"), Alias(Literal(2) + Literal(3), "t")())
+    def query(condition: Expression): LogicalPlan = constants
+      .join(streamingRelation($"e".int), joinType = Inner, Some($"d" === $"e"))
+      .join(streamingRelation($"a".int), joinType = LeftSemi, condition = Some(condition))
+      .analyze
+    def pushedDown(condition: Expression): LogicalPlan = constants
+      .join(streamingRelation($"a".int), joinType = LeftSemi, condition = Some(condition))
+      .join(streamingRelation($"e".int), joinType = Inner, Some($"d" === $"e")).analyze
+
+    val allConstants = $"a" === $"k" && $"a" === $"t"
+    comparePlans(Optimize.execute(query(allConstants)), pushedDown(allConstants))
+    // An equality with a column that is not a constant keeps the join above.
+    val oneKey = $"a" === $"k" && $"a" === $"d"
+    comparePlans(Optimize.execute(query(oneKey)), query(oneKey))
+  }
+
   test("SPARK-40628: Do not push complex left semi/anti join condition through project") {
     val originalQuery = testRelation
       .select(($"a" + 1).as("new_a"))

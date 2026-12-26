@@ -215,6 +215,45 @@ object PushLeftSemiLeftAntiThroughJoin extends Rule[LogicalPlan] with PredicateH
   }
 
   /**
+   * Whether `join` has an equality between a column of each input that `StreamingJoinStrategy`
+   * can plan a stream-stream join with. A key that is a constant does not count: the optimizer
+   * moves its conjunct into a filter of one input, which leaves a join without a key, so the
+   * query would stop at its first micro-batch. A key is a constant when it is foldable once the
+   * columns that a projection or an aggregation below defines as constants are replaced, such as
+   * a column that is a literal.
+   */
+  private def hasNonConstantEquiJoinKey(join: Join): Boolean = {
+    ExtractEquiJoinKeys.unapply(join).exists {
+      case (_, leftKeys, rightKeys, _, _, left, right, _) =>
+        val constants = constantColumns(left) ++ constantColumns(right)
+        def isConstant(e: Expression): Boolean = e.transform {
+          case a: Attribute if constants.contains(a.exprId) => constants(a.exprId)
+        }.foldable
+        leftKeys.zip(rightKeys).exists { case (l, r) => !isConstant(l) && !isConstant(r) }
+    }
+  }
+
+  // The columns of `plan` that a projection or an aggregation defines as foldable expressions,
+  // by their expression ids.
+  private def constantColumns(plan: LogicalPlan): Map[ExprId, Expression] = {
+    var constants = Map.empty[ExprId, Expression]
+    def add(expressions: Seq[NamedExpression]): Unit = expressions.foreach {
+      case a: Alias =>
+        val resolved = a.child.transform {
+          case r: Attribute if constants.contains(r.exprId) => constants(r.exprId)
+        }
+        if (resolved.foldable) constants += a.exprId -> resolved
+      case _ =>
+    }
+    plan.foreachUp {
+      case p: Project => add(p.projectList)
+      case a: Aggregate => add(a.aggregateExpressions)
+      case _ =>
+    }
+    constants
+  }
+
+  /**
    * Determine which side of the join a LeftSemi/LeftAnti join can be pushed to.
    */
   private def pushTo(leftChild: Join, rightChild: LogicalPlan, joinCond: Option[Expression]) = {
@@ -278,10 +317,11 @@ object PushLeftSemiLeftAntiThroughJoin extends Rule[LogicalPlan] with PredicateH
       // still moves the join, keeping the plan its state was written for. A join without an
       // equality between its inputs also keeps the earlier plan, as a stream-stream join needs
       // one to be planned (see `StreamingJoinStrategy`) and the query would otherwise stop at
-      // its first micro-batch.
+      // its first micro-batch. An equality with a constant, such as a literal column of the
+      // static side, is not one: the optimizer moves it into a filter.
       val isStatefulJoin = j.isStateful &&
         !conf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE) &&
-        ExtractEquiJoinKeys.unapply(j).isDefined
+        hasNonConstantEquiJoinKey(j)
 
       action match {
         case PushdownDirection.TO_LEFT_BRANCH
