@@ -152,6 +152,10 @@ class RpcDeadlines:
     performs independently -- so this call is given a bounded deadline. Without it the finalizer
     can block forever if the release response is never delivered, which (on the foreachBatch
     Connect path) stalls the streaming query indefinitely.
+
+    Note on ``release_ml_cache``: targeted and session-wide ML cache cleanup use one
+    non-reattachable ExecutePlan call. Its deadline bounds best-effort cleanup from model
+    finalizers or client shutdown without starting another retry or reattachment interval.
     """
 
     reattachable_execute_plan: Optional[float] = 10 * 60  # 10 min
@@ -166,6 +170,7 @@ class RpcDeadlines:
     get_status: Optional[float] = 10 * 60  # 10 min
     fetch_error_details: Optional[float] = 10 * 60  # 10 min
     release_relation: Optional[float] = 60  # 1 min; short: per-batch finalizer
+    release_ml_cache: Optional[float] = 60  # 1 min; best-effort cleanup
 
     def __post_init__(self) -> None:
         for field in fields(self):
@@ -197,6 +202,7 @@ class RpcDeadlines:
             get_status=None,
             fetch_error_details=None,
             release_relation=None,
+            release_ml_cache=None,
         )
 
 
@@ -2711,16 +2717,12 @@ class SparkConnectClient(object):
                 command.ml_command.delete.evict_only = evict_only
                 self._ml_cache_rpc_thread = threading.get_ident()
                 try:
-                    _, properties, _ = self.execute_command(command)
+                    ml_command_result = self._execute_ml_cache_command(command)
                 finally:
                     self._ml_cache_rpc_thread = None
 
-                assert properties is not None
-
-                if properties is not None and "ml_command_result" in properties:
-                    ml_command_result = properties["ml_command_result"]
-                    deleted = ml_command_result.operator_info.obj_ref.id.split(",")
-                    return cast(List[str], deleted)
+                if ml_command_result is not None:
+                    return ml_command_result.operator_info.obj_ref.id.split(",")
             return []
         except Exception:
             return []
@@ -2759,11 +2761,29 @@ class SparkConnectClient(object):
             command.ml_command.clean_cache.SetInParent()
             self._ml_cache_rpc_thread = threading.get_ident()
             try:
-                self.execute_command(command)
+                self._execute_ml_cache_command(command)
             finally:
                 self._ml_cache_rpc_thread = None
         except Exception:
             pass
+
+    def _execute_ml_cache_command(self, command: pb2.Command) -> Optional[pb2.MlCommandResult]:
+        req = self._execute_plan_request_with_metadata()
+        # Cleanup commands are small. Avoid fetching compression settings with another RPC.
+        req.plan.command.CopyFrom(command)
+
+        operation_id = req.operation_id
+        for hook in self._session_hooks:
+            req = hook.on_execute_plan(req)
+            req.operation_id = operation_id
+
+        with disable_gc():
+            response = self._execute_without_retry(req, self._rpc_deadlines.release_ml_cache)
+        if response is not None:
+            self._verify_response_integrity(response)
+            if response.HasField("ml_command_result"):
+                return response.ml_command_result
+        return None
 
     def _get_ml_cache_info(self) -> List[str]:
         command = pb2.Command()
