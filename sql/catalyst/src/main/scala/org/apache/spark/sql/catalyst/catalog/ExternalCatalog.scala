@@ -317,4 +317,10 @@ trait ExternalCatalog {
   def functionExists(db: String, funcName: String): Boolean
 
   def listFunctions(db: String, pattern: String): Seq[String]
+
+  /**
+   * List routine names and class markers. A function that is dropped while the listing runs is
+   * skipped.
+   */
+  def listFunctionsWithClass(db: String, pattern: String): Seq[(String, String)]
 }

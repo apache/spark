@@ -600,6 +600,31 @@ class HiveClientSuite(version: String) extends HiveVersionSuite(version) {
     assert(client.listFunctions("default", "fun.*").size == 1)
   }
 
+  test("listFunctionsWithClass respects database and pattern") {
+    val db = "procedure_class_test"
+    val defaultDb = CatalogDatabase("default", "default", new URI("loc"), Map.empty)
+    client.createDatabase(defaultDb, ignoreIfExists = true)
+    client.createDatabase(CatalogDatabase(db, db, Utils.createTempDir().toURI, Map.empty),
+      ignoreIfExists = false)
+    try {
+      client.createFunction("default", function("class_match", "sqlProcedure."))
+      client.createFunction("default", function("other_name", "example.Function"))
+      client.createFunction(db, CatalogFunction(FunctionIdentifier("class_match", Some(db)),
+        "example.Other", Seq.empty))
+      assert(client.listFunctionsWithClass("default", "class_.*").toSet ==
+        Set("class_match" -> "sqlProcedure."))
+      assert(client.listFunctionsWithClass(db, "class_.*").toSet ==
+        Set("class_match" -> "example.Other"))
+      assert(client.listFunctionsWithClass("default", "no_match_.*").isEmpty)
+    } finally {
+      Seq("class_match", "other_name").foreach { name =>
+        if (client.functionExists("default", name)) client.dropFunction("default", name)
+      }
+      if (client.functionExists(db, "class_match")) client.dropFunction(db, "class_match")
+      client.dropDatabase(db, ignoreIfNotExists = true, cascade = true)
+    }
+  }
+
   test("dropFunction") {
     // No exception should be thrown
     client.dropFunction("default", "func2")
