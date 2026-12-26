@@ -64,6 +64,11 @@ case class UpdatingSessionsExec(
 
   override def outputPartitioning: Partitioning = child.outputPartitioning
 
+  override def outputOrdering: Seq[SortOrder] = {
+    val ordering = requiredChildOrdering.head
+    if (SortOrder.orderingSatisfies(child.outputOrdering, ordering)) ordering else Nil
+  }
+
   override def requiredChildDistribution: Seq[Distribution] = {
     if (groupingWithoutSessionExpression.isEmpty) {
       AllTuples :: Nil

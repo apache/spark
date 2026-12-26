@@ -20,9 +20,12 @@ package org.apache.spark.sql
 import java.time.LocalDateTime
 
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, GreaterThan}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, GreaterThan, SortOrder}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, LogicalPlan, Project}
+import org.apache.spark.sql.execution.{LocalTableScanExec, SortExec}
+import org.apache.spark.sql.execution.aggregate.{SortAggregateExec, UpdatingSessionsExec}
 import org.apache.spark.sql.functions._
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 
@@ -123,6 +126,32 @@ class DataFrameSessionWindowingSuite extends SharedSparkSession {
     )
   }
 
+  test("session window with DISTINCT and equal grouping keys with different bytes") {
+    val df = Seq(
+      ("2016-03-27 19:00:00", 0.0, "a", 1),
+      ("2016-03-27 19:20:00", -0.0, "A", 2),
+      ("2016-03-27 19:40:00", 0.0, "a", 3),
+      ("2016-03-27 20:00:00", 0.0, "a", 4),
+      ("2016-03-27 20:01:00", 0.0, "a", 5),
+      ("2016-03-27 20:02:00", -0.0, "A", 6)).toDF("time", "doubleKey", "stringKey", "value")
+      .withColumn("stringKey", collate($"stringKey", "UTF8_LCASE"))
+
+    Seq($"doubleKey", $"stringKey").foreach { key =>
+      checkAnswer(
+        df.groupBy(session_window($"time", "5 minutes"), key)
+          .agg(count_distinct($"value").as("counts"))
+          .selectExpr("CAST(session_window.start AS STRING)", "CAST(session_window.end AS STRING)",
+            "counts"),
+        Seq(
+          Row("2016-03-27 19:00:00", "2016-03-27 19:05:00", 1L),
+          Row("2016-03-27 19:20:00", "2016-03-27 19:25:00", 1L),
+          Row("2016-03-27 19:40:00", "2016-03-27 19:45:00", 1L),
+          Row("2016-03-27 20:00:00", "2016-03-27 20:07:00", 3L)
+        )
+      )
+    }
+  }
+
   test("session window groupBy with multiple keys statement - two distinct") {
     val df = Seq(
       ("2016-03-27 19:39:34", 1, 2, "a"),
@@ -180,6 +209,104 @@ class DataFrameSessionWindowingSuite extends SharedSparkSession {
         Row("2016-03-27 19:39:39", "2016-03-27 19:39:55", "b", 2, 3)
       )
     )
+  }
+
+  test("aggregate arguments use merged session boundaries with and without DISTINCT") {
+    def query(extraAggregate: String): DataFrame = {
+      spark.sql(
+        s"""
+           |WITH events AS (
+           |  SELECT timestamp_seconds(id) AS ts,
+           |         IF(id = 1, NULL, array(named_struct('x', id))) AS payload
+           |  FROM range(3)
+           |)
+           |SELECT min(unix_seconds(session_window(ts, '2 seconds').end)),
+           |       max(unix_seconds(session_window(ts, '2 seconds').start)),
+           |       sum(unix_seconds(session_window(ts, '2 seconds').end) + payload[0].x)
+           |       $extraAggregate
+           |FROM events
+           |GROUP BY session_window(ts, '2 seconds')
+           |""".stripMargin)
+    }
+
+    checkAnswer(query(", count(DISTINCT ts)"), Seq(Row(4L, 0L, 10L, 3L)))
+    checkAnswer(query(""), Seq(Row(4L, 0L, 10L)))
+  }
+
+  test("aggregate FILTER uses merged session boundaries") {
+    checkAnswer(
+      spark.sql(
+        """
+          |SELECT count(*) FILTER (WHERE unix_seconds(session_window(ts, '2 seconds').end) = 4)
+          |FROM (SELECT timestamp_seconds(id) AS ts FROM range(3))
+          |GROUP BY session_window(ts, '2 seconds')
+          |""".stripMargin),
+      Seq(Row(3L)))
+  }
+
+  test("aggregate arguments use merged session boundaries with a computed grouping key") {
+    checkAnswer(
+      spark.sql(
+        """
+          |SELECT id % 2, min(unix_seconds(session_window(ts, '3 seconds').end))
+          |FROM (SELECT id, timestamp_seconds(id) AS ts FROM range(6))
+          |GROUP BY id % 2, session_window(ts, '3 seconds')
+          |""".stripMargin),
+      Seq(Row(0L, 7L), Row(1L, 8L)))
+  }
+
+  test("aggregate arguments use merged session boundaries with positive and negative zero") {
+    checkAnswer(
+      spark.sql(
+        """
+          |SELECT key, unix_seconds(session_window(ts, '10 seconds').end),
+          |       min(unix_seconds(session_window(ts, '10 seconds').end))
+          |FROM VALUES (0.0D, timestamp_seconds(0)),
+          |            (-0.0D, timestamp_seconds(1)),
+          |            (0.0D, timestamp_seconds(2)) AS events(key, ts)
+          |GROUP BY key, session_window(ts, '10 seconds')
+          |""".stripMargin),
+      Seq(Row(0.0, 12L, 12L)))
+  }
+
+  test("sort aggregation does not sort rows again after updating sessions") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val df = spark.sql(
+        """
+          |SELECT k, max(name), min(unix_seconds(session_window(ts, '10 seconds').end))
+          |FROM VALUES (1, timestamp_seconds(1), 'a'),
+          |            (2, timestamp_seconds(2), 'c'),
+          |            (1, timestamp_seconds(0), 'b') AS events(k, ts, name)
+          |GROUP BY k, session_window(ts, '10 seconds')
+          |""".stripMargin)
+
+      checkAnswer(df, Seq(Row(1, "b", 11L), Row(2, "c", 12L)))
+      val plan = df.queryExecution.executedPlan
+      assert(plan.exists(_.isInstanceOf[SortAggregateExec]), plan)
+      assert(plan.collect { case sort: SortExec => sort }.size == 1, plan)
+      val update = plan.collectFirst { case update: UpdatingSessionsExec => update }.get
+      assert(update.child.exists(_.isInstanceOf[SortExec]), plan)
+    }
+  }
+
+  test("UpdatingSessionsExec preserves ordering only through the session window") {
+    val key = AttributeReference("key", IntegerType)()
+    val session = AttributeReference("session", new StructType()
+      .add("start", TimestampType).add("end", TimestampType))()
+    val value = AttributeReference("value", IntegerType)()
+    val scan = LocalTableScanExec(Seq(key, session, value), Nil, None)
+
+    def outputOrdering(ordering: Seq[SortOrder]): Seq[SortOrder] = {
+      val sort = SortExec(ordering, global = false, child = scan)
+      UpdatingSessionsExec(isStreaming = false, numShufflePartitions = None,
+        groupingExpression = Seq(key, session), sessionExpression = session, child = sort)
+        .outputOrdering
+    }
+
+    val required = Seq(SortOrder(key, Ascending), SortOrder(session, Ascending))
+    assert(outputOrdering(required :+ SortOrder(value, Ascending)) == required)
+    assert(outputOrdering(required) == required)
+    assert(outputOrdering(Seq(SortOrder(key, Ascending))).isEmpty)
   }
 
   test("session window with multi-column projection") {
