@@ -686,9 +686,8 @@ object Decimal {
     bigDecimal.precision.toLong - bigDecimal.scale
 
   private def stringToJavaBigDecimal(str: UTF8String): JavaBigDecimal = {
-    // According the benchmark test,  `s.toString.trim` is much faster than `s.trim.toString`.
-    // Please refer to https://github.com/apache/spark/pull/26640
-    new JavaBigDecimal(str.toString.trim)
+    // `String.trim` keeps DEL (U+007F), which casts to other types remove.
+    new JavaBigDecimal(str.trimAllToString())
   }
 
   /**

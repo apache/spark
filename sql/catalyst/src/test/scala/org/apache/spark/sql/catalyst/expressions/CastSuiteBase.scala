@@ -331,6 +331,37 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     assert(cast("abcdef", FloatType).nullable)
   }
 
+  test("SPARK-59182: cast from string trims C0 control characters, spaces and DEL") {
+    Seq(
+      ("1", ByteType, 1.toByte),
+      ("1", ShortType, 1.toShort),
+      ("1", IntegerType, 1),
+      ("1", LongType, 1L),
+      ("1.5", FloatType, 1.5f),
+      ("1.5", DoubleType, 1.5),
+      ("inf", DoubleType, Double.PositiveInfinity),
+      ("1.5", DecimalType(2, 1), Decimal(1.5)),
+      ("true", BooleanType, true),
+      ("2024-01-02", DateType, LocalDate.of(2024, 1, 2)),
+      ("2024-01-02 03:04:05", TimestampType, Instant.parse("2024-01-02T03:04:05Z")),
+      ("2024-01-02 03:04:05", TimestampNTZType, LocalDateTime.of(2024, 1, 2, 3, 4, 5)),
+      ("2024-01-02 03:04:05.123456789", TimestampLTZNanosType(9),
+        instantToNanosVal(Instant.parse("2024-01-02T03:04:05.123456789Z"))),
+      ("2024-01-02 03:04:05.123456789", TimestampNTZNanosType(9),
+        localDateTimeToNanosVal(LocalDateTime.of(2024, 1, 2, 3, 4, 5, 123456789))),
+      ("03:04:05", TimeType(), localTime(3, 4, 5)),
+      ("T03:04:05", TimeType(), localTime(3, 4, 5)),
+      ("08:04:05 PM", TimeType(), localTime(20, 4, 5)),
+      ("1-2", YearMonthIntervalType(), 14),
+      ("1 02:03:04", DayTimeIntervalType(), 93784000000L),
+      ("1 day", CalendarIntervalType, new CalendarInterval(0, 1, 0L))
+    ).foreach { case (value, to, expected) =>
+      Seq("\u0000\u001F \t" + value + "\n \u0001", "\u007F" + value + "\u007F").foreach { input =>
+        checkEvaluation(cast(input, to, UTC_OPT), expected)
+      }
+    }
+  }
+
   test("SPARK-60118: cast string of zero with a large exponent to decimal") {
     Seq("0e38", "0e39", "-0E+100", "0e2147483647").foreach { s =>
       checkEvaluation(cast(s, DecimalType(10, 2)), Decimal("0.00"))
