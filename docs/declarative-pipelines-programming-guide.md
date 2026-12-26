@@ -67,6 +67,8 @@ A dataset is a queryable object that's the output of one of more flows within a 
 - **Materialized View** – a view that is precomputed into a table. A materialized view always has exactly one batch flow writing to it.
 - **Temporary View** – a view that is scoped to an execution of the pipeline. It can be referenced from flows within the pipeline. It's useful for encapsulating transformations and intermediate logical entities that multiple other elements of the pipeline depend on.
 
+A run keeps the format that a streaming table or materialized view was created with. If the format declared for the dataset, with `format` or a `provider` table property, differs from the existing table's format, ignoring case, the run fails with `CANNOT_UPDATE_TABLE_FORMAT` before it changes the table, on a full refresh too. To change the format, drop the table and run the pipeline again.
+
 ### Pipelines
 
 A pipeline is the primary unit of development and execution in SDP. A pipeline can contain one or more flows, streaming tables, and materialized views. While your pipeline runs, it analyzes the dependencies of your defined objects and orchestrates their order of execution and parallelization automatically.

@@ -21,6 +21,8 @@ import org.apache.hadoop.fs.Path
 
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.classic.DataFrame
+import org.apache.spark.sql.connector.catalog.TableCatalog
 import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StreamingQueryWrapper}
 import org.apache.spark.sql.pipelines.utils.{ExecutionTest, TestGraphRegistrationContext}
 import org.apache.spark.sql.test.SharedSparkSession
@@ -225,17 +227,36 @@ class SystemMetadataSuite
     )
   }
 
-  test("a full refresh rejected by a FILE check does not roll the checkpoint or change the data") {
+  /**
+   * Fills streaming table `st` with a first update, whose table declares `initialFormat`, then
+   * fully refreshes it with an update whose flow reads `query` of the source and whose table
+   * declares `format`, `comment` and `properties`. The second update must be rejected, with a
+   * cause that passes `checkCause`, before it rolls the checkpoint or changes the data.
+   */
+  private def checkRejectedFullRefresh(
+      query: DataFrame => DataFrame = identity,
+      initialFormat: Option[String] = None,
+      format: Option[String] = None,
+      comment: Option[String] = None,
+      properties: Map[String, String] = Map.empty)(checkCause: Throwable => Unit): Unit = {
     val session = spark
     import session.implicits._
 
-    val graph1 = new TestGraphRegistrationContext(spark) {
-      val mem: MemoryStream[Int] = MemoryStream[Int]
-      mem.addData(1, 2, 3)
-      registerView("a", query = dfFlowFunc(mem.toDF()))
-      registerTable("st")
-      registerFlow("st", "st", query = readStreamFlowFunc("a"))
-    }.toDataflowGraph
+    def graph(
+        flowQuery: DataFrame => DataFrame,
+        tableFormat: Option[String],
+        tableComment: Option[String],
+        tableProperties: Map[String, String]): DataflowGraph =
+      new TestGraphRegistrationContext(spark) {
+        val mem: MemoryStream[Int] = MemoryStream[Int]
+        mem.addData(1, 2, 3)
+        registerView("a", query = dfFlowFunc(flowQuery(mem.toDF())))
+        registerTable(
+          "st", format = tableFormat, comment = tableComment, properties = tableProperties)
+        registerFlow("st", "st", query = readStreamFlowFunc("a"))
+      }.toDataflowGraph
+
+    val graph1 = graph(identity, initialFormat, None, Map.empty)
     val updateContext1 = TestPipelineUpdateContext(
       unresolvedGraph = graph1,
       spark = spark,
@@ -253,17 +274,8 @@ class SystemMetadataSuite
     assert(checkpointVersions === Set("0"))
     assert(spark.table(stIdentifier.quotedString).count() === 3)
 
-    // The flow now produces a FILE without EXTERNAL, which the table cannot store.
-    val graph2 = new TestGraphRegistrationContext(spark) {
-      val mem: MemoryStream[Int] = MemoryStream[Int]
-      mem.addData(1, 2, 3)
-      registerView("a", query = dfFlowFunc(
-        mem.toDF().selectExpr("value", "CAST(NULL AS FILE) AS f")))
-      registerTable("st")
-      registerFlow("st", "st", query = readStreamFlowFunc("a"))
-    }.toDataflowGraph
     val updateContext2 = TestPipelineUpdateContext(
-      unresolvedGraph = graph2,
+      unresolvedGraph = graph(query, format, comment, properties),
       spark = spark,
       storageRoot = storageRoot,
       refreshTables = NoTables,
@@ -272,14 +284,64 @@ class SystemMetadataSuite
     val ex = intercept[DatasetManager.TableMaterializationException] {
       updateContext2.pipelineExecution.startPipeline()
     }
-    checkError(
-      exception = ex.cause.asInstanceOf[AnalysisException],
-      condition = "FILE_TYPE_UNKNOWN_WRITE",
-      sqlState = Some("42K01"),
-      parameters = Map("colNames" -> "[`f`]"))
+    checkCause(ex.cause)
     // The checkpoint was not rolled and the table keeps its rows.
     assert(checkpointVersions === Set("0"))
     assert(spark.table(stIdentifier.quotedString).count() === 3)
+  }
+
+  test("a full refresh rejected by a FILE check does not roll the checkpoint or change the data") {
+    // The flow now produces a FILE without EXTERNAL, which the table cannot store.
+    checkRejectedFullRefresh(query = _.selectExpr("value", "CAST(NULL AS FILE) AS f")) { cause =>
+      checkError(
+        exception = cause.asInstanceOf[AnalysisException],
+        condition = "FILE_TYPE_UNKNOWN_WRITE",
+        sqlState = Some("42K01"),
+        parameters = Map("colNames" -> "[`f`]"))
+    }
+  }
+
+  test("SPARK-62028: a full refresh rejected for a conflicting declared format does not roll " +
+    "the checkpoint or change the data") {
+    // The table now declares another format than the one it was created with.
+    checkRejectedFullRefresh(initialFormat = Some("parquet"), format = Some("json")) { cause =>
+      checkError(
+        exception = cause.asInstanceOf[AnalysisException],
+        condition = "CANNOT_UPDATE_TABLE_FORMAT",
+        parameters = Map(
+          "tableName" -> fullyQualifiedIdentifier("st").quotedString,
+          "existingFormat" -> "parquet",
+          "requestedFormat" -> "json"))
+    }
+  }
+
+  gridTest("SPARK-62028: a full refresh rejected for a reserved property that conflicts with the " +
+    "definition does not roll the checkpoint or change the data, when the properties =")(
+    Seq(
+      Map(TableCatalog.PROP_PROVIDER -> "json"),
+      Map(TableCatalog.PROP_PROVIDER -> "PARQUET"),
+      Map(TableCatalog.PROP_PROVIDER -> "json", TableCatalog.PROP_COMMENT -> "another comment")
+    )) { properties =>
+    // The table keeps its format but now also sets a `provider` table property with another
+    // value. The two are compared exactly, so a difference in case is a conflict too. If its
+    // `comment` table property differs from its comment as well, that conflict is the one
+    // reported, as `comment` is resolved before `provider`.
+    val expectedConflict = properties.get(TableCatalog.PROP_COMMENT) match {
+      case Some(commentProperty) =>
+        s"comment 'a comment' does not match value '$commentProperty' for reserved table " +
+        "property 'comment'"
+      case None =>
+        s"format 'parquet' does not match value '${properties(TableCatalog.PROP_PROVIDER)}' " +
+        "for reserved table property 'provider'"
+    }
+    checkRejectedFullRefresh(
+      initialFormat = Some("parquet"),
+      format = Some("parquet"),
+      comment = Some("a comment"),
+      properties = properties) { cause =>
+      assert(cause.isInstanceOf[IllegalArgumentException])
+      assert(cause.getMessage.contains(expectedConflict))
+    }
   }
 
   test("checkpoint dirs for tables with same name but different schema don't collide") {
