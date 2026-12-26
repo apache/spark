@@ -17,6 +17,23 @@ FROM STREAM(streaming_sql_object_constructor_source);
 REFRESH FLOW streaming_sql_object_constructor_flow;
 SELECT * FROM streaming_sql_object_constructor_sink ORDER BY id;
 
+-- VARIANT conversions run on streaming OBJECT values.
+DROP TABLE IF EXISTS streaming_sql_object_variant_sink;
+CREATE TABLE streaming_sql_object_variant_sink
+  (id INT, variant_json STRING, parsed_type STRING, round_trip STRING) USING parquet;
+CREATE FLOW streaming_sql_object_variant_flow AS
+INSERT INTO streaming_sql_object_variant_sink BY NAME
+SELECT
+  id,
+  to_json(to_variant_object(object('id', id))) AS variant_json,
+  typeof(CAST(to_variant_object(object('id', id)) AS OBJECT<id INT>)) AS parsed_type,
+  to_json(to_variant_object(
+    CAST(to_variant_object(object('id', id)) AS OBJECT<id INT>))) AS round_trip
+FROM STREAM(streaming_sql_object_constructor_source);
+REFRESH FLOW streaming_sql_object_variant_flow;
+SELECT * FROM streaming_sql_object_variant_sink ORDER BY id;
+DROP TABLE streaming_sql_object_variant_sink;
+
 DROP TABLE streaming_sql_object_constructor_source;
 DROP TABLE streaming_sql_object_constructor_sink;
 

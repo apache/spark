@@ -68,6 +68,64 @@ struct<id:int,shape:string>
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_object_variant_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_object_variant_sink
+  (id INT, variant_json STRING, parsed_type STRING, round_trip STRING) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_object_variant_flow AS
+INSERT INTO streaming_sql_object_variant_sink BY NAME
+SELECT
+  id,
+  to_json(to_variant_object(object('id', id))) AS variant_json,
+  typeof(CAST(to_variant_object(object('id', id)) AS OBJECT<id INT>)) AS parsed_type,
+  to_json(to_variant_object(
+    CAST(to_variant_object(object('id', id)) AS OBJECT<id INT>))) AS round_trip
+FROM STREAM(streaming_sql_object_constructor_source)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_object_variant_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT * FROM streaming_sql_object_variant_sink ORDER BY id
+-- !query schema
+struct<id:int,variant_json:string,parsed_type:string,round_trip:string>
+-- !query output
+1	{"id":1}	object<id:int>	{"id":1}
+2	{"id":2}	object<id:int>	{"id":2}
+
+
+-- !query
+DROP TABLE streaming_sql_object_variant_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 DROP TABLE streaming_sql_object_constructor_source
 -- !query schema
 struct<>

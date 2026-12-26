@@ -281,7 +281,7 @@ object Cast extends QueryErrorsBase {
     case MapType(keyType, valueType, valueContainsNull) =>
       (!valueContainsNull && valueType.isInstanceOf[FileType]) ||
         variantFileInNotNullSlot(keyType) || variantFileInNotNullSlot(valueType)
-    case StructType(fields) =>
+    case StructLike(fields) =>
       fields.exists { field =>
         (!field.nullable && field.dataType.isInstanceOf[FileType]) ||
           variantFileInNotNullSlot(field.dataType)
@@ -1060,7 +1060,7 @@ object Cast extends QueryErrorsBase {
       !SQLConf.get.getConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET)
 
   private def hasNonNullableSlotCastCanFillWithNull(dt: DataType): Boolean = dt match {
-    case StructType(fields) =>
+    case StructLike(fields) =>
       fields.exists(f => !f.nullable || hasNonNullableSlotCastCanFillWithNull(f.dataType))
     case ArrayType(elementType, containsNull) =>
       (!containsNull && elementType != VariantType) ||

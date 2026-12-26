@@ -1304,4 +1304,34 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(m1 != m3)
     assert(m1.hashCode() != m3.hashCode())
   }
+
+  test("SPARK-62175: OBJECT and VARIANT castability follows STRUCT") {
+    val objectType = SqlObjectType(Array(StructField("a", IntegerType)))
+    val structType = StructType(objectType.fields)
+    val mapType = MapType(StringType, IntegerType)
+
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      Seq(Cast.canCast _, Cast.canAnsiCast _, Cast.canTryCast _).foreach { canCast =>
+        assert(canCast(VariantType, structType))
+        assert(canCast(VariantType, objectType))
+        assert(!canCast(structType, VariantType))
+        assert(!canCast(objectType, VariantType))
+        assert(!canCast(objectType, mapType))
+        assert(!canCast(mapType, objectType))
+        assert(!canCast(ArrayType(objectType), ArrayType(mapType)))
+        assert(!canCast(ArrayType(mapType), ArrayType(objectType)))
+      }
+
+      val nullableObjectCast = Cast(Literal.create(null, VariantType), objectType)
+      assert(nullableObjectCast.checkInputDataTypes().isSuccess)
+      assert(nullableObjectCast.dataType === objectType)
+
+      val nonNullableObject =
+        SqlObjectType(Array(StructField("a", IntegerType, nullable = false)))
+      assert(
+        Cast(Literal.create(null, VariantType), nonNullableObject)
+          .checkInputDataTypes()
+          .isFailure)
+    }
+  }
 }
