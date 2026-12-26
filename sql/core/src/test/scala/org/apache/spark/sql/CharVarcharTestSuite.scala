@@ -55,7 +55,11 @@ import org.apache.spark.sql.connector.read.{
   InputPartition, PartitionReader, PartitionReaderFactory, ScanBuilder
 }
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
-import org.apache.spark.sql.execution.command.DropTableCommand
+import org.apache.spark.sql.execution.command.{
+  CreateDataSourceTableAsSelectCommand,
+  DropTableCommand,
+  InsertIntoDataSourceDirCommand
+}
 import org.apache.spark.sql.execution.datasources.{
   ApplyCharTypePadding, CatalogFileIndex, FileIndex, HadoopFsRelation, InMemoryFileIndex,
   LogicalRelation
@@ -6197,6 +6201,15 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
           "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c IN ((SELECT v FROM k), n2.s)) FROM n1",
         Row(true),
         Seq("exists(c)"))
+      // Both analyzers pad the comparisons of a subquery in the pass over the whole query, which
+      // finds such a CTE. So they pad a list that mixes a string literal with such a constant
+      // subquery as one IN, and build the same plan, which the dual run checks. The value matches
+      // the CTE only when it is padded to the length of the CTE's value.
+      checkAnswerInEachAnalyzer(
+        "WITH k AS (SELECT 'a  ' AS v) " +
+          "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c IN ((SELECT v FROM k), 'b')) FROM n1",
+        Row(true),
+        Seq("exists(c)"))
       // A constant subquery compared with an outer CHAR column is padded like a string literal.
       checkAnswerInEachAnalyzer(
         "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c = (SELECT 'a  ')) FROM n1",
@@ -6332,6 +6345,45 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
           s"FROM n1, LATERAL (SELECT 1 AS k FROM n2 WHERE $condition) x")
         // The IN is split, so the EXISTS and the LATERAL subquery each match a row.
         checkAnswerInEachAnalyzer("SELECT e, k FROM v", Row(true, 1))
+      }
+    }
+  }
+
+  test("char type comparison: subqueries of the query of a V1 CTAS and of a directory insert") {
+    withTable("n1", "n2") {
+      sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
+      sql("INSERT INTO n1 VALUES ('a')")
+      sql("INSERT INTO n2 VALUES ('a', 'a')")
+      val query = "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c IN (n2.c5, n2.s)) AS e FROM n1"
+      val ctas = s"CREATE TABLE r USING $format AS $query"
+      def insertDir(dir: File): String =
+        s"INSERT OVERWRITE DIRECTORY '${dir.toURI}' USING $format $query"
+      // These commands hold their query as an inner child, which is padded, its subqueries
+      // included, when the command runs and analyzes the query again. The split IN matches only
+      // when it is padded; the legacy config keeps it unsplit and unpadded.
+      Seq("false" -> true, "true" -> false).foreach { case (legacy, expected) =>
+        withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+            SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+            SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST.key -> legacy) {
+          withTable("r") {
+            val analyzed = spark.sessionState.executePlan(
+              spark.sessionState.sqlParser.parsePlan(ctas)).analyzed
+            assert(analyzed.isInstanceOf[CreateDataSourceTableAsSelectCommand], analyzed)
+            sql(ctas)
+            checkAnswer(spark.table("r"), Row(expected))
+          }
+          withTempPath { dir =>
+            val analyzed = spark.sessionState.executePlan(
+              spark.sessionState.sqlParser.parsePlan(insertDir(dir))).analyzed
+            assert(analyzed.isInstanceOf[InsertIntoDataSourceDirCommand], analyzed)
+            sql(insertDir(dir))
+            checkAnswer(spark.read.format(format).load(dir.getCanonicalPath), Row(expected))
+          }
+        }
       }
     }
   }
