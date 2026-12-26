@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import json
 import os
 import unittest
 import uuid
@@ -46,6 +47,13 @@ if should_test_connect:
         @property
         def userId(self) -> Optional[str]:
             return "abc"
+
+
+def _remote_init_conf_env(*groups):
+    """Environment variables that pass each group the way spark-submit does."""
+    env = {"PYSPARK_REMOTE_INIT_CONF_LEN": str(len(groups))}
+    env.update({f"PYSPARK_REMOTE_INIT_CONF_{i}": json.dumps(g) for i, g in enumerate(groups)})
+    return env
 
 
 @unittest.skipIf(is_remote_only(), "Session creation different from local mode")
@@ -398,6 +406,30 @@ class SparkConnectSessionBuilderTests(unittest.TestCase):
 
         self.assertIsNot(s1, s3)
 
+    def test_apply_options_merges_all_init_conf_groups(self):
+        from unittest import mock
+
+        # SPARK-62027: spark-submit passes its configurations in groups of ten, and the
+        # session must get the SQL configurations from every group. spark.jars is not a SQL
+        # configuration, so the builder does not set it on the session.
+        env = _remote_init_conf_env(
+            {"spark.sql.shuffle.partitions": "7", "spark.jars": "/tmp/a.jar"},
+            {"spark.sql.ansi.enabled": "false"},
+        )
+        session = mock.Mock()
+        with mock.patch.dict(os.environ, env):
+            RemoteSparkSession.builder.config("spark.sql.session.timeZone", "UTC")._apply_options(
+                session
+            )
+        session.conf._set_all.assert_called_once_with(
+            configs={
+                "spark.sql.shuffle.partitions": "7",
+                "spark.sql.ansi.enabled": "false",
+                "spark.sql.session.timeZone": "UTC",
+            },
+            silent=True,
+        )
+
     def test_default_session_expires_when_client_closes(self):
         s1 = RemoteSparkSession.builder.remote("sc://other").getOrCreate()
         s2 = RemoteSparkSession._get_default_session()
@@ -411,6 +443,31 @@ class SparkConnectSessionBuilderTests(unittest.TestCase):
         s3 = RemoteSparkSession.builder.remote("sc://other").getOrCreate()
 
         self.assertIsNot(s1, s3)
+
+
+@unittest.skipIf(
+    not should_test_connect or is_remote_only(),
+    connect_requirement_message or "Session creation different from local mode",
+)
+class SparkConnectSessionInitConfTests(unittest.TestCase):
+    def test_init_conf_groups_reach_local_server(self):
+        # SPARK-62027: the local Spark Connect server started for the session must get the
+        # configurations from every group that spark-submit passes. The keys are not SQL
+        # configurations, so they can reach the server only through its startup configuration.
+        from unittest import mock
+
+        env = _remote_init_conf_env(
+            {"spark.test.initConf.group0": "0"}, {"spark.test.initConf.group1": "1"}
+        )
+        # stop() runs inside the patch: it needs the environment variables that getOrCreate
+        # sets for a local session to also stop the local server.
+        with mock.patch.dict(os.environ, env):
+            spark = PySparkSession.builder.remote("local[4]").getOrCreate()
+            try:
+                self.assertEqual(spark.conf.get("spark.test.initConf.group0"), "0")
+                self.assertEqual(spark.conf.get("spark.test.initConf.group1"), "1")
+            finally:
+                spark.stop()
 
 
 @unittest.skipIf(not should_test_connect, connect_requirement_message)
