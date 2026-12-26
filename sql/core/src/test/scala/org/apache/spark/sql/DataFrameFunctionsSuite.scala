@@ -525,6 +525,20 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62158: read attributes of an OBJECT built in a subquery") {
+    for ((wholeStage, factoryMode) <- Seq(("false", "NO_CODEGEN"), ("true", "CODEGEN_ONLY"))) {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+          SQLConf.CODEGEN_FACTORY_MODE.key -> factoryMode) {
+        val subquery = "(SELECT object('a', id, 'b', IF(id = 1, NULL, id * 10)) AS o FROM range(3))"
+        checkAnswer(sql(s"SELECT o.b FROM $subquery"), Seq(Row(0L), Row(null), Row(20L)))
+        checkAnswer(
+          sql(s"SELECT o.a, o.b FROM $subquery WHERE o.a > 0"), Seq(Row(1L, null), Row(2L, 20L)))
+      }
+    }
+  }
+
   test("SPARK-62158: typed map keeps the whole OBJECT when its fields are accessed") {
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
         SQLConf.CASE_SENSITIVE.key -> "false",

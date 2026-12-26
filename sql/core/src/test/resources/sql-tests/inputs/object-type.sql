@@ -157,6 +157,9 @@ SELECT named_struct('a', 1, 'b', 'x').B;
 
 -- Collation coercion through OBJECT field access.
 SELECT object('s', 'A' COLLATE UTF8_LCASE).s = 'a';
+-- ASSERT: an attribute keeps its own collation next to attributes without one.
+SELECT object('n', 1, 's', 'A' COLLATE UTF8_LCASE).s = 'a';
+SELECT object('n', 1, 's', CAST('A' AS STRING COLLATE UTF8_LCASE)).s = ('a' COLLATE UNICODE);
 SELECT o.s = 'a', o.s IN ('a', 'b'), concat(o.s, 'x')
   FROM (SELECT object('s', CAST('A' AS STRING COLLATE UTF8_LCASE)) AS o);
 SELECT o.s = ('a' COLLATE UNICODE)
