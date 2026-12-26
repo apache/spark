@@ -17,11 +17,13 @@
 
 import datetime
 from decimal import Decimal
+from unittest import mock
 
 import numpy as np
 import pandas as pd
 
 from pyspark import pandas as ps
+from pyspark.pandas.base import IndexOpsMixin
 from pyspark.testing.pandasutils import PandasOnSparkTestCase
 
 
@@ -104,6 +106,36 @@ class GetDummiesMixin:
         exp = exp.astype({"A_a": "float64", "A_b": "float64"})
         res = ps.get_dummies(psdf, dtype="float64")
         self.assert_eq(res, exp)
+
+    def test_get_dummies_skips_null_checks(self):
+        pdf = pd.DataFrame({"a": ["x", None, "y"], "b": [1.0, 2.0, np.nan]})
+        psdf = ps.from_pandas(pdf)
+        columns = ["a", "b"]
+        checks = []
+        hasnans = IndexOpsMixin.hasnans.fget
+
+        # Wraps the real property only to count the null checks, each of which is a Spark job.
+        def counting_hasnans(psser):
+            checks.append(psser.name)
+            return hasnans(psser)
+
+        # Casting booleans to integers checks for nulls only in ANSI mode.
+        with (
+            self.sql_conf({"spark.sql.ansi.enabled": True}),
+            ps.option_context("compute.eager_check", True),
+        ):
+            with mock.patch.object(IndexOpsMixin, "hasnans", property(counting_hasnans)):
+                actual = ps.get_dummies(psdf, columns=columns, dummy_na=True)
+            self.assertEqual(checks, [])
+            self.assert_eq(
+                actual, pd.get_dummies(pdf, columns=columns, dummy_na=True, dtype=np.int8)
+            )
+
+            # The option is restored, also when the cast fails.
+            self.assertTrue(ps.get_option("compute.eager_check"))
+            with self.assertRaises(TypeError):
+                ps.get_dummies(psdf, columns=columns, dtype="unknown")
+            self.assertTrue(ps.get_option("compute.eager_check"))
 
 
 class GetDummiesTests(

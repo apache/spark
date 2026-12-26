@@ -58,7 +58,7 @@ from pyspark._globals import _NoValue, _NoValueType
 from pyspark.loose_version import LooseVersion
 from pyspark.pandas._typing import Axis, Dtype, Label, Name
 from pyspark.pandas.base import IndexOpsMixin
-from pyspark.pandas.config import get_option
+from pyspark.pandas.config import get_option, option_context
 from pyspark.pandas.frame import DataFrame, _reduce_spark_multi
 from pyspark.pandas.indexes import DatetimeIndex, Index, TimedeltaIndex
 from pyspark.pandas.indexes.multi import MultiIndex
@@ -2350,6 +2350,7 @@ def get_dummies(
         psdf._internal.spark_frame,
         [F.collect_set(psdf._internal.spark_column_for(label)) for label in column_labels],
     )
+    dummies = []
     for i, label in enumerate(column_labels):
         values = all_values[i]
         if isinstance(values, np.ndarray):
@@ -2365,13 +2366,15 @@ def get_dummies(
                 return "{}{}{}".format(prefix[i], prefix_sep, v)
 
         for value in values:
-            remaining_columns.append(
-                (psdf[label].notnull() & (psdf[label] == value))
-                .astype(dtype)
-                .rename(column_name(value))
+            dummies.append(
+                (psdf[label].notnull() & (psdf[label] == value)).rename(column_name(value))
             )
         if dummy_na:
-            remaining_columns.append(psdf[label].isnull().astype(dtype).rename(column_name(np.nan)))
+            dummies.append(psdf[label].isnull().rename(column_name(np.nan)))
+
+    # The dummies are never null, so skip the check that `astype` would run for each of them.
+    with option_context("compute.eager_check", False):
+        remaining_columns.extend(dummy.astype(dtype) for dummy in dummies)
 
     return psdf[remaining_columns]
 
