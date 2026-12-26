@@ -25,7 +25,7 @@ import scala.collection.mutable
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{BoundReference, SpecificInternalRow}
-import org.apache.spark.sql.types.{DataType, DoubleType, IntegerType}
+import org.apache.spark.sql.types.{DataType, DoubleType, IntegerType, LongType}
 
 class HyperLogLogPlusPlusSuite extends SparkFunSuite {
 
@@ -115,6 +115,41 @@ class HyperLogLogPlusPlusSuite extends SparkFunSuite {
       Seq(100, 10000, 500000),
       update,
       eval)
+  }
+
+  test("merge empty and populated HLL words at different buffer offsets") {
+    val hll = new HyperLogLogPlusPlus(
+      BoundReference(0, IntegerType, nullable = true),
+      relativeSD = 0.05,
+      mutableAggBufferOffset = 1,
+      inputAggBufferOffset = 2)
+    val words = hll.hllppHelper.numWords
+    def buffer(offset: Int): InternalRow = {
+      val row = new SpecificInternalRow(Seq.fill(offset + words + 1)(LongType))
+      (0 until row.numFields).foreach(i => row.setLong(i, -1L))
+      (0 until words).foreach(i => row.setLong(offset + i, 0L))
+      row
+    }
+    val left = buffer(1)
+    val right = buffer(2)
+    // Leave the source empty for the first word and the destination empty for the second.
+    left.setLong(1, 7L)
+    // A full word holds ten six-bit registers; a copy must ignore the padding at bit 60.
+    right.setLong(3, (1L << 60) | (5L << 54))
+    // Each word contributes one larger register. A maximum of the whole word is not enough.
+    left.setLong(3, (4L << 6) | 2L)
+    right.setLong(4, (3L << 6) | 5L)
+    // At this precision the final word has only two registers. Bit 12 is padding.
+    right.setLong(2 + words - 1, (1L << 12) | (9L << 6))
+    val before = (0 until right.numFields).map(right.getLong)
+    hll.merge(left, right)
+    assert(left.getLong(0) == -1L && left.getLong(1 + words) == -1L)
+    assert(left.getLong(1) == 7L)
+    assert(left.getLong(2) == (5L << 54))
+    assert(left.getLong(3) == ((4L << 6) | 5L))
+    assert((4 until words).forall(i => left.getLong(i) == 0L))
+    assert(left.getLong(words) == (9L << 6))
+    assert((0 until right.numFields).map(right.getLong) == before)
   }
 
   // Test merging
