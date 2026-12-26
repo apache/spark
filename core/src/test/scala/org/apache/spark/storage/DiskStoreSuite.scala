@@ -28,7 +28,7 @@ import org.apache.spark.internal.config
 import org.apache.spark.network.util.{ByteArrayWritableChannel, JavaUtils}
 import org.apache.spark.security.CryptoStreamUtils
 import org.apache.spark.util.Utils
-import org.apache.spark.util.io.ChunkedByteBuffer
+import org.apache.spark.util.io.{BroadcastBufferSize, ChunkedByteBuffer}
 
 class DiskStoreSuite extends SparkFunSuite {
 
@@ -129,6 +129,45 @@ class DiskStoreSuite extends SparkFunSuite {
     assert(e.getMessage ===
       s"requirement failed: can't create a byte buffer of size ${blockData.size}" +
       " since it exceeds 10.0 KiB.")
+  }
+
+  Seq(false, true).foreach { encrypted =>
+    test(s"reload broadcast pieces in bounded buffers (encrypted = $encrypted)") {
+      val conf = new SparkConf(false)
+      val key = if (encrypted) Some(CryptoStreamUtils.createKey(conf)) else None
+      val manager = new DiskBlockManager(conf, deleteFilesOnStop = true, isDriver = false)
+      try {
+        val store = new DiskStore(conf, manager, new SecurityManager(conf, key))
+        val limit = BroadcastBufferSize.next(Int.MaxValue)
+        val bytes = new Array[Byte](limit + 1024)
+        new Random(42).nextBytes(bytes)
+        val piece = BroadcastBlockId(1L, "piece0")
+        val value = BroadcastBlockId(1L)
+        val rdd = RDDBlockId(1, 0)
+        Seq(piece, value, rdd).foreach { id =>
+          store.putBytes(id, new ChunkedByteBuffer(ByteBuffer.wrap(bytes)))
+          val data = store.getBytes(id)
+          assert(data.isInstanceOf[EncryptedBlockData] === encrypted)
+          val chunks = data.toChunkedByteBuffer(ByteBuffer.allocate)
+          try {
+            assert(chunks.toArray === bytes)
+            if (id == piece) {
+              assert(chunks.getChunks().map(_.remaining()).toList === List(limit, 1024))
+              assert(chunks.getChunks().forall(c => c.array().length == c.remaining()))
+            } else {
+              assert(chunks.getChunks().length === 1)
+            }
+            assert(readViaNioBuffer(data).sameElements(bytes))
+          } finally {
+            chunks.dispose()
+            data.dispose()
+            store.remove(id)
+          }
+        }
+      } finally {
+        manager.stop()
+      }
+    }
   }
 
   test("block data encryption") {
