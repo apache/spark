@@ -304,6 +304,34 @@ class SortMergeAsOfJoinSuite extends QueryTest
     }
   }
 
+  test("SPARK-62160: OBJECT equality is a residual AS-OF predicate") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
+        SQLConf.SORT_MERGE_AS_OF_JOIN_ENABLED.key -> "true",
+        SQLConf.SORT_MERGE_AS_OF_JOIN_CURSOR_SCAN_ENABLED.key -> "true",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true") {
+      Seq("=", "<=>").foreach { op =>
+        withAsOfJoinCodegenOffAndOn { codegen =>
+          val df = sql(s"""
+            |SELECT l.ts, r.ts FROM
+            |  (SELECT id + 2 AS ts, object('f', -(id * 0D)) AS o FROM range(1)) l
+            |LEFT ASOF JOIN
+            |  (SELECT id + 1 AS ts, object('f', IF(id = 0, 0D, 1D)) AS o FROM range(2)) r
+            |MATCH_CONDITION (l.ts >= r.ts) ON l.o $op r.o
+            |""".stripMargin)
+          checkAnswer(df, Row(2L, 1L))
+          val join = assertAsOfJoinCodegen(df, codegen)
+          assert(join.leftKeys.isEmpty && join.rightKeys.isEmpty)
+          assert(join.condition.nonEmpty)
+          assert(join.metrics("numAsOfCursorTasks").value == 0)
+        }
+      }
+    }
+  }
+
   test("uses SortMergeAsOfJoinExec physical operator") {
     val (df1, df2) = prepareForAsOfJoin()
     val result = df1.joinAsOf(
