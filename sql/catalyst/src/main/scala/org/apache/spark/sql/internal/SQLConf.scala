@@ -7426,10 +7426,13 @@ object SQLConf {
     buildConf("spark.sql.sqlStoredProcedure.enabled")
       .internal()
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
-      .doc("When true, CREATE PROCEDURE and DROP PROCEDURE are parsed into logical plans; " +
-        "CREATE PROCEDURE also requires spark.sql.scripting.enabled. Running either " +
-        "statement fails because executing the plans is not implemented yet. When false, " +
-        "both statements fail with an error that SQL stored procedures are not supported.")
+      .doc("When true, SQL stored procedures can be created, dropped and called with " +
+        "CREATE PROCEDURE, DROP PROCEDURE and CALL, and their definitions can be shown with " +
+        "SHOW CREATE PROCEDURE and DESCRIBE PROCEDURE EXTENDED; CREATE PROCEDURE also " +
+        "requires spark.sql.scripting.enabled. When false, CREATE PROCEDURE, DROP PROCEDURE, " +
+        "SHOW CREATE PROCEDURE and DESCRIBE PROCEDURE EXTENDED fail with an error that SQL " +
+        "stored procedures are not supported, and CALL resolves only the procedures of " +
+        "catalogs, as before, so a SQL procedure is not found.")
       .version("4.5.0")
       .booleanConf
       .createWithDefault(false)

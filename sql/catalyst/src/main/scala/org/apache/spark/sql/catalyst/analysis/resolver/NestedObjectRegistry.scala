@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.analysis.resolver
 
 import java.util.ArrayDeque
 
-import org.apache.spark.sql.catalyst.SQLConfHelper
+import org.apache.spark.sql.catalyst.{SQLConfHelper, SqlScriptingContextManager}
 
 /**
  * Resolution state owned by the current nested object.
@@ -69,7 +69,12 @@ class NestedObjectRegistry extends SQLConfHelper {
 
   /**
    * Returns the default collation of the root scope. Query resolution that doesn't start inside a
-   * nested object uses no object default collation.
+   * nested object uses no object default collation, unless the statement is part of the body of
+   * a SQL procedure that has one.
    */
-  private def getRootDefaultCollation: Option[String] = None
+  private def getRootDefaultCollation: Option[String] = {
+    SqlScriptingContextManager.get()
+      .flatMap(manager => Option(manager.getContext))
+      .flatMap(_.getProcedureDefaultCollation)
+  }
 }
