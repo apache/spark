@@ -90,6 +90,8 @@ object ArrowWriter {
         new DecimalWriter(vector, precision, scale)
       case (StringType, vector: VarCharVector) => new StringWriter(vector)
       case (StringType, vector: LargeVarCharVector) => new LargeStringWriter(vector)
+      case (UuidType, vector: UuidVector) => new UuidWriter(vector, vector.getUnderlyingVector)
+      case (UuidType, vector: FixedSizeBinaryVector) => new UuidWriter(vector, vector)
       case (BinaryType, vector: VarBinaryVector) => new BinaryWriter(vector)
       case (BinaryType, vector: LargeVarBinaryVector) => new LargeBinaryWriter(vector)
       case (DateType, vector: DateDayVector) => new DateWriter(vector)
@@ -366,6 +368,16 @@ private[arrow] class LargeStringWriter(
     // todo: for off-heap UTF8String, how to pass in to arrow without copy?
     valueVector.setSafe(count, utf8ByteBuffer, utf8ByteBuffer.position(), utf8.numBytes())
   }
+}
+
+private[arrow] class UuidWriter(
+    val valueVector: ValueVector,
+    storage: FixedSizeBinaryVector) extends ArrowFieldWriter {
+
+  override def setNull(): Unit = storage.setNull(count)
+
+  override def setValue(input: SpecializedGetters, ordinal: Int): Unit =
+    storage.setSafe(count, input.getBinary(ordinal))
 }
 
 private[arrow] class BinaryWriter(

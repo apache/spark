@@ -53,7 +53,7 @@ private[sql] object ArrowUtils {
     dt match {
       // Primitive types
       case BooleanType | ByteType | ShortType | IntegerType | LongType | FloatType | DoubleType |
-          _: StringType | BinaryType | NullType =>
+          _: StringType | BinaryType | UuidType | NullType =>
         true
 
       // Decimal
@@ -699,6 +699,12 @@ private[sql] object ArrowUtils {
 
   def fromArrowField(field: Field): DataType = {
     field.getType match {
+      // An IPC reader that has not loaded Arrow's UUID extension exposes the physical
+      // fixed-size binary type with the extension tag. Width alone never identifies a UUID.
+      case b: ArrowType.FixedSizeBinary if b.getByteWidth == 16 &&
+          field.getMetadata.get(ArrowType.ExtensionType.EXTENSION_METADATA_KEY_NAME) ==
+            "arrow.uuid" =>
+        UuidType
       case _: ArrowType.Map =>
         val elementField = field.getChildren.get(0)
         val keyType = fromArrowField(elementField.getChildren.get(0))

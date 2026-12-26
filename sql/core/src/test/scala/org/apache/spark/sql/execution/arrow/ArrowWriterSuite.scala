@@ -42,6 +42,67 @@ import org.apache.spark.util.MaybeNull
 
 class ArrowWriterSuite extends SparkFunSuite {
 
+  test("SPARK-62609: UUIDs keep network order and nulls through Arrow IPC") {
+    val schema = new StructType().add("id", UuidType).add("ids", ArrayType(UuidType))
+    val bytes = Array.tabulate[Byte](16)(i => (i * 17).toByte)
+    val writer = ArrowWriter.create(schema, "UTC")
+    val out = new java.io.ByteArrayOutputStream()
+    val stream = new org.apache.arrow.vector.ipc.ArrowStreamWriter(writer.root, null, out)
+    try {
+      writer.write(InternalRow(bytes, new GenericArrayData(Array[Any](bytes, null))))
+      writer.write(InternalRow(null, null))
+      writer.finish()
+      stream.start()
+      stream.writeBatch()
+      stream.end()
+    } finally {
+      stream.close()
+      writer.root.close()
+    }
+
+    val reader = new org.apache.arrow.vector.ipc.ArrowStreamReader(
+      new java.io.ByteArrayInputStream(out.toByteArray), ArrowUtils.rootAllocator)
+    try {
+      assert(reader.loadNextBatch())
+      val root = reader.getVectorSchemaRoot
+      assert(ArrowUtils.fromArrowSchema(root.getSchema) == schema)
+      val vector = root.getVector(0)
+      val expected = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+      assert(vector.getObject(0) == expected)
+      val id = new ArrowColumnVector(vector)
+      assert(id.getValueVector eq vector)
+      assert(id.getBinary(0).sameElements(bytes))
+      assert(id.isNullAt(1))
+      val ids = new ArrowColumnVector(root.getVector(1))
+      assert(ids.getArray(0).getBinary(0).sameElements(bytes))
+      assert(ids.getArray(0).isNullAt(1))
+      assert(ids.isNullAt(1))
+    } finally {
+      reader.close()
+    }
+  }
+
+  test("SPARK-62609: read and write the tagged UUID storage vector without an extension") {
+    val metadata = Map("ARROW:extension:name" -> "arrow.uuid").asJava
+    val storage = new FieldType(true, new ArrowType.FixedSizeBinary(16), null, metadata)
+    val field = new org.apache.arrow.vector.types.pojo.Field("id", storage, null)
+    val root = VectorSchemaRoot.create(
+      new org.apache.arrow.vector.types.pojo.Schema(Seq(field).asJava), ArrowUtils.rootAllocator)
+    try {
+      val writer = ArrowWriter.create(root)
+      val bytes = Array.fill[Byte](16)(-1)
+      writer.write(InternalRow(bytes))
+      writer.write(InternalRow(null))
+      writer.finish()
+      val id = new ArrowColumnVector(root.getVector(0))
+      assert(id.dataType() == UuidType)
+      assert(id.getBinary(0).sameElements(bytes))
+      assert(id.isNullAt(1))
+    } finally {
+      root.close()
+    }
+  }
+
   test("simple") {
     def check(
         dt: DataType,
