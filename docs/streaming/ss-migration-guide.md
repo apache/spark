@@ -129,6 +129,17 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   return fewer rows when the query has more than one limit. To get the fix, start the query with a
   new checkpoint location.
 
+- Since Spark 4.5, in a new streaming query, the optimizer no longer replaces a streaming
+  aggregation that only groups, such as a SQL `SELECT DISTINCT` or a `GROUP BY` without aggregate
+  functions, with a projection when it is under a `LIMIT 1` or when its input has distinct
+  grouping keys, for example because it is itself a `LIMIT 1`. Earlier, such a query kept no groups
+  in its state, so in Complete output mode the result table lost the groups of earlier
+  micro-batches: `SELECT DISTINCT value FROM t LIMIT 1` returned no row in a micro-batch without new
+  rows. In Append output mode, the results were correct, but the query could emit a group before
+  the watermark passed it; now it emits the group after that, as other aggregations do. Queries
+  restarted from existing checkpoints keep the earlier behavior. To get the fix, start the query
+  with a new checkpoint location.
+
 - Since Spark 4.5, a stream-stream join no longer matches rows whose equality key is NULL, as in
   batch joins: an inner or left semi join drops such a row, and an outer join outputs it at once,
   padded with NULLs, when it comes from a side the join preserves, and drops it otherwise. This

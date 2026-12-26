@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, Gener
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.IntegerType
 
 class LimitPushdownSuite extends PlanTest {
@@ -329,6 +330,25 @@ class LimitPushdownSuite extends PlanTest {
     comparePlans(
       Optimize.execute(x.groupBy("x.a".attr)("x.a".attr, count("x.a".attr)).limit(1).analyze),
       x.groupBy("x.a".attr)("x.a".attr, count("x.a".attr)).limit(1).analyze)
+  }
+
+  test("SPARK-63328: limit 1 does not replace a streaming group only Aggregate") {
+    val streaming = LocalRelation(Seq($"a".int, $"b".int), isStreaming = true)
+    // A new plan for each run, as the optimizer skips a rule on a plan it did not change before.
+    def limit(): LogicalPlan = streaming.groupBy($"a")($"a").limit(1).analyze
+    def limitOverProject(): LogicalPlan =
+      streaming.groupBy($"a")($"a").select($"a".as("a1")).limit(1).analyze
+    comparePlans(Optimize.execute(limit()), limit())
+    comparePlans(Optimize.execute(limitOverProject()), limitOverProject())
+
+    withSQLConf(SQLConf.CAN_REPLACE_STREAMING_AGGREGATE_WITH_PROJECT.key -> "true") {
+      comparePlans(
+        Optimize.execute(limit()),
+        LocalLimit(1, streaming).select($"a").limit(1).analyze)
+      comparePlans(
+        Optimize.execute(limitOverProject()),
+        LocalLimit(1, streaming).select($"a").select($"a".as("a1")).limit(1).analyze)
+    }
   }
 
   test("SPARK-60150: Push down limit 1 below a group only Aggregate on a float key") {

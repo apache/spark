@@ -36,7 +36,7 @@ import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
 import org.apache.spark.sql.execution.exchange.Exchange
 import org.apache.spark.sql.execution.python.PythonSQLMetrics
 import org.apache.spark.sql.execution.streaming._
-import org.apache.spark.sql.execution.streaming.operators.stateful.{StateStoreRestoreExec, StateStoreSaveExec, StreamingAggregationStateManager}
+import org.apache.spark.sql.execution.streaming.operators.stateful.{StateStoreRestoreExec, StateStoreSaveExec, StreamingAggregationStateManager, StreamingGlobalLimitExec}
 import org.apache.spark.sql.execution.streaming.runtime.{LongOffset, MemoryStream, StreamExecution}
 import org.apache.spark.sql.execution.streaming.sources.MemorySink
 import org.apache.spark.sql.execution.streaming.state.{StateStore, StateStoreValueSchemaNotCompatible}
@@ -1403,6 +1403,133 @@ class StreamingAggregationSuite extends StateStoreMetricsTest with Assertions {
         AssertOnQuery { q =>
           q.lastExecution.executedPlan.collect { case s: StateStoreSaveExec => s }.size == 1
         })
+    }
+  }
+
+  /** Runs `query` over a view of the positive values of `df`. */
+  private def queryPositiveValues(df: DataFrame, query: String): DataFrame = {
+    df.where("value > 0").createOrReplaceTempView("positive")
+    spark.sql(query)
+  }
+
+  private def assertStatefulOperators(aggregates: Int, limits: Int): AssertOnQuery =
+    AssertOnQuery { q =>
+      val plan = q.lastExecution.executedPlan
+      assert(plan.collect { case s: StateStoreSaveExec => s }.size == aggregates, plan)
+      assert(plan.collect { case l: StreamingGlobalLimitExec => l }.size == limits, plan)
+      true
+    }
+
+  test("SPARK-63328: LIMIT 1 over a group only aggregation in Complete mode") {
+    withTempView("positive") {
+      Seq(
+        "SELECT value FROM positive GROUP BY value LIMIT 1",
+        "SELECT DISTINCT value FROM positive LIMIT 1").foreach { query =>
+        val inputData = MemoryStream[Int]
+        val batchAnswer = queryPositiveValues(Seq(1, -1, -2, 1).toDF(), query).collect()
+        testStream(queryPositiveValues(inputData.toDF(), query), Complete)(
+          AddData(inputData, 1),
+          CheckLastBatch(1),
+          assertStatefulOperators(aggregates = 1, limits = 0),
+          // No new row reaches the aggregation, whose group comes from the state.
+          AddData(inputData, -1),
+          CheckLastBatch(1),
+          AddData(inputData, -2, 1),
+          CheckLastBatch(batchAnswer.toSeq: _*),
+          assertStatefulOperators(aggregates = 1, limits = 0))
+      }
+    }
+  }
+
+  test("SPARK-63328: group only aggregation over LIMIT 1 in Complete mode") {
+    withTempView("positive") {
+      val query = "SELECT DISTINCT value FROM (SELECT * FROM positive LIMIT 1)"
+      val inputData = MemoryStream[Int]
+      testStream(queryPositiveValues(inputData.toDF(), query), Complete)(
+        AddData(inputData, 1),
+        CheckLastBatch(1),
+        assertStatefulOperators(aggregates = 1, limits = 1),
+        // The limit is reached, so the group comes from the state in the next micro-batches.
+        AddData(inputData, 2),
+        CheckLastBatch(1),
+        AddData(inputData, -1),
+        CheckLastBatch(1),
+        AddData(inputData, 1, 3),
+        CheckLastBatch(1),
+        assertStatefulOperators(aggregates = 1, limits = 1))
+    }
+  }
+
+  test("SPARK-63328: group only aggregations in Append mode") {
+    // For each query, the number of streaming aggregations and of streaming limits.
+    val queries = Seq(
+      ("SELECT w FROM windowed GROUP BY w LIMIT 1", 1, 1),
+      ("SELECT DISTINCT w, n FROM (SELECT w, count(*) AS n FROM windowed GROUP BY w)", 2, 0),
+      // The lower aggregation is redundant, as the upper one keeps the groups in its state.
+      ("SELECT w, max(k) FROM (SELECT DISTINCT w, k FROM windowed) GROUP BY w", 1, 0))
+    def withWindows(df: DataFrame, query: String): DataFrame = {
+      df.toDF("k", "s")
+        .select($"k", timestamp_seconds($"s").as("t"))
+        .withWatermark("t", "0 seconds")
+        .select($"k", window($"t", "5 seconds").as("w"))
+        .createOrReplaceTempView("windowed")
+      spark.sql(query)
+    }
+    withTempView("windowed") {
+      queries.foreach { case (query, aggregates, limits) =>
+        val inputData = MemoryStream[(Int, Int)]
+        // The windows [0, 5) and [5, 10) are closed by the watermark, and [20, 25) is not.
+        val closed = Seq((1, 1), (2, 2), (1, 1), (3, 6))
+        val batchAnswer = withWindows(closed.toDF(), query).collect().toSeq
+        testStream(withWindows(inputData.toDF(), query))(
+          AddData(inputData, closed.take(2): _*),
+          // No window is closed yet.
+          CheckNewAnswer(),
+          assertStatefulOperators(aggregates, limits),
+          AddData(inputData, closed.drop(2) :+ ((4, 20)): _*),
+          ProcessAllAvailable(),
+          assertStatefulOperators(aggregates, limits),
+          if (limits == 0) {
+            CheckAnswer(batchAnswer: _*)
+          } else {
+            // Any closed window is a correct answer.
+            CheckAnswerRowsByFunc(rows => assert(rows.size == 1 && Seq(0, 5).contains(
+              rows.head.getStruct(0).getTimestamp(0).getTime / 1000), rows), lastOnly = false)
+          })
+      }
+    }
+  }
+
+  test("SPARK-63328: a checkpoint without the conf keeps replacing the aggregation") {
+    val key = SQLConf.CAN_REPLACE_STREAMING_AGGREGATE_WITH_PROJECT.key
+    withTempView("positive") {
+      Seq(
+        "SELECT DISTINCT value FROM positive LIMIT 1",
+        "SELECT DISTINCT value FROM (SELECT * FROM positive LIMIT 1)").foreach { query =>
+        withTempDir { checkpointDir =>
+          val inputData = MemoryStream[Int]
+          val df = queryPositiveValues(inputData.toDF(), query)
+          // Write the checkpoint as earlier versions do.
+          testStream(df, Complete)(
+            StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
+              additionalConfs = Map(key -> "true")),
+            AddData(inputData, 1),
+            CheckLastBatch(1),
+            assertStatefulOperators(aggregates = 0, limits = 1),
+            StopStream)
+
+          // Remove the conf from the offset log, as in a checkpoint written before it existed.
+          removeConfFromOffsetLog(checkpointDir, key, "true")
+
+          // The legacy value applies, so the limit finds its state. The aggregation would find
+          // none of its own, and the result table loses the group, as in earlier versions.
+          testStream(df, Complete)(
+            StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+            AddData(inputData, 1),
+            CheckLastBatch(Seq.empty[Row]: _*),
+            assertStatefulOperators(aggregates = 0, limits = 1))
+        }
+      }
     }
   }
 

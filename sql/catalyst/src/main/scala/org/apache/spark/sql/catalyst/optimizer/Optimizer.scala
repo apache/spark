@@ -1062,6 +1062,13 @@ object LimitPushDown extends Rule[LogicalPlan] {
     }
   }
 
+  // A streaming Aggregate keeps its groups in the state, and Complete mode outputs all of them in
+  // each micro-batch. A Project only sees the rows of one micro-batch, so it can not replace it.
+  private def canReplaceGroupOnlyAggregate(agg: Aggregate): Boolean = {
+    agg.groupOnly && (!agg.isStreaming ||
+      conf.getConf(SQLConf.CAN_REPLACE_STREAMING_AGGREGATE_WITH_PROJECT))
+  }
+
   private def pushLocalLimitThroughJoin(limitExpr: Expression, join: Join): Join = {
     join.joinType match {
       case RightOuter if join.condition.nonEmpty =>
@@ -1114,9 +1121,10 @@ object LimitPushDown extends Rule[LogicalPlan] {
     case LocalLimit(exp, project @ Project(_, join: Join)) =>
       LocalLimit(exp, project.copy(child = pushLocalLimitThroughJoin(exp, join)))
     // Push down limit 1 through Aggregate and turn Aggregate into Project if it is group only.
-    case Limit(le @ IntegerLiteral(1), a: Aggregate) if a.groupOnly =>
+    case Limit(le @ IntegerLiteral(1), a: Aggregate) if canReplaceGroupOnlyAggregate(a) =>
       Limit(le, pushLimitOneThroughGroupOnlyAggregate(le, a))
-    case Limit(le @ IntegerLiteral(1), p @ Project(_, a: Aggregate)) if a.groupOnly =>
+    case Limit(le @ IntegerLiteral(1), p @ Project(_, a: Aggregate))
+        if canReplaceGroupOnlyAggregate(a) =>
       Limit(le, p.copy(child = pushLimitOneThroughGroupOnlyAggregate(le, a)))
     // Merge offset value and limit value into LocalLimit and pushes down LocalLimit through Offset.
     case LocalLimit(le, Offset(oe, grandChild)) =>

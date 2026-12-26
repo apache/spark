@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftSemi, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical.{Distinct, LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{IntegerType, StringType}
 
 class RemoveRedundantAggregatesSuite extends PlanTest {
@@ -304,7 +305,10 @@ class RemoveRedundantAggregatesSuite extends PlanTest {
       streaming.groupBy(a)(a, max(d).as("m")).analyze)
     val lower = streaming.groupBy(d)(d, count(a).as("cnt"))
     val cnt = lower.analyze.output(1)
-    comparePlans(Optimize.execute(lower.groupBy(d, cnt)(d, cnt).analyze), lower.analyze)
+    // An upper aggregate is only removed for a query restarted from such a checkpoint.
+    withSQLConf(SQLConf.CAN_REPLACE_STREAMING_AGGREGATE_WITH_PROJECT.key -> "true") {
+      comparePlans(Optimize.execute(lower.groupBy(d, cnt)(d, cnt).analyze), lower.analyze)
+    }
   }
 
   test("SPARK-60150: Keep group only aggregate that normalizes a float key") {
@@ -370,5 +374,37 @@ class RemoveRedundantAggregatesSuite extends PlanTest {
       .analyze
     val optimized = OptimizeNonRemovedRedundantAgg.execute(query)
     comparePlans(optimized, expected)
+  }
+
+  test("SPARK-63328: a streaming group only Aggregate is kept over distinct keys") {
+    val streaming = LocalRelation(Seq($"a".int, $"b".int), isStreaming = true)
+    // A new plan for each run, as the optimizer skips a rule on a plan it did not change before.
+    def overLimit(r: LocalRelation): LogicalPlan = r.limit(1).groupBy($"a")($"a").analyze
+    def overAggregate(r: LocalRelation): LogicalPlan =
+      r.groupBy($"a")($"a", count($"b").as("c")).groupBy($"a", $"c")($"a", $"c").analyze
+    def replaced(r: LocalRelation): Seq[LogicalPlan] = Seq(
+      r.limit(1).select($"a").analyze,
+      r.groupBy($"a")($"a", count($"b").as("c")).analyze)
+    def optimized(r: LocalRelation): Seq[LogicalPlan] =
+      Seq(overLimit(r), overAggregate(r)).map(Optimize.execute(_))
+
+    optimized(streaming).zip(Seq(overLimit(streaming), overAggregate(streaming)))
+      .foreach { case (actual, expected) => comparePlans(actual, expected) }
+    optimized(relation).zip(replaced(relation))
+      .foreach { case (actual, expected) => comparePlans(actual, expected) }
+
+    withSQLConf(SQLConf.CAN_REPLACE_STREAMING_AGGREGATE_WITH_PROJECT.key -> "true") {
+      optimized(streaming).zip(replaced(streaming))
+        .foreach { case (actual, expected) => comparePlans(actual, expected) }
+    }
+  }
+
+  test("SPARK-63328: a redundant lower streaming Aggregate is still removed") {
+    // The upper Aggregate keeps its groups in the state, so the lower one is not needed.
+    val streaming = LocalRelation(Seq($"a".int, $"b".int), isStreaming = true)
+    comparePlans(
+      Optimize.execute(
+        streaming.groupBy($"a", $"b")($"a", $"b").groupBy($"a")($"a", max($"b")).analyze),
+      streaming.groupBy($"a")($"a", max($"b")).analyze)
   }
 }
