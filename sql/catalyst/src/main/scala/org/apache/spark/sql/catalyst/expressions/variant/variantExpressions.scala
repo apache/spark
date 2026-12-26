@@ -885,14 +885,6 @@ case object VariantGet {
     }
     val variantType = v.getType
     if (variantType == Type.NULL) return null
-    if (variantType == Type.UUID) {
-      // A VARIANT UUID can only be cast to the default STRING type.
-      if (dataType == StringType) {
-        return UTF8String.fromString(v.getUuid.toString)
-      } else {
-        return invalidCast()
-      }
-    }
     dataType match {
       case _: AtomicType =>
         val (value, valueType): (Any, DataType) = variantType match {
@@ -902,6 +894,16 @@ case object VariantGet {
                 (UTF8String.fromString(v.toJson(castArgs.zoneId)), StringType)
               case _: StringType =>
                 return UTF8String.fromString(v.toJson(castArgs.zoneId))
+              case _ =>
+                return invalidCast()
+            }
+          // A VARIANT UUID can only be cast to a string type, as its canonical text form.
+          case Type.UUID =>
+            dataType match {
+              case st: StringType if !StringHelper.isPlainString(st) =>
+                (UTF8String.fromString(v.getUuid.toString), StringType)
+              case _: StringType =>
+                return UTF8String.fromString(v.getUuid.toString)
               case _ =>
                 return invalidCast()
             }

@@ -1341,6 +1341,44 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       "01020304-0506-0708-090a-0b0c0d0e0f10")
   }
 
+  test("SPARK-63171: cast variant UUID to CHAR, VARCHAR and collated STRING") {
+    val uuidText = "01020304-0506-0708-090a-0b0c0d0e0f10"
+    val builder = new VariantBuilder(false)
+    builder.appendUuid(java.util.UUID.fromString(uuidText))
+    val uuid = Literal(new VariantVal(builder.result().getValue, emptyMetadata))
+
+    def checkCast(input: Expression, dataType: DataType, output: Any): Unit = {
+      for (mode <- Seq(EvalMode.LEGACY, EvalMode.ANSI, EvalMode.TRY)) {
+        checkEvaluation(Cast(input, dataType, evalMode = mode), output)
+      }
+    }
+
+    def checkInvalidCast(input: Expression, dataType: DataType): Unit = {
+      for (mode <- Seq(EvalMode.LEGACY, EvalMode.ANSI)) {
+        checkExceptionInExpression[SparkRuntimeException](
+          Cast(input, dataType, evalMode = mode), "INVALID_VARIANT_CAST")
+      }
+      checkEvaluation(Cast(input, dataType, evalMode = EvalMode.TRY), null)
+    }
+
+    // The inner cast that checks the length is not user-specified, so it pads or fails the same
+    // way with and without standard CHAR/VARCHAR semantics.
+    Seq("true", "false").foreach { standardSemantics =>
+      withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standardSemantics) {
+        checkCast(uuid, StringType("UTF8_LCASE"), uuidText)
+        checkCast(uuid, VarcharType(36), uuidText)
+        checkCast(uuid, CharType(36), uuidText)
+        checkCast(uuid, VarcharType(40), uuidText)
+        checkCast(uuid, CharType(40), uuidText.padTo(40, ' '))
+        checkCast(uuid, CharType(40, "UTF8_LCASE"), uuidText.padTo(40, ' '))
+
+        checkInvalidCast(uuid, VarcharType(35))
+        checkInvalidCast(uuid, CharType(35))
+        checkInvalidCast(uuid, IntegerType)
+      }
+    }
+  }
+
   test("SPARK-48150: ParseJson expression nullability") {
     assert(!ParseJson(Literal("["), failOnError = true).replacement.nullable)
     assert(ParseJson(Literal("["), failOnError = false).replacement.nullable)
