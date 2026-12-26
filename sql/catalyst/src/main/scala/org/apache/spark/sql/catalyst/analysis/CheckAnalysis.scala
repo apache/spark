@@ -34,7 +34,9 @@ import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, MetadataColumnHelpe
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, LookupCatalog, SupportsWrite, TableCapability}
 import org.apache.spark.sql.connector.catalog.constraints.Check
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.metricview.logical.MetricViewPlaceholder
 import org.apache.spark.sql.types._
 import org.apache.spark.util.ArrayImplicits._
 
@@ -276,6 +278,22 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
         p.allowNonDeterministicExpression
       case _ => false
     }
+  }
+
+  /**
+   * Checks whether the target of a DELETE is a table or a temporary view that stores its analyzed
+   * plan and reads a table as is. The legacy config also accepts other views that only select
+   * columns of a table. Read options that limit the rows are not checked, except time travel.
+   */
+  private def isDeleteTarget(plan: LogicalPlan): Boolean = plan match {
+    case s: SubqueryAlias => isDeleteTarget(s.child)
+    case v: View if v.isTempViewStoringAnalyzedPlan => isDeleteTarget(v.child)
+    case _: View | _: Project | _: ResolvedHint | _: ExternalLookupHint | _: PipeOperator |
+        _: WithCTE if conf.getConf(SQLConf.LEGACY_ALLOW_DELETE_FROM_VIEW) =>
+      isDeleteTarget(plan.children.last)
+    case r: DataSourceV2Relation if r.timeTravelSpec.isDefined ||
+        CatalogV2Util.containsTimeTravelOptions(r.options) => false
+    case other => other.isInstanceOf[LeafNode]
   }
 
   private def checkForUnspecifiedWindow(expressions: Seq[Expression]): Unit = {
@@ -1139,6 +1157,15 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               if write.sink.isInstanceOf[SupportsWrite] &&
                 write.sink.capabilities.contains(TableCapability.ACCEPT_ANY_SCHEMA) =>
             TypeUtils.checkNoUnknownFileTypeWrite(write.inputQuery.schema)
+
+          case d: DeleteFromTable if !isDeleteTarget(d.table) =>
+            d.table.collectFirst {
+              case v: View if !isDeleteTarget(v) => v.desc
+              case m: MetricViewPlaceholder => m.metadata
+            }.foreach { view =>
+              throw QueryCompilationErrors.expectTableNotViewError(
+                view.fullIdent, "DELETE", suggestAlternative = false, d)
+            }
 
           case a: AddCheckConstraint if !a.checkConstraint.deterministic =>
             a.checkConstraint.child.failAnalysis(
