@@ -669,6 +669,8 @@ object DataType {
         array.buildFormattedString(prefix, stringConcat, maxDepth - 1)
       case struct: StructType =>
         struct.buildFormattedString(prefix, stringConcat, maxDepth - 1)
+      case SqlObjectType(fields) =>
+        fields.foreach(_.buildFormattedString(prefix, stringConcat, maxDepth - 1))
       case map: MapType =>
         map.buildFormattedString(prefix, stringConcat, maxDepth - 1)
       case _ =>

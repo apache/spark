@@ -40,6 +40,8 @@ object DataTypeProtoConverter {
 
       case proto.DataType.KindCase.BINARY => BinaryType
 
+      case proto.DataType.KindCase.UUID => UuidType
+
       case proto.DataType.KindCase.BOOLEAN => BooleanType
 
       case proto.DataType.KindCase.BYTE => ByteType
@@ -204,6 +206,8 @@ object DataTypeProtoConverter {
       case BooleanType => ProtoDataTypes.BooleanType
 
       case BinaryType => ProtoDataTypes.BinaryType
+
+      case UuidType => ProtoDataTypes.UuidType
 
       case ByteType => ProtoDataTypes.ByteType
 

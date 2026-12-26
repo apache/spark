@@ -29,11 +29,12 @@ import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
 import org.apache.spark.sql.catalyst.expressions.{ArrayExists, AttributeReference, Expression, Literal, UnaryExpression, UniformIntegralDraw}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, OneRowRelation, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, OneRowRelation, Project, SerializeFromObject}
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{withDefaultTimeZone, UTC}
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.{FileSourceScanExec, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.joins.{BroadcastNestedLoopJoinExec, CartesianProductExec}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -125,6 +126,114 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
       + onlyDataFrameFunctions.union(expectedOnlyDataFrameFunctions)
       .diff(onlyDataFrameFunctions.intersect(expectedOnlyDataFrameFunctions))
     )
+  }
+
+  test("SPARK-62160: OBJECT column equality uses widening casts") {
+    for (ansi <- Seq("true", "false")) {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "false",
+          SQLConf.ANSI_ENABLED.key -> ansi,
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+          SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY") {
+        val df = sql("""
+          |SELECT id FROM range(3)
+          |WHERE object('n', object('x', IF(id = 1, NULL, CAST(id AS INT)))) =
+          |      object('n', object('X', IF(id = 1, NULL, id)))
+          |""".stripMargin)
+        checkAnswer(df, Seq(Row(0L), Row(1L), Row(2L)))
+        assert(df.queryExecution.executedPlan.collect {
+          case w: WholeStageCodegenExec => w
+        }.nonEmpty)
+      }
+    }
+  }
+
+  test("SPARK-62160: OBJECT equality with attributes that differ in name case or nullability") {
+    for (mode <- Seq("CODEGEN_ONLY", "NO_CODEGEN")) {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "false",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> (mode == "CODEGEN_ONLY").toString,
+          SQLConf.CODEGEN_FACTORY_MODE.key -> mode) {
+        checkAnswer(
+          sql("""
+            |SELECT id, object('a', id) = object('A', id),
+            |  object('a', id) = object('a', IF(id = 1, NULL, id))
+            |FROM range(3)
+            |""".stripMargin),
+          Seq(Row(0L, true, true), Row(1L, true, false), Row(2L, true, true)))
+      }
+    }
+  }
+
+  test("SPARK-62160: OBJECT joins use residual equality") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.CROSS_JOINS_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.OPTIMIZE_NULL_AWARE_ANTI_JOIN.key -> "true",
+        SQLConf.NULL_AWARE_ANTI_JOIN_BROADCAST_THRESHOLD.key -> "-1") {
+      Seq("=", "<=>").foreach { op =>
+        val df = sql(s"""
+          |SELECT l.id, r.id FROM
+          |  (SELECT id, object('f', IF(id = 0, CAST('-0.0' AS DOUBLE), 1D)) o
+          |   FROM range(1)) l
+          |JOIN
+          |  (SELECT id, object('f', id * 0D) o FROM range(1)) r
+          |ON l.o $op r.o
+          |""".stripMargin)
+        checkAnswer(df, Row(0L, 0L))
+        assert(df.queryExecution.executedPlan.collect {
+          case c: CartesianProductExec => c
+        }.nonEmpty)
+      }
+      val nullSafe = sql("""
+        |SELECT l.id, r.id FROM
+        |  (SELECT id, IF(id = 1, NULL, object('f', id)) o FROM range(2)) l
+        |JOIN
+        |  (SELECT id, IF(id = 1, NULL, object('f', id)) o FROM range(2)) r
+        |ON l.o <=> r.o
+        |""".stripMargin)
+      checkAnswer(nullSafe, Seq(Row(0L, 0L), Row(1L, 1L)))
+      val mixed = sql("""
+        |SELECT l.id FROM
+        |  (SELECT id, object('a', id % 2) o FROM range(2)) l
+        |JOIN
+        |  (SELECT id, object('a', (id + 1) % 2) o FROM range(2)) r
+        |ON l.id = r.id AND l.o = r.o
+        |""".stripMargin)
+      checkAnswer(mixed, Seq.empty[Row])
+      val anti = sql("""
+        |SELECT l.id FROM
+        |  (SELECT id, IF(id = 1, NULL, object('f', -(id * 0D))) o FROM range(2)) l
+        |LEFT ANTI JOIN
+        |  (SELECT id, IF(id = 1, NULL, object('f', id * 0D)) o FROM range(2)) r
+        |ON l.o = r.o OR (l.o = r.o) IS NULL
+        |""".stripMargin)
+      checkAnswer(anti, Seq.empty[Row])
+      assert(anti.queryExecution.executedPlan.collect {
+        case b: BroadcastNestedLoopJoinExec => b
+      }.nonEmpty)
+    }
+  }
+
+  test("SPARK-62160: OBJECT equality analyzer parity") {
+    for (singlePass <- Seq("false", "true")) {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+        val df = sql(
+          """SELECT object('a', 1, 'b', 2) = object('a', 1L, 'B', 2),
+            |  object('a', 1) <> object('a', 2),
+            |  object('a', 1) <=> CAST(NULL AS OBJECT<a INT>),
+            |  object('a', 1) IS DISTINCT FROM object('a', 2)""".stripMargin)
+        assert(df.collect() === Array(Row(true, true, false, true)))
+      }
+    }
   }
 
   test("SPARK-62157: alternating OBJECT calls retain function shadowing") {
@@ -282,6 +391,60 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
       val rows = df.queryExecution.executedPlan.executeCollect()
       assert(rows.length == 1)
       assert(rows.head.getStruct(0, 1).getInt(0) == 7)
+    }
+  }
+
+  test("SPARK-63310: createDataFrame, map and collect with an OBJECT column") {
+    // Existing values can be read while the type is disabled, and their names may differ only in
+    // case.
+    val objType = SqlObjectType(Array(
+      StructField("A", LongType, nullable = false),
+      StructField("a", StringType, nullable = true)))
+    val schema = new StructType().add("o", objType)
+    val rows = Seq(Row(Row(1L, "x")), Row(Row(2L, null)), Row(null))
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      Seq(
+        spark.createDataFrame(java.util.Arrays.asList(rows: _*), schema),
+        spark.createDataFrame(spark.sparkContext.parallelize(rows), schema)).foreach { df =>
+        assert(df.schema == schema)
+        checkAnswer(df, rows)
+        val mapped = df.map((r: Row) => r, df.encoder)
+        assert(mapped.schema == schema)
+        checkAnswer(mapped, rows)
+      }
+    }
+  }
+
+  test("SPARK-63310: prune STRUCT fields next to an OBJECT column") {
+    val objType = SqlObjectType(Array(
+      StructField("A", LongType, nullable = false),
+      StructField("b", new StructType().add("q", IntegerType).add("r", StringType))))
+    val z = new StructType().add("q", IntegerType).add("r", StringType)
+    val objRow = Row(1L, Row(2, "x"))
+    val s = new StructType().add("o", objType).add("m", MapType(StringType, objType)).add("z", z)
+    val schema = new StructType().add("s", s)
+    val row = Row(Row(objRow, Map("k" -> objRow), Row(3, "y")))
+    withSQLConf(SQLConf.SERIALIZER_NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+      val df = spark.createDataFrame(java.util.Arrays.asList(row), schema)
+      val mapped = df.map((r: Row) => r, df.encoder)
+      val out = mapped.select($"s.o", $"s.m", $"s.z.r")
+      val serialized = out.queryExecution.optimizedPlan.collect {
+        case s: SerializeFromObject => s.output.head.dataType.asInstanceOf[StructType]
+      }
+      assert(serialized.map(_("z").dataType.asInstanceOf[StructType].fieldNames.toSeq) ==
+        Seq(Seq("r")))
+      assert(out.schema("o").dataType == objType)
+      checkAnswer(out, Row(objRow, Map("k" -> objRow), "y"))
+    }
+  }
+
+  test("SPARK-63310: toJSON and Row.json with an OBJECT column") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val df = sql("SELECT object('a', 1, 'b', array(object('c', 'x'))) AS o")
+      val json = """{"o":{"a":1,"b":[{"c":"x"}]}}"""
+      assert(df.toJSON.collect().toSeq == Seq(json))
+      assert(df.head().json == json)
     }
   }
 

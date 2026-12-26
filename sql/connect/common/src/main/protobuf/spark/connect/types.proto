@@ -85,8 +85,11 @@ message DataType {
     // A reference to a file, with metadata describing the file.
     File file = 31;
 
+    // A 128-bit universally unique identifier.
+    UUID uuid = 32;
+
     // A fixed-dimension SQL vector, distinct from an array or an MLlib VectorUDT.
-    Vector vector = 32;
+    Vector vector = 33;
   }
 
   // The mode of a File type.
@@ -129,6 +132,10 @@ message DataType {
   message String {
     uint32 type_variation_reference = 1;
     string collation = 2;
+  }
+
+  message UUID {
+    uint32 type_variation_reference = 1;
   }
 
   message Binary {

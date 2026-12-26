@@ -21,6 +21,7 @@ import java.sql.Timestamp
 import java.time.{Duration, LocalDateTime, LocalTime, Period}
 
 import org.apache.spark.internal.config.Tests.IS_TESTING
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.analysis.TypeCoercion._
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
@@ -719,6 +720,43 @@ abstract class TypeCoercionSuiteBase extends AnalysisTest {
         op(timestampLiteral, Cast(timestampNTZLiteral, TimestampType)))
     }
   }
+
+  test("SPARK-62160: nested OBJECT equality coercion") {
+    def obj(fields: StructField*): SqlObjectType = SqlObjectType(fields.toArray)
+    val innerInt = obj(StructField("x", IntegerType, nullable = false))
+    val innerLong = obj(StructField("X", LongType, nullable = true))
+    val outerInt = obj(StructField("n", innerInt, nullable = false))
+    val outerLong = obj(StructField("n", innerLong, nullable = false))
+    val common = obj(StructField("n", obj(StructField("x", LongType)), nullable = false))
+    val left = Literal.create(Row(Row(1)), outerInt)
+    val right = Literal.create(Row(Row(1L)), outerLong)
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      ruleTest(implicitTypeCastsRule, EqualTo(left, right),
+        EqualTo(Cast(left, common), Cast(right, common)))
+      val nullable = obj(StructField("n", obj(StructField("x", IntegerType)), nullable = false))
+      val nullableLiteral = Literal.create(Row(Row(1)), nullable)
+      ruleTest(implicitTypeCastsRule, EqualTo(left, nullableLiteral),
+        EqualTo(Cast(left, nullable), nullableLiteral))
+      val renamed = obj(StructField("n", obj(StructField("y", LongType))))
+      val renamedLiteral = Literal.create(Row(Row(1L)), renamed)
+      val mismatch = EqualTo(left, renamedLiteral)
+      ruleTest(implicitTypeCastsRule, mismatch, mismatch)
+      assert(mismatch.checkInputDataTypes().isFailure)
+      val ordered = obj(StructField("n", obj(StructField("x", IntegerType),
+        StructField("y", IntegerType))))
+      val reordered = obj(StructField("n", obj(StructField("y", IntegerType),
+        StructField("x", IntegerType))))
+      val orderMismatch = EqualTo(Literal.create(Row(Row(1, 2)), ordered),
+        Literal.create(Row(Row(2, 1)), reordered))
+      ruleTest(implicitTypeCastsRule, orderMismatch, orderMismatch)
+      assert(orderMismatch.checkInputDataTypes().isFailure)
+    }
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      val mismatch = EqualTo(left, right)
+      ruleTest(implicitTypeCastsRule, mismatch, mismatch)
+      assert(mismatch.checkInputDataTypes().isFailure)
+    }
+  }
 }
 
 class TypeCoercionSuite extends TypeCoercionSuiteBase {
@@ -1311,6 +1349,64 @@ class TypeCoercionSuite extends TypeCoercionSuiteBase {
     ruleTest(TypeCoercion.ImplicitTypeCasts,
       NumericTypeBinaryOperator(Literal.create(null, NullType), Literal.create(null, NullType)),
       NumericTypeBinaryOperator(Literal.create(null, DoubleType), Literal.create(null, DoubleType)))
+  }
+
+  test("SPARK-62160: OBJECT equality coerces matching attributes field-wise") {
+    def objectType(fields: StructField*): SqlObjectType = SqlObjectType(fields.toArray)
+    val objectInt = objectType(StructField("a", IntegerType, nullable = false))
+    val objectLong = objectType(StructField("a", LongType, nullable = false))
+    val objectNullableInt = objectType(StructField("a", IntegerType, nullable = true))
+    val objectTwo = objectType(
+      StructField("a", IntegerType, nullable = false),
+      StructField("b", StringType, nullable = true))
+    val objectCased = objectType(StructField("A", IntegerType, nullable = false))
+    val objectRenamed = objectType(
+      StructField("a", IntegerType, nullable = false),
+      StructField("c", StringType, nullable = true))
+    val objectReordered = objectType(
+      StructField("b", StringType, nullable = true),
+      StructField("a", IntegerType, nullable = false))
+    val structInt = new StructType().add("a", IntegerType, nullable = false)
+    def lit(dt: SqlObjectType, value: Row): Literal = Literal.create(value, dt)
+
+    // Matching attribute names unify corresponding attribute types like STRUCT fields do.
+    ruleTest(implicitTypeCastsRule,
+      EqualTo(lit(objectInt, Row(1)), lit(objectLong, Row(1L))),
+      EqualTo(Cast(lit(objectInt, Row(1)), objectLong), lit(objectLong, Row(1L))))
+    ruleTest(implicitTypeCastsRule,
+      EqualNullSafe(lit(objectInt, Row(1)), lit(objectLong, Row(1L))),
+      EqualNullSafe(Cast(lit(objectInt, Row(1)), objectLong), lit(objectLong, Row(1L))))
+
+    // Attribute names match under the case-insensitive resolver.
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      ruleTest(implicitTypeCastsRule,
+        EqualTo(lit(objectInt, Row(1)), lit(objectCased, Row(1))),
+        EqualTo(lit(objectInt, Row(1)), Cast(lit(objectCased, Row(1)), objectInt)))
+    }
+
+    // Nullability-only differences unify on the nullable OBJECT.
+    ruleTest(implicitTypeCastsRule,
+      EqualTo(lit(objectInt, Row(1)), Literal.create(null, objectNullableInt)),
+      EqualTo(Cast(lit(objectInt, Row(1)), objectNullableInt),
+        Literal.create(null, objectNullableInt)))
+
+    // A name or attribute-order mismatch is left unchanged for the type check to reject.
+    ruleTest(implicitTypeCastsRule,
+      EqualTo(lit(objectTwo, Row(1, "x")), lit(objectRenamed, Row(1, "x"))),
+      EqualTo(lit(objectTwo, Row(1, "x")), lit(objectRenamed, Row(1, "x"))))
+    ruleTest(implicitTypeCastsRule,
+      EqualTo(lit(objectTwo, Row(1, "x")), lit(objectReordered, Row("x", 1))),
+      EqualTo(lit(objectTwo, Row(1, "x")), lit(objectReordered, Row("x", 1))))
+
+    // Ordering comparisons are not part of the OBJECT equality path.
+    ruleTest(implicitTypeCastsRule,
+      GreaterThan(lit(objectInt, Row(1)), lit(objectLong, Row(1L))),
+      GreaterThan(lit(objectInt, Row(1)), lit(objectLong, Row(1L))))
+
+    // OBJECT and STRUCT remain incompatible types.
+    ruleTest(implicitTypeCastsRule,
+      EqualTo(lit(objectInt, Row(1)), Literal.create(Row(1), structInt)),
+      EqualTo(lit(objectInt, Row(1)), Literal.create(Row(1), structInt)))
   }
 
   test("coalesce casts") {

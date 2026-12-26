@@ -247,8 +247,11 @@ case class StreamingSymmetricHashJoinExec(
     SerializableConfiguration.broadcast(
       sparkContext,
       SessionState.newHadoopConf(sparkContext.hadoopConfiguration, conf))
+  // The confs below are read when the plan is built on the driver. The joiners in tasks use
+  // these values, as a job that runs them need not have the confs of the query.
   private val allowMultipleStatefulOperators =
     conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
+  private val skipNullEqualityKeys = conf.getConf(SQLConf.STREAMING_JOIN_SKIP_NULL_EQUALITY_KEYS)
 
   /**
    * The eviction rules of this join, read when the planner builds it on the driver, from the confs
@@ -1152,7 +1155,7 @@ case class StreamingSymmetricHashJoinExec(
     // instead of being stored. The predicates that evict by the other key also remove such a row
     // that the legacy mode stored, see anotherKeyValuePredicateFunc.
     private[this] val hasNullKey: UnsafeRow => Boolean =
-      if (!conf.getConf(SQLConf.STREAMING_JOIN_SKIP_NULL_EQUALITY_KEYS)) {
+      if (!skipNullEqualityKeys) {
         key => (joinKeyOrdinalForWatermark ++ evictionKeyOrdinal).exists(key.isNullAt)
       } else if (nullCheckedKeyOrdinals.size == joinKeys.size) {
         _.anyNull
@@ -1198,8 +1201,6 @@ case class StreamingSymmetricHashJoinExec(
 
     private[this] var updatedStateRowsCount = 0
     private[this] var numRemovedFromOtherSideDuringJoinCount = 0
-    private[this] val allowMultipleStatefulOperators: Boolean =
-      conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
 
     // When the join condition bounds the column that the value predicate tests, a row with a NULL
     // in it can never match, and `column <= cutoff` never holds for it. For the exceptions, which

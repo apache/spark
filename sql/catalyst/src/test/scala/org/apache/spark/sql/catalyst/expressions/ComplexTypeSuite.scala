@@ -654,6 +654,27 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(accessWithHint.canonicalized == accessWithoutHint.canonicalized)
   }
 
+  test("SPARK-63310: GetStructField over OBJECT") {
+    val objectType = SqlObjectType(Array(
+      StructField("a", IntegerType, nullable = false),
+      StructField("b", StringType, nullable = true)))
+    val objectAttr = AttributeReference("o", objectType)()
+    val access = GetStructField(objectAttr, 0, Some("a"))
+    assert(access.childSchema == StructType(objectType.fields))
+    assert(access.dataType == IntegerType)
+    assert(access.checkInputDataTypes().isSuccess)
+
+    val value = CreateObjectValue(
+      CreateNamedStruct(Seq(
+        Literal("a"), Literal(7),
+        Literal("b"), Literal.create(null, StringType))),
+      objectType)
+    assert(value.dataType == objectType)
+    assert(!value.nullable)
+    checkEvaluation(GetStructField(value, 0, Some("a")), 7)
+    checkEvaluation(GetStructField(value, 1, Some("b")), null)
+  }
+
   test("ExtractValue over FileType: the public fields by name") {
     val file = Literal.create(
       InternalRow(UTF8String.fromString("s3://bucket/a.pdf"), 10L, null,
@@ -1071,6 +1092,132 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
         StructField("it's", IntegerType), StructField("b", StringType))))
       assert(folded.sql == "OBJECT('it\\'s', 1, 'b', 'x')")
     }
+  }
+
+  test("SPARK-62160: OBJECT equality compares matching attributes positionally") {
+    def objectType(fields: StructField*): SqlObjectType = SqlObjectType(fields.toArray)
+    val objectInt = objectType(StructField("a", IntegerType, nullable = false))
+    val objectNullable = objectType(StructField("a", IntegerType, nullable = true))
+    val objectRenamed = objectType(StructField("b", IntegerType, nullable = false))
+    val objectTwo = objectType(
+      StructField("a", IntegerType, nullable = false),
+      StructField("b", StringType, nullable = true))
+    val objectReordered = objectType(
+      StructField("b", StringType, nullable = true),
+      StructField("a", IntegerType, nullable = false))
+    val nested = objectType(StructField("o", objectInt, nullable = true))
+    val empty = objectType()
+    def lit(dt: SqlObjectType, value: Any): Literal = Literal.create(value, dt)
+
+    // Interpreted and codegen evaluation of matching OBJECT values with SQL null semantics.
+    checkEvaluation(EqualTo(lit(objectInt, Row(1)), lit(objectInt, Row(1))), true)
+    checkEvaluation(EqualTo(lit(objectInt, Row(1)), lit(objectInt, Row(2))), false)
+    checkEvaluation(EqualTo(lit(objectInt, Row(1)), lit(objectInt, null)), null)
+    checkEvaluation(EqualNullSafe(lit(objectInt, Row(1)), lit(objectInt, null)), false)
+    checkEvaluation(EqualNullSafe(lit(objectInt, null), lit(objectInt, null)), true)
+    // IS DISTINCT FROM / IS NOT DISTINCT FROM are Not(EqualNullSafe) and EqualNullSafe.
+    checkEvaluation(Not(EqualNullSafe(lit(objectInt, Row(1)), lit(objectInt, null))), true)
+    checkEvaluation(Not(EqualNullSafe(lit(objectInt, Row(1)), lit(objectInt, Row(1)))), false)
+
+    // NULL attributes compare like STRUCT fields: equal nulls, distinct from non-null values.
+    checkEvaluation(EqualTo(lit(objectNullable, Row(null)), lit(objectNullable, Row(null))), true)
+    checkEvaluation(EqualNullSafe(
+      lit(objectNullable, Row(null)), lit(objectNullable, Row(null))), true)
+    checkEvaluation(Not(EqualNullSafe(
+      lit(objectNullable, Row(null)), lit(objectNullable, Row(1)))), true)
+
+    // Empty OBJECT values compare.
+    checkEvaluation(EqualTo(lit(empty, Row()), lit(empty, Row())), true)
+
+    // Nested OBJECT values compare recursively.
+    checkEvaluation(EqualTo(lit(nested, Row(Row(1))), lit(nested, Row(Row(1)))), true)
+    checkEvaluation(EqualTo(lit(nested, Row(Row(1))), lit(nested, Row(Row(2)))), false)
+    checkEvaluation(EqualTo(lit(nested, Row(null)), lit(nested, Row(Row(1)))), false)
+
+    // A name or attribute-order mismatch fails the type check.
+    assert(EqualTo(lit(objectInt, Row(1)), lit(objectRenamed, Row(1)))
+      .checkInputDataTypes().isFailure)
+    assert(EqualTo(lit(objectTwo, Row(1, null)), lit(objectReordered, Row(null, 1)))
+      .checkInputDataTypes().isFailure)
+
+    // Ordering comparisons still reject OBJECT (SPARK-62161 owns ordering).
+    assert(LessThan(lit(objectInt, Row(1)), lit(objectInt, Row(2)))
+      .checkInputDataTypes().asInstanceOf[DataTypeMismatch].errorSubClass ==
+      "INVALID_ORDERING_TYPE")
+
+    // A non-orderable attribute rejects equality too, exactly like STRUCT fields.
+    val objectMap =
+      objectType(StructField("m", MapType(StringType, StringType), nullable = true))
+    assert(EqualTo(lit(objectMap, Row(null)), lit(objectMap, Row(null)))
+      .checkInputDataTypes().asInstanceOf[DataTypeMismatch].errorSubClass ==
+      "INVALID_ORDERING_TYPE")
+
+    // Explicit CAST between distinct OBJECT types stays rejected (SPARK-62168 owns it).
+    assert(Cast(lit(objectInt, Row(1)), objectRenamed).checkInputDataTypes().isFailure)
+
+    // Regression: STRUCT equality stays positional and name-insensitive.
+    val structX = new StructType().add("x", IntegerType, nullable = false)
+    val structY = new StructType().add("y", IntegerType, nullable = false)
+    checkEvaluation(EqualTo(Literal.create(Row(1), structX), Literal.create(Row(1), structY)), true)
+  }
+
+  test("SPARK-62160: tagged nested OBJECT cast runs in interpreted and codegen paths") {
+    val fromInner = SqlObjectType(Array(StructField("x", IntegerType, nullable = false)))
+    val toInner = SqlObjectType(Array(StructField("x", LongType, nullable = false)))
+    val from = SqlObjectType(Array(StructField("n", fromInner, nullable = false)))
+    val to = SqlObjectType(Array(StructField("n", toInner, nullable = false)))
+    val input = BoundReference(0, from, nullable = false)
+    assert(Cast(input, to).checkInputDataTypes().isFailure)
+    val cast = Cast(input, to)
+    cast.setTagValue(Cast.OBJECT_EQUALITY, ())
+    assert(cast.checkInputDataTypes().isSuccess)
+    checkEvaluation(cast, Row(Row(1L)), InternalRow(InternalRow(InternalRow(1))))
+  }
+
+  test("SPARK-62160: an OBJECT cast that changes no value returns its input") {
+    def objectOf(fields: StructField*): SqlObjectType = SqlObjectType(fields.toArray)
+    def tagged(from: DataType, to: DataType): Cast = {
+      val cast = Cast(BoundReference(0, from, nullable = true), to)
+      cast.setTagValue(Cast.OBJECT_EQUALITY, ())
+      assert(cast.checkInputDataTypes().isSuccess)
+      cast
+    }
+    val upper = objectOf(StructField("A", IntegerType, nullable = false))
+    val lower = objectOf(StructField("a", IntegerType, nullable = false))
+    val nullable = objectOf(StructField("a", IntegerType))
+    Seq(
+      upper -> lower,
+      lower -> nullable,
+      objectOf(StructField("n", upper)) -> objectOf(StructField("N", nullable))
+    ).foreach { case (from, to) =>
+      val cast = tagged(from, to)
+      val value = InternalRow(1)
+      assert(cast.eval(InternalRow(value)).asInstanceOf[AnyRef] eq value, s"$from to $to")
+      assert(cast.generatesChildCode, s"$from to $to")
+    }
+
+    // Only the attribute that changes its type is converted.
+    val cast = tagged(
+      objectOf(StructField("n", upper), StructField("w", IntegerType)),
+      objectOf(StructField("n", lower), StructField("w", LongType)))
+    assert(!cast.generatesChildCode)
+    checkEvaluation(cast, Row(Row(1), 2L), InternalRow(InternalRow(InternalRow(1), 2)))
+    checkEvaluation(cast, Row(null, null), InternalRow(InternalRow(null, null)))
+    checkEvaluation(cast, null, InternalRow(null))
+  }
+
+  test("SPARK-62160: OBJECT casts report time zone dependence") {
+    val from = SqlObjectType(Array(StructField("d", DateType)))
+    val to = SqlObjectType(Array(StructField("d", TimestampType)))
+    assert(Cast.needsTimeZone(from, to))
+    assert(!Cast.needsTimeZone(from, from))
+    val child = Literal.create(null, from)
+    val utc = Cast(child, to, Some("UTC"))
+    val pacific = Cast(child, to, Some("America/Los_Angeles"))
+    utc.setTagValue(Cast.OBJECT_EQUALITY, ())
+    pacific.setTagValue(Cast.OBJECT_EQUALITY, ())
+    assert(!utc.contextIndependentFoldable)
+    assert(utc.canonicalized != pacific.canonicalized)
   }
 
   test("SPARK-57736: CreateNamedStruct.dataType is null-safe when a field name is null") {

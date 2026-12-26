@@ -286,8 +286,8 @@ object DescribeRelationJsonCommand {
           "value_type" -> jsonType(mapType.valueType),
           "value_nullable" -> JBool(mapType.valueContainsNull)
         )
-      case structType: StructType =>
-        val fieldsJson = structType.fields.map { field =>
+      case StructLike(fields) =>
+        val fieldsJson = fields.map { field =>
           val baseJson = List(
             "name" -> JString(field.name),
             "type" -> jsonType(field.dataType),
@@ -299,7 +299,7 @@ object DescribeRelationJsonCommand {
           JObject(baseJson ++ commentJson ++ defaultJson: _*)
         }.toList
         JObject(
-          "name" -> JString("struct"),
+          "name" -> JString(dataType.typeName),
           "fields" -> JArray(fieldsJson)
         )
       case decimalType: DecimalType =>
