@@ -62,6 +62,31 @@ public class RocksDBSuite {
   }
 
   @Test
+  public void testFlushBeforeReopen() throws Exception {
+    List<CustomType1> values = new ArrayList<>();
+    for (int i = 0; i < 100; i++) {
+      CustomType1 value = createCustomType1(i);
+      value.name = "shared";
+      db.write(value);
+      values.add(value);
+    }
+    db.setMetadata(values.get(0));
+    db.flush();
+    assertTrue(Arrays.stream(dbpath.listFiles()).anyMatch(f -> f.getName().endsWith(".sst")));
+    db.close();
+    db = new RocksDB(dbpath);
+
+    assertEquals(values.get(0), db.getMetadata(CustomType1.class));
+    assertEquals(100L, db.count(CustomType1.class));
+    assertEquals(100L, db.count(CustomType1.class, "name", "shared"));
+    for (CustomType1 value : values) {
+      assertEquals(value, db.read(CustomType1.class, value.key));
+    }
+    db.close();
+    assertThrows(IllegalStateException.class, () -> db.flush());
+  }
+
+  @Test
   public void testReopenAndVersionCheckDb() throws Exception {
     db.close();
     db = null;
