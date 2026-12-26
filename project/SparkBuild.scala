@@ -1070,14 +1070,36 @@ object SparkProtobuf {
 
     (Test / PB.protoSources) += (Test / sourceDirectory).value / "resources" / "protobuf",
 
-    (Test / PB.protocOptions) += "--include_imports",
-
     (Test / PB.targets) := Seq(
-      PB.gens.java -> target.value / "generated-test-sources",
-      PB.gens.descriptorSet -> target.value / "generated-test-sources/descriptor-set-sbt.desc",
-      // The above creates single descriptor file with all the proto files. This is different from
-      // Maven, which create one descriptor file for each proto file.
+      PB.gens.java -> target.value / "generated-test-sources"
     ),
+
+    // Match Maven: each test descriptor contains only its own schema and its imports.
+    (Test / PB.generate) := {
+      val generated = (Test / PB.generate).value
+      val protoc = PB.protocExecutable.value
+      val out = target.value / "generated-test-sources"
+      val protos = ((Test / PB.protoSources).value ** "*.proto").get
+      val includes = (Test / PB.includePaths).value.filter(_.isDirectory)
+      val cacheDir = streams.value.cacheDirectory / "test-descriptors"
+      val cached = FileFunction.cached(cacheDir, FilesInfo.hash, FilesInfo.exists) { _: Set[File] =>
+        IO.createDirectory(out)
+        val descriptors = protos.map { proto =>
+          val desc = out / (proto.base + ".desc")
+          val args = Seq(
+            protoc.getAbsolutePath, "--include_imports", s"--descriptor_set_out=$desc") ++
+            includes.map(dir => s"-I$dir") :+ proto.getAbsolutePath
+          if (scala.sys.process.Process(args).! != 0) {
+            sys.error(s"Failed to generate descriptor for $proto")
+          }
+          desc
+        }.toSet
+        IO.delete((out * "*.desc").get.toSet -- descriptors)
+        descriptors
+      }
+      cached((includes ** "*.proto").get.toSet + protoc)
+      generated
+    },
 
     (assembly / test) := { },
 
