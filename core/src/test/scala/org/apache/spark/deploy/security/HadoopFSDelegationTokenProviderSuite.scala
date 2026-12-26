@@ -23,7 +23,8 @@ import org.scalatest.matchers.must.Matchers
 import org.scalatest.matchers.should.Matchers._
 
 import org.apache.spark.{SparkConf, SparkFunSuite}
-import org.apache.spark.internal.config.{STAGING_DIR, SUBMIT_DEPLOY_MODE}
+import org.apache.spark.internal.config.{KERBEROS_FILESYSTEMS_TO_ACCESS, STAGING_DIR,
+  SUBMIT_DEPLOY_MODE}
 
 class HadoopFSDelegationTokenProviderSuite extends SparkFunSuite with Matchers {
   test("hadoopFSsToAccess should return defaultFS even if not configured") {
@@ -41,5 +42,19 @@ class HadoopFSDelegationTokenProviderSuite extends SparkFunSuite with Matchers {
     )
     val result = HadoopFSDelegationTokenProvider.hadoopFSsToAccess(sparkConf, hadoopConf)
     result should be (expected)
+  }
+
+  test("hadoopFSsToAccess with one bad URI should not kill token acquisition for the rest") {
+    val sparkConf = new SparkConf()
+    val defaultFS = "hdfs://localhost:8020"
+    val validFS = "hdfs://localhost:8020"
+    // Use an unregistered scheme so getFileSystem() reliably throws
+    val badFS = "noSuchFs://authority/path"
+    sparkConf.set(KERBEROS_FILESYSTEMS_TO_ACCESS, Seq(validFS, badFS))
+    val hadoopConf = new Configuration()
+    hadoopConf.set("fs.defaultFS", defaultFS)
+    val result = HadoopFSDelegationTokenProvider.hadoopFSsToAccess(sparkConf, hadoopConf)
+    result should contain (new Path(validFS).getFileSystem(hadoopConf))
+    result should contain (new Path(defaultFS).getFileSystem(hadoopConf))
   }
 }
