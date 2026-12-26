@@ -82,12 +82,12 @@ object ExtractValue {
    *       Array        |   Integral type    |         GetArrayItem
    *        Map         |   map key type     |         GetMapValue
    *
-   * A FILE shares the GetStructField row because it is physically a struct of
-   * `FileType.FIELDS`: `GetStructField.childSchema` unwraps it, so evaluation and code
-   * generation handle it as a struct. A FILE is not pruned to the fields that are read, so code
-   * that walks GetStructField chains and assumes or builds a struct child, such as schema
-   * pruning, nested column aliasing and star EXCEPT, needs a FileType case that keeps the FILE
-   * whole.
+   * A FILE or OBJECT shares the GetStructField row because it is physically a struct, of
+   * `FileType.FIELDS` or of the OBJECT's attributes: `GetStructField.childSchema` unwraps it, so
+   * evaluation and code generation handle it as a struct. Neither is pruned to the fields that are
+   * read, so code that walks GetStructField chains and assumes or builds a struct child, such as
+   * schema pruning, nested column aliasing and star EXCEPT, needs a FileType case and a
+   * SqlObjectType case that keep the FILE or OBJECT whole.
    */
   def extractValue(
       child: Expression,

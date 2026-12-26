@@ -196,7 +196,7 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
       .analyze
     comparePlans(directOptimized, directExpected)
 
-    // An outside OBJECT field read next to a pushed generator field still pushes the struct field.
+    // An outside OBJECT field read next to a pushed generator field aliases outObj.a and pushes n.
     val outsideObj = AttributeReference("outObj", objType)()
     val mixedRel = LocalRelation(outsideObj, docs)
     val mixedQuery = mixedRel
@@ -207,12 +207,40 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
     assert(mixedOptimized.resolved)
     val mixedAliases = collectGeneratedAliases(mixedOptimized)
     val mixedExpected = mixedRel
-      .select($"outObj", $"docs".getField("n").as(mixedAliases(0)))
-      .generate(Explode($"${mixedAliases(0)}"), unrequiredChildIndex = Seq(1),
+      .select(
+        $"outObj".getField("a").as(mixedAliases(0)),
+        $"docs".getField("n").as(mixedAliases(1)))
+      .generate(Explode($"${mixedAliases(1)}"), unrequiredChildIndex = Seq(1),
         outputNames = Seq("d"))
-      .select($"d".as("d.n"), $"outObj".getField("a").as("outObj.a"))
+      .select($"d".as("d.n"), $"${mixedAliases(0)}".as("outObj.a"))
       .analyze
     comparePlans(mixedOptimized, mixedExpected)
+
+    // Reading a nested struct field inside an OBJECT attribute (`d.o.s.x`) pushes `d.o`.
+    val nestedStruct = StructType(Seq(
+      StructField("p", IntegerType),
+      StructField("x", IntegerType)))
+    val objWithStruct = SqlObjectType(Array(
+      StructField("s", nestedStruct),
+      StructField("extra", IntegerType)))
+    val nestedDocs = AttributeReference("docs", ArrayType(StructType(Seq(
+      StructField("o", objWithStruct),
+      StructField("n", IntegerType)))))()
+    val nestedRel = LocalRelation(AttributeReference("id", IntegerType)(), nestedDocs)
+    val nestedQuery = nestedRel
+      .generate(Explode(nestedDocs), outputNames = Seq("d"))
+      .select($"d".getField("o").getField("s").getField("x"))
+      .analyze
+    val nestedOptimized = Optimize.execute(nestedQuery)
+    assert(nestedOptimized.resolved)
+    val nestedAliases = collectGeneratedAliases(nestedOptimized)
+    val nestedExpected = nestedRel
+      .select($"docs".getField("o").as(nestedAliases(0)))
+      .generate(Explode($"${nestedAliases(0)}"), unrequiredChildIndex = Seq(0),
+        outputNames = Seq("d"))
+      .select($"d".getField("s").getField("x").as("d.o.s.x"))
+      .analyze
+    comparePlans(nestedOptimized, nestedExpected)
   }
 
   test("A FileType field read in a struct that a generator produces pushes the FILE") {

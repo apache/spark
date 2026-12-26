@@ -325,6 +325,7 @@ object NestedColumnAliasing {
     // A FILE counts its fields, so that accessing one of them, such as `f.uri`, is aliased.
     case _: FileType => FileType.FIELDS.length
     case StructType(fields) => fields.map(f => totalFieldNum(f.dataType)).sum
+    case SqlObjectType(fields) => fields.map(f => totalFieldNum(f.dataType)).sum
     case ArrayType(elementType, _) => totalFieldNum(elementType)
     case MapType(keyType, valueType, _) => totalFieldNum(keyType) + totalFieldNum(valueType)
     case _ => 1 // UDT and others
@@ -389,13 +390,14 @@ object GeneratorNestedColumnAliasing {
       val pushedThrough = NestedColumnAliasing.rewritePlanWithAliases(
         plan, attrToExtractValuesNotOnGenerator)
 
-      // A FILE or OBJECT is not pruned, so a field extractor cannot be pushed into one that the
-      // generator produces directly, such as an element of an `ARRAY<FILE>` or `ARRAY<OBJECT>`:
-      // there is no field of the element to push it out of. One read out of a field of the element
-      // is different, even when a lookup reads it, such as `d.files[0].uri`: the pushed field is
-      // the one that holds it (`docs.files`), the reads above the generator are redirected onto
-      // the retyped output, and the `hasStaleRead` check below keeps the input whole if a read is
-      // left on the old type. The project list is walked only when the generator output holds one.
+      // A FILE or OBJECT is not pruned, so a field extractor cannot be pushed into a FILE or
+      // OBJECT that the generator produces directly, such as an element of an `ARRAY<FILE>` or
+      // `ARRAY<OBJECT>`: there is no field of the element to push the FILE or OBJECT out of. A
+      // FILE or OBJECT read out of a field of the element is different, even when a lookup reads
+      // it, such as `d.files[0].uri`: the pushed field is the one that holds it (`docs.files`),
+      // the reads above the generator are redirected onto the retyped output, and the
+      // `hasStaleRead` check below keeps the input whole if a read is left on the old type. The
+      // project list is walked only when the generator output holds a FILE or OBJECT.
       def isOpaque(dt: DataType): Boolean =
         dt.isInstanceOf[FileType] || dt.isInstanceOf[SqlObjectType]
       val accessesGeneratorOpaqueField =
@@ -427,9 +429,11 @@ object GeneratorNestedColumnAliasing {
         // (nested GetStructField including the current level, all other nested GetStructField)
         def helper(e: Expression): (Seq[Expression], Seq[Expression]) = e match {
           case _: AttributeReference => (Seq(e), Seq.empty)
-          // A FILE or OBJECT is not pruned into its fields, so the chain ends there.
+          // A FILE or OBJECT is not pruned into its fields, so the chain ends there for every
+          // enclosing level.
           case gsf: GetStructField if isOpaque(gsf.child.dataType) =>
-            helper(gsf.child)
+            val child_res = helper(gsf.child)
+            (Seq.empty, child_res._1 ++ child_res._2)
           case gsf: GetStructField =>
             val child_res = helper(gsf.child)
             (child_res._1.map(p => gsf.withNewChildren(Seq(p))), child_res._2)

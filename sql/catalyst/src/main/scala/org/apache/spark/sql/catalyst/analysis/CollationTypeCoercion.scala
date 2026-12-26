@@ -137,6 +137,14 @@ object CollationTypeCoercion extends SQLConfHelper {
       case Some(newDataType) if newDataType != expr.dataType =>
         assert(!newDataType.existsRecursively(_.isInstanceOf[StringTypeWithContext]))
 
+        if (objectTypeChanged(expr.dataType, newDataType)) {
+          expr match {
+            case _: Literal =>
+            case cast: Cast if cast.child.dataType == NullType =>
+            case _ => return expr
+          }
+        }
+
         expr match {
           case lit: Literal if stringConstraintChanged(lit.dataType, newDataType) =>
             Cast(lit, newDataType, timeZoneId = Some(conf.sessionLocalTimeZone))
@@ -158,6 +166,21 @@ object CollationTypeCoercion extends SQLConfHelper {
       case _ =>
         expr
     }
+  }
+
+  /**
+   * True when `from` and `to` differ inside an OBJECT type at any depth of nesting.
+   * Cast does not yet convert between distinct OBJECT types, so collation coercion leaves
+   * non-literal / non-null-cast OBJECT operands unchanged.
+   */
+  private def objectTypeChanged(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (f: SqlObjectType, t: SqlObjectType) => f != t
+    case (ArrayType(fe, _), ArrayType(te, _)) => objectTypeChanged(fe, te)
+    case (MapType(fk, fv, _), MapType(tk, tv, _)) =>
+      objectTypeChanged(fk, tk) || objectTypeChanged(fv, tv)
+    case (StructType(ff), StructType(tf)) if ff.length == tf.length =>
+      ff.zip(tf).exists { case (l, r) => objectTypeChanged(l.dataType, r.dataType) }
+    case _ => false
   }
 
   /**

@@ -109,8 +109,10 @@ case class ProjectionOverSchema(schema: StructType, output: AttributeSet) {
         getProjection(child).map(projection => knownNotContainsNull.copy(child = projection))
       case GetStructFieldObject(child, field: StructField) =>
         getProjection(child).map(p => (p, p.dataType)).map {
+          case (projection, projSchema: StructType) =>
+            GetStructField(projection, projSchema.fieldIndex(field.name))
           // An OBJECT is not pruned (see SelectedField), so this keeps its ordinal.
-          case (projection, StructLike(fields)) =>
+          case (projection, SqlObjectType(fields)) =>
             GetStructField(projection, StructType(fields).fieldIndex(field.name))
           // A FILE is not pruned, so its field keeps its ordinal in FileType.FIELDS (see
           // GetStructField.childSchema).
@@ -188,8 +190,10 @@ case class ProjectionOverSchema(schema: StructType, output: AttributeSet) {
       case GetStructFieldObject(child, field: StructField) =>
         project(child).map { projection =>
           projection.dataType match {
+            case projSchema: StructType =>
+              GetStructField(projection, projSchema.fieldIndex(field.name))
             // An OBJECT is not pruned (see SchemaPruning), so this keeps its ordinal.
-            case StructLike(fields) =>
+            case SqlObjectType(fields) =>
               GetStructField(projection, StructType(fields).fieldIndex(field.name))
             case _: FileType =>
               GetStructField(projection, FileType.asStruct.fieldIndex(field.name))

@@ -692,7 +692,7 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(a == GetStructField(obj, 0, Some("a")))
     assert(a.dataType == IntegerType)
     checkEvaluation(a, 7)
-    checkEvaluation(extract(obj, "A"), 7)
+    checkEvaluation(extract(obj, "A", caseInsensitiveResolution), 7)
     checkEvaluation(extract(obj, "b"), null)
     checkEvaluation(extract(extract(obj, "inner"), "x"), 3)
     // A NULL OBJECT yields NULL fields.
