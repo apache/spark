@@ -49,6 +49,7 @@ import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelationWithTable}
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2ScanRelation}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
+import org.apache.spark.sql.functions.expr
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.internal.SQLConf.{PARTITION_OVERWRITE_MODE, PartitionOverwriteMode, V2_SESSION_CATALOG_IMPLEMENTATION}
 import org.apache.spark.sql.sources.SimpleScanSource
@@ -3268,6 +3269,46 @@ class DataSourceV2SQLSuiteV1Filter
         parameters = Map(
           "tableName" -> "`spark_catalog`.`default`.`tbl`",
           "operation" -> "MERGE INTO TABLE"))
+    }
+  }
+
+  test("SPARK-63064: UPDATE and MERGE INTO TABLE: nested CHAR columns") {
+    withSQLConf(
+        SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "false") {
+      withTable("tbl") {
+        sql(
+          """CREATE TABLE tbl (id BIGINT, s STRUCT<f: CHAR(3)>, a ARRAY<CHAR(3)>,
+            |  m MAP<STRING, CHAR(3)>) USING parquet""".stripMargin)
+        checkError(
+          exception = intercept[SparkUnsupportedOperationException] {
+            sql("UPDATE tbl SET id = 1")
+          },
+          condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          parameters = Map(
+            "tableName" -> "`spark_catalog`.`default`.`tbl`",
+            "operation" -> "UPDATE TABLE"))
+        checkError(
+          exception = intercept[SparkUnsupportedOperationException] {
+            sql("MERGE INTO tbl USING source ON tbl.id = source.id WHEN MATCHED THEN DELETE")
+          },
+          condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          parameters = Map(
+            "tableName" -> "`spark_catalog`.`default`.`tbl`",
+            "operation" -> "MERGE INTO TABLE"))
+        withTempView("v") {
+          val table = spark.table("tbl")
+          val transformed = expr("transform(a, x -> upper(x))").as("a", table.schema("a").metadata)
+          table.select(table("id"), table("s"), transformed, table("m"))
+            .createOrReplaceTempView("v")
+          checkError(
+            exception = intercept[SparkUnsupportedOperationException] {
+              sql("UPDATE v SET id = 1")
+            },
+            condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+            parameters = Map("tableName" -> "`unknown`", "operation" -> "UPDATE TABLE"))
+        }
+      }
     }
   }
 
