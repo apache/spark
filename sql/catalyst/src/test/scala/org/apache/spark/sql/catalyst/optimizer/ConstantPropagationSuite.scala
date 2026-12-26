@@ -327,6 +327,37 @@ class ConstantPropagationSuite extends PlanTest {
     comparePlans(Optimize.execute(lengthOfTrimmed), lengthOfTrimmed)
   }
 
+  test("SPARK-63132: Do not fold an expression that tells -0.0 from 0.0 with a zero constant") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      // A row with `x` = -0.0 passes `x = 0.0`, but `CAST(x AS STRING)` is '-0.0' on it.
+      val doubles = LocalRelation($"x".double, $"y".double)
+      val floats = LocalRelation($"f".float)
+      def signed(e: Expression): Expression = Cast(e, StringType) === "-0.0"
+      Seq(
+        doubles.where($"x" === 0.0 && signed($"x")),
+        doubles.where($"x" === -0.0 && Cast($"x", StringType) === "0.0"),
+        doubles.where(signed($"x") && $"x" === 0.0),
+        // `pow(-0.0, -1.0)` is -Infinity and `pow(0.0, -1.0)` is Infinity.
+        doubles.where($"x" === 0.0 && Pow($"x", Literal(-1.0)) < 0.0),
+        // Also where all of the attributes under the operator get a constant.
+        doubles.where($"x" === 0.0 && $"y" === 1.0 && signed($"x" * $"y")),
+        doubles.where($"x" === 0.0 && $"y" === 0.0 && signed($"x" + $"y")),
+        floats.where($"f" === 0.0f && signed($"f"))
+      ).foreach { query =>
+        val analyzed = query.analyze
+        comparePlans(Optimize.execute(analyzed), analyzed)
+      }
+      // But it is folded where it gives the same value with either sign of the zero, or where
+      // the constant is not a zero.
+      comparePlans(
+        Optimize.execute(doubles.where($"x" === 0.0 && Pow($"x", Literal(2.0)) > 0.0).analyze),
+        doubles.where(Literal(false)).analyze)
+      comparePlans(
+        Optimize.execute(doubles.where($"x" === 1.0 && signed($"x")).analyze),
+        doubles.where(Literal(false)).analyze)
+    }
+  }
+
   // SPARK-61437: the columns of the projection below that can fail.
   private val stringIds = LocalRelation($"s".string, $"id".long, $"x".long)
   private def castS: Expression = $"s".cast(IntegerType)
@@ -475,20 +506,23 @@ class ConstantPropagationSuite extends PlanTest {
         If($"y" > 0.0, Cast($"d", StringType), Literal("a")) === "-0.0" && $"d" === 0.0,
         If($"y" > 0.0, signed($"d"), Literal(false)) && $"d" === 0.0,
         Concat(Seq(Cast($"d", StringType), Cast($"y", StringType))) === "-0.01.0" &&
-          $"d" === 0.0
+          $"d" === 0.0,
+        // Also where all of the attributes under such an operator get a constant, as
+        // `replaceConstants` does not fold the operator then, e.g. `pow(-0.0, -1.0)` is
+        // -Infinity and `pow(0.0, -1.0)` is Infinity.
+        Pow($"d", Literal(-1.0)) < 0.0 && $"d" === 0.0,
+        Cast($"d", StringType) === "0.0" && tenDividedBy($"y") > 0.0 && $"d" === 0.0,
+        signed($"d" + $"e") && $"d" === 0.0 && $"e" === 0.0
       ).foreach(condition => checkOrdered(withE, condition, condition))
       Seq(
-        // But where all of the attributes under such an operator get a constant, they are
-        // replaced, as `replaceConstants` folds the operator then, although `pow(-0.0, -1.0)` is
-        // -Infinity and `pow(0.0, -1.0)` is Infinity.
-        (Pow($"d", Literal(-1.0)) < 0.0 && $"d" === 0.0) -> Literal(false),
-        (Cast($"d", StringType) === "0.0" && tenDividedBy($"y") > 0.0 && $"d" === 0.0) ->
-          (tenDividedBy($"y") > 0.0 && $"d" === 0.0),
-        (signed($"d" + $"e") && $"d" === 0.0 && $"e" === 0.0) -> Literal(false),
-        // Also where the constant of another one is put in by `replaceConstants`.
-        (signed($"d" * $"y") && $"d" === 0.0 && $"y" === 1.0) -> Literal(false),
+        // Also where the constant of another one is put in by `replaceConstants`, where the
+        // equality over it goes first.
+        (signed($"d" * $"y") && $"d" === 0.0 && $"y" === 1.0) ->
+          ($"y" === 1.0 && signed($"d" * $"y") && $"d" === 0.0),
         (Cast($"d" * $"y", StringType) === "0.0" && $"d" === 0.0 && $"y" === 1.0) ->
-          ($"y" === 1.0 && $"d" === 0.0),
+          ($"y" === 1.0 && Cast($"d" * $"y", StringType) === "0.0" && $"d" === 0.0),
+        // But it is folded where it gives the same value with either sign of the zero.
+        (Pow($"d", Literal(2.0)) > 0.0 && $"d" === 0.0) -> Literal(false),
         // And so it is under an operator that gives equal results for equal values, also under
         // arithmetic that can fail, as a division by either zero fails.
         ($"d" + $"y" > 1.0 && $"d" === 0.0) -> (Literal(0.0) + $"y" > 1.0 && $"d" === 0.0),
@@ -497,18 +531,17 @@ class ConstantPropagationSuite extends PlanTest {
         // Any other value is equal only to itself.
         (signed($"d" * $"y") && $"d" === 1.0) -> (signed(Literal(1.0) * $"y") && $"d" === 1.0)
       ).foreach { case (condition, expected) => checkOrdered(withE, condition, expected) }
-      // It folds where `replaceConstants` reaches on the condition as written, also where the
-      // constant of another column that can fail makes the operand after it one that can not
-      // fail, so this is FALSE.
+      // The constant of another column that can fail goes into the operand after it, where
+      // `replaceConstants` reaches on the condition as written, but `d` stays.
       val withD = projected.select($"s", $"id", $"x", $"i", $"s".cast(DoubleType).as("d"))
       checkOrdered(withD, (signed($"d") || tenDividedBy($"i") > 100.0) && $"d" === 0.0 &&
-        $"i" === 1, Literal(false))
+        $"i" === 1, signed($"d") && $"d" === 0.0 && $"i" === 1)
       // Also a FLOAT.
       val floats = stringIds.select($"x".cast(FloatType).as("y"), $"s".cast(FloatType).as("f"))
       val signedFloat = floats.where($"f" === 0.0f && signed($"f" * $"y")).analyze
       comparePlans(Optimize.execute(signedFloat), signedFloat)
-      // And a struct with a DOUBLE in it, whose fields the check does not look at, but which is
-      // replaced where it is the only attribute under such an operator.
+      // And a struct with a DOUBLE in it, whose fields the check does not look at, also where it
+      // is the only attribute under such an operator.
       val structs = stringIds.select($"x".cast(DoubleType).as("y"),
         CreateNamedStruct(Seq(Literal("a"), $"s".cast(DoubleType))).as("t"))
       val oneStruct = Literal.create(InternalRow(1.0), new StructType().add("a", DoubleType))
@@ -516,8 +549,9 @@ class ConstantPropagationSuite extends PlanTest {
         Cast(CreateNamedStruct(Seq(Literal("a"), $"t", Literal("b"), $"y")), StringType) ===
           "{{-0.0}, 1.0}").analyze
       comparePlans(Optimize.execute(signedStruct), signedStruct)
-      checkOrdered(structs, $"t" === oneStruct && Cast($"t", StringType) === "{-0.0}",
-        Literal(false))
+      val castStruct = structs.where($"t" === oneStruct &&
+        Cast($"t", StringType) === "{-0.0}").analyze
+      comparePlans(Optimize.execute(castStruct), castStruct)
     }
   }
 
