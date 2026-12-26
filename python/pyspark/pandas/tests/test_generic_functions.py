@@ -14,10 +14,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+from unittest import mock
+
 import numpy as np
 import pandas as pd
 
 import pyspark.pandas as ps
+from pyspark.pandas.base import IndexOpsMixin
 from pyspark.testing.pandasutils import PandasOnSparkTestCase, TestUtils
 
 
@@ -92,6 +95,37 @@ class GenericFunctionsTestsMixin:
         self.assert_eq(pdf.prod(skipna=False), psdf.prod(skipna=False))
         self.assert_eq(pdf.prod(min_count=3), psdf.prod(min_count=3))
         self.assert_eq(pdf.prod(skipna=False, min_count=3), psdf.prod(skipna=False, min_count=3))
+
+    def test_skipna_false_checks_columns_together(self):
+        pdf = pd.DataFrame(
+            {
+                "a": [1.0, np.nan, 3.0],
+                "b": [1, 2, 3],
+                "c": [True, False, True],
+                "d": ["x", None, "z"],
+            }
+        )
+        psdf = ps.from_pandas(pdf)
+        checks = []
+        hasnans = IndexOpsMixin.hasnans.fget
+
+        # Wraps the real property only to count the per-column checks, each of which is a Spark job.
+        def counting_hasnans(psser):
+            checks.append(psser.name)
+            return hasnans(psser)
+
+        with ps.option_context("compute.eager_check", True):
+            for columns in [["a", "b", "c", "d"], ["b", "c"], ["d"]]:
+                with self.subTest(columns=columns):
+                    checks.clear()
+                    with mock.patch.object(IndexOpsMixin, "hasnans", property(counting_hasnans)):
+                        actual = psdf[columns].sum(skipna=False, numeric_only=True)
+                    self.assertEqual(checks, [])
+                    self.assert_eq(actual, pdf[columns].sum(skipna=False, numeric_only=True))
+
+            # Empty columns have no missing values.
+            psdf, pdf = psdf[["a", "b"]].head(0), pdf[["a", "b"]].head(0)
+            self.assert_eq(psdf.sum(skipna=False), pdf.sum(skipna=False))
 
 
 class GenericFunctionsTests(GenericFunctionsTestsMixin, PandasOnSparkTestCase, TestUtils):
