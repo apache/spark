@@ -164,18 +164,18 @@ object EvaluatePython {
         sizeAcc.foreach(_.addValue(g.numBytes.toLong))
         STUtils.deserializeGeog(g, gt)
 
-      // Python map keys must be hashable even when BINARY uses bytearray. UuidType
-      // reconstructs uuid.UUID from the immutable network-order bytes on the Python side.
-      case (bytes: Array[Byte], UuidType) =>
-        sizeAcc.foreach(_.addValue(bytes.length.toLong))
-        new BytesWrapper(bytes)
-
-      case (bytes: Array[Byte], BinaryType) =>
-        sizeAcc.foreach(_.addValue(bytes.length.toLong))
-        if (binaryAsBytes) {
-          new BytesWrapper(bytes)
-        } else {
-          bytes
+      case (bytes: Array[Byte], dt) =>
+        dt match {
+          case BinaryType =>
+            sizeAcc.foreach(_.addValue(bytes.length.toLong))
+            if (binaryAsBytes) new BytesWrapper(bytes) else bytes
+          case UuidType =>
+            // UUID map keys must be hashable even when BINARY uses bytearray.
+            sizeAcc.foreach(_.addValue(bytes.length.toLong))
+            new BytesWrapper(bytes)
+          case _ =>
+            sizeAcc.foreach(_.addLeaf(bytes))
+            bytes
         }
 
       case (v: TimestampNanosVal, _: AnyTimestampNanoType) =>
