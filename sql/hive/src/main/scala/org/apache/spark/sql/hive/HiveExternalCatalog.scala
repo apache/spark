@@ -1147,8 +1147,9 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
       table: String,
       parts: Seq[CatalogTablePartition],
       ignoreIfExists: Boolean): Unit = withClient {
-    requireTableExists(db, table)
 
+    // DO NOT need to check whether the table exists separately
+    // because getTable will also throw exception if the table does not exist.
     val tableMeta = getTable(db, table)
     val partitionColumnNames = tableMeta.partitionColumnNames
     val tablePath = new Path(tableMeta.location)
