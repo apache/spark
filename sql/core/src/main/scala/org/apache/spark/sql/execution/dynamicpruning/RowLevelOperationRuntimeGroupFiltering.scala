@@ -39,7 +39,8 @@ import org.apache.spark.util.ArrayImplicits._
  * allows data sources to filter groups at runtime. If the primary scan in a row-level operation
  * supports runtime filtering, this rule will inject a subquery to find all rows that match the
  * condition so that data sources know exactly which groups have changes. A built-in file scan is
- * the exception, see `canInjectGroupFilters`.
+ * the exception, see `canInjectGroupFilters`. Operations that deal with deltas of rows only filter
+ * by attributes that cannot be null, see `nonNullableFilterAttrs`.
  *
  * Note that this rule is also beneficial for operations that deal with deltas of rows. Even if
  * the data source is capable of handling specific changes, it is useful to first discard entire
@@ -63,7 +64,12 @@ class RowLevelOperationRuntimeGroupFiltering(optimizeSubqueries: Rule[LogicalPla
     case DeltaBasedRowLevelOperation(writeDelta, _, Some(cond),
         r: DataSourceV2ScanRelation)
         if canInjectGroupFilters(cond, r) =>
-      injectGroupFilters(writeDelta, cond, r.scan, r.declaredRuntimeFilterAttrs)
+      val filterAttrs = nonNullableFilterAttrs(r)
+      if (filterAttrs.nonEmpty) {
+        injectGroupFilters(writeDelta, cond, r.scan, filterAttrs)
+      } else {
+        writeDelta
+      }
   }
 
   private def canInjectGroupFilters(
@@ -77,6 +83,19 @@ class RowLevelOperationRuntimeGroupFiltering(optimizeSubqueries: Rule[LogicalPla
       // directory with a null partition value, so the scan's pruning would drop it, and a
       // delta-based write would miss the matching rows there.
       !scanRelation.scan.isInstanceOf[RuntimePartitionPruningFileScan]
+  }
+
+  /**
+   * Returns the filter attributes a delta-based operation can prune by. A delta-based write
+   * changes only the rows its scan returns, and the group filter's IN is never true for a null
+   * key, so pruning by a nullable attribute would skip the matching rows whose key is null.
+   * Pruning by the remaining attributes still keeps every group that holds a matching row.
+   */
+  private def nonNullableFilterAttrs(
+      scanRelation: DataSourceV2ScanRelation): Array[NamedReference] = {
+    scanRelation.declaredRuntimeFilterAttrs.filterNot { ref =>
+      V2ExpressionUtils.resolveRef[NamedExpression](ref, scanRelation).nullable
+    }
   }
 
   private def injectGroupFilters(

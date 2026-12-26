@@ -83,7 +83,7 @@ class DeltaBasedMergeIntoTableSuite extends DeltaBasedMergeIntoTableSuiteBase {
     sql(s"INSERT INTO $sourceNameAsString VALUES (1, 'hr'), (3, 'software'), (5, 'hr')")
 
     Seq(sourceNameAsString, s"(SELECT pk, dep FROM $sourceNameAsString)").foreach { source =>
-      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING NOT NULL",
         """{ "pk": 1, "salary": 100, "dep": "hr" }
           |{ "pk": 2, "salary": 200, "dep": "hr" }
           |{ "pk": 3, "salary": 300, "dep": "software" }
@@ -141,7 +141,7 @@ class DeltaBasedMergeIntoTableSuite extends DeltaBasedMergeIntoTableSuiteBase {
 
   private def checkMergeRuntimeGroupFiltering(): Unit = {
     withTempView("source") {
-      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING NOT NULL",
         """{ "pk": 1, "salary": 100, "dep": "hr" }
           |{ "pk": 2, "salary": 200, "dep": "hr" }
           |{ "pk": 3, "salary": 300, "dep": "hr" }
@@ -178,7 +178,7 @@ class DeltaBasedMergeIntoTableSuite extends DeltaBasedMergeIntoTableSuiteBase {
 
   test("SPARK-60668: merge runtime group filtering with metadata column in ON condition") {
     withTempView("source") {
-      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING NOT NULL",
         """{ "pk": 1, "salary": 100, "dep": "hr" }
           |{ "pk": 2, "salary": 200, "dep": "hr" }
           |{ "pk": 3, "salary": 300, "dep": "software" }
