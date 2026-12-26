@@ -18,7 +18,9 @@
 package org.apache.spark.sql.catalyst.util
 
 import org.apache.spark.{SparkException, SparkFunSuite, SparkThrowable}
+import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, PythonUDF}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.errors.DataTypeErrors
 import org.apache.spark.sql.internal.{DefaultSqlApiConf, SQLConf}
@@ -271,6 +273,38 @@ class TypeUtilsSuite extends SparkFunSuite with SQLHelper {
     val schema = new StructType().add("a", ArrayType(StringType))
     TypeUtils.failUnsupportedDataType(schema, conf)
     TypeUtils.failIfPythonTypeDisabled(schema, conf)
+  }
+
+  test("SPARK-62609: Python schema validation checks UUID in UDT storage") {
+    val udt = new PythonUserDefinedType(ArrayType(UuidType), "test.UUIDs", "")
+    val inner = new PythonUserDefinedType(UuidType, "test.UUID", "")
+    val nested = new PythonUserDefinedType(new StructType().add("id", inner), "test.Nested", "")
+    Seq(udt, nested).foreach { dt =>
+      val schema = new StructType().add("ids", dt)
+      val conf = new SQLConf
+      conf.setConf(SQLConf.UUID_TYPE_ENABLED, false)
+      val err = intercept[SparkThrowable](TypeUtils.failIfPythonTypeDisabled(schema, conf))
+      assert(err.getCondition === "UNSUPPORTED_UUID_TYPE")
+      conf.setConf(SQLConf.UUID_TYPE_ENABLED, true)
+      TypeUtils.failIfPythonTypeDisabled(schema, conf)
+    }
+  }
+
+  test("SPARK-62609: UUID storage in a UDT forces pickle independently of legacy fallback") {
+    val storage = new PythonUserDefinedType(ArrayType(UuidType), "test.UUIDs", "")
+    val other = new PythonUserDefinedType(StringType, "test.String", "")
+    def mode(input: DataType, output: DataType, legacy: Boolean): Int = {
+      // Selecting an execution mode only needs the signature, never a Python worker.
+      val udf = PythonUDF("f", null, output, Seq(AttributeReference("i", input)()),
+        PythonEvalType.SQL_ARROW_BATCHED_UDF, udfDeterministic = true)
+      PythonUDF.correctEvalType(udf, legacy)
+    }
+    for (legacy <- Seq(true, false)) {
+      assert(mode(storage, StringType, legacy) == PythonEvalType.SQL_BATCHED_UDF)
+      assert(mode(StringType, storage, legacy) == PythonEvalType.SQL_BATCHED_UDF)
+    }
+    assert(mode(other, StringType, false) == PythonEvalType.SQL_ARROW_BATCHED_UDF)
+    assert(mode(other, StringType, true) == PythonEvalType.SQL_BATCHED_UDF)
   }
 
   test("SPARK-62609: disabled types are reported in FILE, VECTOR, UUID order") {

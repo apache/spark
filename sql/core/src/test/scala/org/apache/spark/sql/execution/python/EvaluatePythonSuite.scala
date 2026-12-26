@@ -154,6 +154,16 @@ class EvaluatePythonSuite extends SparkFunSuite {
     }
   }
 
+  test("SPARK-62609: UUID values contribute to the pickle batch byte cap") {
+    val acc = new PickledSizeAccumulator
+    for (asBytes <- Seq(false, true)) {
+      EvaluatePython.toJava(new Array[Byte](16), UuidType, asBytes, Some(acc))
+      assert(acc.getAndReset() >= 16L)
+      EvaluatePython.toJava(null, UuidType, asBytes, Some(acc))
+      assert(acc.getAndReset() > 0L)
+    }
+  }
+
   test("toJava(FileType): a FILE value is a row of the FILE fields") {
     Seq(FileType(), FileType.external).foreach { ft =>
       val result = EvaluatePython.toJava(fileRow, ft, binaryAsBytes = true)

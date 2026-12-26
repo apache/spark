@@ -54,15 +54,18 @@ from pyspark.sql.readwriter import DataFrameReader
 from pyspark.sql.sql_formatter import SQLStringFormatter
 from pyspark.sql.streaming import DataStreamReader
 from pyspark.sql.types import (
+    ArrayType,
     AtomicType,
     BinaryType,
     DataType,
     FileRef,
+    MapType,
     StringType,
     StructType,
     VariantVal,
     _create_converter,
     _has_nulltype,
+    _has_type,
     _infer_schema,
     _make_type_verifier,
     _merge_type,
@@ -1264,7 +1267,7 @@ class SparkSession(SparkConversionMixin):
         """
         if schema is None or isinstance(schema, (list, tuple)):
             struct = self._inferSchema(rdd, samplingRatio, names=schema)
-            converter = _create_converter(struct)
+            converter = _create_converter(struct, check_uuid=self._jconf.isUuidTypeEnabled())
             tupled_rdd = rdd.map(converter)
             if isinstance(schema, (list, tuple)):
                 for i, name in enumerate(schema):
@@ -1309,7 +1312,10 @@ class SparkSession(SparkConversionMixin):
         tupled_data: Iterable[Tuple]
         if schema is None or isinstance(schema, (list, tuple)):
             struct = self._inferSchemaFromList(data, names=schema)
-            converter = _create_converter(struct)
+            # Local inference sees every row, but legacy collection inference may
+            # examine just the first array element or map entry.
+            check_uuid = _has_type(struct, (ArrayType, MapType)) and self._jconf.isUuidTypeEnabled()
+            converter = _create_converter(struct, check_uuid=check_uuid)
             tupled_data = map(converter, data)
             if isinstance(schema, (list, tuple)):
                 for i, name in enumerate(schema):

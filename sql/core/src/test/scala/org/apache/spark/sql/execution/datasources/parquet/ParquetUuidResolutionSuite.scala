@@ -323,6 +323,30 @@ class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedS
     }
   }
 
+  test("SPARK-62609: a cached table cannot hide a UUID in a declared UDT") {
+    withTempDir { dir =>
+      withTable("src") {
+        val schema = new StructType().add("id", new ParquetUuidTestUDT)
+        withSQLConf(preview -> "true") {
+          spark.sessionState.catalog.createTable(CatalogTable(
+            identifier = TableIdentifier("src", Some("default")),
+            tableType = CatalogTableType.EXTERNAL,
+            storage = CatalogStorageFormat.empty.copy(locationUri = Some(dir.toURI)),
+            schema = schema,
+            provider = Some("parquet")), ignoreIfExists = false)
+          assert(spark.table("src").schema == schema)
+        }
+        withSQLConf(preview -> "false") {
+          checkError(
+            exception = intercept[AnalysisException] {
+              sql("SELECT count(id) FROM src").collect()
+            },
+            condition = "UNSUPPORTED_UUID_TYPE")
+        }
+      }
+    }
+  }
+
   test("readStream.table checks a declared UUID before starting the stream") {
     withTempDir { dir =>
       withTable("t") {
