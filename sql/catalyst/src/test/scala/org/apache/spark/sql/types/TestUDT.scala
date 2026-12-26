@@ -152,3 +152,36 @@ class ExampleIntRowUDT(cols: Int) extends UserDefinedType[Row] {
 
   override def userClass: Class[Row] = classOf[Row]
 }
+
+// A value stored as a DOUBLE, for SPARK-62150: a sort-merge join compares it as its stored form,
+// so it matches 0.0 and -0.0, while a transform of the stored bits keys them apart.
+class ExampleDouble(val value: Double) extends Serializable {
+  override def hashCode(): Int = java.lang.Double.hashCode(value)
+
+  override def equals(other: Any): Boolean = other match {
+    case d: ExampleDouble => java.lang.Double.compare(value, d.value) == 0
+    case _ => false
+  }
+
+  override def toString: String = s"ExampleDouble($value)"
+}
+
+class ExampleDoubleUDT extends UserDefinedType[ExampleDouble] {
+  override def sqlType: DataType = DoubleType
+
+  override def serialize(obj: ExampleDouble): Any = obj.value
+
+  override def deserialize(datum: Any): ExampleDouble =
+    new ExampleDouble(datum.asInstanceOf[Double])
+
+  override def userClass: Class[ExampleDouble] = classOf[ExampleDouble]
+}
+
+// A user-defined type stored as any given `sqlType`, for rules that read a type's stored form.
+class ExampleStoredAsUDT(override val sqlType: DataType) extends UserDefinedType[AnyRef] {
+  override def serialize(obj: AnyRef): Any = obj
+
+  override def deserialize(datum: Any): AnyRef = datum.asInstanceOf[AnyRef]
+
+  override def userClass: Class[AnyRef] = classOf[AnyRef]
+}
