@@ -844,6 +844,41 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     }
   }
 
+  // A union input that reads a static table in a LATERAL subquery or a correlated scalar
+  // subquery: each micro-batch's optimizer rewrites it into a join with the table, which the
+  // analyzed plan does not show as a join, so the split semi join could move onto the table
+  // and output its row in each micro-batch in which r has the key.
+  Seq(
+    "a LATERAL subquery" ->
+      """SELECT a_nw.k, l.st AS t1, a_nw.t2 FROM a_nw,
+        |  LATERAL (SELECT st FROM dim_v WHERE dim_v.sk = a_nw.k) l""",
+    "a correlated scalar subquery" ->
+      """SELECT a_nw.k, (SELECT max(st) FROM dim_v WHERE dim_v.sk = a_nw.k) AS t1, a_nw.t2
+        |  FROM a_nw""").foreach { case (name, input) =>
+    test(s"a union input with $name over a static table keeps one join") {
+      Seq((1, 100L)).toDF("sk", "sv").select($"sk", timestamp_seconds($"sv").as("st"))
+        .createOrReplaceTempView("dim_v")
+      val query = (in: Inputs) => {
+        in("a-").createOrReplaceTempView("a_nw")
+        in("b").createOrReplaceTempView("b_v")
+        in("r").createOrReplaceTempView("r_v")
+        spark.sql(
+          s"""SELECT u.k, CAST(u.t1 AS BIGINT), CAST(u.t2 AS BIGINT) FROM (
+             |  ${input.stripMargin}
+             |  UNION ALL SELECT k, t1, t2 FROM b_v) u
+             |LEFT SEMI JOIN r_v ON u.k = r_v.rk AND u.t1 = r_v.rt""".stripMargin)
+      }
+      val batches = Seq(
+        Batch(a = Seq((1, 0L, 100L)), r = Seq((1, 100L, 0L))),
+        Batch(r = Seq((1, 100L, 0L))),
+        Batch(r = Seq((1, 100L, 0L))))
+      val result = newQuery(query, batches)
+      assert(result.joinsPerBatch.forall(_ == 1), result.joinsPerBatch)
+      assert(visible(result.rows) === batchAnswer(query, batches))
+      assert(visible(result.rows).size === 1, result.rows)
+    }
+  }
+
   test("a query that lets the optimizer prune a union input without data keeps one join") {
     // With the setting, PropagateEmptyRelation removes a union input that has no data in a
     // micro-batch before the split, so the split would plan another number of joins in each

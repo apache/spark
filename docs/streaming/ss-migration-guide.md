@@ -102,7 +102,11 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     late rows are not dropped, and unless the watermark of the other side is on a join key, the
     join evicts no state, even for inputs that have a watermark. This is a known limitation. To
     judge every input by its own watermark, declare the watermark on the same column in every
-    union input, or join each input separately and union the results.
+    union input, or, for an inner join or an outer join that preserves only the union's side, join
+    each input separately and union the results. Do not do this for a full outer join, or an
+    outer join that preserves the other side: the unmatched rows of that side would be output once
+    per union input, and its rows that match only some of the inputs would be output again,
+    padded with nulls, by the joins of the other inputs.
   - Shuffles: union inputs that are already partitioned on the join keys, for example because
     they were aggregated or deduplicated on those keys, are shuffled again with the other inputs.
   - Queries restarted from checkpoints written by earlier Spark versions keep their previous
@@ -148,13 +152,15 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     below that join, the split semi join evicts the input by the column that its condition bounds,
     and when that is not the event time by which the join drops the input's late rows, the query
     fails when its first micro-batch is planned. It is also planned as one join when an input of the
-    union holds a join of a streaming plan with a static one, of any type: the split semi join could
-    move onto the static side, where it outputs the static rows again in every micro-batch in which
-    the right input has the key, and the rows of the other side are then output again. A query that
-    sets the internal `spark.sql.optimizer.propagateEmptyRelationCanPruneStreamingUnionChildren` to
-    `true`, which removes a union input without data in a micro-batch and so would change the joins
-    between micro-batches, also keeps one join. An input of the union with a streaming aggregation
-    that groups by a column, including a SQL `SELECT DISTINCT`, is split. Only when
+    union reads a static relation, for example in a join of a streaming plan with a static one, of
+    any type, or in a `LATERAL` subquery or a correlated scalar subquery over a static table: the
+    split semi join could move onto the static side, where it outputs the static rows again in every
+    micro-batch in which the right input has the key, and the rows of the other side are then output
+    again. A query that sets the internal
+    `spark.sql.optimizer.propagateEmptyRelationCanPruneStreamingUnionChildren` to `true`, which
+    removes a union input without data in a micro-batch and so would change the joins between
+    micro-batches, also keeps one join. An input of the union with a streaming aggregation that
+    groups by a column, including a SQL `SELECT DISTINCT`, is split. Only when
     `spark.sql.optimizer.canPushStatefulJoinThroughStreamingAggregate` is `true` does the query keep
     one join for such an aggregation, as a split join can then move below it in a micro-batch in
     which the right input has no data, which fails the query. A union input with a deduplication,

@@ -480,8 +480,27 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       assert(cannotSplit(withInput(
         staticSide.join(left2, joinType, Some($"x" === $"z")).select($"x".as("x")))), joinType)
     }
-    // A join of two static plans is not stateful, and has no streaming side.
+    // A stream-stream left semi join in a Union input is split, as the split semi join is not
+    // pushed through it.
     assert(!cannotSplit(withInput(
+      left2.join(other, LeftSemi, Some($"x" === $"y")).select($"x".as("x")))))
+    // A relation that is not streaming, also in the plan of a subquery expression, keeps one
+    // join: each micro-batch's optimizer rewrites a LATERAL subquery, or a correlated scalar
+    // subquery, into a join of the stream with the static plan, and the split semi join can then
+    // move onto the static side.
+    val outer = left2.output.head
+    val lateral = LateralJoin(left2, LateralSubquery(
+      testRelation1.where($"d" === OuterReference(outer)).select($"d".as("z")), Seq(outer)),
+      Inner, None)
+    assert(cannotSplit(withInput(lateral.select($"x".as("x")))))
+    val scalar = ScalarSubquery(
+      testRelation1.where($"d" === OuterReference(outer)).groupBy()(max($"d").as("m")),
+      Seq(outer))
+    assert(cannotSplit(withInput(left2.select($"x".as("x"), scalar.as("m")).select($"x".as("x")))))
+    // A union input of a static relation alone is read in each micro-batch by its own join.
+    assert(cannotSplit(withInput(testRelation1.select($"d".as("x")))))
+    // So does a join of two static plans, which reads static relations too.
+    assert(cannotSplit(withInput(
       testRelation1.join(testRelation2, Inner, Some($"d" === $"e")).select($"d".as("x")))))
     // A Union input that holds a streaming aggregation, also below a projection: when the query
     // allows a stateful join below an aggregation, a split semi join would move below it in a
@@ -497,9 +516,10 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       assert(cannotSplit(withInput(input), canPushThroughAggregate = true), input)
       assert(!cannotSplit(withInput(input)), input)
     }
-    assert(!cannotSplit(withInput(
-      testRelation1.groupBy($"d")($"d".as("x"), count($"d").as("n")).select($"x".as("x"))),
-      canPushThroughAggregate = true))
+    // A batch aggregation of a static relation is not a streaming one, but it reads a static
+    // relation, which keeps one join whatever the aggregate setting is.
+    assert(cannotSplit(withInput(
+      testRelation1.groupBy($"d")($"d".as("x"), count($"d").as("n")).select($"x".as("x")))))
   }
 
   test("SPARK-62903: canCopyRightInput rejects windows, operators that run user code and CTE " +
@@ -615,8 +635,10 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       assert(cannotSplit(withInput(input), canPushThroughAggregate = true), input)
       assert(!cannotSplit(withInput(input)), input)
     }
-    // A Distinct of a static relation is not a streaming aggregation.
-    assert(!cannotSplit(withInput(Distinct(staticInput)), canPushThroughAggregate = true))
+    // A Distinct of a static relation is not a streaming aggregation, but it reads a static
+    // relation, which keeps one join whatever the aggregate setting is.
+    assert(cannotSplit(withInput(Distinct(staticInput))))
+    assert(cannotSplit(withInput(Distinct(staticInput)), canPushThroughAggregate = true))
   }
 
   test("Unary: LeftSemi join pushdown") {

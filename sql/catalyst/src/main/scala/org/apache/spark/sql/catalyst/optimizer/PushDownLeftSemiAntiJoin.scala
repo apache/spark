@@ -148,9 +148,10 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
     // return a Union in the plan of a micro-batch, and its number of children can differ between
     // micro-batches. The streaming query decides once, when it first starts, whether the copies of
     // the right input give the same rows, or differ only as in Spark 4.3, and whether a Union input
-    // holds a stream-stream join, a join of a streaming plan with a static one, or a streaming
-    // aggregation when the query allows a stateful join below one, that the split join would be
-    // pushed through, and whether the query lets the
+    // holds a stream-stream join, a static relation, also in a subquery, such as a join with a
+    // streaming plan or a LATERAL subquery, or a streaming aggregation when the query allows a
+    // stateful join below one, that the split join would be pushed through, and whether the
+    // query lets the
     // optimizer prune a union input without data, which changes the number of joins (see
     // [[hasStatefulLeftSemiJoinThatCannotBeSplit]]), and the checkpoint records the decision in
     // the conf. This rule follows the conf only: the plan of a micro-batch holds the
@@ -251,12 +252,14 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
    *    input's late rows, the output of the split semi join has no cutoff on that event time, and
    *    the query fails when its first micro-batch is planned
    *    (`STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF`).
-   *  - a join of a streaming plan with a static one, of any type.
-   *    [[PushLeftSemiLeftAntiThroughJoin]] moves a split semi join onto the static side when the
-   *    semi join's condition reads only that side's columns, and `static LEFT SEMI streaming`
-   *    keeps no state and emits its rows again in every micro-batch in which the streaming side
-   *    has the key, so the stream-stream join that the join above it becomes outputs the rows of
-   *    the other side again.
+   *  - a relation that is not streaming, also in the plan of a subquery expression: a join of a
+   *    streaming plan with a static one, of any type, a LATERAL subquery or a correlated scalar
+   *    subquery over a static plan. [[PushLeftSemiLeftAntiThroughJoin]] moves a split semi join
+   *    onto the static side when the semi join's condition reads only that side's columns, and
+   *    `static LEFT SEMI streaming` keeps no state and emits its rows again in every micro-batch
+   *    in which the streaming side has the key, so the stream-stream join that the join above it
+   *    becomes outputs the rows of the other side again. Each micro-batch's optimizer rewrites a
+   *    subquery into such a join, which the analyzed plan does not show as a `Join`.
    *  - a streaming aggregation, only when `canPushThroughAggregate` is true, the value of
    *    [[SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE]] for the query. The Aggregate
    *    case of this rule then pushes a join below an aggregate when the join can be planned as a
@@ -271,17 +274,31 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
   private def hasUnionInputThatCannotBeSplit(
       plan: LogicalPlan,
       canPushThroughAggregate: Boolean): Boolean = plan.exists {
-    case u: Union => u.children.exists(_.exists {
-      case j: Join => (j.isStateful && (j.joinType match {
+    case u: Union => u.children.exists(child => readsStaticRelation(child) || child.exists {
+      case j: Join => j.isStateful && (j.joinType match {
         case Inner | LeftOuter | RightOuter | FullOuter => true
         case _ => false
-      })) || j.left.isStreaming != j.right.isStreaming
+      })
       case a: Aggregate =>
         canPushThroughAggregate && a.isStreaming && a.groupingExpressions.nonEmpty
       case d: Distinct => canPushThroughAggregate && d.isStreaming
       case _ => false
     })
     case _ => false
+  }
+
+  /**
+   * Whether `plan` reads a relation that is not streaming, also in the plan of a subquery
+   * expression, such as a LATERAL subquery or a correlated scalar subquery. Each micro-batch's
+   * optimizer rewrites such a subquery into a join of the streaming plan with the subquery's
+   * plan, which the analyzed plan does not show as a `Join`.
+   */
+  private def readsStaticRelation(plan: LogicalPlan): Boolean = plan.exists {
+    case leaf: LeafNode => !leaf.isStreaming
+    case p => p.expressions.exists(_.exists {
+      case s: SubqueryExpression => readsStaticRelation(s.plan)
+      case _ => false
+    })
   }
 
   private def hasStreamingUnion(plan: LogicalPlan): Boolean = plan.exists {
@@ -292,9 +309,9 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
   /**
    * Whether `plan` has a stream-stream left semi join that a new query keeps as one join over a
    * streaming Union, because a split would not be safe: its right input fails
-   * [[canCopyRightInput]], or a Union input of its left side holds a stream-stream join, a join of
-   * a streaming plan with a static one, or a streaming aggregation when `canPushThroughAggregate`
-   * is true, that the split semi join can be pushed through (see
+   * [[canCopyRightInput]], or a Union input of its left side holds a stream-stream join, a static
+   * relation, also in a subquery, or a streaming aggregation when `canPushThroughAggregate` is
+   * true, that the split semi join can be pushed through (see
    * [[hasUnionInputThatCannotBeSplit]]). A join whose left side has no
    * streaming Union has nothing to split, so its right input does not matter. When
    * `prunesEmptyUnionChildren` is true, the value of
