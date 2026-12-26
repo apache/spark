@@ -28,9 +28,10 @@ import org.apache.spark.SparkEnv
 import org.apache.spark.connect.proto
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.Observation
-import org.apache.spark.sql.connect.common.ProtoUtils
+import org.apache.spark.sql.connect.common.{ConnectCapabilities, ProtoUtils}
 import org.apache.spark.sql.connect.config.Connect.{CONNECT_EXECUTE_REATTACHABLE_ENABLED, CONNECT_SESSION_RESULT_CHUNKING_MAX_CHUNK_SIZE}
 import org.apache.spark.sql.connect.execution.{ExecuteGrpcResponseSender, ExecuteResponseObserver, ExecuteThreadRunner}
+import org.apache.spark.sql.types.DataType
 import org.apache.spark.util.SystemClock
 
 /**
@@ -43,6 +44,12 @@ private[connect] class ExecuteHolder(
     extends Logging {
 
   val session = sessionHolder.session
+
+  def checkClientDataType(dt: DataType): Unit = {
+    ConnectCapabilities.checkUuidSupport(
+      dt,
+      request.getClientCapabilitiesList.contains(ConnectCapabilities.UUID))
+  }
 
   /**
    * Tag that is set for this execution on SparkContext, via SparkContext.addJobTag. Used

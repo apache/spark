@@ -16,6 +16,7 @@
 #
 import datetime
 import decimal
+import uuid
 import warnings
 from typing import (
     TYPE_CHECKING,
@@ -83,6 +84,7 @@ def _bin_op(
             datetime.datetime,
             datetime.timedelta,
             decimal.Decimal,
+            uuid.UUID,
         ),
     ):
         other_expr = LiteralExpression._from_value(other)
@@ -401,6 +403,7 @@ class Column(ParentColumn):
                 datetime.time,
                 datetime.datetime,
                 decimal.Decimal,
+                uuid.UUID,
             ),
         ):
             other_expr = LiteralExpression._from_value(other)

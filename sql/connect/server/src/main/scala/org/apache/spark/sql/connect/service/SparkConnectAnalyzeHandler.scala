@@ -28,7 +28,7 @@ import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.encoders.RowEncoder
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.classic.{DataFrame, Dataset}
-import org.apache.spark.sql.connect.common.{DataTypeProtoConverter, InvalidPlanInput, StorageLevelProtoConverter}
+import org.apache.spark.sql.connect.common.{ConnectCapabilities, DataTypeProtoConverter, InvalidPlanInput, StorageLevelProtoConverter}
 import org.apache.spark.sql.connect.planner.SparkConnectPlanner
 import org.apache.spark.sql.connect.utils.PipelineAnalysisContextUtils
 import org.apache.spark.sql.execution.{CodegenMode, CommandExecutionMode, CostMode, ExtendedMode, FormattedMode, SimpleMode}
@@ -92,6 +92,13 @@ private[connect] class SparkConnectAnalyzeHandler(
       new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.analyzed.schema))
     }
 
+    def responseType(dt: DataType): proto.DataType = {
+      ConnectCapabilities.checkUuidSupport(
+        dt,
+        request.getClientCapabilitiesList.contains(ConnectCapabilities.UUID))
+      DataTypeProtoConverter.toConnectProtoType(dt)
+    }
+
     request.getAnalyzeCase match {
       case proto.AnalyzePlanRequest.AnalyzeCase.SCHEMA =>
         val rel = transformRelationPlan(request.getSchema.getPlan)
@@ -99,7 +106,7 @@ private[connect] class SparkConnectAnalyzeHandler(
         builder.setSchema(
           proto.AnalyzePlanResponse.Schema
             .newBuilder()
-            .setSchema(DataTypeProtoConverter.toConnectProtoType(schema))
+            .setSchema(responseType(schema))
             .build())
       case proto.AnalyzePlanRequest.AnalyzeCase.EXPLAIN =>
         val rel = transformRelationPlan(request.getExplain.getPlan)
@@ -170,6 +177,7 @@ private[connect] class SparkConnectAnalyzeHandler(
             .newBuilder()
             .setVersion(session.version)
             .addCapabilities("serverSideMavenArtifacts.v1")
+            .addCapabilities(ConnectCapabilities.UUID)
             .build())
 
       case proto.AnalyzePlanRequest.AnalyzeCase.DDL_PARSE =>
@@ -177,7 +185,7 @@ private[connect] class SparkConnectAnalyzeHandler(
         builder.setDdlParse(
           proto.AnalyzePlanResponse.DDLParse
             .newBuilder()
-            .setParsed(DataTypeProtoConverter.toConnectProtoType(schema))
+            .setParsed(responseType(schema))
             .build())
 
       case proto.AnalyzePlanRequest.AnalyzeCase.SAME_SEMANTICS =>

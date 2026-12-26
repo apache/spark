@@ -259,6 +259,9 @@ private[connect] class ExecuteThreadRunner(executeHolder: ExecuteHolder) extends
         }.toMap
       }
       if (observedMetrics.nonEmpty || accumulatedInPython.nonEmpty) {
+        observedMetrics.valuesIterator.foreach(_.foreach { values =>
+          values.foreach(_._3.foreach(executeHolder.checkClientDataType))
+        })
         executeHolder.responseObserver.onNext(
           SparkConnectPlanExecution
             .createObservedMetricsResponse(

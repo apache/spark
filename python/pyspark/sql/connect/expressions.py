@@ -17,6 +17,7 @@
 import datetime
 import decimal
 import json
+import uuid
 import warnings
 from threading import Lock
 from typing import (
@@ -62,8 +63,10 @@ from pyspark.sql.types import (
     TimestampNTZType,
     TimestampType,
     TimeType,
+    UuidType,
     _create_row,
     _from_numpy_type,
+    _has_type,
 )
 from pyspark.sql.utils import enum_to_value, is_timestamp_ntz_preferred
 from pyspark.util import (
@@ -235,6 +238,7 @@ class LiteralExpression(Expression):
             (
                 NullType,
                 BinaryType,
+                UuidType,
                 BooleanType,
                 ByteType,
                 ShortType,
@@ -258,7 +262,18 @@ class LiteralExpression(Expression):
             assert value is None
 
         if value is not None:
-            if isinstance(dataType, BinaryType):
+            if isinstance(dataType, UuidType) != isinstance(value, uuid.UUID):
+                raise PySparkTypeError(
+                    errorClass="FIELD_DATA_TYPE_UNACCEPTABLE",
+                    messageParameters={
+                        "data_type": str(dataType),
+                        "obj": repr(value),
+                        "obj_type": str(type(value)),
+                    },
+                )
+            if isinstance(dataType, UuidType):
+                value = dataType.toInternal(value)
+            elif isinstance(dataType, BinaryType):
                 assert isinstance(value, (bytes, bytearray))
             elif isinstance(dataType, BooleanType):
                 assert isinstance(value, (bool, np.bool_))
@@ -322,6 +337,8 @@ class LiteralExpression(Expression):
         value = enum_to_value(value)
         if value is None:
             return NullType()
+        elif isinstance(value, uuid.UUID):
+            return UuidType()
         elif isinstance(value, (bytes, bytearray)):
             return BinaryType()
         elif isinstance(value, (bool, np.bool_)):
@@ -381,8 +398,26 @@ class LiteralExpression(Expression):
     def _to_value(
         cls, literal: "proto.Expression.Literal", dataType: Optional[DataType] = None
     ) -> Any:
-        if literal.HasField("null"):
+        # Modern literals carry the schema on the root. Nested values inherit their
+        # declared type from the parent, including when the nested literal is null.
+        if literal.HasField("data_type"):
+            declared = proto_schema_to_pyspark_data_type(literal.data_type)
+            if dataType is not None and dataType != declared:
+                raise PySparkTypeError(
+                    errorClass="UNSUPPORTED_LITERAL", messageParameters={"literal": str(literal)}
+                )
+            dataType = declared
+        is_null = literal.HasField("null")
+        if dataType is not None and not (is_null and literal.null.HasField("null")):
+            actual = literal.null if is_null else literal
+            if actual.HasField("uuid") != isinstance(dataType, UuidType):
+                raise PySparkTypeError(
+                    errorClass="UNSUPPORTED_LITERAL", messageParameters={"literal": str(literal)}
+                )
+        if is_null:
             return None
+        if literal.HasField("uuid"):
+            return UuidType().fromInternal(literal.uuid)
         elif literal.HasField("binary"):
             assert dataType is None or isinstance(dataType, BinaryType)
             return literal.binary
@@ -429,29 +464,40 @@ class LiteralExpression(Expression):
             assert dataType is None or isinstance(dataType, DayTimeIntervalType)
             return DayTimeIntervalType().fromInternal(literal.day_time_interval)
         elif literal.HasField("array"):
-            elementType = proto_schema_to_pyspark_data_type(literal.array.element_type)
-            if dataType is not None:
+            if literal.array.HasField("element_type"):
+                elementType = proto_schema_to_pyspark_data_type(literal.array.element_type)
+                if dataType is not None:
+                    assert isinstance(dataType, ArrayType)
+                    assert elementType == dataType.elementType
+            else:
                 assert isinstance(dataType, ArrayType)
-                assert elementType == dataType.elementType
+                elementType = dataType.elementType
             return [LiteralExpression._to_value(v, elementType) for v in literal.array.elements]
         elif literal.HasField("map"):
-            keyType = proto_schema_to_pyspark_data_type(literal.map.key_type)
-            valueType = proto_schema_to_pyspark_data_type(literal.map.value_type)
-            if dataType is not None:
+            if literal.map.HasField("key_type"):
+                keyType = proto_schema_to_pyspark_data_type(literal.map.key_type)
+                valueType = proto_schema_to_pyspark_data_type(literal.map.value_type)
+                if dataType is not None:
+                    assert isinstance(dataType, MapType)
+                    assert keyType == dataType.keyType
+                    assert valueType == dataType.valueType
+            else:
                 assert isinstance(dataType, MapType)
-                assert keyType == dataType.keyType
-                assert valueType == dataType.valueType
+                keyType, valueType = dataType.keyType, dataType.valueType
             return {
                 LiteralExpression._to_value(k, keyType): LiteralExpression._to_value(v, valueType)
                 for k, v in zip(literal.map.keys, literal.map.values)
             }
         elif literal.HasField("struct"):
-            struct_type = cast(
-                StructType, proto_schema_to_pyspark_data_type(literal.struct.struct_type)
-            )
-            if dataType is not None:
+            if literal.struct.HasField("struct_type"):
+                struct_type = cast(
+                    StructType, proto_schema_to_pyspark_data_type(literal.struct.struct_type)
+                )
+                if dataType is not None:
+                    assert struct_type == dataType
+            else:
                 assert isinstance(dataType, StructType)
-                assert struct_type == dataType
+                struct_type = dataType
             values = [
                 LiteralExpression._to_value(v, f.dataType)
                 for v, f in zip(literal.struct.elements, struct_type.fields)
@@ -468,8 +514,17 @@ class LiteralExpression(Expression):
 
         expr = self._create_proto_expression()
 
+        has_uuid = _has_type(self._dataType, UuidType)
+        if has_uuid:
+            if session is not None:
+                session._check_uuid_support()
+            if self._value is None or isinstance(self._dataType, ArrayType):
+                expr.literal.data_type.CopyFrom(pyspark_types_to_proto_types(self._dataType))
+
         if self._value is None:
             expr.literal.null.CopyFrom(pyspark_types_to_proto_types(self._dataType))
+        elif isinstance(self._dataType, UuidType):
+            expr.literal.uuid = self._value
         elif isinstance(self._dataType, BinaryType):
             expr.literal.binary = bytes(self._value)
         elif isinstance(self._dataType, BooleanType):
@@ -505,7 +560,11 @@ class LiteralExpression(Expression):
             expr.literal.day_time_interval = int(self._value)
         elif isinstance(self._dataType, ArrayType):
             element_type = self._dataType.elementType
-            expr.literal.array.element_type.CopyFrom(pyspark_types_to_proto_types(element_type))
+            if has_uuid:
+                # Keep containsNull in the root schema, including for empty arrays.
+                expr.literal.array.SetInParent()
+            else:
+                expr.literal.array.element_type.CopyFrom(pyspark_types_to_proto_types(element_type))
             for v in self._value:
                 expr.literal.array.elements.append(
                     LiteralExpression(v, element_type).to_plan(session).literal
@@ -521,6 +580,8 @@ class LiteralExpression(Expression):
     def __repr__(self) -> str:
         if self._value is None:
             return "NULL"
+        elif isinstance(self._dataType, UuidType):
+            return str(UuidType().fromInternal(self._value))
         elif isinstance(self._dataType, DateType):
             dt = DateType().fromInternal(self._value)
             if dt is not None and isinstance(dt, datetime.date):
@@ -988,6 +1049,8 @@ class CastExpression(Expression):
         if isinstance(self._data_type, str):
             fun.cast.type_str = self._data_type
         else:
+            if session is not None and _has_type(self._data_type, UuidType):
+                session._check_uuid_support()
             fun.cast.type.CopyFrom(pyspark_types_to_proto_types(self._data_type))
 
         if self._eval_mode is not None:

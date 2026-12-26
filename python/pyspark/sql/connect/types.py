@@ -51,6 +51,7 @@ from pyspark.sql.types import (
     TimestampType,
     TimeType,
     UserDefinedType,
+    UuidType,
     VarcharType,
     VariantType,
     YearMonthIntervalType,
@@ -142,6 +143,8 @@ def pyspark_types_to_proto_types(data_type: DataType) -> pb2.DataType:
         ret.string.collation = data_type.collation
     elif isinstance(data_type, BooleanType):
         ret.boolean.CopyFrom(pb2.DataType.Boolean())
+    elif isinstance(data_type, UuidType):
+        ret.uuid.SetInParent()
     elif isinstance(data_type, BinaryType):
         ret.binary.CopyFrom(pb2.DataType.Binary())
     elif isinstance(data_type, ByteType):
@@ -235,6 +238,8 @@ def proto_schema_to_pyspark_data_type(schema: pb2.DataType) -> DataType:
         return NullType()
     elif schema.HasField("boolean"):
         return BooleanType()
+    elif schema.HasField("uuid"):
+        return UuidType()
     elif schema.HasField("binary"):
         return BinaryType()
     elif schema.HasField("byte"):

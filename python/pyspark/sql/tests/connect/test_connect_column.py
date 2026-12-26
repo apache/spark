@@ -17,9 +17,11 @@
 
 import datetime
 import decimal
+import uuid
 
 from pyspark.errors import PySparkTypeError, PySparkValueError
 from pyspark.sql.types import (
+    ArrayType,
     BinaryType,
     BooleanType,
     ByteType,
@@ -40,6 +42,7 @@ from pyspark.sql.types import (
     TimestampNTZType,
     TimestampType,
     TimeType,
+    UuidType,
 )
 from pyspark.testing import assertDataFrameEqual
 from pyspark.testing.connectutils import ReusedMixedTestCase, should_test_connect
@@ -488,6 +491,126 @@ class SparkConnectColumnTests(ReusedMixedTestCase, PandasOnSparkTestUtils):
         ]:
             with self.assertRaises(AssertionError):
                 LiteralExpression(value=value, dataType=dataType)
+
+    def test_uuid_pandas_object_inference(self):
+        value = uuid.UUID("00112233-4455-6677-8899-aabbccddeeff")
+        pdf = pd.DataFrame({"id": pd.Series([None, value], dtype=object)})
+        for infer_map in ("true", "false"):
+            with self.connect_conf(
+                {
+                    "spark.sql.uuidType.enabled": "true",
+                    "spark.sql.execution.pandas.inferPandasDictAsMap": infer_map,
+                }
+            ):
+                df = self.connect.createDataFrame(pdf)
+                self.assertEqual(df.schema["id"].dataType, UuidType())
+                self.assertEqual([row.id for row in df.collect()], [None, value])
+
+    def test_uuid_literals(self):
+        value = uuid.UUID("00112233-4455-6677-8899-aabbccddeeff")
+        with self.connect_conf({"spark.sql.uuidType.enabled": "true"}):
+            typed_null = Column(LiteralExpression(None, UuidType()))
+            df = self.connect.range(1).select(
+                CF.lit(value).alias("id"),
+                typed_null.alias("missing"),
+                CF.struct(CF.create_map(CF.lit(value), CF.lit([None, value])).alias("ids")).alias(
+                    "nested"
+                ),
+            )
+            self.assertEqual(df.schema["id"].dataType, UuidType())
+            self.assertEqual(df.schema["missing"].dataType, UuidType())
+            self.assertEqual(
+                df.schema["nested"].dataType["ids"].dataType,
+                MapType(UuidType(), ArrayType(UuidType()), False),
+            )
+            self.assertEqual(
+                list(df.where(df.id == value).toLocalIterator()),
+                [Row(id=value, missing=None, nested=Row(ids={value: [None, value]}))],
+            )
+            empty = Column(LiteralExpression([], ArrayType(UuidType(), False)))
+            self.assertEqual(list(self.connect.range(1).select(empty).toLocalIterator()), [([],)])
+            for query in (
+                self.connect.sql("SELECT ?", [value]),
+                self.connect.sql(f"SELECT UUID '{value}'"),
+            ):
+                self.assertEqual(next(query.toLocalIterator())[0], value)
+            with self.assertRaisesRegex(SparkConnectException, "DATATYPE_MISMATCH"):
+                df.where(df.id == str(value)).collect()
+
+    def test_uuid_observed_metrics(self):
+        from pyspark.sql.connect.observation import Observation
+
+        value = uuid.UUID(int=0)
+        with self.connect_conf({"spark.sql.uuidType.enabled": "true"}):
+            observation = Observation("uuid")
+            df = self.connect.range(1).observe(
+                observation,
+                CF.min(CF.lit(value)).alias("id"),
+                CF.max(CF.lit(None).cast(UuidType())).alias("missing"),
+                CF.collect_list(CF.lit(value)).alias("ids"),
+            )
+            df.collect()
+            self.assertEqual(observation.get, {"id": value, "missing": None, "ids": [value]})
+
+    def test_uuid_capabilities(self):
+        import grpc
+
+        client = self.connect.client
+        self.assertIn("uuid.v1", client._analyze("spark_version").capabilities)
+        with self.connect_conf({"spark.sql.uuidType.enabled": "true"}):
+            # A pre-UUID client can still submit SQL that produces a nested UUID.
+            sql = "SELECT array(CAST(NULL AS UUID))"
+            analyze = client._analyze_plan_request_with_metadata()
+            analyze.ClearField("client_capabilities")
+            analyze.schema.plan.root.sql.query = sql
+            with self.assertRaisesRegex(grpc.RpcError, "UNSUPPORTED_DATATYPE.*UUID"):
+                client._stub.AnalyzePlan(analyze, metadata=client._builder_metadata())
+            execute = client._execute_plan_request_with_metadata()
+            execute.ClearField("client_capabilities")
+            execute.plan.root.sql.query = sql
+            with self.assertRaisesRegex(grpc.RpcError, "UNSUPPORTED_DATATYPE.*UUID"):
+                for response in client._stub.ExecutePlan(
+                    execute, metadata=client._execute_plan_metadata(execute.operation_id)
+                ):
+                    self.assertFalse(
+                        response.HasField("schema") or response.HasField("arrow_batch")
+                    )
+
+    def test_uuid_rejects_implicit_string_conversion(self):
+        value = uuid.UUID(int=1)
+        with self.connect_conf({"spark.sql.uuidType.enabled": "true"}):
+            for data, schema in (
+                ([(value,)], "id STRING"),
+                ([{"ids": [None, value]}], "ids ARRAY<STRING>"),
+                ([(Row(ids={value: 1}),)], "s STRUCT<ids:MAP<STRING,INT>>"),
+            ):
+                with self.assertRaisesRegex(PySparkTypeError, "CANNOT_CONVERT_TYPE"):
+                    self.connect.createDataFrame(data, schema)
+
+    def test_uuid_arrow_rejects_implicit_casts(self):
+        import pyarrow as pa
+
+        ids = pa.array([bytes(16)], type=pa.binary(16)).cast(pa.uuid())
+        nested = pa.ListArray.from_arrays([0, 1], ids)
+        with self.connect_conf({"spark.sql.uuidType.enabled": "true"}):
+            for data, schema in [
+                (ids, BinaryType()),
+                (ids, StringType()),
+                (nested, ArrayType(BinaryType())),
+            ]:
+                with self.assertRaisesRegex(PySparkTypeError, "CANNOT_CONVERT_TYPE"):
+                    self.connect.createDataFrame(
+                        pa.table({"id": data}), StructType().add("id", schema)
+                    )
+
+    def test_uuid_disabled(self):
+        with self.connect_conf({"spark.sql.uuidType.enabled": "false"}):
+            for value in (uuid.UUID(int=0), None):
+                with self.assertRaisesRegex(SparkConnectException, "UNSUPPORTED_UUID_TYPE"):
+                    self.connect.range(1).select(
+                        Column(LiteralExpression(value, UuidType()))
+                    ).collect()
+            self.assertIsInstance(self.connect.sql("SELECT uuid()").first()[0], str)
 
     def test_literal_integers(self):
         cdf = self.connect.range(0, 1)

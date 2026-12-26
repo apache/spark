@@ -1166,6 +1166,25 @@ class ClientE2ETestSuite
     checkSameResult(rows.asScala, spark.createDataFrame(rows, schema))
   }
 
+  test("SPARK-62609: UUID local relations, literals and SQL results") {
+    val id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+    val schema = new StructType().add("id", UuidType).add("ids", ArrayType(UuidType))
+    val rows = java.util.Arrays.asList(Row(id, Seq(id, null)), Row(null, Seq.empty))
+    withSQLConf("spark.sql.uuidType.enabled" -> "true") {
+      val df = spark.createDataFrame(rows, schema)
+      assert(df.schema === schema)
+      assert(df.collect().toSeq === rows.asScala.toSeq)
+      assert(df.where(col("id") === lit(id)).collect().toSeq === Seq(rows.get(0)))
+      assert(spark.sql(s"SELECT UUID '$id'").head() === Row(id))
+    }
+    withSQLConf("spark.sql.uuidType.enabled" -> "false") {
+      val error = intercept[AnalysisException] {
+        spark.createDataFrame(rows, schema).collect()
+      }
+      assert(error.getCondition === "UNSUPPORTED_UUID_TYPE")
+    }
+  }
+
   test("SPARK-59276: SparkSession.createDataFrame preserves CHAR/VARCHAR collations") {
     val rows = java.util.Arrays.asList(Row("ab", "cd", Row("xy", Seq("z"))))
     val emptyRows = java.util.Collections.emptyList[Row]()

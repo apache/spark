@@ -720,6 +720,7 @@ class AnalyzeResult:
         semantic_hash: Optional[int],
         storage_level: Optional[StorageLevel],
         ddl_string: Optional[str],
+        capabilities: Tuple[str, ...] = (),
     ):
         self.schema = schema
         self.explain_string = explain_string
@@ -728,6 +729,7 @@ class AnalyzeResult:
         self.is_streaming = is_streaming
         self.input_files = input_files
         self.spark_version = spark_version
+        self.capabilities = capabilities
         self.parsed = parsed
         self.is_same_semantics = is_same_semantics
         self.semantic_hash = semantic_hash
@@ -793,6 +795,7 @@ class AnalyzeResult:
             semantic_hash,
             storage_level,
             ddl_string,
+            tuple(pb.spark_version.capabilities) if spark_version is not None else (),
         )
 
 
@@ -887,6 +890,10 @@ def _is_non_user_source(filename: str) -> bool:
         elif path == module_file:
             return True
     return False
+
+
+_UUID_CAPABILITY = "uuid.v1"
+_CLIENT_CAPABILITIES = (_UUID_CAPABILITY,) if hasattr(pa, "uuid") else ()
 
 
 class SparkConnectClient(object):
@@ -1614,11 +1621,23 @@ class SparkConnectClient(object):
         for _, extension in self.thread_local.user_context_extensions:
             req.user_context.extensions.append(extension)
 
+    @functools.cached_property
+    def _server_capabilities(self) -> Tuple[str, ...]:
+        return self._analyze("spark_version").capabilities
+
+    def _check_uuid_support(self) -> None:
+        if _UUID_CAPABILITY not in self._server_capabilities:
+            raise PySparkValueError(
+                errorClass="UNSUPPORTED_OPERATION",
+                messageParameters={"operation": "UUID on this Spark Connect server"},
+            )
+
     def _execute_plan_request_with_metadata(
         self, operation_id: Optional[str] = None
     ) -> pb2.ExecutePlanRequest:
         req = pb2.ExecutePlanRequest(
             session_id=self._session_id,
+            client_capabilities=_CLIENT_CAPABILITIES,
             client_type=self._builder.userAgent,
             tags=list(self.get_tags()),
         )
@@ -1653,7 +1672,7 @@ class SparkConnectClient(object):
         return req
 
     def _analyze_plan_request_with_metadata(self) -> pb2.AnalyzePlanRequest:
-        req = pb2.AnalyzePlanRequest()
+        req = pb2.AnalyzePlanRequest(client_capabilities=_CLIENT_CAPABILITIES)
         req.session_id = self._session_id
         if self._server_session_id is not None:
             req.client_observed_server_side_session_id = self._server_session_id
