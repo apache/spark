@@ -3517,6 +3517,30 @@ abstract class CSVSuite
     assert(CSVOptions.getAlternativeOption("preferDate").isEmpty)
   }
 
+  test("SPARK-63237: quoted multi-character delimiter in a skipped CSV column") {
+    withSQLConf(SQLConf.CSV_PARSER_COLUMN_PRUNING.key -> "true") {
+      withTempPath { path =>
+        // The first record parsed by Univocity is unaffected, so keep the rows in one file.
+        val data =
+          """id||s||n||v
+            |1||a||next||10
+            |2||"a||b"||next||20
+            |3||c||next||30""".stripMargin
+        Files.write(path.toPath, data.getBytes(StandardCharsets.UTF_8))
+        val reader = spark.read
+          .schema("id INT, s STRING, n STRING, v INT")
+          .option("sep", "||")
+          .option("header", true)
+          .option("enforceSchema", false)
+        val df = reader.csv(path.getCanonicalPath)
+        checkAnswer(df.select("id", "n", "v"),
+          Seq(Row(1, "next", 10), Row(2, "next", 20), Row(3, "next", 30)))
+        val explicit = reader.option("columnPruning", true).csv(path.getCanonicalPath)
+        checkAnswer(explicit.selectExpr("sum(v)"), Row(60L))
+      }
+    }
+  }
+
   test("SPARK-46862: column pruning in the multi-line mode") {
     val data =
       """"jobID","Name","City","Active"

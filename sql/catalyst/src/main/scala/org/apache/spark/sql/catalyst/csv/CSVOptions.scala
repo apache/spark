@@ -332,8 +332,7 @@ class CSVOptions(
     .getOrElse(UNESCAPED_QUOTE_HANDLING, "STOP_AT_DELIMITER").toUpperCase(Locale.ROOT))
 
   /**
-   * Returns true if column pruning is enabled and there are no existence column default values in
-   * the [[schema]].
+   * Returns true if the CSV parser can prune columns for the required schema.
    *
    * The column pruning feature can be enabled either via the CSV option `columnPruning` or
    * in non-multiline mode via initialization of CSV options by the SQL config:
@@ -341,11 +340,16 @@ class CSVOptions(
    * The feature is disabled in the `multiLine` mode because of the issue:
    * https://github.com/uniVocity/univocity-parsers/issues/529
    *
+   * With a multi-character delimiter, Univocity ignores quotes in skipped fields and can split
+   * them at embedded delimiters, shifting subsequent columns (SPARK-63237). An empty schema
+   * can still skip parsing the row entirely.
+   *
    * We disable column pruning when there are any column defaults, instead preferring to reach in
    * each row and then post-process it to substitute the default values after.
    */
   def isColumnPruningEnabled(schema: StructType): Boolean =
     isColumnPruningOptionEnabled &&
+      (delimiter.length == 1 || schema.isEmpty) &&
       !schema.exists(_.metadata.contains(EXISTS_DEFAULT_COLUMN_METADATA_KEY))
 
   private val isColumnPruningOptionEnabled: Boolean =
