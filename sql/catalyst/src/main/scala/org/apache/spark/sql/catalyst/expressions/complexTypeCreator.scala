@@ -30,6 +30,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, LeafLike, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern._
+import org.apache.spark.sql.catalyst.types.PhysicalDataType
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.errors.{DataTypeErrors, QueryCompilationErrors}
 import org.apache.spark.sql.internal.SQLConf
@@ -252,29 +253,74 @@ case class CreateMap(children: Seq[Expression], useStringTypeWhenEmpty: Boolean)
 
   override def stateful: Boolean = true
 
-  override def eval(input: InternalRow): Any = {
-    var i = 0
-    while (i < keys.length) {
-      mapBuilder.put(keys(i).eval(input), values(i).eval(input))
-      i += 1
+  private def constantKeyArray: Option[ArrayData] = {
+    if (keys.forall(_.isInstanceOf[Literal])) {
+      ArrayBasedMapBuilder.tryBuildKeyArray(
+        dataType.keyType, keys.length, keys.iterator.map(_.eval(EmptyRow)))
+    } else {
+      None
     }
-    mapBuilder.build()
+  }
+
+  override def eval(input: InternalRow): Any = doEval(input)
+
+  @transient private lazy val doEval: InternalRow => MapData = {
+    val valueExprs = values
+    constantKeyArray match {
+      case Some(keyArray) =>
+        input => {
+          val valueArray = new Array[Any](valueExprs.length)
+          var i = 0
+          while (i < valueExprs.length) {
+            valueArray(i) = valueExprs(i).eval(input)
+            i += 1
+          }
+          new ArrayBasedMapData(keyArray, new GenericArrayData(valueArray))
+        }
+      case None =>
+        val keyExprs = keys
+        val builder = mapBuilder
+        input => {
+          var i = 0
+          while (i < keyExprs.length) {
+            builder.put(keyExprs(i).eval(input), valueExprs(i).eval(input))
+            i += 1
+          }
+          builder.build()
+        }
+    }
   }
 
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     val MapType(keyDt, valueDt, _) = dataType
-    val (allocationKeyData, assignKeys, keyArrayData) =
-      GenArrayData.genCodeToCreateArrayData(ctx, keyDt, keys, "createMap")
+    val constantKeys = constantKeyArray
+    val (allocationKeyData, assignKeys, keyArrayData) = constantKeys match {
+      case Some(keyArray) =>
+        // Match the generated array layout so unsafe projections can copy primitive keys in bulk.
+        val mapKeys = if (CodeGenerator.isPrimitiveType(keyDt) &&
+            !UnsafeArrayData.shouldUseGenericArrayData(keyDt.defaultSize, keyArray.numElements())) {
+          ArrayData.toArrayData(keyArray.toArray(keyDt)(PhysicalDataType(keyDt).tag))
+        } else {
+          keyArray
+        }
+        ("", "", ctx.addReferenceObj("mapKeys", mapKeys))
+      case None => GenArrayData.genCodeToCreateArrayData(ctx, keyDt, keys, "createMap")
+    }
     val (allocationValueData, assignValues, valueArrayData) =
       GenArrayData.genCodeToCreateArrayData(ctx, valueDt, values, "createMap")
-    val builderTerm = ctx.addReferenceObj("mapBuilder", mapBuilder)
+    val createMap = if (constantKeys.isDefined) {
+      s"new ${classOf[ArrayBasedMapData].getName}($keyArrayData, $valueArrayData)"
+    } else {
+      val builderTerm = ctx.addReferenceObj("mapBuilder", mapBuilder)
+      s"$builderTerm.from($keyArrayData, $valueArrayData)"
+    }
     val code =
       code"""
        $allocationKeyData
        $assignKeys
        $allocationValueData
        $assignValues
-       final MapData ${ev.value} = $builderTerm.from($keyArrayData, $valueArrayData);
+       final MapData ${ev.value} = $createMap;
       """
     ev.copy(code = code, isNull = FalseLiteral)
   }
