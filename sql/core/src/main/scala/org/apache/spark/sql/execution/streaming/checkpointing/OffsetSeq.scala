@@ -228,7 +228,8 @@ object OffsetSeqMetadata extends Logging {
     RLIKE_SIMPLIFICATION_ENABLED,
     AVOID_DOUBLE_FILTER_EVAL,
     AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF,
-    INSERT_VARIANT_CANONICALIZATION_ENABLED
+    INSERT_VARIANT_CANONICALIZATION_ENABLED,
+    NESTED_COLUMN_ALIASING_NULL_CHECKS
   )
 
   /**
@@ -325,7 +326,8 @@ object OffsetSeqMetadata extends Logging {
     RLIKE_SIMPLIFICATION_ENABLED.key -> "false",
     AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF.key -> "false",
     // The state of a checkpoint written before this config holds Variants as they were stored.
-    INSERT_VARIANT_CANONICALIZATION_ENABLED.key -> "false"
+    INSERT_VARIANT_CANONICALIZATION_ENABLED.key -> "false",
+    NESTED_COLUMN_ALIASING_NULL_CHECKS.key -> "false"
   )
 
   /**
