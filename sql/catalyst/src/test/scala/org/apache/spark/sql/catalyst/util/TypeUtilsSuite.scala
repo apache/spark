@@ -273,6 +273,17 @@ class TypeUtilsSuite extends SparkFunSuite with SQLHelper {
     TypeUtils.failIfPythonTypeDisabled(schema, conf)
   }
 
+  test("SPARK-62609: Python schema validation checks UUID in UDT storage") {
+    val udt = new PythonUserDefinedType(ArrayType(UuidType), "test.UUIDs", "")
+    val schema = new StructType().add("ids", udt)
+    val conf = new SQLConf
+    conf.setConf(SQLConf.UUID_TYPE_ENABLED, false)
+    val err = intercept[SparkThrowable](TypeUtils.failIfPythonTypeDisabled(schema, conf))
+    assert(err.getCondition === "UNSUPPORTED_UUID_TYPE")
+    conf.setConf(SQLConf.UUID_TYPE_ENABLED, true)
+    TypeUtils.failIfPythonTypeDisabled(schema, conf)
+  }
+
   test("SPARK-62609: disabled types are reported in FILE, VECTOR, UUID order") {
     // Visit the fields in reverse order of error precedence.
     val schema = new StructType()

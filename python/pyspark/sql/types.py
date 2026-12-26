@@ -27,6 +27,7 @@ import os
 import re
 import sys
 import time
+import uuid
 from array import array
 from collections.abc import Iterable
 from enum import Enum
@@ -88,6 +89,7 @@ __all__ = [
     "StringType",
     "VarcharType",
     "BinaryType",
+    "UuidType",
     "BooleanType",
     "DateType",
     "TimeType",
@@ -414,6 +416,24 @@ class BinaryType(AtomicType, metaclass=DataTypeSingleton):
     """Binary (byte array) data type."""
 
     pass
+
+
+class UuidType(AtomicType, metaclass=DataTypeSingleton):
+    """A 128-bit UUID, represented in Python by :class:`uuid.UUID`.
+
+    Requires ``spark.sql.uuidType.enabled`` to be enabled for use in queries.
+
+    .. versionadded:: 4.5.0
+    """
+
+    def needConversion(self) -> bool:
+        return True
+
+    def toInternal(self, obj: Optional[uuid.UUID]) -> Optional[bytes]:
+        return None if obj is None else obj.bytes
+
+    def fromInternal(self, obj: Optional[Union[bytes, bytearray]]) -> Optional[uuid.UUID]:
+        return None if obj is None else uuid.UUID(bytes=bytes(obj))
 
 
 class BooleanType(AtomicType, metaclass=DataTypeSingleton):
@@ -2819,6 +2839,7 @@ _atomic_types: List[Type[DataType]] = [
     CharType,
     VarcharType,
     BinaryType,
+    UuidType,
     BooleanType,
     DecimalType,
     FloatType,
@@ -3066,6 +3087,9 @@ def _parse_datatype_json_value(  # type: ignore[return]
                 collation_name = collationsMap[fieldPath]
                 return StringType(collation_name)
             return _all_mappable_types[json_value]()
+        elif json_value == "uuid":
+            # Schema metadata is readable even when the UUID preview is disabled.
+            return UuidType()
         elif m := _FIXED_DECIMAL.match(json_value):
             return DecimalType(int(m.group(1)), int(m.group(2)))
         elif m := _TIME.match(json_value):
@@ -3844,6 +3868,7 @@ _acceptable_types = {
     CharType: (str,),
     VarcharType: (str,),
     BinaryType: (bytearray, bytes),
+    UuidType: (uuid.UUID,),
     DateType: (datetime.date, datetime.datetime),
     TimeType: (datetime.time,),
     TimestampType: (datetime.datetime,),

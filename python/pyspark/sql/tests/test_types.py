@@ -24,6 +24,7 @@ import pickle
 import re
 import sys
 import unittest
+import uuid
 from dataclasses import asdict, dataclass
 
 from pyspark.errors import (
@@ -71,6 +72,7 @@ from pyspark.sql.types import (
     TimestampType,
     TimeType,
     UserDefinedType,
+    UuidType,
     VarcharType,
     VariantType,
     VariantVal,
@@ -3719,6 +3721,32 @@ class TypesTestsMixin:
 
 
 class DataTypeTests(unittest.TestCase, PySparkErrorTestUtils):
+    def test_uuid_type(self):
+        from pyspark.sql.types import _parse_datatype_json_string
+
+        dt = UuidType()
+        self.assertEqual(dt.simpleString(), "uuid")
+        self.assertEqual(dt.json(), '"uuid"')
+        self.assertEqual(_parse_datatype_json_string(dt.json()), dt)
+        self.assertIsNone(dt.toInternal(None))
+        self.assertIsNone(dt.fromInternal(None))
+        for value in (
+            uuid.UUID(int=0),
+            uuid.UUID("00112233-4455-6677-8899-aabbccddeeff"),
+            uuid.UUID(int=(1 << 128) - 1),
+        ):
+            self.assertEqual(dt.toInternal(value), value.bytes)
+            self.assertEqual(dt.fromInternal(value.bytes), value)
+            self.assertEqual(dt.fromInternal(bytearray(value.bytes)), value)
+            _make_type_verifier(dt)(value)
+        for invalid in (str(uuid.UUID(int=0)), bytes(16), 0):
+            with self.assertRaises(PySparkTypeError) as err:
+                _make_type_verifier(dt)(invalid)
+            self.assertEqual(err.exception.getCondition(), "FIELD_DATA_TYPE_UNACCEPTABLE")
+        for length in (0, 15, 17):
+            with self.assertRaises(ValueError):
+                dt.fromInternal(bytes(length))
+
     def test_from_json_does_not_mutate_collation_metadata(self):
         import copy
 
@@ -4349,6 +4377,34 @@ class DataTypeVerificationTests(unittest.TestCase, PySparkErrorTestUtils):
 
 
 class TypesTests(TypesTestsMixin, ReusedSQLTestCase):
+    def test_uuid_explicit_schema(self):
+        value = uuid.UUID("00112233-4455-6677-8899-aabbccddeeff")
+        schema = (
+            StructType()
+            .add("id", UuidType())
+            .add("ids", ArrayType(UuidType()))
+            .add("lookup", MapType(UuidType(), UuidType()))
+        )
+        rows = [(value, [None, value], {value: value}), (None, [], {})]
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            self.assertEqual(DataType.fromDDL("UUID"), UuidType())
+            df = self.spark.createDataFrame(rows, schema)
+            self.assertEqual(df.schema, schema)
+            for as_bytes in (False, True):
+                with self.sql_conf({"spark.sql.execution.pyspark.binaryAsBytes": as_bytes}):
+                    self.assertEqual(df.collect(), rows)
+            self.assertEqual(df.selectExpr("CAST(id AS STRING)").first()[0], str(value))
+            self.assertEqual(self.spark.sql(f"SELECT UUID '{value}'").first()[0], value)
+
+    def test_uuid_explicit_schema_disabled(self):
+        value = uuid.UUID(int=0)
+        with self.sql_conf({"spark.sql.uuidType.enabled": False}):
+            with self.assertRaises(AnalysisException) as err:
+                self.spark.createDataFrame(
+                    [([value],)], StructType().add("ids", ArrayType(UuidType()))
+                )
+            self.assertEqual(err.exception.getCondition(), "UNSUPPORTED_UUID_TYPE")
+
     def test_file_type_json_matches_jvm(self):
         from pyspark.sql.types import _parse_datatype_json_string
 
