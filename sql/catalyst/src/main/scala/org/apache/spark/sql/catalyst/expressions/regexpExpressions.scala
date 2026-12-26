@@ -388,6 +388,71 @@ case class Like(left: Expression, right: Expression, escapeChar: Char)
   override protected def isExpensivePattern(str: String): Boolean =
     StringRegexExpression.isExpensiveRegex(escape(str), matchesWhole = true)
 
+  // The (min, max) number of UTF-8 bytes of a string that a foldable pattern can match. A string
+  // outside of it is rejected without decoding it and running the regex.
+  private lazy val byteLengthBounds: (Int, Int) = ExprUtils.tryEvalFoldable(right) match {
+    case Some(p: UTF8String) => likeByteLengthBounds(p.toString)
+    case _ => (0, Int.MaxValue)
+  }
+
+  /**
+   * Returns the (min, max) number of UTF-8 bytes of a string that matches `pattern`, with
+   * `Int.MaxValue` as max when there is no upper bound. Each `_` and each literal character
+   * matches one code point. Under UTF8_BINARY a literal matches its own encoding, except that
+   * U+FFFD also matches the 1 to 3 invalid bytes that `UTF8String.toString` decodes to it. Under
+   * UTF8_LCASE a literal may match a code point of another width, e.g. `k` matches the 3-byte
+   * Kelvin sign, so it is taken as 1 to 4 bytes. There are no bounds for other collations or for
+   * an invalid escape, which is left to `escape` to report.
+   */
+  private def likeByteLengthBounds(pattern: String): (Int, Int) = {
+    val stringType = left.dataType.asInstanceOf[StringType]
+    val binary = stringType.isUTF8BinaryCollation
+    if (!binary && !stringType.isUTF8LcaseCollation) return (0, Int.MaxValue)
+    var min = 0L
+    var max = 0L
+    var hasPercent = false
+    def addLiteral(c: Int): Unit = {
+      if (!binary) {
+        min += 1
+        max += 4
+      } else if (c == 0xFFFD) {
+        min += 1
+        max += 3
+      } else {
+        val width = if (c < 0x80) 1 else if (c < 0x800) 2 else if (c < 0x10000) 3 else 4
+        min += width
+        max += width
+      }
+    }
+    // Follows the escape handling of `StringUtils.escapeLikeRegex`.
+    val in = pattern.codePoints().iterator()
+    while (in.hasNext) {
+      in.nextInt() match {
+        case e if e == escapeChar =>
+          if (!in.hasNext) return (0, Int.MaxValue)
+          val c = in.nextInt()
+          if (c != '_' && c != '%' && c != escapeChar) return (0, Int.MaxValue)
+          addLiteral(c)
+        case '_' =>
+          min += 1
+          max += 4
+        case '%' => hasPercent = true
+        case c => addLiteral(c)
+      }
+    }
+    (math.min(min, Int.MaxValue).toInt,
+      if (hasPercent || max > Int.MaxValue) Int.MaxValue else max.toInt)
+  }
+
+  protected override def nullSafeEval(input1: Any, input2: Any): Any = {
+    val numBytes = input1.asInstanceOf[UTF8String].numBytes()
+    if (numBytes < byteLengthBounds._1 || numBytes > byteLengthBounds._2) {
+      false
+    } else {
+      super.nullSafeEval(input1, input2)
+    }
+  }
+
   final override val nodePatterns: Seq[TreePattern] = Seq(LIKE_FAMLIY)
 
   override def toString: String = {
@@ -416,12 +481,16 @@ case class Like(left: Expression, right: Expression, escapeChar: Char)
 
         // We don't use nullSafeCodeGen here because we don't want to re-evaluate right again.
         val eval = left.genCode(ctx)
+        val (minBytes, maxBytes) = byteLengthBounds
+        val matches = (Option.when(minBytes > 0)(s"${eval.value}.numBytes() >= $minBytes") ++
+          Option.when(maxBytes < Int.MaxValue)(s"${eval.value}.numBytes() <= $maxBytes") ++
+          Seq(s"$pattern.matcher(${eval.value}.toString()).matches()")).mkString(" && ")
         ev.copy(code = code"""
           ${eval.code}
           boolean ${ev.isNull} = ${eval.isNull};
           ${CodeGenerator.javaType(dataType)} ${ev.value} = ${CodeGenerator.defaultValue(dataType)};
           if (!${ev.isNull}) {
-            ${ev.value} = $pattern.matcher(${eval.value}.toString()).matches();
+            ${ev.value} = $matches;
           }
         """)
       } else {
