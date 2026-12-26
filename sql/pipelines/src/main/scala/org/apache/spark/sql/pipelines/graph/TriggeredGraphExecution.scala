@@ -46,7 +46,8 @@ class TriggeredGraphExecution(
     graphForExecution: DataflowGraph,
     env: PipelineUpdateContext,
     onCompletion: RunTerminationReason => Unit = _ => (),
-    clock: Clock = new SystemClock()
+    clock: Clock = new SystemClock(),
+    viewFailure: Option[RunFailure] = None
 ) extends GraphExecution(graphForExecution, env) {
 
   /**
@@ -415,11 +416,13 @@ class TriggeredGraphExecution(
     val success =
       pipelineState.valuesIterator.forall(TERMINAL_NON_FAILURE_STREAM_STATES.contains)
     if (success) {
-      return RunCompletion()
+      // A persisted view that failed to publish still fails the run.
+      return viewFailure.getOrElse(RunCompletion())
     }
 
     TriggeredGraphExecution
       .chooseRunTerminationReason(failureTracker.iterator)
+      .orElse(viewFailure)
       .getOrElse(UnexpectedRunFailure())
   }
 }

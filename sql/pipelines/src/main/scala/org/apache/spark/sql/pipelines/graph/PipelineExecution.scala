@@ -53,13 +53,19 @@ class PipelineExecution(context: PipelineUpdateContext) {
       State.reset(resolvedGraph, context)
     }
 
-    val initializedGraph = DatasetManager.materializeDatasets(resolvedGraph, context)
+    val (initializedGraph, viewFailure) =
+      DatasetManager.materializeDatasets(resolvedGraph, context)
 
     // Execute the graph.
     graphExecution = Some(
-      new TriggeredGraphExecution(initializedGraph, context, onCompletion = terminationReason => {
-        context.eventCallback(constructTerminationEvent(terminationReason))
-      })
+      new TriggeredGraphExecution(
+        initializedGraph,
+        context,
+        onCompletion = terminationReason => {
+          context.eventCallback(constructTerminationEvent(terminationReason))
+        },
+        viewFailure = viewFailure
+      )
     )
     graphExecution.foreach(_.start())
   }
