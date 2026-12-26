@@ -22,6 +22,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.AGGREGATE
+import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 
 /**
  * Remove redundant aggregates from a query plan. A redundant aggregate is an aggregate whose
@@ -61,19 +62,25 @@ object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
     // relation, while a global aggregation will return a single row.
     lazy val lowerIsGlobalAgg = lower.groupingExpressions.isEmpty
 
-    // The lower aggregation outputs its float/double grouping keys normalized, so it is not
-    // redundant if the upper aggregation would read them raw without it: through an output computed
-    // from a key, or inside an aggregate function or a computed grouping expression. A key the
-    // upper aggregation groups by directly is normalized by it. Streaming plans keep the previous
-    // behavior, see NormalizeFloatingNumbers.readsNormalizedKeys.
-    lazy val upperReadsNormalizedKeys = !lower.isStreaming && {
-      val keys = NormalizeFloatingNumbers.normalizedKeys(lower)
+    // The lower aggregation outputs one value per group of equal keys, which need not be identical:
+    // it outputs its float/double grouping keys normalized, and for a string key under a
+    // non-binary collation such as UTF8_LCASE one of the equal strings of the group. So it is not
+    // redundant if the upper aggregation would read the raw keys without it: through an output
+    // computed from a key, or inside an aggregate function or a computed grouping expression. A
+    // key the upper aggregation groups by directly is compared by it with the same equality.
+    // Streaming plans keep the previous behavior, see NormalizeFloatingNumbers.readsNormalizedKeys.
+    lazy val upperReadsNonIdentityKeys = !lower.isStreaming && {
+      val floatKeys = NormalizeFloatingNumbers.normalizedKeys(lower)
+      val collatedKeys = lower.groupingExpressions.map(trimAliases)
+        .filterNot(key => UnsafeRowUtils.isBinaryStable(key.dataType))
+      val keys = floatKeys ++ collatedKeys
       val (keyOutputs, otherOutputs) = lower.aggregateExpressions
         .filter(upper.references.contains(_))
         .partition(output => keys.exists(_.semanticEquals(trimAliases(output))))
       val keyAttributes = AttributeSet(keyOutputs.map(_.toAttribute))
       def readsKey(e: Expression): Boolean = e.references.intersect(keyAttributes).nonEmpty
       NormalizeFloatingNumbers.readsNormalizedKeys(lower, otherOutputs) ||
+        otherOutputs.exists(_.exists(e => collatedKeys.exists(_.semanticEquals(e)))) ||
         keyAttributes.nonEmpty && (
           upper.groupingExpressions.exists(g => !g.isInstanceOf[Attribute] && readsKey(g)) ||
           upper.aggregateExpressions.exists(_.exists {
@@ -83,7 +90,7 @@ object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
     }
 
     upperHasNoDuplicateSensitiveAgg && upperRefsOnlyDeterministicNonAgg && !lowerIsGlobalAgg &&
-      !upperReadsNormalizedKeys
+      !upperReadsNonIdentityKeys
   }
 
   private def isDuplicateSensitive(ae: AggregateExpression): Boolean = {
