@@ -17,15 +17,19 @@
 
 package org.apache.spark.sql.execution.datasources
 
+import scala.collection.mutable.ArrayBuffer
+
 import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException}
-import org.apache.spark.sql.{Column, QueryTest, Row}
+import org.apache.spark.sql.{Column, QueryTest, Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.variant._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.classic.{DataFrame, Dataset, ExpressionUtils}
+import org.apache.spark.sql.connector.catalog.Table
+import org.apache.spark.sql.connector.read.VariantExtraction
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation}
-import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetTable
+import org.apache.spark.sql.execution.datasources.v2.parquet.{ParquetDataSourceV2, ParquetScan, ParquetScanBuilder, ParquetTable}
 import org.apache.spark.sql.functions.{col, expr, max}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -3025,6 +3029,61 @@ abstract class PushVariantIntoScanV2SuiteBase extends QueryTest with PushVariant
       }
     }
   }
+
+  test(s"V2 test - scan builder that rejects some variant extractions ($readerName)") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      spark.range(0, 3, 1, 1).selectExpr(
+        """parse_json('{"x":' || id || ',"y":"s' || id || '"}') as v""",
+        """parse_json('{"z":' || (id + 100) || '}') as w""")
+        .selectExpr("v", "w", "named_struct('a', v, 'b', w) as s").write.parquet(path)
+
+      // Plans a query over a source that rejects the extractions with the paths in `rejected`.
+      // `expectedCalls` are the paths that each `pushVariantExtractions` call offers, and
+      // `expectedPushed` are the paths that the scan extracts in the end.
+      def check(
+          rejected: String,
+          exprs: Seq[String],
+          expectedRows: Seq[Row],
+          expectedCalls: Seq[Seq[String]],
+          expectedPushed: Seq[String]): Unit = withClue(s"rejected '$rejected': ") {
+        val df = spark.read.format(classOf[RejectingParquetDataSourceV2].getName)
+          .option(RejectingParquetDataSourceV2.REJECTED_PATHS, rejected).load(path)
+          .selectExpr(exprs: _*)
+        RejectingParquetDataSourceV2.offeredPaths.clear()
+        val scan = findScanRelation(df.queryExecution.optimizedPlan).scan
+        assert(RejectingParquetDataSourceV2.offeredPaths.toSeq == expectedCalls)
+        val pushed = scan.asInstanceOf[ParquetScan].pushedVariantExtractions
+        assert(RejectingParquetDataSourceV2.dataPaths(pushed) == expectedPushed)
+        checkAnswer(df, expectedRows)
+      }
+
+      val x = "variant_get(v, '$.x', 'int')"
+      val y = "variant_get(v, '$.y', 'string')"
+      val z = "variant_get(w, '$.z', 'int')"
+      val xy = (0 until 3).map(i => Row(i, s"s$i"))
+      val xz = (0 until 3).map(i => Row(i, i + 100))
+      withSQLConf(SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> "false") {
+        // Nothing is rejected.
+        check("", Seq(x, y), xy, Seq(Seq("$.x", "$.y")), Seq("$.x", "$.y"))
+        // An extraction of `v` is rejected, so `v` is read as a variant, and the second call
+        // withdraws the extraction that the first call accepted.
+        check("$.y", Seq(x, y), xy, Seq(Seq("$.x", "$.y"), Nil), Nil)
+        // The extraction of `w` is rejected, and the one of `v` stays pushed.
+        check("$.z", Seq(x, z), xz, Seq(Seq("$.x", "$.z"), Seq("$.x")), Seq("$.x"))
+        // Everything is rejected, so there is nothing to withdraw.
+        check("$.x,$.y", Seq(x, y), xy, Seq(Seq("$.x", "$.y")), Nil)
+        // The two variants are fields of one struct column. The extraction of `s.b` is rejected,
+        // and the one of `s.a` stays pushed.
+        check("$.z", Seq("variant_get(s.a, '$.x', 'int')", "variant_get(s.b, '$.z', 'int')"), xz,
+          Seq(Seq("$.x", "$.z"), Seq("$.x")), Seq("$.x"))
+      }
+      // The cast-error companion of `$.x` is withdrawn with it.
+      withSQLConf(SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> "true") {
+        check("$.y", Seq(x, y), xy, Seq(Seq("$.x", "$.y"), Nil), Nil)
+      }
+    }
+  }
 }
 
 // V2 DataSource tests - Row-based reader
@@ -3039,4 +3098,61 @@ class PushVariantIntoScanV2Suite extends PushVariantIntoScanV2SuiteBase {
 class PushVariantIntoScanV2VectorizedSuite extends PushVariantIntoScanV2SuiteBase {
   override protected def vectorizedReaderEnabled: Boolean = true
   override protected def readerName: String = "vectorized reader"
+}
+
+// A Parquet source whose scan builder rejects the variant extractions with a path listed in its
+// `rejectedVariantPaths` option, and reads only the ones that it accepts.
+class RejectingParquetDataSourceV2 extends ParquetDataSourceV2 {
+  override def shortName(): String = "rejecting-parquet"
+
+  override def getTable(options: CaseInsensitiveStringMap): Table = {
+    val paths = getPaths(options)
+    new RejectingParquetTable(
+      getTableName(options, paths), sparkSession, getOptionsWithoutPaths(options), paths)
+  }
+}
+
+object RejectingParquetDataSourceV2 {
+  val REJECTED_PATHS = "rejectedVariantPaths"
+
+  // The paths that each `pushVariantExtractions` call offered, in call order.
+  val offeredPaths = new ArrayBuffer[Seq[String]]
+
+  // The paths of the extractions that are not cast-error companions.
+  def dataPaths(extractions: Array[VariantExtraction]): Seq[String] =
+    extractions.toSeq.map(e => VariantMetadata.fromMetadata(e.metadata()))
+      .filter(_.castErrorFor.isEmpty).map(_.path)
+}
+
+class RejectingParquetTable(
+    tableName: String,
+    session: SparkSession,
+    tableOptions: CaseInsensitiveStringMap,
+    tablePaths: Seq[String])
+  extends ParquetTable(
+    tableName, session, tableOptions, tablePaths, None, classOf[ParquetFileFormat]) {
+  override def newScanBuilder(options: CaseInsensitiveStringMap): ParquetScanBuilder =
+    new RejectingParquetScanBuilder(session, fileIndex, schema, dataSchema, mergedOptions(options))
+}
+
+class RejectingParquetScanBuilder(
+    session: SparkSession,
+    index: PartitioningAwareFileIndex,
+    tableSchema: StructType,
+    tableDataSchema: StructType,
+    scanOptions: CaseInsensitiveStringMap)
+  extends ParquetScanBuilder(session, index, tableSchema, tableDataSchema, scanOptions) {
+  import RejectingParquetDataSourceV2._
+
+  private val rejectedPaths =
+    Option(scanOptions.get(REJECTED_PATHS)).map(_.split(",").toSet).getOrElse(Set.empty)
+
+  override def pushVariantExtractions(extractions: Array[VariantExtraction]): Array[Boolean] = {
+    offeredPaths += dataPaths(extractions)
+    val accepted = extractions.map { e =>
+      !rejectedPaths.contains(VariantMetadata.fromMetadata(e.metadata()).path)
+    }
+    super.pushVariantExtractions(extractions.zip(accepted).filter(_._2).map(_._1))
+    accepted
+  }
 }
