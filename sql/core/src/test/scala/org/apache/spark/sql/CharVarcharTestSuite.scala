@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql
 
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.util.Try
@@ -33,13 +34,17 @@ import org.apache.spark.sql.catalyst.expressions.{
 import org.apache.spark.sql.catalyst.expressions.Cast.toSQLId
 import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
 import org.apache.spark.sql.catalyst.plans.logical.{
-  Aggregate, Filter, LogicalPlan, OneRowRelation, Project
+  Aggregate, Filter, LogicalPlan, OneRowRelation, Project, View
 }
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.SchemaRequiredDataSource
 import org.apache.spark.sql.connector.catalog.{
   CatalogV2Util, InMemoryPartitionTableCatalog, InMemoryRowLevelOperationTableCatalog
+}
+import org.apache.spark.sql.execution.command.{
+  CreateDataSourceTableAsSelectCommand,
+  InsertIntoDataSourceDirCommand
 }
 import org.apache.spark.sql.execution.datasources.{ApplyCharTypePadding, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.{
@@ -4814,10 +4819,82 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
     }
   }
 
+  test("char type comparison: a view read in a subquery pads the comparisons of its body") {
+    withTable("n1", "n2") {
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+        sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+        sql(s"CREATE TABLE n2(x INT) USING $format")
+        sql("INSERT INTO n1 VALUES ('a')")
+        sql("INSERT INTO n2 VALUES (1)")
+        withView("v") {
+          // The comparison matches only when 'a' is padded to the length of `c`. Both analyzers
+          // leave the comparisons of a subquery to the analysis of the whole query, which skips
+          // the view body, as it is marked analyzed once it is resolved. So the view body must be
+          // padded when it is resolved, also when it is read in a subquery.
+          sql("CREATE VIEW v AS SELECT c FROM n1 WHERE c = 'a'")
+          Seq(
+            "SELECT x FROM n2 WHERE EXISTS (SELECT 1 FROM v)",
+            "SELECT (SELECT count(*) FROM v) FROM n2"
+          ).foreach { query =>
+            withSQLConf(
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+                SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+              val analyzed = sql(query).queryExecution.analyzed
+              assert(analyzed.collect { case view: View => view }.isEmpty &&
+                analyzed.collectWithSubqueries { case view: View => view }.nonEmpty,
+                s"$query does not read the view in a subquery alone:\n$analyzed")
+            }
+            checkAnswerInEachAnalyzer(query, Row(1))
+          }
+        }
+      }
+    }
+  }
+
+  test("char type comparison: subqueries of the query of a V1 CTAS and of a directory insert") {
+    withTable("n1", "n2") {
+      sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
+      sql("INSERT INTO n1 VALUES ('a')")
+      sql("INSERT INTO n2 VALUES ('a', 'a')")
+      val query = "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c IN (n2.c5, n2.s)) AS e FROM n1"
+      val ctas = s"CREATE TABLE r USING $format AS $query"
+      def insertDir(dir: File): String =
+        s"INSERT OVERWRITE DIRECTORY '${dir.toURI}' USING $format $query"
+      // These commands hold their query as an inner child, which is padded, its subqueries
+      // included, when the command runs and analyzes the query again. The split IN matches only
+      // when it is padded; the legacy config keeps it unsplit and unpadded.
+      Seq("false" -> true, "true" -> false).foreach { case (legacy, expected) =>
+        withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+            SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+            SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST.key -> legacy) {
+          withTable("r") {
+            val analyzed = spark.sessionState.executePlan(
+              spark.sessionState.sqlParser.parsePlan(ctas)).analyzed
+            assert(analyzed.isInstanceOf[CreateDataSourceTableAsSelectCommand], analyzed)
+            sql(ctas)
+            checkAnswer(spark.table("r"), Row(expected))
+          }
+          withTempPath { dir =>
+            val analyzed = spark.sessionState.executePlan(
+              spark.sessionState.sqlParser.parsePlan(insertDir(dir))).analyzed
+            assert(analyzed.isInstanceOf[InsertIntoDataSourceDirCommand], analyzed)
+            sql(insertDir(dir))
+            checkAnswer(spark.read.format(format).load(dir.getCanonicalPath), Row(expected))
+          }
+        }
+      }
+    }
+  }
+
   private def checkAnswerInEachAnalyzer(
       query: String,
       expected: Row,
-      expectedColumns: Seq[String]): Unit = {
+      expectedColumns: Seq[String] = Nil): Unit = {
     Seq(
       "single-pass" -> Seq(
         SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true",
@@ -4839,7 +4916,9 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
     ).foreach { case (analyzer, analyzerConf) =>
       withSQLConf(analyzerConf: _*) {
         val df = sql(query)
-        assert(df.columns.toSeq === expectedColumns, s"$query in $analyzer")
+        if (expectedColumns.nonEmpty) {
+          assert(df.columns.toSeq === expectedColumns, s"$query in $analyzer")
+        }
         // Not `checkAnswer`, whose plans the single-pass analyzer does not resolve.
         assert(df.collect().toSeq === Seq(expected), s"$query in $analyzer")
       }

@@ -192,8 +192,11 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
       // The analyzer pads the subqueries it resolves, but the group filter subquery of a MERGE is
       // built from a resolved source, which only gets its read-side padding here. `apply` leaves
       // a subquery that is already padded unchanged: its relations no longer have the raw type,
-      // and its padded comparisons are not padded again. The outer attributes are collected from
-      // the new plan, as the analyzer does, because they may refer to the padded alias.
+      // and its padded comparisons are not padded again. The outer attributes are collected again
+      // from the new plan, because they may refer to the padded alias. Unlike the analyzer, which
+      // collects them before it pads the comparisons of a subquery, this collects them after the
+      // padding, so they can list an outer column more than once, e.g. once per IN of a split IN;
+      // that does not matter, as these subqueries name no column.
       case subquery: SubqueryExpression =>
         val newPlan = apply(subquery.plan).transformAllExpressionsWithSubqueries {
           case OuterReference(attr: AttributeReference) if isPadded(attr) =>
