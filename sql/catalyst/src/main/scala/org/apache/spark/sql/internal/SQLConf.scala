@@ -3561,6 +3561,20 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val DATAFRAME_CACHE_PLAN_INFO_ONCE_ENABLED =
+    buildConf("spark.sql.dataframeCache.planInfoOnce.enabled")
+      .internal()
+      .doc("When true, the plan info of a query, which is written to the event log and from " +
+        "which the SQL UI draws the plan graph, includes a cached plan read more than once " +
+        "only under its first read. The SQL UI graph then draws that cached plan once, with an " +
+        "edge to every read. Otherwise the cached plan is included under every read, which " +
+        "makes the plan info and the graph grow exponentially when caches nest and each one " +
+        "reads the previous one more than once.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val DROP_TABLE_VIEW_ENABLED =
     buildConf("spark.sql.dropTableOnView.enabled")
       .doc("When true, DROP TABLE command will work on VIEW as well.")
