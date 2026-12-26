@@ -21,9 +21,10 @@ import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType,
   CatalogUtils}
+import org.apache.spark.sql.catalyst.expressions.{ExprUtils, Literal, UuidAsStringTestUDT}
 import org.apache.spark.sql.connector.write.LogicalWriteInfoImpl
 import org.apache.spark.sql.execution.datasources.json.JsonFileFormat
-import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
+import org.apache.spark.sql.execution.datasources.parquet.{ParquetFileFormat, ParquetUuidTestUDT}
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetTable
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -32,9 +33,40 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
 
+  gridTest("UUID storage cannot be rendered as a byte array identity")(
+      Seq("format_string('%s', id)", "to_xml(named_struct('_id', id))")) { expr =>
+    for (dt <- Seq(UuidType, new ParquetUuidTestUDT)) {
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+        val schema = new StructType().add("id", dt)
+        val df = spark.createDataFrame(spark.sparkContext.emptyRDD[Row], schema)
+        val err = intercept[AnalysisException](df.selectExpr(expr).queryExecution.analyzed)
+        assert(err.getCondition == "DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE", err.getMessage)
+      }
+    }
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      val schema = new StructType().add("id", new UuidAsStringTestUDT)
+      spark.createDataFrame(spark.sparkContext.emptyRDD[Row], schema)
+        .selectExpr(expr).queryExecution.analyzed
+    }
+  }
+
+  test("JSON schema arguments check UUID storage with the preview disabled") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      for (dt <- Seq(UuidType, new ParquetUuidTestUDT)) {
+        val schema = new StructType().add("id", dt)
+        checkError(
+          exception = intercept[AnalysisException](ExprUtils.evalTypeExpr(Literal(schema.json))),
+          condition = "UNSUPPORTED_UUID_TYPE")
+      }
+      val strings = new StructType().add("id", new UuidAsStringTestUDT)
+      assert(ExprUtils.evalTypeExpr(Literal(strings.json)) == strings)
+    }
+  }
+
   test("SPARK-62609: only Parquet accepts UUID data columns with the preview enabled") {
     val types = Seq(
       UuidType,
+      new ParquetUuidTestUDT,
       ArrayType(UuidType),
       MapType(UuidType, StringType),
       MapType(StringType, UuidType),
@@ -44,6 +76,10 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
         DataSource.validateSchema("Parquet", new StructType().add("id", dataType), SQLConf.get)
       }
       for (format <- Seq("JSON", "CSV", "XML", "ORC"); dataType <- types) {
+        val expectedType = dataType match {
+          case _: ParquetUuidTestUDT => """UDT("UUID")"""
+          case _ => s""""${dataType.sql}""""
+        }
         checkError(
           exception = intercept[AnalysisException] {
             DataSource.validateSchema(format, new StructType().add("id", dataType), SQLConf.get)
@@ -51,7 +87,7 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
           condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
           parameters = Map(
             "columnName" -> "`id`",
-            "columnType" -> s""""${dataType.sql}"""",
+            "columnType" -> expectedType,
             "format" -> format))
       }
       DataSource.validateSchema(
