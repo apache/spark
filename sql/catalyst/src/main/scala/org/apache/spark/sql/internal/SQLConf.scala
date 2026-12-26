@@ -8744,6 +8744,17 @@ object SQLConf {
       .intConf
       .createWithDefault(100)
 
+  val LEGACY_INLINE_TABLE_NON_ANSI_TYPE_WIDENING =
+    buildConf("spark.sql.legacy.inlineTable.nonAnsiTypeWidening")
+      .internal()
+      .doc("When true, the column types of an inline table (VALUES) follow the non-ANSI " +
+        "widening rules even when ANSI mode is on, so FLOAT and INT or BIGINT widen to FLOAT. " +
+        "When false, under ANSI mode they follow the ANSI widening rules, as UNION does, and " +
+        "FLOAT and INT or BIGINT widen to DOUBLE.")
+      .version("5.0.0")
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_INLINE_CTE_IN_COMMANDS = buildConf("spark.sql.legacy.inlineCTEInCommands")
     .internal()
     .doc("If true, always inline the CTE relations for the queries in commands. This is the " +
