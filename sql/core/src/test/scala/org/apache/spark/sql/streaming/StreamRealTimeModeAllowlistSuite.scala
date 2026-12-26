@@ -20,6 +20,7 @@ package org.apache.spark.sql.streaming
 import scala.concurrent.duration._
 
 import org.apache.spark.SparkIllegalArgumentException
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.execution.streaming.sources.LowLatencyMemoryStream
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
@@ -163,6 +164,50 @@ class StreamRealTimeModeAllowlistSuite extends StreamRealTimeModeE2ESuiteBase {
           "message" -> "org.apache.spark.sql.execution.exchange.ShuffleExchangeExec is"
         )
       )
+    }
+  }
+
+  test("rtm rejects a limit when the query starts") {
+    withSQLConf(SQLConf.UNSUPPORTED_OPERATION_CHECK_ENABLED.key -> "true") {
+      val read = LowLatencyMemoryStream[Int](2)
+      try {
+        checkError(
+          exception = intercept[AnalysisException] {
+            runStreamingQuery(
+              "rtm_limit_at_start", read.toDF().selectExpr("CAST(value AS STRING)").limit(1))
+          },
+          condition = "_LEGACY_ERROR_TEMP_3102",
+          parameters = Map(
+            "msg" -> ("Limits are not supported on streaming DataFrames/Datasets in Update " +
+              "output mode")))
+      } finally {
+        spark.streams.active.filter(_.name == "rtm_limit_at_start").foreach(_.stop())
+      }
+    }
+  }
+
+  test("rtm rejects a limit in the physical plan when the logical check is off") {
+    // The per-batch allowlist check reads the live session configuration, so keep these settings
+    // until the query has stopped.
+    withSQLConf(
+      SQLConf.UNSUPPORTED_OPERATION_CHECK_ENABLED.key -> "false",
+      SQLConf.STREAMING_REAL_TIME_MODE_ALLOWLIST_CHECK.key -> "true") {
+      val read = LowLatencyMemoryStream[Int](2)
+      val query = runStreamingQuery(
+        "rtm_limit_in_plan", read.toDF().selectExpr("CAST(value AS STRING)").limit(1))
+      try {
+        eventually(timeout(10.seconds)) {
+          checkError(
+            exception = query.exception.get.getCause.asInstanceOf[SparkIllegalArgumentException],
+            condition = "STREAMING_REAL_TIME_MODE.OPERATOR_OR_SINK_NOT_IN_ALLOWLIST",
+            parameters = Map(
+              "errorType" -> "operator",
+              "message" -> ("org.apache.spark.sql.execution.GlobalLimitExec, " +
+                "org.apache.spark.sql.execution.LocalLimitExec are")))
+        }
+      } finally {
+        query.stop()
+      }
     }
   }
 

@@ -16,12 +16,19 @@
  */
 package org.apache.spark.sql.execution.datasources.v2.python
 
-import org.apache.spark.{JobArtifactSet, SparkEnv}
+import scala.jdk.CollectionConverters._
+import scala.util.Try
+
+import org.json4s.JString
+import org.json4s.jackson.JsonMethods.parse
+
+import org.apache.spark.{JobArtifactSet, SparkEnv, SparkUnsupportedOperationException}
 import org.apache.spark.api.python.PythonFunction
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.connector.read.{InputPartition, PartitionReaderFactory}
-import org.apache.spark.sql.connector.read.streaming.{AcceptsLatestSeenOffset, MicroBatchStream, Offset, ReadLimit, SupportsAdmissionControl, SupportsTriggerAvailableNow}
+import org.apache.spark.sql.connector.read.streaming.{AcceptsLatestSeenOffset, MicroBatchStream, Offset, PartitionOffset, ReadLimit, SupportsAdmissionControl, SupportsRealTimeMode, SupportsTriggerAvailableNow}
 import org.apache.spark.sql.execution.datasources.v2.python.PythonMicroBatchStream.nextStreamId
+import org.apache.spark.sql.execution.python.PythonWorkerEnvironment
 import org.apache.spark.sql.execution.python.streaming.PythonStreamingSourceRunner
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
@@ -30,6 +37,8 @@ import org.apache.spark.storage.{PythonStreamBlockId, StorageLevel}
 
 case class PythonStreamingSourceOffset(json: String) extends Offset
 
+private[sql] case class PythonStreamingSourcePartitionOffset(json: String) extends PartitionOffset
+
 case class PythonStreamingSourceReadLimit(json: String) extends ReadLimit
 
 abstract class PythonMicroBatchStreamBase(
@@ -37,9 +46,33 @@ abstract class PythonMicroBatchStreamBase(
     shortName: String,
     outputSchema: StructType,
     options: CaseInsensitiveStringMap,
-    runner: PythonStreamingSourceRunner)
+    protected val runner: PythonStreamingSourceRunner)
   extends MicroBatchStream
+  with AcceptsLatestSeenOffset
   with Logging {
+
+  private var realTimeReaderFactory: Option[PartitionReaderFactory] = None
+
+  protected def prepareRealTimeReader(): Unit = {
+    val conf = SQLConf.get
+    val batchDelayNs = conf.getConf(SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY)
+    val maxRecords = conf.arrowMaxRecordsPerBatch
+    val function = ds.source.createPythonFunction(
+      ds.getOrCreateDataSourceInPython(shortName, options, Some(outputSchema)).dataSource)
+    val workerEnvVars = PythonWorkerEnvironment.mergeValidated(function.envVars, conf).asScala.toMap
+    // Preparation runs on the stream thread, which holds the artifact state of the stream's
+    // session, so that the executor-side readers see the files of that session.
+    val jobArtifactUUID =
+      if (conf.getConf(SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED)) {
+        JobArtifactSet.getCurrentJobArtifactState.map(_.uuid)
+      } else {
+        None
+      }
+    realTimeReaderFactory = Some(new PythonRealTimePartitionReaderFactory(
+      function, outputSchema, maxRecords, batchDelayNs, workerEnvVars, jobArtifactUUID))
+  }
+
+  protected var restoredRealTimeOffset: Option[Offset] = None
 
   private val streamId = nextStreamId
   private var nextBlockId = 0L
@@ -51,7 +84,12 @@ abstract class PythonMicroBatchStreamBase(
 
   override def initialOffset(): Offset = PythonStreamingSourceOffset(runner.initialOffset())
 
-  override def latestOffset(): Offset = PythonStreamingSourceOffset(runner.latestOffset())
+  override def setLatestSeenOffset(offset: Offset): Unit = {
+    if (runner.isRealTimeMode) restoredRealTimeOffset = Some(offset)
+  }
+
+  override def latestOffset(): Offset =
+    restoredRealTimeOffset.getOrElse(PythonStreamingSourceOffset(runner.latestOffset()))
 
   override def planInputPartitions(start: Offset, end: Offset): Array[InputPartition] = {
     val startOffsetJson = start.asInstanceOf[PythonStreamingSourceOffset].json
@@ -84,14 +122,18 @@ abstract class PythonMicroBatchStreamBase(
   }
 
   override def createReaderFactory(): PartitionReaderFactory = {
-    val jobArtifactUUID =
-      if (SQLConf.get.getConf(SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED)) {
-        JobArtifactSet.getCurrentJobArtifactState.map(_.uuid)
-      } else {
-        None
-      }
-    new PythonStreamingPartitionReaderFactory(
-      ds.source, readInfo.func, outputSchema, jobArtifactUUID, None)
+    if (runner.isRealTimeMode) {
+      realTimeReaderFactory.get
+    } else {
+      val jobArtifactUUID =
+        if (SQLConf.get.getConf(SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED)) {
+          JobArtifactSet.getCurrentJobArtifactState.map(_.uuid)
+        } else {
+          None
+        }
+      new PythonStreamingPartitionReaderFactory(
+        ds.source, readInfo.func, outputSchema, jobArtifactUUID, None)
+    }
   }
 
   override def commit(end: Offset): Unit = {
@@ -116,9 +158,15 @@ class PythonMicroBatchStream(
   with AcceptsLatestSeenOffset {
 
   override def setLatestSeenOffset(offset: Offset): Unit = {
-    // Call planPartition on python with an empty offset range to initialize the start offset
-    // for the prefetching of simple reader.
-    runner.partitions(offset.json(), offset.json())
+    if (runner.isRealTimeMode) {
+      // Real-time mode records the restored offset; latestOffset() returns it until the first
+      // plan.
+      super.setLatestSeenOffset(offset)
+    } else {
+      // Call planPartition on python with an empty offset range to initialize the start offset
+      // for the prefetching of simple reader.
+      runner.partitions(offset.json(), offset.json())
+    }
   }
 }
 
@@ -132,16 +180,31 @@ class PythonMicroBatchStreamWithAdmissionControl(
   with SupportsAdmissionControl {
 
   override def latestOffset(): Offset = {
+    if (runner.isRealTimeMode) return super.latestOffset()
     throw new IllegalStateException("latestOffset without parameters is not expected to be " +
       "called. Please use latestOffset(startOffset: Offset, limit: ReadLimit) instead.")
   }
 
   override def latestOffset(startOffset: Offset, limit: ReadLimit): Offset = {
-    PythonStreamingSourceOffset(runner.latestOffset(startOffset, limit))
+    if (runner.isRealTimeMode) startOffset
+    else PythonStreamingSourceOffset(runner.latestOffset(startOffset, limit))
   }
 
   override def getDefaultReadLimit: ReadLimit = {
     val readLimitJson = runner.getDefaultReadLimit()
+    if (runner.isRealTimeMode) {
+      // Real-time mode reads all available data and ignores read limits, so reject any other
+      // limit instead of silently ignoring it.
+      val readLimitType = Try(parse(readLimitJson) \ "_type").toOption match {
+        case Some(JString(name)) => name
+        case _ => "unknown"
+      }
+      if (readLimitType != "ReadAllAvailable") {
+        throw new SparkUnsupportedOperationException(
+          errorClass = "STREAMING_REAL_TIME_MODE.READ_LIMIT_NOT_SUPPORTED",
+          messageParameters = Map("sourceName" -> shortName, "readLimit" -> readLimitType))
+      }
+    }
     PythonStreamingSourceReadLimit(readLimitJson)
   }
 
@@ -166,6 +229,33 @@ class PythonMicroBatchStreamWithTriggerAvailableNow(
 
   override def prepareForTriggerAvailableNow(): Unit = {
     runner.prepareForTriggerAvailableNow()
+  }
+}
+
+private[sql] trait PythonMicroBatchStreamWithRealTimeMode extends SupportsRealTimeMode {
+  self: PythonMicroBatchStreamBase =>
+
+  private var plannedStart: Offset = _
+  override def prepareForRealTimeMode(): Unit = {
+    prepareRealTimeReader()
+    runner.prepareForRealTimeMode()
+  }
+
+  override def planInputPartitions(start: Offset): Array[InputPartition] = {
+    val partitions: Array[InputPartition] =
+      runner.planRealTimePartitions(start.json()).zipWithIndex.map {
+        case (partition, index) =>
+          PythonRealTimeInputPartition(index, partition)
+      }
+    plannedStart = start
+    restoredRealTimeOffset = None
+    partitions
+  }
+
+  override def mergeOffsets(offsets: Array[PartitionOffset]): Offset = {
+    require(plannedStart != null, "Real-time partitions must be planned before merging")
+    if (offsets.isEmpty) plannedStart else PythonStreamingSourceOffset(runner.mergeOffsets(
+      offsets.map(_.asInstanceOf[PythonStreamingSourcePartitionOffset].json)))
   }
 }
 

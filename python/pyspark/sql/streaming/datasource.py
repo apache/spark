@@ -17,6 +17,10 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Iterator, Sequence, Tuple
+
+if TYPE_CHECKING:
+    from pyspark.sql.datasource import InputPartition
 
 
 class ReadLimit:
@@ -117,3 +121,161 @@ class SupportsTriggerAvailableNow(ABC):
         completed at some point.
         """
         pass
+
+
+class SupportsRealTimeMode(ABC):
+    """
+    A mixin for :class:`DataSourceStreamReader` implementations that support Real-Time Mode.
+
+    .. versionadded:: 4.5.0
+
+    Notes
+    -----
+    The driver calls :meth:`planInputPartitions` at the start of each trigger interval and
+    :meth:`mergeOffsets` at its end. On executors, Spark calls :meth:`open`, then :meth:`poll`
+    repeatedly, and finally :meth:`close` as best-effort cleanup. For a fresh query, Spark passes
+    the offset returned by :meth:`DataSourceStreamReader.initialOffset` to
+    :meth:`planInputPartitions`. A restarted query resumes from its checkpointed offset. Failed or
+    canceled attempts may replay records from the last committed offset.
+    """
+
+    @abstractmethod
+    def planInputPartitions(self, start: dict) -> Sequence["InputPartition"]:
+        """
+        Plan the input partitions for one trigger interval.
+
+        Parameters
+        ----------
+        start : dict
+            The stream offset at the beginning of the trigger interval. For a fresh query,
+            this comes from :meth:`DataSourceStreamReader.initialOffset`.
+            For later intervals, ``start`` is the offset returned by ``mergeOffsets()`` for
+            the previous interval. When restarting a query, Spark restores ``start`` from
+            the checkpoint.
+
+        Returns
+        -------
+        sequence of :class:`InputPartition`
+            The partitions to read. Each partition must contain its starting position
+            derived from ``start``.
+
+        Notes
+        -----
+        Each returned partition tells an executor which source partition to read and where
+        to start. Spark passes one InputPartition to :meth:`open` at a time. The dictionary
+        in InputPartition is customizable.
+
+        Examples
+        --------
+        For example, given the default offset format ``start={"0": 10, "1": 20}``:
+        The keys of 0 and 1 are assigned to each InputPartition based on their index in
+        the returned list below. The fields ``source_partition`` and ``start_offset`` are
+        connector-defined and customizable.
+
+        >>> from pyspark.sql.datasource import InputPartition
+        >>> def planInputPartitions(self, start):
+        ...     return [
+        ...         InputPartition({"source_partition": "A", "start_offset": start["0"]}),
+        ...         InputPartition({"source_partition": "B", "start_offset": start["1"]}),
+        ...     ]
+        """
+        ...
+
+    def open(self, partition: "InputPartition") -> None:
+        """
+        Prepare this reader to poll one input partition. The default does nothing.
+
+        Parameters
+        ----------
+        partition : :class:`InputPartition`
+            A partition returned by :meth:`planInputPartitions`.
+        """
+        pass
+
+    @abstractmethod
+    def poll(self, timeout: float) -> Tuple[Iterator[Tuple], Any]:
+        """
+        Return the records available within the timeout and their next unread offset.
+
+        Parameters
+        ----------
+        timeout : float
+            Maximum time to wait for records, in seconds. It may be 0.
+
+        Returns
+        -------
+        records : Iterator[Tuple]
+            A finite iterator of records. It may be empty.
+        offset : Any
+            The source-defined position to resume from after all ``records`` are consumed,
+            or ``None`` for a source without offsets.
+
+        Notes
+        -----
+        In normal execution, Spark will finish consuming the last result even if it
+        necessitates exceeding the trigger duration.
+        """
+        ...
+
+    def close(self) -> None:
+        """
+        Release resources created by :meth:`open`. The default does nothing.
+
+        Notes
+        -----
+        Spark calls this method as best-effort cleanup and does not guarantee it runs, for
+        example when the worker is terminated. Correctness must not depend on it.
+        """
+        pass
+
+    def mergeOffsets(self, start: dict, offsets: Sequence[dict]) -> dict:
+        """
+        Combine the offsets reported by partitions into a dictionary used to start the next
+        trigger interval.
+
+        Parameters
+        ----------
+        start : dict
+            The stream offset at the beginning of this trigger interval, the same value
+            passed to ``planInputPartitions()``. Spark passes a new copy on each call.
+        offsets : sequence of dict
+            Each dictionary contains ``partition`` and ``offset``.
+            Spark numbers the partitions based on their order returned in
+            planInputPartitions(), and the offset is generated from the last offset
+            returned by poll().
+            The offset may be ``None``.
+
+            If a partition completes no poll calls during the trigger interval, it has no
+            entry in this list. With the default implementation, Spark keeps that partition's
+            starting offset from ``start``. If you override ``mergeOffsets()``, your
+            implementation must preserve the starting offsets of partitions that did not report
+            progress.
+            A poll that returns an empty iterator still counts as a completed poll.
+
+        Returns
+        -------
+        dict
+            A dictionary of offsets used to start the next trigger interval and recover the
+            query from its checkpoint. If you do not override this method, it returns a copy
+            of ``start`` with each reported partition number set to its reported offset, for
+            example ``{"0": 15, "1": 25}``. Partition numbers are stored as strings.
+
+        Notes
+        -----
+        For a source wanting to return custom offsets, override this method.
+
+        Examples
+        --------
+        The default implementation combines the starting offset with one Spark-generated
+        partition report::
+
+            # start:
+            {"0": 10, "1": 25}
+            # offsets:
+            [{"partition": 0, "offset": 15}]
+            # Returns:
+            {"0": 15, "1": 25}
+        """
+        merged = dict(start)
+        merged.update({str(item["partition"]): item["offset"] for item in offsets})
+        return merged

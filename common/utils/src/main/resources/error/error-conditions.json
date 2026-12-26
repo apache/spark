@@ -9342,6 +9342,11 @@
           "The output mode <outputMode> is not supported. To work around this limitation, set the output mode to Update. In the future, <outputMode> may be supported."
         ]
       },
+      "READ_LIMIT_NOT_SUPPORTED" : {
+        "message" : [
+          "The read limit <readLimit> of the data source <sourceName> is not supported. Real-time mode reads all available data, so getDefaultReadLimit() must return ReadAllAvailable."
+        ]
+      },
       "SINK_NOT_SUPPORTED" : {
         "message" : [
           "The <className> sink is currently not supported. See the Real-Time Mode User Guide for a list of supported sinks."

@@ -954,6 +954,7 @@ pyspark_structured_streaming = Module(
         # unittests
         "pyspark.sql.tests.test_python_streaming_datasource",
         "pyspark.sql.tests.test_python_datasource_lookup",
+        "pyspark.sql.tests.test_real_time_source",
         "pyspark.sql.tests.streaming.test_streaming",
         "pyspark.sql.tests.streaming.test_streaming_foreach",
         "pyspark.sql.tests.streaming.test_streaming_foreach_batch",
