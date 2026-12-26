@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution.joins
 
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, JoinType}
-import org.apache.spark.sql.execution.{BinaryExecNode, ExplainUtils, SparkPlan}
+import org.apache.spark.sql.execution.{BinaryExecNode, ExplainUtils, SparkPlan, SpjAdvisor}
 
 /**
  * Holds common logic for join operators
@@ -39,7 +39,7 @@ trait BaseJoinExec extends BinaryExecNode {
     val joinCondStr = if (condition.isDefined) {
       s"${condition.get}"
     } else "None"
-    if (leftKeys.nonEmpty || rightKeys.nonEmpty) {
+    val base = if (leftKeys.nonEmpty || rightKeys.nonEmpty) {
       s"""
          |$formattedNodeName
          |${ExplainUtils.generateFieldString("Left keys", leftKeys)}
@@ -53,6 +53,19 @@ trait BaseJoinExec extends BinaryExecNode {
          |${ExplainUtils.generateFieldString("Join type", joinType.toString)}
          |${ExplainUtils.generateFieldString("Join condition", joinCondStr)}
          |""".stripMargin
+    }
+    // SPJ advisor: if EnsureRequirements recorded that a storage-partitioned join was a candidate
+    // here but was not applied, surface the structured reason and suggested repair. Guard on the
+    // join type: only SortMergeJoin/ShuffledHashJoin are ever tagged, so a tag that a plan rewrite
+    // might copy onto another BaseJoinExec subtype (e.g. BroadcastHashJoin) never surfaces here.
+    val spjCandidate =
+      this.isInstanceOf[SortMergeJoinExec] || this.isInstanceOf[ShuffledHashJoinExec]
+    getTagValue(SpjAdvisor.SPJ_NOT_APPLIED_TAG) match {
+      case Some(reason) if spjCandidate =>
+        base +
+          ExplainUtils.generateFieldString(
+            "Storage-partitioned join not applied", SpjAdvisor.format(reason)) + "\n"
+      case _ => base
     }
   }
 
