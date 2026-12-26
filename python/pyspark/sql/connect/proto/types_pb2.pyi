@@ -218,6 +218,23 @@ class DataType(google.protobuf.message.Message):
             ],
         ) -> None: ...
 
+    class UUID(google.protobuf.message.Message):
+        DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+        TYPE_VARIATION_REFERENCE_FIELD_NUMBER: builtins.int
+        type_variation_reference: builtins.int
+        def __init__(
+            self,
+            *,
+            type_variation_reference: builtins.int = ...,
+        ) -> None: ...
+        def ClearField(
+            self,
+            field_name: typing_extensions.Literal[
+                "type_variation_reference", b"type_variation_reference"
+            ],
+        ) -> None: ...
+
     class Binary(google.protobuf.message.Message):
         DESCRIPTOR: google.protobuf.descriptor.Descriptor
 
@@ -1031,6 +1048,7 @@ class DataType(google.protobuf.message.Message):
     TIMESTAMP_NTZ_NANOS_FIELD_NUMBER: builtins.int
     TIMESTAMP_LTZ_NANOS_FIELD_NUMBER: builtins.int
     FILE_FIELD_NUMBER: builtins.int
+    UUID_FIELD_NUMBER: builtins.int
     @property
     def null(self) -> global___DataType.NULL: ...
     @property
@@ -1105,6 +1123,9 @@ class DataType(google.protobuf.message.Message):
     @property
     def file(self) -> global___DataType.File:
         """A reference to a file, with metadata describing the file."""
+    @property
+    def uuid(self) -> global___DataType.UUID:
+        """A 128-bit universally unique identifier."""
     def __init__(
         self,
         *,
@@ -1139,6 +1160,7 @@ class DataType(google.protobuf.message.Message):
         timestamp_ntz_nanos: global___DataType.TimestampNTZNanos | None = ...,
         timestamp_ltz_nanos: global___DataType.TimestampLTZNanos | None = ...,
         file: global___DataType.File | None = ...,
+        uuid: global___DataType.UUID | None = ...,
     ) -> None: ...
     def HasField(
         self,
@@ -1201,6 +1223,8 @@ class DataType(google.protobuf.message.Message):
             b"udt",
             "unparsed",
             b"unparsed",
+            "uuid",
+            b"uuid",
             "var_char",
             b"var_char",
             "variant",
@@ -1270,6 +1294,8 @@ class DataType(google.protobuf.message.Message):
             b"udt",
             "unparsed",
             b"unparsed",
+            "uuid",
+            b"uuid",
             "var_char",
             b"var_char",
             "variant",
@@ -1313,6 +1339,7 @@ class DataType(google.protobuf.message.Message):
             "timestamp_ntz_nanos",
             "timestamp_ltz_nanos",
             "file",
+            "uuid",
         ]
         | None
     ): ...

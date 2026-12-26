@@ -18,7 +18,9 @@
 package org.apache.spark.sql.connect.planner
 
 import java.time.{Instant, LocalDateTime, LocalTime}
+import java.util.UUID
 
+import com.google.protobuf.ByteString
 import org.scalatest.funsuite.AnyFunSuite // scalastyle:ignore funsuite
 
 import org.apache.spark.SparkException
@@ -49,6 +51,80 @@ class LiteralExpressionProtoConverterSuite extends AnyFunSuite { // scalastyle:i
         v,
         Some(t),
         ToLiteralProtoOptions(useDeprecatedDataTypeFields = false))
+  }
+
+  test("SPARK-62609: Connect preserves UUID schema metadata with the preview disabled") {
+    val conf = new SQLConf()
+    conf.setConf(SQLConf.UUID_TYPE_ENABLED, false)
+    SQLConf.withExistingConf(conf) {
+      val schema = new StructType().add("ids", ArrayType(MapType(UuidType, UuidType)))
+      val encoded = DataTypeProtoConverter.toConnectProtoType(schema)
+      assertResult(schema)(DataTypeProtoConverter.toCatalystType(encoded))
+      assert(DataTypeProtoConverter.toConnectProtoType(UuidType).hasUuid)
+    }
+  }
+
+  test("SPARK-62609: UUID literals use network byte order and remain distinct from binary") {
+    val conf = new SQLConf()
+    conf.setConf(SQLConf.UUID_TYPE_ENABLED, true)
+    SQLConf.withExistingConf(conf) {
+      val value = UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+      val bytes = Array.tabulate[Byte](16)(i => (i * 17).toByte)
+      val binary = toLiteralProto(bytes)
+      assert(binary.hasBinary)
+      for (lit <- Seq(toLiteralProto(value), toLiteralProto(value, UuidType),
+          LiteralValueProtoConverter.toLiteralProto(value))) {
+        assert(lit.hasUuid)
+        assert(lit.getUuid == ByteString.copyFrom(bytes))
+        assertResult(UuidType)(LiteralValueProtoConverter.getDataType(lit))
+        assertResult(value)(LiteralValueProtoConverter.toScalaValue(lit))
+        val expr = LiteralExpressionProtoConverter.toCatalystExpression(lit)
+        assert(expr.dataType == UuidType)
+        assert(expr.value.asInstanceOf[Array[Byte]].sameElements(bytes))
+      }
+      val typedNull = toLiteralProto(null, UuidType)
+      assertResult(UuidType)(LiteralValueProtoConverter.getDataType(typedNull))
+      assertResult(null)(LiteralValueProtoConverter.toScalaValue(typedNull))
+      val ids = Seq(value, null, new UUID(-1L, -1L))
+      val array = toLiteralProto(ids, ArrayType(UuidType))
+      assertResult(ids)(LiteralValueProtoConverter.toScalaValue(array).asInstanceOf[Array[_]].toSeq)
+    }
+  }
+
+  test("SPARK-62609: reject malformed UUID literals before converting to JVM values") {
+    for (size <- Seq(0, 15, 17)) {
+      val lit = proto.Expression.Literal.newBuilder()
+        .setUuid(ByteString.copyFrom(new Array[Byte](size))).build()
+      val err = intercept[InvalidPlanInput](LiteralValueProtoConverter.toScalaValue(lit))
+      assert(err.getCondition == "CONNECT_INVALID_PLAN.INVALID_UUID_LITERAL_LENGTH")
+      assert(err.getMessageParameters.get("length") == size.toString)
+    }
+    val mismatch = toLiteralProto(new Array[Byte](16)).toBuilder
+      .setDataType(DataTypeProtoConverter.toConnectProtoType(UuidType)).build()
+    val err = intercept[InvalidPlanInput](LiteralValueProtoConverter.toScalaValue(mismatch))
+    assert(err.getCondition == "CONNECT_INVALID_PLAN.INCOMPATIBLE_LITERAL_DATA_TYPE")
+  }
+
+  test("SPARK-62609: UUID and binary array elements are not interchangeable") {
+    val ids = toLiteralProto(Seq(new UUID(0L, 0L)), ArrayType(UuidType))
+    val bytes = toLiteralProto(Seq(new Array[Byte](16)), ArrayType(BinaryType))
+    for ((values, schema) <- Seq(ids -> bytes, bytes -> ids)) {
+      val invalid = values.toBuilder.setDataType(schema.getDataType).build()
+      val err = intercept[InvalidPlanInput](LiteralValueProtoConverter.toScalaValue(invalid))
+      assert(err.getCondition == "CONNECT_INVALID_PLAN.INCOMPATIBLE_LITERAL_DATA_TYPE")
+    }
+  }
+
+  test("SPARK-62609: reject UUID literals on a server with the preview disabled") {
+    val conf = new SQLConf()
+    conf.setConf(SQLConf.UUID_TYPE_ENABLED, false)
+    SQLConf.withExistingConf(conf) {
+      val lit = toLiteralProto(new UUID(0L, 0L))
+      val err = intercept[org.apache.spark.sql.AnalysisException] {
+        LiteralExpressionProtoConverter.toCatalystExpression(lit)
+      }
+      assert(err.getCondition == "UNSUPPORTED_UUID_TYPE")
+    }
   }
 
   test("basic proto value and catalyst value conversion") {

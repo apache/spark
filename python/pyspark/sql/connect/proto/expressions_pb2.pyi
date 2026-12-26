@@ -846,6 +846,7 @@ class Expression(google.protobuf.message.Message):
         TIME_FIELD_NUMBER: builtins.int
         TIMESTAMP_NTZ_NANOS_FIELD_NUMBER: builtins.int
         TIMESTAMP_LTZ_NANOS_FIELD_NUMBER: builtins.int
+        UUID_FIELD_NUMBER: builtins.int
         DATA_TYPE_FIELD_NUMBER: builtins.int
         @property
         def null(self) -> pyspark.sql.connect.proto.types_pb2.DataType: ...
@@ -887,6 +888,8 @@ class Expression(google.protobuf.message.Message):
             """
         @property
         def timestamp_ltz_nanos(self) -> global___Expression.Literal.TimestampLTZNanos: ...
+        uuid: builtins.bytes
+        """Exactly 16 bytes in RFC 9562 network byte order, distinct from BINARY."""
         @property
         def data_type(self) -> pyspark.sql.connect.proto.types_pb2.DataType:
             """Data type information for the literal.
@@ -922,6 +925,7 @@ class Expression(google.protobuf.message.Message):
             time: global___Expression.Literal.Time | None = ...,
             timestamp_ntz_nanos: global___Expression.Literal.TimestampNTZNanos | None = ...,
             timestamp_ltz_nanos: global___Expression.Literal.TimestampLTZNanos | None = ...,
+            uuid: builtins.bytes = ...,
             data_type: pyspark.sql.connect.proto.types_pb2.DataType | None = ...,
         ) -> None: ...
         def HasField(
@@ -977,6 +981,8 @@ class Expression(google.protobuf.message.Message):
                 b"timestamp_ntz",
                 "timestamp_ntz_nanos",
                 b"timestamp_ntz_nanos",
+                "uuid",
+                b"uuid",
                 "year_month_interval",
                 b"year_month_interval",
             ],
@@ -1034,6 +1040,8 @@ class Expression(google.protobuf.message.Message):
                 b"timestamp_ntz",
                 "timestamp_ntz_nanos",
                 b"timestamp_ntz_nanos",
+                "uuid",
+                b"uuid",
                 "year_month_interval",
                 b"year_month_interval",
             ],
@@ -1066,6 +1074,7 @@ class Expression(google.protobuf.message.Message):
                 "time",
                 "timestamp_ntz_nanos",
                 "timestamp_ltz_nanos",
+                "uuid",
             ]
             | None
         ): ...
