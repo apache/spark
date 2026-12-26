@@ -537,7 +537,7 @@ class ExecutorMonitorSuite extends SparkFunSuite {
       level: StorageLevel = StorageLevel.MEMORY_ONLY): SparkListenerBlockUpdated = {
     SparkListenerBlockUpdated(
       BlockUpdatedInfo(BlockManagerId(execId, "1.example.com", 42),
-        RDDBlockId(rddId, splitIndex), level, 1L, 0L))
+        RDDBlockId(rddId, splitIndex), level, 1L, 0L, None, None))
   }
 
   /**

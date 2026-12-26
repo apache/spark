@@ -35,6 +35,7 @@ import scala.reflect.classTag
 
 import com.esotericsoftware.kryo.KryoException
 import org.mockito.{ArgumentCaptor, ArgumentMatchers => mc}
+import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.{atLeastOnce, doAnswer, mock, never, spy, times, verify, when}
 import org.scalatest.PrivateMethodTester
 import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimits}
@@ -1587,15 +1588,56 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     assert(!store.diskStore.contains("list4"), "list4 was in disk store")
     assert(!store.diskStore.contains("list5"), "list5 was in disk store")
 
-    // remove block - list2 should be removed from disk
+    // SPARK-29319: 2 updated blocks - list3 is kicked out of memory while list2 is brought back
+    // from disk
     val updatedBlocks6 = getUpdatedBlocks {
+      store.getLocalValues("list2").foreach(_.data.toArray)
+    }
+    assert(updatedBlocks6.size === 2)
+    updatedBlocks6.foreach { case (id, status) =>
+      id match {
+        case TestBlockId("list2") => assert(status.storageLevel === StorageLevel.MEMORY_AND_DISK)
+        case TestBlockId("list3") => assert(status.storageLevel === StorageLevel.NONE)
+        case _ => fail("Updated block is neither list2 nor list3")
+      }
+    }
+    assert(store.diskStore.contains("list2"), "list2 was not in disk store")
+    assert(store.memoryStore.contains("list2"), "list2 was not in memory store")
+    assert(!store.memoryStore.contains("list3"), "list3 was in memory store")
+
+    // remove block - list2 should be removed from disk and memory.
+    val updatedBlocks7 = getUpdatedBlocks {
       store.removeBlock(
         "list2", tellMaster = true)
     }
-    assert(updatedBlocks6.size === 1)
-    assert(updatedBlocks6.head._1 === TestBlockId("list2"))
-    assert(updatedBlocks6.head._2.storageLevel == StorageLevel.NONE)
+    assert(updatedBlocks7.size === 1)
+    assert(updatedBlocks7.head._1 === TestBlockId("list2"))
+    assert(updatedBlocks7.head._2.storageLevel == StorageLevel.NONE)
     assert(!store.diskStore.contains("list2"), "list2 was in disk store")
+    assert(!store.memoryStore.contains("list2"), "list2 was in memory store")
+
+    // SPARK-29319: MEMORY_AND_DISK_SER must report status also. list6 is stored in memory, kicked
+    // out after loading list8, and brought back into memory from disk
+    store.putIterator(
+      "list6", list.iterator, StorageLevel.MEMORY_AND_DISK_SER)
+    store.putIterator(
+      "list7", list.iterator, StorageLevel.MEMORY_ONLY)
+    store.putIterator(
+      "list8", list.iterator, StorageLevel.MEMORY_ONLY)
+    val updatedBlocks8 = getUpdatedBlocks {
+      store.getLocalValues("list6").foreach(_.data.toArray)
+    }
+    assert(updatedBlocks8.size === 2)
+    updatedBlocks8.foreach { case (id, status) =>
+      id match {
+        case TestBlockId("list6") =>
+          assert(status.storageLevel === StorageLevel.MEMORY_AND_DISK_SER)
+        case TestBlockId("list7") =>
+          assert(status.storageLevel === StorageLevel.NONE)
+        case _ =>
+          fail("Updated block is neither list6 nor list7")
+      }
+    }
   }
 
   test("query block statuses") {
@@ -1641,6 +1683,13 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     assert(store.master.getBlockStatus("list4", askStorageEndpoints = true).size === 0)
     assert(store.master.getBlockStatus("list5", askStorageEndpoints = true).size === 1)
     assert(store.master.getBlockStatus("list6", askStorageEndpoints = true).size === 1)
+
+    // SPARK-29319: bring value into memory from disk and ensure block storage size is reported.
+    store.getLocalValues("list2").foreach(_.data.toArray)
+    val statuses = store.master.getBlockStatus("list2", askStorageEndpoints = false)
+    assert(statuses.size === 1)
+    assert(statuses.head._2.memSize > 0L)
+    assert(statuses.head._2.diskSize > 0L)
   }
 
   test("get matching blocks") {
@@ -2060,7 +2109,7 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     val result = master.driverEndpoint.askSync[Boolean](updateInfo)
 
     assert(!result)
-    verify(liveListenerBus, never()).post(SparkListenerBlockUpdated(BlockUpdatedInfo(updateInfo)))
+    verify(liveListenerBus, never()).post(SparkListenerBlockUpdated(any[BlockUpdatedInfo]()))
   }
 
   test("we reject putting blocks when we have the wrong shuffle resolver") {

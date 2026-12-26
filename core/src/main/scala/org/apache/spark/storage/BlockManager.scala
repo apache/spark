@@ -2028,6 +2028,11 @@ private[spark] class BlockManager(
           })
           if (putSucceeded) {
             diskData.dispose()
+            val status = getCurrentBlockStatus(blockId, blockInfo)
+            if (blockInfo.tellMaster) {
+              reportBlockStatus(blockId, status, checksum = blockInfo.checksum)
+            }
+            addUpdatedBlockStatusToTaskMetrics(blockId, status)
             Some(memoryStore.getBytes(blockId).get)
           } else {
             None
@@ -2066,7 +2071,12 @@ private[spark] class BlockManager(
               // The memory store put() failed, so it returned the iterator back to us:
               iter
             case Right(_) =>
-              // The put() succeeded, so we can read the values back:
+              // The put() succeeded, so we report a block status change and read the values back:
+              val status = getCurrentBlockStatus(blockId, blockInfo)
+              if (blockInfo.tellMaster) {
+                reportBlockStatus(blockId, status, checksum = blockInfo.checksum)
+              }
+              addUpdatedBlockStatusToTaskMetrics(blockId, status)
               memoryStore.getValues(blockId).get
           }
         }

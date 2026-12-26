@@ -236,6 +236,57 @@ class UISeleniumSuite extends SparkFunSuite with WebBrowser with Matchers {
     }
   }
 
+  test("SPARK-29319: loading rdd on and off memory using disk is reflected") {
+    withSpark(newSparkContext(master = "local-cluster[1,1,1024]")) { sc =>
+      val halfStorageSize = 256 * 1024 * 1024
+
+      // Create 2 similar RDDs with 2 partitions each. Each partition memory size is slightly larger
+      // than half of total storage meaning that no 2 partitions can be in memory at the same time.
+      val rdd1 = sc.parallelize(1Lto 2L, 2).map { _ => new Array[Byte](halfStorageSize) }
+      rdd1.persist(StorageLevels.MEMORY_AND_DISK).count()
+
+      val rdd2 = sc.parallelize(1Lto 2L, 2).map { _ => new Array[Byte](halfStorageSize) }
+      rdd2.persist(StorageLevels.MEMORY_ONLY).count()
+
+      val ui = sc.ui.get
+      var storageJson = getJson(ui, "storage/rdd")
+      storageJson.children.length should be (2)
+
+      // rdd1 has 2 blocks in disk.
+      val rdd1Id = (storageJson.children.head \ "id").extract[Int]
+      val rdd1MemoryUsed = (storageJson.children.head \ "memoryUsed").extract[Long]
+      val rdd1DiskUsed = (storageJson.children.head \ "diskUsed").extract[Long]
+      assert(rdd1MemoryUsed == 0)
+      assert(rdd1DiskUsed > 0)
+
+      // rdd2 has 1 block in memory.
+      val rdd2MemoryUsed = (storageJson.children(1) \ "memoryUsed").extract[Long]
+      val rdd2DiskUsed = (storageJson.children(1) \ "diskUsed").extract[Long]
+      assert(rdd2MemoryUsed > 0)
+      assert(rdd2DiskUsed == 0)
+
+      // rdd1 keeps 2 blocks in disk and loads 1 block into memory.
+      // rdd2 drops 1 block from memory.
+      rdd1.count()
+      storageJson = getJson(ui, "storage/rdd")
+      storageJson.children.length should be (1)
+      assert((storageJson.children.head \ "id").extract[Int] == rdd1Id)
+      assert((storageJson.children.head \ "memoryUsed").extract[Long] == rdd2MemoryUsed)
+      assert((storageJson.children.head \ "diskUsed").extract[Long] == rdd1DiskUsed)
+
+      // rdd1 keeps 2 blocks in disk and drops 1 block from memory.
+      // rdd2 loads 1 block into memory.
+      rdd2.count()
+      storageJson = getJson(ui, "storage/rdd")
+      storageJson.children.length should be (2)
+      assert((storageJson.children.head \ "id").extract[Int] == rdd1Id)
+      assert((storageJson.children.head \ "memoryUsed").extract[Long] == rdd1MemoryUsed)
+      assert((storageJson.children.head \ "diskUsed").extract[Long] == rdd1DiskUsed)
+      assert((storageJson.children(1) \ "memoryUsed").extract[Long] == rdd2MemoryUsed)
+      assert((storageJson.children(1) \ "diskUsed").extract[Long] == rdd2DiskUsed)
+    }
+  }
+
   test("failed stages should not appear to be active") {
     withSpark(newSparkContext()) { sc =>
       // Regression test for SPARK-3021

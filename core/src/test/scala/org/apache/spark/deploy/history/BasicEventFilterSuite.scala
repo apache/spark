@@ -116,7 +116,7 @@ class BasicEventFilterSuite extends SparkFunSuite {
     assert(Some(true) === acceptFn(SparkListenerBlockManagerAdded(0, bmId, 1)))
     assert(Some(true) === acceptFn(SparkListenerBlockManagerRemoved(1, bmId)))
     assert(Some(true) === acceptFn(SparkListenerBlockUpdated(
-      storage.BlockUpdatedInfo(bmId, RDDBlockId(1, 1), StorageLevel.DISK_ONLY, 0, 10))))
+      storage.BlockUpdatedInfo(bmId, RDDBlockId(1, 1), StorageLevel.DISK_ONLY, 0, 10, None, None))))
   }
 
   test("filter out events for dead executors") {
@@ -142,7 +142,7 @@ class BasicEventFilterSuite extends SparkFunSuite {
     assert(Some(false) === acceptFn(SparkListenerBlockManagerAdded(0, bmId, 1)))
     assert(Some(false) === acceptFn(SparkListenerBlockManagerRemoved(1, bmId)))
     assert(Some(false) === acceptFn(SparkListenerBlockUpdated(
-      storage.BlockUpdatedInfo(bmId, RDDBlockId(1, 1), StorageLevel.DISK_ONLY, 0, 10))))
+      storage.BlockUpdatedInfo(bmId, RDDBlockId(1, 1), StorageLevel.DISK_ONLY, 0, 10, None, None))))
 
     // events for live executor should be accepted
     assert(Some(true) === acceptFn(createExecutorAddedEvent(2)))
@@ -158,8 +158,8 @@ class BasicEventFilterSuite extends SparkFunSuite {
     val bmId2 = BlockManagerId(2.toString, "host1", 1)
     assert(Some(true) === acceptFn(SparkListenerBlockManagerAdded(0, bmId2, 1)))
     assert(Some(true) === acceptFn(SparkListenerBlockManagerRemoved(1, bmId2)))
-    assert(Some(true) === acceptFn(SparkListenerBlockUpdated(
-      storage.BlockUpdatedInfo(bmId2, RDDBlockId(1, 1), StorageLevel.DISK_ONLY, 0, 10))))
+    assert(Some(true) === acceptFn(SparkListenerBlockUpdated(storage.BlockUpdatedInfo(
+      bmId2, RDDBlockId(1, 1), StorageLevel.DISK_ONLY, 0, 10, None, None))))
   }
 
   test("other events should be left to other filters") {
