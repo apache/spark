@@ -15305,6 +15305,124 @@ def uuid(seed: Optional[Union[Column, int]] = None) -> Column:
 
 
 @_try_remote_functions
+def uuidv4(seed: Optional[Union[Column, int]] = None) -> Column:
+    """Generate a random version 4 UUID.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    seed : int or :class:`~pyspark.sql.Column`, optional
+        An integral seed or a foldable integral expression.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        A column of UUID values.
+
+    Notes
+    -----
+    Requires ``spark.sql.uuidType.enabled``. The function is non-deterministic.
+    With the same seed, partitioning and row order, casting the result to a string
+    produces the same sequence as :func:`uuid`.
+
+    Examples
+    --------
+    >>> from pyspark.sql import functions as sf
+    >>> session = spark.newSession()
+    >>> session.conf.set("spark.sql.uuidType.enabled", "true")
+    >>> session.range(1).select(sf.uuid_extract_version(sf.uuidv4(42))).first()[0]
+    4
+    """
+    return call_function("uuidv4") if seed is None else call_function("uuidv4", lit(seed))
+
+
+@_try_remote_functions
+def uuidv7() -> Column:
+    """Generate a version 7 UUID containing the current Unix time in milliseconds.
+
+    .. versionadded:: 4.5.0
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        A column of UUID values.
+
+    Notes
+    -----
+    Requires ``spark.sql.uuidType.enabled``. UUIDs generated in the same millisecond
+    are not guaranteed to be ordered by generation time.
+
+    Examples
+    --------
+    >>> from pyspark.sql import functions as sf
+    >>> session = spark.newSession()
+    >>> session.conf.set("spark.sql.uuidType.enabled", "true")
+    >>> session.range(1).select(sf.uuid_extract_version(sf.uuidv7())).first()[0]
+    7
+    """
+    return call_function("uuidv7")
+
+
+@_try_remote_functions
+def uuid_extract_version(col: "ColumnOrName") -> Column:
+    """Extract the version number of a UUID.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    col : :class:`~pyspark.sql.Column` or str
+        UUID column or column name. Requires ``spark.sql.uuidType.enabled``.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        A small integer from 1 to 8, or null for a null input, a non-RFC variant
+        or an unrecognized version.
+
+    Examples
+    --------
+    >>> from pyspark.sql import functions as sf
+    >>> session = spark.newSession()
+    >>> session.conf.set("spark.sql.uuidType.enabled", "true")
+    >>> df = session.range(1).select(sf.uuidv4().alias("id"))
+    >>> df.select(sf.uuid_extract_version("id")).first()[0]
+    4
+    """
+    return call_function("uuid_extract_version", col)
+
+
+@_try_remote_functions
+def uuid_extract_timestamp(col: "ColumnOrName") -> Column:
+    """Extract the timestamp encoded in a version 1, 6 or 7 UUID.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    col : :class:`~pyspark.sql.Column` or str
+        UUID column or column name. Requires ``spark.sql.uuidType.enabled``.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        A timestamp, or null when the input is null, has no supported timestamp
+        or encodes an instant outside the timestamp range.
+
+    Examples
+    --------
+    >>> from pyspark.sql import functions as sf
+    >>> session = spark.newSession()
+    >>> session.conf.set("spark.sql.uuidType.enabled", "true")
+    >>> df = session.range(1).select(sf.uuidv7().alias("id"))
+    >>> df.select(sf.uuid_extract_timestamp("id").isNotNull()).first()[0]
+    True
+    """
+    return call_function("uuid_extract_timestamp", col)
+
+
+@_try_remote_functions
 def crc32(col: "ColumnOrName") -> Column:
     """
     Calculates the cyclic redundancy check value (CRC32) of a binary column and

@@ -4768,6 +4768,36 @@ def uuid(seed: Optional[Union[Column, int]] = None) -> Column:
         return _invoke_function("uuid", lit(seed))
 
 
+def uuidv4(seed: Optional[Union[Column, int]] = None) -> Column:
+    if seed is None:
+        return _invoke_function("uuidv4")
+    return _invoke_function("uuidv4", lit(seed))
+
+
+uuidv4.__doc__ = pysparkfuncs.uuidv4.__doc__
+
+
+def uuidv7() -> Column:
+    return _invoke_function("uuidv7")
+
+
+uuidv7.__doc__ = pysparkfuncs.uuidv7.__doc__
+
+
+def uuid_extract_version(col: "ColumnOrName") -> Column:
+    return _invoke_function_over_columns("uuid_extract_version", col)
+
+
+uuid_extract_version.__doc__ = pysparkfuncs.uuid_extract_version.__doc__
+
+
+def uuid_extract_timestamp(col: "ColumnOrName") -> Column:
+    return _invoke_function_over_columns("uuid_extract_timestamp", col)
+
+
+uuid_extract_timestamp.__doc__ = pysparkfuncs.uuid_extract_timestamp.__doc__
+
+
 def assert_true(col: "ColumnOrName", errMsg: Optional[Union[Column, str]] = None) -> Column:
     errMsg = _enum_to_value(errMsg)
     if errMsg is None:

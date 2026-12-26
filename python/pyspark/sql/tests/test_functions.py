@@ -45,6 +45,62 @@ from pyspark.testing.utils import assertDataFrameEqual, have_numpy
 
 
 class FunctionsTestsMixin:
+    def test_uuid_generators(self):
+        with self.sql_conf({"spark.sql.uuidType.enabled": "true"}):
+            rows = (
+                self.spark.range(3, numPartitions=1)
+                .select(
+                    F.uuid(42).alias("text"),
+                    F.uuidv4(42).alias("seeded"),
+                    F.uuidv4(F.lit(42)).alias("column_seed"),
+                    F.uuidv4().alias("v4"),
+                    F.uuidv7().alias("v7"),
+                )
+                .select(
+                    "text",
+                    F.col("seeded").cast("string"),
+                    F.col("column_seed").cast("string"),
+                    F.typeof("text"),
+                    F.typeof("v4"),
+                    F.typeof("v7"),
+                    F.uuid_extract_version("v4"),
+                    F.uuid_extract_version(F.col("v7")),
+                    F.uuid_extract_timestamp("v4"),
+                    F.uuid_extract_timestamp(F.col("v7")).isNotNull(),
+                )
+                .collect()
+            )
+            self.assertEqual(len(rows), 3)
+            for row in rows:
+                self.assertEqual(row[0], row[1])
+                self.assertEqual(row[0], row[2])
+                self.assertEqual(row[3:], ("string", "uuid", "uuid", 4, 7, None, True))
+
+    def test_uuid_extraction(self):
+        with self.sql_conf({"spark.sql.uuidType.enabled": "true"}):
+            df = self.spark.sql(
+                "SELECT UUID '00000000-0001-7000-8000-000000000000' AS id, "
+                "CAST(NULL AS UUID) AS missing"
+            )
+            result = df.select(
+                F.uuid_extract_version("id"),
+                F.unix_millis(F.uuid_extract_timestamp("id")),
+                F.uuid_extract_version("missing"),
+                F.uuid_extract_timestamp("missing"),
+            )
+            self.assertEqual(result.collect(), [(7, 1, None, None)])
+
+    def test_uuid_functions_disabled(self):
+        from pyspark.errors import AnalysisException
+
+        with self.sql_conf({"spark.sql.uuidType.enabled": "false"}):
+            df = self.spark.range(1)
+            self.assertEqual(df.select(F.typeof(F.uuid())).first()[0], "string")
+            for expr in (F.uuidv4(), F.uuidv7()):
+                with self.assertRaises(AnalysisException) as err:
+                    df.select(expr).collect()
+                self.assertEqual(err.exception.getCondition(), "UNSUPPORTED_UUID_TYPE")
+
     def test_function_parity(self):
         # This test compares the available list of functions in pyspark.sql.functions with those
         # available in the Scala/Java DataFrame API in org.apache.spark.sql.functions.
