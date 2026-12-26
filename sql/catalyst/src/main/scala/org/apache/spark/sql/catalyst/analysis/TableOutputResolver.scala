@@ -96,7 +96,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
             expectedVariable.dataType,
             Option(conf.sessionLocalTimeZone),
             ansiEnabled = true)
-          cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, conf.caseSensitiveAnalysis)
+          Cast.tagAssignment(cast, Cast.BY_VARIABLE_ASSIGNMENT, conf)
           newAlias(cast, expectedVariable.identifier.name)
         }
       }
@@ -986,18 +986,18 @@ object TableOutputResolver extends SQLConfHelper with Logging {
     conf.storeAssignmentPolicy match {
       case StoreAssignmentPolicy.ANSI =>
         val cast = Cast(expr, expectedType, Option(conf.sessionLocalTimeZone), ansiEnabled = true)
-        cast.setTagValue(Cast.BY_TABLE_INSERTION, ())
+        Cast.tagAssignment(cast, Cast.BY_TABLE_INSERTION, conf)
         checkCastOverflowInTableInsert(cast, colName)
 
       case StoreAssignmentPolicy.LEGACY =>
         val cast =
           Cast(expr, expectedType, Option(conf.sessionLocalTimeZone), ansiEnabled = false)
-        cast.setTagValue(Cast.BY_TABLE_INSERTION, ())
+        Cast.tagAssignment(cast, Cast.BY_TABLE_INSERTION, conf)
         cast
 
       case _ =>
         val cast = Cast(expr, expectedType, Option(conf.sessionLocalTimeZone))
-        cast.setTagValue(Cast.BY_TABLE_INSERTION, ())
+        Cast.tagAssignment(cast, Cast.BY_TABLE_INSERTION, conf)
         cast
     }
   }

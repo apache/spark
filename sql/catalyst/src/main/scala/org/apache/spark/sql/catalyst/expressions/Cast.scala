@@ -361,11 +361,22 @@ object Cast extends QueryErrorsBase {
    */
   val BY_TABLE_INSERTION = TreeNodeTag[Unit]("by_table_insertion")
 
+  /** Marks DECLARE, SET, FETCH and SQL function bindings, without table-specific FILE semantics. */
+  private[sql] val BY_VARIABLE_ASSIGNMENT = TreeNodeTag[Unit]("by_variable_assignment")
+
   /**
-   * Marks DECLARE, SET and SQL function bindings, without table-specific FILE semantics. The value
-   * is whether the assignment was analyzed as case-sensitive.
+   * Whether an assignment compares the attribute names of an OBJECT case-sensitively. It records
+   * the setting that the assignment was analyzed under: a plan analyzed under one setting, such as
+   * the body of a view, must stay valid when the cast is checked again under another.
    */
-  private[catalyst] val BY_VARIABLE_ASSIGNMENT = TreeNodeTag[Boolean]("by_variable_assignment")
+  private val ASSIGNMENT_CASE_SENSITIVE = TreeNodeTag[Boolean]("assignment_case_sensitive")
+
+  /** Marks `cast` as an assignment, by `BY_TABLE_INSERTION` or `BY_VARIABLE_ASSIGNMENT`. */
+  private[sql] def tagAssignment(cast: Cast, tag: TreeNodeTag[Unit], conf: SQLConf): Cast = {
+    cast.setTagValue(tag, ())
+    cast.setTagValue(ASSIGNMENT_CASE_SENSITIVE, conf.caseSensitiveAnalysis)
+    cast
+  }
 
   /**
    * Whether casting `from` to `to` converts a UUID: true for a cast from UUID to any other type
@@ -411,10 +422,6 @@ object Cast extends QueryErrorsBase {
    * assignment converts an OBJECT to another OBJECT whose attributes have the same names in the
    * same order, if a STRUCT with these fields could be cast. An explicit cast does not. No
    * assignment converts between OBJECT and STRUCT.
-   *
-   * `caseSensitive` is the setting that the assignment was analyzed under, not the current one: a
-   * plan analyzed under one setting, such as the body of a view, must stay valid when this check
-   * runs again under another.
    */
   private def canCastForAssignment(
       from: DataType,
@@ -1350,14 +1357,13 @@ case class Cast(
         errorClass = "_LEGACY_ERROR_TEMP_3232",
         messageParameters = Map("other" -> other.toString))
     }
+    // A cast without this tag, e.g. of a column default, had its names compared before.
+    lazy val caseSensitive = getTagValue(Cast.ASSIGNMENT_CASE_SENSITIVE).getOrElse(false)
     val canCast = if (containsTag(Cast.BY_TABLE_INSERTION)) {
-      // Resolving the write has already compared the names under the session's setting.
       Cast.canCastForAssignment(
-        child.dataType, dataType, caseSensitive = false,
-        Cast.canCastForTableInsertion(_, _, canCastFn))
+        child.dataType, dataType, caseSensitive, Cast.canCastForTableInsertion(_, _, canCastFn))
     } else if (containsTag(Cast.BY_VARIABLE_ASSIGNMENT)) {
-      Cast.canCastForAssignment(
-        child.dataType, dataType, getTagValue(Cast.BY_VARIABLE_ASSIGNMENT).get, canCastFn)
+      Cast.canCastForAssignment(child.dataType, dataType, caseSensitive, canCastFn)
     } else {
       canCastFn(child.dataType, dataType)
     }

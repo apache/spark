@@ -22,6 +22,7 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference,
 import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, DeleteAction, InsertAction, MergeAction, UpdateAction}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig.AnsiStoreAssignmentCastCheck
 
 /** Assignment validation and value conversion for UPDATE and MERGE actions. */
@@ -44,8 +45,7 @@ private[sql] object RowLevelAssignmentResolution {
     }
     val casted = if (assignment.key.dataType != nullHandled.dataType) {
       val cast = Cast(nullHandled, assignment.key.dataType, ansiEnabled = true)
-      cast.setTagValue(Cast.BY_TABLE_INSERTION, ())
-      cast
+      Cast.tagAssignment(cast, Cast.BY_TABLE_INSERTION, SQLConf.get)
     } else {
       nullHandled
     }

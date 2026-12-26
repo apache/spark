@@ -309,9 +309,7 @@ object SQLFunction {
 
   /** Binding to a parameter or declared result type is an assignment, not a user-written cast. */
   private[sql] def bindingCast(child: Expression, target: DataType): Cast = {
-    val cast = Cast(child, target)
-    cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, SQLConf.get.caseSensitiveAnalysis)
-    cast
+    Cast.tagAssignment(Cast(child, target), Cast.BY_VARIABLE_ASSIGNMENT, SQLConf.get)
   }
 
   /**

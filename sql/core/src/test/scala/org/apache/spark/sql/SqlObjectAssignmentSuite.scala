@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode
 import org.apache.spark.sql.connector.catalog.InMemoryCatalog
 import org.apache.spark.sql.connector.catalog.InMemoryRowLevelOperationTableCatalog
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.sources.SimpleInsertSource
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, SqlObjectType, StructField, StructType}
 
@@ -317,6 +318,60 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62167: FETCH assigns OBJECT values as SET does") {
+    def fetch(variableType: String, value: String): DataFrame = sql(
+      s"""BEGIN
+         |  DECLARE v $variableType;
+         |  DECLARE c CURSOR FOR SELECT $value AS o;
+         |  OPEN c;
+         |  FETCH c INTO v;
+         |  SELECT CAST(v AS STRING);
+         |END
+         |""".stripMargin)
+    def withCursors(caseSensitive: Boolean)(f: => Unit): Unit =
+      withObjectAssignmentConf(caseSensitive) {
+        withSQLConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED.key -> "true")(f)
+      }
+
+    withCursors(caseSensitive = false) {
+      checkAnswer(fetch("OBJECT<a BIGINT, B BIGINT>", "object('A', 1, 'b', 2)"), Row("{1, 2}"))
+      checkAnswer(fetch("ARRAY<OBJECT<a BIGINT>>", "array(object('a', 1))"), Row("[{1}]"))
+      Seq(
+        "OBJECT<a BIGINT, b BIGINT>" -> "object('b', 1, 'a', 2)",
+        "OBJECT<a BIGINT>" -> "object('zz', 1)",
+        "OBJECT<a BIGINT NOT NULL>" -> "object('a', CAST(NULL AS INT))",
+        "OBJECT<a BIGINT, b BIGINT>" -> "object('a', 1)",
+        "OBJECT<a BIGINT>" -> "named_struct('a', 1)",
+        "STRUCT<a BIGINT>" -> "object('a', 1)").foreach { case (variableType, value) =>
+        withClue(s"$value to $variableType: ") {
+          assertCondition("DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")(fetch(variableType, value))
+        }
+      }
+    }
+    withCursors(caseSensitive = true) {
+      assertCondition("DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION") {
+        fetch("OBJECT<a BIGINT>", "object('A', 1)")
+      }
+    }
+  }
+
+  test("SPARK-62167: LEGACY store assignment compares the attribute names") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.STORE_ASSIGNMENT_POLICY.key -> "LEGACY") {
+      withTable("legacy_objects") {
+        sql("CREATE TABLE legacy_objects (o OBJECT<a BIGINT>) " +
+          s"USING ${classOf[SimpleInsertSource].getName}")
+        sql("INSERT INTO legacy_objects SELECT object('A', 1)")
+        def assertRejected(value: String): Unit =
+          assertCondition("DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION") {
+            sql(s"INSERT INTO legacy_objects SELECT $value")
+          }
+        assertRejected("object('b', 1)")
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true")(assertRejected("object('A', 1)"))
+      }
+    }
+  }
+
   test("SPARK-62167: UPDATE and MERGE assign OBJECT values") {
     withObjectAssignmentConf() {
       withTable("rowcat.t") {
@@ -383,6 +438,17 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
         withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
           assertCondition("INCOMPATIBLE_DATA_FOR_TABLE.UNEXPECTED_COLUMN_NAME") {
             sql("UPDATE rowcat.t SET o = object('A', 7)")
+          }
+          // A table that Spark does not rewrite.
+          withTable("testcat.r") {
+            sql("CREATE TABLE testcat.r (id INT, o OBJECT<a BIGINT>)")
+            assertCondition("DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION") {
+              sql("UPDATE testcat.r SET o = object('A', 7)")
+            }
+            assertCondition("DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION") {
+              sql("MERGE INTO testcat.r t USING (SELECT 1 AS id) s ON t.id = s.id " +
+                "WHEN MATCHED THEN UPDATE SET o = object('A', 7)")
+            }
           }
         }
       }
