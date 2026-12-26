@@ -362,7 +362,9 @@ package object config {
   private[spark] val EXECUTOR_ISOLATED_SESSION_CACHE_SIZE =
     ConfigBuilder("spark.executor.isolatedSessionCache.size")
       .doc("Maximum number of isolated sessions to cache in the executor. Each cached session " +
-        "maintains its own classloader for artifact isolation.")
+        "maintains its own classloader for artifact isolation, and keeps its Python workers on " +
+        "the executor. A session that leaves the cache stops its Python workers once none is " +
+        "in use, so its next Python task on the executor starts them again.")
       .version("4.1.0")
       .intConf
       .checkValue(_ > 0, "The cache size must be positive.")

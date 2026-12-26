@@ -17,6 +17,8 @@
 
 package org.apache.spark.storage
 
+import scala.collection.mutable
+
 import org.apache.spark.SparkException
 import org.apache.spark.storage.LogBlockType.LogBlockType
 
@@ -55,6 +57,18 @@ class PythonWorkerLogBlockIdGenerator(
 
   override def logBlockType: LogBlockType = LogBlockType.PYTHON_WORKER
 
-  override protected def genUniqueBlockId(lastLogTime: Long, executorId: String): LogBlockId =
-    PythonWorkerLogBlockId(lastLogTime, executorId, sessionId, workerId)
+  // The last-log times this generator has put into block IDs. A block whose last line carries a
+  // time already used is named with the next unused millisecond instead, so that two blocks of
+  // the worker never share an ID, whichever of them is saved first.
+  private val usedLastLogTimes = mutable.HashSet.empty[Long]
+
+  override protected def genUniqueBlockId(
+      lastLogTime: Long,
+      executorId: String): LogBlockId = synchronized {
+    var time = lastLogTime
+    while (!usedLastLogTimes.add(time)) {
+      time += 1
+    }
+    PythonWorkerLogBlockId(time, executorId, sessionId, workerId)
+  }
 }
