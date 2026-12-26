@@ -3670,6 +3670,12 @@
     ],
     "sqlState" : "22004"
   },
+  "GRAPH_PARAMETER_TYPE_MISMATCH" : {
+    "message" : [
+      "The <parameter> of <operation> must have the type <expectedType>, but it has the type <actualType>."
+    ],
+    "sqlState" : "42K09"
+  },
   "GRAPH_PROPERTIES_KEY_TYPE_MISMATCH" : {
     "message" : [
       "The key column <columnName> of the <dataFrameKind> DataFrame has the type <actualType>, but the graph uses the type <expectedType> for this column."

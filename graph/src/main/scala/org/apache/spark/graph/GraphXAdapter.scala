@@ -72,7 +72,7 @@ private[graph] object GraphXAdapter extends Logging {
   }
 
   /** The config that makes GraphX Pregel checkpoint its RDDs. */
-  private val PREGEL_CHECKPOINT_INTERVAL: String = "spark.graphx.pregel.checkpointInterval"
+  private[graph] val PREGEL_CHECKPOINT_INTERVAL: String = "spark.graphx.pregel.checkpointInterval"
 
   // GraphX names the partition RDDs of its vertex and edge RDDs with these prefixes.
   private val GRAPHX_RDD_NAME_PREFIXES: Seq[String] = Seq("VertexRDD", "EdgeRDD")
