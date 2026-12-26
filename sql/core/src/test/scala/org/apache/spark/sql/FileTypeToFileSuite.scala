@@ -24,6 +24,8 @@ import java.nio.file.{AccessDeniedException, Files}
 import org.apache.hadoop.fs.{FileStatus, Path, RawLocalFileSystem}
 
 import org.apache.spark.{SparkRuntimeException, SparkThrowable}
+import org.apache.spark.sql.catalyst.FunctionIdentifier
+import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
 import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode
 import org.apache.spark.sql.catalyst.expressions.fileref.{FileStorageExpression, LoadFileContent, ToFile, TryToFile}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, Project}
@@ -371,6 +373,93 @@ class FileTypeToFileSuite extends StreamTest with AdaptiveSparkPlanHelper {
           exception = intercept[AnalysisException](sql(s"SELECT $f('/x')")),
           condition = "UNSUPPORTED_FILE_TYPE",
           parameters = Map.empty)
+      }
+    }
+  }
+
+  test("disabled FILE builtins preserve user function resolution") {
+    Seq(false, true).foreach { tentative =>
+      withSQLConf(
+          SQLConf.FILE_TYPE_ENABLED.key -> "false",
+          SQLConf.SESSION_FUNCTION_RESOLUTION_ORDER.key -> "second",
+          SQLConf.PATH_ENABLED.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> tentative.toString,
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+        Seq("to_file", "try_to_file").foreach { name =>
+          try {
+            assert(sql(s"SHOW SYSTEM FUNCTIONS LIKE '$name'").collect().isEmpty)
+            assert(sql(s"SHOW FUNCTIONS LIKE '$name'").collect().isEmpty)
+            assert(intercept[AnalysisException](sql(s"DESCRIBE FUNCTION $name"))
+              .getCondition == "UNRESOLVED_ROUTINE")
+            Seq(name, s"system.builtin.$name").foreach { call =>
+              assert(intercept[AnalysisException](sql(s"SELECT $call('/x')"))
+                .getCondition == "UNSUPPORTED_FILE_TYPE")
+            }
+            sql(s"CREATE FUNCTION default.$name(s STRING) RETURNS STRING RETURN s")
+            assert(sql(s"SELECT $name('persistent')").collect().toSeq == Seq(Row("persistent")))
+            sql(s"CREATE TEMPORARY FUNCTION $name(s STRING) RETURNS STRING RETURN s")
+            assert(sql(s"SELECT $name('temp')").collect().toSeq == Seq(Row("temp")))
+            assert(sql(s"DESCRIBE FUNCTION $name").collect().nonEmpty)
+            withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+              assert(sql(s"SELECT typeof($name('/x')), system.session.$name('temp')")
+                .collect().toSeq == Seq(Row("file", "temp")))
+              assert(sql(s"SHOW SYSTEM FUNCTIONS LIKE '$name'").collect().nonEmpty)
+              assert(sql(s"DESCRIBE FUNCTION system.builtin.$name").collect().nonEmpty)
+            }
+            sql(s"DROP TEMPORARY FUNCTION $name")
+            sql(s"CREATE TEMPORARY FUNCTION $name(s STRING) RETURNS TABLE(x STRING) " +
+              "RETURN SELECT s")
+            assert(sql(s"SELECT * FROM $name('table')").collect().toSeq == Seq(Row("table")))
+          } finally {
+            sql(s"DROP TEMPORARY FUNCTION IF EXISTS $name")
+            sql(s"DROP FUNCTION IF EXISTS default.$name")
+          }
+          withSQLConf(SQLConf.SESSION_FUNCTION_RESOLUTION_ORDER.key -> "first") {
+            try {
+              sql(s"CREATE TEMPORARY FUNCTION $name(s STRING) RETURNS STRING RETURN s")
+              assert(sql(s"SELECT $name('first')").collect().toSeq == Seq(Row("first")))
+            } finally {
+              sql(s"DROP TEMPORARY FUNCTION IF EXISTS $name")
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("FILE builtin gating in both analyzers") {
+    Seq(false, true).foreach { singlePass =>
+      withSQLConf(
+          SQLConf.FILE_TYPE_ENABLED.key -> "false",
+          SQLConf.SESSION_FUNCTION_RESOLUTION_ORDER.key -> "second",
+          SQLConf.PATH_ENABLED.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+        val registry = spark.sessionState.functionRegistry
+        val upper = FunctionRegistry.builtinFunctionIdentifier("upper")
+        Seq("to_file", "try_to_file").foreach { name =>
+          val temp = FunctionIdentifier(name, Some("session"), Some("system"))
+          // Use a supported expression as a temporary function so the single-pass analyzer can
+          // resolve it directly; SQL and Scala UDFs currently fall back to the legacy analyzer.
+          registry.registerFunction(temp, registry.lookupFunction(upper).get,
+            registry.lookupFunctionBuilder(upper).get)
+          try {
+            assert(sql(s"SELECT $name('user')").collect().toSeq == Seq(Row("USER")))
+            withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+              assert(sql(s"SELECT typeof($name('/x')), " +
+                s"typeof(system.builtin.$name('/x'))").collect().toSeq ==
+                Seq(Row("file", "file")))
+            }
+          } finally {
+            registry.dropFunction(temp)
+          }
+          Seq(name, s"system.builtin.$name").foreach { call =>
+            assert(intercept[AnalysisException](sql(s"SELECT $call('/x')"))
+              .getCondition == "UNSUPPORTED_FILE_TYPE")
+          }
+        }
       }
     }
   }

@@ -978,8 +978,11 @@ object SQLConf {
         "in the join condition, reads a file. With spark.sql.optimizer.metadataOnly on, an " +
         "aggregate whose filter or projection reads a file is computed from the scan, not from " +
         "the partition metadata. TO_FILE and TRY_TO_FILE, which make a FILE value from a " +
-        "path, look up the metadata of the file where they are evaluated, and the planner " +
-        "treats them as it treats a cast that reads a file, so they never look up a file " +
+        "path, look up the metadata of the file where they are evaluated. A sort or join key " +
+        "looks up the file each time it is evaluated, including on the driver for broadcast " +
+        "build keys. While this flag is off, user functions named to_file or try_to_file " +
+        "resolve in place of these builtins. The planner treats the builtins as it treats a " +
+        "cast that reads a file, so they never look up a file " +
         "while a query is planned. Enabling this flag does not guarantee full " +
         "SQL support: casts and other operations may still fail until their respective features " +
         "are implemented.")

@@ -49,9 +49,12 @@ import org.apache.spark.util.SerializableConfiguration
  * The metadata is looked up where the expression is evaluated, as the bytes of
  * [[LoadFileContent]] are read: in the tasks, or on the driver for the operators that evaluate
  * expressions there while a query runs, such as the projection of a top-N collect whose sort
- * order looks up no file and the build keys of a broadcast hash join. It is never looked up
- * while the query is planned: the expression is not foldable, and the planners that evaluate
- * expressions on the driver leave it to the tasks, see [[LoadFileContent.readsFile]]. It is
+ * order looks up no file and the build keys of a broadcast hash join. A sort or join key looks
+ * up the file for each row each time the key is evaluated, such as on the shuffle map side and
+ * on both sides of a sort-merge join. Broadcast build keys are evaluated on the driver, one row
+ * after another. It is never looked up while the query is planned: the expression is not
+ * foldable, and planners that evaluate expressions on the driver leave it to the tasks, see
+ * [[LoadFileContent.readsFile]]. It is
  * deterministic and expensive, so that the optimizer pushes a filter that does not use its
  * result below the projection that makes it, and keeps one that does above, and no metadata is
  * looked up for the rows that the pushed filter drops.
@@ -166,7 +169,10 @@ object ToFileBase {
 @ExpressionDescription(
   usage = """
     _FUNC_(path) - Returns a FILE value for the file at `path`, with the size and checksum that
-      storage reports for the file. Fails if the file does not exist, or cannot be accessed.
+      storage reports for the file. Only the metadata is looked up; the file is not opened, so
+      a file whose content cannot be read still gives a value if its metadata can be looked up.
+      Fails if the file does not exist, the file system refuses the lookup, `path` is a directory
+      or not a valid path, or the lookup fails otherwise.
   """,
   arguments = """
     Arguments:
@@ -211,8 +217,10 @@ case class ToFile(
 @ExpressionDescription(
   usage = """
     _FUNC_(path) - Returns a FILE value for the file at `path`, as `to_file` does, or NULL when
-      the file does not exist, the file system refuses access to it, or `path` is a directory or
-      not a valid path. Other failures, which may be transient, fail as they do for `to_file`.
+      the file does not exist, the file system refuses the lookup, or `path` is a directory or
+      not a valid path. Other failures, which may be transient, and interrupted lookups fail as
+      they do for `to_file`. Only the metadata is looked up, so a file whose content cannot be
+      read still gives a value if its metadata can be looked up.
   """,
   arguments = """
     Arguments:

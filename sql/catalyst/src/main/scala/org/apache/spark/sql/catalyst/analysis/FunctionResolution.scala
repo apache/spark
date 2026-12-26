@@ -56,7 +56,7 @@ object FunctionType {
 }
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.connector.catalog.functions.UnboundFunction
-import org.apache.spark.sql.errors.{DataTypeErrors, DataTypeErrorsBase, QueryCompilationErrors}
+import org.apache.spark.sql.errors.{DataTypeErrorsBase, QueryCompilationErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.V1Function
 import org.apache.spark.sql.types._
@@ -245,7 +245,7 @@ class FunctionResolution(
           case None =>
         }
       }
-      checkObjectConstructorEnabled(unresolvedFunc.nameParts)
+      checkPreviewBuiltinEnabled(unresolvedFunc.nameParts)
       throw QueryCompilationErrors.unresolvedRoutineError(
         unresolvedFunc.nameParts,
         sqlResolutionPathEntriesForAnalysis.map(toSQLId),
@@ -253,14 +253,11 @@ class FunctionResolution(
     }
   }
 
-  /**
-   * Reports the disabled OBJECT type for a call that found no function, if it would reach the
-   * constructor with the type enabled: lookups treat that builtin as absent while it is disabled.
-   */
-  private[analysis] def checkObjectConstructorEnabled(nameParts: Seq[String]): Unit = {
-    if (v1SessionCatalog.disabledObjectBuiltin(nameParts.last) &&
+  /** Report a disabled preview type when a call would reach its builtin if enabled. */
+  private[analysis] def checkPreviewBuiltinEnabled(nameParts: Seq[String]): Unit = {
+    if (v1SessionCatalog.disabledPreviewBuiltin(nameParts.last) &&
         resolutionCandidates(nameParts).exists(isSystemBuiltinCandidate)) {
-      throw DataTypeErrors.objectTypeNotEnabledError()
+      v1SessionCatalog.checkPreviewBuiltinEnabled(nameParts.last)
     }
   }
 
@@ -594,12 +591,12 @@ class FunctionResolution(
    * The name of the routed SQL/JSON built-in or the OBJECT constructor that this unqualified or
    * `builtin`-qualified call could refer to. `object` is left out only while
    * `spark.sql.objectType.enabled` is off and the stock constructor holds its built-in slot, see
-   * `SessionCatalog.disabledObjectBuiltin`.
+   * `SessionCatalog.disabledPreviewBuiltin`.
    */
   private def routedSqlJsonBuiltinName(nameParts: Seq[String]): Option[String] =
     starDisallowedBuiltinFunctions.find { name =>
       FunctionResolution.isUnqualifiedOrBuiltinFunctionName(nameParts, name)
-    }.filterNot(v1SessionCatalog.disabledObjectBuiltin(_))
+    }.filterNot(v1SessionCatalog.disabledPreviewBuiltin(_))
 
   /** Whether `candidate` is the stock `system.builtin.<name>` terminus of the PATH walk. */
   private def isSystemBuiltinCandidate(candidate: Seq[String]): Boolean =

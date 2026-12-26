@@ -48,7 +48,7 @@ case class ShowFunctionsExec(
     val systemFunctions = if (systemScope) {
       // All built-in functions (display as simple names for backward compatibility), and operators
       val scalarFunctions = FunctionRegistry.functionSet
-        .filterNot(session.sessionState.catalog.disabledObjectBuiltin(_))
+        .filterNot(session.sessionState.catalog.disabledPreviewBuiltin(_))
       val builtinFunctions = scalarFunctions ++ TableFunctionRegistry.functionSet
       applyPattern(builtinFunctions.map(_.displayNameForShowFunctions).toSeq ++
         FunctionRegistry.builtinOperators.keys.toSeq)

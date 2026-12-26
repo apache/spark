@@ -2,8 +2,13 @@
 -- not exist, or are the root directory, so that the results do not depend on the machine: the
 -- lookups that succeed, the metadata of the files and the code generation modes are covered by
 -- FileTypeToFileSuite.
+--SET spark.sql.fileType.enabled = true
+--SET spark.sql.ansi.enabled = true
 --SET spark.sql.codegen.wholeStage = true
 --SET spark.sql.adaptive.enabled = false
+--SET spark.sql.constraintPropagation.enabled = true
+--SET spark.sql.optimizer.avoidDoubleFilterEval = true
+--SET spark.sql.legacy.inferFailableFiltersFromConstraints = false
 
 CREATE TEMPORARY VIEW paths AS
 SELECT 1 AS id, '/no/such/dir/a.txt' AS path

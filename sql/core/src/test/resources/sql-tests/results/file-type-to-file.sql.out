@@ -359,22 +359,22 @@ Project [id#x]
 == Optimized Logical Plan ==
 Union false, false
 :- Project [3 AS id#x]
-:  +- Filter (f#x.size > 0)
+:  +- Filter (isnotnull(f#x.size) AND (f#x.size > 0))
 :     +- Project [try_to_file(/) AS f#x]
 :        +- OneRowRelation
 +- Project [4 AS id#x]
-   +- Filter (f#x.size > 0)
+   +- Filter (isnotnull(f#x.size) AND (f#x.size > 0))
       +- Project [try_to_file() AS f#x]
          +- OneRowRelation
 
 == Physical Plan ==
 *Union
 :- *Project [3 AS id#x]
-:  +- *Filter (f#x.size > 0)
+:  +- *Filter (isnotnull(f#x.size) AND (f#x.size > 0))
 :     +- *Project [try_to_file(/) AS f#x]
 :        +- *Scan OneRowRelation[]
 +- *Project [4 AS id#x]
-   +- *Filter (f#x.size > 0)
+   +- *Filter (isnotnull(f#x.size) AND (f#x.size > 0))
       +- *Project [try_to_file() AS f#x]
          +- *Scan OneRowRelation[]
 
