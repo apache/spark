@@ -111,13 +111,17 @@ private[spark] object ArrowFileReadWrite {
     ArrowConverters.toDataFrame(reader.read(), schema, spark, "UTC", true, false)
   }
 
-  private def checkLayoutMatch(actual: Field, canonical: Field): Unit = {
+  private[arrow] def checkLayoutMatch(actual: Field, canonical: Field): Unit = {
     val compatible = (actual.getType, canonical.getType) match {
       // The timezone label does not affect the physical encoding (values are epoch-based), and
       // `fromArrowSchema` already rejects the units Spark cannot read.
       case (a: ArrowType.Timestamp, c: ArrowType.Timestamp) => a.getUnit == c.getUnit
       // Map equality includes the keysSorted flag, which has no layout impact.
       case (_: ArrowType.Map, _: ArrowType.Map) => true
+      // The reader can open the file before canonical schema creation registers arrow.uuid.
+      // In that case Arrow returns the tagged storage field with identical physical buffers.
+      case (_, _: org.apache.arrow.vector.extension.UuidType) if
+          ArrowUtils.isUuidStorageField(actual) => true
       case (a, c) => a == c
     }
     if (!compatible) {

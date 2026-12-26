@@ -53,7 +53,7 @@ private[sql] object ArrowUtils {
     dt match {
       // Primitive types
       case BooleanType | ByteType | ShortType | IntegerType | LongType | FloatType | DoubleType |
-          _: StringType | BinaryType | NullType =>
+          _: StringType | BinaryType | UuidType | NullType =>
         true
 
       // Decimal
@@ -697,8 +697,52 @@ private[sql] object ArrowUtils {
       case (a, d) => a == d
     }
 
+  private[sql] def isUuidStorageField(field: Field): Boolean = field.getType match {
+    case b: ArrowType.FixedSizeBinary =>
+      b.getByteWidth == 16 &&
+      field.getMetadata.get(ArrowType.ExtensionType.EXTENSION_METADATA_KEY_NAME) == "arrow.uuid"
+    case _ => false
+  }
+
+  // The JVM can register arrow.uuid between chunks. Identical wire fields then decode as
+  // tagged storage and as the extension. Preserve every other distinction, including metadata.
+  private[sql] def sameStreamSchema(left: Schema, right: Schema): Boolean = {
+    def userMetadata(field: Field): Map[String, String] = {
+      field.getMetadata.asScala.toMap -
+        ArrowType.ExtensionType.EXTENSION_METADATA_KEY_NAME -
+        ArrowType.ExtensionType.EXTENSION_METADATA_KEY_METADATA
+    }
+
+    def sameFields(a: java.util.List[Field], b: java.util.List[Field]): Boolean = {
+      a.size() == b.size() && a.asScala.iterator.zip(b.asScala.iterator).forall { case (x, y) =>
+        sameField(x, y)
+      }
+    }
+
+    def sameField(a: Field, b: Field): Boolean = {
+      def uuidPair(x: Field, y: Field): Boolean =
+        isUuidStorageField(x) && y.getType
+          .isInstanceOf[org.apache.arrow.vector.extension.UuidType]
+
+      a.getName == b.getName && a.isNullable == b.isNullable &&
+      a.getDictionary == b.getDictionary && {
+        if (uuidPair(a, b) || uuidPair(b, a)) {
+          userMetadata(a) == userMetadata(b)
+        } else {
+          a.getType == b.getType && a.getMetadata == b.getMetadata
+        }
+      } && sameFields(a.getChildren, b.getChildren)
+    }
+
+    left == right || (left.getCustomMetadata == right.getCustomMetadata &&
+      sameFields(left.getFields, right.getFields))
+  }
+
   def fromArrowField(field: Field): DataType = {
     field.getType match {
+      // An IPC reader that has not loaded Arrow's UUID extension exposes the physical
+      // fixed-size binary type with the extension tag. Width alone never identifies a UUID.
+      case _: ArrowType.FixedSizeBinary if isUuidStorageField(field) => UuidType
       case _: ArrowType.Map =>
         val elementField = field.getChildren.get(0)
         val keyType = fromArrowField(elementField.getChildren.get(0))

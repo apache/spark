@@ -24,11 +24,14 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.arrow.vector.{FieldVector, VectorSchemaRoot, ViewVarCharVector}
 import org.apache.arrow.vector.ipc.ArrowFileWriter
-import org.apache.arrow.vector.types.pojo.ArrowType
+import org.apache.arrow.vector.types.pojo.{ArrowType, Field, FieldType}
 
 import org.apache.spark.SparkUnsupportedOperationException
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.functions._
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.UuidType
 import org.apache.spark.sql.util.ArrowUtils
 import org.apache.spark.util.Utils
 
@@ -39,6 +42,46 @@ class ArrowFileReadWriteSuite extends SharedSparkSession {
   override def beforeAll(): Unit = {
     super.beforeAll()
     tempDataPath = Utils.createTempDir(namePrefix = "arrowFileReadWrite").getAbsolutePath
+  }
+
+  test("SPARK-62609: match a UUID file read before Arrow extension registration") {
+    // Model the schema a cold reader sees without mutating the process-wide Arrow registry.
+    def storage(width: Int, metadata: Map[String, String]): Field = {
+      val t = new FieldType(true, new ArrowType.FixedSizeBinary(width), null, metadata.asJava)
+      new Field("id", t, Seq.empty[Field].asJava)
+    }
+
+    val tag = Map("ARROW:extension:name" -> "arrow.uuid")
+    val actual = storage(16, tag)
+    val canonical = ArrowUtils.toArrowField("id", UuidType, nullable = true, timeZoneId = "UTC")
+    ArrowFileReadWrite.checkLayoutMatch(actual, canonical)
+    for (other <- Seq(
+        storage(16, Map.empty),
+        storage(16, Map("ARROW:extension:name" -> "example.other")),
+        storage(15, tag),
+        storage(17, tag))) {
+      checkError(
+        exception = intercept[SparkUnsupportedOperationException] {
+          ArrowFileReadWrite.checkLayoutMatch(other, canonical)
+        },
+        condition = "UNSUPPORTED_ARROWTYPE",
+        parameters = Map("typeName" -> other.getType.toString))
+    }
+  }
+
+  test("SPARK-62609: loading an Arrow file with UUID values requires the preview") {
+    val path = new File(tempDataPath, "uuid.arrowfile").toPath
+    val id = "00112233-4455-6677-8899-aabbccddeeff"
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val df = spark.sql(s"SELECT UUID '$id' AS id")
+      ArrowFileReadWrite.save(df, path)
+      checkAnswer(ArrowFileReadWrite.load(spark, path), df)
+    }
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[AnalysisException](ArrowFileReadWrite.load(spark, path)),
+        condition = "UNSUPPORTED_UUID_TYPE")
+    }
   }
 
   test("simple") {
