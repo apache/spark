@@ -68,6 +68,76 @@ org.apache.spark.sql.catalyst.parser.ParseException
 
 
 -- !query
+SELECT * FROM t1 TABLESAMPLE (BUCKET 0 OUT OF 4 ON i1)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.parser.ParseException
+{
+  "errorClass" : "INVALID_TABLESAMPLE_BUCKET",
+  "sqlState" : "22023",
+  "messageParameters" : {
+    "bucket" : "0",
+    "maxNumBuckets" : "2147483647",
+    "numBuckets" : "4"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 18,
+    "stopIndex" : 54,
+    "fragment" : "TABLESAMPLE (BUCKET 0 OUT OF 4 ON i1)"
+  } ]
+}
+
+
+-- !query
+SELECT * FROM t1 TABLESAMPLE (BUCKET 1 OUT OF 4 ON i2)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`i2`",
+    "proposal" : "`i1`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 52,
+    "stopIndex" : 53,
+    "fragment" : "i2"
+  } ]
+}
+
+
+-- !query
+SELECT * FROM (SELECT map(1, 2) AS m) TABLESAMPLE (BUCKET 1 OUT OF 4 ON m)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.HASH_MAP_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "functionName" : "`collation_aware_hash`",
+    "sqlExpr" : "\"collation_aware_hash(m)\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 39,
+    "stopIndex" : 74,
+    "fragment" : "TABLESAMPLE (BUCKET 1 OUT OF 4 ON m)"
+  } ]
+}
+
+
+-- !query
 DROP DATABASE mydb1 CASCADE
 -- !query schema
 struct<>

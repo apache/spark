@@ -346,6 +346,19 @@ private[sql] object QueryParsingErrors extends DataTypeErrorsBase {
       ctx)
   }
 
+  def invalidTableSampleBucketError(
+      bucket: String,
+      numBuckets: String,
+      ctx: ParserRuleContext): Throwable = {
+    new ParseException(
+      errorClass = "INVALID_TABLESAMPLE_BUCKET",
+      messageParameters = Map(
+        "bucket" -> bucket,
+        "numBuckets" -> numBuckets,
+        "maxNumBuckets" -> Int.MaxValue.toString),
+      ctx)
+  }
+
   def unsupportedRowFormatLinesTerminatedByError(
       value: String,
       ctx: ParserRuleContext): Throwable = {
@@ -651,6 +664,13 @@ private[sql] object QueryParsingErrors extends DataTypeErrorsBase {
     new ParseException(
       errorClass = "_LEGACY_ERROR_TEMP_0035",
       messageParameters = Map("message" -> message),
+      ctx)
+  }
+
+  def tableSampleBucketOnRepeatableError(ctx: ParserRuleContext): Throwable = {
+    new ParseException(
+      errorClass = "UNSUPPORTED_FEATURE.TABLESAMPLE_BUCKET_ON_REPEATABLE",
+      messageParameters = Map.empty,
       ctx)
   }
 

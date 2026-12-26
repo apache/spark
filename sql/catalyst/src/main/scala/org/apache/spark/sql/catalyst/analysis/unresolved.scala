@@ -23,7 +23,8 @@ import org.apache.spark.sql.catalyst.{FunctionIdentifier, InternalRow, TableIden
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
-import org.apache.spark.sql.catalyst.plans.logical.{DeduplicateKeySpec, LeafNode, LogicalPlan, SupportsSubquery, UnaryNode}
+import org.apache.spark.sql.catalyst.plans.logical.{DeduplicateKeySpec, Filter, LeafNode, LogicalPlan, SupportsSubquery, UnaryNode}
+import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.util._
@@ -1196,6 +1197,26 @@ case class UnresolvedSubqueryColumnAliases(
 
   override protected def withNewChildInternal(
     newChild: LogicalPlan): UnresolvedSubqueryColumnAliases = copy(child = newChild)
+}
+
+/**
+ * The rows of bucket `bucket`, from 1 to `numBuckets`, when the values of `column` are hashed into
+ * `numBuckets` buckets. It becomes a [[Filter]] once `column` is found in the output of `child`.
+ */
+case class UnresolvedBucketSample(
+    bucket: Int,
+    numBuckets: Int,
+    column: UnresolvedAttribute,
+    child: LogicalPlan)
+  extends UnresolvedUnaryNode {
+
+  def toFilter(resolvedColumn: Expression): Filter = {
+    val bucketId = HashPartitioning(Seq(resolvedColumn), numBuckets).partitionIdExpression
+    Filter(EqualTo(bucketId, Literal(bucket - 1)), child)
+  }
+
+  override protected def withNewChildInternal(newChild: LogicalPlan): UnresolvedBucketSample =
+    copy(child = newChild)
 }
 
 /**

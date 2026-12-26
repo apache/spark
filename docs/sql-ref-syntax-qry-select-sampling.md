@@ -24,6 +24,7 @@ The `TABLESAMPLE` statement is used to sample the table. It supports the followi
   * `TABLESAMPLE`(x `ROWS`): Sample the table down to the given number of rows.
   * `TABLESAMPLE`(x `PERCENT`): Sample the table down to the given percentage. Note that percentages are defined as a number between 0 and 100.
   * `TABLESAMPLE`(`BUCKET` x `OUT OF` y): Sample the table down to a `x` out of `y` fraction.
+  * `TABLESAMPLE`(`BUCKET` x `OUT OF` y `ON` column): Hash the values of the column into `y` buckets and return the rows of bucket `x`, where `x` is from 1 to `y`. The same rows are returned each time.
 
 **Note:** `TABLESAMPLE` returns the approximate number of rows or fraction requested.
 
@@ -32,7 +33,7 @@ The `TABLESAMPLE` statement is used to sample the table. It supports the followi
 ```sql
 TABLESAMPLE ({ integer_expression | decimal_expression } PERCENT)
     | TABLESAMPLE ( integer_expression ROWS )
-    | TABLESAMPLE ( BUCKET integer_expression OUT OF integer_expression )
+    | TABLESAMPLE ( BUCKET integer_expression OUT OF integer_expression [ ON column_name ] )
 ```
 
 ### Examples
@@ -85,6 +86,15 @@ SELECT * FROM test TABLESAMPLE (BUCKET 4 OUT OF 10);
 | 2|Mary|
 | 9|Eric|
 | 6|Mark|
++--+----+
+
+SELECT * FROM test TABLESAMPLE (BUCKET 3 OUT OF 5 ON id);
++--+----+
+|id|name|
++--+----+
+| 4|Fred|
+|10|Adam|
+| 7|Lily|
 +--+----+
 ```
 
