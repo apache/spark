@@ -352,6 +352,9 @@ def read_csv(
     if usecols is not None and not callable(usecols):
         usecols = list(usecols)  # type: ignore[assignment]
 
+    if isinstance(index_col, (str, int)):
+        index_col = [index_col]
+
     if usecols is None or callable(usecols) or len(usecols) > 0:
         reader = default_session().read
         reader.option("inferSchema", True)
@@ -386,6 +389,11 @@ def read_csv(
             sdf = reader.schema(names).csv(path)
             column_labels = {col: col for col in sdf.columns}
         else:
+            # Read strings directly: astype(str) cannot restore the original text and
+            # can turn missing values into strings.
+            if dtype in (str, "str") and index_col is None:
+                reader.option("inferSchema", False)
+                dtype = None
             sdf = reader.csv(path)
             if is_list_like(names):
                 names = list(names)
@@ -442,6 +450,30 @@ def read_csv(
                     "Usecols do not match columns, columns expected but not found: %s" % missing
                 )
 
+        if not isinstance(names, str) and dtype is not None:
+            # A scalar dtype applies only to data columns. Keep inferring the index.
+            if index_col is not None and dtype in (str, "str"):
+                dtype = {label: "str" for label in column_labels if label not in index_col}
+            if isinstance(dtype, dict):
+                dtype = dtype.copy()
+                string_cols = set()
+                for label, col in column_labels.items():
+                    if dtype.get(label) in (str, "str"):
+                        string_cols.add(col)
+                        del dtype[label]
+
+                # Use the full CSV schema before projecting usecols, even for renamed columns.
+                if string_cols:
+                    fields = [
+                        StructField(field.name, StringType())
+                        if field.name in string_cols
+                        else field
+                        for field in sdf.schema
+                    ]
+                    if fields != sdf.schema.fields:
+                        sdf = reader.schema(StructType(fields)).csv(path)
+
+        if usecols is not None:
             if len(column_labels) > 0:
                 sdf = sdf.select([scol_for(sdf, col) for col in column_labels.values()])
             else:
@@ -456,8 +488,6 @@ def read_csv(
     index_spark_column_names: List[str]
     index_names: List[Label]
     if index_col is not None:
-        if isinstance(index_col, (str, int)):
-            index_col = [index_col]
         for col in index_col:
             if col not in column_labels:
                 raise KeyError(col)

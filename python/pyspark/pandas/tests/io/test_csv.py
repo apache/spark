@@ -249,6 +249,31 @@ class CsvTestsMixin:
                 pd.read_csv(fn, dtype={"amount": "int64"}),
             )
 
+    def test_read_csv_with_string_dtype(self):
+        # SPARK-63334: Inference loses leading zeros and the original numeric notation.
+        csv = "zip,part,price\n00501,1E5,1.50\n10001,22,\n"
+        with self.csv_file(csv) as fn:
+            for options in (
+                dict(dtype=str),
+                dict(dtype={"zip": str}),
+                dict(dtype={"price": str}),
+                dict(header=0, names=["a", "b", "c"], usecols=["b", "c"], dtype={"b": "str"}),
+            ):
+                with self.subTest(options=options):
+                    expected = pd.read_csv(fn, **options)
+                    actual = ps.read_csv(fn, **options)
+                    self.assert_eq(actual.isna(), expected.isna())
+                    pdf = actual.to_pandas()
+                    for col in expected:
+                        self.assertEqual(
+                            pdf[col].dropna().tolist(), expected[col].dropna().tolist()
+                        )
+
+            # The scalar dtype applies to the data columns, leaving index inference unchanged.
+            indexed = ps.read_csv(fn, dtype=str, index_col="zip")
+            self.assert_eq(indexed.index, ps.read_csv(fn, index_col="zip").index)
+            self.assertEqual(indexed["part"].tolist(), ["1E5", "22"])
+
     def test_read_csv_with_quotechar(self):
         with self.csv_file(self.q_quoted_csv_text) as fn:
             self.assert_eq(
