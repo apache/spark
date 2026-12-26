@@ -326,7 +326,9 @@ class FileRefUdfSuite extends QueryTest with SharedSparkSession {
   test("the I/O methods on the driver use the Hadoop configuration of the SparkContext") {
     // The scheme is known only to the configuration of the SparkContext. The task fallback is
     // made from the SQL settings and the SparkConf, so it does not know the scheme either.
+    // scalastyle:off hadoopconfiguration
     val hadoopConf = spark.sparkContext.hadoopConfiguration
+    // scalastyle:on hadoopconfiguration
     hadoopConf.set(s"fs.$SCHEME.impl", classOf[EtagFileSystem].getName)
     hadoopConf.set(s"fs.$SCHEME.impl.disable.cache", "true")
     try {

@@ -17,8 +17,8 @@
 package org.apache.spark.sql.catalyst.expressions.fileref
 
 import java.io.{File, IOException, UncheckedIOException}
-import java.nio.charset.StandardCharsets
 import java.net.URLClassLoader
+import java.nio.charset.StandardCharsets
 import java.nio.file.{AccessDeniedException, Files}
 
 import org.apache.hadoop.conf.Configuration
