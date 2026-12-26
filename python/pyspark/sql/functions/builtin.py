@@ -28201,6 +28201,7 @@ def make_time(hour: "ColumnOrName", minute: "ColumnOrName", second: "ColumnOrNam
 def time_from_seconds(col: "ColumnOrName") -> Column:
     """
     Creates a TIME value from seconds since midnight (supports fractional seconds).
+    Fractional seconds are rounded half up to microseconds.
 
     .. versionadded:: 4.2.0
 
