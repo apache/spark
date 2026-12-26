@@ -27,7 +27,7 @@ import org.apache.spark.sql.{AnalysisException, DataFrame, ExplainSuiteHelper, Q
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, BloomFilterMightContain, Cast, Descending, DynamicPruningExpression, ExprId, Literal, TransformExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Complete
-import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, Inner, JoinType, LeftAnti, LeftSemi, LeftSingle, RightOuter}
+import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inner, JoinType, LeftAnti, LeftSemi, LeftSingle, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.plans.physical
 import org.apache.spark.sql.catalyst.plans.physical.{HASH_ROUTING, KeyedPartitioning, PartitioningCollection, REPLICATED_FOR_JOIN, ROUTING_LOST, SPLIT_FOR_JOIN}
@@ -52,7 +52,7 @@ import org.apache.spark.sql.execution.metric.SQLMetricsTestUtils
 import org.apache.spark.sql.execution.ui.SparkPlanGraphNode
 import org.apache.spark.sql.execution.window.{Final, Partial, WindowGroupLimitExec, WindowGroupLimitMode}
 import org.apache.spark.sql.expressions.Window
-import org.apache.spark.sql.functions.{col, count, lit, max, row_number}
+import org.apache.spark.sql.functions.{coalesce, col, count, lit, max, row_number}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf._
 import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig
@@ -12806,12 +12806,12 @@ class KeyGroupedPartitioningSuite
             df.queryExecution.executedPlan)
       }
 
-      // FULL OUTER exposes UnknownPartitioning, so it is already safe regardless of the shuffle
-      // direction; correctness is the guard.
+      // The merged key retains t's undeclared id=3, which u declares in its own partition.
       val fullQuery =
         """
           |SELECT r.id, u.data
-          |FROM (SELECT t.id AS id FROM testcat.ns.a a FULL OUTER JOIN t ON a.id = t.id) r
+          |FROM (SELECT coalesce(a.id, t.id) AS id
+          |      FROM testcat.ns.a a FULL OUTER JOIN t ON a.id = t.id) r
           |JOIN testcat.ns.u u ON r.id = u.id
           |""".stripMargin
       withSQLConf(
@@ -12819,14 +12819,10 @@ class KeyGroupedPartitioningSuite
           SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
         val df = sql(fullQuery)
         checkAnswer(df, expected)
-        assertShuffleMayContainUnknownPartitionKeys(df.queryExecution.executedPlan,
-          Seq(true, true))
-        // The downstream join must not storage-partition on the first join's unknown-keyed
-        // layout; FULL OUTER keeps it safe only because the join output exposes
-        // UnknownPartitioning.
-        assert(collectGroupPartitions(df.queryExecution.executedPlan).isEmpty,
-          s"downstream join must not storage-partition on an unknown-keyed layout, got: " +
-            df.queryExecution.executedPlan)
+        val plan = df.queryExecution.executedPlan
+        assertJoinMayContainUnknownPartitionKeys(plan, FullOuter, expected = true)
+        assertShuffleMayContainUnknownPartitionKeys(plan, Seq(true, true))
+        assert(collectGroupPartitions(plan).isEmpty, plan)
       }
 
       // t LEFT OUTER JOIN a preserves the non-keyed t on the left.
@@ -15182,6 +15178,222 @@ class KeyGroupedPartitioningSuite
         assert(satisfiesRequirements(plan))
       }
     }
+  }
+
+  Seq(
+    ("SMJ", "MERGE(l, r)", false, classOf[SortMergeJoinExec]),
+    ("SHJ", "SHUFFLE_HASH(r)", false, classOf[ShuffledHashJoinExec]),
+    ("AQE", "MERGE(l, r)", true, classOf[SortMergeJoinExec]))
+    .foreach { case (name, hint, adaptive, joinClass) =>
+      test(s"FULL OUTER keyed partitioning: USING aggregate with $name") {
+        withSQLConf(fullOuterKeyedConfs(adaptive): _*) {
+          val cols = Array(Column.create("id", IntegerType))
+          createTable("fo1", cols, Array(identity("id")))
+          createTable("fo2", cols, Array(identity("id")))
+          sql("INSERT INTO testcat.ns.fo1 VALUES (NULL), (1), (2), (2)")
+          sql("INSERT INTO testcat.ns.fo2 VALUES (NULL), (2), (3)")
+          val df = sql(
+            s"""SELECT /*+ $hint */ id, count(*)
+               |FROM testcat.ns.fo1 l FULL OUTER JOIN testcat.ns.fo2 r USING (id)
+               |GROUP BY id""".stripMargin)
+          checkAnswer(df, Seq(Row(null, 2L), Row(1, 1L), Row(2, 2L), Row(3, 1L)))
+          val plan = df.queryExecution.executedPlan
+          val joins = collect(plan) { case j: ShuffledJoin => j }
+          assert(joins.size == 1 && joinClass.isInstance(joins.head), plan)
+          assert(allExchanges(plan).isEmpty, plan)
+          val ps = keyedPartitioningsOf(joins)
+          assert(ps.nonEmpty && ps.forall(_.numPartitions > 1), plan)
+          assert(satisfiesRequirements(plan), plan)
+        }
+      }
+    }
+
+  Seq(
+    ("bucket", bucket(4, "k"), LongType, (0 to 5).map(_.toString)),
+    ("days", days("k"), TimestampType, Seq(
+      "TIMESTAMP '2020-01-01 01:00:00'", "TIMESTAMP '2020-01-01 02:00:00'",
+      "TIMESTAMP '2020-01-02 00:00:00'", "TIMESTAMP '2020-01-03 00:00:00'",
+      "TIMESTAMP '2020-01-04 00:00:00'", "TIMESTAMP '2020-01-05 00:00:00'")))
+    .foreach { case (name, partition, keyType, keys) =>
+      test(s"FULL OUTER keyed partitioning: $name transform and merged-key consumers") {
+        withSQLConf(fullOuterKeyedConfs(): _*) {
+          val cols = Array(Column.create("k", keyType))
+          Seq("fo1", "fo2", "fo3").foreach(createTable(_, cols, Array(partition)))
+          sql(s"INSERT INTO testcat.ns.fo1 VALUES " +
+            s"(${keys(0)}), (${keys(1)}), (${keys(2)}), (${keys(2)})")
+          sql(s"INSERT INTO testcat.ns.fo2 VALUES " +
+            s"(${keys(2)}), (${keys(3)}), (${keys(4)})")
+          sql(s"INSERT INTO testcat.ns.fo3 VALUES (${keys(1)}), (${keys(3)}), (${keys(5)})")
+          val join = "FROM testcat.ns.fo1 l FULL OUTER JOIN testcat.ns.fo2 r ON l.k = r.k"
+          Seq("coalesce(l.k, r.k)", "coalesce(r.k, l.k)").foreach { merged =>
+            val joined = s"SELECT $merged AS k $join"
+            checkFullOuterKeyedQuery(s"SELECT k, count(*) FROM ($joined) GROUP BY k")
+          }
+          val joined = s"SELECT coalesce(l.k, r.k) AS k $join"
+          checkFullOuterKeyedQuery(
+            s"SELECT k, count(*) OVER (PARTITION BY k) FROM ($joined)")
+          checkFullOuterKeyedQuery(s"SELECT k, count(*) FROM ($joined) j " +
+            "FULL OUTER JOIN testcat.ns.fo3 USING (k) GROUP BY k")
+        }
+      }
+    }
+
+  test("FULL OUTER keyed partitioning serves a join directly on the merged key") {
+    // Remove the override when SPARK-62614 counts the expression itself as a cluster key.
+    // https://github.com/apache/spark/pull/61174
+    withSQLConf(fullOuterKeyedConfs() :+
+        (SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false"): _*) {
+      val cols = Array(Column.create("id", IntegerType))
+      Seq("fo1", "fo2", "fo3").foreach(createTable(_, cols, Array(identity("id"))))
+      sql("INSERT INTO testcat.ns.fo1 VALUES (1), (2)")
+      sql("INSERT INTO testcat.ns.fo2 VALUES (2), (3)")
+      sql("INSERT INTO testcat.ns.fo3 VALUES (1), (2), (3), (4)")
+      val df = sql(
+        """SELECT l.id, r.id, t.id
+          |FROM testcat.ns.fo1 l FULL OUTER JOIN testcat.ns.fo2 r ON l.id = r.id
+          |JOIN testcat.ns.fo3 t ON coalesce(l.id, r.id) = t.id""".stripMargin)
+      checkAnswer(df, Seq(Row(1, null, 1), Row(2, 2, 2), Row(null, 3, 3)))
+      val plan = df.queryExecution.executedPlan
+      assert(allExchanges(plan).isEmpty, plan)
+      assert(satisfiesRequirements(plan), plan)
+    }
+  }
+
+  test("FULL OUTER keyed partitioning retains unknown keys and shuffles a subset aggregate") {
+    withSQLConf(fullOuterKeyedConfs() ++ Seq(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true"): _*) {
+      val cols = Array(Column.create("id", IntegerType), Column.create("g", IntegerType))
+      createTable("fo1", cols, Array(identity("id"), identity("g")))
+      sql("INSERT INTO testcat.ns.fo1 VALUES (1, 1), (2, 1)")
+      withTable("fo_unknown") {
+        sql("CREATE TABLE fo_unknown (id INT, g INT) USING parquet")
+        sql("INSERT INTO fo_unknown VALUES (2, 1), (3, 1), (4, 1), (5, 1), (3, 2)")
+        val joined = "testcat.ns.fo1 FULL OUTER JOIN fo_unknown USING (id, g)"
+        val fullKeys = sql(s"SELECT id, g, count(*) FROM $joined GROUP BY id, g")
+        checkAnswer(fullKeys, Seq(
+          Row(1, 1, 1L), Row(2, 1, 1L), Row(3, 1, 1L),
+          Row(4, 1, 1L), Row(5, 1, 1L), Row(3, 2, 1L)))
+        val fullPlan = fullKeys.queryExecution.executedPlan
+        assert(allExchanges(fullPlan).size == 1, fullPlan)
+        val ps = keyedPartitioningsOf(collect(fullPlan) { case j: ShuffledJoin => j })
+        assert(ps.nonEmpty && ps.forall(_.unknownKeysOrigin.contains(HASH_ROUTING)), fullPlan)
+        assert(satisfiesRequirements(fullPlan), fullPlan)
+
+        val subset = sql(s"SELECT g, count(*) FROM $joined GROUP BY g")
+        checkAnswer(subset, Seq(Row(1, 5L), Row(2, 1L)))
+        val subsetPlan = subset.queryExecution.executedPlan
+        assert(allExchanges(subsetPlan).size == 2, subsetPlan)
+        assert(satisfiesRequirements(subsetPlan), subsetPlan)
+      }
+    }
+  }
+
+  // Join equality ignores struct field names, but checkpoint analysis requires compatible
+  // field names in Coalesce.
+  test("FULL OUTER keyed partitioning allows checkpointing with different struct field names") {
+    withSQLConf(fullOuterKeyedConfs(): _*) {
+      createTable("fo1", Array(Column.create("id", structA)), Array(identity("id")))
+      createTable("fo2", Array(Column.create("id", structB)), Array(identity("id")))
+      sql("INSERT INTO testcat.ns.fo1 VALUES (named_struct('a', 1)), (named_struct('a', 2))")
+      sql("INSERT INTO testcat.ns.fo2 VALUES (named_struct('b', 2)), (named_struct('b', 3))")
+      Seq("SHUFFLE_HASH(r)" -> classOf[ShuffledHashJoinExec],
+        "MERGE(l, r)" -> classOf[SortMergeJoinExec]).foreach { case (hint, joinClass) =>
+        val joined = sql(
+          s"""SELECT /*+ $hint */ l.id AS lk, r.id AS rk
+             |FROM testcat.ns.fo1 l FULL OUTER JOIN testcat.ns.fo2 r ON l.id = r.id""".stripMargin)
+        val plan = joined.queryExecution.executedPlan
+        assert(allExchanges(plan).isEmpty, plan)
+        val joins = collect(plan) { case j: ShuffledJoin => j }
+        assert(joins.size == 1 && joinClass.isInstance(joins.head), plan)
+        checkAnswer(joined.localCheckpoint(), Seq(
+          Row(Row(1), null), Row(Row(2), Row(2)), Row(null, Row(3))))
+        assert(joins.head.outputPartitioning == physical.UnknownPartitioning(3), plan)
+        assert(joins.head.outputOrdering.isEmpty, plan)
+      }
+    }
+  }
+
+  test("FULL OUTER keyed partitioning survives broadcast expansion before checkpointing") {
+    withSQLConf(fullOuterKeyedConfs() :+
+        (SQLConf.BROADCAST_HASH_JOIN_OUTPUT_PARTITIONING_EXPAND_LIMIT.key -> "8"): _*) {
+      Seq("fo1", "fo2").foreach { table =>
+        createTable(table, Array(Column.create("id", structA)), Array(identity("id")))
+        sql(s"INSERT INTO testcat.ns.$table VALUES (named_struct('a', 1)), (named_struct('a', 2))")
+      }
+      createTable("dim", Array(Column.create("id", structB)), Array.empty)
+      sql("INSERT INTO testcat.ns.dim VALUES (named_struct('b', 1)), (named_struct('b', 2))")
+      withTempView("joined") {
+        // Keep the full outer join intact when the inner join filters out NULL left keys.
+        sql("SELECT l.id AS lk, r.id AS rk FROM testcat.ns.fo1 l " +
+          "FULL OUTER JOIN testcat.ns.fo2 r ON l.id = r.id").cache().createTempView("joined")
+        val df = sql("SELECT /*+ BROADCAST(d) */ d.id, j.rk FROM joined j " +
+          "JOIN testcat.ns.dim d ON j.lk = d.id")
+        val plan = df.queryExecution.executedPlan
+        val joins = collect(plan) { case j: BroadcastHashJoinExec => j }
+        assert(joins.size == 1 && keyedPartitioningsOf(joins).nonEmpty, plan)
+        // Substituting d.id for lk in coalesce(lk, rk) would mix struct<b> and struct<a>.
+        checkAnswer(df.localCheckpoint(), Seq(Row(Row(1), Row(1)), Row(Row(2), Row(2))))
+        assert(plan.outputPartitioning == physical.UnknownPartitioning(2), plan)
+      }
+    }
+  }
+
+  test("FULL OUTER keyed partitioning survives checkpointing non-nullable inputs") {
+    withSQLConf(fullOuterKeyedConfs(): _*) {
+      val cols = Array(Column.create("id", IntegerType, false))
+      createTable("fo1", cols, Array(identity("id")))
+      createTable("fo2", cols, Array(identity("id")))
+      sql("INSERT INTO testcat.ns.fo1 VALUES (1), (2)")
+      sql("INSERT INTO testcat.ns.fo2 VALUES (2), (3), (4)")
+      val joined = sql("SELECT l.id AS lk, r.id AS rk FROM testcat.ns.fo1 l " +
+        "FULL OUTER JOIN testcat.ns.fo2 r ON l.id = r.id")
+      val join = collect(joined.queryExecution.executedPlan) { case j: ShuffledJoin => j }.head
+      assert((join.left.output ++ join.right.output).forall(!_.nullable), join)
+      assert(allExchanges(joined.queryExecution.executedPlan).isEmpty)
+      val checkpointed = joined.localCheckpoint()
+      val ps = keyedPartitioningsOf(collect(checkpointed.queryExecution.executedPlan) {
+        case r: RDDScanExec => r
+      })
+      // LogicalRDD.fromDataset retains only the first partitioning alternative.
+      assert(ps.size == 1 && ps.head.numPartitions == 4, checkpointed.queryExecution)
+
+      // The recorded claim must not simplify coalesce(lk, rk) to the formerly non-nullable lk.
+      val byLeft = checkpointed.groupBy("lk").count()
+      checkAnswer(byLeft, Seq(Row(1, 1L), Row(2, 1L), Row(null, 2L)))
+      assert(allExchanges(byLeft.queryExecution.executedPlan).size == 1)
+      val byMerged = checkpointed.groupBy(coalesce(col("lk"), col("rk"))).count()
+      checkAnswer(byMerged, Seq(Row(1, 1L), Row(2, 1L), Row(3, 1L), Row(4, 1L)))
+      assert(allExchanges(byMerged.queryExecution.executedPlan).isEmpty)
+      assert(satisfiesRequirements(byMerged.queryExecution.executedPlan))
+    }
+  }
+
+  private def fullOuterKeyedConfs(adaptive: Boolean = false): Seq[(String, String)] = Seq(
+    SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+    SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+    SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+    SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "true",
+    SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_DISTRIBUTION.key -> "false",
+    SQLConf.V2_BUCKETING_ENABLED.key -> "true",
+    SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+    SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+    SQLConf.SHUFFLE_PARTITIONS.key -> "5")
+
+  private def checkFullOuterKeyedQuery(query: String): Unit = {
+    // Disable storage partitioning for the reference answer so it cannot reuse the same claim.
+    val expected = withSQLConf(SQLConf.V2_BUCKETING_ENABLED.key -> "false") {
+      sql(query).collect().toSeq
+    }
+    val df = sql(query)
+    checkAnswer(df, expected)
+    val plan = df.queryExecution.executedPlan
+    val joins = collect(plan) { case j: ShuffledJoin if j.joinType == FullOuter => j }
+    assert(joins.nonEmpty, plan)
+    assert(joins.forall(j => keyedPartitioningsOf(Seq(j)).nonEmpty), plan)
+    assert(joins.forall(_.outputPartitioning.numPartitions > 1), plan)
+    assert(allExchanges(plan).isEmpty, plan)
+    assert(satisfiesRequirements(plan), plan)
   }
 
 }

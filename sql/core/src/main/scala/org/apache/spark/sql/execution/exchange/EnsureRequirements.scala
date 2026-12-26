@@ -1042,8 +1042,7 @@ case class EnsureRequirements(
     def declaredLayout(plan: SparkPlan): Option[KeyLayout] =
       PartitioningCollection.representativeOf(plan.outputPartitioning).map(_.layout)
     val committed = (declaredLayout(newLeft), declaredLayout(newRight)) match {
-      case (Some(left), Some(right)) =>
-        left.describesSameKeys(right) && left.routesUndeclaredRowsWith(right)
+      case (Some(left), Some(right)) => left.isAlignedWith(right)
       case _ => false
     }
     // Announced here rather than where the branch runs, since the gate can still discard what it
