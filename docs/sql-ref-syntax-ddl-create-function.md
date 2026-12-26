@@ -93,7 +93,8 @@ CREATE [ OR REPLACE ] [ TEMPORARY ] FUNCTION [ IF NOT EXISTS ]
     `invoke`, and its jar is added at runtime (`ADD JAR`, or `USING JAR`), codegen may fail to find
     the class, e.g., in spark-shell. Whole-stage codegen falls back to slower interpreted
     execution, other codegen fails the query. To avoid it, add the jar at startup via `--jars`, or
-    implement `produceResult` instead.
+    implement `produceResult` in the function's class instead. Spark calls it rather than an
+    `invoke` the class inherits from a public superclass.
 
 * **resource_locations**
 
