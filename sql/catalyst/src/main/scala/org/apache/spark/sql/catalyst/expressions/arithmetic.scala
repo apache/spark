@@ -73,7 +73,7 @@ case class UnaryMinus(
     case ByteType | ShortType | IntegerType | LongType if failOnError =>
       val mathUtils = MathUtils.getClass.getCanonicalName.stripSuffix("$")
       nullSafeCodeGen(ctx, ev, eval => {
-        s"${ev.value} = $mathUtils.negateExact($eval);"
+        s"""${ev.value} = $mathUtils.negateExact($eval, "try_negative");"""
       })
     case dt: NumericType => nullSafeCodeGen(ctx, ev, eval => {
       val originValue = ctx.freshName("origin")
@@ -100,6 +100,8 @@ case class UnaryMinus(
     case CalendarIntervalType => IntervalUtils.negate(input.asInstanceOf[CalendarInterval])
     case _: DayTimeIntervalType => IntervalMathUtils.negateExact(input.asInstanceOf[Long])
     case _: YearMonthIntervalType => IntervalMathUtils.negateExact(input.asInstanceOf[Int])
+    case ByteType | ShortType | IntegerType | LongType if failOnError =>
+      UnaryArithmetic.negateExact(input, dataType, "try_negative")
     case _ => numeric.negate(input)
   }
 
@@ -192,17 +194,25 @@ case class Abs(child: Expression, failOnError: Boolean = SQLConf.get.ansiEnabled
 
     case ByteType | ShortType | IntegerType | LongType if failOnError =>
       val mathUtils = MathUtils.getClass.getCanonicalName.stripSuffix("$")
-      defineCodeGen(ctx, ev, c => s"$c < 0 ? $mathUtils.negateExact($c) : $c")
+      defineCodeGen(ctx, ev, c => s"""$c < 0 ? $mathUtils.negateExact($c, "try_abs") : $c""")
 
     case _: AnsiIntervalType =>
       val mathUtils = MathUtils.getClass.getCanonicalName.stripSuffix("$")
-      defineCodeGen(ctx, ev, c => s"$c < 0 ? $mathUtils.negateExact($c) : $c")
+      defineCodeGen(ctx, ev, c => s"""$c < 0 ? $mathUtils.negateExact($c, "try_abs") : $c""")
 
     case dt: NumericType =>
       defineCodeGen(ctx, ev, c => s"(${CodeGenerator.javaType(dt)})(java.lang.Math.abs($c))")
   }
 
-  protected override def nullSafeEval(input: Any): Any = numeric.abs(input)
+  protected override def nullSafeEval(input: Any): Any = dataType match {
+    case ByteType | ShortType | IntegerType | LongType if failOnError => absExact(input)
+    case _: AnsiIntervalType => absExact(input)
+    case _ => numeric.abs(input)
+  }
+
+  private def absExact(input: Any): Any =
+    if (numeric.lt(input, numeric.zero)) UnaryArithmetic.negateExact(input, dataType, "try_abs")
+    else input
 
   override def flatArguments: Iterator[Any] = Iterator(child)
 
@@ -220,6 +230,19 @@ private[expressions] object UnaryArithmetic {
     case _: FractionalType => true
     case _: IntegralType => !failOnError
     case _ => false
+  }
+
+  /**
+   * Negates `input`, a value of an integral type or of an ANSI interval type, with an overflow
+   * error on the minimum value of the type that suggests `hint`.
+   */
+  def negateExact(input: Any, dataType: DataType, hint: String): Any = dataType match {
+    case ByteType => MathUtils.negateExact(input.asInstanceOf[Byte], hint)
+    case ShortType => MathUtils.negateExact(input.asInstanceOf[Short], hint)
+    case IntegerType | _: YearMonthIntervalType =>
+      MathUtils.negateExact(input.asInstanceOf[Int], hint)
+    case LongType | _: DayTimeIntervalType =>
+      MathUtils.negateExact(input.asInstanceOf[Long], hint)
   }
 }
 

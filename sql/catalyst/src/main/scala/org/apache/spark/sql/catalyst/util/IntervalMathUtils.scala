@@ -39,9 +39,9 @@ object IntervalMathUtils {
   def subtractExact(a: Long, b: Long): Long =
     withOverflow(Math.subtractExact(a, b), "try_subtract", null)
 
-  def negateExact(a: Int): Int = withOverflow(Math.negateExact(a), "", null)
+  def negateExact(a: Int): Int = withOverflow(Math.negateExact(a), "try_negative", null)
 
-  def negateExact(a: Long): Long = withOverflow(Math.negateExact(a), "", null)
+  def negateExact(a: Long): Long = withOverflow(Math.negateExact(a), "try_negative", null)
 
   // The divisions of a year-month interval, in months, and of a day-time interval, in micros, by
   // a number, rounded half up. The interpreted and the generated code of `DivideYMInterval` and
