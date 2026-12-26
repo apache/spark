@@ -1201,8 +1201,6 @@ case class StreamingSymmetricHashJoinExec(
 
     private[this] var updatedStateRowsCount = 0
     private[this] var numRemovedFromOtherSideDuringJoinCount = 0
-    private[this] val allowMultipleStatefulOperators: Boolean =
-      conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
 
     // When the join condition bounds the column that the value predicate tests, a row with a NULL
     // in it can never match, and `column <= cutoff` never holds for it. For the exceptions, which
