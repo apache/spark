@@ -77,9 +77,14 @@ trait AutoCdcGraphExecutionTestMixin extends BeforeAndAfterEach {
    * [[RunState.FAILED]], collect every error from the event buffer and throw a single
    * exception listing them, so that test failures surface meaningful stack traces instead of
    * generic "test exited normally but flow failed" errors.
+   *
+   * @param fullRefreshTables the tables to fully refresh; the other tables are refreshed.
    */
-  protected def runPipeline(ctx: TestGraphRegistrationContext): Unit = {
-    val updateCtx = TestPipelineUpdateContext(spark, ctx.toDataflowGraph, storageRoot)
+  protected def runPipeline(
+      ctx: TestGraphRegistrationContext,
+      fullRefreshTables: TableFilter = NoTables): Unit = {
+    val updateCtx = TestPipelineUpdateContext(
+      spark, ctx.toDataflowGraph, storageRoot, fullRefreshTables = fullRefreshTables)
     updateCtx.pipelineExecution.runPipeline()
     updateCtx.pipelineExecution.awaitCompletion()
 

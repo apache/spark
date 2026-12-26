@@ -885,6 +885,64 @@ class SchemaInferenceUtilsSuite extends QueryTest with SharedSparkSession {
     assert(nullabilityUpdatesOf(changes) === Map(Seq("a", "element") -> true))
   }
 
+  /** The type of a column that holds a sequence, earlier sequences and a map of versions. */
+  private def sequencesType(sequenceType: DataType, versionType: DataType): StructType =
+    new StructType()
+      .add("sequence", sequenceType)
+      .add("history", ArrayType(sequenceType))
+      .add("versions", MapType(StringType, versionType))
+
+  Seq(
+    // Cast.canUpCast accepts INT to BIGINT, and also INT to STRING.
+    ("only has types that widen",
+      sequencesType(IntegerType, IntegerType), sequencesType(LongType, StringType), false),
+    ("has a type that widens and a type that does not",
+      sequencesType(IntegerType, StringType), sequencesType(LongType, LongType), true),
+    ("has a nested field added",
+      sequencesType(LongType, LongType),
+      sequencesType(LongType, LongType).add("added", LongType), true),
+    ("has a nested field removed",
+      sequencesType(LongType, LongType).add("removed", LongType),
+      sequencesType(LongType, LongType), true)
+  ).foreach { case (change, currentType, targetType, isReplaced) =>
+    val outcome = if (isReplaced) "dropped and added back" else "changed in place"
+    test(s"SPARK-63199: diffSchemas - a replaceable column that $change is $outcome") {
+      val currentSchema = new StructType().add("other", StringType).add("meta", currentType)
+      Seq(true, false).foreach { targetNullable =>
+        val targetSchema = new StructType()
+          .add("other", LongType)
+          .add("meta", targetType, targetNullable, "sequences")
+
+        val changes = SchemaInferenceUtils.diffSchemas(
+          currentSchema, targetSchema, replaceableColumns = Set("meta"))
+
+        // A column that is not replaceable changes type in place, whatever the type.
+        assert(typeUpdatesOf(changes).get(Seq("other")) === Some(LongType))
+        if (isReplaced) {
+          // In this order. The column is added as nullable, so a NOT NULL column is a change of
+          // nullability to the catalog, not the add of a NOT NULL column.
+          val changesToMeta = changes.collect {
+            case c: TableChange.ColumnChange if c.fieldNames().head == "meta" => c
+          }
+          val expectedChangesToMeta = Seq(
+            TableChange.deleteColumn(Array("meta"), false),
+            TableChange.addColumn(Array("meta"), targetType, true, "sequences")
+          ) ++ Option.when(!targetNullable)(
+            TableChange.updateColumnNullability(Array("meta"), false)
+          )
+          assert(changesToMeta === expectedChangesToMeta)
+        } else {
+          assert(deletesOf(changes).isEmpty)
+        }
+        // Applied in order, the changes give the column its type, nullability and comment in the
+        // target schema.
+        assert(
+          CatalogV2Util.applySchemaChanges(currentSchema, changes, None, "ALTER TABLE") ===
+            targetSchema)
+      }
+    }
+  }
+
   test("SPARK-59269: diffSchemas does not emit default-value changes") {
     // diffSchemas does not yet support propagating default-value
     // changes. This test locks in the gap so it can be flipped when
