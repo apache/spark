@@ -31,22 +31,24 @@ from typing import (
 )
 from warnings import warn
 
-from pyspark.errors import PySparkTypeError, PySparkValueError
+from pyspark.errors import AnalysisException, PySparkTypeError, PySparkValueError
 from pyspark.errors.exceptions.captured import unwrap_spark_exception
 from pyspark.sql.pandas.serializers import ArrowCollectSerializer
 from pyspark.sql.pandas.types import (
+    _check_arrow_uuid_conversion,
     _dedup_names,
-    _file_ref_column_positions,
+    _infer_pandas_special_types,
+    _uuid_storage_type,
     _without_file_refs,
 )
 from pyspark.sql.types import (
     ArrayType,
     DataType,
-    FileType,
     MapType,
     StringType,
     StructType,
     TimestampType,
+    UuidType,
     _create_row,
     _has_type,
 )
@@ -107,6 +109,13 @@ def create_arrow_array_from_pandas(
         else None
     )
 
+    if isinstance(series.dtype, pd.ArrowDtype) and arrow_type is not None:
+        source_type = series.dtype.pyarrow_dtype
+        _check_arrow_uuid_conversion(source_type, arrow_type)
+        if spark_type is not None and _has_type(spark_type, UuidType):
+            # Avoid materializing the UUID extension through pandas' NumPy conversion.
+            return pa.Array.from_pandas(series, safe=safecheck).cast(arrow_type, safe=safecheck)
+
     if spark_type is not None:
         conv = _create_converter_from_pandas(
             spark_type,
@@ -120,6 +129,12 @@ def create_arrow_array_from_pandas(
     else:
         mask = series.isnull()
     try:
+        if spark_type is not None and _has_type(spark_type, UuidType):
+            assert arrow_type is not None
+            storage = pa.Array.from_pandas(
+                series, mask=mask, type=_uuid_storage_type(arrow_type), safe=safecheck
+            )
+            return storage.cast(arrow_type)
         result = pa.Array.from_pandas(series, mask=mask, type=arrow_type, safe=safecheck)
         # SPARK-46776: pyarrow < 19.0.0 ignores the requested ``type`` in the
         # ``__arrow_array__`` protocol used by pyarrow-backed extension dtypes, so a
@@ -288,7 +303,12 @@ def _convert_arrow_table_to_pandas(
         struct_handling_mode = "dict"
 
     # Convert arrow columns to pandas Series
-    column_data = (arrow_col.to_pandas(**pandas_options) for arrow_col in arrow_table.columns)
+    def to_series(column: "pa.ChunkedArray", dt: DataType) -> pd.Series:
+        if _has_type(dt, UuidType):
+            # to_pandas can return bytes for UUIDs and rejects lists of extensions.
+            # to_pylist uses the UUID scalar decoder even for nested values.
+            return pd.Series(column.to_pylist(), dtype=object)
+        return column.to_pandas(**pandas_options)
 
     # Apply Spark-specific type converters to each column
     pdf = pd.concat(
@@ -301,8 +321,8 @@ def _convert_arrow_table_to_pandas(
                     timezone=timezone,
                     struct_in_pandas=struct_handling_mode,
                     error_on_duplicated_field_names=error_on_duplicated_field_names,
-                )(series)
-                for series, field in zip(column_data, schema.fields)
+                )(to_series(column, field.dataType))
+                for column, field in zip(arrow_table.columns, schema.fields)
             ),
         ),
         axis="columns",
@@ -320,6 +340,18 @@ class PandasConversionMixin:
     :class:`DataFrame` can use this class.
     """
 
+    def _check_uuid_enabled(self) -> None:
+        from pyspark.sql.dataframe import DataFrame
+
+        assert isinstance(self, DataFrame)
+        # A cached query plan may have been analyzed before the preview was disabled.
+        # Use the same session-specific JVM check and error as Arrow imports.
+        if _has_type(self.schema, UuidType):
+            session = self.sparkSession
+            assert session._jvm is not None
+            ops = session._jvm.org.apache.spark.sql.catalyst.types.ops
+            ops.UuidTypeOps.checkArrowInput(self._jdf.schema(), session._jconf)
+
     def _to_pandas(self, **kwargs: Any) -> "PandasDataFrameLike":
         from pyspark.sql.dataframe import DataFrame
 
@@ -329,6 +361,7 @@ class PandasConversionMixin:
         from pyspark.sql.pandas.utils import require_minimum_pandas_version
 
         require_minimum_pandas_version()
+        self._check_uuid_enabled()
 
         import pandas as pd
 
@@ -404,8 +437,8 @@ class PandasConversionMixin:
                     if len(batches) > 0:
                         table = pa.Table.from_batches(batches)
                     else:
-                        # empty dataset
-                        table = arrow_schema.empty_table()
+                        # Schema.empty_table cannot build nested extension arrays.
+                        table = pa.Table.from_batches([], schema=arrow_schema)
 
                     # Ensure only the table has a reference to the batches, so that
                     # self_destruct (if enabled) is effective
@@ -475,6 +508,7 @@ class PandasConversionMixin:
         from pyspark.sql.pandas.utils import require_minimum_pyarrow_version
 
         require_minimum_pyarrow_version()
+        self._check_uuid_enabled()
 
         (
             arrowUseLargeVarTypes,
@@ -501,8 +535,8 @@ class PandasConversionMixin:
         if batches:
             table = pa.Table.from_batches(batches).cast(schema)
         else:
-            # empty dataset
-            table = schema.empty_table()
+            # Schema.empty_table cannot build nested extension arrays.
+            table = pa.Table.from_batches([], schema=schema)
         # Ensure only the table has a reference to the batches, so that
         # self_destruct (if enabled) is effective
         del batches
@@ -682,6 +716,10 @@ class SparkConversionMixin:
                     infer_pandas_dict_as_map,
                 )
             except Exception as e:
+                # A disabled type is a query error. Retrying with pickle can mask it
+                # with a different schema inference error.
+                if isinstance(e, AnalysisException) and e.getCondition() == "UNSUPPORTED_UUID_TYPE":
+                    raise
                 if arrowPySparkFallbackEnabled == "true":
                     msg = (
                         "createDataFrame attempted Arrow optimization because "
@@ -950,60 +988,33 @@ class SparkConversionMixin:
 
         # Create the Spark schema from list of names passed in with Arrow types
         if isinstance(schema, (list, tuple)):
-            # FileRef-typed pandas columns surface as `dtype=object` and PyArrow has no
-            # inference rule for FileRef: `pa.Schema.from_pandas(pdf)` would fail with
-            # "did not recognize Python value type". Infer the schema from a shallow copy in
-            # which those columns are all-None, and substitute FileType() (UNKNOWN mode) at their
-            # positions below. The batches are built from the caller's frame. Pass an explicit
-            # StructType schema for another mode; for an all-None column, no value is available
-            # to infer from: PyArrow falls back to NullType and the FileType identity is lost.
-            # Detection drives off the first non-missing value in each column, by position: the
-            # names in `schema` need not be labels of `pdf`. A dict-first / FileRef-later column
-            # is not detected; pass an explicit StructType schema in that case.
-            file_ref_columns = set(_file_ref_column_positions(pdf))
+            # Infer from a copy with placeholders for columns that require a Spark
+            # converter. Always build batches from the caller's original values.
+            # Pass a schema for all-null columns, nested UUIDs or a specific FILE mode.
+            special_types = _infer_pandas_special_types(pdf)
             arrow_schema = pa.Schema.from_pandas(
-                _without_file_refs(pdf, sorted(file_ref_columns)) if file_ref_columns else pdf,
+                _without_file_refs(pdf, sorted(special_types)) if special_types else pdf,
                 preserve_index=False,
             )
             struct = StructType()
-            if infer_pandas_dict_as_map:
-                spark_type: Union[MapType, DataType]
-                for i, (name, field) in enumerate(zip(schema, arrow_schema)):
-                    # The Arrow type inferred for a detected FileRef column is null, because the
-                    # schema comes from a copy in which that column is all None. It would map to
-                    # NullType, which cannot hold the FileRef values the batches are built from,
-                    # so FileType() is substituted to send the column to the FILE converters.
-                    if i in file_ref_columns:
-                        struct.add(name, FileType(), nullable=True)
-                        continue
-                    field_type = field.type
-                    if isinstance(field_type, pa.StructType):
-                        if len(field_type) == 0:
-                            raise PySparkValueError(
-                                errorClass="CANNOT_INFER_EMPTY_SCHEMA",
-                                messageParameters={},
-                            )
-                        arrow_type = field_type.field(0).type
-                        spark_type = MapType(
-                            StringType(), from_arrow_type(arrow_type, prefer_timestamp_ntz)
+            for i, (name, field) in enumerate(zip(schema, arrow_schema)):
+                if i in special_types:
+                    struct.add(name, special_types[i], nullable=True)
+                    continue
+                spark_type: DataType
+                if infer_pandas_dict_as_map and isinstance(field.type, pa.StructType):
+                    if len(field.type) == 0:
+                        raise PySparkValueError(
+                            errorClass="CANNOT_INFER_EMPTY_SCHEMA",
+                            messageParameters={},
                         )
-                    else:
-                        spark_type = from_arrow_type(field_type, prefer_timestamp_ntz)
-                    struct.add(name, spark_type, nullable=field.nullable)
-            else:
-                for i, (name, field) in enumerate(zip(schema, arrow_schema)):
-                    # The Arrow type inferred for a detected FileRef column is null, because the
-                    # schema comes from a copy in which that column is all None. It would map to
-                    # NullType, which cannot hold the FileRef values the batches are built from,
-                    # so FileType() is substituted to send the column to the FILE converters.
-                    if i in file_ref_columns:
-                        struct.add(name, FileType(), nullable=True)
-                        continue
-                    struct.add(
-                        name,
-                        from_arrow_type(field.type, prefer_timestamp_ntz),
-                        nullable=field.nullable,
+                    spark_type = MapType(
+                        StringType(),
+                        from_arrow_type(field.type.field(0).type, prefer_timestamp_ntz),
                     )
+                else:
+                    spark_type = from_arrow_type(field.type, prefer_timestamp_ntz)
+                struct.add(name, spark_type, nullable=field.nullable)
             schema = struct
 
         # Determine arrow types to coerce data when creating batches
@@ -1115,13 +1126,16 @@ class SparkConversionMixin:
 
         # Skip cast for 0-column tables as it loses row count
         if len(schema.fields) > 0:
+            arrow_schema = to_arrow_schema(
+                schema,
+                error_on_duplicated_field_names_in_struct=True,
+                timezone="UTC",
+                prefers_large_types=prefers_large_var_types,
+            )
+            for source, target in zip(table.schema, arrow_schema):
+                _check_arrow_uuid_conversion(source.type, target.type)
             table = _check_arrow_table_timestamps_localize(table, schema, True, timezone).cast(
-                to_arrow_schema(
-                    schema,
-                    error_on_duplicated_field_names_in_struct=True,
-                    timezone="UTC",
-                    prefers_large_types=prefers_large_var_types,
-                )
+                arrow_schema
             )
 
         # Chunk the Arrow Table into RecordBatches

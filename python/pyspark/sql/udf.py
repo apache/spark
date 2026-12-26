@@ -343,6 +343,12 @@ class UserDefinedFunction:
     @staticmethod
     def _check_return_type(returnType: DataType, evalType: int) -> None:
         _check_no_char_varchar(returnType, "Python UDF return types")
+        # Arrow schema support for DataFrame interchange does not cover UDF execution.
+        if evalType != PythonEvalType.SQL_BATCHED_UDF and _has_type(returnType, UuidType):
+            raise PySparkNotImplementedError(
+                errorClass="NOT_IMPLEMENTED",
+                messageParameters={"feature": "Returning UUID values from Arrow and pandas UDFs"},
+            )
         if evalType == PythonEvalType.SQL_ARROW_BATCHED_UDF:
             try:
                 to_arrow_type(returnType, timezone="UTC")
