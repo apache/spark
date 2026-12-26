@@ -18,14 +18,18 @@
 package org.apache.spark.sql.catalyst.optimizer
 
 import scala.collection.mutable
+import scala.util.control.NonFatal
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
 import org.apache.spark.sql.catalyst.planning.PhysicalAggregation
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Call, Command, CreateVariable, ExternalLookupJoin, LogicalPlan, MergeRows, PlanHelper, Project, ReplaceData, WriteDelta}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMON_EXPR_REF, CURRENT_LIKE, WITH_EXPRESSION}
+import org.apache.spark.sql.connector.catalog.functions.ScalarFunction
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.Utils
 
 /**
@@ -258,8 +262,9 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
 
   /**
    * Whether this definition may be substituted into its references: it is referenced at most once
-   * anyway, or it is deterministic and, under `requireCheap`, cheap to evaluate twice. With
-   * `requireCheap`, substituting is as good as evaluating it once.
+   * anyway, or it is deterministic and, under `requireCheap`, cheap to evaluate twice by
+   * `isCheapToRepeat`, which is `CollapseProject.isCheap` with a lambda variable counted as an
+   * attribute. With `requireCheap`, substituting is as good as evaluating it once.
    *
    * `CollapseProject.isCheap` answers what one evaluation costs, not whether a second is allowed --
    * it admits a `PythonUDF`, which may be nondeterministic and is still in the tree here, since
@@ -281,13 +286,20 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
       multiplyReferenced: => Set[CommonExpressionId],
       requireCheap: Boolean = true): Boolean = {
     if (requireCheap) {
-      !multiplyReferenced.contains(id) || (CollapseProject.isCheap(child) && child.deterministic)
+      !multiplyReferenced.contains(id) || (isCheapToRepeat(child) && child.deterministic)
     } else {
       // Determinism first, so a caller passing the count lazily computes it only once it meets a
       // nondeterministic definition.
       child.deterministic || !multiplyReferenced.contains(id)
     }
   }
+
+  /**
+   * `CollapseProject.isCheap`, with each lambda variable read as an attribute: both are slot reads,
+   * so a definition over one is as cheap as the same definition over the other.
+   */
+  private def isCheapToRepeat(e: Expression): Boolean =
+    CollapseProject.isCheap(e.transform { case v: NamedLambdaVariable => v.toAttribute })
 
   /**
    * The ids the given `With` reads more than once, counted from the node in hand rather than once
@@ -314,8 +326,13 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
 
   /** `e` with `inlineDefsThatGainNothing` applied to every `With`, bottom-up for nested ones. */
   private def inlineWithsThatGainNothing(e: Expression): Expression =
+    inlineWithsThatGainNothing(e, inlineCheapToDuplicate = false)
+
+  private def inlineWithsThatGainNothing(
+      e: Expression,
+      inlineCheapToDuplicate: Boolean): Expression =
     e.transformUpWithPruning(_.containsPattern(WITH_EXPRESSION)) {
-      case w: With => inlineDefsThatGainNothing(w)
+      case w: With => inlineDefsThatGainNothing(w, inlineCheapToDuplicate)
     }
 
   /**
@@ -346,7 +363,9 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
   /**
    * `w` with every definition that gains nothing from being memoized inlined into its references:
    * one cheap enough to evaluate twice, and one referenced at most once anyway. This is the test
-   * the main rewrite already applies before it hoists a definition into a project.
+   * the main rewrite already applies before it hoists a definition into a project. With
+   * `inlineCheapToDuplicate`, as for a higher-order function, a definition that is cheap to
+   * duplicate (see `isCheapToDuplicate`) is inlined as well.
    *
    * Inlining matters beyond the per-entry bookkeeping it saves. A `With` is not foldable, so it
    * hides whatever it wraps from `ConstantFolding`, `PushFoldableIntoBranches`,
@@ -355,9 +374,67 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
    * `CASE WHEN c THEN nullif(1, 1) END` folding as it did before this rule learned to leave one
    * behind.
    */
-  private def inlineDefsThatGainNothing(w: With): Expression = {
+  private def inlineDefsThatGainNothing(w: With, inlineCheapToDuplicate: Boolean): Expression = {
     val multiplyReferenced = multiplyReferencedIds(w.child, w.defs)
-    inlineDefs(w)(d => canSubstitute(d.child, d.id, multiplyReferenced))
+    inlineDefs(w) { d =>
+      canSubstitute(d.child, d.id, multiplyReferenced) ||
+        (inlineCheapToDuplicate && isCheapToDuplicate(d.child))
+    }
+  }
+
+  /**
+   * Whether a definition in a lambda function is better substituted at each of its references than
+   * kept in a `With`: like `x + 1`, it is deterministic, not `expensive` and calls no user-defined
+   * function. Unlike a Scala or Python UDF, a Hive UDF or a DSv2 function, applied directly or
+   * through its magic method, is not `expensive`. A kept definition is `Unevaluable`, which stops
+   * `EliminateOuterJoin`, `canEvaluateWithinJoin` and `ConvertToLocalRelation` from rewriting plans
+   * that hold one. A substituted one is evaluated at each reference reached, and the copies
+   * compound where `With`s nest. Keep AES encryption memoized when it may generate a random IV
+   * despite being marked deterministic.
+   */
+  private def isCheapToDuplicate(e: Expression): Boolean =
+    e.deterministic && !e.expensive && !e.exists {
+      case _: UserDefinedExpression => true
+      case i: StaticInvoke => i.scalarFunction.isDefined || aesEncryptMayGenerateIv(i)
+      case Invoke(Literal(_: ScalarFunction[_], _), _, _, _, _, _, _, _) => true
+      case _ => false
+    }
+
+  /**
+   * `ExpressionImplUtils.aesEncrypt` generates a random IV in CBC and GCM modes when the IV
+   * argument is empty, even though `StaticInvoke` marks it deterministic. ECB never uses an IV,
+   * and a non-empty IV skips generation; a null mode or IV short-circuits to null when
+   * `propagateNull` is set.
+   */
+  private def aesEncryptMayGenerateIv(i: StaticInvoke): Boolean = {
+    if (i.staticObject != classOf[ExpressionImplUtils] || i.functionName != "aesEncrypt") {
+      return false
+    }
+    if (i.arguments.length != 6) return true
+    val isEcbOrNullMode = evalSafeConstant(i.arguments(2)).exists {
+      case null => i.propagateNull
+      case mode: UTF8String => mode.toString.equalsIgnoreCase("ECB")
+      case _ => false
+    }
+    if (isEcbOrNullMode) return false
+    val hasExplicitIvOrNull = evalSafeConstant(i.arguments(4)).exists {
+      case null => i.propagateNull
+      case iv: Array[Byte] => iv.nonEmpty
+      case _ => false
+    }
+    !hasExplicitIvOrNull
+  }
+
+  private def evalSafeConstant(e: Expression): Option[Any] = {
+    if (e.foldable && !e.expensive && isSafeToDuplicate(e, Set.empty)) {
+      try {
+        Some(e.eval(EmptyRow))
+      } catch {
+        case NonFatal(_) => None
+      }
+    } else {
+      None
+    }
   }
 
   /** `w` with the definitions `toInline` selects substituted at their references. */
@@ -477,6 +554,27 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
         // while the branch may not be. It stays where it is and memoizes its definition per entry
         // instead, but only the definitions that gain something from it.
         inlineWithsThatGainNothing(newExpr)
+
+      // A lambda function may be evaluated any number of times, possibly none, and an argument not
+      // in `alwaysEvaluatedArguments` may not be evaluated at all, so a definition in either cannot
+      // go into a project. Only the always-evaluated arguments are rewritten as above. In the rest,
+      // a `With` stays where it is, as in a conditional branch, and only the definitions that gain
+      // something from memoizing and are not cheap to duplicate keep it.
+      // TODO: a deterministic definition in a lambda function that reads none of that function's
+      //       variables is evaluated each time the lambda function is, although its value is the
+      //       same for the whole evaluation of the higher-order function. It could be memoized
+      //       lazily around the higher-order function instead.
+      case h: HigherOrderFunction =>
+        h.mapChildren { c =>
+          if (h.alwaysEvaluatedArguments.exists(_ eq c)) {
+            // An always-evaluated argument is rewritten as above, and a definition left in it is
+            // not duplicated here: the main rewrite hoists it where it can.
+            inlineWithsThatGainNothing(
+              rewriteWithExprAndInputPlans(c, inputPlans, commonExprsPerChild, isNestedWith))
+          } else {
+            inlineWithsThatGainNothing(c, inlineCheapToDuplicate = true)
+          }
+        }
 
       // `MergeRowsExec` evaluates an instruction only for the rows of its kind (matched, not
       // matched or not matched by source) that no earlier instruction of that kind took, and its
