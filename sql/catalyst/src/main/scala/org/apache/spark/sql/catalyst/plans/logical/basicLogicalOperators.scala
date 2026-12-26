@@ -3100,9 +3100,12 @@ object AsOfJoin extends PredicateHelper {
     val residuals =
       new scala.collection.mutable.ArrayBuffer[Expression]()
 
+    def isObjectType(e: Expression): Boolean = e match {
+      case c: Cast => c.dataType.isInstanceOf[SqlObjectType]
+      case _ => e.resolved && e.dataType.isInstanceOf[SqlObjectType]
+    }
     splitConjunctivePredicates(condition).foreach {
-      case e @ EqualTo(l, r) if (l.resolved && l.dataType.isInstanceOf[SqlObjectType]) ||
-          (r.resolved && r.dataType.isInstanceOf[SqlObjectType]) =>
+      case e @ EqualTo(l, r) if isObjectType(l) || isObjectType(r) =>
         residuals += e
       case EqualTo(l, r)
           if l.references.subsetOf(left.outputSet) &&

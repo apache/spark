@@ -1378,9 +1378,11 @@ class TypeCoercionSuite extends TypeCoercionSuiteBase {
       EqualNullSafe(Cast(lit(objectInt, Row(1)), objectLong), lit(objectLong, Row(1L))))
 
     // Attribute names match under the case-insensitive resolver.
-    ruleTest(implicitTypeCastsRule,
-      EqualTo(lit(objectInt, Row(1)), lit(objectCased, Row(1))),
-      EqualTo(lit(objectInt, Row(1)), Cast(lit(objectCased, Row(1)), objectInt)))
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      ruleTest(implicitTypeCastsRule,
+        EqualTo(lit(objectInt, Row(1)), lit(objectCased, Row(1))),
+        EqualTo(lit(objectInt, Row(1)), Cast(lit(objectCased, Row(1)), objectInt)))
+    }
 
     // Nullability-only differences unify on the nullable OBJECT.
     ruleTest(implicitTypeCastsRule,

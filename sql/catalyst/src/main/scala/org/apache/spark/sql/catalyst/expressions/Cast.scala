@@ -401,7 +401,7 @@ object Cast extends QueryErrorsBase {
   private def canCastForObjectEquality(from: DataType, to: DataType): Boolean =
     (from, to) match {
       case (f: SqlObjectType, t: SqlObjectType) =>
-        val resolver = SQLConf.get.resolver
+        val resolver = org.apache.spark.sql.catalyst.analysis.caseInsensitiveResolution
         f.fields.length == t.fields.length &&
           f.fields.zip(t.fields).forall { case (fromField, toField) =>
             resolver(fromField.name, toField.name) &&

@@ -208,7 +208,7 @@ object DecorrelateInnerQuery extends PredicateHelper {
   }
 
   private[optimizer] def rejectObjectCorrelationKeys(keys: Iterable[Expression]): Unit = {
-    keys.find(_.dataType.isInstanceOf[SqlObjectType]).foreach { expr =>
+    keys.find(_.dataType.existsRecursively(_.isInstanceOf[SqlObjectType])).foreach { expr =>
       throw QueryCompilationErrors.unsupportedCorrelatedReferenceDataTypeError(
         expr = expr,
         dataType = expr.dataType,
