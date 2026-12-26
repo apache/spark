@@ -1304,4 +1304,33 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(m1 != m3)
     assert(m1.hashCode() != m3.hashCode())
   }
+
+  test("SPARK-62178: OBJECT_PICK preserves selected OBJECT fields and NULL input") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      val metadata = new MetadataBuilder().putString("source", "a").build()
+      val nestedType = SqlObjectType(Array(
+        StructField("x", IntegerType, nullable = false)))
+      val objectType = SqlObjectType(Array(
+        StructField("a", IntegerType, nullable = false, metadata),
+        StructField("B", StringType, nullable = true),
+        StructField("nested", nestedType, nullable = false)))
+      val input = BoundReference(0, objectType, nullable = true)
+      val pick = ObjectPickExpressionBuilder.build(
+        "object_pick", Seq(input, Literal("b"), Literal("a"), Literal("nested")))
+      val expectedType = SqlObjectType(Array(
+        objectType.fields(1), objectType.fields(0), objectType.fields(2)))
+
+      assert(pick.dataType == expectedType)
+      assert(pick.nullable)
+      assert(pick.dataType.asInstanceOf[SqlObjectType].fields(1).metadata == metadata)
+      assert(GenerateUnsafeProjection.canSupport(pick.dataType))
+      checkEvaluation(
+        pick,
+        create_row(null, 7, create_row(3)),
+        create_row(create_row(7, null, create_row(3))))
+      checkEvaluation(pick, null, create_row(null))
+    }
+  }
+
 }
