@@ -594,6 +594,7 @@ class SparkConnectColumnTests(ReusedMixedTestCase, PandasOnSparkTestUtils):
         nested = pa.ListArray.from_arrays([0, 1], ids)
         with self.connect_conf({"spark.sql.uuidType.enabled": "true"}):
             for data, schema in [
+                (ids.storage, UuidType()),
                 (ids, BinaryType()),
                 (ids, StringType()),
                 (nested, ArrayType(BinaryType())),
