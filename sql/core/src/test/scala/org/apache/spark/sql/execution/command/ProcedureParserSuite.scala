@@ -370,6 +370,26 @@ class ProcedureParserSuite extends AnalysisTest {
     }
   }
 
+  test("legacy constants-only substitution checks a long procedure body iteratively") {
+    withSQLConf(SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "true") {
+      // A chain this long is folded in a loop by the AST builder, but nests one parse tree level
+      // per operator, so a recursive walk of the body would exhaust the stack.
+      val chain = Seq.fill(50000)("1 = 1").mkString(" AND ")
+      Seq("AND", "OR").foreach { op =>
+        val longChain = chain.replace("AND", op)
+        val plan = parseProcedure(s"CREATE PROCEDURE p() BEGIN SELECT $longChain; END")
+        assert(plan.codeLiteral.get.contains(longChain))
+        // A marker at the end of the chain is still found.
+        val sql = s"CREATE PROCEDURE p() BEGIN SELECT $longChain $op :v; END"
+        checkError(
+          exception = intercept[ParseException](parsePlan(sql)),
+          condition = "UNSUPPORTED_FEATURE.PARAMETER_MARKER_IN_UNEXPECTED_STATEMENT",
+          parameters = Map("statement" -> "the body of CREATE PROCEDURE"),
+          context = ExpectedContext(fragment = sql, start = 0, stop = sql.length - 1))
+      }
+    }
+  }
+
   test("legacy constants-only substitution keeps cursor markers bound at OPEN") {
     withSQLConf(
         SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "true",
