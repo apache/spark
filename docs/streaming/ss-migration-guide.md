@@ -129,6 +129,15 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   return fewer rows when the query has more than one limit. To get the fix, start the query with a
   new checkpoint location.
 
+- Since Spark 4.5, in a new streaming query, the optimizer no longer collapses two chained streaming
+  aggregations to one when the upper one sums the counts of the lower one, for example
+  `groupBy(window, key).count()` followed by `groupBy(window).agg(sum("count"))`. Spark 4.3 and 4.4
+  collapsed them, so there such a query could not restart from a checkpoint written by an earlier
+  version, and failed with `STREAMING_STATEFUL_OPERATOR_NOT_MATCH_IN_STATE_METADATA`. Queries
+  restarted from existing checkpoints keep the aggregations that their state was written with: both
+  if the query was first started before Spark 4.3, also when a restart with Spark 4.3 or 4.4 failed,
+  and one if it was first started with Spark 4.3 or 4.4.
+
 - Since Spark 4.5, a stream-stream join no longer matches rows whose equality key is NULL, as in
   batch joins: an inner or left semi join drops such a row, and an outer join outputs it at once,
   padded with NULLs, when it comes from a side the join preserves, and drops it otherwise. This
