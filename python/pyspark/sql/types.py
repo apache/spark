@@ -3403,6 +3403,12 @@ def _infer_type(
         return obj.__UDT__
 
     dataType = _type_mappings.get(type(obj))
+    if dataType is None and isinstance(obj, uuid.UUID):
+        # The verifier accepts exact UUIDs only. Do not infer a subclass as an empty struct.
+        raise PySparkTypeError(
+            errorClass="UNSUPPORTED_DATA_TYPE",
+            messageParameters={"data_type": type(obj).__name__},
+        )
     if dataType is GeographyType:
         assert isinstance(obj, Geography)
         return GeographyType(obj.getSrid())
@@ -3786,23 +3792,54 @@ def _need_converter(dataType: DataType) -> bool:
         return False
 
 
-def _create_converter(
-    dataType: DataType, *, check_uuid: bool = False, nullable: bool = True
-) -> Callable:
+def _contains_uuid(value: Any) -> bool:
+    """Check containers before coercing an unsampled value to a string."""
+    if isinstance(value, (list, tuple)):
+        return any(_contains_uuid(item) for item in value)
+    if isinstance(value, dict):
+        return any(_contains_uuid(k) or _contains_uuid(v) for k, v in value.items())
+    return isinstance(value, uuid.UUID)
+
+
+def _create_converter(dataType: DataType, *, check_uuid: bool = False) -> Callable:
     """Create a converter to drop the names of fields in obj"""
-    if not check_uuid and not _need_converter(dataType):
+    needs_conversion = _need_converter(dataType)
+    if not check_uuid and not needs_conversion:
         return lambda x: x
 
     if isinstance(dataType, ArrayType):
         conv = _create_converter(dataType.elementType, check_uuid=check_uuid)
-        return lambda row: [conv(v) for v in row] if row is not None else None
+
+        def convert_array(row: Any) -> Any:
+            if row is None:
+                return None
+            if needs_conversion:
+                return [conv(v) for v in row]
+            # Validation alone should not allocate a second collection.
+            for item in row:
+                conv(item)
+            return row
+
+        return convert_array
 
     elif isinstance(dataType, MapType):
-        kconv = _create_converter(dataType.keyType, check_uuid=check_uuid, nullable=False)
+        kconv = _create_converter(dataType.keyType, check_uuid=check_uuid)
         vconv = _create_converter(dataType.valueType, check_uuid=check_uuid)
-        return lambda row: (
-            dict((kconv(k), vconv(v)) for k, v in row.items()) if row is not None else None
-        )
+        check_keys = check_uuid and _has_type(dataType, UuidType)
+
+        def convert_map(row: Any) -> Any:
+            if row is None:
+                return None
+            if check_keys and None in row:
+                raise PySparkValueError(errorClass="FIELD_NOT_NULLABLE", messageParameters={})
+            if needs_conversion:
+                return {kconv(k): vconv(v) for k, v in row.items()}
+            for key, item in row.items():
+                kconv(key)
+                vconv(item)
+            return row
+
+        return convert_map
 
     elif check_uuid and not isinstance(dataType, StructType):
         # RDD sampling and legacy array/map inference can skip values. Check before
@@ -3812,9 +3849,10 @@ def _create_converter(
 
         def convert_value(value: Any) -> Any:
             if value is None:
-                if is_uuid and not nullable:
-                    raise PySparkValueError(errorClass="FIELD_NOT_NULLABLE", messageParameters={})
-            elif (type(value) is uuid.UUID) != is_uuid:
+                return None
+            if (type(value) is uuid.UUID) != is_uuid or (
+                isinstance(dataType, StringType) and _contains_uuid(value)
+            ):
                 raise PySparkTypeError(
                     errorClass="FIELD_DATA_TYPE_UNACCEPTABLE",
                     messageParameters={
@@ -3858,6 +3896,14 @@ def _create_converter(
             return None
 
         if isinstance(obj, (tuple, list)):
+            if check_uuid and len(obj) != len(converters):
+                raise PySparkValueError(
+                    errorClass="FIELD_STRUCT_LENGTH_MISMATCH",
+                    messageParameters={
+                        "object_length": str(len(obj)),
+                        "field_length": str(len(converters)),
+                    },
+                )
             if convert_fields:
                 return tuple(conv(v) for v, conv in zip(obj, converters))
             else:
