@@ -1278,7 +1278,7 @@ case class Cast(
   override def checkInputDataTypes(): TypeCheckResult = {
     val conf = SQLConf.get
     TypeUtils.failUnsupportedDataType(dataType, conf)
-    if (!conf.isUuidTypeEnabled && child.dataType.existsRecursively(_ == UuidType)) {
+    if (!conf.isUuidTypeEnabled && TypeUtils.containsUuid(child.dataType)) {
       throw QueryCompilationErrors.unsupportedUuidTypeError()
     }
     if ((containsTag(Cast.BY_TABLE_INSERTION) || containsTag(Cast.BY_VARIABLE_ASSIGNMENT)) &&

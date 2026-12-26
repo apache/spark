@@ -44,7 +44,7 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, StreamingSourceIdentifyingName, Unassigned}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{CharVarcharReadNormalization, CharVarcharUtils, PushableExpression}
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadNormalization, CharVarcharUtils, PushableExpression, TypeUtils}
 import org.apache.spark.sql.classic.{SparkSession, Strategy}
 import org.apache.spark.sql.connector.catalog.{SupportsRead, V1Table}
 import org.apache.spark.sql.connector.catalog.TableCapability._
@@ -314,7 +314,7 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
   private def readDataSourceTable(
       table: CatalogTable, extraOptions: CaseInsensitiveStringMap): LogicalPlan = {
     // A cached file relation may have been resolved with the UUID preview enabled.
-    if (!conf.isUuidTypeEnabled && table.schema.existsRecursively(_ == UuidType)) {
+    if (!conf.isUuidTypeEnabled && TypeUtils.containsUuid(table.schema)) {
       throw QueryCompilationErrors.unsupportedUuidTypeError()
     }
     val qualifiedTableName =

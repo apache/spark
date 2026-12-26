@@ -4438,6 +4438,22 @@ class TypesTests(TypesTestsMixin, ReusedSQLTestCase):
                 with self.assertRaises(PySparkTypeError):
                     _make_type_verifier(storage)(obj)
 
+    def test_uuid_udt_json_keys_and_cast(self):
+        key = _Id(uuid.UUID(int=7))
+        key.__UDT__ = _IdType()
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            schema = StructType().add("id", _IdType()).add("m", MapType(_IdType(), IntegerType()))
+            df = self.spark.createDataFrame([(key, {key: 1})], schema)
+            with self.assertRaises(AnalysisException) as err:
+                df.select(F.to_json("m")).collect()
+            self.assertEqual(
+                err.exception.getCondition(), "DATATYPE_MISMATCH.CANNOT_CONVERT_TO_JSON"
+            )
+        with self.sql_conf({"spark.sql.uuidType.enabled": False}):
+            with self.assertRaises(AnalysisException) as err:
+                df.select(F.col("id").cast("string")).collect()
+            self.assertEqual(err.exception.getCondition(), "UNSUPPORTED_UUID_TYPE")
+
     def test_uuid_udf_disabled_with_other_previews_enabled(self):
         with self.sql_conf(
             {

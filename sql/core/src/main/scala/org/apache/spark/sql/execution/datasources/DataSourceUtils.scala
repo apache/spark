@@ -152,7 +152,7 @@ object DataSourceUtils extends PredicateHelper {
   // formats accepting arbitrary AtomicTypes must not silently write an all-null UUID column.
   private[sql] def checkNoUuidWrite(format: String, schema: StructType): Unit = {
     schema.foreach { field =>
-      if (field.dataType.existsRecursively(_.isInstanceOf[UuidType])) {
+      if (TypeUtils.containsUuid(field.dataType)) {
         throw QueryCompilationErrors.dataTypeUnsupportedByDataSourceError(format, field)
       }
     }
