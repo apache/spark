@@ -371,6 +371,77 @@ class SinglePassResolverDualRunSuite extends HybridAnalyzerSuiteBase {
     }
   }
 
+  testDualRun("SET VARIABLE assigns the DEFAULT of each target when the statement runs") {
+    withSessionVariable("ts1", "ts2", "ts3", "label", "folded", "c1", "c2", "c3") {
+      sql("DECLARE VARIABLE ts1 TIMESTAMP DEFAULT current_timestamp()")
+      sql("DECLARE VARIABLE ts2 TIMESTAMP DEFAULT current_timestamp()")
+      sql("DECLARE VARIABLE ts3 TIMESTAMP")
+      sql("DECLARE VARIABLE label STRING DEFAULT 'initial'")
+
+      // Each DEFAULT is the default of the target it assigns, and the statement computes all of
+      // them with one current time.
+      sql("SET VAR label = 'changed'")
+      checkSinglePassAnswer(sql("SET VAR ts1 = DEFAULT, ts2 = DEFAULT, label = DEFAULT"), Nil)
+      checkAnswer(sql("SELECT ts1 = ts2, label"), Row(true, "initial"))
+
+      sql("SET VAR label = 'changed'")
+      checkSinglePassAnswer(
+        sql("SET VAR (ts1, label, ts2) = (VALUES (DEFAULT, DEFAULT, DEFAULT))"),
+        Nil
+      )
+      checkAnswer(sql("SELECT ts1 = ts2, label"), Row(true, "initial"))
+
+      // The current time of a DEFAULT is the one of the statement.
+      checkSinglePassAnswer(sql("SET VAR ts1 = DEFAULT, ts3 = current_timestamp()"), Nil)
+      checkAnswer(sql("SELECT ts1 = ts3"), Row(true))
+      checkSinglePassAnswer(
+        sql("SET VAR (ts1, ts3) = (VALUES (DEFAULT, current_timestamp()))"),
+        Nil
+      )
+      checkAnswer(sql("SELECT ts1 = ts3"), Row(true))
+
+      // A DEFAULT after a star takes the default of the target of its expanded position.
+      sql("DECLARE VARIABLE c1 INT DEFAULT 10")
+      sql("DECLARE VARIABLE c2 INT DEFAULT 20")
+      sql("DECLARE VARIABLE c3 INT DEFAULT 30")
+      checkSinglePassAnswer(
+        sql("SET VAR (c1, c2, c3) = (SELECT *, DEFAULT FROM VALUES (1, 2) AS t(x, y))"),
+        Nil
+      )
+      checkAnswer(sql("SELECT c1, c2, c3"), Row(1, 2, 30))
+      checkFixedPointError(
+        sql("SET VAR (c1, c2, c3) = (SELECT *, DEFAULT FROM VALUES (1, 2, 3) AS t(x, y, z))"),
+        "UNRESOLVED_COLUMN"
+      )
+
+      sql("SET VAR label = 'changed'")
+      checkSinglePassAnswer(
+        sql("SET VAR (label) = (SELECT DEFAULT FROM VALUES (1), (2) AS t(c1) ORDER BY c1 LIMIT 1)"),
+        Nil
+      )
+      checkAnswer(sql("SELECT label"), Row("initial"))
+
+      // A constant default is folded, so a VALUES row can hold it.
+      sql("DECLARE VARIABLE folded INT DEFAULT nullif(1, 2)")
+      sql("SET VAR folded = 5")
+      checkSinglePassAnswer(sql("SET VAR (folded) = (VALUES (DEFAULT))"), Nil)
+      checkAnswer(sql("SELECT folded"), Row(1))
+
+      // A column named `default` is not the DEFAULT of the target.
+      checkSinglePassAnswer(
+        sql("SET VAR (label) = (SELECT DEFAULT FROM VALUES ('column') AS t(default))"),
+        Nil
+      )
+      checkAnswer(sql("SELECT label"), Row("column"))
+
+      checkFixedPointError(sql("SET VAR label = 'x' || DEFAULT"), "DEFAULT_PLACEMENT_INVALID")
+      checkFixedPointError(
+        sql("SET VAR (label) = (SELECT (SELECT DEFAULT))"),
+        "UNRESOLVED_COLUMN"
+      )
+    }
+  }
+
   /**
    * Runs `query` and checks that it fails with RECURSION_ROW_LIMIT_EXCEEDED. Subquery execution
    * may wrap the error, so the first cause with an error condition is checked.

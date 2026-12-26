@@ -206,18 +206,16 @@ class ExplicitlyUnsupportedResolverFeatureSuite extends SharedSparkSession {
     )
   }
 
-  gridTest("SET VARIABLE rejects unmatched DEFAULT during resolution")(
+  gridTest("SET VARIABLE resolves DEFAULT to the default of the target")(
     Seq(
       "SET VAR default_target = DEFAULT",
       "SET VAR (default_target) = (VALUES(DEFAULT))",
-      "SET VAR (default_target) = (SELECT (SELECT DEFAULT))")) { statement =>
-    withSessionVariable("default_target") {
-      sql("DECLARE VARIABLE default_target INT DEFAULT 7")
-      checkResolution(
-        statement,
-        expectedMessage = Some("DEFAULT references in SET VARIABLE")
-      )
-    }
+      "SET VAR (default_target) = (SELECT DEFAULT FROM VALUES(1) AS t(c1) LIMIT 1)")) {
+    statement =>
+      withSessionVariable("default_target") {
+        sql("DECLARE VARIABLE default_target INT DEFAULT 7")
+        checkResolution(statement, shouldPass = true)
+      }
   }
 
   gridTest("SET VARIABLE resolves real default names")(

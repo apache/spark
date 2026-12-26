@@ -385,6 +385,44 @@ SET VARIABLE (var1) = (WITH v1(c1) AS (VALUES(1) AS T(c1)) SELECT DEFAULT + 1 FR
 
 SET VARIABLE var1 = session.default;
 
+-- A DEFAULT after a star takes the default of the target of its position once the star is expanded
+DECLARE OR REPLACE VARIABLE star_a INT DEFAULT 10;
+DECLARE OR REPLACE VARIABLE star_b INT DEFAULT 20;
+DECLARE OR REPLACE VARIABLE star_c INT DEFAULT 30;
+SET VARIABLE (star_a, star_b, star_c) = (SELECT *, DEFAULT FROM VALUES (1, 2) AS t(x, y));
+SELECT star_a AS `1`, star_b AS `2`, star_c AS `30`;
+-- Fails: the star expands to all the targets
+SET VARIABLE (star_a, star_b, star_c) = (SELECT *, DEFAULT FROM VALUES (1, 2, 3) AS t(x, y, z));
+DROP TEMPORARY VARIABLE star_a;
+DROP TEMPORARY VARIABLE star_b;
+DROP TEMPORARY VARIABLE star_c;
+
+-- A constant DEFAULT is folded, also in a VALUES row
+DECLARE OR REPLACE VARIABLE nullif_default INT DEFAULT nullif(1, 2);
+SET VARIABLE nullif_default = 5;
+SET VARIABLE (nullif_default) = (VALUES (DEFAULT));
+SELECT nullif_default AS `1`;
+DROP TEMPORARY VARIABLE nullif_default;
+
+-- The DEFAULT is computed in the current namespace of the session, as DECLARE computes it
+DECLARE OR REPLACE VARIABLE narrowed INT
+  DEFAULT CASE WHEN current_database() = 'default' THEN 1L ELSE 2147483648L END;
+CREATE DATABASE set_variable_default_db;
+USE set_variable_default_db;
+-- Fails: the value of the DEFAULT does not fit
+SET VARIABLE narrowed = DEFAULT;
+DECLARE OR REPLACE VARIABLE current_db STRING DEFAULT current_database();
+SET VARIABLE current_db = 'changed';
+SET VARIABLE current_db = DEFAULT;
+SELECT current_db AS `set_variable_default_db`;
+SET VARIABLE current_db = 'changed';
+SET VARIABLE (current_db) = (VALUES (DEFAULT));
+SELECT current_db AS `set_variable_default_db`;
+USE default;
+DROP DATABASE set_variable_default_db;
+DROP TEMPORARY VARIABLE current_db;
+DROP TEMPORARY VARIABLE narrowed;
+
 DROP TEMPORARY VARIABLE var1;
 DROP TEMPORARY VARIABLE var2;
 DROP TEMPORARY VARIABLE var3;

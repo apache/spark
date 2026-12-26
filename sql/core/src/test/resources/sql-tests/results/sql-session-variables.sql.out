@@ -2444,6 +2444,264 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+DECLARE OR REPLACE VARIABLE star_a INT DEFAULT 10
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE star_b INT DEFAULT 20
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE star_c INT DEFAULT 30
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE (star_a, star_b, star_c) = (SELECT *, DEFAULT FROM VALUES (1, 2) AS t(x, y))
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT star_a AS `1`, star_b AS `2`, star_c AS `30`
+-- !query schema
+struct<1:int,2:int,30:int>
+-- !query output
+1	2	30
+
+
+-- !query
+SET VARIABLE (star_a, star_b, star_c) = (SELECT *, DEFAULT FROM VALUES (1, 2, 3) AS t(x, y, z))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`DEFAULT`",
+    "proposal" : "`x`, `y`, `z`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 52,
+    "stopIndex" : 58,
+    "fragment" : "DEFAULT"
+  } ]
+}
+
+
+-- !query
+DROP TEMPORARY VARIABLE star_a
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY VARIABLE star_b
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY VARIABLE star_c
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE nullif_default INT DEFAULT nullif(1, 2)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE nullif_default = 5
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE (nullif_default) = (VALUES (DEFAULT))
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT nullif_default AS `1`
+-- !query schema
+struct<1:int>
+-- !query output
+1
+
+
+-- !query
+DROP TEMPORARY VARIABLE nullif_default
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE narrowed INT
+  DEFAULT CASE WHEN current_database() = 'default' THEN 1L ELSE 2147483648L END
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE DATABASE set_variable_default_db
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+USE set_variable_default_db
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE narrowed = DEFAULT
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArithmeticException
+{
+  "errorClass" : "CAST_OVERFLOW",
+  "sqlState" : "22003",
+  "messageParameters" : {
+    "ansiConfig" : "\"spark.sql.ansi.enabled\"",
+    "sourceType" : "\"BIGINT\"",
+    "targetType" : "\"INT\"",
+    "value" : "2147483648L"
+  }
+}
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE current_db STRING DEFAULT current_database()
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE current_db = 'changed'
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE current_db = DEFAULT
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT current_db AS `set_variable_default_db`
+-- !query schema
+struct<set_variable_default_db:string>
+-- !query output
+set_variable_default_db
+
+
+-- !query
+SET VARIABLE current_db = 'changed'
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE (current_db) = (VALUES (DEFAULT))
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT current_db AS `set_variable_default_db`
+-- !query schema
+struct<set_variable_default_db:string>
+-- !query output
+set_variable_default_db
+
+
+-- !query
+USE default
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP DATABASE set_variable_default_db
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY VARIABLE current_db
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY VARIABLE narrowed
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 DROP TEMPORARY VARIABLE var1
 -- !query schema
 struct<>

@@ -2264,6 +2264,241 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+DECLARE OR REPLACE VARIABLE star_a INT DEFAULT 10
+-- !query analysis
+CreateVariable default(cast(10 as int), sql='10'), true
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.star_a
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE star_b INT DEFAULT 20
+-- !query analysis
+CreateVariable default(cast(20 as int), sql='20'), true
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.star_b
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE star_c INT DEFAULT 30
+-- !query analysis
+CreateVariable default(cast(30 as int), sql='30'), true
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.star_c
+
+
+-- !query
+SET VARIABLE (star_a, star_b, star_c) = (SELECT *, DEFAULT FROM VALUES (1, 2) AS t(x, y))
+-- !query analysis
+SetVariable [variablereference(system.session.star_a=10), variablereference(system.session.star_b=20), variablereference(system.session.star_c=30)]
++- Project [x#x, y#x, 30 AS DEFAULT#x]
+   +- SubqueryAlias t
+      +- LocalRelation [x#x, y#x]
+
+
+-- !query
+SELECT star_a AS `1`, star_b AS `2`, star_c AS `30`
+-- !query analysis
+Project [variablereference(system.session.star_a=1) AS 1#x, variablereference(system.session.star_b=2) AS 2#x, variablereference(system.session.star_c=30) AS 30#x]
++- OneRowRelation
+
+
+-- !query
+SET VARIABLE (star_a, star_b, star_c) = (SELECT *, DEFAULT FROM VALUES (1, 2, 3) AS t(x, y, z))
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`DEFAULT`",
+    "proposal" : "`x`, `y`, `z`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 52,
+    "stopIndex" : 58,
+    "fragment" : "DEFAULT"
+  } ]
+}
+
+
+-- !query
+DROP TEMPORARY VARIABLE star_a
+-- !query analysis
+DropVariable false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.star_a
+
+
+-- !query
+DROP TEMPORARY VARIABLE star_b
+-- !query analysis
+DropVariable false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.star_b
+
+
+-- !query
+DROP TEMPORARY VARIABLE star_c
+-- !query analysis
+DropVariable false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.star_c
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE nullif_default INT DEFAULT nullif(1, 2)
+-- !query analysis
+CreateVariable default(cast(nullif(1, 2) as int), sql='nullif(1, 2)'), true
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.nullif_default
+
+
+-- !query
+SET VARIABLE nullif_default = 5
+-- !query analysis
+SetVariable [variablereference(system.session.nullif_default=1)]
++- Project [5 AS nullif_default#x]
+   +- OneRowRelation
+
+
+-- !query
+SET VARIABLE (nullif_default) = (VALUES (DEFAULT))
+-- !query analysis
+SetVariable [variablereference(system.session.nullif_default=5)]
++- LocalRelation [col1#x]
+
+
+-- !query
+SELECT nullif_default AS `1`
+-- !query analysis
+Project [variablereference(system.session.nullif_default=1) AS 1#x]
++- OneRowRelation
+
+
+-- !query
+DROP TEMPORARY VARIABLE nullif_default
+-- !query analysis
+DropVariable false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.nullif_default
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE narrowed INT
+  DEFAULT CASE WHEN current_database() = 'default' THEN 1L ELSE 2147483648L END
+-- !query analysis
+CreateVariable default(cast(CASE WHEN (current_schema() = default) THEN 1 ELSE 2147483648 END as int), sql='CASE WHEN current_database() = 'default' THEN 1L ELSE 2147483648L END'), true
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.narrowed
+
+
+-- !query
+CREATE DATABASE set_variable_default_db
+-- !query analysis
+CreateNamespace false
++- ResolvedNamespace V2SessionCatalog(spark_catalog), [set_variable_default_db]
+
+
+-- !query
+USE set_variable_default_db
+-- !query analysis
+SetCatalogAndNamespace
++- ResolvedNamespace V2SessionCatalog(spark_catalog), [set_variable_default_db]
+
+
+-- !query
+SET VARIABLE narrowed = DEFAULT
+-- !query analysis
+org.apache.spark.SparkArithmeticException
+{
+  "errorClass" : "CAST_OVERFLOW",
+  "sqlState" : "22003",
+  "messageParameters" : {
+    "ansiConfig" : "\"spark.sql.ansi.enabled\"",
+    "sourceType" : "\"BIGINT\"",
+    "targetType" : "\"INT\"",
+    "value" : "2147483648L"
+  }
+}
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE current_db STRING DEFAULT current_database()
+-- !query analysis
+CreateVariable default(cast(current_schema() as string), sql='current_database()'), true
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.current_db
+
+
+-- !query
+SET VARIABLE current_db = 'changed'
+-- !query analysis
+SetVariable [variablereference(system.session.current_db='set_variable_default_db')]
++- Project [changed AS current_db#x]
+   +- OneRowRelation
+
+
+-- !query
+SET VARIABLE current_db = DEFAULT
+-- !query analysis
+SetVariable [variablereference(system.session.current_db='changed')]
++- Project [current_schema() AS DEFAULT#x]
+   +- OneRowRelation
+
+
+-- !query
+SELECT current_db AS `set_variable_default_db`
+-- !query analysis
+Project [variablereference(system.session.current_db='set_variable_default_db') AS set_variable_default_db#x]
++- OneRowRelation
+
+
+-- !query
+SET VARIABLE current_db = 'changed'
+-- !query analysis
+SetVariable [variablereference(system.session.current_db='set_variable_default_db')]
++- Project [changed AS current_db#x]
+   +- OneRowRelation
+
+
+-- !query
+SET VARIABLE (current_db) = (VALUES (DEFAULT))
+-- !query analysis
+SetVariable [variablereference(system.session.current_db='changed')]
++- GlobalLimit 2
+   +- LocalLimit 2
+      +- ResolvedInlineTable [[current_schema()]], [col1#x]
+
+
+-- !query
+SELECT current_db AS `set_variable_default_db`
+-- !query analysis
+Project [variablereference(system.session.current_db='set_variable_default_db') AS set_variable_default_db#x]
++- OneRowRelation
+
+
+-- !query
+USE default
+-- !query analysis
+SetCatalogAndNamespace
++- ResolvedNamespace V2SessionCatalog(spark_catalog), [default]
+
+
+-- !query
+DROP DATABASE set_variable_default_db
+-- !query analysis
+DropNamespace false, false
++- ResolvedNamespace V2SessionCatalog(spark_catalog), [set_variable_default_db]
+
+
+-- !query
+DROP TEMPORARY VARIABLE current_db
+-- !query analysis
+DropVariable false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.current_db
+
+
+-- !query
+DROP TEMPORARY VARIABLE narrowed
+-- !query analysis
+DropVariable false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.narrowed
+
+
+-- !query
 DROP TEMPORARY VARIABLE var1
 -- !query analysis
 DropVariable false
