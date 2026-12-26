@@ -29,7 +29,7 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{LocalFileSystem, Path}
 import org.apache.parquet.io.ParquetDecodingException
 
-import org.apache.spark.{SparkException, SparkRuntimeException, SparkUnsupportedOperationException, SparkUpgradeException}
+import org.apache.spark.{SparkException, SparkRuntimeException, SparkThrowable, SparkUnsupportedOperationException, SparkUpgradeException}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.TestingUDT.{IntervalUDT, NullData, NullUDT}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, GreaterThan, Literal}
@@ -37,6 +37,7 @@ import org.apache.spark.sql.catalyst.expressions.IntegralLiteralTestUtils.{negat
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
+import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.{FileSourceScanLike, SimpleMode}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.{DataSourceUtils, FilePartition}
@@ -1976,6 +1977,56 @@ class FileBasedDataSourceSuite extends SharedSparkSession
                 .option("timestampFormat", "yyyy-MM-dd'T'HH:mm:ss.SSSz").load(path),
               Seq(Row(1, null)),
               outsideSqlConfPropagation = false)
+          }
+        }
+      }
+    }
+  }
+
+  test("ignoreCorruptFiles does not treat a variant cast error as file corruption") {
+    val castError = QueryExecutionErrors.invalidVariantCast("\"x\"", IntegerType)
+    val wrapped = new ParquetDecodingException("wrapped", castError)
+    for (e <- Seq(castError, wrapped); skipUpgradeErrors <- Seq(false, true)) {
+      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(e, skipUpgradeErrors))
+    }
+    // Variant data that cannot be decoded still counts as corruption.
+    assert(DataSourceUtils.shouldIgnoreCorruptFileException(
+      QueryExecutionErrors.malformedVariant(), skipUpgradeErrors = false))
+  }
+
+  test("reading a variant value that a pushed-down cast rejects under ignoreCorruptFiles") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      // One file, in which only the row with id 5 holds a value that cannot be cast to int.
+      spark.range(0, 10, 1, 1)
+        .selectExpr("id", """parse_json(if(id = 5, '{"a":"x"}', '{"a":' || id || '}')) as v""")
+        .write.parquet(path)
+      for {
+        useV1SourceList <- Seq("parquet", "")
+        vectorized <- Seq("true", "false")
+      } {
+        withClue(s"V1 list '$useV1SourceList', vectorized $vectorized: ") {
+          // The reader raises the cast error only when the extraction is pushed into the scan
+          // and the error is not deferred.
+          withSQLConf(
+              SQLConf.USE_V1_SOURCE_LIST.key -> useV1SourceList,
+              SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized,
+              SQLConf.PUSH_VARIANT_INTO_SCAN.key -> "true",
+              SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> "false",
+              SQLConf.IGNORE_CORRUPT_FILES.key -> "true") {
+            val df = spark.read.parquet(path)
+            val e = intercept[Exception] {
+              df.selectExpr("id", "variant_get(v, '$.a', 'int')").collect()
+            }
+            val hasCastError = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+              .exists {
+                case s: SparkThrowable => s.getCondition == "INVALID_VARIANT_CAST"
+                case _ => false
+              }
+            assert(hasCastError, e)
+            checkAnswer(
+              df.selectExpr("id", "try_variant_get(v, '$.a', 'int')"),
+              (0 until 10).map(i => Row(i.toLong, if (i == 5) null else i)))
           }
         }
       }
