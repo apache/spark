@@ -3776,6 +3776,9 @@ class DataFrame:
         .. versionchanged:: 3.4.0
             Supports Spark Connect.
 
+        .. versionchanged:: 4.2.0
+            Spark Connect no longer eagerly validates column names by default.
+
         Parameters
         ----------
         name : str
@@ -3785,6 +3788,28 @@ class DataFrame:
         -------
         :class:`Column`
             Requested column.
+
+        Notes
+        -----
+        When ``name`` is not an existing Python attribute, Spark Classic checks whether it
+        is a column and raises :class:`AttributeError` if it is missing. Spark Connect
+        resolves ordinary column names lazily by default: a missing column returns an
+        unresolved :class:`Column`, and an error is raised when a query using that column
+        is analyzed or executed. Names starting with ``__`` are still validated eagerly.
+        Set the ``PYSPARK_VALIDATE_COLUMN_NAME_LEGACY`` environment variable to ``1`` to
+        restore eager column-name validation in Spark Connect.
+
+        Do not use ``hasattr`` or ``getattr`` to check whether a column exists. In Spark
+        Connect, ``hasattr(df, "missing")`` can return ``True``, and
+        ``getattr(df, "missing", None)`` can return a :class:`Column` instead of ``None``.
+        Use membership in :attr:`DataFrame.columns` instead. Reading ``df.columns``
+        triggers schema analysis in Spark Connect.
+
+        Attribute access can also return an existing Python attribute instead of a column
+        with the same name. In particular, names starting with ``_`` can conflict with
+        internal attributes. Use :meth:`DataFrame.__getitem__`, as in ``df[name]``, to
+        reference these columns. Store application metadata separately from the DataFrame
+        rather than relying on internal attributes or ``df.__dict__``.
 
         Examples
         --------
@@ -3800,6 +3825,23 @@ class DataFrame:
         |  2|
         |  5|
         +---+
+
+        Check column existence using the schema in both Spark Classic and Spark Connect.
+
+        >>> "age" in df.columns
+        True
+        >>> "missing" in df.columns
+        False
+
+        Reference a column whose name conflicts with an internal Spark Connect attribute.
+
+        >>> df = spark.range(1).selectExpr("id AS _plan")
+        >>> df.select(df["_plan"]).show()
+        +-----+
+        |_plan|
+        +-----+
+        |    0|
+        +-----+
         """
         ...
 
