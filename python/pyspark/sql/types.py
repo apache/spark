@@ -4035,7 +4035,10 @@ def _make_type_verifier(
             pass
 
     elif isinstance(dataType, UserDefinedType):
-        verifier = _make_type_verifier(dataType.sqlType(), name=name)
+        storage = dataType.sqlType()
+        verifier = _make_type_verifier(storage, name=name)
+        # The UUID verifier expects a Python UUID. toInternal has already encoded it as bytes.
+        convert_udt = dataType.serialize if _has_type(storage, UuidType) else dataType.toInternal
 
         def verify_udf(obj: Any) -> None:
             if not (hasattr(obj, "__UDT__") and obj.__UDT__ == dataType):
@@ -4055,7 +4058,7 @@ def _make_type_verifier(
                         "data_type": str(dataType),
                     },
                 )
-            verifier(dataType.toInternal(obj))
+            verifier(convert_udt(obj))
 
         verify_value = verify_udf
 

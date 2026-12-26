@@ -94,7 +94,7 @@ from pyspark.testing.objects import (
     PythonOnlyUDT,
 )
 from pyspark.testing.sqlutils import ReusedSQLTestCase
-from pyspark.testing.utils import PySparkErrorTestUtils
+from pyspark.testing.utils import PySparkErrorTestUtils, have_pandas, have_pyarrow
 
 
 class TypesTestsMixin:
@@ -4376,6 +4376,36 @@ class DataTypeVerificationTests(unittest.TestCase, PySparkErrorTestUtils):
         self.assertEqual(repr(struct_field), "StructField('c1', StringType(), True)")
 
 
+# UDTs must be importable by name when Spark reconstructs the result schema.
+class _Id:
+    def __init__(self, value):
+        self.value = value
+
+
+class _IdStorage(UserDefinedType):
+    @classmethod
+    def module(cls):
+        return cls.__module__
+
+    def serialize(self, obj):
+        return obj.value
+
+    def deserialize(self, datum):
+        return _Id(datum)
+
+
+class _IdType(_IdStorage):
+    @classmethod
+    def sqlType(cls):
+        return UuidType()
+
+
+class _IdsType(_IdStorage):
+    @classmethod
+    def sqlType(cls):
+        return ArrayType(UuidType())
+
+
 class TypesTests(TypesTestsMixin, ReusedSQLTestCase):
     def test_uuid_explicit_schema(self):
         value = uuid.UUID("00112233-4455-6677-8899-aabbccddeeff")
@@ -4395,6 +4425,18 @@ class TypesTests(TypesTestsMixin, ReusedSQLTestCase):
                     self.assertEqual(df.collect(), rows)
             self.assertEqual(df.selectExpr("CAST(id AS STRING)").first()[0], str(value))
             self.assertEqual(self.spark.sql(f"SELECT UUID '{value}'").first()[0], value)
+
+    def test_uuid_udt_schema_verification(self):
+        value = uuid.UUID(int=7)
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            for storage, data in [(_IdType(), value), (_IdsType(), [value, None])]:
+                obj = _Id(data)
+                obj.__UDT__ = storage
+                df = self.spark.createDataFrame([(obj,)], StructType().add("id", storage))
+                self.assertEqual(df.first().id.value, data)
+                obj.value = "invalid"
+                with self.assertRaises(PySparkTypeError):
+                    _make_type_verifier(storage)(obj)
 
     def test_uuid_udf_disabled_with_other_previews_enabled(self):
         with self.sql_conf(
@@ -4467,9 +4509,19 @@ class TypesTests(TypesTestsMixin, ReusedSQLTestCase):
                 self.assertEqual(df.select(identity("id")).collect(), [(value,), (None,)])
             wrap = F.udf(lambda x: [x], ArrayType(UuidType()))
             self.assertEqual(df.select(wrap("id")).collect(), [([value],), ([None],)])
-            with self.assertRaises(PySparkNotImplementedError) as err:
-                F.udf(lambda x: x, UuidType(), useArrow=True)
-            self.assertEqual(err.exception.getCondition(), "NOT_IMPLEMENTED")
+
+    def test_uuid_udf_explicit_arrow(self):
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            if have_pandas and have_pyarrow:
+                with self.assertRaises(PySparkNotImplementedError) as err:
+                    F.udf(lambda x: x, UuidType(), useArrow=True)
+                self.assertEqual(err.exception.getCondition(), "NOT_IMPLEMENTED")
+            else:
+                with self.assertWarnsRegex(RuntimeWarning, "Falling back"):
+                    identity = F.udf(lambda x: x, UuidType(), useArrow=True)
+                value = uuid.UUID(int=7)
+                df = self.spark.createDataFrame([(value,)], "id UUID")
+                self.assertEqual(df.select(identity("id")).first()[0], value)
 
     def test_uuid_explicit_schema_disabled(self):
         value = uuid.UUID(int=0)
