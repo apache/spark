@@ -331,6 +331,13 @@ Project [object_append(object(n, array(1)), n, array(cast(null as int)), true) A
 
 
 -- !query
+SELECT object_append(object('n', array(1)), 'n', array(2L, NULL), true)
+-- !query analysis
+Project [object_append(object(n, array(1)), n, array(2, cast(null as bigint)), true) AS object_append(object(n, array(1)), n, array(2, NULL), true)#x]
++- OneRowRelation
+
+
+-- !query
 SELECT object_append(object(), 'a', id) FROM range(2) GROUP BY ROLLUP(id) ORDER BY id
 -- !query analysis
 Project [object_append(object(), a, id)#x]

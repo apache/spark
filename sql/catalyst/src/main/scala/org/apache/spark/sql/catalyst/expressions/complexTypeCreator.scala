@@ -688,9 +688,11 @@ object CreateSqlObjectExpressionBuilder extends ExpressionBuilder {
 }
 
 /**
- * Gives the struct `child` the type `objectType`, which has the same fields and the same row
- * layout. The encoder of an OBJECT uses it to serialize a Row. It does not check whether the OBJECT
- * type is enabled, so that existing values can be read while it is disabled.
+ * Gives the struct `child` an OBJECT type with the field names and metadata of `objectType`.
+ * Field types follow the child, and a field is nullable if either side is, so that the type stays
+ * correct when the analyzer widens the child's nullability. The encoder of an OBJECT uses it to
+ * serialize a Row. It does not check whether the OBJECT type is enabled, so that existing values
+ * can be read while it is disabled.
  */
 case class CreateObjectValue(child: Expression, objectType: SqlObjectType)
   extends UnaryExpression with NonSQLExpression {
@@ -821,7 +823,15 @@ object ObjectAppendExpressionBuilder extends ExpressionBuilder {
       val castedReplacement = if (sameShape) {
         replacementExpr
       } else {
-        Cast(replacementExpr, existingField.dataType, Some(SQLConf.get.sessionLocalTimeZone))
+        val timeZone = Some(SQLConf.get.sessionLocalTimeZone)
+        val strict = Cast(replacementExpr, existingField.dataType, timeZone)
+        val relaxed = Cast(replacementExpr, existingField.dataType.asNullable, timeZone)
+        // Keep the declared nested nullability unless the replacement can hold nested NULLs.
+        if (strict.checkInputDataTypes().isFailure && relaxed.checkInputDataTypes().isSuccess) {
+          relaxed
+        } else {
+          strict
+        }
       }
       val updatedField =
         if (castedReplacement.dataType == existingField.dataType &&
