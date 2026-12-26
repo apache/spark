@@ -23715,7 +23715,9 @@ def variant_delete(v: "ColumnOrName", *paths: Union[Column, str]) -> Column:
         one or more JSONPath deletion targets. A `str` is a literal path; a
         :class:`~pyspark.sql.Column` supplies the path at runtime. A valid path
         should start with `$` and is followed by one or more segments like
-        `[123]`, `.name`, `['name']`, or `["name"]`. The root path `$` is not
+        `[123]`, `[*]`, `.name`, `['name']`, or `["name"]`. A `[*]` segment matches
+        every element of an array: the rest of the path is removed from each
+        element, and a path that ends in `[*]` removes every element. The root path `$` is not
         A column that evaluates to a string.
         allowed.
 
@@ -24203,8 +24205,9 @@ def variant_pick(v: "ColumnOrName", *paths: Union[Column, str]) -> Column:
     paths : :class:`~pyspark.sql.Column` or str
         one or more JSONPaths identifying substructures to keep. A `str` is a literal path; a
         :class:`~pyspark.sql.Column` supplies the path at runtime. A valid path should start with
-        `$` and is followed by zero or more segments like `[123]`, `.name`, `['name']`, or
-        `["name"]`.
+        `$` and is followed by zero or more segments like `[123]`, `[*]`, `.name`, `['name']`, or
+        `["name"]`. A `[*]` segment matches every element of an array: the rest of the path is
+        kept in each element.
 
     Returns
     -------

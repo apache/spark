@@ -496,7 +496,8 @@ object VariantPathArg {
       child: Expression,
       functionName: String,
       legacyPathBackslashAsLiteral: Boolean,
-      allowRoot: Boolean): Option[FoldableVariantPath] = {
+      allowRoot: Boolean,
+      allowWildcard: Boolean): Option[FoldableVariantPath] = {
     val value = child.eval()
     if (value == null) {
       None
@@ -504,7 +505,8 @@ object VariantPathArg {
       val pathStr = value.asInstanceOf[UTF8String].toString
       Some(FoldableVariantPath(
         VariantExpressionEvalUtils.parseVariantPath(
-          pathStr, functionName, legacyPathBackslashAsLiteral, allowRoot), pathStr))
+          pathStr, functionName, legacyPathBackslashAsLiteral, allowRoot, allowWildcard),
+        pathStr))
     }
   }
 
@@ -512,9 +514,11 @@ object VariantPathArg {
       child: Expression,
       functionName: String,
       legacyPathBackslashAsLiteral: Boolean,
-      allowRoot: Boolean = false): Option[VariantPathArg] = {
+      allowRoot: Boolean = false,
+      allowWildcard: Boolean = false): Option[VariantPathArg] = {
     if (child.foldable) {
-      parseFoldableExpression(child, functionName, legacyPathBackslashAsLiteral, allowRoot)
+      parseFoldableExpression(
+        child, functionName, legacyPathBackslashAsLiteral, allowRoot, allowWildcard)
     } else {
       Some(DynamicVariantPath(child))
     }
@@ -526,7 +530,8 @@ object VariantPathArg {
       legacyPathBackslashAsLiteral: Boolean,
       allowRoot: Boolean = false): Option[FoldableVariantPath] = {
     if (child.foldable) {
-      parseFoldableExpression(child, functionName, legacyPathBackslashAsLiteral, allowRoot)
+      parseFoldableExpression(
+        child, functionName, legacyPathBackslashAsLiteral, allowRoot, allowWildcard = false)
     } else {
       None
     }
@@ -1243,8 +1248,10 @@ object TryVariantGetExpressionBuilder extends VariantGetExpressionBuilderBase(fa
       * v - A variant value to mutate.
       * path1, path2, ... - One or more string expressions, each evaluating to a JSONPath
           identifying a deletion target. A valid path should start with `$` and is followed by
-          one or more segments like `[123]`, `.name`, `['name']`, or `["name"]`. The root path
-          `$` is not allowed.
+          one or more segments like `[123]`, `[*]`, `.name`, `['name']`, or `["name"]`. A `[*]`
+          segment matches every element of an array: the rest of the path is removed from each
+          element, and a path that ends in `[*]` removes every element. The root path `$` is not
+          allowed.
   """,
   examples = """
     Examples:
@@ -1254,6 +1261,8 @@ object TryVariantGetExpressionBuilder extends VariantGetExpressionBuilderBase(fa
        {"a":1,"b":2,"c":3,"items":[1,2,3]}
       > SELECT _FUNC_(parse_json('{"a": 1, "b": 2, "c": 3, "items": [1, 2, 3]}'), '$.items[0]', '$.items[0]');
        {"a":1,"b":2,"c":3,"items":[3]}
+      > SELECT _FUNC_(parse_json('{"a": [{"x": 1, "y": 2}, {"y": 3}]}'), '$.a[*].x');
+       {"a":[{"y":2},{"y":3}]}
       > SELECT _FUNC_(NULL, '$.a');
        NULL
   """,
@@ -1294,8 +1303,8 @@ case class VariantDelete(
   private def pathChildren: Seq[Expression] = children.tail
 
   @transient private lazy val pathArgs: Seq[VariantPathArg] =
-    pathChildren.flatMap(
-      VariantPathArg.fromExpression(_, prettyName, legacyPathBackslashAsLiteral))
+    pathChildren.flatMap(VariantPathArg.fromExpression(
+      _, prettyName, legacyPathBackslashAsLiteral, allowWildcard = true))
 
   override def eval(input: InternalRow): Any = {
     val inputVariant = variantChild.eval(input).asInstanceOf[VariantVal]
@@ -1371,7 +1380,8 @@ case class VariantDelete(
       * v - A variant value to project.
       * path1, path2, ... - One or more string expressions, each evaluating to a JSONPath
           identifying a substructure to keep. A valid path should start with `$` and is followed by
-          zero or more segments like `[123]`, `.name`, `['name']`, or `["name"]`.
+          zero or more segments like `[123]`, `[*]`, `.name`, `['name']`, or `["name"]`. A `[*]`
+          segment matches every element of an array: the rest of the path is kept in each element.
   """,
   examples = """
     Examples:
@@ -1381,6 +1391,8 @@ case class VariantDelete(
        {"a":{"b":1}}
       > SELECT _FUNC_(parse_json('[10, 20, 30, 40]'), '$[0]', '$[2]');
        [10,30]
+      > SELECT _FUNC_(parse_json('{"a": [{"x": 1, "y": 2}, {"x": 3}]}'), '$.a[*].y');
+       {"a":[{"y":2}]}
       > SELECT _FUNC_(parse_json('{"a": 1, "b": 2}'), NULL, '$.a', '$.missing');
        {"a":1}
       > SELECT _FUNC_(parse_json('{"a": {"b": 1}}'), '$.a.x');
@@ -1427,7 +1439,7 @@ case class VariantPick(
 
   @transient private lazy val pathArgs: Seq[VariantPathArg] =
     pathChildren.flatMap(VariantPathArg.fromExpression(
-      _, prettyName, legacyPathBackslashAsLiteral, allowRoot = true))
+      _, prettyName, legacyPathBackslashAsLiteral, allowRoot = true, allowWildcard = true))
 
   // When every path is constant, the keep-tree is the same for all rows, so build it once here and
   // reuse it rather than rebuilding it per row. `None` means at least one path is dynamic.

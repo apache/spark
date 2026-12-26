@@ -975,7 +975,8 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
-  gridTest("variant manipulation functions reject a path with [*]")(Seq(false, true)) { legacy =>
+  gridTest("variant_insert, variant_set and variant_array_append reject a path with [*]")(
+      Seq(false, true)) { legacy =>
     withSQLConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key -> legacy.toString) {
       val v = Literal(parseJson("""{"a":[{"b":[1]}],"[*]":2}"""))
       val value = Literal(1)
@@ -983,8 +984,6 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       val row = InternalRow(UTF8String.fromString(pathStr))
       for (path <- Seq(Literal(pathStr), BoundReference(0, StringType, nullable = true))) {
         Seq(
-          VariantDelete(Seq(v, path)) -> "variant_delete",
-          VariantPick(Seq(v, path)) -> "variant_pick",
           VariantInsert(v, path, value, failOnError = true) -> "variant_insert",
           VariantInsert(v, path, value, failOnError = false) -> "try_variant_insert",
           VariantSet(v, path, value, Literal(true), failOnError = true) -> "variant_set",
@@ -2751,6 +2750,50 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkDelete("[1, 2, 3]", Seq("$.a"), "[1,2,3]")
     checkDelete("""{"a": 1}""", Seq("$[0]"), """{"a":1}""")
 
+    // `[*]` removes the rest of the path from every element of the array. An element that the
+    // rest of the path does not match is unchanged.
+    checkDelete(
+      """{"a": [{"x": 1, "y": 2}, {"y": 3}, 5]}""",
+      Seq("$.a[*].x"),
+      """{"a":[{"y":2},{"y":3},5]}""")
+    checkDelete("[[1, 2], [3], 4, []]", Seq("$[*][0]"), "[[2],[],4,[]]")
+    // A path that ends in `[*]` removes every element.
+    checkDelete("""{"a": [1, 2], "b": 3}""", Seq("$.a[*]"), """{"a":[],"b":3}""")
+    checkDelete("[1, 2]", Seq("$[*]"), "[]")
+    // Several `[*]`.
+    checkDelete(
+      """{"a": [{"b": [{"x": 1, "y": 2}, 5]}, {"b": 6}, {"c": [{"x": 7}]}]}""",
+      Seq("$.a[*].b[*].x"),
+      """{"a":[{"b":[{"y":2},5]},{"b":6},{"c":[{"x":7}]}]}""")
+    checkDelete("[[1, 2], [3], 4]", Seq("$[*][*]"), "[[],[],4]")
+    // `[*]` on a value that is not an array, on a missing key or on an empty array is a no-op.
+    checkDelete(
+      """{"a": 5, "o": {"x": 1}}""",
+      Seq("$.a[*]", "$.o[*]", "$.o[*].x", "$.m[*].x"),
+      """{"a":5,"o":{"x":1}}""")
+    checkDelete("""{"a": []}""", Seq("$.a[*].x"), """{"a":[]}""")
+    // A later path sees the result of a path with `[*]`.
+    checkDelete(
+      """{"a": [{"x": 1, "y": 2}, {"x": 3, "y": 4}]}""",
+      Seq("$.a[*].x", "$.a[0]"),
+      """{"a":[{"y":4}]}""")
+    // A key named `[*]` or `*` is an object key.
+    checkDelete("""{"[*]": 1, "*": 2, "a": [3]}""", Seq("$['[*]']", "$.*"), """{"a":[3]}""")
+    // Non-literal path.
+    checkEvaluation(
+      ResolveTimeZone.resolveTimeZones(Cast(
+        VariantDelete(Seq(
+          Literal(parseJson("""{"a": [{"x": 1, "y": 2}, {"y": 3}]}""")),
+          BoundReference(0, StringType, nullable = true))),
+        StringType)),
+      """{"a":[{"y":2},{"y":3}]}""",
+      InternalRow(UTF8String.fromString("$.a[*].x")))
+    checkErrorInExpression[SparkRuntimeException](
+      ResolveTimeZone.resolveTimeZones(
+        VariantDelete(Seq(Literal(parseJson("""{"a": [1]}""")), Literal("$.a[*]b")))),
+      "INVALID_VARIANT_PATH",
+      Map("path" -> "$.a[*]b", "functionName" -> "`variant_delete`"))
+
     checkDelete("""{"a": 1, "b": 2}""", Seq[String](null), """{"a":1,"b":2}""")
 
     // All literal-NULL paths: `flatMap` leaves `pathArgs` empty; input is returned unchanged.
@@ -3591,6 +3634,57 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(
       VariantPick(Seq(Literal(parseJson("null")), Literal("$.a"))),
       parseJson("null"))
+
+    // `[*]` keeps the rest of the path in every element of the array. An element that the rest
+    // of the path does not match is omitted.
+    checkPick(
+      """{"a": [{"x": 1, "y": 2}, {"x": 3}, 5], "b": 1}""", Seq("$.a[*].y"), """{"a":[{"y":2}]}""")
+    checkPick("""[{"x": 1}, {"y": 2}, {"x": 3, "y": 4}]""", Seq("$[*].x"), """[{"x":1},{"x":3}]""")
+    // A path that ends in `[*]` keeps every element.
+    checkPick(
+      """{"a": [1, [2], {"x": 3}], "b": 1}""", Seq("$.a[*]"), """{"a":[1,[2],{"x":3}]}""")
+    checkPick("[1, 2]", Seq("$[*]"), "[1,2]")
+    // Several `[*]`.
+    checkPick(
+      """{"a": [{"b": [{"x": 1, "y": 2}, 5]}, {"b": 6}, {"b": [{"y": 7}]}]}""",
+      Seq("$.a[*].b[*].x"),
+      """{"a":[{"b":[{"x":1}]}]}""")
+    checkPick("[[1, 2], [], 3, [4]]", Seq("$[*][*]"), "[[1,2],[4]]")
+    // `[*]` on an empty array, on a value that is not an array or on a missing key keeps nothing.
+    checkPick("""{"a": [], "b": 1}""", Seq("$.a[*]"), "{}")
+    checkPick("""{"a": 5, "o": {"x": 1}}""", Seq("$.a[*]", "$.o[*]", "$.o[*].x", "$.m[*]"), "{}")
+    checkPick("""{"a": 1}""", Seq("$[*]"), "{}")
+    // An element keeps what the paths with `[*]` and the paths with its index select, in either
+    // order of the paths.
+    val twoElements = """{"a": [{"x": 1, "y": 2, "z": 3}, {"x": 4, "y": 5, "z": 6}]}"""
+    Seq(
+      Seq("$.a[0].x", "$.a[*].y") -> """{"a":[{"x":1,"y":2},{"y":5}]}""",
+      Seq("$.a[*].y", "$.a[1]") -> """{"a":[{"y":2},{"x":4,"y":5,"z":6}]}""",
+      Seq("$.a[*]", "$.a[0].x") -> """{"a":[{"x":1,"y":2,"z":3},{"x":4,"y":5,"z":6}]}""",
+      Seq("$.a[5].x", "$.a[*].y") -> """{"a":[{"y":2},{"y":5}]}"""
+    ).foreach { case (paths, expected) =>
+      checkPick(twoElements, paths, expected)
+      checkPick(twoElements, paths.reverse, expected)
+    }
+    val nestedArrays = """[[{"p": 1, "q": 2}, {"p": 3}], [{"p": 4, "q": 5}]]"""
+    checkPick(nestedArrays, Seq("$[*][0].p", "$[1][0].q"), """[[{"p":1}],[{"p":4,"q":5}]]""")
+    checkPick(nestedArrays, Seq("$[1][0].q", "$[*][0].p"), """[[{"p":1}],[{"p":4,"q":5}]]""")
+    // A key named `[*]` or `*` is an object key.
+    checkPick("""{"[*]": 1, "*": 2, "a": [3]}""", Seq("$['[*]']", "$.*"), """{"*":2,"[*]":1}""")
+    // Non-literal path.
+    checkEvaluation(
+      ResolveTimeZone.resolveTimeZones(Cast(
+        VariantPick(Seq(
+          Literal(parseJson("""{"a": [{"x": 1, "y": 2}, {"x": 3}]}""")),
+          BoundReference(0, StringType, nullable = true))),
+        StringType)),
+      """{"a":[{"y":2}]}""",
+      InternalRow(UTF8String.fromString("$.a[*].y")))
+    checkErrorInExpression[SparkRuntimeException](
+      ResolveTimeZone.resolveTimeZones(
+        VariantPick(Seq(Literal(parseJson("""{"a": [1]}""")), Literal("$.a[*]b")))),
+      "INVALID_VARIANT_PATH",
+      Map("path" -> "$.a[*]b", "functionName" -> "`variant_pick`"))
 
     // Type mismatch matches nothing, but the top-level shape is preserved (object -> {}, array
     // -> []); descending into a scalar, or into a container of the wrong kind, drops the parent.
