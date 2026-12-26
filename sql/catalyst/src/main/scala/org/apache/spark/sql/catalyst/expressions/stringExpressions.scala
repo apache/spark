@@ -3649,6 +3649,8 @@ object Decode {
       case 2 => StringDecode(params.head, params.last)
       case _ =>
         val input = params.head
+        // Like a simple CASE operand, the input is copied into every comparison.
+        CaseWhen.markSimpleCaseOperand(input)
         val other = params.tail
         val itr = other.iterator
         var default: Expression = Literal.create(null, StringType)

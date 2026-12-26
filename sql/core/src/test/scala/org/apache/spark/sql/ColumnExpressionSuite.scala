@@ -1339,6 +1339,31 @@ class ColumnExpressionSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62690: decode reads a nondeterministic input once") {
+    withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+      val input = "CAST(rand(0) * 3 AS INT)"
+      val decode = s"decode($input, 0, 'a', 1, 'b', 2, 'c')"
+      val simpleCase = s"CASE $input WHEN 0 THEN 'a' WHEN 1 THEN 'b' WHEN 2 THEN 'c' END"
+      onEachEvalPath {
+        // The input is always 0, 1 or 2, so read once it matches a search value on every row. Read
+        // again for each search value, it can miss all three and give NULL.
+        Seq(
+          decode,
+          // A NULL input matches a NULL search value.
+          s"decode(element_at(array(NULL, 1, 2), $input + 1), NULL, 'a', 1, 'b', 2, 'c')",
+          // The input of the inner one is copied into each comparison of the outer one.
+          s"decode($decode, 'a', 1, 'b', 2, 'c', 3)",
+          s"decode($simpleCase, 'a', 1, 'b', 2, 'c', 3)"
+        ).foreach { expr =>
+          withClue(expr) {
+            val df = spark.range(0, 1000, 1, 1).selectExpr(s"$expr AS v")
+            checkAnswer(df.where("v IS NULL"), Nil)
+          }
+        }
+      }
+    }
+  }
+
   test("in") {
     val df = Seq((1, "x"), (2, "y"), (3, "z")).toDF("a", "b")
     checkAnswer(df.filter($"a".isin(1, 2)),
