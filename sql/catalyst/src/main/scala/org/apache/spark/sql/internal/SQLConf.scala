@@ -405,6 +405,22 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val REBIND_RENEWED_SELF_JOIN_COLUMN_REFERENCES =
+    buildConf("spark.sql.analyzer.rebindRenewedSelfJoinColumnReferences")
+      .internal()
+      .version("4.3.1")
+      .doc(
+        "When true and spark.sql.analyzer.failAmbiguousSelfJoin is true, a join that would fail " +
+        "as an ambiguous self-join because DeduplicateRelations kept the old expr ID of a " +
+        "right-side Dataset column reference, such as chained lookup joins of several filters " +
+        "of one Dataset, binds that reference to the right side instead. This applies only if " +
+        "every ambiguous reference identifies exactly one column of the right side and none of " +
+        "the left side, and rebinding removes every ambiguity and leaves a resolved join. " +
+        "Otherwise the join still fails. Joins that do not fail are unchanged.")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED =
     buildConf("spark.sql.analyzer.unionIsResolvedWhenDuplicatesPerChildResolved")
       .internal()
