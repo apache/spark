@@ -140,7 +140,7 @@ object InsertVariantCanonicalizationInAggregate extends Rule[LogicalPlan] {
    * below it. Any other operator is returned as it is.
    */
   private def canonicalizeKeys(node: LogicalPlan): LogicalPlan = node match {
-    case agg @ Aggregate(groupingExprs, aggregateExpressions, child, hint)
+    case agg @ Aggregate(groupingExprs, aggregateExpressions, child, _)
         if (groupingExprs ++ distinctAggregateChildren(aggregateExpressions))
           .exists(variantTypeExistsRecursively) =>
       val known = canonicalizedOutputAttributes(child)
@@ -176,7 +176,7 @@ object InsertVariantCanonicalizationInAggregate extends Rule[LogicalPlan] {
           child.output.filter(references.contains) ++
             (groupingAliases ++ distinctAliases).values,
           child)
-        Aggregate(newGroupingKeys, newAggregateExprs, newChild, hint)
+        agg.copy(newGroupingKeys, newAggregateExprs, newChild)
       }
     case _ => node
   }
