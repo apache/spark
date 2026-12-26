@@ -343,10 +343,11 @@ object SchemaPruning extends SQLConfHelper {
             case schema: StructType if schema.length == 1 =>
               schema.head -> variable
           }
-        // A FILE is not pruned to the fields that are read: request the whole FileType, with
-        // its mode, as `SelectedField` does.
+        // A FILE or OBJECT is not pruned to the fields that are read: request the whole type,
+        // as `SelectedField` does.
         case getStructField: GetStructField
-            if getStructField.child.dataType.isInstanceOf[FileType] =>
+            if getStructField.child.dataType.isInstanceOf[FileType] ||
+              getStructField.child.dataType.isInstanceOf[SqlObjectType] =>
           selectField(getStructField.child, Some(getStructField.child.dataType))
         case getStructField: GetStructField =>
           val field = getStructField.childSchema(getStructField.ordinal)

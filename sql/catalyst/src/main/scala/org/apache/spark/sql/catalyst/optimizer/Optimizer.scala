@@ -2005,7 +2005,9 @@ object CollapseProject extends Rule[LogicalPlan] with AliasHelper {
     // avoid perf regression. As an example:
     //   Project(s.a, s.b, Project(create_struct(a, b, c) as s, child))
     // We should collapse these two projects and eventually get Project(a, b, child)
-    case e @ (_: CreateNamedStruct | _: UpdateFields | _: CreateMap | _: CreateArray) =>
+    // An OBJECT built by `object(...)` is read in the same way.
+    case e @ (_: CreateNamedStruct | _: CreateSqlObject | _: UpdateFields | _: CreateMap |
+        _: CreateArray) =>
       // We can inline the collection creation producer if at most one of its access
       // is non-cheap. Cheap access here means the access can be optimized by
       // `SimplifyExtractValueOps` and become a cheap expression. For example,
@@ -2781,13 +2783,13 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   }
 
   /**
-   * Whether `e` builds a struct, which the planner, by the test of `CollapseProject`, in-lines into
-   * a filter that reads only cheap fields of it, also with the check. An array
-   * or a map that `e` builds would never be NULL, and `evaluatesOnEveryRow` does not count an
-   * element of one, so that no check is inferred over it anyway.
+   * Whether `e` builds a struct or an OBJECT, which the planner, by the test of `CollapseProject`,
+   * in-lines into a filter that reads only cheap fields of it, also with the check. An array or a
+   * map that `e` builds would never be NULL, and `evaluatesOnEveryRow` does not count an element
+   * of one, so that no check is inferred over it anyway.
    */
   private def buildsStruct(e: Expression): Boolean = e match {
-    case _: CreateNamedStruct | _: UpdateFields => true
+    case _: CreateNamedStruct | _: CreateSqlObject | _: UpdateFields => true
     case _ => false
   }
 

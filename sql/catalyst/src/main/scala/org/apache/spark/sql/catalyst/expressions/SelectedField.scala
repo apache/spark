@@ -91,9 +91,9 @@ object SelectedField {
         val field = c.childSchema(c.ordinal)
         val newField = field.copy(dataType = dataTypeOpt.getOrElse(field.dataType))
         c.child.dataType match {
-          // A FILE is not pruned to the fields that are accessed: select the whole FileType, so
-          // the pruned schema keeps the type and its mode instead of a struct of one field.
-          case _: FileType => selectField(c.child, Option(c.child.dataType))
+          // A FILE or OBJECT is not pruned to the fields that are accessed: select the whole
+          // type, so the pruned schema keeps its logical identity instead of a one-field struct.
+          case _: FileType | _: SqlObjectType => selectField(c.child, Option(c.child.dataType))
           case _ => selectField(c.child, Option(struct(newField)))
         }
       case GetArrayStructFields(child, _, ordinal, _, containsNull) =>

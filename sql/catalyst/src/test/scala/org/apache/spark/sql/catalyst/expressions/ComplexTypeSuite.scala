@@ -21,7 +21,7 @@ import org.apache.spark.{SparkArrayIndexOutOfBoundsException, SparkFunSuite, Spa
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.{caseSensitiveResolution, Resolver, TypeCheckResult, UnresolvedExtractValue}
+import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, caseSensitiveResolution, Resolver, TypeCheckResult, UnresolvedExtractValue}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, GenerateUnsafeProjection}
@@ -673,6 +673,57 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(!value.nullable)
     checkEvaluation(GetStructField(value, 0, Some("a")), 7)
     checkEvaluation(GetStructField(value, 1, Some("b")), null)
+  }
+
+  test("SPARK-62158: ExtractValue over OBJECT reads fields as STRUCT fields") {
+    val innerType = SqlObjectType(Array(StructField("x", IntegerType, nullable = false)))
+    val objectType = SqlObjectType(Array(
+      StructField("a", IntegerType, nullable = false),
+      StructField("b", StringType, nullable = true),
+      StructField("inner", innerType, nullable = true)))
+    val obj = Literal.create(Row(7, null, Row(3)), objectType)
+    def extract(
+        child: Expression,
+        name: String,
+        resolver: Resolver = SQLConf.get.resolver): Expression =
+      ExtractValue(child, Literal(name), resolver)
+
+    val a = extract(obj, "a")
+    assert(a == GetStructField(obj, 0, Some("a")))
+    assert(a.dataType == IntegerType)
+    checkEvaluation(a, 7)
+    checkEvaluation(extract(obj, "A", caseInsensitiveResolution), 7)
+    checkEvaluation(extract(obj, "b"), null)
+    checkEvaluation(extract(extract(obj, "inner"), "x"), 3)
+    // A NULL OBJECT yields NULL fields.
+    checkEvaluation(extract(Literal.create(null, objectType), "a"), null)
+
+    checkError(
+      exception = intercept[AnalysisException](extract(obj, "A", caseSensitiveResolution)),
+      condition = "FIELD_NOT_FOUND",
+      parameters = Map("fieldName" -> "`A`", "fields" -> "`a`, `b`, `inner`"))
+    checkError(
+      exception = intercept[AnalysisException](extract(obj, "missing")),
+      condition = "FIELD_NOT_FOUND",
+      parameters = Map("fieldName" -> "`missing`", "fields" -> "`a`, `b`, `inner`"))
+    checkError(
+      exception = intercept[AnalysisException](ExtractValue(obj, Literal(1), _ == _)),
+      condition = "INVALID_EXTRACT_FIELD_TYPE",
+      parameters = Map("extraction" -> "\"1\""))
+
+    // Fields that differ only by case stay ambiguous under a case-insensitive resolver.
+    val casedType = withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      SqlObjectType(Array(
+        StructField("A", IntegerType, nullable = false),
+        StructField("a", IntegerType, nullable = false)))
+    }
+    val cased = Literal.create(Row(1, 2), casedType)
+    checkEvaluation(extract(cased, "A", caseSensitiveResolution), 1)
+    checkEvaluation(extract(cased, "a", caseSensitiveResolution), 2)
+    checkError(
+      exception = intercept[AnalysisException](extract(cased, "a", caseInsensitiveResolution)),
+      condition = "AMBIGUOUS_REFERENCE_TO_FIELDS",
+      parameters = Map("field" -> "`a`", "count" -> "2"))
   }
 
   test("ExtractValue over FileType: the public fields by name") {

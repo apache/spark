@@ -41,6 +41,19 @@ SELECT v FROM streaming_sql_golden_object_eqns_sink ORDER BY v;
 
 DROP TABLE streaming_sql_golden_object_eq_sink;
 DROP TABLE streaming_sql_golden_object_eqns_sink;
+
+DROP TABLE IF EXISTS streaming_sql_golden_object_field_sink;
+CREATE TABLE streaming_sql_golden_object_field_sink (a INT) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_field_flow AS
+INSERT INTO streaming_sql_golden_object_field_sink BY NAME
+SELECT object('a', v).a AS a
+FROM STREAM(streaming_sql_golden_object_enabled_source);
+
+REFRESH FLOW streaming_sql_golden_object_field_flow;
+SELECT a FROM streaming_sql_golden_object_field_sink ORDER BY a;
+
+DROP TABLE streaming_sql_golden_object_field_sink;
 DROP TABLE streaming_sql_golden_object_enabled_source;
 DROP TABLE streaming_sql_golden_object_enabled_sink;
 

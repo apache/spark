@@ -187,6 +187,58 @@ struct<>
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_field_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_field_sink (a INT) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_field_flow AS
+INSERT INTO streaming_sql_golden_object_field_sink BY NAME
+SELECT object('a', v).a AS a
+FROM STREAM(streaming_sql_golden_object_enabled_source)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_field_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT a FROM streaming_sql_golden_object_field_sink ORDER BY a
+-- !query schema
+struct<a:int>
+-- !query output
+1
+2
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_field_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 DROP TABLE streaming_sql_golden_object_enabled_source
 -- !query schema
 struct<>

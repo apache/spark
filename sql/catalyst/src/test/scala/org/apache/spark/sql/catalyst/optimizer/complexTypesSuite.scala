@@ -75,6 +75,13 @@ class ComplexTypesSuite extends PlanTest with ExpressionEvalHelper {
     checkRule(query, expected)
   }
 
+  test("SPARK-62158: read an attribute of an OBJECT built by the query") {
+    val query = testRelation
+      .select(CreateSqlObject(Seq("a", $"a", "b", $"b")) as "o")
+      .select(GetStructField($"o", 1, None) as "x")
+    checkRule(query, testRelation.select($"b" as "x"))
+  }
+
   test("explicit get from named_struct- expression maintains original deduced alias") {
     val query = relation
       .select(GetStructField(CreateNamedStruct(Seq("att", $"id")), 0, None))
