@@ -963,7 +963,15 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     // A constant path that fails to evaluate.
     val failingPath = Cast(Cast(Literal("a"), IntegerType, None, EvalMode.ANSI), StringType)
     assert(!VariantGet(Literal(parseJson("1")), failingPath, StringType, failOnError = true)
-      .hasWildcardPath)
+      .hasSeveralWildcards)
+
+    // Whether a constant path has several `[*]`.
+    Seq("$.a" -> 0, "$['[*]']['[*]']" -> 0, "$.a[*].b" -> 1, "$[*].a[*]" -> 2, "$[*][*][*]" -> 3)
+      .foreach { case (constantPath, wildcards) =>
+        val get = VariantGet(
+          Literal(parseJson("1")), Literal(constantPath), StringType, failOnError = true)
+        assert(get.hasSeveralWildcards == wildcards > 1, constantPath)
+      }
 
     // Non-literal path.
     val path = BoundReference(0, StringType, nullable = true)

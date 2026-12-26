@@ -614,14 +614,16 @@ case class VariantGet(
     }
   }
 
-  // Whether `path` is a constant whose parsed segments include `[*]`; a quoted key named `[*]`, as
-  // in `$['[*]']`, does not count. Also false for a constant path that fails to evaluate: callers
-  // then treat it as a path without `[*]`, and whichever code evaluates it next raises its error.
-  @transient lazy val hasWildcardPath: Boolean = path.foldable && {
+  // Whether a constant `path` has several `[*]` segments. They flatten nested arrays into one
+  // array, which can exceed the variant size limit when the input does not. A quoted key named
+  // `[*]`, as in `$['[*]']`, does not count. False for a constant path that fails to evaluate:
+  // whichever code evaluates it next raises its error.
+  @transient lazy val hasSeveralWildcards: Boolean = path.foldable && {
     try {
       val p = path.eval()
       p != null && p.toString.contains("[*]") && VariantPathParser
-        .parse(p.toString, legacyPathBackslashAsLiteral).exists(_.contains(ArrayWildcardExtraction))
+        .parse(p.toString, legacyPathBackslashAsLiteral)
+        .exists(_.count(_ == ArrayWildcardExtraction) > 1)
     } catch {
       case NonFatal(_) => false
     }
@@ -772,21 +774,24 @@ case object VariantGet {
       input: VariantVal,
       parsedPath: Array[VariantPathSegment],
       dataType: DataType,
+      castArgs: VariantCastArgs): Any =
+    variantGet(new Variant(input.getValue, input.getMetadata), parsedPath, 0, dataType, castArgs)
+
+  /** Evaluates `parsedPath` on `input`, starting at the index `start`. */
+  def variantGet(
+      input: Variant,
+      parsedPath: Array[VariantPathSegment],
+      start: Int,
+      dataType: DataType,
       castArgs: VariantCastArgs): Any = {
-    var v = new Variant(input.getValue, input.getMetadata)
-    var i = 0
+    var v = input
+    var i = start
     while (i < parsedPath.length) {
       v = parsedPath(i) match {
         case ObjectExtraction(key) if v.getType == Type.OBJECT => v.getFieldByKey(key)
         case ArrayExtraction(index) if v.getType == Type.ARRAY => v.getElementAtIndex(index)
         case ArrayWildcardExtraction if v.getType == Type.ARRAY =>
-          val matches = wildcardMatches(v, parsedPath, i, castArgs.failOnError)
-          // The array is already built with only the metadata it needs.
-          return if (dataType == VariantType) {
-            new VariantVal(matches.getValue, matches.getMetadata)
-          } else {
-            VariantGet.cast(matches, dataType, castArgs)
-          }
+          return wildcardMatches(v, parsedPath, i, dataType, castArgs)
         case _ => null
       }
       if (v == null) return null
@@ -795,44 +800,71 @@ case object VariantGet {
     VariantGet.cast(v, dataType, castArgs)
   }
 
-  /**
-   * Returns a variant array of every value in `v` that `parsedPath` matches from `start`, the
-   * index of its first `[*]`. Values with no match are skipped.
-   */
   private def wildcardMatches(
       v: Variant,
       parsedPath: Array[VariantPathSegment],
       start: Int,
-      failOnError: Boolean): Variant = {
+      dataType: DataType,
+      castArgs: VariantCastArgs): Any =
+    wildcardResult(dataType, castArgs)(_.collect(v, parsedPath, start))
+
+  /**
+   * Builds the variant array of the values that a path with `[*]` matches. To add a value that
+   * is not a `Variant`, call `startMatch` and append the value to `builder`.
+   */
+  final class WildcardMatches private[VariantGet] () {
     val builder = new VariantBuilder(false)
-    val arrayStart = builder.getWritePos
-    val offsets = new java.util.ArrayList[Integer]()
-    def collect(v: Variant, i: Int): Unit = {
+    private[this] val arrayStart = builder.getWritePos
+    private[this] val offsets = new java.util.ArrayList[Integer]()
+
+    def startMatch(): Unit = offsets.add(builder.getWritePos - arrayStart)
+
+    /**
+     * Adds every value in `v` that `parsedPath` matches from the index `i`. Values with no match
+     * are skipped.
+     */
+    def collect(v: Variant, parsedPath: Array[VariantPathSegment], i: Int): Unit = {
       if (i == parsedPath.length) {
-        offsets.add(builder.getWritePos - arrayStart)
+        startMatch()
         builder.appendVariant(v)
       } else {
         parsedPath(i) match {
           case ObjectExtraction(key) if v.getType == Type.OBJECT =>
             val field = v.getFieldByKey(key)
-            if (field != null) collect(field, i + 1)
+            if (field != null) collect(field, parsedPath, i + 1)
           case ArrayExtraction(index) if v.getType == Type.ARRAY =>
             val element = v.getElementAtIndex(index)
-            if (element != null) collect(element, i + 1)
+            if (element != null) collect(element, parsedPath, i + 1)
           case ArrayWildcardExtraction if v.getType == Type.ARRAY =>
-            for (j <- 0 until v.arraySize()) collect(v.getElementAtIndex(j), i + 1)
+            for (j <- 0 until v.arraySize()) collect(v.getElementAtIndex(j), parsedPath, i + 1)
           case _ =>
         }
       }
     }
-    try {
-      collect(v, start)
+
+    private[VariantGet] def result(): Variant = {
       builder.finishWritingArray(arrayStart, offsets)
       builder.result()
+    }
+  }
+
+  /** Returns the array of the values that `collect` adds, cast to `dataType`. */
+  def wildcardResult(dataType: DataType, castArgs: VariantCastArgs)(
+      collect: WildcardMatches => Unit): Any = {
+    val matches = try {
+      val matches = new WildcardMatches
+      collect(matches)
+      matches.result()
     } catch {
       case _: VariantSizeLimitException =>
         throw QueryExecutionErrors.variantSizeLimitError(
-          VariantUtil.SIZE_LIMIT, if (failOnError) "variant_get" else "try_variant_get")
+          VariantUtil.SIZE_LIMIT, if (castArgs.failOnError) "variant_get" else "try_variant_get")
+    }
+    // The array is already built with only the metadata it needs.
+    if (dataType == VariantType) {
+      new VariantVal(matches.getValue, matches.getMetadata)
+    } else {
+      VariantGet.cast(matches, dataType, castArgs)
     }
   }
 

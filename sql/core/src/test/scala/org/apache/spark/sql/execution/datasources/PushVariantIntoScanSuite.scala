@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.datasources
 
-import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException}
+import org.apache.spark.{SparkConf, SparkRuntimeException}
 import org.apache.spark.sql.{Column, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.variant._
@@ -1043,87 +1043,147 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
     }
   }
 
-  test("variant_get with a [*] path is evaluated above the scan") {
+  test("variant_get with a [*] path") {
     val shreddingConfs = Seq(
       Nil,
       Seq(
         SQLConf.VARIANT_WRITE_SHREDDING_ENABLED.key -> "true",
         SQLConf.VARIANT_FORCE_SHREDDING_SCHEMA_FOR_TEST.key ->
-          "a array<struct<b: int>>, x int"))
-    for (confs <- shreddingConfs; vectorized <- Seq("true", "false")) {
+          "a array<struct<b: array<int>>>, x int"))
+    val onePath = "$.a[*].b[0]"
+    val severalPath = "$.a[*].b[*]"
+    val one = s"variant_get(v, '$onePath', 'array<int>')"
+    val several = s"variant_get(v, '$severalPath', 'array<int>')"
+    def rows(query: String): Seq[Seq[Any]] = sql(query).collect().toSeq.map(_.toSeq)
+    def scanned(query: String): DataType =
+      scanColumnType(sql(query).queryExecution.optimizedPlan, "v")
+    def scannedPaths(query: String, expectFullVariantSlot: Boolean): Seq[String] =
+      assertShreddedStruct(scanned(query), expectFullVariantSlot).fields.toSeq
+        .map(f => VariantMetadata.fromMetadata(f.metadata))
+        .filter(_.castErrorFor.isEmpty).map(_.path)
+    def isHoisted(query: String): Boolean =
+      sql(query).queryExecution.optimizedPlan.exists(_.expressions.exists(_.exists {
+        case a: Alias => a.name.startsWith("_ve")
+        case _ => false
+      }))
+    val query = s"select variant_get(v, '$$.x', 'int'), $one, $several from T where id = 1"
+    // In an aggregate function, a sort key and a projection above a join.
+    def hoistingQueries(extraction: String, size: Int): Seq[(String, Seq[Seq[Any]])] = Seq(
+      s"select count($extraction) from T" -> Seq(Seq(1L)),
+      s"select id from T order by size($extraction) desc, id" -> Seq(Seq(1), Seq(2), Seq(3)),
+      s"select size($extraction) from T join (values (1), (4)) d(k) on id = k" -> Seq(Seq(size)))
+    for (confs <- shreddingConfs; deferCastErrors <- Seq("false", "true")) {
       withSQLConf(confs: _*) {
         withVariantParquetData("id int, v variant",
-            """(1, parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}], "x": 7}'))""",
+            """(1, parse_json('{"a": [{"b": [1, 2]}, {"c": 2}, {"b": [3]}], "x": 7}'))""",
             """(2, parse_json('{"a": 5, "x": 8}'))""",
             """(3, parse_json('{"x": 9}'))""") {
           withSQLConf(
-              SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized,
-              SQLConf.PUSH_VARIANT_INTO_SCAN_PULL_OUT_EXTRACTIONS.key -> "true") {
-            def rows(query: String): Seq[Seq[Any]] =
-              sql(query).collect().toSeq.map(_.toSeq)
+              SQLConf.PUSH_VARIANT_INTO_SCAN_PULL_OUT_EXTRACTIONS.key -> "true",
+              SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> deferCastErrors) {
             assert(rows(
-              """select id, to_json(variant_get(v, '$.a[*].b')),
-                |  variant_get(v, '$.a[*].b', 'array<int>'), v:a[*]::string
-                |from T order by id""".stripMargin) ==
+              s"""select id, to_json(variant_get(v, '$$.a[*].b')), $one, $several, v:a[*]::string
+                 |from T order by id""".stripMargin) ==
               Seq(
-                Seq(1, "[1,3]", Seq(1, 3), """[{"b":1},{"c":2},{"b":3}]"""),
-                Seq(2, null, null, null),
-                Seq(3, null, null, null)))
+                Seq(1, "[[1,2],[3]]", Seq(1, 3), Seq(1, 2, 3),
+                  """[{"b":[1,2]},{"c":2},{"b":[3]}]"""),
+                Seq(2, null, null, null, null),
+                Seq(3, null, null, null, null)))
 
-            // A `[*]` path is not pushed, while an integer extraction of the same column is.
-            val mixed = sql(
-              "select variant_get(v, '$.x', 'int'), variant_get(v, '$.a[*].b', 'array<int>') " +
-                "from T where id = 1")
-            assert(mixed.collect().toSeq.map(_.toSeq) == Seq(Seq(7, Seq(1, 3))))
-            val scanned = assertShreddedStruct(
-              scanColumnType(mixed.queryExecution.optimizedPlan, "v"),
-              expectFullVariantSlot = true)
-            assert(scanned.fields.exists(_.dataType == IntegerType), scanned)
-            assert(!scanned.existsRecursively(_.isInstanceOf[ArrayType]), scanned)
+            // The path with one `[*]` is pushed down. The path with several reads the variant.
+            assert(rows(query) == Seq(Seq(7, Seq(1, 3), Seq(1, 2, 3))))
+            assert(scannedPaths(query, expectFullVariantSlot = true) == Seq("$.x", onePath, "$"))
 
-            // Not hoisted out of an aggregate function either.
-            val aggregate = sql(
-              "select count(variant_get(v, '$.a[*].b', 'array<int>')) from T")
-            assert(aggregate.collect().toSeq.map(_.toSeq) == Seq(Seq(1L)))
-            val plan = aggregate.queryExecution.optimizedPlan
-            scanColumnType(plan, "v") match {
-              case VariantType =>
-              case other =>
-                assert(assertShreddedStruct(other, expectFullVariantSlot = true).length == 1, plan)
+            for ((hoistingQuery, expected) <- hoistingQueries(one, 2)) {
+              assert(rows(hoistingQuery) == expected, hoistingQuery)
+              assert(isHoisted(hoistingQuery), hoistingQuery)
+              assert(scannedPaths(hoistingQuery, expectFullVariantSlot = false) == Seq(onePath))
             }
-            assert(!plan.exists(_.expressions.exists(_.exists {
-              case a: Alias => a.name.startsWith("_ve")
-              case _ => false
-            })), plan)
+            // Not hoisted, as it is not pushed down.
+            for ((hoistingQuery, expected) <- hoistingQueries(several, 3)) {
+              assert(rows(hoistingQuery) == expected, hoistingQuery)
+              assert(!isHoisted(hoistingQuery), hoistingQuery)
+              scanned(hoistingQuery) match {
+                case VariantType =>
+                case _ =>
+                  assert(scannedPaths(hoistingQuery, expectFullVariantSlot = true) == Seq("$"))
+              }
+            }
           }
         }
       }
     }
   }
 
-  test("a requested variant field path with [*] fails the read") {
+  test("a requested variant field path with [*] whose matches exceed the variant size limit") {
     val sourceListConf: Seq[(String, String)] =
       if (useV2) Seq(SQLConf.USE_V1_SOURCE_LIST.key -> "") else Nil
-    for (vectorized <- Seq("true", "false")) {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      // The matches of several `[*]` can need more space than the variant that they come from.
+      val array = "concat('[', array_join(array_repeat('1', 80), ','), ']')"
+      spark.range(1)
+        .selectExpr(s"parse_json(concat('[', array_join(array_repeat($array, 60000), ','), ']')) v")
+        .write.parquet(path)
+      for (failOnError <- Seq(true, false)) {
+        withSQLConf(sourceListConf: _*) {
+          val v = StructField("v", StructType(Seq(
+            field(0, ArrayType(IntegerType), "$[*][*]", failOnError))))
+          val e = intercept[Exception] {
+            spark.read.schema(StructType(Seq(v))).parquet(path).collect()
+          }
+          val sizeLimitError = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+            .collectFirst { case s: SparkRuntimeException => s }
+          val name = if (failOnError) "variant_get" else "try_variant_get"
+          checkError(
+            exception = sizeLimitError.get,
+            condition = "VARIANT_SIZE_LIMIT",
+            parameters = Map("sizeLimit" -> "16.0 MiB", "functionName" -> s"`$name`"))
+        }
+      }
+    }
+  }
+
+  test("a requested variant field path with [*]") {
+    val sourceListConf: Seq[(String, String)] =
+      if (useV2) Seq(SQLConf.USE_V1_SOURCE_LIST.key -> "") else Nil
+    val shreddingConfs = Seq(
+      Nil,
+      Seq(
+        SQLConf.VARIANT_WRITE_SHREDDING_ENABLED.key -> "true",
+        SQLConf.VARIANT_FORCE_SHREDDING_SCHEMA_FOR_TEST.key ->
+          "a array<struct<b: int>>, n array<array<int>>"))
+    for (confs <- shreddingConfs) {
       withTempPath { dir =>
         val path = dir.getCanonicalPath
-        sql("""select parse_json('{"a": [{"b": 1}, {"b": 3}], "[*]": 5}') as v""")
-          .write.parquet(path)
-        def read(dataType: DataType, variantPath: String): DataFrame = {
-          val v = StructField("v", StructType(Seq(field(0, dataType, variantPath))))
+        withSQLConf(confs: _*) {
+          sql(
+            """select parse_json(
+              |  '{"a": [{"b": 1}, {"b": "x"}, {"c": 2}], "n": [[1, 2], 3, [4]], "[*]": 5}') as v
+              |""".stripMargin).write.parquet(path)
+        }
+        def read(dataType: DataType, variantPath: String, failOnError: Boolean): DataFrame = {
+          val v = StructField("v", StructType(Seq(field(0, dataType, variantPath, failOnError))))
           spark.read.schema(StructType(Seq(v))).parquet(path)
         }
-        withSQLConf(sourceListConf ++ Seq(
-            SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized,
-            SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> vectorized): _*) {
-          val e = intercept[SparkException] {
-            read(ArrayType(IntegerType), "$.a[*].b").collect()
+        withSQLConf(sourceListConf: _*) {
+          checkAnswer(
+            read(ArrayType(IntegerType), "$.a[*].b", failOnError = false),
+            Row(Row(Seq(1, null))))
+          checkAnswer(
+            read(StringType, "$.a[*].b", failOnError = true), Row(Row("""[1,"x"]""")))
+          checkAnswer(
+            read(VariantType, "$.a[*].c", failOnError = true).selectExpr("to_json(v.`0`)"),
+            Row("[2]"))
+          val e = intercept[Exception] {
+            read(ArrayType(IntegerType), "$.a[*].b", failOnError = true).collect()
           }
-          val internalError = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
-            .collectFirst { case s: SparkException if s.getCondition == "INTERNAL_ERROR" => s }
-          assert(internalError.exists(_.getMessage.contains("$.a[*].b")), e)
+          assert(hasCastCondition(e), e)
+          // Several `[*]`.
+          checkAnswer(
+            read(ArrayType(IntegerType), "$.n[*][*]", failOnError = true), Row(Row(Seq(1, 2, 4))))
           // A quoted key named `[*]` is not a wildcard.
-          checkAnswer(read(IntegerType, "$['[*]']"), Row(Row(5)))
+          checkAnswer(read(IntegerType, "$['[*]']", failOnError = true), Row(Row(5)))
         }
       }
     }

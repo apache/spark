@@ -1075,13 +1075,15 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     assert(result.isEmpty, "non-foldable path should not translate")
   }
 
-  test("VariantGet with a [*] path returns None") {
+  test("VariantGet with a [*] path translates to V2VariantGet") {
     val ref = AttributeReference("v", VariantType)()
-    val wildcard = VariantGet(ref, Literal("$.a[*].b"), StringType, failOnError = true)
-    assert(new V2ExpressionBuilder(wildcard).build().isEmpty)
-    // `['*']` is an object key.
-    val key = VariantGet(ref, Literal("$['*']"), StringType, failOnError = true)
-    assert(new V2ExpressionBuilder(key).build().isDefined)
+    for (path <- Seq("$.a[*].b", "$.a[*].b[*]")) {
+      val expr = VariantGet(ref, Literal(path), StringType, failOnError = true)
+      new V2ExpressionBuilder(expr).build() match {
+        case Some(vg: V2VariantGet) => assert(vg.path() == path)
+        case other => fail(s"expected V2VariantGet, got $other")
+      }
+    }
   }
 
   test("VariantGet with foldable null path returns None") {

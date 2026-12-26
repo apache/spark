@@ -38,6 +38,12 @@ import org.apache.spark.sql.types.Metadata;
  * that collation, so Spark applies {@code spark.sql.mapKeyDedupPolicy} to them itself and does
  * not push such an extraction down, unless {@code spark.sql.legacy.castMapAllowDuplicateKeys} is
  * true, in which case the extraction keeps every field.
+ * <p>
+ * A path can contain the array wildcard {@code [*]}, which matches every element of an array
+ * (not the fields of an object). The result is a variant array of the matched values: empty if
+ * nothing matches, null if the value at the first {@code [*]} is not an array, and flat if the
+ * path has several {@code [*]}. The expected data type applies to the whole array. A data source
+ * that cannot evaluate such a path must reject the extraction.
  *
  * @since 4.1.0
  */
@@ -60,7 +66,7 @@ public interface VariantExtraction extends Serializable {
    * Returns the metadata associated with this variant extraction.
    * This may include additional information needed by the data source:
    * - "path": the extraction path from variant_get or try_variant_get.
-   *           This follows JSON path syntax (e.g., "$.a", "$.b.c", "$[0]").
+   *           This follows JSON path syntax (e.g., "$.a", "$.b.c", "$[0]", "$.a[*].b").
    * - "failOnError": whether the extraction to expected data type should throw an exception
    *                  or return null if the cast fails.
    * - "timeZoneId": a string identifier of a time zone. It is required by timestamp-related casts.
