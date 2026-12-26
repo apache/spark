@@ -22,6 +22,7 @@ import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.optimizer.NormalizeFloatingNumbers
 import org.apache.spark.sql.catalyst.trees.BinaryLike
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.{GenericArrayData, TypeUtils}
@@ -89,6 +90,19 @@ case class PivotFirst(
 
   private val usesTreeMap: Boolean = !TypeUtils.typeWithProperEquals(pivotColumn.dataType)
 
+  private val indexKey: Any => Any = pivotColumn.dataType match {
+    case DoubleType | FloatType => floatingIndexKey
+    case _ => identity
+  }
+
+  private def floatingIndexKey(value: Any): Any = value match {
+    case d: Double => java.lang.Double.doubleToLongBits(
+      NormalizeFloatingNumbers.DOUBLE_NORMALIZER(d).asInstanceOf[Double])
+    case f: Float => java.lang.Float.floatToIntBits(
+      NormalizeFloatingNumbers.FLOAT_NORMALIZER(f).asInstanceOf[Float])
+    case _ => value
+  }
+
   // The slot of a null pivot value, or -1 when no pivot value is null, is kept apart from
   // pivotIndex: when pivotIndex is a TreeMap, its comparison-based insertion and lookup throw NPE
   // on a null key.
@@ -102,7 +116,8 @@ case class PivotFirst(
     }
     var nullSlot = -1
     pivotColumnValues.zipWithIndex.foreach { case (value, i) =>
-      val existingSlot = if (value == null) Some(nullSlot).filter(_ >= 0) else index.get(value)
+      val key = indexKey(value)
+      val existingSlot = if (value == null) Some(nullSlot).filter(_ >= 0) else index.get(key)
       existingSlot match {
         case Some(slot) =>
           slots(i) = slot
@@ -111,7 +126,7 @@ case class PivotFirst(
           if (value == null) {
             nullSlot = values.length
           } else {
-            index = index.updated(value, values.length)
+            index = index.updated(key, values.length)
           }
           values += value
       }
@@ -121,7 +136,7 @@ case class PivotFirst(
 
   // A null pivot column value goes to the slot of the null pivot value, if there is one.
   private def findPivotIndex(key: Any): Int =
-    if (key == null) nullSlot else pivotIndex.getOrElse(key, -1)
+    if (key == null) nullSlot else pivotIndex.getOrElse(indexKey(key), -1)
 
   // Values that compare as equal share a slot, so this counts distinct slots; the output has one
   // element per entry in slotOfValue.

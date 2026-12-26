@@ -925,7 +925,8 @@ class DataFramePivotSuite extends SharedSparkSession {
         """CREATE OR REPLACE TEMP VIEW dup_zero_pivot AS
           |SELECT * FROM VALUES
           |  (0.0D, 0.0F, 10),
-          |  (2.0D, 2.0F, 20)
+          |  (2.0D, 2.0F, 20),
+          |  (DOUBLE('NaN'), FLOAT('NaN'), 30)
           |AS t(d, f, v)""".stripMargin)
 
       val doubleDf = sql(
@@ -945,7 +946,53 @@ class DataFramePivotSuite extends SharedSparkSession {
           |PIVOT (SUM(v) FOR k IN (
           |  DOUBLE('NaN') AS x, DOUBLE('NaN') AS y, 2.0D AS z))""".stripMargin)
       assert(usesPivotFirst(nanDf))
-      checkAnswer(nanDf, Row(null, null, 20L))
+      checkAnswer(nanDf, Row(30L, 30L, 20L))
+
+      val floatNanDf = sql(
+        """SELECT * FROM (SELECT f AS k, v FROM dup_zero_pivot)
+          |PIVOT (SUM(v) FOR k IN (
+          |  FLOAT('NaN') AS x, FLOAT('NaN') AS y, 2.0F AS z))""".stripMargin)
+      assert(usesPivotFirst(floatNanDf))
+      checkAnswer(floatNanDf, Row(30L, 30L, 20L))
+    }
+  }
+
+  test("SPARK-39031: pivot on a floating point column matches NaN") {
+    val df = Seq(Some(Double.NaN), Some(Double.NaN), Some(1.0d), None, Some(1.0d)).toDF("value")
+    val doublePivot = df.groupBy("value").pivot("value").count()
+    assert(usesPivotFirst(doublePivot))
+    checkAnswer(
+      doublePivot,
+      Row(null, 1L, null, null) :: Row(1.0d, null, 2L, null) ::
+        Row(Double.NaN, null, null, 2L) :: Nil)
+
+    val floatDf = Seq(Some(Float.NaN), Some(1.0f), None, Some(Float.NaN)).toDF("value")
+    val floatPivot = floatDf.groupBy("value").pivot("value").count()
+    assert(usesPivotFirst(floatPivot))
+    checkAnswer(
+      floatPivot,
+      Row(null, 1L, null, null) :: Row(1.0f, null, 1L, null) ::
+        Row(Float.NaN, null, null, 2L) :: Nil)
+  }
+
+  test("SPARK-39031: pivot matches NaN when the pivot values are given explicitly") {
+    val df = Seq(Double.NaN, 1.0d, Double.NaN).toDF("value")
+    val apiPivot = df.groupBy(lit(1).as("id")).pivot("value", Seq(Double.NaN, 1.0d)).count()
+    assert(usesPivotFirst(apiPivot))
+    checkAnswer(apiPivot, Row(1, 2L, 1L) :: Nil)
+
+    val standardPivot = df.groupBy(lit(1).as("id")).pivot("value", Seq(Double.NaN, 1.0d))
+      .agg(max($"value".cast(StringType)))
+    assert(!usesPivotFirst(standardPivot))
+    checkAnswer(standardPivot, Row(1, "NaN", "1.0") :: Nil)
+
+    withTempView("nan_pivot_data") {
+      df.createOrReplaceTempView("nan_pivot_data")
+      val sqlPivot = sql(
+        """SELECT * FROM (SELECT 1 AS id, value FROM nan_pivot_data)
+          |PIVOT (COUNT(1) FOR value IN (double('NaN') AS nan, 1.0D AS one))""".stripMargin)
+      assert(usesPivotFirst(sqlPivot))
+      checkAnswer(sqlPivot, Row(1, 2L, 1L) :: Nil)
     }
   }
 
