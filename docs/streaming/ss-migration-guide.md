@@ -458,6 +458,19 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   the plan rules of the Spark version that wrote them, so a query that failed this way keeps
   failing after the upgrade; start it from a new checkpoint.
 
+- Since Spark 4.5, in a new streaming query, the optimizer no longer moves a stream-stream left
+  semi join onto the static side of a stream-static join below it when the condition of the semi
+  join reads only columns that its left input takes from that side. Earlier, the join was moved
+  there, where it keeps no state, so the query output the same left row again in every
+  micro-batch in which the right input of the semi join had a match; now it outputs that row once.
+  A semi join whose condition has no equality between a column of each of its inputs keeps the
+  earlier plan, as a stream-stream join needs an equality to run, so such a query keeps running and
+  can still output a row again; add an equality between the inputs to get the fix. Queries
+  restarted from checkpoints written by earlier Spark versions keep moving the join as those
+  versions did, so they keep running and keep outputting the repeated rows; to get the fix, start
+  such a query from a new checkpoint. To keep the earlier plan in a new query, set the internal
+  `spark.sql.optimizer.canPushStatefulJoinToStaticSide` to `true` before its first start.
+
 - Since Spark 4.5, `array_agg`, `collect_list` and `collect_set` with `RESPECT NULLS`, `any_value`
   without `IGNORE NULLS`, and user-defined and DataSource V2 aggregate functions see only the rows
   of their pivot value in a `PIVOT` clause or `Dataset.groupBy(...).pivot(...)` where some

@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.streaming
 
+import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
@@ -41,21 +42,46 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
     plan.collect { case j: Join if j.joinType == LeftSemi => j }
   }
 
+  private val key = SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key
+
+  /**
+   * A stream-stream left semi join of `a` joined with a static table and a right input `r`
+   * with a watermark. The condition of the semi join reads only columns of the static table, and
+   * the time of `r`.
+   */
+  private def semiJoinOverStaticJoin(
+      a: MemoryStream[(Int, Long)],
+      r: MemoryStream[(Int, Long)],
+      condition: String): DataFrame = {
+    val static = Seq((1, 100L)).toDF("sk", "sv")
+      .select($"sk", timestamp_seconds($"sv").as("st"))
+    val left = a.toDF().toDF("k", "ts")
+      .join(static, $"k" === $"sk").select($"sk".as("k"), $"st".as("t"))
+    val right = r.toDF().toDF("rk", "rts")
+      .select($"rk", timestamp_seconds($"rts").as("rt"))
+      .withWatermark("rt", "10 seconds")
+    left.join(right, expr(condition), "left_semi").select($"k", $"t".cast("long"))
+  }
+
+  private val withEquality = "k = rk AND rt >= t AND rt <= t + interval 20 seconds"
+
+  // Checks whether the left semi join of the last micro-batch is below the join of the static
+  // table, where it keeps no state (the plan of Spark 4.4 and earlier), or above it, where it is
+  // a stream-stream join.
+  private def semiJoinKeepsNoState(expected: Boolean): StreamAction = {
+    assertOptimizedPlan { plan =>
+      val semiJoins = leftSemiJoins(plan)
+      assert(semiJoins.size === 1)
+      assert(semiJoins.head.isStateful === !expected)
+    }
+  }
+
   test("SPARK-63326: a stream-stream left semi join over a stream-static join " +
     "outputs each left row once") {
     withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
       val a = MemoryStream[(Int, Long)]
       val r = MemoryStream[(Int, Long)]
-      val static = Seq((1, 100L)).toDF("sk", "sv")
-        .select($"sk", timestamp_seconds($"sv").as("st"))
-      val left = a.toDF().toDF("k", "ts")
-        .join(static, $"k" === $"sk").select($"sk".as("k"), $"st".as("t"))
-      val right = r.toDF().toDF("rk", "rts")
-        .select($"rk", timestamp_seconds($"rts").as("rt"))
-        .withWatermark("rt", "10 seconds")
-      val query = left
-        .join(right, expr("k = rk AND rt >= t AND rt <= t + interval 20 seconds"), "left_semi")
-        .select($"k", $"t".cast("long"))
+      val query = semiJoinOverStaticJoin(a, r, withEquality)
 
       // The right rows are on time and have the same key in every micro-batch.
       testStream(query)(
@@ -70,13 +96,72 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
         CheckNewAnswer(),
         // The static side must not get the stateful join: it would keep no state and emit its row
         // in each micro-batch in which r has the key.
+        semiJoinKeepsNoState(expected = false),
         assertOptimizedPlan { plan =>
-          val semiJoins = leftSemiJoins(plan)
-          assert(semiJoins.size === 1)
-          assert(semiJoins.head.left.isStreaming && semiJoins.head.right.isStreaming)
-          assert(semiJoins.head.left.exists(_.isInstanceOf[Join]))
+          assert(leftSemiJoins(plan).head.left.exists(_.isInstanceOf[Join]))
         }
       )
+    }
+  }
+
+  test("SPARK-63326: a new query records the setting as false") {
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      val a = MemoryStream[(Int, Long)]
+      val r = MemoryStream[(Int, Long)]
+      testStream(semiJoinOverStaticJoin(a, r, withEquality))(
+        AddData(a, (1, 50L)),
+        AddData(r, (1, 105L)),
+        CheckNewAnswer((1, 100L)),
+        AssertOnQuery { q =>
+          q.offsetLog.getLatest().get._2.metadataOpt.get.conf.get(key) === Some("false")
+        })
+    }
+  }
+
+  test("SPARK-63326: a checkpoint without the setting keeps the join on the static side") {
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      withTempDir { checkpointDir =>
+        val a = MemoryStream[(Int, Long)]
+        val r = MemoryStream[(Int, Long)]
+        val query = semiJoinOverStaticJoin(a, r, withEquality)
+        // Write the checkpoint as Spark 4.4 does: the semi join is on the static side, and the
+        // inner join above it keeps the state.
+        testStream(query)(
+          StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
+            additionalConfs = Map(key -> "true")),
+          AddData(a, (1, 50L)),
+          AddData(r, (1, 105L)),
+          CheckNewAnswer((1, 100L)),
+          semiJoinKeepsNoState(expected = true),
+          StopStream)
+
+        // Remove the setting from the offset log, as in a checkpoint written before it existed.
+        removeConfFromOffsetLog(checkpointDir, key, "true")
+
+        // The value of an older checkpoint applies, so the plan keeps the join that wrote the
+        // state, and the inner join joins the new left row with the row it stored before the
+        // restart. A new query would keep the semi join above the join of the static table.
+        testStream(query)(
+          StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+          AddData(a, (1, 60L)),
+          CheckNewAnswer((1, 100L)),
+          semiJoinKeepsNoState(expected = true))
+      }
+    }
+  }
+
+  test("SPARK-63326: a join without an equality between its inputs keeps the earlier plan") {
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      val a = MemoryStream[(Int, Long)]
+      val r = MemoryStream[(Int, Long)]
+      // A stream-stream join without an equality can't be planned, so the join stays on the
+      // static side as before and the query runs. It can repeat rows, as it did.
+      testStream(semiJoinOverStaticJoin(a, r,
+        "rt >= t AND rt <= t + interval 20 seconds"))(
+        AddData(a, (1, 50L)),
+        AddData(r, (1, 105L)),
+        CheckNewAnswer((1, 100L)),
+        semiJoinKeepsNoState(expected = true))
     }
   }
 

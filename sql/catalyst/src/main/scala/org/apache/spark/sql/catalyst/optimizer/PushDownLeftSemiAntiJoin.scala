@@ -18,6 +18,7 @@
 package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -265,11 +266,22 @@ object PushLeftSemiLeftAntiThroughJoin extends Rule[LogicalPlan] with PredicateH
       val (childJoinType, childLeft, childRight, childCondition, childHint) =
         (left.joinType, left.left, left.right, left.condition, left.hint)
       val action = pushTo(left, right, joinCond)
-      // A stream-stream left semi/anti join keeps state. Moving it onto a side that is not
-      // streaming turns it into a stateless stream-static join: it re-emits the same left row in
-      // every micro-batch in which the right input has a matching key, and the child join above
-      // it then outputs that row again. Keep such a join where it is.
-      val isStatefulJoin = j.left.isStreaming && j.right.isStreaming
+      // A stream-stream left semi join keeps state and outputs each left row once, at its first
+      // match. Moving it onto a side that is not streaming turns it into a stateless
+      // stream-static join: it re-emits the same left row in every micro-batch in which the
+      // right input has a matching key, and the child join above it then outputs that row again.
+      // Keep such a join where it is. The streaming checks reject a left anti join whose right
+      // input is streaming, so for a left anti join this condition covers only plans those
+      // checks reject.
+      // A query restarted from a checkpoint written before
+      // `spark.sql.optimizer.canPushStatefulJoinToStaticSide` existed reads it as true and so
+      // still moves the join, keeping the plan its state was written for. A join without an
+      // equality between its inputs also keeps the earlier plan, as a stream-stream join needs
+      // one to be planned (see `StreamingJoinStrategy`) and the query would otherwise stop at
+      // its first micro-batch.
+      val isStatefulJoin = j.isStateful &&
+        !conf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE) &&
+        ExtractEquiJoinKeys.unapply(j).isDefined
 
       action match {
         case PushdownDirection.TO_LEFT_BRANCH

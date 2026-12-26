@@ -580,7 +580,7 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     }
   }
 
-  // A new plan for each run, as the optimizer skips a rule on a plan it did not change before.
+  // Build a streaming or a static leaf relation over an attribute each test chooses.
   private def streamingRelation(attr: AttributeReference): LogicalPlan =
     LocalRelation(Seq(attr), isStreaming = true)
   private def staticRelation(attr: AttributeReference): LogicalPlan = LocalRelation(attr)
@@ -588,7 +588,7 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
   Seq(LeftSemi, LeftAnti).foreach { case outerJT =>
     Seq(Inner, LeftOuter).foreach { case innerJT =>
       test(s"SPARK-63326: stream-stream $outerJT join is not pushed to a static left side of " +
-        s"a $innerJT join") {
+        s"a join - join type $innerJT") {
         def query: LogicalPlan = {
           val joined = staticRelation($"d".int)
             .join(streamingRelation($"e".int), joinType = innerJT, Some($"d" === $"e"))
@@ -599,7 +599,7 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       }
 
       test(s"SPARK-63326: $outerJT join with a static right side is pushed to a static left " +
-        s"side of a $innerJT join") {
+        s"side of a join - join type $innerJT") {
         def query: LogicalPlan = {
           val joined = staticRelation($"d".int)
             .join(streamingRelation($"e".int), joinType = innerJT, Some($"d" === $"e"))
@@ -613,7 +613,7 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       }
 
       test(s"SPARK-63326: stream-stream $outerJT join is pushed to a streaming left side of " +
-        s"a $innerJT join") {
+        s"a join - join type $innerJT") {
         def query: LogicalPlan = {
           val joined = streamingRelation($"d".int)
             .join(staticRelation($"e".int), joinType = innerJT, Some($"d" === $"e"))
@@ -629,7 +629,7 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
 
     Seq(Inner, RightOuter).foreach { case innerJT =>
       test(s"SPARK-63326: stream-stream $outerJT join is not pushed to a static right side of " +
-        s"a $innerJT join") {
+        s"a join - join type $innerJT") {
         def query: LogicalPlan = {
           val joined = streamingRelation($"d".int)
             .join(staticRelation($"e".int), joinType = innerJT, Some($"d" === $"e"))
@@ -640,7 +640,7 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       }
 
       test(s"SPARK-63326: stream-stream $outerJT join is pushed to a streaming right side of " +
-        s"a $innerJT join") {
+        s"a join - join type $innerJT") {
         def query: LogicalPlan = {
           val joined = staticRelation($"d".int)
             .join(streamingRelation($"e".int), joinType = innerJT, Some($"d" === $"e"))
@@ -654,6 +654,41 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
         comparePlans(Optimize.execute(query), correctAnswer)
       }
     }
+  }
+
+  test("SPARK-63326: canPushStatefulJoinToStaticSide pushes a stream-stream LeftSemi join " +
+    "to a static side") {
+    def query: LogicalPlan = staticRelation($"d".int)
+      .join(streamingRelation($"e".int), joinType = Inner, Some($"d" === $"e"))
+      .join(streamingRelation($"a".int), joinType = LeftSemi, condition = Some($"a" === $"d"))
+      .analyze
+    val pushedDown = staticRelation($"d".int)
+      .join(streamingRelation($"a".int), joinType = LeftSemi, condition = Some($"a" === $"d"))
+      .join(streamingRelation($"e".int), joinType = Inner, Some($"d" === $"e")).analyze
+
+    comparePlans(Optimize.execute(query), query)
+    withSQLConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key -> "true") {
+      comparePlans(Optimize.execute(query), pushedDown)
+    }
+  }
+
+  test("SPARK-63326: a stream-stream LeftSemi join without an equality between its inputs " +
+    "is still pushed to a static side") {
+    // A stream-stream join without an equality predicate can't be planned, so it keeps the
+    // earlier plan, where the join above it is the only stream-stream join.
+    def query(condition: Expression): LogicalPlan = staticRelation($"d".int)
+      .join(streamingRelation($"e".int), joinType = Inner, Some($"d" === $"e"))
+      .join(streamingRelation($"a".int), joinType = LeftSemi, condition = Some(condition))
+      .analyze
+    def pushedDown(condition: Expression): LogicalPlan = staticRelation($"d".int)
+      .join(streamingRelation($"a".int), joinType = LeftSemi, condition = Some(condition))
+      .join(streamingRelation($"e".int), joinType = Inner, Some($"d" === $"e")).analyze
+
+    val range = $"a" > $"d" && $"a" < $"d" + 20
+    comparePlans(Optimize.execute(query(range)), pushedDown(range))
+    // With an equality next to the range, the join stays where it is.
+    val withEquality = $"a" === $"d" && range
+    comparePlans(Optimize.execute(query(withEquality)), query(withEquality))
   }
 
   test("SPARK-40628: Do not push complex left semi/anti join condition through project") {
