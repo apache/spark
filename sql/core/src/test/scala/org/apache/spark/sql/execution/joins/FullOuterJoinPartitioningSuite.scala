@@ -426,6 +426,21 @@ class FullOuterJoinPartitioningSuite
     }
   }
 
+  test("SPARK-63130: FULL OUTER drops partitioning and ordering for mismatched field names") {
+    withSQLConf(baseConfs :+ (SQLConf.SHUFFLE_SPREAD_NULL_JOIN_KEYS_ENABLED.key -> "false"): _*) {
+      val left = spark.range(0, 2, 1, 2).selectExpr("named_struct('a', id) AS lk")
+      val right = spark.range(1, 3, 1, 2).selectExpr("named_struct('b', id) AS rk")
+      val df = left.hint("merge").join(right, col("lk") === col("rk"), "full_outer")
+      val join = firstFullOuterJoin(df)
+      assert(join.isInstanceOf[SortMergeJoinExec])
+      assert(join.children.forall(_.outputPartitioning.isInstanceOf[HashPartitioning]))
+      assert(join.outputPartitioning == UnknownPartitioning(numShufflePartitions))
+      assert(join.outputOrdering.isEmpty)
+      checkAnswer(df.localCheckpoint(), Seq(
+        Row(Row(0L), null), Row(Row(1L), Row(1L)), Row(null, Row(2L))))
+    }
+  }
+
   test("a null-safe equality keeps the output partitioning unknown") {
     // `a.k <=> b.k` plans as the keys (coalesce(k, 0), isnull(k)), which are 0 and true on a
     // NULL-padded row, so the coalesced key of an unmatched row is not its own key.

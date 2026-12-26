@@ -21,6 +21,7 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Coale
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, FullOuter, InnerLike, JoinType, LeftAnti, LeftExistence, LeftOuter, LeftSemi, LeftSingle, RightOuter}
 import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, CoalescedHashPartitioning, CoalescedNullAwareHashPartitioning, Distribution, HashPartitioning, HashPartitioningLike, KeyedPartitioning, KeyLayout, NullAwareHashPartitioning, Partitioning, PartitioningCollection, UnknownPartitioning, UnspecifiedDistribution}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.DataType
 
 /**
  * Holds common logic for join operators by shuffling two child relations
@@ -209,8 +210,8 @@ trait ShuffledJoin extends JoinCodegenSupport {
    * A null-aware side may have spread its NULL-keyed rows, and each of those has a NULL in its
    * coalesced key, so the output is null-aware whenever either side is.
    *
-   * Every sound pair of the children's members is reported, each in the two argument orders of
-   * `coalescedKeys`, in a `PartitioningCollection`.
+   * Report each sound pair of child partitionings in two orders, with all coalesced keys
+   * left first or all right first.
    */
   private lazy val fullOuterOutputPartitioning: Partitioning = {
     val leftPartitioning = left.outputPartitioning
@@ -249,6 +250,7 @@ trait ShuffledJoin extends JoinCodegenSupport {
       leftDist: ClusteredDistribution,
       rightPartitioning: HashPartitioningLike,
       rightDist: ClusteredDistribution): Seq[Partitioning] = {
+
     // Compatibility pairs the i-th expressions of the two sides by join key position, and for a
     // coalesced pair also requires the same reducer boundaries.
     val compatible = leftPartitioning.createShuffleSpec(leftDist)
@@ -263,32 +265,42 @@ trait ShuffledJoin extends JoinCodegenSupport {
       case _ => return Nil
     }
     val keyPairs = leftPartitioning.expressions.zip(rightPartitioning.expressions)
-    coalescedKeys(keyPairs).map { keys =>
+    val coalesced = coalescedKeyPairs(keyPairs)
+    if (coalesced.isEmpty) return Nil
+
+    val (leftFirst, rightFirst) = coalesced.unzip
+    Seq(leftFirst, rightFirst).map { keys =>
       candidatePartitioning.withNewChildren(keys).asInstanceOf[Partitioning]
     }
   }
 
   /**
-   * The coalesced keys of `keyPairs` with every key left first, and with every key right first.
+   * Return both argument orders per key, or no pairs if any struct field names differ.
+   * Join equality compares fields by position, but a checkpointed `LogicalRDD` must be able
+   * to resolve every `Coalesce`.
+   *
    * For keys that pass `isNullOnNullPadding`, `Coalesce(l, r)` and `Coalesce(r, l)` agree on every
    * output row: a matched row has equal keys, and an unmatched row has a NULL on the other side.
-   * The partitioning claim reports only these two uniform orders. A sort merge join can use
-   * the corresponding expressions as ordering alternatives at each key position without
-   * enumerating mixed orders.
+   * A sort merge join can use both expressions as ordering alternatives at each key position.
    *
    * The attributes are nullable, as in `output`. A child's non-nullable attribute would let the
    * optimizer simplify `coalesce(k, ...)` to `k` once the claim is recorded in a plan, such as a
    * checkpointed `LogicalRDD`, though `k` is NULL on the rows padding its side.
    */
-  protected def coalescedKeys(keyPairs: Seq[(Expression, Expression)]): Seq[Seq[Expression]] = {
+  protected def coalescedKeyPairs(
+      keyPairs: Seq[(Expression, Expression)]): Seq[(Expression, Expression)] = {
+    val canCoalesce = keyPairs.forall { case (l, r) =>
+      DataType.equalsIgnoreNullability(l.dataType, r.dataType)
+    }
+    if (!canCoalesce) return Nil
+
     def nullable(e: Expression): Expression = e.transform {
       case a: Attribute => a.withNullability(true)
     }
-    val (leftFirst, rightFirst) = keyPairs.map { case (l, r) =>
+    keyPairs.map { case (l, r) =>
       val (nl, nr) = (nullable(l), nullable(r))
       (Coalesce(Seq(nl, nr)), Coalesce(Seq(nr, nl)))
-    }.unzip
-    Seq(leftFirst, rightFirst)
+    }
   }
 
   /**
