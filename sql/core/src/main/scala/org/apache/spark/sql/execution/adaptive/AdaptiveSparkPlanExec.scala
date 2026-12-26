@@ -115,12 +115,13 @@ case class AdaptiveSparkPlanExec(
   // Read once for this execution so that the union barriers in the lists below, which run per
   // re-planning round and per stage created, cannot answer from different values. Taken from the
   // same session conf this query's `QueryExecution.preparations` reads.
-  @transient private val unionConf = UnionConfSnapshot(context.session.sessionState.conf)
+  @transient private val preparationConf =
+    PreparationConfSnapshot(context.session.sessionState.conf)
 
   // One value for the rule, EnsureRequirements and the cost evaluator: a rule gated off adds no
   // marks, and treating those unions as pushed would skew the plan comparison.
   @transient private val pushDownShuffleThroughUnionEnabled = {
-    unionConf.outputPartitioning &&
+    preparationConf.outputPartitioning &&
       conf.pushDownShuffleThroughUnionEnabled &&
       (!context.queryContainsSubqueries || conf.getConf(
         SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_WITH_SUBQUERIES_ENABLED))
@@ -137,8 +138,8 @@ case class AdaptiveSparkPlanExec(
     }
 
   // The same record the listed passes write, for the two places that need it between two rules
-  // rather than as a pass of their own. See `SnapshotUnionPreparationConf`.
-  @transient private val recordUnionConf = new SnapshotUnionPreparationConf(unionConf)
+  // rather than as a pass of their own. See `SnapshotPreparationConf`.
+  @transient private val recordPreparationConf = new SnapshotPreparationConf(preparationConf)
 
   // A list of physical plan rules to be applied before creation of query stages. The physical
   // plan should reach a final status of query stages (i.e., no more addition or removal of
@@ -158,12 +159,12 @@ case class AdaptiveSparkPlanExec(
       CoalesceBucketsInJoin,
       // Must run before `ensureRequirements`, which can put a node between the partial and the
       // final aggregate of a per-partition bloom filter. This rule sizes both.
-      SizePerPartitionStorageFilters(ensureRequirements, unionConf),
+      SizePerPartitionStorageFilters(ensureRequirements, preparationConf),
       RemoveRedundantProjects,
       // Must run before `ensureRequirements`, which asks a `UnionExec` what it reports: it
       // records the conf that answer depends on, so the following `StampUnionDecisions` freezes the
       // decision under the same value the exchanges were planned against.
-      new SnapshotUnionPreparationConf(unionConf),
+      new SnapshotPreparationConf(preparationConf),
       ensureRequirements,
       // Must run after `EnsureRequirements`, whose exchanges it moves, and before
       // `StampUnionDecisions`, which would freeze a rebuilt union's partitioning before the
@@ -173,7 +174,7 @@ case class AdaptiveSparkPlanExec(
       // Must run after `EnsureRequirements` and the shuffle push-down: it fixes each `UnionExec`'s
       // partitioning decision, so every rule below and the execution itself read the answer the
       // exchanges above it were planned against.
-      new StampUnionDecisions(unionConf),
+      new StampUnionDecisions(preparationConf),
       // This rule must be run after `EnsureRequirements`.
       InsertSortForLimitAndOffset,
       AdjustShuffleExchangePosition,
@@ -206,11 +207,11 @@ case class AdaptiveSparkPlanExec(
       // channel, opt-in). Runs last so skew handling and sort cleanup have settled
       // before placement is decided.
       AQEEnablePipelinedShuffle
-    ) ++ SnapshotUnionPreparationConf.before(
-      unionConf, context.session.sessionState.adaptiveRulesHolder.queryStagePrepRules) :+
+    ) ++ SnapshotPreparationConf.before(
+      preparationConf, context.session.sessionState.adaptiveRulesHolder.queryStagePrepRules) :+
       // A barrier for a `UnionExec` an injected prep rule just created. Decisions already stamped
       // above are kept.
-      new StampUnionDecisions(unionConf)
+      new StampUnionDecisions(preparationConf)
   }
 
   // A list of physical optimizer rules to be applied to a new stage before its execution. These
@@ -234,12 +235,12 @@ case class AdaptiveSparkPlanExec(
   // plan to these rules has exchange as its root node.
   private def postStageCreationRules(outputsColumnar: Boolean) = Seq(
     ApplyColumnarRulesAndInsertTransitions(
-      SnapshotUnionPreparationConf.after(unionConf, context.session.sessionState.columnarRules),
+      SnapshotPreparationConf.after(preparationConf, context.session.sessionState.columnarRules),
       outputsColumnar),
     // A barrier for a `UnionExec` an injected stage-optimizer or columnar rule just created, which
     // has no decision yet and would otherwise take one wherever it is first asked. A decision
     // already stamped on a node is kept, so this pass cannot move one.
-    new StampUnionDecisions(unionConf),
+    new StampUnionDecisions(preparationConf),
     collapseCodegenStagesRule
   )
 
@@ -258,7 +259,7 @@ case class AdaptiveSparkPlanExec(
         // `postStageCreationRules` stamps it. So does the `ValidateRequirements` check below, for a
         // rule that is itself an `AQEShuffleReadRule`. A rule that returned its input added
         // nothing.
-        recordUnionConf(applied)
+        recordPreparationConf(applied)
       }
       val result = rule match {
         case _: AQEShuffleReadRule if !applied.fastEquals(latestPlan) =>
@@ -292,8 +293,8 @@ case class AdaptiveSparkPlanExec(
       // These rules run before `ensureRequirements`, so one of them can still add or drop an
       // exchange over a `UnionExec` another just created. A snapshot pass ahead of each is what
       // keeps that read off the live conf.
-      SnapshotUnionPreparationConf.before(
-        unionConf, context.session.sessionState.adaptiveRulesHolder.queryPostPlannerStrategyRules),
+      SnapshotPreparationConf.before(preparationConf,
+        context.session.sessionState.adaptiveRulesHolder.queryPostPlannerStrategyRules),
       "AQE Query Post Planner Strategy Rules"
     )
   }
