@@ -65,14 +65,15 @@ class PandasMapOpsMixin:
         profile: Optional[ResourceProfile] = None,
     ) -> "DataFrame":
         from pyspark.sql import DataFrame
-        from pyspark.sql.pandas.functions import pandas_udf
+        from pyspark.sql.pandas.functions import vectorized_udf
+        from pyspark.sql.pandas.utils import require_minimum_pyarrow_version
 
         assert isinstance(self, DataFrame)
+        require_minimum_pyarrow_version()
 
-        # The usage of the pandas_udf is internal so type checking is disabled.
-        udf = pandas_udf(
+        udf = vectorized_udf(
             func, returnType=schema, functionType=PythonEvalType.SQL_MAP_ARROW_ITER_UDF
-        )  # type: ignore[call-overload]
+        )
         udf_column = udf(*[self[col] for col in self.columns])
 
         jrp = self._build_java_profile(profile)

@@ -707,6 +707,8 @@ class PandasGroupedOpsMixin:
     ) -> "DataFrame":
         from pyspark.sql import GroupedData
         from pyspark.sql.functions import pandas_udf
+        from pyspark.sql.pandas.functions import vectorized_udf
+        from pyspark.sql.pandas.utils import require_minimum_pyarrow_version
         from pyspark.sql.streaming.stateful_processor_util import (
             TransformWithStateInPandasUdfUtils,
         )
@@ -732,16 +734,22 @@ class PandasGroupedOpsMixin:
             # not usePandas and initialState is not None
             functionType = PythonEvalType.SQL_TRANSFORM_WITH_STATE_PYTHON_ROW_INIT_STATE_UDF
 
+        if usePandas:
+            udf_factory = pandas_udf
+        else:
+            require_minimum_pyarrow_version()
+            udf_factory = vectorized_udf
+
         if initialState is None:
             initial_state_java_obj = None
-            udf = pandas_udf(
+            udf = udf_factory(
                 udf_util.transformWithStateUDF,  # type: ignore
                 returnType=outputStructType,
                 functionType=functionType,
             )
         else:
             initial_state_java_obj = initialState._jgd
-            udf = pandas_udf(
+            udf = udf_factory(
                 udf_util.transformWithStateWithInitStateUDF,  # type: ignore
                 returnType=outputStructType,
                 functionType=functionType,
