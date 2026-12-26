@@ -74,6 +74,7 @@ from pyspark.sql.types import (
     VarcharType,
     VariantType,
     VariantVal,
+    VectorDataType,
     YearMonthIntervalType,
     _array_signed_int_typecode_ctype_mappings,
     _array_type_mappings,
@@ -3888,6 +3889,129 @@ class DataTypeTests(unittest.TestCase, PySparkErrorTestUtils):
         schema = StructType([field])
         self.assertEqual(schema, _parse_datatype_json_string(schema.json()))
 
+    def test_vector_data_type(self):
+        vector = VectorDataType(FloatType(), 768)
+        self.assertEqual(vector.elementType, FloatType())
+        self.assertEqual(vector.dimension, 768)
+        self.assertEqual(VectorDataType.typeName(), "vector")
+        self.assertEqual(vector.typeName(), "vector(768,float)")
+        self.assertEqual(vector.simpleString(), "vector(768,float)")
+        self.assertEqual(repr(vector), "VectorDataType(FloatType(), 768)")
+        self.assertEqual(vector, VectorDataType(elementType=FloatType(), dimension=768))
+        self.assertNotEqual(vector, VectorDataType(FloatType(), 1536))
+        self.assertNotEqual(vector, VectorDataType(DoubleType(), 768))
+        self.assertNotIsInstance(vector, ArrayType)
+        self.assertNotEqual(vector, ArrayType(FloatType(), containsNull=False))
+
+    def test_vector_data_type_invalid_arguments(self):
+        for element in [None, "float", FloatType, IntegerType(), ArrayType(FloatType())]:
+            with self.subTest(element=element):
+                with self.assertRaises(PySparkTypeError) as pe:
+                    VectorDataType(element, 3)
+                self.check_error(
+                    pe.exception,
+                    "NOT_EXPECTED_TYPE",
+                    {
+                        "arg_name": "elementType",
+                        "expected_type": "FloatType or DoubleType",
+                        "arg_type": type(element).__name__,
+                    },
+                )
+        for dimension in [None, True, False, "3", 3.0, 2.5]:
+            with self.subTest(dimension=dimension):
+                with self.assertRaises(PySparkTypeError) as pe:
+                    VectorDataType(FloatType(), dimension)
+                self.check_error(
+                    pe.exception,
+                    "NOT_EXPECTED_TYPE",
+                    {
+                        "arg_name": "dimension",
+                        "expected_type": "int",
+                        "arg_type": type(dimension).__name__,
+                    },
+                )
+        for dimension in [-1, 0, 16385, 2**31]:
+            with self.subTest(dimension=dimension):
+                with self.assertRaises(PySparkValueError) as pe:
+                    VectorDataType(DoubleType(), dimension)
+                self.check_error(
+                    pe.exception,
+                    "VALUE_NOT_BETWEEN",
+                    {"arg_name": "dimension", "min": "1", "max": "16384"},
+                )
+
+    def test_vector_data_type_json(self):
+        from pyspark.sql.types import _parse_datatype_json_string
+
+        for element, dimension in [(FloatType(), 1), (DoubleType(), 16384)]:
+            vector = VectorDataType(element, dimension)
+            expected = {"type": "vector", "elementType": element.typeName(), "dimension": dimension}
+            self.assertEqual(json.loads(vector.json()), expected)
+            self.assertEqual(_parse_datatype_json_string(json.dumps(expected)), vector)
+
+        vector = VectorDataType(DoubleType(), 3)
+        schema = StructType(
+            [
+                StructField("embedding", VectorDataType(FloatType(), 768), False, {"id": 1}),
+                StructField("history", MapType(StringType(), ArrayType(vector, False), False)),
+                StructField("weights", ArrayType(DoubleType(), False)),
+            ]
+        )
+        self.assertEqual(StructType.fromJson(schema.jsonValue()), schema)
+        self.assertIn("element: vector(3,double) (containsNull = false)", schema.treeString())
+        self.assertEqual(
+            schema.toNullable()["history"].dataType, MapType(StringType(), ArrayType(vector))
+        )
+
+    def test_vector_data_type_invalid_json(self):
+        from pyspark.sql.types import _parse_datatype_json_string
+
+        valid = {"type": "vector", "elementType": "float", "dimension": 3}
+        for invalid in [
+            "vector",
+            "vector(3,float)",
+            {"type": "vector", "elementType": "float"},
+            {"type": "vector", "dimension": 3},
+            dict(valid, containsNull=False),
+            dict(valid, elementType=None),
+            dict(valid, elementType=valid),
+            dict(valid, dimension=0),
+            dict(valid, dimension=16385),
+        ]:
+            with self.subTest(invalid=invalid), self.assertRaises(PySparkValueError):
+                _parse_datatype_json_string(json.dumps(invalid))
+        for invalid in [
+            dict(valid, elementType="integer"),
+            dict(valid, dimension=True),
+            dict(valid, dimension=3.0),
+        ]:
+            with self.subTest(invalid=invalid), self.assertRaises(PySparkTypeError):
+                _parse_datatype_json_string(json.dumps(invalid))
+
+    def test_vector_data_type_unsupported_values(self):
+        from decimal import Decimal
+
+        vector = VectorDataType(FloatType(), 2)
+        schema = StructType().add("history", ArrayType(vector))
+        verify = _make_type_verifier(schema)
+        verify(([None],))
+        self.assertEqual(schema.toInternal(([None],)), ([None],))
+        self.assertEqual(schema.fromInternal(([None],)), Row(history=[None]))
+        for convert in [verify, schema.toInternal, schema.fromInternal]:
+            with self.subTest(convert=convert):
+                with self.assertRaises(PySparkNotImplementedError) as pe:
+                    convert(([[1.0, 2.0]],))
+                self.check_error(
+                    pe.exception,
+                    "NOT_IMPLEMENTED",
+                    {"feature": "Conversion of non-null VECTOR values"},
+                )
+        with self.assertRaises(PySparkNotImplementedError):
+            _make_type_verifier(vector)(Decimal("NaN"))
+        with self.assertRaises(PySparkValueError) as pe:
+            _make_type_verifier(vector, nullable=False)(None)
+        self.check_error(pe.exception, "FIELD_NOT_NULLABLE", {})
+
     def test_timestamp_nanos_type_precision(self):
         for cls in [TimestampNTZNanosType, TimestampLTZNanosType]:
             with self.subTest(cls=cls.__name__):
@@ -4349,6 +4473,49 @@ class DataTypeVerificationTests(unittest.TestCase, PySparkErrorTestUtils):
 
 
 class TypesTests(TypesTestsMixin, ReusedSQLTestCase):
+    def test_vector_data_type_ddl(self):
+        with self.sql_conf({"spark.sql.vectorType.enabled": True}):
+            embedding = VectorDataType(FloatType(), 768)
+            point = VectorDataType(DoubleType(), 3)
+            self.assertEqual(DataType.fromDDL("vector(768, real)"), embedding)
+            schema = StructType(
+                [
+                    StructField("vector", embedding, False),
+                    StructField("history", ArrayType(StructType().add("v", point))),
+                    StructField("by_id", MapType(StringType(), point)),
+                    StructField("weights", ArrayType(FloatType())),
+                ]
+            )
+            ddl = (
+                "vector VECTOR(768, FLOAT) NOT NULL, history ARRAY<STRUCT<v: VECTOR(3, DOUBLE)>>, "
+                "by_id MAP<STRING, VECTOR(3, DOUBLE)>, weights ARRAY<FLOAT>"
+            )
+            self.assertEqual(DataType.fromDDL(ddl), schema)
+            rendered = schema.toDDL()
+            self.assertIn("VECTOR(768, FLOAT) NOT NULL", rendered)
+            self.assertEqual(DataType.fromDDL(rendered), schema)
+
+    def test_vector_data_type_disabled(self):
+        from pyspark.sql.types import _parse_datatype_json_string
+
+        with self.sql_conf({"spark.sql.vectorType.enabled": False}):
+            self.assertEqual(
+                DataType.fromDDL("vector INT"), StructType().add("vector", IntegerType())
+            )
+            for ddl in ["VECTOR(3, FLOAT)", "v ARRAY<VECTOR(3, DOUBLE)>"]:
+                with self.subTest(ddl=ddl):
+                    with self.assertRaises(ParseException) as pe:
+                        DataType.fromDDL(ddl)
+                    self.assertEqual(pe.exception.getCondition(), "PARSE_SYNTAX_ERROR")
+
+            jvm_data_type = self.spark._jvm.org.apache.spark.sql.types.DataType
+            for vector in [VectorDataType(FloatType(), 768), VectorDataType(DoubleType(), 3)]:
+                jvm_type = jvm_data_type.fromJson(vector.json())
+                self.assertEqual(vector.typeName(), jvm_type.typeName())
+                self.assertEqual(vector.simpleString(), jvm_type.simpleString())
+                self.assertEqual(vector.jsonValue(), json.loads(jvm_type.json()))
+                self.assertEqual(vector, _parse_datatype_json_string(jvm_type.json()))
+
     def test_file_type_json_matches_jvm(self):
         from pyspark.sql.types import _parse_datatype_json_string
 

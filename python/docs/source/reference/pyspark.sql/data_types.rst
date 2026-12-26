@@ -51,6 +51,7 @@ Data Types
     StructField
     StructType
     VariantType
+    VectorDataType
     TimestampType
     TimestampNTZType
     TimestampNTZNanosType
