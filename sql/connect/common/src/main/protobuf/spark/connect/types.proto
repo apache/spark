@@ -87,6 +87,9 @@ message DataType {
 
     // A 128-bit universally unique identifier.
     UUID uuid = 32;
+
+    // A fixed-dimension SQL vector, distinct from an array or an MLlib VectorUDT.
+    Vector vector = 33;
   }
 
   // The mode of a File type.
@@ -228,6 +231,14 @@ message DataType {
   message Array {
     DataType element_type = 1;
     bool contains_null = 2;
+    uint32 type_variation_reference = 3;
+  }
+
+  message Vector {
+    // (Required) Type of the non-null, finite coordinates: FLOAT or DOUBLE.
+    DataType element_type = 1;
+    // (Required) Number of coordinates, from 1 through 16384.
+    int32 dimension = 2;
     uint32 type_variation_reference = 3;
   }
 

@@ -1789,6 +1789,7 @@ class SparkConnectPlanner private (
     // A FILE in uploaded data or in the requested schema needs the same flag as in a query.
     (structType +: schemaOpt.toSeq).foreach(
       TypeUtils.failIfFileTypeDisabled(_, session.sessionState.conf))
+    schemaOpt.foreach(TypeUtils.failIfVectorTypeDisabled(_, session.sessionState.conf))
 
     val attributes = DataTypeUtils.toAttributes(structType)
     val initialProjection = UnsafeProjection.create(attributes, attributes)

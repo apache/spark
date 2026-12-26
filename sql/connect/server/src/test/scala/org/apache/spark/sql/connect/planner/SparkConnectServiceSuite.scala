@@ -36,15 +36,18 @@ import org.scalatest.concurrent.Eventually
 import org.scalatest.time.SpanSugar.convertIntToGrainOfTime
 import org.scalatestplus.mockito.MockitoSugar
 
-import org.apache.spark.{SparkContext, SparkEnv}
+import org.apache.spark.{SparkContext, SparkEnv, SparkException}
 import org.apache.spark.connect.proto
 import org.apache.spark.connect.proto.CreateDataFrameViewCommand
 import org.apache.spark.internal.Logging
+import org.apache.spark.ml.linalg.SQLDataTypes
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection}
+import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.connect.SparkConnectTestUtils
 import org.apache.spark.sql.connect.client.SparkConnectClient
-import org.apache.spark.sql.connect.common.DataTypeProtoConverter
+import org.apache.spark.sql.connect.common.{DataTypeProtoConverter, ProtoDataTypes}
 import org.apache.spark.sql.connect.config.Connect
 import org.apache.spark.sql.connect.dsl.MockRemoteSession
 import org.apache.spark.sql.connect.dsl.expressions._
@@ -53,6 +56,7 @@ import org.apache.spark.sql.connect.plugin.SparkConnectPluginRegistry
 import org.apache.spark.sql.connect.service.{ExecuteHolder, ExecuteKey, ExecuteStatus, SessionStatus, SparkConnectAnalyzeHandler, SparkConnectService, SparkListenerConnectOperationStarted}
 import org.apache.spark.sql.connect.service.SharedSparkConnectSession
 import org.apache.spark.sql.connector.catalog.InMemoryPartitionTableCatalog
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.StreamingQuery
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
@@ -82,6 +86,139 @@ class SparkConnectServiceSuite
     assert(
       response.getSparkVersion.getCapabilitiesList.asScala
         .contains(SparkConnectClient.SERVER_SIDE_MAVEN_ARTIFACTS_CAPABILITY))
+  }
+
+  test("SPARK-62990: VECTOR descriptors round-trip independently of the SQL feature flag") {
+    def roundTrip(dataType: DataType): proto.DataType = {
+      val encoded = DataTypeProtoConverter.toConnectProtoType(dataType)
+      val decoded = proto.DataType.parseFrom(encoded.toByteArray)
+      assert(DataTypeProtoConverter.toCatalystType(decoded) == dataType)
+      decoded
+    }
+
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      assert(roundTrip(SQLDataTypes.VectorType) == ProtoDataTypes.VectorUDT)
+      val coordinates =
+        Seq(FloatType -> ProtoDataTypes.FloatType, DoubleType -> ProtoDataTypes.DoubleType)
+      for ((elementType, expected) <- coordinates) {
+        for (dimension <- Seq(1, 768, 16384)) {
+          val vector = VectorDataType(elementType, dimension)
+          val encoded = roundTrip(vector)
+          assert(encoded.hasVector)
+          assert(encoded.getVector.getDimension == dimension)
+          assert(encoded.getVector.getElementType == expected)
+        }
+        for (nullable <- Seq(false, true)) {
+          val array = roundTrip(ArrayType(elementType, containsNull = nullable))
+          assert(array.hasArray && array.getArray.getContainsNull == nullable)
+          val vector = VectorDataType(elementType, 3)
+          val nested = new StructType().add("v", vector, nullable)
+          val schema = new StructType()
+            .add("embedding", vector, nullable)
+            .add("items", ArrayType(nested, containsNull = nullable))
+            .add("mapping", MapType(StringType, vector, valueContainsNull = nullable))
+          assert(DataType.fromJson(schema.json) == schema)
+          roundTrip(schema)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62990: DDL_PARSE respects the VECTOR grammar setting") {
+    val request = proto.AnalyzePlanRequest
+      .newBuilder()
+      .setDdlParse(
+        proto.AnalyzePlanRequest.DDLParse
+          .newBuilder()
+          .setDdlString("v VECTOR(3, FLOAT) NOT NULL, items ARRAY<VECTOR(2, DOUBLE)>"))
+      .build()
+    val handler = new SparkConnectAnalyzeHandler(null)
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      val response = handler.process(request, sparkSessionHolder)
+      val expected = new StructType()
+        .add("v", VectorDataType(FloatType, 3), nullable = false)
+        .add("items", ArrayType(VectorDataType(DoubleType, 2)))
+      assert(DataTypeProtoConverter.toCatalystType(response.getDdlParse.getParsed) == expected)
+    }
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      val error = intercept[ParseException](handler.process(request, sparkSessionHolder))
+      assert(error.getCondition == "PARSE_SYNTAX_ERROR")
+    }
+  }
+
+  test("SPARK-62990: SCHEMA preserves VECTOR metadata but rejects disabled data operations") {
+    val connect = new MockRemoteSession()
+    val schema = new StructType().add("items", ArrayType(VectorDataType(FloatType, 3)))
+    val input = connect.range(None, 0L, None, None)
+    val typed = input.to(schema)
+
+    def analyze(relation: proto.Relation): DataType = {
+      val plan = proto.Plan.newBuilder().setRoot(relation)
+      val request = proto.AnalyzePlanRequest
+        .newBuilder()
+        .setSchema(proto.AnalyzePlanRequest.Schema.newBuilder().setPlan(plan))
+        .build()
+      val response = new SparkConnectAnalyzeHandler(null).process(request, sparkSessionHolder)
+      DataTypeProtoConverter.toCatalystType(response.getSchema.getSchema)
+    }
+
+    def checkDisabled(relation: proto.Relation): Unit = {
+      checkError(
+        exception = intercept[SparkException](analyze(relation)),
+        condition = "FEATURE_NOT_ENABLED",
+        sqlState = Some("56038"),
+        parameters = Map(
+          "featureName" -> "VECTOR data type",
+          "configKey" -> SQLConf.VECTOR_TYPE_ENABLED.key,
+          "configValue" -> "true"))
+    }
+
+    withTempView("vector_view") {
+      withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+        assert(analyze(typed) == schema)
+        spark.range(0).to(schema).createOrReplaceTempView("vector_view")
+      }
+      withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+        assert(analyze(typed) == schema)
+        assert(analyze(connect.table("vector_view")) == schema)
+      }
+    }
+
+    withSQLConf(
+      SQLConf.VECTOR_TYPE_ENABLED.key -> "false",
+      SQLConf.FILE_TYPE_ENABLED.key -> "false",
+      SQLConf.USE_V1_SOURCE_LIST.key -> "json") {
+      val ordinary = new StructType().add("items", ArrayType(FloatType))
+      assert(analyze(input.to(ordinary)) == ordinary)
+
+      def local(userSchema: StructType): proto.Relation = {
+        proto.Relation
+          .newBuilder()
+          .setLocalRelation(proto.LocalRelation.newBuilder().setSchema(userSchema.json))
+          .build()
+      }
+      assert(analyze(local(ordinary)) == ordinary)
+      checkDisabled(local(schema))
+      checkError(
+        exception = intercept[AnalysisException](analyze(local(schema.add("f", FileType())))),
+        condition = "UNSUPPORTED_FILE_TYPE")
+
+      withTempDir { path =>
+        def read(userSchema: StructType): proto.Relation = {
+          val source = proto.Read.DataSource
+            .newBuilder()
+            .setFormat("json")
+            .setSchema(userSchema.json)
+            .addPaths(path.getPath)
+          proto.Relation
+            .newBuilder()
+            .setRead(proto.Read.newBuilder().setDataSource(source))
+            .build()
+        }
+        assert(analyze(read(ordinary)) == ordinary)
+        checkDisabled(read(schema))
+      }
+    }
   }
 
   test("Test schema in analyze response") {
