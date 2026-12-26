@@ -298,6 +298,560 @@ spark.sql.caseSensitive	false
 
 
 -- !query
+SELECT object_append(object('a', 1, 'b', 'x'), 'c', 2L)
+-- !query schema
+struct<object_append(object(a, 1, b, x), c, 2):object<a:int,b:string,c:bigint>>
+-- !query output
+{"a":1,"b":"x","c":2}
+
+
+-- !query
+SELECT typeof(object_append(object('a', 1, 'b', 'x'), concat('C', 'amel'), 2.0))
+-- !query schema
+struct<typeof(object_append(object(a, 1, b, x), concat(C, amel), 2.0)):string>
+-- !query output
+object<a:int,b:string,Camel:decimal(2,1)>
+
+
+-- !query
+SELECT object_append(object(), 'a', 1)
+-- !query schema
+struct<object_append(object(), a, 1):object<a:int>>
+-- !query output
+{"a":1}
+
+
+-- !query
+SELECT typeof(object_append(object(), 'a', CAST(NULL AS INT)))
+-- !query schema
+struct<typeof(object_append(object(), a, CAST(NULL AS INT))):string>
+-- !query output
+object<a:int>
+
+
+-- !query
+SELECT object_append(object('a', 1, 'nested', object('x', 2)), 'b', CAST(NULL AS STRING))
+-- !query schema
+struct<object_append(object(a, 1, nested, object(x, 2)), b, CAST(NULL AS STRING)):object<a:int,nested:object<x:int>,b:string>>
+-- !query output
+{"a":1,"nested":{"x":2},"b":null}
+
+
+-- !query
+SELECT object_append(CAST(NULL AS OBJECT<a INT, b STRING>), 'c', 3)
+-- !query schema
+struct<object_append(CAST(NULL AS OBJECT<a: INT, b: STRING>), c, 3):object<a:int,b:string,c:int>>
+-- !query output
+NULL
+
+
+-- !query
+SELECT object_append(object('a', 1, 'b', 'x'), 'A', 9L, true)
+-- !query schema
+struct<object_append(object(a, 1, b, x), A, 9, true):object<a:int,b:string>>
+-- !query output
+{"a":9,"b":"x"}
+
+
+-- !query
+SELECT typeof(object_append(object('a', 1, 'b', 'x'), 'A', 9L, true))
+-- !query schema
+struct<typeof(object_append(object(a, 1, b, x), A, 9, true)):string>
+-- !query output
+object<a:int,b:string>
+
+
+-- !query
+SELECT object_append(object('a', 1, 'b', 'x'), 'a', CAST(NULL AS INT), true)
+-- !query schema
+struct<object_append(object(a, 1, b, x), a, CAST(NULL AS INT), true):object<a:int,b:string>>
+-- !query output
+{"a":null,"b":"x"}
+
+
+-- !query
+SELECT typeof(object_append(
+  CAST(NULL AS OBJECT<a INT NOT NULL, b STRING>), 'a', 9, true))
+-- !query schema
+struct<typeof(object_append(CAST(NULL AS OBJECT<a: INT NOT NULL, b: STRING>), a, 9, true)):string>
+-- !query output
+object<a:int,b:string>
+
+
+-- !query
+SELECT object_append(object('Camel', 1, 'tail', 2), 'camel', 3, true)
+-- !query schema
+struct<object_append(object(Camel, 1, tail, 2), camel, 3, true):object<Camel:int,tail:int>>
+-- !query output
+{"Camel":3,"tail":2}
+
+
+-- !query
+SELECT object_append(object('n', object('x', 1)), 'n', object('x', CAST(NULL AS INT)), true)
+-- !query schema
+struct<object_append(object(n, object(x, 1)), n, object(x, CAST(NULL AS INT)), true):object<n:object<x:int>>>
+-- !query output
+{"n":{"x":null}}
+
+
+-- !query
+SELECT object_append(object('n', object('x', CAST(NULL AS INT))), 'n', object('x', 1), true)
+-- !query schema
+struct<object_append(object(n, object(x, CAST(NULL AS INT))), n, object(x, 1), true):object<n:object<x:int>>>
+-- !query output
+{"n":{"x":1}}
+
+
+-- !query
+SELECT object_append(object('n', array(1)), 'n', array(CAST(NULL AS INT)), true)
+-- !query schema
+struct<object_append(object(n, array(1)), n, array(CAST(NULL AS INT)), true):object<n:array<int>>>
+-- !query output
+{"n":[null]}
+
+
+-- !query
+SELECT object_append(object('n', array(1)), 'n', array(2L, NULL), true)
+-- !query schema
+struct<object_append(object(n, array(1)), n, array(2, NULL), true):object<n:array<int>>>
+-- !query output
+{"n":[2,null]}
+
+
+-- !query
+SELECT object_append(object(), 'a', id) FROM range(2) GROUP BY ROLLUP(id) ORDER BY id
+-- !query schema
+struct<object_append(object(), a, id):object<a:bigint>>
+-- !query output
+{"a":null}
+{"a":0}
+{"a":1}
+
+
+-- !query
+SELECT object_append(object('x', id), 'b', 1) FROM range(2) GROUP BY ROLLUP(id) ORDER BY id
+-- !query schema
+struct<object_append(object(x, id), b, 1):object<x:bigint,b:int>>
+-- !query output
+{"x":null,"b":1}
+{"x":0,"b":1}
+{"x":1,"b":1}
+
+
+-- !query
+SELECT object_append(object(), 's', s) FROM VALUES ('q') t(s) GROUP BY ROLLUP(s) ORDER BY s
+-- !query schema
+struct<object_append(object(), s, s):object<s:string>>
+-- !query output
+{"s":null}
+{"s":"q"}
+
+
+-- !query
+SELECT object_append(object('a', 1), 'a', 2)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "OBJECT_DUPLICATE_ATTRIBUTE",
+  "sqlState" : "42711",
+  "messageParameters" : {
+    "attributeName" : "`a`",
+    "objectType" : "\"OBJECT<a: INT NOT NULL>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 44,
+    "fragment" : "object_append(object('a', 1), 'a', 2)"
+  } ]
+}
+
+
+-- !query
+SELECT object_append(object('a', 1), 'a', 2, false)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "OBJECT_DUPLICATE_ATTRIBUTE",
+  "sqlState" : "42711",
+  "messageParameters" : {
+    "attributeName" : "`a`",
+    "objectType" : "\"OBJECT<a: INT NOT NULL>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 51,
+    "fragment" : "object_append(object('a', 1), 'a', 2, false)"
+  } ]
+}
+
+
+-- !query
+SELECT object_append(object('a', 1), 'a', array(2), true)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"array(2)\"",
+    "srcType" : "\"ARRAY<INT>\"",
+    "targetType" : "\"INT\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 57,
+    "fragment" : "object_append(object('a', 1), 'a', array(2), true)"
+  } ]
+}
+
+
+-- !query
+SELECT object_append(object('a', 1), 'b')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+  "sqlState" : "42605",
+  "messageParameters" : {
+    "actualNum" : "2",
+    "docroot" : "https://spark.apache.org/docs/latest",
+    "expectedNum" : "[3, 4]",
+    "functionName" : "`object_append`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 41,
+    "fragment" : "object_append(object('a', 1), 'b')"
+  } ]
+}
+
+
+-- !query
+SELECT object_append(object('a', 1), 'b', 2, false, true)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+  "sqlState" : "42605",
+  "messageParameters" : {
+    "actualNum" : "5",
+    "docroot" : "https://spark.apache.org/docs/latest",
+    "expectedNum" : "[3, 4]",
+    "functionName" : "`object_append`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 57,
+    "fragment" : "object_append(object('a', 1), 'b', 2, false, true)"
+  } ]
+}
+
+
+-- !query
+SELECT object_append(named_struct('a', 1), 'b', 2)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNEXPECTED_INPUT_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "functionName" : "`object_append`",
+    "inputSql" : "\"named_struct(a, 1)\"",
+    "inputType" : "\"STRUCT<a: INT NOT NULL>\"",
+    "paramIndex" : "first",
+    "requiredType" : "\"OBJECT<>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 50,
+    "fragment" : "object_append(named_struct('a', 1), 'b', 2)"
+  } ]
+}
+
+
+-- !query
+SELECT object_append(object('a', 1), k, 2) FROM VALUES ('b') AS t(k)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "NON_FOLDABLE_ARGUMENT",
+  "sqlState" : "42K08",
+  "messageParameters" : {
+    "funcName" : "`object_append`",
+    "paramName" : "`key`",
+    "paramType" : "\"STRING\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 42,
+    "fragment" : "object_append(object('a', 1), k, 2)"
+  } ]
+}
+
+
+-- !query
+SELECT object_append(object('a', 1), NULL, 2)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.UNEXPECTED_NULL",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "exprName" : "`key`",
+    "sqlExpr" : "\"NULL\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 45,
+    "fragment" : "object_append(object('a', 1), NULL, 2)"
+  } ]
+}
+
+
+-- !query
+SELECT object_append(object('a', 1), '', 2)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "OBJECT_EMPTY_ATTRIBUTE_NAME",
+  "sqlState" : "42602",
+  "messageParameters" : {
+    "attributePosition" : "2",
+    "objectType" : "\"OBJECT<a: INT NOT NULL>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 43,
+    "fragment" : "object_append(object('a', 1), '', 2)"
+  } ]
+}
+
+
+-- !query
+SELECT object_append(object('a', 1), 1, 2)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNEXPECTED_INPUT_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "functionName" : "`object_append`",
+    "inputSql" : "\"1\"",
+    "inputType" : "\"INT\"",
+    "paramIndex" : "second",
+    "requiredType" : "\"STRING\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 42,
+    "fragment" : "object_append(object('a', 1), 1, 2)"
+  } ]
+}
+
+
+-- !query
+SELECT object_append(object('a', 1), 'a', 2, f) FROM VALUES (true) AS t(f)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "NON_FOLDABLE_ARGUMENT",
+  "sqlState" : "42K08",
+  "messageParameters" : {
+    "funcName" : "`object_append`",
+    "paramName" : "`updateFlag`",
+    "paramType" : "\"BOOLEAN\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 47,
+    "fragment" : "object_append(object('a', 1), 'a', 2, f)"
+  } ]
+}
+
+
+-- !query
+SELECT object_append(object('a', 1), 'a', 2, NULL)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.UNEXPECTED_NULL",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "exprName" : "`updateFlag`",
+    "sqlExpr" : "\"NULL\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 50,
+    "fragment" : "object_append(object('a', 1), 'a', 2, NULL)"
+  } ]
+}
+
+
+-- !query
+SELECT object_append(object('a', 1), 'a', 2, 1)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNEXPECTED_INPUT_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "functionName" : "`object_append`",
+    "inputSql" : "\"1\"",
+    "inputType" : "\"INT\"",
+    "paramIndex" : "4th",
+    "requiredType" : "\"BOOLEAN\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 47,
+    "fragment" : "object_append(object('a', 1), 'a', 2, 1)"
+  } ]
+}
+
+
+-- !query
+SELECT object_append(object('a', 1), 'a', 2, rand() > 0.5)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "NON_FOLDABLE_ARGUMENT",
+  "sqlState" : "42K08",
+  "messageParameters" : {
+    "funcName" : "`object_append`",
+    "paramName" : "`updateFlag`",
+    "paramType" : "\"BOOLEAN\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 58,
+    "fragment" : "object_append(object('a', 1), 'a', 2, rand() > 0.5)"
+  } ]
+}
+
+
+-- !query
+SET spark.sql.caseSensitive=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.caseSensitive	true
+
+
+-- !query
+SELECT object_append(object('Camel', 1), 'camel', 2, true)
+-- !query schema
+struct<object_append(object(Camel, 1), camel, 2, true):object<Camel:int,camel:int>>
+-- !query output
+{"Camel":1,"camel":2}
+
+
+-- !query
+SELECT object_append(object('Camel', 1), 'Camel', 2, true)
+-- !query schema
+struct<object_append(object(Camel, 1), Camel, 2, true):object<Camel:int>>
+-- !query output
+{"Camel":2}
+
+
+-- !query
+SET spark.sql.objectType.enabled=false
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.objectType.enabled	false
+
+
+-- !query
+SELECT object_append(named_struct('a', 1), 'b', 2)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkException
+{
+  "errorClass" : "FEATURE_NOT_ENABLED",
+  "sqlState" : "56038",
+  "messageParameters" : {
+    "configKey" : "spark.sql.objectType.enabled",
+    "configValue" : "true",
+    "featureName" : "OBJECT type"
+  }
+}
+
+
+-- !query
+SET spark.sql.objectType.enabled=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.objectType.enabled	true
+
+
+-- !query
+SET spark.sql.caseSensitive=false
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.caseSensitive	false
+
+
+-- !query
 SET spark.sql.ansi.enabled=true
 -- !query schema
 struct<key:string,value:string>

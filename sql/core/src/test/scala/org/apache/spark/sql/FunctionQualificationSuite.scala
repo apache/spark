@@ -1873,6 +1873,17 @@ class FunctionQualificationSuite extends SharedSparkSession {
       }
     }
   }
+  test("SPARK-62180: disabled OBJECT_APPEND does not hide a user function") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      sql("CREATE TEMPORARY FUNCTION object_append(a INT, b INT, c INT) " +
+        "RETURNS INT RETURN a + b + c")
+      try {
+        checkAnswer(sql("SELECT object_append(1, 2, 3)"), Row(6))
+      } finally {
+        sql("DROP TEMPORARY FUNCTION IF EXISTS object_append")
+      }
+    }
+  }
 }
 
 /**

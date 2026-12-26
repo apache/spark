@@ -83,6 +83,58 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_append_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_append_sink (shape STRING) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_append_flow AS
+INSERT INTO streaming_sql_golden_object_append_sink BY NAME
+SELECT typeof(object_append(object('v', v), 'b', 1)) AS shape
+FROM STREAM(streaming_sql_golden_object_enabled_source)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_append_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT shape FROM streaming_sql_golden_object_append_sink ORDER BY shape
+-- !query schema
+struct<shape:string>
+-- !query output
+object<v:int,b:int>
+object<v:int,b:int>
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_append_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 DROP TABLE IF EXISTS streaming_sql_golden_object_eq_sink
 -- !query schema
 struct<>
