@@ -587,8 +587,7 @@ class CoarseGrainedSchedulerBackend(protected val scheduler: TaskSchedulerImpl, 
       // Only bother decommissioning executors which are alive.
       // Keep executor decommission info in case executor started, but not registered yet
       if (isExecutorActive(executorId)) {
-        // The pipelined group slot check (`DAGScheduler.pipelinedGroupFreeSlots`) relies on both
-        // records, in the task scheduler and here, being written while both locks are held.
+        // Keep the task scheduler's and backend's decommission records consistent for admission.
         scheduler.executorDecommission(executorId, decomInfo)
         executorsPendingDecommission(executorId) = decomInfo
         Some(executorId)
@@ -936,9 +935,22 @@ class CoarseGrainedSchedulerBackend(protected val scheduler: TaskSchedulerImpl, 
    * @return The max number of tasks that can be concurrent launched currently.
    */
   override def maxNumConcurrentTasks(rp: ResourceProfile): Int = synchronized {
+    countConcurrentTasks(rp, (_, _) => true)
+  }
+
+  private[scheduler] def maxNumConcurrentTasksForPipelinedGroup(rp: ResourceProfile): Int =
+    withLock {
+      countConcurrentTasks(rp, (id, host) => !scheduler.isExecutorExcludedForApplication(id, host))
+    }
+
+  private def countConcurrentTasks(
+      rp: ResourceProfile,
+      acceptsTasks: (String, String) => Boolean): Int = {
     val (rpIds, cpus, resources) = {
       executorDataMap
-        .filter { case (id, _) => isExecutorActive(id) }
+        .filter { case (id, executor) =>
+          isExecutorActive(id) && acceptsTasks(id, executor.executorHost)
+        }
         .values.toArray.map { executor =>
           (
             executor.resourceProfileId,

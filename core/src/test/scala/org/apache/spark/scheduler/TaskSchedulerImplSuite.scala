@@ -129,8 +129,8 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     taskScheduler
   }
 
-  def setupHelper(): TaskSchedulerImpl = {
-    taskScheduler.initialize(new FakeSchedulerBackend)
+  def setupHelper(backend: SchedulerBackend = new FakeSchedulerBackend): TaskSchedulerImpl = {
+    taskScheduler.initialize(backend)
     // Need to initialize a DAGScheduler for the taskScheduler to use for callbacks.
     dagScheduler = new DAGScheduler(sc, taskScheduler) {
       override def taskStarted(task: Task[_], taskInfo: TaskInfo): Unit = {}
@@ -3034,6 +3034,39 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     // the task on executor1 stays left out: 4 - 1 = 3.
     taskScheduler.executorLost("executor0", ExecutorProcessLost("test"))
     assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 3)
+  }
+
+  test("outstandingTasksForOtherWorkInProfile counts a running task again after exclusion expiry") {
+    val conf = new SparkConf()
+      .set(config.CPUS_PER_TASK, BigDecimal(1))
+      .set(config.EXCLUDE_ON_FAILURE_ENABLED, true)
+      .set(config.EXCLUDE_ON_FAILURE_FETCH_FAILURE_ENABLED, true)
+      .set(config.EXCLUDE_ON_FAILURE_KILL_ENABLED, false)
+      .set(config.SHUFFLE_SERVICE_ENABLED, false)
+    sc = new SparkContext("local", "TaskSchedulerImplSuite", conf)
+    val clock = new ManualClock()
+    val tracker = new HealthTracker(sc.listenerBus, sc.conf, None, clock)
+    taskScheduler = new TaskSchedulerImpl(sc, sc.conf.get(config.TASK_MAX_FAILURES)) {
+      override private[scheduler] lazy val healthTrackerOpt = Some(tracker)
+    }
+    // Supply offers directly without starting a coarse-grained backend or its RPC endpoint.
+    val scheduler = setupHelper(mock[CoarseGrainedSchedulerBackend])
+    val defaultRp = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID
+    scheduler.submitTasks(FakeTask.createTaskSet(1, stageId = 0, stageAttemptId = 0))
+    val offers = IndexedSeq(WorkerOffer("executor0", "host0", 1))
+    assert(scheduler.resourceOffers(offers).flatten.size === 1)
+    assert(scheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 1)
+
+    scheduler.synchronized {
+      tracker.updateExcludedForFetchFailure("host0", "executor0")
+    }
+    assert(scheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 0)
+
+    clock.advance(tracker.EXCLUDE_ON_FAILURE_TIMEOUT_MILLIS + 1)
+    scheduler.synchronized {
+      tracker.applyExcludeOnFailureTimeout()
+    }
+    assert(scheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 1)
   }
 
   test("SPARK-62875: outstandingTasksForOtherWorkInProfile leaves out only the tasks it would " +

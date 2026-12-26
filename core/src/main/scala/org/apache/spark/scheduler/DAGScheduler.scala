@@ -50,6 +50,7 @@ import org.apache.spark.resource.{CpuAmount, ResourceProfile, TaskResourceProfil
 import org.apache.spark.resource.ResourceProfile.{CPUS, DEFAULT_RESOURCE_PROFILE_ID, EXECUTOR_CORES_LOCAL_PROPERTY, MAX_TASKS_PER_EXECUTOR_LOCAL_PROPERTY, PYSPARK_MEMORY_LOCAL_PROPERTY}
 import org.apache.spark.rpc.RpcTimeout
 import org.apache.spark.rpc.RpcTimeoutException
+import org.apache.spark.scheduler.cluster.CoarseGrainedSchedulerBackend
 import org.apache.spark.storage._
 import org.apache.spark.storage.BlockManagerMessages.BlockManagerHeartbeat
 import org.apache.spark.util._
@@ -2413,14 +2414,13 @@ private[spark] class DAGScheduler(
    * member is never left running while a sibling cannot get slots -- and, like the barrier slot
    * check, a rejection leaves no partial scheduler state.
    *
-   * Free-slot accounting: demand vs. total capacity (`maxNumConcurrentTasks` for the default
-   * profile -- a group is required to be single-profile) minus what OTHER work (other jobs) has
+   * Free-slot accounting: demand vs. usable capacity (for the default resource profile --
+   * a group is required to be single-profile) minus what OTHER work (other jobs) has
    * outstanding -- running plus enqueued -- in that profile. Counting enqueued, not just running,
    * tasks charges a busy neighbor's queued backlog against capacity too, so a group is not admitted
-   * against slots other work is already committed to. A task that is running on a decommissioning
-   * executor is not charged, because that executor's slots are no longer part of the capacity. If
-   * its work has to run on another executor instead, it is charged again and competes with a group
-   * admitted in between (see `TaskSchedulerImpl.outstandingTasksForOtherWorkInProfile`).
+   * against slots other work is already committed to. A task running on a decommissioning or
+   * application-excluded executor is not charged when that executor's slots are left out of
+   * capacity (see `TaskSchedulerImpl.outstandingTasksForOtherWorkInProfile`).
    * Fails the job via `listener` with no retry --
    * a transient shortfall is the caller's to retry (e.g. the streaming batch loop reruns it).
    * Returns true (job failed) if it does not fit.
@@ -2471,17 +2471,21 @@ private[spark] class DAGScheduler(
 
   /**
    * The cluster's total concurrent-task capacity for the given resource profile. Extracted as a
-   * seam so tests can control it without changing the cluster's core count. Production reads it
-   * from the scheduler backend, exactly as barrier's slot check does.
+   * seam so tests can control it without changing the cluster's core count. The coarse-grained
+   * backend leaves application-excluded executors out of pipelined admission only.
    */
   protected def maxConcurrentTasksForProfile(rpId: Int): Int = {
     val rp = sc.resourceProfileManager.resourceProfileFromId(rpId)
-    sc.maxNumConcurrentTasks(rp)
+    sc.schedulerBackend match {
+      case backend: CoarseGrainedSchedulerBackend =>
+        backend.maxNumConcurrentTasksForPipelinedGroup(rp)
+      case _ => sc.maxNumConcurrentTasks(rp)
+    }
   }
 
   /**
-   * Outstanding tasks (enqueued tasks, plus running tasks except those on a decommissioning
-   * executor) in the given resource profile, for work OTHER than the stages in
+   * Outstanding tasks (enqueued tasks, plus running tasks that occupy counted slots)
+   * in the given resource profile, for work OTHER than the stages in
    * `excludeStageIds`. Counting enqueued tasks, not just running ones, means a busy
    * neighbor's queued backlog is charged against capacity too, so a group is not admitted against
    * slots that other work is already committed to using. Resource-profile-scoped to match
@@ -2499,18 +2503,26 @@ private[spark] class DAGScheduler(
    * The slots of the given resource profile that are free for a pipelined group: the total
    * capacity minus the outstanding tasks of work other than the stages in `excludeStageIds`.
    *
-   * The outstanding tasks are read BEFORE the capacity, because an executor can start
-   * decommissioning between the two reads. In this order its running tasks are then still charged
-   * while its slots are already left out of the capacity, which understates the free slots. In the
-   * other order its slots would still be counted while its tasks are already left out, which
-   * overstates the free slots and could admit a group that does not fit. The order relies on
-   * `CoarseGrainedSchedulerBackend.decommissionExecutors` recording a decommission in the task
-   * scheduler and in the backend while it holds both locks, so each read sees both records or
-   * neither.
+   * For a coarse-grained backend, expire application exclusions once, then hold the task
+   * scheduler lock across both reads. An exclusion can both appear and expire, so the two
+   * counts must see the same exclusion state. The backend takes its lock after this lock.
+   * Read outstanding work first, so any capacity loss visible only to the second read is
+   * conservative.
    */
   private def pipelinedGroupFreeSlots(rpId: Int, excludeStageIds: Set[Int]): Int = {
-    val outstandingForOthers = outstandingTasksForOtherWork(rpId, excludeStageIds)
-    math.max(0, maxConcurrentTasksForProfile(rpId) - outstandingForOthers)
+    def countFreeSlots(): Int = {
+      val outstandingForOthers = outstandingTasksForOtherWork(rpId, excludeStageIds)
+      math.max(0, maxConcurrentTasksForProfile(rpId) - outstandingForOthers)
+    }
+
+    taskScheduler match {
+      case impl: TaskSchedulerImpl if impl.backend.isInstanceOf[CoarseGrainedSchedulerBackend] =>
+        impl.synchronized {
+          impl.healthTrackerOpt.foreach(_.applyExcludeOnFailureTimeout())
+          countFreeSlots()
+        }
+      case _ => countFreeSlots()
+    }
   }
 
   /**
