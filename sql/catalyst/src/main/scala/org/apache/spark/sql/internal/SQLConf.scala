@@ -472,6 +472,26 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val UPDATE_OUTER_REFERENCES_ABOVE_AGGREGATE_ENABLED =
+    buildConf("spark.sql.analyzer.updateOuterReferencesAboveAggregate.enabled")
+      .internal()
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .doc(
+        "When true, the analyzer resolves the outer references of a correlated subquery in a " +
+        "filter above an Aggregate in two more cases. First, when operators sit between the " +
+        "filter and the Aggregate, such as the Projects of a HAVING clause over a SELECT list " +
+        "that references a lateral column alias, it points the outer references that those " +
+        "operators cannot evaluate, such as aggregates of the outer query and renamed grouping " +
+        "columns, at the outputs of the operators that carry them. Second, for a filter directly " +
+        "over the Aggregate whose subquery reads a column that the Aggregate does not output, it " +
+        "compares no expression that holds an aggregate of the subquery itself with the outputs " +
+        "of the Aggregate. In both cases, a subquery whose outer references change records them " +
+        "as its outer attributes. When false, the analyzer handles these subqueries as in " +
+        "earlier releases.")
+      .booleanConf
+      .createWithDefault(true)
+
   val BLOCK_CREATE_TEMP_TABLE_USING_PROVIDER =
     buildConf("spark.sql.legacy.blockCreateTempTableUsingProvider")
       .doc("If enabled, we fail legacy CREATE TEMPORARY TABLE ... USING provider during parsing.")
