@@ -389,6 +389,21 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     ))
   }
 
+  test("SPARK-62609: read a UUID projection from an Arrow cache") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val id = "00112233-4455-6677-8899-aabbccddeeff"
+      val df = spark.sql(
+        s"SELECT CAST(s AS UUID) AS id FROM VALUES ('$id'), (NULL) AS t(s)").cache()
+      try {
+        assert(df.count() == 2)
+        checkAnswer(df.selectExpr("CAST(id AS STRING)"), Seq(Row(id), Row(null)))
+        assert(df.filter("id IS NULL").count() == 1)
+      } finally {
+        df.unpersist()
+      }
+    }
+  }
+
   test("caching with binary type") {
     val df = Seq(
       "hello".getBytes("UTF-8"),

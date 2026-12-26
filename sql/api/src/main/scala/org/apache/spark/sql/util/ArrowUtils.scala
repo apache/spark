@@ -697,14 +697,18 @@ private[sql] object ArrowUtils {
       case (a, d) => a == d
     }
 
+  private[sql] def isUuidStorageField(field: Field): Boolean = field.getType match {
+    case b: ArrowType.FixedSizeBinary =>
+      b.getByteWidth == 16 &&
+        field.getMetadata.get(ArrowType.ExtensionType.EXTENSION_METADATA_KEY_NAME) == "arrow.uuid"
+    case _ => false
+  }
+
   def fromArrowField(field: Field): DataType = {
     field.getType match {
       // An IPC reader that has not loaded Arrow's UUID extension exposes the physical
       // fixed-size binary type with the extension tag. Width alone never identifies a UUID.
-      case b: ArrowType.FixedSizeBinary if b.getByteWidth == 16 &&
-          field.getMetadata.get(ArrowType.ExtensionType.EXTENSION_METADATA_KEY_NAME) ==
-            "arrow.uuid" =>
-        UuidType
+      case _: ArrowType.FixedSizeBinary if isUuidStorageField(field) => UuidType
       case _: ArrowType.Map =>
         val elementField = field.getChildren.get(0)
         val keyType = fromArrowField(elementField.getChildren.get(0))
