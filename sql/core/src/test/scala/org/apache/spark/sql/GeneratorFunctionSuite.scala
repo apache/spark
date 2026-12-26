@@ -444,7 +444,14 @@ class GeneratorFunctionSuite extends SharedSparkSession {
           "'nested', object('b', cast(id + 10 as int)))) AS objects")
       val populatedElementType = populated.schema("objects").dataType.asInstanceOf[ArrayType]
         .elementType.asInstanceOf[SqlObjectType]
-      assert(populated.select(inline($"objects")).schema == StructType(populatedElementType.fields))
+      val populatedInlined = populated.select(inline($"objects"))
+      assert(populatedInlined.schema == StructType(populatedElementType.fields))
+      checkAnswer(populatedInlined, Row(0, Row(10)))
+
+      // Empty OBJECT<> elements still produce one row per array element.
+      checkAnswer(
+        sql("SELECT count(*) FROM (SELECT inline(array(object(), CAST(NULL AS OBJECT<>))))"),
+        Row(2L))
     }
   }
 
