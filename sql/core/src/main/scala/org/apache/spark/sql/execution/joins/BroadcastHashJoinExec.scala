@@ -27,9 +27,11 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide, JoinSelectionHelper}
 import org.apache.spark.sql.catalyst.plans._
-import org.apache.spark.sql.catalyst.plans.physical.{BroadcastDistribution, Distribution, Partitioning, PartitioningCollection, UnspecifiedDistribution}
+import org.apache.spark.sql.catalyst.plans.physical.{BroadcastDistribution, Distribution, HashPartitioningLike, Partitioning, PartitioningCollection, UnspecifiedDistribution}
+import org.apache.spark.sql.catalyst.trees.MultiTransform
 import org.apache.spark.sql.execution.{CodegenSupport, SparkPlan}
 import org.apache.spark.sql.execution.metric.SQLMetrics
+import org.apache.spark.sql.types.DataType
 
 /**
  * Performs an inner hash join of two child relations.  When the output RDD of this operator is
@@ -102,32 +104,6 @@ case class BroadcastHashJoinExec private(
         }
     }
     mapping.toMap
-  }
-
-  // Expands the given partitioning recursively.
-  private def expandOutputPartitioning(partitioning: Partitioning): Seq[Partitioning] = {
-    partitioning match {
-      case c: PartitioningCollection => c.partitionings.flatMap(expandOutputPartitioning)
-      case p: Partitioning with Expression =>
-        // Expands the given partitioning, that is also an expression, by substituting streamed keys
-        // with build keys.
-        // For example, if the expressions for the given partitioning are Seq("a", "b", "c") where
-        // the streamed keys are Seq("b", "c") and the build keys are Seq("x", "y"), the expanded
-        // partitioning will have the following expressions:
-        // Seq("a", "b", "c"), Seq("a", "b", "y"), Seq("a", "x", "c"), Seq("a", "x", "y").
-        // The expanded expressions are returned as `Seq[Partitioning]`.
-        p.multiTransformDown {
-          case e: Expression if streamedKeyToBuildKeyMapping.contains(e.canonicalized) =>
-            e +: streamedKeyToBuildKeyMapping(e.canonicalized)
-        }.asInstanceOf[LazyList[Partitioning]]
-          .take(conf.broadcastHashJoinOutputPartitioningExpandLimit)
-          // Materialize the bounded expansion into a strict `List` -- never an unforced `LazyList`,
-          // which chained across nodes can overflow the stack when serialized or deeply traversed.
-          // A `List` also lets the `case p :: Nil` in `outputPartitioning` unwrap a single-element
-          // expansion to the partitioning itself, not a one-element `PartitioningCollection`.
-          .toList
-      case other => Seq(other)
-    }
   }
 
   protected override def doExecute(): RDD[InternalRow] = {
@@ -254,6 +230,44 @@ case class BroadcastHashJoinExec private(
   override protected def withNewChildrenInternal(
       newLeft: SparkPlan, newRight: SparkPlan): BroadcastHashJoinExec =
     copy(left = newLeft, right = newRight)
+
+  private def expandOutputPartitioning(partitioning: Partitioning): Seq[Partitioning] = {
+    partitioning match {
+      case c: PartitioningCollection => c.partitionings.flatMap(expandOutputPartitioning)
+      case p: Partitioning with Expression =>
+        val isHash = p.isInstanceOf[HashPartitioningLike]
+        val alternatives = p.children.map(key => () => expandKey(key, isHash))
+        MultiTransform.generateCartesianProduct(alternatives)
+          .take(conf.broadcastHashJoinOutputPartitioningExpandLimit)
+          .map(p.withNewChildren)
+          // A change in nullability can still invalidate a cast. Count such candidates toward
+          // the limit and always keep the original partitioning.
+          .collect {
+            case candidate: Partitioning if (candidate eq p) || candidate.resolved => candidate
+          }
+          // Materialize the bounded expansion into a strict `List` -- never an unforced `LazyList`,
+          // which chained across nodes can overflow the stack when serialized or deeply traversed.
+          // A `List` also lets the `case p :: Nil` in `outputPartitioning` unwrap a single-element
+          // expansion to the partitioning itself, not a one-element `PartitioningCollection`.
+          .toList
+      case other => Seq(other)
+    }
+  }
+
+  private def expandKey(key: Expression, isHashKey: Boolean): LazyList[Expression] = {
+    key.multiTransformDown {
+      case e if streamedKeyToBuildKeyMapping.contains(e.canonicalized) =>
+        val alternatives = streamedKeyToBuildKeyMapping(e.canonicalized)
+        // Hashing a struct ignores field names, but enclosing expressions may use them.
+        if (isHashKey && (e eq key)) {
+          e +: alternatives
+        } else {
+          e +: alternatives.filter { buildKey =>
+            DataType.equalsIgnoreNullability(e.dataType, buildKey.dataType)
+          }
+        }
+    }
+  }
 }
 
 object BroadcastHashJoinExec extends JoinSelectionHelper {
