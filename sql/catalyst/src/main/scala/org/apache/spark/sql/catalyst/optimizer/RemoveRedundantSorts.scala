@@ -25,38 +25,51 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.SORT
 /**
  * Remove redundant local [[Sort]] from the logical plan if its child is already sorted, and also
  * rewrite global [[Sort]] under local [[Sort]] into [[RepartitionByExpression]].
+ *
+ * The rule first rewrites, bottom up, every global sort that is directly under a local sort whose
+ * ordering it does not satisfy, and only then removes, top down, the local sorts whose child is
+ * already sorted. A global sort can keep the partitions of a child that is range partitioned by
+ * longer keys, which satisfy its ordering, so the rows that are equal by its keys can be in
+ * several partitions, and its range keys are not exact, see `Offset.layout`. Those of the range
+ * repartition that replaces it are exact. The rewrite comes first so that the removal reads them:
+ * an `Offset` over such a local sort reports the ordering of the local sort, which extends the
+ * keys, only once the global sort below it is a range repartition, and a sort above that offset is
+ * then removed in the same run. Of the logical operators, only an offset looks through a local
+ * sort at the plan below it, so rewriting first changes no other removal.
  */
 object RemoveRedundantSorts extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    recursiveRemoveSort(plan, optimizeGlobalSort = false)
+    recursiveRemoveSort(rewriteGlobalSortsUnderLocalSorts(plan))
   }
 
-  private def recursiveRemoveSort(plan: LogicalPlan, optimizeGlobalSort: Boolean): LogicalPlan = {
+  // A global sort whose ordering does not satisfy the local sort directly above it is kept by the
+  // removal below, along with that local sort. The local sort sorts the rows again, so the ordering
+  // of the global sort is unnecessary, and only its output partitioning is preserved, using
+  // `RepartitionByExpression`. A global sort that satisfies the local sort above it stays, as the
+  // removal removes that local sort instead.
+  private def rewriteGlobalSortsUnderLocalSorts(plan: LogicalPlan): LogicalPlan =
+    plan.transformUpWithPruning(_.containsPattern(SORT)) {
+      case s @ Sort(localOrder, false, Sort(globalOrder, true, globalChild, _), _)
+          if !SortOrder.orderingSatisfies(globalOrder, localOrder) =>
+        // We should use `None` as the optNumPartitions so AQE can coalesce shuffle partitions.
+        // This behavior is same with original global sort.
+        s.withNewChildren(Seq(RepartitionByExpression(globalOrder, globalChild, None)))
+    }
+
+  private def recursiveRemoveSort(plan: LogicalPlan): LogicalPlan = {
     if (!plan.containsPattern(SORT)) {
       return plan
     }
     plan match {
       case s @ Sort(orders, false, child, _) =>
         if (SortOrder.orderingSatisfies(child.outputOrdering, orders)) {
-          recursiveRemoveSort(child, optimizeGlobalSort = false)
+          recursiveRemoveSort(child)
         } else {
-          s.withNewChildren(Seq(recursiveRemoveSort(child, optimizeGlobalSort = true)))
-        }
-
-      case s @ Sort(orders, true, child, _) =>
-        val newChild = recursiveRemoveSort(child, optimizeGlobalSort = false)
-        if (optimizeGlobalSort) {
-          // For this case, the upper sort is local so the ordering of present sort is unnecessary,
-          // so here we only preserve its output partitioning using `RepartitionByExpression`.
-          // We should use `None` as the optNumPartitions so AQE can coalesce shuffle partitions.
-          // This behavior is same with original global sort.
-          RepartitionByExpression(orders, newChild, None)
-        } else {
-          s.withNewChildren(Seq(newChild))
+          s.withNewChildren(Seq(recursiveRemoveSort(child)))
         }
 
       case _ =>
-        plan.withNewChildren(plan.children.map(recursiveRemoveSort(_, optimizeGlobalSort = false)))
+        plan.withNewChildren(plan.children.map(recursiveRemoveSort))
     }
   }
 }

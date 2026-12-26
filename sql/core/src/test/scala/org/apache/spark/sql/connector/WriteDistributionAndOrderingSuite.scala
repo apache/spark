@@ -21,9 +21,10 @@ package org.apache.spark.sql.connector
 import java.sql.Date
 import java.util.Collections
 
-import org.apache.spark.sql.{catalyst, AnalysisException, DataFrame, Row}
+import org.apache.spark.sql.{catalyst, AnalysisException, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions.{ApplyFunctionExpression, Cast, Literal, TransformExpression}
 import org.apache.spark.sql.catalyst.expressions.objects.Invoke
+import org.apache.spark.sql.catalyst.plans.logical.{AppendData, Offset, Sort}
 import org.apache.spark.sql.catalyst.plans.physical
 import org.apache.spark.sql.catalyst.plans.physical.{CoalescedBoundary, CoalescedHashPartitioning, HashPartitioning, RangePartitioning, UnknownPartitioning}
 import org.apache.spark.sql.connector.catalog.{Column, Identifier}
@@ -513,6 +514,41 @@ class WriteDistributionAndOrderingSuite extends DistributionAndOrderingSuiteBase
       writeCommand = command,
       // if the number of partitions is specified, we expect query to fail
       expectAnalysisException = targetNumPartitions.isDefined)
+  }
+
+  test("unspecified distribution and local sort above an offset of locally sorted rows") {
+    // A non-root offset reads a single-partition shuffle in any block order: the write must sort.
+    val tableOrdering = Array[SortOrder](
+      sort(FieldReference("data"), SortDirection.ASCENDING, NullOrdering.NULLS_FIRST))
+    catalog.createTable(ident, columns, Array.empty, emptyProps,
+      Distributions.unspecified(), tableOrdering, None, None)
+    val df = spark.range(0, 30, 1, 3)
+      .selectExpr("id", "CAST(id % 3 AS STRING) AS data", "DATE'2021-01-01' AS day")
+      .sortWithinPartitions("data").offset(1)
+    def tableIds(): Seq[Long] =
+      spark.table(tableNameAsString).select("id").collect().map(_.getLong(0)).toSeq
+    Seq(true, false).foreach { aqe =>
+      val idsBefore = tableIds()
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+        var writePlan: SparkPlan = null
+        val writeQuery = QueryTest.withQueryExecutionsCaptured(spark) {
+          writePlan = execute(df.writeTo(tableNameAsString).append())
+        }.map(_.optimizedPlan).collectFirst { case a: AppendData => a.query }
+        assert(writeQuery match {
+          case Some(Sort(Seq(order), false, child, _)) => child.exists(_.isInstanceOf[Offset]) &&
+            order.references.map(_.name).toSeq == Seq("data")
+          case _ => false
+        }, s"The write must sort by data above the offset:\n$writeQuery")
+        assert(writePlan.outputOrdering.flatMap(_.references.map(_.name)) == Seq("data"),
+          s"The rows must reach the write sorted by data:\n$writePlan")
+      }
+      // Each append writes 29 distinct ids of the 30 rows, but which row the offset skips can
+      // differ between appends: its ids are those of the table after it less those before it.
+      val written = tableIds().diff(idsBefore)
+      assert(written.length == 29 && written.distinct.length == written.length &&
+        written.forall(id => id >= 0 && id < 30),
+        s"Expected the append to write 29 distinct ids of the 30 rows: ${written.sorted}")
+    }
   }
 
   test("unspecified distribution and no sort: append") {

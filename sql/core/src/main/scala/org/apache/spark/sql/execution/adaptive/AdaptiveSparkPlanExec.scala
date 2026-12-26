@@ -889,6 +889,16 @@ case class AdaptiveSparkPlanExec(
     withFinalPlanUpdate(_.execute())
   }
 
+  /**
+   * Runs this plan as `execute()` does, except that it neither reads nor fills the RDD that
+   * `execute()` caches, and also returns the final plan of this run, which produced the RDD.
+   * Another run of this plan, e.g. by another action of the same Dataset, can replace
+   * `executedPlan` and reset `isFinalPlan` meanwhile.
+   */
+  private[sql] def executeWithFinalPlan(): (RDD[InternalRow], SparkPlan) = executeQuery {
+    withFinalPlanUpdate(finalPlan => (finalPlan.execute(), finalPlan))
+  }
+
   override def doExecuteColumnar(): RDD[ColumnarBatch] = {
     withFinalPlanUpdate(_.executeColumnar())
   }

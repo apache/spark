@@ -230,8 +230,11 @@ case class UnionLoopExec(
               val optimizedPlan = prevDF.queryExecution.optimizedPlan
               val (stats, constraints) = rewriteStatsAndConstraints(r, optimizedPlan,
                 sameOutput = false)
+              // The copy replaces the output, and the layout of the rows would still refer to the
+              // output of `logicalRDD`, so it is not kept.
               logicalRDD.copy(output = r.output)(
-                prevDF.sparkSession, stats, constraints, fromCheckpoint = false)
+                prevDF.sparkSession, stats, constraints, fromCheckpoint = false,
+                originLayout = None)
           }
       }
 

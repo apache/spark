@@ -41,8 +41,10 @@ import org.apache.spark.sql.catalyst.DeserializerBuildHelper.createDeserializerF
 import org.apache.spark.sql.catalyst.SerializerBuildHelper.createSerializerForString
 import org.apache.spark.sql.catalyst.encoders.{AgnosticEncoders, AgnosticExpressionPathEncoder, ExpressionEncoder, OuterScopes}
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.{BoxedIntEncoder, ProductEncoder}
-import org.apache.spark.sql.catalyst.expressions.{CodegenObjectFactoryMode, Expression, GenericRowWithSchema}
+import org.apache.spark.sql.catalyst.expressions.{CodegenObjectFactoryMode, Descending, Expression, GenericRowWithSchema, SortOrder}
 import org.apache.spark.sql.catalyst.plans.JoinType
+import org.apache.spark.sql.catalyst.plans.logical.Offset
+import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, PartitioningCollection, RangePartitioning, UnknownPartitioning}
 import org.apache.spark.sql.catalyst.trees.DataFrameQueryContext
 import org.apache.spark.sql.catalyst.util.{sideBySide, DateTimeUtils}
 import org.apache.spark.sql.execution.{LogicalRDD, RDDScanExec, SQLExecution}
@@ -2000,6 +2002,129 @@ class DatasetSuite extends SharedSparkSession
       .orderBy(single("id")).select(single("id"))
     checkAnswer(sorted, (0L until 16L).flatMap(i => Seq.fill(8)(Row(i))))
     cached.unpersist()
+  }
+
+  test("checkpoint reports how its rows are laid out across partitions") {
+    val input = spark.range(0, 20, 1, 4).select(($"id" % 5).as("a"), $"id".as("b"))
+    def holdsAcross(rdd: LogicalRDD): Boolean =
+      Offset.holdsAcross(rdd.outputOrdering, rdd.partitionLayout)
+    // The range keys of `rdd` as output columns, with whether they are exact.
+    def rangeKeys(rdd: LogicalRDD): Option[(Seq[String], Boolean)] = rdd.partitionLayout.collect {
+      case Offset.RangeKeys(keys, exact) => (keys.map(_.child.references.head.name), exact)
+    }
+    def keysOnOutput(rdd: LogicalRDD): Boolean = rdd.partitionLayout.toSeq.flatMap {
+      case Offset.RangeKeys(keys, _) => keys.flatMap(_.references)
+      case _ => Nil
+    }.forall(rdd.outputSet.contains)
+    withTempDir { dir =>
+      val originalCheckpointDir = spark.sparkContext.checkpointDir // It can be None.
+      spark.sparkContext.setCheckpointDir(dir.getCanonicalPath)
+      try {
+        Seq(true, false).foreach { reliable =>
+          // With AQE, coalescing reads the 20 rows of a global sort as one partition.
+          def checkpoint(df: classic.DataFrame, aqe: Boolean): LogicalRDD =
+            withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+                SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "true") {
+              val cp = if (reliable) df.checkpoint() else df.localCheckpoint()
+              cp.logicalPlan.asInstanceOf[LogicalRDD]
+            }
+          // Without AQE, the checkpoint of a global sort keeps its range partitioning and ordering.
+          val sorted = checkpoint(input.orderBy($"a"), aqe = false)
+          assert(sorted.outputPartitioning.isInstanceOf[RangePartitioning])
+          assert(rangeKeys(sorted).contains((Seq("a"), true)) && holdsAcross(sorted))
+          val copy = sorted.newInstance()
+          assert(copy.partitionLayout.exists(_.isInstanceOf[Offset.RangeKeys]) &&
+            holdsAcross(copy) && keysOnOutput(copy))
+          // With AQE, no partitioning or ordering, but the layout of the final plan: one partition.
+          val adaptive = checkpoint(input.orderBy($"a"), aqe = true)
+          assert(adaptive.outputPartitioning == UnknownPartitioning(0))
+          assert(adaptive.outputOrdering.isEmpty && adaptive.rdd.getNumPartitions == 1 &&
+            adaptive.partitionLayout.contains(Offset.OnePartition))
+          // A Project that drops the later key `b` of a global sort reports no partitioning but
+          // the ordering by `a`; the plan that produced the rows gives inexact range keys by `a`.
+          val projected = checkpoint(input.orderBy($"a", $"b").select($"a"), aqe = false)
+          assert(projected.outputPartitioning ==
+            UnknownPartitioning(spark.sessionState.conf.numShufflePartitions))
+          assert(projected.outputOrdering.map(_.references) == Seq(projected.outputSet))
+          assert(rangeKeys(projected).contains((Seq("a"), false)) && holdsAcross(projected))
+          val renewed = projected.newInstance()
+          assert(rangeKeys(renewed).contains((Seq("a"), false)) && holdsAcross(renewed) &&
+            keysOnOutput(renewed))
+          // A range is range partitioned by its ordering, or in a single partition.
+          Seq(4, 1).foreach { numSlices =>
+            val range = checkpoint(spark.range(0, 20, 1, numSlices).toDF(), aqe = true)
+            assert(range.outputPartitioning.isInstanceOf[RangePartitioning] == (numSlices > 1) &&
+              range.outputPartitioning.numPartitions == numSlices)
+            assert(range.partitionLayout.contains(if (numSlices > 1) {
+              Offset.RangeKeys(range.outputOrdering, exact = true)
+            } else {
+              Offset.OnePartition
+            }) && holdsAcross(range))
+          }
+          // Sorted within each partition only, with no layout in the partitioning or the plan.
+          val local = checkpoint(input.repartition(4, $"a").sortWithinPartitions($"a"), aqe = false)
+          assert(local.outputOrdering.nonEmpty && local.partitionLayout.isEmpty &&
+            !holdsAcross(local))
+          // Range partitioned by `a` and `b`: by `a` holds across, by `a` and `b` descending not.
+          val prefix = checkpoint(
+            input.repartitionByRange(4, $"a", $"b").sortWithinPartitions($"a"), aqe = false)
+          assert(rangeKeys(prefix).contains((Seq("a", "b"), true)) && holdsAcross(prefix))
+          assert(!Offset.holdsAcross(
+            prefix.outputOrdering :+ SortOrder(prefix.output(1), Descending),
+            prefix.partitionLayout))
+          // Range partitioned with no ordering.
+          val unordered = checkpoint(input.repartitionByRange(4, $"b"), aqe = false)
+          assert(unordered.outputOrdering.isEmpty &&
+            rangeKeys(unordered).contains((Seq("b"), true)))
+          // With the legacy flag, the checkpoint records the first partitioning, and no layout.
+          withSQLConf(SQLConf.LEGACY_OFFSET_INHERITS_LOCAL_ORDERING.key -> "true") {
+            val legacyProjected = checkpoint(input.orderBy($"a", $"b").select($"a"), aqe = false)
+            assert(legacyProjected.outputPartitioning == projected.outputPartitioning &&
+              legacyProjected.outputOrdering.nonEmpty && legacyProjected.partitionLayout.isEmpty)
+            val legacyAdaptive = checkpoint(input.orderBy($"a"), aqe = true)
+            assert(legacyAdaptive.outputPartitioning == UnknownPartitioning(0) &&
+              legacyAdaptive.partitionLayout.isEmpty)
+          }
+        }
+      } finally spark.sparkContext.checkpointDir = originalCheckpointDir
+    }
+  }
+
+  test("checkpoint records its first partitioning and the range partitioning of its ordering") {
+    // No shuffle, so no AQE. The first leaf of its partitioning is by `x`, not its order by `id`.
+    val df = spark.range(0, 40, 1, 4).select($"id", $"id".as("x"), ($"id" % 3).as("p"))
+      .sortWithinPartitions($"id", $"p")
+    val executed = df.queryExecution.executedPlan.outputPartitioning
+    val leaves = PartitioningCollection.flatten(executed)
+    assert(leaves.length > 1 && leaves.head.asInstanceOf[RangePartitioning].ordering.head.child
+      .references.map(_.name).toSet == Set("x"), executed)
+    // Whether `p` is a range partitioning into 4 partitions by the output column at `index`.
+    def isRangeBy(index: Int, rdd: LogicalRDD)(p: Partitioning): Boolean = p match {
+      case RangePartitioning(Seq(order), 4) => order.child.semanticEquals(rdd.output(index))
+      case _ => false
+    }
+    val cp = df.localCheckpoint()
+    val rdd = cp.logicalPlan.asInstanceOf[LogicalRDD]
+    // The first leaf, by `x`, and the range partitioning by `id` that agrees with the ordering.
+    assert(rdd.outputPartitioning match {
+      case PartitioningCollection(Seq(first, agreeing)) =>
+        isRangeBy(1, rdd)(first) && isRangeBy(0, rdd)(agreeing)
+      case _ => false
+    }, rdd.outputPartitioning)
+    // An aggregate by `x` reads the partitions of the checkpoint without a shuffle.
+    val counts = cp.groupBy($"x").count()
+    checkAnswer(counts, (0L until 40L).map(x => Row(x, 1L)))
+    val countsPlan = counts.queryExecution.executedPlan
+    assert(collect(countsPlan) { case s: ShuffleExchangeExec => s }.isEmpty, countsPlan)
+    val offset = cp.offset(5).sortWithinPartitions($"id", $"p")
+    val plan = offset.queryExecution.optimizedPlan
+    assert(plan.isInstanceOf[Offset], s"The sort above the offset should be removed:\n$plan")
+    assert(offset.collect().toSeq === (5L until 40L).map(id => Row(id, id, id % 3)))
+    // With the legacy flag, the checkpoint records the first leaf only.
+    withSQLConf(SQLConf.LEGACY_OFFSET_INHERITS_LOCAL_ORDERING.key -> "true") {
+      val legacy = df.localCheckpoint().logicalPlan.asInstanceOf[LogicalRDD]
+      assert(isRangeBy(1, legacy)(legacy.outputPartitioning), legacy.outputPartitioning)
+    }
   }
 
   test("Dataset().localCheckpoint() lazy with StorageLevel") {

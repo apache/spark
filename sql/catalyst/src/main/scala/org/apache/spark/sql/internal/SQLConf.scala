@@ -10593,6 +10593,20 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_OFFSET_INHERITS_LOCAL_ORDERING =
+    buildConf("spark.sql.legacy.offsetInheritsLocalOrdering")
+      .internal()
+      .doc("When true, OFFSET reports the output ordering of its input also when that ordering " +
+        "holds only within each partition, as after SORT BY, and a checkpoint, a recursive CTE " +
+        "iteration or a foreachBatch DataFrame records only the first partitioning that the " +
+        "plan of its query reports, as before Spark 4.5. A sort above such an OFFSET may then " +
+        "be removed, and a partitioned write or a Data Source V2 write that requires an " +
+        "ordering may skip its sort, although the rows are not sorted.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val LAZY_SET_OPERATOR_OUTPUT = buildConf("spark.sql.lazySetOperatorOutput.enabled")
     .internal()
     .doc(
