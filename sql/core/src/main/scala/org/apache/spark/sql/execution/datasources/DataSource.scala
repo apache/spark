@@ -42,6 +42,7 @@ import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.catalog.TableProvider
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.{QueryExecution, SparkPlan}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.command.{DataWritingCommand, DataWritingCommandExec}
 import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
 import org.apache.spark.sql.execution.datasources.jdbc.JdbcRelationProvider
@@ -578,12 +579,15 @@ case class DataSource(
         // An extension can replace the command in the physical plan (e.g. with a native writer),
         // and then nothing calls `beforeWrite` during the write. Call it before such a write.
         val callBeforeWriteIfReplaced = (plan: SparkPlan) => {
-          val runsCommand = plan.exists {
+          // AQE plans the command inside `AdaptiveSparkPlanExec`, which is a leaf node, when the
+          // query has a shuffle or a subquery. Look for the command in the plan that it runs.
+          def runsCommand(p: SparkPlan): Boolean = p.exists {
             case DataWritingCommandExec(c, _) =>
               c.getTagValue(InsertIntoHadoopFsRelationCommand.BEFORE_WRITE_JOB).isDefined
+            case a: AdaptiveSparkPlanExec => runsCommand(a.executedPlan)
             case _ => false
           }
-          if (!runsCommand) beforeWrite()
+          if (!runsCommand(plan)) beforeWrite()
         }
         QueryExecution.runCommand(
           sparkSession, cmd, "file source write", beforeExecution = callBeforeWriteIfReplaced)
