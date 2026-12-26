@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.PythonUDF.{correctEvalType, isScalarPythonUDF}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression.hasCorrelatedSubquery
 import org.apache.spark.sql.catalyst.expressions.aggregate._
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.expressions.variant.CanonicalizeVariant
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, PhysicalOperation}
 import org.apache.spark.sql.catalyst.plans._
@@ -4131,7 +4132,7 @@ object ConvertToLocalRelation extends Rule[LogicalPlan] {
     // for the other evaluators on the driver, see LoadFileContent.readsFile.
     case Project(projectList, LocalRelation(output, data, isStreaming, stream))
         if !projectList.exists(hasUnevaluableExpr) &&
-          !projectList.exists(_.containsPattern(LOAD_FILE_CONTENT)) =>
+          !projectList.exists(LoadFileContent.readsFile) =>
       val freshProjectList = projectList.map(
         _.freshCopyIfContainsStatefulExpression().asInstanceOf[NamedExpression])
       val projection = new InterpretedMutableProjection(freshProjectList, output)
@@ -4149,7 +4150,7 @@ object ConvertToLocalRelation extends Rule[LogicalPlan] {
       LocalRelation(output, data.take(limit), isStreaming, stream)
 
     case Filter(condition, LocalRelation(output, data, isStreaming, stream))
-        if !hasUnevaluableExpr(condition) && !condition.containsPattern(LOAD_FILE_CONTENT) =>
+        if !hasUnevaluableExpr(condition) && !LoadFileContent.readsFile(condition) =>
       val freshCondition = condition.freshCopyIfContainsStatefulExpression()
       val predicate = Predicate.create(freshCondition, output)
       predicate.initialize(0)

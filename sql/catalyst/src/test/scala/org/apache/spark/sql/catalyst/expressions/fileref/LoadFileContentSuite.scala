@@ -26,10 +26,11 @@ import org.apache.hadoop.fs.{FileStatus, FSDataInputStream, Path, RawLocalFileSy
 
 import org.apache.spark.{SparkFunSuite, SparkRuntimeException, TaskContext}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, BoundReference, Cast, CodegenObjectFactoryMode, EqualTo, ExpressionEvalHelper, GenericInternalRow, Literal, ScalarSubquery}
+import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
+import org.apache.spark.sql.catalyst.expressions.{Alias, BoundReference, Cast, CodegenObjectFactoryMode, EqualTo, ExpressionEvalHelper, GenericInternalRow, Literal, ScalarSubquery, ScalaUDF}
 import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, Project}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BinaryType, FileType, IntegerType, StringType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, FileType, IntegerType, StringType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -258,6 +259,41 @@ class LoadFileContentSuite extends SparkFunSuite with ExpressionEvalHelper {
     val filter = EqualTo(Literal("x"), subquery)
     assert(LoadFileContent.readsFile(filter))
     assert(!LoadFileContent.readsFileInExpression(filter))
+  }
+
+  test("readsFile recognizes resolved Scala UDFs whose arguments or results hold FILE") {
+    val fileArgument = ScalaUDF((_: Any) => "x", StringType,
+      Seq(BoundReference(0, FileType(), nullable = true)))
+    val fileResult = ScalaUDF(() => null, FileType(), Nil)
+    val nestedFileResult = ScalaUDF(() => null, ArrayType(FileType()), Nil)
+    val plainUdf = ScalaUDF((_: Int) => "x", StringType,
+      Seq(BoundReference(0, IntegerType, nullable = true)))
+    val unresolvedUdf = ScalaUDF((_: Int) => null, FileType(), Seq(UnresolvedAttribute("f")))
+
+    for (udf <- Seq(fileArgument, fileResult, nestedFileResult)) {
+      assert(LoadFileContent.readsFile(udf))
+      assert(LoadFileContent.readsFileInExpression(udf))
+    }
+    assert(!LoadFileContent.readsFile(plainUdf))
+    assert(!LoadFileContent.readsFile(unresolvedUdf))
+
+    // A resolved FILE UDF nested in the arguments of a UDF without FILE types, and among the
+    // arguments of an unresolved UDF.
+    val nestedArgument = ScalaUDF((_: Any) => "x", StringType, Seq(fileArgument))
+    val unresolvedParent = ScalaUDF((_: Any, _: Any) => "x", StringType,
+      Seq(fileResult, UnresolvedAttribute("g")))
+    assert(!unresolvedParent.resolved)
+    for (udf <- Seq(nestedArgument, unresolvedParent)) {
+      assert(LoadFileContent.readsFile(udf))
+      assert(LoadFileContent.readsFileInExpression(udf))
+    }
+
+    val subqueryUdf = ScalaUDF((_: Any) => "x", StringType,
+      Seq(Literal.create(null, FileType())))
+    val subquery = ScalarSubquery(Project(Seq(Alias(subqueryUdf, "s")()), LocalRelation()))
+    val expression = EqualTo(Literal("x"), subquery)
+    assert(LoadFileContent.readsFile(expression))
+    assert(!LoadFileContent.readsFileInExpression(expression))
   }
 
   test("TRY_CAST does not turn an interrupted read into NULL") {

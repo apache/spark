@@ -393,6 +393,12 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
       cause = null)
   }
 
+  def fileRefStorageUnavailableError(method: String): SparkUnsupportedOperationException = {
+    new SparkUnsupportedOperationException(
+      errorClass = "FILE_TYPE_STORAGE_UNAVAILABLE",
+      messageParameters = Map("method" -> s"FileRef.$method"))
+  }
+
   def checkObjectTypeEnabled(): Unit = {
     if (!SqlApiConf.get.objectTypeEnabled) {
       throw objectTypeNotEnabledError()

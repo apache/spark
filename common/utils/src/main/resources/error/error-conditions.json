@@ -3394,6 +3394,12 @@
     ],
     "sqlState" : "42601"
   },
+  "FILE_TYPE_STORAGE_UNAVAILABLE" : {
+    "message" : [
+      "<method> is not available in this JVM, which has no storage for FILE values. It is available where Spark SQL runs, such as on the driver of a Spark application and in its UDFs."
+    ],
+    "sqlState" : "0A000"
+  },
   "FILE_TYPE_UNKNOWN_WRITE" : {
     "message" : [
       "Column(s) <colNames> contain a FILE without the EXTERNAL qualifier, which a table cannot store."
@@ -3432,6 +3438,39 @@
       }
     },
     "sqlState" : "0A000"
+  },
+  "FILE_TYPE_WRITE_ERROR" : {
+    "message" : [
+      "Cannot write the file of a FileRef to path <path>."
+    ],
+    "subClass" : {
+      "DESTINATION_EXISTS" : {
+        "message" : [
+          "A file already exists at the path, and the write leaves it unchanged."
+        ]
+      },
+      "FAILED_TO_WRITE_FILE" : {
+        "message" : [
+          "Cause: <cause>."
+        ]
+      },
+      "INVALID_DESTINATION_PATH" : {
+        "message" : [
+          "The path is not a valid destination path. Cause: <cause>."
+        ]
+      },
+      "INVALID_LOCAL_FILE" : {
+        "message" : [
+          "The local file <localFile> does not exist, is not a regular file, or cannot be read."
+        ]
+      },
+      "WRITE_UNAUTHORIZED" : {
+        "message" : [
+          "Not authorized to write the file."
+        ]
+      }
+    },
+    "sqlState" : "22KD1"
   },
   "FLATMAPGROUPSWITHSTATE_USER_FUNCTION_ERROR" : {
     "message" : [

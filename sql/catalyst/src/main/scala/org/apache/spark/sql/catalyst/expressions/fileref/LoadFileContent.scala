@@ -24,9 +24,10 @@ import org.apache.spark.{SparkConf, SparkEnv, SparkException, SparkThrowable, Ta
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.deploy.SparkHadoopUtil
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{ExpectsInputTypes, Expression, UnaryExpression}
+import org.apache.spark.sql.catalyst.expressions.{
+  ExpectsInputTypes, Expression, ScalaUDF, SubqueryExpression, UnaryExpression}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
-import org.apache.spark.sql.catalyst.trees.TreePattern.{LOAD_FILE_CONTENT, TreePattern}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{LOAD_FILE_CONTENT, SCALA_UDF, TreePattern}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{AbstractDataType, BinaryType, DataType, FileType}
 import org.apache.spark.util.{SerializableConfiguration, Utils}
@@ -184,7 +185,8 @@ case class LoadFileContent(
 object LoadFileContent {
 
   /**
-   * Whether evaluating `e` reads a file. A planner that evaluates a deterministic expression on
+   * Whether evaluating `e` reads a file: it contains a FILE cast or a resolved Scala or Java UDF
+   * whose arguments or result hold a FILE. A planner that evaluates a deterministic expression on
    * the driver while a query is analyzed, optimized or explained checks this first, so that no
    * file is read there. What each does with such an expression:
    *  - Partition pruning of V1 and V2 file sources and of Hive tables, DSv2 partition
@@ -202,14 +204,28 @@ object LoadFileContent {
    * applies the filter to partitions. The pattern check here includes subquery plans. A
    * maintainer who adds an evaluator on the driver adds it to this list.
    */
-  def readsFile(e: Expression): Boolean = e.containsPattern(LOAD_FILE_CONTENT)
+  def readsFile(e: Expression): Boolean = {
+    e.containsPattern(LOAD_FILE_CONTENT) || (e.containsPattern(SCALA_UDF) &&
+      (hasFileUdf(e) || e.collect { case subquery: SubqueryExpression => subquery.plan }
+        .exists(_.collectWithSubqueries { case plan => plan.expressions }.flatten
+          .exists(hasFileUdf))))
+  }
 
   /**
    * Whether the expression itself reads a file, excluding any subquery plans. The pattern check
    * settles the common case of no read without walking the expression.
    */
   def readsFileInExpression(e: Expression): Boolean =
-    readsFile(e) && e.exists(_.isInstanceOf[LoadFileContent])
+    e.containsAnyPattern(LOAD_FILE_CONTENT, SCALA_UDF) && e.exists {
+      case _: LoadFileContent => true
+      case udf: ScalaUDF if udf.resolved => ScalaUDF.holdsFile(udf)
+      case _ => false
+    }
+
+  private def hasFileUdf(e: Expression): Boolean = e.exists {
+    case udf: ScalaUDF if udf.resolved => ScalaUDF.holdsFile(udf)
+    case _ => false
+  }
 
   private def isDeterministicReadError(e: SparkThrowable with Throwable): Boolean = {
     e.getCondition match {
@@ -243,7 +259,7 @@ object LoadFileContent {
   // Used when no analyzer bound the Hadoop configuration of the session, as for an expression that
   // was built directly rather than by the analysis of a query. The reads of an analyzed plan on
   // the driver, such as the projection of a top-N collect, use the bound configuration.
-  private def fallbackHadoopConf(): Configuration = {
+  private[fileref] def fallbackHadoopConf(): Configuration = {
     val sparkConf = Option(SparkEnv.get).map(_.conf).getOrElse(new SparkConf(false))
     val conf = SparkHadoopUtil.get.newConfiguration(sparkConf)
     val hadoopPrefix = "spark.hadoop."
