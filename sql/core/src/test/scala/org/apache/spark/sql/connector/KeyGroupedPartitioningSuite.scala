@@ -6725,13 +6725,47 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-63200: a zero-partition layout cannot serve as a one-side shuffle target") {
+    withTable("testcat.ns.a", "testcat.ns.b", "testcat.ns.c") {
+      val cols = Array(Column.create("id", IntegerType))
+      createTable("a", cols, Array(identity("id")))
+      createTable("b", cols, Array(identity("id")))
+      createTable("c", cols, Array.empty)
+      sql("INSERT INTO testcat.ns.a VALUES (1), (2)")
+      sql("INSERT INTO testcat.ns.b VALUES (3), (4)")
+      sql("INSERT INTO testcat.ns.c VALUES (5), (6)")
+
+      // The inner join has no common keys. Shuffling c onto its empty layout would drop
+      // both rows with no reduce tasks, or divide by zero when AQE materializes the shuffle.
+      val numPartitions = 4
+      Seq(false, true).foreach { aqe =>
+        withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+            SQLConf.SHUFFLE_PARTITIONS.key -> numPartitions.toString,
+            SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTITION_FILTER_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+            SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
+          val df = sql(
+            """SELECT c.id FROM testcat.ns.c c LEFT OUTER JOIN (
+              |  SELECT a.id FROM testcat.ns.a a JOIN testcat.ns.b b ON a.id = b.id
+              |) d ON c.id = d.id""".stripMargin)
+          val plan = df.queryExecution.executedPlan
+          assert(collectGroupPartitions(plan).count(_.outputPartitioning.numPartitions == 0) == 2)
+          val exchanges = allExchanges(plan)
+          assert(exchanges.size == 2)
+          assert(exchanges.forall(_.outputPartitioning.numPartitions == numPartitions))
+          checkAnswer(df, Seq(Row(5), Row(6)))
+          assert(satisfiesRequirements(plan))
+        }
+      }
+    }
+  }
+
   test("SPARK-59187: a shuffled side keeps its own struct field names over shared empty keys") {
-    // End to end because the point is that the planner reaches this shape, not that two hand-built
-    // partitionings agree. `createPartitioning` puts the other child's expressions over this side's
-    // keys, so the two members of the join's partitioning carry `struct<a:int>` and `struct<b:int>`
-    // over one shared key list. Struct equality ignores field names, so the join is legal, and with
-    // the keys pruned to nothing each member answers for its key types from its own expressions.
-    // The two answers describe the same key space and must not be held against each other.
+    // Shuffle c1 onto a1's nonempty layout, then prune their shared layout to nothing by
+    // joining with b1. The two members must still agree on the key space even though their
+    // expressions carry struct<a:int> and struct<b:int>.
     withTable("a1", "b1", "c1") {
       createTable("a1", Array(Column.create("id", structA)), Array(identity("id")))
       sql("INSERT INTO testcat.ns.a1 VALUES (named_struct('a', 1))")
@@ -6740,26 +6774,29 @@ class KeyGroupedPartitioningSuite
       createTable("c1", Array(Column.create("k", structB)), Array.empty)
       sql("INSERT INTO testcat.ns.c1 VALUES (named_struct('b', 1))")
 
-      withSQLConf(
-          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
-          SQLConf.V2_BUCKETING_PARTITION_FILTER_ENABLED.key -> "true",
-          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
-        // The GROUP BY is what asks the join for its `outputPartitioning`.
-        val df = sql(
-          """SELECT id, count(*) FROM (
-            |  SELECT j.id, c1.k FROM
-            |    (SELECT a1.id AS id FROM testcat.ns.a1 JOIN testcat.ns.b1 ON a1.id = b1.id) j
-            |    JOIN testcat.ns.c1 ON j.id = c1.k
-            |) GROUP BY id
-            |""".stripMargin)
-        val plan = df.queryExecution.executedPlan
-        val members = keyedPartitioningsOf(collect(plan) { case j: SortMergeJoinExec => j })
-        assert(members.map(_.expressions).distinct.size > 1,
-          "test setup: a join reports the two sides' expressions over one layout")
-        assert(members.map(_.keyDataTypes).distinct.size === 1,
-          "and they answer for one key space, whatever each side calls its struct field")
-        checkAnswer(df, Nil)
+      Seq(false, true).foreach { aqe =>
+        withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+            SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTITION_FILTER_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+            SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
+          val df = sql(
+            """SELECT j.id, j.k FROM
+              |  (SELECT a1.id, c1.k FROM testcat.ns.a1 JOIN testcat.ns.c1 ON a1.id = c1.k) j
+              |  JOIN testcat.ns.b1 ON j.id = b1.id
+              |""".stripMargin)
+          val plan = df.queryExecution.executedPlan
+          assert(keyedPartitioningsOf(allExchanges(plan)).exists(_.numPartitions > 0))
+          val members = keyedPartitioningsOf(collectAllGroupPartitions(plan))
+            .filter(_.partitionKeys.isEmpty)
+          assert(members.flatMap(_.expressions.map(_.dataType)).toSet == Set(structA, structB))
+          assert(members.map(_.expressions).distinct.size > 1,
+            "test setup: a join reports the two sides' expressions over one layout")
+          assert(members.map(_.keyDataTypes).distinct.size === 1,
+            "and they answer for one key space, whatever each side calls its struct field")
+          checkAnswer(df, Nil)
+        }
       }
     }
   }
