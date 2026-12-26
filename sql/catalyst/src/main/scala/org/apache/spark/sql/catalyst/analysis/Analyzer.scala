@@ -2617,8 +2617,8 @@ class Analyzer(
             f
           } else {
             // A system builtin cannot be persistent, and the lookup below would reject the
-            // `system` catalog, so report the disabled preview type first.
-            if (nameParts.size == 3) functionResolution.checkPreviewBuiltinEnabled(nameParts)
+            // `system` catalog, so report the disabled type first.
+            if (nameParts.size == 3) functionResolution.checkTypeBuiltinEnabled(nameParts)
 
             // Might be a persistent function - compute full name and check cache first
             val CatalogAndIdentifier(catalog, ident) =
@@ -2650,7 +2650,7 @@ class Analyzer(
                   throw QueryCompilationErrors.notAScalarFunctionError(nameParts.mkString("."), f)
 
                 case FunctionType.NotFound =>
-                  functionResolution.checkPreviewBuiltinEnabled(nameParts)
+                  functionResolution.checkTypeBuiltinEnabled(nameParts)
                   val searchPath =
                     functionResolution.sqlResolutionPathEntriesForAnalysis.map(_.quoted)
                   throw QueryCompilationErrors.unresolvedRoutineError(

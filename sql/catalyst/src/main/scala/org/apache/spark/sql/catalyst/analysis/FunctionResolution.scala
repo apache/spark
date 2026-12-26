@@ -245,7 +245,7 @@ class FunctionResolution(
           case None =>
         }
       }
-      checkPreviewBuiltinEnabled(unresolvedFunc.nameParts)
+      checkTypeBuiltinEnabled(unresolvedFunc.nameParts)
       throw QueryCompilationErrors.unresolvedRoutineError(
         unresolvedFunc.nameParts,
         sqlResolutionPathEntriesForAnalysis.map(toSQLId),
@@ -253,11 +253,11 @@ class FunctionResolution(
     }
   }
 
-  /** Report a disabled preview type when a call would reach its builtin if enabled. */
-  private[analysis] def checkPreviewBuiltinEnabled(nameParts: Seq[String]): Unit = {
-    if (v1SessionCatalog.disabledPreviewBuiltin(nameParts.last) &&
+  /** Reports a disabled type when a call would reach one of its builtins if it were enabled. */
+  private[analysis] def checkTypeBuiltinEnabled(nameParts: Seq[String]): Unit = {
+    if (v1SessionCatalog.disabledTypeBuiltin(nameParts.last) &&
         resolutionCandidates(nameParts).exists(isSystemBuiltinCandidate)) {
-      v1SessionCatalog.checkPreviewBuiltinEnabled(nameParts.last)
+      v1SessionCatalog.checkTypeBuiltinEnabled(nameParts.last)
     }
   }
 
@@ -591,12 +591,12 @@ class FunctionResolution(
    * The name of the routed SQL/JSON built-in or the OBJECT constructor that this unqualified or
    * `builtin`-qualified call could refer to. `object` is left out only while
    * `spark.sql.objectType.enabled` is off and the stock constructor holds its built-in slot, see
-   * `SessionCatalog.disabledPreviewBuiltin`.
+   * `SessionCatalog.disabledTypeBuiltin`.
    */
   private def routedSqlJsonBuiltinName(nameParts: Seq[String]): Option[String] =
     starDisallowedBuiltinFunctions.find { name =>
       FunctionResolution.isUnqualifiedOrBuiltinFunctionName(nameParts, name)
-    }.filterNot(v1SessionCatalog.disabledPreviewBuiltin(_))
+    }.filterNot(v1SessionCatalog.disabledTypeBuiltin(_))
 
   /** Whether `candidate` is the stock `system.builtin.<name>` terminus of the PATH walk. */
   private def isSystemBuiltinCandidate(candidate: Seq[String]): Boolean =

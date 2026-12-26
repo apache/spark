@@ -69,7 +69,7 @@ object StoredExpressionFunctions {
 
   private def isBuiltin(name: String): Boolean =
     FunctionRegistry.builtin.functionExists(FunctionIdentifier(name)) &&
-      // Disabled preview builtins must not hide a user's function in stored expressions.
+      // The builtins of a disabled type must not hide a user's function in stored expressions.
       (SQLConf.get.objectTypeEnabled || !name.equalsIgnoreCase("object")) &&
       (SQLConf.get.isFileTypeEnabled ||
         !(name.equalsIgnoreCase("to_file") || name.equalsIgnoreCase("try_to_file")))
