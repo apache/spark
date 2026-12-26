@@ -14913,9 +14913,8 @@ class KeyGroupedPartitioningSuite
     }
   }
 
-  // The next two tests depend on SPARK-63130. Join equality ignores struct field names,
-  // but checkpoint analysis requires compatible field names in Coalesce.
-  // https://github.com/apache/spark/pull/61685
+  // Join equality ignores struct field names, but checkpoint analysis requires compatible
+  // field names in Coalesce.
   test("FULL OUTER keyed partitioning allows checkpointing with different struct field names") {
     withSQLConf(fullOuterKeyedConfs(): _*) {
       createTable("fo1", Array(Column.create("id", structA)), Array(identity("id")))
