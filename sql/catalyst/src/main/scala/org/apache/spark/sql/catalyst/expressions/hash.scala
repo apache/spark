@@ -39,7 +39,7 @@ import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.SchemaUtils
 import org.apache.spark.unsafe.Platform
 import org.apache.spark.unsafe.hash.Murmur3_x86_32
-import org.apache.spark.unsafe.types.{CalendarInterval, TimestampNanosVal, UTF8String}
+import org.apache.spark.unsafe.types.{CalendarInterval, TimestampNanosVal, UTF8String, VariantVal}
 import org.apache.spark.util.ArrayImplicits._
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -392,6 +392,8 @@ case class FarmFingerprint(child: Expression)
  *  - interval year to month:  it store int value of `months`, use murmur3 to hash the int
  *                             input with seed.
  *  - binary:                  use murmur3 to hash the bytes with seed.
+ *  - variant:                 hash the value bytes first, then use the result as the seed to hash
+ *                             the metadata bytes.
  *  - string:                  get the bytes of string and hash it.
  *  - time:                    it stores long value of `microseconds` since the midnight, use
  *                             murmur3 to hash the long input with seed.
@@ -528,6 +530,12 @@ abstract class HashExpression[E] extends Expression {
     val offset = "Platform.BYTE_ARRAY_OFFSET"
     s"$result = $hasherClassName.hashUnsafeBytes($b, $offset, $b.length, $result);"
   }
+
+  protected def genHashVariant(input: String, result: String): String =
+    s"""
+       |${genHashBytes(s"$input.getValue()", result)}
+       |${genHashBytes(s"$input.getMetadata()", result)}
+     """.stripMargin
 
   protected def genHashBoolean(input: String, result: String): String =
     genHashInt(s"$input ? 1 : 0", result)
@@ -709,6 +717,7 @@ abstract class HashExpression[E] extends Expression {
     case _: DayTimeIntervalType => genHashLong(input, result)
     case _: YearMonthIntervalType => genHashInt(input, result)
     case BinaryType | UuidType => genHashBytes(input, result)
+    case VariantType => genHashVariant(input, result)
     case st: StringType => genHashString(ctx, st, input, result)
     case ArrayType(et, containsNull) => genHashForArray(ctx, input, result, et, containsNull)
     case MapType(kt, vt, valueContainsNull) =>
@@ -740,6 +749,13 @@ abstract class InterpretedHashFunction {
   protected def hashLong(l: Long, seed: Long): Long
 
   protected def hashUnsafeBytes(base: AnyRef, offset: Long, length: Int, seed: Long): Long
+
+  protected def hashVariant(v: VariantVal, seed: Long): Long = {
+    val bytes = v.getValue
+    val metadata = v.getMetadata
+    val valueHash = hashUnsafeBytes(bytes, Platform.BYTE_ARRAY_OFFSET, bytes.length, seed)
+    hashUnsafeBytes(metadata, Platform.BYTE_ARRAY_OFFSET, metadata.length, valueHash)
+  }
 
   /**
    * This method is intended for callers using the old hash API and preserves compatibility for
@@ -888,6 +904,8 @@ abstract class InterpretedHashFunction {
           i += 1
         }
         result
+
+      case v: VariantVal => hashVariant(v, seed)
     }
   }
 }
@@ -1126,6 +1144,9 @@ case class HiveHash(children: Seq[Expression]) extends HashExpression[Int] {
   override protected def genHashBytes(b: String, result: String): String =
     s"$result = $hasherClassName.hashUnsafeBytes($b, Platform.BYTE_ARRAY_OFFSET, $b.length);"
 
+  override protected def genHashVariant(input: String, result: String): String =
+    throw QueryExecutionErrors.unsupportedDataTypeError(VariantType)
+
   override protected def genHashDecimal(
       ctx: CodegenContext,
       d: DecimalType,
@@ -1268,6 +1289,10 @@ object HiveHashFunction extends InterpretedHashFunction {
 
   override protected def hashUnsafeBytes(base: AnyRef, offset: Long, len: Int, seed: Long): Long = {
     HiveHasher.hashUnsafeBytes(base, offset, len)
+  }
+
+  override protected def hashVariant(v: VariantVal, seed: Long): Long = {
+    throw QueryExecutionErrors.unsupportedDataTypeError(VariantType)
   }
 
   private val HIVE_DECIMAL_MAX_PRECISION = 38

@@ -19,6 +19,7 @@ package org.apache.spark.sql.sources
 
 import java.io.File
 
+import org.apache.spark.SparkUnsupportedOperationException
 import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.BucketSpec
@@ -33,12 +34,59 @@ import org.apache.spark.tags.SlowSQLTest
 
 @SlowSQLTest
 class BucketedWriteWithoutHiveSupportSuite extends BucketedWriteSuite with SharedSparkSession {
+  import testImplicits._
+
   protected override def beforeAll(): Unit = {
     super.beforeAll()
     assert(spark.sparkContext.conf.get(CATALOG_IMPLEMENTATION) == "in-memory")
   }
 
   override protected def fileFormatsToTest: Seq[String] = Seq("parquet", "json")
+
+  // This test is not in `BucketedWriteSuite`, because the Hive variant of the suite also runs
+  // with ORC, which does not support VARIANT.
+  test("SPARK-63170: bucketed by VARIANT column") {
+    val df = Seq(1 -> "1", 2 -> "1.0").toDF("i", "json")
+      .selectExpr("i", "parse_json(json) AS v", "named_struct('v', parse_json(json)) AS s")
+
+    // The write is rejected however it is planned.
+    Seq(
+      Seq.empty,
+      Seq(SQLConf.PLANNED_WRITE_ENABLED.key -> "false"),
+      Seq(SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS.key -> "2"),
+      Seq(
+        SQLConf.PLAN_CHANGE_VALIDATION.key -> "false",
+        SQLConf.LIGHTWEIGHT_PLAN_CHANGE_VALIDATION.key -> "false")
+    ).foreach { confs =>
+      withSQLConf(confs: _*) {
+        for (source <- fileFormatsToTest) {
+          Seq("v", "s").foreach { bucketCol =>
+            withTable("bucketed_table") {
+              checkError(
+                exception = intercept[SparkUnsupportedOperationException](df.write
+                  .format(source)
+                  .bucketBy(8, bucketCol)
+                  .saveAsTable("bucketed_table")),
+                condition = "UNSUPPORTED_DATATYPE",
+                parameters = Map("typeName" -> "\"VARIANT\""))
+            }
+          }
+        }
+      }
+    }
+
+    // A VARIANT column that is not a bucket column does not affect the write.
+    for (source <- fileFormatsToTest) {
+      withTable("bucketed_table") {
+        df.write
+          .format(source)
+          .bucketBy(8, "i")
+          .saveAsTable("bucketed_table")
+
+        testBucketing(tableDir(), source, 8, Seq("i"), inputDF = df)
+      }
+    }
+  }
 }
 
 abstract class BucketedWriteSuite extends QueryTest {
