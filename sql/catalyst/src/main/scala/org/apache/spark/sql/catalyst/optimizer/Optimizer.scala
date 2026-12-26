@@ -437,7 +437,29 @@ abstract class Optimizer(catalogManager: CatalogManager)
       // At this point we have an optimized subquery plan that we are going to attach
       // to this subquery expression. Here we can safely remove any top level sort
       // in the plan as tuples produced by a subquery are un-ordered.
-      s.withNewPlan(removeTopLevelSort(newPlan))
+      val optimizedPlan = removeTopLevelSort(newPlan)
+      // Correlated predicates have already been pulled out of the subquery. Rules such as
+      // ReplaceDeduplicateWithAggregate can change the output attribute IDs during recursive
+      // optimization, leaving the pulled-up predicates with stale references. Preserve the
+      // referenced output IDs until the subquery is rewritten into a join.
+      val outputMapping = s.plan.output.zip(optimizedPlan.output)
+      val joinReferences = AttributeSet(s.children.drop(s.getOuterAttrs.size).flatMap(_.references))
+      val needsProject = outputMapping.exists { case (oldAttr, newAttr) =>
+        oldAttr.exprId != newAttr.exprId && joinReferences.contains(oldAttr)
+      }
+      val planWithStableOutput = if (needsProject) {
+        Project(outputMapping.map { case (oldAttr, newAttr) =>
+          if (oldAttr.exprId == newAttr.exprId) {
+            newAttr
+          } else {
+            Alias(newAttr, oldAttr.name)(exprId = oldAttr.exprId, qualifier = oldAttr.qualifier,
+              explicitMetadata = Some(oldAttr.metadata))
+          }
+        }, optimizedPlan)
+      } else {
+        optimizedPlan
+      }
+      s.withNewPlan(planWithStableOutput)
     }
 
     // optimizes subquery expressions, ignoring row-level operation conditions
