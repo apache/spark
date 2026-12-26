@@ -116,6 +116,13 @@ class SeriesStringOpsAdvMixin:
         self.check_func(lambda x: x.str.match("White", case=True))
         self.check_func(lambda x: x.str.match("BANANAS", flags=re.IGNORECASE))
 
+    def test_string_fullmatch(self):
+        self.check_func(lambda x: x.str.fullmatch("[0-9]+"))
+        self.check_func(lambda x: x.str.fullmatch("app"))
+        self.check_func(lambda x: x.str.fullmatch("apples|carrots", na=False))
+        self.check_func(lambda x: x.str.fullmatch("BANANAS", case=False))
+        self.check_func(lambda x: x.str.fullmatch("bananas", flags=re.IGNORECASE))
+
     def test_string_normalize(self):
         self.check_func(lambda x: x.str.normalize("NFC"))
         self.check_func(lambda x: x.str.normalize("NFKD"))

@@ -1439,6 +1439,93 @@ class StringMethods:
 
         return self._data.pandas_on_spark.transform_batch(pandas_match)
 
+    def fullmatch(
+        self,
+        pat: str,
+        case: Union[bool, _NoValueType] = _NoValue,
+        flags: Union[int, _NoValueType] = _NoValue,
+        na: Any = _NoValue,
+    ) -> "ps.Series":
+        """
+        Determine if each string entirely matches a regular expression.
+
+        Analogous to :func:`match`, but more strict, relying on
+        :func:`re.fullmatch` instead of :func:`re.match`.
+
+        Parameters
+        ----------
+        pat : str
+            Character sequence or regular expression.
+        case : bool, default True
+            If True, case sensitive.
+        flags : int, default 0 (no flags)
+            Flags to pass through to the re module, e.g. re.IGNORECASE.
+        na : default NaN
+            Fill value for missing values.
+
+        Returns
+        -------
+        Series of boolean values or object
+            A Series of boolean values indicating whether the given pattern
+            matches the entire string of each element of the Series.
+
+        Examples
+        --------
+        >>> s = ps.Series(['Mouse', 'dog', 'house and parrot', '23', np.nan])
+        >>> s.str.fullmatch('dog')
+        0    False
+        1     True
+        2    False
+        3    False
+        4     None
+        dtype: object
+
+        >>> s.str.fullmatch('mouse|dog', case=False)
+        0     True
+        1     True
+        2    False
+        3    False
+        4     None
+        dtype: object
+
+        >>> s.str.fullmatch('[0-9]+', na=True)
+        0    False
+        1    False
+        2    False
+        3     True
+        4     True
+        dtype: bool
+
+        >>> import re
+        >>> s.str.fullmatch('MOUSE', flags=re.IGNORECASE)
+        0     True
+        1    False
+        2    False
+        3    False
+        4     None
+        dtype: object
+        """
+
+        if LooseVersion(pd.__version__) < "3.0.0":
+            if case is _NoValue:
+                case = True
+            if flags is _NoValue:
+                flags = 0
+            if na is _NoValue:
+                na = np.nan
+        else:
+            if case is _NoValue:
+                case = no_default  # type: ignore[assignment]
+            if flags is _NoValue:
+                flags = no_default  # type: ignore[assignment]
+            if na is _NoValue:
+                na = no_default
+
+        def pandas_fullmatch(s) -> ps.Series[bool]:  # type: ignore[no-untyped-def]
+            return s.str.fullmatch(pat, case, flags, na)
+
+        return self._data.pandas_on_spark.transform_batch(pandas_fullmatch)
+
     def normalize(self, form: str) -> "ps.Series":
         """
         Return the Unicode normal form for the strings in the Series.
