@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE, JOIN, SORT}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.VariantType
+import org.apache.spark.sql.types.{StringType, VariantType}
 
 /**
  * Hoists variant extractions out of operators that variant-into-scan pushdown cannot see through,
@@ -124,7 +124,9 @@ import org.apache.spark.sql.types.VariantType
  * `Project` evaluates the extraction on every row and lets it fail, so a guard such as
  * `max(CASE WHEN k = 'int' THEN cast(v AS int) END)` would no longer protect the rows it skips,
  * and the query would fail on them. Such an extraction stays in place and its variant is read
- * whole.
+ * whole, unless the operator also evaluates the same extraction where nothing guards it. That
+ * copy is hoisted, so the guarded copy reuses its alias: the `Project` evaluates the extraction on
+ * every row either way.
  */
 object PullOutVariantExtractions extends Rule[LogicalPlan] {
 
@@ -193,10 +195,12 @@ object PullOutVariantExtractions extends Rule[LogicalPlan] {
   }
 
   // Whether evaluating a hoistable extraction can raise an error: a `variant_get` or a cast fails
-  // on a value it cannot convert to the target type, unless it is the `try_` form.
+  // on a value it cannot convert to the target type, unless it is the `try_` form. A conversion to
+  // the default STRING type cannot fail: an object or an array becomes its JSON text, and every
+  // scalar has a string form. A collated or length-limited STRING is not the default type.
   private def canFail(e: Expression): Boolean = e match {
-    case g: VariantGet => g.failOnError
-    case c: Cast => c.evalMode != EvalMode.TRY
+    case g: VariantGet => g.failOnError && g.targetType != StringType
+    case c: Cast => c.evalMode != EvalMode.TRY && c.dataType != StringType
     case _ => true
   }
 
@@ -252,6 +256,17 @@ object PullOutVariantExtractions extends Rule[LogicalPlan] {
     /** Replaces every hoistable extraction in `e` with a reference to its (new) alias. */
     def hoist(e: Expression): Expression = transformExtractions(e) {
       case ex if hoistable(ex) => aliasFor(ex)
+    }
+
+    /**
+     * Replaces each extraction in `e` that this hoister has already hoisted with a reference to its
+     * alias, also where `hoist` left it in place. The hoisted `Project` evaluates the extraction on
+     * every row anyway, so the reference adds no evaluation and no error, and the variant need not
+     * be read whole for it. Call it after `hoist` has run on every expression of the operator.
+     */
+    def reuse(e: Expression): Expression = if (isEmpty) e else e.transformDown {
+      case ex if isHoistable(ex) && extracted.contains(ex.canonicalized) =>
+        extracted(ex.canonicalized).toAttribute
     }
   }
 
@@ -389,9 +404,14 @@ object PullOutVariantExtractions extends Rule[LogicalPlan] {
     // top-level extraction in `aggregateExpressions` is a grouping-key reference (grouping keys are
     // already pulled out by `PullOutGroupingExpressions`); hoisting it would leave the `Aggregate`
     // referencing a column that is neither grouped nor aggregated.
-    val newAggExprs = agg.aggregateExpressions.map {
+    val hoistedAggExprs = agg.aggregateExpressions.map {
       _.transform {
         case ae: AggregateExpression => hoister.hoist(ae)
+      }.asInstanceOf[NamedExpression]
+    }
+    val newAggExprs = hoistedAggExprs.map {
+      _.transform {
+        case ae: AggregateExpression => hoister.reuse(ae)
       }.asInstanceOf[NamedExpression]
     }
 
@@ -458,10 +478,16 @@ object PullOutVariantExtractions extends Rule[LogicalPlan] {
     carried.forall(_.references.subsetOf(grandChildOutput))
   }
 
+  // Hoists the extractions of every sort key, then lets a guarded copy of one reuse its alias.
+  private def hoistSortOrder(
+      order: Seq[SortOrder], hoister: ExtractionHoister): Seq[SortOrder] = {
+    order.map(hoister.hoist).map(hoister.reuse(_).asInstanceOf[SortOrder])
+  }
+
   private def rewriteSortUnderProject(
       project: Project, projectList: Seq[NamedExpression], sort: Sort): LogicalPlan = {
     val hoister = extractionHoister(sort.child)
-    val newOrder = sort.order.map(hoister.hoist(_).asInstanceOf[SortOrder])
+    val newOrder = hoistSortOrder(sort.order, hoister)
     if (hoister.isEmpty) {
       project
     } else {
@@ -492,7 +518,7 @@ object PullOutVariantExtractions extends Rule[LogicalPlan] {
   // Sort-under-Project whose `v` is also selected. See the class doc.
   private def rewriteBareSort(sort: Sort): LogicalPlan = {
     val hoister = extractionHoister(sort.child)
-    val newOrder = sort.order.map(hoister.hoist(_).asInstanceOf[SortOrder])
+    val newOrder = hoistSortOrder(sort.order, hoister)
     if (hoister.isEmpty) {
       sort
     } else {
@@ -523,7 +549,7 @@ object PullOutVariantExtractions extends Rule[LogicalPlan] {
     // the join condition (its extractions feed the equi-key comparison) and the Project above the
     // join (its extractions -- e.g. aggregate arguments hoisted here by `rewriteAggregate`, or a
     // user's `SELECT variant_get(...)`), so the pushdown sees them below the join.
-    val newCondition = join.condition.map(transformExtractions(_) {
+    val hoistedCondition = join.condition.map(transformExtractions(_) {
       case ex if isJoinHoistable(ex) =>
         if (ex.references.subsetOf(leftOutput)) {
           leftHoister.aliasFor(ex)
@@ -533,8 +559,13 @@ object PullOutVariantExtractions extends Rule[LogicalPlan] {
           ex
         }
     })
-    val newProjectList =
+    val hoistedProjectList =
       hoistProjectListExtractions(projectList, leftOutput, rightOutput, leftHoister, rightHoister)
+    // A guarded copy of an extraction that either side already computes reuses its alias. An alias
+    // of one side resolves only extractions over that side's columns.
+    def reuse(e: Expression): Expression = rightHoister.reuse(leftHoister.reuse(e))
+    val newCondition = hoistedCondition.map(reuse)
+    val newProjectList = hoistedProjectList.map(reuse(_).asInstanceOf[NamedExpression])
 
     if (leftHoister.isEmpty && rightHoister.isEmpty) {
       project
