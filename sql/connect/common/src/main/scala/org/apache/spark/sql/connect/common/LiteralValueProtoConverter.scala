@@ -21,6 +21,7 @@ import java.lang.{Boolean => JBoolean, Byte => JByte, Character => JChar, Double
 import java.math.{BigDecimal => JBigDecimal}
 import java.sql.{Date, Timestamp}
 import java.time._
+import java.util.UUID
 
 import scala.collection.{immutable, mutable}
 import scala.reflect.ClassTag
@@ -33,7 +34,7 @@ import org.apache.spark.connect.proto
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.ScalaReflection
 import org.apache.spark.sql.catalyst.expressions.GenericRowWithSchema
-import org.apache.spark.sql.catalyst.util.{SparkDateTimeUtils, SparkIntervalUtils}
+import org.apache.spark.sql.catalyst.util.{SparkDateTimeUtils, SparkIntervalUtils, UuidUtils}
 import org.apache.spark.sql.connect.common.DataTypeProtoConverter._
 import org.apache.spark.sql.connect.common.types.ops.ConnectTypeOps
 import org.apache.spark.sql.types._
@@ -105,6 +106,7 @@ object LiteralValueProtoConverter {
       case v: Char => builder.setString(v.toString)
       case v: Array[Char] => builder.setString(String.valueOf(v))
       case v: Array[Byte] => builder.setBinary(ByteString.copyFrom(v))
+      case v: UUID => builder.setUuid(ByteString.copyFrom(UuidUtils.toBytes(v)))
       case v: mutable.ArraySeq[_] => toLiteralProtoBuilderInternal(v.array, options)
       case v: immutable.ArraySeq[_] =>
         toLiteralProtoBuilderInternal(v.unsafeArray, options)
@@ -368,6 +370,7 @@ object LiteralValueProtoConverter {
     case _ if clz == classOf[Period] => YearMonthIntervalType.DEFAULT
     case _ if clz == classOf[JBigDecimal] => DecimalType.SYSTEM_DEFAULT
     case _ if clz == classOf[Array[Byte]] => BinaryType
+    case _ if clz == classOf[UUID] => UuidType
     case _ if clz == classOf[Array[Char]] => StringType
     case _ if clz == classOf[JShort] => ShortType
     case _ if clz == classOf[JInteger] => IntegerType
@@ -410,6 +413,16 @@ object LiteralValueProtoConverter {
       case proto.DataType.KindCase.BOOLEAN => v => v.getBoolean
       case proto.DataType.KindCase.STRING => v => v.getString
       case proto.DataType.KindCase.BINARY => v => v.getBinary.toByteArray
+      case proto.DataType.KindCase.UUID =>
+        v => {
+          val bytes = v.getUuid
+          if (bytes.size() != 16) {
+            throw InvalidPlanInput(
+              "CONNECT_INVALID_PLAN.INVALID_UUID_LITERAL_LENGTH",
+              Map("length" -> bytes.size().toString))
+          }
+          UuidUtils.fromBytes(bytes.toByteArray)
+        }
       case proto.DataType.KindCase.DATE =>
         v => SparkDateTimeUtils.toJavaDate(v.getDate)
       case proto.DataType.KindCase.TIMESTAMP =>
@@ -444,7 +457,18 @@ object LiteralValueProtoConverter {
       ConnectTypeOps.getScalaConverterForKind(dataType.getKindCase).getOrElse {
         getScalaConverterDefault(dataType)
       }
-    v => if (v.hasNull) null else converter(v)
+    val isUuid = dataType.getKindCase == proto.DataType.KindCase.UUID
+    v => {
+      if (v.hasNull) {
+        null
+      } else if (v.hasUuid != isUuid) {
+        // Nested elements take their type from the parent. Reading the wrong oneof field
+        // would silently substitute its default value, such as an empty binary string.
+        throw incompatibleLiteral(v, dataType)
+      } else {
+        converter(v)
+      }
+    }
   }
 
   private def isCompatible(
@@ -452,6 +476,8 @@ object LiteralValueProtoConverter {
       dataTypeCase: proto.DataType.KindCase): Boolean = {
     (literalTypeCase, dataTypeCase) match {
       case (proto.Expression.Literal.LiteralTypeCase.NULL, _) =>
+        true
+      case (proto.Expression.Literal.LiteralTypeCase.UUID, proto.DataType.KindCase.UUID) =>
         true
       case (proto.Expression.Literal.LiteralTypeCase.BINARY, proto.DataType.KindCase.BINARY) =>
         true
@@ -531,19 +557,27 @@ object LiteralValueProtoConverter {
     }
 
     if (!isCompatible(literal.getLiteralTypeCase, dataType.getKindCase)) {
-      throw InvalidPlanInput(
-        "CONNECT_INVALID_PLAN.INCOMPATIBLE_LITERAL_DATA_TYPE",
-        Map(
-          "dataTypeKindCase" -> dataType.getKindCase.toString,
-          "literalTypeCase" -> literal.getLiteralTypeCase.toString))
+      throw incompatibleLiteral(literal, dataType)
     }
 
     dataType
   }
 
+  private def incompatibleLiteral(
+      literal: proto.Expression.Literal,
+      dataType: proto.DataType): InvalidPlanInput = {
+    InvalidPlanInput(
+      "CONNECT_INVALID_PLAN.INCOMPATIBLE_LITERAL_DATA_TYPE",
+      Map(
+        "dataTypeKindCase" -> dataType.getKindCase.toString,
+        "literalTypeCase" -> literal.getLiteralTypeCase.toString))
+  }
+
   private def getProtoDataTypeDefault(literal: proto.Expression.Literal): proto.DataType = {
     val builder = proto.DataType.newBuilder()
     literal.getLiteralTypeCase match {
+      case proto.Expression.Literal.LiteralTypeCase.UUID =>
+        builder.setUuid(proto.DataType.UUID.getDefaultInstance)
       case proto.Expression.Literal.LiteralTypeCase.BINARY =>
         builder.setBinary(proto.DataType.Binary.newBuilder().build())
       case proto.Expression.Literal.LiteralTypeCase.BOOLEAN =>
