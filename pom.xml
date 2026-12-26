@@ -177,7 +177,7 @@
     <scala.version>2.13.18</scala.version>
     <scala.binary.version>2.13</scala.binary.version>
     <scalatest-maven-plugin.version>2.2.0</scalatest-maven-plugin.version>
-    <scala-maven-plugin.version>4.9.10</scala-maven-plugin.version>
+    <scala-maven-plugin.version>4.10.3</scala-maven-plugin.version>
     <maven.scaladoc.skip>false</maven.scaladoc.skip>
     <versions-maven-plugin.version>2.21.0</versions-maven-plugin.version>
     <!-- for now, not running scalafmt as part of default verify pipeline -->
@@ -273,6 +273,7 @@
     <jars.target.dir>${project.build.directory}/scala-${scala.binary.version}/jars</jars.target.dir>
 
     <!-- Allow modules to enable / disable certain build plugins easily. -->
+    <build.testCompilePhase>test-compile</build.testCompilePhase>
     <build.testJarPhase>prepare-package</build.testJarPhase>
     <build.copyDependenciesPhase>none</build.copyDependenciesPhase>
 
@@ -2794,6 +2795,7 @@
             </execution>
             <execution>
               <id>scala-test-compile-first</id>
+              <phase>${build.testCompilePhase}</phase>
               <goals>
                 <goal>testCompile</goal>
               </goals>
@@ -2806,6 +2808,14 @@
               </goals>
               <configuration>
                 <skip>${maven.scaladoc.skip}</skip>
+                <!-- Only for scaladoc, they would also make the compile goals fork a JVM per module -->
+                <jvmArgs>
+                  <jvmArg>-Xss128m</jvmArg>
+                  <jvmArg>-Xmx4g</jvmArg>
+                  <jvmArg>-XX:MaxMetaspaceSize=2g</jvmArg>
+                  <jvmArg>-XX:ReservedCodeCacheSize=${CodeCacheSize}</jvmArg>
+                  <jvmArg>--enable-native-access=ALL-UNNAMED</jvmArg>
+                </jvmArgs>
               </configuration>
             </execution>
           </executions>
@@ -2814,6 +2824,9 @@
             <checkMultipleScalaVersions>true</checkMultipleScalaVersions>
             <failOnMultipleScalaVersions>true</failOnMultipleScalaVersions>
             <recompileMode>incremental</recompileMode>
+            <!-- Zinc looks for the analysis of upstream modules next to their output directories -->
+            <analysisCacheFile>${project.build.outputDirectory}/../analysis/compile</analysisCacheFile>
+            <testAnalysisCacheFile>${project.build.testOutputDirectory}/../analysis/test-compile</testAnalysisCacheFile>
             <args>
               <arg>-unchecked</arg>
               <arg>-deprecation</arg>
@@ -2849,14 +2862,6 @@
               -->
               <arg>-Wconf:cat=deprecation&amp;msg=method getErrorClass in trait SparkThrowable is deprecated:e</arg>
             </args>
-            <jvmArgs>
-              <jvmArg>-Xss128m</jvmArg>
-              <jvmArg>-Xms4g</jvmArg>
-              <jvmArg>-Xmx4g</jvmArg>
-              <jvmArg>-XX:MaxMetaspaceSize=2g</jvmArg>
-              <jvmArg>-XX:ReservedCodeCacheSize=${CodeCacheSize}</jvmArg>
-              <jvmArg>--enable-native-access=ALL-UNNAMED</jvmArg>
-            </jvmArgs>
             <javacArgs>
               <javacArg>--release</javacArg>
               <javacArg>${java.version}</javacArg>
@@ -3209,9 +3214,6 @@
             <relocation>
               <pattern>org.eclipse.jetty</pattern>
               <shadedPattern>${spark.shade.packageName}.jetty</shadedPattern>
-              <includes>
-                <include>org.eclipse.jetty.**</include>
-              </includes>
             </relocation>
             <relocation>
               <pattern>com.google.common</pattern>

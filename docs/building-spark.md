@@ -35,7 +35,7 @@ Spark requires Scala 2.13; support for Scala 2.12 was removed in Spark 4.0.0.
 You'll need to configure Maven to use more memory than usual by setting `MAVEN_OPTS`:
 
 ```sh
-export MAVEN_OPTS="-Xss64m -Xmx4g -Xms4g -XX:ReservedCodeCacheSize=128m"
+export MAVEN_OPTS="-Xss128m -Xmx4g -XX:ReservedCodeCacheSize=1g"
 ```
 
 (The `ReservedCodeCacheSize` setting is optional but recommended.)
