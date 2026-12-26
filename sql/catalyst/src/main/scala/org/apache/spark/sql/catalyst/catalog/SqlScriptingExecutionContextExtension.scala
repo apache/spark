@@ -46,4 +46,11 @@ trait SqlScriptingExecutionContextExtension {
   def findCursorInScope(
       normalizedScopeLabel: String,
       normalizedName: String): Option[CursorDefinition]
+
+  /**
+   * The default collation of the SQL stored procedure whose body is being executed, if any.
+   * It applies to the statements of the body, including the ones of its handlers, and is gone
+   * when the procedure returns to its caller.
+   */
+  def getProcedureDefaultCollation: Option[String]
 }

@@ -16,9 +16,12 @@
  */
 package org.apache.spark.sql.catalyst.plans.logical
 
+import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.Resolver
 import org.apache.spark.sql.catalyst.expressions.{Expression, NamedArgumentExpression}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns
+import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.procedures.{BoundProcedure, ProcedureParameter}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.util.ArrayImplicits._
@@ -132,7 +135,9 @@ object NamedParametersSupport {
       args: Seq[Expression],
       functionName: String,
       resolver: Resolver): Seq[Expression] = {
-    defaultRearrange(functionName, functionSignature.parameters, args, resolver)
+    defaultRearrange(
+      functionName, functionSignature.parameters.map(LazyParameter.fromInputParameter), args,
+      resolver)
   }
 
   final def defaultRearrange(
@@ -141,29 +146,67 @@ object NamedParametersSupport {
       resolver: Resolver): Seq[Expression] = {
     defaultRearrange(
       procedure.name,
-      procedure.parameters.map(toInputParameter).toSeq,
+      procedure.parameters.map(toLazyParameter).toSeq,
       args,
       resolver)
   }
 
-  private def toInputParameter(param: ProcedureParameter): InputParameter = {
-    val defaultValueExpr = Option(param.defaultValue).map { defaultValue =>
-      ResolveDefaultColumns.analyze(param.name, param.dataType, defaultValue, "CALL")
+  def rearrangeProcedureParameters(
+      name: FunctionIdentifier,
+      parameters: Seq[ProcedureParameter],
+      args: Seq[Expression],
+      resolver: Resolver): Seq[Expression] = {
+    try {
+      defaultRearrange(name.funcName, parameters.map(toLazyParameter), args, resolver)
+    } catch {
+      case e: AnalysisException if e.messageParameters.contains("routineName") ||
+          e.messageParameters.contains("functionName") =>
+        val qualified = QueryCompilationErrors.toSQLId(
+          name.copy(catalog = Some(name.catalog.getOrElse(CatalogManager.SESSION_CATALOG_NAME)))
+            .nameParts)
+        val params = e.messageParameters.map {
+          case (key @ ("routineName" | "functionName"), _) => key -> qualified
+          case entry => entry
+        }
+        throw new AnalysisException(e.getCondition, params, e.context, Some(e))
     }
-    InputParameter(param.name, defaultValueExpr)
+  }
+
+  /**
+   * A parameter whose default value is analyzed only when it is used, because a default that
+   * cannot be evaluated must not fail a call that passes its own value.
+   */
+  private case class LazyParameter(
+      name: String,
+      hasDefault: Boolean,
+      default: () => Expression) {
+    def toInputParameter: InputParameter = InputParameter(name, Option.when(hasDefault)(default()))
+  }
+
+  private object LazyParameter {
+    def fromInputParameter(param: InputParameter): LazyParameter =
+      LazyParameter(param.name, param.default.isDefined, () => param.default.get)
+  }
+
+  private def toLazyParameter(param: ProcedureParameter): LazyParameter = {
+    LazyParameter(
+      param.name,
+      param.defaultValue != null,
+      () => ResolveDefaultColumns.analyze(param.name, param.dataType, param.defaultValue, "CALL"))
   }
 
   private def defaultRearrange(
       routineName: String,
-      parameters: Seq[InputParameter],
+      parameters: Seq[LazyParameter],
       args: Seq[Expression],
       resolver: Resolver): Seq[Expression] = {
-    if (parameters.dropWhile(_.default.isEmpty).exists(_.default.isEmpty)) {
-      throw QueryCompilationErrors.unexpectedRequiredParameter(routineName, parameters)
+    if (parameters.dropWhile(!_.hasDefault).exists(!_.hasDefault)) {
+      throw QueryCompilationErrors.unexpectedRequiredParameter(
+        routineName, parameters.map(_.toInputParameter))
     }
 
     val (positionalArgs, namedArgs) = splitAndCheckNamedArguments(args, routineName, resolver)
-    val namedParameters: Seq[InputParameter] = parameters.drop(positionalArgs.size)
+    val namedParameters: Seq[LazyParameter] = parameters.drop(positionalArgs.size)
 
     // The following loop checks for the following:
     // 1. Unrecognized parameter names
@@ -187,7 +230,7 @@ object NamedParametersSupport {
     // Check the argument list size against the provided parameter list length.
     if (parameters.size < args.length) {
       val validParameterSizes =
-        Array.range(parameters.count(_.default.isEmpty), parameters.size + 1).toImmutableArraySeq
+        Array.range(parameters.count(!_.hasDefault), parameters.size + 1).toImmutableArraySeq
       throw QueryCompilationErrors.wrongNumArgsError(
         routineName, validParameterSizes, args.length)
     }
@@ -201,10 +244,10 @@ object NamedParametersSupport {
     val rearrangedNamedArgs: Seq[Expression] = namedParameters.zipWithIndex.map {
       case (param, index) =>
         namedArgMap.view.filterKeys(resolver(_, param.name)).headOption.map(_._2).getOrElse {
-          if (param.default.isEmpty) {
+          if (!param.hasDefault) {
             throw QueryCompilationErrors.requiredParameterNotFound(routineName, param.name, index)
           } else {
-            param.default.get
+            param.default()
           }
         }
     }

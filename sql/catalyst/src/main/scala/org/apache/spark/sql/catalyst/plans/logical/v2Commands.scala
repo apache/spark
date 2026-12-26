@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.plans.logical
 
 import org.apache.spark.{SparkException, SparkIllegalArgumentException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, AssignmentUtils, EliminateSubqueryAliases, FieldName, NamedRelation, PartitionSpec, ProcedureReference, ResolvedBoundProcedure, ResolvedIdentifier, ResolveSchemaEvolution, TypeCheckResult, UnresolvedAttribute, UnresolvedException, UnresolvedProcedure, ViewSchemaMode}
+import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, AssignmentUtils, EliminateSubqueryAliases, FieldName, NamedRelation, PartitionSpec, ProcedureReference, ResolvedBoundProcedure, ResolvedBoundSQLProcedure, ResolvedIdentifier, ResolvedSQLProcedure, ResolveSchemaEvolution, TypeCheckResult, UnresolvedAttribute, UnresolvedException, UnresolvedProcedure, ViewSchemaMode}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
 import org.apache.spark.sql.catalyst.catalog.{FunctionResource, RoutineLanguage}
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
@@ -41,7 +41,7 @@ import org.apache.spark.sql.errors.DataTypeErrors.toSQLType
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExtractV2Table}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, LongType, MapType, MetadataBuilder, StringType, StructType}
+import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, LongType, MapType, MetadataBuilder, StringHelper, StringType, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
@@ -1896,8 +1896,6 @@ case class CreateProcedure(
 
 /**
  * The logical plan of the DROP PROCEDURE command.
- *
- * Note: analysis and execution of stored procedures are not implemented yet.
  */
 case class DropProcedure(
     child: LogicalPlan,
@@ -2579,7 +2577,8 @@ case class Call(
    * Whether `BindProcedures` has bound the procedure and rearranged the arguments to match its
    * parameters.
    */
-  def bound: Boolean = procedure.isInstanceOf[ResolvedBoundProcedure]
+  def bound: Boolean = procedure.isInstanceOf[ResolvedBoundProcedure] ||
+    procedure.isInstanceOf[ResolvedBoundSQLProcedure]
 
   // Lets a CALL that is not invoked, such as under EXPLAIN, pass analysis with a nondeterministic
   // argument.
@@ -2589,13 +2588,23 @@ case class Call(
     require(resolved && bound, "can check arg types only after resolution and binding")
 
     val params = procedure match {
-      case ResolvedBoundProcedure(_, _, boundProcedure) => boundProcedure.parameters
+      case ResolvedBoundProcedure(_, _, boundProcedure) => boundProcedure.parameters.toSeq
+      case p: ResolvedBoundSQLProcedure => p.parameters
     }
     require(args.length == params.length, "number of args and params must match after binding")
 
+    // A string input of a SQL procedure takes the declared string type of the parameter, whatever
+    // its own collation is. Only its bytes are passed, so any string type is accepted for a plain
+    // string parameter. A CHAR or VARCHAR parameter also checks the length of the input.
+    val sqlProcedure = procedure.isInstanceOf[ResolvedBoundSQLProcedure]
     args.zip(params).zipWithIndex.collectFirst {
       case ((arg, param), idx)
-          if !DataType.equalsIgnoreCompatibleNullability(arg.dataType, param.dataType) =>
+          if !DataType.equalsIgnoreCompatibleNullability(arg.dataType, param.dataType) &&
+            !(sqlProcedure && arg.dataType.isInstanceOf[StringType] &&
+              (param.dataType match {
+                case st: StringType => StringHelper.isPlainString(st)
+                case _ => false
+              })) =>
         DataTypeMismatch(
           errorSubClass = "UNEXPECTED_INPUT_TYPE",
           messageParameters = Map(
@@ -2609,6 +2618,10 @@ case class Call(
   override def simpleString(maxFields: Int): String = {
     procedure match {
       case p: ProcedureReference =>
+        simpleString(V2TableUtil.toQualifiedName(p.catalog, p.ident), maxFields)
+      case ResolvedSQLProcedure(catalog, ident, _) =>
+        simpleString(V2TableUtil.toQualifiedName(catalog, ident), maxFields)
+      case p: ResolvedBoundSQLProcedure =>
         simpleString(V2TableUtil.toQualifiedName(p.catalog, p.ident), maxFields)
       case UnresolvedProcedure(nameParts) =>
         val name = nameParts.quoted
