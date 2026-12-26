@@ -47,8 +47,8 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
 
   /**
    * A stream-stream left semi join of `a` joined with a static table and a right input `r`
-   * with a watermark. The condition of the semi join reads only columns of the static table, and
-   * the time of `r`.
+   * with a watermark. The condition, which each test passes, can read the columns `k` and `t`
+   * that the left input takes from the static table and the columns `rk` and `rt` of `r`.
    */
   private def semiJoinOverStaticJoin(
       a: MemoryStream[(Int, Long)],
@@ -171,24 +171,66 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
     }
   }
 
-  test("SPARK-63326: a join with one key that is a constant and one that is not keeps " +
-      "the join above") {
+  // A static key column that is a literal only after a later rule has folded it, which the rule
+  // cannot see when it decides: the equalities with it become filters, and a stream-stream join
+  // above would have no key.
+  Seq[(String, () => DataFrame)](
+    "a null check of a non-nullable column" -> (() =>
+      spark.range(3).select($"id".isNotNull.cast("int").as("sk"),
+        timestamp_seconds(lit(100L)).as("st"))),
+    "a coalesce with a literal first" -> (() =>
+      spark.range(3).select(coalesce(lit(1), $"id".cast("int")).as("sk"),
+        timestamp_seconds(lit(100L)).as("st")))).foreach { case (name, static) =>
+    test(s"SPARK-63326: a key that is $name keeps the earlier plan") {
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+        val a = MemoryStream[(Int, Long)]
+        val r = MemoryStream[(Int, Long)]
+        testStream(semiJoinOverStaticJoin(a, r, withEquality, static()))(
+          AddData(a, (1, 50L)),
+          AddData(r, (1, 100L)),
+          CheckNewAnswer((1, 100L), (1, 100L), (1, 100L)),
+          semiJoinKeepsNoState(expected = true))
+      }
+    }
+  }
+
+  test("SPARK-63326: a join with a plain key and a computed time gets the fix") {
     withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
-      val a = MemoryStream[(Int, Long)]
-      val r = MemoryStream[(Int, Long)]
-      // The key of the static side is a literal, and its time is not.
-      val static = spark.range(1)
-        .select(lit(1).as("sk"), timestamp_seconds($"id" + 100).as("st"))
-      testStream(semiJoinOverStaticJoin(a, r,
-        "k = rk AND t = rt AND rt >= t AND rt <= t + interval 20 seconds", static))(
-        AddData(a, (1, 50L)),
-        AddData(r, (1, 100L)),
-        CheckNewAnswer((1, 100L)),
-        AddData(r, (1, 100L)),
-        CheckNewAnswer(),
-        AddData(r, (1, 100L)),
-        CheckNewAnswer(),
-        semiJoinKeepsNoState(expected = false))
+      withTable("static_t") {
+        Seq((1, 100L)).toDF("sk", "sv").write.saveAsTable("static_t")
+        // The key is a column of the table, and the time is computed from one.
+        val static = spark.table("static_t").select($"sk", timestamp_seconds($"sv").as("st"))
+        val a = MemoryStream[(Int, Long)]
+        val r = MemoryStream[(Int, Long)]
+        testStream(semiJoinOverStaticJoin(a, r, withEquality, static))(
+          AddData(a, (1, 50L)),
+          AddData(r, (1, 100L)),
+          CheckNewAnswer((1, 100L)),
+          AddData(r, (1, 101L)),
+          CheckNewAnswer(),
+          AddData(r, (1, 102L)),
+          CheckNewAnswer(),
+          semiJoinKeepsNoState(expected = false))
+      }
+    }
+  }
+
+  test("SPARK-63326: a join whose only equality is with a computed value keeps the earlier " +
+      "plan") {
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      withTable("static_t") {
+        Seq((1, 100L)).toDF("sk", "sv").write.saveAsTable("static_t")
+        // A computed key might fold into a constant in a later rule, so it does not count.
+        val static = spark.table("static_t")
+          .select(($"sk" + 0).as("sk"), timestamp_seconds($"sv").as("st"))
+        val a = MemoryStream[(Int, Long)]
+        val r = MemoryStream[(Int, Long)]
+        testStream(semiJoinOverStaticJoin(a, r, withEquality, static))(
+          AddData(a, (1, 50L)),
+          AddData(r, (1, 100L)),
+          CheckNewAnswer((1, 100L)),
+          semiJoinKeepsNoState(expected = true))
+      }
     }
   }
 

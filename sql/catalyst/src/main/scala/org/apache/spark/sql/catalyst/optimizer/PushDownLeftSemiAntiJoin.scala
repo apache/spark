@@ -216,32 +216,67 @@ object PushLeftSemiLeftAntiThroughJoin extends Rule[LogicalPlan] with PredicateH
 
   /**
    * Whether `join` has an equality between a column of each input that `StreamingJoinStrategy`
-   * can plan a stream-stream join with. A key that is a constant of the left input does not
-   * count: the optimizer replaces such a column with its value, as `FoldablePropagation` does,
-   * and moves the equality into a filter, which leaves a join without a key, so the query would
-   * stop at its first micro-batch. The right input is not read: its plan differs between
-   * micro-batches, for example when its source has no data, so a decision that depended on it
-   * could change the stateful operators from one micro-batch to the next.
+   * can plan a stream-stream join with, in the plan as it stands at the end of the optimizer's
+   * rewrites. Only an equality whose left side is a column that no later rule can turn into a
+   * constant counts, for the optimizer moves an equality with a constant into a filter, which
+   * leaves a join above without a key, so the query would stop at its first micro-batch. The
+   * rule decides before later rules fold expressions in the same iteration, so it counts a column
+   * only when no expression computes it: see [[isPlainColumn]]. Every other equality, which
+   * might fold, is not counted, and the join keeps the earlier plan. The right input is not
+   * read: its plan differs between micro-batches, for example when its source has no data, so a
+   * decision that depended on it could change the stateful operators from one micro-batch to the
+   * next.
    */
-  private def hasNonConstantEquiJoinKey(join: Join): Boolean = {
+  private def hasPlainEquiJoinKey(join: Join): Boolean = {
     ExtractEquiJoinKeys.unapply(join).exists {
       case (_, leftKeys, _, _, _, left, _, _) =>
-        val constants = foldableColumns(left)
-        def isConstant(e: Expression): Boolean = e.transform {
-          case a: Attribute if constants.contains(a) => constants(a).child
-        }.foldable
-        // A key of the right input stays in the join, also when it is a literal column.
-        leftKeys.exists(l => !isConstant(l))
+        leftKeys.exists(key => withoutCasts(key) match {
+          // The key of a null-safe equality, which `ExtractEquiJoinKeys` writes as `coalesce`.
+          case Coalesce(Seq(a: Attribute, _: Literal)) => isPlainColumn(a, left)
+          case a: Attribute => isPlainColumn(a, left)
+          case _ => false
+        })
     }
   }
 
-  // The columns of `plan` that `FoldablePropagation` finds foldable: those that a projection or
-  // an aggregation defines as foldable expressions, and that the plan passes on, which a Union
-  // and the null-supplying side of an outer join do not.
-  private def foldableColumns(plan: LogicalPlan): AttributeMap[Alias] = {
-    FoldablePropagation.propagateFoldablesFromChildren(
-      plan, plan.children.map(foldableColumns), withoutAliases = true)
-      .map(_._2).getOrElse(AttributeMap.empty[Alias])
+  private def withoutCasts(e: Expression): Expression = e match {
+    case c: Cast => withoutCasts(c.child)
+    case other => other
+  }
+
+  /**
+   * Whether `attribute` of the output of `plan` is a column that the operators of `plan` pass on
+   * unchanged, renamed or only cast, from a relation or a local collection, or that a Union, a
+   * streaming aggregation or a stream-stream join outputs: `FoldablePropagation` passes no
+   * foldable column through them, and no rule turns such a column into a literal. A column that
+   * a projection, an aggregation, a window, a generator or another operator computes in any
+   * other way, or that is a literal, is not plain: it might become a constant through a later
+   * rule, such as the null check of a column that is not nullable, which `NullPropagation`
+   * folds.
+   */
+  private def isPlainColumn(attribute: Attribute, plan: LogicalPlan): Boolean = plan match {
+    case _: Union => plan.outputSet.contains(attribute)
+    case a: Aggregate if a.isStreaming => plan.outputSet.contains(attribute)
+    case j: Join if j.isStateful => plan.outputSet.contains(attribute)
+    case p: Project =>
+      p.projectList.collectFirst {
+        case e: NamedExpression if e.exprId == attribute.exprId => e
+      }.exists {
+        case a: Alias => withoutCasts(a.child) match {
+          case input: Attribute => isPlainColumn(input, p.child)
+          case _ => false
+        }
+        case input: Attribute => isPlainColumn(input, p.child)
+        case _ => false
+      }
+    case j: Join =>
+      // The join passes on the columns of its inputs.
+      j.children.find(_.outputSet.contains(attribute)).exists(isPlainColumn(attribute, _))
+    case u: UnaryNode if !u.isInstanceOf[Aggregate] && !u.isInstanceOf[Window] &&
+        !u.isInstanceOf[Expand] && !u.isInstanceOf[Generate] =>
+      u.child.outputSet.contains(attribute) && isPlainColumn(attribute, u.child)
+    case l: LeafNode => l.outputSet.contains(attribute)
+    case _ => false
   }
 
   /**
@@ -308,11 +343,13 @@ object PushLeftSemiLeftAntiThroughJoin extends Rule[LogicalPlan] with PredicateH
       // still moves the join, keeping the plan its state was written for. A join without an
       // equality between its inputs also keeps the earlier plan, as a stream-stream join needs
       // one to be planned (see `StreamingJoinStrategy`) and the query would otherwise stop at
-      // its first micro-batch. An equality with a constant of the left input, such as a literal
-      // column of the static side, is not one: the optimizer moves it into a filter.
+      // its first micro-batch. An equality with a value that the query computes, which a later rule
+      // might fold into a constant, such as a literal column of the static side or the null
+      // check of a column that is not nullable, is not one: the optimizer moves it into a
+      // filter, so only an equality with a column that no expression computes counts.
       val isStatefulJoin = j.isStateful &&
         !conf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE) &&
-        hasNonConstantEquiJoinKey(j)
+        hasPlainEquiJoinKey(j)
 
       action match {
         case PushdownDirection.TO_LEFT_BRANCH

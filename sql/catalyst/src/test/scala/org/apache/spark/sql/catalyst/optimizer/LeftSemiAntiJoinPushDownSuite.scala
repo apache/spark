@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.catalyst.statsEstimation.StatsTestPlan
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.IntegerType
+import org.apache.spark.sql.types.{IntegerType, LongType}
 
 class LeftSemiAntiJoinPushDownSuite extends PlanTest {
 
@@ -712,29 +712,49 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     comparePlans(Optimize.execute(query(oneKey)), query(oneKey))
   }
 
-  test("SPARK-63326: a column that is not a constant on every row is a join key") {
+  test("SPARK-63326: only a column that no expression computes is a join key") {
     def literal: LogicalPlan = staticRelation($"d".int).select($"d", Literal(1).as("k"))
     def semiOver(staticSide: LogicalPlan, condition: Expression,
         right: LogicalPlan = streamingRelation($"a".int)): LogicalPlan = staticSide
       .join(streamingRelation($"e".int), joinType = Inner, Some($"d" === $"e"))
       .join(right, joinType = LeftSemi, condition = Some(condition)).analyze
-    // A Union takes its columns from its first child, so a literal there is not a constant.
+    // Whether the stateful semi join stays above the stream-static join, or is pushed onto its
+    // static side as before.
+    def staysAbove(query: LogicalPlan): Boolean = Optimize.execute(query)
+      .collectFirst { case j @ Join(_, _, LeftSemi, _, _) => j.isStateful }.get
+
+    // A column that the static side reads unchanged, renames or casts counts as a key.
+    Seq(
+      staticRelation($"d".int).select($"d", $"d".as("k")),
+      staticRelation($"d".int).select($"d", $"d".cast(LongType).as("k"))).foreach { side =>
+      assert(staysAbove(semiOver(side, $"a" === $"k")), side)
+    }
+    // A Union takes its columns from its first child, and no rule folds them, so it counts as
+    // a key although the first child defines it as a literal.
     def union: LogicalPlan = Union(Seq(literal,
       staticRelation($"f".int).select($"f".as("d"), $"f".as("k"))))
-    val unionQuery = semiOver(union, $"a" === $"k")
-    comparePlans(Optimize.execute(unionQuery), unionQuery)
-    // The null-supplying side of an outer join outputs NULL for rows without a match.
+    assert(staysAbove(semiOver(union, $"a" === $"k")))
+    // A value that the static side computes might fold into a constant in a later rule, such as
+    // the null check of a column that is not nullable, so it is not a key: the join is pushed
+    // onto the static side as before.
+    Seq(
+      literal,
+      staticRelation($"d".int).select($"d", ($"d" + 1).as("k")),
+      staticRelation($"d".int).select($"d", Coalesce(Seq(Literal(1), $"d")).as("k")),
+      staticRelation($"d".int).select($"d", $"d".isNotNull.cast(IntegerType).as("k")))
+      .foreach { side =>
+        assert(!staysAbove(semiOver(side, $"a" === $"k")), side)
+      }
+    // So is a literal of the null-supplying side of an outer join.
     def outer: LogicalPlan = staticRelation($"g".int)
       .join(literal, joinType = LeftOuter, condition = Some($"g" === $"d"))
       .select($"g".as("d"), $"k")
-    val outerQuery = semiOver(outer, $"a" === $"k")
-    comparePlans(Optimize.execute(outerQuery), outerQuery)
+    assert(!staysAbove(semiOver(outer, $"a" === $"k")))
     // A literal column of the right input stays a key: the plan of that input differs between
     // micro-batches, so the decision does not read it.
     def literalRight: LogicalPlan = streamingRelation($"b".int).select(Literal(1).as("a"))
-    val rightQuery = semiOver(staticRelation($"d".int).select($"d".as("d"), $"d".as("k")),
-      $"a" === $"k", literalRight)
-    comparePlans(Optimize.execute(rightQuery), rightQuery)
+    assert(staysAbove(semiOver(staticRelation($"d".int).select($"d".as("d"), $"d".as("k")),
+      $"a" === $"k", literalRight)))
   }
 
   test("SPARK-40628: Do not push complex left semi/anti join condition through project") {

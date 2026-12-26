@@ -458,23 +458,37 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   the plan rules of the Spark version that wrote them, so a query that failed this way keeps
   failing after the upgrade; start it from a new checkpoint.
 
-- Since Spark 4.5, in a new streaming query, the optimizer no longer moves a stream-stream left
-  semi join onto the static side of a stream-static join below it when the condition of the semi
-  join reads only columns that its left input takes from that side. Earlier, the join was moved
-  there, where it keeps no state, so the query output the same left row again in every
-  micro-batch in which the right input of the semi join had a match; now it outputs that row once.
-  A semi join whose condition has no equality between a column of each of its inputs keeps the
-  earlier plan, as a stream-stream join needs an equality to run, and so does one whose every such
-  equality is with a column of the static side that the optimizer can replace with a constant
-  value, such as a literal column that the query selects from a table; such a query keeps running
-  and can still output a row again. A literal column of a local collection, such as one built with
-  `Seq(...).toDF()`, is not one, because the optimizer first computes it into the rows of the
-  collection, so an equality with it gets the fix. To get the fix, add an equality between the
-  inputs on a static-side column that the optimizer cannot replace with a constant value. Queries
-  restarted from checkpoints written by earlier Spark versions keep moving the join as those
+- Since Spark 4.5, in a new streaming query, the optimizer no longer moves a stream-stream left semi
+  join onto the static side of a stream-static join below it when the condition of the semi join
+  reads only columns that its left input takes from that side. Earlier, the join was moved there,
+  where it keeps no state, so the query output the same left row again in every micro-batch in which
+  the right input of the semi join had a match; now it outputs that row once. Like other
+  stream-stream joins, the left semi join that now stays above can miss a late left row: when an
+  equality between its inputs pairs a column of the static side with the event-time column of its
+  right input, which has a watermark, and its left input has no watermark, a left row that arrives
+  after that watermark has passed the right row it matches is not output, while the earlier plan
+  outputs it. A new query that needs such rows can keep the earlier plan by setting the internal
+  `spark.sql.optimizer.canPushStatefulJoinToStaticSide` to `true` before its first start. The join
+  stays above only when an equality between the inputs is on a column that no expression computes: a
+  column that a table, a local collection or a streaming source holds, also renamed or cast, or a
+  column of a union, a streaming aggregation or a stream-stream join. A semi join keeps the earlier
+  plan, so it keeps running and can still output a row again, when its condition has no equality
+  between a column of each of its inputs, or when every such equality is on a value that the query
+  computes on the static side, such as an expression, a literal column that it selects from a table,
+  or the null check of a column that is not nullable, because a later rule of the optimizer might
+  replace such a value with a constant and move the equality into a filter, which would leave a
+  stream-stream join without an equality. To get the fix, add an equality between the inputs on a
+  column that no expression computes. With the internal `spark.sql.crossJoin.enabled` set to
+  `false`, a query whose left semi join now stays above the stream-static join stops with the error
+  that it contains an implicit cartesian product when that join is not an explicit cross join and
+  every comparison between its two inputs has on one side a value that the optimizer can replace
+  with a constant, such as a literal column of either input, because the optimizer turns such
+  comparisons into filters and leaves the join without a condition. Earlier, such a query ran, and a
+  new one still runs with the earlier plan when
+  `spark.sql.optimizer.canPushStatefulJoinToStaticSide` is set to `true` before its first start.
+  Queries restarted from checkpoints written by earlier Spark versions keep moving the join as those
   versions did, so they keep running and keep outputting the repeated rows; to get the fix, start
-  such a query from a new checkpoint. To keep the earlier plan in a new query, set the internal
-  `spark.sql.optimizer.canPushStatefulJoinToStaticSide` to `true` before its first start.
+  such a query from a new checkpoint.
 
 - Since Spark 4.5, `array_agg`, `collect_list` and `collect_set` with `RESPECT NULLS`, `any_value`
   without `IGNORE NULLS`, and user-defined and DataSource V2 aggregate functions see only the rows
