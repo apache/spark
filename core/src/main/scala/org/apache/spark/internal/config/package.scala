@@ -908,6 +908,18 @@ package object config {
       .stringConf
       .createWithDefault("spark_shuffle")
 
+  private[spark] val SHUFFLE_SERVICE_ENDPOINT_PROVIDER =
+    ConfigBuilder("spark.shuffle.service.endpointProvider.class")
+      .doc("Fully-qualified class name of a ShuffleServiceEndpointProvider used to " +
+        "discover the external shuffle service endpoint (host, port) this executor " +
+        "registers with and advertises to the driver. Needed when the ESS is not " +
+        "reachable at the executor's own hostname, e.g. a Kubernetes DaemonSet " +
+        "without hostNetwork. Only takes effect when " +
+        s"${SHUFFLE_SERVICE_ENABLED.key} is set to true.")
+      .version("4.3.0")
+      .stringConf
+      .createOptional
+
   private[spark] val KEYTAB = ConfigBuilder("spark.kerberos.keytab")
     .doc("Location of user's keytab.")
     .version("3.0.0")

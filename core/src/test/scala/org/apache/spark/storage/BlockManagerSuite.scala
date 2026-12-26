@@ -22,7 +22,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.ClosedByInterruptException
 import java.nio.file.Files
 import java.util.UUID
-import java.util.concurrent.ThreadLocalRandom
+import java.util.concurrent.{CompletableFuture, ThreadLocalRandom}
 
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
@@ -63,7 +63,7 @@ import org.apache.spark.scheduler.{LiveListenerBus, MapStatus, MergeStatus, Spar
 import org.apache.spark.scheduler.cluster.{CoarseGrainedClusterMessages, CoarseGrainedSchedulerBackend}
 import org.apache.spark.security.{CryptoStreamUtils, EncryptionFunSuite}
 import org.apache.spark.serializer.{DeserializationStream, JavaSerializer, KryoDeserializationStream, KryoSerializer, KryoSerializerInstance, SerializerInstance, SerializerManager}
-import org.apache.spark.shuffle.{BlockingShuffleManager, MigratableResolver, ShuffleBlockInfo, ShuffleBlockResolver, ShuffleManager}
+import org.apache.spark.shuffle.{BlockingShuffleManager, MigratableResolver, ShuffleBlockInfo, ShuffleBlockResolver, ShuffleManager, ShuffleServiceEndpoint, ShuffleServiceEndpointProvider}
 import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.storage.BlockManagerMessages._
 import org.apache.spark.storage.LogBlockType.LogBlockType
@@ -312,7 +312,7 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     eventually(timeout(5.seconds)) {
       // make sure both bm1 and bm2 are registered at driver side BlockManagerMaster
       verify(master, times(2))
-        .registerBlockManager(mc.any(), mc.any(), mc.any(), mc.any(), mc.any(), mc.any())
+        .registerBlockManager(mc.any(), mc.any(), mc.any(), mc.any(), mc.any(), mc.any(), mc.any())
       assert(driverEndpoint.askSync[Boolean](
         CoarseGrainedClusterMessages.IsExecutorAlive(bm1Id.executorId)))
       assert(driverEndpoint.askSync[Boolean](
@@ -354,6 +354,53 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
           .updateBlockInfo(mc.eq(expectedBMId), mc.any(), mc.any(), mc.any(), mc.any(), mc.any())
       }
     }
+  }
+
+  Seq(true, false).foreach { customProvider =>
+    test("shuffle server id comes from the ShuffleServiceEndpointProvider and is reported to " +
+      s"the driver (custom provider=$customProvider)") {
+      val bmConf = new SparkConf()
+        .set(config.SHUFFLE_SERVICE_ENABLED, true)
+        .set(config.Tests.TEST_SKIP_ESS_REGISTER, true)
+      if (customProvider) {
+        bmConf.set(config.SHUFFLE_SERVICE_ENDPOINT_PROVIDER,
+          classOf[TestShuffleServiceEndpointProvider].getName)
+      }
+      val bm = makeBlockManager(1000, "executor", testConf = Some(bmConf))
+      val expectedShuffleServerId = if (customProvider) {
+        BlockManagerId("executor", TEST_SHUFFLE_SERVICE_HOST, TEST_SHUFFLE_SERVICE_PORT)
+      } else {
+        BlockManagerId("executor", bm.blockTransferService.hostName,
+          StorageUtils.externalShuffleServicePort(bmConf))
+      }
+      assert(bm.shuffleServerId === expectedShuffleServerId)
+      verify(master).registerBlockManager(mc.any(), mc.any(), mc.any(), mc.any(), mc.any(),
+        mc.any(), mc.eq(Some(expectedShuffleServerId)))
+    }
+  }
+
+  test("shuffle server id is not reported to the driver without the external shuffle service") {
+    val bmConf = new SparkConf()
+      .set(config.SHUFFLE_SERVICE_ENABLED, false)
+      .set(config.SHUFFLE_SERVICE_ENDPOINT_PROVIDER,
+        classOf[TestShuffleServiceEndpointProvider].getName)
+    val bm = makeBlockManager(1000, "executor", testConf = Some(bmConf))
+    // The provider is ignored: the block manager serves its own shuffle blocks.
+    assert(bm.shuffleServerId === bm.blockManagerId)
+    verify(master).registerBlockManager(mc.any(), mc.any(), mc.any(), mc.any(), mc.any(),
+      mc.any(), mc.eq[Option[BlockManagerId]](None))
+  }
+
+  test("BlockManager fails to initialize with an unknown ShuffleServiceEndpointProvider") {
+    val bmConf = new SparkConf()
+      .set(config.SHUFFLE_SERVICE_ENABLED, true)
+      .set(config.Tests.TEST_SKIP_ESS_REGISTER, true)
+      .set(config.SHUFFLE_SERVICE_ENDPOINT_PROVIDER, "org.apache.spark.NoSuchEndpointProvider")
+    intercept[ClassNotFoundException] {
+      makeBlockManager(1000, "executor", testConf = Some(bmConf))
+    }
+    verify(master, never()).registerBlockManager(mc.any(), mc.any(), mc.any(), mc.any(),
+      mc.any(), mc.any(), mc.any())
   }
 
   test("SPARK-36036: make sure temporary download files are deleted") {
@@ -2544,7 +2591,7 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
         parameters = Map("message" -> "(?s)java\\.util\\.concurrent\\.TimeoutException: .*"),
         matchPVals = true)
       verify(master, times(0))
-        .registerBlockManager(mc.any(), mc.any(), mc.any(), mc.any(), mc.any(), mc.any())
+        .registerBlockManager(mc.any(), mc.any(), mc.any(), mc.any(), mc.any(), mc.any(), mc.any())
       server.close()
     }
   }
@@ -2705,6 +2752,49 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     assert(essMaster.sealRddChecksums(13) === 0)
     // Only the executor replica carries a checksum; the ESS pseudo-replica must not be flagged.
     assert(essMaster.verifyRddChecksumSeal(13) === None)
+  }
+
+  test("driver uses the external shuffle service endpoint reported by the executor") {
+    conf.set(SHUFFLE_SERVICE_ENABLED, true)
+    conf.set(SHUFFLE_SERVICE_FETCH_RDD_ENABLED, true)
+    // Mocked so the test can check where the driver sends the removal of a lost executor's blocks.
+    val shuffleClient = mock(classOf[ExternalBlockStoreClient])
+    when(shuffleClient.removeBlocks(mc.any(), mc.any(), mc.any(), mc.any()))
+      .thenReturn(CompletableFuture.completedFuture(Integer.valueOf(1)))
+    val essBlockManagerInfo = new mutable.HashMap[BlockManagerId, BlockManagerInfo]()
+    val essMaster = new BlockManagerMaster(
+      rpcEnv.setupEndpoint("blockmanager-ess-endpoint",
+        new BlockManagerMasterEndpoint(rpcEnv, isLocal = true, conf, liveListenerBus,
+          Some(shuffleClient), essBlockManagerInfo, mapOutputTracker, isDriver = true)),
+      rpcEnv.setupEndpoint("blockmanagerHeartbeat-ess-endpoint",
+        new BlockManagerMasterHeartbeatEndpoint(rpcEnv, true, essBlockManagerInfo)),
+      conf, true)
+    val bmRef = rpcEnv.setupEndpoint("bm-ess-endpoint", new RpcEndpoint {
+      override val rpcEnv: RpcEnv = BlockManagerSuite.this.rpcEnv
+      override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
+        case _ => context.reply(true)
+      }
+    })
+    // Neither on the executor's host nor at spark.shuffle.service.port.
+    val essId = BlockManagerId("exec1", "ess-host", conf.get(SHUFFLE_SERVICE_PORT) + 1)
+    val bmId = essMaster.registerBlockManager(
+      BlockManagerId("exec1", "localhost", 1234, None), Array.empty, 2000, 0, bmRef,
+      shuffleServerId = Some(essId))
+
+    val blockId = RDDBlockId(14, 0)
+    essMaster.updateBlockInfo(bmId, blockId, StorageLevel.DISK_ONLY, 0, 100)
+    assert(essMaster.getLocations(blockId).toSet === Set(bmId, essId))
+
+    // Once the executor is lost, the block is still served by its shuffle service.
+    essMaster.removeExecutor("exec1")
+    assert(essMaster.getLocations(blockId) === Seq(essId))
+    assert(essMaster.getLocationsAndStatus(blockId, "other-host").map(_.status.diskSize) ===
+      Some(100L))
+
+    essMaster.removeRdd(14, blocking = true)
+    verify(shuffleClient).removeBlocks(
+      mc.eq("ess-host"), mc.eq(essId.port), mc.eq("exec1"), mc.any())
+    assert(essMaster.getLocations(blockId).isEmpty)
   }
 
   test("sealed checksums are cleared when the RDD is removed") {
@@ -3312,6 +3402,17 @@ private object BlockManagerSuite {
 
   // Necessary to make ScalaTest 3.x interrupt a thread on the JVM like ScalaTest 2.2.x
   implicit val defaultSignaler: Signaler = ThreadSignaler
+
+  val TEST_SHUFFLE_SERVICE_HOST = "test-ess-host"
+  val TEST_SHUFFLE_SERVICE_PORT = 17337
+
+  /**
+   * Places the external shuffle service at a fixed endpoint other than the executor's own.
+   */
+  class TestShuffleServiceEndpointProvider extends ShuffleServiceEndpointProvider {
+    override def getEndpoint(conf: SparkConf, executorHost: String): ShuffleServiceEndpoint =
+      ShuffleServiceEndpoint(TEST_SHUFFLE_SERVICE_HOST, TEST_SHUFFLE_SERVICE_PORT)
+  }
 
   private implicit class BlockManagerTestUtils(store: BlockManager) {
 
