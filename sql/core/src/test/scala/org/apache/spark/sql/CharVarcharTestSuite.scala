@@ -38,7 +38,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 import org.apache.spark.sql.catalyst.expressions.Cast.toSQLId
 import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
 import org.apache.spark.sql.catalyst.plans.logical.{
-  Aggregate, AppendData, Filter, LogicalPlan, OneRowRelation, Project, Union
+  Aggregate, AppendData, Filter, LogicalPlan, OneRowRelation, Project, Union, View
 }
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, V2ExpressionBuilder}
 import org.apache.spark.sql.classic.Dataset
@@ -6345,6 +6345,41 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
           s"FROM n1, LATERAL (SELECT 1 AS k FROM n2 WHERE $condition) x")
         // The IN is split, so the EXISTS and the LATERAL subquery each match a row.
         checkAnswerInEachAnalyzer("SELECT e, k FROM v", Row(true, 1))
+      }
+    }
+  }
+
+  test("char type comparison: a view read in a subquery pads the comparisons of its body") {
+    withTable("n1", "n2") {
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+        sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+        sql(s"CREATE TABLE n2(x INT) USING $format")
+        sql("INSERT INTO n1 VALUES ('a')")
+        sql("INSERT INTO n2 VALUES (1)")
+        withView("v") {
+          // The comparison matches only when 'a' is padded to the length of `c`. Both analyzers
+          // leave the comparisons of a subquery to the analysis of the whole query, which skips
+          // the view body, as it is marked analyzed once it is resolved. So the view body must be
+          // padded when it is resolved, also when it is read in a subquery.
+          sql("CREATE VIEW v AS SELECT c FROM n1 WHERE c = 'a'")
+          // The query reads n2 rather than n1: the dual run reports a plan mismatch when the rest
+          // of the query also reads a relation that the view reads, see `PlanRewriter`.
+          Seq(
+            "SELECT x FROM n2 WHERE EXISTS (SELECT 1 FROM v)",
+            "SELECT (SELECT count(*) FROM v) FROM n2"
+          ).foreach { query =>
+            withSQLConf(
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+                SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+              val analyzed = sql(query).queryExecution.analyzed
+              assert(analyzed.collect { case view: View => view }.isEmpty &&
+                analyzed.collectWithSubqueries { case view: View => view }.nonEmpty,
+                s"$query does not read the view in a subquery alone:\n$analyzed")
+            }
+            checkAnswerInEachAnalyzer(query, Row(1))
+          }
+        }
       }
     }
   }
