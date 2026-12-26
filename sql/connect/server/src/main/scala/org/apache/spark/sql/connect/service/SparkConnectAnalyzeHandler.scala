@@ -67,7 +67,7 @@ private[connect] class SparkConnectAnalyzeHandler(
 
     // Version and capability discovery reads server metadata without analyzing a user plan.
     if (PipelineAnalysisContextUtils.isInsidePipelineFlowFunction(userContext) &&
-        request.getAnalyzeCase != proto.AnalyzePlanRequest.AnalyzeCase.SPARK_VERSION) {
+      request.getAnalyzeCase != proto.AnalyzePlanRequest.AnalyzeCase.SPARK_VERSION) {
       throw new AnalysisException("ATTEMPT_ANALYSIS_IN_PIPELINE_QUERY_FUNCTION", Map())
     }
 
