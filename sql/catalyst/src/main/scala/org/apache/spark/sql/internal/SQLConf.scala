@@ -10428,6 +10428,18 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_RUN_CALL_DURING_ANALYSIS =
+    buildConf("spark.sql.legacy.runCallDuringAnalysis")
+      .internal()
+      .doc("When true (legacy behavior), the analysis of a CALL statement invokes the procedure " +
+        "and replaces the CALL with its result, so anything that analyzes the statement runs " +
+        "the procedure. When false, a CALL runs when the statement executes, once per " +
+        "statement. EXPLAIN does not run the procedure in either case.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val SCALAR_SUBQUERY_ALLOW_GROUP_BY_COLUMN_EQUAL_TO_CONSTANT =
     buildConf("spark.sql.analyzer.scalarSubqueryAllowGroupByColumnEqualToConstant")
       .internal()

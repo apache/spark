@@ -22,7 +22,16 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.{SparkException, SparkIllegalArgumentException}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.EXPR
-import org.apache.spark.sql.catalyst.analysis.{NamedRelation, ResolvedIdentifier, ResolvedNamespace, ResolvedPartitionSpec, ResolvedPersistentView, ResolvedTable, ResolvedTempView}
+import org.apache.spark.sql.catalyst.analysis.{
+  NamedRelation,
+  ResolvedBoundProcedure,
+  ResolvedIdentifier,
+  ResolvedNamespace,
+  ResolvedPartitionSpec,
+  ResolvedPersistentView,
+  ResolvedTable,
+  ResolvedTempView
+}
 import org.apache.spark.sql.catalyst.catalog.CatalogUtils
 import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeReference, AttributeSet, BloomFilterMightContain, Cast, DynamicPruning, DynamicPruningSubquery, Expression, ExpressionSet, InSet, NamedExpression, Not, Or, PredicateHelper, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
@@ -1042,6 +1051,18 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         userScope,
         systemScope,
         pattern) :: Nil
+
+    case c @ Call(ResolvedBoundProcedure(_, _, procedure), args, _) if c.execute =>
+      CallExec.checkFoldable(procedure, args)
+      CallExec(procedure, args, new CallExecutionResult) :: Nil
+
+    // An optimizer rule such as `ExtractPythonUDFs` can put an operator under a `Call` to evaluate
+    // an argument, which then reads that operator's output and does not fold. Invoking the
+    // procedure would ignore the operator, so such a `Call` cannot run even if its arguments fold.
+    case c: Call if c.execute =>
+      c.procedure.collectFirst { case ResolvedBoundProcedure(_, _, procedure) => procedure }
+        .foreach(CallExec.checkFoldable(_, c.args))
+      throw SparkException.internalError("Unexpected plan for optimized CALL statement")
 
     case c: Call =>
       ExplainOnlySparkPlan(c) :: Nil

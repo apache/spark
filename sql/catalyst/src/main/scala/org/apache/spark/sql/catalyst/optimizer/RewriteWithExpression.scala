@@ -94,15 +94,15 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
       // A command's own expressions are mostly stored as metadata or turned into source
       // predicates, which cannot hold a memoized value, and a definition hoisted into a child would
       // leave them reading a column only that `Project` produces, or leave the command over a child
-      // its planner does not expect. A `Call` evaluates its arguments, but `InvokeProcedures`
-      // needs them to fold to literals over its procedure, which neither a `With` nor a `Project`
+      // its planner does not expect. A `Call` evaluates its arguments, but its validator needs
+      // them to fold to literals over its procedure, which neither a `With` nor a `Project`
       // under it allows. So a deterministic definition is substituted whatever it costs (see
       // `canSubstitute`), and the copies compound with nesting, as with
       // `spark.sql.alwaysInlineCommonExpr`. Each copy is evaluated wherever the expression is: a
       // CHECK predicate stored by ALTER TABLE at every later write, and a `Call` argument when it
       // is folded, so an impure foldable such as `aes_encrypt` over literals is folded per copy.
       // Of commands, analysis lets only `CreateVariable` hold a nondeterministic expression; a
-      // `Call` can hold one too, and `InvokeProcedures` rejects one that is left after
+      // `Call` can hold one too, and `CallExec` rejects one that is left after
       // optimization as not foldable. A nondeterministic definition read more than once keeps
       // its `With`. `CreateVariable` is matched above instead: its default is evaluated and need
       // not fold, so a definition there worth memoizing keeps its `With`.

@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.{DescribeCommandSchema, QueryPlan}
 import org.apache.spark.sql.catalyst.trees.BinaryLike
-import org.apache.spark.sql.catalyst.trees.TreePattern.{DELETE_FROM_TABLE, MERGE_INTO_TABLE, REPLACE_DATA, TreePattern, UPDATE_TABLE, WRITE_DELTA}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{CALL, DELETE_FROM_TABLE, MERGE_INTO_TABLE, REPLACE_DATA, TreePattern, UPDATE_TABLE, WRITE_DELTA}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.TypeUtils.{ordinalNumber, toSQLExpr}
@@ -2569,11 +2569,13 @@ case class Call(
     procedure: LogicalPlan,
     args: Seq[Expression],
     execute: Boolean = true)
-  extends UnaryNode with ExecutableDuringAnalysis with SupportsNonDeterministicExpression {
+  extends UnaryNode with SupportsNonDeterministicExpression {
 
   override def output: Seq[Attribute] = Nil
 
   override def child: LogicalPlan = procedure
+
+  final override val nodePatterns: Seq[TreePattern] = Seq(CALL)
 
   /**
    * Whether `BindProcedures` has bound the procedure and rearranged the arguments to match its
@@ -2621,10 +2623,6 @@ case class Call(
   private def simpleString(name: String, maxFields: Int): String = {
     val argsString = truncatedString(args, ", ", maxFields)
     s"Call $name($argsString)"
-  }
-
-  override def stageForExplain(): Call = {
-    copy(execute = false)
   }
 
   override protected def withNewChildInternal(newChild: LogicalPlan): Call =

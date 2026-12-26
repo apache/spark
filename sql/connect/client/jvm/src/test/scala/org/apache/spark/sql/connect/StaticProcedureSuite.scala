@@ -17,8 +17,9 @@
 
 package org.apache.spark.sql.connect
 
-import org.apache.spark.sql.{SparkSessionBuilder, StaticProcedureSuiteBase}
+import org.apache.spark.sql.{SparkSession, SparkSessionBuilder, StaticProcedureSuiteBase}
 import org.apache.spark.sql.connect.test.{ConnectFunSuite, RemoteSparkSession}
+import org.apache.spark.sql.types.IntegerType
 
 class StaticProcedureSuite
     extends ConnectFunSuite
@@ -27,5 +28,16 @@ class StaticProcedureSuite
   override protected def configure(builder: SparkSessionBuilder): builder.type = {
     // We need to set this configuration because the port used by the server is random.
     builder.remote(s"sc://localhost:$serverPort")
+  }
+
+  test("CALL schema and repeated actions reuse the Connect command result") {
+    val session = configure(SparkSession.builder()).getOrCreate()
+    val result = session.sql("CALL testcat.dummy.increment()")
+    assert(result.schema.fieldNames === Array("out"))
+    assert(result.schema("out").dataType == IntegerType)
+    val count = result.head().getInt(0)
+    assert(result.head().getInt(0) == count)
+    assert(result.collect().head.getInt(0) == count)
+    assert(session.sql("CALL testcat.dummy.increment()").head().getInt(0) == count + 1)
   }
 }
