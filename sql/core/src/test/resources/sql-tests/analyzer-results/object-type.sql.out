@@ -204,24 +204,7 @@ SetCommand (spark.sql.objectType.enabled,Some(true))
 -- !query
 DESCRIBE QUERY SELECT object('a', 1, 'n', object('x', 'y')) AS o
 -- !query analysis
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
-  "messageParameters" : {
-    "actualNum" : "2",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 43,
-    "stopIndex" : 58,
-    "fragment" : "object('x', 'y')"
-  } ]
-}
+DescribeQueryCommand SELECT object('a', 1, 'n', object('x', 'y')) AS o
 
 
 -- !query
@@ -251,100 +234,36 @@ SetCommand (spark.sql.caseSensitive,Some(false))
 -- !query
 SELECT object_pick(object('a', 1, 'b', 'x'), 'b', 'a')
 -- !query analysis
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
-  "messageParameters" : {
-    "actualNum" : "4",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 20,
-    "stopIndex" : 43,
-    "fragment" : "object('a', 1, 'b', 'x')"
-  } ]
-}
+Project [with(if (isnull(commonexpressionref(CommonExpressionId(6,false), SqlObjectType(StructField(a,IntegerType,false),StructField(b,StringType,false)), false))) null else createobjectvalue(named_struct(b, commonexpressionref(CommonExpressionId(6,false), SqlObjectType(StructField(a,IntegerType,false),StructField(b,StringType,false)), false).b, a, commonexpressionref(CommonExpressionId(6,false), SqlObjectType(StructField(a,IntegerType,false),StructField(b,StringType,false)), false).a), SqlObjectType(StructField(b,StringType,false),StructField(a,IntegerType,false))), commonexpressiondef(object(a, 1, b, x), CommonExpressionId(6,false))) AS with((IF((object(a, 1, b, x) IS NULL), NULL, createobjectvalue(named_struct(b, object(a, 1, b, x).b, a, object(a, 1, b, x).a), SqlObjectType(StructField(b,StringType,false),StructField(a,IntegerType,false))))), commonexpressiondef(object(a, 1, b, x)))#x]
++- OneRowRelation
 
 
 -- !query
 SELECT typeof(object_pick(object('a', 1, 'b', 'x'), 'b', 'a'))
 -- !query analysis
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
-  "messageParameters" : {
-    "actualNum" : "4",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 27,
-    "stopIndex" : 50,
-    "fragment" : "object('a', 1, 'b', 'x')"
-  } ]
-}
+Project [typeof(with(if (isnull(commonexpressionref(CommonExpressionId(7,false), SqlObjectType(StructField(a,IntegerType,false),StructField(b,StringType,false)), false))) null else createobjectvalue(named_struct(b, commonexpressionref(CommonExpressionId(7,false), SqlObjectType(StructField(a,IntegerType,false),StructField(b,StringType,false)), false).b, a, commonexpressionref(CommonExpressionId(7,false), SqlObjectType(StructField(a,IntegerType,false),StructField(b,StringType,false)), false).a), SqlObjectType(StructField(b,StringType,false),StructField(a,IntegerType,false))), commonexpressiondef(object(a, 1, b, x), CommonExpressionId(7,false)))) AS typeof(with((IF((object(a, 1, b, x) IS NULL), NULL, createobjectvalue(named_struct(b, object(a, 1, b, x).b, a, object(a, 1, b, x).a), SqlObjectType(StructField(b,StringType,false),StructField(a,IntegerType,false))))), commonexpressiondef(object(a, 1, b, x))))#x]
++- OneRowRelation
 
 
 -- !query
 SELECT typeof(object_pick(object('Camel', 1, 'b', 2), 'camel'))
 -- !query analysis
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
-  "messageParameters" : {
-    "actualNum" : "4",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 27,
-    "stopIndex" : 52,
-    "fragment" : "object('Camel', 1, 'b', 2)"
-  } ]
-}
+Project [typeof(with(if (isnull(commonexpressionref(CommonExpressionId(8,false), SqlObjectType(StructField(Camel,IntegerType,false),StructField(b,IntegerType,false)), false))) null else createobjectvalue(named_struct(Camel, commonexpressionref(CommonExpressionId(8,false), SqlObjectType(StructField(Camel,IntegerType,false),StructField(b,IntegerType,false)), false).Camel), SqlObjectType(StructField(Camel,IntegerType,false))), commonexpressiondef(object(Camel, 1, b, 2), CommonExpressionId(8,false)))) AS typeof(with((IF((object(Camel, 1, b, 2) IS NULL), NULL, createobjectvalue(named_struct(Camel, object(Camel, 1, b, 2).Camel), SqlObjectType(StructField(Camel,IntegerType,false))))), commonexpressiondef(object(Camel, 1, b, 2))))#x]
++- OneRowRelation
 
 
 -- !query
 SELECT object_pick(
   object('a', CAST(NULL AS INT), 'nested', object('x', 2)), 'nested', 'a')
 -- !query analysis
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
-  "messageParameters" : {
-    "actualNum" : "2",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 64,
-    "stopIndex" : 77,
-    "fragment" : "object('x', 2)"
-  } ]
-}
+Project [with(if (isnull(commonexpressionref(CommonExpressionId(9,false), SqlObjectType(StructField(a,IntegerType,true),StructField(nested,SqlObjectType(StructField(x,IntegerType,false)),false)), false))) null else createobjectvalue(named_struct(nested, commonexpressionref(CommonExpressionId(9,false), SqlObjectType(StructField(a,IntegerType,true),StructField(nested,SqlObjectType(StructField(x,IntegerType,false)),false)), false).nested, a, commonexpressionref(CommonExpressionId(9,false), SqlObjectType(StructField(a,IntegerType,true),StructField(nested,SqlObjectType(StructField(x,IntegerType,false)),false)), false).a), SqlObjectType(StructField(nested,SqlObjectType(StructField(x,IntegerType,false)),false),StructField(a,IntegerType,true))), commonexpressiondef(object(a, cast(null as int), nested, object(x, 2)), CommonExpressionId(9,false))) AS with((IF((object(a, CAST(NULL AS INT), nested, object(x, 2)) IS NULL), NULL, createobjectvalue(named_struct(nested, object(a, CAST(NULL AS INT), nested, object(x, 2)).nested, a, object(a, CAST(NULL AS INT), nested, object(x, 2)).a), SqlObjectType(StructField(nested,SqlObjectType(StructField(x,IntegerType,false)),false),StructField(a,IntegerType,true))))), commonexpressiondef(object(a, CAST(NULL AS INT), nested, object(x, 2))))#x]
++- OneRowRelation
 
 
 -- !query
 SELECT object_pick(CAST(NULL AS OBJECT<a INT, b STRING>), 'b')
 -- !query analysis
-Project [with(if (isnull(commonexpressionref(CommonExpressionId(1,false), SqlObjectType(StructField(a,IntegerType,true),StructField(b,StringType,true)), true))) null else createobjectvalue(named_struct(b, commonexpressionref(CommonExpressionId(1,false), SqlObjectType(StructField(a,IntegerType,true),StructField(b,StringType,true)), true).b), SqlObjectType(StructField(b,StringType,true))), commonexpressiondef(cast(null as object<a:int,b:string>), CommonExpressionId(1,false))) AS with((IF((CAST(NULL AS OBJECT<a: INT, b: STRING>) IS NULL), NULL, createobjectvalue(named_struct(b, CAST(NULL AS OBJECT<a: INT, b: STRING>).b), SqlObjectType(StructField(b,StringType,true))))), commonexpressiondef(CAST(NULL AS OBJECT<a: INT, b: STRING>)))#x]
+Project [with(if (isnull(commonexpressionref(CommonExpressionId(10,false), SqlObjectType(StructField(a,IntegerType,true),StructField(b,StringType,true)), true))) null else createobjectvalue(named_struct(b, commonexpressionref(CommonExpressionId(10,false), SqlObjectType(StructField(a,IntegerType,true),StructField(b,StringType,true)), true).b), SqlObjectType(StructField(b,StringType,true))), commonexpressiondef(cast(null as object<a:int,b:string>), CommonExpressionId(10,false))) AS with((IF((CAST(NULL AS OBJECT<a: INT, b: STRING>) IS NULL), NULL, createobjectvalue(named_struct(b, CAST(NULL AS OBJECT<a: INT, b: STRING>).b), SqlObjectType(StructField(b,StringType,true))))), commonexpressiondef(CAST(NULL AS OBJECT<a: INT, b: STRING>)))#x]
 +- OneRowRelation
 
 
@@ -356,17 +275,17 @@ org.apache.spark.sql.AnalysisException
   "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
   "sqlState" : "42605",
   "messageParameters" : {
-    "actualNum" : "2",
+    "actualNum" : "1",
     "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
+    "expectedNum" : "2 or more",
+    "functionName" : "`object_pick`"
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 20,
-    "stopIndex" : 33,
-    "fragment" : "object('a', 1)"
+    "startIndex" : 8,
+    "stopIndex" : 34,
+    "fragment" : "object_pick(object('a', 1))"
   } ]
 }
 
@@ -376,20 +295,18 @@ SELECT object_pick(object('a', 1), 'missing')
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
   "messageParameters" : {
-    "actualNum" : "2",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
+    "fieldName" : "`missing`",
+    "fields" : "`a`"
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 20,
-    "stopIndex" : 33,
-    "fragment" : "object('a', 1)"
+    "startIndex" : 8,
+    "stopIndex" : 45,
+    "fragment" : "object_pick(object('a', 1), 'missing')"
   } ]
 }
 
@@ -399,20 +316,18 @@ SELECT object_pick(object('a', 1), 'a', 'A')
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
+  "errorClass" : "OBJECT_DUPLICATE_ATTRIBUTE",
+  "sqlState" : "42711",
   "messageParameters" : {
-    "actualNum" : "2",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
+    "attributeName" : "`a`",
+    "objectType" : "\"OBJECT<a: INT NOT NULL, a: INT NOT NULL>\""
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 20,
-    "stopIndex" : 33,
-    "fragment" : "object('a', 1)"
+    "startIndex" : 8,
+    "stopIndex" : 44,
+    "fragment" : "object_pick(object('a', 1), 'a', 'A')"
   } ]
 }
 
@@ -422,20 +337,19 @@ SELECT object_pick(object('a', 1), k) FROM VALUES ('a') AS t(k)
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
+  "errorClass" : "NON_FOLDABLE_ARGUMENT",
+  "sqlState" : "42K08",
   "messageParameters" : {
-    "actualNum" : "2",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
+    "funcName" : "`object_pick`",
+    "paramName" : "`key`",
+    "paramType" : "\"STRING\""
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 20,
-    "stopIndex" : 33,
-    "fragment" : "object('a', 1)"
+    "startIndex" : 8,
+    "stopIndex" : 37,
+    "fragment" : "object_pick(object('a', 1), k)"
   } ]
 }
 
@@ -445,20 +359,18 @@ SELECT object_pick(object('a', 1), NULL)
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
+  "errorClass" : "DATATYPE_MISMATCH.UNEXPECTED_NULL",
+  "sqlState" : "42K09",
   "messageParameters" : {
-    "actualNum" : "2",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
+    "exprName" : "`key`",
+    "sqlExpr" : "\"NULL\""
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 20,
-    "stopIndex" : 33,
-    "fragment" : "object('a', 1)"
+    "startIndex" : 8,
+    "stopIndex" : 40,
+    "fragment" : "object_pick(object('a', 1), NULL)"
   } ]
 }
 
@@ -468,20 +380,18 @@ SELECT object_pick(object('a', 1), '')
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
   "messageParameters" : {
-    "actualNum" : "2",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
+    "fieldName" : "``",
+    "fields" : "`a`"
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 20,
-    "stopIndex" : 33,
-    "fragment" : "object('a', 1)"
+    "startIndex" : 8,
+    "stopIndex" : 38,
+    "fragment" : "object_pick(object('a', 1), '')"
   } ]
 }
 
@@ -491,20 +401,21 @@ SELECT object_pick(object('a', 1), 1)
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
+  "errorClass" : "UNEXPECTED_INPUT_TYPE",
+  "sqlState" : "42K09",
   "messageParameters" : {
-    "actualNum" : "2",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
+    "functionName" : "`object_pick`",
+    "inputSql" : "\"1\"",
+    "inputType" : "\"INT\"",
+    "paramIndex" : "second",
+    "requiredType" : "\"STRING\""
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 20,
-    "stopIndex" : 33,
-    "fragment" : "object('a', 1)"
+    "startIndex" : 8,
+    "stopIndex" : 37,
+    "fragment" : "object_pick(object('a', 1), 1)"
   } ]
 }
 
@@ -542,24 +453,8 @@ SetCommand (spark.sql.caseSensitive,Some(true))
 -- !query
 SELECT object_pick(object('A', 1, 'a', 2), 'a', 'A')
 -- !query analysis
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
-  "messageParameters" : {
-    "actualNum" : "4",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 20,
-    "stopIndex" : 41,
-    "fragment" : "object('A', 1, 'a', 2)"
-  } ]
-}
+Project [with(if (isnull(commonexpressionref(CommonExpressionId(11,false), SqlObjectType(StructField(A,IntegerType,false),StructField(a,IntegerType,false)), false))) null else createobjectvalue(named_struct(a, commonexpressionref(CommonExpressionId(11,false), SqlObjectType(StructField(A,IntegerType,false),StructField(a,IntegerType,false)), false).a, A, commonexpressionref(CommonExpressionId(11,false), SqlObjectType(StructField(A,IntegerType,false),StructField(a,IntegerType,false)), false).A), SqlObjectType(StructField(a,IntegerType,false),StructField(A,IntegerType,false))), commonexpressiondef(object(A, 1, a, 2), CommonExpressionId(11,false))) AS with((IF((object(A, 1, a, 2) IS NULL), NULL, createobjectvalue(named_struct(a, object(A, 1, a, 2).a, A, object(A, 1, a, 2).A), SqlObjectType(StructField(a,IntegerType,false),StructField(A,IntegerType,false))))), commonexpressiondef(object(A, 1, a, 2)))#x]
++- OneRowRelation
 
 
 -- !query
@@ -567,20 +462,18 @@ SELECT object_pick(object('a', 1), 'A')
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
   "messageParameters" : {
-    "actualNum" : "2",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
+    "fieldName" : "`A`",
+    "fields" : "`a`"
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 20,
-    "stopIndex" : 33,
-    "fragment" : "object('a', 1)"
+    "startIndex" : 8,
+    "stopIndex" : 39,
+    "fragment" : "object_pick(object('a', 1), 'A')"
   } ]
 }
 

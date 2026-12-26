@@ -230,26 +230,9 @@ spark.sql.objectType.enabled	true
 -- !query
 DESCRIBE QUERY SELECT object('a', 1, 'n', object('x', 'y')) AS o
 -- !query schema
-struct<>
+struct<col_name:string,data_type:string,comment:string>
 -- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
-  "messageParameters" : {
-    "actualNum" : "2",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 43,
-    "stopIndex" : 58,
-    "fragment" : "object('x', 'y')"
-  } ]
-}
+o                   	object<a:int,n:object<x:string>>
 
 
 -- !query
@@ -262,7 +245,17 @@ struct<plan:string>
 +- OneRowRelation
 
 == Analyzed Logical Plan ==
-org.apache.spark.sql.AnalysisException: [WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `object` requires 0 parameters but the actual number is 2. Please, refer to 'https://spark.apache.org/docs/latest/sql-ref-functions.html' for a fix. SQLSTATE: 42605; line 1 pos 44
+o: object<a:int,n:object<x:string>>
+Project [object(a, 1, n, object(x, y)) AS o#x]
++- OneRowRelation
+
+== Optimized Logical Plan ==
+Project [[1,[y]] AS o#x]
++- OneRowRelation
+
+== Physical Plan ==
+*Project [[1,[y]] AS o#x]
++- *Scan OneRowRelation[]
 
 
 -- !query
@@ -307,102 +300,34 @@ spark.sql.caseSensitive	false
 -- !query
 SELECT object_pick(object('a', 1, 'b', 'x'), 'b', 'a')
 -- !query schema
-struct<>
+struct<with((IF((object(a, 1, b, x) IS NULL), NULL, createobjectvalue(named_struct(b, object(a, 1, b, x).b, a, object(a, 1, b, x).a), SqlObjectType(StructField(b,StringType,false),StructField(a,IntegerType,false))))), commonexpressiondef(object(a, 1, b, x))):object<b:string,a:int>>
 -- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
-  "messageParameters" : {
-    "actualNum" : "4",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 20,
-    "stopIndex" : 43,
-    "fragment" : "object('a', 1, 'b', 'x')"
-  } ]
-}
+{"b":"x","a":1}
 
 
 -- !query
 SELECT typeof(object_pick(object('a', 1, 'b', 'x'), 'b', 'a'))
 -- !query schema
-struct<>
+struct<typeof(with((IF((object(a, 1, b, x) IS NULL), NULL, createobjectvalue(named_struct(b, object(a, 1, b, x).b, a, object(a, 1, b, x).a), SqlObjectType(StructField(b,StringType,false),StructField(a,IntegerType,false))))), commonexpressiondef(object(a, 1, b, x)))):string>
 -- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
-  "messageParameters" : {
-    "actualNum" : "4",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 27,
-    "stopIndex" : 50,
-    "fragment" : "object('a', 1, 'b', 'x')"
-  } ]
-}
+object<b:string,a:int>
 
 
 -- !query
 SELECT typeof(object_pick(object('Camel', 1, 'b', 2), 'camel'))
 -- !query schema
-struct<>
+struct<typeof(with((IF((object(Camel, 1, b, 2) IS NULL), NULL, createobjectvalue(named_struct(Camel, object(Camel, 1, b, 2).Camel), SqlObjectType(StructField(Camel,IntegerType,false))))), commonexpressiondef(object(Camel, 1, b, 2)))):string>
 -- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
-  "messageParameters" : {
-    "actualNum" : "4",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 27,
-    "stopIndex" : 52,
-    "fragment" : "object('Camel', 1, 'b', 2)"
-  } ]
-}
+object<Camel:int>
 
 
 -- !query
 SELECT object_pick(
   object('a', CAST(NULL AS INT), 'nested', object('x', 2)), 'nested', 'a')
 -- !query schema
-struct<>
+struct<with((IF((object(a, CAST(NULL AS INT), nested, object(x, 2)) IS NULL), NULL, createobjectvalue(named_struct(nested, object(a, CAST(NULL AS INT), nested, object(x, 2)).nested, a, object(a, CAST(NULL AS INT), nested, object(x, 2)).a), SqlObjectType(StructField(nested,SqlObjectType(StructField(x,IntegerType,false)),false),StructField(a,IntegerType,true))))), commonexpressiondef(object(a, CAST(NULL AS INT), nested, object(x, 2)))):object<nested:object<x:int>,a:int>>
 -- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
-  "messageParameters" : {
-    "actualNum" : "2",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 64,
-    "stopIndex" : 77,
-    "fragment" : "object('x', 2)"
-  } ]
-}
+{"nested":{"x":2},"a":null}
 
 
 -- !query
@@ -423,17 +348,17 @@ org.apache.spark.sql.AnalysisException
   "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
   "sqlState" : "42605",
   "messageParameters" : {
-    "actualNum" : "2",
+    "actualNum" : "1",
     "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
+    "expectedNum" : "2 or more",
+    "functionName" : "`object_pick`"
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 20,
-    "stopIndex" : 33,
-    "fragment" : "object('a', 1)"
+    "startIndex" : 8,
+    "stopIndex" : 34,
+    "fragment" : "object_pick(object('a', 1))"
   } ]
 }
 
@@ -445,20 +370,18 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
   "messageParameters" : {
-    "actualNum" : "2",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
+    "fieldName" : "`missing`",
+    "fields" : "`a`"
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 20,
-    "stopIndex" : 33,
-    "fragment" : "object('a', 1)"
+    "startIndex" : 8,
+    "stopIndex" : 45,
+    "fragment" : "object_pick(object('a', 1), 'missing')"
   } ]
 }
 
@@ -470,20 +393,18 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
+  "errorClass" : "OBJECT_DUPLICATE_ATTRIBUTE",
+  "sqlState" : "42711",
   "messageParameters" : {
-    "actualNum" : "2",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
+    "attributeName" : "`a`",
+    "objectType" : "\"OBJECT<a: INT NOT NULL, a: INT NOT NULL>\""
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 20,
-    "stopIndex" : 33,
-    "fragment" : "object('a', 1)"
+    "startIndex" : 8,
+    "stopIndex" : 44,
+    "fragment" : "object_pick(object('a', 1), 'a', 'A')"
   } ]
 }
 
@@ -495,20 +416,19 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
+  "errorClass" : "NON_FOLDABLE_ARGUMENT",
+  "sqlState" : "42K08",
   "messageParameters" : {
-    "actualNum" : "2",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
+    "funcName" : "`object_pick`",
+    "paramName" : "`key`",
+    "paramType" : "\"STRING\""
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 20,
-    "stopIndex" : 33,
-    "fragment" : "object('a', 1)"
+    "startIndex" : 8,
+    "stopIndex" : 37,
+    "fragment" : "object_pick(object('a', 1), k)"
   } ]
 }
 
@@ -520,20 +440,18 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
+  "errorClass" : "DATATYPE_MISMATCH.UNEXPECTED_NULL",
+  "sqlState" : "42K09",
   "messageParameters" : {
-    "actualNum" : "2",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
+    "exprName" : "`key`",
+    "sqlExpr" : "\"NULL\""
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 20,
-    "stopIndex" : 33,
-    "fragment" : "object('a', 1)"
+    "startIndex" : 8,
+    "stopIndex" : 40,
+    "fragment" : "object_pick(object('a', 1), NULL)"
   } ]
 }
 
@@ -545,20 +463,18 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
   "messageParameters" : {
-    "actualNum" : "2",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
+    "fieldName" : "``",
+    "fields" : "`a`"
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 20,
-    "stopIndex" : 33,
-    "fragment" : "object('a', 1)"
+    "startIndex" : 8,
+    "stopIndex" : 38,
+    "fragment" : "object_pick(object('a', 1), '')"
   } ]
 }
 
@@ -570,20 +486,21 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
+  "errorClass" : "UNEXPECTED_INPUT_TYPE",
+  "sqlState" : "42K09",
   "messageParameters" : {
-    "actualNum" : "2",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
+    "functionName" : "`object_pick`",
+    "inputSql" : "\"1\"",
+    "inputType" : "\"INT\"",
+    "paramIndex" : "second",
+    "requiredType" : "\"STRING\""
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 20,
-    "stopIndex" : 33,
-    "fragment" : "object('a', 1)"
+    "startIndex" : 8,
+    "stopIndex" : 37,
+    "fragment" : "object_pick(object('a', 1), 1)"
   } ]
 }
 
@@ -625,26 +542,9 @@ spark.sql.caseSensitive	true
 -- !query
 SELECT object_pick(object('A', 1, 'a', 2), 'a', 'A')
 -- !query schema
-struct<>
+struct<with((IF((object(A, 1, a, 2) IS NULL), NULL, createobjectvalue(named_struct(a, object(A, 1, a, 2).a, A, object(A, 1, a, 2).A), SqlObjectType(StructField(a,IntegerType,false),StructField(A,IntegerType,false))))), commonexpressiondef(object(A, 1, a, 2))):object<a:int,A:int>>
 -- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
-  "messageParameters" : {
-    "actualNum" : "4",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 20,
-    "stopIndex" : 41,
-    "fragment" : "object('A', 1, 'a', 2)"
-  } ]
-}
+{"a":2,"A":1}
 
 
 -- !query
@@ -654,20 +554,18 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-  "sqlState" : "42605",
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
   "messageParameters" : {
-    "actualNum" : "2",
-    "docroot" : "https://spark.apache.org/docs/latest",
-    "expectedNum" : "0",
-    "functionName" : "`object`"
+    "fieldName" : "`A`",
+    "fields" : "`a`"
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 20,
-    "stopIndex" : 33,
-    "fragment" : "object('a', 1)"
+    "startIndex" : 8,
+    "stopIndex" : 39,
+    "fragment" : "object_pick(object('a', 1), 'A')"
   } ]
 }
 
