@@ -7763,6 +7763,24 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE =
+    buildConf("spark.sql.fileSource.read.partitionColumnsAsNullable")
+      .doc("When true, Spark reads the partition columns of file-based data source tables as " +
+        "nullable, even if the table schema declares them NOT NULL, so that a NULL partition " +
+        "value is read as NULL. Such values can exist, for example, after an INSERT with " +
+        s"`${STORE_ASSIGNMENT_POLICY.key}=LEGACY` or a `MSCK REPAIR TABLE` that registers a " +
+        "`__HIVE_DEFAULT_PARTITION__` directory. INSERT still treats the columns as NOT NULL. " +
+        "While this configuration is enabled, a view or a SQL function that puts such a column " +
+        "in an array, a map or a struct can fail to resolve, unless it was created with the " +
+        "configuration enabled, and a streaming query that keeps such a column in its state can " +
+        "fail to restart from a checkpoint of Spark 4.2 or earlier. " +
+        "For Hive tables that Spark reads with the data source APIs, use " +
+        "`spark.sql.hive.convertMetastoreAsNullable` instead.")
+      .version("4.3.1")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val ANSI_ENABLED = buildConf(SqlApiConfHelper.ANSI_ENABLED_KEY)
     .doc("When true, Spark SQL uses an ANSI compliant dialect instead of being Hive compliant. " +
       "For example, Spark will throw an exception at runtime instead of returning null results " +

@@ -219,7 +219,7 @@ case class AlterTableRenameCommand(
       val table = catalog.getTableMetadata(oldName)
       DDLUtils.verifyAlterTableType(catalog, table, isView)
       // If `optStorageLevel` is defined, the old table was cached.
-      val optCachedData = sparkSession.sharedState.cacheManager.lookupCachedData(
+      val optCachedData = sparkSession.sharedState.cacheManager.lookupCachedDataAcrossReadModes(
         sparkSession.table(oldName.unquotedString))
       val optStorageLevel = optCachedData.map(_.cachedRepresentation.cacheBuilder.storageLevel)
       if (optStorageLevel.isDefined) {

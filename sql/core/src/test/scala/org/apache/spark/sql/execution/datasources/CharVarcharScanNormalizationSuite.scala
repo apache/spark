@@ -391,6 +391,23 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
+  test("SPARK-62920: Dataset.unpersist reaches a cache entry built under the other flag value " +
+      "and the other nullability of the partition columns") {
+    val nullable = SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE.key
+    withTable("ut") {
+      sql("CREATE TABLE ut (c CHAR(5), p INT NOT NULL) USING parquet PARTITIONED BY (p)")
+      Seq((scanOn, scanOff), (scanOff, scanOn)).foreach { case (cacheFlag, unpersistFlag) =>
+        withSQLConf(cacheFlag, nullable -> "true") {
+          spark.table("ut").cache()
+        }
+        withSQLConf(unpersistFlag, nullable -> "false") {
+          spark.table("ut").unpersist()
+        }
+        assert(spark.sharedState.cacheManager.isEmpty, s"cached with ${cacheFlag._2}")
+      }
+    }
+  }
+
   test("a non-cascade Dataset.unpersist across flag values re-compiles a dependent entry") {
     val cacheManager = spark.sharedState.cacheManager
     def readsCacheEntry(df: DataFrame): Boolean = cacheManager.lookupCachedData(df)

@@ -377,7 +377,12 @@ object PreprocessTableInsertion extends ResolveInsertionBase {
           }
         }.getOrElse(cols)
       } else {
-        cols
+        catalogTable.filterNot(DDLUtils.isHiveTable).map { ct =>
+          val partFields = ct.schema.fields
+            .filter(f => ct.partitionColumnNames.contains(f.name))
+            .map(f => f.name -> f.nullable).toMap
+          cols.map(col => partFields.get(col.name).map(col.withNullability).getOrElse(col))
+        }.getOrElse(cols)
       }
     }
     val expectedColumns = tableColumns.filterNot(a => staticPartCols.contains(a.name))
@@ -475,7 +480,9 @@ object PreprocessTableInsertion extends ResolveInsertionBase {
    * Recursively restores nullability flags from the original data type into the resolved
    * data type, keeping the resolved type structure intact.
    */
-  private def restoreDataTypeNullability(resolved: DataType, original: DataType): DataType = {
+  private[datasources] def restoreDataTypeNullability(
+      resolved: DataType,
+      original: DataType): DataType = {
     (resolved, original) match {
       case (r: StructType, o: StructType) =>
         val origFields = o.fields.map(f => f.name -> f).toMap
@@ -671,8 +678,17 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
           metaData.viewSchemaMode == SchemaEvolution) =>
         val viewSchemaMode = metaData.viewSchemaMode
         val viewFields = metaData.schema.fields
-        val viewQueryFields = viewQuery.schema.fields
         val session = SparkSession.getActiveSession.get
+        // A session that sets this config, to either value, can read partition columns with another
+        // nullability than other sessions do, so it keeps the stored one.
+        val viewQuerySchema = if (session.sessionState.conf.contains(
+            SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE.key)) {
+          PreprocessTableInsertion.restoreDataTypeNullability(viewQuery.schema, metaData.schema)
+            .asInstanceOf[StructType]
+        } else {
+          viewQuery.schema
+        }
+        val viewQueryFields = viewQuerySchema.fields
         val redoSignature =
           viewSchemaMode == SchemaEvolution && viewFields.length != viewQueryFields.length
         val fieldNames = viewQuery.schema.fieldNames
@@ -688,14 +704,14 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
 
         if (redo) {
           val newSchema = if (viewSchemaMode == SchemaTypeEvolution) {
-            val newFields = viewQuery.schema.map {
+            val newFields = viewQuerySchema.map {
               case StructField(name, dataType, nullable, _) =>
                 StructField(name, dataType, nullable,
                   viewFields.find(_.name == name).get.metadata)
             }
             StructType(newFields)
           } else {
-            viewQuery.schema
+            viewQuerySchema
           }
           SchemaUtils.checkColumnNameDuplication(fieldNames.toImmutableArraySeq,
             session.sessionState.conf.resolver)

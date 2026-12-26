@@ -32,9 +32,10 @@ import org.apache.spark.sql.internal.SQLConf
  * @param relationsWithResolvedMetadata A map from [[BridgedRelationId]] to the relations with
  *   resolved metadata. It allows us to reuse the relation metadata and avoid duplicate
  *   catalog/table lookups.
- * @param catalogRelationsWithResolvedMetadata A map from [[UnresolvedCatalogRelation]] to the
- *   relations with resolved metadata. It allows us to reuse the relation metadata and avoid
- *   duplicate catalog/table lookups.
+ * @param catalogRelationsWithResolvedMetadata A map from [[UnresolvedCatalogRelation]] and the
+ *   value of spark.sql.fileSource.read.partitionColumnsAsNullable to the relations with resolved
+ *   metadata. It allows us to reuse the relation metadata and avoid duplicate catalog/table
+ *   lookups.
  * @param hiveRelationsWithResolvedMetadata A map from [[HiveTableRelation]] to their resolved
  *   [[LogicalRelation]] counterparts. We cannot import those nodes here because of recursive
  *   dependencies, so we rely on overridden [[LogicalPlan.equals]] and [[LogicalPlan.hashCode]].
@@ -87,7 +88,8 @@ case class AnalyzerBridgeState(
 
 object AnalyzerBridgeState {
   type RelationsWithResolvedMetadata = HashMap[BridgedRelationId, LogicalPlan]
-  type CatalogRelationsWithResolvedMetadata = HashMap[UnresolvedCatalogRelation, LogicalPlan]
+  type CatalogRelationsWithResolvedMetadata =
+    HashMap[(UnresolvedCatalogRelation, Boolean), LogicalPlan]
   type HiveRelationsWithResolvedMetadata = HashMap[LogicalPlan, LogicalPlan]
   type HiveRelationConversionFailures = HashMap[LogicalPlan, Throwable]
 }
