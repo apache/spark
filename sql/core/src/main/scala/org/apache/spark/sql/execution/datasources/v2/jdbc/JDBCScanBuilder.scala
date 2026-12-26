@@ -283,7 +283,18 @@ case class JDBCScanBuilder(
     val newJdbcOptionsMap = jdbcOptions.parameters.originalMap +
       (JDBCOptions.JDBC_QUERY_STRING -> joinQuery) - JDBCOptions.JDBC_TABLE_NAME
 
-    jdbcOptions = new JDBCOptions(newJdbcOptionsMap)
+    val newJdbcOptions = new JDBCOptions(newJdbcOptionsMap)
+    val schemaQuery = newJdbcOptions.prepareQuery +
+      dialect.getSchemaQuery(newJdbcOptions.tableOrQuery)
+    try {
+      JDBCRDD.getQueryOutputSchema(schemaQuery, newJdbcOptions, dialect)
+    } catch {
+      case NonFatal(e) =>
+        logDebug("Failed to validate JDBC join pushdown", e)
+        return false
+    }
+
+    jdbcOptions = newJdbcOptions
     finalSchema = requiredSchema
     logInfo(log"Updated JDBC schema due to join pushdown. " +
       log"New schema: ${MDC(SCHEMA, finalSchema.toDDL)}")
