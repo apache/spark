@@ -482,6 +482,44 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62882: null boolean literal under AND does not assert in V2 pushdown") {
+    // `(dot_meta.`A.B` < -2147483649) IS TRUE` optimizes to
+    // EqualNullSafe(And(IsNull(field), Literal(null, BooleanType)), true) via
+    // UnwrapCastInBinaryComparison. The null boolean literal must not trip an
+    // assertion when the AND operands are translated as predicates.
+    val struct = AttributeReference("dot_meta",
+      StructType(Seq(StructField("A.B", IntegerType))))()
+    val field = GetStructField(struct, 0, Some("A.B"))
+    val condition = EqualNullSafe(
+      And(IsNull(field), Literal(null, BooleanType)), Literal(true))
+    val nullBool = new Predicate("BOOLEAN_EXPRESSION",
+      Array[V2Expression](LiteralValue(null, BooleanType)))
+    val isNull = new Predicate("IS_NULL",
+      Array[V2Expression](FieldReference(Seq("dot_meta", "A.B"))))
+    val expected = new Predicate("<=>", Array[V2Expression](
+      new V2And(isNull, nullBool), new AlwaysTrue))
+    withSQLConf(
+        SQLConf.DATA_SOURCE_ALWAYS_CREATE_V2_PREDICATE.key -> "true",
+        "spark.sql.optimizer.datasourceV2ExprFolding" -> "true") {
+      testTranslateFilter(condition, Some(expected))
+      testTranslateFilter(
+        Or(IsNull(field), Literal(null, BooleanType)),
+        Some(new V2Or(isNull, nullBool)))
+      // Not(null) folds to a null boolean literal.
+      testTranslateFilter(Not(Literal(null, BooleanType)), Some(nullBool))
+    }
+    withSQLConf(
+        SQLConf.DATA_SOURCE_ALWAYS_CREATE_V2_PREDICATE.key -> "true",
+        "spark.sql.optimizer.datasourceV2ExprFolding" -> "false") {
+      testTranslateFilter(
+        Not(Literal(null, BooleanType)), Some(new V2Not(nullBool)))
+    }
+    withSQLConf(SQLConf.DATA_SOURCE_ALWAYS_CREATE_V2_PREDICATE.key -> "false") {
+      testTranslateFilter(condition, None)
+      testTranslateFilter(Or(IsNull(field), Literal(null, BooleanType)), None)
+    }
+  }
+
   test("round trip conversion of CASE_WHEN expression") {
     val intCol = $"cint".int
     val intColRef = FieldReference("cint")
