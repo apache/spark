@@ -28,6 +28,7 @@ import org.apache.spark.sql.execution.datasources.{MarkSingleTaskExecution, Prep
 import org.apache.spark.sql.execution.datasources.v2.{GroupBasedRowLevelOperationScanPlanning, OptimizeMetadataOnlyDeleteFromTable, PrepareExternalLookupJoin, PrepareV2ScanRead, V2ScanPartitioningAndOrdering, V2ScanRelationPushDown, V2Writes}
 import org.apache.spark.sql.execution.dynamicpruning.{CleanupDynamicPruningFilters, PartitionPruning, RowLevelOperationRuntimeGroupFiltering}
 import org.apache.spark.sql.execution.externalUDF.{ExtractExternalUDFFromWindow, PlanExternalUDFs}
+import org.apache.spark.sql.execution.fileref.LiftFileWritesAboveRange
 import org.apache.spark.sql.execution.planmerging.MergeSubplans
 import org.apache.spark.sql.execution.python.{ExtractGroupingPythonUDFFromAggregate, ExtractPythonUDFFromAggregate, ExtractPythonUDFFromLambda, ExtractPythonUDFs, ExtractPythonUDTFs}
 
@@ -154,6 +155,7 @@ class SparkOptimizer(
         ConstantFolding,
         EliminateLimits),
       Batch("User Provided Optimizers", fixedPoint, experimentalMethods.extraOptimizations: _*),
+      Batch("Lift file writes above range", Once, LiftFileWritesAboveRange),
       Batch("Replace CTE with Repartition", Once, ReplaceCTERefWithRepartition),
       Batch("Replace Repartition with CTE Reuse", Once, ReplaceRepartitionWithCTEReuse),
       // Must run last: it inspects the final plan shape to mark scans that can run in a single

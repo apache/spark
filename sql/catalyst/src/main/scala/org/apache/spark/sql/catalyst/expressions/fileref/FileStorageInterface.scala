@@ -16,13 +16,13 @@
  */
 package org.apache.spark.sql.catalyst.expressions.fileref
 
-import java.io.{Closeable, EOFException, FileNotFoundException, IOException}
+import java.io.{Closeable, EOFException, FileNotFoundException, IOException, OutputStream}
 import java.nio.file.AccessDeniedException
 
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileStatus, FileSystem, Path}
+import org.apache.hadoop.fs.{EtagSource, FileStatus, FileSystem, LocalFileSystem, Path, PathIsDirectoryException, RawLocalFileSystem, StreamCapabilities}
 import org.apache.hadoop.fs.Options.OpenFileOptions.{FS_OPTION_OPENFILE_SPLIT_END, FS_OPTION_OPENFILE_SPLIT_START}
 import org.apache.hadoop.security.AccessControlException
 import org.apache.hadoop.util.functional.FutureIO
@@ -48,15 +48,16 @@ object FileByteRequest {
   case class ByteRange(offset: Long, length: Long) extends FileByteRequest
 }
 
+/** What storage reports about a file: its length and, when it has one, an integrity token. */
+case class FileMetadata(size: Long, checksum: Option[String])
+
 /**
- * The storage layer that reads the bytes a FILE value refers to. It sees paths, not FILE values:
- * [[FileContentReader]] decides which bytes a value stands for and asks this interface for the
- * ones that live in storage.
+ * The storage layer for reading and writing files and looking up their metadata. It sees paths,
+ * not FILE values: [[FileContentReader]] decides which bytes a FILE value refers to.
  *
- * An instance is not thread safe. [[LoadFileContent]] closes an instance that it creates in a task
- * when the task completes, and never closes one that it creates outside a task, for a read that
- * the driver evaluates while a query runs, so an implementation must not depend on close() to
- * release what it holds.
+ * An instance is not thread safe. The expressions that use it close task-local instances when
+ * the task completes, but do not close instances created outside a task. An implementation must
+ * not depend on close() to release what it holds.
  */
 trait FileStorageInterface extends Closeable {
 
@@ -79,19 +80,64 @@ trait FileStorageInterface extends Closeable {
    */
   def getFileContent(path: String, maxBytes: Long, request: FileByteRequest): Array[Byte]
 
+  /**
+   * The metadata of the file at `path`. Throws the Hadoop FileSystem exceptions unmapped:
+   * FileNotFoundException, AccessDeniedException / AccessControlException, and an IOException
+   * for a directory; callers map them to their own error conditions.
+   */
+  def getFileMetadata(path: String): FileMetadata
+
+  /**
+   * Writes a file at `path` with `write` and returns its metadata. With `overwrite` false the
+   * write is put-if-absent where the file system checks for an existing file and creates the new
+   * one in one atomic step, as the Hadoop FileSystem specification expects and HDFS does: an
+   * existing file is kept and FileAlreadyExistsException is thrown. An object store that publishes
+   * a file only when its stream is closed, such as S3A, can let two overlapping put-if-absent
+   * writes of one path both succeed, the one closed later replacing the other's file, and whether
+   * it detects an existing file depends on its connector and settings.
+   *
+   * On failure before the stream is closed, an abortable stream is aborted. With non-abortable
+   * streams, failed put-if-absent writes are removed on HDFS and the built-in local file systems
+   * on a best-effort basis. A failure of the metadata lookup after the stream is closed is handled
+   * the same way, since the file is complete and can no longer be aborted; on other file systems
+   * the file stays. Other writes may leave partial content, and writes may be visible before they
+   * finish. Exceptions are thrown unmapped, as for getFileMetadata.
+   */
+  def writeFile(path: String, overwrite: Boolean)(write: OutputStream => Unit): FileMetadata
+
   override def close(): Unit = {}
 }
 
 object FileStorageInterface {
 
   /**
-   * Creates the storage that reads through the Hadoop FileSystem configured for the path, with
+   * Creates the storage that reads and writes through the Hadoop FileSystem for the path, with
    * the given Hadoop configuration, as for any other read of Spark. `conf` is the SQL
    * configuration of the caller, for a storage that is chosen or configured by a SQL setting;
    * the Hadoop storage does not use it.
    */
   def get(conf: SQLConf, hadoopConf: Configuration): FileStorageInterface =
     new HadoopFileStorage(hadoopConf)
+}
+
+/** The integrity tokens of files, as FILE values carry them in `checksum`. */
+object FileChecksums {
+
+  /**
+   * The ETag of `status` as an algorithm-tagged checksum, `ETAG:` followed by the quoted tag, or
+   * None when the file system reports no ETag. A tag that is already quoted, or weak, is kept.
+   */
+  def fromStatus(status: FileStatus): Option[String] = status match {
+    case source: EtagSource if source.getEtag != null && source.getEtag.nonEmpty =>
+      Some("ETAG:" + quote(source.getEtag))
+    case _ => None
+  }
+
+  private def quote(etag: String): String = {
+    val quoted = etag.length >= 2 && etag.startsWith("\"") && etag.endsWith("\"")
+    val weak = etag.startsWith("W/\"") && etag.endsWith("\"")
+    if (quoted || weak) etag else "\"" + etag + "\""
+  }
 }
 
 private[fileref] class FileIsDirectoryException(path: String)
@@ -101,9 +147,9 @@ private[fileref] class InvalidFilePathException(cause: IllegalArgumentException)
   extends IllegalArgumentException(cause.getMessage, cause)
 
 /**
- * Reads files through the Hadoop FileSystem API. The FileSystem is found by the scheme of the
- * path, `fs.<scheme>.impl` and the credentials come from the Hadoop configuration, and a path
- * without a scheme resolves against the default file system.
+ * Reads and writes files through the Hadoop FileSystem API. The FileSystem is found by
+ * the scheme of the path. `fs.<scheme>.impl` and the credentials come from the Hadoop
+ * configuration, and a path without a scheme resolves against the default file system.
  */
 class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface {
 
@@ -157,6 +203,55 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
         throw QueryExecutionErrors.loadFileContentReadUnauthorizedError(path, e)
       case NonFatal(e) =>
         throw QueryExecutionErrors.loadFileContentFailedToReadError(path, e)
+    }
+  }
+
+  override def getFileMetadata(path: String): FileMetadata = {
+    val hadoopPath = new Path(path)
+    val status = hadoopPath.getFileSystem(hadoopConf).getFileStatus(hadoopPath)
+    if (status.isDirectory) {
+      throw new PathIsDirectoryException(path)
+    }
+    FileMetadata(status.getLen, FileChecksums.fromStatus(status))
+  }
+
+  override def writeFile(path: String, overwrite: Boolean)(
+      write: OutputStream => Unit): FileMetadata = {
+    val hadoopPath = new Path(path)
+    val fs = hadoopPath.getFileSystem(hadoopConf)
+    // HDFS and the built-in local file systems check for a conflict at create time. Do not
+    // delete on overwrite or elsewhere: the path might hold an old or competing upload.
+    val createsEagerly = fs.getUri.getScheme == "hdfs" ||
+      fs.getClass == classOf[LocalFileSystem] || fs.getClass == classOf[RawLocalFileSystem]
+    val out = fs.create(hadoopPath, overwrite)
+    var closing = false
+    var closed = false
+    try {
+      write(out)
+      closing = true
+      out.close()
+      closed = true
+      getFileMetadata(path)
+    } catch {
+      case e: Throwable =>
+        if (closed) {
+          // The file is complete, so it cannot be aborted any more. Only a put-if-absent file
+          // that the create checked for is removed; the others stay.
+          if (!overwrite && createsEagerly) {
+            try fs.delete(hadoopPath, false) catch { case NonFatal(_) => }
+          }
+        } else if (out.hasCapability(StreamCapabilities.ABORTABLE_STREAM)) {
+          // Closing can publish an incomplete upload. Aborting discards it instead.
+          try out.abort() catch { case NonFatal(_) => }
+        } else {
+          if (!closing) {
+            try out.close() catch { case NonFatal(_) => }
+          }
+          if (!overwrite && createsEagerly) {
+            try fs.delete(hadoopPath, false) catch { case NonFatal(_) => }
+          }
+        }
+        throw e
     }
   }
 

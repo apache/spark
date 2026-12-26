@@ -157,7 +157,12 @@ class ExpressionInfoSuite extends SharedSparkSession {
       "org.apache.spark.sql.catalyst.expressions.Collate",
       classOf[ShiftLeft].getName,
       classOf[ShiftRight].getName,
-      classOf[ShiftRightUnsigned].getName
+      classOf[ShiftRightUnsigned].getName,
+      // The functions that write a file run only in a statement that stores its result, so their
+      // examples also create, read and drop the table that they write.
+      "org.apache.spark.sql.catalyst.expressions.fileref.CreateFileExpressionBuilder",
+      "org.apache.spark.sql.catalyst.expressions.fileref.CopyFileExpressionBuilder",
+      "org.apache.spark.sql.catalyst.expressions.fileref.TryCopyFileExpressionBuilder"
     )
     spark.sessionState.functionRegistry.listFunction().foreach { funcId =>
       val info = spark.sessionState.catalog.lookupFunctionInfo(funcId)

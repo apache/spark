@@ -977,7 +977,9 @@ object SQLConf {
         "inner join, and a join gets no runtime filter from a side whose filter, or join key " +
         "in the join condition, reads a file. With spark.sql.optimizer.metadataOnly on, an " +
         "aggregate whose filter or projection reads a file is computed from the scan, not from " +
-        "the partition metadata. Enabling this flag does not guarantee full " +
+        "the partition metadata. For functions that write files, range partitioning evaluates " +
+        "suitable writes after sampling and rejects other writes below a range shuffle before " +
+        "they run. Enabling this flag does not guarantee full " +
         "SQL support: casts and other operations may still fail until their respective features " +
         "are implemented.")
       .version("4.4.0")
@@ -1002,6 +1004,21 @@ object SQLConf {
         "The value must be positive and at most the largest byte array, " +
           s"${ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH} bytes.")
       .createWithDefault(ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH.toLong)
+
+  val FILE_TYPE_RESTRICT_WRITE_FUNCTIONS_TO_DML =
+    buildConf("spark.sql.fileType.restrictWriteFunctionsToDml.enabled")
+      .internal()
+      .doc("When true, the functions that write a file, CREATE_FILE, COPY_FILE and " +
+        "TRY_COPY_FILE, run only in a statement that stores its result, such as INSERT or " +
+        "CREATE TABLE AS SELECT. MERGE allows them only in the values of a sole WHEN NOT " +
+        "MATCHED THEN INSERT clause. A SELECT, view definition or CACHE TABLE is not admitted. " +
+        "Streaming queries are admitted regardless of the sink. Replayed micro-batches and " +
+        "repeated actions on an uncached foreachBatch input can write a file again; the default " +
+        "mode fails if it already exists. When false, the functions run in any query.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(true)
 
   val OBJECT_TYPE_ENABLED =
     buildConf("spark.sql.objectType.enabled")
