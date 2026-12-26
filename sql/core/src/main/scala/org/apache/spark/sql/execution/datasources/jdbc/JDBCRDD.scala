@@ -34,7 +34,7 @@ import org.apache.spark.sql.execution.datasources.{DataSourceMetricsMixin, Exter
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.jdbc.{JdbcDialect, JdbcDialects}
 import org.apache.spark.sql.types._
-import org.apache.spark.util.{CompletionIterator, TaskInterruptListener}
+import org.apache.spark.util.CompletionIterator
 
 /**
  * Data corresponding to one partition of a JDBCRDD.
@@ -345,25 +345,13 @@ class JDBCRDD(
     stmt.setQueryTimeout(options.queryTimeout)
 
     // JDBC socket reads (e.g., from executeQuery() / ResultSet.next()) are not interruptible via
-    // Thread.interrupt(). Register the listener immediately before executeQuery() so we close the
+    // Thread.interrupt(). Register the listener immediately before executeQuery() so we abort the
     // partition connection on kill and unblock the native read. We capture conn in a local val
-    // (after connection setup) so the listener closes the same reference the task thread uses;
-    // we only close the connection (not rs/stmt) to avoid races with the completion listener.
+    // (after connection setup) so the listener aborts the same reference the task thread uses;
+    // we only abort the connection (not rs/stmt) to avoid races with the completion listener.
     // Tradeoff: interrupts during getConnection / sessionInitStatement / prepareStatement are not
     // covered here; those steps are usually short compared to the main query + fetch loop.
-    val connForInterrupt = conn
-    context.addTaskInterruptListener(new TaskInterruptListener {
-      override def onTaskInterrupted(context: TaskContext, reason: String): Unit = {
-        try {
-          if (connForInterrupt != null && !connForInterrupt.isClosed) {
-            connForInterrupt.close()
-          }
-        } catch {
-          case NonFatal(e) =>
-            logWarning("Exception closing JDBC connection on task interrupt", e)
-        }
-      }
-    })
+    JdbcUtils.abortConnectionOnTaskInterrupt(context, conn)
 
     rs = SQLMetrics.withTimingNs(queryExecutionTimeMetric) {
       try {
