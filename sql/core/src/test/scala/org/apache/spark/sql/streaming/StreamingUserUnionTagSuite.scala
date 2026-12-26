@@ -346,6 +346,19 @@ class StreamingUserUnionTagSuite extends StreamTest {
       assert(restarted.forall(_ == 3), restarted)
       assert(rows.contains("[200,200]") && rows.contains("[201,201]") &&
         rows.contains("[202,202]"), rows)
+      // The restored decision rules out the split of this PR: the legacy conf reads true, so no
+      // union is tagged and every union gets Spark 4.3's plan, and the split conf stays false,
+      // whatever the pruning conf of such a checkpoint is.
+      val offsetLog = new org.apache.spark.sql.execution.streaming.checkpointing.OffsetSeqLog(
+        spark, new File(checkpoint, "offsets").getCanonicalPath)
+      val conf = offsetLog.getLatest().get._2.metadataOpt.get.conf
+      val pruneKey = SQLConf.PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN.key
+      // Such a checkpoint also restores the pruning conf as true, as Spark 4.3 pruned a union
+      // input without data, and keeps the plan of that version.
+      assert(conf.get(pruneKey) === Some("true"))
+      assert(conf.get(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key) === Some("true"))
+      assert(!conf.get(SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION.key)
+        .contains("true"))
     }
   }
 }

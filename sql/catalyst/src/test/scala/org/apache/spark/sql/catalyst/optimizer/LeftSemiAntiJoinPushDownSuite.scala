@@ -39,8 +39,12 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
   }
 
   // Whether a new query keeps one join for the stream-stream left semi join in `plan`.
-  private def cannotSplit(plan: LogicalPlan, canPushThroughAggregate: Boolean = false): Boolean =
-    PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(plan, canPushThroughAggregate)
+  private def cannotSplit(
+      plan: LogicalPlan,
+      canPushThroughAggregate: Boolean = false,
+      prunesEmptyUnionChildren: Boolean = false): Boolean =
+    PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(
+      plan, canPushThroughAggregate, prunesEmptyUnionChildren)
 
   object Optimize extends RuleExecutor[LogicalPlan] {
     val batches =
@@ -564,9 +568,26 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       semi(left1, differentRows)))
     assert(cannotSplit(
       semi(userUnion(left1, left2), differentRows)))
-    // A Union of batch relations has nothing to split either.
-    assert(!cannotSplit(semi(
-      Union(Seq(LocalRelation(Seq($"a".int)), LocalRelation(Seq($"x".int)))), differentRows)))
+    // A Union of batch relations has nothing to split either: a streaming relation joined with it
+    // makes the semi join stateful, so only the check that the Union is streaming decides.
+    val batchUnion = Union(Seq(LocalRelation(Seq($"a".int)), LocalRelation(Seq($"x".int))))
+    assert(!cannotSplit(semi(left1.join(batchUnion), differentRows)))
+  }
+
+  test("SPARK-62903: a query that lets the optimizer prune a union input without data keeps " +
+      "one join") {
+    val left1 = LocalRelation(Seq($"a".int), isStreaming = true)
+    val left2 = LocalRelation(Seq($"x".int), isStreaming = true)
+    val streamingRight = LocalRelation(Seq($"d".int), isStreaming = true)
+    def semi(left: LogicalPlan): LogicalPlan = left
+      .join(streamingRight, joinType = LeftSemi, condition = Some(left.output.head === $"d"))
+      .analyze
+    // The right input passes the copy rule and no union input holds a join or an aggregation, so
+    // the query splits unless the optimizer can remove a union input without data.
+    assert(!cannotSplit(semi(userUnion(left1, left2))))
+    assert(cannotSplit(semi(userUnion(left1, left2)), prunesEmptyUnionChildren = true))
+    // A stream-stream left semi join without a streaming Union has nothing to split.
+    assert(!cannotSplit(semi(left1), prunesEmptyUnionChildren = true))
   }
 
   test("SPARK-62903: a DISTINCT of a stream in a Union input is split unless a join can move " +

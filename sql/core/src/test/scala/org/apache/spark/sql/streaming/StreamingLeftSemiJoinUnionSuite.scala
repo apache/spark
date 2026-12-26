@@ -820,6 +820,31 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     }
   }
 
+  test("a query that lets the optimizer prune a union input without data keeps one join") {
+    // With the setting, PropagateEmptyRelation removes a union input that has no data in a
+    // micro-batch before the split, so the split would plan another number of joins in each
+    // micro-batch. b declares no watermark, so its branch is not kept by a watermark, and has no
+    // data in the second micro-batch.
+    val query = semi("k = rk AND rt < t1", in => in("a").union(in("b-"))) _
+    val batches = Seq(
+      Batch(a = Seq((8, 200L, 200L)), b = Seq((9, 0L, 200L)), r = Seq((7, 200L, 0L))),
+      // b has no data.
+      Batch(a = Seq((6, 210L, 210L)), r = Seq((9, 150L, 0L))),
+      Batch(a = Seq((3, 220L, 220L)), b = Seq((4, 0L, 220L)), r = Seq((3, 150L, 0L)))) ++ flush
+    val pruneKey = SQLConf.PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN.key
+    withTempDir { dir =>
+      withBaseConfs(pruneKey -> "true") {
+        val result = run(query, Streams(), batches, Some(dir.getCanonicalPath))
+        assert(result.joinsPerBatch.forall(_ == 1), result.joinsPerBatch)
+        assert(visible(result.rows).toSet.subsetOf(batchAnswer(query, batches).toSet), result.rows)
+      }
+      assert(recordedSplit(dir) === Some("false"))
+    }
+    // Without the setting, the same query splits.
+    val split = newQuery(query, batches)
+    assert(split.joinsPerBatch.forall(_ == 2), split.joinsPerBatch)
+  }
+
   test("a right input with a generator is copied: one join per union input") {
     val query = (in: Inputs) => {
       // The generator runs before the watermark of the right input.

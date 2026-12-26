@@ -597,7 +597,9 @@ class MicroBatchExecution(
    * `canCopyRightInput` lists, and when no Union input holds a stream-stream join, or a streaming
    * aggregation when the query allows a stateful join below one
    * (`canPushStatefulJoinThroughStreamingAggregate`), that the split semi join can be pushed
-   * through (SPARK-62903). The query decides
+   * through, and when the query does not let the optimizer prune a union input without data
+   * (`propagateEmptyRelationCanPruneStreamingUnionChildren`, which changes the number of joins in
+   * a micro-batch) (SPARK-62903). The query decides
    * it once, from its analyzed plan, before the offset log records
    * `canPushStatefulLeftSemiJoinThroughStreamingUnion`: in a micro-batch in which a source has no
    * data, the optimizer can remove operators of the right input before it splits the join, or move
@@ -609,16 +611,20 @@ class MicroBatchExecution(
   private def applyLeftSemiJoinSplitGuardrail(streamConf: SQLConf): Unit = {
     val split = SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION
     val aggregate = SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE
+    val prune = SQLConf.PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN
     if (initialLatestOffsetSeq.isEmpty && streamConf.getConf(split) &&
         !streamConf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION) &&
         PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(
           InlineCTE(alwaysInline = true).apply(analyzedPlan),
-          streamConf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE))) {
+          streamConf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE),
+          streamConf.getConf(prune))) {
       logWarning(log"Setting ${MDC(CONFIG, split.key)} to false because a stream-stream left " +
         log"semi join over a streaming union can't be split safely: the copies of its right " +
         log"input can give different rows, or a union input holds a stream-stream join, or a " +
         log"streaming aggregation when ${MDC(CONFIG, aggregate.key)} is true, that a split " +
-        log"join can be pushed through. The query keeps " +
+        log"join can be pushed through, or ${MDC(CONFIG, prune.key)} is true, which prunes " +
+        log"a union input without data and so changes the joins between micro-batches. The " +
+        log"query keeps " +
         log"one join over a union, which judges every union input's rows by the first input's " +
         log"watermark, so it can drop rows that are on time by their own input's watermark.")
       streamConf.setConf(split, false)

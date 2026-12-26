@@ -98,9 +98,12 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     the single join for such a query, start it from a new checkpoint location.
 
 - Since Spark 4.5, a new streaming query plans a stream-stream left semi join whose left input
-  is a streaming union as one join per union input in every micro-batch, as Spark 4.4 and 4.3
-  do, so each join drops late rows of its union input, and evicts its state, by that input's own
-  watermark (see [SPARK-62903](https://issues.apache.org/jira/browse/SPARK-62903)). The joins
+  is a streaming union as one join per union input, as Spark 4.4 and 4.3 do, so each join drops
+  late rows of its union input, and evicts its state, by that input's own watermark (see
+  [SPARK-62903](https://issues.apache.org/jira/browse/SPARK-62903)). In those versions, the
+  number of these joins could change between micro-batches, for example when a source returned
+  its data as a union whose number of parts changed; a new query now plans the same joins in
+  every micro-batch. The joins
   read the same source data, and the query keeps one offset-log entry per source. When the
   joins can't share one scan of the right input, for example when the union inputs filter on
   different keys, each join scans it, and the right input's `numInputRows` counts its rows once
@@ -130,11 +133,15 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     join can be pushed through (a full outer join can become a left or right outer join when the
     semi join's condition reads one of its sides): below that join, the split semi join evicts the
     input by the column that its condition bounds, and when that is not the event time by which the
-    join drops the input's late rows, the query fails when its first micro-batch is planned. An
-    input of the union with a streaming aggregation that groups by a column, including `distinct`,
-    is split. Only when `spark.sql.optimizer.canPushStatefulJoinThroughStreamingAggregate` is `true`
-    does the query keep one join for such an aggregation, as a split join can then move below it in
-    a micro-batch in which the right input has no data, which fails the query.
+    join drops the input's late rows, the query fails when its first micro-batch is planned. A query
+    that sets the internal
+    `spark.sql.optimizer.propagateEmptyRelationCanPruneStreamingUnionChildren` to `true`, which
+    removes a union input without data in a micro-batch and so would change the joins between
+    micro-batches, also keeps one join. An input of the union with a streaming aggregation that
+    groups by a column, including `distinct`, is split. Only when
+    `spark.sql.optimizer.canPushStatefulJoinThroughStreamingAggregate` is `true` does the query keep
+    one join for such an aggregation, as a split join can then move below it in a micro-batch in
+    which the right input has no data, which fails the query.
   - The query decides this once, when it first starts, and the checkpoint records it. So whether the
     join is split stays the same in every micro-batch and across restarts, also when the query
     changes later. A query whose join is split plans one join per union input, so adding or removing
