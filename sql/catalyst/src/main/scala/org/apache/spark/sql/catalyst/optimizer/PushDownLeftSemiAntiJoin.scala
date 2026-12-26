@@ -17,10 +17,13 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import scala.collection.mutable
+
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.trees.TreePattern.LEFT_SEMI_OR_ANTI_JOIN
 import org.apache.spark.sql.internal.SQLConf
 
@@ -36,6 +39,53 @@ import org.apache.spark.sql.internal.SQLConf
 object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
   with PredicateHelper
   with JoinSelectionHelper {
+
+  /**
+   * Marks a [[Union]] of the plan that a user wrote, as opposed to one that a streaming source
+   * returns in the plan of a micro-batch, such as a source that reads a part of its data in each
+   * [[Union]] branch. Pushing a stream-stream left semi join through a Union plans one stateful
+   * join per Union child, so the split must not follow the number of branches that a source
+   * returns in a micro-batch (SPARK-62903).
+   *
+   * A streaming query tags the Unions that its decision to split uses, once, on the plan that
+   * the run owns, when it starts (see [[tagUnionsToSplit]]), and not at all when its decision
+   * keeps one join or restores the plan of a checkpoint that was written before SPARK-62478.
+   * A rule that builds a new Union below the node it returns, instead of rewriting the Union in
+   * place, must keep the tag with [[keepUserStreamingUnionTag]].
+   */
+  val USER_STREAMING_UNION: TreeNodeTag[Boolean] = TreeNodeTag[Boolean]("userStreamingUnion")
+
+  /**
+   * Tags every Union in the left input of every stream-stream left semi join of `plan`,
+   * following CTE references into their definitions, as the Unions that the join is split over.
+   * Other Unions stay untagged, so that a source's Union is flattened into them as before.
+   * `plan` must be a copy that the run owns, as the tags stay on its nodes.
+   */
+  def tagUnionsToSplit(plan: LogicalPlan): Unit = {
+    val defs = plan.collect { case d: CTERelationDef => d.id -> d }.toMap
+    val seen = mutable.Set[Long]()
+    def tagIn(p: LogicalPlan): Unit = p.foreach {
+      case u: Union => u.setTagValue(USER_STREAMING_UNION, true)
+      case ref: CTERelationRef if seen.add(ref.cteId) => defs.get(ref.cteId).foreach(d => tagIn(d))
+      case _ =>
+    }
+    plan.foreach {
+      case j: Join if j.joinType == LeftSemi && j.isStateful => tagIn(j.left)
+      case _ =>
+    }
+  }
+
+  /**
+   * Gives `to`, a Union that a rule built in place of the Union `from`, the user-union tag of
+   * `from`, and only that tag.
+   */
+  def keepUserStreamingUnionTag[T <: LogicalPlan](from: LogicalPlan, to: T): T = {
+    if (from.getTagValue(USER_STREAMING_UNION).contains(true)) {
+      to.setTagValue(USER_STREAMING_UNION, true)
+    }
+    to
+  }
+
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
     _.containsPattern(LEFT_SEMI_OR_ANTI_JOIN), ruleId) {
     // LeftSemi/LeftAnti over Project
@@ -89,13 +139,32 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
       val partitionAttrs = AttributeSet(w.partitionSpec.flatMap(_.references)) ++ rightOp.outputSet
       pushDownJoin(join, _.references.subsetOf(partitionAttrs), _.reduce(And))
 
-    // LeftSemi/LeftAnti over Union. A stream-stream join stays above a streaming Union: pushing
-    // it down plans one stateful join per Union child, and each owns state keyed by its operator
-    // id, so a checkpoint only fits the plan with the number of joins it was written with.
+    // LeftSemi/LeftAnti over Union. Pushing a stream-stream join down plans one stateful join per
+    // Union child, and each owns state keyed by its operator id, so a checkpoint only fits the
+    // plan with the number of joins it was written with. Each of those joins reads its own copy
+    // of the right input. A new query pushes a left semi join down, so that each join judges its
+    // Union child's rows by that child's own watermark, as Spark 4.3 does (SPARK-62903), but only
+    // over a Union of the plan that the user wrote (see [[USER_STREAMING_UNION]]): a source can
+    // return a Union in the plan of a micro-batch, and its number of children can differ between
+    // micro-batches. The streaming query decides once, when it first starts, whether the copies of
+    // the right input give the same rows, or differ only as in Spark 4.3, and whether a Union input
+    // holds a stream-stream join, a static relation, also in a subquery, such as a join with a
+    // streaming plan or a LATERAL subquery, or a streaming aggregation when the query allows a
+    // stateful join below one, that the split join would be pushed through, and whether the
+    // query lets the
+    // optimizer prune a union input without data, which changes the number of joins (see
+    // [[hasStatefulLeftSemiJoinThatCannotBeSplit]]), and the checkpoint records the decision in
+    // the conf. This rule follows the conf only: the plan of a micro-batch holds the
+    // batch timestamp, the batch of each source and, for a source without data, an empty relation
+    // in place of the operators above it, so a decision made here could differ between
+    // micro-batches and change the number of joins.
     case join @ Join(union: Union, rightOp, LeftSemiOrAnti(joinType), joinCond, hint)
         if canPushThroughCondition(union.children, joinCond, rightOp) &&
           (!join.isStateful ||
-            conf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION)) =>
+            conf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION) ||
+            (joinType == LeftSemi &&
+              conf.getConf(SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION) &&
+              union.getTagValue(USER_STREAMING_UNION).contains(true))) =>
       if (joinCond.isEmpty) {
         // Push down the Join below Union
         val newGrandChildren = union.children.map { Join(_, rightOp, joinType, joinCond, hint) }
@@ -118,6 +187,148 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
         if PushPredicateThroughNonJoin.canPushThrough(u) && u.expressions.forall(_.deterministic) =>
       val validAttrs = u.child.outputSet ++ rightOp.outputSet
       pushDownJoin(join, _.references.subsetOf(validAttrs), _.reduce(And))
+  }
+
+  /**
+   * Whether the copies of `plan` give the same rows, so that each join of a stream-stream left
+   * semi join split per Union child can read its own copy of `plan` as the right input. The
+   * copies can give different rows only in cases where Spark 4.3, which splits every such join,
+   * does too, and where each copy still gives a valid answer: a limit or a sample, a
+   * deduplication on some of the columns (which of several rows with a key it keeps), an
+   * aggregate function that depends on the order of its input rows, such as a sum of doubles,
+   * `first` or `collect_list`, and a static input that is not repeatable (a table that changes
+   * between two reads, or a source that gives other rows on each scan). Otherwise the check holds
+   * for operators that compute their output rows from the same input rows with deterministic
+   * expressions:
+   *  - projections, filters, watermarks, Unions, `Expand`, `Generate`, repartitions, sorts,
+   *    `Distinct`, `Intersect`, `Except`, limits, samples, and the aliases, views and hints that
+   *    analysis leaves;
+   *  - stateful operators that build the same state from the same rows in the same micro-batches:
+   *    deduplications (`dropDuplicates`, `dropDuplicatesWithinWatermark`), joins and
+   *    aggregations. The order-dependent aggregate functions named above did not give different
+   *    values in a probe: `first` and `collect_list` over a repartition, with exchange reuse off,
+   *    gave the same rows in both copies;
+   *  - streaming sources, and every static leaf other than a CTE reference: in-memory relations,
+   *    tables, `Range`, the relation of an RDD, and the scan of a data source, also one whose scan
+   *    runs user code, such as a Python data source. Each copy reads such a leaf, as Spark 4.3
+   *    reads it in each copy.
+   * Every other operator fails the check, among them windows, and object and Python operators
+   * that run user code, and so do non-deterministic expressions in `plan`, and a CTE reference
+   * that the optimizer does not inline. This also rejects right inputs whose copies would give the
+   * same rows, such as `rand() >= 0` or a typed `map` of a pure function, because the check can't
+   * tell them from the ones whose copies differ. Accepting them, for example an expression that
+   * Spark can prove constant, is deferred to a follow-up. A Scala or Python UDF with deterministic
+   * arguments passes the check in an operator listed above unless it is marked non-deterministic.
+   * The plans of the subquery expressions of an operator are checked too: each split join gets
+   * its own copy of such a plan, so a window or an operator that runs user code in it fails the
+   * check as it does in the right input's own tree.
+   */
+  def canCopyRightInput(plan: LogicalPlan): Boolean = !plan.exists {
+    case _: CTERelationRef => true
+    case _: LeafNode => false
+    case p @ (_: Project | _: Filter | _: EventTimeWatermark | _: Union | _: Expand |
+        _: Generate | _: RepartitionOperation | _: RebalancePartitions | _: SubqueryAlias |
+        _: View | _: ResolvedHint | _: Deduplicate | _: DeduplicateWithinWatermark | _: Join |
+        _: Sort | _: Distinct | _: Intersect | _: Except | _: Sample | _: GlobalLimit |
+        _: LocalLimit | _: Aggregate) =>
+      !p.expressions.forall(_.deterministic) || p.expressions.exists(_.exists {
+        case s: SubqueryExpression => !canCopyRightInput(s.plan)
+        case _ => false
+      })
+    case _ => true
+  }
+
+  /**
+   * Whether `plan`, the left input of one stream-stream left semi join, has a Union input that
+   * holds an operator that a split semi join can be pushed through, with a result that one join
+   * over the Union does not have. The check matches such an operator anywhere in a Union input,
+   * also below an operator that the semi join is not pushed through, such as a watermark or a
+   * deduplication:
+   *  - a stream-stream inner, left outer, right outer or full outer join. The split semi join is
+   *    pushed below such a join by [[PushLeftSemiLeftAntiThroughJoin]], after
+   *    `EliminateOuterJoin` has narrowed a full outer join with the not-null filter that the semi
+   *    join's condition gives. Below the join, the split semi join evicts the input by the column
+   *    that its condition bounds, and when that is not the event time by which the join drops the
+   *    input's late rows, the output of the split semi join has no cutoff on that event time, and
+   *    the query fails when its first micro-batch is planned
+   *    (`STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF`).
+   *  - a relation that is not streaming, also in the plan of a subquery expression: a join of a
+   *    streaming plan with a static one, of any type, a LATERAL subquery or a correlated scalar
+   *    subquery over a static plan. [[PushLeftSemiLeftAntiThroughJoin]] moves a split semi join
+   *    onto the static side when the semi join's condition reads only that side's columns, and
+   *    `static LEFT SEMI streaming` keeps no state and emits its rows again in every micro-batch
+   *    in which the streaming side has the key, so the stream-stream join that the join above it
+   *    becomes outputs the rows of the other side again. Each micro-batch's optimizer rewrites a
+   *    subquery into such a join, which the analyzed plan does not show as a `Join`.
+   *  - a streaming aggregation, only when `canPushThroughAggregate` is true, the value of
+   *    [[SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE]] for the query. The Aggregate
+   *    case of this rule then pushes a join below an aggregate when the join can be planned as a
+   *    broadcast hash join, which holds in a micro-batch in which the right input has no data, as
+   *    its batch plan is then an empty relation. The stateful operators of the query would then
+   *    differ from one micro-batch to the next, and the query fails to load its state
+   *    (`CANNOT_LOAD_STATE_STORE`). A SQL `DISTINCT` or `UNION` is still a `Distinct` in the
+   *    analyzed plan, which the optimizer replaces with an aggregation before this rule runs in a
+   *    micro-batch, so it counts as one. Without the setting, a stateful join stays above a
+   *    streaming aggregate in every micro-batch (SPARK-63142), so a split join is safe there.
+   */
+  private def hasUnionInputThatCannotBeSplit(
+      plan: LogicalPlan,
+      canPushThroughAggregate: Boolean): Boolean = plan.exists {
+    case u: Union => u.children.exists(child => readsStaticRelation(child) || child.exists {
+      case j: Join => j.isStateful && (j.joinType match {
+        case Inner | LeftOuter | RightOuter | FullOuter => true
+        case _ => false
+      })
+      case a: Aggregate =>
+        canPushThroughAggregate && a.isStreaming && a.groupingExpressions.nonEmpty
+      case d: Distinct => canPushThroughAggregate && d.isStreaming
+      case _ => false
+    })
+    case _ => false
+  }
+
+  /**
+   * Whether `plan` reads a relation that is not streaming, also in the plan of a subquery
+   * expression, such as a LATERAL subquery or a correlated scalar subquery. Each micro-batch's
+   * optimizer rewrites such a subquery into a join of the streaming plan with the subquery's
+   * plan, which the analyzed plan does not show as a `Join`.
+   */
+  private def readsStaticRelation(plan: LogicalPlan): Boolean = plan.exists {
+    case leaf: LeafNode => !leaf.isStreaming
+    case p => p.expressions.exists(_.exists {
+      case s: SubqueryExpression => readsStaticRelation(s.plan)
+      case _ => false
+    })
+  }
+
+  private def hasStreamingUnion(plan: LogicalPlan): Boolean = plan.exists {
+    case u: Union => u.isStreaming
+    case _ => false
+  }
+
+  /**
+   * Whether `plan` has a stream-stream left semi join that a new query keeps as one join over a
+   * streaming Union, because a split would not be safe: its right input fails
+   * [[canCopyRightInput]], or a Union input of its left side holds a stream-stream join, a static
+   * relation, also in a subquery, or a streaming aggregation when `canPushThroughAggregate` is
+   * true, that the split semi join can be pushed through (see
+   * [[hasUnionInputThatCannotBeSplit]]). A join whose left side has no
+   * streaming Union has nothing to split, so its right input does not matter. When
+   * `prunesEmptyUnionChildren` is true, the value of
+   * [[SQLConf.PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN]] for the query,
+   * `PropagateEmptyRelation` removes a Union input without data in a micro-batch before this rule
+   * runs, so the split joins would change between micro-batches, and every such join counts. `plan`
+   * is the analyzed plan of a new streaming query, with its CTEs inlined. Such a query keeps every
+   * stream-stream left semi join above a streaming Union.
+   */
+  def hasStatefulLeftSemiJoinThatCannotBeSplit(
+      plan: LogicalPlan,
+      canPushThroughAggregate: Boolean,
+      prunesEmptyUnionChildren: Boolean): Boolean = plan.exists {
+    case j: Join => j.joinType == LeftSemi && j.isStateful && hasStreamingUnion(j.left) &&
+      (prunesEmptyUnionChildren || !canCopyRightInput(j.right) ||
+        hasUnionInputThatCannotBeSplit(j.left, canPushThroughAggregate))
+    case _ => false
   }
 
   /**

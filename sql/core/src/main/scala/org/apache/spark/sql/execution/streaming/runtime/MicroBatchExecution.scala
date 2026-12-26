@@ -32,6 +32,7 @@ import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.analysis.{ResolveDeduplicate, V2Reference}
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, CurrentBatchTimestamp, CurrentDate, CurrentTimestamp, CurrentTimestampNanos, FileSourceMetadataAttribute, LocalTimestamp, LocalTimestampNanos}
+import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PushDownLeftSemiAntiJoin}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, AsOfJoin, Deduplicate, DeduplicateWithinWatermark, Distinct, FlatMapGroupsInPandasWithState, FlatMapGroupsWithState, GlobalLimit, Join, LeafNode, LocalRelation, LogicalPlan, Project, StreamSourceAwareLogicalPlan, TransformWithState, TransformWithStateInPySpark}
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, Unassigned, WriteToStream}
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
@@ -248,6 +249,7 @@ class MicroBatchExecution(
     // query the offset log has no entry yet, so the session value is used and pinned at batch 0.
     val streamConf = sparkSessionForStream.sessionState.conf
     applyJoinStateConfigGuardrails(streamConf)
+    applyLeftSemiJoinSplitGuardrail(streamConf)
     val orderDeterministically = initialLatestOffsetSeq.flatMap { case (_, offsetSeq) =>
       offsetSeq.metadataOpt.flatMap { metadata =>
         OffsetSeqMetadata.readValueOpt(metadata, SQLConf.DROP_DUPLICATES_DETERMINISTIC_KEY_ORDER)
@@ -321,19 +323,33 @@ class MicroBatchExecution(
       withDedupKeys(analyzedPlan)
     }
 
+    // The plan of this run: a copy, so that the tags below stay off the DataFrame's own plan,
+    // which other starts read. A new query reads the confs after the guardrails above, and a
+    // restarted query the values that its offset log restores. A query that splits a stream-stream
+    // left semi join over a streaming Union tags the Unions that the split uses, before the
+    // start-time checks, so that they judge the joins that the micro-batches plan (SPARK-62903).
+    // A query that keeps one join, or restores the plan of a checkpoint that was written before
+    // SPARK-62478, tags nothing, so a source's Union is flattened into the user's Union.
+    val runPlan = planWithDedupKeys.clone()
+    val runConf = ExternalLookupJoinStartupCheck.startupConf(
+      sparkSessionForStream, initialLatestOffsetSeq.flatMap(_._2.metadataOpt))
+    if (runConf.getConf(SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION) &&
+        !runConf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION)) {
+      PushDownLeftSemiAntiJoin.tagUnionsToSplit(runPlan)
+    }
     // Before any source is created, so that a lookup join that cannot be planned stops the query
     // with no source to stop.
-    ExternalLookupJoinStartupCheck(sparkSessionForStream, planWithDedupKeys,
+    ExternalLookupJoinStartupCheck(sparkSessionForStream, runPlan,
       initialLatestOffsetSeq.flatMap(_._2.metadataOpt), triggerClock.getTimeMillis())
     // Before any source is created, so that a join that the check rejects stops the query at once.
     watermarkDirectionCheckedAtStart = StreamStreamJoinWatermarkDirectionStartupCheck(
-      sparkSessionForStream, planWithDedupKeys, initialLatestOffsetSeq.flatMap(_._2.metadataOpt),
+      sparkSessionForStream, runPlan, initialLatestOffsetSeq.flatMap(_._2.metadataOpt),
       triggerClock.getTimeMillis())
 
     import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Implicits._
     lazy val columnsAndFiltersOfSources = StreamingV2ScanPushDown.columnsAndFiltersOfSources(
-      sparkSessionForStream, planWithDedupKeys, initialLatestOffsetSeq.flatMap(_._2.metadataOpt))
-    val _logicalPlan = planWithDedupKeys.transform {
+      sparkSessionForStream, runPlan, initialLatestOffsetSeq.flatMap(_._2.metadataOpt))
+    val _logicalPlan = runPlan.transform {
       case streamingRelation @ StreamingRelation(
           dataSourceV1, sourceName, output, sourceIdentifyingName) =>
         toExecutionRelationMap.getOrElseUpdate(streamingRelation, {
@@ -572,6 +588,48 @@ class MicroBatchExecution(
           streamConf.setConf(SQLConf.STATE_STORE_ROCKSDB_MERGE_OPERATOR_VERSION, 2)
         }
       }
+    }
+  }
+
+  /**
+   * A new query splits a stream-stream left semi join over a streaming Union per Union child only
+   * when the copies of the join's right input give the same rows, apart from the cases that
+   * `canCopyRightInput` lists, and when no Union input holds a stream-stream join, a static
+   * relation, also inside a subquery, or a streaming aggregation when the query allows a stateful
+   * join below one
+   * (`canPushStatefulJoinThroughStreamingAggregate`), that the split semi join can be pushed
+   * through, and when the query does not let the optimizer prune a union input without data
+   * (`propagateEmptyRelationCanPruneStreamingUnionChildren`, which changes the number of joins in
+   * a micro-batch) (SPARK-62903). The query decides
+   * it once, from its analyzed plan, before the offset log records
+   * `canPushStatefulLeftSemiJoinThroughStreamingUnion`: in a micro-batch in which a source has no
+   * data, the optimizer can remove operators of the right input before it splits the join, or move
+   * the join below an aggregation, so a decision made in each micro-batch could change the number
+   * of joins or the order of the stateful operators. A query with such a join keeps every
+   * stream-stream left semi join above a streaming Union, which plans one join where Spark 4.4
+   * and 4.3 split it. On restart the checkpoint's value applies.
+   */
+  private def applyLeftSemiJoinSplitGuardrail(streamConf: SQLConf): Unit = {
+    val split = SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION
+    val aggregate = SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE
+    val prune = SQLConf.PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN
+    if (initialLatestOffsetSeq.isEmpty && streamConf.getConf(split) &&
+        !streamConf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION) &&
+        PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(
+          InlineCTE(alwaysInline = true).apply(analyzedPlan),
+          streamConf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE),
+          streamConf.getConf(prune))) {
+      logWarning(log"Setting ${MDC(CONFIG, split.key)} to false because a stream-stream left " +
+        log"semi join over a streaming union can't be split safely: the copies of its right " +
+        log"input can give different rows, or a union input holds a stream-stream join, or a " +
+        log"static relation, also inside a subquery, or a streaming aggregation when " +
+        log"${MDC(CONFIG, aggregate.key)} is true, that a split " +
+        log"join can be pushed through, or ${MDC(CONFIG, prune.key)} is true, which prunes " +
+        log"a union input without data and so changes the joins between micro-batches. The " +
+        log"query keeps " +
+        log"one join over a union, which judges every union input's rows by the first input's " +
+        log"watermark, so it can drop rows that are on time by their own input's watermark.")
+      streamConf.setConf(split, false)
     }
   }
 

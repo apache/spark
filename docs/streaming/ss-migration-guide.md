@@ -88,6 +88,119 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   behavior, so they can still fail or silently miss rows. To get the fix, start the query with a
   new checkpoint location.
 
+- Since Spark 4.5, a new streaming query plans a stream-stream inner or outer join over a
+  streaming union as one join. Earlier versions planned one join per union input, with
+  `spark.sql.optimizer.pushDownJoinThroughUnion.enabled`, for an inner or left outer join whose
+  right side is broadcast. Each of those joins keeps its own state, so the query could fail
+  with `CANNOT_LOAD_STATE_STORE` when the number of joins changed between micro-batches or
+  restarts, for example when an input had no data in a micro-batch.
+  - Watermarks: as for other stateful operators over a union, the union's columns carry the
+    watermark definition of the first union input only. So when the first input has a watermark,
+    such a join drops late rows of every union input by the first input's watermarked column:
+    it drops a row of an input that declares its watermark on another column, or none, even when
+    the row is on time by that input's own watermark. When the first input has no watermark,
+    late rows are not dropped, and unless the watermark of the other side is on a join key, the
+    join evicts no state, even for inputs that have a watermark. This is a known limitation. To
+    judge every input by its own watermark, declare the watermark on the same column in every
+    union input, or, for an inner join or an outer join that preserves only the union's side, join
+    each input separately and union the results. Do not do this for a full outer join, or an
+    outer join that preserves the other side: the unmatched rows of that side would be output once
+    per union input, and its rows that match only some of the inputs would be output again,
+    padded with nulls, by the joins of the other inputs.
+  - Shuffles: union inputs that are already partitioned on the join keys, for example because
+    they were aggregated or deduplicated on those keys, are shuffled again with the other inputs.
+  - Queries restarted from checkpoints written by earlier Spark versions keep their previous
+    behavior, including the cases above in which the number of joins can change, and
+    `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` can still change it for them. To get
+    the single join for such a query, start it from a new checkpoint location.
+
+- Since Spark 4.5, a new streaming query plans a stream-stream left semi join whose left input
+  is a streaming union as one join per union input, as Spark 4.4 and 4.3 do, so each join drops
+  late rows of its union input, and evicts its state, by that input's own watermark (see
+  [SPARK-62903](https://issues.apache.org/jira/browse/SPARK-62903)). In those versions, the
+  number of these joins could change between micro-batches, for example when a source returned
+  its data as a union whose number of parts changed; a new query now plans the same joins in
+  every micro-batch. The joins
+  read the same source data, and the query keeps one offset-log entry per source. When the
+  joins can't share one scan of the right input, for example when the union inputs filter on
+  different keys, each join scans it, and the right input's `numInputRows` counts its rows once
+  per join. The joined rows are not affected.
+  - Each join reads its own copy of the right input, so the query plans one join per union input
+    only when the copies give the same rows, or differ only in the ways listed below, in which Spark
+    4.3 also lets them differ. The right input can then hold projections, filters, watermarks,
+    unions, repartitions, sorts, `distinct`, `explode` and other generators, time windows
+    (`window()`), views and hints, with deterministic expressions, over streaming sources or batch
+    data (in-memory data, files and tables, read by each join, as in Spark 4.3). It can also hold
+    `dropDuplicates`, `dropDuplicatesWithinWatermark`, aggregations, and a join of streams or of a
+    stream with a batch input: each join keeps its own copy of the state, so the state is as large
+    as one copy times the number of union inputs. It can also hold a limit or a sample. The copies
+    can keep different rows when a deduplication uses only some of the columns and several rows with
+    a key differ in the other columns, when a limit or a sample keeps some of the rows, when an
+    aggregate function depends on the order of its rows, such as a sum of doubles, `first` or
+    `collect_list` (not observed in testing), when a table changes between the reads of two joins,
+    and when a source gives other rows on each scan. This is as in Spark 4.3. In the right input,
+    the current time and date, such as `current_timestamp()` and `current_date()`, count as
+    deterministic, since every copy reads the timestamp of the micro-batch. A right input with a
+    window function, an operator that runs user code, such as a typed `map` or `mapInPandas`, or a
+    non-deterministic expression, such as `rand()`, `uuid()` or `input_file_name()`, is not copied,
+    also when its copies would give the same rows, for example with `rand() >= 0`.
+    Then every stream-stream left semi join of the query that has a union on its left side is
+    planned as one join over the union, where Spark 4.4 and 4.3 plan one join per union input. It is
+    also planned as one join when an input of the union holds a stream-stream inner, left outer,
+    right outer or full outer join, which the split join can be pushed through (a full outer join
+    can become a left or right outer join when the semi join's condition reads one of its sides):
+    below that join, the split semi join evicts the input by the column that its condition bounds,
+    and when that is not the event time by which the join drops the input's late rows, the query
+    fails when its first micro-batch is planned. It is also planned as one join when an input of the
+    union reads a static relation, for example in a join of a streaming plan with a static one, of
+    any type, or in a `LATERAL` subquery or a correlated scalar subquery over a static table: the
+    split semi join could move onto the static side, where it outputs the static rows again in every
+    micro-batch in which the right input has the key, and the rows of the other side are then output
+    again. A query that sets the internal
+    `spark.sql.optimizer.propagateEmptyRelationCanPruneStreamingUnionChildren` to `true`, which
+    removes a union input without data in a micro-batch and so would change the joins between
+    micro-batches, also keeps one join. An input of the union with a streaming aggregation that
+    groups by a column, including a SQL `SELECT DISTINCT`, is split. Only when
+    `spark.sql.optimizer.canPushStatefulJoinThroughStreamingAggregate` is `true` does the query keep
+    one join for such an aggregation, as a split join can then move below it in a micro-batch in
+    which the right input has no data, which fails the query. A union input with a deduplication,
+    such as the DataFrame `distinct()` or `dropDuplicates`, is split in either case. A
+    non-deterministic filter above the union, such as `a.union(b).where(t > current_timestamp() -
+    INTERVAL 1 DAY)`, is not pushed below it, so the join above that filter is planned as one join
+    over the union, as in Spark 4.3, and can drop on-time rows without a warning. Such a filter does
+    not change whether the other stream-stream left semi joins of the query over a union are split.
+  - The query decides this once, when it first starts, and the checkpoint records it. So whether the
+    join is split stays the same in every micro-batch and across restarts, also when the query
+    changes later. A query whose join is split plans one join per union input, so adding or removing
+    an input of the union, like adding or removing a left semi join over a union, changes its
+    stateful operators and needs a new checkpoint location. If a restarted query adds a
+    non-deterministic expression, such as `rand()`, to the right input of a join that was split, the
+    copies can give different rows, as in Spark 4.3. After such a change, start the query from a new
+    checkpoint location.
+  - Each join judges its union input by that input's own watermark, and Spark 4.4 runs such a query
+    without the checks below, so some new queries that ran on Spark 4.4 now fail. A join condition
+    that bounds a union column by a column of the right input without a watermark fails when the
+    query starts, with `STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE`. A stateful operator
+    after the join that reads a column that only some union inputs watermark fails when the first
+    micro-batch is planned, with `STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF`. A query that keeps
+    one join judges every union input by the first input's watermark, so it can drop rows of another
+    input that are on time by their own watermark, without an error.
+  - Queries restarted from existing checkpoints keep the plan rules of the Spark version that
+    wrote them, including the cases in which that version fails.
+
+- Since Spark 4.5, a new streaming query whose only stateful operator is a stream-stream join
+  can retain watermarked timestamp columns even when they are not selected. This applies when
+  the optimizer sees no unexpanded CTEs, the join condition contains only equality keys after
+  predicate pushdown, and each input has at most one watermarked column, which must be a
+  timestamp. Eligible joins use the timestamps to filter late input rows and store them in join
+  state. A left semi join that is planned as one join per union input has more than one stateful
+  operator, so it is not eligible. Checkpoints from earlier Spark versions keep their previous
+  behavior.
+  On restart, editing the join condition or a filter that compares the two inputs can change
+  whether the join qualifies and which columns it stores. An incompatible schema can fail
+  with `STATE_STORE_VALUE_SCHEMA_NOT_COMPATIBLE` or
+  `STREAM_STREAM_JOIN_STATE_TIMESTAMP_COLUMN_CHANGED`.
+
 - Since Spark 4.5, a `TRY_CAST` of a map whose key cast Spark does not know to keep distinct keys
   distinct, and whose keys can be compared, is nullable, as the cast returns `NULL` when two keys
   become equal, for example from `MAP<BIGINT, INT>` to `MAP<DOUBLE, INT>`. So is a `TRY_CAST`
@@ -505,37 +618,6 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   or later: that version reads the window struct the earlier way against the advanced watermark,
   so the query can stop advancing its watermark, drop rows that are not late, miss stream-stream
   join matches and emit duplicates.
-
-- Since Spark 4.4, a new streaming query plans a stream-stream join over a streaming union as
-  one join. Earlier versions planned one join per union input for a left semi join, and, with
-  `spark.sql.optimizer.pushDownJoinThroughUnion.enabled`, for an inner or left outer join whose
-  right side is broadcast. Each of those joins keeps its own state, so the query could fail
-  with `CANNOT_LOAD_STATE_STORE` when the number of joins changed between micro-batches or
-  restarts, for example when an input had no data in a micro-batch.
-  - Watermarks: as for other stateful operators over a union, the union's columns carry the
-    watermark definition of the first union input only. So when the first input has a watermark,
-    the join drops late rows of every union input by the query's watermark, even rows of an input
-    without its own watermark. When the first input has no watermark, late rows are not dropped,
-    and unless the watermark of the other side is on a join key, the join evicts no state, even
-    for inputs that have a watermark. To bound the state, put an input that has a watermark
-    first in the union. A watermark on the union itself works only when no union input has one.
-  - Shuffles: union inputs that are already partitioned on the join keys, for example because
-    they were aggregated or deduplicated on those keys, are shuffled again with the other inputs.
-  - Queries restarted from checkpoints written by earlier Spark versions keep their previous
-    behavior, including the cases above in which the number of joins can change, and
-    `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` can still change it for them. To get
-    the single join for such a query, start it from a new checkpoint location.
-
-- Since Spark 4.4, a new streaming query whose only stateful operator is a stream-stream join
-  can retain watermarked timestamp columns even when they are not selected. This applies when
-  the optimizer sees no unexpanded CTEs, the join condition contains only equality keys after
-  predicate pushdown, and each input has at most one watermarked column, which must be a
-  timestamp. Eligible joins use the timestamps to filter late input rows and store them in join
-  state. Checkpoints from earlier Spark versions keep their previous behavior.
-  On restart, editing the join condition or a filter that compares the two inputs can change
-  whether the join qualifies and which columns it stores. An incompatible schema can fail
-  with `STATE_STORE_VALUE_SCHEMA_NOT_COMPATIBLE` or
-  `STREAM_STREAM_JOIN_STATE_TIMESTAMP_COLUMN_CHANGED`.
 
 - Since Spark 4.4, streaming queries using `EXCEPT` with a streaming left input are rejected
   because their optimizer rewrites introduce streaming aggregations after the initial
