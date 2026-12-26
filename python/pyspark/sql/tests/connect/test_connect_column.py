@@ -20,6 +20,7 @@ import decimal
 
 from pyspark.errors import PySparkTypeError, PySparkValueError
 from pyspark.sql.types import (
+    ArrayType,
     BinaryType,
     BooleanType,
     ByteType,
@@ -40,6 +41,7 @@ from pyspark.sql.types import (
     TimestampNTZType,
     TimestampType,
     TimeType,
+    UuidType,
 )
 from pyspark.testing import assertDataFrameEqual
 from pyspark.testing.connectutils import ReusedMixedTestCase, should_test_connect
@@ -488,6 +490,23 @@ class SparkConnectColumnTests(ReusedMixedTestCase, PandasOnSparkTestUtils):
         ]:
             with self.assertRaises(AssertionError):
                 LiteralExpression(value=value, dataType=dataType)
+
+    def test_uuid_arrow_rejects_implicit_casts(self):
+        import pyarrow as pa
+
+        ids = pa.array([bytes(16)], type=pa.binary(16)).cast(pa.uuid())
+        nested = pa.ListArray.from_arrays([0, 1], ids)
+        with self.connect_conf({"spark.sql.uuidType.enabled": "true"}):
+            for data, schema in [
+                (ids.storage, UuidType()),
+                (ids, BinaryType()),
+                (ids, StringType()),
+                (nested, ArrayType(BinaryType())),
+            ]:
+                with self.assertRaisesRegex(PySparkTypeError, "CANNOT_CONVERT_TYPE"):
+                    self.connect.createDataFrame(
+                        pa.table({"id": data}), StructType().add("id", schema)
+                    )
 
     def test_literal_integers(self):
         cdf = self.connect.range(0, 1)

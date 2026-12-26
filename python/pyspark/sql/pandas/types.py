@@ -409,7 +409,7 @@ def to_arrow_type(
     return arrow_type
 
 
-def _uuid_storage_type(at: "pa.DataType") -> "pa.DataType":
+def _uuid_storage_type(at: "pa.DataType", *, for_pandas: bool = False) -> "pa.DataType":
     """Replace arrow.uuid leaves with their storage type for PyArrow's nested builders.
 
     PyArrow 18+ supports the extension in IPC, but cannot build nested extension arrays
@@ -418,10 +418,11 @@ def _uuid_storage_type(at: "pa.DataType") -> "pa.DataType":
     import pyarrow as pa
 
     def storage_field(field: pa.Field) -> pa.Field:
-        return field.with_type(_uuid_storage_type(field.type))
+        return field.with_type(_uuid_storage_type(field.type, for_pandas=for_pandas))
 
     if isinstance(at, pa.UuidType):
-        return at.storage_type
+        # Arrow cannot convert a list of fixed-size binary values to pandas either.
+        return pa.binary() if for_pandas else at.storage_type
     if pa.types.is_list(at):
         return pa.list_(storage_field(at.value_field))
     if pa.types.is_map(at):
@@ -1320,6 +1321,13 @@ def _create_converter_to_pandas(
     def _converter(
         dt: DataType, _struct_in_pandas: Optional[str], _ndarray_as_list: bool
     ) -> Optional[Callable[[Any], Any]]:
+        if isinstance(dt, UuidType):
+
+            def convert_uuid(value: Any) -> Any:
+                return value if isinstance(value, uuid.UUID) else dt.fromInternal(value)
+
+            return convert_uuid
+
         if isinstance(dt, ArrayType):
             _element_conv = _converter(dt.elementType, _struct_in_pandas, _ndarray_as_list)
 
