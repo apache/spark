@@ -1320,6 +1320,28 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
     }
   }
 
+  test("mode breaks ties using Variant ordering") {
+    val df = Seq("2", "2.0", "10", "10", "1", "20").toDF("json")
+      .selectExpr("parse_json(json) AS v")
+
+    withSQLConf(SQLConf.INSERT_VARIANT_CANONICALIZATION_ENABLED.key -> "true") {
+      checkAnswer(df.selectExpr("to_json(mode(v, true))"), Row("2"))
+      checkAnswer(
+        df.selectExpr(
+          "to_json(mode(array(v), true)[0])",
+          "to_json(mode(struct(v), true).v)"),
+        Row("2", "2"))
+    }
+  }
+
+  test("deterministic mode ignores SQL nulls and counts Variant nulls") {
+    val df = Seq(null, null, "null", "1").toDF("json").selectExpr("parse_json(json) AS v")
+    val expr = "to_json(mode(v, true))"
+    checkAnswer(df.limit(0).selectExpr(expr), Row(null))
+    checkAnswer(df.where("v IS NULL").selectExpr(expr), Row(null))
+    checkAnswer(df.selectExpr(expr), Row("null"))
+  }
+
   test("equality-based aggregates canonicalize only the Variants that they read") {
     // A Variant of a primitive type that Spark does not define cannot be canonicalized.
     val unknownType = new VariantVal(

@@ -26,9 +26,10 @@ import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, GenerateOrdering, LazilyGeneratedOrdering}
+import org.apache.spark.sql.catalyst.expressions.variant.VariantExpressionEvalUtils
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
-import org.apache.spark.unsafe.types.TimestampNanosVal
+import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String}
 import org.apache.spark.util.ArrayImplicits._
 
 class OrderingSuite extends SparkFunSuite with ExpressionEvalHelper {
@@ -262,6 +263,29 @@ class OrderingSuite extends SparkFunSuite with ExpressionEvalHelper {
       val rowB2 = toCatalyst(Row(b2)).asInstanceOf[InternalRow]
       assert(rowOrdering.compare(rowB1, rowB2) < 0)
       assert(genOrdering.compare(rowB1, rowB2) < 0)
+    }
+  }
+
+  test("interpreted and generated orderings compare variants by value") {
+    def row(json: String): InternalRow =
+      InternalRow(VariantExpressionEvalUtils.parseJson(UTF8String.fromString(json)))
+
+    val key = BoundReference(0, VariantType, nullable = true)
+    val one = row("1")
+    val decimal = row("1.0")
+    val two = row("2")
+    val variantNull = row("null")
+    val sqlNull = InternalRow(null)
+    Seq(key.asc, key.desc).foreach { order =>
+      val expected = if (order.isAscending) -1 else 1
+      val interpreted = new InterpretedOrdering(Seq(order))
+      val generated = GenerateOrdering.generate(Seq(order))
+      Seq(interpreted, generated).foreach { ordering =>
+        assert(ordering.compare(one, decimal) == 0)
+        assert(signum(ordering.compare(decimal, two)) == expected)
+        assert(signum(ordering.compare(variantNull, one)) == expected)
+        assert(signum(ordering.compare(sqlNull, variantNull)) == expected)
+      }
     }
   }
 

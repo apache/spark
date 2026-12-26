@@ -434,12 +434,9 @@ case class PhysicalStructType(fields: Array[StructField]) extends PhysicalDataTy
 
 class PhysicalVariantType extends PhysicalDataType {
   private[sql] type InternalType = VariantVal
+  private[sql] val ordering: Ordering[InternalType] =
+    (x: VariantVal, y: VariantVal) => x.compare(y)
   @transient private[sql] lazy val tag = classTag[InternalType]
-
-  // TODO(SPARK-45891): Support comparison for the Variant type.
-  override private[sql] def ordering =
-    throw QueryExecutionErrors.orderedOperationUnsupportedByDataTypeError(
-      "PhysicalVariantType")
 }
 
 object PhysicalVariantType extends PhysicalVariantType
