@@ -184,6 +184,7 @@ object StatFunctions extends Logging {
     val groupName = s"${col1}_$col2"
     // collectPivotValues sorts by the pivot expression again after distinct(), which would read
     // each file again. Projecting the keys first avoids that extra read.
+    // TODO(SPARK-63321): drop this projection once collectPivotValues sorts by the value.
     val projected = df.select(
       key(col1, col(col1).cast("string")).as(groupName),
       key(col2, pivotValue).as("pivot"))
