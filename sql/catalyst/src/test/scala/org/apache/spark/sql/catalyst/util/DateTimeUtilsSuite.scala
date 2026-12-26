@@ -296,10 +296,14 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
 
       expected = Option(time(18, 12, 15, zid = zid))
       checkStringToTimestamp("18:12:15", expected)
+      checkStringToTimestamp(" T18:12:15", expected)
+      checkStringToTimestamp("\t T18:12:15\r", expected)
+      checkStringToTimestamp("\u007FT18:12:15\u007F", expected)
 
       zoneId = getZoneId("+07:30")
       expected = Option(time(18, 12, 15, 123120, zid = zoneId))
       checkStringToTimestamp("T18:12:15.12312+7:30", expected)
+      checkStringToTimestamp(" T18:12:15.12312+7:30", expected)
       checkStringToTimestamp("T18:12:15.12312 UTC+07:30", expected)
       checkStringToTimestamp("T18:12:15.12312+0730", expected)
 
@@ -330,6 +334,7 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
       checkStringToTimestamp("", None)
       checkStringToTimestamp("    ", None)
       checkStringToTimestamp("+", None)
+      checkStringToTimestamp(" +T18:12:15", None)
       checkStringToTimestamp("T", None)
       checkStringToTimestamp("2015-03-18T", None)
       checkStringToTimestamp("12::", None)
@@ -1743,6 +1748,13 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
     checkStringToTime("1:2:3.0 ", Some(localTime(hour = 1, minute = 2, sec = 3)))
     checkStringToTime(" 1:2:3.0", Some(localTime(hour = 1, minute = 2, sec = 3)))
     checkStringToTime(" 1:2:3.0 ", Some(localTime(hour = 1, minute = 2, sec = 3)))
+    // SPARK-52351: Recognize the T prefix at the start of the trimmed input.
+    checkStringToTime("\u007FT1:02:03\u007F", Some(localTime(hour = 1, minute = 2, sec = 3)))
+    checkStringToTime(" T1:02:3.04", Some(localTime(hour = 1, minute = 2, sec = 3, micros = 40000)))
+    checkStringToTime("\t T1:02:3.04\r", Some(localTime(hour = 1, minute = 2, sec = 3,
+      micros = 40000)))
+    checkStringToTime(" T1:02:03 PM", Some(localTime(hour = 13, minute = 2, sec = 3)))
+    checkStringToTime(" +T1:02:03", None)
 
     // Invalid 24-hour format tests (out of range).
     Seq("24:00:00", "25:00:00", "-1:00:00", "23:60:00", "23:00:60", "99:99:99").foreach {

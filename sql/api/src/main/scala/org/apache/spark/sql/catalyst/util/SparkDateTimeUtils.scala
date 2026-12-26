@@ -675,9 +675,11 @@ trait SparkDateTimeUtils {
   }
 
   /**
-   * Trims and parses a given UTF8 timestamp string to the corresponding timestamp segments, time
-   * zone id and whether it is just time without a date. value. The return type is [[Option]] in
-   * order to distinguish between 0L and null. The following formats are allowed:
+   * Parses a UTF8 timestamp string into timestamp segments, an optional time zone ID and a flag
+   * indicating whether the input contains only a time without a date. The parser trims leading
+   * and trailing C0 control characters (U+0000 to U+001F), spaces (U+0020) and DEL (U+007F).
+   *
+   * The following formats are allowed:
    *
    * `[+-]yyyy*` `[+-]yyyy*-[m]m` `[+-]yyyy*-[m]m-[d]d` `[+-]yyyy*-[m]m-[d]d `
    * `[+-]yyyy*-[m]m-[d]d [h]h:[m]m:[s]s.[ms][ms][ms][us][us][us][ns][ns][ns][zone_id]`
@@ -731,13 +733,14 @@ trait SparkDateTimeUtils {
     var currentSegmentValue = 0
     var currentSegmentDigits = 0
     val bytes = s.getBytes
-    var j = getTrimmedStart(bytes)
-    val strEndTrimmed = getTrimmedEnd(j, bytes)
+    val strStartTrimmed = getTrimmedStart(bytes)
+    val strEndTrimmed = getTrimmedEnd(strStartTrimmed, bytes)
 
-    if (j == strEndTrimmed) {
+    if (strStartTrimmed == strEndTrimmed) {
       return (Array.empty, None, false)
     }
 
+    var j = strStartTrimmed
     var digitsMilli = 0
     var nanosWithinMicro = 0
     var justTime = false
@@ -750,7 +753,7 @@ trait SparkDateTimeUtils {
       val b = bytes(j)
       val parsedValue = b - '0'.toByte
       if (parsedValue < 0 || parsedValue > 9) {
-        if (j == 0 && b == 'T') {
+        if (j == strStartTrimmed && b == 'T') {
           justTime = true
           i += 3
         } else if (i < 2) {
