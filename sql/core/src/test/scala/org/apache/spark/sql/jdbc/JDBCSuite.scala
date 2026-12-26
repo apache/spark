@@ -3223,17 +3223,29 @@ class JDBCSuite extends SharedSparkSession {
     }
     testJdbcPartitionColumn("THE ID", "THE ID")
 
-    def testIncorrectJdbcPartitionColumn(partColName: String): Unit = {
-      val errMsg = intercept[AnalysisException] {
-        testJdbcPartitionColumn(partColName, "THEID")
-      }.getMessage
-      assert(errMsg.contains(s"User-defined partition column $partColName not found " +
-        "in the JDBC relation:"))
+    def testIncorrectJdbcPartitionColumn(
+        partColName: String,
+        quotedName: String,
+        schema: String = "\"STRUCT<THEID: INT, `THE ID`: INT>\""): Unit = {
+      checkError(
+        exception = intercept[AnalysisException] {
+          testJdbcPartitionColumn(partColName, "THEID")
+        },
+        condition = "DATA_SOURCE_OPTION_COLUMN_NOT_FOUND",
+        sqlState = "42703",
+        parameters = Map(
+          "option" -> "\"partitionColumn\"",
+          "columnName" -> quotedName,
+          "schema" -> schema))
     }
 
-    testIncorrectJdbcPartitionColumn("NoExistingColumn")
+    testIncorrectJdbcPartitionColumn("NoExistingColumn", "`NoExistingColumn`")
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
-      testIncorrectJdbcPartitionColumn(testH2Dialect.quoteIdentifier("ThEiD"))
+      testIncorrectJdbcPartitionColumn(testH2Dialect.quoteIdentifier("ThEiD"), "`\"ThEiD\"`")
+    }
+    withSQLConf(SQLConf.MAX_TO_STRING_FIELDS.key -> "1") {
+      testIncorrectJdbcPartitionColumn("NoExistingColumn", "`NoExistingColumn`",
+        "\"STRUCT<THEID: INT, ... 1 more fields>\"")
     }
   }
 
@@ -3432,18 +3444,23 @@ class JDBCSuite extends SharedSparkSession {
   }
 
   test("throws an exception for unsupported partition column types") {
-    val errMsg = intercept[AnalysisException] {
-      spark.read.format("jdbc")
-        .option("url", urlWithUserAndPass)
-        .option("dbtable", "TEST.PEOPLE")
-        .option("partitionColumn", "name")
-        .option("lowerBound", "aaa")
-        .option("upperBound", "zzz")
-        .option("numPartitions", 2)
-        .load()
-    }.getMessage
-    assert(errMsg.contains(
-      "Partition column type should be numeric, date, or timestamp, but string found."))
+    checkError(
+      exception = intercept[AnalysisException] {
+        spark.read.format("jdbc")
+          .option("url", urlWithUserAndPass)
+          .option("dbtable", "TEST.PEOPLE")
+          .option("partitionColumn", "name")
+          .option("lowerBound", "aaa")
+          .option("upperBound", "zzz")
+          .option("numPartitions", 2)
+          .load()
+      },
+      condition = "INVALID_JDBC_PARTITION_COLUMN_TYPE",
+      sqlState = "42K09",
+      parameters = Map(
+        "option" -> "\"partitionColumn\"",
+        "columnName" -> "`NAME`",
+        "dataType" -> "\"STRING\""))
   }
 
   test("SPARK-24288: Enable preventing predicate pushdown") {

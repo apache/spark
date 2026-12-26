@@ -659,8 +659,8 @@ private[sql] object RelationalGroupedDataset {
     }
 
     if (values.length > maxValues) {
-      throw QueryCompilationErrors.aggregationFunctionAppliedOnNonNumericColumnError(
-        pivotColumn.toString, maxValues)
+      throw QueryCompilationErrors.pivotValuesLimitExceededError(
+        df.sparkSession.expression(pivotColumn), maxValues)
     }
     values
   }

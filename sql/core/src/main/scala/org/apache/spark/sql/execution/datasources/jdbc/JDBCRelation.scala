@@ -31,7 +31,6 @@ import org.apache.spark.sql.catalyst.util.DateTimeUtils.{getZoneId, stringToDate
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.jdbc.JdbcDialects
 import org.apache.spark.sql.sources._
 import org.apache.spark.sql.types.{DataType, DateType, NumericType, StructType, TimestampNTZType, TimestampType}
@@ -185,9 +184,8 @@ private[sql] object JDBCRelation extends Logging {
     val column = schema.find { f =>
       resolver(f.name, columnName) || resolver(dialect.quoteIdentifier(f.name), columnName)
     }.getOrElse {
-      val maxNumToStringFields = SQLConf.get.maxToStringFields
       throw QueryCompilationErrors.userDefinedPartitionNotFoundInJDBCRelationError(
-        columnName, schema.simpleString(maxNumToStringFields))
+        columnName, schema)
     }
     column.dataType match {
       case _: NumericType | DateType | TimestampType | TimestampNTZType =>

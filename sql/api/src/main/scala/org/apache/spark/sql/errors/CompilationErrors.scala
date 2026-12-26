@@ -104,13 +104,7 @@ private[sql] trait CompilationErrors extends DataTypeErrorsBase {
 
   def bucketByUnsupportedByOperationError(operation: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1312",
-      messageParameters = Map("operation" -> operation))
-  }
-
-  def bucketByAndSortByUnsupportedByOperationError(operation: String): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1313",
+      errorClass = "BUCKETING_NOT_SUPPORTED",
       messageParameters = Map("operation" -> operation))
   }
 

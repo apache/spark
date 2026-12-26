@@ -1013,7 +1013,7 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         a.changes,
         recacheTable(table, includeTimeTravel = false)) :: Nil
 
-    case CreateIndex(ResolvedTable(_, _, table, _),
+    case CreateIndex(ResolvedTable(catalog, ident, table, _),
         indexName, indexType, ifNotExists, columns, properties) =>
       table match {
         case s: SupportsIndex =>
@@ -1021,16 +1021,18 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
             FieldReference(field.name) -> prop
           }
           CreateIndexExec(s, indexName, indexType, ifNotExists, namedRefs, properties) :: Nil
-        case _ => throw QueryCompilationErrors.tableIndexNotSupportedError(
-          s"CreateIndex is not supported in this table ${table.name}.")
+        case _ =>
+          throw QueryCompilationErrors.unsupportedTableOperationError(
+            catalog, ident, "CREATE INDEX")
       }
 
-    case DropIndex(ResolvedTable(_, _, table, _), indexName, ifNotExists) =>
+    case DropIndex(ResolvedTable(catalog, ident, table, _), indexName, ifNotExists) =>
       table match {
         case s: SupportsIndex =>
           DropIndexExec(s, indexName, ifNotExists) :: Nil
-        case _ => throw QueryCompilationErrors.tableIndexNotSupportedError(
-          s"DropIndex is not supported in this table ${table.name}.")
+        case _ =>
+          throw QueryCompilationErrors.unsupportedTableOperationError(
+            catalog, ident, "DROP INDEX")
       }
 
     case ShowFunctions(

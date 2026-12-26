@@ -169,23 +169,30 @@ class TextSocketStreamSuite extends StreamTest {
 
   test("params not given") {
     val provider = new TextSocketSourceProvider
-    intercept[AnalysisException] {
-      provider.getTable(CaseInsensitiveStringMap.empty())
+    def checkOptionMissing(params: Map[String, String], option: String): Unit = {
+      checkError(
+        exception = intercept[AnalysisException] {
+          provider.getTable(new CaseInsensitiveStringMap(params.asJava))
+        },
+        condition = "DATA_SOURCE_OPTION_MISSING",
+        sqlState = "42616",
+        parameters = Map("dataSource" -> "socket", "option" -> s"\"${option}\""))
     }
-    intercept[AnalysisException] {
-      provider.getTable(new CaseInsensitiveStringMap(Map("host" -> "localhost").asJava))
-    }
-    intercept[AnalysisException] {
-      provider.getTable(new CaseInsensitiveStringMap(Map("port" -> "1234").asJava))
-    }
+    checkOptionMissing(Map.empty, "host")
+    checkOptionMissing(Map("port" -> "1234"), "host")
+    checkOptionMissing(Map("host" -> "localhost"), "port")
   }
 
   test("non-boolean includeTimestamp") {
     val provider = new TextSocketSourceProvider
     val params = Map("host" -> "localhost", "port" -> "1234", "includeTimestamp" -> "fasle")
-    intercept[AnalysisException] {
-      provider.getTable(new CaseInsensitiveStringMap(params.asJava))
-    }
+    checkError(
+      exception = intercept[AnalysisException] {
+        provider.getTable(new CaseInsensitiveStringMap(params.asJava))
+      },
+      condition = "INVALID_DATA_SOURCE_OPTION_VALUE.BOOLEAN",
+      sqlState = "42616",
+      parameters = Map("option" -> "\"includeTimestamp\"", "value" -> "\"fasle\""))
   }
 
   test("user-specified schema given") {
