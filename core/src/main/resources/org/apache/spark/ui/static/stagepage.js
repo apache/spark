@@ -401,7 +401,8 @@ $(document).ready(function () {
 
       var endPoint = stageEndPoint(appId);
       var stageAttemptId = getStageAttemptId();
-      $.getJSON(endPoint + "/" + stageAttemptId, function(response, _ignored_status, _ignored_jqXHR) {
+      // Task rows are fetched separately through the paginated taskTable endpoint.
+      $.getJSON(endPoint + "/" + stageAttemptId + "?withTasks=false", function(response) {
   
         var responseBody = response;
         var dataToShow = {};

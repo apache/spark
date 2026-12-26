@@ -89,12 +89,13 @@ private[v1] class StagesResource extends BaseAppResource {
       @QueryParam("details") @DefaultValue("true") details: Boolean,
       @QueryParam("taskStatus") taskStatus: JList[TaskStatus],
       @QueryParam("withSummaries") @DefaultValue("false") withSummaries: Boolean,
-      @QueryParam("quantiles") @DefaultValue("0.0,0.25,0.5,0.75,1.0") quantileString: String):
+      @QueryParam("quantiles") @DefaultValue("0.0,0.25,0.5,0.75,1.0") quantileString: String,
+      @QueryParam("withTasks") @DefaultValue("true") withTasks: Boolean):
   StageData = withUI { ui =>
     try {
       val quantiles = parseQuantileString(quantileString)
       ui.store.stageAttempt(stageId, stageAttemptId, details = details, taskStatus = taskStatus,
-        withSummaries = withSummaries, unsortedQuantiles = quantiles)._1
+        withSummaries = withSummaries, unsortedQuantiles = quantiles, withTasks = withTasks)._1
     } catch {
       case _: NoSuchElementException =>
         // Change the message depending on whether there are any attempts for the requested stage.
