@@ -222,8 +222,19 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
 
   val tasksMarkedAsCompleted = new ArrayBuffer[Task[_]]()
 
+  @volatile private var lostStageId: Option[Int] = None
+
   val taskScheduler = new TaskScheduler() {
     val executorsPendingDecommission = new HashMap[String, ExecutorDecommissionState]
+    override private[scheduler] def classifyPipelinedFailure(
+        stageIds: scala.collection.Set[Int],
+        failure: StageFailed): PipelinedFailure = {
+      if (lostStageId.exists(stageIds.contains)) {
+        PipelinedFailure.GroupLost
+      } else {
+        PipelinedFailure.PlainFailure
+      }
+    }
     override def schedulingMode: SchedulingMode = SchedulingMode.FIFO
     override def rootPool: Pool = new Pool("", schedulingMode, 0, 0)
     override def start() = {}
@@ -417,12 +428,6 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     // false so existing tests are unaffected.
     @volatile var executorsHeldForTest: Boolean = false
     override protected def executorsHeld: Boolean = executorsHeldForTest
-
-    @volatile var hasLostExecutorWithLiveTaskForTest: scala.collection.Set[Int] => Boolean =
-      _ => false
-    override protected def hasLostExecutorWithLiveTask(
-        stageIds: scala.collection.Set[Int]): Boolean =
-      hasLostExecutorWithLiveTaskForTest(stageIds)
 
     /**
      * Schedules shuffle merge finalize.
@@ -9134,6 +9139,45 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     assertDataStructuresEmpty()
   }
 
+  test("SPARK-63032: pending executor loss aborts the pipelined group before YARN reports " +
+      "preemption but sends TaskEnd only with the final reason") {
+    val dep = new PipelinedShuffleDependency(new MyRDD(sc, 1, Nil), new HashPartitioner(1))
+    submit(new MyRDD(sc, 1, List(dep), tracker = mapOutputTracker), Array(0))
+    val producer = taskSets.head
+    val ends = new LinkedBlockingQueue[SparkListenerTaskEnd]()
+    val listener = new SparkListener {
+      override def onTaskEnd(event: SparkListenerTaskEnd): Unit = ends.add(event)
+    }
+    sc.addSparkListener(listener)
+    // Launch the captured producer through the real loss and result handling paths.
+    val tasks = new TaskSchedulerImpl(sc, maxTaskFailures = 4, isLocal = true)
+    tasks.initialize(new org.apache.spark.scheduler.FakeSchedulerBackend)
+    tasks.setDAGScheduler(scheduler)
+    try {
+      tasks.submitTasks(producer)
+      val task = tasks.resourceOffers(IndexedSeq(WorkerOffer("exec", "host", 1))).flatten.head
+      tasks.statusUpdate(task.taskId, TaskState.RUNNING, null)
+      tasks.executorLost(task.executorId, LossReasonPending)
+      dagEventProcessLoopTester.runEvents()
+      assert(failure.isInstanceOf[PipelinedGroupLostException])
+      assertDataStructuresEmpty()
+      sc.listenerBus.waitUntilEmpty(10000)
+      assert(ends.isEmpty)
+
+      val preempted = ExecutorExited(-102, exitCausedByApp = false, "Container was preempted.")
+      tasks.executorLost(task.executorId, preempted)
+      dagEventProcessLoopTester.runEvents()
+      sc.listenerBus.waitUntilEmpty(10000)
+      assert(ends.asScala.map(_.reason).toList == List(
+        ExecutorLostFailure(task.executorId, exitCausedByApp = false, Some(preempted.message))))
+      assert(ends.element().taskInfo.taskId == task.taskId)
+      assert(tasks.taskSetManagerForAttempt(producer.stageId, producer.stageAttemptId).isEmpty)
+    } finally {
+      tasks.stop()
+      sc.removeSparkListener(listener)
+    }
+  }
+
   test("pipelined shuffle: peer failure after a group executor with a live task goes inactive " +
       "surfaces PipelinedGroupLostException") {
     val producerRdd = new MyRDD(sc, 2, Nil)
@@ -9143,14 +9187,22 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     val producerTs = taskSets.head
     val consumerTs =
       taskSets.find(ts => scheduler.stageIdToStage(ts.stageId).rdd eq consumerRdd).get
-    val myScheduler = scheduler.asInstanceOf[MyDAGScheduler]
-    myScheduler.hasLostExecutorWithLiveTaskForTest = _.contains(consumerTs.stageId)
+    // stageDependsOn also finds the job reading the same RDD through a different shuffle.
+    // Its group has not lost an executor, so it should see only the original peer failure.
+    val otherDep = new PipelinedShuffleDependency(producerRdd, new HashPartitioner(2))
+    val otherListener = new SimpleListener
+    submit(new MyRDD(sc, 2, List(otherDep), tracker = mapOutputTracker), Array(0, 1),
+      listener = otherListener)
+    assert(otherListener.failure == null)
+    lostStageId = Some(consumerTs.stageId)
     try {
       failed(producerTs, "Connection reset by peer")
       assert(failure.isInstanceOf[PipelinedGroupLostException],
         s"expected PipelinedGroupLostException when a group executor is lost, got: $failure")
+      assert(otherListener.failure.getClass == classOf[SparkException])
+      assert(otherListener.failure.getMessage.contains("Connection reset by peer"))
     } finally {
-      myScheduler.hasLostExecutorWithLiveTaskForTest = _ => false
+      lostStageId = None
     }
     sc.listenerBus.waitUntilEmpty(10000)
     assertDataStructuresEmpty()
