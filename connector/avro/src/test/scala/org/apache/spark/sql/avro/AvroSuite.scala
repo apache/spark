@@ -19,6 +19,7 @@ package org.apache.spark.sql.avro
 
 import java.io._
 import java.net.URI
+import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Paths, StandardCopyOption}
 import java.sql.{Date, Timestamp}
 import java.time.{LocalDate, LocalDateTime}
@@ -26,7 +27,7 @@ import java.util.{Collections => JCollections, UUID}
 
 import scala.jdk.CollectionConverters._
 
-import org.apache.avro.{Schema, SchemaBuilder, SchemaFormatter}
+import org.apache.avro.{Schema, SchemaBuilder, SchemaFormatter, SchemaParseException}
 import org.apache.avro.Schema.{Field, Type}
 import org.apache.avro.Schema.Type._
 import org.apache.avro.file.{DataFileReader, DataFileWriter}
@@ -664,6 +665,46 @@ abstract class AvroSuite
 
         val result = spark.read.format("avro").load(episodesAvro).collect()
         checkAnswer(spark.read.format("avro").load(dir.getAbsolutePath), result)
+      }
+    }
+  }
+
+  // A valid Avro file whose header writer-schema JSON is invalid: opening it throws
+  // SchemaParseException (a RuntimeException), not an IOException.
+  private def createBadHeaderFile(dir: File): Unit = {
+    Files.createDirectories(dir.toPath)
+    val bytes = Files.readAllBytes(Paths.get(new URI(episodesAvro)))
+    val header = new String(bytes, StandardCharsets.ISO_8859_1)
+    val idx = header.indexOf("\"type\":\"record\"")
+    assert(idx >= 0 && bytes(idx + 6) == ':'.toByte)
+    bytes(idx + 6) = '!'.toByte
+    Files.write(Paths.get(dir.getCanonicalPath, "corrupt-header.avro"), bytes)
+  }
+
+  test("SPARK-63043: ignore Avro file whose header throws RuntimeException " +
+      "if flag IGNORE_CORRUPT_FILES enabled") {
+    withSQLConf(SQLConf.IGNORE_CORRUPT_FILES.key -> "true") {
+      withTempPath { dir =>
+        createBadHeaderFile(dir)
+        val message = intercept[FileNotFoundException] {
+          spark.read.format("avro").load(dir.getAbsolutePath).schema
+        }.getMessage
+        assert(message.contains("No Avro files found."))
+
+        Files.copy(
+          Paths.get(new URI(episodesAvro)),
+          Paths.get(dir.getCanonicalPath, "episodes.avro"))
+
+        val result = spark.read.format("avro").load(episodesAvro).collect()
+        checkAnswer(spark.read.format("avro").load(dir.getAbsolutePath), result)
+      }
+    }
+    withSQLConf(SQLConf.IGNORE_CORRUPT_FILES.key -> "false") {
+      withTempPath { dir =>
+        createBadHeaderFile(dir)
+        intercept[SchemaParseException] {
+          spark.read.format("avro").load(dir.getAbsolutePath).schema
+        }
       }
     }
   }

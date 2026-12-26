@@ -209,13 +209,11 @@ private[sql] object AvroUtils extends Logging {
           try {
             Some(DataFileReader.openReader(in, new GenericDatumReader[GenericRecord]()))
           } catch {
+            case e @ (_: RuntimeException | _: IOException) if ignoreCorruptFiles =>
+              logWarning(log"Skipped the footer in the corrupted file: ${MDC(PATH, path)}", e)
+              None
             case e: IOException =>
-              if (ignoreCorruptFiles) {
-                logWarning(log"Skipped the footer in the corrupted file: ${MDC(PATH, path)}", e)
-                None
-              } else {
-                throw new SparkException(s"Could not read file: $path", e)
-              }
+              throw new SparkException(s"Could not read file: $path", e)
           }
         }
       }
