@@ -581,12 +581,121 @@ class PredictBatchUDFTestsMixin:
             input_tensor_shapes=[[], [3]],
             batch_size=5,
         )
-        with self.assertRaisesRegex(Exception, "must be one-dimensional"):
+        with self.assertRaisesRegex(Exception, "must have 1 dimensions per row"):
             preds = (
                 self.df.withColumn("preds", multiples_row_array("a", array(["b", "c", "d"])))
                 .select("a", "preds.*")
                 .toPandas()
             )
+
+    def test_return_nd_array(self):
+        # SPARK-46948: ArrayType return values with more than 2 dimensions
+        def nested_array_type(depth):
+            data_type = DoubleType()
+            for _ in range(depth):
+                data_type = ArrayType(data_type)
+            return data_type
+
+        def make_offset_fn(shape):
+            # each prediction is a tensor of the given shape, offset by the input value
+            def make_predict_fn():
+                base = np.arange(np.prod(shape), dtype=np.float64).reshape(shape)
+
+                def predict(inputs):
+                    return inputs.reshape((-1,) + (1,) * len(shape)) + base
+
+                return predict
+
+            return make_predict_fn
+
+        for shape in [(3,), (2, 3), (2, 3, 4), (1, 2, 3, 4)]:
+            for batch_size in [5, 1]:
+                offset_udf = predict_batch_udf(
+                    make_offset_fn(shape),
+                    return_type=nested_array_type(len(shape)),
+                    batch_size=batch_size,
+                )
+                rows = self.df.select("a", offset_udf("a").alias("preds")).collect()
+                expected = np.array([r.a for r in rows]).reshape((-1,) + (1,) * len(shape))
+                expected = expected + np.arange(np.prod(shape)).reshape(shape)
+                self.assertTrue(np.array_equal(np.array([r.preds for r in rows]), expected))
+
+        # predictions with fewer dimensions than the return type => ERROR
+        too_few = predict_batch_udf(
+            make_offset_fn((2, 3)), return_type=nested_array_type(3), batch_size=5
+        )
+        with self.assertRaisesRegex(Exception, "must have 4 dimensions"):
+            self.df.select(too_few("a")).collect()
+
+        # predictions with more dimensions than the return type => ERROR
+        too_many = predict_batch_udf(
+            make_offset_fn((2, 3, 4)), return_type=nested_array_type(1), batch_size=5
+        )
+        with self.assertRaisesRegex(Exception, "must have 2 dimensions"):
+            self.df.select(too_many("a")).collect()
+
+    def test_return_struct_with_nested_array_field(self):
+        schema = StructType(
+            [
+                StructField("scalar", DoubleType()),
+                StructField("tensor", ArrayType(ArrayType(ArrayType(DoubleType())))),
+            ]
+        )
+
+        def make_predict_fn(row_oriented):
+            def make_fn():
+                def predict(inputs):
+                    base = np.arange(6, dtype=np.float64).reshape(1, 1, 2, 3)
+                    tensors = inputs.reshape(-1, 1, 1, 1) + base
+                    if row_oriented:
+                        return [
+                            {"scalar": value, "tensor": tensor}
+                            for value, tensor in zip(inputs, tensors)
+                        ]
+                    return {"scalar": inputs, "tensor": tensors}
+
+                return predict
+
+            return make_fn
+
+        for row_oriented in (False, True):
+            for batch_size in (1, 3):
+                predict_udf = predict_batch_udf(
+                    make_predict_fn(row_oriented), return_type=schema, batch_size=batch_size
+                )
+                rows = self.df.limit(7).select("a", predict_udf("a").alias("preds")).collect()
+                self.assertEqual(len(rows), 7)
+                for row in rows:
+                    self.assertEqual(row.preds.scalar, row.a)
+                    expected = np.arange(6, dtype=np.float64).reshape(1, 2, 3) + row.a
+                    np.testing.assert_array_equal(np.asarray(row.preds.tensor), expected)
+
+    def test_nested_struct_validation(self):
+        from pyspark.ml.functions import _validate_and_transform_prediction_result
+
+        schema = StructType([StructField("tensor", ArrayType(ArrayType(DoubleType())))])
+        validate = _validate_and_transform_prediction_result
+        for shape in ((2, 3), (2, 1, 2, 3)):
+            with self.assertRaisesRegex(ValueError, "field tensor.*3 dimensions.*got shape"):
+                validate({"tensor": np.zeros(shape)}, 2, schema)
+
+        rows = [{"tensor": np.zeros((2, 3))}, {"tensor": np.zeros(3)}]
+        with self.assertRaisesRegex(ValueError, "field tensor.*shape.*row 1"):
+            validate(rows, 2, schema)
+        rows[1]["tensor"] = np.zeros((1, 2, 3))
+        with self.assertRaisesRegex(ValueError, "field tensor.*shape.*row 1"):
+            validate(rows, 2, schema)
+
+        with self.assertRaisesRegex(ValueError, r"expected 3 rows, got shape \(2, 2, 3\)"):
+            validate({"tensor": np.zeros((2, 2, 3))}, 3, schema)
+        with self.assertRaisesRegex(ValueError, "expected 3 rows, got 2 rows"):
+            validate(rows, 3, schema)
+        with self.assertRaisesRegex(ValueError, r"expected 3 rows, got shape \(2, 2\)"):
+            validate(np.zeros((2, 2)), 3, ArrayType(DoubleType()))
+        with self.assertRaisesRegex(ValueError, r"expected 3 rows, got shape \(2,\)"):
+            validate(np.zeros(2), 3, DoubleType())
+        with self.assertRaisesRegex(ValueError, "expected .* got shape"):
+            validate(np.zeros((2, 2)), 2, DoubleType())
 
     def test_single_value_in_batch(self):
         # SPARK-42250: batches consisting of single float value should work
