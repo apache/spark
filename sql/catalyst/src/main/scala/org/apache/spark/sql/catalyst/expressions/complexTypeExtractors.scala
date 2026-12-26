@@ -310,6 +310,12 @@ case class GetArrayStructFields(
       "GetArrayStructFields.child must be array of struct type, but got " + other)
   }
 
+  // `field` carries the user's spelling of the name (e.g. `arr.F` for schema field `f`), and
+  // evaluation reads the field by ordinal, so the canonical form drops the name, as
+  // GetStructField does.
+  override lazy val canonicalized: Expression =
+    copy(child = child.canonicalized, field = field.copy(name = ""))
+
   override def dataType: DataType = ArrayType(field.dataType, containsNull)
   override def toString: String = s"$child.${field.name}"
   override def sql: String = s"${child.sql}.${quoteIdentifier(field.name)}"
