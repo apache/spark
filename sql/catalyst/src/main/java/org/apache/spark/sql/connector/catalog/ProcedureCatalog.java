@@ -30,8 +30,14 @@ public interface ProcedureCatalog extends CatalogPlugin {
   /**
    * Load a procedure by {@link Identifier identifier} from the catalog.
    *
+   * <p>
+   * A catalog that does not have the procedure returns null, or throws a not found exception
+   * such as {@code NoSuchFunctionException}. Spark treats both as a miss and may then resolve the
+   * name to another kind of procedure, for example a SQL procedure of the session catalog. Any
+   * other exception is a failure to load and is reported to the user.
+   *
    * @param ident a procedure identifier
-   * @return the loaded unbound procedure
+   * @return the loaded unbound procedure, or null if there is none
    */
   UnboundProcedure loadProcedure(Identifier ident);
 

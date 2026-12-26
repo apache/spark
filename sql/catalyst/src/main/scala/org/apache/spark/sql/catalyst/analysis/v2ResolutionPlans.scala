@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.catalog.CatalogTable
+import org.apache.spark.sql.catalyst.catalog.{CatalogTable, StoredProcedure}
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions.{Attribute, LeafExpression, Unevaluable}
 import org.apache.spark.sql.catalyst.plans.logical.{LeafNode, Statistics}
@@ -233,6 +233,17 @@ case class ResolvedProcedure(
     catalog: ProcedureCatalog,
     ident: Identifier,
     procedure: Procedure) extends ProcedureReference
+
+/** A resolved session-catalog SQL procedure, with the definition loaded by the resolution. */
+case class ResolvedSQLProcedure(
+    catalog: CatalogPlugin,
+    ident: Identifier,
+    procedure: StoredProcedure) extends LeafNodeWithoutStats {
+  override def output: Seq[Attribute] = Nil
+
+  override def simpleString(maxFields: Int): String =
+    s"ResolvedSQLProcedure $catalog, $ident"
+}
 
 /**
  * A procedure that `BindProcedures` has bound to the arguments of a CALL, or accepted as already
