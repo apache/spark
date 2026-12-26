@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Measure}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.TreePattern.METRIC_VIEW_PLACEHOLDER
+import org.apache.spark.sql.catalyst.trees.TreePattern.{METRIC_VIEW_PLACEHOLDER, RESOLVED_METRIC_VIEW}
 import org.apache.spark.sql.metricview.logical.{DimensionInputColumn, InputColumn, MeasureInputColumn, MetricViewPlaceholder, ResolvedMetricView}
 import org.apache.spark.sql.types.DataType
 
@@ -164,7 +164,7 @@ import org.apache.spark.sql.types.DataType
  */
 case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    if (!plan.containsPattern(METRIC_VIEW_PLACEHOLDER)) {
+    if (!plan.containsAnyPattern(METRIC_VIEW_PLACEHOLDER, RESOLVED_METRIC_VIEW)) {
       return plan
     }
     plan.resolveOperatorsUp {
@@ -231,6 +231,17 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
           case other =>
             throw SparkException.internalError("ran into unexpected node: " + other)
         }
+
+      case aggregate: Aggregate if aggregate.child.containsPattern(RESOLVED_METRIC_VIEW) =>
+        aggregate.transformExpressionsUp {
+          case FilteredMetricViewMeasure(measure, predicate) if measure.resolved =>
+            measure.transformDown {
+              case agg: AggregateExpression =>
+                val combinedFilter =
+                  agg.filter.fold(predicate)(existing => And(predicate, existing))
+                agg.copy(filter = Some(combinedFilter))
+            }
+        }
     }
   }
 
@@ -281,13 +292,26 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
       expr.transform {
         // A `measure()` of a column that is not a measure, e.g. a dimension, is kept, so that
         // `CheckAnalysis` reports it with INVALID_MEASURE_FUNCTION_USAGE.
-        case AggregateExpression(Measure(a: AttributeReference), _, _, _, _)
+        case AggregateExpression(Measure(a: AttributeReference), _, _, filter, _)
           if measuresMap.contains(a.exprId) =>
-          measuresMap(a.exprId).expr
+          val measure = measuresMap(a.exprId).expr
+          filter.fold(measure)(FilteredMetricViewMeasure(measure, _))
       }.asInstanceOf[NamedExpression]
     }
     aggregate.copy(aggregateExpressions = newAggExprs)
   }
+}
+
+// Measures are parsed but unresolved when substituted. Wait for function resolution so a
+// FILTER is attached to aggregate functions only, including those nested within scalar calls.
+private case class FilteredMetricViewMeasure(left: Expression, right: Expression)
+    extends BinaryExpression with Unevaluable {
+  override lazy val resolved: Boolean = false
+  override def dataType: DataType = left.dataType
+
+  override protected def withNewChildrenInternal(
+      newLeft: Expression,
+      newRight: Expression): FilteredMetricViewMeasure = copy(left = newLeft, right = newRight)
 }
 
 object MetricViewReadOperation {
