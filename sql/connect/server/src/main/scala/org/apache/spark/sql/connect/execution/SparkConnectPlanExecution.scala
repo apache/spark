@@ -27,6 +27,7 @@ import io.grpc.stub.StreamObserver
 import org.apache.spark.SparkEnv
 import org.apache.spark.connect.proto
 import org.apache.spark.connect.proto.ExecutePlanResponse
+import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.util.TypeUtils
@@ -38,6 +39,7 @@ import org.apache.spark.sql.connect.planner.{InvalidInputErrors, SparkConnectPla
 import org.apache.spark.sql.connect.service.ExecuteHolder
 import org.apache.spark.sql.connect.utils.{ErrorUtils, MetricGenerator, PipelineAnalysisContextUtils}
 import org.apache.spark.sql.execution.{CollectLimitExec, CollectTailExec, DoNotCleanup, LocalTableScanExec, QueryExecution, RemoveShuffleFiles, SkipMigration, SQLExecution}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.arrow.ArrowConverters
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataType, StructType}
@@ -227,6 +229,99 @@ private[execution] class SparkConnectPlanExecution(executeHolder: ExecuteHolder)
       executePlan.eventsManager.postFinished(Some(rows.length))
       sendLocalRows(rows.iterator)
     }
+    def sendPartitions(rows: RDD[InternalRow]): Unit = {
+      val numPartitions = rows.getNumPartitions
+
+      if (numPartitions > 0) {
+        type Batch = (Array[Byte], Long)
+
+        val batches = rows.mapPartitionsInternal(converter)
+
+        val signal = new Object
+        val partitions = new Array[Array[Batch]](numPartitions)
+        var numFinishedPartitions = 0
+        var totalNumRows: Long = 0
+        var error: Option[Throwable] = None
+
+        // This callback is executed by the DAGScheduler thread.
+        // After fetching a partition, it inserts the partition into the Map, and then
+        // wakes up the main thread.
+        val resultHandler = (partitionId: Int, partition: Array[Batch]) => {
+          signal.synchronized {
+            partitions(partitionId) = partition
+            totalNumRows += partition.map(_._2).sum
+            numFinishedPartitions += 1
+            if (numFinishedPartitions == numPartitions) {
+              // Execution is finished, when all partitions returned results.
+              executePlan.eventsManager.postFinished(Some(totalNumRows))
+            }
+            signal.notify()
+          }
+          ()
+        }
+
+        val future = spark.sparkContext
+          .submitJob(
+            rdd = batches,
+            processPartition = (iter: Iterator[Batch]) => iter.toArray,
+            partitions = Seq.range(0, numPartitions),
+            resultHandler = resultHandler,
+            resultFunc = () => ())
+          // Collect errors and propagate them to the main thread.
+          .andThen {
+            case Success(_) => // do nothing
+            case Failure(throwable) =>
+              signal.synchronized {
+                error = Some(throwable)
+                signal.notify()
+              }
+          }(ThreadUtils.sameThread)
+
+        // The main thread will wait until 0-th partition is available,
+        // then send it to client and wait for the next partition.
+        // Different from the implementation of [[Dataset#collectAsArrowToPython]], it sends
+        // the arrow batches in main thread to avoid DAGScheduler thread been blocked for
+        // tasks not related to scheduling. This is particularly important if there are
+        // multiple users or clients running code at the same time.
+        var currentPartitionId = 0
+        var currentOffset = 0L
+        while (currentPartitionId < numPartitions) {
+          val partition = signal.synchronized {
+            var part = partitions(currentPartitionId)
+            while (part == null && error.isEmpty) {
+              signal.wait()
+              part = partitions(currentPartitionId)
+            }
+            partitions(currentPartitionId) = null
+
+            error.foreach { other =>
+              throw other
+            }
+            part
+          }
+
+          partition.foreach { case (bytes, count) =>
+            sendBatch(bytes, count, currentOffset)
+            currentOffset += count
+          }
+
+          currentPartitionId += 1
+        }
+        ThreadUtils.awaitReady(future, Duration.Inf)
+      } else {
+        executePlan.eventsManager.postFinished(Some(0))
+      }
+    }
+    // Collects the result of an adaptive plan on this thread, which the interrupt of the
+    // execution stops. finalPhysicalPlan runs no job in AQE's result stage, and its result
+    // reflects AQE's re-optimization, which can remove a limit at runtime.
+    def sendAdaptiveResult(adaptive: AdaptiveSparkPlanExec): Unit = {
+      adaptive.finalPhysicalPlan match {
+        case collectLimit: CollectLimitExec => sendCollectedRows(collectLimit.executeCollect())
+        case collectTail: CollectTailExec => sendCollectedRows(collectTail.executeCollect())
+        case _ => sendPartitions(adaptive.execute())
+      }
+    }
     dataframe.queryExecution.executedPlan match {
       case LocalTableScanExec(_, rows, _, _) =>
         executePlan.eventsManager.postFinished(Some(rows.length))
@@ -239,90 +334,19 @@ private[execution] class SparkConnectPlanExecution(executeHolder: ExecuteHolder)
         SQLExecution.withNewExecutionId(dataframe.queryExecution, Some("collectTailArrow")) {
           sendCollectedRows(collectTail.executeCollect())
         }
+      // With AQE the root is an AdaptiveSparkPlanExec, and the limit or tail is in its final plan
+      // unless AQE removes it.
+      case adaptive: AdaptiveSparkPlanExec if adaptive.inputPlan.isInstanceOf[CollectLimitExec] =>
+        SQLExecution.withNewExecutionId(dataframe.queryExecution, Some("collectLimitArrow")) {
+          sendAdaptiveResult(adaptive)
+        }
+      case adaptive: AdaptiveSparkPlanExec if adaptive.inputPlan.isInstanceOf[CollectTailExec] =>
+        SQLExecution.withNewExecutionId(dataframe.queryExecution, Some("collectTailArrow")) {
+          sendAdaptiveResult(adaptive)
+        }
       case _ =>
         SQLExecution.withNewExecutionId(dataframe.queryExecution, Some("collectArrow")) {
-          val rows = dataframe.queryExecution.executedPlan.execute()
-          val numPartitions = rows.getNumPartitions
-
-          if (numPartitions > 0) {
-            type Batch = (Array[Byte], Long)
-
-            val batches = rows.mapPartitionsInternal(converter)
-
-            val signal = new Object
-            val partitions = new Array[Array[Batch]](numPartitions)
-            var numFinishedPartitions = 0
-            var totalNumRows: Long = 0
-            var error: Option[Throwable] = None
-
-            // This callback is executed by the DAGScheduler thread.
-            // After fetching a partition, it inserts the partition into the Map, and then
-            // wakes up the main thread.
-            val resultHandler = (partitionId: Int, partition: Array[Batch]) => {
-              signal.synchronized {
-                partitions(partitionId) = partition
-                totalNumRows += partition.map(_._2).sum
-                numFinishedPartitions += 1
-                if (numFinishedPartitions == numPartitions) {
-                  // Execution is finished, when all partitions returned results.
-                  executePlan.eventsManager.postFinished(Some(totalNumRows))
-                }
-                signal.notify()
-              }
-              ()
-            }
-
-            val future = spark.sparkContext
-              .submitJob(
-                rdd = batches,
-                processPartition = (iter: Iterator[Batch]) => iter.toArray,
-                partitions = Seq.range(0, numPartitions),
-                resultHandler = resultHandler,
-                resultFunc = () => ())
-              // Collect errors and propagate them to the main thread.
-              .andThen {
-                case Success(_) => // do nothing
-                case Failure(throwable) =>
-                  signal.synchronized {
-                    error = Some(throwable)
-                    signal.notify()
-                  }
-              }(ThreadUtils.sameThread)
-
-            // The main thread will wait until 0-th partition is available,
-            // then send it to client and wait for the next partition.
-            // Different from the implementation of [[Dataset#collectAsArrowToPython]], it sends
-            // the arrow batches in main thread to avoid DAGScheduler thread been blocked for
-            // tasks not related to scheduling. This is particularly important if there are
-            // multiple users or clients running code at the same time.
-            var currentPartitionId = 0
-            var currentOffset = 0L
-            while (currentPartitionId < numPartitions) {
-              val partition = signal.synchronized {
-                var part = partitions(currentPartitionId)
-                while (part == null && error.isEmpty) {
-                  signal.wait()
-                  part = partitions(currentPartitionId)
-                }
-                partitions(currentPartitionId) = null
-
-                error.foreach { other =>
-                  throw other
-                }
-                part
-              }
-
-              partition.foreach { case (bytes, count) =>
-                sendBatch(bytes, count, currentOffset)
-                currentOffset += count
-              }
-
-              currentPartitionId += 1
-            }
-            ThreadUtils.awaitReady(future, Duration.Inf)
-          } else {
-            executePlan.eventsManager.postFinished(Some(0))
-          }
+          sendPartitions(dataframe.queryExecution.executedPlan.execute())
         }
     }
 
