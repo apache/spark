@@ -183,18 +183,26 @@ run() {
   set -- "${residual_args[@]}"
   argumentCount=$#
 
-  # If MAVEN_MIRROR_URL is set, generate a repositories config so the SBT launcher
-  # resolves SBT and Scala through the mirror during the boot phase.
-  # Skip if the user already configured -Dsbt.repository.config.
-  if [[ -n "$MAVEN_MIRROR_URL" && ! "$SBT_OPTS" =~ sbt\.repository\.config ]]; then
-    local sbt_repo_config="$(mktemp /tmp/sbt-repositories.XXXXXX)"
-    trap "rm -f '$sbt_repo_config'" EXIT
-    cat > "$sbt_repo_config" <<EOF
+  # Route SBT boot resolution through MAVEN_MIRROR_URL (mirror-only, for air-gapped setups)
+  # or build/sbt-repositories (Google's Maven Central mirror first) instead of repo1.maven.org.
+  # Pass -Dsbt.repository.config explicitly to override this under a custom sbt.global.base.
+  # Keep the option in its own quoted array so paths with whitespace aren't word-split.
+  local -a repo_config_args=()
+  local all_opts="$SBT_OPTS $java_opts $JAVA_TOOL_OPTIONS $JDK_JAVA_OPTIONS ${java_args[*]}"
+  if [[ ! "$all_opts" =~ sbt\.repository\.config ]]; then
+    if [[ -n "$MAVEN_MIRROR_URL" ]]; then
+      # Keep sbt_repo_config non-local so the EXIT trap can still read it after run() returns.
+      sbt_repo_config="$(mktemp "${TMPDIR:-/tmp}/sbt-repositories.XXXXXX")" || exit 1
+      trap 'rm -f "$sbt_repo_config"' EXIT
+      cat > "$sbt_repo_config" <<EOF
 [repositories]
   local
   maven-mirror: ${MAVEN_MIRROR_URL}
 EOF
-    addJava "-Dsbt.repository.config=$sbt_repo_config"
+      repo_config_args=("-Dsbt.repository.config=$sbt_repo_config")
+    elif [[ ! -f "$HOME/.sbt/repositories" ]]; then
+      repo_config_args=("-Dsbt.repository.config=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sbt-repositories")
+    fi
   fi
 
   # run sbt
@@ -203,6 +211,7 @@ EOF
     ${SBT_OPTS:-$default_sbt_opts} \
     ${java_opts} \
     ${java_args[@]} \
+    "${repo_config_args[@]}" \
     -jar "$sbt_jar" \
     "${sbt_commands[@]}" \
     "${residual_args[@]}"

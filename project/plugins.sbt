@@ -15,6 +15,21 @@
  * limitations under the License.
  */
 
+// The metabuild is an sbt plugin build, so fullResolvers puts sbtResolvers (starting with
+// DefaultMavenRepository) ahead of externalResolvers. Prepend the mirrors here so plugins
+// resolve from the mirror first without discarding user-configured externalResolvers.
+sbtResolvers := {
+  sys.env.get("MAVEN_MIRROR_URL").filter(_.nonEmpty).map("maven-mirror" at _).toSeq ++
+    Seq(
+      // Google Mirror of Maven Central, placed first so that it's used instead of flaky
+      // Maven Central.
+      // See https://storage-download.googleapis.com/maven-central/index.html for more info.
+      "gcs-maven-central-mirror" at
+        "https://maven-central.storage-download.googleapis.com/maven2/"
+    ) ++
+    sbtResolvers.value
+}
+
 addSbtPlugin("com.eed3si9n" % "sbt-assembly" % "2.3.1")
 
 addSbtPlugin("com.github.sbt" % "sbt-eclipse" % "6.2.0")
