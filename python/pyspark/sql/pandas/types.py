@@ -775,7 +775,11 @@ def _check_arrow_array_timestamps_localize(
         # (TimestampType or the nanosecond LTZ type); leave NTZ / NTZ-nanos targets naive.
         return pc.assume_timezone(a, timezone)
     if types.is_list(a.type) or types.is_large_list(a.type) or types.is_fixed_size_list(a.type):
-        if not types.is_nested(a.type.value_type) and not types.is_timestamp(a.type.value_type):
+        if (
+            not types.is_nested(a.type.value_type)
+            and not types.is_timestamp(a.type.value_type)
+            and not types.is_dictionary(a.type.value_type)
+        ):
             return a
 
         at: ArrayType = cast(ArrayType, dt)
@@ -809,16 +813,27 @@ def _check_arrow_array_timestamps_localize(
             and not types.is_nested(a.type.item_type)
             and not types.is_timestamp(a.type.key_type)
             and not types.is_timestamp(a.type.item_type)
+            and not types.is_dictionary(a.type.key_type)
+            and not types.is_dictionary(a.type.item_type)
         ):
             return a
 
         mt: MapType = cast(MapType, dt)
 
+        # The child arrays can include entries outside the parent slice.
+        offsets = a.offsets
+        keys = a.keys
+        items = a.items
+        start, stop = offsets[0].as_py(), offsets[-1].as_py()
+        if a.offset or start or stop != len(keys):
+            keys = keys.slice(start, stop - start)
+            items = items.slice(start, stop - start)
+            offsets = pc.subtract(offsets, offsets[0])
         params = {
-            "offsets": a.offsets,
-            "keys": _check_arrow_array_timestamps_localize(a.keys, mt.keyType, truncate, timezone),
+            "offsets": offsets,
+            "keys": _check_arrow_array_timestamps_localize(keys, mt.keyType, truncate, timezone),
             "items": _check_arrow_array_timestamps_localize(
-                a.items, mt.valueType, truncate, timezone
+                items, mt.valueType, truncate, timezone
             ),
         }
         if a.null_count:
@@ -831,6 +846,7 @@ def _check_arrow_array_timestamps_localize(
             [
                 not types.is_nested(a.type.field(i).type)
                 and not types.is_timestamp(a.type.field(i).type)
+                and not types.is_dictionary(a.type.field(i).type)
                 for i in range(a.type.num_fields)
             ]
         ):
@@ -882,8 +898,13 @@ def _check_arrow_table_timestamps_localize(
     import pyarrow as pa
     import pyarrow.types as types
 
-    # Return the table as-is if it contains no nested fields or timestamps
-    if all([not types.is_nested(at) and not types.is_timestamp(at) for at in table.schema.types]):
+    # Return the table as-is if it contains no nested fields, timestamps or dictionaries
+    if all(
+        [
+            not types.is_nested(at) and not types.is_timestamp(at) and not types.is_dictionary(at)
+            for at in table.schema.types
+        ]
+    ):
         return table
 
     assert len(table.schema) == len(schema.fields)

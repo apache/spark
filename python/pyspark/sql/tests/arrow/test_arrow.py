@@ -1994,6 +1994,60 @@ class ArrowTestsMixin:
             [(1735750800000000,) * 3, (1751385600000000,) * 3],
         )
 
+    def test_arrow_timestamp_dictionary_localization(self):
+        # SPARK-63322: dictionary-encoded timestamps must be localized even when the table
+        # or struct holds no plain timestamp or nested column.
+        ts = pa.timestamp("us")
+        values = pa.array([datetime.datetime(2025, 1, 1, 23, 30)], ts)
+        dict_ts = values.dictionary_encode()
+        table = pa.table(
+            {
+                "d": dict_ts,
+                "s": pa.StructArray.from_arrays([dict_ts], ["x"]),
+                "l": pa.ListArray.from_arrays(pa.array([0, 1], pa.int32()), dict_ts),
+            }
+        )
+        with self.sql_conf(
+            {
+                "spark.sql.session.timeZone": "Europe/Paris",
+                "spark.sql.timestampType": "TIMESTAMP_LTZ",
+            }
+        ):
+            df = self.spark.createDataFrame(table)
+            row = df.selectExpr(
+                "unix_micros(d)", "unix_micros(s.x)", "unix_micros(l[0])"
+            ).collect()[0]
+        self.assertEqual(tuple(row), (1735770600000000,) * 3)
+
+    def test_arrow_timestamp_sliced_nested_nulls(self):
+        # SPARK-63322: sliced parents with nulls must convert without raising and keep nulls.
+        ts = pa.timestamp("us")
+        winter = datetime.datetime(2025, 1, 1, 23, 30)
+        table = pa.table(
+            {
+                "l": pa.array([[winter], None], pa.list_(ts)),
+                "m": pa.array([{"k": winter}, None], pa.map_(pa.string(), ts)),
+                "s": pa.array([{"x": winter}, None], pa.struct([("x", ts)])),
+                "d": pa.array([winter, None], ts).dictionary_encode(),
+            }
+        )
+        exprs = [
+            "unix_micros(l[0])",
+            "unix_micros(element_at(m, 'k'))",
+            "unix_micros(s.x)",
+            "unix_micros(d)",
+        ]
+        with self.sql_conf(
+            {
+                "spark.sql.session.timeZone": "Europe/Paris",
+                "spark.sql.timestampType": "TIMESTAMP_LTZ",
+            }
+        ):
+            kept = self.spark.createDataFrame(table.slice(0, 1)).selectExpr(*exprs).collect()[0]
+            nulls = self.spark.createDataFrame(table.slice(1)).selectExpr(*exprs).collect()[0]
+        self.assertEqual(tuple(kept), (1735770600000000,) * 4)
+        self.assertEqual(tuple(nulls), (None,) * 4)
+
 
 @unittest.skipIf(
     not have_pandas or not have_pyarrow,
