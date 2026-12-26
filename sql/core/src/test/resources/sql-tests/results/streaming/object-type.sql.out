@@ -135,6 +135,110 @@ struct<>
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_eq_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_eq_sink (v INT) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_eq_flow AS
+INSERT INTO streaming_sql_golden_object_eq_sink BY NAME
+SELECT v
+FROM STREAM(streaming_sql_golden_object_enabled_source)
+WHERE object('a', v) = object('a', 1)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_eq_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT v FROM streaming_sql_golden_object_eq_sink ORDER BY v
+-- !query schema
+struct<v:int>
+-- !query output
+1
+
+
+-- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_eqns_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_eqns_sink (v INT) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_eqns_flow AS
+INSERT INTO streaming_sql_golden_object_eqns_sink BY NAME
+SELECT v
+FROM STREAM(streaming_sql_golden_object_enabled_source)
+WHERE object('a', v) <=> object('a', 2)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_eqns_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT v FROM streaming_sql_golden_object_eqns_sink ORDER BY v
+-- !query schema
+struct<v:int>
+-- !query output
+2
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_eq_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_eqns_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 DROP TABLE streaming_sql_golden_object_enabled_source
 -- !query schema
 struct<>
