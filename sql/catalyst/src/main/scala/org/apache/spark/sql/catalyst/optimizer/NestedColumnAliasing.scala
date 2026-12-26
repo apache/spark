@@ -401,8 +401,8 @@ object GeneratorNestedColumnAliasing {
       val accessesGeneratorOpaqueField =
         g.qualifiedGeneratorOutput.exists(_.dataType.existsRecursively(isOpaque)) &&
           projectList.exists(_.exists {
-            case gsf: GetStructField =>
-              isOpaque(gsf.child.dataType) && gsf.references.subsetOf(generatorOutputSet)
+            case GetStructField(c, _, _) if isOpaque(c.dataType) =>
+              c.isInstanceOf[Attribute] && c.references.subsetOf(generatorOutputSet)
             case _ => false
           })
       if (accessesGeneratorOpaqueField) {
@@ -427,8 +427,8 @@ object GeneratorNestedColumnAliasing {
         // (nested GetStructField including the current level, all other nested GetStructField)
         def helper(e: Expression): (Seq[Expression], Seq[Expression]) = e match {
           case _: AttributeReference => (Seq(e), Seq.empty)
-          // A FILE is not pruned into its fields, so the chain ends at the FILE.
-          case gsf: GetStructField if gsf.child.dataType.isInstanceOf[FileType] =>
+          // A FILE or OBJECT is not pruned into its fields, so the chain ends there.
+          case gsf: GetStructField if isOpaque(gsf.child.dataType) =>
             helper(gsf.child)
           case gsf: GetStructField =>
             val child_res = helper(gsf.child)
@@ -507,8 +507,7 @@ object GeneratorNestedColumnAliasing {
               case e: GetArrayItem => !e.child.dataType.isInstanceOf[ArrayType]
               case e: GetMapValue => !e.child.dataType.isInstanceOf[MapType]
               case e: GetStructField =>
-                !(e.child.dataType.isInstanceOf[StructType] ||
-                  e.child.dataType.isInstanceOf[FileType])
+                !(e.child.dataType.isInstanceOf[StructType] || isOpaque(e.child.dataType))
               case _ => false
             })
             if (hasStaleRead) Some(pushedThrough) else Some(updatedProject)

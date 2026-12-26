@@ -28,8 +28,8 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLExpr
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.types.{
-  ArrayType, DataType, IndeterminateStringType, MapType, NullType, StringHelper,
-  StringType, StructType
+  ArrayType, DataType, IndeterminateStringType, MapType, NullType, SqlObjectType, StringHelper,
+  StringType, StructLike, StructType
 }
 import org.apache.spark.sql.util.SchemaUtils
 
@@ -84,6 +84,10 @@ object CollationTypeCoercion extends SQLConfHelper {
     case namedStruct: CreateNamedStruct =>
       // since each child is separate we should not coerce them at all
       namedStruct
+
+    case sqlObj: CreateSqlObject =>
+      // since each child is separate we should not coerce them at all
+      sqlObj
 
     case getMap @ GetMapValue(child, key) if getMap.keyType != key.dataType =>
       key match {
@@ -321,9 +325,8 @@ object CollationTypeCoercion extends SQLConfHelper {
       case getStruct: GetStructField =>
         val childContext = findCollationContext(getStruct.child)
         childContext match {
-          case Some(struct: StructType) =>
-            val field = struct.fields(getStruct.ordinal)
-            Some(field.dataType)
+          case Some(StructLike(fields)) =>
+            Some(fields(getStruct.ordinal).dataType)
           case _ => None
         }
 
@@ -356,6 +359,19 @@ object CollationTypeCoercion extends SQLConfHelper {
           case (field, None) => field
         }
         Some(StructType(newFields))
+
+      case sqlObj: CreateSqlObject =>
+        val valExprs = sqlObj.children.grouped(2).collect { case Seq(_, v) => v }.toSeq
+        val childrenContexts = valExprs.map(findCollationContext)
+        if (childrenContexts.isEmpty) {
+          return None
+        }
+        val newFields = sqlObj.dataType.fields.zip(childrenContexts).map {
+          case (field, Some(context)) =>
+            field.copy(dataType = context)
+          case (field, None) => field
+        }
+        Some(SqlObjectType(newFields))
 
       case map: CreateMap =>
         val keyContexts = map.keys.flatMap(findCollationContext)
