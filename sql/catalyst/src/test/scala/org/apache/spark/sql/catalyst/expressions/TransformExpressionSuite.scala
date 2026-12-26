@@ -17,19 +17,23 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import scala.collection.immutable.BitSet
+
 import org.apache.logging.log4j.Level
 
 import org.apache.spark.{SparkArithmeticException, SparkException, SparkFunSuite, SparkThrowable}
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{AnsiTypeCoercion, TypeCoercion}
+import org.apache.spark.sql.catalyst.encoders.{ExamplePoint, ExamplePointUDT}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenContext
 import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
+import org.apache.spark.sql.catalyst.plans.physical.KeyedPartitioning
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeUtils, GenericArrayData, IntervalUtils}
-import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, ScalarFunction}
+import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, Reducer, ReducibleFunction, ScalarFunction}
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, DataTypeTestUtils, DateType, DayTimeIntervalType, Decimal, DecimalType, DoubleType, IntegerType, LongType, MapType, ShortType, StringType, StructType, TimestampFamily, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, UserDefinedType, VarcharType, YearMonthIntervalType}
-import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, CalendarIntervalType, DataType, DataTypeTestUtils, DateType, DayTimeIntervalType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, ShortType, StringType, StructField, StructType, TimestampFamily, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, UserDefinedType, VarcharType, VariantType, VectorDataType, YearMonthIntervalType}
+import org.apache.spark.unsafe.types.{CalendarInterval, TimestampNanosVal, UTF8String}
 
 class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
 
@@ -58,7 +62,94 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
   private val b = AttributeReference("b", IntegerType)()
 
   private def bucket(function: BoundFunction, child: Expression, numBuckets: Int = 4) =
-    TransformExpression(function, Seq(child), Some(numBuckets))
+    TransformExpression(function, Seq(Literal(numBuckets), child), BitSet(0))
+
+  test("SPARK-50593: a scan reports a layout over keys the key ordering can compare") {
+    // The scan sorts the reported keys with `groupedKeyRowOrdering`, which compares a map entry by
+    // entry, a `CALENDAR INTERVAL` in generated code, and an array, struct or UDT by what it holds,
+    // but not a `VARIANT`. So a key over a type that holds a map, or an interval, is reported, one
+    // that holds a `VARIANT` anywhere is not, and the ordering can compare two values of each type
+    // that is.
+    val mapType = MapType(IntegerType, IntegerType)
+    val mapUdt = new UserDefinedType[Map[Int, Int]] {
+      override def sqlType: DataType = mapType
+      override def serialize(m: Map[Int, Int]): Any = ArrayBasedMapData(m)
+      override def deserialize(datum: Any): Map[Int, Int] = Map.empty
+      override def userClass: Class[Map[Int, Int]] = classOf[Map[Int, Int]]
+    }
+    def map(k: Int, v: Int): Any = ArrayBasedMapData(Map(k -> v))
+    Seq[(DataType, Any, Any)](
+      (mapType, map(1, 10), map(1, 20)),
+      (ArrayType(mapType), new GenericArrayData(Array(map(1, 10))),
+        new GenericArrayData(Array(map(2, 10)))),
+      (StructType(Seq(StructField("x", mapType))), InternalRow(map(1, 10)),
+        InternalRow(map(1, 11))),
+      (mapUdt, map(1, 10), map(3, 10)),
+      (CalendarIntervalType, new CalendarInterval(0, 1, 0),
+        new CalendarInterval(0, 2, 0))).foreach { case (dataType, lo, hi) =>
+      val key = AttributeReference("k", dataType)()
+      assert(KeyedPartitioning.supportsExpressions(Seq(key)), dataType)
+      val ordering = KeyedPartitioning.groupedKeyRowOrdering(Seq(dataType))
+      assert(ordering.compare(InternalRow(lo), InternalRow(hi)) < 0, dataType)
+    }
+    Seq[DataType](VariantType, MapType(IntegerType, VariantType), ArrayType(VariantType),
+        StructType(Seq(StructField("x", MapType(IntegerType, VariantType))))).foreach { dataType =>
+      assert(!KeyedPartitioning.supportsExpressions(Seq(AttributeReference("k", dataType)())),
+        dataType)
+    }
+  }
+
+  test("SPARK-50593: only a new parameterized transform needs a column stored alike") {
+    // A transform with literal parameters over a `UTF8_LCASE` string or a column that is or holds a
+    // `FLOAT` or `DOUBLE`, a map key and a UDT's underlying type included, may split equal values,
+    // so it is not reported. A `bucket` and a transform without parameters over the same columns
+    // are not refused here; SPARK-62150 is to refuse them through the clustering inference.
+    val lcase = AttributeReference("s", StringType("UTF8_LCASE"))()
+    val double = AttributeReference("d", DoubleType)()
+    val float = AttributeReference("f", FloatType)()
+    val nested = AttributeReference("n", StructType(Seq(StructField("x", DoubleType))))()
+    val doubles = AttributeReference("ds", ArrayType(DoubleType))()
+    val doubleValues = AttributeReference("dm", MapType(IntegerType, DoubleType))()
+    val nestedLcase =
+      AttributeReference("ns", StructType(Seq(StructField("x", StringType("UTF8_LCASE")))))()
+    val lcases = AttributeReference("as", ArrayType(StringType("UTF8_LCASE")))()
+    val doubleKeys = AttributeReference("dk", MapType(DoubleType, IntegerType))()
+    // An `ExamplePointUDT` point is stored as an array of two `DOUBLE`s.
+    val point = AttributeReference("pt", new ExamplePointUDT)()
+    class LcaseUDT extends UserDefinedType[UTF8String] {
+      override def sqlType: DataType = StringType("UTF8_LCASE")
+      override def serialize(obj: UTF8String): Any = obj
+      override def deserialize(datum: Any): UTF8String = datum.asInstanceOf[UTF8String]
+      override def userClass: Class[UTF8String] = classOf[UTF8String]
+    }
+    val lcaseUdt = AttributeReference("lu", new LcaseUDT)()
+    val floats = AttributeReference("fv", VectorDataType(FloatType, 3))()
+    val columns = Seq(lcase, double, float, nested, doubles, doubleValues, nestedLcase, lcases,
+      doubleKeys, point, lcaseUdt, floats)
+    columns.foreach { column =>
+      val withParameter = TransformExpression(new NamedFunction("test.param"), Seq(column,
+        Literal(1)), BitSet(1))
+      val bucketed = TransformExpression(
+        new NamedFunction("bucket"), Seq(Literal(4), column), BitSet(0),
+        fromBucketTransform = true)
+      val parameterless = TransformExpression(
+        new NamedFunction("test.plain"), Seq(column), BitSet.empty)
+      assert(!KeyedPartitioning.supportsExpressions(Seq(withParameter)), withParameter)
+      assert(KeyedPartitioning.supportsExpressions(Seq(bucketed)), bucketed)
+      assert(KeyedPartitioning.supportsExpressions(Seq(parameterless)), parameterless)
+    }
+    // A UDT is judged by its underlying type, so one stored as an `INT` is reported.
+    class IntUDT extends UserDefinedType[Integer] {
+      override def sqlType: DataType = IntegerType
+      override def serialize(obj: Integer): Any = obj
+      override def deserialize(datum: Any): Integer = datum.asInstanceOf[Integer]
+      override def userClass: Class[Integer] = classOf[Integer]
+    }
+    val intUdt = AttributeReference("iu", new IntUDT)()
+    val overIntUdt = TransformExpression(
+      new NamedFunction("test.param"), Seq(intUdt, Literal(1)), BitSet(1))
+    assert(KeyedPartitioning.supportsExpressions(Seq(overIntUdt)), overIntUdt)
+  }
 
   test("SPARK-58769: expression equality follows the function's own equals") {
     // Spark does not derive transform identity itself -- it defers to the connector, because only
@@ -84,8 +175,9 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
   test("SPARK-58769: the two comparisons agree for a function that follows the contract") {
     // `equals` is the finer comparison and the canonical name the coarser one, so a function that
     // overrides both answers both consistently. They still differ in what they take into account:
-    // `isSameFunction` ignores the arguments, because a join compares bucket(4, left.id) against
-    // bucket(4, right.id) and recovers the positions separately, while equality does not.
+    // `isSameFunction` ignores which column an argument is, because a join compares
+    // bucket(4, left.id) against bucket(4, right.id) and recovers the positions separately, while
+    // equality does not. It still compares the literals and the arguments' shapes.
     val left = bucket(new ComparableFunction, a)
     val right = bucket(new ComparableFunction, b)
     assert(left.function ne right.function, "the fixture must use distinct function instances")
@@ -124,6 +216,500 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(!left.hasSameReducedKeys(b12), "an unreduced side never shares one")
     assert(!b12.hasSameReducedKeys(left))
     assert(!b12.hasSameReducedKeys(b8), "nor do two unreduced ones")
+  }
+
+  test("SPARK-50593: a floating point parameter leaves a transform with no identity") {
+    // `Literal` equals 0.0 and -0.0, and every NaN, while a function can tell them apart. So a
+    // transform with such a parameter is not the same as any other, itself included.
+    val fn = new NamedFunction("test.scale")
+    def t(p: Any, dataType: DataType): TransformExpression =
+      TransformExpression(fn, Seq(a, Literal(p, dataType)), BitSet(1))
+    assert(t(0.0, DoubleType).functionId.isEmpty && t(0.0f, FloatType).functionId.isEmpty)
+    assert(t(1.5, DoubleType).functionId.isEmpty, "the type decides, not the value")
+    val nested = Literal.create(Seq(0.0), ArrayType(DoubleType))
+    assert(TransformExpression(fn, Seq(a, nested), BitSet(1)).functionId.isEmpty)
+    // Also behind a UDT, whose values are stored as its underlying type.
+    val point = new ExamplePointUDT
+    val udtParam = Literal.create(point.serialize(new ExamplePoint(0.0, 1.0)), point)
+    assert(TransformExpression(fn, Seq(a, udtParam), BitSet(1)).functionId.isEmpty)
+    // A scan asks the same of its transform without the identity, which calls the connector's
+    // canonicalName(), so both refuse each of these. A floating point column is not a
+    // parameter, but a transform with parameters over one is not reported either, since it may
+    // put `0.0` and `-0.0`, which are equal, under two keys.
+    val mapParam = Literal.create(Map(1 -> 0.0), MapType(IntegerType, DoubleType))
+    val mapKeyParam = Literal.create(Map(0.0 -> 1), MapType(DoubleType, IntegerType))
+    val structParam = Literal.create(InternalRow(0.0),
+      StructType(Seq(StructField("d", DoubleType))))
+    Seq(t(0.0, DoubleType), t(0.0f, FloatType), TransformExpression(fn, Seq(a, nested), BitSet(1)),
+        TransformExpression(fn, Seq(a, udtParam), BitSet(1)),
+        TransformExpression(fn, Seq(a, mapParam), BitSet(1)),
+        TransformExpression(fn, Seq(a, mapKeyParam), BitSet(1)),
+        TransformExpression(fn, Seq(a, structParam), BitSet(1)),
+        TransformExpression(fn, Seq(a, Literal(2), Literal(0.0)), BitSet(1, 2))).foreach { p =>
+      assert(p.functionId.isEmpty, p)
+      assert(!KeyedPartitioning.supportsExpressions(Seq(p)), p)
+    }
+    // So is a nested transform's own parameter, and a transform with no column or two, which no
+    // scan reports.
+    val twoColumns = TransformExpression(fn, Seq(a, b, Literal(0.0)), BitSet(2))
+    Seq(TransformExpression(fn, Seq(Literal(4), t(0.0, DoubleType)), BitSet(0)),
+        TransformExpression(fn, Seq(Literal(0.0)), BitSet(0)), twoColumns).foreach { p =>
+      assert(p.functionId.isEmpty, p)
+    }
+    val d = AttributeReference("d", DoubleType)()
+    val overDouble = TransformExpression(fn, Seq(d, Literal(2)), BitSet(1))
+    assert(!KeyedPartitioning.supportsExpressions(Seq(overDouble)), overDouble)
+    // An exact fractional type is a parameter like any other.
+    val decimal = t(Decimal(BigDecimal("1.50"), 10, 2), DecimalType(10, 2))
+    assert(decimal.functionId.isDefined && KeyedPartitioning.supportsExpressions(Seq(decimal)))
+    assert(!t(0.0, DoubleType).isSameFunction(t(-0.0, DoubleType)))
+    assert(!t(1.5, DoubleType).isSameFunction(t(1.5, DoubleType)))
+    assert(t(2, IntegerType).isSameFunction(t(2, IntegerType)), "other types keep their identity")
+    // Nor is it reduced, whichever entry point asks: the connector is never asked about it.
+    var asked = 0
+    val reducible = new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, DoubleType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "test.reducible_scale"
+      override def canonicalName(): String = name()
+      override def reducer(
+          thisParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]],
+          otherFunction: ReducibleFunction[_, _],
+          otherParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]])
+          : Reducer[Int, Int] = { asked += 1; null }
+    }
+    def r(p: Double): TransformExpression =
+      TransformExpression(reducible, Seq(a, Literal(p, DoubleType)), BitSet(1))
+    assert(r(0.0).pairReducers(r(-0.0)) == ((None, None)) && r(0.0).reducers(r(-0.0)).isEmpty)
+    assert(asked == 0)
+  }
+
+  test("SPARK-50593: a bucket and a parameterless transform are offered reducer(other) only") {
+    // Their arguments do not line up, as the bucket's count comes first, so the generalized
+    // overload is not asked. A bucket that returns null from the parameterless one keeps the
+    // other side's reducer.
+    var generalized = 0
+    val reducer = new Reducer[Int, Int] {
+      override def reduce(v: Int): Int = v
+      override def resultType(): DataType = IntegerType
+    }
+    def function(canonical: String, onto: Reducer[Int, Int])
+        : ScalarFunction[Int] with ReducibleFunction[Int, Int] = new ScalarFunction[Int]
+        with ReducibleFunction[Int, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = canonical
+      override def canonicalName(): String = canonical
+      override def reducer(other: ReducibleFunction[_, _]): Reducer[Int, Int] = onto
+      override def reducer(
+          thisParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]],
+          otherFunction: ReducibleFunction[_, _],
+          otherParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]])
+          : Reducer[Int, Int] = { generalized += 1; null }
+    }
+    val bucket = TransformExpression(function("test.bucket", null), Seq(Literal(4), a), BitSet(0),
+      fromBucketTransform = true)
+    val days = TransformExpression(function("test.days", reducer), Seq(b), BitSet.empty)
+
+    assert(bucket.pairReducers(days) == ((None, Some(reducer))))
+    assert(days.pairReducers(bucket) == ((Some(reducer), None)))
+    assert(bucket.isCompatible(days) && days.isCompatible(bucket))
+    // Over columns that do not line up, or for a transform that is not a V2 `bucket`, neither
+    // is asked.
+    val overExpression = TransformExpression(days.function, Seq(Add(b, Literal(1))), BitSet.empty)
+    assert(bucket.pairReducers(overExpression) == ((None, None)))
+    assert(bucket.copy(fromBucketTransform = false).pairReducers(days) == ((None, None)))
+    // A transform with a parameter in another position is offered neither overload.
+    val truncate = TransformExpression(days.function, Seq(b, Literal(3)), BitSet(1))
+    assert(bucket.pairReducers(truncate) == ((None, None)))
+    assert(truncate.pairReducers(bucket) == ((None, None)))
+    assert(generalized == 0)
+  }
+
+  /** A reducer for the tests that only ask whether one is given. */
+  private val unchanged = new Reducer[Int, Int] {
+    override def reduce(v: Int): Int = v
+    override def resultType(): DataType = IntegerType
+  }
+
+  /** A function of a column and a parameter, whose generalized reducer gives `answer`. */
+  private def widthFunction(canonical: String, declared: DataType, answer: Reducer[Int, Int])
+      : ScalarFunction[Int] with ReducibleFunction[Int, Int] =
+    new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, declared)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = canonical
+      override def canonicalName(): String = canonical
+      override def reducer(
+          thisParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]],
+          otherFunction: ReducibleFunction[_, _],
+          otherParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]])
+          : Reducer[Int, Int] = answer
+    }
+
+  test("SPARK-50593: what the other side cannot take limits which reducers are asked") {
+    def width(f: BoundFunction, column: Expression, parameter: Literal): TransformExpression =
+      TransformExpression(f, Seq(column, parameter), BitSet(1))
+    val whole = width(widthFunction("test.whole", IntegerType, unchanged), a, Literal(3))
+    // A null parameter, which no reducer is given.
+    val nullWidth = width(widthFunction("test.null_width", IntegerType, null), b,
+      Literal(null, IntegerType))
+    // A floating point parameter, which leaves the transform with no identity.
+    val floating = width(widthFunction("test.floating", DoubleType, null), b, Literal(2.0d))
+    Seq(nullWidth, floating).foreach { other =>
+      assert(whole.pairReducers(other) == ((None, None)), other)
+      assert(other.pairReducers(whole) == ((None, None)), other)
+    }
+
+    // The other bucket's count is an INT where its function declares a BIGINT, so neither side is
+    // asked the generalized overload, and this one reduces through the deprecated one.
+    var generalized = 0
+    def bucketFunction(declaredCount: DataType, answer: Reducer[Int, Int])
+        : ScalarFunction[Int] with ReducibleFunction[Int, Int] =
+      new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
+        override def inputTypes(): Array[DataType] = Array(declaredCount, IntegerType)
+        override def resultType(): DataType = IntegerType
+        override def name(): String = "bucket"
+        override def canonicalName(): String = "test.bucket_" + declaredCount.typeName
+        override def reducer(
+            thisParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]],
+            otherFunction: ReducibleFunction[_, _],
+            otherParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]])
+            : Reducer[Int, Int] = { generalized += 1; null }
+        override def reducer(
+            thisNumBuckets: Int,
+            otherBucketFunction: ReducibleFunction[_, _],
+            otherNumBuckets: Int): Reducer[Int, Int] = answer
+      }
+    def v2Bucket(f: BoundFunction, column: Expression, numBuckets: Int): TransformExpression =
+      TransformExpression(f, Seq(Literal(numBuckets), column), BitSet(0),
+        fromBucketTransform = true)
+    val declared = v2Bucket(bucketFunction(IntegerType, unchanged), a, 4)
+    val differs = v2Bucket(bucketFunction(LongType, null), b, 2)
+    assert(declared.pairReducers(differs) == ((Some(unchanged), None)))
+    assert(generalized == 0)
+  }
+
+  test("SPARK-50593: reducer(other) is offered only a pair it can answer for") {
+    // Implements only `reducer(other)`, as a `days` function does.
+    val plain = new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "test.plain"
+      override def canonicalName(): String = name()
+      override def reducer(other: ReducibleFunction[_, _]): Reducer[Int, Int] = unchanged
+    }
+    // Not a pair where a side has a parameter, which the overload does not take, unless it is a
+    // bucket against a transform with none.
+    val days = TransformExpression(plain, Seq(a), BitSet.empty)
+    val truncate = TransformExpression(widthFunction("test.width", IntegerType, null),
+      Seq(b, Literal(3)), BitSet(1))
+    assert(days.pairReducers(truncate) == ((None, None)))
+    assert(truncate.pairReducers(days) == ((None, None)))
+    // Nor where the side with the parameter is the one that keeps the generalized default.
+    val legacyTruncate = TransformExpression(plain, Seq(b, Literal(3)), BitSet(1))
+    val hours = TransformExpression(widthFunction("test.hours", IntegerType, null), Seq(a),
+      BitSet.empty)
+    assert(legacyTruncate.pairReducers(hours) == ((None, None)))
+
+    // Nor a pair whose generalized overload returned `null`, which is final.
+    def refusing(canonical: String)
+        : ScalarFunction[Int] with ReducibleFunction[Int, Int] = new ScalarFunction[Int]
+        with ReducibleFunction[Int, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = canonical
+      override def canonicalName(): String = canonical
+      override def reducer(other: ReducibleFunction[_, _]): Reducer[Int, Int] = unchanged
+      override def reducer(
+          thisParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]],
+          otherFunction: ReducibleFunction[_, _],
+          otherParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]])
+          : Reducer[Int, Int] = null
+    }
+    val left = TransformExpression(refusing("test.left"), Seq(a), BitSet.empty)
+    val right = TransformExpression(refusing("test.right"), Seq(b), BitSet.empty)
+    assert(left.pairReducers(right) == ((None, None)))
+
+    // Nor a bucket and a transform over more columns than the bucket has.
+    val bucketOfA = TransformExpression(plain, Seq(Literal(4), a), BitSet(0),
+      fromBucketTransform = true)
+    val twoColumns = TransformExpression(plain, Seq(a, b), BitSet.empty)
+    assert(bucketOfA.pairReducers(twoColumns) == ((None, None)))
+  }
+
+  test("SPARK-50593: a bucket and a parameterless transform log a missing reducer at DEBUG") {
+    // The warning asks to override the generalized overload, which is never asked of this pair.
+    // The bucket function implements no reducer at all, and the others' `reducer(other)` returns
+    // null.
+    val bucketFunction = new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, IntegerType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "bucket"
+      override def canonicalName(): String = "test.unreducible_bucket"
+    }
+    val daysFunction = new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "days"
+      override def canonicalName(): String = "test.null_days"
+      override def reducer(other: ReducibleFunction[_, _]): Reducer[Int, Int] = null
+    }
+    val hoursFunction = new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "hours"
+      override def canonicalName(): String = "test.null_hours"
+      override def reducer(other: ReducibleFunction[_, _]): Reducer[Int, Int] = null
+    }
+    val bucket = TransformExpression(bucketFunction, Seq(Literal(4), a), BitSet(0),
+      fromBucketTransform = true)
+    val days = TransformExpression(daysFunction, Seq(b), BitSet.empty)
+    val hours = TransformExpression(hoursFunction, Seq(b), BitSet.empty)
+
+    val appender = new LogAppender("a bucket and a parameterless transform")
+    appender.setThreshold(Level.DEBUG)
+    // The line's context is filled only with structured logging on.
+    val structured = Logging.isStructuredLoggingEnabled
+    Logging.enableStructuredLogging()
+    try {
+      withLogAppender(appender, loggerNames = transformLogger, level = Some(Level.DEBUG)) {
+        Seq(days, hours).foreach { other =>
+          assert(bucket.pairReducers(other) == ((None, None)))
+          assert(other.pairReducers(bucket) == ((None, None)))
+        }
+      }
+    } finally {
+      if (!structured) Logging.disableStructuredLogging()
+    }
+    val lines = appender.loggingEvents.map(_.getMessage.getFormattedMessage)
+    assert(!lines.exists(_.contains("implements no reducer")), lines)
+    // A DEBUG line says the bucket function has none, once per pair of function classes, and its
+    // context names the bucket function as well as the other.
+    val noReducer = appender.loggingEvents.filter(
+      _.getMessage.getFormattedMessage.contains("No reducer between"))
+    assert(noReducer.size == 2, lines)
+    noReducer.foreach { event =>
+      assert(event.getLevel == Level.DEBUG)
+      val context = event.getContextData.toMap.values().toString
+      assert(context.contains(bucketFunction.getClass.getName), context)
+    }
+  }
+
+  test("SPARK-50593: a float literal inside a column expression is compared by its bits") {
+    // `Literal` equality equates 0.0 with -0.0 and every NaN with every other, which
+    // `CAST(0.0D / a AS STRING)` and `CAST(-0.0D / a AS STRING)` tell apart.
+    def t(column: Expression): TransformExpression =
+      TransformExpression(new NamedFunction("test.truncate"), Seq(column, Literal(3)), BitSet(1))
+    def divided(value: Double, x: Expression): TransformExpression =
+      t(Cast(Divide(Literal(value), Cast(x, DoubleType)), StringType))
+    val otherNaN = java.lang.Double.longBitsToDouble(0x7ff8000000000001L)
+
+    assert(!divided(0.0, a).isSameFunction(divided(-0.0, b)))
+    assert(!divided(Double.NaN, a).isSameFunction(divided(otherNaN, b)))
+    assert(!t(Coalesce(Seq(Cast(a, FloatType), Literal(0.0f))))
+      .isSameFunction(t(Coalesce(Seq(Cast(b, FloatType), Literal(-0.0f))))))
+    val otherFloatNaN = java.lang.Float.intBitsToFloat(0x7fc00001)
+    assert(!t(Coalesce(Seq(Cast(a, FloatType), Literal(Float.NaN))))
+      .isSameFunction(t(Coalesce(Seq(Cast(b, FloatType), Literal(otherFloatNaN))))))
+    // Nor does a float literal match a `BIGINT` literal of its bits, which `hash` takes too.
+    assert(!t(Murmur3Hash(Seq(a, Literal(0.0)), 42))
+      .isSameFunction(t(Murmur3Hash(Seq(b, Literal(0L)), 42))))
+    // The same literal, and an expression without one, keep matching over another column.
+    assert(divided(-0.0, a).isSameFunction(divided(-0.0, b)))
+    assert(t(Add(a, Literal(1))).isSameFunction(t(Add(b, Literal(1)))))
+  }
+
+  test("SPARK-50593: a non-deterministic column expression has no identity") {
+    val random = Add(a, Cast(Rand(Literal(1L)), IntegerType))
+    val t = TransformExpression(
+      new NamedFunction("test.truncate"), Seq(random, Literal(3)), BitSet(1))
+    assert(t.functionId.isEmpty)
+  }
+
+  test("SPARK-50593: parameter positions, not literals, say which arguments are parameters") {
+    // `bucket(8, id)` over a literal key has the key in its column's place. Only the count is a
+    // parameter, and a literal column gives the transform no identity of its own.
+    val fn = new NamedFunction("test.bucket")
+    val overLiteral = TransformExpression(fn, Seq(Literal(8), Literal(8)), BitSet(0))
+    assert(overLiteral.literalParameters == Seq(Literal(8)))
+    assert(overLiteral.columnSlots == Seq(Literal(8)))
+    assert(overLiteral.functionId.isEmpty)
+    assert(overLiteral != TransformExpression(fn, Seq(Literal(8), Literal(8)), BitSet(0, 1)))
+    // A parameterless transform over a literal input, e.g. `days` of a literal timestamp, has no
+    // parameter.
+    val ofLiteral = TransformExpression(fn, Seq(Literal(1L)), BitSet.empty)
+    assert(ofLiteral.literalParameters.isEmpty && ofLiteral.columnSlots == Seq(Literal(1L)))
+  }
+
+  test("SPARK-50593: a parameter position has to hold a literal") {
+    // So a rebuild that drops or moves a parameter, e.g. `copy(children = Seq(key))`, fails.
+    val transform = bucket(new NamedFunction("test.bucket"), a)
+    intercept[IllegalArgumentException](transform.copy(children = Seq(a)))
+    intercept[IllegalArgumentException](transform.copy(children = Seq(b, a)))
+    intercept[IllegalArgumentException](transform.copy(parameterPositions = BitSet(2)))
+  }
+
+  test("SPARK-50593: a transform rebuilt over a literal keeps its parameters") {
+    // `bucket(8, id)` over `Literal(8)`: values and types are the same, and only the first
+    // argument is a parameter. Rebuilt over a column again, the column replaces the literal there.
+    val overLiteral = bucket(new NamedFunction("test.bucket"), a, numBuckets = 8)
+      .rewriteColumnSlots(_ => Literal(8))
+    assert(overLiteral.children == Seq(Literal(8), Literal(8)))
+    assert(overLiteral.literalParameters == Seq(Literal(8)))
+    assert(overLiteral.rewriteColumnSlots(_ => b).children == Seq(Literal(8), b))
+  }
+
+  test("SPARK-50593: rewriting a reduced transform's column keeps its partner's shape in step") {
+    // A broadcast join's key expansion, or an alias projection, rewrites a reduced member's column
+    // through withNewChildren. Both sides of one reduce are rewritten the same way, so they must
+    // still share a key space, and a member over the expression must not share one with a member
+    // over the column.
+    val fn = new NamedFunction("test.bucket")
+    val x = AttributeReference("x", IntegerType)()
+    val z = AttributeReference("z", IntegerType)()
+    val left = bucket(fn, a, 8).reducedTogetherWith(bucket(fn, b, 12))
+    val right = bucket(fn, b, 12).reducedTogetherWith(bucket(fn, a, 8))
+    assert(left.hasSameReducedKeys(right), "test setup")
+    def over(t: TransformExpression, from: Expression, to: Expression): TransformExpression =
+      t.transform { case e if e == from => to }.asInstanceOf[TransformExpression]
+    val leftPlusOne = over(left, a, Add(x, Literal(1)))
+    val rightPlusOne = over(right, b, Add(z, Literal(1)))
+    assert(leftPlusOne.hasSameReducedKeys(rightPlusOne))
+    assert(!leftPlusOne.hasSameReducedKeys(right))
+  }
+
+  test("SPARK-50593: hasSameReducedKeys discriminates non-bucket (truncate-style) reductions") {
+    // Truncate reductions onto different key spaces must not compare equal: 3 with 5 lands on
+    // lcm 15, and 7 with 11 on lcm 77. They would if identity ignored the width.
+    val fn = new NamedFunction("test.truncate")
+    def truncate(width: Int): TransformExpression = bucket(fn, a, width)
+
+    val trunc3x5 = truncate(3).reducedTogetherWith(truncate(5))
+    val trunc5x3 = truncate(5).reducedTogetherWith(truncate(3))
+    val trunc7x11 = truncate(7).reducedTogetherWith(truncate(11))
+
+    assert(trunc3x5.hasSameReducedKeys(trunc5x3), "the two sides of one reduce share their space")
+    assert(!trunc3x5.hasSameReducedKeys(trunc7x11),
+      "different truncate widths must reduce onto different key spaces")
+    assert(!trunc7x11.hasSameReducedKeys(trunc3x5), "and symmetrically")
+  }
+  test("SPARK-50593: transform identity is per-argument-position, not a bag of literals") {
+    // `KeyedPartitioning.supportsExpressions` requires one *column* child, not one child, so a
+    // multi-argument transform reaches identity comparison. If identity collected only the literal
+    // values and dropped their positions, `truncate(col, 2)` and `truncate(2, col)` would share a
+    // TransformFunctionId: `isSameFunction` would answer true, `isCompatible` would short-circuit
+    // on it, and `sameArgumentLayout` -- the guard that exists for exactly this -- would never run,
+    // because it only executes inside `reducerOutcome`. The pair would then be treated as lined up
+    // as it stands and joined with no reduce, pairing partitions that do not hold the same rows.
+    val fn = new NamedFunction("test.truncate")
+    val colThenLit = TransformExpression(fn, Seq(a, Literal(2)), BitSet(1))
+    val litThenCol = TransformExpression(fn, Seq(Literal(2), b), BitSet(0))
+
+    assert(colThenLit.functionId != litThenCol.functionId,
+      "a literal in a different argument position is a different identity")
+    assert(!colThenLit.isSameFunction(litThenCol),
+      "differing argument layouts are not the same function")
+    assert(!litThenCol.isSameFunction(colThenLit), "and symmetrically")
+    assert(!colThenLit.isCompatible(litThenCol),
+      "isCompatible must not short-circuit two differing layouts into compatible")
+
+    // Same layout, different column: still the same function -- column identity is reconciled
+    // separately, through `keyPositions`.
+    assert(colThenLit.isSameFunction(TransformExpression(fn, Seq(b, Literal(2)), BitSet(1))))
+    // Same layout, different literal: still distinguished.
+    assert(!colThenLit.isSameFunction(TransformExpression(fn, Seq(a, Literal(3)), BitSet(1))))
+    // A zero-argument transform is unaffected.
+    val days = new NamedFunction("test.days")
+    assert(TransformExpression(days, Seq(a), BitSet.empty).isSameFunction(
+      TransformExpression(days, Seq(b), BitSet.empty)))
+
+    // Nested transforms are compared recursively: the same outer function and literal over a
+    // different inner transform is not the same function, although both literal lists are [4].
+    val years = new NamedFunction("test.years")
+    val outer = new NamedFunction("test.bucket")
+    val overYears = bucket(outer, TransformExpression(years, Seq(a), BitSet.empty))
+    val overDays = bucket(outer, TransformExpression(days, Seq(a), BitSet.empty))
+    assert(!overYears.isSameFunction(overDays), "nested transforms must be compared recursively")
+    assert(
+      overYears.isSameFunction(bucket(outer, TransformExpression(years, Seq(b), BitSet.empty))),
+      "the same nested function over a different column is still the same function")
+
+    // An expression argument is compared by its shape: `a + 1` and `b + 1` are the same function of
+    // their columns, while `a + 1` and `a + 2`, or `a + 1` and a bare column, are not.
+    assert(bucket(outer, Add(a, Literal(1))).isSameFunction(bucket(outer, Add(b, Literal(1)))))
+    assert(!bucket(outer, Add(a, Literal(1))).isSameFunction(bucket(outer, Add(a, Literal(2)))))
+    assert(!bucket(outer, Add(a, Literal(1))).isSameFunction(bucket(outer, a)))
+  }
+
+  test("SPARK-50593: hasSameReducedKeys tells nested transforms apart, like isSameFunction") {
+    // A nested transform is part of the identity, so bucket(4, years(c)) and bucket(4, days(c))
+    // reduce onto different key spaces, just as isSameFunction tells them apart.
+    val outer = new NamedFunction("test.bucket")
+    val years = new NamedFunction("test.years")
+    val days = new NamedFunction("test.days")
+    val partner = bucket(outer, a, 8)
+    val overYears = bucket(outer, TransformExpression(years, Seq(a), BitSet.empty))
+    val overDays = bucket(outer, TransformExpression(days, Seq(a), BitSet.empty))
+
+    assert(!overYears.isSameFunction(overDays))
+    assert(!overYears.reducedTogetherWith(partner)
+      .hasSameReducedKeys(overDays.reducedTogetherWith(partner)),
+      "a different nested transform is a different reduced key space")
+    assert(overYears.reducedTogetherWith(partner)
+      .hasSameReducedKeys(
+        bucket(outer, TransformExpression(years, Seq(b), BitSet.empty)).reducedTogetherWith(
+          partner)),
+      "the same nested transform over another column is the same key space")
+  }
+
+  test("SPARK-50593: a transform with an argument over two columns has no identity") {
+    val fn = new NamedFunction("test.bucket")
+    val plusOne = bucket(fn, Add(a, b))
+    assert(plusOne.functionId.isEmpty)
+    assert(!plusOne.isSameFunction(plusOne), "never the same, not even as itself")
+    // Nesting one inside a transform takes the identity away from the outer one too.
+    val nested = bucket(fn, TransformExpression(fn, Seq(Add(a, b)), BitSet.empty))
+    assert(nested.functionId.isEmpty)
+    // One column, however wrapped, has an identity.
+    assert(bucket(fn, Add(a, a)).functionId.isDefined)
+
+    // Recording a reduce needs an identity on both sides: reducedWith stores the partner's, and
+    // silently skipping the mark would report reduced keys as raw. So it fails loudly.
+    val ok = bucket(fn, a, 8)
+    Seq(() => plusOne.reducedTogetherWith(ok), () => ok.reducedTogetherWith(plusOne)).foreach { f =>
+      val e = intercept[SparkException](f())
+      assert(e.getMessage.contains("without an identity"))
+    }
+  }
+
+  test("SPARK-50593: isSameFunction and hasSameReducedKeys agree on every pair") {
+    // The two questions are answered from one value, `functionId`. Pin that they cannot drift:
+    // for every pair of transforms that have an identity, "same function" and "reduced onto the
+    // same key space with the same partner" must give the same answer.
+    val bucketFn = new NamedFunction("test.bucket")
+    val truncFn = new NamedFunction("test.truncate")
+    val years = new NamedFunction("test.years")
+    val days = new NamedFunction("test.days")
+    val s = AttributeReference("s", StructType(Seq(StructField("f", IntegerType))))()
+    val shapes: Seq[TransformExpression] = Seq(
+      bucket(bucketFn, a, 4), bucket(bucketFn, b, 4), bucket(bucketFn, a, 8),
+      TransformExpression(truncFn, Seq(a, Literal(2)), BitSet(1)),
+      TransformExpression(truncFn, Seq(Literal(2), b), BitSet(0)),
+      TransformExpression(truncFn, Seq(a, Literal(3)), BitSet(1)),
+      bucket(bucketFn, GetStructField(s, 0)),
+      bucket(bucketFn, TransformExpression(years, Seq(a), BitSet.empty)),
+      bucket(bucketFn, TransformExpression(days, Seq(b), BitSet.empty)),
+      TransformExpression(years, Seq(a), BitSet.empty),
+        TransformExpression(days, Seq(a), BitSet.empty))
+    assert(shapes.forall(_.functionId.isDefined), "the fixture needs identities throughout")
+    val partner = bucket(bucketFn, a, 16)
+    for (x <- shapes; y <- shapes) {
+      val sameFunction = x.isSameFunction(y)
+      val sameKeys =
+        x.reducedTogetherWith(partner).hasSameReducedKeys(y.reducedTogetherWith(partner))
+      assert(sameFunction == sameKeys, s"disagree on $x vs $y: $sameFunction vs $sameKeys")
+    }
   }
 
   test("SPARK-60027: eval casts only a narrower numeric argument to the function's input type") {
@@ -167,8 +753,8 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     Seq(
       bucket(intBucket, Literal(7L)),
       bucket(longBucket, Literal("7")),
-      TransformExpression(longBucket, Seq(Literal(7L))),
-      TransformExpression(longBucket, Seq(Literal(7L), Literal(7L)), Some(4))
+      TransformExpression(longBucket, Seq(Literal(7L)), BitSet(0)),
+      TransformExpression(longBucket, Seq(Literal(4), Literal(7L), Literal(7L)), BitSet(0, 1, 2))
     ).foreach { transform =>
       assert(transform.evaluableFunction.isEmpty, transform)
       intercept[SparkException](transform.eval(InternalRow.empty))
@@ -296,7 +882,7 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
         DayTimeIntervalType(0, 1), 5L, structField, false)
     ).foreach { case (what, argumentType, declared, value, read, taken) =>
       val argument = BoundReference(0, argumentType, nullable = true)
-      val transform = TransformExpression(function(declared)(read), Seq(argument), Some(4))
+      val transform = bucket(function(declared)(read), argument)
       assert(transform.evaluableFunction.isDefined == taken, what)
       if (taken) {
         val unsafe = UnsafeProjection.create(Seq(argument)).apply(InternalRow(value))
@@ -336,7 +922,7 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
         override def name(): String = "years"
         override def canonicalName(): String = "test.years"
         override def produceResult(input: InternalRow): Int = 0
-      }, Seq(BoundReference(0, from, nullable = true))).evaluableFunction.isDefined
+      }, Seq(BoundReference(0, from, nullable = true)), BitSet.empty).evaluableFunction.isDefined
     val takenPairs = for (from <- types; to <- types if from != to && taken(from, to))
       yield (from, to)
     takenPairs.foreach { case (from, to) =>
@@ -424,10 +1010,10 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       marked.toString)
     assert(!transform.toString.contains("None") && !transform.toString.contains("false"),
       transform.toString)
-    // A set `reducedWith` prints as master printed it.
+    // A set `reducedWith` prints the partner's identity, its name and argument shapes.
     val reduced = transform.reducedTogetherWith(bucket(new NamedFunction("other"), a, 2))
-    assert(reduced.toString.endsWith(", Some(TransformFunctionId(other,Some(2))))"),
-      reduced.toString)
+    assert(reduced.toString.endsWith(
+      ", Some(TransformFunctionId(other,List(Param(2), ColumnRef))))"), reduced.toString)
   }
 
   test("SPARK-60027: cogroup keys are stored alike when their key rows compare alike") {
@@ -778,8 +1364,9 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     val appender = new LogAppender("a method that cannot be invoked over cast arguments")
     appender.setThreshold(Level.DEBUG)
     withLogAppender(appender, loggerNames = transformLogger, level = Some(Level.DEBUG)) {
-      assert(TransformExpression(withInvoke, Seq(BoundReference(0, ShortType, nullable = true),
-        BoundReference(1, udt, nullable = true)), Some(4)).evaluableFunction.isEmpty)
+      assert(TransformExpression(withInvoke, Seq(Literal(4),
+        BoundReference(0, ShortType, nullable = true),
+        BoundReference(1, udt, nullable = true)), BitSet(0)).evaluableFunction.isEmpty)
     }
     val info = appender.loggingEvents.filter(_.getLevel == Level.INFO)
       .map(_.getMessage.getFormattedMessage)
@@ -879,9 +1466,11 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
 
   test("SPARK-60541: a transform whose keys a join reduced generates no code") {
     // The call no longer computes such keys, so it must not run in the generated path either.
+    // `reducedTogetherWith` records a partner only for a transform of a column, which a bound
+    // input is not, so the partner is set directly.
     val input = BoundReference(0, IntegerType, nullable = true)
     val reduced = bucket(InvokeBucketFunction, input, 12)
-      .reducedTogetherWith(bucket(InvokeBucketFunction, input, 8))
+      .copy(reducedWith = bucket(InvokeBucketFunction, a, 8).functionId)
     checkError(
       exception = intercept[SparkException](reduced.genCode(new CodegenContext)),
       condition = "INTERNAL_ERROR",
