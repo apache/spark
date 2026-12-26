@@ -55,13 +55,13 @@ import org.apache.spark.storage.StorageLevel
  * Storage: the representatives of every iteration and the edges of the current iteration are
  * Parquet files in the working directory, whatever "spark.graph.staticDataMode" is, because every
  * iteration reads them and the reverse pass reads the representatives of all iterations. For
- * non-integral IDs, the long IDs are Parquet files there too, because `IndexedGraph` expects a
- * Parquet checkpointer; they are read only by the first push of the edges and by the final join
- * with the vertices. The representatives and the labels of the reverse pass are stored
- * partitioned by vertex, so the joins on the vertex do not shuffle them: the two joins of every
- * contraction, and the join of every reverse step and the final join on the side of the labels.
- * The join of every reverse step on the representative shuffles and sorts the representatives of
- * that iteration, and the labels are shuffled again by vertex when they are stored.
+ * non-integral IDs, the long IDs are Parquet files there too, in the checkpointer of the
+ * representatives; they are read only by the first push of the edges and by the final join with
+ * the vertices. The representatives and the labels of the reverse pass are stored partitioned by
+ * vertex, so the joins on the vertex do not shuffle them: the two joins of every contraction, and
+ * the join of every reverse step and the final join on the side of the labels. The join of every
+ * reverse step on the representative shuffles and sorts the representatives of that iteration,
+ * and the labels are shuffled again by vertex when they are stored.
  */
 private[connectivity] object RandomizedContraction {
 
