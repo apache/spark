@@ -229,6 +229,8 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
         case _: ArrayType | _: MapType => true
         case StructLike(_) => true
         case CalendarIntervalType | VariantType | NullType => true
+        // ArrowColumnVector reads UUID storage. The fast binary reader expects VarBinaryVector.
+        case UuidType => true
         case _: UserDefinedType[_] => true
         // Geometry/Geography are represented as an Arrow struct (srid + wkb); the fast-path
         // ArrowColumnReader does not handle them, so route them through the fallback.

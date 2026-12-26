@@ -18,9 +18,15 @@ import datetime
 import decimal
 import unittest
 import unittest.mock
+import uuid
 from zoneinfo import ZoneInfo
 
-from pyspark.errors import PySparkRuntimeError, PySparkTypeError, PySparkValueError
+from pyspark.errors import (
+    PySparkNotImplementedError,
+    PySparkRuntimeError,
+    PySparkTypeError,
+    PySparkValueError,
+)
 from pyspark.sql.conversion import (
     ArrowArrayConversion,
     ArrowBatchTransformer,
@@ -49,6 +55,7 @@ from pyspark.sql.types import (
     TimestampNTZType,
     TimestampType,
     UserDefinedType,
+    UuidType,
     VariantType,
     VariantVal,
 )
@@ -705,6 +712,29 @@ class ConversionTests(unittest.TestCase):
                 # Struct field
                 self.assertIsInstance(row.struct_b.b, expected_type)
 
+    def test_uuid_conversion(self):
+        import pyarrow as pa
+
+        value = uuid.UUID("00112233-4455-6677-8899-aabbccddeeff")
+        schema = (
+            StructType()
+            .add("id", UuidType())
+            .add("nested", ArrayType(StructType().add("m", MapType(UuidType(), UuidType()))))
+        )
+        rows = [(value, [Row(m={value: None}), None]), (None, None)]
+        table = LocalDataToArrowConversion.convert(rows, schema, use_large_var_types=True)
+        self.assertEqual(table.column(0).type, pa.uuid())
+        self.assertEqual(table.column(0).chunk(0).storage.to_pylist(), [value.bytes, None])
+        self.assertEqual(table.column(1).type.value_type[0].type.key_type, pa.uuid())
+        for binary_as_bytes in (True, False):
+            self.assertEqual(
+                ArrowTableToRowsConversion.convert(table, schema, binary_as_bytes=binary_as_bytes),
+                rows,
+            )
+        for invalid in (value.bytes, str(value)):
+            with self.assertRaises(PySparkTypeError):
+                LocalDataToArrowConversion.convert([(invalid, None)], schema, False)
+
     def test_invalid_conversion(self):
         data = [
             (NullType(), 1),
@@ -811,6 +841,13 @@ class ConversionTests(unittest.TestCase):
 
 @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
 class ArrowToPandasConversionTests(unittest.TestCase):
+    def test_uuid_pandas_udf_input(self):
+        import pyarrow as pa
+
+        batch = pa.record_batch({"id": pa.array([None], type=pa.uuid())})
+        with self.assertRaises(PySparkNotImplementedError):
+            ArrowToPandasConversion.to_pandas(batch, timezone="UTC")
+
     def test_convert_array_numpy_ser_name_survives_preprocess_time(self):
         # _convert_array_numpy reads the Arrow field name before preprocess_time, because the
         # pa.compute kernels it runs for timestamps return a new array with no field name.

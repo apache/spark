@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{PYTHON_UDF, TRANSPILED_PYTHON_UDF,
   TRANSPILED_UDF_PARAMETER, TreePattern}
-import org.apache.spark.sql.catalyst.util.toPrettySQL
+import org.apache.spark.sql.catalyst.util.{toPrettySQL, TypeUtils}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.types._
 import org.apache.spark.util.Utils
@@ -96,8 +96,8 @@ object PythonUDF {
    *     supported: the lift keeps each `NamedArgumentExpression` as a direct child of the lifted
    *     UDF (only its value becomes an aligned array), so the runner still derives the kwargs map;
    *   - a UDF whose argument or return type involves a UDT: the lift forces an Arrow element-wise
-   *     eval type, which has no UDT fallback (unlike `correctEvalType`'s Arrow -> pickle path), so
-   *     it would fail at runtime instead of at analysis.
+   *     eval type, which cannot fall back to pickle for UDTs or UUIDs as `correctEvalType` does.
+   *     The lift excludes UDTs. A lifted UDF over UUID still needs Arrow UUID support at runtime.
    * All keep the previous behavior (an analysis error) rather than being rewritten.
    *
    * This is shared with `CheckAnalysis` so that the shapes analysis accepts are exactly those the
@@ -274,8 +274,10 @@ object PythonUDF {
 
   def correctEvalType(udf: PythonUDF, pythonUDFArrowFallbackOnUDT: Boolean): Int = {
     if (udf.evalType == PythonEvalType.SQL_ARROW_BATCHED_UDF) {
-      if (pythonUDFArrowFallbackOnUDT &&
-        (containsUDT(udf.dataType) || udf.children.exists(expr => containsUDT(expr.dataType)))) {
+      // UUID values require pickle even when the legacy UDT fallback is off.
+      def needsPickle(dt: DataType): Boolean =
+        TypeUtils.containsUuid(dt) || (pythonUDFArrowFallbackOnUDT && containsUDT(dt))
+      if (needsPickle(udf.dataType) || udf.children.exists(expr => needsPickle(expr.dataType))) {
         PythonEvalType.SQL_BATCHED_UDF
       } else {
         PythonEvalType.SQL_ARROW_BATCHED_UDF

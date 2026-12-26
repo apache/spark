@@ -202,6 +202,7 @@ object TypeApiOps {
   def fromArrowType(at: ArrowType): Option[DataType] = {
     import org.apache.arrow.vector.types.TimeUnit
     at match {
+      case _: org.apache.arrow.vector.extension.UuidType => Some(UuidType)
       case t: ArrowType.Time if t.getUnit == TimeUnit.NANOSECOND && t.getBitWidth == 8 * 8 =>
         Some(TimeType(TimeType.MICROS_PRECISION))
       // Nanosecond Arrow timestamps map to the nanosecond-capable Spark timestamp types. The Arrow
