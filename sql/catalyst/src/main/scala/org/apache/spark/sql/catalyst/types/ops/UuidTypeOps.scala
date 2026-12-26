@@ -66,14 +66,15 @@ private[spark] object UuidTypeOps extends UuidTypeApiOps with TypeOps {
     }
   }
 
+  def containsUuid(dt: DataType): Boolean = dt.existsRecursively {
+    case _: UuidType => true
+    case udt: UserDefinedType[_] => containsUuid(udt.sqlType)
+    case _ => false
+  }
+
   // Arrow schema inspection is independent of the preview. Check the entire schema when
   // importing values, before a projection can hide a disabled UUID column.
   def checkArrowInput(schema: DataType, conf: SQLConf): Unit = {
-    def containsUuid(dt: DataType): Boolean = dt.existsRecursively {
-      case _: UuidType => true
-      case udt: UserDefinedType[_] => containsUuid(udt.sqlType)
-      case _ => false
-    }
     if (!conf.isUuidTypeEnabled && containsUuid(schema)) {
       throw QueryCompilationErrors.unsupportedUuidTypeError()
     }
