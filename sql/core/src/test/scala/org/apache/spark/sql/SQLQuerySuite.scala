@@ -3982,6 +3982,64 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     }
   }
 
+  test("SPARK-62196: signed zero literals in subexpression elimination") {
+    withTempView("signed_zero_input") {
+      sql("""
+        |CREATE OR REPLACE TEMP VIEW signed_zero_input AS
+        |SELECT CAST(id % 7 - 3 AS DOUBLE) AS x,
+        |       CAST(id % 5 - 2 AS DOUBLE) AS y
+        |FROM range(35)
+        |""".stripMargin)
+
+      val expected = (0 until 35).map { id =>
+        val x = (id % 7 - 3).toDouble
+        val y = (id % 5 - 2).toDouble
+        Row(x, y, x < y, x > y, x != y,
+          if (x < y) "lt" else "no")
+      }
+
+      Seq("true", "false").foreach { enabled =>
+        withSQLConf(SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> enabled) {
+          checkAnswer(
+            sql("""
+              |SELECT x, y,
+              |       x < y + -0.0D AS lt,
+              |       x > y + 0.0D AS gt,
+              |       (x < y + -0.0D) OR (x > y + 0.0D) AS ne,
+              |       CASE
+              |         WHEN (x < y + -0.0D) IS NULL THEN 'null'
+              |         WHEN x < y + -0.0D THEN 'lt'
+              |         ELSE 'no'
+              |       END AS p
+              |FROM signed_zero_input
+              |""".stripMargin),
+            expected)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62196: signed zero literals in AND predicates") {
+    Seq("true", "false").foreach { wholeStage =>
+      withSQLConf(
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+          SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true") {
+        checkAnswer(
+          sql("""
+            |SELECT id FROM (
+            |  SELECT id, IF(id = 0, CAST(NULL AS DOUBLE), CAST(id AS DOUBLE)) AS y
+            |  FROM range(2)
+            |) t
+            |WHERE concat(CAST(coalesce(y, -0.0D) AS STRING),
+            |             CAST(coalesce(y, 0.0D) AS STRING)) = '-0.00.0'
+            |  AND concat(CAST(coalesce(y, 0.0D) AS STRING),
+            |             CAST(coalesce(y, -0.0D) AS STRING)) = '0.0-0.0'
+            |""".stripMargin),
+          Row(0L))
+      }
+    }
+  }
+
   test("SPARK-29213: FilterExec should not throw NPE") {
     // Under ANSI mode, casting string '' as numeric will cause runtime error
     if (!conf.ansiEnabled) {
