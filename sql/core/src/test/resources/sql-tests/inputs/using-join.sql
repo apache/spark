@@ -123,3 +123,12 @@ FROM nt2 x LEFT ANTI JOIN (nt1 JOIN nt2 USING (k)) ON x.k = nt2.k;
 FROM nt1 JOIN nt2 USING (k) LEFT SEMI JOIN nt2 x ON nt2.k = x.k;
 
 FROM nt2 x LEFT JOIN (nt1 JOIN nt2 USING (k)) ON x.k = nt2.k;
+
+-- A hidden key cannot be referenced past a DISTINCT
+SELECT DISTINCT length(k) AS len FROM nt1 JOIN nt2 USING (k) ORDER BY nt2.k;
+
+FROM nt1 JOIN nt2 USING (k)
+|> SELECT DISTINCT length(k) AS len
+|> WHERE nt2.k > '';
+
+SELECT DISTINCT k, nt2.k FROM nt1 JOIN nt2 USING (k) ORDER BY nt2.k;
