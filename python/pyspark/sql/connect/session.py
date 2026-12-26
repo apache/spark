@@ -80,8 +80,9 @@ from pyspark.sql.dataframe import DataFrame as ParentDataFrame
 from pyspark.sql.pandas.conversion import create_arrow_table_from_pandas
 from pyspark.sql.pandas.types import (
     _check_arrow_table_timestamps_localize,
+    _check_arrow_uuid_conversion,
     _deduplicate_field_names,
-    _file_ref_column_positions,
+    _infer_pandas_special_types,
     _without_file_refs,
     from_arrow_schema,
     from_arrow_type,
@@ -96,16 +97,17 @@ from pyspark.sql.types import (
     CharType,
     DataType,
     DayTimeIntervalType,
-    FileType,
     MapType,
     Row,
     StringType,
     StructField,
     StructType,
     TimestampType,
+    UuidType,
     VarcharType,
     _from_numpy_type,
     _has_nulltype,
+    _has_type,
     _infer_schema,
     _merge_type,
 )
@@ -548,6 +550,8 @@ class SparkSession:
 
         if isinstance(schema, (AtomicType, StructType)):
             _schema = schema
+            if _has_type(schema, UuidType):
+                self.client._check_uuid_support()
             if isinstance(schema, StructType):
                 _num_cols = len(schema.fields)
             else:
@@ -610,13 +614,33 @@ class SparkSession:
             # Logic was borrowed from `_create_from_pandas_with_arrow` in
             # `pyspark.sql.pandas.conversion.py`. Should ideally deduplicate the logics.
 
-            # FileRef-typed pandas columns surface as `dtype=object`, and PyArrow has no
-            # inference rule for FileRef. Without a StructType schema, detect them by position
-            # and infer FileType() (UNKNOWN mode) for them. Pass an explicit schema for
-            # another mode.
-            file_ref_columns = (
-                set() if isinstance(schema, StructType) else set(_file_ref_column_positions(data))
+            # PyArrow cannot infer FileRef or Python UUID objects on every supported version.
+            special_types = (
+                {} if isinstance(schema, StructType) else _infer_pandas_special_types(data)
             )
+            infer_pandas_dict_as_map = (
+                configs["spark.sql.execution.pandas.inferPandasDictAsMap"] == "true"
+            )
+            if not isinstance(schema, StructType):
+
+                def has_uuid(t: pa.DataType) -> bool:
+                    if pa.types.is_dictionary(t):
+                        return has_uuid(t.value_type)
+                    return isinstance(t, pa.UuidType) or any(
+                        has_uuid(t.field(i).type) for i in range(t.num_fields)
+                    )
+
+                if any(isinstance(dt, UuidType) for dt in special_types.values()):
+                    self.client._check_uuid_support()
+                for i, dtype in enumerate(data.dtypes):
+                    if isinstance(dtype, pd.ArrowDtype) and has_uuid(dtype.pyarrow_dtype):
+                        self.client._check_uuid_support()
+                        # With dictionary inference, let the normal schema path choose
+                        # a map or struct. Otherwise avoid pandas' NumPy dtype lookup.
+                        if schema is not None or not infer_pandas_dict_as_map:
+                            special_types[i] = from_arrow_type(
+                                dtype.pyarrow_dtype, prefer_timestamp_ntz
+                            )
 
             # If no schema supplied by user then get the names of columns only
             if schema is None:
@@ -626,21 +650,16 @@ class SparkSession:
                         errorClass="CANNOT_INFER_EMPTY_SCHEMA",
                         messageParameters={},
                     )
-                infer_pandas_dict_as_map = (
-                    configs["spark.sql.execution.pandas.inferPandasDictAsMap"] == "true"
-                )
                 if infer_pandas_dict_as_map:
                     struct = StructType()
                     pa_schema = pa.Schema.from_pandas(
-                        _without_file_refs(data, sorted(file_ref_columns))
-                        if file_ref_columns
-                        else data
+                        _without_file_refs(data, sorted(special_types)) if special_types else data
                     )
                     spark_type: Union[MapType, DataType]
                     for i, field in enumerate(pa_schema):
                         field_type = field.type
-                        if i in file_ref_columns:
-                            struct.add(field.name, FileType(), nullable=True)
+                        if i in special_types:
+                            struct.add(field.name, special_types[i], nullable=True)
                             continue
                         if isinstance(field_type, pa.StructType):
                             if len(field_type) == 0:
@@ -683,16 +702,16 @@ class SparkSession:
                 # Any timestamps must be coerced to be compatible with Spark
                 spark_types = [
                     (
-                        TimestampType()
+                        special_types[i]
+                        if i in special_types
+                        else TimestampType()
                         if is_datetime64_dtype(t) or isinstance(t, pd.DatetimeTZDtype)
                         else DayTimeIntervalType()
                         if is_timedelta64_dtype(t)
                         else None
                     )
-                    for t in data.dtypes
+                    for i, t in enumerate(data.dtypes)
                 ]
-                for i in file_ref_columns:
-                    spark_types[i] = FileType()
 
             safecheck = configs["spark.sql.execution.pandas.convertToArrowArraySafely"]
 
@@ -727,17 +746,20 @@ class SparkSession:
 
             if not isinstance(schema, StructType):
                 schema = from_arrow_schema(data.schema, prefer_timestamp_ntz=prefer_timestamp_ntz)
+                if _has_type(schema, UuidType):
+                    self.client._check_uuid_support()
 
+            arrow_schema = to_arrow_schema(
+                schema,
+                error_on_duplicated_field_names_in_struct=True,
+                timezone="UTC",
+                prefers_large_types=prefers_large_types,
+            )
+            for source, target in zip(data.schema, arrow_schema):
+                _check_arrow_uuid_conversion(source.type, target.type)
             _table = (
                 _check_arrow_table_timestamps_localize(data, schema, True, timezone)
-                .cast(
-                    to_arrow_schema(
-                        schema,
-                        error_on_duplicated_field_names_in_struct=True,
-                        timezone="UTC",
-                        prefers_large_types=prefers_large_types,
-                    )
-                )
+                .cast(arrow_schema)
                 .rename_columns(schema.names)
             )
 
@@ -796,6 +818,8 @@ class SparkSession:
                     _schema = StructType().add("value", _schema)
             else:
                 _schema = self._inferSchemaFromList(_data, _cols, configs)
+                if _has_type(_schema, UuidType):
+                    self.client._check_uuid_support()
 
                 if _cols is not None and cast(int, _num_cols) < len(_cols):
                     _num_cols = len(_cols)
@@ -818,8 +842,14 @@ class SparkSession:
                 StructType,
                 _replace_char_varchar_with_collation_preserving_string(_schema),
             )
+
+            @functools.cache
+            def uuid_enabled() -> bool:
+                # Only query the setting if a UUID would otherwise be stringified.
+                return self.conf.get("spark.sql.uuidType.enabled", "false") == "true"
+
             _table = LocalDataToArrowConversion.convert(
-                _data, arrow_compatible_schema, prefers_large_types
+                _data, arrow_compatible_schema, prefers_large_types, uuid_enabled=uuid_enabled
             )
 
         # TODO: Beside the validation on number of columns, we should also check

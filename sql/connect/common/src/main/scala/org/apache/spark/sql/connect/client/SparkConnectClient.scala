@@ -42,7 +42,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{CONFIG, ERROR, RATIO, SIZE, TIME}
 import org.apache.spark.internal.config.ConfigReader
 import org.apache.spark.sql.connect.RuntimeConfig
-import org.apache.spark.sql.connect.common.ProtoUtils
+import org.apache.spark.sql.connect.common.{ConnectCapabilities, ProtoUtils}
 import org.apache.spark.sql.connect.common.config.ConnectCommon
 import org.apache.spark.sql.util.CloseableIterator
 import org.apache.spark.util.{MavenUtils, SparkFileUtils, SparkSystemUtils}
@@ -102,6 +102,9 @@ private[sql] class SparkConnectClient(
       .asScala
       .toSet
   }
+
+  private[connect] def supportsUuid: Boolean =
+    serverCapabilities.contains(ConnectCapabilities.UUID)
 
   private def supportsServerSideMavenArtifacts: Boolean =
     serverCapabilities.contains(SparkConnectClient.SERVER_SIDE_MAVEN_ARTIFACTS_CAPABILITY)
@@ -362,6 +365,7 @@ private[sql] class SparkConnectClient(
       val request = proto.ExecutePlanRequest
         .newBuilder()
         .setPlan(maybeCompressedPlan)
+        .addClientCapabilities(ConnectCapabilities.UUID)
         .setUserContext(userContext)
         .setSessionId(sessionId)
         .setClientType(userAgent)
@@ -519,6 +523,7 @@ private[sql] class SparkConnectClient(
       .setUserContext(userContext)
       .setSessionId(sessionId)
       .setClientType(userAgent)
+      .addClientCapabilities(ConnectCapabilities.UUID)
     serverSideSessionId.foreach(session => request.setClientObservedServerSideSessionId(session))
     analyze(request.build())
   }

@@ -37,7 +37,9 @@ from pyspark.sql.types import (
     DataType,
     StringType,
     StructType,
+    UuidType,
     _check_no_char_varchar,
+    _has_type,
     _parse_datatype_string,
 )
 from pyspark.sql.udf import (
@@ -105,6 +107,12 @@ def _create_py_udf(
             warnings.warn("Cannot infer the eval type from type hints. ", UserWarning)
 
     if eval_type is None:
+        # Match classic PySpark before the shared Arrow return type validation runs.
+        if is_arrow_enabled and useArrow is None:
+            if isinstance(returnType, str):
+                returnType = _parse_datatype_string(returnType)
+            if _has_type(returnType, UuidType):
+                is_arrow_enabled = False
         if is_arrow_enabled:
             # Arrow optimized Python UDF
             eval_type = PythonEvalType.SQL_ARROW_BATCHED_UDF

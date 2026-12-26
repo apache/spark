@@ -54,6 +54,7 @@ import org.apache.spark.sql.connect.ConnectConversions._
 import org.apache.spark.sql.connect.client.{ClassFinder, SparkConnectClient, SparkResult}
 import org.apache.spark.sql.connect.client.SparkConnectClient.Configuration
 import org.apache.spark.sql.connect.client.arrow.ArrowSerializer
+import org.apache.spark.sql.connect.common.ConnectCapabilities
 import org.apache.spark.sql.internal.{SessionState, SharedState, SqlApiConf, SubqueryExpression}
 import org.apache.spark.sql.sources.BaseRelation
 import org.apache.spark.sql.types.{DataType, StructType}
@@ -121,6 +122,7 @@ class SparkSession private[sql] (
       data: Iterator[T],
       requestedSchema: Option[StructType] = None): Dataset[T] = {
     val relationSchema = requestedSchema.getOrElse(encoder.schema)
+    ConnectCapabilities.checkUuidSupport(relationSchema, client.supportsUuid)
     newDataset(encoder) { builder =>
       if (data.nonEmpty) {
         val confs = conf.getConfigMap(

@@ -405,7 +405,8 @@ class Parse(LogicalPlan):
                 pyspark_types_to_proto_types(
                     StructType.fromDDL(self._schema)
                     if not self._schema.startswith("{")
-                    else StructType.fromJson(json.loads(self._schema))
+                    else StructType.fromJson(json.loads(self._schema)),
+                    session,
                 )
             )
         if self._options is not None:
@@ -1706,7 +1707,7 @@ class ToSchema(LogicalPlan):
         assert self._child is not None
         plan = self._create_proto_relation()
         plan.to_schema.input.CopyFrom(self._child.plan(session))
-        plan.to_schema.schema.CopyFrom(pyspark_types_to_proto_types(self._schema))
+        plan.to_schema.schema.CopyFrom(pyspark_types_to_proto_types(self._schema, session))
         return plan
 
 
@@ -2581,7 +2582,9 @@ class CreateTable(LogicalPlan):
         if self._description is not None:
             plan.catalog.create_table.description = self._description
         if self._schema is not None:
-            plan.catalog.create_table.schema.CopyFrom(pyspark_types_to_proto_types(self._schema))
+            plan.catalog.create_table.schema.CopyFrom(
+                pyspark_types_to_proto_types(self._schema, session)
+            )
         for k in self._options.keys():
             v = self._options.get(k)
             if v is not None:
@@ -3069,7 +3072,7 @@ class BaseTransformWithStateInPySpark(LogicalPlan):
         tws_info = proto.TransformWithStateInfo()
         tws_info.time_mode = self._time_mode
         tws_info.event_time_column_name = self._event_time_col_name
-        tws_info.output_schema.CopyFrom(pyspark_types_to_proto_types(self._output_schema))
+        tws_info.output_schema.CopyFrom(pyspark_types_to_proto_types(self._output_schema, session))
 
         plan.group_map.transform_with_state_info.CopyFrom(tws_info)
 
@@ -3117,7 +3120,7 @@ class PythonUDTF:
     def to_plan(self, session: "SparkConnectClient") -> proto.PythonUDTF:
         udtf = proto.PythonUDTF()
         if self._return_type is not None:
-            udtf.return_type.CopyFrom(pyspark_types_to_proto_types(self._return_type))
+            udtf.return_type.CopyFrom(pyspark_types_to_proto_types(self._return_type, session))
         udtf.eval_type = self._eval_type
         try:
             udtf.command = CloudPickleSerializer().dumps(self._func)

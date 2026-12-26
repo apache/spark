@@ -21,7 +21,7 @@ import java.lang.invoke.{MethodHandles, MethodType}
 import java.math.{BigDecimal => JBigDecimal, BigInteger => JBigInteger}
 import java.nio.channels.Channels
 import java.time.{Duration, Instant, LocalDate, LocalDateTime, Period}
-import java.util.{Map => JMap, Objects}
+import java.util.{Map => JMap, Objects, UUID}
 
 import scala.jdk.CollectionConverters._
 
@@ -307,6 +307,10 @@ object ArrowSerializer {
           override def set(index: Int, value: Enumeration#Value): Unit =
             setString(v, index, value.toString)
         }
+      case (UuidEncoder, v: UuidVector) =>
+        new FieldSerializer[UUID, UuidVector](v) {
+          override def set(index: Int, value: UUID): Unit = vector.setSafe(index, value)
+        }
       case (BinaryEncoder, v: VarBinaryVector) =>
         new FieldSerializer[Array[Byte], VarBinaryVector](v) {
           override def set(index: Int, value: Array[Byte]): Unit = vector.setSafe(index, value)
@@ -512,7 +516,7 @@ object ArrowSerializer {
             delegate.write(index, codec.encode(value))
         }
 
-      case (CalendarIntervalEncoder | _: UDTEncoder[_] | _: ObjectRowEncoder, _) =>
+      case (CalendarIntervalEncoder | UuidEncoder | _: UDTEncoder[_] | _: ObjectRowEncoder, _) =>
         throw ExecutionErrors.unsupportedDataTypeError(encoder.dataType)
 
       case _ =>

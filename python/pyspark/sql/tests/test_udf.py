@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 from contextlib import redirect_stdout
 
 from pyspark.errors import (
@@ -53,6 +54,7 @@ from pyspark.sql.types import (
     StructField,
     StructType,
     TimestampNTZType,
+    UuidType,
     VariantType,
     VariantVal,
     YearMonthIntervalType,
@@ -79,6 +81,22 @@ from pyspark.util import PythonEvalType, is_remote_only
 
 
 class BaseUDFTestsMixin:
+    def test_uuid_result_with_automatic_arrow(self):
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": True,
+                "spark.sql.execution.pythonUDF.arrow.enabled": True,
+            }
+        ):
+            value = uuid.UUID("00112233-4455-6677-8899-aabbccddeeff")
+            df = self.spark.createDataFrame([(value,), (None,)], "id UUID")
+            for dtype in (UuidType(), "UUID"):
+                identity = udf(lambda x: x, dtype)
+                self.assertEqual(identity.evalType, PythonEvalType.SQL_BATCHED_UDF)
+                self.assertEqual(df.select(identity("id")).collect(), [(value,), (None,)])
+            nested = udf(lambda x: [x], ArrayType(UuidType()))
+            self.assertEqual(df.select(nested("id")).collect(), [([value],), ([None],)])
+
     def test_udf_with_callable(self):
         data = self.spark.createDataFrame([(i, i**2) for i in range(10)], ["number", "squared"])
 

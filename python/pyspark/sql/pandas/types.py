@@ -24,6 +24,7 @@ import datetime
 import functools
 import itertools
 import json
+import uuid
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Union
 
@@ -63,10 +64,12 @@ from pyspark.sql.types import (
     TimestampType,
     TimeType,
     UserDefinedType,
+    UuidType,
     VariantType,
     VariantVal,
     YearMonthIntervalType,
     _create_row,
+    _make_type_verifier,
     cast,
 )
 
@@ -146,46 +149,51 @@ def _first_present_position(is_present: Callable[[Any], Any], values: Any) -> Op
     return None
 
 
-def _file_ref_column_positions(pdf: "PandasDataFrameLike") -> List[int]:
-    """
-    The positions of the columns of a pandas DataFrame whose first non-missing value is a
-    :class:`FileRef`. Only numpy object columns, and categorical columns through their
-    categories, are read. Every other column is decided from its dtype alone and never read,
-    so a sparse object column is not detected even when it holds FileRef values. Positions are
-    used because the labels of a frame need not be unique or strings.
+def _infer_pandas_special_types(pdf: "PandasDataFrameLike") -> Dict[int, DataType]:
+    """Infer types that PyArrow cannot infer on all supported versions.
 
-    Cost: on a frame without FileRef values, each object column is read up to its first present
-    value, so an all-missing column is read in full, in vectorized slices that grow up to
-    ``_FIRST_PRESENT_MAX_SLICE`` entries (about 7 ns per leading missing row). Only detecting FileRef columns after PyArrow's own inference
-    rejects the frame or a column would avoid that read, at the cost of handling that failure and
-    inferring again. The read is accepted.
+    Inspect the first non-missing value of each object or categorical column. Positions
+    are used because the labels of a frame need not be unique or strings. Skip sparse
+    columns to avoid densifying them. All-missing columns use PyArrow's normal inference.
     """
     import pandas as pd
 
-    positions: List[int] = []
+    result: Dict[int, DataType] = {}
     if len(pdf) == 0:
-        return positions
+        return result
     for i, dtype in enumerate(pdf.dtypes):
+        if isinstance(dtype, pd.ArrowDtype):
+            # PyArrow already knows the type. pandas may not expose a NumPy dtype
+            # for an Arrow extension such as arrow.uuid.
+            continue
         if isinstance(dtype, pd.CategoricalDtype):
             col = pdf.iloc[:, i]
             codes = col.cat.codes.to_numpy()
             first = _first_present_position(lambda c: c >= 0, codes)
-            if first is not None and isinstance(col.cat.categories[codes[first]], FileRef):
-                positions.append(i)
+            if first is None:
+                continue
+            value = col.cat.categories[codes[first]]
         elif pd.api.types.is_object_dtype(dtype) and not isinstance(dtype, pd.SparseDtype):
             values = pdf.iloc[:, i].to_numpy()
             first = _first_present_position(lambda v: ~pd.isna(v), values)
-            if first is not None and isinstance(values[first], FileRef):
-                positions.append(i)
-    return positions
+            if first is None:
+                continue
+            value = values[first]
+        else:
+            continue
+        if isinstance(value, FileRef):
+            result[i] = FileType()
+        elif isinstance(value, uuid.UUID):
+            result[i] = UuidType()
+    return result
+
+
+def _file_ref_column_positions(pdf: "PandasDataFrameLike") -> List[int]:
+    return [i for i, dt in _infer_pandas_special_types(pdf).items() if isinstance(dt, FileType)]
 
 
 def _without_file_refs(pdf: "PandasDataFrameLike", positions: List[int]) -> "PandasDataFrameLike":
-    """
-    A shallow copy of a pandas DataFrame in which the columns at ``positions`` are replaced by
-    all-None columns, which PyArrow can infer a type for, where it has no rule for a FileRef.
-    The caller's frame is not modified.
-    """
+    """Replace columns PyArrow cannot infer with all-None columns in a shallow copy."""
     standin = pdf.copy(deep=False)
     for i in positions:
         standin.isetitem(i, [None] * len(pdf))
@@ -252,6 +260,8 @@ def to_arrow_type(
         arrow_type = pa.large_string() if prefers_large_types else pa.string()
     elif isinstance(dt, BinaryType):
         arrow_type = pa.large_binary() if prefers_large_types else pa.binary()
+    elif isinstance(dt, UuidType):
+        arrow_type = pa.uuid()
     elif isinstance(dt, DateType):
         arrow_type = pa.date32()
     elif isinstance(dt, TimestampType):
@@ -397,6 +407,52 @@ def to_arrow_type(
             messageParameters={"data_type": str(dt)},
         )
     return arrow_type
+
+
+def _uuid_storage_type(at: "pa.DataType", *, for_pandas: bool = False) -> "pa.DataType":
+    """Replace arrow.uuid leaves with their storage type for PyArrow's nested builders.
+
+    PyArrow 18+ supports the extension in IPC, but cannot build nested extension arrays
+    from Python values or convert lists of extension values directly to pandas.
+    """
+    import pyarrow as pa
+
+    def storage_field(field: pa.Field) -> pa.Field:
+        return field.with_type(_uuid_storage_type(field.type, for_pandas=for_pandas))
+
+    if isinstance(at, pa.UuidType):
+        # Arrow cannot convert a list of fixed-size binary values to pandas either.
+        return pa.binary() if for_pandas else at.storage_type
+    if pa.types.is_list(at):
+        return pa.list_(storage_field(at.value_field))
+    if pa.types.is_map(at):
+        return pa.map_(storage_field(at.key_field), storage_field(at.item_field))
+    if pa.types.is_struct(at):
+        return pa.struct([storage_field(field) for field in at])
+    return at
+
+
+def _check_arrow_uuid_conversion(source: "pa.DataType", target: "pa.DataType") -> None:
+    """Prevent Arrow casts from silently adding or dropping the UUID extension."""
+    import pyarrow as pa
+
+    if source == target or pa.types.is_null(source):
+        return
+    if pa.types.is_dictionary(source):
+        _check_arrow_uuid_conversion(source.value_type, target)
+    elif isinstance(source, pa.UuidType) or isinstance(target, pa.UuidType):
+        raise PySparkTypeError(
+            errorClass="CANNOT_CONVERT_TYPE",
+            messageParameters={"from_type": str(source), "to_type": str(target)},
+        )
+    elif pa.types.is_struct(source) and pa.types.is_struct(target):
+        for field in target:
+            index = source.get_field_index(field.name)
+            if index >= 0:
+                _check_arrow_uuid_conversion(source[index].type, field.type)
+    else:
+        for i in range(min(source.num_fields, target.num_fields)):
+            _check_arrow_uuid_conversion(source.field(i).type, target.field(i).type)
 
 
 def to_arrow_schema(
@@ -573,6 +629,7 @@ def from_arrow_type(
     from arrow/pandas data, in which the input data may use a different unit.
     """
 
+    import pyarrow as pa
     import pyarrow.types as types
 
     spark_type: DataType
@@ -598,6 +655,8 @@ def from_arrow_type(
         spark_type = StringType()
     elif types.is_binary(at):
         spark_type = BinaryType()
+    elif isinstance(at, pa.UuidType):
+        spark_type = UuidType()
     elif types.is_fixed_size_binary(at):
         spark_type = BinaryType()
     elif types.is_large_binary(at):
@@ -864,6 +923,10 @@ def _check_arrow_table_timestamps_localize(
     """
     import pyarrow as pa
     import pyarrow.types as types
+
+    # Tables created from an empty batch sequence have no chunks to localize.
+    if table.num_rows == 0:
+        return table
 
     # Return the table as-is if it contains no nested fields or timestamps
     if all([not types.is_nested(at) and not types.is_timestamp(at) for at in table.schema.types]):
@@ -1258,6 +1321,13 @@ def _create_converter_to_pandas(
     def _converter(
         dt: DataType, _struct_in_pandas: Optional[str], _ndarray_as_list: bool
     ) -> Optional[Callable[[Any], Any]]:
+        if isinstance(dt, UuidType):
+
+            def convert_uuid(value: Any) -> Any:
+                return value if isinstance(value, uuid.UUID) else dt.fromInternal(value)
+
+            return convert_uuid
+
         if isinstance(dt, ArrayType):
             _element_conv = _converter(dt.elementType, _struct_in_pandas, _ndarray_as_list)
 
@@ -1849,6 +1919,17 @@ def _create_converter_from_pandas(
                     return conv(udt.serialize(value))
 
             return convert_udt
+
+        elif isinstance(dt, UuidType):
+            verify = _make_type_verifier(dt)
+
+            def convert_uuid(value: Any) -> Any:
+                if pd.api.types.is_scalar(value) and pd.isna(value):
+                    return None
+                verify(value)
+                return dt.toInternal(value)
+
+            return convert_uuid
 
         elif isinstance(dt, VariantType):
 

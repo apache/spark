@@ -85,6 +85,7 @@ private[execution] class SparkConnectPlanExecution(executeHolder: ExecuteHolder)
             planner.transformRelation(request.getPlan.getRoot, cachePlan = true),
             tracker,
             shuffleCleanupMode)
+        executeHolder.checkClientDataType(dataframe.schema)
         responseObserver.onNext(createSchemaResponse(request.getSessionId, dataframe.schema))
         processAsArrowBatches(dataframe, responseObserver, executeHolder)
         responseObserver.onNext(MetricGenerator.createMetricsResponse(sessionHolder, dataframe))

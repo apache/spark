@@ -100,6 +100,10 @@ message AnalyzePlanRequest {
   // logging purposes and will not be interpreted by the server.
   optional string client_type = 3;
 
+  // Versioned capabilities the client can consume in this response. An absent capability
+  // means unsupported. "uuid.v1" covers UUID schemas, literals and arrow.uuid results.
+  repeated string client_capabilities = 19;
+
   oneof analyze {
     Schema schema = 4;
     Explain explain = 5;
@@ -349,6 +353,10 @@ message ExecutePlanRequest {
   // can be used for language or version specific information and is only intended for
   // logging purposes and will not be interpreted by the server.
   optional string client_type = 4;
+
+  // Versioned capabilities the client can consume in this response. An absent capability
+  // means unsupported. "uuid.v1" covers UUID schemas, literals and arrow.uuid results.
+  repeated string client_capabilities = 9;
 
   // Repeated element for options that can be passed to the request. This element is currently
   // unused but allows to pass in an extension value used for arbitrary options.

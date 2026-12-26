@@ -580,6 +580,7 @@ class AnalyzePlanRequest(google.protobuf.message.Message):
     CLIENT_OBSERVED_SERVER_SIDE_SESSION_ID_FIELD_NUMBER: builtins.int
     USER_CONTEXT_FIELD_NUMBER: builtins.int
     CLIENT_TYPE_FIELD_NUMBER: builtins.int
+    CLIENT_CAPABILITIES_FIELD_NUMBER: builtins.int
     SCHEMA_FIELD_NUMBER: builtins.int
     EXPLAIN_FIELD_NUMBER: builtins.int
     TREE_STRING_FIELD_NUMBER: builtins.int
@@ -617,6 +618,13 @@ class AnalyzePlanRequest(google.protobuf.message.Message):
     logging purposes and will not be interpreted by the server.
     """
     @property
+    def client_capabilities(
+        self,
+    ) -> google.protobuf.internal.containers.RepeatedScalarFieldContainer[builtins.str]:
+        """Versioned capabilities the client can consume in this response. An absent capability
+        means unsupported. "uuid.v1" covers UUID schemas, literals and arrow.uuid results.
+        """
+    @property
     def schema(self) -> global___AnalyzePlanRequest.Schema: ...
     @property
     def explain(self) -> global___AnalyzePlanRequest.Explain: ...
@@ -651,6 +659,7 @@ class AnalyzePlanRequest(google.protobuf.message.Message):
         client_observed_server_side_session_id: builtins.str | None = ...,
         user_context: global___UserContext | None = ...,
         client_type: builtins.str | None = ...,
+        client_capabilities: collections.abc.Iterable[builtins.str] | None = ...,
         schema: global___AnalyzePlanRequest.Schema | None = ...,
         explain: global___AnalyzePlanRequest.Explain | None = ...,
         tree_string: global___AnalyzePlanRequest.TreeString | None = ...,
@@ -720,6 +729,8 @@ class AnalyzePlanRequest(google.protobuf.message.Message):
             b"_client_type",
             "analyze",
             b"analyze",
+            "client_capabilities",
+            b"client_capabilities",
             "client_observed_server_side_session_id",
             b"client_observed_server_side_session_id",
             "client_type",
@@ -1253,6 +1264,7 @@ class ExecutePlanRequest(google.protobuf.message.Message):
     OPERATION_ID_FIELD_NUMBER: builtins.int
     PLAN_FIELD_NUMBER: builtins.int
     CLIENT_TYPE_FIELD_NUMBER: builtins.int
+    CLIENT_CAPABILITIES_FIELD_NUMBER: builtins.int
     REQUEST_OPTIONS_FIELD_NUMBER: builtins.int
     TAGS_FIELD_NUMBER: builtins.int
     session_id: builtins.str
@@ -1291,6 +1303,13 @@ class ExecutePlanRequest(google.protobuf.message.Message):
     logging purposes and will not be interpreted by the server.
     """
     @property
+    def client_capabilities(
+        self,
+    ) -> google.protobuf.internal.containers.RepeatedScalarFieldContainer[builtins.str]:
+        """Versioned capabilities the client can consume in this response. An absent capability
+        means unsupported. "uuid.v1" covers UUID schemas, literals and arrow.uuid results.
+        """
+    @property
     def request_options(
         self,
     ) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[
@@ -1316,6 +1335,7 @@ class ExecutePlanRequest(google.protobuf.message.Message):
         operation_id: builtins.str | None = ...,
         plan: global___Plan | None = ...,
         client_type: builtins.str | None = ...,
+        client_capabilities: collections.abc.Iterable[builtins.str] | None = ...,
         request_options: collections.abc.Iterable[global___ExecutePlanRequest.RequestOption]
         | None = ...,
         tags: collections.abc.Iterable[builtins.str] | None = ...,
@@ -1350,6 +1370,8 @@ class ExecutePlanRequest(google.protobuf.message.Message):
             b"_client_type",
             "_operation_id",
             b"_operation_id",
+            "client_capabilities",
+            b"client_capabilities",
             "client_observed_server_side_session_id",
             b"client_observed_server_side_session_id",
             "client_type",

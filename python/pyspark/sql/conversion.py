@@ -35,11 +35,17 @@ from typing import (
 )
 
 import pyspark
-from pyspark.errors import PySparkNotImplementedError, PySparkRuntimeError, PySparkValueError
+from pyspark.errors import (
+    PySparkNotImplementedError,
+    PySparkRuntimeError,
+    PySparkTypeError,
+    PySparkValueError,
+)
 from pyspark.sql.pandas.types import (
     _create_converter_to_pandas,
     _dedup_names,
     _deduplicate_field_names,
+    _uuid_storage_type,
     from_arrow_schema,
     to_arrow_schema,
 )
@@ -77,11 +83,14 @@ from pyspark.sql.types import (
     TimestampType,
     TimeType,
     UserDefinedType,
+    UuidType,
     VariantType,
     VariantVal,
     YearMonthIntervalType,
+    _contains_uuid,
     _create_row,
     _has_type,
+    _make_type_verifier,
 )
 
 if TYPE_CHECKING:
@@ -632,7 +641,7 @@ class LocalDataToArrowConversion:
             # Different from PySpark, here always needs conversion,
             # since an Arrow Map requires a list of tuples.
             return True
-        elif isinstance(dataType, BinaryType):
+        elif isinstance(dataType, (BinaryType, UuidType)):
             return True
         elif isinstance(dataType, (TimestampType, TimestampNTZType, AnyTimestampNanoType)):
             # Always truncate
@@ -660,7 +669,11 @@ class LocalDataToArrowConversion:
     @overload
     @staticmethod
     def _create_converter(
-        dataType: DataType, nullable: bool = True, *, int_to_decimal_coercion_enabled: bool = False
+        dataType: DataType,
+        nullable: bool = True,
+        *,
+        int_to_decimal_coercion_enabled: bool = False,
+        uuid_enabled: Optional[Callable[[], bool]] = None,
     ) -> Callable:
         pass
 
@@ -672,6 +685,7 @@ class LocalDataToArrowConversion:
         *,
         none_on_identity: bool = False,
         int_to_decimal_coercion_enabled: bool = False,
+        uuid_enabled: Optional[Callable[[], bool]] = None,
     ) -> Optional[Callable]:
         pass
 
@@ -682,6 +696,7 @@ class LocalDataToArrowConversion:
         *,
         none_on_identity: bool = False,
         int_to_decimal_coercion_enabled: bool = False,
+        uuid_enabled: Optional[Callable[[], bool]] = None,
     ) -> Optional[Callable]:
         assert dataType is not None and isinstance(dataType, DataType)
         assert isinstance(nullable, bool)
@@ -712,6 +727,7 @@ class LocalDataToArrowConversion:
                     field.nullable,
                     none_on_identity=True,
                     int_to_decimal_coercion_enabled=int_to_decimal_coercion_enabled,
+                    uuid_enabled=uuid_enabled,
                 )
                 for field in dataType.fields
             ]
@@ -769,6 +785,7 @@ class LocalDataToArrowConversion:
                 dataType.containsNull,
                 none_on_identity=True,
                 int_to_decimal_coercion_enabled=int_to_decimal_coercion_enabled,
+                uuid_enabled=uuid_enabled,
             )
 
             if element_conv is None:
@@ -821,12 +838,14 @@ class LocalDataToArrowConversion:
                 dataType.keyType,
                 nullable=False,
                 int_to_decimal_coercion_enabled=int_to_decimal_coercion_enabled,
+                uuid_enabled=uuid_enabled,
             )
             value_conv = LocalDataToArrowConversion._create_converter(
                 dataType.valueType,
                 dataType.valueContainsNull,
                 none_on_identity=True,
                 int_to_decimal_coercion_enabled=int_to_decimal_coercion_enabled,
+                uuid_enabled=uuid_enabled,
             )
 
             if value_conv is None:
@@ -852,6 +871,15 @@ class LocalDataToArrowConversion:
                         return [(key_conv(k), value_conv(v)) for k, v in value.items()]
 
             return convert_map
+
+        elif isinstance(dataType, UuidType):
+            verify = _make_type_verifier(dataType, nullable)
+
+            def convert_uuid(value: Any) -> Any:
+                verify(value)
+                return dataType.toInternal(value)
+
+            return convert_uuid
 
         elif isinstance(dataType, BinaryType):
 
@@ -939,6 +967,11 @@ class LocalDataToArrowConversion:
                     return "true"
                 elif value is False:
                     return "false"
+                elif uuid_enabled is not None and _contains_uuid(value) and uuid_enabled():
+                    raise PySparkTypeError(
+                        errorClass="CANNOT_CONVERT_TYPE",
+                        messageParameters={"from_type": "UUID", "to_type": "STRING"},
+                    )
                 else:
                     return str(value)
 
@@ -952,6 +985,7 @@ class LocalDataToArrowConversion:
                 nullable=nullable,
                 none_on_identity=True,
                 int_to_decimal_coercion_enabled=int_to_decimal_coercion_enabled,
+                uuid_enabled=uuid_enabled,
             )
 
             if conv is None:
@@ -1054,7 +1088,13 @@ class LocalDataToArrowConversion:
             assert False, f"Need converter for {dataType} but failed to find one."
 
     @staticmethod
-    def convert(data: Sequence[Any], schema: StructType, use_large_var_types: bool) -> "pa.Table":
+    def convert(
+        data: Sequence[Any],
+        schema: StructType,
+        use_large_var_types: bool,
+        *,
+        uuid_enabled: Optional[Callable[[], bool]] = None,
+    ) -> "pa.Table":
         require_minimum_pyarrow_version()
         import pyarrow as pa
 
@@ -1108,6 +1148,7 @@ class LocalDataToArrowConversion:
                     none_on_identity=True,
                     # Default to False for general data conversion
                     int_to_decimal_coercion_enabled=False,
+                    uuid_enabled=uuid_enabled,
                 )
                 for field in schema.fields
             ]
@@ -1130,6 +1171,11 @@ class LocalDataToArrowConversion:
                 prefers_large_types=use_large_var_types,
             )
 
+            for i, field in enumerate(schema):
+                if _has_type(field.dataType, UuidType):
+                    arrow_type = pa_schema.field(i).type
+                    storage = pa.array(pylist[i], type=_uuid_storage_type(arrow_type))
+                    pylist[i] = storage.view(arrow_type)
             return pa.Table.from_arrays(pylist, schema=pa_schema)
         else:
             return pa.Table.from_struct_array(pa.array([{}] * len(rows)))
@@ -2093,6 +2139,12 @@ class ArrowToPandasConversion:
 
         if schema is None:
             schema = from_arrow_schema(batch.schema)
+
+        if _has_type(schema, UuidType):
+            raise PySparkNotImplementedError(
+                errorClass="NOT_IMPLEMENTED",
+                messageParameters={"feature": "Passing UUID values to pandas UDFs"},
+            )
 
         return [
             cls._convert_array(

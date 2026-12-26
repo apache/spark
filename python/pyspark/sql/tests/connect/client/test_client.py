@@ -983,6 +983,24 @@ class SparkConnectClientTestCase(unittest.TestCase):
         client._stub = (stub_cls or MockService)(session_id=client._session_id)
         return client
 
+    def test_uuid_requires_server_capability(self):
+        from pyspark.sql.connect.expressions import LiteralExpression
+        from pyspark.sql.types import UuidType
+
+        # Simulate a server that predates capability advertisement.
+        class LegacyServer(MockService):
+            def AnalyzePlan(self, req, metadata, timeout=None):
+                self.req = req
+                resp = proto.AnalyzePlanResponse(session_id=self._session_id)
+                resp.spark_version.version = "4.4.0"
+                return resp
+
+        client = self._analyze_client(LegacyServer)
+        self.assertTrue(LiteralExpression._from_value(bytes(16)).to_plan(client).literal)
+        with self.assertRaisesRegex(ValueError, "UUID"):
+            LiteralExpression(None, UuidType()).to_plan(client)
+        self.assertTrue(client._stub.req.HasField("spark_version"))
+
     @contextlib.contextmanager
     def _info_logging(self):
         """Enable the Spark Connect logger at INFO and capture its AnalyzePlan records."""

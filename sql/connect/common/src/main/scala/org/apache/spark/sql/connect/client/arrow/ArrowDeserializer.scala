@@ -29,7 +29,7 @@ import scala.collection.mutable
 import scala.reflect.ClassTag
 
 import org.apache.arrow.memory.BufferAllocator
-import org.apache.arrow.vector.{FieldVector, VectorSchemaRoot}
+import org.apache.arrow.vector.{FieldVector, FixedSizeBinaryVector, NullVector, UuidVector, VectorSchemaRoot}
 import org.apache.arrow.vector.complex.{ListVector, MapVector, StructVector}
 import org.apache.arrow.vector.ipc.ArrowReader
 
@@ -38,10 +38,11 @@ import org.apache.spark.sql.catalyst.ScalaReflection
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoder
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders._
 import org.apache.spark.sql.catalyst.expressions.GenericRowWithSchema
+import org.apache.spark.sql.catalyst.util.UuidUtils
 import org.apache.spark.sql.connect.common.types.ops.ConnectTypeOps
 import org.apache.spark.sql.errors.{CompilationErrors, ExecutionErrors}
 import org.apache.spark.sql.types.{Decimal, StringHelper}
-import org.apache.spark.sql.util.{CloseableIterator, ConcatenatingArrowStreamReader, MessageIterator}
+import org.apache.spark.sql.util.{ArrowUtils, CloseableIterator, ConcatenatingArrowStreamReader, MessageIterator}
 import org.apache.spark.unsafe.types.VariantVal
 
 /**
@@ -131,7 +132,7 @@ object ArrowDeserializers {
         new LeafFieldDeserializer[Double](encoder, v, timeZoneId) {
           override def value(i: Int): Double = reader.getDouble(i)
         }
-      case (NullEncoder, _: FieldVector) =>
+      case (NullEncoder, _: FieldVector) | (UuidEncoder, _: NullVector) =>
         new Deserializer[Any] {
           def get(i: Int): Any = null
         }
@@ -164,6 +165,15 @@ object ArrowDeserializers {
           override def value(i: Int): Enumeration#Value = {
             enumeration.withName(reader.getString(i))
           }
+        }
+      case (UuidEncoder, v: UuidVector) =>
+        new VectorFieldDeserializer[util.UUID, UuidVector](v) {
+          override def value(i: Int): util.UUID = vector.getObject(i)
+        }
+      // Before the extension is registered, IPC readers expose the tagged storage vector.
+      case (UuidEncoder, v: FixedSizeBinaryVector) if ArrowUtils.isUuidStorageField(v.getField) =>
+        new VectorFieldDeserializer[util.UUID, FixedSizeBinaryVector](v) {
+          override def value(i: Int): util.UUID = UuidUtils.fromBytes(vector.get(i))
         }
       case (BinaryEncoder, v: FieldVector) =>
         new LeafFieldDeserializer[Array[Byte]](encoder, v, timeZoneId) {
@@ -432,7 +442,7 @@ object ArrowDeserializers {
           override def get(i: Int): Any = codec.decode(deserializer.get(i))
         }
 
-      case (CalendarIntervalEncoder | _: UDTEncoder[_] | _: ObjectRowEncoder, _) =>
+      case (CalendarIntervalEncoder | UuidEncoder | _: UDTEncoder[_] | _: ObjectRowEncoder, _) =>
         throw ExecutionErrors.unsupportedDataTypeError(encoder.dataType)
 
       case _ =>

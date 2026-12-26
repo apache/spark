@@ -21,7 +21,7 @@ import unittest
 import uuid
 from unittest.mock import MagicMock
 
-from pyspark.errors import PySparkValueError
+from pyspark.errors import PySparkTypeError, PySparkValueError
 from pyspark.testing.connectutils import (
     PlanOnlyTestFixture,
     connect_requirement_message,
@@ -61,6 +61,7 @@ if should_test_connect:
     )
     from pyspark.sql.types import (
         ArrayType,
+        BinaryType,
         CharType,
         DoubleType,
         FileType,
@@ -71,6 +72,7 @@ if should_test_connect:
         StructType,
         TimestampLTZNanosType,
         TimestampNTZNanosType,
+        UuidType,
         VarcharType,
     )
 
@@ -1365,9 +1367,69 @@ class SparkConnectPlanTests(PlanOnlyTestFixture):
         self.assertEqual(bin_lit_p.literal.binary, val)
 
     def test_uuid_literal(self):
-        val = uuid.uuid4()
-        with self.assertRaises(TypeError):
-            lit(val)
+        value = uuid.UUID("00112233-4455-6677-8899-aabbccddeeff")
+        for v in (value, uuid.UUID(int=0), uuid.UUID(int=2**128 - 1)):
+            literal = lit(v).to_plan(None).literal
+            self.assertEqual(literal.WhichOneof("literal_type"), "uuid")
+            self.assertEqual(literal.uuid, v.bytes)
+            self.assertEqual(LiteralExpression._to_value(literal), v)
+            self.assertEqual(repr(LiteralExpression._from_value(v)), str(v))
+        null = LiteralExpression(None, UuidType()).to_plan(None).literal
+        self.assertTrue(null.null.HasField("uuid"))
+        self.assertIsNone(LiteralExpression._to_value(null, UuidType()))
+        with self.assertRaises(PySparkTypeError):
+            LiteralExpression._to_value(null, BinaryType())
+        for v, field in [(value.bytes, "binary"), (str(value), "string")]:
+            self.assertTrue(LiteralExpression._from_value(v).to_plan(None).literal.HasField(field))
+
+    def test_nested_uuid_literal(self):
+        value = uuid.UUID(int=1)
+        dt = StructType().add("ids", MapType(UuidType(), ArrayType(UuidType())))
+        schema = pyspark_types_to_proto_types(dt)
+        self.assertEqual(proto_schema_to_pyspark_data_type(schema), dt)
+        # Current JVM literals can carry only a root schema, with untyped nested nulls.
+        literal = proto.Expression.Literal(data_type=schema)
+        ids = literal.struct.elements.add().map
+        ids.keys.add(uuid=value.bytes)
+        ids.values.add().array.elements.add(uuid=value.bytes)
+        ids.values[0].array.elements.add().null.null.SetInParent()
+        ids.keys.add(uuid=bytes(16))
+        ids.values.add().array.SetInParent()
+        expected = {value: [value, None], uuid.UUID(int=0): []}
+        self.assertEqual(LiteralExpression._to_value(literal).ids, expected)
+        ids.values[0].array.elements[0].binary = value.bytes
+        with self.assertRaises(PySparkTypeError):
+            LiteralExpression._to_value(literal)
+        array = LiteralExpression._from_value([value, None]).to_plan(None).literal
+        self.assertEqual(LiteralExpression._to_value(array), [value, None])
+        self.assertFalse(array.array.elements[1].HasField("data_type"))
+        nested = LiteralExpression._from_value([[value, None]]).to_plan(None).literal
+        self.assertFalse(nested.array.elements[0].HasField("data_type"))
+        self.assertEqual(LiteralExpression._to_value(nested), [[value, None]])
+        non_nullable = ArrayType(UuidType(), False)
+        empty = LiteralExpression([], non_nullable).to_plan(None).literal
+        self.assertEqual(proto_schema_to_pyspark_data_type(empty.data_type), non_nullable)
+        self.assertEqual(LiteralExpression._to_value(empty), [])
+
+    def test_invalid_uuid_literal(self):
+        for size in (0, 15, 17):
+            with self.assertRaisesRegex(ValueError, "16"):
+                LiteralExpression._to_value(proto.Expression.Literal(uuid=bytes(size)))
+        for v in (bytes(16), str(uuid.UUID(int=0)), 0):
+            with self.assertRaises(PySparkTypeError):
+                LiteralExpression(v, UuidType())
+        for dt in (StringType(), BinaryType()):
+            with self.assertRaises(PySparkTypeError):
+                LiteralExpression(uuid.UUID(int=0), dt)
+        for literal, dt in [
+            (proto.Expression.Literal(binary=bytes(16)), UuidType()),
+            (proto.Expression.Literal(uuid=bytes(16)), BinaryType()),
+        ]:
+            with self.assertRaises(PySparkTypeError):
+                LiteralExpression._to_value(literal, dt)
+            literal.data_type.CopyFrom(pyspark_types_to_proto_types(dt))
+            with self.assertRaises(PySparkTypeError):
+                LiteralExpression._to_value(literal)
 
     def test_column_literals(self):
         df = self.connect.with_plan(Read("table"))

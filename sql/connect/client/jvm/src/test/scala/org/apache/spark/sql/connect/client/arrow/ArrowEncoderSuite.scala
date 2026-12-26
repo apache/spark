@@ -32,15 +32,16 @@ import scala.reflect.classTag
 import scala.reflect.runtime.{universe => ru}
 
 import org.apache.arrow.memory.{BufferAllocator, RootAllocator}
-import org.apache.arrow.vector.{BaseVariableWidthViewVector, FieldVector, VarBinaryVector, VectorSchemaRoot, ViewVarBinaryVector, ViewVarCharVector}
+import org.apache.arrow.vector.{BaseVariableWidthViewVector, FieldVector, FixedSizeBinaryVector, VarBinaryVector, VectorSchemaRoot, ViewVarBinaryVector, ViewVarCharVector}
 import org.apache.arrow.vector.ipc.ArrowStreamWriter
+import org.apache.arrow.vector.types.pojo.{ArrowType, FieldType}
 
 import org.apache.spark.{SparkRuntimeException, SparkUnsupportedOperationException}
 import org.apache.spark.connect.proto
 import org.apache.spark.sql.{Encoders, Row}
 import org.apache.spark.sql.catalyst.{DefinedByConstructorParams, JavaTypeInference, ScalaReflection}
 import org.apache.spark.sql.catalyst.encoders.{AgnosticEncoder, Codec, OuterScopes}
-import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.{agnosticEncoderFor, BinaryEncoder, BoxedBooleanEncoder, BoxedByteEncoder, BoxedDoubleEncoder, BoxedFloatEncoder, BoxedIntEncoder, BoxedLongEncoder, BoxedShortEncoder, CalendarIntervalEncoder, DateEncoder, DayTimeIntervalEncoder, EncoderField, FileRefEncoder, InstantEncoder, IterableEncoder, JavaDecimalEncoder, LocalDateEncoder, LocalDateTimeEncoder, NullEncoder, PrimitiveBooleanEncoder, PrimitiveByteEncoder, PrimitiveDoubleEncoder, PrimitiveFloatEncoder, PrimitiveIntEncoder, PrimitiveLongEncoder, PrimitiveShortEncoder, RowEncoder, ScalaDecimalEncoder, StringEncoder, TimestampEncoder, TransformingEncoder, UDTEncoder, YearMonthIntervalEncoder}
+import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.{agnosticEncoderFor, BinaryEncoder, BoxedBooleanEncoder, BoxedByteEncoder, BoxedDoubleEncoder, BoxedFloatEncoder, BoxedIntEncoder, BoxedLongEncoder, BoxedShortEncoder, CalendarIntervalEncoder, DateEncoder, DayTimeIntervalEncoder, EncoderField, FileRefEncoder, InstantEncoder, IterableEncoder, JavaDecimalEncoder, LocalDateEncoder, LocalDateTimeEncoder, NullEncoder, PrimitiveBooleanEncoder, PrimitiveByteEncoder, PrimitiveDoubleEncoder, PrimitiveFloatEncoder, PrimitiveIntEncoder, PrimitiveLongEncoder, PrimitiveShortEncoder, RowEncoder, ScalaDecimalEncoder, StringEncoder, TimestampEncoder, TransformingEncoder, UDTEncoder, UuidEncoder, YearMonthIntervalEncoder}
 import org.apache.spark.sql.catalyst.encoders.RowEncoder.{encoderFor => toRowEncoder, encoderForResultSchema => toResultRowEncoder}
 import org.apache.spark.sql.catalyst.util.{DateFormatter, TimestampFormatter}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_SECOND
@@ -51,7 +52,7 @@ import org.apache.spark.sql.connect.client.arrow.FooEnum.FooEnum
 import org.apache.spark.sql.connect.common.DataTypeProtoConverter
 import org.apache.spark.sql.connect.common.types.ops.ConnectTypeOps
 import org.apache.spark.sql.connect.test.ConnectFunSuite
-import org.apache.spark.sql.types.{ArrayType, CharType, DataType, DayTimeIntervalType, Decimal, DecimalType, FileRef, FileRefInternals, FileType, FileTypeMode, Geography, Geometry, IntegerType, MapType, Metadata, SqlObjectType, SQLUserDefinedType, StringType, StructField, StructType, TimeType, UserDefinedType, VarcharType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{ArrayType, CharType, DataType, DayTimeIntervalType, Decimal, DecimalType, FileRef, FileRefInternals, FileType, FileTypeMode, Geography, Geometry, IntegerType, MapType, Metadata, SqlObjectType, SQLUserDefinedType, StringType, StructField, StructType, TimeType, UserDefinedType, UuidType, VarcharType, YearMonthIntervalType}
 import org.apache.spark.sql.util.{ArrowUtils, CloseableIterator}
 import org.apache.spark.unsafe.types.VariantVal
 import org.apache.spark.util.{MaybeNull, SparkStringUtils}
@@ -1441,6 +1442,57 @@ class ArrowEncoderSuite extends ConnectFunSuite {
     // UDT
     val udtEncoder = UDTEncoder(new UDTNotSupported, classOf[UDTNotSupported])
     intercept[SparkUnsupportedOperationException](ArrowSerializer.serializerFor(udtEncoder, data))
+  }
+
+  test("SPARK-62609: UUID round trips for scalars and nested fields across batches") {
+    val id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+    val nil = new java.util.UUID(0L, 0L)
+    val max = new java.util.UUID(-1L, -1L)
+    roundTripAndCheckIdentical(UuidEncoder, maxRecordsPerBatch = 2) { () =>
+      Iterator(id, null, nil, max)
+    }
+    val schema = new StructType()
+      .add("id", UuidType)
+      .add("ids", MapType(UuidType, ArrayType(UuidType)))
+    roundTripAndCheckIdentical(toRowEncoder(schema), maxRecordsPerBatch = 1) { () =>
+      Iterator(Row(id, Map(nil -> Seq(id, null, max))), Row(null, null), Row(max, Map.empty))
+    }
+  }
+
+  test("SPARK-62609: decode tagged UUID storage before extension registration") {
+    withAllocator { allocator =>
+      val metadata = Map("ARROW:extension:name" -> "arrow.uuid").asJava
+      val fieldType = new FieldType(true, new ArrowType.FixedSizeBinary(16), null, metadata)
+      val vector = new FixedSizeBinaryVector("id", fieldType, allocator)
+      try {
+        vector.setSafe(0, Array.tabulate[Byte](16)(i => (i * 17).toByte))
+        vector.setNull(1)
+        vector.setValueCount(2)
+        val reader = ArrowDeserializers.deserializerFor(UuidEncoder, vector, "UTC")
+        assert(reader.get(0) == java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff"))
+        assert(reader.get(1) == null)
+      } finally {
+        vector.close()
+      }
+    }
+  }
+
+  test("SPARK-62609: untagged fixed-size binary is not UUID") {
+    withAllocator { allocator =>
+      val vector = new FixedSizeBinaryVector("id", allocator, 16)
+      try {
+        val error = intercept[SparkUnsupportedOperationException] {
+          ArrowSerializer.serializerFor(UuidEncoder, vector)
+        }
+        assert(error.getCondition == "UNSUPPORTED_DATATYPE")
+        assert(error.getMessageParameters.get("typeName") == "\"UUID\"")
+        intercept[SparkUnsupportedOperationException] {
+          ArrowDeserializers.deserializerFor(UuidEncoder, vector, "UTC")
+        }
+      } finally {
+        vector.close()
+      }
+    }
   }
 
   test("SPARK-63310: OBJECT is not supported") {
