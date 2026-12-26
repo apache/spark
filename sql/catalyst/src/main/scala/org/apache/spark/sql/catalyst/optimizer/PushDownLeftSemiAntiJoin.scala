@@ -148,8 +148,9 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
     // return a Union in the plan of a micro-batch, and its number of children can differ between
     // micro-batches. The streaming query decides once, when it first starts, whether the copies of
     // the right input give the same rows, or differ only as in Spark 4.3, and whether a Union input
-    // holds a stream-stream join, or a streaming aggregation when the query allows a stateful join
-    // below one, that the split join would be pushed through, and whether the query lets the
+    // holds a stream-stream join, a join of a streaming plan with a static one, or a streaming
+    // aggregation when the query allows a stateful join below one, that the split join would be
+    // pushed through, and whether the query lets the
     // optimizer prune a union input without data, which changes the number of joins (see
     // [[hasStatefulLeftSemiJoinThatCannotBeSplit]]), and the checkpoint records the decision in
     // the conf. This rule follows the conf only: the plan of a micro-batch holds the
@@ -206,8 +207,10 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
    *    aggregations. The order-dependent aggregate functions named above did not give different
    *    values in a probe: `first` and `collect_list` over a repartition, with exchange reuse off,
    *    gave the same rows in both copies;
-   *  - streaming sources, and static leaves: in-memory relations and tables, as Spark 4.3 reads
-   *    them in each copy.
+   *  - streaming sources, and every static leaf other than a CTE reference: in-memory relations,
+   *    tables, `Range`, the relation of an RDD, and the scan of a data source, also one whose scan
+   *    runs user code, such as a Python data source. Each copy reads such a leaf, as Spark 4.3
+   *    reads it in each copy.
    * Every other operator fails the check, among them windows, and object and Python operators
    * that run user code, and so do non-deterministic expressions in `plan`, and a CTE reference
    * that the optimizer does not inline. This also rejects right inputs whose copies would give the
@@ -289,9 +292,10 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
   /**
    * Whether `plan` has a stream-stream left semi join that a new query keeps as one join over a
    * streaming Union, because a split would not be safe: its right input fails
-   * [[canCopyRightInput]], or a Union input of its left side holds a stream-stream join, or a
-   * streaming aggregation when `canPushThroughAggregate` is true, that the split semi join can be
-   * pushed through (see [[hasUnionInputThatCannotBeSplit]]). A join whose left side has no
+   * [[canCopyRightInput]], or a Union input of its left side holds a stream-stream join, a join of
+   * a streaming plan with a static one, or a streaming aggregation when `canPushThroughAggregate`
+   * is true, that the split semi join can be pushed through (see
+   * [[hasUnionInputThatCannotBeSplit]]). A join whose left side has no
    * streaming Union has nothing to split, so its right input does not matter. When
    * `prunesEmptyUnionChildren` is true, the value of
    * [[SQLConf.PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN]] for the query,

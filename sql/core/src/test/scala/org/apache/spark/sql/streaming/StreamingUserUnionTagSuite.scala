@@ -346,9 +346,9 @@ class StreamingUserUnionTagSuite extends StreamTest {
       assert(restarted.forall(_ == 3), restarted)
       assert(rows.contains("[200,200]") && rows.contains("[201,201]") &&
         rows.contains("[202,202]"), rows)
-      // The restored decision rules out the split of this PR: the legacy conf reads true, so no
-      // union is tagged and every union gets Spark 4.3's plan, and the split conf stays false,
-      // whatever the pruning conf of such a checkpoint is.
+      // The restored decision rules out the SPARK-62903 split per union input: the legacy conf
+      // reads true, so no union is tagged and every union gets Spark 4.3's plan, and the split
+      // conf stays false, whatever the pruning conf of such a checkpoint is.
       val offsetLog = new org.apache.spark.sql.execution.streaming.checkpointing.OffsetSeqLog(
         spark, new File(checkpoint, "offsets").getCanonicalPath)
       val conf = offsetLog.getLatest().get._2.metadataOpt.get.conf

@@ -139,28 +139,30 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     deterministic, since every copy reads the timestamp of the micro-batch. A right input with a
     window function, an operator that runs user code, such as a typed `map` or `mapInPandas`, or a
     non-deterministic expression, such as `rand()`, `uuid()` or `input_file_name()`, is not copied,
-    also when its copies would give the same rows, for example with `rand() >= 0`. A
-    non-deterministic filter above the union, such as `a.union(b).where(t > current_timestamp() -
-    INTERVAL 1 DAY)`, is not pushed below it, so the query plans one join over the union, as it does
-    for the cases below, and can drop on-time rows without a warning. Then every stream-stream left
-    semi join of the query that has a union on its left side is planned as one join over the union,
-    where Spark 4.4 and 4.3 plan one join per union input. It is also planned as one join when an
-    input of the union holds a stream-stream inner, left outer, right outer or full outer join,
-    which the split join can be pushed through (a full outer join can become a left or right outer
-    join when the semi join's condition reads one of its sides): below that join, the split semi
-    join evicts the input by the column that its condition bounds, and when that is not the event
-    time by which the join drops the input's late rows, the query fails when its first micro-batch
-    is planned. It is also planned as one join when an input of the union holds a join of a
-    streaming plan with a static one, of any type: the split semi join could move onto the static
-    side, where it outputs the static rows again in every micro-batch in which the right input has
-    the key, and the rows of the other side are then output again. A query that sets the internal
-    `spark.sql.optimizer.propagateEmptyRelationCanPruneStreamingUnionChildren` to `true`, which
-    removes a union input without data in a micro-batch and so would change the joins between
-    micro-batches, also keeps one join. An input of the union with a streaming aggregation that
-    groups by a column, including `distinct`, is split. Only when
+    also when its copies would give the same rows, for example with `rand() >= 0`.
+    Then every stream-stream left semi join of the query that has a union on its left side is
+    planned as one join over the union, where Spark 4.4 and 4.3 plan one join per union input. It is
+    also planned as one join when an input of the union holds a stream-stream inner, left outer,
+    right outer or full outer join, which the split join can be pushed through (a full outer join
+    can become a left or right outer join when the semi join's condition reads one of its sides):
+    below that join, the split semi join evicts the input by the column that its condition bounds,
+    and when that is not the event time by which the join drops the input's late rows, the query
+    fails when its first micro-batch is planned. It is also planned as one join when an input of the
+    union holds a join of a streaming plan with a static one, of any type: the split semi join could
+    move onto the static side, where it outputs the static rows again in every micro-batch in which
+    the right input has the key, and the rows of the other side are then output again. A query that
+    sets the internal `spark.sql.optimizer.propagateEmptyRelationCanPruneStreamingUnionChildren` to
+    `true`, which removes a union input without data in a micro-batch and so would change the joins
+    between micro-batches, also keeps one join. An input of the union with a streaming aggregation
+    that groups by a column, including a SQL `SELECT DISTINCT`, is split. Only when
     `spark.sql.optimizer.canPushStatefulJoinThroughStreamingAggregate` is `true` does the query keep
     one join for such an aggregation, as a split join can then move below it in a micro-batch in
-    which the right input has no data, which fails the query.
+    which the right input has no data, which fails the query. A union input with a deduplication,
+    such as the DataFrame `distinct()` or `dropDuplicates`, is split in either case. A
+    non-deterministic filter above the union, such as `a.union(b).where(t > current_timestamp() -
+    INTERVAL 1 DAY)`, is not pushed below it, so the join above that filter is planned as one join
+    over the union, as in Spark 4.3, and can drop on-time rows without a warning. Such a filter does
+    not change whether the other stream-stream left semi joins of the query over a union are split.
   - The query decides this once, when it first starts, and the checkpoint records it. So whether the
     join is split stays the same in every micro-batch and across restarts, also when the query
     changes later. A query whose join is split plans one join per union input, so adding or removing

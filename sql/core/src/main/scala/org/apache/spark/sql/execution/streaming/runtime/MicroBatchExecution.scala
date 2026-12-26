@@ -594,8 +594,9 @@ class MicroBatchExecution(
   /**
    * A new query splits a stream-stream left semi join over a streaming Union per Union child only
    * when the copies of the join's right input give the same rows, apart from the cases that
-   * `canCopyRightInput` lists, and when no Union input holds a stream-stream join, or a streaming
-   * aggregation when the query allows a stateful join below one
+   * `canCopyRightInput` lists, and when no Union input holds a stream-stream join, a join of a
+   * streaming plan with a static one, or a streaming aggregation when the query allows a stateful
+   * join below one
    * (`canPushStatefulJoinThroughStreamingAggregate`), that the split semi join can be pushed
    * through, and when the query does not let the optimizer prune a union input without data
    * (`propagateEmptyRelationCanPruneStreamingUnionChildren`, which changes the number of joins in
@@ -621,7 +622,8 @@ class MicroBatchExecution(
       logWarning(log"Setting ${MDC(CONFIG, split.key)} to false because a stream-stream left " +
         log"semi join over a streaming union can't be split safely: the copies of its right " +
         log"input can give different rows, or a union input holds a stream-stream join, or a " +
-        log"streaming aggregation when ${MDC(CONFIG, aggregate.key)} is true, that a split " +
+        log"join of a streaming plan with a static one, or a streaming aggregation when " +
+        log"${MDC(CONFIG, aggregate.key)} is true, that a split " +
         log"join can be pushed through, or ${MDC(CONFIG, prune.key)} is true, which prunes " +
         log"a union input without data and so changes the joins between micro-batches. The " +
         log"query keeps " +

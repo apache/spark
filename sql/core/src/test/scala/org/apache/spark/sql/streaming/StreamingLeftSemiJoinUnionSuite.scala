@@ -956,8 +956,8 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
   }
 
   test("a union of a join with itself under a dedup, with a random column") {
-    // Each copy of the join would draw its own random column, so the Union keeps one copy, as
-    // on master: one join and one row for each key, as in the batch answer.
+    // Each copy of the join would draw its own random column, so RemoveNoopUnion keeps one of the
+    // two equal children of the Union: one join and one row for each key, as in the batch answer.
     val batches = Seq(Batch(a = (1 to 100).map(k => (k, 300L, 300L)),
       r = (1 to 100).map(k => (k, 250L, 0L)))) ++ flush.map(_.copy(b = Nil))
     val query = (in: Inputs) => {
