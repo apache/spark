@@ -481,6 +481,27 @@ public class LevelDBSuite {
   }
 
 
+  @Test
+  public void testWriteAllSharedIndexCounts() throws Exception {
+    List<CustomType1> values = new ArrayList<>();
+    for (int i = 0; i < 20; i++) {
+      CustomType1 value = createCustomType1(i);
+      value.name = "shared";
+      values.add(value);
+    }
+    db.writeAll(values);
+    assertEquals(20L, db.count(CustomType1.class));
+    assertEquals(20L, db.count(CustomType1.class, "name", "shared"));
+
+    for (CustomType1 value : values.subList(0, 10)) {
+      value.name = "changed";
+    }
+    db.writeAll(values);
+    assertEquals(20L, db.count(CustomType1.class));
+    assertEquals(10L, db.count(CustomType1.class, "name", "shared"));
+    assertEquals(10L, db.count(CustomType1.class, "name", "changed"));
+  }
+
   private CustomType1 createCustomType1(int i) {
     CustomType1 t = new CustomType1();
     t.key = "key" + i;
