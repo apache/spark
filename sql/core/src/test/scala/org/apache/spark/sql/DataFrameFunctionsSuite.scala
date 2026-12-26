@@ -149,6 +149,24 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62160: OBJECT equality with attributes that differ in name case or nullability") {
+    for (mode <- Seq("CODEGEN_ONLY", "NO_CODEGEN")) {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "false",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> (mode == "CODEGEN_ONLY").toString,
+          SQLConf.CODEGEN_FACTORY_MODE.key -> mode) {
+        checkAnswer(
+          sql("""
+            |SELECT id, object('a', id) = object('A', id),
+            |  object('a', id) = object('a', IF(id = 1, NULL, id))
+            |FROM range(3)
+            |""".stripMargin),
+          Seq(Row(0L, true, true), Row(1L, true, false), Row(2L, true, true)))
+      }
+    }
+  }
+
   test("SPARK-62160: OBJECT joins use residual equality") {
     withSQLConf(
         SQLConf.OBJECT_TYPE_ENABLED.key -> "true",

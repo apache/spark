@@ -1174,6 +1174,38 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(cast, Row(Row(1L)), InternalRow(InternalRow(InternalRow(1))))
   }
 
+  test("SPARK-62160: an OBJECT cast that changes no value returns its input") {
+    def objectOf(fields: StructField*): SqlObjectType = SqlObjectType(fields.toArray)
+    def tagged(from: DataType, to: DataType): Cast = {
+      val cast = Cast(BoundReference(0, from, nullable = true), to)
+      cast.setTagValue(Cast.OBJECT_EQUALITY, ())
+      assert(cast.checkInputDataTypes().isSuccess)
+      cast
+    }
+    val upper = objectOf(StructField("A", IntegerType, nullable = false))
+    val lower = objectOf(StructField("a", IntegerType, nullable = false))
+    val nullable = objectOf(StructField("a", IntegerType))
+    Seq(
+      upper -> lower,
+      lower -> nullable,
+      objectOf(StructField("n", upper)) -> objectOf(StructField("N", nullable))
+    ).foreach { case (from, to) =>
+      val cast = tagged(from, to)
+      val value = InternalRow(1)
+      assert(cast.eval(InternalRow(value)).asInstanceOf[AnyRef] eq value, s"$from to $to")
+      assert(cast.generatesChildCode, s"$from to $to")
+    }
+
+    // Only the attribute that changes its type is converted.
+    val cast = tagged(
+      objectOf(StructField("n", upper), StructField("w", IntegerType)),
+      objectOf(StructField("n", lower), StructField("w", LongType)))
+    assert(!cast.generatesChildCode)
+    checkEvaluation(cast, Row(Row(1), 2L), InternalRow(InternalRow(InternalRow(1), 2)))
+    checkEvaluation(cast, Row(null, null), InternalRow(InternalRow(null, null)))
+    checkEvaluation(cast, null, InternalRow(null))
+  }
+
   test("SPARK-62160: OBJECT casts report time zone dependence") {
     val from = SqlObjectType(Array(StructField("d", DateType)))
     val to = SqlObjectType(Array(StructField("d", TimestampType)))
