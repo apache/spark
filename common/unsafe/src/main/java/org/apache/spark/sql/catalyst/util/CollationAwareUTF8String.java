@@ -24,6 +24,7 @@ import com.ibm.icu.text.RuleBasedCollator;
 import com.ibm.icu.text.StringSearch;
 import com.ibm.icu.util.ULocale;
 
+import org.apache.spark.unsafe.Platform;
 import org.apache.spark.unsafe.UTF8StringBuilder;
 import org.apache.spark.unsafe.types.UTF8String;
 
@@ -48,6 +49,9 @@ public class CollationAwareUTF8String {
    * string in a target string.
    */
   private static final int MATCH_NOT_FOUND = -1;
+
+  /** Whether a long can be read at any byte offset, which the word-wise ASCII match relies on. */
+  private static final boolean UNALIGNED = Platform.unaligned();
 
   /**
    * `COMBINED_ASCII_SMALL_I_COMBINING_DOT` is an internal representation of the combined
@@ -743,10 +747,113 @@ public class CollationAwareUTF8String {
   public static boolean lowercaseContains(final UTF8String target, final UTF8String pattern) {
     // Fast path for ASCII-only strings.
     if (target.isFullAscii() && pattern.isFullAscii()) {
-      return target.toLowerCase().contains(pattern.toLowerCase());
+      return lowercaseContainsAscii(target, pattern);
     }
     // Slow path for non-ASCII strings.
     return CollationAwareUTF8String.lowercaseIndexOfSlow(target, pattern, 0) >= 0;
+  }
+
+  /**
+   * ASCII-only, case-insensitive {@code contains}: whether {@code target} contains {@code pattern}
+   * when both operands are lower-cased, comparing bytes with {@code A-Z} folded to {@code a-z}.
+   * Both operands must be full ASCII (the caller checks via {@link UTF8String#isFullAscii}). This
+   * mirrors {@link UTF8String#contains} -- a first-byte prefilter then a byte-wise match -- but
+   * allocates nothing rather than materializing lowercased copies of the haystack and needle.
+   */
+  private static boolean lowercaseContainsAscii(final UTF8String target, final UTF8String pattern) {
+    final int patternBytes = pattern.numBytes();
+    if (patternBytes == 0) {
+      return true;
+    }
+    if (UNALIGNED && patternBytes >= Long.BYTES) {
+      return lowercaseContainsAsciiByWord(target, pattern);
+    }
+    final int lastStart = target.numBytes() - patternBytes;
+    // Match the first byte against both of its cases, so the scan loop does no case folding.
+    final byte first = pattern.getByte(0);
+    final byte firstLower = foldAsciiLowerCase(first);
+    final byte firstUpper = foldAsciiUpperCase(first);
+    for (int i = 0; i <= lastStart; i++) {
+      final byte b = target.getByte(i);
+      if (b != firstLower && b != firstUpper) {
+        continue;
+      }
+      int matched = 1;
+      while (matched < patternBytes) {
+        byte t = foldAsciiLowerCase(target.getByte(i + matched));
+        byte p = foldAsciiLowerCase(pattern.getByte(matched));
+        if (t != p) {
+          break;
+        }
+        matched++;
+      }
+      if (matched == patternBytes) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * {@link #lowercaseContainsAscii} for a pattern of at least eight bytes: after a first-byte hit
+   * it compares eight bytes at a time instead of one, so a target full of near matches costs about
+   * what it does in {@link UTF8String#contains}. A trailing partial word is covered by one word
+   * that ends at the pattern's last byte and overlaps the previous one.
+   */
+  private static boolean lowercaseContainsAsciiByWord(
+      final UTF8String target, final UTF8String pattern) {
+    final int lastWord = pattern.numBytes() - Long.BYTES;
+    final int lastStart = target.numBytes() - pattern.numBytes();
+    final Object targetBase = target.getBaseObject();
+    final long targetOffset = target.getBaseOffset();
+    final Object patternBase = pattern.getBaseObject();
+    final long patternOffset = pattern.getBaseOffset();
+    final byte first = pattern.getByte(0);
+    final byte firstLower = foldAsciiLowerCase(first);
+    final byte firstUpper = foldAsciiUpperCase(first);
+    for (int i = 0; i <= lastStart; i++) {
+      final byte b = target.getByte(i);
+      if (b != firstLower && b != firstUpper) {
+        continue;
+      }
+      int k = 0;
+      while (true) {
+        final long t = Platform.getLong(targetBase, targetOffset + i + k);
+        final long p = Platform.getLong(patternBase, patternOffset + k);
+        if (t != p && foldAsciiLowerCase(t) != foldAsciiLowerCase(p)) {
+          break;
+        }
+        if (k == lastWord) {
+          return true;
+        }
+        k = Math.min(k + Long.BYTES, lastWord);
+      }
+    }
+    return false;
+  }
+
+  /** Folds an ASCII byte to lower case ({@code A-Z} -> {@code a-z}); other bytes are unchanged. */
+  private static byte foldAsciiLowerCase(final byte b) {
+    return (b >= 'A' && b <= 'Z') ? (byte) (b + 0x20) : b;
+  }
+
+  /**
+   * Folds each of the eight ASCII bytes in {@code word} to lower case. Every byte must be below
+   * 0x80, so the per-byte additions cannot carry into the next byte.
+   */
+  private static long foldAsciiLowerCase(final long word) {
+    // After the additions, a byte's high bit is set in atLeastA iff the byte is >= 'A', and in
+    // aboveZ iff it is > 'Z'.
+    final long atLeastA = word + 0x3F3F3F3F3F3F3F3FL;
+    final long aboveZ = word + 0x2525252525252525L;
+    final long isUpper = atLeastA & ~aboveZ & 0x8080808080808080L;
+    // 0x80 >>> 2 == 0x20, the bit that separates the two cases.
+    return word | (isUpper >>> 2);
+  }
+
+  /** Folds an ASCII byte to upper case ({@code a-z} -> {@code A-Z}); other bytes are unchanged. */
+  private static byte foldAsciiUpperCase(final byte b) {
+    return (b >= 'a' && b <= 'z') ? (byte) (b - 0x20) : b;
   }
 
   /**

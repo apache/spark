@@ -22,6 +22,7 @@ import org.apache.spark.sql.catalyst.util.CollationFactory;
 import org.apache.spark.sql.catalyst.util.CollationSupport;
 import org.junit.jupiter.api.Test;
 
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -266,6 +267,33 @@ public class CollationSupportSuite {
   }
 
   @Test
+  public void testLowercaseContainsAsciiByWord() throws SparkException {
+    // UTF8_LCASE matches ASCII patterns of 8+ bytes a word at a time. Put every pair of ASCII
+    // bytes at every offset of a 17-byte pattern (two whole words and an overlapping tail word)
+    // and check the result against lower-casing both sides.
+    int collationId = CollationFactory.collationNameToId(UTF8_LCASE);
+    byte[] patternBytes = "ABCDEFGHIJKLMNOPQ".getBytes(StandardCharsets.US_ASCII);
+    byte[] targetBytes = "..abcdefghijklmnopq..".getBytes(StandardCharsets.US_ASCII);
+    for (int pos = 0; pos < patternBytes.length; pos++) {
+      byte savedPattern = patternBytes[pos];
+      byte savedTarget = targetBytes[pos + 2];
+      for (int p = 0; p < 0x80; p++) {
+        patternBytes[pos] = (byte) p;
+        UTF8String pattern = UTF8String.fromBytes(patternBytes.clone());
+        for (int t = 0; t < 0x80; t++) {
+          targetBytes[pos + 2] = (byte) t;
+          UTF8String target = UTF8String.fromBytes(targetBytes.clone());
+          boolean expected = target.toLowerCase().contains(pattern.toLowerCase());
+          assertEquals(expected, CollationSupport.Contains.exec(target, pattern, collationId),
+            "pattern byte " + p + " and target byte " + t + " at offset " + pos);
+        }
+      }
+      patternBytes[pos] = savedPattern;
+      targetBytes[pos + 2] = savedTarget;
+    }
+  }
+
+  @Test
   public void testContains() throws SparkException {
     for (String collationName: testSupportedCollations) {
       // Empty strings.
@@ -347,6 +375,26 @@ public class CollationSupportSuite {
     assertContains("aBcDe", "BCD", UTF8_LCASE, true);
     assertContains("aBcDe", "abcde", UNICODE_CI, true);
     assertContains("aBcDe", "AbCdE", UNICODE_CI, true);
+    // ASCII fast path: false starts, bytes just outside A-Z / a-z, needle longer than target.
+    assertContains("aBxAbC", "abc", UTF8_LCASE, true);
+    assertContains("abxab", "abc", UTF8_LCASE, false);
+    assertContains("@", "`", UTF8_LCASE, false);
+    assertContains("`", "@", UTF8_LCASE, false);
+    assertContains("[", "{", UTF8_LCASE, false);
+    assertContains("{", "[", UTF8_LCASE, false);
+    assertContains("abc", "abcd", UTF8_LCASE, false);
+    // ASCII fast path, patterns of 8+ bytes (matched a word at a time): whole words, an
+    // overlapping tail word, a mismatch in each, and non-letters that differ only by 0x20.
+    assertContains("abcdefgh", "ABCDEFGH", UTF8_LCASE, true);
+    assertContains("xxABCDEFGHIxx", "abcdefghi", UTF8_LCASE, true);
+    assertContains("xxabcdefghijklmnopqrsxx", "ABCDEFGHIJKLMNOPQRS", UTF8_LCASE, true);
+    assertContains("xxABCDEFGXxx", "abcdefgh", UTF8_LCASE, false);
+    assertContains("xxABCDEFGHXxx", "abcdefghi", UTF8_LCASE, false);
+    assertContains("xxabcdefghijklmnopXxx", "abcdefghijklmnopq", UTF8_LCASE, false);
+    assertContains("aaaaaaaaaaaaaaaaaaaa", "aaaaaaaab", UTF8_LCASE, false);
+    assertContains("aaaaaaaaaaaaAAAAAAAAB", "aaaaaaaab", UTF8_LCASE, true);
+    assertContains("abcdefg@", "abcdefg`", UTF8_LCASE, false);
+    assertContains("abcdefgh{", "abcdefgh[", UTF8_LCASE, false);
     // Accent variation.
     assertContains("aBcDe", "bćd", UTF8_BINARY, false);
     assertContains("aBcDe", "BćD", UTF8_BINARY, false);
