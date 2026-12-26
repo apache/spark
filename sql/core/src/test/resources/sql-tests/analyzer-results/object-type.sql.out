@@ -757,3 +757,323 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "fragment" : "array(object('a', 1)) = array(object('a', 1))"
   } ]
 }
+
+
+-- !query
+SET spark.sql.objectType.enabled=true
+-- !query analysis
+SetCommand (spark.sql.objectType.enabled,Some(true))
+
+
+-- !query
+SET spark.sql.caseSensitive=false
+-- !query analysis
+SetCommand (spark.sql.caseSensitive,Some(false))
+
+
+-- !query
+SELECT object('a', 1, 'b', 'x').a
+-- !query analysis
+Project [object(a, 1, b, x).a AS object(a, 1, b, x).a#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object('a', 1, 'b', 'x').B
+-- !query analysis
+Project [object(a, 1, b, x).B AS object(a, 1, b, x).B#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object('a', 1, 'b', 'x').`b`
+-- !query analysis
+Project [object(a, 1, b, x).b AS object(a, 1, b, x).b#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object('n', object('x', 2)).n.x
+-- !query analysis
+Project [object(n, object(x, 2)).n.x AS object(n, object(x, 2)).n.x#x]
++- OneRowRelation
+
+
+-- !query
+SELECT typeof(object('n', object('x', 2)).n)
+-- !query analysis
+Project [typeof(object(n, object(x, 2)).n) AS typeof(object(n, object(x, 2)).n)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT o.a, t.o.n.x FROM (SELECT object('a', v, 'n', object('x', v + 1)) AS o
+  FROM VALUES (1) AS s(v)) AS t
+-- !query analysis
+Project [o#x.a AS a#x, o#x.n.x AS x#x]
++- SubqueryAlias t
+   +- Project [object(a, v#x, n, object(x, (v#x + 1))) AS o#x]
+      +- SubqueryAlias s
+         +- LocalRelation [v#x]
+
+
+-- !query
+SELECT CAST(NULL AS OBJECT<a INT>).a
+-- !query analysis
+Project [cast(null as object<a:int>).a AS CAST(NULL AS OBJECT<a: INT>).a#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object('a', CAST(NULL AS INT)).a
+-- !query analysis
+Project [object(a, cast(null as int)).a AS object(a, CAST(NULL AS INT)).a#x]
++- OneRowRelation
+
+
+-- !query
+SELECT c.o.a, c.t FROM (SELECT array(named_struct('o', object('a', 1, 'b', 'x'), 't', 10)) AS arr)
+  LATERAL VIEW explode(arr) g AS c
+-- !query analysis
+Project [c#x.o.a AS a#x, c#x.t AS t#x]
++- Generate explode(arr#x), false, g, [c#x]
+   +- SubqueryAlias __auto_generated_subquery_name
+      +- Project [array(named_struct(o, object(a, 1, b, x), t, 10)) AS arr#x]
+         +- OneRowRelation
+
+
+-- !query
+SELECT e.a FROM (SELECT array(object('a', 1), object('a', 2)) AS objs)
+  LATERAL VIEW explode(objs) g AS e
+-- !query analysis
+Project [e#x.a AS a#x]
++- Generate explode(objs#x), false, g, [e#x]
+   +- SubqueryAlias __auto_generated_subquery_name
+      +- Project [array(object(a, 1), object(a, 2)) AS objs#x]
+         +- OneRowRelation
+
+
+-- !query
+SELECT transform(arr, x -> x.o.a), transform(arr, x -> x.o)
+  FROM (SELECT array(named_struct('o', object('a', 1, 'b', 'x'))) AS arr)
+-- !query analysis
+Project [transform(arr#x, lambdafunction(lambda x#x.o.a, lambda x#x, false)) AS transform(arr, lambdafunction(namedlambdavariable().o.a, namedlambdavariable()))#x, transform(arr#x, lambdafunction(lambda x#x.o, lambda x#x, false)) AS transform(arr, lambdafunction(namedlambdavariable().o, namedlambdavariable()))#x]
++- SubqueryAlias __auto_generated_subquery_name
+   +- Project [array(named_struct(o, object(a, 1, b, x))) AS arr#x]
+      +- OneRowRelation
+
+
+-- !query
+SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o)
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "EXCEPT_NESTED_COLUMN_INVALID_TYPE",
+  "sqlState" : "428H2",
+  "messageParameters" : {
+    "columnName" : "__auto_generated_subquery_name.o",
+    "dataType" : "\"OBJECT<a: INT NOT NULL, b: INT NOT NULL>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 21,
+    "fragment" : "* EXCEPT (o.a)"
+  } ]
+}
+
+
+-- !query
+SELECT * EXCEPT (o) FROM (SELECT 1 AS id, object('a', 1, 'b', 2) AS o)
+-- !query analysis
+Project [id#x]
++- SubqueryAlias __auto_generated_subquery_name
+   +- Project [1 AS id#x, object(a, 1, b, 2) AS o#x]
+      +- OneRowRelation
+
+
+-- !query
+SELECT array(object('a', 1)).a
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "inputSql" : "\"a\"",
+    "inputType" : "\"STRING\"",
+    "paramIndex" : "second",
+    "requiredType" : "\"INTEGRAL\"",
+    "sqlExpr" : "\"array(object(a, 1))[a]\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 30,
+    "fragment" : "array(object('a', 1)).a"
+  } ]
+}
+
+
+-- !query
+SELECT object('a', 1).missing
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "fieldName" : "`missing`",
+    "fields" : "`a`"
+  }
+}
+
+
+-- !query
+SELECT object('a', 1)[0]
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INVALID_EXTRACT_FIELD_TYPE",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "extraction" : "\"0\""
+  }
+}
+
+
+-- !query
+SET spark.sql.caseSensitive=true
+-- !query analysis
+SetCommand (spark.sql.caseSensitive,Some(true))
+
+
+-- !query
+SELECT object('A', 1, 'a', 2).A, object('A', 1, 'a', 2).a
+-- !query analysis
+Project [object(A, 1, a, 2).A AS object(A, 1, a, 2).A#x, object(A, 1, a, 2).a AS object(A, 1, a, 2).a#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object('a', 1).A
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "fieldName" : "`A`",
+    "fields" : "`a`"
+  }
+}
+
+
+-- !query
+SET spark.sql.caseSensitive=false
+-- !query analysis
+SetCommand (spark.sql.caseSensitive,Some(false))
+
+
+-- !query
+SELECT named_struct('a', 1, 'b', 'x').B
+-- !query analysis
+Project [named_struct(a, 1, b, x).B AS named_struct(a, 1, b, x).B#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object('s', 'A' COLLATE UTF8_LCASE).s = 'a'
+-- !query analysis
+Project [(object(s, collate(A, UTF8_LCASE)).s = a) AS (object(s, collate(A, UTF8_LCASE)).s = 'a' collate UTF8_LCASE)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object('n', 1, 's', 'A' COLLATE UTF8_LCASE).s = 'a'
+-- !query analysis
+Project [(object(n, 1, s, collate(A, UTF8_LCASE)).s = a) AS (object(n, 1, s, collate(A, UTF8_LCASE)).s = 'a' collate UTF8_LCASE)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object('n', 1, 's', CAST('A' AS STRING COLLATE UTF8_LCASE)).s = ('a' COLLATE UNICODE)
+-- !query analysis
+Project [(cast(object(n, 1, s, cast(A as string collate UTF8_LCASE)).s as string collate UNICODE) = collate(a, UNICODE)) AS (object(n, 1, s, CAST(A AS STRING COLLATE UTF8_LCASE)).s = collate(a, UNICODE))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT o.s = 'a', o.s IN ('a', 'b'), concat(o.s, 'x')
+  FROM (SELECT object('s', CAST('A' AS STRING COLLATE UTF8_LCASE)) AS o)
+-- !query analysis
+Project [(o#x.s = a) AS (o.s = 'a' collate UTF8_LCASE)#x, o#x.s IN (a,b) AS (o.s IN ('a' collate UTF8_LCASE, 'b' collate UTF8_LCASE))#x, concat(o#x.s, x) AS concat(o.s, 'x' collate UTF8_LCASE)#x]
++- SubqueryAlias __auto_generated_subquery_name
+   +- Project [object(s, cast(A as string collate UTF8_LCASE)) AS o#x]
+      +- OneRowRelation
+
+
+-- !query
+SELECT o.s = ('a' COLLATE UNICODE)
+  FROM (SELECT object('s', CAST('A' AS STRING COLLATE UTF8_LCASE)) AS o)
+-- !query analysis
+Project [(cast(o#x.s as string collate UNICODE) = collate(a, UNICODE)) AS (o.s = collate(a, UNICODE))#x]
++- SubqueryAlias __auto_generated_subquery_name
+   +- Project [object(s, cast(A as string collate UTF8_LCASE)) AS o#x]
+      +- OneRowRelation
+
+
+-- !query
+SELECT o.s = c
+  FROM (SELECT object('s', CAST('A' AS STRING COLLATE UTF8_LCASE)) AS o,
+               CAST('a' AS STRING COLLATE UNICODE) AS c)
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INDETERMINATE_COLLATION_IN_EXPRESSION",
+  "sqlState" : "42P22",
+  "messageParameters" : {
+    "expr" : "\"(o.s = c)\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 14,
+    "fragment" : "o.s = c"
+  } ]
+}
+
+
+-- !query
+SELECT arr[0].s = 'a', element_at(arr, 1).s = 'a', coalesce(arr[0], arr[0]).s = 'a'
+  FROM (SELECT array(object('s', CAST('A' AS STRING COLLATE UTF8_LCASE))) AS arr)
+-- !query analysis
+Project [(arr#x[0].s = a) AS (arr[0].s = 'a' collate UTF8_LCASE)#x, (element_at(arr#x, 1, None, true).s = a) AS (element_at(arr, 1).s = 'a' collate UTF8_LCASE)#x, (coalesce(arr#x[0], arr#x[0]).s = a) AS (coalesce(arr[0], arr[0]).s = 'a' collate UTF8_LCASE)#x]
++- SubqueryAlias __auto_generated_subquery_name
+   +- Project [array(object(s, cast(A as string collate UTF8_LCASE))) AS arr#x]
+      +- OneRowRelation
+
+
+-- !query
+SELECT coalesce(object('s', CAST('A' AS STRING COLLATE UTF8_LCASE)), object('s', 'x'))
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.DATA_DIFF_TYPES",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "dataType" : "(\"OBJECT<s: STRING COLLATE UTF8_LCASE NOT NULL>\" or \"OBJECT<s: STRING NOT NULL>\")",
+    "functionName" : "`coalesce`",
+    "sqlExpr" : "\"coalesce(object(s, CAST(A AS STRING COLLATE UTF8_LCASE)), object(s, x))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 86,
+    "fragment" : "coalesce(object('s', CAST('A' AS STRING COLLATE UTF8_LCASE)), object('s', 'x'))"
+  } ]
+}

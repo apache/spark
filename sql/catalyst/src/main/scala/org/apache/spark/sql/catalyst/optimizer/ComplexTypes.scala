@@ -23,7 +23,8 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 
 /**
- * Simplify redundant [[CreateNamedStruct]], [[CreateArray]] and [[CreateMap]] expressions.
+ * Simplify redundant [[CreateNamedStruct]], [[CreateSqlObject]], [[CreateArray]] and
+ * [[CreateMap]] expressions.
  */
 object SimplifyExtractValueOps extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
@@ -32,6 +33,8 @@ object SimplifyExtractValueOps extends Rule[LogicalPlan] {
       // Remove redundant field extraction.
       case GetStructField(createNamedStruct: CreateNamedStruct, ordinal, _) =>
         createNamedStruct.valExprs(ordinal)
+      case GetStructField(createObject: CreateSqlObject, ordinal, _) =>
+        createObject.valExprs(ordinal)
       // A field of a column or nested field that is known not to be NULL is the field itself,
       // with the tag moved outward where it still says something, so that nested schema
       // pruning and data source pushdown see the plain field access. The same holds for a field
