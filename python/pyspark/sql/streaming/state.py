@@ -131,7 +131,7 @@ class GroupState:
         """
         Update the value of the state. The value of the state cannot be null.
         """
-        from pyspark.testing.utils import have_numpy
+        from pyspark.sql.utils import have_numpy
 
         if newValue is None:
             raise PySparkTypeError(
