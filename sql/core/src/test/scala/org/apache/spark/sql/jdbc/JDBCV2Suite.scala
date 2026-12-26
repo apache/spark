@@ -60,62 +60,8 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
   val testBytes = Array[Byte](99.toByte, 134.toByte, 135.toByte, 200.toByte, 205.toByte) ++
     Array.fill(15)(0.toByte)
 
-  private val h2Dialect = JdbcDialects.get(url).asInstanceOf[H2Dialect]
-
-  val testH2Dialect = new JdbcDialect {
-    val h2 = JdbcDialects.get(url).asInstanceOf[H2Dialect]
-
-    override def canHandle(url: String): Boolean = h2.canHandle(url)
-
-    override def supportsLimit: Boolean = false
-
-    override def supportsOffset: Boolean = false
-
-    class H2SQLBuilder extends JDBCSQLBuilder {
-      override def visitUserDefinedScalarFunction(
-          funcName: String, canonicalName: String, inputs: Array[String]): String = {
-        canonicalName match {
-          case "h2.char_length" =>
-            s"$funcName(${inputs.mkString(", ")})"
-          case "h2.char_length_magic" =>
-            s"CHAR_LENGTH(${inputs.mkString(", ")})"
-          case "strlen" =>
-            s"CHAR_LENGTH(${inputs.mkString(", ")})"
-          case _ => super.visitUserDefinedScalarFunction(funcName, canonicalName, inputs)
-        }
-      }
-
-      override def visitUserDefinedAggregateFunction(
-          funcName: String,
-          canonicalName: String,
-          isDistinct: Boolean,
-          inputs: Array[String]): String = {
-        canonicalName match {
-          case "h2.iavg" =>
-            if (isDistinct) {
-              s"AVG(DISTINCT ${inputs.mkString(", ")})"
-            } else {
-              s"AVG(${inputs.mkString(", ")})"
-            }
-          case _ =>
-            super.visitUserDefinedAggregateFunction(funcName, canonicalName, isDistinct, inputs)
-        }
-      }
-    }
-
-    override def compileExpression(expr: Expression): Option[String] = {
-      val h2SQLBuilder = new H2SQLBuilder()
-      try {
-        Some(h2SQLBuilder.build(expr))
-      } catch {
-        case NonFatal(e) =>
-          logWarning("Error occurs while compiling V2 expression", e)
-          None
-      }
-    }
-
-    override def functions: Seq[(String, UnboundFunction)] = h2.functions
-  }
+  private var h2Dialect: H2Dialect = _
+  private var testH2Dialect: JdbcDialect = _
 
   case object CharLength extends ScalarFunction[Int] {
     override def inputTypes(): Array[DataType] = Array(StringType)
@@ -259,6 +205,8 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       stmt.setBytes(2, testBytes)
       stmt.executeUpdate()
     }
+    h2Dialect = JdbcDialects.get(url).asInstanceOf[H2Dialect]
+    testH2Dialect = new JDBCV2Suite.TestH2Dialect(h2Dialect)
     h2Dialect.registerFunction("my_avg", IntegralAverage)
     h2Dialect.registerFunction("my_nondeterministic_avg", NondeterministicIntegralAverage)
     h2Dialect.registerFunction("my_strlen", StrLen(CharLength))
@@ -268,7 +216,9 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
   }
 
   override def afterAll(): Unit = {
-    h2Dialect.clearFunctions()
+    if (h2Dialect != null) {
+      h2Dialect.clearFunctions()
+    }
     Utils.deleteRecursively(tempDir)
     super.afterAll()
   }
@@ -3941,6 +3891,61 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     checkAnswer(df, Seq(Row("keep", 1), Row(null, 2)))
   }
 
+}
+
+object JDBCV2Suite {
+  private class TestH2Dialect(h2: H2Dialect) extends JdbcDialect {
+    override def canHandle(url: String): Boolean = h2.canHandle(url)
+
+    override def supportsLimit: Boolean = false
+
+    override def supportsOffset: Boolean = false
+
+    class H2SQLBuilder extends JDBCSQLBuilder {
+      override def visitUserDefinedScalarFunction(
+          funcName: String, canonicalName: String, inputs: Array[String]): String = {
+        canonicalName match {
+          case "h2.char_length" =>
+            s"$funcName(${inputs.mkString(", ")})"
+          case "h2.char_length_magic" =>
+            s"CHAR_LENGTH(${inputs.mkString(", ")})"
+          case "strlen" =>
+            s"CHAR_LENGTH(${inputs.mkString(", ")})"
+          case _ => super.visitUserDefinedScalarFunction(funcName, canonicalName, inputs)
+        }
+      }
+
+      override def visitUserDefinedAggregateFunction(
+          funcName: String,
+          canonicalName: String,
+          isDistinct: Boolean,
+          inputs: Array[String]): String = {
+        canonicalName match {
+          case "h2.iavg" =>
+            if (isDistinct) {
+              s"AVG(DISTINCT ${inputs.mkString(", ")})"
+            } else {
+              s"AVG(${inputs.mkString(", ")})"
+            }
+          case _ =>
+            super.visitUserDefinedAggregateFunction(funcName, canonicalName, isDistinct, inputs)
+        }
+      }
+    }
+
+    override def compileExpression(expr: Expression): Option[String] = {
+      val h2SQLBuilder = new H2SQLBuilder()
+      try {
+        Some(h2SQLBuilder.build(expr))
+      } catch {
+        case NonFatal(e) =>
+          logWarning("Error occurs while compiling V2 expression", e)
+          None
+      }
+    }
+
+    override def functions: Seq[(String, UnboundFunction)] = h2.functions
+  }
 }
 
 private object ConnectionTrackingH2Dialect extends JdbcDialect {

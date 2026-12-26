@@ -1035,23 +1035,29 @@ class JDBCSuite extends SharedSparkSession {
 
   test("Remap types via JdbcDialects") {
     JdbcDialects.registerDialect(testH2Dialect)
-    val df = spark.read.jdbc(urlWithUserAndPass, "TEST.PEOPLE", new Properties())
-    assert(!df.schema.exists(_.dataType != org.apache.spark.sql.types.StringType))
-    val rows = df.collect()
-    assert(rows(0).get(0).isInstanceOf[String])
-    assert(rows(0).get(1).isInstanceOf[String])
-    JdbcDialects.unregisterDialect(testH2Dialect)
+    try {
+      val df = spark.read.jdbc(urlWithUserAndPass, "TEST.PEOPLE", new Properties())
+      assert(!df.schema.exists(_.dataType != org.apache.spark.sql.types.StringType))
+      val rows = df.collect()
+      assert(rows(0).get(0).isInstanceOf[String])
+      assert(rows(0).get(1).isInstanceOf[String])
+    } finally {
+      JdbcDialects.unregisterDialect(testH2Dialect)
+    }
   }
 
   test("Map TINYINT to ByteType via JdbcDialects") {
     JdbcDialects.registerDialect(testH2DialectTinyInt)
-    val df = spark.read.jdbc(urlWithUserAndPass, "test.inttypes", new Properties())
-    val rows = df.collect()
-    assert(rows.length === 2)
-    assert(rows(0).get(2).isInstanceOf[Byte])
-    assert(rows(0).getByte(2) === 3)
-    assert(rows(1).isNullAt(2))
-    JdbcDialects.unregisterDialect(testH2DialectTinyInt)
+    try {
+      val df = spark.read.jdbc(urlWithUserAndPass, "test.inttypes", new Properties())
+      val rows = df.collect()
+      assert(rows.length === 2)
+      assert(rows(0).get(2).isInstanceOf[Byte])
+      assert(rows(0).getByte(2) === 3)
+      assert(rows(1).isNullAt(2))
+    } finally {
+      JdbcDialects.unregisterDialect(testH2DialectTinyInt)
+    }
   }
 
   test("Default jdbc dialect registration") {
@@ -1759,13 +1765,14 @@ class JDBCSuite extends SharedSparkSession {
   }
 
   test("Dialect unregister") {
-    JdbcDialects.unregisterDialect(H2Dialect())
+    val existedH2Dialect = JdbcDialects.get(urlWithUserAndPass)
+    JdbcDialects.unregisterDialect(existedH2Dialect)
     try {
       JdbcDialects.registerDialect(testH2Dialect)
       JdbcDialects.unregisterDialect(testH2Dialect)
       assert(JdbcDialects.get(urlWithUserAndPass) == NoopDialect)
     } finally {
-      JdbcDialects.registerDialect(H2Dialect())
+      JdbcDialects.registerDialect(existedH2Dialect)
     }
   }
 
