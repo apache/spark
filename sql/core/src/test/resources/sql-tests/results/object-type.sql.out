@@ -279,3 +279,332 @@ Project [null AS o#x]
 == Physical Plan ==
 *Project [null AS o#x]
 +- *Scan OneRowRelation[]
+
+
+-- !query
+SELECT to_json(to_variant_object(object(
+  'a', 1,
+  'nested', object('x', 2),
+  'array', array(object('x', 3)),
+  'map', map('k', object('x', 4)),
+  'struct', named_struct('o', object('x', 5)),
+  'null', CAST(NULL AS STRING))))
+-- !query schema
+struct<to_json(to_variant_object(object(a, 1, nested, object(x, 2), array, array(object(x, 3)), map, map(k, object(x, 4)), struct, named_struct(o, object(x, 5)), null, CAST(NULL AS STRING)))):string>
+-- !query output
+{"a":1,"array":[{"x":3}],"map":{"k":{"x":4}},"nested":{"x":2},"null":null,"struct":{"o":{"x":5}}}
+
+
+-- !query
+SELECT to_json(to_variant_object(object()))
+-- !query schema
+struct<to_json(to_variant_object(object())):string>
+-- !query output
+{}
+
+
+-- !query
+SELECT to_variant_object(CAST(NULL AS OBJECT<a INT>))
+-- !query schema
+struct<to_variant_object(CAST(NULL AS OBJECT<a: INT>)):variant>
+-- !query output
+NULL
+
+
+-- !query
+SELECT to_json(variant_from_arrays(array('o'), array(object('a', 1))))
+-- !query schema
+struct<to_json(variant_from_arrays(array(o), array(object(a, 1)))):string>
+-- !query output
+{"o":{"a":1}}
+
+
+-- !query
+SELECT to_json(variant_from_entries(array(named_struct('k', 'o', 'v', object('a', 1)))))
+-- !query schema
+struct<to_json(variant_from_entries(array(named_struct(k, o, v, object(a, 1))))):string>
+-- !query output
+{"o":{"a":1}}
+
+
+-- !query
+SELECT CAST(
+  parse_json('{"a":1,"b":"x","nested":{"y":2},"extra":true}')
+  AS OBJECT<b STRING, a INT, nested OBJECT<y INT>, missing INT>)
+-- !query schema
+struct<CAST(parse_json({"a":1,"b":"x","nested":{"y":2},"extra":true}) AS OBJECT<b: STRING, a: INT, nested: OBJECT<y: INT>, missing: INT>):object<b:string,a:int,nested:object<y:int>,missing:int>>
+-- !query output
+{"b":"x","a":1,"nested":{"y":2},"missing":null}
+
+
+-- !query
+SELECT typeof(CAST(parse_json('{"a":1}') AS OBJECT<a INT>))
+-- !query schema
+struct<typeof(CAST(parse_json({"a":1}) AS OBJECT<a: INT>)):string>
+-- !query output
+object<a:int>
+
+
+-- !query
+SELECT CAST(parse_json('{"A":1}') AS OBJECT<a INT>)
+-- !query schema
+struct<CAST(parse_json({"A":1}) AS OBJECT<a: INT>):object<a:int>>
+-- !query output
+{"a":null}
+
+
+-- !query
+SELECT CAST(parse_json('null') AS OBJECT<a INT>)
+-- !query schema
+struct<CAST(parse_json(null) AS OBJECT<a: INT>):object<a:int>>
+-- !query output
+NULL
+
+
+-- !query
+SELECT CAST(parse_json('[{"a":1}]') AS ARRAY<OBJECT<a INT>>)
+-- !query schema
+struct<parse_json([{"a":1}]):array<object<a:int>>>
+-- !query output
+[{"a":1}]
+
+
+-- !query
+SELECT variant_get(parse_json('{"a":1,"extra":true}'), '$', 'OBJECT<a INT, missing INT>')
+-- !query schema
+struct<variant_get(parse_json({"a":1,"extra":true}), $):object<a:int,missing:int>>
+-- !query output
+{"a":1,"missing":null}
+
+
+-- !query
+SELECT try_variant_get(parse_json('{"a":"bad"}'), '$', 'OBJECT<a INT>')
+-- !query schema
+struct<try_variant_get(parse_json({"a":"bad"}), $):object<a:int>>
+-- !query output
+{"a":null}
+
+
+-- !query
+SELECT TRY_CAST(parse_json('{"a":"bad","b":"x"}') AS OBJECT<a INT, b STRING>)
+-- !query schema
+struct<TRY_CAST(parse_json({"a":"bad","b":"x"}) AS OBJECT<a: INT, b: STRING>):object<a:int,b:string>>
+-- !query output
+{"a":null,"b":"x"}
+
+
+-- !query
+SELECT TRY_CAST(parse_json('[]') AS OBJECT<a INT>)
+-- !query schema
+struct<TRY_CAST(parse_json([]) AS OBJECT<a: INT>):object<a:int>>
+-- !query output
+NULL
+
+
+-- !query
+SELECT CAST(parse_json('{"a":"bad"}') AS OBJECT<a INT>)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "INVALID_VARIANT_CAST",
+  "sqlState" : "22023",
+  "messageParameters" : {
+    "dataType" : "\"INT\"",
+    "value" : "\"bad\""
+  }
+}
+
+
+-- !query
+SELECT CAST(parse_json('{}') AS OBJECT<a INT NOT NULL>)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_VARIANT_TO_NON_NULLABLE_TARGET",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "config" : "\"spark.sql.legacy.variant.allowCastToNonNullableTarget\"",
+    "sqlExpr" : "\"CAST(parse_json({}) AS OBJECT<a: INT NOT NULL>)\"",
+    "srcType" : "\"VARIANT\"",
+    "targetType" : "\"OBJECT<a: INT NOT NULL>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 55,
+    "fragment" : "CAST(parse_json('{}') AS OBJECT<a INT NOT NULL>)"
+  } ]
+}
+
+
+-- !query
+SELECT CAST(parse_json('{"c":"ab"}') AS OBJECT<c CHAR(4)>)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"CAST(parse_json({\"c\":\"ab\"}) AS OBJECT<c: CHAR(4)>)\"",
+    "srcType" : "\"VARIANT\"",
+    "targetType" : "\"OBJECT<c: CHAR(4)>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 58,
+    "fragment" : "CAST(parse_json('{\"c\":\"ab\"}') AS OBJECT<c CHAR(4)>)"
+  } ]
+}
+
+
+-- !query
+SELECT CAST(object('a', 1) AS VARIANT)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"CAST(object(a, 1) AS VARIANT)\"",
+    "srcType" : "\"OBJECT<a: INT NOT NULL>\"",
+    "targetType" : "\"VARIANT\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 38,
+    "fragment" : "CAST(object('a', 1) AS VARIANT)"
+  } ]
+}
+
+
+-- !query
+SELECT CAST(array(object('a', 1)) AS VARIANT)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"CAST(array(object(a, 1)) AS VARIANT)\"",
+    "srcType" : "\"ARRAY<OBJECT<a: INT NOT NULL>>\"",
+    "targetType" : "\"VARIANT\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 45,
+    "fragment" : "CAST(array(object('a', 1)) AS VARIANT)"
+  } ]
+}
+
+
+-- !query
+SELECT CAST(object('a', 1) AS MAP<STRING, INT>)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"object(a, 1)\"",
+    "srcType" : "\"OBJECT<a: INT NOT NULL>\"",
+    "targetType" : "\"MAP<STRING, INT>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 47,
+    "fragment" : "CAST(object('a', 1) AS MAP<STRING, INT>)"
+  } ]
+}
+
+
+-- !query
+SELECT CAST(map('a', 1) AS OBJECT<a INT>)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"CAST(map(a, 1) AS OBJECT<a: INT>)\"",
+    "srcType" : "\"MAP<STRING, INT>\"",
+    "targetType" : "\"OBJECT<a: INT>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 41,
+    "fragment" : "CAST(map('a', 1) AS OBJECT<a INT>)"
+  } ]
+}
+
+
+-- !query
+SELECT CAST(array(object('a', 1)) AS ARRAY<MAP<STRING, INT>>)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"array(object(a, 1))\"",
+    "srcType" : "\"ARRAY<OBJECT<a: INT NOT NULL>>\"",
+    "targetType" : "\"ARRAY<MAP<STRING, INT>>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 61,
+    "fragment" : "CAST(array(object('a', 1)) AS ARRAY<MAP<STRING, INT>>)"
+  } ]
+}
+
+
+-- !query
+SELECT CAST(array(map('a', 1)) AS ARRAY<OBJECT<a INT>>)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"array(map(a, 1))\"",
+    "srcType" : "\"ARRAY<MAP<STRING, INT>>\"",
+    "targetType" : "\"ARRAY<OBJECT<a: INT>>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 55,
+    "fragment" : "CAST(array(map('a', 1)) AS ARRAY<OBJECT<a INT>>)"
+  } ]
+}

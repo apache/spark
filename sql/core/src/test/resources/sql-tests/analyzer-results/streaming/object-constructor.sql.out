@@ -60,6 +60,58 @@ Sort [id#x ASC NULLS FIRST], true
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_object_variant_sink
+-- !query analysis
+DropTable true, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_object_variant_sink
+
+
+-- !query
+CREATE TABLE streaming_sql_object_variant_sink
+  (id INT, variant_json STRING, parsed_type STRING, round_trip STRING) USING parquet
+-- !query analysis
+CreateDataSourceTableCommand `spark_catalog`.`default`.`streaming_sql_object_variant_sink`, false
+
+
+-- !query
+CREATE FLOW streaming_sql_object_variant_flow AS
+INSERT INTO streaming_sql_object_variant_sink BY NAME
+SELECT
+  id,
+  to_json(to_variant_object(object('id', id))) AS variant_json,
+  typeof(CAST(to_variant_object(object('id', id)) AS OBJECT<id INT>)) AS parsed_type,
+  to_json(to_variant_object(
+    CAST(to_variant_object(object('id', id)) AS OBJECT<id INT>))) AS round_trip
+FROM STREAM(streaming_sql_object_constructor_source)
+-- !query analysis
+~Project [id#x, to_json(to_variant_object(object(id, id#x)), Some(America/Los_Angeles)) AS variant_json#x, typeof(cast(to_variant_object(object(id, id#x)) as object<id:int>)) AS parsed_type#x, to_json(to_variant_object(cast(to_variant_object(object(id, id#x)) as object<id:int>)), Some(America/Los_Angeles)) AS round_trip#x]
++- ~SubqueryAlias spark_catalog.default.streaming_sql_object_constructor_source
+   +- StreamingRelation FileSource[file:[not included in comparison]/{warehouse_dir}/streaming_sql_object_constructor_source], [id#x], name=<Unassigned>
+
+
+-- !query
+REFRESH FLOW streaming_sql_object_variant_flow
+-- !query analysis
+
+
+
+-- !query
+SELECT * FROM streaming_sql_object_variant_sink ORDER BY id
+-- !query analysis
+Sort [id#x ASC NULLS FIRST], true
++- Project [id#x, variant_json#x, parsed_type#x, round_trip#x]
+   +- SubqueryAlias spark_catalog.default.streaming_sql_object_variant_sink
+      +- Relation spark_catalog.default.streaming_sql_object_variant_sink[id#x,variant_json#x,parsed_type#x,round_trip#x] parquet
+
+
+-- !query
+DROP TABLE streaming_sql_object_variant_sink
+-- !query analysis
+DropTable false, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_object_variant_sink
+
+
+-- !query
 DROP TABLE streaming_sql_object_constructor_source
 -- !query analysis
 DropTable false, false

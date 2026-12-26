@@ -422,6 +422,28 @@ class VariantEndToEndSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62175: OBJECT variant conversion supports codegen") {
+    Seq("NO_CODEGEN", "CODEGEN_ONLY").foreach { codegenMode =>
+      withSQLConf(
+          SQLConf.CODEGEN_FACTORY_MODE.key -> codegenMode,
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+        val df = spark
+          .range(2)
+          .selectExpr(
+            "CAST(to_variant_object(object('id', id, 'nested', object('value', id + 1))) " +
+              "AS OBJECT<nested OBJECT<value BIGINT>, id BIGINT>) AS o")
+        checkAnswer(df, Seq(Row(Row(Row(1L), 0L)), Row(Row(Row(2L), 1L))))
+        assert(
+          df.schema("o").dataType === SqlObjectType(
+            Array(
+              StructField("nested", SqlObjectType(Array(StructField("value", LongType)))),
+              StructField("id", LongType))))
+        val plan = df.queryExecution.executedPlan
+        assert(plan.isInstanceOf[WholeStageCodegenExec] == (codegenMode == "CODEGEN_ONLY"))
+      }
+    }
+  }
+
   test("from_json(_, 'variant') with duplicate keys") {
     val json: String = """{"a": 1, "b": 2, "c": "3", "a": 4}"""
 

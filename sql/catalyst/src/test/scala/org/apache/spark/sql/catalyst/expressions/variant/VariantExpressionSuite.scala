@@ -1191,6 +1191,67 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("SPARK-62175: cast from variant preserves OBJECT targets") {
+    val nestedObject = SqlObjectType(Array(StructField("y", IntegerType)))
+    val objectType = SqlObjectType(
+      Array(
+        StructField("b", StringType),
+        StructField("a", IntegerType),
+        StructField("nested", nestedObject),
+        StructField("missing", IntegerType)))
+    val emptyObject = SqlObjectType(Array.empty)
+    val input = parseJson("""{"a":1,"b":"x","nested":{"y":2},"extra":true}""")
+
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      for (mode <- Seq(EvalMode.LEGACY, EvalMode.ANSI, EvalMode.TRY)) {
+        val cast = Cast(Literal(input), objectType, evalMode = mode)
+        assert(cast.checkInputDataTypes().isSuccess)
+        assert(cast.dataType === objectType)
+        checkEvaluation(cast, Row("x", 1, Row(2), null))
+        checkEvaluation(Cast(Literal(parseJson("{}")), emptyObject, evalMode = mode), Row.empty)
+        checkEvaluation(Cast(Literal(parseJson("null")), objectType, evalMode = mode), null)
+      }
+      testVariantGet(
+        """{"a":1,"b":"x","nested":{"y":2},"extra":true}""",
+        "$",
+        objectType,
+        Row("x", 1, Row(2), null))
+      testInvalidVariantGet(
+        """{"a":"bad","b":"x"}""",
+        "$",
+        objectType,
+        Map("value" -> "\"bad\"", "dataType" -> "\"INT\""),
+        Row("x", null, null, null))
+
+      val wrappedType = StructType(
+        Array(
+          StructField("array", ArrayType(objectType)),
+          StructField("map", MapType(StringType, objectType)),
+          StructField("struct", StructType(Array(StructField("o", objectType))))))
+      checkEvaluation(
+        Cast(
+          Literal(
+            parseJson("""{"array":[{"a":3,"b":"z"}],"map":{"k":{"a":4,"b":"w"}},""" +
+              """"struct":{"o":{"a":5,"b":"v"}}}""")),
+          wrappedType),
+        Row(
+          Seq(Row("z", 3, null, null)),
+          Map("k" -> Row("w", 4, null, null)),
+          Row(Row("v", 5, null, null))))
+
+      val incompatible = Literal(parseJson("""{"a":"bad"}"""))
+      Seq(EvalMode.LEGACY, EvalMode.ANSI).foreach { mode =>
+        checkExceptionInExpression[SparkRuntimeException](
+          Cast(incompatible, objectType, evalMode = mode),
+          "INVALID_VARIANT_CAST")
+      }
+      checkEvaluation(
+        Cast(incompatible, objectType, evalMode = EvalMode.TRY),
+        Row(null, null, null, null))
+      checkEvaluation(Cast(Literal(parseJson("[]")), objectType, evalMode = EvalMode.TRY), null)
+    }
+  }
+
   test("nested variant to string uses the session time zone") {
     // A variant TIMESTAMP at the epoch.
     val v = Literal(new VariantVal(
@@ -1433,6 +1494,29 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       """{"a":{"i":0},"b":{"a":"123","b":"true","c":"f"},"c":["123","true","f"],""" +
       """"d":{"a":{"i":132}}}""",
       toVariantObject = true)
+
+    val nestedObject = SqlObjectType(Array(StructField("x", IntegerType)))
+    val objectType = SqlObjectType(
+      Array(
+        StructField("a", IntegerType),
+        StructField("nested", nestedObject),
+        StructField("array", ArrayType(nestedObject)),
+        StructField("map", MapType(StringType, nestedObject)),
+        StructField("struct", StructType(Array(StructField("o", nestedObject)))),
+        StructField("n", StringType)))
+    val objectValue = Row(1, Row(2), Seq(Row(3), null), Map("k" -> Row(4)), Row(Row(5)), null)
+    val objectExpression = ToVariantObject(Literal.create(objectValue, objectType))
+    assert(objectExpression.checkInputDataTypes().isSuccess)
+    checkEvaluation(
+      StructsToJson(Map.empty, objectExpression),
+      """{"a":1,"array":[{"x":3},null],"map":{"k":{"x":4}},"n":null,""" +
+        """"nested":{"x":2},"struct":{"o":{"x":5}}}""")
+    checkEvaluation(
+      StructsToJson(
+        Map.empty,
+        ToVariantObject(Literal.create(Row.empty, SqlObjectType(Array.empty)))),
+      "{}")
+    checkEvaluation(ToVariantObject(Literal.create(null, objectType)), null)
 
     // to_variant_object - failure cases - non-nested types or map with non-string key
     checkFailure(1, toVariantObject = true)
