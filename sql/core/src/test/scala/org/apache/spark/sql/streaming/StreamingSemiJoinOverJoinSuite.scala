@@ -20,6 +20,7 @@ package org.apache.spark.sql.streaming
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan}
+import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinExec
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
@@ -188,6 +189,36 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
         AddData(r, (1, 100L)),
         CheckNewAnswer(),
         semiJoinKeepsNoState(expected = false))
+    }
+  }
+
+  // Checks that the last micro-batch has one stateful join, a left semi join with the operator
+  // id 0, as in every micro-batch of the query.
+  private def pinnedStatefulJoin: StreamAction = AssertOnQuery { q =>
+    val joins = q.lastExecution.executedPlan.collect { case j: StreamingSymmetricHashJoinExec => j }
+    val actual = joins.map(j => (j.joinType, j.stateInfo.map(_.operatorId)))
+    assert(actual === Seq((LeftSemi, Some(0L))))
+    true
+  }
+
+  test("SPARK-63326: the stateful join is the same in a micro-batch in which a source has " +
+      "no data") {
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      val a = MemoryStream[(Int, Long)]
+      val r = MemoryStream[(Int, Long)]
+      testStream(semiJoinOverStaticJoin(a, r, withEquality))(
+        AddData(a, (1, 50L)),
+        AddData(r, (1, 105L)),
+        CheckNewAnswer((1, 100L)),
+        pinnedStatefulJoin,
+        // The left stream has no data.
+        AddData(r, (1, 106L)),
+        CheckNewAnswer(),
+        pinnedStatefulJoin,
+        // The right stream has no data, and the left row finds the right row that is stored.
+        AddData(a, (1, 60L)),
+        CheckNewAnswer((1, 100L)),
+        pinnedStatefulJoin)
     }
   }
 
