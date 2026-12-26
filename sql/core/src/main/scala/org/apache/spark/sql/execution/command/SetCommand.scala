@@ -17,18 +17,27 @@
 
 package org.apache.spark.sql.execution.command
 
+import java.util.Locale
+
+import scala.util.control.NonFatal
+import scala.util.matching.Regex
+
+import org.antlr.v4.runtime.{CharStreams, Token}
+
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{CONFIG, CONFIG2, KEY, VALUE}
 import org.apache.spark.sql.{AnalysisException, Row, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.VariableResolution
 import org.apache.spark.sql.catalyst.expressions.Attribute
-import org.apache.spark.sql.catalyst.parser.ParseException
+import org.apache.spark.sql.catalyst.parser.{ParseException, SqlBaseLexer}
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.classic.ClassicConversions.castToImpl
 import org.apache.spark.sql.errors.QueryCompilationErrors.toSQLId
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.StaticSQLConf.CATALOG_IMPLEMENTATION
 import org.apache.spark.sql.types.{StringType, StructField, StructType}
+import org.apache.spark.util.Utils
 
 /**
  * Command that runs
@@ -208,6 +217,55 @@ case class SetCommand(kv: Option[(String, Option[String])])
 
 object SetCommand {
   val VariableName = """hivevar:([^=]+)""".r
+
+  // Everything after the first `=`.
+  private val SetStatementValue = """(?s)(?<==).+""".r
+
+  /**
+   * Returns a pattern of the value in the text of a `SET key=value` command whose key or value
+   * matches the redaction regexes.
+   */
+  private[sql] def valueRedactionPattern(plan: LogicalPlan, conf: SQLConf): Option[Regex] = {
+    plan match {
+      case SetCommand(Some((key, Some(value))))
+          if value.nonEmpty && conf.redactOptions(Seq((key, value))).head._2 != value =>
+        Some(SetStatementValue)
+      case _ => None
+    }
+  }
+
+  /**
+   * Returns the given SQL text with the value of its `SET key=value` command redacted when the
+   * key or the value matches the redaction regexes. Only the text of a `SET` statement is parsed.
+   */
+  private[sql] def redactValue(sparkSession: SparkSession, sqlText: String): String = {
+    val pattern = if (startsWithSet(sqlText)) {
+      try {
+        // The parser reads the conf of the thread.
+        val conf = sparkSession.sessionState.conf
+        SQLConf.withExistingConf(conf) {
+          valueRedactionPattern(sparkSession.sessionState.sqlParser.parsePlan(sqlText), conf)
+        }
+      } catch {
+        case NonFatal(_) => None
+      }
+    } else {
+      None
+    }
+    Utils.redact(pattern, sqlText)
+  }
+
+  /** Returns whether the first token after whitespace and comments is `SET`. */
+  private def startsWithSet(sqlText: String): Boolean = {
+    // The lexer matches keywords in upper case only.
+    val lexer = new SqlBaseLexer(CharStreams.fromString(sqlText.toUpperCase(Locale.ROOT)))
+    lexer.removeErrorListeners()
+    var token = lexer.nextToken()
+    while (token.getChannel == Token.HIDDEN_CHANNEL) {
+      token = lexer.nextToken()
+    }
+    token.getType == SqlBaseLexer.SET
+  }
 }
 
 /**

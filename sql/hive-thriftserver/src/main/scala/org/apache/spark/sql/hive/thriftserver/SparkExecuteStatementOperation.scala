@@ -36,6 +36,7 @@ import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.types.ops.TypeApiOps
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MILLIS_PER_SECOND
+import org.apache.spark.sql.execution.command.SetCommand
 import org.apache.spark.sql.internal.{SQLConf, VariableSubstitution}
 import org.apache.spark.sql.types._
 import org.apache.spark.util.{Utils => SparkUtils}
@@ -70,7 +71,9 @@ private[hive] class SparkExecuteStatementOperation(
     val substitutorStatement = SQLConf.withExistingConf(conf) {
       new VariableSubstitution().substitute(statement)
     }
-    SparkUtils.redact(conf.stringRedactionPattern, substitutorStatement)
+    SparkUtils.redact(
+      conf.stringRedactionPattern,
+      SetCommand.redactValue(session, substitutorStatement))
   }
 
   private var result: DataFrame = _
