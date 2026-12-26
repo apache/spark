@@ -1,0 +1,43 @@
+================================================================================================
+UnsafeSorterSpillMerger k-way merge
+================================================================================================
+
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+INTEL(R) XEON(R) PLATINUM 8573C
+distinct prefixes, 4194304 records:       Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+PriorityQueue k=2                                    73             74           0         57.2          17.5       1.0X
+merge k=2                                            51             51           1         82.8          12.1       1.4X
+PriorityQueue k=4                                   146            147           1         28.8          34.8       0.5X
+merge k=4                                            78             78           0         53.8          18.6       0.9X
+PriorityQueue k=8                                   222            223           1         18.9          52.9       0.3X
+merge k=8                                           115            116           0         36.4          27.5       0.6X
+PriorityQueue k=9                                   239            239           1         17.6          56.9       0.3X
+merge k=9                                           138            139           1         30.3          33.0       0.5X
+PriorityQueue k=12                                  268            269           2         15.6          63.9       0.3X
+merge k=12                                          149            152           8         28.1          35.6       0.5X
+PriorityQueue k=16                                  307            308           0         13.7          73.2       0.2X
+merge k=16                                          160            160           0         26.3          38.1       0.5X
+PriorityQueue k=64                                  478            480           2          8.8         114.0       0.2X
+merge k=64                                          230            231           1         18.2          54.9       0.3X
+
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+INTEL(R) XEON(R) PLATINUM 8573C
+duplicate prefixes, 4194304 records:      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+PriorityQueue k=2                                    77             78           0         54.2          18.5       1.0X
+merge k=2                                            75             76           0         55.8          17.9       1.0X
+PriorityQueue k=4                                   178            178           0         23.6          42.4       0.4X
+merge k=4                                           119            120           1         35.1          28.5       0.6X
+PriorityQueue k=8                                   280            281           3         15.0          66.7       0.3X
+merge k=8                                           182            183           2         23.0          43.4       0.4X
+PriorityQueue k=9                                   303            304           1         13.8          72.3       0.3X
+merge k=9                                           193            193           1         21.8          45.9       0.4X
+PriorityQueue k=12                                  343            343           1         12.2          81.7       0.2X
+merge k=12                                          216            216           0         19.5          51.4       0.4X
+PriorityQueue k=16                                  396            398           1         10.6          94.5       0.2X
+merge k=16                                          245            246           1         17.1          58.4       0.3X
+PriorityQueue k=64                                  634            635           1          6.6         151.1       0.1X
+merge k=64                                          396            397           0         10.6          94.5       0.2X
+
+
