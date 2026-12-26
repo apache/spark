@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.trees.LeafLike
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{ArrayType, IntegerType, StructType}
+import org.apache.spark.sql.types.{ArrayType, IntegerType, SqlObjectType, StructType}
 
 class GeneratorFunctionSuite extends SharedSparkSession {
   import testImplicits._
@@ -383,6 +383,69 @@ class GeneratorFunctionSuite extends SharedSparkSession {
       df2.select(inline_outer(Symbol("col1"))),
       Row(null, null) :: Row(3, "4") :: Row(5, "6") :: Nil
     )
+  }
+
+  testWithWholeStageCodegenOnAndOff("SPARK-62166: generators over arrays of OBJECT") { _ =>
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val input = sql(
+        """
+          |SELECT id, array(object(
+          |  'a', CAST(id AS INT),
+          |  'nested', object('b', CAST(id + 10 AS INT)))) AS objects
+          |FROM range(1)
+          |UNION ALL
+          |SELECT id, CAST(array() AS
+          |  ARRAY<OBJECT<a INT NOT NULL, nested OBJECT<b INT NOT NULL> NOT NULL>>)
+          |FROM range(1, 2)
+          |UNION ALL
+          |SELECT id, CAST(NULL AS
+          |  ARRAY<OBJECT<a INT NOT NULL, nested OBJECT<b INT NOT NULL> NOT NULL>>)
+          |FROM range(2, 3)
+          |UNION ALL
+          |SELECT id, array(CAST(NULL AS
+          |  OBJECT<a INT NOT NULL, nested OBJECT<b INT NOT NULL> NOT NULL>))
+          |FROM range(3, 4)
+          |""".stripMargin)
+      val elementType = input.schema("objects").dataType.asInstanceOf[ArrayType].elementType
+        .asInstanceOf[SqlObjectType]
+
+      val exploded = input.select($"id", explode($"objects").as("obj"))
+      assert(exploded.schema("obj").dataType == elementType)
+      checkAnswer(
+        exploded,
+        Row(0L, Row(0, Row(10))) :: Row(3L, null) :: Nil)
+
+      assert(input.select(inline($"objects")).schema == StructType(elementType.fields).asNullable)
+      val inlined = input.select(
+        $"id", inline($"objects").as("value" :: "details" :: Nil))
+      assert(inlined.schema("value").nullable)
+      assert(inlined.schema("details").nullable)
+      checkAnswer(
+        inlined,
+        Row(0L, 0, Row(10)) :: Row(3L, null, null) :: Nil)
+
+      withTempView("object_generator_input") {
+        input.createOrReplaceTempView("object_generator_input")
+        checkAnswer(
+          sql(
+            """
+              |SELECT id, a, nested
+              |FROM object_generator_input
+              |LATERAL VIEW inline_outer(objects) t AS a, nested
+              |""".stripMargin),
+          Row(0L, 0, Row(10)) ::
+            Row(1L, null, null) ::
+            Row(2L, null, null) ::
+            Row(3L, null, null) :: Nil)
+      }
+
+      val populated = spark.range(1).selectExpr(
+        "array(object('a', cast(id as int), " +
+          "'nested', object('b', cast(id + 10 as int)))) AS objects")
+      val populatedElementType = populated.schema("objects").dataType.asInstanceOf[ArrayType]
+        .elementType.asInstanceOf[SqlObjectType]
+      assert(populated.select(inline($"objects")).schema == StructType(populatedElementType.fields))
+    }
   }
 
   test("SPARK-14986: Outer lateral view with empty generate expression") {

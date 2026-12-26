@@ -1087,7 +1087,7 @@ case class Inline(child: Expression) extends UnaryExpression with CollectionGene
   override val position: Boolean = false
 
   override def checkInputDataTypes(): TypeCheckResult = child.dataType match {
-    case ArrayType(st: StructType, _) =>
+    case ArrayType(StructLike(_), _) =>
       TypeCheckResult.TypeCheckSuccess
     case _ =>
       DataTypeMismatch(
@@ -1101,8 +1101,9 @@ case class Inline(child: Expression) extends UnaryExpression with CollectionGene
   }
 
   override def elementSchema: StructType = child.dataType match {
-    case ArrayType(st: StructType, false) => st
-    case ArrayType(st: StructType, true) => st.asNullable
+    case ArrayType(StructLike(fields), containsNull) =>
+      val schema = StructType(fields)
+      if (containsNull) schema.asNullable else schema
   }
 
   override def collectionType: DataType = child.dataType

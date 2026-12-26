@@ -213,10 +213,10 @@ case class GenerateExec(
 
     // Generate code for either ArrayData or MapData
     val (initMapData, updateRowData, values) = e.collectionType match {
-      case ArrayType(st: StructType, nullable) if e.inline =>
-        val row = codeGenAccessor(ctx, data.value, "col", index, st, nullable, checks)
+      case ArrayType(elementType @ StructLike(fields), nullable) if e.inline =>
+        val row = codeGenAccessor(ctx, data.value, "col", index, elementType, nullable, checks)
         val fieldChecks = checks ++ optionalCode(nullable, row.isNull)
-        val columns = st.fields.toImmutableArraySeq.zipWithIndex.map { case (f, i) =>
+        val columns = fields.toImmutableArraySeq.zipWithIndex.map { case (f, i) =>
           codeGenAccessor(
             ctx,
             row.value,
