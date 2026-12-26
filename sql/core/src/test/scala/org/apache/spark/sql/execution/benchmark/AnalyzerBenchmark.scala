@@ -22,6 +22,7 @@ import scala.concurrent.duration._
 import org.apache.spark.benchmark.Benchmark
 import org.apache.spark.sql.classic
 import org.apache.spark.sql.execution.QueryExecution
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Benchmark to measure the overhead of cloning the analyzer for transactional query execution.
@@ -29,6 +30,9 @@ import org.apache.spark.sql.execution.QueryExecution
  * [[Analyzer.withCatalogManager]], which shares all rules with the original but carries a
  * per-query [[org.apache.spark.sql.connector.catalog.CatalogManager]]. This benchmark checks
  * whether the cloning introduces measurable overhead.
+ *
+ * Benchmarks run with `spark.testing` set, which turns on the tentative use of the single-pass
+ * analyzer. The analysis cases turn it off, as it is in production.
  *
  * To run this benchmark:
  * {{{
@@ -113,6 +117,8 @@ object AnalyzerBenchmark extends SqlBasedBenchmark {
   override def runBenchmarkSuite(mainArgs: Array[String]): Unit = {
     setupTables()
     cloneCostBenchmark()
-    analysisBenchmark()
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      analysisBenchmark()
+    }
   }
 }
