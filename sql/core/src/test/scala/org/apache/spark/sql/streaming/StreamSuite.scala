@@ -1431,6 +1431,22 @@ class StreamSuite extends StreamTest {
     testCurrentTimestampOnStreamingQuery()
   }
 
+  test("an early clock read leaves current_timestamp for each micro-batch") {
+    val input = MemoryStream[Int]
+    val df = input.toDS().selectExpr(
+      "IDENTIFIER(IF(now() = current_timestamp(), 'value', 'missing')) AS id",
+      "unix_millis(current_timestamp()) AS ts")
+
+    testStream(df)(
+      StartStream(Trigger.ProcessingTime(1000), new StreamManualClock),
+      AddData(input, 1),
+      AdvanceManualClock(1000),
+      CheckAnswer(Row(1, 1000L)),
+      AddData(input, 2),
+      AdvanceManualClock(1000),
+      CheckAnswer(Row(1, 1000L), Row(2, 2000L)))
+  }
+
   test("SPARK-57837: nanosecond current_timestamp(p)/localtimestamp(p) use the batch timestamp") {
     // In micro-batch streaming, current_timestamp()/localtimestamp() are rewritten to the
     // replay-stable batch timestamp (CurrentBatchTimestamp), not folded to a wall clock at

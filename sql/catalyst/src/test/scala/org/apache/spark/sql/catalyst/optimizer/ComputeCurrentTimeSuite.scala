@@ -23,11 +23,13 @@ import java.time.{Instant, LocalDateTime, ZoneId}
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters.MapHasAsScala
 
+import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.QueryTime
 import org.apache.spark.sql.catalyst.analysis.TestRelation
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Attribute, AttributeReference, Cast, CurrentDate, CurrentTime, CurrentTimestamp, CurrentTimestampNanos, CurrentTimeZone, EqualTo, Expression, InSubquery, ListQuery, Literal, LocalTimestamp, LocalTimestampNanos, Now, ScalarSubquery}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Attribute, AttributeReference, Cast, CurrentDate, CurrentTime, CurrentTimestamp, CurrentTimestampNanos, CurrentTimeZone, EqualTo, Expression, If, InSubquery, LessThan, ListQuery, Literal, LocalTimestamp, LocalTimestampNanos, Now, ScalarSubquery}
 import org.apache.spark.sql.catalyst.plans.PlanTest
-import org.apache.spark.sql.catalyst.plans.logical.{AppendData, Filter, InsertOnlyMerge, LocalRelation, LogicalPlan, OverwriteByExpression, Project, V2WriteCommand}
+import org.apache.spark.sql.catalyst.plans.logical.{AppendData, Filter, InsertOnlyMerge, LocalLimit, LocalRelation, LogicalPlan, Offset, OverwriteByExpression, Project, V2WriteCommand}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.catalyst.trees.TreePattern
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -38,6 +40,52 @@ import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String}
 class ComputeCurrentTimeSuite extends PlanTest {
   object Optimize extends RuleExecutor[LogicalPlan] {
     val batches = Seq(Batch("ComputeCurrentTime", Once, ComputeCurrentTime))
+  }
+
+  test("direct evaluation and current-time replacement use one lazy instant per query") {
+    val start = Instant.parse("2026-01-01T00:00:00.123456789Z")
+    var reads = 0
+    val query = QueryTime.create {
+      reads += 1
+      start
+    }
+    val zone = Some(SQLConf.get.sessionLocalTimeZone)
+    val expressions = Seq(CurrentTimestamp(), Now(), CurrentDate(zone), LocalTimestamp(zone),
+      CurrentTime(Literal(6), zone), CurrentTimestampNanos(9), LocalTimestampNanos(9, zone))
+    assert(reads == 0)
+    val early = query.runWith { expressions.map(_.eval()) }
+    query.runWith {
+      QueryTime.create(start.plusSeconds(1)).runWith {
+        assert(QueryTime.now() == start.plusSeconds(1))
+      }
+      expressions.zip(early).foreach { case (expr, value) =>
+        val expected = ComputeCurrentTime.applyForExpression(expr, start).eval()
+        assert(value == expected)
+        assert(ComputeCurrentTime.applyForExpression(expr).eval() == expected)
+      }
+    }
+    assert(reads == 1)
+    assert(QueryTime.get().isEmpty)
+  }
+
+  test("recheck a reused limit or offset when the new statement crosses a time boundary") {
+    val before = QueryTime.create(Instant.ofEpochSecond(1))
+    val after = QueryTime.create(Instant.ofEpochSecond(3))
+    val condition = LessThan(Now(), Literal(2000000L, TimestampType))
+    val limit = If(condition, Literal(1), Literal(-2))
+    val offset = If(condition, Literal(0), Literal(Int.MaxValue))
+    val negative = before.runWith {
+      LocalLimit(limit, Offset(Literal(1), LocalRelation())).analyze
+    }
+    val overflow = before.runWith {
+      LocalLimit(Literal(1), Offset(offset, LocalRelation())).analyze
+    }
+    after.runWith {
+      assert(intercept[AnalysisException](ComputeCurrentTime(negative)).getCondition ==
+        "INVALID_LIMIT_LIKE_EXPRESSION.IS_NEGATIVE")
+      assert(intercept[AnalysisException](ComputeCurrentTime(overflow)).getCondition ==
+        "SUM_OF_LIMIT_AND_OFFSET_EXCEEDS_MAX_INT")
+    }
   }
 
   test("analyzer should replace current_timestamp with literals") {

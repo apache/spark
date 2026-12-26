@@ -22,9 +22,10 @@ import java.time.{Instant, LocalDateTime, ZoneId}
 import scala.util.control.NonFatal
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.catalyst.{CurrentUserContext, InternalRow}
+import org.apache.spark.sql.catalyst.{CurrentUserContext, InternalRow, QueryTime}
 import org.apache.spark.sql.catalyst.analysis.{withPosition, CastSupport, GapFillResolution, ResolvedInlineTable, UpdateAttributeNullability}
 import org.apache.spark.sql.catalyst.analysis.ResolveInlineTables.prepareForEval
+import org.apache.spark.sql.catalyst.analysis.resolver.LimitLikeExpressionValidator
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -163,13 +164,31 @@ object EvalGapFillCurrentTimeValues extends Rule[LogicalPlan] {
  * [[OverwriteByExpression.analyzedQuery]].
  */
 object ComputeCurrentTime extends Rule[LogicalPlan] {
+  private val limitValidator = new LimitLikeExpressionValidator
+
   def apply(plan: LogicalPlan): LogicalPlan = {
-    val snapshot = new TimeSnapshot(Instant.now())
+    val snapshot = new TimeSnapshot(QueryTime.now())
     val transform = expressionTransform(snapshot)
     def rewrite(p: LogicalPlan): LogicalPlan = {
       p.transformDownWithSubqueriesAndPruning(transformCondition) {
-        case subQuery =>
-          subQuery.transformAllExpressionsWithPruning(transformCondition)(transform)
+        case node =>
+          val updated = node.transformExpressionsWithPruning(transformCondition)(transform)
+          // A previously analyzed view can cross a time boundary before use. Validate the
+          // actual limit and offset (including their sum) before limit pushdown.
+          updated match {
+            case l @ LocalLimit(limit, offset: Offset) if readsCurrentTime(offset.offsetExpr) &&
+                l.resolved && !l.isStreaming =>
+              val child = offset.transformExpressionsWithPruning(transformCondition)(transform)
+              val result = l.withNewChildren(Seq(child))
+              limitValidator.validateLimitLikeExpr(child.offsetExpr, child)
+              limitValidator.validateLimitLikeExpr(limit, result)
+              result
+            case _: GlobalLimit | _: LocalLimit | _: Offset | _: Tail
+                if (updated ne node) && updated.resolved && !updated.isStreaming =>
+              limitValidator.validateLimitLikeExpr(updated.expressions.head, updated)
+              updated
+            case _ => updated
+          }
       }
     }
     // Whether `e`, or a subquery in it, holds an expression that the rewrite replaces.
@@ -221,7 +240,8 @@ object ComputeCurrentTime extends Rule[LogicalPlan] {
 
   /** Rewrites the current date/time functions in a single expression tree. */
   private[sql] def applyForExpression(expression: Expression): Expression =
-    applyForExpression(expression, Instant.now())
+    if (transformCondition(expression)) applyForExpression(expression, QueryTime.now())
+    else expression
 
   /**
    * Rewrites the current date/time functions in a single expression tree using `instant`. Callers

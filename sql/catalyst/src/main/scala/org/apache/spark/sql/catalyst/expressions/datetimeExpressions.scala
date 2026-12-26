@@ -26,7 +26,7 @@ import java.util.Locale
 import org.apache.commons.text.StringEscapeUtils
 
 import org.apache.spark.{QueryContext, SparkException, SparkIllegalArgumentException, SparkRuntimeException}
-import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.{InternalRow, QueryTime}
 import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, FunctionRegistry, TypeCheckResult}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
 import org.apache.spark.sql.catalyst.expressions.Cast.{ordinalNumber, toSQLExpr, toSQLId, toSQLType, toSQLValue}
@@ -160,7 +160,8 @@ case class CurrentDate(timeZoneId: Option[String] = None)
 
   override def prettyName: String = "current_date"
 
-  override def eval(input: InternalRow): Any = currentDate(zoneId)
+  override def eval(input: InternalRow): Any =
+    microsToDays(instantToMicros(QueryTime.now()), zoneId)
 }
 
 // scalastyle:off line.size.limit
@@ -191,7 +192,7 @@ abstract class CurrentTimestampLike() extends LeafExpression with CodegenFallbac
   override def foldable: Boolean = true
   override def nullable: Boolean = false
   override def dataType: DataType = TimestampType
-  override def eval(input: InternalRow): Any = instantToMicros(java.time.Instant.now())
+  override def eval(input: InternalRow): Any = instantToMicros(QueryTime.now())
   final override val nodePatterns: Seq[TreePattern] = Seq(CURRENT_LIKE)
 }
 
@@ -224,7 +225,8 @@ case class LocalTimestamp(timeZoneId: Option[String] = None) extends LeafExpress
   final override def nodePatternsInternal(): Seq[TreePattern] = Seq(CURRENT_LIKE)
   override def withTimeZone(timeZoneId: String): TimeZoneAwareExpression =
     copy(timeZoneId = Option(timeZoneId))
-  override def eval(input: InternalRow): Any = localDateTimeToMicros(LocalDateTime.now(zoneId))
+  override def eval(input: InternalRow): Any =
+    localDateTimeToMicros(LocalDateTime.ofInstant(QueryTime.now(), zoneId))
   override def prettyName: String = "localtimestamp"
 }
 
@@ -240,7 +242,7 @@ case class LocalTimestamp(timeZoneId: Option[String] = None) extends LeafExpress
 case class CurrentTimestampNanos(precision: Int) extends CurrentTimestampLike {
   override def dataType: DataType = TimestampLTZNanosType(precision)
   override def eval(input: InternalRow): Any =
-    instantToTimestampNanos(java.time.Instant.now(), precision)
+    instantToTimestampNanos(QueryTime.now(), precision)
   override def prettyName: String = "current_timestamp"
 }
 
@@ -263,7 +265,7 @@ case class LocalTimestampNanos(precision: Int, timeZoneId: Option[String] = None
   override def withTimeZone(timeZoneId: String): TimeZoneAwareExpression =
     copy(timeZoneId = Option(timeZoneId))
   override def eval(input: InternalRow): Any =
-    localDateTimeToTimestampNanos(LocalDateTime.now(zoneId), precision)
+    localDateTimeToTimestampNanos(LocalDateTime.ofInstant(QueryTime.now(), zoneId), precision)
   override def prettyName: String = "localtimestamp"
 }
 
