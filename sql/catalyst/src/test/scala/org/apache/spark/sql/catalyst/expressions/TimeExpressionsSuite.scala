@@ -75,6 +75,18 @@ class TimeExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(new ToTime(Literal("00:00:00"), Literal("HH:mm:ss")).dataType === TimeType())
   }
 
+  test("SPARK-61087: to_time truncates the result to TIME(6)") {
+    checkEvaluation(new ToTime(Literal("00:00:00.1234567")), localTime(0, 0, 0, 123456))
+    checkEvaluation(
+      new ToTime(Literal("00:00:00.123456789"), Literal("HH:mm:ss.SSSSSSSSS")),
+      localTime(0, 0, 0, 123456))
+    checkEvaluation(
+      new ToTime(
+        NonFoldableLiteral("23:59:59.999999999"),
+        NonFoldableLiteral("HH:mm:ss.SSSSSSSSS")),
+      localTime(23, 59, 59, 999999))
+  }
+
   test("SPARK-61575: to_time with a foldable format that fails to evaluate") {
     // `ConstantFolding` leaves such a format in a conditional branch. Only a row that
     // evaluates the format should fail.
@@ -697,6 +709,39 @@ class TimeExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(TimeFromSeconds(Literal.create(null, DecimalType(14, 6))), null)
     checkEvaluation(TimeFromMillis(Literal.create(null, LongType)), null)
     checkEvaluation(TimeFromMicros(Literal.create(null, LongType)), null)
+  }
+
+  test("SPARK-61087: time_from_seconds rounds the result to TIME(6)") {
+    // Fractional seconds round half up to microseconds, as in `make_time`.
+    checkEvaluation(TimeFromSeconds(Literal(Decimal("0.0000001"))), 0L)
+    checkEvaluation(TimeFromSeconds(Literal(Decimal("0.0000005"))), 1000L)
+    checkEvaluation(TimeFromSeconds(Literal(Decimal("52200.123456789"))), 52200123457000L)
+    checkEvaluation(TimeFromSeconds(Literal(0.0000001)), 0L)
+    checkEvaluation(TimeFromSeconds(Literal(52200.1234567)), 52200123457000L)
+    // A scale above 9 used to fail with an overflow error.
+    checkEvaluation(TimeFromSeconds(Literal(Decimal("1.0000000001"))), 1000000000L)
+
+    // Binary floating-point error does not shift a DOUBLE result by a microsecond.
+    checkEvaluation(TimeFromSeconds(Literal(8.2)), 8200000000L)
+    checkEvaluation(TimeFromSeconds(Literal(1.000001)), 1000001000L)
+    checkEvaluation(TimeFromSeconds(Literal(3.0E-6)), 3000L)
+    checkEvaluation(TimeFromSeconds(Literal(0.3 - 0.1)), 200000000L)
+    checkEvaluation(TimeFromSeconds(Literal(0.3 - 0.1 - 0.2)), 0L)
+
+    // Inputs in (-0.0000005, 0) round to 00:00:00.
+    checkEvaluation(TimeFromSeconds(Literal(Decimal("-0.0000001"))), 0L)
+    checkEvaluation(TimeFromSeconds(Literal(-0.0000001)), 0L)
+
+    // Inputs that round to a value outside [0, 86400) are rejected.
+    Seq(
+      Literal(Decimal("-0.0000005")),
+      Literal(-0.0000005),
+      Literal(Decimal("86399.9999995")),
+      Literal(86399.99999999999)).foreach { input =>
+      checkExceptionInExpression[SparkDateTimeException](
+        TimeFromSeconds(input),
+        "Invalid TIME value")
+    }
   }
 
   test("TIME to numeric extractions") {
