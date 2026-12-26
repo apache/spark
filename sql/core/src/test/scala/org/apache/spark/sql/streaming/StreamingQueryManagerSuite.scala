@@ -30,8 +30,8 @@ import org.scalatest.concurrent.PatienceConfiguration.Timeout
 import org.scalatest.time.Span
 import org.scalatest.time.SpanSugar._
 
-import org.apache.spark.SparkException
-import org.apache.spark.sql.{AnalysisException, Dataset, Encoders}
+import org.apache.spark.{SparkException, SparkThrowable}
+import org.apache.spark.sql.{AnalysisException, DataFrame, Dataset, Encoders, Row}
 import org.apache.spark.sql.catalyst.expressions.{Contains, IsNotNull, RLike}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, Project}
 import org.apache.spark.sql.execution.datasources.v2.StreamingDataSourceV2ScanRelation
@@ -359,6 +359,179 @@ class StreamingQueryManagerSuite extends StreamTest {
             CheckNewAnswer((1, "foo"), (2, "bar"), (4, "bar")),
             assertNullabilityInference(version),
             StopStream)
+        }
+      }
+    }
+  }
+
+  // Adds a row to `input` and runs the query that `build` returns for it to completion, with the
+  // re-association of inexact arithmetic set to `reassociate`. Returns the complete result.
+  private def runInexactArithmeticQuery(
+      input: MemoryStream[(Double, Double, Double)],
+      checkpointDir: File,
+      reassociate: Boolean)(build: DataFrame => DataFrame): Seq[Row] = {
+    // The query is analyzed with the setting of the session that starts it.
+    withSQLConf(
+      SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key -> reassociate.toString,
+      SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true") {
+      val query = build(input.toDF().toDF("a", "b", "c"))
+        .writeStream
+        .format("memory")
+        .queryName("spark_60178")
+        .outputMode("complete")
+        .option("checkpointLocation", checkpointDir.getCanonicalPath)
+        .start()
+      try {
+        input.addData((1.0E16, -1.0E16, 1.0))
+        query.processAllAvailable()
+        spark.table("spark_60178").collect().toSeq
+      } finally {
+        query.stop()
+      }
+    }
+  }
+
+  private def checkReassociationMismatch(analyzed: Boolean)(f: => Unit): Unit = {
+    val e = intercept[StreamingQueryException](f)
+    val cause = e.getCause.asInstanceOf[SparkThrowable]
+    assert(cause.getCondition === "STREAMING_INEXACT_ARITHMETIC_REASSOCIATION_MISMATCH")
+    val parameters = cause.getMessageParameters
+    assert(parameters.get("analyzedValue") === analyzed.toString)
+    assert(parameters.get("requiredValue") === (!analyzed).toString)
+  }
+
+  // As in a checkpoint written before the config existed.
+  private def removeReassociationFromOffsetLog(checkpointDir: File): Unit = {
+    rewriteOffsetLogConf(checkpointDir)(_ - SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key)
+  }
+
+  test("SPARK-60178: inexact arithmetic keeps the re-association of its checkpoint") {
+    // The optimizer builds the chains, by collapsing the last two projections. Re-associating them
+    // lets subexpression elimination reuse the first sum and the first product, which changes the
+    // keys from (1.0, Infinity) to (0.0, NaN).
+    def build(df: DataFrame): DataFrame = {
+      df.selectExpr("*", "a * 1.0E184D AS x", "abs(b) * 1.0E184D AS y", "c * 1.0E-200D AS z")
+        .selectExpr("a", "c", "a + b AS ab", "b + c AS bc", "x", "z", "x * y AS xy", "y * z AS yz")
+        .selectExpr("(ab + c) - (a + bc) AS k1", "(xy * z) - (x * yz) AS k2")
+        .groupBy("k1", "k2")
+        .count()
+    }
+    withTempDir { checkpointDir =>
+      val input = MemoryStream[(Double, Double, Double)]
+      assert(runInexactArithmeticQuery(input, checkpointDir, false)(build) ===
+        Seq(Row(1.0, Double.PositiveInfinity, 1L)))
+      assert(runInexactArithmeticQuery(input, checkpointDir, true)(build) ===
+        Seq(Row(1.0, Double.PositiveInfinity, 2L)))
+    }
+    withTempDir { checkpointDir =>
+      val input = MemoryStream[(Double, Double, Double)]
+      assert(runInexactArithmeticQuery(input, checkpointDir, true)(build) ===
+        Seq(Row(0.0, Double.NaN, 1L)))
+      removeReassociationFromOffsetLog(checkpointDir)
+      assert(runInexactArithmeticQuery(input, checkpointDir, false)(build) ===
+        Seq(Row(0.0, Double.NaN, 2L)))
+    }
+  }
+
+  test("SPARK-60178: a query with one inexact chain restarts from an old checkpoint") {
+    def build(df: DataFrame): DataFrame = {
+      df.selectExpr("(a + b) + c AS k").groupBy("k").count()
+    }
+    withTempDir { checkpointDir =>
+      val input = MemoryStream[(Double, Double, Double)]
+      assert(runInexactArithmeticQuery(input, checkpointDir, true)(build) === Seq(Row(1.0, 1L)))
+      removeReassociationFromOffsetLog(checkpointDir)
+      assert(runInexactArithmeticQuery(input, checkpointDir, false)(build) === Seq(Row(1.0, 2L)))
+    }
+  }
+
+  test("SPARK-60178: grouping IDs of commuted operands do not change on a restart") {
+    // The two products have equal hashes, and the two exact decimal sums have another type when
+    // they are re-associated, so neither pair is semantically equal.
+    val x = "(0.06D + 0.73D)"
+    val y = "(1.17D + 5.67D)"
+    val p = "CAST(2 AS DECIMAL(20, 18))"
+    val qr = "(CAST(1 AS DECIMAL(10, 0)) + CAST(2 AS DECIMAL(18, 0)))"
+    Seq(s"$x * $y, $y * $x", s"$p + $qr, $qr + $p").foreach { keys =>
+      def build(df: DataFrame): DataFrame = {
+        df.select("a").crossJoin(spark.sql(
+          s"SELECT grouping_id() AS k FROM VALUES (1) AS t(a) GROUP BY ROLLUP($keys)"))
+          .groupBy("k").count()
+      }
+      withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true") {
+        withTempDir { checkpointDir =>
+          val input = MemoryStream[(Double, Double, Double)]
+          Seq(true, false, true).zipWithIndex.foreach { case (reassociate, i) =>
+            assert(runInexactArithmeticQuery(input, checkpointDir, reassociate)(build).toSet ===
+              Set(Row(0L, i + 1L), Row(1L, i + 1L), Row(3L, i + 1L)))
+            if (i == 0) removeReassociationFromOffsetLog(checkpointDir)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-60178: reject a restart whose analysis can match other inexact chains") {
+    // Re-associating the chains, the analyzer replaces the selected sum, which is 0.0, by the
+    // grouping expression, which is 1.0. In the second query, it does not find the selected sum as
+    // such any more once it replaced `b + c`.
+    Seq("a, b, c, (a + b) + c", "a, b + c, (a + b) + c").foreach { groupingSet =>
+      def build(df: DataFrame): DataFrame = {
+        df.select("a").crossJoin(spark.sql(
+          s"""
+             |SELECT a + (b + c) AS k FROM VALUES (1.0E16D, -1.0E16D, 1.0D) AS t(a, b, c)
+             |GROUP BY GROUPING SETS (($groupingSet))
+           """.stripMargin)).groupBy("k").count()
+      }
+      Seq(true, false).foreach { oldCheckpoint =>
+        withTempDir { checkpointDir =>
+          val input = MemoryStream[(Double, Double, Double)]
+          assert(
+            runInexactArithmeticQuery(input, checkpointDir, true)(build) === Seq(Row(1.0, 1L)))
+          if (oldCheckpoint) removeReassociationFromOffsetLog(checkpointDir)
+          checkReassociationMismatch(analyzed = false) {
+            runInexactArithmeticQuery(input, checkpointDir, false)(build)
+          }
+          // The rejected run did not process its row.
+          assert(
+            runInexactArithmeticQuery(input, checkpointDir, true)(build) === Seq(Row(1.0, 3L)))
+        }
+      }
+    }
+  }
+
+  test("SPARK-60178: reject a restart whose analysis replaced an inexact chain") {
+    // Re-associating the chains, the analyzer replaces the sum in HAVING, which is 0.0, by `k`,
+    // which is 1.0, so the analyzed plan has only one chain.
+    def build(df: DataFrame): DataFrame = {
+      df.createOrReplaceTempView("s")
+      try {
+        spark.sql("SELECT (a + b) + c AS k, count(*) AS n FROM s GROUP BY a, b, c " +
+          "HAVING a + (b + c) = 0.0D")
+      } finally {
+        spark.catalog.dropTempView("s")
+      }
+    }
+    withTempDir { checkpointDir =>
+      val input = MemoryStream[(Double, Double, Double)]
+      assert(runInexactArithmeticQuery(input, checkpointDir, false)(build) === Seq(Row(1.0, 1L)))
+      checkReassociationMismatch(analyzed = true) {
+        runInexactArithmeticQuery(input, checkpointDir, true)(build)
+      }
+      assert(runInexactArithmeticQuery(input, checkpointDir, false)(build) === Seq(Row(1.0, 3L)))
+    }
+  }
+
+  test("SPARK-60178: reject a new query analyzed with another re-association than it records") {
+    withTempDir { checkpointDir =>
+      val input = MemoryStream[(Double, Double, Double)]
+      checkReassociationMismatch(analyzed = true) {
+        runInexactArithmeticQuery(input, checkpointDir, false) { df =>
+          withSQLConf(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key -> "true") {
+            df.selectExpr("(a + b) + c AS k").groupBy("k").count()
+          }
         }
       }
     }

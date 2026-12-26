@@ -9194,6 +9194,12 @@
     ],
     "sqlState" : "55019"
   },
+  "STREAMING_INEXACT_ARITHMETIC_REASSOCIATION_MISMATCH" : {
+    "message" : [
+      "The streaming query was analyzed with <config> set to \"<analyzedValue>\", but its checkpoint, or the session that starts it if the checkpoint has no batch yet, uses \"<requiredValue>\". The query contains <expressions>, and the setting decides which expressions the analysis treats as equal to it, so the query may compute other keys and values than the ones in its state. Set <config> to \"<requiredValue>\" before creating the DataFrame of the query, and start the query again. To use \"<analyzedValue>\" instead, start the query from a new checkpoint in a session with that value."
+    ],
+    "sqlState" : "55019"
+  },
   "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED" : {
     "message" : [
       "The <side> input of a stream-stream <joinType> join would never be evicted, so the join would never emit its unmatched rows."

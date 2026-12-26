@@ -22,10 +22,11 @@ import java.util.TimeZone
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.plans.logical.Range
+import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, Project, Range}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.MULTI_COMMUTATIVE_OP_OPT_THRESHOLD
-import org.apache.spark.sql.types.{BooleanType, Decimal, DecimalType, DoubleType, IntegerType, LongType, StringType, StructField, StructType, TimestampNTZType, TimestampType}
+import org.apache.spark.sql.types.{BooleanType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, StringType, StructField, StructType, TimestampNTZType, TimestampType}
 
 class CanonicalizeSuite extends SparkFunSuite {
 
@@ -480,6 +481,275 @@ class CanonicalizeSuite extends SparkFunSuite {
     }
   }
 
+  private def withThreshold[T](threshold: Int)(f: => T): T = {
+    SQLConf.get.setConfString(MULTI_COMMUTATIVE_OP_OPT_THRESHOLD.key, threshold.toString)
+    try f finally SQLConf.get.unsetConf(MULTI_COMMUTATIVE_OP_OPT_THRESHOLD)
+  }
+
+  test("SPARK-60178: Do not re-associate floating-point and maximum-precision decimal " +
+    "Add/Multiply in canonicalization") {
+    // A DECIMAL(38, 18) sum or product has the maximum precision, so its steps round.
+    Seq(FloatType, DoubleType, DecimalType(DecimalType.MAX_PRECISION, 18)).foreach { dt =>
+      val a = AttributeReference("a", dt)()
+      val b = AttributeReference("b", dt)()
+      val c = AttributeReference("c", dt)()
+      Seq[(Expression, Expression) => Expression](Add(_, _), Multiply(_, _)).foreach { op =>
+        // Commutativity of a single operator still holds.
+        assert(op(a, b).semanticEquals(op(b, a)))
+        assert(op(op(a, b), c).semanticEquals(op(c, op(b, a))))
+        // Re-association can change the floating-point or decimal result.
+        assert(!op(op(a, b), c).semanticEquals(op(a, op(b, c))))
+        assert(!op(op(a, b), c).semanticEquals(op(op(a, c), b)))
+        // Whether nested binary operators would replace a MultiCommutativeOp does not matter.
+        withThreshold(10) {
+          assert(op(op(a, b), c).semanticEquals(op(c, op(b, a))))
+          assert(!op(op(a, b), c).semanticEquals(op(a, op(b, c))))
+        }
+        // Equal operands, on their own and as a part of equal steps.
+        assert(op(op(a, a), b).semanticEquals(op(b, op(a, a))))
+        assert(!op(op(a, a), b).semanticEquals(op(op(a, b), a)))
+        assert(op(op(a, b), op(b, a)).semanticEquals(op(op(b, a), op(b, a))))
+        assert(!op(op(a, b), op(a, b)).semanticEquals(op(op(a, a), op(b, b))))
+      }
+    }
+
+    // Below the maximum precision every decimal step is exact, so the chain still re-associates.
+    val Seq(x, y, z) = Seq("x", "y", "z").map(AttributeReference(_, DecimalType(10, 2))())
+    assert(Add(Add(x, y), z).semanticEquals(Add(x, Add(y, z))))
+    assert(Multiply(Multiply(x, y), z).semanticEquals(Multiply(x, Multiply(y, z))))
+  }
+
+  test("SPARK-60178: decimal Add/Multiply steps are classified by their uncapped precision") {
+    // Exact steps whose result has exactly 38 digits still re-associate.
+    val Seq(a, b, c) = Seq("a", "b", "c").map(AttributeReference(_, DecimalType(36, 0))())
+    assert(Add(Add(a, b), c).dataType === DecimalType(38, 0))
+    assert(Add(Add(a, b), c).semanticEquals(Add(a, Add(b, c))))
+    val Seq(m, n, o) = Seq("m", "n", "o").map(AttributeReference(_, DecimalType(12, 2))())
+    assert(Multiply(Multiply(m, n), o).dataType === DecimalType(38, 6))
+    assert(Multiply(Multiply(m, n), o).semanticEquals(Multiply(m, Multiply(n, o))))
+
+    // Products of operands below 38 digits can still be capped.
+    val Seq(x, y, z) = Seq("x", "y", "z").map(AttributeReference(_, DecimalType(30, 10))())
+    assert(!Multiply(Multiply(x, y), z).semanticEquals(Multiply(x, Multiply(y, z))))
+
+    // Each step is classified on its own: all steps exact vs. a capped root.
+    val p = AttributeReference("p", DecimalType(37, 0))()
+    val Seq(q, r) = Seq("q", "r").map(AttributeReference(_, DecimalType(10, 0))())
+    assert(Add(p, Add(q, r)).dataType === DecimalType(38, 0))
+    assert(Add(Add(p, q), r).dataType === DecimalType(38, 0))
+    assert(!Add(p, Add(q, r)).semanticEquals(Add(Add(p, q), r)))
+
+    // The exact steps below a capped one still re-associate.
+    val d = AttributeReference("d", DecimalType(38, 0))()
+    assert(Add(Add(Add(a, b), c), d).semanticEquals(Add(d, Add(a, Add(c, b)))))
+    assert(!Add(Add(Add(a, b), c), d).semanticEquals(Add(Add(Add(a, b), d), c)))
+    // Unless that changes their type, which decides how the capped step rounds.
+    assert(!Add(Add(Add(q, r), a), d).semanticEquals(Add(d, Add(q, Add(a, r)))))
+  }
+
+  test("SPARK-60178: an exact decimal Add keeps its order when re-association changes its type") {
+    // Ordering the two operands would make sums equal that were not before, which changes the
+    // grouping IDs of a ROLLUP, and would change the hash that orders the operands of other sums.
+    val p = AttributeReference("p", DecimalType(20, 18))()
+    val q = AttributeReference("q", DecimalType(10, 0))()
+    val r = AttributeReference("r", DecimalType(18, 0))()
+    assert(Add(Add(q, r), p).dataType === DecimalType(38, 18))
+    assert(!Add(p, Add(q, r)).semanticEquals(Add(Add(q, r), p)))
+    assert(Add(p, Add(q, r)).semanticEquals(Add(p, Add(r, q))))
+  }
+
+  test("SPARK-60178: canonicalization keeps each operator's eval mode") {
+    val Seq(d1, d2, d3) =
+      Seq("d1", "d2", "d3").map(AttributeReference(_, DecimalType(DecimalType.MAX_PRECISION, 18))())
+    val tryInner = Add(Add(d1, d2, EvalMode.TRY), d3, EvalMode.ANSI)
+    val ansiInner = Add(Add(d1, d2, EvalMode.ANSI), d3, EvalMode.ANSI)
+    assert(!tryInner.semanticEquals(ansiInner))
+    assert(tryInner.semanticEquals(Add(d3, Add(d2, d1, EvalMode.TRY), EvalMode.ANSI)))
+    assert(ansiInner.semanticEquals(Add(d3, Add(d2, d1, EvalMode.ANSI), EvalMode.ANSI)))
+  }
+
+  private def withLegacyReassociation[T](f: => T): T = {
+    SQLConf.get.setConfString(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key, "true")
+    try f finally SQLConf.get.unsetConf(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC)
+  }
+
+  test("SPARK-60178: legacy setting re-associates floating-point and maximum-precision decimal " +
+    "Add/Multiply in canonicalization") {
+    Seq(DoubleType, DecimalType(DecimalType.MAX_PRECISION, 18)).foreach { dt =>
+      val Seq(a, b, c) = Seq("a", "b", "c").map(AttributeReference(_, dt)())
+      def chains: Seq[Expression] = Seq(
+        Add(Add(a, b), c), Add(a, Add(b, c)),
+        Multiply(Multiply(a, b), c), Multiply(a, Multiply(b, c)))
+      // The setting applies to the expressions built while it is set, wherever they are
+      // canonicalized.
+      val Seq(legacyAdd1, legacyAdd2, legacyMul1, legacyMul2) = withLegacyReassociation(chains)
+      assert(legacyAdd1.semanticEquals(legacyAdd2))
+      assert(legacyMul1.semanticEquals(legacyMul2))
+      val Seq(add1, add2, mul1, mul2) = chains
+      withLegacyReassociation {
+        assert(!add1.semanticEquals(add2))
+        assert(!mul1.semanticEquals(mul2))
+      }
+      assert(!legacyAdd1.semanticEquals(add1))
+      assert(!legacyMul1.semanticEquals(mul1))
+      // Two operands cannot be re-associated.
+      assert(withLegacyReassociation(Add(a, b)).semanticEquals(Add(b, a)))
+      assert(withLegacyReassociation(Multiply(a, b)).semanticEquals(Multiply(b, a)))
+    }
+  }
+
+  // Runs `body` on a thread with a 1 MiB stack, smaller than the one tests run with, so that a
+  // recursion through a deep chain overflows it. Returns what `body` threw, or null.
+  private def runOnSmallStack(body: => Unit): Throwable = {
+    @volatile var thrown: Throwable = null
+    val runnable = new Runnable {
+      override def run(): Unit = {
+        try body catch { case t: Throwable => thrown = t }
+      }
+    }
+    val t = new Thread(null, runnable, "spark-60178-deep-chain", 1024 * 1024)
+    t.setDaemon(true)
+    t.start()
+    t.join(java.util.concurrent.TimeUnit.MINUTES.toMillis(5))
+    assert(!t.isAlive, "the canonicalization did not finish")
+    thrown
+  }
+
+  test("SPARK-60178: canonicalize a deep floating-point Add/Multiply chain") {
+    val columns = (1 to 30000).map(i => AttributeReference(s"c$i", DoubleType)())
+    val thrown = runOnSmallStack {
+      Seq[(Expression, Expression) => Expression](Add(_, _), Multiply(_, _)).foreach { op =>
+        // The lazy values that recurse through a chain are computed one operator at a time, so
+        // that only the canonicalization and the comparison can recurse through it.
+        def resolvedOp(l: Expression, r: Expression): Expression = {
+          val e = op(l, r)
+          assert(e.resolved && e.deterministic)
+          e.height
+          e.treePatternBits
+          e
+        }
+        val leftDeep = columns.reduceLeft[Expression](resolvedOp)
+        val rightDeep = columns.reduceRight[Expression](resolvedOp)
+        // The same chains with the two operands of every operator swapped.
+        val leftDeepCommuted = columns.reduceLeft[Expression]((acc, c) => resolvedOp(c, acc))
+        val rightDeepCommuted = columns.reduceRight[Expression]((c, acc) => resolvedOp(acc, c))
+        assert(leftDeep.semanticHash() == leftDeepCommuted.semanticHash())
+        assert(rightDeep.semanticHash() == rightDeepCommuted.semanticHash())
+        assert(leftDeep.semanticEquals(leftDeepCommuted))
+        assert(rightDeep.semanticEquals(rightDeepCommuted))
+        assert(!leftDeep.semanticEquals(rightDeep))
+        // Only the innermost operands differ.
+        val otherInnermost = (columns.last +: columns.tail).reduceLeft[Expression](resolvedOp)
+        assert(!leftDeep.semanticEquals(otherInnermost))
+
+        // The chains are also compared as a part of the keys of other expressions.
+        val equivalence = new EquivalentExpressions
+        assert(!equivalence.addExpr(Sum(leftDeep).toAggregateExpression()))
+        assert(equivalence.addExpr(Sum(leftDeepCommuted).toAggregateExpression()))
+
+        // An integral Add above a cast checks that its re-associated canonical form is resolved,
+        // which reads the canonical form of the chain.
+        val outer = Add(Cast(leftDeep, LongType), Literal(1L))
+        assert(outer.resolved)
+        outer.semanticHash()
+      }
+    }
+    if (thrown != null) fail("canonicalizing the deep chain failed", thrown)
+  }
+
+  test("SPARK-60178: constraints of a deep floating-point Add/Multiply chain") {
+    val x = AttributeReference("x", DoubleType)()
+    val thrown = runOnSmallStack {
+      Seq[(Expression, Expression) => Expression](Add(_, _), Multiply(_, _)).foreach { op =>
+        val chain = (1 until 10000).foldLeft[Expression](x) { (acc, _) =>
+          val e = op(x, acc)
+          assert(e.resolved && e.deterministic && e.height > 0 && e.references.size == 1)
+          e.treePatternBits
+          e
+        }
+        assert(Project(Seq(x, Alias(chain, "k")()), LocalRelation(x)).constraints.size == 1)
+      }
+    }
+    if (thrown != null) fail("computing the constraints failed", thrown)
+  }
+
+  test("SPARK-60178: canonical forms of a floating-point chain do not nest") {
+    val columns = (1 to 1000).map(i => AttributeReference(s"c$i", DoubleType)())
+    Seq[(Expression, Expression) => Expression](Add(_, _), Multiply(_, _)).foreach { op =>
+      // Subexpression elimination canonicalizes every operator of the chain.
+      val equivalence = new EquivalentExpressions
+      equivalence.addExprTree(columns.reduceLeft[Expression](op))
+      val canonicalForms = equivalence.getAllExprStates().map(_.expr.canonicalized)
+      assert(canonicalForms.size == columns.size - 1)
+      assert(canonicalForms.forall(_.children.forall(_.isInstanceOf[AttributeReference])))
+    }
+  }
+
+  test("SPARK-60178: operands with equal hashes") {
+    val ctx = NumericEvalContext(
+      EvalMode.ANSI, allowDecimalPrecisionLoss = true, reassociateInexactArithmetic = false)
+    val x = Add(Literal(0.06D), Literal(0.73D), ctx)
+    val y = Add(Literal(1.17D), Literal(5.67D), ctx)
+    assert(x.canonicalized.hashCode() == y.canonicalized.hashCode())
+    assert(!x.semanticEquals(y))
+
+    val a = AttributeReference("a", DoubleType)()
+    assert(Add(a, Add(x, y, ctx), ctx).semanticEquals(Add(a, Add(y, x, ctx), ctx)))
+    // The operands of one chain keep their order, whatever the setting is.
+    val legacyCtx = ctx.withReassociateInexactArithmetic(true)
+    assert(!Multiply(x, y, ctx).semanticEquals(Multiply(y, x, ctx)))
+    assert(!Multiply(x, y, legacyCtx).semanticEquals(Multiply(y, x, legacyCtx)))
+    // Equal operands that are distinct objects.
+    val commutedX = Add(Literal(0.73D), Literal(0.06D), ctx)
+    assert(Add(x, commutedX, ctx).semanticEquals(Add(commutedX, x, ctx)))
+  }
+
+  test("SPARK-60178: the re-association setting is not a part of the context equality") {
+    // Hashes order the operands of every commutative operator, including the operators that the
+    // setting does not affect, so they are the ones from before the setting existed.
+    val contexts = for {
+      evalMode <- EvalMode.values.toSeq
+      allowPrecisionLoss <- Seq(true, false)
+    } yield {
+      val Seq(on, off) =
+        Seq(true, false).map(NumericEvalContext(evalMode, allowPrecisionLoss, _))
+      assert(on == off)
+      assert(on.hashCode() == off.hashCode())
+      assert(on.hashCode() ==
+        BeforeReassociationSetting.NumericEvalContext(evalMode, allowPrecisionLoss).hashCode())
+      on
+    }
+    assert(contexts.map(_.hashCode()).distinct.size == contexts.size)
+  }
+
+  test("SPARK-60178: equality of Add and Multiply") {
+    val Seq(a, b, c) = Seq("a", "b", "c").map(AttributeReference(_, DoubleType)())
+    val ansi = NumericEvalContext(EvalMode.ANSI)
+    val legacy = NumericEvalContext(EvalMode.LEGACY)
+    Seq[(Expression, Expression, NumericEvalContext) => Expression](
+      Add(_, _, _), Multiply(_, _, _)).foreach { op =>
+      val chain = op(op(a, b, ansi), c, ansi)
+      assert(chain == op(op(a, b, ansi), c, ansi))
+      assert(chain.hashCode() == op(op(a, b, ansi), c, ansi).hashCode())
+      assert(chain != op(op(b, a, ansi), c, ansi))
+      assert(chain != op(a, op(b, c, ansi), ansi))
+      assert(chain != op(op(a, b, legacy), c, ansi))
+      assert(chain != op(op(a, b, ansi), c, legacy))
+      // Or else a transformation that only changes the setting would have no effect.
+      val reassociating = ansi.withReassociateInexactArithmetic(true)
+      assert(chain != op(op(a, b, ansi), c, reassociating))
+      assert(chain != op(op(a, b, reassociating), c, ansi))
+      // Both operands are chains.
+      assert(op(chain, chain, ansi) == op(chain, op(op(a, b, ansi), c, ansi), ansi))
+      assert(op(chain, chain, ansi) != op(chain, op(op(a, c, ansi), b, ansi), ansi))
+      assert(op(chain, chain, ansi) != op(op(op(a, c, ansi), b, ansi), chain, ansi))
+      assert(chain != a && a != chain)
+      assert(!chain.equals(null))
+    }
+    assert(!Add(a, b, ansi).equals(Multiply(a, b, ansi)))
+    assert(Add(Multiply(a, b, ansi), c, ansi) != Add(Add(a, b, ansi), c, ansi))
+  }
+
   test("unit test for gatherCommutative()") {
     val addExpression = Add(
       Literal(1),
@@ -492,4 +762,8 @@ class CanonicalizeSuite extends SparkFunSuite {
       { case Add(l, r, _) => Seq(l, r)})
     assert(commutativeExpressions == Seq(Literal(1), Literal(2), Literal(3)))
   }
+}
+
+private object BeforeReassociationSetting {
+  case class NumericEvalContext(evalMode: EvalMode.Value, allowDecimalPrecisionLoss: Boolean)
 }

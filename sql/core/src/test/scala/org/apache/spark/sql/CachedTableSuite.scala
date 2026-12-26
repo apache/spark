@@ -3553,6 +3553,100 @@ class CachedTableSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-60178: a re-associated floating-point query does not reuse the cached result") {
+    withTempView("t") {
+      spark.range(0, 1, 1, 1).selectExpr(
+        "CAST(id AS DOUBLE) + 1.0E16 AS a",
+        "CAST(id AS DOUBLE) - 1.0E16 AS b",
+        "CAST(id AS DOUBLE) + 1.0 AS c").createOrReplaceTempView("t")
+      val cached = sql("SELECT (a + b) + c AS v FROM t")
+      cached.cache()
+      try {
+        checkAnswer(cached, Row(1.0))
+        val reassociated = sql("SELECT a + (b + c) AS v FROM t")
+        assert(cacheManager.lookupCachedData(reassociated).isEmpty)
+        checkAnswer(reassociated, Row(0.0))
+      } finally {
+        cached.unpersist()
+      }
+    }
+  }
+
+  test("SPARK-60178: a re-associated maximum-precision decimal query does not reuse the cache") {
+    withTempView("t") {
+      // The sums have the maximum precision and round to 6 digits after the point.
+      spark.range(0, 1, 1, 1).selectExpr(
+        "CAST(id + 1.9999994 AS DECIMAL(38, 7)) AS a",
+        "CAST(id + 0.0000001 AS DECIMAL(38, 7)) AS b",
+        "CAST(id + 1.0000000 AS DECIMAL(38, 7)) AS c").createOrReplaceTempView("t")
+      val cached = sql("SELECT (a + b) + c AS v FROM t")
+      cached.cache()
+      try {
+        checkAnswer(cached, Row(BigDecimal("3.000000")))
+        val reassociated = sql("SELECT a + (b + c) AS v FROM t")
+        assert(cacheManager.lookupCachedData(reassociated).isEmpty)
+        checkAnswer(reassociated, Row(BigDecimal("2.999999")))
+      } finally {
+        cached.unpersist()
+      }
+    }
+  }
+
+  test("SPARK-60178: a cache registered with the legacy setting is not read by other sessions") {
+    // The legacy setting re-associates the second sum to the first one, which is 1.0, not 0.0.
+    val query =
+      """
+        |SELECT sum((a + b) + c) AS x, sum(a + (b + c)) AS y
+        |FROM (SELECT CAST(id AS DOUBLE) + 1.0E16 AS a,
+        |             CAST(id AS DOUBLE) - 1.0E16 AS b,
+        |             CAST(id AS DOUBLE) + 1.0 AS c
+        |      FROM range(0, 1, 1, 1))
+      """.stripMargin
+    // Whether the legacy session reads the cache before the other session looks it up.
+    Seq(false, true).foreach { materializeFirst =>
+      val reader = spark.newSession()
+      checkAnswer(reader.sql(query), Row(1.0, 0.0))
+      withSQLConf(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key -> "true") {
+        val cached = sql(query).cache()
+        try {
+          if (materializeFirst) {
+            checkAnswer(cached, Row(1.0, 1.0))
+          }
+          checkAnswer(reader.sql(query), Row(1.0, 0.0))
+          assert(cacheManager.lookupCachedData(reader.sql(query)).isEmpty)
+        } finally {
+          cached.unpersist()
+        }
+      }
+    }
+  }
+
+  test("SPARK-60178: sessions with another legacy setting share a cache that it cannot affect") {
+    val writer = spark.newSession()
+    val reader = spark.newSession()
+    writer.conf.set(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key, true)
+    reader.conf.set(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key, false)
+    val d = "CAST(id AS DOUBLE)"
+    val m = "CAST(id AS DECIMAL(38, 18))"
+    def isShared(expr: String): Boolean = {
+      val query = s"SELECT $expr AS v FROM range(2)"
+      val cached = writer.sql(query).cache()
+      try {
+        assert(cacheManager.lookupCachedData(writer.sql(query)).isDefined, expr)
+        cacheManager.lookupCachedData(reader.sql(query)).isDefined
+      } finally {
+        cached.unpersist()
+      }
+    }
+    Seq("sum(id)", "avg(id)", "id - 1", "id / 2", "id % 2", "id * 2", "id + 2", "id + 2 + id",
+      s"$d + 1D", s"$d * 2D", s"sum($d + 1D)", s"$m + $m").foreach { expr =>
+      assert(isShared(expr), expr)
+    }
+    Seq(s"$d + 1D + 2D", s"sum($d * 2D * 3D)", s"$m + $m + $m").foreach { expr =>
+      assert(!isShared(expr), expr)
+    }
+  }
+
   private def cacheManager = spark.sharedState.cacheManager
 
   private def pinTable(

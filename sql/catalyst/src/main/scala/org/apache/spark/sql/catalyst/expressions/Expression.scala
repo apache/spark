@@ -338,6 +338,11 @@ abstract class Expression extends TreeNode[Expression] {
    *   2. Reorder the canonicalized child expressions by their hashcode.
    * This means that the lazy `cannonicalized` is called and computed only on the root of the
    * adjacent expressions.
+   * Chains of FLOAT and DOUBLE `Add` and `Multiply`, and DECIMAL ones whose result is capped at the
+   * maximum precision, are not associative. They are gathered and reordered in the same way, but
+   * their canonical forms are equal only if the chains also associate the operands in the same way
+   * (see `BinaryArithmetic.association`), unless
+   * `spark.sql.legacy.canonicalization.reassociateInexactArithmetic` is enabled.
    */
   lazy val canonicalized: Expression = withCanonicalizedChildren
 
@@ -1493,15 +1498,19 @@ trait CommutativeExpression extends Expression {
   /**
    * Helper method to generated a canonicalized plan. If the number of operands are
    * greater than the MULTI_COMMUTATIVE_OP_OPT_THRESHOLD, this method creates a
-   * [[MultiCommutativeOp]] as the canonicalized plan.
+   * [[MultiCommutativeOp]] as the canonicalized plan. It also does so for a shorter chain of three
+   * or more operands if `isNonAssociative` is true, as nested binary operators would lose how the
+   * original chain associates them.
    */
   protected def buildCanonicalizedPlan(
       collectOperands: PartialFunction[Expression, Seq[Expression]],
       buildBinaryOp: (Expression, Expression) => Expression,
-      evalContext: Option[NumericEvalContext] = None): Expression = {
+      evalContext: Option[NumericEvalContext] = None,
+      isNonAssociative: => Boolean = false): Expression = {
     val operands = orderCommutative(collectOperands)
     val reorderResult =
-      if (operands.length < SQLConf.get.getConf(MULTI_COMMUTATIVE_OP_OPT_THRESHOLD)) {
+      if (operands.length < SQLConf.get.getConf(MULTI_COMMUTATIVE_OP_OPT_THRESHOLD) &&
+          (operands.length <= 2 || !isNonAssociative)) {
         operands.reduce(buildBinaryOp)
       } else {
         MultiCommutativeOp(operands, this.getClass, evalContext)(this)
@@ -1519,12 +1528,16 @@ trait CommutativeExpression extends Expression {
  * The MultiCommutativeOp memory optimization is applied to the following commutative
  * expressions:
  *      Add, Multiply, And, Or, BitwiseAnd, BitwiseOr, BitwiseXor.
+ * Two instances for chains of Add or Multiply that are not associative are equal only if the chains
+ * also associate the operands in the same way (see `BinaryArithmetic.association`). The hash does
+ * not depend on that, so the order of operands that contain such chains does not either.
  * @param operands A sequence of operands that produces a commutative expression tree.
  * @param opCls The class of the root operator of the expression tree.
  * @param evalContext The optional expression evaluation context.
  * @param originalRoot Root operator of the commutative expression tree before canonicalization.
  *                     This object reference is used to deduce the return dataType of Add and
- *                     Multiply operations when the input datatype is decimal.
+ *                     Multiply operations when the input datatype is decimal, and how a
+ *                     non-associative chain associates its operands.
  */
 case class MultiCommutativeOp(
     operands: Seq[Expression],
@@ -1564,6 +1577,22 @@ case class MultiCommutativeOp(
     this.copy(operands = newChildren)(originalRoot)
 
   override protected final def otherCopyArgs: Seq[AnyRef] = originalRoot :: Nil
+
+  // Not cached, as the canonical forms of all the operators of a long chain can be kept.
+  private def association: Option[BinaryArithmetic.Association] = originalRoot match {
+    case root @ (_: Add | _: Multiply) =>
+      BinaryArithmetic.association(root.asInstanceOf[BinaryArithmetic])
+    case _ => None
+  }
+
+  override def equals(other: Any): Boolean = other match {
+    case that: MultiCommutativeOp =>
+      (this eq that) || (opCls == that.opCls && evalContext == that.evalContext &&
+        operands == that.operands && association == that.association)
+    case _ => false
+  }
+
+  override def hashCode(): Int = super.hashCode()
 }
 
 /**

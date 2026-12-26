@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import scala.annotation.tailrec
+import scala.collection.mutable
 import scala.math.{max, min}
 
 import org.apache.spark.{QueryContext, SparkException}
@@ -533,6 +535,150 @@ abstract class BinaryArithmetic extends BinaryOperator with SupportQueryContext 
 
 object BinaryArithmetic {
   def unapply(e: BinaryArithmetic): Option[(Expression, Expression)] = Some((e.left, e.right))
+
+  /**
+   * Whether this resolved `Add` or `Multiply` step rounds or is capped, so that re-associating a
+   * chain of them can change its value. Floating-point steps round. A decimal step is capped at
+   * the maximum precision when its uncapped result precision (see `resultDecimalType`) exceeds
+   * it; otherwise the step is exact. A capped operand always caps its parent, so the exact steps
+   * of a chain sit below its capped ones and can still be re-associated.
+   *
+   * Integral and interval chains are not covered, although their association can decide an
+   * overflow error in ANSI mode or a NULL in TRY mode (SPARK-62225).
+   */
+  private[sql] def isNonAssociative(e: BinaryArithmetic): Boolean =
+    (e.left.dataType, e.right.dataType) match {
+      case (FloatType | DoubleType, _) => true
+      case (DecimalType.Fixed(p1, s1), DecimalType.Fixed(p2, s2)) =>
+        val uncappedPrecision = e match {
+          case _: Add => max(s1, s2) + max(p1 - s1, p2 - s2) + 1
+          case _: Multiply => p1 + p2 + 1
+        }
+        uncappedPrecision > DecimalType.MAX_PRECISION
+      case _ => false
+    }
+
+  /** Whether `e` is not associative and its canonical form has to keep how it is associated. */
+  private[expressions] def keepsAssociation(e: BinaryArithmetic): Boolean =
+    !e.evalContext.reassociateInexactArithmetic && e.resolved && isNonAssociative(e)
+
+  /** Equality of two `Add` or two `Multiply`, including their re-association setting. */
+  private[expressions] def sameOperator(x: BinaryArithmetic, y: BinaryArithmetic): Boolean =
+    (x eq y) || (x.evalContext == y.evalContext &&
+      x.evalContext.reassociateInexactArithmetic == y.evalContext.reassociateInexactArithmetic &&
+      x.left == y.left && x.right == y.right)
+
+  /**
+   * How a chain of `Add` or `Multiply` associates its operands, up to swapping the two operands of
+   * a step. An operand is identified by its position among the sorted canonical operands of the
+   * chain. A step that is not associative has two `children`. An operand, and a subtree of exact
+   * decimal steps, which can be re-associated, only have a `label`.
+   */
+  private[expressions] final class Association private[BinaryArithmetic](
+      private val size: Int,
+      private val label: Seq[Int],
+      private val children: Option[(Association, Association)]) {
+
+    override def equals(other: Any): Boolean = other match {
+      case that: Association => Association.compare(List((this, that))) == 0
+      case _ => false
+    }
+
+    override def hashCode(): Int = size
+  }
+
+  private object Association {
+    private val labelOrdering = Ordering.Implicits.seqOrdering[Seq, Int]
+
+    def operand(position: Int): Association = new Association(1, Seq(position), None)
+
+    // The type of the subtree decides how the step above it rounds.
+    def exactSteps(dataType: DataType, l: Association, r: Association): Association = {
+      val DecimalType.Fixed(precision, scale) = dataType
+      new Association(
+        l.size + r.size, Seq(precision, scale) ++ (positions(l) ++ positions(r)).sorted, None)
+    }
+
+    def inexactStep(l: Association, r: Association): Association = {
+      val ordered = if (compare(List((l, r))) <= 0) (l, r) else (r, l)
+      new Association(l.size + r.size, Nil, Some(ordered))
+    }
+
+    private def positions(a: Association): Seq[Int] = if (a.size == 1) a.label else a.label.drop(2)
+
+    // Not recursive through the chain, which can be deep.
+    @tailrec
+    def compare(pairs: List[(Association, Association)]): Int = pairs match {
+      case Nil => 0
+      case (x, y) :: rest if x eq y => compare(rest)
+      case (x, y) :: rest =>
+        val bySize = Integer.compare(x.size, y.size)
+        val result = if (bySize != 0) bySize else labelOrdering.compare(x.label, y.label)
+        if (result != 0) {
+          result
+        } else {
+          (x.children, y.children) match {
+            case (Some((xl, xr)), Some((yl, yr))) => compare((xl, yl) :: (xr, yr) :: rest)
+            case _ => compare(rest)
+          }
+        }
+    }
+  }
+
+  /**
+   * The [[Association]] of the chain of operators that `root.canonicalized` gathers, or None if
+   * the chain can be re-associated.
+   */
+  private[expressions] def association(root: BinaryArithmetic): Option[Association] = {
+    def isStep(e: Expression): Boolean = e.getClass == root.getClass &&
+      e.asInstanceOf[BinaryArithmetic].evalContext == root.evalContext
+
+    var first: Expression = root
+    while (isStep(first)) first = first.asInstanceOf[BinaryArithmetic].left
+    val canBeInexact = first.resolved && (first.dataType match {
+      case FloatType | DoubleType | _: DecimalType => true
+      case _ => false
+    })
+    if (root.evalContext.reassociateInexactArithmetic || !canBeInexact) {
+      None
+    } else {
+      val steps = mutable.ArrayBuffer[BinaryArithmetic]()
+      val operands = mutable.ArrayBuffer[Expression]()
+      // In the order of `gatherCommutative`, which decides the order of operands of equal hashes.
+      val queue = mutable.Queue[Expression](root)
+      while (queue.nonEmpty) {
+        val e = queue.dequeue()
+        if (isStep(e)) {
+          steps += e.asInstanceOf[BinaryArithmetic]
+          queue ++= e.children
+        } else {
+          operands += e
+        }
+      }
+      // Bottom-up, so that neither this nor `keepsAssociation` recurses through a deep chain.
+      if (!steps.reverseIterator.forall(_.resolved) || !keepsAssociation(root)) {
+        None
+      } else {
+        val positions = mutable.HashMap[Expression, Int]()
+        operands.map(_.canonicalized).sortBy(_.hashCode()).zipWithIndex.foreach {
+          case (operand, i) => positions.getOrElseUpdate(operand, i)
+        }
+        val associations = new java.util.IdentityHashMap[Expression, Association]()
+        operands.foreach { e =>
+          associations.put(e, Association.operand(positions(e.canonicalized)))
+        }
+        steps.reverseIterator.foreach { step =>
+          val (l, r) = (associations.get(step.left), associations.get(step.right))
+          associations.put(step, if (isNonAssociative(step)) {
+            Association.inexactStep(l, r)
+          } else {
+            Association.exactSteps(step.dataType, l, r)
+          })
+        }
+        Some(associations.get(root))
+      }
+    }
+  }
 }
 
 @ExpressionDescription(
@@ -619,18 +765,29 @@ case class Add(
   override protected def withNewChildrenInternal(newLeft: Expression, newRight: Expression): Add =
     copy(left = newLeft, right = newRight)
 
+  override def equals(other: Any): Boolean = other match {
+    case that: Add => BinaryArithmetic.sameOperator(this, that)
+    case _ => false
+  }
+
+  override def hashCode(): Int = super.hashCode()
+
   override lazy val canonicalized: Expression = {
+    // Canonical forms do not depend on the re-association setting, except for the chains that keep
+    // their association.
+    val canonicalContext = evalContext.withReassociateInexactArithmetic(false)
     val reorderResult = buildCanonicalizedPlan(
       { case Add(l, r, em) if em == evalContext => Seq(l, r) },
-      { case (l: Expression, r: Expression) => Add(l, r, evalContext)},
-      Some(evalContext)
+      { case (l: Expression, r: Expression) => Add(l, r, canonicalContext)},
+      Some(canonicalContext),
+      BinaryArithmetic.keepsAssociation(this)
     )
     if (resolved && reorderResult.resolved && reorderResult.dataType == dataType) {
       reorderResult
     } else {
       // SPARK-40903: Avoid reordering decimal Add for canonicalization if the result data type is
       // changed, which may cause data checking error within ComplexTypeMergingExpression.
-      withCanonicalizedChildren
+      Add(left.canonicalized, right.canonicalized, canonicalContext)
     }
   }
 }
@@ -812,11 +969,20 @@ case class Multiply(
   override protected def withNewChildrenInternal(
     newLeft: Expression, newRight: Expression): Multiply = copy(left = newLeft, right = newRight)
 
+  override def equals(other: Any): Boolean = other match {
+    case that: Multiply => BinaryArithmetic.sameOperator(this, that)
+    case _ => false
+  }
+
+  override def hashCode(): Int = super.hashCode()
+
   override lazy val canonicalized: Expression = {
+    val canonicalContext = evalContext.withReassociateInexactArithmetic(false)
     buildCanonicalizedPlan(
       { case Multiply(l, r, ec) if ec == evalContext => Seq(l, r) },
-      { case (l: Expression, r: Expression) => Multiply(l, r, evalContext) },
-      Some(evalContext)
+      { case (l: Expression, r: Expression) => Multiply(l, r, canonicalContext) },
+      Some(canonicalContext),
+      BinaryArithmetic.keepsAssociation(this)
     )
   }
 }
