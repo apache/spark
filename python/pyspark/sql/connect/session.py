@@ -108,6 +108,7 @@ from pyspark.sql.types import (
     _has_nulltype,
     _infer_schema,
     _merge_type,
+    _skip_inferred_rows,
 )
 from pyspark.sql.utils import to_str
 
@@ -513,7 +514,7 @@ class SparkSession:
                     infer_map_from_first_pair=(infer_map_from_first_pair == "true"),
                     prefer_timestamp_ntz=(prefer_timestamp == "TIMESTAMP_NTZ"),
                 )
-                for row in data
+                for row in _skip_inferred_rows(data, names, prefer_timestamp == "TIMESTAMP_NTZ")
             ),
         )
 

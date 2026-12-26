@@ -66,6 +66,7 @@ from pyspark.sql.types import (
     _infer_schema,
     _make_type_verifier,
     _merge_type,
+    _skip_inferred_rows,
 )
 from pyspark.sql.utils import (
     remote_only,
@@ -1155,7 +1156,7 @@ class SparkSession(SparkConversionMixin):
                     infer_map_from_first_pair=infer_map_from_first_pair,
                     prefer_timestamp_ntz=prefer_timestamp_ntz,
                 )
-                for row in data
+                for row in _skip_inferred_rows(data, names, prefer_timestamp_ntz)
             ),
         )
         if _has_nulltype(schema):

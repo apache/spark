@@ -497,6 +497,28 @@ class TypesTestsMixin:
             df.first(),
         )
 
+    def test_infer_schema_skips_rows_with_known_types(self):
+        from unittest import mock
+
+        names = ["a", "b", "c"]
+        rows = [(i, None if i % 7 == 0 else "s", datetime.datetime(2024, 1, 1)) for i in range(100)]
+        expected = StructType().add("a", "long").add("b", "string").add("c", "timestamp")
+        module = sys.modules[type(self.spark).__module__]
+        for data, schema in [
+            (rows, names),
+            ([dict(zip(names, row)) for row in rows], None),
+            ([Row(**dict(zip(names, row))) for row in rows], None),
+        ]:
+            with self.sql_conf({"spark.sql.timestampType": "TIMESTAMP_LTZ"}):
+                # The mock only counts the calls, it still runs the real function.
+                with mock.patch.object(
+                    module, "_infer_schema", wraps=module._infer_schema
+                ) as infer_schema:
+                    df = self.spark.createDataFrame(data, schema)
+            self.assertEqual(df.schema, expected)
+            # The first row has a None, the second one the first string.
+            self.assertEqual(infer_schema.call_count, 2)
+
     def test_infer_variant_type(self):
         # SPARK-52355: Test inferring variant type
         value = VariantVal.parseJson('{"a": 1}')
@@ -3719,6 +3741,58 @@ class TypesTestsMixin:
 
 
 class DataTypeTests(unittest.TestCase, PySparkErrorTestUtils):
+    def test_skip_inferred_rows(self):
+        from functools import reduce
+
+        from pyspark.sql.types import _infer_schema, _skip_inferred_rows
+
+        def infer(rows, names, ntz):
+            names = None if names is None else list(names)
+            try:
+                schema = reduce(
+                    _merge_type, (_infer_schema(r, names, prefer_timestamp_ntz=ntz) for r in rows)
+                )
+            except Exception as e:
+                return type(e), str(e)
+            return schema, names
+
+        naive = datetime.datetime(2024, 1, 1)
+        aware = naive.replace(tzinfo=datetime.timezone.utc)
+        point = b"\x01\x01\x00\x00\x00" + b"\x00" * 16
+        # Rows, names, prefer_timestamp_ntz and the indexes of the rows that must be inferred.
+        for rows, names, ntz, expected in [
+            ([(1, "a"), [2, "b"], (None, "c"), (3, None), (4, "d")], None, False, [0, 2, 3]),
+            ([{"a": 1, "b": 2}, {"b": 3}, {}, {"c": 4}, Row(a=5)], None, False, [0, 3]),
+            ([(1,), (2,), ("a",), (3,)], ["a"], False, [0, 2]),
+            # Empty rows
+            ([{}, {}], None, False, [0, 1]),
+            ([(), (1,), ()], None, False, [0, 1]),
+            # Rows shorter or longer than the names
+            ([(1,), (2, 3), (4,), (5, 6)], ["a"], False, [0, 1]),
+            ([(1,), (2, 3), (4,), (5, 6)], ["a", "b", "c"], False, [0, 1]),
+            # A field name without a value is ignored, even if it is not hashable.
+            ([Row("a", ["x"])(1), Row("a", ["x"])(2)], None, False, [0]),
+            # Duplicate names
+            ([(1, "a"), (2, "b"), (3, "c")], ["a", "a"], False, [0, 1, 2]),
+            ([(1, 2.0), (3, 4.0)], ["a", "a"], False, [0, 1]),
+            # Values whose type does not decide the DataType
+            ([(naive,), (naive,), (aware,)], ["a"], False, [0]),
+            ([(naive,), (naive,), (aware,)], ["a"], True, [0, 1, 2]),
+            ([(Geometry(point, 0),), (Geometry(point, 4326),)], ["a"], False, [0, 1]),
+            ([(Geography(point, 4326),), (Geography(point, 4326),)], ["a"], False, [0, 1]),
+            ([([None],), ([1],), (["a"],)], ["a"], False, [0, 1, 2]),
+            ([(ExamplePoint(1.0, 2.0),), (None,), (None,)], ["a"], False, [0, 1]),
+            # Rows that raise an error
+            ([(1,), (2,), (3.0,)], ["a"], False, [0, 2]),
+            ([(1,), {0: 2}], None, False, [0, 1]),
+            ([(1,), 2], None, False, [0, 1]),
+        ]:
+            with self.subTest(rows=rows, names=names, ntz=ntz):
+                skip_names = None if names is None else list(names)
+                kept = list(_skip_inferred_rows(rows, skip_names, ntz))
+                self.assertEqual([id(r) for r in kept], [id(rows[i]) for i in expected])
+                self.assertEqual(infer(kept, names, ntz), infer(rows, names, ntz))
+
     def test_from_json_does_not_mutate_collation_metadata(self):
         import copy
 
