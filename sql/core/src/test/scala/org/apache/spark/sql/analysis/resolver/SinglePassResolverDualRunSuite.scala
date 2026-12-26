@@ -372,9 +372,10 @@ class SinglePassResolverDualRunSuite extends HybridAnalyzerSuiteBase {
   }
 
   testDualRun("SET VARIABLE assigns the DEFAULT of each target when the statement runs") {
-    withSessionVariable("ts1", "ts2", "label", "folded") {
+    withSessionVariable("ts1", "ts2", "ts3", "label", "folded", "c1", "c2", "c3") {
       sql("DECLARE VARIABLE ts1 TIMESTAMP DEFAULT current_timestamp()")
       sql("DECLARE VARIABLE ts2 TIMESTAMP DEFAULT current_timestamp()")
+      sql("DECLARE VARIABLE ts3 TIMESTAMP")
       sql("DECLARE VARIABLE label STRING DEFAULT 'initial'")
 
       // Each DEFAULT is the default of the target it assigns, and the statement computes all of
@@ -389,6 +390,29 @@ class SinglePassResolverDualRunSuite extends HybridAnalyzerSuiteBase {
         Nil
       )
       checkAnswer(sql("SELECT ts1 = ts2, label"), Row(true, "initial"))
+
+      // The current time of a DEFAULT is the one of the statement.
+      checkSinglePassAnswer(sql("SET VAR ts1 = DEFAULT, ts3 = current_timestamp()"), Nil)
+      checkAnswer(sql("SELECT ts1 = ts3"), Row(true))
+      checkSinglePassAnswer(
+        sql("SET VAR (ts1, ts3) = (VALUES (DEFAULT, current_timestamp()))"),
+        Nil
+      )
+      checkAnswer(sql("SELECT ts1 = ts3"), Row(true))
+
+      // A DEFAULT after a star takes the default of the target of its expanded position.
+      sql("DECLARE VARIABLE c1 INT DEFAULT 10")
+      sql("DECLARE VARIABLE c2 INT DEFAULT 20")
+      sql("DECLARE VARIABLE c3 INT DEFAULT 30")
+      checkSinglePassAnswer(
+        sql("SET VAR (c1, c2, c3) = (SELECT *, DEFAULT FROM VALUES (1, 2) AS t(x, y))"),
+        Nil
+      )
+      checkAnswer(sql("SELECT c1, c2, c3"), Row(1, 2, 30))
+      checkFixedPointError(
+        sql("SET VAR (c1, c2, c3) = (SELECT *, DEFAULT FROM VALUES (1, 2, 3) AS t(x, y, z))"),
+        "UNRESOLVED_COLUMN"
+      )
 
       sql("SET VAR label = 'changed'")
       checkSinglePassAnswer(

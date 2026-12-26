@@ -43,8 +43,9 @@ import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.isExplicitDefaul
  *  - the rows of an [[UnresolvedInlineTable]] below any [[Project]], [[Aggregate]] and
  *    [[SubqueryAlias]] of the source, but not below [[GlobalLimit]], [[LocalLimit]], [[Offset]]
  *    or [[Sort]].
- * Such an operator only has these columns if it has at most as many as there are targets. Any
- * other `DEFAULT` of its columns is part of a larger expression, which is an error.
+ * Such an operator only has these columns if it has at most as many as there are targets, once
+ * the stars of a [[Project]] are expanded. Any other `DEFAULT` of its columns is part of a larger
+ * expression, which is an error.
  *
  * For `SET VAR (a, b) = (SELECT DEFAULT, DEFAULT FROM VALUES (DEFAULT, 1) AS t(c1, c2))`, the
  * `DEFAULT`s of the [[Project]] take the defaults of `a` and `b`, and the one of the VALUES row
@@ -52,11 +53,13 @@ import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.isExplicitDefaul
  *
  * The references and operators are those of the unresolved source, so they are found by
  * identity. Only the operators named above are visited, and only the top expressions of their
- * columns.
+ * columns. The columns of a [[Project]] are only known once its stars are expanded, so the
+ * resolver adds them with [[addProjectColumns]] before it resolves them.
  */
 class SetVariableDefaults(source: LogicalPlan, targets: Seq[VariableReference]) {
   private val targetsOfReferences = new IdentityHashMap[UnresolvedAttribute, VariableReference]
   private val operatorsWithDefaultColumns = new IdentityHashMap[LogicalPlan, Unit]
+  private val projectsThatCanHaveDefaultColumns = new IdentityHashMap[LogicalPlan, Unit]
 
   findDefaultColumns(source, acceptsProject = true, acceptsInlineTable = true)
 
@@ -66,6 +69,17 @@ class SetVariableDefaults(source: LogicalPlan, targets: Seq[VariableReference]) 
    */
   def targetOf(reference: UnresolvedAttribute): Option[VariableReference] =
     Option(targetsOfReferences.get(reference))
+
+  /**
+   * Adds the columns of the unresolved `project`, with its stars expanded, if they can take the
+   * defaults of the targets.
+   */
+  def addProjectColumns(project: LogicalPlan, columns: Seq[Expression]): Unit = {
+    if (projectsThatCanHaveDefaultColumns.containsKey(project) &&
+        columns.length <= targets.length) {
+      addDefaultColumns(project, columns)
+    }
+  }
 
   /** Whether the columns of the unresolved `operator` can take the defaults of the targets. */
   def hasDefaultColumns(operator: LogicalPlan): Boolean =
@@ -79,8 +93,8 @@ class SetVariableDefaults(source: LogicalPlan, targets: Seq[VariableReference]) 
       findDefaultColumns(subqueryAlias.child, acceptsProject, acceptsInlineTable)
     case _: GlobalLimit | _: LocalLimit | _: Offset | _: Sort if acceptsProject =>
       plan.children.foreach(findDefaultColumns(_, acceptsProject, acceptsInlineTable = false))
-    case project: Project if acceptsProject && project.projectList.length <= targets.length =>
-      addDefaultColumns(project, project.projectList)
+    case project: Project if acceptsProject =>
+      projectsThatCanHaveDefaultColumns.put(project, ())
       findDefaultColumns(project.child, acceptsProject = false, acceptsInlineTable)
     case _: Project | _: Aggregate if acceptsInlineTable =>
       plan.children.foreach(findDefaultColumns(_, acceptsProject = false, acceptsInlineTable))

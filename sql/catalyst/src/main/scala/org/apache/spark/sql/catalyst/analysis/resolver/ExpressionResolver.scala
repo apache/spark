@@ -464,6 +464,9 @@ class ExpressionResolver(
     val unresolvedProjectListWithStarsExpanded = traversals.withNewTraversal(operator) {
       expandStarExpressions(unresolvedProjectList)
     }
+    operatorResolutionContextStack.setVariableDefaults.foreach {
+      _.addProjectColumns(operator, unresolvedProjectListWithStarsExpanded)
+    }
 
     val resolvedProjectList = unresolvedProjectListWithStarsExpanded.flatMap { expression =>
       val (resolvedElement, resolvedElementContext) = {

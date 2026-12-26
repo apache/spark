@@ -2264,6 +2264,85 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+DECLARE OR REPLACE VARIABLE star_a INT DEFAULT 10
+-- !query analysis
+CreateVariable default(cast(10 as int), sql='10'), true
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.star_a
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE star_b INT DEFAULT 20
+-- !query analysis
+CreateVariable default(cast(20 as int), sql='20'), true
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.star_b
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE star_c INT DEFAULT 30
+-- !query analysis
+CreateVariable default(cast(30 as int), sql='30'), true
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.star_c
+
+
+-- !query
+SET VARIABLE (star_a, star_b, star_c) = (SELECT *, DEFAULT FROM VALUES (1, 2) AS t(x, y))
+-- !query analysis
+SetVariable [variablereference(system.session.star_a=10), variablereference(system.session.star_b=20), variablereference(system.session.star_c=30)]
++- Project [x#x, y#x, 30 AS DEFAULT#x]
+   +- SubqueryAlias t
+      +- LocalRelation [x#x, y#x]
+
+
+-- !query
+SELECT star_a AS `1`, star_b AS `2`, star_c AS `30`
+-- !query analysis
+Project [variablereference(system.session.star_a=1) AS 1#x, variablereference(system.session.star_b=2) AS 2#x, variablereference(system.session.star_c=30) AS 30#x]
++- OneRowRelation
+
+
+-- !query
+SET VARIABLE (star_a, star_b, star_c) = (SELECT *, DEFAULT FROM VALUES (1, 2, 3) AS t(x, y, z))
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`DEFAULT`",
+    "proposal" : "`x`, `y`, `z`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 52,
+    "stopIndex" : 58,
+    "fragment" : "DEFAULT"
+  } ]
+}
+
+
+-- !query
+DROP TEMPORARY VARIABLE star_a
+-- !query analysis
+DropVariable false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.star_a
+
+
+-- !query
+DROP TEMPORARY VARIABLE star_b
+-- !query analysis
+DropVariable false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.star_b
+
+
+-- !query
+DROP TEMPORARY VARIABLE star_c
+-- !query analysis
+DropVariable false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.star_c
+
+
+-- !query
 DECLARE OR REPLACE VARIABLE nullif_default INT DEFAULT nullif(1, 2)
 -- !query analysis
 CreateVariable default(cast(nullif(1, 2) as int), sql='nullif(1, 2)'), true
