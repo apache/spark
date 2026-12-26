@@ -23,6 +23,7 @@ import shutil
 import tempfile
 import unittest
 import warnings
+from collections import UserList
 from contextlib import redirect_stdout
 from decimal import Decimal
 
@@ -1370,6 +1371,30 @@ class DataFrameTestsMixin:
 
     def test_isinstance_dataframe(self):
         self.assertIsInstance(self.spark.range(1), DataFrame)
+
+    def test_writer_column_sequences(self):
+        df = self.spark.range(1).withColumn("payload", functions.lit("x"))
+        for names in (("id",), UserList(["id"])):
+            with self.subTest(container=type(names).__name__):
+                writer = df.write
+                self.assertIs(writer.partitionBy(names), writer)
+                writer = df.write
+                self.assertIs(writer.clusterBy(names), writer)
+                writer = df.write
+                self.assertIs(writer.bucketBy(2, names).sortBy(names), writer)
+
+        if not is_remote():
+            # A remote Connect server may not share the client's filesystem.
+            with tempfile.TemporaryDirectory() as path:
+                destination = os.path.join(path, "partitioned")
+                df.write.partitionBy(UserList(["id"])).parquet(destination)
+                self.assertTrue(os.path.isdir(os.path.join(destination, "id=0")))
+
+        streaming = self.spark.readStream.format("rate").load()
+        writer = streaming.writeStream
+        self.assertIs(writer.partitionBy(UserList(["value"])), writer)
+        writer = streaming.writeStream
+        self.assertIs(writer.clusterBy(UserList(["value"])), writer)
 
     def test_local_checkpoint_dataframe(self):
         with io.StringIO() as buf, redirect_stdout(buf):
