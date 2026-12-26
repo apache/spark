@@ -437,9 +437,9 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
 
   /**
    * What `after`, the conjunct `before` with constants in, folds to with the foldable columns of
-   * the filter's child in, if either of them changed it. One that
-   * [[ExprUtils.canEvaluateUnconditionally]] accepts is not folded, as it can not fail, and the
-   * constants make it FALSE once they are in the condition, in this or a later iteration.
+   * the filter's child in, if either of them changed it. One that [[cannotFail]] accepts is not
+   * folded, as it can not fail, and the constants make it FALSE once they are in the condition, in
+   * this or a later iteration.
    */
   private def foldChanged(
       before: Expression,
@@ -449,7 +449,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
     val withFoldables = columns.replaceFoldables(after)
     if (withFoldables.fastEquals(before)) {
       NotChecked
-    } else if (ExprUtils.canEvaluateUnconditionally(withFoldables)) {
+    } else if (cannotFail(withFoldables)) {
       FoldsTo(withFoldables)
     } else {
       simplify(withFoldables) match {
@@ -519,13 +519,13 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
 
   /**
    * Whether `e` gives equal results for equal children, if it does not fail, so that a child can
-   * be replaced with a value equal to it: an operator that [[ExprUtils.isTotalOperator]] accepts,
-   * or binary arithmetic, which can fail in ANSI mode, but whose results, or failures, are
-   * equal for -0.0 and 0.0, e.g. a division by either zero fails, although they may differ in the
-   * sign of a zero, which only an operator above it that this rejects can tell apart.
+   * be replaced with a value equal to it: an operator that [[isTotalOperator]] accepts, or binary
+   * arithmetic, which can fail in ANSI mode, but whose results, or failures, are equal for -0.0
+   * and 0.0, e.g. a division by either zero fails, although they may differ in the sign of a zero,
+   * which only an operator above it that this rejects can tell apart.
    */
   private def keepsEqualValues(e: Expression): Boolean =
-    ExprUtils.isTotalOperator(e) || e.isInstanceOf[BinaryArithmetic]
+    isTotalOperator(e) || e.isInstanceOf[BinaryArithmetic]
 
   /**
    * Simplifies `e` with [[ConstantFolding]] and the other rules of the operator optimization
@@ -668,7 +668,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
       def replace(e: Expression): Expression = e match {
         case a: AttributeReference if canReplace(a) => constantsMap(a)
         case _: And | _: Or | _: Coalesce | _: In => replaceOperands(e, replace)
-        case _ if ExprUtils.isTotalOperator(e) => e.mapChildren(replace)
+        case _ if isTotalOperator(e) => e.mapChildren(replace)
         case _ if e.references.nonEmpty && e.references.forall(canFold) =>
           fold(e.transform { case a: AttributeReference if canFold(a) => foldConstants(a) })
             .getOrElse(e)
@@ -680,7 +680,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
       case b: BinaryComparison if predicates.contains(b) => b
       case b: BinaryComparison => replaceInComparison(b)
       case _: And | _: Or | _: Coalesce | _: In => replaceOperands(e, replaceInCondition)
-      case _ if ExprUtils.isTotalOperator(e) => e.mapChildren(replaceInCondition)
+      case _ if isTotalOperator(e) => e.mapChildren(replaceInCondition)
       // The children of these include the comparisons of a pulled up correlated condition.
       case _: InSubquery | _: ListQuery | _: Exists => e.mapChildren(replaceInCondition)
       case _ => e
@@ -705,7 +705,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
         // subexpression elimination of `FilterExec` computes the cast ahead of the OR.
         val newChild = if (laterCanFail) child else f(child)
         (newChild :: laterChildren,
-          laterCanFail || !ExprUtils.canEvaluateUnconditionally(newChild))
+          laterCanFail || !cannotFail(newChild))
     }
     e.withNewChildren(newChildren)
   }
@@ -798,11 +798,11 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * The columns of `plan` that can fail, i.e. those that a projection at its top, or below the
    * filters, samples, limits, offsets, sorts, joins, lateral joins, unions, CTEs that are not
    * inlined and projections there, or, for a reference to a CTE there, in its definition, computes
-   * with a deterministic expression that [[ExprUtils.canEvaluateUnconditionally]] rejects or that
-   * reads such a column, or passes such a column through, the result columns of an aggregation
-   * with grouping keys there whose expression, with each aggregate function taken as its value, is
-   * deterministic and rejected by it, and those that a serializer from objects there computes with
-   * such an expression.
+   * with a deterministic expression that [[cannotFail]] rejects or that reads such a column, or
+   * passes such a column through, the result columns of an aggregation with grouping keys there
+   * whose expression, with each aggregate function taken as its value, is deterministic and
+   * rejected by it, and those that a serializer from objects there computes with such an
+   * expression.
    * Under whole-stage codegen, the projection computes a deterministic column for a row only when
    * a conjunct of the filter above first reads it, unless its subexpression elimination computes
    * it up front, and `PushPredicateThroughNonJoin` pushes a conjunct below the projection with the
@@ -834,7 +834,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
           val below = failableColumnsOf(child, cache)
           AttributeSet(projectList.collect {
             case a: Alias if a.child.deterministic &&
-                (!ExprUtils.canEvaluateUnconditionally(a.child) ||
+                (!cannotFail(a.child) ||
                   a.child.references.exists(below.contains)) => a.toAttribute
             case a: Attribute if below.contains(a) => a
           })
@@ -858,7 +858,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
         case s: SerializeFromObject =>
           AttributeSet(s.serializer.collect {
             case a: Alias if a.child.deterministic &&
-                !ExprUtils.canEvaluateUnconditionally(a.child) => a.toAttribute
+                !cannotFail(a.child) => a.toAttribute
           })
         case u: Union =>
           val children = u.children.map(c => (c.output, failableColumnsOf(c, cache)))
@@ -872,7 +872,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
             case a: Alias =>
               val result = a.child.transform { case e: AggregateExpression => e.resultAttribute }
               Some(a.toAttribute).filter(_ =>
-                result.deterministic && !ExprUtils.canEvaluateUnconditionally(result))
+                result.deterministic && !cannotFail(result))
             case _ => None
           })
         case _ => AttributeSet.empty
@@ -891,6 +891,37 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
         .getOrElse(AttributeMap.empty)
     }
 
+  /**
+   * [[ExprUtils.isTotalOperator]] and [[ExprUtils.canEvaluateUnconditionally]], but with a cast
+   * between a boolean and a number in ANSI mode counted as one that can fail, as the check counted
+   * it before SPARK-63112. This rule decides by them where to put the constants, whether to move
+   * the equalities first, which columns below can fail and whether to fold a conjunct with the
+   * foldable columns below in, and counting such a cast as one that can not fail changes these in
+   * ways that fail queries that succeeded before, e.g.
+   * `10 / b > 0 AND CAST(a AS BOOLEAN) AND a = 2`, where `a = 2` is moved first only while the
+   * cast counts as one that can fail, or `CAST(10 / x > 1 AND id > 5 AS INT) = y AND id = 7`,
+   * where `id = 7` is moved first only while the constant does not go into `id > 5` under the
+   * cast. So this rule keeps counting the cast as before, which relies on `Cast.isTotalCast`
+   * leaving out the casts between a boolean and a decimal of a negative scale outside TRY mode.
+   * The other rules, e.g. `InferFiltersFromConstraints` and `PredicateHelper.failableOutput`, and
+   * the ones that [[simplify]] runs use the check of `ExprUtils` itself, which can make the latter
+   * return an equivalent condition that evaluates other operands, e.g. `b AND c` instead of
+   * `NOT a AND b` for `(a OR b) AND c`, where `a` is `NOT c`, `c` is not nullable and `b` is such
+   * a cast, which only `ExprUtils` counts as one that can not fail.
+   */
+  private def isTotalOperator(e: Expression): Boolean =
+    ExprUtils.isTotalOperator(e) && !isAnsiCastBetweenBooleanAndNumber(e)
+
+  private def cannotFail(e: Expression): Boolean =
+    ExprUtils.canEvaluateUnconditionally(e) &&
+      !(e.containsPattern(CAST) && e.exists(isAnsiCastBetweenBooleanAndNumber))
+
+  private def isAnsiCastBetweenBooleanAndNumber(e: Expression): Boolean = e match {
+    case c: Cast =>
+      c.evalMode == EvalMode.ANSI && Cast.isBetweenBooleanAndNumber(c.child.dataType, c.dataType)
+    case _ => false
+  }
+
   /** The columns of the child of a filter that can fail, and the foldable ones. */
   private class FailableColumns(
       failableColumns: => AttributeSet,
@@ -899,15 +930,15 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
     private lazy val foldable: AttributeMap[Alias] = foldableColumns
 
     /**
-     * [[ExprUtils.canEvaluateUnconditionally]] of `e`, which must also not read a column that can
-     * fail. This gives the result of checking `e` with the expressions of the deterministic
-     * columns substituted, and the non-deterministic ones kept as attributes, as the check
-     * accepts an expression only if it accepts each of its children, by their types, which a
-     * column shares with its expression. It does not build that expression, which doubles with
-     * every projection that reads a column twice.
+     * [[cannotFail]] of `e`, which must also not read a column that can fail. This gives the
+     * result of checking `e` with the expressions of the deterministic columns substituted, and
+     * the non-deterministic ones kept as attributes, as the check accepts an expression only if it
+     * accepts each of its children, by their types, which a column shares with its expression. It
+     * does not build that expression, which doubles with every projection that reads a column
+     * twice.
      */
     def canEvaluateUnconditionally(e: Expression): Boolean =
-      ExprUtils.canEvaluateUnconditionally(e) && !reads(e)
+      cannotFail(e) && !reads(e)
 
     /** Whether `e` reads a column that can fail. */
     def reads(e: Expression): Boolean = failable.nonEmpty && e.references.exists(failable.contains)

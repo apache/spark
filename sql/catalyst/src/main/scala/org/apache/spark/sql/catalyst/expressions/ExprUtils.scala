@@ -300,9 +300,10 @@ object ExprUtils extends EvalHelper with QueryErrorsBase {
    * duplicate key.
    * Being total is more than not raising: `InferFiltersFromConstraints` and `ConstantPropagation`
    * replace an attribute with a value equal to it under the operators this check accepts
-   * (`isTotalOperator`), so e.g. a cast of a value with a FLOAT or DOUBLE in it to a type with a
-   * STRING or a VARIANT in it is left out, although it can not fail: it tells -0.0 from 0.0,
-   * which are equal.
+   * (`isTotalOperator`; `ConstantPropagation` leaves out the casts between booleans and numbers
+   * in ANSI mode, see its own `isTotalOperator`), so e.g. a cast of a value with a FLOAT or DOUBLE
+   * in it to a type with a STRING or a VARIANT in it is left out, although it can not fail: it
+   * tells -0.0 from 0.0, which are equal.
    * Anything else (other functions, UDFs, nested IF/CASE WHEN, ...) conservatively returns false.
    * On top of that, the expression must be deterministic and must not contain subqueries.
    *
@@ -326,8 +327,9 @@ object ExprUtils extends EvalHelper with QueryErrorsBase {
    * their current types. Each expression declares it itself, see [[Expression.isTotal]]: one that
    * is always total mixes in [[NoThrow]], and one that is total only for some input types or in
    * some eval modes, such as [[Cast]] and the arithmetic expressions, overrides the method.
-   * `ConstantPropagation` replaces a child with a value equal to it under such an expression, so
-   * it must also give equal results for equal children, e.g. a cast of a DOUBLE to a STRING is
+   * `ConstantPropagation` replaces a child with a value equal to it under such an expression (but
+   * a cast between a boolean and a number in ANSI mode, see its own `isTotalOperator`), so it must
+   * also give equal results for equal children, e.g. a cast of a DOUBLE to a STRING is
    * left out, as it tells -0.0 from 0.0, and so is a cast of a UDT. Strings of a non-binary
    * collation are guarded by the callers instead.
    */
