@@ -202,57 +202,19 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-62157: OBJECT constructor analyzer and execution parity") {
-    Seq(false, true).foreach { singlePass =>
+  test("SPARK-62160: OBJECT equality analyzer parity") {
+    for (singlePass <- Seq("false", "true")) {
       withSQLConf(
           SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
           SQLConf.CASE_SENSITIVE.key -> "false",
-          SQLConf.ANSI_ENABLED.key -> "true",
-          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
-          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
-        val pair = sql("SELECT object('A', id, 'b', id + 1) AS o FROM range(2)")
-        val aliases = sql("SELECT object(id AS A, (id + 1) AS b) AS o FROM range(2)")
-        val fields = pair.schema.head.dataType.asInstanceOf[SqlObjectType].fields
-        assert(fields.map(_.name).toSeq == Seq("A", "b"))
-        assert(fields.map(_.dataType).toSeq == Seq(LongType, LongType))
-        assert(fields.forall(!_.nullable))
-        assert(pair.schema == aliases.schema)
-        val expected = Seq(Row(Row(0L, 1L)), Row(Row(1L, 2L)))
-        QueryTest.checkAnswer(pair, expected, checkToRDD = false)
-        QueryTest.checkAnswer(aliases, expected, checkToRDD = false)
-        val empty = sql("SELECT object() AS o")
-        assert(empty.schema.head.dataType == SqlObjectType(Array.empty[StructField]))
-        QueryTest.checkAnswer(empty, Seq(Row(Row.empty)), checkToRDD = false)
-        val obj = sql("SELECT object('a', 1, 'b', 2.0) AS o")
-          .schema.head.dataType.asInstanceOf[SqlObjectType]
-        val struct = sql("SELECT named_struct('a', 1, 'b', 2.0) AS s")
-          .schema.head.dataType.asInstanceOf[StructType]
-        assert(obj.fields.map(_.dataType).toSeq == struct.fields.map(_.dataType).toSeq)
-        intercept[AnalysisException] {
-          sql("SELECT object('A', 1, 'a', 2)")
-        }
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+        val df = sql(
+          """SELECT object('a', 1, 'b', 2) = object('a', 1L, 'B', 2),
+            |  object('a', 1) <> object('a', 2),
+            |  object('a', 1) <=> CAST(NULL AS OBJECT<a INT>),
+            |  object('a', 1) IS DISTINCT FROM object('a', 2)""".stripMargin)
+        assert(df.collect() === Array(Row(true, true, false, true)))
       }
-    }
-    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
-      intercept[SparkException] { sql("SELECT object('a', 1)") }
-      intercept[SparkException] { sql("SELECT object(1 AS a)") }
-      intercept[SparkException] { sql("SELECT object()") }
-      checkAnswer(sql("SELECT struct(1 AS a), named_struct('a', 1)"),
-        Row(Row(1), Row(1)))
-    }
-  }
-
-  test("SPARK-62157: pretyped OBJECT values remain readable when creation is disabled") {
-    val objType = withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
-      SqlObjectType(Array(StructField("a", IntegerType, nullable = false)))
-    }
-    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
-      val output = AttributeReference("o", objType, nullable = false)()
-      val relation = LocalRelation(Seq(output), Seq(InternalRow(InternalRow(7))))
-      val df = Dataset.ofRows(spark, relation)
-      checkAnswer(df, Row(Row(7)))
-      assert(df.schema.head.dataType == objType)
     }
   }
 

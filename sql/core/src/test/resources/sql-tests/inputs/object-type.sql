@@ -94,3 +94,21 @@ SELECT o FROM (SELECT object('a', 1) AS o) ORDER BY o;
 -- ASSERT ERROR: explicit CAST between distinct OBJECT types stays rejected.
 SELECT CAST(object('a', 1) AS OBJECT<a BIGINT>);
 SELECT CAST(CAST(NULL AS OBJECT<a INT>) AS OBJECT<a BIGINT>);
+
+-- Optimizer nullability changes on one side of an OBJECT equality keep the plan valid.
+SELECT object('a', r.id) = object('a', IF(l.id = 1, NULL, l.id))
+  FROM range(3) l LEFT JOIN range(3) r ON l.id = r.id WHERE r.id >= 0
+  ORDER BY l.id;
+SELECT object('a', IF(1 = 1, id, NULL)) = object('a', IF(id = 1, NULL, id))
+  FROM range(3) ORDER BY id;
+SELECT l.id
+  FROM range(3) l JOIN range(3) r
+    ON object('a', IF(1 = 1, l.id, NULL)) = object('a', IF(r.id = 1, NULL, r.id))
+  ORDER BY l.id;
+
+-- NULLIF and USING with OBJECT equality.
+SELECT NULLIF(object('a', 1), object('a', 1)), NULLIF(object('a', 1), object('a', 2));
+SELECT o FROM (SELECT object('a', 1) AS o) l JOIN (SELECT object('a', 1L) AS o) r USING (o);
+
+-- ASSERT ERROR: OBJECT nested inside ARRAY or STRUCT is not yet comparable for equality.
+SELECT array(object('a', 1)) = array(object('a', 1));

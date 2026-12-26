@@ -1170,8 +1170,15 @@ abstract class BinaryComparison extends BinaryOperator with Predicate {
   override def inputType: AbstractDataType = AnyDataType
 
   // For value comparison, the struct field name and nullability does not matter.
-  protected override def sameType(left: DataType, right: DataType): Boolean = {
-    DataType.equalsStructurally(left, right, ignoreNullability = true)
+  // For OBJECT, attribute names must match in order, while attribute nullability does not matter.
+  protected override def sameType(left: DataType, right: DataType): Boolean = (left, right) match {
+    case (SqlObjectType(lFields), SqlObjectType(rFields)) =>
+      lFields.length == rFields.length &&
+        lFields.zip(rFields).forall { case (l, r) =>
+          l.name == r.name && sameType(l.dataType, r.dataType)
+        }
+    case _ =>
+      DataType.equalsStructurally(left, right, ignoreNullability = true)
   }
 
   final override val nodePatterns: Seq[TreePattern] = Seq(BINARY_COMPARISON)
