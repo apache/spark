@@ -2709,6 +2709,13 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
                 UserDefinedFunction(plus_one, LongType(), deterministic=False).transpiled
             )
 
+            # SPARK-62824: Registration must not re-enable transpilation.
+            with self.temp_func("plus_one"):
+                wrapped = UserDefinedFunction(plus_one, LongType())._wrapped()
+                wrapped.asNondeterministic()
+                registered = self.spark.udf.register("plus_one", wrapped)
+                self.assertFalse(registered.transpiled)
+
     def test_udf_transpile_bool_and_binary_params(self):
         # bool/bytes annotations map to the "bool"/"binary" categories and match
         # Boolean/Binary columns. Identity and same-category comparison transpile

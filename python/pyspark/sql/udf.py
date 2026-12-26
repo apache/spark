@@ -728,6 +728,12 @@ class UserDefinedFunction:
         def wrapper(*args: "ColumnOrName", **kwargs: "ColumnOrName") -> Column:
             return self(*args, **kwargs)
 
+        @functools.wraps(self.asNondeterministic)
+        def asNondeterministic() -> "UserDefinedFunctionLike":
+            self.asNondeterministic()
+            wrapper.deterministic = self.deterministic  # type: ignore[attr-defined]
+            return self._wrapped()
+
         wrapper.__name__ = self._name
         wrapper.__module__ = (
             self.func.__module__
@@ -740,9 +746,7 @@ class UserDefinedFunction:
         wrapper.evalType = self.evalType  # type: ignore[attr-defined]
         wrapper.deterministic = self.deterministic  # type: ignore[attr-defined]
         wrapper.bufferSchema = self.bufferSchema  # type: ignore[attr-defined]
-        wrapper.asNondeterministic = functools.wraps(  # type: ignore[attr-defined]
-            self.asNondeterministic
-        )(lambda: self.asNondeterministic()._wrapped())
+        wrapper.asNondeterministic = asNondeterministic  # type: ignore[attr-defined]
         wrapper._unwrapped = self  # type: ignore[attr-defined]
         return wrapper  # type: ignore[return-value]
 

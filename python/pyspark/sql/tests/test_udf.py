@@ -205,6 +205,15 @@ class BaseUDFTestsMixin:
         deterministic = df._jdf.logicalPlan().projectList().head().deterministic()
         self.assertFalse(deterministic)
 
+    def test_register_nondeterministic_udf_in_place(self):
+        # SPARK-62824: Registration must honor asNondeterministic() without reassignment.
+        with self.temp_func("add_one"):
+            add_one = udf(lambda x: x + 1, LongType(), useArrow=False)
+            add_one.asNondeterministic()
+            registered = self.spark.udf.register("add_one", add_one)
+            self.assertFalse(add_one.deterministic)
+            self.assertFalse(registered.deterministic)
+
     def test_nondeterministic_udf_in_aggregate(self):
         with self.quiet():
             self.check_nondeterministic_udf_in_aggregate()
