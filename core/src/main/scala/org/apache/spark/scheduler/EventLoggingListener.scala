@@ -288,6 +288,16 @@ private[spark] object EventLoggingListener extends Logging {
   // Dummy stage key used by driver in executor metrics updates
   val DRIVER_STAGE_KEY = (-1, -1)
 
+  // History Server listeners parse these local properties on replay. Exempt them from the
+  // key check only when absent from SparkConf. For keys in SparkConf, Utils.redact still
+  // checks both the key and the value.
+  private val REPLAYED_LOCAL_PROPERTY_KEYS = Set(
+    SparkContext.SPARK_JOB_DESCRIPTION,
+    SparkContext.SPARK_JOB_GROUP_ID,
+    SparkContext.SPARK_JOB_TAGS,
+    SparkContext.SPARK_SCHEDULER_POOL,
+    SparkContext.SQL_EXECUTION_ID_KEY)
+
   private[spark] def redactEvent(
       sparkConf: SparkConf,
       event: SparkListenerEnvironmentUpdate): SparkListenerEnvironmentUpdate = {
@@ -322,12 +332,22 @@ private[spark] object EventLoggingListener extends Logging {
       return properties
     }
     val redactedProperties = new Properties
-    // properties may contain some custom local properties such as stage/job description
-    // only properties in sparkConf need to be redacted.
     val (globalProperties, localProperties) = properties.asScala.toSeq.partition {
       case (key, _) => sparkConf.contains(key)
     }
-    (Utils.redact(sparkConf, globalProperties) ++ localProperties).foreach {
+    // Local properties hold free text such as the job description, so a value alone does not
+    // tell whether a property is sensitive. They also hold the SQL confs of the session, which
+    // may never have been in sparkConf. Redact a local property only when its key matches.
+    val redactionPattern = sparkConf.get(SECRET_REDACTION_PATTERN)
+    val redactedLocalProperties = localProperties.map { case (key, value) =>
+      if (!REPLAYED_LOCAL_PROPERTY_KEYS.contains(key) &&
+          redactionPattern.findFirstIn(key).isDefined) {
+        (key, Utils.REDACTION_REPLACEMENT_TEXT)
+      } else {
+        (key, value)
+      }
+    }
+    (Utils.redact(sparkConf, globalProperties) ++ redactedLocalProperties).foreach {
       case (key, value) => redactedProperties.setProperty(key, value)
     }
     redactedProperties
