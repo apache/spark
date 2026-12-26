@@ -47,7 +47,7 @@ import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregat
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2ScanRelation, GroupPartitionsExec}
 import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, EnsureRequirements, ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike, ValidateRequirements}
-import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, ShuffledHashJoinExec, ShuffledJoin, SortMergeJoinExec}
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, ShuffledHashJoinExec, ShuffledJoin, SortMergeAsOfJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.execution.metric.SQLMetricsTestUtils
 import org.apache.spark.sql.execution.ui.SparkPlanGraphNode
 import org.apache.spark.sql.execution.window.{Final, Partial, WindowGroupLimitExec, WindowGroupLimitMode}
@@ -3637,6 +3637,230 @@ class KeyGroupedPartitioningSuite
       assert(collectAllShuffles(second.queryExecution.executedPlan).size === 3,
         s"the transform template does not pair under b and c:\n" +
           s"${second.queryExecution.executedPlan}")
+    }
+  }
+
+  test("SPARK-63086: storage-partitioned as-of join " +
+      "cannot rely on byte buckets for collated keys") {
+    // The connector hashes the original bytes, so `c` and `C` fall into different buckets
+    // even though they match under UTF8_LCASE. Other keys keep both scans multi-partitioned.
+    withFunction(UnboundStringBucketFunction) {
+      val cols = Array(Column.create("id", StringType("UTF8_LCASE")), Column.create("t", LongType))
+      Seq("events", "quotes").foreach { name =>
+        createTable(name, cols, Array(bucket(32, "id")))
+      }
+      sql("INSERT INTO testcat.ns.events VALUES ('a', 7), ('b', 8), ('c', 9), ('d', 10)")
+      sql("INSERT INTO testcat.ns.quotes VALUES ('A', 3), ('B', 4), ('C', 5), ('d', 6)")
+      withSQLConf(
+          SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTITION_FILTER_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "false",
+          SQLConf.SHUFFLE_PARTITIONS.key -> "5") {
+        val df = sql(
+          """SELECT l.id, r.t FROM testcat.ns.events l LEFT ASOF JOIN testcat.ns.quotes r
+            |MATCH_CONDITION (l.t >= r.t) ON l.id = r.id""".stripMargin)
+        checkAnswer(df, Seq(Row("a", 3L), Row("b", 4L), Row("c", 5L), Row("d", 6L)))
+        val plan = df.queryExecution.executedPlan
+        assert(collectAllShuffles(plan).size == 2, plan)
+        assert(satisfiesRequirements(plan))
+      }
+    }
+  }
+
+  test("SPARK-63086: storage-partitioned as-of join " +
+      "without equi-keys requires all tuples on each side") {
+    val cols = Array(Column.create("id", LongType), Column.create("t", LongType))
+    Seq("events", "quotes").foreach { name =>
+      createTable(name, cols, Array(identity("id")))
+    }
+    // Both scans report the same ids, but each event's closest quote has the other id.
+    sql("INSERT INTO testcat.ns.events VALUES (1, 7), (2, 4)")
+    sql("INSERT INTO testcat.ns.quotes VALUES (1, 3), (2, 6)")
+    withSQLConf(
+        SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+      val df = sql(
+        """SELECT l.id, r.id, r.t FROM testcat.ns.events l LEFT ASOF JOIN testcat.ns.quotes r
+          |MATCH_CONDITION (l.t >= r.t)""".stripMargin)
+      checkAnswer(df, Seq(Row(1L, 2L, 6L), Row(2L, 1L, 3L)))
+      val plan = df.queryExecution.executedPlan
+      val scans = collectScans(plan)
+      assert(scans.size == 2 && scans.forall(_.outputPartitioning.isInstanceOf[KeyedPartitioning]),
+        plan)
+      assert(collectAllShuffles(plan).map(_.outputPartitioning) ==
+        Seq(physical.SinglePartition, physical.SinglePartition), plan)
+      assert(collectAllGroupPartitions(plan).isEmpty, plan)
+      assert(satisfiesRequirements(plan))
+    }
+  }
+
+  test("SPARK-63086: storage-partitioned as-of join " +
+      "aligns different key sets and orders each group") {
+    val cols = Array(Column.create("id", LongType), Column.create("t", LongType))
+    Seq("events", "quotes").foreach { name =>
+      createTable(name, cols, Array(identity("id")))
+    }
+    sql("INSERT INTO testcat.ns.events VALUES (1, 7), (1, 2), (2, 5), (3, 6)")
+    // The nearest match can come from either split of the same partition key.
+    sql("INSERT INTO testcat.ns.quotes VALUES (1, 5), (3, 8), (4, 1)")
+    sql("INSERT INTO testcat.ns.quotes VALUES (1, 1), (1, 9), (3, 6)")
+    val matched = Seq(Row(1L, 7L, 5L), Row(1L, 2L, 1L), Row(3L, 6L, 6L))
+    def check(
+        join: String,
+        filterKeys: Boolean,
+        expectedPartitions: Int,
+        partial: Boolean,
+        extra: Seq[Row] = Nil): Unit = {
+      withSQLConf(
+          SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTITION_FILTER_ENABLED.key -> filterKeys.toString,
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> partial.toString,
+          SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "false",
+          SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+        val df = sql(
+          s"""SELECT l.id, l.t, r.t FROM testcat.ns.events l $join ASOF JOIN testcat.ns.quotes r
+             |MATCH_CONDITION (l.t >= r.t) ON l.id = r.id""".stripMargin)
+        val expected = if (join == "LEFT") {
+          matched :+ Row(2L, 5L, null)
+        } else {
+          matched
+        }
+        checkAnswer(df, expected ++ extra)
+        val plan = df.queryExecution.executedPlan
+        assert(satisfiesRequirements(plan))
+        assert(collectAllShuffles(plan).isEmpty, plan)
+        val groups = collectAllGroupPartitions(plan)
+        assert(groups.size == 2 && groups.forall(_.ungroupingOrigin.isEmpty), plan)
+        val joins = collect(plan) { case j: SortMergeAsOfJoinExec => j }
+        assert(joins.size == 1, plan)
+        assert(joins.head.children.forall(_.outputPartitioning.numPartitions == expectedPartitions),
+          plan)
+      }
+    }
+    Seq(false, true).foreach { partial =>
+      check("LEFT", filterKeys = false, expectedPartitions = 4, partial = partial)
+      check("LEFT", filterKeys = true, expectedPartitions = 3, partial = partial)
+      check("INNER", filterKeys = true, expectedPartitions = 2, partial = partial)
+    }
+    // Make the right side smaller so a LEFT join could replicate it across left splits.
+    sql("INSERT INTO testcat.ns.events VALUES (1, 3), (1, 4), (1, 6), (1, 8)")
+    check("LEFT", filterKeys = true, expectedPartitions = 3, partial = true,
+      extra = Seq(Row(1L, 3L, 1L), Row(1L, 4L, 1L), Row(1L, 6L, 5L), Row(1L, 8L, 5L)))
+  }
+
+  test("SPARK-63086: storage-partitioned as-of join projects and reorders partition keys") {
+    val cols = Array(Column.create("a", LongType), Column.create("z", LongType),
+      Column.create("t", LongType))
+    createTable("l", cols, Array(identity("a"), identity("z"), identity("t")))
+    createTable("r", cols, Array(identity("z"), identity("a")))
+    sql("INSERT INTO testcat.ns.l VALUES (1, 2, 7), (1, 2, 2), (2, 1, 7), (3, 1, 9)")
+    sql("INSERT INTO testcat.ns.r VALUES (1, 2, 1), (1, 2, 6), (2, 1, 8), (4, 1, 3)")
+    withSQLConf(
+        SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false",
+        SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_DISTRIBUTION.key -> "false",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+        SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+      val df = sql(
+        """SELECT l.a, l.t, r.t FROM testcat.ns.l l LEFT ASOF JOIN testcat.ns.r r
+          |MATCH_CONDITION (l.t <= r.t) ON l.a = r.a AND l.z = r.z""".stripMargin)
+      checkAnswer(df, Seq(Row(1L, 7L, null), Row(1L, 2L, 6L), Row(2L, 7L, 8L), Row(3L, 9L, null)))
+      val plan = df.queryExecution.executedPlan
+      assert(satisfiesRequirements(plan))
+      assert(collectAllShuffles(plan).isEmpty, plan)
+      assert(collectAllGroupPartitions(plan).flatMap(_.joinKeyPositions).toSet ==
+        Set(Seq(0, 1), Seq(1, 0)), plan)
+    }
+  }
+
+  test("SPARK-63086: storage-partitioned as-of join reduces compatible transforms under AQE") {
+    // Both ids land in the same bucket. The closest quote must still match the event's id.
+    val cols = Array(Column.create("id", LongType), Column.create("t", LongType))
+    createTable("events", cols, Array(identity("id")))
+    createTable("quotes", cols, Array(bucket(4, "id")))
+    sql("INSERT INTO testcat.ns.events VALUES (1, 8), (5, 6), (2, 4)")
+    sql("INSERT INTO testcat.ns.quotes VALUES (1, 3), (5, 7), (5, 5), (1, 8)")
+    withSQLConf(
+        SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false",
+        SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "false",
+        SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+      val df = sql(
+        """SELECT l.id, r.t FROM testcat.ns.events l LEFT ASOF JOIN testcat.ns.quotes r
+          |MATCH_CONDITION (l.t > r.t) ON l.id = r.id""".stripMargin)
+      checkAnswer(df, Seq(Row(1L, 3L), Row(5L, 5L), Row(2L, null)))
+      val plan = df.queryExecution.executedPlan
+      assert(satisfiesRequirements(plan))
+      assert(collectAllShuffles(plan).isEmpty, plan)
+      assert(collectAllGroupPartitions(plan).exists(_.reducers.isDefined), plan)
+    }
+  }
+
+  gridTest("SPARK-63086: storage-partitioned as-of join " +
+      "respects global partial clustering restrictions")(
+      Seq("compatible transforms", "one-side shuffle")) { mode =>
+    val reduce = mode == "compatible transforms"
+    val cols = Array(Column.create("id", LongType), Column.create("t", LongType))
+    createTable("events", cols, Array(bucket(8, "id")))
+    val quotePartitions = if (reduce) {
+      Array[Transform](bucket(4, "id"))
+    } else {
+      Array.empty[Transform]
+    }
+    createTable("quotes", cols, quotePartitions)
+    // Reducing from 8 to 4 buckets puts ids 1 and 5 together, but id 1 must not match id 5.
+    sql("INSERT INTO testcat.ns.events VALUES (1, 8), (5, 6), (2, 4)")
+    sql("INSERT INTO testcat.ns.quotes VALUES (1, 9), (5, 7), (5, 5), (2, 3)")
+    Seq(false, true).foreach { partial =>
+      withSQLConf(
+          SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.SHUFFLE_SPREAD_NULL_JOIN_KEYS_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> (!reduce).toString,
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> reduce.toString,
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> partial.toString,
+          SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "false",
+          SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+        val df = sql(
+          """SELECT l.id, r.t FROM testcat.ns.events l LEFT ASOF JOIN testcat.ns.quotes r
+            |MATCH_CONDITION (l.t > r.t) ON l.id = r.id""".stripMargin)
+        checkAnswer(df, Seq(Row(1L, null), Row(5L, 5L), Row(2L, 3L)))
+        val plan = df.queryExecution.executedPlan
+        assert(satisfiesRequirements(plan))
+        val shuffles = collectAllShuffles(plan)
+        val groups = collectAllGroupPartitions(plan)
+        val reducers = groups.count(_.reducers.exists(_.exists(_.isDefined)))
+        if (partial) {
+          // ASOF disables splitting locally, but the global setting still gates both paths.
+          assert(shuffles.size == 2, plan)
+          assert(shuffles.forall(_.outputPartitioning.isInstanceOf[physical.HashPartitioning]),
+            plan)
+          assert(reducers == 0, plan)
+        } else if (reduce) {
+          assert(shuffles.isEmpty, plan)
+          assert(reducers == 1, plan)
+        } else {
+          assert(shuffles.size == 1, plan)
+          assert(shuffles.head.outputPartitioning.isInstanceOf[KeyedPartitioning], plan)
+        }
+      }
     }
   }
 

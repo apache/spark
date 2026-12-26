@@ -31,7 +31,7 @@ import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
 import org.apache.spark.sql.execution.datasources.v2.GroupPartitionsExec
-import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, ShuffledJoin, SortMergeJoinExec}
+import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, ShuffledJoin, SortMergeAsOfJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -636,9 +636,12 @@ case class EnsureRequirements(
       right: SparkPlan,
       rightRequired: ClusteredDistribution): Option[Seq[SparkPlan]] = {
     parent match {
-      // A keyed alignment is planned for these two operators only. A `SortMergeAsOfJoinExec` is
-      // a `ShuffledJoin` and gets none: its matches are read in the order within a partition,
-      // which neither a spread side nor a repeating one preserves.
+      case asOf: SortMergeAsOfJoinExec if asOf.hasBinaryStableEquiKeys =>
+        // Splitting the right side can produce multiple local matches for one left row.
+        // Replicating the right side would keep all candidates together, but for now we
+        // only support fully grouped alignment for as-of joins.
+        checkKeyGroupCompatible(left, leftRequired, right, rightRequired, asOf.joinType,
+          allowPartialClustering = false)
       case smj: SortMergeJoinExec =>
         checkKeyGroupCompatible(left, leftRequired, right, rightRequired, smj.joinType)
       case sj: ShuffledHashJoinExec =>
@@ -653,7 +656,11 @@ case class EnsureRequirements(
       leftRequired: ClusteredDistribution,
       right: SparkPlan,
       rightRequired: ClusteredDistribution,
-      joinType: JoinType): Option[Seq[SparkPlan]] = {
+      joinType: JoinType,
+      allowPartialClustering: Boolean = true): Option[Seq[SparkPlan]] = {
+    val partialClusteringEnabled =
+      allowPartialClustering && conf.v2BucketingPartiallyClusteredDistributionEnabled
+
     // Plan from the children as their sources report them, stripping any grouping this rule put
     // there: the one the distribution step above just added, and on a re-run the aligned one an
     // earlier pass left behind. Everything below then lives in one index space, the source's raw
@@ -675,7 +682,7 @@ case class EnsureRequirements(
     // counts against skew, which only the push branch builds. And the pair has to be one this rule
     // would settle on anyway.
     val keepArrivedPairing = ((left ne rawLeft) || (right ne rawRight)) &&
-      !conf.v2BucketingPartiallyClusteredDistributionEnabled &&
+      !partialClusteringEnabled &&
       alreadyCoPartitioned(left, leftRequired, right, rightRequired)
     if (keepArrivedPairing) {
       return Some(Seq(left, right))
@@ -767,7 +774,7 @@ case class EnsureRequirements(
     // the end can still discard the result, when a node it builds gives up its keyed claim or two
     // marked sides lose their routing.
     val pushCommonValues =
-      (!compatibleAsIs || conf.v2BucketingPartiallyClusteredDistributionEnabled) &&
+      (!compatibleAsIs || partialClusteringEnabled) &&
         (conf.v2BucketingPushPartValuesEnabled ||
           conf.v2BucketingAllowKeysSubsetOfPartitionKeys)
     // Neither route lines the two sides up, so there is no pairing to commit to. Asked here rather
@@ -863,7 +870,7 @@ case class EnsureRequirements(
       // following, we calculate how many partitions that each distinct partition
       // value has, and pushdown the information to scans, so they can adjust their
       // final input partitions respectively.
-      if (conf.v2BucketingPartiallyClusteredDistributionEnabled) {
+      if (partialClusteringEnabled) {
         logInfo("Calculating partially clustered distribution for " +
             "storage-partitioned join")
 
