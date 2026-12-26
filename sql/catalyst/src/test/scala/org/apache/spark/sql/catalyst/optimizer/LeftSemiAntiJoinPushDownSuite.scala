@@ -712,6 +712,31 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     comparePlans(Optimize.execute(query(oneKey)), query(oneKey))
   }
 
+  test("SPARK-63326: a column that is not a constant on every row is a join key") {
+    def literal: LogicalPlan = staticRelation($"d".int).select($"d", Literal(1).as("k"))
+    def semiOver(staticSide: LogicalPlan, condition: Expression,
+        right: LogicalPlan = streamingRelation($"a".int)): LogicalPlan = staticSide
+      .join(streamingRelation($"e".int), joinType = Inner, Some($"d" === $"e"))
+      .join(right, joinType = LeftSemi, condition = Some(condition)).analyze
+    // A Union takes its columns from its first child, so a literal there is not a constant.
+    def union: LogicalPlan = Union(Seq(literal,
+      staticRelation($"f".int).select($"f".as("d"), $"f".as("k"))))
+    val unionQuery = semiOver(union, $"a" === $"k")
+    comparePlans(Optimize.execute(unionQuery), unionQuery)
+    // The null-supplying side of an outer join outputs NULL for rows without a match.
+    def outer: LogicalPlan = staticRelation($"g".int)
+      .join(literal, joinType = LeftOuter, condition = Some($"g" === $"d"))
+      .select($"g".as("d"), $"k")
+    val outerQuery = semiOver(outer, $"a" === $"k")
+    comparePlans(Optimize.execute(outerQuery), outerQuery)
+    // A literal column of the right input stays a key: the plan of that input differs between
+    // micro-batches, so the decision does not read it.
+    def literalRight: LogicalPlan = streamingRelation($"b".int).select(Literal(1).as("a"))
+    val rightQuery = semiOver(staticRelation($"d".int).select($"d".as("d"), $"d".as("k")),
+      $"a" === $"k", literalRight)
+    comparePlans(Optimize.execute(rightQuery), rightQuery)
+  }
+
   test("SPARK-40628: Do not push complex left semi/anti join condition through project") {
     val originalQuery = testRelation
       .select(($"a" + 1).as("new_a"))

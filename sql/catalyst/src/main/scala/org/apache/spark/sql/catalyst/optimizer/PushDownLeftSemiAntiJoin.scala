@@ -216,41 +216,32 @@ object PushLeftSemiLeftAntiThroughJoin extends Rule[LogicalPlan] with PredicateH
 
   /**
    * Whether `join` has an equality between a column of each input that `StreamingJoinStrategy`
-   * can plan a stream-stream join with. A key that is a constant does not count: the optimizer
-   * moves its conjunct into a filter of one input, which leaves a join without a key, so the
-   * query would stop at its first micro-batch. A key is a constant when it is foldable once the
-   * columns that a projection or an aggregation below defines as constants are replaced, such as
-   * a column that is a literal.
+   * can plan a stream-stream join with. A key that is a constant of the left input does not
+   * count: the optimizer replaces such a column with its value, as `FoldablePropagation` does,
+   * and moves the equality into a filter, which leaves a join without a key, so the query would
+   * stop at its first micro-batch. The right input is not read: its plan differs between
+   * micro-batches, for example when its source has no data, so a decision that depended on it
+   * could change the stateful operators from one micro-batch to the next.
    */
   private def hasNonConstantEquiJoinKey(join: Join): Boolean = {
     ExtractEquiJoinKeys.unapply(join).exists {
-      case (_, leftKeys, rightKeys, _, _, left, right, _) =>
-        val constants = constantColumns(left) ++ constantColumns(right)
+      case (_, leftKeys, _, _, _, left, _, _) =>
+        val constants = foldableColumns(left)
         def isConstant(e: Expression): Boolean = e.transform {
-          case a: Attribute if constants.contains(a.exprId) => constants(a.exprId)
+          case a: Attribute if constants.contains(a) => constants(a).child
         }.foldable
-        leftKeys.zip(rightKeys).exists { case (l, r) => !isConstant(l) && !isConstant(r) }
+        // A key of the right input stays in the join, also when it is a literal column.
+        leftKeys.exists(l => !isConstant(l))
     }
   }
 
-  // The columns of `plan` that a projection or an aggregation defines as foldable expressions,
-  // by their expression ids.
-  private def constantColumns(plan: LogicalPlan): Map[ExprId, Expression] = {
-    var constants = Map.empty[ExprId, Expression]
-    def add(expressions: Seq[NamedExpression]): Unit = expressions.foreach {
-      case a: Alias =>
-        val resolved = a.child.transform {
-          case r: Attribute if constants.contains(r.exprId) => constants(r.exprId)
-        }
-        if (resolved.foldable) constants += a.exprId -> resolved
-      case _ =>
-    }
-    plan.foreachUp {
-      case p: Project => add(p.projectList)
-      case a: Aggregate => add(a.aggregateExpressions)
-      case _ =>
-    }
-    constants
+  // The columns of `plan` that `FoldablePropagation` finds foldable: those that a projection or
+  // an aggregation defines as foldable expressions, and that the plan passes on, which a Union
+  // and the null-supplying side of an outer join do not.
+  private def foldableColumns(plan: LogicalPlan): AttributeMap[Alias] = {
+    FoldablePropagation.propagateFoldablesFromChildren(
+      plan, plan.children.map(foldableColumns), withoutAliases = true)
+      .map(_._2).getOrElse(AttributeMap.empty[Alias])
   }
 
   /**
@@ -317,8 +308,8 @@ object PushLeftSemiLeftAntiThroughJoin extends Rule[LogicalPlan] with PredicateH
       // still moves the join, keeping the plan its state was written for. A join without an
       // equality between its inputs also keeps the earlier plan, as a stream-stream join needs
       // one to be planned (see `StreamingJoinStrategy`) and the query would otherwise stop at
-      // its first micro-batch. An equality with a constant, such as a literal column of the
-      // static side, is not one: the optimizer moves it into a filter.
+      // its first micro-batch. An equality with a constant of the left input, such as a literal
+      // column of the static side, is not one: the optimizer moves it into a filter.
       val isStatefulJoin = j.isStateful &&
         !conf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE) &&
         hasNonConstantEquiJoinKey(j)

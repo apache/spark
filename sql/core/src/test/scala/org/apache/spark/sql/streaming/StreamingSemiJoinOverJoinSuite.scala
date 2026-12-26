@@ -54,11 +54,13 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
       r: MemoryStream[(Int, Long)],
       condition: String,
       static: DataFrame = Seq((1, 100L)).toDF("sk", "sv")
-        .select($"sk", timestamp_seconds($"sv").as("st"))): DataFrame = {
+        .select($"sk", timestamp_seconds($"sv").as("st")),
+      literalRightKey: Boolean = false): DataFrame = {
     val left = a.toDF().toDF("k", "ts")
       .join(static, $"k" === $"sk").select($"sk".as("k"), $"st".as("t"))
+    val rightKey = if (literalRightKey) lit(1).as("rk") else $"rk"
     val right = r.toDF().toDF("rk", "rts")
-      .select($"rk", timestamp_seconds($"rts").as("rt"))
+      .select(rightKey, timestamp_seconds($"rts").as("rt"))
       .withWatermark("rt", "10 seconds")
     left.join(right, expr(condition), "left_semi").select($"k", $"t".cast("long"))
   }
@@ -173,15 +175,38 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
     withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
       val a = MemoryStream[(Int, Long)]
       val r = MemoryStream[(Int, Long)]
-      // The time of the static side is a literal, and its key is not.
-      val static = Seq(1, 2, 3).toDF("sk")
-        .select($"sk", timestamp_seconds(lit(100L)).as("st"))
-      testStream(semiJoinOverStaticJoin(a, r, withEquality, static))(
+      // The key of the static side is a literal, and its time is not.
+      val static = spark.range(1)
+        .select(lit(1).as("sk"), timestamp_seconds($"id" + 100).as("st"))
+      testStream(semiJoinOverStaticJoin(a, r,
+        "k = rk AND t = rt AND rt >= t AND rt <= t + interval 20 seconds", static))(
         AddData(a, (1, 50L)),
         AddData(r, (1, 100L)),
         CheckNewAnswer((1, 100L)),
         AddData(r, (1, 100L)),
         CheckNewAnswer(),
+        AddData(r, (1, 100L)),
+        CheckNewAnswer(),
+        semiJoinKeepsNoState(expected = false))
+    }
+  }
+
+  test("SPARK-63326: a literal key of the right input does not change the join between " +
+      "micro-batches") {
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      val a = MemoryStream[(Int, Long)]
+      val r = MemoryStream[(Int, Long)]
+      // The plan of r in a micro-batch in which it has no data has the literal folded into an
+      // empty relation, so a decision that read it would change the stateful join then.
+      testStream(semiJoinOverStaticJoin(a, r, withEquality, literalRightKey = true))(
+        AddData(a, (1, 50L)),
+        AddData(r, (1, 100L)),
+        CheckNewAnswer((1, 100L)),
+        semiJoinKeepsNoState(expected = false),
+        // r has no data.
+        AddData(a, (1, 60L)),
+        CheckNewAnswer((1, 100L)),
+        semiJoinKeepsNoState(expected = false),
         AddData(r, (1, 100L)),
         CheckNewAnswer(),
         semiJoinKeepsNoState(expected = false))

@@ -464,8 +464,13 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   there, where it keeps no state, so the query output the same left row again in every
   micro-batch in which the right input of the semi join had a match; now it outputs that row once.
   A semi join whose condition has no equality between a column of each of its inputs keeps the
-  earlier plan, as a stream-stream join needs an equality to run, so such a query keeps running and
-  can still output a row again; add an equality between the inputs to get the fix. Queries
+  earlier plan, as a stream-stream join needs an equality to run, and so does one whose every such
+  equality is with a column of the static side that the optimizer can replace with a constant
+  value, such as a literal column that the query selects from a table; such a query keeps running
+  and can still output a row again. A literal column of a local collection, such as one built with
+  `Seq(...).toDF()`, is not one, because the optimizer first computes it into the rows of the
+  collection, so an equality with it gets the fix. To get the fix, add an equality between the
+  inputs on a static-side column that the optimizer cannot replace with a constant value. Queries
   restarted from checkpoints written by earlier Spark versions keep moving the join as those
   versions did, so they keep running and keep outputting the repeated rows; to get the fix, start
   such a query from a new checkpoint. To keep the earlier plan in a new query, set the internal
