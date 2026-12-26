@@ -1923,6 +1923,13 @@
     },
     "sqlState" : "XX000"
   },
+  "CONNECT_UNSUPPORTED_SQL_RESULT" : {
+    "message" : [
+      "The SQL command finished, but this Spark Connect client cannot read results containing <typeName>.",
+      "Check any writes before retrying the command. Use a client that supports <typeName> to read these results."
+    ],
+    "sqlState" : "0A000"
+  },
   "CONSTRAINT_ALREADY_EXISTS" : {
     "message" : [
       "Constraint '<constraintName>' already exists. Please delete the existing constraint first.",

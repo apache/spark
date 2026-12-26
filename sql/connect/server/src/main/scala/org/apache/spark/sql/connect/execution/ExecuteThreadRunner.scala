@@ -241,7 +241,13 @@ private[connect] class ExecuteThreadRunner(executeHolder: ExecuteHolder) extends
       val observedMetrics: Map[String, Try[Seq[(Option[String], Any, Option[DataType])]]] = {
         executeHolder.observations.map { case (name, observation) =>
           name -> observation.future.value
-            .map(_.map(SparkConnectPlanExecution.toObservedMetricsValues))
+            .map(_.map { row =>
+              // A write may already have committed. Report an unsupported metric through
+              // its observation, without failing the entire operation.
+              val values = SparkConnectPlanExecution.toObservedMetricsValues(row)
+              values.foreach(_._3.foreach(dt => executeHolder.checkClientDataType(dt)))
+              values
+            })
             .getOrElse(Success(Seq.empty))
         }.toMap
       }
@@ -259,9 +265,6 @@ private[connect] class ExecuteThreadRunner(executeHolder: ExecuteHolder) extends
         }.toMap
       }
       if (observedMetrics.nonEmpty || accumulatedInPython.nonEmpty) {
-        observedMetrics.valuesIterator.foreach(_.foreach { values =>
-          values.foreach(_._3.foreach(executeHolder.checkClientDataType))
-        })
         executeHolder.responseObserver.onNext(
           SparkConnectPlanExecution
             .createObservedMetricsResponse(

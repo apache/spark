@@ -114,34 +114,6 @@ from pyspark.sql.types import (
 from pyspark.sql.utils import to_str
 
 
-def _check_uuid_to_string(value: Any, dt: DataType) -> None:
-    # LocalDataToArrowConversion normally stringifies arbitrary Python objects. UUID
-    # requires an explicit cast, including for strings nested in a user-provided schema.
-    if value is None or isinstance(value, str):
-        return
-    if isinstance(dt, StringType):
-        if isinstance(value, uuid.UUID):
-            raise PySparkTypeError(
-                errorClass="CANNOT_CONVERT_TYPE",
-                messageParameters={"from_type": "UUID", "to_type": "STRING"},
-            )
-    elif isinstance(dt, StructType):
-        if isinstance(value, (list, tuple)):
-            for item, field in zip(value, dt.fields):
-                _check_uuid_to_string(item, field.dataType)
-        elif isinstance(value, dict) or hasattr(value, "__dict__"):
-            fields = value if isinstance(value, dict) else vars(value)
-            for field in dt.fields:
-                _check_uuid_to_string(fields.get(field.name), field.dataType)
-    elif isinstance(dt, ArrayType) and isinstance(value, list):
-        for item in value:
-            _check_uuid_to_string(item, dt.elementType)
-    elif isinstance(dt, MapType) and isinstance(value, dict):
-        for key, item in value.items():
-            _check_uuid_to_string(key, dt.keyType)
-            _check_uuid_to_string(item, dt.valueType)
-
-
 def _replace_char_varchar_with_collation_preserving_string(
     data_type: DataType,
 ) -> DataType:
@@ -646,8 +618,29 @@ class SparkSession:
             special_types = (
                 {} if isinstance(schema, StructType) else _infer_pandas_special_types(data)
             )
-            if any(isinstance(dt, UuidType) for dt in special_types.values()):
-                self.client._check_uuid_support()
+            infer_pandas_dict_as_map = (
+                configs["spark.sql.execution.pandas.inferPandasDictAsMap"] == "true"
+            )
+            if not isinstance(schema, StructType):
+
+                def has_uuid(t: pa.DataType) -> bool:
+                    if pa.types.is_dictionary(t):
+                        return has_uuid(t.value_type)
+                    return isinstance(t, pa.UuidType) or any(
+                        has_uuid(t.field(i).type) for i in range(t.num_fields)
+                    )
+
+                if any(isinstance(dt, UuidType) for dt in special_types.values()):
+                    self.client._check_uuid_support()
+                for i, dtype in enumerate(data.dtypes):
+                    if isinstance(dtype, pd.ArrowDtype) and has_uuid(dtype.pyarrow_dtype):
+                        self.client._check_uuid_support()
+                        # With dictionary inference, let the normal schema path choose
+                        # a map or struct. Otherwise avoid pandas' NumPy dtype lookup.
+                        if schema is not None or not infer_pandas_dict_as_map:
+                            special_types[i] = from_arrow_type(
+                                dtype.pyarrow_dtype, prefer_timestamp_ntz
+                            )
 
             # If no schema supplied by user then get the names of columns only
             if schema is None:
@@ -657,9 +650,6 @@ class SparkSession:
                         errorClass="CANNOT_INFER_EMPTY_SCHEMA",
                         messageParameters={},
                     )
-                infer_pandas_dict_as_map = (
-                    configs["spark.sql.execution.pandas.inferPandasDictAsMap"] == "true"
-                )
                 if infer_pandas_dict_as_map:
                     struct = StructType()
                     pa_schema = pa.Schema.from_pandas(
@@ -712,16 +702,16 @@ class SparkSession:
                 # Any timestamps must be coerced to be compatible with Spark
                 spark_types = [
                     (
-                        TimestampType()
+                        special_types[i]
+                        if i in special_types
+                        else TimestampType()
                         if is_datetime64_dtype(t) or isinstance(t, pd.DatetimeTZDtype)
                         else DayTimeIntervalType()
                         if is_timedelta64_dtype(t)
                         else None
                     )
-                    for t in data.dtypes
+                    for i, t in enumerate(data.dtypes)
                 ]
-                for i, inferred in special_types.items():
-                    spark_types[i] = inferred
 
             safecheck = configs["spark.sql.execution.pandas.convertToArrowArraySafely"]
 
@@ -852,11 +842,14 @@ class SparkSession:
                 StructType,
                 _replace_char_varchar_with_collation_preserving_string(_schema),
             )
-            if isinstance(schema, DataType) and _has_type(arrow_compatible_schema, StringType):
-                for row in _data:
-                    _check_uuid_to_string(row, arrow_compatible_schema)
+
+            @functools.cache
+            def uuid_enabled() -> bool:
+                # Only query the setting if a UUID would otherwise be stringified.
+                return self.conf.get("spark.sql.uuidType.enabled", "false") == "true"
+
             _table = LocalDataToArrowConversion.convert(
-                _data, arrow_compatible_schema, prefers_large_types
+                _data, arrow_compatible_schema, prefers_large_types, uuid_enabled=uuid_enabled
             )
 
         # TODO: Beside the validation on number of columns, we should also check

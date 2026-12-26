@@ -511,11 +511,13 @@ class LiteralExpression(Expression):
 
     def to_plan(self, session: "SparkConnectClient") -> "proto.Expression":
         """Converts the literal expression to the literal in proto."""
+        return self._to_plan(session, root=True)
 
+    def _to_plan(self, session: "SparkConnectClient", *, root: bool) -> "proto.Expression":
         expr = self._create_proto_expression()
 
         has_uuid = _has_type(self._dataType, UuidType)
-        if has_uuid:
+        if root and has_uuid:
             if session is not None:
                 session._check_uuid_support()
             if self._value is None or isinstance(self._dataType, ArrayType):
@@ -567,7 +569,7 @@ class LiteralExpression(Expression):
                 expr.literal.array.element_type.CopyFrom(pyspark_types_to_proto_types(element_type))
             for v in self._value:
                 expr.literal.array.elements.append(
-                    LiteralExpression(v, element_type).to_plan(session).literal
+                    LiteralExpression(v, element_type)._to_plan(session, root=False).literal
                 )
         else:
             raise PySparkTypeError(
@@ -821,12 +823,12 @@ class PythonUDF:
         else:
             output_type = self._output_type
         expr = proto.PythonUDF()
-        expr.output_type.CopyFrom(pyspark_types_to_proto_types(output_type))
+        expr.output_type.CopyFrom(pyspark_types_to_proto_types(output_type, session))
         expr.eval_type = self._eval_type
         expr.command = CloudPickleSerializer().dumps((self._func, output_type))
         expr.python_ver = self._python_ver
         if self._buffer_type is not None:
-            expr.buffer_type.CopyFrom(pyspark_types_to_proto_types(self._buffer_type))
+            expr.buffer_type.CopyFrom(pyspark_types_to_proto_types(self._buffer_type, session))
         return expr
 
     def __repr__(self) -> str:
@@ -852,7 +854,7 @@ class JavaUDF:
         expr = proto.JavaUDF()
         expr.class_name = self._class_name
         if self._output_type is not None:
-            expr.output_type.CopyFrom(pyspark_types_to_proto_types(self._output_type))
+            expr.output_type.CopyFrom(pyspark_types_to_proto_types(self._output_type, session))
         expr.aggregate = self._aggregate
         return expr
 
@@ -1049,9 +1051,7 @@ class CastExpression(Expression):
         if isinstance(self._data_type, str):
             fun.cast.type_str = self._data_type
         else:
-            if session is not None and _has_type(self._data_type, UuidType):
-                session._check_uuid_support()
-            fun.cast.type.CopyFrom(pyspark_types_to_proto_types(self._data_type))
+            fun.cast.type.CopyFrom(pyspark_types_to_proto_types(self._data_type, session))
 
         if self._eval_mode is not None:
             if self._eval_mode == "legacy":

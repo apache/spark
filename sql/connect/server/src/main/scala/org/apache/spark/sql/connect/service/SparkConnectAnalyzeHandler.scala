@@ -65,8 +65,9 @@ private[connect] class SparkConnectAnalyzeHandler(
     val builder = proto.AnalyzePlanResponse.newBuilder()
     val userContext = request.getUserContext
 
-    // Pipeline has not yet supported eager analysis inside flow function.
-    if (PipelineAnalysisContextUtils.isInsidePipelineFlowFunction(userContext)) {
+    // Version and capability discovery reads server metadata without analyzing a user plan.
+    if (PipelineAnalysisContextUtils.isInsidePipelineFlowFunction(userContext) &&
+        request.getAnalyzeCase != proto.AnalyzePlanRequest.AnalyzeCase.SPARK_VERSION) {
       throw new AnalysisException("ATTEMPT_ANALYSIS_IN_PIPELINE_QUERY_FUNCTION", Map())
     }
 

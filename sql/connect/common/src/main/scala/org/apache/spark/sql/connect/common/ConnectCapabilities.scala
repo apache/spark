@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.connect.common
 
+import org.apache.spark.SparkUnsupportedOperationException
 import org.apache.spark.sql.errors.ExecutionErrors
 import org.apache.spark.sql.types.{DataType, UserDefinedType, UuidType}
 
@@ -25,13 +26,21 @@ private[connect] object ConnectCapabilities {
 
   // Check before sending a schema or Arrow payload. A client that only sees the underlying
   // fixed-size binary storage cannot distinguish UUID from ordinary bytes.
-  def checkUuidSupport(dataType: DataType, supported: => Boolean): Unit = {
+  def checkUuidSupport(
+      dataType: DataType,
+      supported: => Boolean,
+      commandExecuted: Boolean = false): Unit = {
     def containsUuid(dt: DataType): Boolean = dt.existsRecursively {
       case UuidType => true
       case udt: UserDefinedType[_] => containsUuid(udt.sqlType)
       case _ => false
     }
     if (containsUuid(dataType) && !supported) {
+      if (commandExecuted) {
+        throw new SparkUnsupportedOperationException(
+          errorClass = "CONNECT_UNSUPPORTED_SQL_RESULT",
+          messageParameters = Map("typeName" -> UuidType.sql))
+      }
       throw ExecutionErrors.unsupportedDataTypeError(UuidType)
     }
   }

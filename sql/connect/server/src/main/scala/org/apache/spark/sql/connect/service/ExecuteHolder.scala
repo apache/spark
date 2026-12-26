@@ -45,10 +45,11 @@ private[connect] class ExecuteHolder(
 
   val session = sessionHolder.session
 
-  def checkClientDataType(dt: DataType): Unit = {
+  def checkClientDataType(dt: DataType, commandExecuted: Boolean = false): Unit = {
     ConnectCapabilities.checkUuidSupport(
       dt,
-      request.getClientCapabilitiesList.contains(ConnectCapabilities.UUID))
+      request.getClientCapabilitiesList.contains(ConnectCapabilities.UUID),
+      commandExecuted)
   }
 
   /**

@@ -3340,7 +3340,8 @@ class SparkConnectPlanner private (
     if (isCommand || isSqlScript) {
       // Convert the results to Arrow.
       val schema = df.schema
-      executeHolder.checkClientDataType(schema)
+      // Scripts may already have committed writes before their final result type is known.
+      executeHolder.checkClientDataType(schema, commandExecuted = true)
       val maxBatchSize = (SparkEnv.get.conf.get(CONNECT_GRPC_ARROW_MAX_BATCH_SIZE) * 0.7).toLong
       val timeZoneId = session.sessionState.conf.sessionLocalTimeZone
       val largeVarTypes = session.sessionState.conf.arrowUseLargeVarTypes

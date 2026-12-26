@@ -1402,6 +1402,10 @@ class SparkConnectPlanTests(PlanOnlyTestFixture):
             LiteralExpression._to_value(literal)
         array = LiteralExpression._from_value([value, None]).to_plan(None).literal
         self.assertEqual(LiteralExpression._to_value(array), [value, None])
+        self.assertFalse(array.array.elements[1].HasField("data_type"))
+        nested = LiteralExpression._from_value([[value, None]]).to_plan(None).literal
+        self.assertFalse(nested.array.elements[0].HasField("data_type"))
+        self.assertEqual(LiteralExpression._to_value(nested), [[value, None]])
         non_nullable = ArrayType(UuidType(), False)
         empty = LiteralExpression([], non_nullable).to_plan(None).literal
         self.assertEqual(proto_schema_to_pyspark_data_type(empty.data_type), non_nullable)

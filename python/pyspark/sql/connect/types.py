@@ -15,7 +15,7 @@
 # limitations under the License.
 #
 import json
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import pyspark.sql.connect.proto as pb2
 from pyspark.errors import PySparkAssertionError, PySparkValueError
@@ -56,6 +56,9 @@ from pyspark.sql.types import (
     VariantType,
     YearMonthIntervalType,
 )
+
+if TYPE_CHECKING:
+    from pyspark.sql.connect.client.core import SparkConnectClient
 
 
 class UnparsedDataType(DataType):
@@ -127,7 +130,9 @@ class UnparsedDataType(DataType):
         )
 
 
-def pyspark_types_to_proto_types(data_type: DataType) -> pb2.DataType:
+def pyspark_types_to_proto_types(
+    data_type: DataType, session: Optional["SparkConnectClient"] = None
+) -> pb2.DataType:
     ret = pb2.DataType()
     if isinstance(data_type, NullType):
         ret.null.CopyFrom(pb2.DataType.NULL())
@@ -144,6 +149,8 @@ def pyspark_types_to_proto_types(data_type: DataType) -> pb2.DataType:
     elif isinstance(data_type, BooleanType):
         ret.boolean.CopyFrom(pb2.DataType.Boolean())
     elif isinstance(data_type, UuidType):
+        if session is not None:
+            session._check_uuid_support()
         ret.uuid.SetInParent()
     elif isinstance(data_type, BinaryType):
         ret.binary.CopyFrom(pb2.DataType.Binary())
@@ -187,18 +194,20 @@ def pyspark_types_to_proto_types(data_type: DataType) -> pb2.DataType:
         for field in data_type.fields:
             struct_field = pb2.DataType.StructField()
             struct_field.name = field.name
-            struct_field.data_type.CopyFrom(pyspark_types_to_proto_types(field.dataType))
+            struct_field.data_type.CopyFrom(pyspark_types_to_proto_types(field.dataType, session))
             struct_field.nullable = field.nullable
             if field.metadata is not None and len(field.metadata) > 0:
                 struct_field.metadata = json.dumps(field.metadata)
             struct.fields.append(struct_field)
         ret.struct.CopyFrom(struct)
     elif isinstance(data_type, MapType):
-        ret.map.key_type.CopyFrom(pyspark_types_to_proto_types(data_type.keyType))
-        ret.map.value_type.CopyFrom(pyspark_types_to_proto_types(data_type.valueType))
+        ret.map.key_type.CopyFrom(pyspark_types_to_proto_types(data_type.keyType, session))
+        ret.map.value_type.CopyFrom(pyspark_types_to_proto_types(data_type.valueType, session))
         ret.map.value_contains_null = data_type.valueContainsNull
     elif isinstance(data_type, ArrayType):
-        ret.array.element_type.CopyFrom(pyspark_types_to_proto_types(data_type.elementType))
+        ret.array.element_type.CopyFrom(
+            pyspark_types_to_proto_types(data_type.elementType, session)
+        )
         ret.array.contains_null = data_type.containsNull
     elif isinstance(data_type, VariantType):
         ret.variant.CopyFrom(pb2.DataType.Variant())
@@ -221,7 +230,7 @@ def pyspark_types_to_proto_types(data_type: DataType) -> pb2.DataType:
             # Python UDT
             ret.udt.serialized_python_class = json_value["serializedClass"]
         ret.udt.python_class = json_value["pyClass"]
-        ret.udt.sql_type.CopyFrom(pyspark_types_to_proto_types(data_type.sqlType()))
+        ret.udt.sql_type.CopyFrom(pyspark_types_to_proto_types(data_type.sqlType(), session))
     elif isinstance(data_type, UnparsedDataType):
         data_type_string = data_type.data_type_string
         ret.unparsed.data_type_string = data_type_string
