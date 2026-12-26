@@ -45,7 +45,8 @@ import org.apache.spark.sql.execution.{ProjectExec, WholeStageCodegenExec}
 import org.apache.spark.sql.functions.{call_function, expr, lit}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{ArrayType, CharType, GeographyType, GeometryType, IntegerType, MapType, StringType, StructType, VarcharType}
+import org.apache.spark.sql.types.{ArrayType, CharType, GeographyType, GeometryType, IntegerType,
+  MapType, SqlObjectType, StringType, StructField, StructType, VarcharType}
 
 /**
  * End-to-end tests for the SQL:2016 `JSON_OBJECT` constructor function.
@@ -655,11 +656,15 @@ world'))"""))
       case DataTypeMismatch(sub, _) => assert(sub == "CANNOT_CONVERT_TO_JSON")
       case other => fail(s"expected DataTypeMismatch for a nested spatial value, got $other")
     }
-    // The guard also descends into STRUCT fields and ARRAY elements, so a spatial type buried in
-    // either -- the other two recursive branches -- must be rejected just like the map-value case.
+    // The guard also descends into STRUCT / OBJECT fields and ARRAY elements, so a spatial type
+    // buried in any of them must be rejected just like the map-value case.
     val nestedBadTypes = Seq(
       new StructType().add("g", GeometryType(4326)),
-      ArrayType(GeographyType(4326)))
+      ArrayType(GeographyType(4326)),
+      SqlObjectType(Array(StructField("g", GeometryType(4326)))),
+      SqlObjectType(Array(StructField("g", GeographyType(4326)))),
+      SqlObjectType(
+        Array(StructField("nested", SqlObjectType(Array(StructField("g", GeometryType(4326))))))))
     nestedBadTypes.foreach { dt =>
       val expr = JsonObjectExpr(
         Seq((Literal("k"), Literal.create(null, dt))),
@@ -676,6 +681,15 @@ world'))"""))
       Seq((Literal("k"), Literal.create(null, MapType(GeometryType(4326), IntegerType)))),
       Seq(false), Seq(false), JsonConstructorNullBehavior.Null, StringType)
     assert(ok.checkInputDataTypes().isSuccess)
+  }
+
+  test("SPARK-62174: OBJECT values in JSON_OBJECT and JSON_ARRAY") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val df = spark.range(1).selectExpr("object('a', id) AS o")
+      checkAnswer(
+        df.selectExpr("json_object('k': o)", "json_array(o, array(o))"),
+        Row("""{"k":{"a":0}}""", """[{"a":0},[{"a":0}]]"""))
+    }
   }
 
   test("a raw (FORMAT JSON) value that is not a string is rejected") {

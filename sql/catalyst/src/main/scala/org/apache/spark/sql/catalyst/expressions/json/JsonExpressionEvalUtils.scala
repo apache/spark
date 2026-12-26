@@ -30,7 +30,8 @@ import org.apache.spark.sql.catalyst.expressions.{ExprUtils, GenericInternalRow,
 import org.apache.spark.sql.catalyst.json.{CreateJacksonParser, JacksonGenerator, JacksonParser, JsonInferSchema, JSONOptions}
 import org.apache.spark.sql.catalyst.util.{ArrayData, FailFastMode, FailureSafeParser, MapData, PermissiveMode}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StringType, StructField, StructType, VariantType}
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, SqlObjectType, StringType,
+  StructField, StructLike, StructType, VariantType}
 import org.apache.spark.unsafe.types.{UTF8String, VariantVal}
 import org.apache.spark.util.Utils
 
@@ -125,7 +126,7 @@ case class JsonToStructsEvaluator(
   // This converts parsed rows to the desired output by the given schema.
   @transient
   private lazy val converter = nullableSchema match {
-    case _: StructType =>
+    case StructLike(_) =>
       (rows: Iterator[InternalRow]) => if (rows.hasNext) rows.next() else null
     case _: ArrayType =>
       (rows: Iterator[InternalRow]) => if (rows.hasNext) rows.next().getArray(0) else null
@@ -146,6 +147,10 @@ case class JsonToStructsEvaluator(
       case s: StructType =>
         ExprUtils.verifyColumnNameOfCorruptRecord(s, parsedOptions.columnNameOfCorruptRecord)
         (s, StructType(s.filterNot(_.name == parsedOptions.columnNameOfCorruptRecord)))
+      case o: SqlObjectType =>
+        val s = StructType(o.fields)
+        ExprUtils.verifyColumnNameOfCorruptRecord(s, parsedOptions.columnNameOfCorruptRecord)
+        (s, SqlObjectType(o.fields.filterNot(_.name == parsedOptions.columnNameOfCorruptRecord)))
       case other =>
         (StructType(Array(StructField("value", other))), other)
     }
@@ -190,7 +195,7 @@ case class StructsToJsonEvaluator(
     }
 
     inputSchema match {
-      case _: StructType =>
+      case StructLike(_) =>
         (row: Any) =>
           gen.write(row.asInstanceOf[InternalRow])
           getAndReset()

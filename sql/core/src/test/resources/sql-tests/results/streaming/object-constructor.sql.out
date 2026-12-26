@@ -68,6 +68,63 @@ struct<id:int,shape:string>
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_object_string_json_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_object_string_json_sink
+  (id INT, rendered STRING, json STRING, parsed STRING) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_object_string_json_flow AS
+INSERT INTO streaming_sql_object_string_json_sink BY NAME
+SELECT
+  id,
+  CAST(object('id', id) AS STRING) AS rendered,
+  to_json(object('id', id)) AS json,
+  CAST(from_json(to_json(object('id', id)), 'OBJECT<id INT>') AS STRING) AS parsed
+FROM STREAM(streaming_sql_object_constructor_source)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_object_string_json_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT * FROM streaming_sql_object_string_json_sink ORDER BY id
+-- !query schema
+struct<id:int,rendered:string,json:string,parsed:string>
+-- !query output
+1	{1}	{"id":1}	{1}
+2	{2}	{"id":2}	{2}
+
+
+-- !query
+DROP TABLE streaming_sql_object_string_json_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 DROP TABLE streaming_sql_object_constructor_source
 -- !query schema
 struct<>

@@ -42,8 +42,8 @@ object JacksonUtils extends QueryErrorsBase {
 
       case NullType | _: AtomicType | CalendarIntervalType => TypeCheckSuccess
 
-      case st: StructType =>
-        st.foldLeft(TypeCheckSuccess: TypeCheckResult) { case (currResult, field) =>
+      case StructLike(fields) =>
+        fields.foldLeft(TypeCheckSuccess: TypeCheckResult) { case (currResult, field) =>
           if (currResult.isFailure) currResult else verifyType(field.name, field.dataType)
         }
 
