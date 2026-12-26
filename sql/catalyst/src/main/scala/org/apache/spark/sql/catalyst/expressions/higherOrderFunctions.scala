@@ -316,8 +316,9 @@ trait HigherOrderFunction extends Expression with ExpectsInputTypes {
 
     if (elementVar.nullable) {
       s"""
-        ${elementCode.value} = $extractElement;
         ${elementCode.isNull} = $arrayName.isNullAt($index);
+        ${elementCode.value} = ${elementCode.isNull}
+          ? ${CodeGenerator.defaultValue(elementType)} : $extractElement;
         $atomicAssign
       """
     } else {
