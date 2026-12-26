@@ -861,6 +861,209 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     assert(e.getCondition === "INVALID_COLUMN_OR_FIELD_DATA_TYPE")
   }
 
+  test("SPARK-62609: a cached projection cannot hide a UUID upload after disabling UUID") {
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val planner = new SparkConnectPlanner(holder)
+      val schema = new StructType().add("id", UuidType)
+      val input = createLocalRelationProto(schema, Seq(InternalRow(new Array[Byte](16))))
+      val projection = proto.Project.newBuilder().setInput(input)
+      projection.addExpressionsBuilder().getExpressionStringBuilder.setExpression("id IS NULL")
+      val query = proto.Relation
+        .newBuilder()
+        .setCommon(proto.RelationCommon.newBuilder().setPlanId(1L))
+        .setProject(projection)
+        .build()
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+        val plan = planner.transformRelation(query, cachePlan = true)
+        assert(planner.transformRelation(query, cachePlan = true) eq plan)
+      }
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+        val fresh =
+          query.toBuilder.setCommon(proto.RelationCommon.newBuilder().setPlanId(2L)).build()
+        Seq(fresh, query).foreach { rel =>
+          checkError(
+            exception = intercept[AnalysisException] {
+              planner.transformRelation(rel, cachePlan = true)
+            },
+            condition = "UNSUPPORTED_UUID_TYPE")
+        }
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
+  test("SPARK-62609: a UUID upload cannot be cached as disabled during resolution") {
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val planner = new SparkConnectPlanner(holder)
+      val flag = SQLConf.UUID_TYPE_ENABLED.key
+      val schema = new StructType().add("id", UuidType)
+      val rows = Seq(InternalRow(new Array[Byte](16)))
+      val requested =
+        new StructType().add("id", new PythonUserDefinedType(UuidType, "test.Id", "serialized"))
+      val wrapped =
+        createLocalRelationProto(
+          DataTypeUtils.toAttributes(schema),
+          rows,
+          schema = Some(requested))
+      val plain = createLocalRelationProto(schema, rows)
+      val nested =
+        new StructType().add("id", new StructType().add("n", IntegerType).add("u", UuidType))
+      val projected = new StructType().add("id", new StructType().add("n", IntegerType))
+      val dropped = createLocalRelationProto(
+        DataTypeUtils.toAttributes(nested),
+        Seq(InternalRow(InternalRow(1, new Array[Byte](16)))),
+        schema = Some(projected))
+
+      // Change the setting inside the cache miss callback to control the order without sleeps.
+      def check(input: proto.Relation, id: Long, restore: Boolean): Unit = {
+        val project = proto.Project.newBuilder().setInput(input)
+        project.addExpressionsBuilder().getExpressionStringBuilder.setExpression("id IS NULL")
+        val query = proto.Relation
+          .newBuilder()
+          .setCommon(proto.RelationCommon.newBuilder().setPlanId(id))
+          .setProject(project)
+          .build()
+        withSQLConf(flag -> "false") {
+          holder.usePlanCache(query, cachePlan = true) { rel =>
+            spark.conf.set(flag, "true")
+            val plan = planner.transformRelation(rel)
+            if (restore) spark.conf.set(flag, "false")
+            plan
+          }
+          spark.conf.set(flag, "false")
+          checkError(
+            exception = intercept[AnalysisException] {
+              planner.transformRelation(query, cachePlan = true)
+            },
+            condition = "UNSUPPORTED_UUID_TYPE")
+        }
+      }
+
+      check(plain, 1L, restore = false)
+      check(dropped, 2L, restore = false)
+      check(plain, 3L, restore = true)
+      check(wrapped, 4L, restore = true)
+      withSQLConf(flag -> "false") {
+        val ordinary = createLocalRelationProto(
+          new StructType().add("n", IntegerType),
+          Seq(InternalRow(1))).toBuilder
+          .setCommon(proto.RelationCommon.newBuilder().setPlanId(5L))
+          .build()
+        val plan = planner.transformRelation(ordinary, cachePlan = true)
+        assert(planner.transformRelation(ordinary, cachePlan = true) eq plan)
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
+  test("SPARK-62609: the cache checks UUID expressions inside scalar subqueries") {
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val rel = readRel.toBuilder
+        .setCommon(proto.RelationCommon.newBuilder().setPlanId(1L))
+        .build()
+      val flag = SQLConf.UUID_TYPE_ENABLED.key
+      withSQLConf(flag -> "false") {
+        holder.usePlanCache(rel, cachePlan = true) { _ =>
+          withSQLConf(flag -> "true") {
+            spark.sql("SELECT (SELECT uuidv4(1) IS NULL)").queryExecution.analyzed
+          }
+        }
+        val replacement = spark.range(1).queryExecution.analyzed
+        assert(holder.usePlanCache(rel, cachePlan = true)(_ => replacement) eq replacement)
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
+  test("SPARK-62609: plan cache checks window inputs without reading the type of a window") {
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val flag = SQLConf.UUID_TYPE_ENABLED.key
+      val rel = readRel.toBuilder
+        .setCommon(proto.RelationCommon.newBuilder().setPlanId(1L))
+        .build()
+      withSQLConf(flag -> "false") {
+        val window = spark.sql("SELECT avg(id) OVER () FROM range(3)").queryExecution.analyzed
+        holder.usePlanCache(rel, cachePlan = true)(_ => window)
+        assert(holder.usePlanCache(rel, cachePlan = true)(_ => fail("expected a hit")) eq window)
+
+        val other = rel.toBuilder
+          .setCommon(proto.RelationCommon.newBuilder().setPlanId(2L))
+          .build()
+        holder.usePlanCache(other, cachePlan = true) { _ =>
+          withSQLConf(flag -> "true") {
+            spark
+              .sql("SELECT count(*) OVER (PARTITION BY uuidv4(7)) FROM range(3)")
+              .queryExecution
+              .analyzed
+          }
+        }
+        assert(holder.usePlanCache(other, cachePlan = true)(_ => window) eq window)
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
+  test("SPARK-62609: struct field operations do not have a value type in the plan cache") {
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val rel = readRel.toBuilder
+        .setCommon(proto.RelationCommon.newBuilder().setPlanId(1L))
+        .build()
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+        val df = spark.sql("SELECT named_struct('x', 1, 'y', 2) AS s")
+        val plan =
+          df.select(col("s").withField("x", col("s.y")).dropFields("y")).queryExecution.analyzed
+        holder.usePlanCache(rel, cachePlan = true)(_ => plan)
+        assert(holder.usePlanCache(rel, cachePlan = true)(_ => fail("expected a hit")) eq plan)
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
+  test("SPARK-62609: UUID in the requested schema alone requires the preview") {
+    val schema = new StructType().add("id", StringType)
+    val rows = Seq(InternalRow(UTF8String.fromString("00112233-4455-6677-8899-aabbccddeeff")))
+    val requested = new StructType().add("id", UuidType)
+    val relation =
+      createLocalRelationProto(DataTypeUtils.toAttributes(schema), rows, schema = Some(requested))
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[AnalysisException](transform(relation)),
+        condition = "UNSUPPORTED_UUID_TYPE")
+    }
+  }
+
+  test("SPARK-62609: UUID uploads require the preview before projection") {
+    val schema = new StructType().add("ids", ArrayType(UuidType))
+    val rows = Seq(InternalRow(new GenericArrayData(Array[scala.Any](new Array[Byte](16), null))))
+    val relations = Seq(
+      createLocalRelationProto(schema, rows),
+      createLocalRelationProto(DataTypeUtils.toAttributes(schema), rows, schema = Some(schema)),
+      proto.Relation
+        .newBuilder()
+        .setLocalRelation(proto.LocalRelation.newBuilder().setSchema(schema.json))
+        .build())
+    relations.foreach { relation =>
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+        checkError(
+          exception = intercept[AnalysisException](transform(relation)),
+          condition = "UNSUPPORTED_UUID_TYPE")
+      }
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+        assert(transform(relation).schema === schema)
+      }
+    }
+  }
+
   test("a LocalRelation with FILE values needs the FILE type flag") {
     // A FILE at the top level and nested in a struct field, an array element and a map value.
     val file = FileType.external
