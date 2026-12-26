@@ -513,15 +513,22 @@ trait SQLQueryTestHelper extends SQLConfHelper with Logging {
   /** This is a helper function to normalize non-deterministic Python error stacktraces. */
   def normalizeTestResults(output: String): String = {
     val strippedPythonErrors: String = {
+      val tracebackHeader = "Traceback (most recent call last):"
+      val lines = ArrayBuffer.empty[String]
+      var firstTraceback = -1
       var traceback = false
-      output.split("\n").filter { line: String =>
-        if (line == "Traceback (most recent call last):") {
+      output.split("\n").foreach { line: String =>
+        if (line == tracebackHeader) {
+          // Keep only the last exception of a chain
+          if (firstTraceback < 0) firstTraceback = lines.length
+          lines.dropRightInPlace(lines.length - firstTraceback)
           traceback = true
         } else if (!line.startsWith(" ")) {
           traceback = false
         }
-        !traceback
-      }.mkString("\n")
+        if (!traceback) lines += line
+      }
+      lines.mkString("\n")
     }
     strippedPythonErrors.replaceAll("\\s+$", "")
   }
