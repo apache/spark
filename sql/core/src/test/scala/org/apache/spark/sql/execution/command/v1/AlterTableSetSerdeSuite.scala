@@ -134,15 +134,17 @@ class AlterTableSetSerdeSuite extends AlterTableSetSerdeSuiteBase with CommandSu
         exception = intercept[AnalysisException] {
           sql(s"ALTER TABLE $t PARTITION (a=1, b=2) SET SERDE 'whatever'")
         },
-        condition = "_LEGACY_ERROR_TEMP_1247",
-        parameters = Map.empty)
+        condition = "UNSUPPORTED_FEATURE.ALTER_TABLE_PARTITION_SERDE_FOR_DATASOURCE_TABLE",
+        sqlState = "0A000",
+        parameters = Map("tableName" -> toSQLId(t)))
       checkError(
         exception = intercept[AnalysisException] {
           sql(s"ALTER TABLE $t PARTITION (a=1, b=2) SET SERDE 'org.apache.madoop' " +
             "WITH SERDEPROPERTIES ('k' = 'v', 'kay' = 'vee')")
         },
-        condition = "_LEGACY_ERROR_TEMP_1247",
-        parameters = Map.empty)
+        condition = "UNSUPPORTED_FEATURE.ALTER_TABLE_PARTITION_SERDE_FOR_DATASOURCE_TABLE",
+        sqlState = "0A000",
+        parameters = Map("tableName" -> toSQLId(t)))
 
       // set serde properties only
       checkError(
@@ -150,8 +152,9 @@ class AlterTableSetSerdeSuite extends AlterTableSetSerdeSuiteBase with CommandSu
           sql(s"ALTER TABLE $t PARTITION (a=1, b=2) " +
             "SET SERDEPROPERTIES ('k' = 'vvv', 'kay' = 'vee')")
         },
-        condition = "_LEGACY_ERROR_TEMP_1247",
-        parameters = Map.empty)
+        condition = "UNSUPPORTED_FEATURE.ALTER_TABLE_PARTITION_SERDE_FOR_DATASOURCE_TABLE",
+        sqlState = "0A000",
+        parameters = Map("tableName" -> toSQLId(t)))
 
       // set things without explicitly specifying database
       sessionCatalog.setCurrentDatabase("ns")
@@ -159,8 +162,9 @@ class AlterTableSetSerdeSuite extends AlterTableSetSerdeSuiteBase with CommandSu
         exception = intercept[AnalysisException] {
           sql(s"ALTER TABLE tbl PARTITION (a=1, b=2) SET SERDEPROPERTIES ('kay' = 'veee')")
         },
-        condition = "_LEGACY_ERROR_TEMP_1247",
-        parameters = Map.empty)
+        condition = "UNSUPPORTED_FEATURE.ALTER_TABLE_PARTITION_SERDE_FOR_DATASOURCE_TABLE",
+        sqlState = "0A000",
+        parameters = Map("tableName" -> toSQLId(t)))
 
       // table to alter does not exist
       val e5 = intercept[AnalysisException] {

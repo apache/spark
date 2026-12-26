@@ -47,20 +47,28 @@ class PartitionProviderCompatibilitySuite
 
   private def verifyIsLegacyTable(tableName: String): Unit = {
     val unsupportedCommands = Seq(
-      s"ALTER TABLE $tableName ADD PARTITION (partCol=1) LOCATION '/foo'",
-      s"ALTER TABLE $tableName PARTITION (partCol=1) RENAME TO PARTITION (partCol=2)",
-      s"ALTER TABLE $tableName PARTITION (partCol=1) SET LOCATION '/foo'",
-      s"ALTER TABLE $tableName DROP PARTITION (partCol=1)",
-      s"DESCRIBE $tableName PARTITION (partCol=1)",
-      s"SHOW PARTITIONS $tableName",
-      s"SHOW TABLE EXTENDED LIKE '$tableName' PARTITION (partCol=1)")
+      s"ALTER TABLE $tableName ADD PARTITION (partCol=1) LOCATION '/foo'" ->
+        "ALTER TABLE ADD PARTITION",
+      s"ALTER TABLE $tableName PARTITION (partCol=1) RENAME TO PARTITION (partCol=2)" ->
+        "ALTER TABLE RENAME PARTITION",
+      s"ALTER TABLE $tableName PARTITION (partCol=1) SET LOCATION '/foo'" ->
+        "ALTER TABLE ... SET LOCATION",
+      s"ALTER TABLE $tableName DROP PARTITION (partCol=1)" -> "ALTER TABLE DROP PARTITION",
+      s"DESCRIBE $tableName PARTITION (partCol=1)" -> "DESC PARTITION",
+      s"SHOW PARTITIONS $tableName" -> "SHOW PARTITIONS",
+      s"SHOW TABLE EXTENDED LIKE '$tableName' PARTITION (partCol=1)" -> "SHOW TABLE EXTENDED")
 
     withSQLConf(SQLConf.HIVE_MANAGE_FILESOURCE_PARTITIONS.key -> "true") {
-      for (cmd <- unsupportedCommands) {
-        val e = intercept[AnalysisException] {
-          spark.sql(cmd)
-        }
-        assert(e.getMessage.contains("partition metadata is not stored in the Hive metastore"), e)
+      for ((cmd, action) <- unsupportedCommands) {
+        checkError(
+          exception = intercept[AnalysisException] {
+            spark.sql(cmd)
+          },
+          condition = "INVALID_PARTITION_OPERATION.PARTITION_METADATA_NOT_STORED",
+          sqlState = "42601",
+          parameters = Map(
+            "action" -> action,
+            "tableName" -> s"`spark_catalog`.`default`.`$tableName`"))
       }
     }
   }
@@ -125,13 +133,19 @@ class PartitionProviderCompatibilitySuite
         // disabled
         withSQLConf(SQLConf.HIVE_MANAGE_FILESOURCE_PARTITIONS.key -> "false") {
           Seq(
-            "SHOW PARTITIONS test",
-            "SHOW TABLE EXTENDED LIKE 'test' PARTITION (partCol=1)"
-          ).foreach { showPartitions =>
-            val e = intercept[AnalysisException] {
-              spark.sql(showPartitions)
-            }
-            assert(e.getMessage.contains("filesource partition management is disabled"))
+            "SHOW PARTITIONS test" -> "SHOW PARTITIONS",
+            "SHOW TABLE EXTENDED LIKE 'test' PARTITION (partCol=1)" -> "SHOW TABLE EXTENDED"
+          ).foreach { case (showPartitions, action) =>
+            checkError(
+              exception = intercept[AnalysisException] {
+                spark.sql(showPartitions)
+              },
+              condition = "INVALID_PARTITION_OPERATION.FILE_SOURCE_PARTITION_MANAGEMENT_DISABLED",
+              sqlState = "42601",
+              parameters = Map(
+                "action" -> action,
+                "tableName" -> "`spark_catalog`.`default`.`test`",
+                "config" -> "\"spark.sql.hive.manageFilesourcePartitions\""))
           }
           spark.sql("refresh table test")
           assert(spark.sql("select * from test").count() == 5)

@@ -1001,7 +1001,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     new AnalysisException(
       errorClass = "EXPECT_PERSISTENT_FUNCTION_NOT_TEMP",
       messageParameters = Map(
-        "functionName" -> toSQLId(name),
+        "functionName" -> toSQLId(Seq(name)),
         "operation" -> toSQLStmt(cmd),
         "alternative" -> alternative),
       origin = t.origin)
@@ -3465,11 +3465,8 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   def analyzingColumnStatisticsNotSupportedForColumnTypeError(
       name: String,
       dataType: DataType): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1239",
-      messageParameters = Map(
-        "name" -> name,
-        "dataType" -> dataType.toString))
+    SparkException.internalError(
+      s"Analyzing column statistics is not supported for column $name of data type: $dataType.")
   }
 
   def tableAlreadyExistsError(table: String): Throwable = {
@@ -3478,10 +3475,10 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def createTableAsSelectWithNonEmptyDirectoryError(tablePath: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1241",
+      errorClass = "CREATE_TABLE_AS_SELECT_WITH_NON_EMPTY_LOCATION",
       messageParameters = Map(
-        "tablePath" -> tablePath,
-        "config" -> SQLConf.ALLOW_NON_EMPTY_LOCATION_IN_CTAS.key))
+        "location" -> toSQLValue(tablePath, StringType),
+        "config" -> toSQLConf(SQLConf.ALLOW_NON_EMPTY_LOCATION_IN_CTAS.key)))
   }
 
   def alterTableChangeColumnNotSupportedForColumnTypeError(
@@ -3520,17 +3517,14 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def cannotFindColumnError(name: String, fieldNames: Array[String]): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1246",
-      messageParameters = Map(
-        "name" -> name,
-        "fieldNames" -> fieldNames.mkString("[`", "`, `", "`]")))
+    unresolvedColumnError(Seq(name), fieldNames)
   }
 
-  def alterTableSetSerdeForSpecificPartitionNotSupportedError(): Throwable = {
+  def alterTableSetSerdeForSpecificPartitionNotSupportedError(
+      tableNameParts: Seq[String]): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1247",
-      messageParameters = Map.empty)
+      errorClass = "UNSUPPORTED_FEATURE.ALTER_TABLE_PARTITION_SERDE_FOR_DATASOURCE_TABLE",
+      messageParameters = Map("tableName" -> toSQLId(tableNameParts)))
   }
 
   def alterTableSetSerdeNotSupportedError(tableName: String): Throwable = {
@@ -3559,22 +3553,23 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def actionNotAllowedOnTableWithFilesourcePartitionManagementDisabledError(
       action: String,
-      tableName: String): Throwable = {
+      tableNameParts: Seq[String]): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1250",
+      errorClass = "INVALID_PARTITION_OPERATION.FILE_SOURCE_PARTITION_MANAGEMENT_DISABLED",
       messageParameters = Map(
-        "action" -> action,
-        "tableName" -> tableName))
+        "action" -> toSQLStmt(action),
+        "tableName" -> toSQLId(tableNameParts),
+        "config" -> toSQLConf(SQLConf.HIVE_MANAGE_FILESOURCE_PARTITIONS.key)))
   }
 
   def actionNotAllowedOnTableSincePartitionMetadataNotStoredError(
-     action: String,
-     tableName: String): Throwable = {
+      action: String,
+      tableNameParts: Seq[String]): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1251",
+      errorClass = "INVALID_PARTITION_OPERATION.PARTITION_METADATA_NOT_STORED",
       messageParameters = Map(
-        "action" -> action,
-        "tableName" -> tableName))
+        "action" -> toSQLStmt(action),
+        "tableName" -> toSQLId(tableNameParts)))
   }
 
   def cannotAlterViewWithAlterTableError(viewName: String): Throwable = {
@@ -3615,8 +3610,9 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def operationNotAllowedOnBuiltinFunctionError(
       statement: String,
-      functionName: String): Throwable = {
-    operationNotAllowedOnBuiltinNamespaceError(statement, "FUNCTION", functionName)
+      functionName: String,
+      origin: Origin = Origin()): Throwable = {
+    operationNotAllowedOnBuiltinNamespaceError(statement, "FUNCTION", functionName, origin)
   }
 
   /**
@@ -3626,78 +3622,76 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   def operationNotAllowedOnBuiltinNamespaceError(
       statement: String,
       objectType: String,
-      objectName: String): Throwable = {
+      objectName: String,
+      origin: Origin = Origin()): Throwable = {
     new AnalysisException(
       errorClass = "FORBIDDEN_OPERATION",
       messageParameters = Map(
         "statement" -> toSQLStmt(statement),
         "objectType" -> objectType,
-        "objectName" -> toSQLId(objectName)))
+        "objectName" -> toSQLId(objectName)),
+      origin = origin)
   }
 
   def cannotRefreshBuiltInFuncError(functionName: String, t: TreeNode[_]): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1256",
-      messageParameters = Map("functionName" -> functionName),
-      origin = t.origin)
+    operationNotAllowedOnBuiltinFunctionError("REFRESH", functionName, t.origin)
   }
 
   def cannotRefreshTempFuncError(functionName: String, t: TreeNode[_]): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1257",
-      messageParameters = Map("functionName" -> functionName),
-      origin = t.origin)
+    expectPersistentFuncError(functionName, "REFRESH FUNCTION", None, t)
   }
 
   def noSuchFunctionError(identifier: FunctionIdentifier): Throwable = {
     new NoSuchFunctionException(identifier.database.get, identifier.funcName)
   }
 
-  def alterAddColNotSupportViewError(table: TableIdentifier): Throwable = {
+  def alterAddColNotSupportViewError(view: TableIdentifier): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1259",
-      messageParameters = Map("table" -> table.toString))
+      errorClass = "EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE",
+      messageParameters = Map(
+        "viewName" -> toSQLId(view.nameParts),
+        "operation" -> "ALTER TABLE ... ADD COLUMNS"))
   }
 
   def alterAddColNotSupportDatasourceTableError(
-      tableType: Any,
-      table: TableIdentifier): Throwable = {
+      provider: String,
+      tableNameParts: Seq[String]): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1260",
+      errorClass = "UNSUPPORTED_FEATURE.ALTER_TABLE_ADD_COLUMNS_FOR_DATA_SOURCE",
       messageParameters = Map(
-        "tableType" -> tableType.toString,
-        "table" -> table.toString))
+        "tableName" -> toSQLId(tableNameParts),
+        "provider" -> toSQLValue(provider)))
   }
 
-  def loadDataNotSupportedForDatasourceTablesError(tableIdentWithDB: String): Throwable = {
+  def loadDataNotSupportedForDatasourceTablesError(tableNameParts: Seq[String]): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1261",
-      messageParameters = Map("tableIdentWithDB" -> tableIdentWithDB))
+      errorClass = "UNSUPPORTED_FEATURE.LOAD_DATA_INTO_DATASOURCE_TABLE",
+      messageParameters = Map("tableName" -> toSQLId(tableNameParts)))
   }
 
-  def loadDataWithoutPartitionSpecProvidedError(tableIdentWithDB: String): Throwable = {
-     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1262",
-      messageParameters = Map("tableIdentWithDB" -> tableIdentWithDB))
+  def loadDataWithoutPartitionSpecProvidedError(
+      tableNameParts: Seq[String],
+      partitionColumnNames: Seq[String]): Throwable = {
+    invalidPartitionSpecError(
+      s"LOAD DATA into the partitioned table ${toSQLId(tableNameParts)} must specify a value " +
+        s"for each of its partition columns (${partitionColumnNames.mkString(", ")})")
   }
 
   def loadDataPartitionSizeNotMatchNumPartitionColumnsError(
-      tableIdentWithDB: String,
-      partitionSize: Int,
-      targetTableSize: Int): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1263",
-      messageParameters = Map(
-        "partitionSize" -> partitionSize.toString,
-        "targetTableSize" -> targetTableSize.toString,
-        "tableIdentWithDB" -> tableIdentWithDB))
+      tableNameParts: Seq[String],
+      specifiedColumnNames: Seq[String],
+      partitionColumnNames: Seq[String]): Throwable = {
+    invalidPartitionSpecError(
+      s"LOAD DATA into the partitioned table ${toSQLId(tableNameParts)} must specify a value " +
+        s"for each of its partition columns (${partitionColumnNames.mkString(", ")}), " +
+        s"but the spec has the columns (${specifiedColumnNames.mkString(", ")})")
   }
 
   def loadDataTargetTableNotPartitionedButPartitionSpecWasProvidedError(
       tableIdentWithDB: String): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1264",
-      messageParameters = Map("tableIdentWithDB" -> tableIdentWithDB))
+    SparkException.internalError(
+      s"LOAD DATA target table $tableIdentWithDB is not partitioned, " +
+        "but a partition spec was provided.")
   }
 
   def loadDataInputPathNotExistError(path: String): Throwable = {
@@ -3714,20 +3708,18 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def truncateTablePartitionNotSupportedForNotPartitionedTablesError(
       tableIdentWithDB: String): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1267",
-      messageParameters = Map("tableIdentWithDB" -> tableIdentWithDB))
+    cmdOnlyWorksOnPartitionedTablesError("TRUNCATE TABLE ... PARTITION", tableIdentWithDB)
   }
 
   def failToTruncateTableWhenRemovingDataError(
-      tableIdentWithDB: String,
+      tableNameParts: Seq[String],
       path: Path,
       e: Throwable): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1268",
+      errorClass = "FAILED_TO_TRUNCATE_TABLE",
       messageParameters = Map(
-        "tableIdentWithDB" -> tableIdentWithDB,
-        "path" -> path.toString),
+        "tableName" -> toSQLId(tableNameParts),
+        "path" -> toSQLValue(path.toString, StringType)),
       cause = Some(e))
   }
 
@@ -3801,9 +3793,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def logicalPlanForViewNotAnalyzedError(): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1276",
-      messageParameters = Map.empty)
+    SparkException.internalError("The logical plan that represents the view is not analyzed.")
   }
 
   def cannotCreateViewTooManyColumnsError(
@@ -3863,9 +3853,9 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def createPersistedViewFromDatasetAPINotAllowedError(): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1280",
-      messageParameters = Map.empty)
+    SparkException.internalError(
+      "It is not allowed to create a persisted view without its SQL text, " +
+        "such as from the Dataset API.")
   }
 
   def recursiveViewDetectedError(
@@ -3969,8 +3959,8 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def tableOrViewAlreadyExistsError(name: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1288",
-      messageParameters = Map("name" -> name))
+      errorClass = "TABLE_OR_VIEW_ALREADY_EXISTS",
+      messageParameters = Map("relationName" -> toSQLFreeFormId(name)))
   }
 
   def invalidColumnNameAsPathError(datasource: String, columnName: String): Throwable = {
@@ -4012,13 +4002,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def cannotSpecifyDatabaseForTempViewError(tableIdent: TableIdentifier): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1292",
-      messageParameters = Map("tableIdent" -> tableIdent.toString))
+      errorClass = "TEMP_VIEW_NAME_TOO_MANY_NAME_PARTS",
+      messageParameters = Map("actualName" -> toSQLId(tableIdent.nameParts)))
   }
 
   def cannotCreateTempViewUsingHiveDataSourceError(): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1293",
+      errorClass = "UNSUPPORTED_FEATURE.HIVE_DATA_SOURCE_TEMP_VIEW",
       messageParameters = Map.empty)
   }
 
