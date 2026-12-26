@@ -775,7 +775,7 @@ object ObjectPickExpressionBuilder extends ExpressionBuilder {
     }
     val resultType = SqlObjectType(selected.map(_._2).toArray)
 
-    With(input) { case Seq(inputRef) =>
+    val replacement = With(input) { case Seq(inputRef) =>
       val projected = CreateNamedStruct(selected.flatMap { case (ordinal, field) =>
         Seq(Literal(field.name), GetStructField(inputRef, ordinal, Some(field.name)))
       })
@@ -784,7 +784,25 @@ object ObjectPickExpressionBuilder extends ExpressionBuilder {
         Literal.create(null, resultType),
         CreateObjectValue(projected, resultType))
     }
+    ObjectPick(input, expressions.tail, replacement)
   }
+}
+
+/**
+ * Projects selected attributes of an OBJECT in key order.
+ */
+case class ObjectPick(
+    input: Expression,
+    keys: Seq[Expression],
+    replacement: Expression)
+  extends RuntimeReplaceable with InheritAnalysisRules {
+
+  override def prettyName: String = "object_pick"
+
+  override def parameters: Seq[Expression] = input +: keys
+
+  override protected def withNewChildInternal(newChild: Expression): ObjectPick =
+    copy(replacement = newChild)
 }
 
 /**

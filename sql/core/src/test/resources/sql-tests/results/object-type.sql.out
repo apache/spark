@@ -300,7 +300,7 @@ spark.sql.caseSensitive	false
 -- !query
 SELECT object_pick(object('a', 1, 'b', 'x'), 'b', 'a')
 -- !query schema
-struct<with((IF((object(a, 1, b, x) IS NULL), NULL, createobjectvalue(named_struct(b, object(a, 1, b, x).b, a, object(a, 1, b, x).a), SqlObjectType(StructField(b,StringType,false),StructField(a,IntegerType,false))))), commonexpressiondef(object(a, 1, b, x))):object<b:string,a:int>>
+struct<object_pick(object(a, 1, b, x), b, a):object<b:string,a:int>>
 -- !query output
 {"b":"x","a":1}
 
@@ -308,7 +308,7 @@ struct<with((IF((object(a, 1, b, x) IS NULL), NULL, createobjectvalue(named_stru
 -- !query
 SELECT typeof(object_pick(object('a', 1, 'b', 'x'), 'b', 'a'))
 -- !query schema
-struct<typeof(with((IF((object(a, 1, b, x) IS NULL), NULL, createobjectvalue(named_struct(b, object(a, 1, b, x).b, a, object(a, 1, b, x).a), SqlObjectType(StructField(b,StringType,false),StructField(a,IntegerType,false))))), commonexpressiondef(object(a, 1, b, x)))):string>
+struct<typeof(object_pick(object(a, 1, b, x), b, a)):string>
 -- !query output
 object<b:string,a:int>
 
@@ -316,7 +316,7 @@ object<b:string,a:int>
 -- !query
 SELECT typeof(object_pick(object('Camel', 1, 'b', 2), 'camel'))
 -- !query schema
-struct<typeof(with((IF((object(Camel, 1, b, 2) IS NULL), NULL, createobjectvalue(named_struct(Camel, object(Camel, 1, b, 2).Camel), SqlObjectType(StructField(Camel,IntegerType,false))))), commonexpressiondef(object(Camel, 1, b, 2)))):string>
+struct<typeof(object_pick(object(Camel, 1, b, 2), camel)):string>
 -- !query output
 object<Camel:int>
 
@@ -325,7 +325,7 @@ object<Camel:int>
 SELECT object_pick(
   object('a', CAST(NULL AS INT), 'nested', object('x', 2)), 'nested', 'a')
 -- !query schema
-struct<with((IF((object(a, CAST(NULL AS INT), nested, object(x, 2)) IS NULL), NULL, createobjectvalue(named_struct(nested, object(a, CAST(NULL AS INT), nested, object(x, 2)).nested, a, object(a, CAST(NULL AS INT), nested, object(x, 2)).a), SqlObjectType(StructField(nested,SqlObjectType(StructField(x,IntegerType,false)),false),StructField(a,IntegerType,true))))), commonexpressiondef(object(a, CAST(NULL AS INT), nested, object(x, 2)))):object<nested:object<x:int>,a:int>>
+struct<object_pick(object(a, CAST(NULL AS INT), nested, object(x, 2)), nested, a):object<nested:object<x:int>,a:int>>
 -- !query output
 {"nested":{"x":2},"a":null}
 
@@ -333,7 +333,7 @@ struct<with((IF((object(a, CAST(NULL AS INT), nested, object(x, 2)) IS NULL), NU
 -- !query
 SELECT object_pick(CAST(NULL AS OBJECT<a INT, b STRING>), 'b')
 -- !query schema
-struct<with((IF((CAST(NULL AS OBJECT<a: INT, b: STRING>) IS NULL), NULL, createobjectvalue(named_struct(b, CAST(NULL AS OBJECT<a: INT, b: STRING>).b), SqlObjectType(StructField(b,StringType,true))))), commonexpressiondef(CAST(NULL AS OBJECT<a: INT, b: STRING>))):object<b:string>>
+struct<object_pick(CAST(NULL AS OBJECT<a: INT, b: STRING>), b):object<b:string>>
 -- !query output
 NULL
 
@@ -542,7 +542,7 @@ spark.sql.caseSensitive	true
 -- !query
 SELECT object_pick(object('A', 1, 'a', 2), 'a', 'A')
 -- !query schema
-struct<with((IF((object(A, 1, a, 2) IS NULL), NULL, createobjectvalue(named_struct(a, object(A, 1, a, 2).a, A, object(A, 1, a, 2).A), SqlObjectType(StructField(a,IntegerType,false),StructField(A,IntegerType,false))))), commonexpressiondef(object(A, 1, a, 2))):object<a:int,A:int>>
+struct<object_pick(object(A, 1, a, 2), a, A):object<a:int,A:int>>
 -- !query output
 {"a":2,"A":1}
 

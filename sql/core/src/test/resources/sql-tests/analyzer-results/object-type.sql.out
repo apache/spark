@@ -234,21 +234,21 @@ SetCommand (spark.sql.caseSensitive,Some(false))
 -- !query
 SELECT object_pick(object('a', 1, 'b', 'x'), 'b', 'a')
 -- !query analysis
-Project [with(if (isnull(commonexpressionref(CommonExpressionId(6,false), SqlObjectType(StructField(a,IntegerType,false),StructField(b,StringType,false)), false))) null else createobjectvalue(named_struct(b, commonexpressionref(CommonExpressionId(6,false), SqlObjectType(StructField(a,IntegerType,false),StructField(b,StringType,false)), false).b, a, commonexpressionref(CommonExpressionId(6,false), SqlObjectType(StructField(a,IntegerType,false),StructField(b,StringType,false)), false).a), SqlObjectType(StructField(b,StringType,false),StructField(a,IntegerType,false))), commonexpressiondef(object(a, 1, b, x), CommonExpressionId(6,false))) AS with((IF((object(a, 1, b, x) IS NULL), NULL, createobjectvalue(named_struct(b, object(a, 1, b, x).b, a, object(a, 1, b, x).a), SqlObjectType(StructField(b,StringType,false),StructField(a,IntegerType,false))))), commonexpressiondef(object(a, 1, b, x)))#x]
+Project [object_pick(object(a, 1, b, x), b, a) AS object_pick(object(a, 1, b, x), b, a)#x]
 +- OneRowRelation
 
 
 -- !query
 SELECT typeof(object_pick(object('a', 1, 'b', 'x'), 'b', 'a'))
 -- !query analysis
-Project [typeof(with(if (isnull(commonexpressionref(CommonExpressionId(7,false), SqlObjectType(StructField(a,IntegerType,false),StructField(b,StringType,false)), false))) null else createobjectvalue(named_struct(b, commonexpressionref(CommonExpressionId(7,false), SqlObjectType(StructField(a,IntegerType,false),StructField(b,StringType,false)), false).b, a, commonexpressionref(CommonExpressionId(7,false), SqlObjectType(StructField(a,IntegerType,false),StructField(b,StringType,false)), false).a), SqlObjectType(StructField(b,StringType,false),StructField(a,IntegerType,false))), commonexpressiondef(object(a, 1, b, x), CommonExpressionId(7,false)))) AS typeof(with((IF((object(a, 1, b, x) IS NULL), NULL, createobjectvalue(named_struct(b, object(a, 1, b, x).b, a, object(a, 1, b, x).a), SqlObjectType(StructField(b,StringType,false),StructField(a,IntegerType,false))))), commonexpressiondef(object(a, 1, b, x))))#x]
+Project [typeof(object_pick(object(a, 1, b, x), b, a)) AS typeof(object_pick(object(a, 1, b, x), b, a))#x]
 +- OneRowRelation
 
 
 -- !query
 SELECT typeof(object_pick(object('Camel', 1, 'b', 2), 'camel'))
 -- !query analysis
-Project [typeof(with(if (isnull(commonexpressionref(CommonExpressionId(8,false), SqlObjectType(StructField(Camel,IntegerType,false),StructField(b,IntegerType,false)), false))) null else createobjectvalue(named_struct(Camel, commonexpressionref(CommonExpressionId(8,false), SqlObjectType(StructField(Camel,IntegerType,false),StructField(b,IntegerType,false)), false).Camel), SqlObjectType(StructField(Camel,IntegerType,false))), commonexpressiondef(object(Camel, 1, b, 2), CommonExpressionId(8,false)))) AS typeof(with((IF((object(Camel, 1, b, 2) IS NULL), NULL, createobjectvalue(named_struct(Camel, object(Camel, 1, b, 2).Camel), SqlObjectType(StructField(Camel,IntegerType,false))))), commonexpressiondef(object(Camel, 1, b, 2))))#x]
+Project [typeof(object_pick(object(Camel, 1, b, 2), camel)) AS typeof(object_pick(object(Camel, 1, b, 2), camel))#x]
 +- OneRowRelation
 
 
@@ -256,14 +256,14 @@ Project [typeof(with(if (isnull(commonexpressionref(CommonExpressionId(8,false),
 SELECT object_pick(
   object('a', CAST(NULL AS INT), 'nested', object('x', 2)), 'nested', 'a')
 -- !query analysis
-Project [with(if (isnull(commonexpressionref(CommonExpressionId(9,false), SqlObjectType(StructField(a,IntegerType,true),StructField(nested,SqlObjectType(StructField(x,IntegerType,false)),false)), false))) null else createobjectvalue(named_struct(nested, commonexpressionref(CommonExpressionId(9,false), SqlObjectType(StructField(a,IntegerType,true),StructField(nested,SqlObjectType(StructField(x,IntegerType,false)),false)), false).nested, a, commonexpressionref(CommonExpressionId(9,false), SqlObjectType(StructField(a,IntegerType,true),StructField(nested,SqlObjectType(StructField(x,IntegerType,false)),false)), false).a), SqlObjectType(StructField(nested,SqlObjectType(StructField(x,IntegerType,false)),false),StructField(a,IntegerType,true))), commonexpressiondef(object(a, cast(null as int), nested, object(x, 2)), CommonExpressionId(9,false))) AS with((IF((object(a, CAST(NULL AS INT), nested, object(x, 2)) IS NULL), NULL, createobjectvalue(named_struct(nested, object(a, CAST(NULL AS INT), nested, object(x, 2)).nested, a, object(a, CAST(NULL AS INT), nested, object(x, 2)).a), SqlObjectType(StructField(nested,SqlObjectType(StructField(x,IntegerType,false)),false),StructField(a,IntegerType,true))))), commonexpressiondef(object(a, CAST(NULL AS INT), nested, object(x, 2))))#x]
+Project [object_pick(object(a, cast(null as int), nested, object(x, 2)), nested, a) AS object_pick(object(a, CAST(NULL AS INT), nested, object(x, 2)), nested, a)#x]
 +- OneRowRelation
 
 
 -- !query
 SELECT object_pick(CAST(NULL AS OBJECT<a INT, b STRING>), 'b')
 -- !query analysis
-Project [with(if (isnull(commonexpressionref(CommonExpressionId(10,false), SqlObjectType(StructField(a,IntegerType,true),StructField(b,StringType,true)), true))) null else createobjectvalue(named_struct(b, commonexpressionref(CommonExpressionId(10,false), SqlObjectType(StructField(a,IntegerType,true),StructField(b,StringType,true)), true).b), SqlObjectType(StructField(b,StringType,true))), commonexpressiondef(cast(null as object<a:int,b:string>), CommonExpressionId(10,false))) AS with((IF((CAST(NULL AS OBJECT<a: INT, b: STRING>) IS NULL), NULL, createobjectvalue(named_struct(b, CAST(NULL AS OBJECT<a: INT, b: STRING>).b), SqlObjectType(StructField(b,StringType,true))))), commonexpressiondef(CAST(NULL AS OBJECT<a: INT, b: STRING>)))#x]
+Project [object_pick(cast(null as object<a:int,b:string>), b) AS object_pick(CAST(NULL AS OBJECT<a: INT, b: STRING>), b)#x]
 +- OneRowRelation
 
 
@@ -453,7 +453,7 @@ SetCommand (spark.sql.caseSensitive,Some(true))
 -- !query
 SELECT object_pick(object('A', 1, 'a', 2), 'a', 'A')
 -- !query analysis
-Project [with(if (isnull(commonexpressionref(CommonExpressionId(11,false), SqlObjectType(StructField(A,IntegerType,false),StructField(a,IntegerType,false)), false))) null else createobjectvalue(named_struct(a, commonexpressionref(CommonExpressionId(11,false), SqlObjectType(StructField(A,IntegerType,false),StructField(a,IntegerType,false)), false).a, A, commonexpressionref(CommonExpressionId(11,false), SqlObjectType(StructField(A,IntegerType,false),StructField(a,IntegerType,false)), false).A), SqlObjectType(StructField(a,IntegerType,false),StructField(A,IntegerType,false))), commonexpressiondef(object(A, 1, a, 2), CommonExpressionId(11,false))) AS with((IF((object(A, 1, a, 2) IS NULL), NULL, createobjectvalue(named_struct(a, object(A, 1, a, 2).a, A, object(A, 1, a, 2).A), SqlObjectType(StructField(a,IntegerType,false),StructField(A,IntegerType,false))))), commonexpressiondef(object(A, 1, a, 2)))#x]
+Project [object_pick(object(A, 1, a, 2), a, A) AS object_pick(object(A, 1, a, 2), a, A)#x]
 +- OneRowRelation
 
 
