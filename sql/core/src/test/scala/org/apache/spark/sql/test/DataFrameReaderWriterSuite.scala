@@ -17,14 +17,16 @@
 
 package org.apache.spark.sql.test
 
-import java.io.File
+import java.io.{File, IOException}
 import java.util.{Locale, Random}
 import java.util.concurrent.ConcurrentLinkedQueue
 
 import scala.jdk.CollectionConverters._
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{FSDataOutputStream, LocalFileSystem, Path}
+import org.apache.hadoop.fs.permission.FsPermission
+import org.apache.hadoop.util.Progressable
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.util.HadoopInputFile
 import org.apache.parquet.schema.PrimitiveType
@@ -32,7 +34,7 @@ import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 import org.apache.parquet.schema.Type.Repetition
 import org.scalatest.BeforeAndAfter
 
-import org.apache.spark.{SparkContext, SparkException, SparkIllegalArgumentException, SparkThrowable, TestUtils}
+import org.apache.spark.{SparkContext, SparkException, SparkIllegalArgumentException, SparkThrowable, TaskContext, TestUtils}
 import org.apache.spark.internal.io.FileCommitProtocol.TaskCommitMessage
 import org.apache.spark.internal.io.HadoopMapReduceCommitProtocol
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
@@ -42,7 +44,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{AppendData, LogicalPlan, Ove
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
 import org.apache.spark.sql.execution.{QueryExecution, SparkPlan, SparkStrategy}
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
-import org.apache.spark.sql.execution.datasources.{DataSourceUtils, HadoopFsRelation, InsertIntoHadoopFsRelationCommand, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.{DataSourceUtils, DynamicPartitionDataConcurrentWriter, HadoopFsRelation, InsertIntoHadoopFsRelationCommand, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.noop.NoopDataSource
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources._
@@ -1675,6 +1677,58 @@ class DataFrameReaderWriterSuite extends SharedSparkSession with BeforeAndAfter 
       exception = intercept[SparkIllegalArgumentException](dataFrameWriter.save()),
       condition = "_LEGACY_ERROR_TEMP_2047")
   }
+
+  test("SPARK-63111: Close all concurrent writers when closing a writer fails") {
+    val closed = new ConcurrentLinkedQueue[String]()
+    CloseFailingLocalFileSystem.onClose = path => {
+      closed.add(path.getParent.getName)
+      throw new IOException(s"failure ${closed.size}")
+    }
+    withSQLConf(
+      "fs.file.impl" -> classOf[CloseFailingLocalFileSystem].getName,
+      "fs.file.impl.disable.cache" -> "true",
+      SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS.key -> "10") {
+      withTempPath { dir =>
+        val appender = new LogAppender("failures to close concurrent writers")
+        withLogAppender(appender, Seq(classOf[DynamicPartitionDataConcurrentWriter].getName)) {
+          val e = intercept[SparkException] {
+            Seq((0, "a"), (1, "b"), (2, "c")).toDF("p", "v").coalesce(1)
+              .write.partitionBy("p").text(dir.getCanonicalPath)
+          }
+          assert(e.getCause.getMessage == "failure 1")
+          assert(e.getCause.getSuppressed.isEmpty)
+        }
+        assert(closed.asScala.toSeq.sorted == Seq("p=0", "p=1", "p=2"))
+        assert(appender.loggingEvents.map(_.getThrown.getMessage) ==
+          Seq("failure 1", "failure 2", "failure 3"))
+      }
+    }
+  }
+
+  test("SPARK-63111: Interrupt closing the other concurrent writers of a killed task") {
+    // Whether the task thread is interrupted at each `close()` and right before `abort()`.
+    val interrupted = new ConcurrentLinkedQueue[Boolean]()
+    def record(): Unit = interrupted.add(Thread.currentThread().isInterrupted)
+    CloseFailingLocalFileSystem.onClose = _ => {
+      record()
+      if (interrupted.size == 1) {
+        TaskContext.get().addTaskFailureListener((_: TaskContext, _: Throwable) => record())
+        sparkContext.killTaskAttempt(TaskContext.get().taskAttemptId())
+        Thread.sleep(60000)
+      }
+    }
+    withSQLConf(
+      "fs.file.impl" -> classOf[CloseFailingLocalFileSystem].getName,
+      "fs.file.impl.disable.cache" -> "true",
+      SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS.key -> "10") {
+      withTempPath { dir =>
+        // Spark kills the first attempt, and the second one succeeds.
+        Seq((0, "a"), (1, "b"), (2, "c")).toDF("p", "v").coalesce(1)
+          .write.partitionBy("p").text(dir.getCanonicalPath)
+        assert(interrupted.asScala.take(4).toSeq == Seq(false, true, true, false))
+      }
+    }
+  }
 }
 
 class WriteOnlyDataSourceForTest extends CreatableRelationProvider {
@@ -1683,4 +1737,28 @@ class WriteOnlyDataSourceForTest extends CreatableRelationProvider {
       mode: SaveMode,
       parameters: Map[String, String],
       data: DataFrame): BaseRelation = null
+}
+
+/** A local file system which calls `onClose` after it closes an output stream. */
+class CloseFailingLocalFileSystem extends LocalFileSystem {
+  override def create(
+      f: Path,
+      permission: FsPermission,
+      overwrite: Boolean,
+      bufferSize: Int,
+      replication: Short,
+      blockSize: Long,
+      progress: Progressable): FSDataOutputStream = {
+    val out = super.create(f, permission, overwrite, bufferSize, replication, blockSize, progress)
+    new FSDataOutputStream(out, null) {
+      override def close(): Unit = {
+        super.close()
+        CloseFailingLocalFileSystem.onClose(f)
+      }
+    }
+  }
+}
+
+object CloseFailingLocalFileSystem {
+  @volatile var onClose: Path => Unit = _
 }
