@@ -530,4 +530,48 @@ class RewriteDistinctAggregatesConditionalQuerySuite extends QueryTest with Shar
       assertSameExistenceJoinCount(sqlText, expectedJoins = 3, stayUnnormalized = true)
     }
   }
+
+  // ---------------------------------------------------------------------------
+  // Failing arguments of regular aggregates with a FILTER clause (SPARK-62706)
+  // ---------------------------------------------------------------------------
+
+  private def withFilteredArgumentTable(body: => Unit): Unit = {
+    withTable("t") {
+      sql("CREATE TABLE t USING parquet AS " +
+        "SELECT * FROM VALUES (0, 1), (5, 2), (5, 2) AS v(x, y)")
+      // 100 div 0 only fails with ANSI on.
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        body
+      }
+    }
+  }
+
+  test("SPARK-62706: FILTER guards a failing argument beside two DISTINCT aggregates") {
+    withFilteredArgumentTable {
+      checkAnswer(
+        sql("SELECT count(DISTINCT x), count(DISTINCT y), " +
+          "sum(100 div x) FILTER (WHERE x <> 0) FROM t"),
+        Row(2L, 2L, 40L))
+      // The shared 100 div x must stay inside both guards.
+      checkAnswer(
+        sql("SELECT count(DISTINCT x), count(DISTINCT y), " +
+          "sum(100 div x) FILTER (WHERE x <> 0), " +
+          "sum((100 div x) + 1) FILTER (WHERE x > 1) FROM t"),
+        Row(2L, 2L, 40L, 42L))
+    }
+  }
+
+  test("SPARK-62706: a filter that subplan merging propagates guards a failing argument") {
+    withFilteredArgumentTable {
+      withSQLConf(SQLConf.MERGE_SUBPLANS_FILTER_PROPAGATION_ENABLED.key -> "true") {
+        val df = sql(
+          """SELECT (SELECT count(DISTINCT x) FROM t) AS a,
+            |       (SELECT count(DISTINCT y) FROM t) AS b,
+            |       (SELECT sum(100 div x) FROM t WHERE x <> 0) AS c""".stripMargin)
+        // Check that the subqueries were merged and the WHERE became a FILTER.
+        assert(df.queryExecution.optimizedPlan.treeString.contains("propagatedFilter"))
+        checkAnswer(df, Row(2L, 2L, 40L))
+      }
+    }
+  }
 }
