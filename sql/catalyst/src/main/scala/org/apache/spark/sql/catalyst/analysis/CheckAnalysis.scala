@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.streaming.WriteToStream
 import org.apache.spark.sql.catalyst.trees.TreeNode
-import org.apache.spark.sql.catalyst.trees.TreePattern.{LATERAL_COLUMN_ALIAS_REFERENCE, PLAN_EXPRESSION, UNRESOLVED_WINDOW_EXPRESSION}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{GENERATOR, LATERAL_COLUMN_ALIAS_REFERENCE, PLAN_EXPRESSION, PYTHON_UDF, UNRESOLVED_WINDOW_EXPRESSION}
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, MetadataColumnHelper, StoredExpressionText, StringUtils, TypeUtils}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, LookupCatalog, SupportsWrite, TableCapability}
 import org.apache.spark.sql.connector.catalog.constraints.Check
@@ -1403,7 +1403,7 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
     }
     checkCollectedMetrics(plan)
     checkFileTypeInUserDefinedRoutines(plan)
-    checkFileTypeInPythonFunctions(plan)
+    checkPythonFunctionTypes(plan)
     extendedCheckRules.foreach(_(plan))
     plan.foreachUp {
       case o if !o.resolved =>
@@ -1432,29 +1432,28 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
    * they were analyzed.
    */
   /**
-   * Fails with UNSUPPORTED_FILE_TYPE while the FILE type is disabled when a Python function in
-   * the query declares a FILE: in the return type of a Python UDF or UDAF, which for a map or
-   * grouped function is the schema of the rows it returns, in the buffer schema of a Python
-   * aggregator, or in the element schema of a Python UDTF. The check runs during analysis, not
-   * when the function call is built, so it reads the configuration of the session that analyzes
-   * the query, whichever thread built the function. As in `checkAnalysis0`, sub-plans that are
-   * already analyzed are skipped.
+   * Checks for disabled FILE and VECTOR types in Python function results, including the rows
+   * returned by map and grouped functions, the buffer schema of a Python aggregator, and the
+   * element schema of a Python UDTF. Check during analysis so the session analyzing the query
+   * supplies the settings, regardless of where the function call was built. As in `checkAnalysis0`,
+   * skip already analyzed sub-plans.
    */
-  private def checkFileTypeInPythonFunctions(plan: LogicalPlan): Unit = {
+  private def checkPythonFunctionTypes(plan: LogicalPlan): Unit = {
     val conf = SQLConf.get
     def check(operator: LogicalPlan): Unit = if (!operator.analyzed) {
       operator.expressions.foreach(_.foreach {
-        case udf: PythonUDF => TypeUtils.failIfFileTypeDisabled(udf.dataType, conf)
-        case udaf: PythonUDAF => TypeUtils.failIfFileTypeDisabled(udaf.dataType, conf)
+        case udf: PythonUDF => TypeUtils.failIfPythonTypeDisabled(udf.dataType, conf)
+        case udaf: PythonUDAF => TypeUtils.failIfPythonTypeDisabled(udaf.dataType, conf)
         case agg: PythonAggregate =>
-          TypeUtils.failIfFileTypeDisabled(agg.dataType, conf)
-          TypeUtils.failIfFileTypeDisabled(agg.bufferSchema, conf)
-        case udtf: PythonUDTF => TypeUtils.failIfFileTypeDisabled(udtf.elementSchema, conf)
+          TypeUtils.failIfPythonTypeDisabled(agg.dataType, conf)
+          TypeUtils.failIfPythonTypeDisabled(agg.bufferSchema, conf)
+        case udtf: PythonUDTF => TypeUtils.failIfPythonTypeDisabled(udtf.elementSchema, conf)
         case _ =>
       })
       operator.children.foreach(check)
     }
-    if (!conf.isFileTypeEnabled) {
+    if (plan.containsAnyPattern(PYTHON_UDF, GENERATOR) &&
+        (!conf.isFileTypeEnabled || !conf.isVectorTypeEnabled)) {
       check(plan)
     }
   }

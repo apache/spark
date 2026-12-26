@@ -685,12 +685,12 @@ trait Row extends Serializable {
         new JArray(m.iterator.map { case (k, v) =>
           new JObject("key" -> toJson(k, keyType) :: "value" -> toJson(v, valueType) :: Nil)
         }.toList)
-      case (row: Row, schema: StructType) =>
+      case (row: Row, StructLike(fields)) =>
         var n = 0
         val elements = new mutable.ListBuffer[JField]
         val len = row.length
         while (n < len) {
-          val field = schema(n)
+          val field = fields(n)
           elements += (field.name -> toJson(row(n), field.dataType))
           n += 1
         }

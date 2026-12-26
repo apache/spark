@@ -244,6 +244,8 @@ def generate_functions_examples_html(jvm, jspark, html_output_dir):
     jspark.sql("SET spark.sql.interpolateFunctions.enabled = true")
     print("Enabling UUID functions")
     jspark.sql("SET spark.sql.uuidType.enabled = true")
+    print("Enabling OBJECT type")
+    jspark.sql("SET spark.sql.objectType.enabled = true")
     print("Running SQL examples to generate formatted output.")
     for key, infos in _list_grouped_function_infos(jvm):
         examples = _make_pretty_examples(jspark, infos)

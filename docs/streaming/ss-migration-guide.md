@@ -75,6 +75,19 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 
 ## Upgrading from Structured Streaming 4.4 to 4.5
 
+- Since Spark 4.5, in a new streaming query, a streaming union no longer merges two of its inputs
+  that hold stateful operators, such as joins or deduplications, over different sources, when the
+  sources that they do not share have no data in a micro-batch. Earlier, the optimizer saw them as
+  equal plans in such a micro-batch, so the number of stateful operators changed between
+  micro-batches, and the query could fail, for example with `CANNOT_LOAD_STATE_STORE`, or silently
+  miss rows, for example when a join has no watermark. This applies to a streaming union directly
+  under a deduplication, such as `dropDuplicates`, `dropDuplicatesWithinWatermark`, `distinct()`,
+  SQL `UNION` or `SELECT DISTINCT`: for example, to stream-stream joins of each input with one
+  shared right input, unioned under `dropDuplicates`. Inputs over the same source are merged in
+  every micro-batch, as before. Queries restarted from existing checkpoints keep the earlier
+  behavior, so they can still fail or silently miss rows. To get the fix, start the query with a
+  new checkpoint location.
+
 - Since Spark 4.5, a new streaming query plans a stream-stream inner or outer join over a
   streaming union as one join. Earlier versions planned one join per union input, with
   `spark.sql.optimizer.pushDownJoinThroughUnion.enabled`, for an inner or left outer join whose
