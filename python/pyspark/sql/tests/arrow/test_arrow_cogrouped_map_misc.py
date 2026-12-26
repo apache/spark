@@ -165,7 +165,7 @@ class CogroupedMapInArrowMiscTestsMixin(CogroupedMapInArrowTestsFuncMixin):
     def test_negative_and_zero_batch_size(self):
         for batch_size in [0, -1]:
             with self.sql_conf({"spark.sql.execution.arrow.maxRecordsPerBatch": batch_size}):
-                self.do_test_apply_in_arrow(self.cogrouped)
+                self.do_test_apply_in_arrow(self.cogrouped, self.expected_grouped_rows)
 
     @unittest.skipIf(is_remote_only(), "Requires JVM access")
     def test_cogroup_apply_in_arrow_with_logging(self):
