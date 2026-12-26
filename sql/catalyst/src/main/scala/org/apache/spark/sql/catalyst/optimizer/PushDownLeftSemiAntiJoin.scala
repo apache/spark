@@ -18,6 +18,7 @@
 package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -214,6 +215,36 @@ object PushLeftSemiLeftAntiThroughJoin extends Rule[LogicalPlan] with PredicateH
   }
 
   /**
+   * Whether `join` has an equality between a column of each input that `StreamingJoinStrategy`
+   * can plan a stream-stream join with. A key that is a constant of the left input does not
+   * count: the optimizer replaces such a column with its value, as `FoldablePropagation` does,
+   * and moves the equality into a filter, which leaves a join without a key, so the query would
+   * stop at its first micro-batch. The right input is not read: its plan differs between
+   * micro-batches, for example when its source has no data, so a decision that depended on it
+   * could change the stateful operators from one micro-batch to the next.
+   */
+  private def hasNonConstantEquiJoinKey(join: Join): Boolean = {
+    ExtractEquiJoinKeys.unapply(join).exists {
+      case (_, leftKeys, _, _, _, left, _, _) =>
+        val constants = foldableColumns(left)
+        def isConstant(e: Expression): Boolean = e.transform {
+          case a: Attribute if constants.contains(a) => constants(a).child
+        }.foldable
+        // A key of the right input stays in the join, also when it is a literal column.
+        leftKeys.exists(l => !isConstant(l))
+    }
+  }
+
+  // The columns of `plan` that `FoldablePropagation` finds foldable: those that a projection or
+  // an aggregation defines as foldable expressions, and that the plan passes on, which a Union
+  // and the null-supplying side of an outer join do not.
+  private def foldableColumns(plan: LogicalPlan): AttributeMap[Alias] = {
+    FoldablePropagation.propagateFoldablesFromChildren(
+      plan, plan.children.map(foldableColumns), withoutAliases = true)
+      .map(_._2).getOrElse(AttributeMap.empty[Alias])
+  }
+
+  /**
    * Determine which side of the join a LeftSemi/LeftAnti join can be pushed to.
    */
   private def pushTo(leftChild: Join, rightChild: LogicalPlan, joinCond: Option[Expression]) = {
@@ -265,15 +296,34 @@ object PushLeftSemiLeftAntiThroughJoin extends Rule[LogicalPlan] with PredicateH
       val (childJoinType, childLeft, childRight, childCondition, childHint) =
         (left.joinType, left.left, left.right, left.condition, left.hint)
       val action = pushTo(left, right, joinCond)
+      // A stream-stream left semi join keeps state and outputs each left row once, at its first
+      // match. Moving it onto a side that is not streaming turns it into a stateless
+      // stream-static join: it re-emits the same left row in every micro-batch in which the
+      // right input has a matching key, and the child join above it then outputs that row again.
+      // Keep such a join where it is. The streaming checks reject a left anti join whose right
+      // input is streaming, so for a left anti join this condition covers only plans those
+      // checks reject.
+      // A query restarted from a checkpoint written before
+      // `spark.sql.optimizer.canPushStatefulJoinToStaticSide` existed reads it as true and so
+      // still moves the join, keeping the plan its state was written for. A join without an
+      // equality between its inputs also keeps the earlier plan, as a stream-stream join needs
+      // one to be planned (see `StreamingJoinStrategy`) and the query would otherwise stop at
+      // its first micro-batch. An equality with a constant of the left input, such as a literal
+      // column of the static side, is not one: the optimizer moves it into a filter.
+      val isStatefulJoin = j.isStateful &&
+        !conf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE) &&
+        hasNonConstantEquiJoinKey(j)
 
       action match {
         case PushdownDirection.TO_LEFT_BRANCH
-          if (childJoinType == LeftOuter || childJoinType.isInstanceOf[InnerLike]) =>
+          if (childJoinType == LeftOuter || childJoinType.isInstanceOf[InnerLike]) &&
+            (!isStatefulJoin || childLeft.isStreaming) =>
           // push down leftsemi/anti join to the left table
           val newLeft = Join(childLeft, right, joinType, joinCond, parentHint)
           Join(newLeft, childRight, childJoinType, childCondition, childHint)
         case PushdownDirection.TO_RIGHT_BRANCH
-          if (childJoinType == RightOuter || childJoinType.isInstanceOf[InnerLike]) =>
+          if (childJoinType == RightOuter || childJoinType.isInstanceOf[InnerLike]) &&
+            (!isStatefulJoin || childRight.isStreaming) =>
           // push down leftsemi/anti join to the right table
           val newRight = Join(childRight, right, joinType, joinCond, parentHint)
           Join(childLeft, newRight, childJoinType, childCondition, childHint)

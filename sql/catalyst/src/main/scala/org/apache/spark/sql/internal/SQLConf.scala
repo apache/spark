@@ -8209,6 +8209,19 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE =
+    buildConf("spark.sql.optimizer.canPushStatefulJoinToStaticSide")
+      .internal()
+      .doc("Allow PushLeftSemiLeftAntiThroughJoin to push a stream-stream left semi join onto " +
+        "a side of the join below it that is not streaming, where the join keeps no state and " +
+        "outputs a left row again in every micro-batch in which its right input has a match. " +
+        "This flag restores the prior behavior: a streaming query restarted from a checkpoint " +
+        "written before this flag existed reads it as true.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val REMOVE_NOOP_UNION_CAN_REMOVE_STATEFUL_STREAMING_CHILDREN =
     buildConf("spark.sql.optimizer.removeNoopUnionCanRemoveStatefulStreamingChildren")
       .internal()
