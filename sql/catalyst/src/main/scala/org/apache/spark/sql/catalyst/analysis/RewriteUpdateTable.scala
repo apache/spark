@@ -45,18 +45,20 @@ object RewriteUpdateTable extends RewriteRowLevelCommand {
         case r @ ExtractV2Table(tbl: SupportsRowLevelOperations) =>
           checkNoGeneratedColumns(r, UPDATE)
           val dataAssignments = removeMetadataAssignments(assignments, isSelfAssignment)
-          val updatedAttrs = updatedDataAttrs(r, dataAssignments)
+          val updatedAttrs = findUpdatedDataAttrs(r, dataAssignments)
           val table = buildOperationTable(tbl, UPDATE, r.options, updatedAttrs)
           val updateCond = cond.getOrElse(TrueLiteral)
-          val writeAttrs = resolveWriteAttrs(r, table.operation, updatedAttrs)
+          val columnUpdateAttrs = resolveAndCheckColumnUpdateAttrs(r, table.operation, updatedAttrs)
           table.operation match {
             case _: SupportsDelta =>
-              buildWriteDeltaPlan(r, table, dataAssignments, updateCond, writeAttrs, u.output)
+              buildWriteDeltaPlan(
+                r, table, dataAssignments, updateCond, columnUpdateAttrs, u.output)
             case _ if SubqueryExpression.hasSubquery(updateCond) =>
               buildReplaceDataWithUnionPlan(
-                r, table, dataAssignments, updateCond, writeAttrs, u.output)
+                r, table, dataAssignments, updateCond, columnUpdateAttrs, u.output)
             case _ =>
-              buildReplaceDataPlan(r, table, dataAssignments, updateCond, writeAttrs, u.output)
+              buildReplaceDataPlan(
+                r, table, dataAssignments, updateCond, columnUpdateAttrs, u.output)
           }
 
         case _ =>
@@ -71,7 +73,7 @@ object RewriteUpdateTable extends RewriteRowLevelCommand {
       operationTable: RowLevelOperationTable,
       assignments: Seq[Assignment],
       cond: Expression,
-      writeAttrs: Seq[AttributeReference],
+      columnUpdateAttrs: Option[Seq[AttributeReference]],
       output: Seq[Attribute]): ReplaceData = {
 
     // resolve all required metadata attrs that may be used for grouping data on write
@@ -87,8 +89,9 @@ object RewriteUpdateTable extends RewriteRowLevelCommand {
     val query = buildReplaceDataUpdateProjection(readRelation, assignments, cond)
 
     // build a plan to replace read groups in the table
-    val writeRelation = relation.copy(table = operationTable, output = writeAttrs)
-    val projections = buildReplaceDataProjections(query, dataAttrs(writeRelation), metadataAttrs)
+    val writeRelation = relation.copy(table = operationTable)
+    val projections = buildReplaceDataProjections(
+      query, findDataAttrs(relation), metadataAttrs, columnUpdateAttrs)
     val groupFilterCond = if (groupFilterEnabled) Some(cond) else None
     ReplaceData(writeRelation, cond, query, relation, projections, output, groupFilterCond)
   }
@@ -100,7 +103,7 @@ object RewriteUpdateTable extends RewriteRowLevelCommand {
       operationTable: RowLevelOperationTable,
       assignments: Seq[Assignment],
       cond: Expression,
-      writeAttrs: Seq[AttributeReference],
+      columnUpdateAttrs: Option[Seq[AttributeReference]],
       output: Seq[Attribute]): ReplaceData = {
 
     // resolve all required metadata attrs that may be used for grouping data on write
@@ -127,8 +130,9 @@ object RewriteUpdateTable extends RewriteRowLevelCommand {
     val query = Union(updatedRowsPlan, remainingRowsPlan)
 
     // build a plan to replace read groups in the table
-    val writeRelation = relation.copy(table = operationTable, output = writeAttrs)
-    val projections = buildReplaceDataProjections(query, dataAttrs(writeRelation), metadataAttrs)
+    val writeRelation = relation.copy(table = operationTable)
+    val projections = buildReplaceDataProjections(
+      query, findDataAttrs(relation), metadataAttrs, columnUpdateAttrs)
     val groupFilterCond = if (groupFilterEnabled) Some(cond) else None
     ReplaceData(writeRelation, cond, query, relation, projections, output, groupFilterCond)
   }
@@ -169,7 +173,7 @@ object RewriteUpdateTable extends RewriteRowLevelCommand {
       operationTable: RowLevelOperationTable,
       assignments: Seq[Assignment],
       cond: Expression,
-      writeAttrs: Seq[AttributeReference],
+      columnUpdateAttrs: Option[Seq[AttributeReference]],
       output: Seq[Attribute]): WriteDelta = {
 
     val operation = operationTable.operation.asInstanceOf[SupportsDelta]
@@ -193,9 +197,9 @@ object RewriteUpdateTable extends RewriteRowLevelCommand {
     }
 
     // build a plan to write the row delta to the table
-    val writeRelation = relation.copy(table = operationTable, output = writeAttrs)
+    val writeRelation = relation.copy(table = operationTable)
     val projections = buildWriteDeltaProjections(
-      rowDeltaPlan, dataAttrs(writeRelation), rowIdAttrs, metadataAttrs)
+      rowDeltaPlan, Some(findDataAttrs(relation)), rowIdAttrs, metadataAttrs, columnUpdateAttrs)
     val groupFilterCond = if (groupFilterEnabled) Some(cond) else None
     WriteDelta(writeRelation, cond, rowDeltaPlan, relation, projections, output, groupFilterCond)
   }
@@ -254,30 +258,29 @@ object RewriteUpdateTable extends RewriteRowLevelCommand {
    * must be aligned with the data columns, one per column in order. A column is the relation's
    * attribute, so it keeps the table's spelling when the SET clause spells it differently.
    */
-  private def updatedDataAttrs(
+  private def findUpdatedDataAttrs(
       relation: DataSourceV2Relation,
       dataAssignments: Seq[Assignment]): Seq[AttributeReference] = {
-    dataAttrs(relation).zip(dataAssignments).collect {
+    findDataAttrs(relation).zip(dataAssignments).collect {
       case (attr, Assignment(key: Attribute, value)) if !isIdentityAssignment(key, value) => attr
     }
   }
 
   /**
-   * Returns the output of the write relation, whose data columns are the layout of the data rows
-   * the connector receives: the connector's `requiredDataAttributes()` if the operation opts into
-   * column updates and declares at least one column, and the relation's output otherwise. A
-   * mixed-in operation's declaration must cover every updated column, even an empty one.
+   * Returns `RewriteRowLevelCommand.resolveColumnUpdateAttrs` for the operation, after checking
+   * that a mixed-in operation's declaration covers every updated column, even an empty one.
    */
-  private def resolveWriteAttrs(
+  private def resolveAndCheckColumnUpdateAttrs(
       relation: DataSourceV2Relation,
       operation: RowLevelOperation,
-      updatedAttrs: Seq[AttributeReference]): Seq[AttributeReference] = operation match {
-    case op: SupportsColumnUpdates =>
-      val attrs = RewriteRowLevelCommand.resolveRequiredDataAttrs(relation, op)
-      validateUpdatedColumnsSubset(op, updatedAttrs, AttributeSet(attrs))
-      if (attrs.isEmpty) relation.output else attrs
-    case _ =>
-      relation.output
+      updatedAttrs: Seq[AttributeReference]): Option[Seq[AttributeReference]] = {
+    val attrs = RewriteRowLevelCommand.resolveColumnUpdateAttrs(relation, operation)
+    operation match {
+      case op: SupportsColumnUpdates =>
+        validateUpdatedColumnsSubset(op, updatedAttrs, AttributeSet(attrs.getOrElse(Nil)))
+      case _ =>
+    }
+    attrs
   }
 
   /**

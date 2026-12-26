@@ -254,7 +254,7 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       notMatchedInstructions = instructions,
       notMatchedBySourceInstructions = Nil,
       checkCardinality = false,
-      output = generateExpandOutput(dataAttrs(relation), instructions.flatMap(_.outputs)),
+      output = generateExpandOutput(findDataAttrs(relation), instructions.flatMap(_.outputs)),
       joinPlan)
   }
 
@@ -351,7 +351,8 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
     // construct a read relation and include all required metadata columns
     // as well as metadata columns referenced in the condition or actions
     // carried over rows contain all read metadata columns, so every instruction must produce them
-    // in the same order, where the metadata columns of the target table come first (see dataAttrs)
+    // in the same order, where the metadata columns of the target table come first
+    // (see findDataAttrs)
     val actions = matchedActions ++ notMatchedActions ++ notMatchedBySourceActions
     val referencedMetadataAttrs = resolveReferencedMetadataAttrs(relation, cond +: actions)
     val targetMetadataAttrs = relation.output.filter { attr =>
@@ -386,7 +387,8 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
 
     // build a plan to replace read groups in the table
     val writeRelation = relation.copy(table = operationTable)
-    val projections = buildReplaceDataProjections(mergeRowsPlan, dataAttrs(relation), metadataAttrs)
+    val projections = buildReplaceDataProjections(
+      mergeRowsPlan, findDataAttrs(relation), metadataAttrs, columnUpdateAttrs = None)
     ReplaceData(
       writeRelation, pushableCond, mergeRowsPlan, relation, projections, output, groupFilterCond)
   }
@@ -499,7 +501,7 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
     val operation = operationTable.operation.asInstanceOf[SupportsDelta]
 
     // resolve all needed attrs (e.g. row ID and any required metadata attrs)
-    val rowAttrs = dataAttrs(relation)
+    val rowAttrs = findDataAttrs(relation)
     val rowIdAttrs = resolveRowIdAttrs(relation, operation)
     val metadataAttrs = resolveRequiredMetadataAttrs(relation, operation)
 
@@ -530,7 +532,8 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
 
     // build a plan to write the row delta to the table
     val writeRelation = relation.copy(table = operationTable)
-    val projections = buildWriteDeltaProjections(mergeRowsPlan, rowAttrs, rowIdAttrs, metadataAttrs)
+    val projections = buildWriteDeltaProjections(
+      mergeRowsPlan, Some(rowAttrs), rowIdAttrs, metadataAttrs, columnUpdateAttrs = None)
     val groupFilterCond = if (notMatchedBySourceActions.isEmpty && groupFilterEnabled) {
       Some(toGroupFilterCondition(relation, source, cond))
     } else {

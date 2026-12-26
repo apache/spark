@@ -441,6 +441,38 @@ trait RowLevelWrite extends V2WriteCommand with SupportsSubquery {
   /** Replaces the query and remaps the projections with the given ordinal map. */
   protected def withRemappedQuery(newQuery: LogicalPlan, ordinalMap: Int => Int): RowLevelWrite
 
+  /** Whether the write receives data rows; a delta DELETE receives only row IDs and metadata. */
+  protected def writesData: Boolean = true
+
+  /** Whether the data projections match the table attributes. */
+  protected def dataAttrsResolved: Boolean = {
+    table.skipSchemaResolution || (rowAttrsResolved && columnUpdateAttrsResolved)
+  }
+
+  // validates row projection output is compatible with table attributes; a write without data
+  // must not have one, and a write with data may omit it only if it has a column update
+  // projection, as the rewrite then builds a row projection only for inserted rows (resolution
+  // does not check that the query has no INSERT rows)
+  private def rowAttrsResolved: Boolean = projections.rowProjection match {
+    case Some(projection) =>
+      val inRowAttrs = DataTypeUtils.toAttributes(projection.schema)
+      writesData && areCompatible(inRowAttrs, table.output)
+    case None =>
+      !writesData || projections.hasColumnUpdate
+  }
+
+  // validates column update projection output is compatible with the table attributes of the
+  // same names; V2Writes checks the names against the operation's declared columns
+  private def columnUpdateAttrsResolved: Boolean = projections.columnUpdateProjection match {
+    case Some(projection) =>
+      val inColumnUpdateAttrs = DataTypeUtils.toAttributes(projection.schema)
+      val tableAttrs = table.output.map(attr => attr.name -> attr).toMap
+      val outColumnUpdateAttrs = inColumnUpdateAttrs.flatMap(attr => tableAttrs.get(attr.name))
+      writesData && areCompatible(inColumnUpdateAttrs, outColumnUpdateAttrs)
+    case None =>
+      true
+  }
+
   protected def operationResolved: Boolean = {
     val attr = query.output.head
     attr.name == RowDeltaUtils.OPERATION_COLUMN && attr.dataType == IntegerType && !attr.nullable
@@ -474,6 +506,7 @@ object RowLevelWrite {
  * @param condition a condition that defines matching groups
  * @param query a query with records that should replace the records that were read
  * @param originalTable a plan for the original table for which the row-level command was triggered
+ * @param projections projections for row, column update and metadata attributes
  * @param output the output attributes inherited from the original row-level command
  * @param groupFilterCondition a condition that can be used to filter groups at runtime
  * @param write a logical write, if already constructed
@@ -509,13 +542,7 @@ case class ReplaceData(
   override def outputResolved: Boolean = {
     assert(table.resolved && query.resolved,
       "`outputResolved` can only be called when `table` and `query` are both resolved.")
-    operationResolved && rowAttrsResolved && metadataAttrsResolved
-  }
-
-  // validates row projection output is compatible with table attributes
-  private def rowAttrsResolved: Boolean = {
-    val inRowAttrs = DataTypeUtils.toAttributes(projections.rowProjection.schema)
-    table.skipSchemaResolution || areCompatible(inRowAttrs, table.output)
+    operationResolved && dataAttrsResolved && metadataAttrsResolved
   }
 
   // validates metadata projection output is compatible with metadata attributes
@@ -569,7 +596,7 @@ case class ReplaceData(
  * @param condition a condition that defines matching records
  * @param query a query with a delta of records that should written
  * @param originalTable a plan for the original table for which the row-level command was triggered
- * @param projections projections for row ID, row, metadata attributes
+ * @param projections projections for row, column update, row ID and metadata attributes
  * @param output the output attributes inherited from the original row-level command
  * @param groupFilterCondition a condition that can be used to filter groups at runtime
  * @param write a logical write, if already constructed
@@ -602,20 +629,12 @@ case class WriteDelta(
     }
   }
 
+  override protected def writesData: Boolean = operation.command != DELETE
+
   override def outputResolved: Boolean = {
     assert(table.resolved && query.resolved,
       "`outputResolved` can only be called when `table` and `query` are both resolved.")
-    operationResolved && rowAttrsResolved && rowIdAttrsResolved && metadataAttrsResolved
-  }
-
-  // validates row projection output is compatible with table attributes
-  private def rowAttrsResolved: Boolean = {
-    val outRowAttrs = if (operation.command == DELETE) Nil else table.output
-    val inRowAttrs = projections.rowProjection match {
-      case Some(projection) => DataTypeUtils.toAttributes(projection.schema)
-      case None => Nil
-    }
-    table.skipSchemaResolution || areCompatible(inRowAttrs, outRowAttrs)
+    operationResolved && dataAttrsResolved && rowIdAttrsResolved && metadataAttrsResolved
   }
 
   // validates row ID projection output is compatible with row ID attributes

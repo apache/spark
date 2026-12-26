@@ -66,7 +66,7 @@ object GroupBasedRowLevelOperationScanPlanning extends Rule[LogicalPlan] with Pr
       }
 
       val requiredAttrs =
-        if (V2Writes.hasNarrowRows(rd)) readAttrs(rd.query, relation) else relation.output
+        if (rd.projections.hasColumnUpdate) readAttrs(rd.query, relation) else relation.output
       val (scan, output) = PushDownUtils.pruneColumns(scanBuilder, relation, requiredAttrs, Nil)
 
       // scalastyle:off line.size.limit

@@ -42,19 +42,28 @@ class DeltaBasedNoMetadataColumnUpdateTableSuite extends UpdateTableSuiteBase
   override protected def scanMetadataColumns: String = ""
 
   test("column-update: narrow rows reach the delta writer without metadata") {
-    createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
-      """{ "pk": 1, "salary": 100, "dep": "hr" }
-        |{ "pk": 2, "salary": 200, "dep": "software" }
-        |""".stripMargin)
+    Seq(
+      extraTableProps -> Seq(updateWriteLogEntry(id = 1, metadata = null, data = Row(1, "hr", -1))),
+      tablePropsWith(extraTableProps, "split-updates" -> "true") -> Seq(
+        deleteWriteLogEntry(id = 1, metadata = null),
+        reinsertWriteLogEntry(metadata = null, data = Row(1, "hr", -1)))
+    ).foreach { case (props, expectedEntries) =>
+      withTable(tableNameAsString) {
+        createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+          """{ "pk": 1, "salary": 100, "dep": "hr" }
+            |{ "pk": 2, "salary": 200, "dep": "software" }
+            |""".stripMargin,
+          props)
 
-    sql(s"UPDATE $tableNameAsString SET salary = -1 WHERE pk = 1")
+        sql(s"UPDATE $tableNameAsString SET salary = -1 WHERE pk = 1")
 
-    assert(!table.lastWriteInfo.metadataSchema().isPresent)
-    checkLastColumnUpdateWriteLog(
-      updateWriteLogEntry(id = 1, metadata = null, data = Row(1, "hr", -1)))
-    checkAnswer(
-      sql(s"SELECT * FROM $tableNameAsString ORDER BY pk"),
-      Row(1, -1, "hr") :: Row(2, 200, "software") :: Nil)
+        assert(!table.lastWriteInfo.metadataSchema().isPresent)
+        checkLastColumnUpdateWriteLog(expectedEntries: _*)
+        checkAnswer(
+          sql(s"SELECT * FROM $tableNameAsString ORDER BY pk"),
+          Row(1, -1, "hr") :: Row(2, 200, "software") :: Nil)
+      }
+    }
   }
 
   test("column-update: a reassigned row ID reaches the delta writer without metadata") {

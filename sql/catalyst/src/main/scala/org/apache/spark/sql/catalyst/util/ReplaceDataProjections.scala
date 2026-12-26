@@ -20,14 +20,18 @@ package org.apache.spark.sql.catalyst.util
 import org.apache.spark.sql.catalyst.ProjectingInternalRow
 
 case class ReplaceDataProjections(
-    rowProjection: ProjectingInternalRow,
+    rowProjection: Option[ProjectingInternalRow],
+    columnUpdateProjection: Option[ProjectingInternalRow],
     metadataProjection: Option[ProjectingInternalRow]) extends RowLevelWriteProjections {
 
-  override def all: Seq[ProjectingInternalRow] = rowProjection +: metadataProjection.toSeq
+  override def all: Seq[ProjectingInternalRow] = {
+    rowProjection.toSeq ++ columnUpdateProjection ++ metadataProjection
+  }
 
   def remapOrdinals(ordinalMap: Int => Int): ReplaceDataProjections = {
     ReplaceDataProjections(
-      rowProjection.remapOrdinals(ordinalMap),
+      rowProjection.map(_.remapOrdinals(ordinalMap)),
+      columnUpdateProjection.map(_.remapOrdinals(ordinalMap)),
       metadataProjection.map(_.remapOrdinals(ordinalMap)))
   }
 }
