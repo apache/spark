@@ -18,10 +18,11 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import org.apache.spark.SparkFunSuite
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
 import org.apache.spark.sql.catalyst.trees.Origin
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{Decimal, DecimalType, LongType}
+import org.apache.spark.sql.types.{Decimal, DecimalType, IntegerType, LongType}
 
 class DecimalExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
 
@@ -93,5 +94,29 @@ class DecimalExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     val expr2 = CheckOverflowInSum(
       Literal(d), DecimalType(4, 3), false, context = origin.context)
     checkExceptionInExpression[ArithmeticException](expr2, query)
+  }
+
+  test("SPARK-59802: integral casts of a decimal product with a scale above 18") {
+    Seq(true, false).foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi.toString) {
+        // The scales of the operands sum to 20: 0.01 * 0.5.
+        val wide = DecimalType(18, 10)
+        val wideRow = InternalRow(Decimal(100000000L, 18, 10), Decimal(5000000000L, 18, 10))
+        val wideProduct = Multiply(BoundReference(0, wide, true), BoundReference(1, wide, true))
+        checkEvaluation(Cast(wideProduct, LongType), 0L, wideRow)
+        checkEvaluation(Cast(wideProduct, IntegerType), 0, wideRow)
+
+        // The scale of the product is 4, and a cast raises it to 20: 0 * 1.00 and 1.00 * 1.00.
+        val narrow = DecimalType(7, 2)
+        val narrowProduct = Cast(
+          Multiply(BoundReference(0, narrow, true), BoundReference(1, narrow, true)),
+          DecimalType(38, 20))
+        Seq(0L -> 0L, 100L -> 1L).foreach { case (unscaled, expected) =>
+          val row = InternalRow(Decimal(unscaled, 7, 2), Decimal(100L, 7, 2))
+          checkEvaluation(Cast(narrowProduct, LongType), expected, row)
+          checkEvaluation(Cast(narrowProduct, IntegerType), expected.toInt, row)
+        }
+      }
+    }
   }
 }
