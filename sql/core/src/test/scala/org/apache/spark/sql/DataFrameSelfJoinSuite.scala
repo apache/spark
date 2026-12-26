@@ -21,6 +21,7 @@ import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, AttributeReference, EqualTo, NamedExpression, PythonUDF, SortOrder}
 import org.apache.spark.sql.catalyst.plans.logical.{Expand, Generate, Join, ScriptInputOutputSchema, ScriptTransformation, Window => WindowPlan}
 import org.apache.spark.sql.classic.{Dataset => DatasetImpl}
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{col, count, explode, sum, year}
 import org.apache.spark.sql.internal.SQLConf
@@ -562,6 +563,102 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
           .join(df.alias("df1"), usingColumns = Seq("id"))
           .join(df.alias("df2"), joinExprs = $"df1.id" === $"df2.id", joinType = "left")
           .count() == 1)
+    }
+  }
+
+  test("SPARK-63222: fail ambiguous self join - Dataset.union flattens a union") {
+    withSQLConf(
+      SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key -> "true",
+      SQLConf.CROSS_JOINS_ENABLED.key -> "true") {
+      val u = Seq(1).toDF("k").union(Seq(2).toDF("k"))
+      val three = Seq(3).toDF("k")
+      val r = u.filter($"k" > 0)
+      // The Union of `u` is removed from the plan of `l`, but `u("k")` is still ambiguous, as it
+      // is in `df.join(df.filter(...), df("k") > 1)`.
+      Seq(u.union(three), u.unionByName(three)).foreach { l =>
+        assertAmbiguousSelfJoin(l.join(r, u("k") < r("k")))
+        assertAmbiguousSelfJoin(u.join(l, u("k") > 1))
+        // `u` and `l` have different Dataset ids, so this is not a direct self join.
+        assertAmbiguousSelfJoin(u.join(l, u("k") === 1))
+      }
+      // `y.union(...)` flattens the Union below the `Deduplicate` of `y`, which removes `x`.
+      val x = u.distinct()
+      val y = x.union(three).distinct()
+      assertAmbiguousSelfJoin(x.join(y.union(Seq(4).toDF("k")), x("k") > 1))
+    }
+  }
+
+  test("SPARK-63222: no ambiguous self join - Dataset.union flattens its second operand") {
+    withSQLConf(
+      SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key -> "true",
+      SQLConf.CROSS_JOINS_ENABLED.key -> "true") {
+      val u = Seq(1).toDF("k").union(Seq(2).toDF("k"))
+      // The output of `l` is the column of `Seq(3)`, so `u("k")` refers only to the left side.
+      val l = Seq(3).toDF("k").union(u)
+      checkAnswer(u.join(l, u("k") === l("k")), Seq(Row(1, 1), Row(2, 2)))
+    }
+  }
+
+  test("SPARK-63222: widening a flattened union does not make a Dataset column ambiguous") {
+    withSQLConf(SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key -> "true") {
+      val u = Seq((1, 1)).toDF("k", "v").union(Seq((2, 2)).toDF("k", "v"))
+      val three = Seq((3, 3)).toDF("k", "v")
+      val four = Seq((4L, 4)).toDF("k", "v")
+      Seq(
+        u.union(three).union(four),
+        u.unionByName(three.select("v", "k")).unionByName(four.select("v", "k"))).foreach { w =>
+        checkAnswer(u.join(w, u("k") === w("k")), Seq(Row(1, 1, 1L, 1), Row(2, 2, 2L, 2)))
+        checkAnswer(w.join(u, u("k") === w("k")), Seq(Row(1L, 1, 1, 1), Row(2L, 2, 2, 2)))
+        assertAmbiguousSelfJoin(u.join(w, u("v") > 1))
+      }
+    }
+  }
+
+  test("SPARK-63222: flattening a union does not reanalyze its first child") {
+    withSQLConf(SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key -> "true") {
+      val u = withSQLConf(SQLConf.LEGACY_ALLOW_HASH_ON_MAPTYPE.key -> "true") {
+        spark.range(1).selectExpr("hash(map(id, id)) AS k").union(Seq(1).toDF("k"))
+      }
+      val flattened = withSQLConf(SQLConf.LEGACY_ALLOW_HASH_ON_MAPTYPE.key -> "false") {
+        u.union(Seq(2).toDF("k"))
+      }
+      withSQLConf(SQLConf.LEGACY_ALLOW_HASH_ON_MAPTYPE.key -> "true") {
+        assert(flattened.count() == 3)
+      }
+    }
+  }
+
+  test("SPARK-63222: flatten a union containing a lazily analyzed Dataset") {
+    withSQLConf(SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key -> "true") {
+      val lazyDf = spark.range(1).select(($"id".outer() + 1).as("x"))
+      val five = Seq(5L).toDF("x")
+      val six = Seq(6L).toDF("x")
+      checkAnswer(lazyDf.union(five).union(six), Seq(Row(1L), Row(5L), Row(6L)))
+      checkAnswer(five.union(lazyDf).union(six), Seq(Row(1L), Row(5L), Row(6L)))
+    }
+  }
+
+  test("SPARK-63222: reusing a flattened union's first child does not make a join ambiguous") {
+    withSQLConf(
+      SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key -> "true",
+      SQLConf.CROSS_JOINS_ENABLED.key -> "true") {
+      val a = Seq(1).toDF("k")
+      val u = a.union(Seq(2).toDF("k"))
+      val l = a.union(u)
+      checkAnswer(u.join(l, u("k") > 1), Seq(Row(2, 1), Row(2, 1), Row(2, 2)))
+    }
+  }
+
+  test("SPARK-63222: a flattened union still reuses its first child's cache") {
+    withSQLConf(SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key -> "true") {
+      val one = Seq(1).toDF("k").cache()
+      try {
+        val flattened = one.union(Seq(2).toDF("k")).union(Seq(3).toDF("k"))
+        assert(flattened.queryExecution.withCachedData.exists(_.isInstanceOf[InMemoryRelation]))
+        checkAnswer(flattened, Seq(Row(1), Row(2), Row(3)))
+      } finally {
+        one.unpersist()
+      }
     }
   }
 }
