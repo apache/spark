@@ -40,6 +40,7 @@ import org.apache.hadoop.util.Progressable
 import org.apache.parquet.bytes.BytesUtils
 import org.apache.parquet.column.{Encoding, ParquetProperties}
 import org.apache.parquet.column.ParquetProperties.WriterVersion.PARQUET_1_0
+import org.apache.parquet.crypto.{EncryptionPropertiesFactory, FileEncryptionProperties}
 import org.apache.parquet.example.data.Group
 import org.apache.parquet.example.data.simple.{SimpleGroup, SimpleGroupFactory}
 import org.apache.parquet.format.{PageType, Util}
@@ -3321,6 +3322,39 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-63186: Close or abort the output stream when creating a Parquet writer fails") {
+    Seq(
+      (classOf[OutputStreamTrackingFileSystem], OutputStreamTrackingFileSystem.closedByPath, true),
+      (classOf[AbortableFileSystem], AbortableFileSystem.endByPath, "abort")
+    ).foreach { case (fs, endByPath, expected) =>
+      withSQLConf("fs.file.impl" -> fs.getName, "fs.file.impl.disable.cache" -> "true") {
+        withTempPath { dir =>
+          val e = intercept[SparkException] {
+            spark.range(0, 10, 1, 1).write.option("compression", "lzo")
+              .parquet(dir.getCanonicalPath)
+          }
+          assert(e.getCause.isInstanceOf[BadConfigurationException])
+          val streams = endByPath.asScala
+            .filter(_._1.toUri.getPath.startsWith(dir.getCanonicalPath))
+          assert(streams.nonEmpty)
+          assert(streams.values.forall(_ == expected))
+          // The file system must not get a path that keeps the stream.
+          assert(streams.keys.forall(_.getClass == classOf[Path]))
+        }
+      }
+    }
+  }
+
+  test("SPARK-63186: Give the actual file system to a user-defined Parquet crypto factory") {
+    withSQLConf(
+      EncryptionPropertiesFactory.CRYPTO_FACTORY_CLASS_PROPERTY_NAME ->
+        classOf[FileSystemCheckingCryptoFactory].getName) {
+      withTempPath { dir =>
+        spark.range(10).write.parquet(dir.getCanonicalPath)
+      }
+    }
+  }
+
   test("SPARK-62917: Close all concurrent writers when an aborted stream fails to close") {
     Seq(0, 1).foreach { failing =>
       withSQLConf(
@@ -3567,6 +3601,17 @@ class AbortableFileSystem extends LocalFileSystem {
 
 object AbortableFileSystem {
   val endByPath = new ConcurrentHashMap[Path, String]()
+}
+
+/** A crypto factory that encrypts nothing, but needs the actual file system of the file. */
+class FileSystemCheckingCryptoFactory extends EncryptionPropertiesFactory {
+  override def getFileEncryptionProperties(
+      conf: Configuration,
+      path: Path,
+      context: WriteSupport.WriteContext): FileEncryptionProperties = {
+    assert(path.getFileSystem(conf).isInstanceOf[LocalFileSystem])
+    null
+  }
 }
 
 case class VerifyNoAdditionalScanOutputExec(override val child: SparkPlan) extends UnaryExecNode {
