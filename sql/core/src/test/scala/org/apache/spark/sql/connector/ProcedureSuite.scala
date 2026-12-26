@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 import org.scalatest.BeforeAndAfter
 
-import org.apache.spark.{SparkException, SparkNumberFormatException}
+import org.apache.spark.{SparkException, SparkNumberFormatException, SparkRuntimeException}
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.IntegratedUDFTestUtils.{registerTestUDF, shouldTestPythonUDFs, TestPythonUDF}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -44,7 +44,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.CASE_SENSITIVE
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{DataType, DataTypes, IntegerType, StructField, StructType}
+import org.apache.spark.sql.types.{CharType, DataType, DataTypes, IntegerType, StringType, StructField, StructType, VarcharType}
 import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -397,6 +397,61 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     catalog.createProcedure(Identifier.of(Array("ns"), "complex"), UnboundComplexProcedure)
     checkAnswer(sql("CALL cat.ns.complex()"), Row(1, "A1", "B1") :: Nil)
     checkAnswer(sql("CALL cat.ns.complex('X', 'Y')"), Row(1, "X1", "Y1") :: Nil)
+  }
+
+  test("current-like parameter defaults read the context of the CALL and must fit their type") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "context"), EchoProcedure(
+      ("cat", StringType, "current_catalog()"), ("sch", StringType, "current_schema()")))
+    checkAnswer(sql("CALL cat.ns.context()"), Row("spark_catalog", "default") :: Nil)
+    // The name of the namespace `analytics_prod` has 14 characters.
+    Seq("ns", "analytics_prod").foreach(ns => sql(s"CREATE NAMESPACE IF NOT EXISTS cat.$ns"))
+    sql("USE cat.ns")
+    checkAnswer(sql("CALL cat.ns.context()"), Row("cat", "ns") :: Nil)
+    checkAnswer(sql("CALL cat.ns.context('X')"), Row("X", "ns") :: Nil)
+    // An argument must have the type of its parameter. By default a CAST to CHAR or VARCHAR
+    // returns a STRING but a variable keeps its type, and a default is a STRING checked against
+    // the length of its parameter: a CALL that omits such a parameter fails with
+    // DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE if the default fits and EXCEED_LIMIT_LENGTH if not.
+    // When CHAR and VARCHAR stay types, a CAST to them and the default have the type of the
+    // parameter, and a default too long for it is of a wrong type.
+    withSessionVariable("vx", "cx") {
+      Seq("v" -> VarcharType(10), "c" -> CharType(10)).foreach { case (name, dataType) =>
+        catalog.createProcedure(Identifier.of(Array("ns"), name),
+          EchoProcedure(("sch", dataType, "current_schema()")))
+        sql(s"DECLARE VARIABLE ${name}x ${dataType.sql} DEFAULT 'x'")
+        def check(call: String, value: String): Unit =
+          checkAnswer(sql(call), Row(if (name == "c") value.padTo(10, ' ') else value) :: Nil)
+        val omit = s"CALL cat.ns.$name()"
+        for (confs <- Seq(Nil, Seq("spark.sql.preserveCharVarcharTypeInfo" -> "true"), Seq(
+            "spark.sql.charVarchar.standardSemantics.enabled" -> "true"))) withSQLConf(confs: _*) {
+          val arg = if (confs.isEmpty) s"${name}x" else s"CAST('x' AS ${dataType.sql})"
+          val pass = s"CALL cat.ns.$name($arg)"
+          sql("USE cat.analytics_prod")
+          // The CALL analyzes the default of each parameter, also of one that it passes.
+          Seq(omit, pass, s"CALL cat.ns.$name(sch => $arg)").foreach { call =>
+            withClue(s"$confs: $call") {
+              if (confs.isEmpty) {
+                checkError(intercept[SparkRuntimeException](sql(call)), "EXCEED_LIMIT_LENGTH",
+                  parameters = Map("limit" -> "10"))
+              } else {
+                checkError(intercept[AnalysisException](sql(call)),
+                  "INVALID_DEFAULT_VALUE.DATA_TYPE", parameters = Map("statement" -> "CALL",
+                    "colName" -> toSQLId("sch"), "defaultValue" -> "current_schema()",
+                    "expectedType" -> toSQLType(dataType), "actualType" -> toSQLType(StringType)))
+              }
+            }
+          }
+          // The default fits with the legacy config and in the namespace `ns`.
+          withSQLConf("spark.sql.legacy.defaultColumn.ignoreCurrentCatalogAndNamespace" -> "true") {
+            if (confs.nonEmpty) check(omit, "default")
+            check(pass, "x")
+          }
+          sql("USE cat.ns")
+          if (confs.nonEmpty) check(omit, "ns")
+          check(pass, "x")
+        }
+      }
+    }
   }
 
   test("parameters with invalid default values") {
@@ -1306,6 +1361,19 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
 
     override def call(input: InternalRow): java.util.Iterator[Scan] = {
       throw new UnsupportedOperationException()
+    }
+  }
+
+  /** A procedure that returns its inputs as strings, with (name, type, default) parameters. */
+  case class EchoProcedure(params: (String, DataType, String)*) extends SimpleProcedure {
+    override def name: String = "echo"
+    override def description: String = "echo procedure"
+    override def isDeterministic: Boolean = true
+    override def parameters: Array[ProcedureParameter] =
+      params.map(p => ProcedureParameter.in(p._1, p._2).defaultValue(p._3).build()).toArray
+    override def call(input: InternalRow): java.util.Iterator[Scan] = {
+      val outputType = StructType(params.map(p => StructField(p._1, StringType)))
+      Collections.singleton[Scan](Result(outputType, Array(input.copy()))).iterator()
     }
   }
 

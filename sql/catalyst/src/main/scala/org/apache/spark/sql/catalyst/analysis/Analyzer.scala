@@ -716,8 +716,12 @@ class Analyzer(
     }
   }
 
+  // A default that the analysis applies or stores reads the current catalog, namespace and path of
+  // this analyzer's catalog manager, see `ResolveDefaultColumns.finishAnalysisAndFold`.
   private def executeSameContext(plan: LogicalPlan): LogicalPlan =
-    runWithSessionConf(super.execute(plan))
+    withAnalyzerCatalogManager(catalogManager) {
+      runWithSessionConf(super.execute(plan))
+    }
 
   /**
    * Like [[executeAndCheck]], but also returns the temporary variables recorded via IDENTIFIER

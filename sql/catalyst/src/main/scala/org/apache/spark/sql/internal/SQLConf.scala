@@ -7883,6 +7883,33 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val LEGACY_DEFAULT_COLUMN_IGNORE_CURRENT_CATALOG_AND_NAMESPACE =
+    buildConf("spark.sql.legacy.defaultColumn.ignoreCurrentCatalogAndNamespace")
+      .internal()
+      .doc("When true, current_catalog(), current_database(), current_schema() and " +
+        "current_path() in the default value of a column, a session variable or a procedure " +
+        "parameter ignore the current catalog, namespace and path of the session, as before " +
+        "Spark 4.5, and evaluate against the default catalog (spark.sql.defaultCatalog) and its " +
+        "default namespace. This applies to the value that INSERT, UPDATE, MERGE, SET VARIABLE " +
+        "and CALL apply, and to the existence default that CREATE TABLE and ALTER TABLE ADD " +
+        "COLUMNS store for a table of a V1 data source in the session catalog.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_DEFAULT_COLUMN_SKIP_MERGE_INSERT_LENGTH_CHECK =
+    buildConf("spark.sql.legacy.defaultColumn.skipMergeInsertLengthCheck")
+      .internal()
+      .doc("When true, a MERGE INSERT action that omits a CHAR or VARCHAR column stores the " +
+        "default value of the column without the CHAR/VARCHAR length check and padding, as " +
+        "before Spark 4.5, so the column can hold a value longer than its declared length. When " +
+        "false, the default is checked and padded as for an INSERT that omits the column.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val GENERATED_COLUMN_ALLOW_NULLABLE_INGEST =
     buildConf("spark.sql.generatedColumn.allowNullableIngest.enabled")
       .doc("When true, writing to a table with generated columns allows omitting nullable " +
