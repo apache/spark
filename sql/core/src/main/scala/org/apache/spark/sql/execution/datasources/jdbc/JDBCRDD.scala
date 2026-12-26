@@ -34,7 +34,7 @@ import org.apache.spark.sql.execution.datasources.{DataSourceMetricsMixin, Exter
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.jdbc.{JdbcDialect, JdbcDialects}
 import org.apache.spark.sql.types._
-import org.apache.spark.util.{CompletionIterator, TaskInterruptListener}
+import org.apache.spark.util.CompletionIterator
 
 /**
  * Data corresponding to one partition of a JDBCRDD.
@@ -345,25 +345,21 @@ class JDBCRDD(
     stmt.setQueryTimeout(options.queryTimeout)
 
     // JDBC socket reads (e.g., from executeQuery() / ResultSet.next()) are not interruptible via
-    // Thread.interrupt(). Register the listener immediately before executeQuery() so we close the
-    // partition connection on kill and unblock the native read. We capture conn in a local val
-    // (after connection setup) so the listener closes the same reference the task thread uses;
-    // we only close the connection (not rs/stmt) to avoid races with the completion listener.
+    // Thread.interrupt(). Register the listener immediately before executeQuery() so that on kill
+    // a cleanup thread cancels the statement and then closes the partition connection, off the
+    // kill path, which unblocks the native read. JDBC allows cancel() from another thread, and a
+    // failure is caught and logged. We capture stmt in a local val (after connection setup) so
+    // the cleanup uses the same reference the task thread uses; it does not close rs/stmt, to
+    // avoid races with the completion listener. Once close() has run, at the end of the read, a
+    // kill while the task goes on, e.g. writing shuffle output, has nothing to clean up, so the
+    // listener skips the cleanup. A stale read of closed only costs one extra cleanup.
     // Tradeoff: interrupts during getConnection / sessionInitStatement / prepareStatement are not
     // covered here; those steps are usually short compared to the main query + fetch loop.
-    val connForInterrupt = conn
-    context.addTaskInterruptListener(new TaskInterruptListener {
-      override def onTaskInterrupted(context: TaskContext, reason: String): Unit = {
-        try {
-          if (connForInterrupt != null && !connForInterrupt.isClosed) {
-            connForInterrupt.close()
-          }
-        } catch {
-          case NonFatal(e) =>
-            logWarning("Exception closing JDBC connection on task interrupt", e)
-        }
-      }
-    })
+    val stmtForInterrupt = stmt
+    JdbcInterruptCleanup.register(context, conn, () => stmtForInterrupt, () => closed)
+    // If the task was killed before the listener was registered, the listener has already run and
+    // its cleanup races the query, so do not start it.
+    context.killTaskIfInterrupted()
 
     rs = SQLMetrics.withTimingNs(queryExecutionTimeMetric) {
       try {
