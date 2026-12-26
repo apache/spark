@@ -170,6 +170,43 @@ class ReplayListenerSuite extends SparkFunSuite with BeforeAndAfter with LocalSp
     }
   }
 
+  test("Line buffer switches to checked counting near the UTF-8 byte limit") {
+    val prefix = "x" * 8192
+    val suffixes = Seq("x", 0x00e9.toChar.toString, 0x4e2d.toChar.toString,
+      new String(Character.toChars(0x1f600)))
+    for (suffix <- suffixes; delta <- -1 to 1; ending <- Seq("\n", "\r\n", "")) {
+      val content = prefix + suffix
+      val limit = content.getBytes(StandardCharsets.UTF_8).length + delta
+      val buffer = new ReplayListenerBus.BoundedLineBuffer(limit)
+      // The initial small chunk fits the upper bound; later chunks approach the limit.
+      val chars = (content + ending).toCharArray
+      assert(buffer.appendUntilNewline(chars, 0, 1024) == 1024)
+      val end = buffer.appendUntilNewline(chars, 1024, chars.length)
+      assert(end == (if (ending.nonEmpty) chars.length - 1 else chars.length))
+      assert(buffer.result() == (if (delta >= 0) Some(content) else None))
+    }
+  }
+
+  test("Line buffer can be reused after valid and oversized lines") {
+    val buffer = new ReplayListenerBus.BoundedLineBuffer(10000)
+    val lines = Seq("x" * 8192, "x" * 9000, "x" * 12000, "", "short\r",
+      0x4e2d.toChar.toString, "last")
+    for (line <- lines) {
+      buffer.reset(8192)
+      assert(buffer.length == 0)
+      assert(buffer.capacity <= 8192)
+      val chars = line.toCharArray
+      assert(buffer.appendUntilNewline(chars, 0, chars.length) == chars.length)
+      val content = line.stripSuffix("\r")
+      val expected =
+        if (content.getBytes(StandardCharsets.UTF_8).length <= 10000) Some(content) else None
+      val result = buffer.result()
+      assert(result == expected)
+      buffer.reset(8192)
+      assert(result == expected)
+    }
+  }
+
   test("SPARK-59804: Replay retains a public no-argument constructor") {
     val bus = classOf[ReplayListenerBus].getConstructor().newInstance()
     assert(bus.effectiveMaxLineLength == ReplayListenerBus.DEFAULT_MAX_LINE_LENGTH)
