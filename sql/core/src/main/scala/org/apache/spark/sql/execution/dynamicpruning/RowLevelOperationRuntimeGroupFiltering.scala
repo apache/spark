@@ -131,9 +131,10 @@ class RowLevelOperationRuntimeGroupFiltering(optimizeSubqueries: Rule[LogicalPla
         Filter(transformedCond, relation)
 
       case MERGE =>
-        // rewrite the group filter subquery as joins
+        // Rewrite only the outer group-filter Exists; nested subqueries in the MERGE source
+        // have not run PullupCorrelatedPredicates yet (SPARK-55695) and are optimized below.
         val filter = Filter(cond, relation)
-        RewritePredicateSubquery(filter)
+        RewritePredicateSubquery.applyLocally.applyOrElse(filter, identity[LogicalPlan])
     }
 
     // clone the relation and assign new expr IDs to avoid conflicts
