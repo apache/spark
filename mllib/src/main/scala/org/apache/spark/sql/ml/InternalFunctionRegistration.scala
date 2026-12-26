@@ -16,45 +16,18 @@
  */
 package org.apache.spark.sql.ml
 
-import org.apache.spark.ml.linalg.Vectors
 import org.apache.spark.ml.stat._
 import org.apache.spark.sql.{SparkSessionExtensions, SparkSessionExtensionsProvider}
-import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
-import org.apache.spark.sql.catalyst.expressions.Expression
-import org.apache.spark.sql.classic.UserDefinedFunctionUtils.toScalaUDF
-import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.expressions.{SparkUserDefinedFunction, UserDefinedFunction}
-import org.apache.spark.sql.functions.udf
 
 /**
- * Register array_to_vector and aggregate_metrics in the internal function registry.
+ * Register aggregate_metrics in the internal function registry.
  *
  * This is a bit of a hack because we use the [[SparkSessionExtensions]] mechanism to register
  * functions in a global registry. The use of a Scala object makes sure we only do this once.
  */
 object InternalFunctionRegistration {
   def apply(): Unit = ()
-
-  private def invokeUdf(udf: UserDefinedFunction, e: Expression): Expression = {
-    toScalaUDF(udf.asInstanceOf[SparkUserDefinedFunction], e :: Nil)
-  }
-
-  private def registerFunction(name: String)(builder: Seq[Expression] => Expression): Unit = {
-    FunctionRegistry.internal.registerFunction(
-      FunctionIdentifier(name), builder, "internal")
-  }
-
-  private val arrayToVectorUdf = udf { array: Seq[Double] =>
-    Vectors.dense(array.toArray)
-  }
-
-  registerFunction("array_to_vector") {
-    case Seq(input) =>
-      invokeUdf(arrayToVectorUdf, input)
-    case exprs =>
-      throw QueryCompilationErrors.wrongNumArgsError("array_to_vector", "1", exprs.size)
-  }
 
   FunctionRegistry
     .registerInternalExpression[SummaryBuilderImpl.MetricsAggregate]("aggregate_metrics")
