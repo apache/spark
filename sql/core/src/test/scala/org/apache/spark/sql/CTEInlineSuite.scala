@@ -819,6 +819,18 @@ abstract class CTEInlineSuiteBase
     }
   }
 
+  test("SPARK-62339: CTE pruning retains attributes read by intermediate projects") {
+    checkAnswer(sql("""
+      |WITH c3 AS MATERIALIZED (
+      |  SELECT id, id % 10 AS k, id % 7 AS d FROM range(100)
+      |)
+      |SELECT (
+      |  WITH c7 AS MATERIALIZED (SELECT id, k FROM c3)
+      |  SELECT min(k) FROM c7
+      |) AS x
+      |""".stripMargin), Row(0L))
+  }
+
   test("SPARK-44934: CTE column pruning handles duplicate exprIds in CTE") {
     withTempView("t") {
       Seq((0, 1, 2), (1, 2, 3)).toDF("c1", "c2", "c3").createOrReplaceTempView("t")
