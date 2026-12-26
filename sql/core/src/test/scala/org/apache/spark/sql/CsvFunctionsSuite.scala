@@ -24,7 +24,7 @@ import java.util.Locale
 
 import scala.jdk.CollectionConverters._
 
-import org.apache.spark.{SparkException, SparkRuntimeException,
+import org.apache.spark.{SparkException, SparkIllegalArgumentException, SparkRuntimeException,
   SparkUnsupportedOperationException, SparkUpgradeException}
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
@@ -298,6 +298,42 @@ class CsvFunctionsSuite extends SharedSparkSession {
     val df = spark.range(1)
       .select(schema_of_csv(lit("0.1 1"), Map("sep" -> " ").asJava))
     checkAnswer(df, Seq(Row("STRUCT<_c0: DOUBLE, _c1: INT>")))
+  }
+
+  test("CSV functions reject an empty delimiter") {
+    val schema = "a INT, b INT"
+    Seq("sep", "delimiter").foreach { option =>
+      val options = Map(option -> "")
+      Seq(
+        "from_csv" -> (() =>
+          Seq("1,2").toDS().select(from_csv($"value", lit(schema), options.asJava))),
+        "schema_of_csv" -> (() =>
+          spark.range(1).select(schema_of_csv(lit("1,2"), options.asJava))),
+        "to_csv" -> (() =>
+          Seq((1, 2)).toDF("a", "b").select(to_csv(struct($"a", $"b"), options.asJava)))
+      ).foreach { case (function, df) =>
+        withClue(s"$function with $option: ") {
+          checkError(
+            exception = intercept[SparkIllegalArgumentException](df().collect()),
+            condition = "INVALID_DELIMITER_VALUE.EMPTY_STRING",
+            sqlState = "42602",
+            parameters = Map.empty[String, String])
+        }
+      }
+    }
+  }
+
+  test("CSV functions with an empty delimiter succeed when they parse no row") {
+    val options = Map("sep" -> "").asJava
+    checkAnswer(
+      Seq.empty[String].toDS().select(from_csv($"value", lit("a INT"), options)),
+      Nil)
+    checkAnswer(
+      spark.range(1).select(from_csv(lit(null).cast(StringType), lit("a INT"), options)),
+      Row(null) :: Nil)
+    checkAnswer(
+      spark.range(0).select(to_csv(struct($"id"), options)),
+      Nil)
   }
 
   test("to_csv - struct") {

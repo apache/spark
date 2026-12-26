@@ -3700,6 +3700,10 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
         "invalidValue" -> toSQLId(extension)))
   }
 
+  def emptyDelimiterError(): SparkIllegalArgumentException = {
+    new SparkIllegalArgumentException(errorClass = "INVALID_DELIMITER_VALUE.EMPTY_STRING")
+  }
+
   def invalidCharsetError(functionName: String, charset: String): RuntimeException = {
     new SparkIllegalArgumentException(
       errorClass = "INVALID_PARAMETER_VALUE.CHARSET",

@@ -18,6 +18,7 @@
 package org.apache.spark.sql.catalyst.csv
 
 import org.apache.spark.SparkIllegalArgumentException
+import org.apache.spark.sql.errors.QueryExecutionErrors
 
 object CSVExprUtils {
   /**
@@ -66,7 +67,7 @@ object CSVExprUtils {
   @throws[SparkIllegalArgumentException]
   def toChar(str: String): Char = {
     (str: Seq[Char]) match {
-      case Seq() => throw new SparkIllegalArgumentException("INVALID_DELIMITER_VALUE.EMPTY_STRING")
+      case Seq() => throw QueryExecutionErrors.emptyDelimiterError()
       case Seq('\\') =>
         throw new SparkIllegalArgumentException("INVALID_DELIMITER_VALUE.SINGLE_BACKSLASH")
       case Seq(c) => c
