@@ -8239,7 +8239,8 @@ object SQLConf {
         "joins would read, apart from the cases that Spark 4.3 also lets differ, such as a " +
         "limit, a sample or an order-dependent aggregate, which record true, or when a Union " +
         "input holds a stream-stream inner, left outer, right outer or full outer join, or a " +
-        "grouped streaming aggregation, including DISTINCT, while " +
+        "join of a streaming plan with a static one, or a grouped streaming aggregation, " +
+        "including DISTINCT, while " +
         s"${CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE.key} is true, or when " +
         s"${PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN.key} is true, which " +
         "removes a Union input without data in a micro-batch. A streaming query " +

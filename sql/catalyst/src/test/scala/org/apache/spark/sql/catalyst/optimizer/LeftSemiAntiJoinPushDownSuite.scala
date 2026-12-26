@@ -462,7 +462,9 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     // A Union input that holds a stream-stream join that the split semi join would be pushed
     // through: the query keeps one join. A full outer join becomes a left or right outer join
     // once the semi join's condition gives one of its sides a not-null filter, so it counts too.
-    // A stream-static join does not.
+    // So does a join of a streaming plan with a static one, of any type: the split semi join can
+    // move onto the static side, where it keeps no state and outputs its rows in every
+    // micro-batch.
     val other = LocalRelation(Seq($"y".int), isStreaming = true)
     def withInput(input: LogicalPlan): LogicalPlan = Union(Seq(left1, input))
       .join(streamingRight, joinType = LeftSemi,
@@ -471,9 +473,16 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       assert(cannotSplit(withInput(
         left2.join(other, joinType, Some($"x" === $"y")).select($"x".as("x")))), joinType)
     }
+    val staticSide = testRelation1.select($"d".as("z"))
+    Seq[JoinType](Inner, LeftOuter, RightOuter, FullOuter).foreach { joinType =>
+      assert(cannotSplit(withInput(
+        left2.join(staticSide, joinType, Some($"x" === $"z")).select($"x".as("x")))), joinType)
+      assert(cannotSplit(withInput(
+        staticSide.join(left2, joinType, Some($"x" === $"z")).select($"x".as("x")))), joinType)
+    }
+    // A join of two static plans is not stateful, and has no streaming side.
     assert(!cannotSplit(withInput(
-      left2.join(testRelation1.select($"d".as("z")), Inner, Some($"x" === $"z"))
-        .select($"x".as("x")))))
+      testRelation1.join(testRelation2, Inner, Some($"d" === $"e")).select($"d".as("x")))))
     // A Union input that holds a streaming aggregation, also below a projection: when the query
     // allows a stateful join below an aggregation, a split semi join would move below it in a
     // micro-batch in which the right input has no data. By default a stateful join stays above

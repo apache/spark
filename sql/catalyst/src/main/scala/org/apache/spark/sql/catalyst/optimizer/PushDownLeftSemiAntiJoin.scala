@@ -248,6 +248,12 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
    *    input's late rows, the output of the split semi join has no cutoff on that event time, and
    *    the query fails when its first micro-batch is planned
    *    (`STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF`).
+   *  - a join of a streaming plan with a static one, of any type.
+   *    [[PushLeftSemiLeftAntiThroughJoin]] moves a split semi join onto the static side when the
+   *    semi join's condition reads only that side's columns, and `static LEFT SEMI streaming`
+   *    keeps no state and emits its rows again in every micro-batch in which the streaming side
+   *    has the key, so the stream-stream join that the join above it becomes outputs the rows of
+   *    the other side again.
    *  - a streaming aggregation, only when `canPushThroughAggregate` is true, the value of
    *    [[SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE]] for the query. The Aggregate
    *    case of this rule then pushes a join below an aggregate when the join can be planned as a
@@ -263,10 +269,10 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
       plan: LogicalPlan,
       canPushThroughAggregate: Boolean): Boolean = plan.exists {
     case u: Union => u.children.exists(_.exists {
-      case j: Join => j.isStateful && (j.joinType match {
+      case j: Join => (j.isStateful && (j.joinType match {
         case Inner | LeftOuter | RightOuter | FullOuter => true
         case _ => false
-      })
+      })) || j.left.isStreaming != j.right.isStreaming
       case a: Aggregate =>
         canPushThroughAggregate && a.isStreaming && a.groupingExpressions.nonEmpty
       case d: Distinct => canPushThroughAggregate && d.isStreaming

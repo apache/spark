@@ -820,6 +820,30 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     }
   }
 
+  // The right input r has the key 1 in each of three micro-batches, and a has the row for 1 in the
+  // first one. A split semi join that moved onto the static side would output the static row in
+  // each of them, and the stream-stream join above it the row of a each time.
+  for (joinType <- Seq("inner", "left_outer")) {
+    test(s"a union input that is a stream-static $joinType join keeps one join") {
+      val static = Seq((1, 100L)).toDF("sk", "sv")
+        .select($"sk", timestamp_seconds($"sv").as("st"))
+      val query = (in: Inputs) => {
+        val joined = in("a-").join(static, $"k" === $"sk", joinType)
+          .select($"sk".as("k"), $"st".as("t1"), $"t2")
+        joined.union(in("b")).join(in("r"), expr("k = rk AND t1 = rt"), "left_semi")
+          .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+      }
+      val batches = Seq(
+        Batch(a = Seq((1, 0L, 100L)), r = Seq((1, 100L, 0L))),
+        Batch(r = Seq((1, 100L, 0L))),
+        Batch(r = Seq((1, 100L, 0L))))
+      val result = newQuery(query, batches)
+      assert(result.joinsPerBatch.forall(_ == 1), result.joinsPerBatch)
+      assert(visible(result.rows) === batchAnswer(query, batches))
+      assert(visible(result.rows).size === 1, result.rows)
+    }
+  }
+
   test("a query that lets the optimizer prune a union input without data keeps one join") {
     // With the setting, PropagateEmptyRelation removes a union input that has no data in a
     // micro-batch before the split, so the split would plan another number of joins in each
