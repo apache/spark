@@ -120,15 +120,6 @@ class ColumnParityTests(ColumnTestsMixin, ReusedConnectTestCase):
             df.groupBy().agg(sf.sum("c").alias("c")).select(df.c).collect()
         self.assertEqual(error.exception.getCondition(), "CANNOT_RESOLVE_DATAFRAME_COLUMN")
 
-    def test_resolve_self_join_alias(self):
-        # Both sides match the tagged plan id at the same depth. Connect reports
-        # AMBIGUOUS_COLUMN_REFERENCE instead of Classic's legacy self-join error.
-        df = self.spark.sql("SELECT 1 AS c UNION ALL SELECT 2 AS c")
-        a, b = df.alias("a"), df.alias("b")
-        with self.assertRaises(AnalysisException) as error:
-            a.join(b, a.c == b.c).select(df.c).collect()
-        self.assertEqual(error.exception.getCondition(), "AMBIGUOUS_COLUMN_REFERENCE")
-
     def test_resolve_cross_dataframe_illegal_reference(self):
         df1 = self.spark.range(3)
         df2 = self.spark.range(5)

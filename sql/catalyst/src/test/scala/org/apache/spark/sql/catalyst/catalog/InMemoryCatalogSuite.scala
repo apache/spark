@@ -21,6 +21,8 @@ import java.io.File
 import java.nio.file.Files
 
 import org.apache.spark.SparkException
+import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.dsl.expressions._
 
 /** Test suite for the [[InMemoryCatalog]]. */
 class InMemoryCatalogSuite extends ExternalCatalogSuite {
@@ -51,6 +53,21 @@ class InMemoryCatalogSuite extends ExternalCatalogSuite {
           "name" -> "unreachable_db",
           "locationUri" -> dbLocation.toString))
     }
+  }
+
+  test("list partitions by a filter that references a non-partition column") {
+    val catalog = utils.newBasicCatalog()
+    checkError(
+      exception = intercept[AnalysisException] {
+        catalog.listPartitionsByFilter(
+          "db2", "tbl2", Seq($"a".int > 0 && $"col1".int > 0), "GMT")
+      },
+      condition = "NON_PARTITION_COLUMN_IN_PARTITION_FILTER",
+      sqlState = "42K0E",
+      parameters = Map(
+        "tableName" -> "`db2`.`tbl2`",
+        "predicates" -> "\"((a > 0) AND (col1 > 0))\"",
+        "partitionColumns" -> "`a`, `b`"))
   }
 
 }

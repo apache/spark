@@ -1130,7 +1130,7 @@ class ColumnTestsMixin:
         a, b = df.alias("a"), df.alias("b")
         with self.assertRaises(AnalysisException) as error:
             a.join(b, a.c == b.c).select(df.c).collect()
-        self.assertEqual(error.exception.getCondition(), "_LEGACY_ERROR_TEMP_1182")
+        self.assertEqual(error.exception.getCondition(), "AMBIGUOUS_COLUMN_REFERENCE")
 
     def test_resolve_after_subquery_view(self):
         # Persisting the DataFrame as a temp view and reading it back via

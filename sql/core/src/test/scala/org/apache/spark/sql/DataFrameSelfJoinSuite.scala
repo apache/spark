@@ -95,7 +95,8 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
 
   private def assertAmbiguousSelfJoin(df: => DataFrame): Unit = {
     val e = intercept[AnalysisException](df)
-    assert(e.message.contains("ambiguous"))
+    assert(e.getCondition == "AMBIGUOUS_COLUMN_REFERENCE")
+    assert(e.getSqlState == "42702")
   }
 
   test("SPARK-28344: fail ambiguous self join - column ref in join condition") {
@@ -119,7 +120,11 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
     withSQLConf(
       SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key -> "true",
       SQLConf.CROSS_JOINS_ENABLED.key -> "true") {
-      assertAmbiguousSelfJoin(df1.join(df2, df1("id") > df2("id")))
+      checkError(
+        exception = intercept[AnalysisException](df1.join(df2, df1("id") > df2("id"))),
+        condition = "AMBIGUOUS_COLUMN_REFERENCE",
+        sqlState = "42702",
+        parameters = Map("name" -> "\"id\""))
     }
   }
 

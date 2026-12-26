@@ -72,7 +72,7 @@ class ExtractPythonUDFFromJoinConditionSuite extends PlanTest {
       val exception = intercept[AnalysisException] {
         Optimize.execute(query.analyze)
       }
-      assert(exception.message.startsWith("Detected implicit cartesian product"))
+      assert(exception.getCondition == "IMPLICIT_CARTESIAN_PRODUCT")
     }
 
     // pull out the python udf while set spark.sql.crossJoin.enabled=true
