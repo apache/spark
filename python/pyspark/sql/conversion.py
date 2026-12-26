@@ -175,13 +175,18 @@ class ArrowBatchTransformer:
         """
         Select a subset of columns from a RecordBatch by index.
 
-        Used by: SQL_COGROUPED_MAP_ARROW_UDF handler in worker.py
+        Used by:
+            - SQL_COGROUPED_MAP_ARROW_UDF handler
+            - SQL_GROUPED_MAP_ARROW_UDF handler
+            - SQL_GROUPED_MAP_ARROW_ITER_UDF handler
         """
         import pyarrow as pa
 
+        # Read once: `columns` and `schema.names` build a new list on each access.
+        columns, names = batch.columns, batch.schema.names
         return pa.RecordBatch.from_arrays(
-            [batch.columns[i] for i in column_indices],
-            [batch.schema.names[i] for i in column_indices],
+            [columns[i] for i in column_indices],
+            [names[i] for i in column_indices],
         )
 
     @classmethod
