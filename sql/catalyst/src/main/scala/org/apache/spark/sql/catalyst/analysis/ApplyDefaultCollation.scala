@@ -20,8 +20,9 @@ package org.apache.spark.sql.catalyst.analysis
 import scala.util.control.NonFatal
 
 import org.apache.spark.SparkException
+import org.apache.spark.sql.catalyst.SqlScriptingContextManager
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, DefaultStringProducingExpression, Expression, Literal, SubqueryExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{AddColumns, AlterColumns, AlterColumnSpec, AlterViewAs, ColumnDefinition, CreateTable, CreateTableAsSelect, CreateTempView, CreateUserDefinedFunction, CreateView, LogicalPlan, QualifiedColType, ReplaceColumns, ReplaceTable, ReplaceTableAsSelect, TableSpec, V2CreateTablePlan}
+import org.apache.spark.sql.catalyst.plans.logical.{AddColumns, AlterColumns, AlterColumnSpec, AlterViewAs, ColumnDefinition, CreateTable, CreateTableAsSelect, CreateTempView, CreateUserDefinedFunction, CreateVariable, CreateView, LogicalPlan, QualifiedColType, ReplaceColumns, ReplaceTable, ReplaceTableAsSelect, TableSpec, V2CreateTablePlan}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.{areSameBaseType, isDefaultStringCharOrVarcharType, replaceDefaultStringCharAndVarcharTypes}
@@ -146,7 +147,22 @@ object ApplyDefaultCollation extends Rule[LogicalPlan] {
       case _ if AnalysisContext.get.collation.isDefined =>
         AnalysisContext.get.collation
 
-      case _ => None
+      case _ => procedureBodyCollation
+    }
+  }
+
+  /**
+   * The default collation of the SQL procedure whose body is being analyzed, as long as the
+   * statement is not part of a view or a SQL function, which have their own collation scope.
+   */
+  private def procedureBodyCollation: Option[String] = {
+    val context = AnalysisContext.get
+    if (context.collation.isEmpty && context.nestedViewDepth == 0 && !context.isSQLFunctionBody) {
+      SqlScriptingContextManager.get()
+        .flatMap(manager => Option(manager.getContext))
+        .flatMap(_.getProcedureDefaultCollation)
+    } else {
+      None
     }
   }
 
@@ -294,6 +310,30 @@ object ApplyDefaultCollation extends Rule[LogicalPlan] {
           case col => col
         }
         a.copy(specs = newSpecs)
+
+      // A local variable declared with a default string type takes the collation of the procedure
+      // like one declared without a type: the parser wraps its default in an untagged cast.
+      case createVariable: CreateVariable if procedureBodyCollation.isDefined =>
+        transformPlan(
+          recolorVariableDefaultCast(createVariable, collation), collation, skipSQLFunctions = true)
+
+      case p if procedureBodyCollation.isDefined =>
+        transformPlan(p, collation, skipSQLFunctions = true)
+    }
+  }
+
+  private def recolorVariableDefaultCast(
+      createVariable: CreateVariable,
+      collation: String): CreateVariable = {
+    createVariable.defaultExpr.child match {
+      case cast: Cast if hasDefaultStringCharOrVarcharType(cast.dataType) =>
+        val newCast = cast.copy(dataType =
+          replaceDefaultStringCharAndVarcharTypes(cast.dataType, collation))
+        // The default can be an explicit cast, which keeps its tags, such as the one that
+        // truncates a string to a VARCHAR length.
+        newCast.copyTagsFrom(cast)
+        createVariable.copy(defaultExpr = createVariable.defaultExpr.copy(child = newCast))
+      case _ => createVariable
     }
   }
 
@@ -365,15 +405,48 @@ object ApplyDefaultCollation extends Rule[LogicalPlan] {
    * Transforms the given plan, by transforming all expressions in its operators to use the given
    * new type instead of the default string type.
    */
-  private def transformPlan(plan: LogicalPlan, collation: String): LogicalPlan = {
-    val transformedPlan = plan resolveExpressionsUp { case expression =>
-      transformExpression
-        .andThen(_.apply(collation))
-        .applyOrElse(expression, identity[Expression])
+  private def transformPlan(
+      plan: LogicalPlan,
+      collation: String,
+      skipSQLFunctions: Boolean = false): LogicalPlan = {
+    val transformedPlan = if (skipSQLFunctions) {
+      plan resolveOperatorsUp { case node =>
+        node.mapExpressions(transformOutsideSQLFunctions(_, collation))
+      }
+    } else {
+      plan resolveExpressionsUp { case expression =>
+        transformExpression
+          .andThen(_.apply(collation))
+          .applyOrElse(expression, identity[Expression])
+      }
     }
 
-    castDefaultStringExpressions(transformedPlan, StringType(collation))
+    castDefaultStringExpressions(transformedPlan, StringType(collation), skipSQLFunctions)
   }
+
+  /**
+   * Transforms the expression like [[transformPlan]] does, except for the body of a SQL function
+   * that was expanded in it, which keeps the collation scope of the function. The plan of a
+   * subquery is transformed the same way.
+   */
+  private def transformOutsideSQLFunctions(expression: Expression, collation: String): Expression =
+    expression match {
+      case function: SQLScalarFunction => function
+      case subquery: SubqueryExpression =>
+        val withNewChildren =
+          subquery.mapChildren(transformOutsideSQLFunctions(_, collation))
+            .asInstanceOf[SubqueryExpression]
+        val newPlan = withNewChildren.plan resolveOperatorsUp { case node =>
+          node.mapExpressions(transformOutsideSQLFunctions(_, collation))
+        }
+        withNewChildren.withNewPlan(newPlan)
+      case _ =>
+        val withNewChildren =
+          expression.mapChildren(transformOutsideSQLFunctions(_, collation))
+        transformExpression
+          .andThen(_.apply(collation))
+          .applyOrElse(withNewChildren, identity[Expression])
+    }
 
   /**
    * Transforms the given expression, by changing all default string/char/varchar types with
@@ -435,10 +508,16 @@ object ApplyDefaultCollation extends Rule[LogicalPlan] {
   /**
    * Casts [[DefaultStringProducingExpression]] in the plan to the `newType`.
    */
-  private def castDefaultStringExpressions(plan: LogicalPlan, newType: StringType): LogicalPlan = {
+  private def castDefaultStringExpressions(
+      plan: LogicalPlan,
+      newType: StringType,
+      skipSQLFunctions: Boolean = false): LogicalPlan = {
     if (newType == StringType) return plan
 
     def inner(ex: Expression): Expression = ex match {
+      // The body of a SQL function keeps the collation scope of the function.
+      case function: SQLScalarFunction if skipSQLFunctions => function
+
       // Skip if we already added a cast in the previous pass. `copy` drops tags. Do not restore
       // USER_SPECIFIED_CAST, which would change auto-generated column names; mark a user cast with
       // RECOLORED_USER_CAST instead.

@@ -47,10 +47,12 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
-import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, ResolveDefaultColumns}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.MultipartIdentifierHelper
+import org.apache.spark.sql.connector.catalog.procedures.ProcedureParameter
 import org.apache.spark.sql.errors.DataTypeErrors.cannotMergeIncompatibleDataTypesError
-import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.types.{DataType, StringHelper, StringType}
 
 abstract class TypeCoercionBase extends TypeCoercionHelper {
 
@@ -79,12 +81,42 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
    */
   object ProcedureArgumentCoercion extends Rule[LogicalPlan] {
     override def apply(plan: LogicalPlan): LogicalPlan = plan resolveOperators {
-      case c @ Call(ResolvedBoundProcedure(_, _, procedure), args, _) if c.resolved =>
+      case c @ Call(ResolvedBoundProcedure(_, _, procedure), args, _, _) if c.resolved =>
         val expectedDataTypes = procedure.parameters.map(_.dataType)
         val coercedArgs = args.zip(expectedDataTypes).map {
           case (arg, expectedType) => implicitCast(arg, expectedType).getOrElse(arg)
         }
         c.copy(args = coercedArgs)
+      case c @ Call(procedure: ResolvedBoundSQLProcedure, args, _, _) if c.resolved =>
+        val coercedArgs = args.zip(procedure.parameters).map { case (arg, param) =>
+          if (param.mode() == ProcedureParameter.Mode.OUT) {
+            arg
+          } else {
+            implicitCast(arg, param.dataType())
+              .orElse(adoptParameterCollation(arg, param.dataType()))
+              .getOrElse(arg)
+          }
+        }
+        c.copy(args = coercedArgs)
+    }
+
+    // The parameter of a SQL procedure has one declared string type, and the body sees that type
+    // whatever the collation of the caller or of the argument, even an explicit one, as for the
+    // arguments of a SQL function. An argument that is not a string is left to implicitCast.
+    private def adoptParameterCollation(arg: Expression, expected: DataType): Option[Expression] = {
+      (arg.dataType, expected) match {
+        case (_: StringType, st: StringType) if st.getClass == classOf[StringType] =>
+          // A default string type is made explicit, otherwise the default collation of the
+          // statement that calls the procedure would give the cast its own collation.
+          Some(Cast(arg, DataTypeUtils.replaceNonCollatedTypesWithExplicitUTF8Binary(st)))
+        case (_: StringType, st: StringType) if !StringHelper.isPlainString(st) =>
+          // A CHAR or VARCHAR parameter keeps its declared length and padding: the argument takes
+          // the collation of the parameter and is checked like a value written to a column.
+          val checked = CharVarcharUtils.stringLengthCheck(
+            Cast(arg, StringHelper.plainStringType(st)), st)
+          Some(if (checked.dataType == st) checked else Cast(checked, st))
+        case _ => None
+      }
     }
   }
 

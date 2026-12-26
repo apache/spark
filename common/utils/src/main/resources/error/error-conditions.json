@@ -1949,6 +1949,12 @@
     ],
     "sqlState" : "0A000"
   },
+  "CORRUPTED_CATALOG_PROCEDURE" : {
+    "message" : [
+      "Cannot load the catalog procedure '<identifier>' because its catalog information is corrupted."
+    ],
+    "sqlState" : "0A000"
+  },
   "COUNTER_DIFF_NEGATIVE_COUNTER_VALUE" : {
     "message" : [
       "A negative counter value <value> was provided to function <function>. Negative counter values are not allowed."
@@ -2334,6 +2340,11 @@
       "RANGE_FRAME_WITHOUT_ORDER" : {
         "message" : [
           "A range window frame cannot be used in an unordered window specification."
+        ]
+      },
+      "SCALAR_WRITEBACK_ARG_NOT_VARIABLE" : {
+        "message" : [
+          "The <paramIndex> parameter <paramName> is declared as scalar OUT or INOUT and requires a variable as the argument so output values can be written back. Received <inputSql>."
         ]
       },
       "SEQUENCE_WRONG_INPUT_TYPES" : {
@@ -8100,6 +8111,12 @@
     ],
     "sqlState" : "82002"
   },
+  "PROCEDURE_CREATION_EMPTY_ROUTINE" : {
+    "message" : [
+      "CREATE PROCEDURE with an empty routine definition is not allowed."
+    ],
+    "sqlState" : "0A000"
+  },
   "PROCEDURE_CREATION_PARAMETER_NOT_NULL_DEFAULT" : {
     "message" : [
       "The NOT NULL parameter <parameterName> cannot have a NULL default value."
@@ -8299,6 +8316,12 @@
     ],
     "sqlState" : "42939"
   },
+  "RESERVED_ROUTINE_CLASS" : {
+    "message" : [
+      "Cannot create a function with class name <className> because it is reserved for stored procedures."
+    ],
+    "sqlState" : "42939"
+  },
   "RESULT_ROWS_MISMATCH" : {
     "message" : [
       "External UDF output row count was <output_length>; expected <input_length>. An external UDF must produce exactly one row for each input row."
@@ -8309,6 +8332,13 @@
     "message" : [
       "Cannot create the <newRoutineType> <routineName> because a <existingRoutineType> of that name already exists.",
       "Choose a different name, drop or replace the existing <existingRoutineType>, or add the IF NOT EXISTS clause to tolerate a pre-existing <newRoutineType>."
+    ],
+    "sqlState" : "42723"
+  },
+  "ROUTINE_KIND_CONFLICT" : {
+    "message" : [
+      "Cannot create the <newRoutineType> <routineName> because a <existingRoutineType> of that name already exists.",
+      "Choose a different name, or drop the existing <existingRoutineType>."
     ],
     "sqlState" : "42723"
   },
@@ -8602,6 +8632,12 @@
       "The SQL config <sqlConf> cannot be found. Please verify that the config exists."
     ],
     "sqlState" : "42K0I"
+  },
+  "SQL_PROCEDURE_PARAMETER_NOT_NULL" : {
+    "message" : [
+      "SQL procedure <procedureName> parameter <parameterName> is NOT NULL and cannot be assigned NULL."
+    ],
+    "sqlState" : "23502"
   },
   "SQL_SCRIPT_IN_EXECUTE_IMMEDIATE" : {
     "message" : [
@@ -11307,6 +11343,18 @@
   "UNSUPPORTED_PIPELINE_SPARK_SQL_COMMAND" : {
     "message" : [
       "'<command>' is not supported in spark.sql(\"...\") API in Spark Declarative Pipeline."
+    ],
+    "sqlState" : "0A000"
+  },
+  "UNSUPPORTED_PROCEDURE_CATALOG" : {
+    "message" : [
+      "CREATE and DROP PROCEDURE are only supported in the session catalog; <catalog> is not the session catalog."
+    ],
+    "sqlState" : "0A000"
+  },
+  "UNSUPPORTED_PROCEDURE_SHOW_CREATE" : {
+    "message" : [
+      "SHOW CREATE PROCEDURE is only supported for user-defined stored procedures."
     ],
     "sqlState" : "0A000"
   },

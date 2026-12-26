@@ -248,6 +248,9 @@ case class AnalysisContext(
     // on a label fails at CREATE FUNCTION. See `VariableResolution.resolveMultipartName` and
     // `ResolveOptionalReferences`.
     isPersistentSQLFunctionBody: Boolean = false,
+    // Whether the analysis is of the body of a SQL function, which has its own collation scope
+    // even when it has no default collation.
+    isSQLFunctionBody: Boolean = false,
     // The origins of the optional references (`x?`) of the plan under analysis that this analysis
     // resolved to NULL, in the order of `OptionalReferences.nullReference`. The contexts of
     // subqueries share them. A view or SQL function body gets its own, because its optional
@@ -390,6 +393,7 @@ object AnalysisContext {
       collation = function.collation,
       // A temporary SQL function has no database, see `SessionCatalog.registerUserDefinedFunction`.
       isPersistentSQLFunctionBody = function.name.database.nonEmpty,
+      isSQLFunctionBody = true,
       nullReferenceOrigins = mutable.ArrayBuffer.empty)
     set(context)
     try withoutSuppliedObjects(f) finally { set(originContext) }
@@ -587,6 +591,8 @@ class Analyzer(
   private val relationResolution =
     new RelationResolution(catalogManager, sharedRelationCache)
   private val functionResolution = new FunctionResolution(catalogManager, relationResolution)
+  private val procedureResolution =
+    new ProcedureResolution(catalogManager, relationResolution, functionResolution)
 
   override protected def validatePlanChanges(
       previousPlan: LogicalPlan,
@@ -2898,7 +2904,7 @@ class Analyzer(
     def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsWithPruning(
       _.containsPattern(UNRESOLVED_PROCEDURE), ruleId) {
       case u: UnresolvedProcedure =>
-        functionResolution.resolveProcedure(u)
+        procedureResolution.resolveProcedure(u)
     }
   }
 
@@ -2908,7 +2914,7 @@ class Analyzer(
    */
   object BindProcedures extends Rule[LogicalPlan] {
     def apply(plan: LogicalPlan): LogicalPlan = plan resolveOperators {
-      case c @ Call(ResolvedProcedure(catalog, ident, procedure), args, _)
+      case c @ Call(ResolvedProcedure(catalog, ident, procedure), args, _, _)
           if args.forall(_.resolved) =>
         val boundProcedure = procedure match {
           case unbound: UnboundProcedure => unbound.bind(extractInputType(args))
@@ -2922,6 +2928,34 @@ class Analyzer(
         c.copy(
           procedure = ResolvedBoundProcedure(catalog, ident, boundProcedure),
           args = rearrangedArgs)
+      case c @ Call(ResolvedSQLProcedure(catalog, ident, procedure), args, _, _)
+          if args.forall(_.resolved) =>
+        val parameters = procedure.inputParameters
+        val rearrangedArgs = NamedParametersSupport.rearrangeProcedureParameters(
+          procedure.ident, parameters, args, SQLConf.get.resolver)
+        val targets = rearrangedArgs.zip(parameters).zipWithIndex.map {
+          case ((arg, param), index) if param.mode() != ProcedureParameter.Mode.IN =>
+            Call.scalarWritebackVariable(arg) match {
+              case Some(variable) => Some(ScalarWritebackTarget(variable.copy(canFold = false)))
+              case None => c.dataTypeMismatch("CALL", Call.scalarWritebackArgMismatch(
+                index, arg, param))
+            }
+          case _ => None
+        }
+        val assignments = targets.zip(parameters).collect { case (Some(target), param) =>
+          target.variable -> AttributeReference(param.name(), param.dataType(), nullable = true)()
+        }
+        VariableAssignmentUtils.checkForDuplicateVariables(assignments.map(_._1))
+        if (assignments.nonEmpty) {
+          val output = LocalRelation(assignments.map(_._2))
+          val checked = TableOutputResolver.resolveVariableOutputColumns(
+            assignments.map(_._1), output, SQLConf.get)
+          checkAnalysis(checked)
+        }
+        c.copy(
+          procedure = ResolvedBoundSQLProcedure(catalog, ident, procedure, parameters),
+          args = rearrangedArgs,
+          scalarWritebackTargets = targets)
     }
 
     private def extractInputType(args: Seq[Expression]): StructType = {
