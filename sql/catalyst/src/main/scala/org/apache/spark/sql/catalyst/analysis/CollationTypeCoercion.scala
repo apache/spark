@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLExpr
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.types.{
   ArrayType, DataType, IndeterminateStringType, MapType, NullType, SqlObjectType, StringHelper,
-  StringType, StructLike, StructType
+  StringType, StructField, StructLike, StructType
 }
 import org.apache.spark.sql.util.SchemaUtils
 
@@ -253,21 +253,31 @@ object CollationTypeCoercion extends SQLConfHelper {
         mergeStructurally(left, elementType)(baseCase)
 
       case (StructType(leftFields), StructType(rightFields)) =>
-        if (leftFields.length != rightFields.length) {
-          return None
-        }
-        val newFields = leftFields.zip(rightFields).map {
-          case (leftField, rightField) =>
-            val newType = mergeStructurally(leftField.dataType, rightField.dataType)(baseCase)
-            if (newType.isEmpty) {
-              return None
-            }
-            leftField.copy(dataType = newType.get)
-        }
-        Some(StructType(newFields))
+        mergeStructFields(leftFields, rightFields)(baseCase).map(StructType(_))
+
+      case (SqlObjectType(leftFields), SqlObjectType(rightFields)) =>
+        mergeStructFields(leftFields, rightFields)(baseCase).map(SqlObjectType(_))
 
       case _ => None
     }
+  }
+
+  private def mergeStructFields(
+      leftFields: Array[StructField],
+      rightFields: Array[StructField])(
+      baseCase: PartialFunction[(DataType, DataType), DataType]): Option[Array[StructField]] = {
+    if (leftFields.length != rightFields.length) {
+      return None
+    }
+    val newFields = leftFields.zip(rightFields).map {
+      case (leftField, rightField) =>
+        val newType = mergeStructurally(leftField.dataType, rightField.dataType)(baseCase)
+        if (newType.isEmpty) {
+          return None
+        }
+        leftField.copy(dataType = newType.get)
+    }
+    Some(newFields)
   }
 
   /**

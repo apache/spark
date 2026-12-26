@@ -866,3 +866,12 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "fragment" : "array(object('a', 1)) = array(object('a', 1))"
   } ]
 }
+
+
+-- !query
+SELECT arr[0].s = 'a', element_at(arr, 1).s = 'a', coalesce(arr[0], arr[0]).s = 'a'
+  FROM (SELECT array(object('s', CAST('A' AS STRING COLLATE UTF8_LCASE))) AS arr)
+-- !query schema
+struct<(arr[0].s = 'a' collate UTF8_LCASE):boolean,(element_at(arr, 1).s = 'a' collate UTF8_LCASE):boolean,(coalesce(arr[0], arr[0]).s = 'a' collate UTF8_LCASE):boolean>
+-- !query output
+true	true	true

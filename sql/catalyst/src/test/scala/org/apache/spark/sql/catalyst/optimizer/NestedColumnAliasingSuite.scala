@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, FileType, IntegerType,
-  MapType, StringType, StructField, StructType}
+  MapType, SqlObjectType, StringType, StructField, StructType}
 
 class NestedColumnAliasingSuite extends SchemaPruningTest {
 
@@ -136,6 +136,83 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
       .select($"d".as("d.n"))
       .analyze
     comparePlans(nOptimized, nExpected)
+  }
+
+  test("SPARK-62158: OBJECT fields in generator nested column aliasing") {
+    val objType = SqlObjectType(Array(
+      StructField("a", IntegerType),
+      StructField("b", StringType)))
+    val docs = AttributeReference("docs", ArrayType(StructType(Seq(
+      StructField("name", StringType),
+      StructField("o", objType),
+      StructField("os", ArrayType(objType)),
+      StructField("n", IntegerType)))))()
+    val relation = LocalRelation(AttributeReference("id", IntegerType)(), docs)
+
+    // `d.o.a` pushes `d.o` into the generator and reads `a` above it.
+    val query = relation
+      .generate(Explode(docs), outputNames = Seq("d"))
+      .select($"d".getField("o").getField("a"))
+      .analyze
+    val optimized = Optimize.execute(query)
+    assert(optimized.resolved)
+    val aliases = collectGeneratedAliases(optimized)
+    val expected = relation
+      .select($"docs".getField("o").as(aliases(0)))
+      .generate(Explode($"${aliases(0)}"), unrequiredChildIndex = Seq(0), outputNames = Seq("d"))
+      .select($"d".getField("a").as("d.o.a"))
+      .analyze
+    comparePlans(optimized, expected)
+
+    // `d.os[0].a` pushes `d.os` into the generator.
+    val arrQuery = relation
+      .generate(Explode(docs), outputNames = Seq("d"))
+      .select($"d".getField("os").getItem(0).getField("a"))
+      .analyze
+    val arrOptimized = Optimize.execute(arrQuery)
+    assert(arrOptimized.resolved)
+    val arrAliases = collectGeneratedAliases(arrOptimized)
+    val arrExpected = relation
+      .select($"docs".getField("os").as(arrAliases(0)))
+      .generate(Explode($"${arrAliases(0)}"), unrequiredChildIndex = Seq(0),
+        outputNames = Seq("d"))
+      .select($"d".getItem(0).getField("a").as("d.os[0].a"))
+      .analyze
+    comparePlans(arrOptimized, arrExpected)
+
+    // A direct ARRAY<OBJECT> element is not pushed into.
+    val objs = AttributeReference("objs", ArrayType(objType))()
+    val directRel = LocalRelation(AttributeReference("id", IntegerType)(), objs)
+    val directQuery = directRel
+      .generate(Explode(objs), outputNames = Seq("e"))
+      .select($"e".getField("a"))
+      .analyze
+    val directOptimized = Optimize.execute(directQuery)
+    assert(directOptimized.resolved)
+    val directExpected = directRel
+      .select($"objs")
+      .generate(Explode($"objs"), unrequiredChildIndex = Seq(0), outputNames = Seq("e"))
+      .select($"e".getField("a"))
+      .analyze
+    comparePlans(directOptimized, directExpected)
+
+    // An outside OBJECT field read next to a pushed generator field still pushes the struct field.
+    val outsideObj = AttributeReference("outObj", objType)()
+    val mixedRel = LocalRelation(outsideObj, docs)
+    val mixedQuery = mixedRel
+      .generate(Explode(docs), outputNames = Seq("d"))
+      .select($"d".getField("n"), $"outObj".getField("a"))
+      .analyze
+    val mixedOptimized = Optimize.execute(mixedQuery)
+    assert(mixedOptimized.resolved)
+    val mixedAliases = collectGeneratedAliases(mixedOptimized)
+    val mixedExpected = mixedRel
+      .select($"outObj", $"docs".getField("n").as(mixedAliases(0)))
+      .generate(Explode($"${mixedAliases(0)}"), unrequiredChildIndex = Seq(1),
+        outputNames = Seq("d"))
+      .select($"d".as("d.n"), $"outObj".getField("a").as("outObj.a"))
+      .analyze
+    comparePlans(mixedOptimized, mixedExpected)
   }
 
   test("A FileType field read in a struct that a generator produces pushes the FILE") {

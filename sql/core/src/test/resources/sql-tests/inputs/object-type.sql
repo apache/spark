@@ -165,3 +165,5 @@ SELECT o.s = ('a' COLLATE UNICODE)
 SELECT o.s = c
   FROM (SELECT object('s', CAST('A' AS STRING COLLATE UTF8_LCASE)) AS o,
                CAST('a' AS STRING COLLATE UNICODE) AS c);
+SELECT arr[0].s = 'a', element_at(arr, 1).s = 'a', coalesce(arr[0], arr[0]).s = 'a'
+  FROM (SELECT array(object('s', CAST('A' AS STRING COLLATE UTF8_LCASE))) AS arr);
