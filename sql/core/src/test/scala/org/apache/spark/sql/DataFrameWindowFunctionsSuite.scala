@@ -21,12 +21,14 @@ import org.scalatest.matchers.must.Matchers.the
 
 import org.apache.spark.TestUtils.{assertNotSpilled, assertSpilled}
 import org.apache.spark.sql.catalyst.expressions.{Add, AggregateWindowFunction, AttributeReference, Expression, If, IsNotNull, Lag, Literal, NonFoldableLiteral, RowNumber}
-import org.apache.spark.sql.catalyst.optimizer.TransposeWindow
+import org.apache.spark.sql.catalyst.optimizer.{RemoveRedundantAggregates, TransposeWindow}
 import org.apache.spark.sql.catalyst.plans.logical.{Window => LogicalWindow}
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.catalyst.trees.UnaryLike
-import org.apache.spark.sql.execution.{FilterExec, InputAdapter, ProjectExec, SparkPlan, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, InputAdapter, ProjectExec, SparkPlan, TakeOrderedAndProjectExec, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, Exchange, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.window.{WindowExec, WindowGroupLimitExec}
 import org.apache.spark.sql.expressions.{Aggregator, MutableAggregationBuffer, UserDefinedAggregateFunction, Window}
@@ -2145,6 +2147,346 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
       withSQLConf(SQLConf.WINDOW_EXEC_BUFFER_SIZE_SPILL_THRESHOLD.key -> "1") {
         assertSpilled(sparkContext, "select") {
           df.select($"key", sum("value").over(window)).collect()
+        }
+      }
+    }
+  }
+
+  test("Remove redundant DISTINCT aggregate under top-1 RowNumber window") {
+    withTempPath { path =>
+      Seq(
+        (1, 10, "a", 100, 1.5d),
+        (1, 10, "a", 100, 1.5d),
+        (1, 20, "b", 200, 2.5d),
+        (1, 20, "b", 201, 2.5d),
+        (2, 5, "c", 300, -0.0d),
+        (2, 5, "c", 300, -0.0d),
+        (2, 15, "d", 400, 3.5d)
+      ).toDF("k", "ts", "payload", "extra", "dbl").write.parquet(path.getCanonicalPath)
+
+      def checkScanColumns(
+          plan: execution.SparkPlan,
+          expected: Set[String],
+          isV2: Boolean): Unit = {
+        if (isV2) {
+          val scans = collect(plan) { case s: BatchScanExec => s }
+          assert(scans.size == 1, s"Expected one BatchScanExec:\n$plan")
+          assert(scans.head.scan.readSchema().fieldNames.toSet == expected,
+            s"Expected DSv2 scan columns $expected:\n$plan")
+        } else {
+          val scans = collect(plan) { case s: FileSourceScanExec => s }
+          assert(scans.size == 1, s"Expected one FileSourceScanExec:\n$plan")
+          assert(scans.head.output.map(_.name).toSet == expected,
+            s"Expected V1 scan columns $expected:\n$plan")
+        }
+      }
+
+      // Verify both V1 FileSourceScanExec and DSv2 BatchScanExec prune unused DISTINCT columns.
+      Seq(("parquet", false), ("", true)).foreach { case (v1Sources, isV2) =>
+        withSQLConf(
+          SQLConf.USE_V1_SOURCE_LIST.key -> v1Sources,
+          SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+          SQLConf.TOP_K_SORT_FALLBACK_THRESHOLD.key -> "100") {
+          withTempView("t", "v") {
+            spark.read.parquet(path.getCanonicalPath).createOrReplaceTempView("t")
+            sql("CREATE OR REPLACE TEMP VIEW v AS " +
+              "SELECT DISTINCT k, ts, payload, extra, dbl FROM t WHERE extra >= 100")
+
+            // Renamed partition key, payload column outside partition/order keys, and unused
+            // double column: DISTINCT is removed and scan prunes unused 'dbl'.
+            Seq("rn = 1", "rn <= 1", "rn < 2").foreach { pred =>
+              val df = sql(
+                s"""
+                   |SELECT k_alias, ts, payload FROM (
+                   |  SELECT k_alias, ts, payload,
+                   |         ROW_NUMBER() OVER (PARTITION BY k_alias ORDER BY ts DESC) AS rn
+                   |  FROM (SELECT k AS k_alias, ts, payload FROM v)
+                   |) WHERE $pred
+                   |""".stripMargin)
+              checkAnswer(df, Seq(Row(1, 20, "b"), Row(2, 15, "d")))
+              val plan = df.queryExecution.executedPlan
+              assert(collect(plan) { case a: BaseAggregateExec => a }.isEmpty,
+                s"Expected redundant DISTINCT aggregate to be removed:\n$plan")
+              assert(collect(plan) { case w: WindowGroupLimitExec => w }.nonEmpty,
+                s"Expected WindowGroupLimitExec in plan:\n$plan")
+              checkScanColumns(plan, Set("k", "ts", "payload", "extra"), isV2)
+            }
+
+            // Unfiltered DISTINCT view: both unused columns ('extra' and 'dbl') are pruned.
+            val pruned = sql(
+              """
+                |SELECT k, ts, payload FROM (
+                |  SELECT DISTINCT k, ts, payload, extra, dbl FROM t
+                |) QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+                |""".stripMargin)
+            checkAnswer(pruned, Seq(Row(1, 20, "b"), Row(2, 15, "d")))
+            val prunedPlan = pruned.queryExecution.executedPlan
+            assert(collect(prunedPlan) { case a: BaseAggregateExec => a }.isEmpty)
+            checkScanColumns(prunedPlan, Set("k", "ts", "payload"), isV2)
+
+            // Unpartitioned top-1 ROW_NUMBER() (planned via Limit + Sort instead of
+            // WindowGroupLimit) also eliminates DISTINCT and prunes unused scan columns.
+            val unpartitioned = sql(
+              """
+                |SELECT k, ts, payload FROM (
+                |  SELECT DISTINCT k, ts, payload, extra, dbl FROM t
+                |) QUALIFY ROW_NUMBER() OVER (ORDER BY ts DESC) = 1
+                |""".stripMargin)
+            checkAnswer(unpartitioned, Seq(Row(1, 20, "b")))
+            val unpartPlan = unpartitioned.queryExecution.executedPlan
+            assert(collect(unpartPlan) { case a: BaseAggregateExec => a }.isEmpty)
+            val windows = collect(unpartPlan) { case w: WindowExec => w }
+            assert(windows.size == 1, s"Expected one WindowExec:\n$unpartPlan")
+            assert(collect(windows.head) { case t: TakeOrderedAndProjectExec => t }.nonEmpty,
+              s"Expected TakeOrderedAndProjectExec beneath WindowExec:\n$unpartPlan")
+            checkScanColumns(unpartPlan, Set("k", "ts", "payload"), isV2)
+
+            // Unused non-binary-stable collated column does not block eliminating DISTINCT.
+            val unusedCollated = sql(
+              """
+                |SELECT k, ts FROM (
+                |  SELECT DISTINCT k, ts, CAST(payload AS STRING COLLATE UTF8_LCASE) AS cs FROM t
+                |) QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+                |""".stripMargin)
+            checkAnswer(unusedCollated, Seq(Row(1, 20), Row(2, 15)))
+            assert(collect(unusedCollated.queryExecution.executedPlan) {
+              case a: BaseAggregateExec => a
+            }.isEmpty)
+          }
+        }
+      }
+    }
+  }
+
+  test("Keep non-redundant DISTINCT aggregate under top-1 RowNumber window") {
+    withTempPath { path =>
+      Seq(
+        (1, 10, "a", 100, 1.5d),
+        (1, 10, "a", 100, 1.5d),
+        (1, 20, "b", 200, 2.5d),
+        (1, 20, "b", 201, 2.5d),
+        (2, 5, "c", 300, -0.0d),
+        (2, 5, "c", 300, -0.0d),
+        (2, 15, "d", 400, 3.5d)
+      ).toDF("k", "ts", "payload", "extra", "dbl").write.parquet(path.getCanonicalPath)
+
+      withTempView("t", "v") {
+        spark.read.parquet(path.getCanonicalPath).createOrReplaceTempView("t")
+        sql("CREATE OR REPLACE TEMP VIEW v AS " +
+          "SELECT DISTINCT k, ts, payload, extra, dbl FROM t WHERE extra >= 100")
+
+        withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100") {
+          // RANK() = 1 and DENSE_RANK() = 1 must keep DISTINCT so duplicate rows are not surfaced.
+          Seq("RANK()", "DENSE_RANK()").foreach { fn =>
+            val df = sql(
+              s"""
+                 |SELECT k, ts, payload FROM (
+                 |  SELECT DISTINCT k, ts, payload FROM t WHERE k = 1 AND ts = 10
+                 |) QUALIFY $fn OVER (PARTITION BY k ORDER BY ts DESC) = 1
+                 |""".stripMargin)
+            checkAnswer(df, Seq(Row(1, 10, "a")))
+            assert(collect(df.queryExecution.executedPlan) {
+              case a: BaseAggregateExec => a
+            }.nonEmpty)
+          }
+
+          // ROW_NUMBER() <= 2 must keep DISTINCT so exact duplicates do not occupy rank 2.
+          val top2 = sql(
+            """
+              |SELECT k, ts, payload FROM (
+              |  SELECT DISTINCT k, ts, payload FROM t WHERE k = 1
+              |) QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts ASC) <= 2
+              |""".stripMargin)
+          checkAnswer(top2, Seq(Row(1, 10, "a"), Row(1, 20, "b")))
+          assert(collect(top2.queryExecution.executedPlan) {
+            case a: BaseAggregateExec => a
+          }.nonEmpty)
+
+          // Full-partition sibling window depends on distinct row count, so DISTINCT stays.
+          val withCount = sql(
+            """
+              |SELECT k, ts, cnt FROM (
+              |  SELECT k, ts,
+              |         ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) AS rn,
+              |         COUNT(*) OVER (PARTITION BY k) AS cnt
+              |  FROM (SELECT DISTINCT k, ts, payload FROM t)
+              |) WHERE rn = 1
+              |""".stripMargin)
+          checkAnswer(withCount, Seq(Row(1, 20, 2), Row(2, 15, 2)))
+          assert(collect(withCount.queryExecution.executedPlan) {
+            case a: BaseAggregateExec => a
+          }.nonEmpty)
+
+          // Outputting a double grouping key must keep DISTINCT to preserve -0.0 -> 0.0.
+          val negZero = sql(
+            """
+              |SELECT k, dbl FROM (
+              |  SELECT DISTINCT k, ts, dbl FROM t WHERE k = 2 AND ts = 5
+              |) QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+              |""".stripMargin)
+          val rows = negZero.collect()
+          assert(rows.length == 1)
+          assert(java.lang.Double.doubleToRawLongBits(rows.head.getDouble(1)) ==
+            java.lang.Double.doubleToRawLongBits(0.0d))
+          assert(collect(negZero.queryExecution.executedPlan) {
+            case a: BaseAggregateExec => a
+          }.nonEmpty)
+
+          // Outputting a non-binary-stable collated grouping key must keep DISTINCT so rows that
+          // are equal under the collation ('a' and 'A') collapse to 1 row before binary-sensitive
+          // window partitioning (CAST(s AS BINARY)).
+          val collatedBinaryPart = sql(
+            """
+              |SELECT s, ts FROM (
+              |  SELECT DISTINCT s, ts
+              |  FROM VALUES
+              |    (CAST('a' AS STRING COLLATE UTF8_LCASE), 10),
+              |    (CAST('A' AS STRING COLLATE UTF8_LCASE), 10) AS v(s, ts)
+              |) QUALIFY ROW_NUMBER() OVER (PARTITION BY CAST(s AS BINARY) ORDER BY ts DESC) = 1
+              |""".stripMargin)
+          assert(collatedBinaryPart.collect().length == 1)
+          assert(collect(collatedBinaryPart.queryExecution.executedPlan) {
+            case a: BaseAggregateExec => a
+          }.nonEmpty)
+
+          // Non-deterministic PARTITION BY / ORDER BY must keep DISTINCT.
+          val nondetPart = sql(
+            """
+              |SELECT k, ts FROM (
+              |  SELECT DISTINCT k, ts FROM t WHERE k = 1 AND ts = 10
+              |) QUALIFY ROW_NUMBER() OVER (
+              |  PARTITION BY CAST(rand(0) * 2 AS INT) ORDER BY ts DESC) = 1
+              |""".stripMargin)
+          assert(nondetPart.collect().length == 1)
+          assert(collect(nondetPart.queryExecution.executedPlan) {
+            case a: BaseAggregateExec => a
+          }.nonEmpty)
+
+          // Global aggregate (empty grouping keys) on empty input must still return 1 row.
+          val globalEmpty = spark.table("t")
+            .where($"k" < 0)
+            .groupBy()
+            .agg(lit(1).as("a"), lit(2).as("b"))
+            .withColumn("rn", row_number().over(Window.partitionBy($"a").orderBy($"b".desc)))
+            .where($"rn" === 1)
+            .select($"a", $"b")
+          checkAnswer(globalEmpty, Seq(Row(1, 2)))
+          assert(collect(globalEmpty.queryExecution.executedPlan) {
+            case a: BaseAggregateExec => a
+          }.nonEmpty)
+
+          // Unpartitioned top-1 ROW_NUMBER() with a running SUM keeps DISTINCT because
+          // LimitPushDownThroughWindow does not push Limit(1) below non-rank window functions.
+          // The same applies when a partition key simplifies to a constant (e.g. COALESCE(1, k))
+          // and is later eliminated by FoldablePropagation + EliminateWindowPartitions.
+          Seq(
+            """
+              |SELECT k, ts, s FROM (
+              |  SELECT k, ts,
+              |         ROW_NUMBER() OVER (ORDER BY ts DESC) AS rn,
+              |         SUM(extra) OVER (
+              |           ORDER BY ts DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s
+              |  FROM (SELECT DISTINCT k, ts, extra FROM t WHERE extra != 201)
+              |) WHERE rn = 1
+              |""".stripMargin,
+            """
+              |SELECT k, ts, s FROM (
+              |  SELECT k, ts,
+              |         ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) AS rn,
+              |         SUM(extra) OVER (
+              |           PARTITION BY k ORDER BY ts DESC
+              |           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s
+              |  FROM (SELECT DISTINCT COALESCE(1, k) AS k, ts, extra FROM t WHERE extra != 201)
+              |) WHERE rn = 1
+              |""".stripMargin
+          ).foreach { unpartRunningSumQuery =>
+            val unpartRunningSum = sql(unpartRunningSumQuery)
+            val unpartRunningSumExpected = withSQLConf(
+              SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> RemoveRedundantAggregates.ruleName) {
+              sql(unpartRunningSumQuery).collect()
+            }
+            checkAnswer(unpartRunningSum, unpartRunningSumExpected)
+            assert(collect(unpartRunningSum.queryExecution.executedPlan) {
+              case a: BaseAggregateExec => a
+            }.nonEmpty)
+          }
+
+          // Expensive output (e.g. deterministic Scala UDF) must keep DISTINCT so it is not
+          // evaluated pre-dedup.
+          withUserDefinedFunction("scala_inc" -> true) {
+            spark.udf.register("scala_inc", (x: Int) => x + 1)
+            val withScalaUdf = sql(
+              """
+                |SELECT k, u FROM (
+                |  SELECT k, scala_inc(ts) AS u,
+                |         ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) AS rn
+                |  FROM (SELECT DISTINCT k, ts FROM t)
+                |) WHERE rn = 1
+                |""".stripMargin)
+            checkAnswer(withScalaUdf, Seq(Row(1, 21), Row(2, 16)))
+            assert(collect(withScalaUdf.queryExecution.executedPlan) {
+              case a: BaseAggregateExec => a
+            }.nonEmpty)
+          }
+        }
+
+        // Disabled when WINDOW_GROUP_LIMIT_THRESHOLD < 1 or RemoveRedundantAggregates is excluded.
+        val query =
+          """
+            |SELECT k, ts, payload FROM v
+            |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+            |""".stripMargin
+        Seq("-1", "0").foreach { threshold =>
+          withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> threshold) {
+            assert(collect(sql(query).queryExecution.executedPlan) {
+              case a: BaseAggregateExec => a
+            }.nonEmpty)
+          }
+        }
+        withSQLConf(
+          SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+          SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> RemoveRedundantAggregates.ruleName) {
+          assert(collect(sql(query).queryExecution.executedPlan) {
+            case a: BaseAggregateExec => a
+          }.nonEmpty)
+        }
+      }
+    }
+  }
+
+  test("Keep DISTINCT aggregate under top-1 RowNumber with Python UDF filter") {
+    import IntegratedUDFTestUtils._
+
+    assume(shouldTestPythonUDFs)
+
+    withTempView("t") {
+      Seq(
+        (1, 10, "a"),
+        (1, 10, "a"),
+        (1, 20, "b"),
+        (2, 5, "c"),
+        (2, 15, "d")
+      ).toDF("k", "ts", "payload").createOrReplaceTempView("t")
+
+      withUserDefinedFunction("nondet_py_udf" -> true, "det_py_udf" -> true) {
+        registerTestUDF(TestPythonUDF(name = "nondet_py_udf", deterministic = false), spark)
+        registerTestUDF(TestPythonUDF(name = "det_py_udf", deterministic = true), spark)
+
+        withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100") {
+          Seq("nondet_py_udf", "det_py_udf").foreach { udfName =>
+            val df = sql(
+              s"""
+                 |SELECT k, ts, payload FROM (
+                 |  SELECT k, ts, payload,
+                 |         ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) AS rn
+                 |  FROM (SELECT DISTINCT k, ts, payload FROM t)
+                 |) WHERE rn = 1 AND $udfName(payload) = 'b'
+                 |""".stripMargin)
+            checkAnswer(df, Seq(Row(1, 20, "b")))
+            assert(collect(df.queryExecution.executedPlan) {
+              case a: BaseAggregateExec => a
+            }.nonEmpty)
+          }
         }
       }
     }
