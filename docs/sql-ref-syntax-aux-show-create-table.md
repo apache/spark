@@ -20,7 +20,7 @@ license: |
 
 ### Description
 
-`SHOW CREATE TABLE` returns the [CREATE TABLE statement](sql-ref-syntax-ddl-create-table.html) or [CREATE VIEW statement](sql-ref-syntax-ddl-create-view.html) that was used to create a given table or view. `SHOW CREATE TABLE` on a non-existent table or a temporary view throws an exception.
+`SHOW CREATE TABLE` returns the [CREATE TABLE statement](sql-ref-syntax-ddl-create-table.html) or [CREATE VIEW statement](sql-ref-syntax-ddl-create-view.html) that was used to create a given table or view. `SHOW CREATE TABLE` on a non-existent table or a temporary view throws an exception. It does not support a [metric view](sql-ref-syntax-ddl-create-metric-view.html) (`UNSUPPORTED_SHOW_CREATE_TABLE.ON_METRIC_VIEW`). To read the definition of a metric view, use `DESCRIBE TABLE EXTENDED`.
 
 ### Syntax
 
@@ -83,3 +83,4 @@ SHOW CREATE TABLE test AS SERDE;
 
 * [CREATE TABLE](sql-ref-syntax-ddl-create-table.html)
 * [CREATE VIEW](sql-ref-syntax-ddl-create-view.html)
+* [CREATE METRIC VIEW](sql-ref-syntax-ddl-create-metric-view.html)
