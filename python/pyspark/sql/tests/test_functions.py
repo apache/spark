@@ -92,6 +92,10 @@ class FunctionsTestsMixin:
             for left, right in rows:
                 self.assertEqual(left, right)
 
+            independent = df.select(F.uuidv4().cast("string"), F.uuidv4().cast("string"))
+            for left, right in independent.collect():
+                self.assertNotEqual(left, right)
+
     def test_uuid_extraction(self):
         with self.sql_conf({"spark.sql.uuidType.enabled": "true"}):
             df = self.spark.sql(

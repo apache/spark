@@ -15328,7 +15328,11 @@ def uuidv4(seed: Optional[Union[Column, int]] = None) -> Column:
     In batch queries, the same seed, partitioning and row order produce the same
     sequence as :func:`uuid` after casting to string. Streaming queries normally
     choose a new seed for each call in each micro-batch.
-    To collect results in a client without UUID support, cast them to strings first.
+
+    PySpark has no Python type for UUID values yet. In classic PySpark and Spark
+    Connect, collecting an uncast UUID column or reading the DataFrame's ``schema``,
+    ``columns`` or ``dtypes`` raises an error. Cast the column to string first, or use
+    :func:`uuid_extract_version` or :func:`uuid_extract_timestamp` to get a supported value.
 
     Examples
     --------
@@ -15357,9 +15361,13 @@ def uuidv7() -> Column:
 
     Notes
     -----
-    Requires ``spark.sql.uuidType.enabled``. UUIDs generated in the same millisecond
-    are not guaranteed to be ordered by generation time.
-    To collect results in a client without UUID support, cast them to strings first.
+    Requires ``spark.sql.uuidType.enabled``. The function is non-deterministic and
+    does not guarantee monotonic ordering. Values can change on retry or recomputation.
+
+    PySpark has no Python type for UUID values yet. In classic PySpark and Spark
+    Connect, collecting an uncast UUID column or reading the DataFrame's ``schema``,
+    ``columns`` or ``dtypes`` raises an error. Cast the column to string first, or use
+    :func:`uuid_extract_version` or :func:`uuid_extract_timestamp` to get a supported value.
 
     Examples
     --------
