@@ -638,6 +638,31 @@ then drops intermediate state of a window < watermark, and appends the final
 counts to the Result Table/sink. For example, the final counts of window `12:00 - 12:10` is
 appended to the Result Table only after the watermark is updated to `12:11`.
 
+##### Conditions applied before the watermark
+
+Spark can apply a condition before the watermark even when the query has it after
+`withWatermark`, for example so that the source reads less data. This can happen to any
+deterministic condition that does not reference the event-time column: an AND-ed part of a
+filter, a part of a join condition, or a condition that Spark derives itself, such as
+`isnotnull` on the key of an inner join. Spark does not do this where it would change what a join
+returns, for example for a part of a left outer join's condition that reads the left input.
+
+The watermark then follows only the rows that pass. For example, in
+`words.withWatermark("timestamp", "10 minutes").where("word = 'dog' AND timestamp > '2026-12-01'")`,
+the watermark follows only the rows for `dog`. Such a watermark is never later than one that
+follows every row, so no additional rows are dropped as late, but output and state cleanup can be
+delayed. Under the default `min` policy for
+[multiple watermarks](#policy-for-handling-multiple-watermarks), an input whose rows rarely pass
+can hold back the whole query.
+
+If the watermark should follow only the rows that pass a filter, write the filter before
+`withWatermark`, so that the query states it. Do not move a condition of a join, or a `where` after
+an outer join, onto an input this way, as that can change the result. If the query should not be
+held back by an input whose rows rarely pass, make sure that rows that pass keep arriving on each
+input, or, when several inputs have watermarks, consider the `max` policy, which drops more late
+rows from the slower inputs. The checkpoint fixes the policy, so changing it requires starting the
+query with a new checkpoint, which gives up its state and progress.
+
 #### Types of time windows
 
 Spark supports three types of time windows: tumbling (fixed), sliding and session.
@@ -1598,7 +1623,10 @@ micro-batch, and the next micro-batch uses the updated watermark to clean up sta
 outer results. Since we trigger a micro-batch only when there is new data to be processed, the
 generation of the outer result may get delayed if there no new data being received in the stream.
 *In short, if any of the two input streams being joined does not receive data for a while, the
-outer (both cases, left or right) output may get delayed.*
+outer (both cases, left or right) output may get delayed.* The outer output can also be delayed
+while both inputs keep receiving data, when the rows of one input rarely pass a condition that
+Spark applies before its watermark; see
+[Conditions applied before the watermark](#conditions-applied-before-the-watermark).
 
 ##### Semi Joins with Watermarking
 A semi join returns values from the left side of the relation that has a match with the right.
@@ -2021,7 +2049,9 @@ the minimum is chosen as the global watermark because it ensures that no data is
 accidentally dropped as too late if one of the streams falls behind the others
 (for example, one of the streams stops receiving data due to upstream failures). In other words,
 the global watermark will safely move at the pace of the slowest stream and the query output will
-be delayed accordingly.
+be delayed accordingly. An input stream can also fall behind the others while it keeps receiving
+data, when its rows rarely pass a condition that Spark applies before its watermark; see
+[Conditions applied before the watermark](#conditions-applied-before-the-watermark).
 
 However, in some cases, you may want to get faster results even if it means dropping data from the
 slowest stream. Since Spark 2.4, you can set the multiple watermark policy to choose
