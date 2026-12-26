@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution.joins
 
 import java.util.concurrent.TimeUnit._
 
-import org.apache.spark.TaskContext
+import org.apache.spark.{Partition, TaskContext}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
@@ -27,7 +27,16 @@ import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.physical._
-import org.apache.spark.sql.execution.{RowIterator, ScalarSubquery => ExecScalarSubquery, SparkPlan}
+import org.apache.spark.sql.execution.{
+  ColumnarToRowExec,
+  InputAdapter,
+  RowIterator,
+  RowToColumnarExec,
+  ScalarSubquery => ExecScalarSubquery,
+  SparkPlan,
+  WholeStageCodegenExec}
+import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
+import org.apache.spark.sql.execution.exchange.{Exchange, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.collection.{BitSet, OpenHashSet}
@@ -109,13 +118,57 @@ case class ShuffledHashJoinExec private (
       buildDataSize = longMetric("buildDataSize"))
   }
 
+  private def canSkipProbeOnEmptyBuild: Boolean = joinType match {
+    case _: InnerLike | LeftSemi => true
+    case _ => false
+  }
+
+  // Follow the streamed input through adapters and columnar transitions, but not across an
+  // exchange: only writers feeding this stage can be waiting for us to drain their input.
+  private def readsPipelinedShuffle(plan: SparkPlan): Boolean = plan match {
+    case shuffle: ShuffleExchangeExec => shuffle.pipelined
+    case stage: ShuffleQueryStageExec => readsPipelinedShuffle(stage.shuffle)
+    case _: Exchange => false
+    // A nested shuffled hash join drains its own build input during initialization.
+    case join: ShuffledHashJoinExec => readsPipelinedShuffle(join.streamedPlan)
+    case other => other.children.exists(readsPipelinedShuffle)
+  }
+
+  private def streamedInputRDD(): RDD[InternalRow] = {
+    val input = streamedPlan.execute()
+    if (!canSkipProbeOnEmptyBuild) return input
+
+    // Adapters alone can be drained as usual. A projection or filter, including one in a
+    // separate generated stage, must not run just to acknowledge an unused shuffle input.
+    def rawInput(plan: SparkPlan, bypass: Boolean): Option[RDD[InternalRow]] = plan match {
+      case s: ShuffleExchangeExec if s.pipelined && bypass => Some(s.execute())
+      case s: ShuffleQueryStageExec => rawInput(s.shuffle, bypass)
+      case _: Exchange => None
+      case _: InputAdapter | _: WholeStageCodegenExec | _: ColumnarToRowExec |
+          _: RowToColumnarExec => rawInput(plan.children.head, bypass)
+      case p if p.children.size == 1 => rawInput(p.children.head, bypass = true)
+      case _ => None
+    }
+
+    rawInput(streamedPlan, bypass = false) match {
+      // Map-partition operators pass through the exact same splits. Never infer a reducer
+      // from the task index (e.g. after coalescing or a partition remapping).
+      case Some(raw) if raw.partitions eq input.partitions => new ProbeRDD(input, raw)
+      case _ => input
+    }
+  }
+
   protected override def doExecute(): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
-    streamedPlan.execute().zipPartitions(buildPlan.execute()) { (streamIter, buildIter) =>
+    val drainOnEmpty = canSkipProbeOnEmptyBuild && readsPipelinedShuffle(streamedPlan)
+    streamedInputRDD().zipPartitions(buildPlan.execute()) { (streamIter, buildIter) =>
       // The closure captures this plan node anyway, so the builder is created in the task, as
       // `buildBoundKeys` and `ignoreDuplicatedKey` are transient.
       val hashed = createRelationBuilder(buildBoundKeys).build(buildIter)
       joinType match {
+        case _ if drainOnEmpty && hashed == EmptyHashedRelation =>
+          ShuffledHashJoinExec.drainProbe(streamIter)
+          Iterator.empty
         case FullOuter => buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows,
           isFullOuterJoin = true)
         case LeftOuter if buildSide.equals(BuildLeft) =>
@@ -355,10 +408,14 @@ case class ShuffledHashJoinExec private (
   }
 
   override def inputRDDs(): Seq[RDD[InternalRow]] = {
-    streamedPlan.execute() :: buildPlan.execute() :: Nil
+    streamedInputRDD() :: buildPlan.execute() :: Nil
   }
 
   override def needCopyResult: Boolean = true
+
+  // HashJoin calls prepareRelation while generating the probe. Reuse that same field in the
+  // partition guard rather than building a second relation from the exhausted build iterator.
+  @transient private var buildRelationTerm: String = _
 
   protected override def prepareRelation(ctx: CodegenContext): HashedRelationInfo = {
     // A scalar subquery in the keys would carry its plan along, so use its result instead, as the
@@ -369,9 +426,9 @@ case class ShuffledHashJoinExec private (
     val clsName = classOf[HashedRelation].getName
 
     // Inline mutable state since not many join operations in a task
-    val relationTerm = ctx.addMutableState(clsName, "relation",
+    buildRelationTerm = ctx.addMutableState(clsName, "relation",
       v => s"$v = $relationBuilder.build(inputs[1]);", forceInline = true)
-    HashedRelationInfo(relationTerm, keyIsUnique = false, isEmpty = false)
+    HashedRelationInfo(buildRelationTerm, keyIsUnique = false, isEmpty = false)
   }
 
   override def doProduce(ctx: CodegenContext): String = {
@@ -384,7 +441,23 @@ case class ShuffledHashJoinExec private (
       case _ => false
     }
     if (!specializedProduce) {
-      return super.doProduce(ctx)
+      val probe = super.doProduce(ctx)
+      if (!canSkipProbeOnEmptyBuild) {
+        return probe
+      }
+      val drain = if (readsPipelinedShuffle(streamedPlan)) {
+        s"""else {
+          |  ${ShuffledHashJoinExec.getClass.getName}.MODULE$$.drainProbe(inputs[0]);
+          |}""".stripMargin
+      } else {
+        ""
+      }
+      // Guard only this producer: a fused parent may still have work after its input ends.
+      return s"""
+         |if ($buildRelationTerm != ${EmptyHashedRelation.getClass.getName}.MODULE$$) {
+         |  $probe
+         |} $drain
+       """.stripMargin
     }
 
     val HashedRelationInfo(relationTerm, _, _) = prepareRelation(ctx)
@@ -651,6 +724,14 @@ case class ShuffledHashJoinExec private (
 }
 
 object ShuffledHashJoinExec {
+  private[joins] def drainProbe(input: Iterator[InternalRow]): Unit = {
+    val rows = input match {
+      case probe: ProbeIterator => probe.rawRows
+      case _ => input
+    }
+    while (rows.hasNext) rows.next()
+  }
+
   def apply(
       leftKeys: Seq[Expression],
       rightKeys: Seq[Expression],
@@ -672,6 +753,26 @@ object ShuffledHashJoinExec {
       right,
       isSkewJoin)
   }
+}
+
+// Open exactly one reader per partition. zipPartitions constructs both iterators before the
+// build is known, so opening the projected input eagerly would create a second shuffle reader.
+private class ProbeRDD(input: RDD[InternalRow], raw: RDD[InternalRow])
+  extends RDD[InternalRow](input) {
+
+  override def getPartitions: Array[Partition] = firstParent[InternalRow].partitions
+
+  override def compute(split: Partition, context: TaskContext): Iterator[InternalRow] =
+    new ProbeIterator(firstParent[InternalRow].iterator(split, context),
+      raw.iterator(split, context))
+}
+
+private class ProbeIterator(projected: => Iterator[InternalRow], raw: => Iterator[InternalRow])
+  extends Iterator[InternalRow] {
+  private lazy val rows = projected
+  lazy val rawRows: Iterator[InternalRow] = raw
+  override def hasNext: Boolean = rows.hasNext
+  override def next(): InternalRow = rows.next()
 }
 
 /**
