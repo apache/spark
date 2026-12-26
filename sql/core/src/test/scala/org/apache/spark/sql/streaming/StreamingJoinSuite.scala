@@ -2891,6 +2891,49 @@ abstract class StreamingOuterJoinBase extends StreamingJoinSuite {
     }
   }
 
+  test("SPARK-63276: full outer join in foreachBatch that runs a batch in a job of another " +
+      "session keeps the skipNullEqualityKeys value of the query") {
+    val leftInput = MemoryStream[(Int, Int)]
+    val rightInput = MemoryStream[(Int, Int)]
+    val joined = nullableKeyed(leftInput, "l").join(nullableKeyed(rightInput, "r"),
+        expr(s"lk = rk AND $timeRange"), "full_outer")
+      .select($"lk", $"lt".cast("long"), $"rk", $"rt".cast("long"))
+    // The query skips NULL keys, and the tasks of each batch get the other value.
+    val output = outputOfForeachBatchInAnotherSession(joined,
+        SQLConf.STREAMING_JOIN_SKIP_NULL_EQUALITY_KEYS.key, queryValue = "true",
+        sessionValue = "false",
+        otherQueryConfs = Seq(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false")) {
+      query =>
+        leftInput.addData((1, 5), (-1, 5))
+        rightInput.addData((1, 6), (-1, 6))
+        query.processAllAvailable()
+    }
+    // As in a batch join, the rows with a NULL key do not match each other.
+    assert(output.toSet ===
+      Set(Row(1, 5L, 1, 6L), Row(null, 5L, null, null), Row(null, null, null, 6L)))
+  }
+
+  test("SPARK-63276: full outer join in foreachBatch that runs a batch in a job of another " +
+      "session keeps the legacy skipNullEqualityKeys value of the query") {
+    val leftInput = MemoryStream[(Int, Int)]
+    val rightInput = MemoryStream[(Int, Int)]
+    val joined = nullableKeyed(leftInput, "l").join(nullableKeyed(rightInput, "r"),
+        expr(s"lk = rk AND $timeRange"), "full_outer")
+      .select($"lk", $"lt".cast("long"), $"rk", $"rt".cast("long"))
+    // The query matches NULL keys, as before the setting, and the tasks of each batch get the
+    // default value.
+    val output = outputOfForeachBatchInAnotherSession(joined,
+        SQLConf.STREAMING_JOIN_SKIP_NULL_EQUALITY_KEYS.key, queryValue = "false",
+        sessionValue = "true",
+        otherQueryConfs = Seq(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false")) {
+      query =>
+        leftInput.addData((1, 5), (-1, 5))
+        rightInput.addData((1, 6), (-1, 6))
+        query.processAllAvailable()
+    }
+    assert(output.toSet === Set(Row(1, 5L, 1, 6L), Row(null, 5L, null, 6L)))
+  }
+
   // coalesce is not null intolerant, so the optimizer infers no IS NOT NULL filter on its inputs,
   // and the NULL keys reach the join of every join type.
   Seq("inner", "left_outer", "left_semi").foreach { joinType =>
