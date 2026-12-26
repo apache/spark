@@ -69,7 +69,7 @@ object DatasetManager extends Logging {
   case class TableMaterializationException(
       tableName: String,
       cause: Throwable
-  ) extends Exception(cause)
+  ) extends Exception(s"Failed to materialize table $tableName: $cause", cause)
       with NoStackTrace
 
   /**
@@ -368,6 +368,68 @@ object DatasetManager extends Logging {
   }
 
   /**
+   * Checks the partitioning and clustering of every table that [[materializeDatasets]]
+   * materializes in the update, and fails with a [[TableMaterializationException]] for the first
+   * table that declares both, or whose existing ones differ, as they cannot change in place.
+   *
+   * The caller runs it before it changes any state of the update, so an update that it rejects
+   * leaves every table and checkpoint as it was.
+   */
+  def validatePartitioningAndClustering(
+      resolvedDataflowGraph: DataflowGraph,
+      context: PipelineUpdateContext): Unit = {
+    val (tables, _, _) = constructFullRefreshSet(resolvedDataflowGraph.tables, context)
+    tables.foreach { table =>
+      try {
+        val (catalog, identifier) =
+          PipelinesCatalogUtils.resolveTableCatalog(context.spark, table.identifier)
+        validatedTransforms(table, loadTableIfExists(catalog, identifier))
+      } catch {
+        case NonFatal(e) =>
+          throw TableMaterializationException(table.displayName, cause = e.addOrigin(table.origin))
+      }
+    }
+  }
+
+  /**
+   * Returns the partition and cluster transforms that `table` declares. Fails if it declares both
+   * kinds, or if they differ from those of the existing table.
+   */
+  private def validatedTransforms(
+      table: Table,
+      existingTableOpt: Option[V2Table]): Seq[Transform] = {
+    val partitioning = table.partitionCols.toSeq.flatten.map(Expressions.identity)
+    val clustering = table.clusterCols.map(cols =>
+      ClusterByTransform(cols.map(col => Expressions.column(col)))
+    ).toSeq
+
+    // Validate that partition and cluster columns don't coexist
+    if (partitioning.nonEmpty && clustering.nonEmpty) {
+      throw new AnalysisException(
+        errorClass = "SPECIFY_CLUSTER_BY_WITH_PARTITIONED_BY_IS_NOT_ALLOWED",
+        messageParameters = Map.empty
+      )
+    }
+
+    val allTransforms = partitioning ++ clustering
+
+    // Error if partitioning/clustering doesn't match
+    existingTableOpt.foreach { existingTable =>
+      val existingTransforms = existingTable.partitioning().toSeq
+      if (existingTransforms != allTransforms) {
+        throw new AnalysisException(
+          errorClass = "CANNOT_UPDATE_PARTITION_COLUMNS",
+          messageParameters = Map(
+            "existingPartitionColumns" -> existingTransforms.mkString(", "),
+            "requestedPartitionColumns" -> allTransforms.mkString(", ")
+          )
+        )
+      }
+    }
+    allTransforms
+  }
+
+  /**
    * Materializes a table in the catalog. This method will create or update the table in the
    * catalog based on the given table and context.
    * @param resolvedDataflowGraph The resolved [[DataflowGraph]] used for table metadata.
@@ -399,36 +461,8 @@ object DatasetManager extends Logging {
       inferredSchemas(table.identifier).asNullable
     )
     val mergedProperties = resolveTableProperties(table, identifier)
-    val partitioning = table.partitionCols.toSeq.flatten.map(Expressions.identity)
-    val clustering = table.clusterCols.map(cols =>
-      ClusterByTransform(cols.map(col => Expressions.column(col)))
-    ).toSeq
-
-    // Validate that partition and cluster columns don't coexist
-    if (partitioning.nonEmpty && clustering.nonEmpty) {
-      throw new AnalysisException(
-        errorClass = "SPECIFY_CLUSTER_BY_WITH_PARTITIONED_BY_IS_NOT_ALLOWED",
-        messageParameters = Map.empty
-      )
-    }
-
-    val allTransforms = partitioning ++ clustering
-
     val existingTableOpt = loadTableIfExists(catalog, identifier)
-
-    // Error if partitioning/clustering doesn't match
-    existingTableOpt.foreach { existingTable =>
-      val existingTransforms = existingTable.partitioning().toSeq
-      if (existingTransforms != allTransforms) {
-        throw new AnalysisException(
-          errorClass = "CANNOT_UPDATE_PARTITION_COLUMNS",
-          messageParameters = Map(
-            "existingPartitionColumns" -> existingTransforms.mkString(", "),
-            "requestedPartitionColumns" -> allTransforms.mkString(", ")
-          )
-        )
-      }
-    }
+    val allTransforms = validatedTransforms(table, existingTableOpt)
 
     // A streaming table on a non-full-refresh run is maintained incrementally: its existing data is
     // preserved and its schema is merged with (not replaced by) the schema computed in this run.
