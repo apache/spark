@@ -3101,6 +3101,9 @@ object AsOfJoin extends PredicateHelper {
       new scala.collection.mutable.ArrayBuffer[Expression]()
 
     splitConjunctivePredicates(condition).foreach {
+      case e @ EqualTo(l, r) if (l.resolved && l.dataType.isInstanceOf[SqlObjectType]) ||
+          (r.resolved && r.dataType.isInstanceOf[SqlObjectType]) =>
+        residuals += e
       case EqualTo(l, r)
           if l.references.subsetOf(left.outputSet) &&
             r.references.subsetOf(right.outputSet) =>

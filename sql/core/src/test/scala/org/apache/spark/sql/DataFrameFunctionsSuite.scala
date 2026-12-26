@@ -34,6 +34,7 @@ import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{withDefaultTimeZone
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.{FileSourceScanExec, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.joins.{BroadcastNestedLoopJoinExec, CartesianProductExec}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -125,6 +126,134 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
       + onlyDataFrameFunctions.union(expectedOnlyDataFrameFunctions)
       .diff(onlyDataFrameFunctions.intersect(expectedOnlyDataFrameFunctions))
     )
+  }
+
+  test("SPARK-62160: OBJECT column equality uses widening casts") {
+    for (ansi <- Seq("true", "false")) {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "false",
+          SQLConf.ANSI_ENABLED.key -> ansi,
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+          SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY") {
+        val df = sql("""
+          |SELECT id FROM range(3)
+          |WHERE object('n', object('x', IF(id = 1, NULL, CAST(id AS INT)))) =
+          |      object('n', object('X', IF(id = 1, NULL, id)))
+          |""".stripMargin)
+        checkAnswer(df, Seq(Row(0L), Row(1L), Row(2L)))
+        assert(df.queryExecution.executedPlan.collect {
+          case w: WholeStageCodegenExec => w
+        }.nonEmpty)
+      }
+    }
+  }
+
+  test("SPARK-62160: OBJECT joins use residual equality") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.CROSS_JOINS_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.OPTIMIZE_NULL_AWARE_ANTI_JOIN.key -> "true",
+        SQLConf.NULL_AWARE_ANTI_JOIN_BROADCAST_THRESHOLD.key -> "-1") {
+      Seq("=", "<=>").foreach { op =>
+        val df = sql(s"""
+          |SELECT l.id, r.id FROM
+          |  (SELECT id, object('f', IF(id = 0, CAST('-0.0' AS DOUBLE), 1D)) o
+          |   FROM range(1)) l
+          |JOIN
+          |  (SELECT id, object('f', id * 0D) o FROM range(1)) r
+          |ON l.o $op r.o
+          |""".stripMargin)
+        checkAnswer(df, Row(0L, 0L))
+        assert(df.queryExecution.executedPlan.collect {
+          case c: CartesianProductExec => c
+        }.nonEmpty)
+      }
+      val nullSafe = sql("""
+        |SELECT l.id, r.id FROM
+        |  (SELECT id, IF(id = 1, NULL, object('f', id)) o FROM range(2)) l
+        |JOIN
+        |  (SELECT id, IF(id = 1, NULL, object('f', id)) o FROM range(2)) r
+        |ON l.o <=> r.o
+        |""".stripMargin)
+      checkAnswer(nullSafe, Seq(Row(0L, 0L), Row(1L, 1L)))
+      val mixed = sql("""
+        |SELECT l.id FROM
+        |  (SELECT id, object('a', id % 2) o FROM range(2)) l
+        |JOIN
+        |  (SELECT id, object('a', (id + 1) % 2) o FROM range(2)) r
+        |ON l.id = r.id AND l.o = r.o
+        |""".stripMargin)
+      checkAnswer(mixed, Seq.empty[Row])
+      val anti = sql("""
+        |SELECT l.id FROM
+        |  (SELECT id, IF(id = 1, NULL, object('f', -(id * 0D))) o FROM range(2)) l
+        |LEFT ANTI JOIN
+        |  (SELECT id, IF(id = 1, NULL, object('f', id * 0D)) o FROM range(2)) r
+        |ON l.o = r.o OR (l.o = r.o) IS NULL
+        |""".stripMargin)
+      checkAnswer(anti, Seq.empty[Row])
+      assert(anti.queryExecution.executedPlan.collect {
+        case b: BroadcastNestedLoopJoinExec => b
+      }.nonEmpty)
+    }
+  }
+
+  test("SPARK-62157: OBJECT constructor analyzer and execution parity") {
+    Seq(false, true).foreach { singlePass =>
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "false",
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+        val pair = sql("SELECT object('A', id, 'b', id + 1) AS o FROM range(2)")
+        val aliases = sql("SELECT object(id AS A, (id + 1) AS b) AS o FROM range(2)")
+        val fields = pair.schema.head.dataType.asInstanceOf[SqlObjectType].fields
+        assert(fields.map(_.name).toSeq == Seq("A", "b"))
+        assert(fields.map(_.dataType).toSeq == Seq(LongType, LongType))
+        assert(fields.forall(!_.nullable))
+        assert(pair.schema == aliases.schema)
+        val expected = Seq(Row(Row(0L, 1L)), Row(Row(1L, 2L)))
+        QueryTest.checkAnswer(pair, expected, checkToRDD = false)
+        QueryTest.checkAnswer(aliases, expected, checkToRDD = false)
+        val empty = sql("SELECT object() AS o")
+        assert(empty.schema.head.dataType == SqlObjectType(Array.empty[StructField]))
+        QueryTest.checkAnswer(empty, Seq(Row(Row.empty)), checkToRDD = false)
+        val obj = sql("SELECT object('a', 1, 'b', 2.0) AS o")
+          .schema.head.dataType.asInstanceOf[SqlObjectType]
+        val struct = sql("SELECT named_struct('a', 1, 'b', 2.0) AS s")
+          .schema.head.dataType.asInstanceOf[StructType]
+        assert(obj.fields.map(_.dataType).toSeq == struct.fields.map(_.dataType).toSeq)
+        intercept[AnalysisException] {
+          sql("SELECT object('A', 1, 'a', 2)")
+        }
+      }
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      intercept[SparkException] { sql("SELECT object('a', 1)") }
+      intercept[SparkException] { sql("SELECT object(1 AS a)") }
+      intercept[SparkException] { sql("SELECT object()") }
+      checkAnswer(sql("SELECT struct(1 AS a), named_struct('a', 1)"),
+        Row(Row(1), Row(1)))
+    }
+  }
+
+  test("SPARK-62157: pretyped OBJECT values remain readable when creation is disabled") {
+    val objType = withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      SqlObjectType(Array(StructField("a", IntegerType, nullable = false)))
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      val output = AttributeReference("o", objType, nullable = false)()
+      val relation = LocalRelation(Seq(output), Seq(InternalRow(InternalRow(7))))
+      val df = Dataset.ofRows(spark, relation)
+      checkAnswer(df, Row(Row(7)))
+      assert(df.schema.head.dataType == objType)
+    }
   }
 
   test("SPARK-62157: alternating OBJECT calls retain function shadowing") {
