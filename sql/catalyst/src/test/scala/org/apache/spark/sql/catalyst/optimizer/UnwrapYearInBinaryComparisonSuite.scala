@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
-import org.apache.spark.sql.types.IntegerType
+import org.apache.spark.sql.types.{DateType, IntegerType, MapType, StringType}
 
 class UnwrapYearInBinaryComparisonSuite extends PlanTest {
 
@@ -35,8 +35,13 @@ class UnwrapYearInBinaryComparisonSuite extends PlanTest {
         UnwrapYearInBinaryComparison) :: Nil
   }
 
-  private val testRelation = LocalRelation($"d".date)
-  private val d = testRelation.output.head
+  private val testRelation = LocalRelation(
+    $"d".date,
+    $"ts".timestamp,
+    $"s".string,
+    AttributeReference("m", MapType(StringType, DateType))(),
+    $"st".struct($"d".date))
+  private val Seq(d, ts, s, m, st) = testRelation.output
   private val start2020 = Literal(LocalDate.of(2020, 1, 1))
   private val start2021 = Literal(LocalDate.of(2021, 1, 1))
 
@@ -54,8 +59,21 @@ class UnwrapYearInBinaryComparisonSuite extends PlanTest {
     assertRewrite(Year(d) <= 2020, d < start2021)
   }
 
+  test("equality is rewritten only if the argument is a column or a struct field") {
+    Seq(GetStructField(st, 0), Cast(ts, DateType, Some("UTC"))).foreach { date =>
+      assertRewrite(Year(date) === 2020, date >= start2020 && date < start2021)
+    }
+    Seq(Cast(s, DateType), GetMapValue(m, "k"), DateAdd(d, 1)).foreach { date =>
+      assertRewrite(Year(date) === 2020, Year(date) === 2020)
+      assertRewrite(Year(date) > 2020, date >= start2021)
+      assertRewrite(Year(date) < 2020, date < start2020)
+    }
+  }
+
   test("literal on the left side") {
     assertRewrite(Literal(2020) < Year(d), d >= start2021)
+    assertRewrite(Literal(2020) > Year(d), d < start2020)
+    assertRewrite(Literal(2020) <= Year(d), d >= start2020)
     assertRewrite(Literal(2020) === Year(d), d >= start2020 && d < start2021)
   }
 
