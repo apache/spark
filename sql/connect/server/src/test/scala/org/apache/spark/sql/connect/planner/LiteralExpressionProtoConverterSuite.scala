@@ -72,7 +72,9 @@ class LiteralExpressionProtoConverterSuite extends AnyFunSuite { // scalastyle:i
       val bytes = Array.tabulate[Byte](16)(i => (i * 17).toByte)
       val binary = toLiteralProto(bytes)
       assert(binary.hasBinary)
-      for (lit <- Seq(toLiteralProto(value), toLiteralProto(value, UuidType),
+      for (lit <- Seq(
+          toLiteralProto(value),
+          toLiteralProto(value, UuidType),
           LiteralValueProtoConverter.toLiteralProto(value))) {
         assert(lit.hasUuid)
         assert(lit.getUuid == ByteString.copyFrom(bytes))
@@ -87,20 +89,24 @@ class LiteralExpressionProtoConverterSuite extends AnyFunSuite { // scalastyle:i
       assertResult(null)(LiteralValueProtoConverter.toScalaValue(typedNull))
       val ids = Seq(value, null, new UUID(-1L, -1L))
       val array = toLiteralProto(ids, ArrayType(UuidType))
-      assertResult(ids)(LiteralValueProtoConverter.toScalaValue(array).asInstanceOf[Array[_]].toSeq)
+      assertResult(ids)(
+        LiteralValueProtoConverter.toScalaValue(array).asInstanceOf[Array[_]].toSeq)
     }
   }
 
   test("SPARK-62609: reject malformed UUID literals before converting to JVM values") {
     for (size <- Seq(0, 15, 17)) {
-      val lit = proto.Expression.Literal.newBuilder()
-        .setUuid(ByteString.copyFrom(new Array[Byte](size))).build()
+      val lit = proto.Expression.Literal
+        .newBuilder()
+        .setUuid(ByteString.copyFrom(new Array[Byte](size)))
+        .build()
       val err = intercept[InvalidPlanInput](LiteralValueProtoConverter.toScalaValue(lit))
       assert(err.getCondition == "CONNECT_INVALID_PLAN.INVALID_UUID_LITERAL_LENGTH")
       assert(err.getMessageParameters.get("length") == size.toString)
     }
     val mismatch = toLiteralProto(new Array[Byte](16)).toBuilder
-      .setDataType(DataTypeProtoConverter.toConnectProtoType(UuidType)).build()
+      .setDataType(DataTypeProtoConverter.toConnectProtoType(UuidType))
+      .build()
     val err = intercept[InvalidPlanInput](LiteralValueProtoConverter.toScalaValue(mismatch))
     assert(err.getCondition == "CONNECT_INVALID_PLAN.INCOMPATIBLE_LITERAL_DATA_TYPE")
   }
