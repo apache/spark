@@ -318,8 +318,12 @@ private case class MySQLDialect() extends JdbcDialect with SQLConfHelper with No
     // In MYSQL, DATETIME is TIMESTAMP WITHOUT TIME ZONE
     // https://github.com/mysql/mysql-connector-j/blob/8.3.0/src/main/core-api/java/com/mysql/cj/MysqlType.java#L251
     // scalastyle:on line.size.limit
+    // Without a fractional seconds precision MySQL rounds values to whole seconds, so ask for
+    // microseconds to match Spark.
     case TimestampNTZType if !conf.legacyMySqlTimestampNTZMappingEnabled =>
-      Option(JdbcType("DATETIME", java.sql.Types.TIMESTAMP))
+      Option(JdbcType("DATETIME(6)", java.sql.Types.TIMESTAMP))
+    case TimestampType | TimestampNTZType =>
+      Option(JdbcType("TIMESTAMP(6)", java.sql.Types.TIMESTAMP))
     case _ => JdbcUtils.getCommonJDBCType(dt)
   }
 

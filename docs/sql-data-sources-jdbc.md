@@ -778,12 +778,12 @@ may have different mapping rules.
     </tr>
     <tr>
       <td>TimestampType</td>
-      <td>TIMESTAMP</td>
+      <td>TIMESTAMP(6)</td>
       <td></td>
     </tr>
     <tr>
       <td>TimestampNTZType</td>
-      <td>DATETIME</td>
+      <td>DATETIME(6)</td>
       <td></td>
     </tr>
     <tr>
