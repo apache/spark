@@ -3282,6 +3282,7 @@ _type_mappings = {
     datetime.time: TimeType,
     datetime.timedelta: DayTimeIntervalType,
     bytes: BinaryType,
+    uuid.UUID: UuidType,
 }
 
 # Mapping Python array types to Spark SQL DataType
@@ -3725,9 +3726,9 @@ def _merge_type(
         return GeometryType("ANY")
     elif isinstance(a, GeographyType) and isinstance(b, GeographyType) and a.srid != b.srid:
         return GeographyType("ANY")
-    elif isinstance(a, AtomicType) and isinstance(b, StringType):
+    elif isinstance(a, AtomicType) and isinstance(b, StringType) and not isinstance(a, UuidType):
         return b
-    elif isinstance(a, StringType) and isinstance(b, AtomicType):
+    elif isinstance(a, StringType) and isinstance(b, AtomicType) and not isinstance(b, UuidType):
         return a
     elif type(a) is not type(b):
         # TODO: type cast (such as int -> long)
@@ -3785,21 +3786,46 @@ def _need_converter(dataType: DataType) -> bool:
         return False
 
 
-def _create_converter(dataType: DataType) -> Callable:
+def _create_converter(
+    dataType: DataType, *, check_uuid: bool = False, nullable: bool = True
+) -> Callable:
     """Create a converter to drop the names of fields in obj"""
-    if not _need_converter(dataType):
+    if not check_uuid and not _need_converter(dataType):
         return lambda x: x
 
     if isinstance(dataType, ArrayType):
-        conv = _create_converter(dataType.elementType)
+        conv = _create_converter(dataType.elementType, check_uuid=check_uuid)
         return lambda row: [conv(v) for v in row] if row is not None else None
 
     elif isinstance(dataType, MapType):
-        kconv = _create_converter(dataType.keyType)
-        vconv = _create_converter(dataType.valueType)
+        kconv = _create_converter(dataType.keyType, check_uuid=check_uuid, nullable=False)
+        vconv = _create_converter(dataType.valueType, check_uuid=check_uuid)
         return lambda row: (
             dict((kconv(k), vconv(v)) for k, v in row.items()) if row is not None else None
         )
+
+    elif check_uuid and not isinstance(dataType, StructType):
+        # RDD sampling and legacy array/map inference can skip values. Check before
+        # string conversion or pickling can turn an unexpected UUID into text or null.
+        convert = _create_converter(dataType)
+        is_uuid = isinstance(dataType, UuidType)
+
+        def convert_value(value: Any) -> Any:
+            if value is None:
+                if is_uuid and not nullable:
+                    raise PySparkValueError(errorClass="FIELD_NOT_NULLABLE", messageParameters={})
+            elif (type(value) is uuid.UUID) != is_uuid:
+                raise PySparkTypeError(
+                    errorClass="FIELD_DATA_TYPE_UNACCEPTABLE",
+                    messageParameters={
+                        "data_type": str(dataType),
+                        "obj": repr(value),
+                        "obj_type": str(type(value)),
+                    },
+                )
+            return convert(value)
+
+        return convert_value
 
     elif isinstance(dataType, NullType):
         return lambda x: None
@@ -3824,8 +3850,8 @@ def _create_converter(dataType: DataType) -> Callable:
 
     # dataType must be StructType
     names = [f.name for f in dataType.fields]
-    converters = [_create_converter(f.dataType) for f in dataType.fields]
-    convert_fields = any(_need_converter(f.dataType) for f in dataType.fields)
+    converters = [_create_converter(f.dataType, check_uuid=check_uuid) for f in dataType.fields]
+    convert_fields = check_uuid or any(_need_converter(f.dataType) for f in dataType.fields)
 
     def convert_struct(obj: Any) -> Optional[Tuple]:
         if obj is None:
