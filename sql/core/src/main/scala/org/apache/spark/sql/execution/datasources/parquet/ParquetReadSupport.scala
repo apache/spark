@@ -67,6 +67,9 @@ class ParquetReadSupport(
   // For each field of `catalystRequestedSchema`, whether the file has it, as clipping decided.
   private var catalystFieldsInFile: Array[Boolean] = _
 
+  /** The requested Catalyst schema [[init()]] parsed, so a caller need not parse it again. */
+  private[parquet] def requestedCatalystSchema: StructType = catalystRequestedSchema
+
   def this() = {
     // We need a zero-arg constructor for SpecificParquetRecordReaderBase.  But that is only
     // used in the vectorized reader, where we get the convertTz/rebaseDateTime value directly,
