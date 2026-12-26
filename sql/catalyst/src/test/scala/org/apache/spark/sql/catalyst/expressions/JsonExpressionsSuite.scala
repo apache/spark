@@ -788,6 +788,87 @@ class JsonExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(schemaToCompare == schema)
   }
 
+  test("SPARK-62174: from_json preserves OBJECT schemas and STRUCT semantics") {
+    val nestedType = SqlObjectType(Array(StructField("x", IntegerType)))
+    val objectSchema = SqlObjectType(Array(
+      StructField("a", IntegerType, nullable = false),
+      StructField("b", StringType, nullable = false),
+      StructField("n", nestedType, nullable = false)))
+
+    Seq(
+      """{"a":1,"b":"x","n":{"x":2}}""" ->
+        InternalRow(1, UTF8String.fromString("x"), InternalRow(2)),
+      """{"n":{"x":2},"b":"x","a":1}""" ->
+        InternalRow(1, UTF8String.fromString("x"), InternalRow(2)),
+      """{"a":1,"n":null}""" -> InternalRow(1, null, null),
+      """{"a":1,"b":"x","n":{"x":2},"extra":true}""" ->
+        InternalRow(1, UTF8String.fromString("x"), InternalRow(2)))
+      .foreach { case (json, expected) =>
+        val expression = JsonToStructs(objectSchema, Map.empty, Literal(json), UTC_OPT)
+        checkEvaluation(expression, expected)
+        assert(expression.dataType == objectSchema.asNullable)
+      }
+
+    checkEvaluation(
+      JsonToStructs(objectSchema, Map.empty, Literal.create(null, StringType), UTC_OPT),
+      null)
+    checkEvaluation(
+      JsonToStructs(objectSchema, Map.empty, Literal("{"), UTC_OPT),
+      InternalRow(null, null, null))
+
+    val exception = intercept[TestFailedException] {
+      checkEvaluation(
+        JsonToStructs(
+          objectSchema,
+          Map("mode" -> FailFastMode.name),
+          Literal("{"),
+          UTC_OPT),
+        InternalRow(null, null, null))
+    }.getCause
+    checkError(
+      exception = exception.asInstanceOf[SparkException],
+      condition = "MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION",
+      parameters = Map("badRecord" -> "[null,null,null]", "failFastMode" -> "FAILFAST"))
+  }
+
+  test("SPARK-62174: to_json supports top-level and nested OBJECT values") {
+    val emptyType = SqlObjectType(Array.empty)
+    val valueType = SqlObjectType(Array(
+      StructField("x", IntegerType),
+      StructField("empty", emptyType)))
+    val schema = SqlObjectType(Array(
+      StructField("o", valueType),
+      StructField("a", ArrayType(valueType)),
+      StructField("m", MapType(StringType, valueType)),
+      StructField("s", StructType(Array(StructField("o", valueType))))))
+    val nestedValue = InternalRow(1, InternalRow.empty)
+    val value = InternalRow(
+      nestedValue,
+      new GenericArrayData(Array(nestedValue, null)),
+      ArrayBasedMapData(Map(UTF8String.fromString("k") -> nestedValue)),
+      InternalRow(nestedValue))
+    val json = """{"o":{"x":1,"empty":{}},"a":[{"x":1,"empty":{}},null],""" +
+      """"m":{"k":{"x":1,"empty":{}}},"s":{"o":{"x":1,"empty":{}}}}"""
+
+    checkEvaluation(
+      StructsToJson(Map.empty, Literal.create(value, schema), UTC_OPT),
+      json)
+    checkEvaluation(
+      StructsToJson(Map.empty, Literal.create(InternalRow.empty, emptyType), UTC_OPT),
+      "{}")
+    checkEvaluation(
+      StructsToJson(Map.empty, Literal.create(null, schema), UTC_OPT),
+      null)
+
+    val roundTrip = JsonToStructs(
+      schema,
+      Map.empty,
+      StructsToJson(Map.empty, Literal.create(value, schema), UTC_OPT),
+      UTC_OPT)
+    checkEvaluation(roundTrip, value)
+    assert(roundTrip.dataType == schema.asNullable)
+  }
+
   test("SPARK-24709: infer schema of json strings") {
     checkEvaluation(new SchemaOfJson(Literal.create("""{"col":0}""")),
       "STRUCT<col: BIGINT>")

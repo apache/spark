@@ -279,3 +279,247 @@ Project [null AS o#x]
 == Physical Plan ==
 *Project [null AS o#x]
 +- *Scan OneRowRelation[]
+
+
+-- !query
+SELECT CAST(object('a', 1, 'b', 'x') AS STRING)
+-- !query schema
+struct<CAST(object(a, 1, b, x) AS STRING):string>
+-- !query output
+{1, x}
+
+
+-- !query
+SELECT CAST(object('n', object('x', 1), 'v', CAST(NULL AS STRING)) AS STRING)
+-- !query schema
+struct<CAST(object(n, object(x, 1), v, CAST(NULL AS STRING)) AS STRING):string>
+-- !query output
+{{1}, null}
+
+
+-- !query
+SELECT CAST(object() AS STRING)
+-- !query schema
+struct<CAST(object() AS STRING):string>
+-- !query output
+{}
+
+
+-- !query
+SELECT CAST(CAST(NULL AS OBJECT<a INT>) AS STRING)
+-- !query schema
+struct<CAST(CAST(NULL AS OBJECT<a: INT>) AS STRING):string>
+-- !query output
+NULL
+
+
+-- !query
+SELECT to_json(object('a', 1, 'b', 'x'))
+-- !query schema
+struct<to_json(object(a, 1, b, x)):string>
+-- !query output
+{"a":1,"b":"x"}
+
+
+-- !query
+SELECT to_json(object(
+  'o', object('x', 1),
+  'a', array(object('x', 2)),
+  'm', map('k', object('x', 3)),
+  's', named_struct('o', object('x', 4))))
+-- !query schema
+struct<to_json(object(o, object(x, 1), a, array(object(x, 2)), m, map(k, object(x, 3)), s, named_struct(o, object(x, 4)))):string>
+-- !query output
+{"o":{"x":1},"a":[{"x":2}],"m":{"k":{"x":3}},"s":{"o":{"x":4}}}
+
+
+-- !query
+SELECT to_json(object('e', object(), 'n', CAST(NULL AS OBJECT<x INT>)))
+-- !query schema
+struct<to_json(object(e, object(), n, CAST(NULL AS OBJECT<x: INT>))):string>
+-- !query output
+{"e":{}}
+
+
+-- !query
+SELECT to_json(object('a', 1, 'n', CAST(NULL AS INT)), map('ignoreNullFields', 'false'))
+-- !query schema
+struct<to_json(object(a, 1, n, CAST(NULL AS INT))):string>
+-- !query output
+{"a":1,"n":null}
+
+
+-- !query
+SELECT to_json(array(object('x', 1), object('x', 2)))
+-- !query schema
+struct<to_json(array(object(x, 1), object(x, 2))):string>
+-- !query output
+[{"x":1},{"x":2}]
+
+
+-- !query
+SELECT to_json(map('k', object('x', 1)))
+-- !query schema
+struct<to_json(map(k, object(x, 1))):string>
+-- !query output
+{"k":{"x":1}}
+
+
+-- !query
+SELECT to_json(CAST(NULL AS OBJECT<a INT>))
+-- !query schema
+struct<to_json(CAST(NULL AS OBJECT<a: INT>)):string>
+-- !query output
+NULL
+
+
+-- !query
+SELECT from_json('{"b":"x","a":1,"c":true}', 'OBJECT<a INT, b STRING>')
+-- !query schema
+struct<from_json({"b":"x","a":1,"c":true}):object<a:int,b:string>>
+-- !query output
+{"a":1,"b":"x"}
+
+
+-- !query
+SELECT from_json('{"a":1}', 'OBJECT<a INT, b STRING>')
+-- !query schema
+struct<from_json({"a":1}):object<a:int,b:string>>
+-- !query output
+{"a":1,"b":null}
+
+
+-- !query
+SELECT from_json('{"n":{"x":1}}', 'OBJECT<n OBJECT<x INT>>')
+-- !query schema
+struct<from_json({"n":{"x":1}}):object<n:object<x:int>>>
+-- !query output
+{"n":{"x":1}}
+
+
+-- !query
+SELECT from_json('[{"x":1},{"x":2}]', 'ARRAY<OBJECT<x INT>>')
+-- !query schema
+struct<from_json([{"x":1},{"x":2}]):array<object<x:int>>>
+-- !query output
+[{"x":1},{"x":2}]
+
+
+-- !query
+SELECT from_json('{"x":1}', 'ARRAY<OBJECT<x INT>>')
+-- !query schema
+struct<from_json({"x":1}):array<object<x:int>>>
+-- !query output
+[{"x":1}]
+
+
+-- !query
+SELECT from_json('{"k":{"x":1}}', 'MAP<STRING, OBJECT<x INT>>')
+-- !query schema
+struct<entries:map<string,object<x:int>>>
+-- !query output
+{"k":{"x":1}}
+
+
+-- !query
+SELECT from_json('{"d":"31/12/2026"}', 'OBJECT<d DATE>', map('dateFormat', 'dd/MM/yyyy'))
+-- !query schema
+struct<from_json({"d":"31/12/2026"}):object<d:date>>
+-- !query output
+{"d":2026-12-31}
+
+
+-- !query
+SELECT from_json(CAST(NULL AS STRING), 'OBJECT<a INT>')
+-- !query schema
+struct<from_json(CAST(NULL AS STRING)):object<a:int>>
+-- !query output
+NULL
+
+
+-- !query
+SELECT typeof(from_json(to_json(object('a', 1)), 'OBJECT<a INT>'))
+-- !query schema
+struct<typeof(from_json(to_json(object(a, 1)))):string>
+-- !query output
+object<a:int>
+
+
+-- !query
+SELECT from_json('{', 'OBJECT<a INT>')
+-- !query schema
+struct<from_json({):object<a:int>>
+-- !query output
+{"a":null}
+
+
+-- !query
+SELECT from_json('{"a":"x"}', 'OBJECT<a INT, _corrupt_record STRING>')
+-- !query schema
+struct<from_json({"a":"x"}):object<a:int,_corrupt_record:string>>
+-- !query output
+{"a":null,"_corrupt_record":"{"a":"x"}"}
+
+
+-- !query
+SELECT from_json('{"a":1}', 'OBJECT<_corrupt_record STRING, a INT>')
+-- !query schema
+struct<from_json({"a":1}):object<_corrupt_record:string,a:int>>
+-- !query output
+{"_corrupt_record":null,"a":1}
+
+
+-- !query
+SELECT from_json('{', 'OBJECT<a INT>', map('mode', 'FAILFAST'))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkException
+{
+  "errorClass" : "MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION",
+  "sqlState" : "22023",
+  "messageParameters" : {
+    "badRecord" : "[null]",
+    "failFastMode" : "FAILFAST"
+  }
+}
+
+
+-- !query
+SELECT from_json('{', 'OBJECT<a INT, _corrupt_record INT>')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INVALID_CORRUPT_RECORD_TYPE",
+  "sqlState" : "42804",
+  "messageParameters" : {
+    "actualType" : "\"INT\"",
+    "columnName" : "`_corrupt_record`"
+  }
+}
+
+
+-- !query
+SELECT CAST('{"a":1}' AS OBJECT<a INT>)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"CAST({\"a\":1} AS OBJECT<a: INT>)\"",
+    "srcType" : "\"STRING\"",
+    "targetType" : "\"OBJECT<a: INT>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 39,
+    "fragment" : "CAST('{\"a\":1}' AS OBJECT<a INT>)"
+  } ]
+}

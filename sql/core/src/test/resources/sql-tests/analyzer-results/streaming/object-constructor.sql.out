@@ -60,6 +60,57 @@ Sort [id#x ASC NULLS FIRST], true
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_object_string_json_sink
+-- !query analysis
+DropTable true, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_object_string_json_sink
+
+
+-- !query
+CREATE TABLE streaming_sql_object_string_json_sink
+  (id INT, rendered STRING, json STRING, parsed STRING) USING parquet
+-- !query analysis
+CreateDataSourceTableCommand `spark_catalog`.`default`.`streaming_sql_object_string_json_sink`, false
+
+
+-- !query
+CREATE FLOW streaming_sql_object_string_json_flow AS
+INSERT INTO streaming_sql_object_string_json_sink BY NAME
+SELECT
+  id,
+  CAST(object('id', id) AS STRING) AS rendered,
+  to_json(object('id', id)) AS json,
+  CAST(from_json(to_json(object('id', id)), 'OBJECT<id INT>') AS STRING) AS parsed
+FROM STREAM(streaming_sql_object_constructor_source)
+-- !query analysis
+~Project [id#x, cast(object(id, id#x) as string) AS rendered#x, to_json(object(id, id#x), Some(America/Los_Angeles)) AS json#x, cast(from_json(SqlObjectType(StructField(id,IntegerType,true)), to_json(object(id, id#x), Some(America/Los_Angeles)), Some(America/Los_Angeles), false, false) as string) AS parsed#x]
++- ~SubqueryAlias spark_catalog.default.streaming_sql_object_constructor_source
+   +- StreamingRelation FileSource[file:[not included in comparison]/{warehouse_dir}/streaming_sql_object_constructor_source], [id#x], name=<Unassigned>
+
+
+-- !query
+REFRESH FLOW streaming_sql_object_string_json_flow
+-- !query analysis
+
+
+
+-- !query
+SELECT * FROM streaming_sql_object_string_json_sink ORDER BY id
+-- !query analysis
+Sort [id#x ASC NULLS FIRST], true
++- Project [id#x, rendered#x, json#x, parsed#x]
+   +- SubqueryAlias spark_catalog.default.streaming_sql_object_string_json_sink
+      +- Relation spark_catalog.default.streaming_sql_object_string_json_sink[id#x,rendered#x,json#x,parsed#x] parquet
+
+
+-- !query
+DROP TABLE streaming_sql_object_string_json_sink
+-- !query analysis
+DropTable false, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_object_string_json_sink
+
+
+-- !query
 DROP TABLE streaming_sql_object_constructor_source
 -- !query analysis
 DropTable false, false

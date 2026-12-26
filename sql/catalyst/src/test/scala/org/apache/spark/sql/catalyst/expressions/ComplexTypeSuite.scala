@@ -1304,4 +1304,31 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(m1 != m3)
     assert(m1.hashCode() != m3.hashCode())
   }
+
+  test("SPARK-62174: OBJECT casts to STRING with STRUCT rendering") {
+    def objectType(fields: StructField*): SqlObjectType = SqlObjectType(fields.toArray)
+
+    val nestedObject = objectType(StructField("x", IntegerType))
+    val objectSchema = objectType(
+      StructField("a", IntegerType),
+      StructField("n", nestedObject),
+      StructField("b", StringType))
+    val structSchema = StructType(objectSchema.fields)
+    val value = InternalRow(1, InternalRow(2), null)
+
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      checkEvaluation(
+        Cast(Literal.create(value, objectSchema), StringType),
+        Cast(Literal.create(value, structSchema), StringType).eval())
+      checkEvaluation(
+        Cast(Literal.create(InternalRow.empty, objectType()), StringType),
+        Cast(Literal.create(InternalRow.empty, StructType(Nil)), StringType).eval())
+      checkEvaluation(Cast(Literal.create(null, objectSchema), StringType), null)
+
+      assert(Cast.canCast(objectSchema, StringType))
+      assert(Cast.canAnsiCast(objectSchema, StringType))
+      assert(!Cast.canCast(StringType, objectSchema))
+      assert(!Cast.canAnsiCast(StringType, objectSchema))
+    }
+  }
 }

@@ -52,14 +52,14 @@ class JacksonGenerator(
 
   // `JackGenerator` can only be initialized with a `StructType`, a `MapType`, a `ArrayType` or a
   // `VariantType`.
-  require(dataType.isInstanceOf[StructType] || dataType.isInstanceOf[MapType]
+  require(StructLike.unapply(dataType).isDefined || dataType.isInstanceOf[MapType]
     || dataType.isInstanceOf[ArrayType] || dataType.isInstanceOf[VariantType],
     s"JacksonGenerator only supports to be initialized with a ${StructType.simpleString}, " +
       s"${MapType.simpleString}, ${ArrayType.simpleString} or ${VariantType.simpleString} but " +
       s"got ${dataType.catalogString}")
 
   private lazy val rootStructWriter: StructWriter = dataType match {
-    case st: StructType => new StructWriter(st)
+    case StructLike(fields) => new StructWriter(StructType(fields))
     case _ => throw QueryExecutionErrors.initialTypeNotTargetDataTypeError(
       dataType, StructType.simpleString)
   }
@@ -67,7 +67,7 @@ class JacksonGenerator(
   // `ValueWriter` for array data storing rows of the schema.
   private lazy val arrElementWriter: ValueWriter = dataType match {
     case at: ArrayType => makeWriter(at.elementType)
-    case _: StructType | _: MapType => makeWriter(dataType)
+    case StructLike(_) | _: MapType => makeWriter(dataType)
     case _ => throw QueryExecutionErrors.initialTypeNotTargetDataTypesError(dataType)
   }
 

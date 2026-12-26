@@ -131,15 +131,15 @@ class JacksonParser(
       case _: VariantType => (parser: JsonParser) => {
         Some(InternalRow(parseVariant(parser)))
       }
-      case _: StructType if options.singleVariantColumn.isDefined => (parser: JsonParser) => {
+      case StructLike(_) if options.singleVariantColumn.isDefined => (parser: JsonParser) => {
         Some(InternalRow(parseVariant(parser)))
       }
       // Each embedded array element is parsed into a single variant column, like
       // `singleVariantColumn`. The elements have already been split out by the data source.
-      case _: StructType if options.explodeEmbeddedArray.isDefined => (parser: JsonParser) => {
+      case StructLike(_) if options.explodeEmbeddedArray.isDefined => (parser: JsonParser) => {
         Some(InternalRow(parseVariant(parser)))
       }
-      case st: StructType => makeStructRootConverter(st)
+      case StructLike(fields) => makeStructRootConverter(StructType(fields))
       case mt: MapType => makeMapRootConverter(mt)
       case at: ArrayType => makeArrayRootConverter(at)
     }
@@ -220,7 +220,7 @@ class JacksonParser(
     val elemConverter = makeConverter(at.elementType)
     (parser: JsonParser) => parseJsonToken[Iterable[InternalRow]](parser, at) {
       case START_ARRAY => Some(InternalRow(convertArray(parser, elemConverter)))
-      case START_OBJECT if at.elementType.isInstanceOf[StructType] =>
+      case START_OBJECT if StructLike.unapply(at.elementType).isDefined =>
         // This handles the case when an input JSON object is a structure but
         // the specified schema is an array of structures. In that case, the input JSON is
         // considered as an array of only one element of struct type.
@@ -239,7 +239,7 @@ class JacksonParser(
         // Seq(Row(3))
         // Seq(Row(4))
         //
-        val st = at.elementType.asInstanceOf[StructType]
+        val st = StructType(StructLike.unapply(at.elementType).get)
         val fieldConverters = st.map(_.dataType).map(makeConverter).toArray
 
         val res = try {
@@ -491,7 +491,8 @@ class JacksonParser(
           timeFormatter.parse(parser.getText)
       }
 
-    case st: StructType =>
+    case StructLike(fields) =>
+      val st = StructType(fields)
       val fieldConverters = st.map(_.dataType).map(makeConverter).toArray
       lazy val existenceDefaultValues = ResolveDefaultColumns.existenceDefaultValues(st)
       (parser: JsonParser) => parseJsonToken[InternalRow](parser, dataType) {
@@ -920,7 +921,7 @@ class JacksonParser(
       record: T,
       createParser: (JsonFactory, T) => JsonParser,
       recordLiteral: T => UTF8String): Iterator[InternalRow] = {
-    val streamArray = allowArrayAsStructs && schema.isInstanceOf[StructType] &&
+    val streamArray = allowArrayAsStructs && StructLike.unapply(schema).isDefined &&
       options.singleVariantColumn.isEmpty && options.explodeEmbeddedArray.isEmpty
     val jsonParser = try {
       createParser(factory, record)

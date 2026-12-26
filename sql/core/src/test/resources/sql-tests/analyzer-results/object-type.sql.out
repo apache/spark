@@ -217,3 +217,204 @@ ExplainCommand 'Project ['object(a, 1, n, 'object(x, y)) AS o#x], ExtendedMode
 EXPLAIN EXTENDED SELECT CAST(NULL AS OBJECT<firstname STRING, `last name` STRING>) AS o
 -- !query analysis
 ExplainCommand Project [cast(null as object<firstname:string,last name:string>) AS o#x], ExtendedMode
+
+
+-- !query
+SELECT CAST(object('a', 1, 'b', 'x') AS STRING)
+-- !query analysis
+Project [cast(object(a, 1, b, x) as string) AS CAST(object(a, 1, b, x) AS STRING)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT CAST(object('n', object('x', 1), 'v', CAST(NULL AS STRING)) AS STRING)
+-- !query analysis
+Project [cast(object(n, object(x, 1), v, cast(null as string)) as string) AS CAST(object(n, object(x, 1), v, CAST(NULL AS STRING)) AS STRING)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT CAST(object() AS STRING)
+-- !query analysis
+Project [cast(object() as string) AS CAST(object() AS STRING)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT CAST(CAST(NULL AS OBJECT<a INT>) AS STRING)
+-- !query analysis
+Project [cast(cast(null as object<a:int>) as string) AS CAST(CAST(NULL AS OBJECT<a: INT>) AS STRING)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT to_json(object('a', 1, 'b', 'x'))
+-- !query analysis
+Project [to_json(object(a, 1, b, x), Some(America/Los_Angeles)) AS to_json(object(a, 1, b, x))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT to_json(object(
+  'o', object('x', 1),
+  'a', array(object('x', 2)),
+  'm', map('k', object('x', 3)),
+  's', named_struct('o', object('x', 4))))
+-- !query analysis
+Project [to_json(object(o, object(x, 1), a, array(object(x, 2)), m, map(k, object(x, 3)), s, named_struct(o, object(x, 4))), Some(America/Los_Angeles)) AS to_json(object(o, object(x, 1), a, array(object(x, 2)), m, map(k, object(x, 3)), s, named_struct(o, object(x, 4))))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT to_json(object('e', object(), 'n', CAST(NULL AS OBJECT<x INT>)))
+-- !query analysis
+Project [to_json(object(e, object(), n, cast(null as object<x:int>)), Some(America/Los_Angeles)) AS to_json(object(e, object(), n, CAST(NULL AS OBJECT<x: INT>)))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT to_json(object('a', 1, 'n', CAST(NULL AS INT)), map('ignoreNullFields', 'false'))
+-- !query analysis
+Project [to_json((ignoreNullFields,false), object(a, 1, n, cast(null as int)), Some(America/Los_Angeles)) AS to_json(object(a, 1, n, CAST(NULL AS INT)))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT to_json(array(object('x', 1), object('x', 2)))
+-- !query analysis
+Project [to_json(array(object(x, 1), object(x, 2)), Some(America/Los_Angeles)) AS to_json(array(object(x, 1), object(x, 2)))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT to_json(map('k', object('x', 1)))
+-- !query analysis
+Project [to_json(map(k, object(x, 1)), Some(America/Los_Angeles)) AS to_json(map(k, object(x, 1)))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT to_json(CAST(NULL AS OBJECT<a INT>))
+-- !query analysis
+Project [to_json(cast(null as object<a:int>), Some(America/Los_Angeles)) AS to_json(CAST(NULL AS OBJECT<a: INT>))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT from_json('{"b":"x","a":1,"c":true}', 'OBJECT<a INT, b STRING>')
+-- !query analysis
+Project [from_json(SqlObjectType(StructField(a,IntegerType,true),StructField(b,StringType,true)), {"b":"x","a":1,"c":true}, Some(America/Los_Angeles), false, false) AS from_json({"b":"x","a":1,"c":true})#x]
++- OneRowRelation
+
+
+-- !query
+SELECT from_json('{"a":1}', 'OBJECT<a INT, b STRING>')
+-- !query analysis
+Project [from_json(SqlObjectType(StructField(a,IntegerType,true),StructField(b,StringType,true)), {"a":1}, Some(America/Los_Angeles), false, false) AS from_json({"a":1})#x]
++- OneRowRelation
+
+
+-- !query
+SELECT from_json('{"n":{"x":1}}', 'OBJECT<n OBJECT<x INT>>')
+-- !query analysis
+Project [from_json(SqlObjectType(StructField(n,SqlObjectType(StructField(x,IntegerType,true)),true)), {"n":{"x":1}}, Some(America/Los_Angeles), false, false) AS from_json({"n":{"x":1}})#x]
++- OneRowRelation
+
+
+-- !query
+SELECT from_json('[{"x":1},{"x":2}]', 'ARRAY<OBJECT<x INT>>')
+-- !query analysis
+Project [from_json(ArrayType(SqlObjectType(StructField(x,IntegerType,true)),true), [{"x":1},{"x":2}], Some(America/Los_Angeles), false, false) AS from_json([{"x":1},{"x":2}])#x]
++- OneRowRelation
+
+
+-- !query
+SELECT from_json('{"x":1}', 'ARRAY<OBJECT<x INT>>')
+-- !query analysis
+Project [from_json(ArrayType(SqlObjectType(StructField(x,IntegerType,true)),true), {"x":1}, Some(America/Los_Angeles), false, false) AS from_json({"x":1})#x]
++- OneRowRelation
+
+
+-- !query
+SELECT from_json('{"k":{"x":1}}', 'MAP<STRING, OBJECT<x INT>>')
+-- !query analysis
+Project [from_json(MapType(StringType,SqlObjectType(StructField(x,IntegerType,true)),true), {"k":{"x":1}}, Some(America/Los_Angeles), false, false) AS entries#x]
++- OneRowRelation
+
+
+-- !query
+SELECT from_json('{"d":"31/12/2026"}', 'OBJECT<d DATE>', map('dateFormat', 'dd/MM/yyyy'))
+-- !query analysis
+Project [from_json(SqlObjectType(StructField(d,DateType,true)), (dateFormat,dd/MM/yyyy), {"d":"31/12/2026"}, Some(America/Los_Angeles), false, false) AS from_json({"d":"31/12/2026"})#x]
++- OneRowRelation
+
+
+-- !query
+SELECT from_json(CAST(NULL AS STRING), 'OBJECT<a INT>')
+-- !query analysis
+Project [from_json(SqlObjectType(StructField(a,IntegerType,true)), cast(null as string), Some(America/Los_Angeles), false, false) AS from_json(CAST(NULL AS STRING))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT typeof(from_json(to_json(object('a', 1)), 'OBJECT<a INT>'))
+-- !query analysis
+Project [typeof(from_json(SqlObjectType(StructField(a,IntegerType,true)), to_json(object(a, 1), Some(America/Los_Angeles)), Some(America/Los_Angeles), false, false)) AS typeof(from_json(to_json(object(a, 1))))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT from_json('{', 'OBJECT<a INT>')
+-- !query analysis
+Project [from_json(SqlObjectType(StructField(a,IntegerType,true)), {, Some(America/Los_Angeles), false, false) AS from_json({)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT from_json('{"a":"x"}', 'OBJECT<a INT, _corrupt_record STRING>')
+-- !query analysis
+Project [from_json(SqlObjectType(StructField(a,IntegerType,true),StructField(_corrupt_record,StringType,true)), {"a":"x"}, Some(America/Los_Angeles), false, false) AS from_json({"a":"x"})#x]
++- OneRowRelation
+
+
+-- !query
+SELECT from_json('{"a":1}', 'OBJECT<_corrupt_record STRING, a INT>')
+-- !query analysis
+Project [from_json(SqlObjectType(StructField(_corrupt_record,StringType,true),StructField(a,IntegerType,true)), {"a":1}, Some(America/Los_Angeles), false, false) AS from_json({"a":1})#x]
++- OneRowRelation
+
+
+-- !query
+SELECT from_json('{', 'OBJECT<a INT>', map('mode', 'FAILFAST'))
+-- !query analysis
+Project [from_json(SqlObjectType(StructField(a,IntegerType,true)), (mode,FAILFAST), {, Some(America/Los_Angeles), false, false) AS from_json({)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT from_json('{', 'OBJECT<a INT, _corrupt_record INT>')
+-- !query analysis
+Project [from_json(SqlObjectType(StructField(a,IntegerType,true),StructField(_corrupt_record,IntegerType,true)), {, Some(America/Los_Angeles), false, false) AS from_json({)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT CAST('{"a":1}' AS OBJECT<a INT>)
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"CAST({\"a\":1} AS OBJECT<a: INT>)\"",
+    "srcType" : "\"STRING\"",
+    "targetType" : "\"OBJECT<a: INT>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 39,
+    "fragment" : "CAST('{\"a\":1}' AS OBJECT<a INT>)"
+  } ]
+}
