@@ -108,7 +108,8 @@ private[spark] class ExecutorAllocationManager(
     cleaner: Option[ContextCleaner] = None,
     clock: Clock = new SystemClock(),
     resourceProfileManager: ResourceProfileManager,
-    reliableShuffleStorage: Boolean)
+    reliableShuffleStorage: Boolean,
+    isShuffleReliablyStored: Int => Boolean)
   extends Logging {
 
   allocationManager =>
@@ -168,7 +169,13 @@ private[spark] class ExecutorAllocationManager(
   val executorAllocationManagerSource = new ExecutorAllocationManagerSource(this)
 
   val executorMonitor =
-    new ExecutorMonitor(conf, client, listenerBus, clock, executorAllocationManagerSource)
+    new ExecutorMonitor(
+      conf,
+      client,
+      listenerBus,
+      clock,
+      executorAllocationManagerSource,
+      isShuffleReliablyStored)
 
   // Whether we are still waiting for the initial set of executors to be allocated.
   // While this is true, we will not cancel outstanding executor requests. This is
@@ -250,7 +257,8 @@ private[spark] class ExecutorAllocationManager(
       }
     }
 
-    if (shuffleTrackingEnabled && (shuffleDecommissionEnabled || reliableShuffleStorage)) {
+    // With reliable storage, shuffle tracking covers only shuffles that are not reliably stored.
+    if (shuffleTrackingEnabled && shuffleDecommissionEnabled) {
       logWarning("You are enabling both shuffle tracking and other DA supported mechanism, " +
         "which will cause idle executors not to be released in a timely, " +
         "please check the configurations.")
