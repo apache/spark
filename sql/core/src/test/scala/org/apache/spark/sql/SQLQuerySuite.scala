@@ -129,10 +129,13 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     val excludedBuiltins = Seq("cube", "grouping", "grouping_id", "rollup").map { name =>
       s"${CatalogManager.SYSTEM_CATALOG_NAME}.${CatalogManager.BUILTIN_NAMESPACE}.$name"
     }
-    for (f <- spark.sessionState.functionRegistry.listFunction()) {
-      if (!excludedBuiltins.contains(f.unquotedString)) {
-        // Use quotedString so special characters (e.g. ^) in function names are valid in SQL.
-        checkKeywordsNotExist(sql(s"describe function ${f.quotedString}"), "N/A.")
+    // DESCRIBE FUNCTION does not find the OBJECT constructor while the type is disabled.
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      for (f <- spark.sessionState.functionRegistry.listFunction()) {
+        if (!excludedBuiltins.contains(f.unquotedString)) {
+          // Use quotedString so special characters (e.g. ^) in function names are valid in SQL.
+          checkKeywordsNotExist(sql(s"describe function ${f.quotedString}"), "N/A.")
+        }
       }
     }
   }

@@ -20,17 +20,26 @@ package org.apache.spark.sql
 import java.util.Collections
 
 import org.apache.spark.{SparkException, SparkIllegalArgumentException}
+import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.api.java.UDF1
 import org.apache.spark.sql.catalyst.analysis.CreateTableValidation
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.{AddColumns, CreateTable, LocalRelation, ReplaceColumns}
+import org.apache.spark.sql.connector.ReserveSchemaNullabilityCatalog
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, InMemoryRelationCatalog, InMemoryTableCatalog, SupportsWrite}
+import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
+import org.apache.spark.sql.connector.write.LogicalWriteInfoImpl
 import org.apache.spark.sql.errors.QueryErrorsBase
+import org.apache.spark.sql.execution.arrow.ArrowConverters
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
+import org.apache.spark.sql.execution.datasources.v2.python.{PythonDataSourceV2, UserDefinedPythonDataSource}
+import org.apache.spark.sql.execution.python.{DummyUDF, UserDefinedPythonFunction, UserDefinedPythonTableFunction}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions.{lit, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.Utils
 
 class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryErrorsBase {
@@ -134,6 +143,145 @@ class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryEr
     }
   }
 
+  test("Python rows check VECTOR when applying the schema, not when reading JSON") {
+    val rows = spark.sparkContext.parallelize(Seq(Array[Any](null)))
+    val empty = spark.sparkContext.emptyRDD[Array[Any]]
+    val nested = MapType(StringType, ArrayType(VectorDataType(DoubleType, 3)))
+    Seq(VectorDataType(FloatType, 3), nested).foreach { dt =>
+      val schema = new StructType().add("v", dt)
+      Seq("false", "true").foreach { file =>
+        withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> file) {
+          withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+            assert(spark.applySchemaToPythonRDD(rows, schema.json).schema == schema)
+            assert(spark.applySchemaToPythonRDD(empty, schema.json, 0L, 0, 0L).schema == schema)
+          }
+          withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+            assert(spark.parseDataType(schema.json) == schema)
+            checkVectorDisabled(spark.applySchemaToPythonRDD(rows, schema.json))
+            checkVectorDisabled(spark.applySchemaToPythonRDD(empty, schema.json, 0L, 0, 0L))
+          }
+        }
+      }
+    }
+  }
+
+  test("Python rows preserve FILE priority and accept other preview types and numeric arrays") {
+    val empty = spark.sparkContext.emptyRDD[Array[Any]]
+    val mixed = new StructType().add("v", VectorDataType(FloatType, 3)).add("f", FileType())
+    val controls = new StructType().add("a", ArrayType(FloatType)).add("t", TimeType())
+      .add("ts", TimestampNTZNanosType(9)).add("u", UuidType)
+      .add("g", GeometryType(GeometryType.GEOMETRY_DEFAULT_CRS))
+    withSQLConf(
+        SQLConf.FILE_TYPE_ENABLED.key -> "false",
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "false",
+        SQLConf.TIME_TYPE_ENABLED.key -> "false",
+        SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "false",
+        SQLConf.UUID_TYPE_ENABLED.key -> "false",
+        SQLConf.GEOSPATIAL_ENABLED.key -> "false") {
+      assert(spark.applySchemaToPythonRDD(empty, controls.json).schema == controls)
+      checkError(
+        exception = intercept[AnalysisException](spark.applySchemaToPythonRDD(empty, mixed.json)),
+        condition = "UNSUPPORTED_FILE_TYPE",
+        parameters = Map.empty)
+    }
+  }
+
+  test("Python functions check VECTOR in the analyzing session") {
+    val vector = VectorDataType(FloatType, 3)
+    val nested = new StructType().add("v", ArrayType(vector))
+    val other = spark.newSession()
+    other.conf.set(SQLConf.VECTOR_TYPE_ENABLED.key, "false")
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      val scalar = UserDefinedPythonFunction("scalar", new DummyUDF,
+        spark.parseDataType(vector.json), PythonEvalType.SQL_BATCHED_UDF, udfDeterministic = true)
+      val column = scalar($"id")
+      val analyzed = spark.range(1).select(column.as("v"))
+      assert(analyzed.schema("v").dataType == vector)
+      val grouped = scalar.copy(pythonEvalType = PythonEvalType.SQL_GROUPED_AGG_PANDAS_UDF)
+      val aggregate = scalar.copy(dataType = LongType, bufferType = nested,
+        pythonEvalType = PythonEvalType.SQL_GROUPED_AGG_ARROW_INCREMENTAL_FINAL_UDF)
+      val result = aggregate.copy(
+        dataType = vector, bufferType = new StructType().add("n", LongType))
+      val array = scalar.copy(dataType = ArrayType(FloatType))
+      val table = UserDefinedPythonTableFunction("table", new DummyUDF, Some(nested),
+        PythonEvalType.SQL_TABLE_UDF, udfDeterministic = true)
+      Seq("true", "false").foreach { file =>
+        other.conf.set(SQLConf.FILE_TYPE_ENABLED.key, file)
+        assert(other.range(1).select(array($"id")).schema.head.dataType == ArrayType(FloatType))
+        checkVectorDisabled(other.range(1).select(column).queryExecution.analyzed)
+        checkVectorDisabled(other.range(1).select(grouped($"id")).queryExecution.analyzed)
+        checkVectorDisabled(other.range(1).select(aggregate($"id")).queryExecution.analyzed)
+        checkVectorDisabled(other.range(1).select(result($"id")).queryExecution.analyzed)
+        checkVectorDisabled(table(other).queryExecution.analyzed)
+      }
+    }
+  }
+
+  test("SPARK-63230: Python table metadata remains available when VECTOR is disabled") {
+    spark.dataSource.registerPython("vecsrc", UserDefinedPythonDataSource(
+      new DummyUDF, implementsLookupReader = false, implementsReader = true))
+    withSQLConf(
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "true",
+        SQLConf.PYTHON_FILTER_PUSHDOWN_ENABLED.key -> "false") {
+      withTable("points") {
+        sql("CREATE TABLE points (v VECTOR(3, FLOAT)) USING vecsrc")
+        val planned = sql("SELECT * FROM points").queryExecution.optimizedPlan
+        assert(planned.schema("v").dataType == VectorDataType(FloatType, 3))
+        withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+          sql("DESCRIBE TABLE points")
+          sql("DESCRIBE TABLE EXTENDED points")
+          sql("DESCRIBE TABLE EXTENDED points v")
+          sql("SHOW CREATE TABLE points")
+          sql("ALTER TABLE points ADD COLUMNS (id INT)")
+          checkVectorDisabled(sql("SELECT * FROM points").collect())
+          checkVectorDisabled(sql("SELECT id FROM points").collect())
+          sql("DROP TABLE points")
+          assert(!spark.catalog.tableExists("points"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-63230: Python data sources check VECTOR when planning reads and writes") {
+    val provider = new PythonDataSourceV2
+    provider.setShortName("python")
+    val schema = new StructType().add("v", ArrayType(VectorDataType(DoubleType, 3)))
+    val options = CaseInsensitiveStringMap.empty()
+    def read(input: StructType): Unit = {
+      provider.getOrCreateDataSourceInPython("python", options, Some(input))
+    }
+    def write(input: StructType): Unit = {
+      val table = provider.getTable(schema, Array.empty, Collections.emptyMap())
+      assert(table.columns().head.dataType() == schema.head.dataType)
+      table.asInstanceOf[SupportsWrite].newWriteBuilder(LogicalWriteInfoImpl("id", input, options))
+    }
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      write(schema)
+    }
+    withSQLConf(
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "false",
+        SQLConf.FILE_TYPE_ENABLED.key -> "false") {
+      val fileOnly = new StructType().add("f", FileType())
+      val table = provider.getTable(fileOnly, Array.empty, Collections.emptyMap())
+      assert(table.columns().head.dataType() == FileType())
+      write(fileOnly)
+      Seq[StructType => Unit](read, write).foreach { plan =>
+        checkVectorDisabled(plan(schema))
+        checkError(
+          exception = intercept[AnalysisException](plan(schema.add("f", FileType()))),
+          condition = "UNSUPPORTED_FILE_TYPE",
+          parameters = Map.empty)
+      }
+    }
+  }
+
+  test("Python Arrow input checks a disabled VECTOR before decoding batches") {
+    val schema = new StructType().add("v", VectorDataType(FloatType, 3))
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      checkVectorDisabled(ArrowConverters.toDataFrame(Iterator.empty, schema.json, spark))
+    }
+  }
+
   test("an untyped UDF cannot pass a non-null VECTOR result through a cast to STRING") {
     def query(result: Array[Float]): DataFrame = {
       val asVector = udf(new UDF1[java.lang.Long, Array[Float]] {
@@ -178,6 +326,99 @@ class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryEr
         spark.sessionState.conf))
       checkVectorDisabled(AddColumns(add.table, add.columnsToAdd))
       checkVectorDisabled(ReplaceColumns(replace.table, replace.columnsToAdd))
+    }
+  }
+
+  test("SPARK-62978: V2 CREATE TABLE and empty CTAS preserve VECTOR and ARRAY columns") {
+    withSQLConf(
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "true",
+        "spark.sql.catalog.vectors" -> classOf[InMemoryTableCatalog].getName,
+        "spark.sql.catalog.vectors.copyOnLoad" -> "true",
+        "spark.sql.catalog.preserve" -> classOf[ReserveSchemaNullabilityCatalog].getName) {
+      def storedSchema(catalogName: String, tableName: String): StructType = {
+        val catalog = spark.sessionState.catalogManager.catalog(catalogName).asTableCatalog
+        val table = catalog.loadTable(Identifier.of(Array.empty, tableName))
+        CatalogV2Util.v2ColumnsToStructType(table.columns())
+      }
+
+      withTable("vectors.points", "vectors.projected", "preserve.projected") {
+        sql(
+          """CREATE TABLE vectors.points (
+            |  embedding VECTOR(3, FLOAT) NOT NULL,
+            |  samples ARRAY<FLOAT> NOT NULL,
+            |  optional VECTOR(7, DOUBLE),
+            |  nested STRUCT<point: VECTOR(2, DOUBLE) NOT NULL>
+            |) USING foo""".stripMargin)
+        def source(nullable: Boolean): StructType = {
+          val nested = new StructType().add("point", VectorDataType(DoubleType, 2), nullable)
+          new StructType()
+            .add("embedding", VectorDataType(FloatType, 3), nullable)
+            .add("samples", ArrayType(FloatType), nullable)
+            .add("optional", VectorDataType(DoubleType, 7))
+            .add("nested", nested)
+        }
+        val stored = storedSchema("vectors", "points")
+        assert(stored == source(nullable = false))
+        assert(stored.treeString ==
+          """root
+            | |-- embedding: vector(3,float) (nullable = false)
+            | |-- samples: array (nullable = false)
+            | |    |-- element: float (containsNull = true)
+            | |-- optional: vector(7,double) (nullable = true)
+            | |-- nested: struct (nullable = true)
+            | |    |-- point: vector(2,double) (nullable = false)
+            |""".stripMargin)
+
+        val query =
+          """SELECT embedding, samples, optional, nested, reverse(samples) AS reversed
+            |FROM vectors.points WHERE false""".stripMargin
+        def projected(nullable: Boolean): StructType =
+          source(nullable).add("reversed", ArrayType(FloatType), nullable)
+        assert(sql(query).schema == projected(nullable = false))
+
+        sql(s"CREATE TABLE vectors.projected USING foo AS $query")
+        assert(storedSchema("vectors", "projected") == projected(nullable = true))
+        sql(s"CREATE TABLE preserve.projected USING foo AS $query")
+        assert(storedSchema("preserve", "projected") == projected(nullable = false))
+      }
+    }
+  }
+
+  test("SPARK-62978: persistent views keep projected VECTORs and array expression results") {
+    withSQLConf(
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "true",
+        "spark.sql.catalog.vectors" -> classOf[InMemoryTableCatalog].getName,
+        "spark.sql.catalog.vectors.copyOnLoad" -> "true",
+        "spark.sql.catalog.views" -> classOf[InMemoryRelationCatalog].getName) {
+      withTable("vectors.docs") {
+        sql(
+          """CREATE TABLE vectors.docs (
+            |  embedding VECTOR(8, DOUBLE) NOT NULL,
+            |  samples ARRAY<DOUBLE>,
+            |  history ARRAY<VECTOR(3, FLOAT)>
+            |) USING foo""".stripMargin)
+        val query =
+          """SELECT embedding AS point, samples, reverse(samples) AS reversed, history
+            |FROM vectors.docs""".stripMargin
+        val expected = new StructType()
+          .add("point", VectorDataType(DoubleType, 8), nullable = false)
+          .add("samples", ArrayType(DoubleType))
+          .add("reversed", ArrayType(DoubleType))
+          .add("history", ArrayType(VectorDataType(FloatType, 3)))
+        withView("projected", "views.ns.projected") {
+          sql(s"CREATE VIEW projected AS $query")
+          sql(s"CREATE VIEW views.ns.projected AS $query")
+          val views = spark.sessionState.catalogManager.catalog("views")
+            .asInstanceOf[InMemoryRelationCatalog]
+          withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+            val stored = spark.sharedState.externalCatalog.getTable("default", "projected")
+            assert(stored.schema == expected)
+            assert(views.getStoredView(Array("ns"), "projected").schema() == expected)
+          }
+          assert(spark.table("projected").schema == expected)
+          assert(spark.table("views.ns.projected").schema == expected)
+        }
+      }
     }
   }
 

@@ -480,6 +480,23 @@ class SparkMetadataOperationSuite extends HiveThriftServer2TestBase {
     }
   }
 
+  test("SPARK-63310: get columns operation reports an OBJECT column as a STRUCT") {
+    val viewName = "view_object"
+    val ddl = s"CREATE GLOBAL TEMP VIEW $viewName AS SELECT object('a', 1, 'b', 2) AS o"
+
+    withJdbcStatement(viewName) { statement =>
+      statement.execute("SET spark.sql.objectType.enabled=true")
+      statement.execute(ddl)
+      val data = statement.getConnection.getMetaData
+      val rowSet = data.getColumns("", "global_temp", viewName, null)
+      assert(rowSet.next())
+      assert(rowSet.getString("COLUMN_NAME") === "o")
+      assert(rowSet.getInt("DATA_TYPE") === java.sql.Types.STRUCT)
+      assert(rowSet.getInt("COLUMN_SIZE") === 8)
+      assert(!rowSet.next())
+    }
+  }
+
   test("handling null in view for get columns operations") {
     val viewName = "view_null"
     val ddl = s"CREATE GLOBAL TEMP VIEW $viewName as select null as n"

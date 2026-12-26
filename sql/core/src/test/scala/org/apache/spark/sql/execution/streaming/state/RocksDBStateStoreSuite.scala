@@ -39,7 +39,7 @@ import org.apache.spark.sql.LocalSparkSession.withSparkSession
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection, UnsafeRow}
-import org.apache.spark.sql.catalyst.util.quietly
+import org.apache.spark.sql.catalyst.util.{quietly, GenericArrayData, UuidUtils}
 import org.apache.spark.sql.execution.streaming.checkpointing.{CheckpointFileManager, ChecksumCheckpointFileManager, ChecksumFile}
 import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperatorStateInfo
 import org.apache.spark.sql.execution.streaming.runtime.StreamExecution
@@ -661,6 +661,44 @@ class RocksDBStateStoreSuite extends StateStoreSuiteBase[RocksDBStateStoreProvid
       }.toSeq
       assert(result === timerTimestamps.sorted)
       store.abort()
+    }
+  }
+
+  test("AvroStateEncoder - UUID state survives value schema evolution") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val provider = new TestStateSchemaProvider()
+      val key = new StructType().add("k", IntegerType)
+      val family = StateStore.DEFAULT_COL_FAMILY_NAME
+      def encoder(schema: StructType, version: Short): AvroStateEncoder = {
+        provider.captureSchema(family, key, schema, valueSchemaId = version)
+        new AvroStateEncoder(NoPrefixKeyStateEncoderSpec(key), schema, Some(provider), family)
+      }
+
+      val original = new StructType().add("id", UuidType)
+      val id = UuidUtils.toBytes(new UUID(Long.MinValue, -1L))
+      val writer = encoder(original, 0)
+      val project = UnsafeProjection.create(original)
+      val bytes = writer.encodeValue(project(InternalRow(id)))
+      val error = intercept[Exception] {
+        writer.encodeValue(project(InternalRow(id.dropRight(1))))
+      }
+      assert(error.getMessage.contains("cannot be written into FIXED type with size of 16 bytes"))
+
+      val evolved = original.add("ids", ArrayType(UuidType))
+      val reader = encoder(evolved, 1)
+      val old = reader.decodeValue(bytes)
+      assert(old.getBinary(0) === id)
+      assert(old.isNullAt(1))
+
+      val nil = UuidUtils.toBytes(new UUID(0L, 0L))
+      val row = UnsafeProjection.create(evolved)(
+        InternalRow(id, new GenericArrayData(Array[Any](nil, null, id))))
+      val current = reader.decodeValue(reader.encodeValue(row))
+      assert(current.getBinary(0) === id)
+      val ids = current.getArray(1)
+      assert(ids.getBinary(0) === nil)
+      assert(ids.isNullAt(1))
+      assert(ids.getBinary(2) === id)
     }
   }
 

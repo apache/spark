@@ -23,7 +23,7 @@ import java.util.UUID
 import org.apache.hadoop.conf.Configuration
 
 import org.apache.spark.SparkUnsupportedOperationException
-import org.apache.spark.sql.{DataFrame, Dataset}
+import org.apache.spark.sql.{DataFrame, Dataset, Row}
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection}
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes._
 import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperatorsUtils
@@ -58,6 +58,36 @@ class StreamingDeduplicationSuite extends StateStoreMetricsTest
       CheckLastBatch("b"),
       assertNumStateRows(total = 2, updated = 1)
     )
+  }
+
+  test("UUID checkpoint recovery for deduplication without a watermark") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.STREAMING_STATE_STORE_ENCODING_FORMAT.key -> "unsaferow",
+        SQLConf.STATE_SCHEMA_CHECK_ENABLED.key -> "true") {
+      val input = MemoryStream[String]
+      val result = input.toDF().select($"value".cast("uuid").as("id")).dropDuplicates("id")
+      val a = new UUID(Long.MinValue, 1L)
+      val b = new UUID(Long.MinValue, 2L)
+
+      withTempDir { dir =>
+        val start = StartStream(checkpointLocation = dir.getAbsolutePath)
+        testStream(result, Append)(
+          start,
+          AddData(input, a.toString, null, a.toString),
+          CheckAnswer(Row(a), Row(null)))
+        testStream(result, Append)(
+          start,
+          AddData(input, null, a.toString, b.toString, b.toString),
+          CheckAnswer(Row(b)))
+
+        val binary = input.toDF().selectExpr("unhex(replace(value, '-', '')) AS id")
+        testStream(binary.dropDuplicates("id"), Append)(
+          start,
+          AddData(input, a.toString),
+          ExpectFailure[StateStoreKeySchemaNotCompatible]())
+      }
+    }
   }
 
   // Canonical quiet NaN and a non-canonical NaN with a different bit pattern.

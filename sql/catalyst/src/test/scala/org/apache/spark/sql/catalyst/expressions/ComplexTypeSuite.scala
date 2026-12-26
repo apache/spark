@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{caseSensitiveResolution, Resolver, TypeCheckResult, UnresolvedExtractValue}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.codegen.CodegenContext
+import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, GenerateUnsafeProjection}
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.TypeUtils.ordinalNumber
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -654,6 +654,27 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(accessWithHint.canonicalized == accessWithoutHint.canonicalized)
   }
 
+  test("SPARK-63310: GetStructField over OBJECT") {
+    val objectType = SqlObjectType(Array(
+      StructField("a", IntegerType, nullable = false),
+      StructField("b", StringType, nullable = true)))
+    val objectAttr = AttributeReference("o", objectType)()
+    val access = GetStructField(objectAttr, 0, Some("a"))
+    assert(access.childSchema == StructType(objectType.fields))
+    assert(access.dataType == IntegerType)
+    assert(access.checkInputDataTypes().isSuccess)
+
+    val value = CreateObjectValue(
+      CreateNamedStruct(Seq(
+        Literal("a"), Literal(7),
+        Literal("b"), Literal.create(null, StringType))),
+      objectType)
+    assert(value.dataType == objectType)
+    assert(!value.nullable)
+    checkEvaluation(GetStructField(value, 0, Some("a")), 7)
+    checkEvaluation(GetStructField(value, 1, Some("b")), null)
+  }
+
   test("ExtractValue over FileType: the public fields by name") {
     val file = Literal.create(
       InternalRow(UTF8String.fromString("s3://bucket/a.pdf"), 10L, null,
@@ -1005,6 +1026,72 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
         "actualNum" -> "3",
         "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
+  }
+
+  test("SPARK-62157: OBJECT construction uses struct layout and preserves field types") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      val row = create_row(12, null)
+      val value = BoundReference(0, IntegerType, nullable = false)
+      val nullableValue = BoundReference(1, StringType, nullable = true)
+      val obj = CreateSqlObject(Seq(Literal("Count"), value, Literal("label"), nullableValue))
+      assert(obj.dataType.fields.toSeq == Seq(
+        StructField("Count", IntegerType, nullable = false),
+        StructField("label", StringType, nullable = true)))
+      assert(!obj.nullable)
+      assert(GenerateUnsafeProjection.canSupport(obj.dataType))
+      checkEvaluation(obj, create_row(12, null), row)
+      val nested = CreateSqlObject(Seq(
+        Literal("o"), CreateSqlObject(Seq(Literal("x"), value)),
+        Literal("a"), CreateArray(Seq(value, Literal(3))),
+        Literal("s"), CreateNamedStruct(Seq(Literal("x"), value))))
+      assert(GenerateUnsafeProjection.canSupport(nested.dataType))
+      checkEvaluation(nested, create_row(create_row(12), Seq(12, 3), create_row(12)), row)
+      checkEvaluation(CreateSqlObject(Nil), create_row())
+
+      checkError(
+        exception = intercept[AnalysisException] {
+          CreateSqlObject(Seq(Literal("a"))).checkInputDataTypes()
+        },
+        condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+        sqlState = "42605",
+        parameters = Map(
+          "functionName" -> "`object`",
+          "expectedNum" -> "2n (n >= 0)",
+          "actualNum" -> "1",
+          "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot))
+      assert(CreateSqlObject(Seq(Literal(1), Literal(2))).checkInputDataTypes().isFailure)
+      assert(CreateSqlObject(Seq(Literal.create(null, StringType), Literal(2)))
+        .checkInputDataTypes().isFailure)
+      val mixedCase = Seq(Literal("A"), Literal(1), Literal("a"), Literal(2))
+      Seq(
+        CreateSqlObject(mixedCase) -> "OBJECT_DUPLICATE_ATTRIBUTE",
+        CreateSqlObject(Seq(Literal("a"), Literal(1), Literal("a"), Literal(2)),
+          caseSensitive = true) -> "OBJECT_DUPLICATE_ATTRIBUTE",
+        CreateSqlObject(Seq(Literal(""), Literal(1))) -> "OBJECT_EMPTY_ATTRIBUTE_NAME"
+      ).foreach { case (expr, condition) =>
+        assert(intercept[AnalysisException](expr.checkInputDataTypes()).getCondition == condition)
+        expr.dataType // Does not throw.
+      }
+      // Copies keep the case sensitivity that the expression was built with.
+      val caseSensitive = CreateSqlObject(mixedCase, caseSensitive = true)
+      val copied = caseSensitive.withNewChildren(
+        Seq(Literal("A"), Literal(3), Literal("a"), Literal(4)))
+      assert(copied.resolved)
+      assert(copied.toString == "object(A, 3, a, 4)")
+      val args = Seq(Literal("a"), Literal(1))
+      assert(CreateSqlObject(args, caseSensitive = true)
+        .semanticEquals(CreateSqlObject(args, caseSensitive = false)))
+      val displayed = CreateSqlObject(Seq(Literal("a"), Literal(1), Literal("b"),
+        Literal.create(null, IntegerType), Literal("o"), CreateSqlObject(args)))
+      checkEvaluation(Cast(displayed, StringType), "{1, null, {1}}")
+      checkEvaluation(ToPrettyString(displayed), "{1, NULL, {1}}")
+      checkEvaluation(Cast(CreateSqlObject(Nil), StringType), "{}")
+      // The SQL text of a folded constructor builds the same value again.
+      val folded = Literal.create(InternalRow(1, UTF8String.fromString("x")), SqlObjectType(Array(
+        StructField("it's", IntegerType), StructField("b", StringType))))
+      assert(folded.sql == "OBJECT('it\\'s', 1, 'b', 'x')")
+    }
   }
 
   test("SPARK-57736: CreateNamedStruct.dataType is null-safe when a field name is null") {

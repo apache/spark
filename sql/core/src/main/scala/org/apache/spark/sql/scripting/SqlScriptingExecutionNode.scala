@@ -273,6 +273,8 @@ class CompoundBodyExec(
     triggerToExceptionHandlerMap: TriggerToExceptionHandlerMap)
   extends NonLeafStatementExec {
 
+  private[scripting] def outerLabel: Option[String] = label
+
   private object ScopeStatus extends Enumeration {
     type ScopeStatus = Value
     val NOT_ENTERED, INSIDE, EXITED = Value

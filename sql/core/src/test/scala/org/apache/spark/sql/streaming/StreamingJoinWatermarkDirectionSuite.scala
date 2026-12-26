@@ -29,7 +29,9 @@ import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.tags.StreamingSQLTest
 
+@StreamingSQLTest
 class StreamingJoinWatermarkDirectionSuite extends StreamTest {
   import testImplicits._
 
