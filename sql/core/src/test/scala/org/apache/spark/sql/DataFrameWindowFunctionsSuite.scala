@@ -20,7 +20,7 @@ package org.apache.spark.sql
 import org.scalatest.matchers.must.Matchers.the
 
 import org.apache.spark.TestUtils.{assertNotSpilled, assertSpilled}
-import org.apache.spark.sql.catalyst.expressions.{Add, AggregateWindowFunction, AttributeReference, Expression, If, IsNotNull, Lag, Literal, NonFoldableLiteral, RowNumber}
+import org.apache.spark.sql.catalyst.expressions.{Add, AggregateWindowFunction, AttributeReference, CodegenObjectFactoryMode, Expression, If, IsNotNull, Lag, Literal, NonFoldableLiteral, RowNumber}
 import org.apache.spark.sql.catalyst.optimizer.TransposeWindow
 import org.apache.spark.sql.catalyst.plans.logical.{Window => LogicalWindow}
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
@@ -2145,6 +2145,35 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
       withSQLConf(SQLConf.WINDOW_EXEC_BUFFER_SIZE_SPILL_THRESHOLD.key -> "1") {
         assertSpilled(sparkContext, "select") {
           df.select($"key", sum("value").over(window)).collect()
+        }
+      }
+    }
+  }
+
+  test("a running aggregate keeps a collated STRING value of a spilled row") {
+    // A spilled row is read into a buffer that the next row reuses. b is short on the rows where
+    // a has a value and long on the other rows, so the bytes of b cover the place where the bytes
+    // of a were. The aggregate buffer must keep its own copy of a.
+    val input = spark.range(0, 4000, 1, 3).selectExpr("id % 2 AS p", "id",
+      "IF(id % 7 = 0, concat('a', id), NULL) AS a",
+      "concat(repeat('b', IF(id % 7 = 0, 1, 40)), id) AS b")
+    val collations = Seq("UTF8_BINARY", "UTF8_LCASE", "UNICODE")
+    def lastValues(): DataFrame = input.selectExpr(Seq("id", "b") ++ collations.map { c =>
+      s"last_value(a COLLATE $c) IGNORE NULLS OVER (PARTITION BY p ORDER BY id " +
+        "ROWS UNBOUNDED PRECEDING)"
+    }: _*)
+    // The last row up to this one in its partition with a value.
+    val expected = (0L until 4000L).map { id =>
+      val last = (id to 0L by -2L).find(_ % 7 == 0).map(i => s"a$i").orNull
+      Row(id, "b" * (if (id % 7 == 0) 1 else 40) + id, last, last, last)
+    }
+    Seq(CodegenObjectFactoryMode.FALLBACK, CodegenObjectFactoryMode.NO_CODEGEN).foreach { mode =>
+      withSQLConf(
+          SQLConf.CODEGEN_FACTORY_MODE.key -> mode.toString,
+          SQLConf.WINDOW_EXEC_BUFFER_IN_MEMORY_THRESHOLD.key -> "16",
+          SQLConf.WINDOW_EXEC_BUFFER_SPILL_THRESHOLD.key -> "64") {
+        assertSpilled(sparkContext, s"last_value with collated STRING values, $mode") {
+          checkAnswer(lastValues(), expected)
         }
       }
     }

@@ -762,6 +762,13 @@ class FunctionResolution(
           func.prettyName,
           "WITHIN GROUP (ORDER BY ...)"
         )
+      // An INTERPOLATE function always skips NULL values, so RESPECT NULLS is not allowed either.
+      // This case comes before the AggregateWindowFunction case, which INTERPOLATE_FFILL is.
+      case f: InterpolateFunction if unresolvedFunc.ignoreNulls.contains(false) =>
+        throw QueryCompilationErrors.functionWithUnsupportedSyntaxError(
+          f.prettyName,
+          "RESPECT NULLS"
+        )
       // AggregateWindowFunctions are AggregateFunctions that can only be evaluated within
       // the context of a Window clause. They do not need to be wrapped in an
       // AggregateExpression.
@@ -831,12 +838,6 @@ class FunctionResolution(
         }
         val aggFunc = resolveIgnoreNulls(newAgg, unresolvedFunc.ignoreNulls)
         aggFunc.toAggregateExpression(unresolvedFunc.isDistinct, unresolvedFunc.filter)
-      // An INTERPOLATE function always skips NULL values, so RESPECT NULLS is not allowed either.
-      case f: InterpolateFunction if unresolvedFunc.ignoreNulls.contains(false) =>
-        throw QueryCompilationErrors.functionWithUnsupportedSyntaxError(
-          f.prettyName,
-          "RESPECT NULLS"
-        )
       // This function is not an aggregate function, just return the resolved one.
       case other =>
         checkUnsupportedAggregateClause(other.prettyName, unresolvedFunc)
