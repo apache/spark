@@ -861,6 +861,52 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     assert(e.getCondition === "INVALID_COLUMN_OR_FIELD_DATA_TYPE")
   }
 
+  test("SPARK-62609: a cached projection cannot hide a UUID upload after disabling UUID") {
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val planner = new SparkConnectPlanner(holder)
+      val schema = new StructType().add("id", UuidType)
+      val input = createLocalRelationProto(schema, Seq(InternalRow(new Array[Byte](16))))
+      val projection = proto.Project.newBuilder().setInput(input)
+      projection.addExpressionsBuilder().getExpressionStringBuilder.setExpression("id IS NULL")
+      val query = proto.Relation
+        .newBuilder()
+        .setCommon(proto.RelationCommon.newBuilder().setPlanId(1L))
+        .setProject(projection)
+        .build()
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+        val plan = planner.transformRelation(query, cachePlan = true)
+        assert(planner.transformRelation(query, cachePlan = true) eq plan)
+      }
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+        val fresh =
+          query.toBuilder.setCommon(proto.RelationCommon.newBuilder().setPlanId(2L)).build()
+        Seq(fresh, query).foreach { rel =>
+          checkError(
+            exception = intercept[AnalysisException] {
+              planner.transformRelation(rel, cachePlan = true)
+            },
+            condition = "UNSUPPORTED_UUID_TYPE")
+        }
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
+  test("SPARK-62609: UUID in the requested schema alone requires the preview") {
+    val schema = new StructType().add("id", StringType)
+    val rows = Seq(InternalRow(UTF8String.fromString("00112233-4455-6677-8899-aabbccddeeff")))
+    val requested = new StructType().add("id", UuidType)
+    val relation =
+      createLocalRelationProto(DataTypeUtils.toAttributes(schema), rows, schema = Some(requested))
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[AnalysisException](transform(relation)),
+        condition = "UNSUPPORTED_UUID_TYPE")
+    }
+  }
+
   test("SPARK-62609: UUID uploads require the preview before projection") {
     val schema = new StructType().add("ids", ArrayType(UuidType))
     val rows = Seq(InternalRow(new GenericArrayData(Array[scala.Any](new Array[Byte](16), null))))

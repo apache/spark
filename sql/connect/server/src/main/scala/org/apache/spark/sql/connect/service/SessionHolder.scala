@@ -62,7 +62,7 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
   // Analyzing a large plan may be expensive, and it is not uncommon to build the plan step-by-step
   // with several analysis during the process. This cache aids the recursive analysis process by
   // memorizing `LogicalPlan`s which may be a sub-tree in a subsequent plan.
-  private lazy val planCache: Option[Cache[proto.Relation, LogicalPlan]] = {
+  private lazy val planCache: Option[Cache[proto.Relation, (Boolean, LogicalPlan)]] = {
     if (SparkEnv.get.conf.get(Connect.CONNECT_SESSION_PLAN_CACHE_SIZE) <= 0) {
       logWarning(
         log"Session plan cache is disabled due to non-positive cache size." +
@@ -76,7 +76,7 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
         CacheBuilder
           .newBuilder()
           .maximumSize(SparkEnv.get.conf.get(Connect.CONNECT_SESSION_PLAN_CACHE_SIZE))
-          .build[proto.Relation, LogicalPlan]())
+          .build[proto.Relation, (Boolean, LogicalPlan)]())
     }
   }
 
@@ -629,10 +629,17 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
       .forall(_.conf.get(Connect.CONNECT_ALWAYS_CACHE_DATA_SOURCE_READS_ENABLED, true))
     lazy val isDataSourceRead = rel.hasRead && rel.getRead.hasDataSource
 
+    // A cached parent can hide a UUID upload even when its own output is just a boolean.
+    // Resolve the relation again if the preview setting changed since the plan was cached.
+    lazy val uuidEnabled = Option(session).exists(_.sessionState.conf.isUuidTypeEnabled)
+
     def getPlanCache(rel: proto.Relation): Option[LogicalPlan] =
       planCache match {
         case Some(cache) if planCacheEnabled && hasPlanId =>
-          Option(cache.getIfPresent(rel)) match {
+          val enabled = uuidEnabled
+          Option(cache.getIfPresent(rel)).collect { case (`enabled`, plan) =>
+            plan
+          } match {
             case Some(plan) =>
               logDebug(s"Using cached plan for relation '$rel': $plan")
               Some(plan)
@@ -643,7 +650,7 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
     def putPlanCache(rel: proto.Relation, plan: LogicalPlan): Unit =
       planCache match {
         case Some(cache) if planCacheEnabled && hasPlanId =>
-          cache.put(rel, plan)
+          cache.put(rel, (uuidEnabled, plan))
         case _ =>
       }
 
@@ -658,7 +665,8 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
   }
 
   // For testing. Expose the plan cache for testing purposes.
-  private[service] def getPlanCache: Option[Cache[proto.Relation, LogicalPlan]] = planCache
+  private[service] def getPlanCache: Option[Cache[proto.Relation, (Boolean, LogicalPlan)]] =
+    planCache
 }
 
 object SessionHolder {

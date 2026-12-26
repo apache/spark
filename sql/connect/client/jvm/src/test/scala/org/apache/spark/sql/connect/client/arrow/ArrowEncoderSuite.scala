@@ -51,7 +51,7 @@ import org.apache.spark.sql.connect.client.arrow.FooEnum.FooEnum
 import org.apache.spark.sql.connect.common.DataTypeProtoConverter
 import org.apache.spark.sql.connect.common.types.ops.ConnectTypeOps
 import org.apache.spark.sql.connect.test.ConnectFunSuite
-import org.apache.spark.sql.types.{ArrayType, CharType, DataType, DayTimeIntervalType, Decimal, DecimalType, FileRef, FileRefInternals, FileType, FileTypeMode, Geography, Geometry, IntegerType, MapType, Metadata, SqlObjectType, SQLUserDefinedType, StringType, StructField, StructType, TimeType, UserDefinedType, VarcharType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{ArrayType, CharType, DataType, DayTimeIntervalType, Decimal, DecimalType, FileRef, FileRefInternals, FileType, FileTypeMode, Geography, Geometry, IntegerType, MapType, Metadata, SqlObjectType, SQLUserDefinedType, StringType, StructField, StructType, TimeType, UserDefinedType, UuidType, VarcharType, YearMonthIntervalType}
 import org.apache.spark.sql.util.{ArrowUtils, CloseableIterator}
 import org.apache.spark.unsafe.types.VariantVal
 import org.apache.spark.util.{MaybeNull, SparkStringUtils}
@@ -1441,6 +1441,20 @@ class ArrowEncoderSuite extends ConnectFunSuite {
     // UDT
     val udtEncoder = UDTEncoder(new UDTNotSupported, classOf[UDTNotSupported])
     intercept[SparkUnsupportedOperationException](ArrowSerializer.serializerFor(udtEncoder, data))
+  }
+
+  test("SPARK-62609: UUID uploads report the unsupported type for scalar and array fields") {
+    val id = new java.util.UUID(0L, 1L)
+    withAllocator { allocator =>
+      Seq((UuidType, Row(id)), (ArrayType(UuidType), Row(Seq(id)))).foreach { case (dt, row) =>
+        val encoder = toRowEncoder(new StructType().add("id", dt))
+        val error = intercept[SparkUnsupportedOperationException] {
+          ArrowSerializer.serialize(Iterator(row), encoder, allocator, "UTC", false)
+        }
+        assert(error.getCondition == "UNSUPPORTED_DATATYPE")
+        assert(error.getMessageParameters.get("typeName") == "\"UUID\"")
+      }
+    }
   }
 
   test("SPARK-63310: OBJECT is not supported") {

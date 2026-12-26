@@ -65,7 +65,11 @@ class ArrowUtilsSuite extends SparkFunSuite {
     val tag = Map("ARROW:extension:name" -> "arrow.uuid")
     // An IPC reader can materialize the storage field before Arrow registers the extension.
     assert(ArrowUtils.fromArrowField(fixed(16, tag)) == UuidType)
-    for (field <- Seq(fixed(16, Map.empty), fixed(15, tag), fixed(17, tag))) {
+    for (field <- Seq(
+        fixed(16, Map.empty),
+        fixed(16, Map("ARROW:extension:name" -> "example.other")),
+        fixed(15, tag),
+        fixed(17, tag))) {
       val err = intercept[SparkUnsupportedOperationException](ArrowUtils.fromArrowField(field))
       assert(err.getCondition == "UNSUPPORTED_ARROWTYPE")
     }

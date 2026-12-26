@@ -55,7 +55,11 @@ class ArrowFileReadWriteSuite extends SharedSparkSession {
     val actual = storage(16, tag)
     val canonical = ArrowUtils.toArrowField("id", UuidType, nullable = true, timeZoneId = "UTC")
     ArrowFileReadWrite.checkLayoutMatch(actual, canonical)
-    for (other <- Seq(storage(16, Map.empty), storage(15, tag), storage(17, tag))) {
+    for (other <- Seq(
+        storage(16, Map.empty),
+        storage(16, Map("ARROW:extension:name" -> "example.other")),
+        storage(15, tag),
+        storage(17, tag))) {
       checkError(
         exception = intercept[SparkUnsupportedOperationException] {
           ArrowFileReadWrite.checkLayoutMatch(other, canonical)
