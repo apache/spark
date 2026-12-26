@@ -3188,6 +3188,47 @@ class SubquerySuite extends SharedSparkSession
     }
   }
 
+  test("correlated subqueries in HAVING over ROLLUP keep their outer references over a view " +
+      "whose references share expression IDs") {
+    // The fixed-point analyzer, which would otherwise not resolve the queries without a window
+    // function, and HAVING before the window functions, which the queries with one expect.
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.HAVING_BEFORE_WINDOW_FUNCTIONS.key -> "true") {
+      withTempView("sales") {
+        // The references to a DataFrame view in a query share the expression IDs of its columns
+        // until the analyzer deduplicates them.
+        Seq(("east", "q1", 100), ("east", "q2", 50), ("west", "q1", 80), ("west", "q2", 40),
+          ("north", "q1", 60), ("south", "q1", 30), ("south", "q2", 10))
+          .toDF("region", "quarter", "amount").createOrReplaceTempView("sales")
+        val withQ2Row =
+          "AND EXISTS (SELECT 1 FROM sales u WHERE u.region = s.region AND u.quarter = 'q2')"
+        val r50 = "s.region = r.region AND s.amount > 50"
+        val all = Seq((null, 370L), ("east", 150L), ("north", 60L), ("south", 40L), ("west", 120L))
+        // (SELECT list, NOT, subquery condition, groups that pass). A nested subquery's outer
+        // reference refers to the subquery around it, also with the expression ID of an outer
+        // column (every group passes through s = (east, q1, 100); with s.region = r.region, the
+        // regions with a q2 row), and r.region to the grouping column, also under an alias.
+        val cases = Seq(
+          ("region", "", s"s.amount > 90 $withQ2Row", all),
+          ("region", "", s"s.amount >= MAX(r.amount) $withQ2Row", all),
+          ("region", "", s"s.region = r.region $withQ2Row",
+            Seq(("east", 150L), ("south", 40L), ("west", 120L))),
+          ("region AS rg", "", r50, Seq(("east", 150L), ("north", 60L), ("west", 120L))),
+          ("region AS rg", "NOT ", r50, Seq((null, 370L), ("south", 40L))))
+        for (window <- Seq("", ", COUNT(*) OVER () AS cnt"); (sel, neg, cond, groups) <- cases) {
+          // The window function counts the groups that HAVING keeps.
+          val cnt = if (window.isEmpty) Nil else Seq(groups.length.toLong)
+          checkAnswer(
+            sql(s"SELECT $sel, SUM(amount) AS revenue$window FROM sales r GROUP BY ROLLUP(region)" +
+              s" HAVING ${neg}EXISTS (SELECT 1 FROM sales s WHERE $cond)"),
+            groups.map { case (region, revenue) => Row.fromSeq(Seq(region, revenue) ++ cnt) })
+        }
+      }
+    }
+  }
+
   // The SPARK-58481 SQL cases below must reach the physical InSubqueryExec, whose nullability and
   // multi-column evaluation are under test. A deterministic IN referencing only one join input
   // of an inner join is pushed into that input by PushPredicateThroughJoin and then rewritten

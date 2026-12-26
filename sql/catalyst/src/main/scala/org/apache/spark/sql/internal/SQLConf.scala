@@ -439,6 +439,34 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val HAVING_BEFORE_WINDOW_FUNCTIONS =
+    buildConf("spark.sql.analyzer.havingBeforeWindowFunctions.enabled")
+      .internal()
+      .version("4.5.0")
+      .doc(
+        "When true, the HAVING condition of a query with GROUPING SETS, ROLLUP or CUBE and " +
+        "window functions in the SELECT list is evaluated before the window functions, as in " +
+        "the SQL standard, so it cannot reference their results. This does not apply when the " +
+        "SELECT list also has a generator function such as explode; such a query behaves as " +
+        "when this configuration is false. A name in the condition that matches only the alias " +
+        "of a window function resolves to a function of that name that can be called without " +
+        "parentheses, such as current_date, to a variable of that name, such as a local " +
+        "variable of a SQL script or a session variable, or, in a subquery, to a column of the " +
+        "outer query if one has that name, which can change the result without an error. " +
+        "Otherwise the query fails with UNRESOLVED_COLUMN. Such a query also fails with " +
+        "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_AGGREGATE_WITH_WINDOW_AND_HAVING if its " +
+        "SELECT list references a lateral column alias, as with a plain GROUP BY. Also with a " +
+        "plain GROUP BY, in a query with window functions and a HAVING clause, a name in the " +
+        "HAVING condition or in a later clause, such as ORDER BY or QUALIFY, does not resolve " +
+        "to a column that the analyzer generates internally to compute the window functions, " +
+        "such as _w0. " +
+        "When false, falls back to the legacy behavior, in which such a HAVING " +
+        "condition can reference the alias of a window function and can be evaluated after the " +
+        "window functions, so that they also see the groups that HAVING removes.")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(true)
+
   val ONLY_NECESSARY_AND_UNIQUE_METADATA_COLUMNS =
     buildConf("spark.sql.analyzer.uniqueNecessaryMetadataColumns")
       .internal()
@@ -5610,6 +5638,22 @@ object SQLConf {
         "fails with INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX, because these " +
         "functions cannot order their input; removing the clause gives the previous result. An " +
         "ORDER BY in the argument list, which earlier versions did not parse, always fails.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_SQL_FUNCTIONS_DROP_EMPTY_GLOBAL_AGGREGATE =
+    buildConf("spark.sql.legacy.sqlFunctions.dropEmptyGlobalAggregate")
+      .internal()
+      .doc("When true, an aggregation without GROUP BY that computes nothing once the calls of " +
+        "SQL functions move out of it is replaced by its input, as before Spark 4.5. Such a " +
+        "query then returns one row per input row, and no row for an empty input, and its " +
+        "window functions see all these rows. An aggregation computes nothing in this way when " +
+        "it computes no aggregate function, except as a window function, and everything else " +
+        "that it computes is built only from calls of SQL functions without arguments, such as " +
+        "SELECT f() FROM t HAVING true. A grand total of GROUP BY GROUPING SETS (()) returns " +
+        "one row also when this is true. When false, such an aggregation returns one row.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

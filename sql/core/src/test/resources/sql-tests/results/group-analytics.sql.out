@@ -2572,6 +2572,3800 @@ b
 
 
 -- !query
+CREATE TEMPORARY VIEW regionSales AS SELECT * FROM VALUES ('east', 'q1', 100), ('east', 'q2', 50),
+  ('west', 'q1', 80), ('west', 'q2', 40), ('north', 'q1', 60), ('south', 'q1', 30),
+  ('south', 'q2', 10) AS regionSales(region, quarter, amount)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region) HAVING region IS NOT NULL
+ORDER BY rnk
+-- !query schema
+struct<region:string,revenue:bigint,rnk:int,cnt:bigint>
+-- !query output
+east	150	1	4
+west	120	2	4
+north	60	3	4
+south	40	4	4
+
+
+-- !query
+SELECT region, MAX(amount) AS max_amount, RANK() OVER (ORDER BY MAX(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY CUBE(region) HAVING max_amount < 100
+ORDER BY rnk
+-- !query schema
+struct<region:string,max_amount:int,rnk:int,cnt:bigint>
+-- !query output
+west	80	1	3
+north	60	2	3
+south	30	3	3
+
+
+-- !query
+SELECT region, quarter, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY GROUPING SETS ((region), (quarter))
+HAVING region IS NOT NULL ORDER BY rnk
+-- !query schema
+struct<region:string,quarter:string,revenue:bigint,rnk:int,cnt:bigint>
+-- !query output
+east	NULL	150	1	4
+west	NULL	120	2	4
+north	NULL	60	3	4
+south	NULL	40	4	4
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region) HAVING COUNT(*) > 1L
+ORDER BY rnk
+-- !query schema
+struct<region:string,revenue:bigint,rnk:int,cnt:bigint>
+-- !query output
+NULL	370	1	4
+east	150	2	4
+west	120	3	4
+south	40	4	4
+
+
+-- !query
+SELECT region, quarter, SUM(amount) AS revenue,
+  RANK() OVER (PARTITION BY region ORDER BY SUM(amount) DESC) AS rnk_in_region,
+  COUNT(*) OVER (PARTITION BY region) AS cnt_in_region, SUM(SUM(amount)) OVER () AS total
+FROM regionSales GROUP BY ROLLUP(region, quarter) HAVING quarter IS NOT NULL
+ORDER BY region, quarter
+-- !query schema
+struct<region:string,quarter:string,revenue:bigint,rnk_in_region:int,cnt_in_region:bigint,total:bigint>
+-- !query output
+east	q1	100	1	2	370
+east	q2	50	2	2	370
+north	q1	60	1	1	370
+south	q1	30	1	2	370
+south	q2	10	2	2	370
+west	q1	80	1	2	370
+west	q2	40	2	2	370
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY ROLLUP(region) HAVING region IS NOT NULL QUALIFY rnk <= 2 ORDER BY rnk
+-- !query schema
+struct<region:string,revenue:bigint,rnk:int>
+-- !query output
+east	150	1
+west	120	2
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region)
+HAVING region IN (SELECT region FROM regionSales WHERE amount >= 60) ORDER BY rnk
+-- !query schema
+struct<region:string,revenue:bigint,rnk:int,cnt:bigint>
+-- !query output
+east	150	1	3
+west	120	2	3
+north	60	3	3
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, LAG(SUM(amount)) OVER (ORDER BY region) AS prev_revenue
+FROM regionSales GROUP BY ROLLUP(region) HAVING region IS NOT NULL ORDER BY region
+-- !query schema
+struct<region:string,revenue:bigint,prev_revenue:bigint>
+-- !query output
+east	150	NULL
+north	60	150
+south	40	60
+west	120	40
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region) HAVING GROUPING_ID() = 0L
+ORDER BY rnk
+-- !query schema
+struct<region:string,revenue:bigint,rnk:int,cnt:bigint>
+-- !query output
+east	150	1	4
+west	120	2	4
+north	60	3	4
+south	40	4	4
+
+
+-- !query
+SELECT DISTINCT COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region)
+HAVING region IS NOT NULL ORDER BY cnt
+-- !query schema
+struct<cnt:bigint>
+-- !query output
+4
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY ROLLUP(region) HAVING rnk <= 2
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`rnk`",
+    "proposal" : "`revenue`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 135,
+    "stopIndex" : 137,
+    "fragment" : "rnk"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY ROLLUP(region) HAVING rnk <= 2 ORDER BY rnk
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`rnk`",
+    "proposal" : "`revenue`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 135,
+    "stopIndex" : 137,
+    "fragment" : "rnk"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY region HAVING rnk <= 2
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`rnk`",
+    "proposal" : "`revenue`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 127,
+    "stopIndex" : 129,
+    "fragment" : "rnk"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS _w0, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales
+GROUP BY ROLLUP(region) HAVING rnk <= 2
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`rnk`",
+    "proposal" : "`_w0`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 131,
+    "stopIndex" : 133,
+    "fragment" : "rnk"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY region HAVING rnkk <= 2
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`rnkk`",
+    "proposal" : "`revenue`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 127,
+    "stopIndex" : 130,
+    "fragment" : "rnkk"
+  } ]
+}
+
+
+-- !query
+SELECT SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region HAVING nosuch > 1
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`nosuch`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 82,
+    "stopIndex" : 87,
+    "fragment" : "nosuch"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) / SUM(SUM(amount)) OVER () AS share FROM regionSales
+GROUP BY ROLLUP(region) HAVING _w0 > 100
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 112,
+    "stopIndex" : 114,
+    "fragment" : "_w0"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) / SUM(SUM(amount)) OVER () AS share FROM regionSales
+GROUP BY ROLLUP(region) HAVING nosuch > 1
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`nosuch`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 112,
+    "stopIndex" : 117,
+    "fragment" : "nosuch"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) / SUM(SUM(amount)) OVER () AS share FROM regionSales GROUP BY region
+HAVING _w0 > 100
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 104,
+    "stopIndex" : 106,
+    "fragment" : "_w0"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) / SUM(SUM(amount)) OVER () AS share FROM regionSales GROUP BY region
+HAVING nosuch > 1
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`nosuch`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 104,
+    "stopIndex" : 109,
+    "fragment" : "nosuch"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) / SUM(SUM(amount)) OVER () AS share FROM regionSales
+GROUP BY ROLLUP(region) HAVING SUM(amount) > 100
+-- !query schema
+struct<region:string,share:double>
+-- !query output
+NULL	0.578125
+east	0.234375
+west	0.1875
+
+
+-- !query
+SELECT region, SUM(amount) / SUM(SUM(amount)) OVER () AS share FROM regionSales GROUP BY region
+HAVING SUM(amount) > 100
+-- !query schema
+struct<region:string,share:double>
+-- !query output
+east	0.5555555555555556
+west	0.4444444444444444
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY ROLLUP(region) HAVING rnk <= 2L ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`rnk`",
+    "proposal" : "`revenue`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 135,
+    "stopIndex" : 137,
+    "fragment" : "rnk"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY ROLLUP(region) HAVING rnk <= 2 AND COUNT(*) > 1L ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`rnk`",
+    "proposal" : "`revenue`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 135,
+    "stopIndex" : 137,
+    "fragment" : "rnk"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY ROLLUP(region) HAVING RNK <= 2 ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`RNK`",
+    "proposal" : "`revenue`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 135,
+    "stopIndex" : 137,
+    "fragment" : "RNK"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY region HAVING RNK <= 2 ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`RNK`",
+    "proposal" : "`revenue`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 127,
+    "stopIndex" : 129,
+    "fragment" : "RNK"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY region HAVING _w0 > 100 ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`revenue`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 127,
+    "stopIndex" : 129,
+    "fragment" : "_w0"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS _w0
+FROM regionSales GROUP BY ROLLUP(region) HAVING _w0 <= 2 ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`revenue`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 135,
+    "stopIndex" : 137,
+    "fragment" : "_w0"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS _w0
+FROM regionSales GROUP BY region HAVING _w0 <= 2 ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`revenue`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 127,
+    "stopIndex" : 129,
+    "fragment" : "_w0"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS _w0, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales
+GROUP BY ROLLUP(region) HAVING _w0 > 100 ORDER BY region
+-- !query schema
+struct<region:string,_w0:bigint,rnk:int>
+-- !query output
+NULL	370	1
+east	150	2
+west	120	3
+
+
+-- !query
+SELECT region, SUM(amount) AS _w0, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales
+GROUP BY region HAVING _w0 > 100 ORDER BY region
+-- !query schema
+struct<region:string,_w0:bigint,rnk:int>
+-- !query output
+east	150	1
+west	120	2
+
+
+-- !query
+SELECT region, SUM(amount) AS _w0, MAX(amount) AS _w0_1,
+  RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales GROUP BY region
+HAVING _w0 > 100 AND _w0_1 > 50 ORDER BY region
+-- !query schema
+struct<region:string,_w0:bigint,_w0_1:int,rnk:int>
+-- !query output
+east	150	100	1
+west	120	80	2
+
+
+-- !query
+SELECT _w0, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM (SELECT region AS _w0, amount FROM regionSales) GROUP BY ROLLUP(_w0) HAVING _w0 IS NOT NULL
+ORDER BY _w0
+-- !query schema
+struct<_w0:string,revenue:bigint,rnk:int>
+-- !query output
+east	150	1
+north	60	3
+south	40	4
+west	120	2
+
+
+-- !query
+SELECT _w0, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM (SELECT region AS _w0, amount FROM regionSales) GROUP BY _w0 HAVING _w0 IS NOT NULL
+ORDER BY _w0
+-- !query schema
+struct<_w0:string,revenue:bigint,rnk:int>
+-- !query output
+east	150	1
+north	60	3
+south	40	4
+west	120	2
+
+
+-- !query
+SELECT _w0, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM (SELECT region AS _w0, amount FROM regionSales) GROUP BY ROLLUP(_w0)
+HAVING upper(_w0) IS NOT NULL ORDER BY rnk
+-- !query schema
+struct<_w0:string,revenue:bigint,rnk:int>
+-- !query output
+east	150	1
+west	120	2
+north	60	3
+south	40	4
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  ROW_NUMBER() OVER (ORDER BY MAX(amount)) AS rn FROM regionSales GROUP BY ROLLUP(region)
+HAVING _W0 > 100
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_W0`",
+    "proposal" : "`revenue`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 185,
+    "stopIndex" : 187,
+    "fragment" : "_W0"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  ROW_NUMBER() OVER (ORDER BY MAX(amount)) AS rn FROM regionSales GROUP BY ROLLUP(region)
+HAVING _w1 > 100
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w1`",
+    "proposal" : "`revenue`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 185,
+    "stopIndex" : 187,
+    "fragment" : "_w1"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  ROW_NUMBER() OVER (ORDER BY MAX(amount)) AS rn FROM regionSales GROUP BY region HAVING _W0 > 100
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_W0`",
+    "proposal" : "`revenue`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 177,
+    "stopIndex" : 179,
+    "fragment" : "_W0"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  ROW_NUMBER() OVER (ORDER BY MAX(amount)) AS rn FROM regionSales GROUP BY region HAVING _w1 > 100
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w1`",
+    "proposal" : "`revenue`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 177,
+    "stopIndex" : 179,
+    "fragment" : "_w1"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS _w0
+FROM regionSales GROUP BY region HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.amount > _w0)
+ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`amount`, `region`, `quarter`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 180,
+    "stopIndex" : 182,
+    "fragment" : "_w0"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS _w0, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales
+GROUP BY region HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.amount > _w0) ORDER BY region
+-- !query schema
+struct<region:string,_w0:bigint,rnk:int>
+-- !query output
+north	60	1
+south	40	2
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING IDENTIFIER('_w0') > 100 ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 90,
+    "stopIndex" : 106,
+    "fragment" : "IDENTIFIER('_w0')"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY ROLLUP(region)
+HAVING IDENTIFIER('_w0') > 100 ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 98,
+    "stopIndex" : 114,
+    "fragment" : "IDENTIFIER('_w0')"
+  } ]
+}
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE colName STRING DEFAULT '_w0'
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE colPrefix STRING DEFAULT '_w'
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING IDENTIFIER(colName) > 100 ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 90,
+    "stopIndex" : 108,
+    "fragment" : "IDENTIFIER(colName)"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY ROLLUP(region)
+HAVING IDENTIFIER(colName) > 100 ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 98,
+    "stopIndex" : 116,
+    "fragment" : "IDENTIFIER(colName)"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING IDENTIFIER(concat(colPrefix, '0')) > 100 ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 90,
+    "stopIndex" : 123,
+    "fragment" : "IDENTIFIER(concat(colPrefix, '0'))"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY ROLLUP(region)
+HAVING IDENTIFIER(concat(colPrefix, '0')) > 100 ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 98,
+    "stopIndex" : 131,
+    "fragment" : "IDENTIFIER(concat(colPrefix, '0'))"
+  } ]
+}
+
+
+-- !query
+DROP TEMPORARY VARIABLE colName
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY VARIABLE colPrefix
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY region HAVING IDENTIFIER(:c) > 100 ORDER BY region' USING '_w0' AS c
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "EXECUTE IMMEDIATE",
+    "objectName" : "",
+    "startIndex" : 92,
+    "stopIndex" : 105,
+    "fragment" : "IDENTIFIER(:c)"
+  } ]
+}
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY ROLLUP(region) HAVING IDENTIFIER(:c) > 100 ORDER BY region' USING '_w0' AS c
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "EXECUTE IMMEDIATE",
+    "objectName" : "",
+    "startIndex" : 100,
+    "stopIndex" : 113,
+    "fragment" : "IDENTIFIER(:c)"
+  } ]
+}
+
+
+-- !query
+SET spark.sql.legacy.parameterSubstitution.constantsOnly=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.legacy.parameterSubstitution.constantsOnly	true
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY region HAVING IDENTIFIER(:c) > 100 ORDER BY region' USING '_w0' AS c
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "EXECUTE IMMEDIATE",
+    "objectName" : "",
+    "startIndex" : 92,
+    "stopIndex" : 105,
+    "fragment" : "IDENTIFIER(:c)"
+  } ]
+}
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY ROLLUP(region) HAVING IDENTIFIER(:c) > 100 ORDER BY region' USING '_w0' AS c
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "EXECUTE IMMEDIATE",
+    "objectName" : "",
+    "startIndex" : 100,
+    "stopIndex" : 113,
+    "fragment" : "IDENTIFIER(:c)"
+  } ]
+}
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY region HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.amount < IDENTIFIER(:c))
+  ORDER BY region' USING '_w0' AS c
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`amount`, `region`, `quarter`"
+  },
+  "queryContext" : [ {
+    "objectType" : "EXECUTE IMMEDIATE",
+    "objectName" : "",
+    "startIndex" : 145,
+    "stopIndex" : 158,
+    "fragment" : "IDENTIFIER(:c)"
+  } ]
+}
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY region HAVING EXISTS (SELECT 1 FROM IDENTIFIER(:f)(array(_w0)) AS t(v) WHERE v > 100)
+  ORDER BY region' USING 'explode' AS f
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`"
+  },
+  "queryContext" : [ {
+    "objectType" : "EXECUTE IMMEDIATE",
+    "objectName" : "",
+    "startIndex" : 135,
+    "stopIndex" : 137,
+    "fragment" : "_w0"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING IDENTIFIER(:c) > 100
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNBOUND_SQL_PARAMETER",
+  "sqlState" : "42P02",
+  "messageParameters" : {
+    "name" : "c"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 101,
+    "stopIndex" : 102,
+    "fragment" : ":c"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY ROLLUP(region)
+HAVING IDENTIFIER(:c) > 100
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNBOUND_SQL_PARAMETER",
+  "sqlState" : "42P02",
+  "messageParameters" : {
+    "name" : "c"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 109,
+    "stopIndex" : 110,
+    "fragment" : ":c"
+  } ]
+}
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY region HAVING IDENTIFIER(:c) > 100' USING '_w0' AS d
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNBOUND_SQL_PARAMETER",
+  "sqlState" : "42P02",
+  "messageParameters" : {
+    "name" : "c"
+  },
+  "queryContext" : [ {
+    "objectType" : "EXECUTE IMMEDIATE",
+    "objectName" : "",
+    "startIndex" : 103,
+    "stopIndex" : 104,
+    "fragment" : ":c"
+  } ]
+}
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY ROLLUP(region) HAVING IDENTIFIER(:c) > 100' USING '_w0' AS d
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNBOUND_SQL_PARAMETER",
+  "sqlState" : "42P02",
+  "messageParameters" : {
+    "name" : "c"
+  },
+  "queryContext" : [ {
+    "objectType" : "EXECUTE IMMEDIATE",
+    "objectName" : "",
+    "startIndex" : 111,
+    "stopIndex" : 112,
+    "fragment" : ":c"
+  } ]
+}
+
+
+-- !query
+SELECT * FROM VALUES (1) AS o(x) WHERE EXISTS (SELECT region, SUM(SUM(amount)) OVER () AS total
+  FROM regionSales GROUP BY region HAVING IDENTIFIER(:c) > 100)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNBOUND_SQL_PARAMETER",
+  "sqlState" : "42P02",
+  "messageParameters" : {
+    "name" : "c"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 150,
+    "stopIndex" : 151,
+    "fragment" : ":c"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS total FROM regionSales GROUP BY region HAVING IDENTIFIER(:c) > 100
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNBOUND_SQL_PARAMETER",
+  "sqlState" : "42P02",
+  "messageParameters" : {
+    "name" : "c"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 88,
+    "stopIndex" : 89,
+    "fragment" : ":c"
+  } ]
+}
+
+
+-- !query
+RESET spark.sql.legacy.parameterSubstitution.constantsOnly
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.amount < IDENTIFIER('_w0')) ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`amount`, `region`, `quarter`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 143,
+    "stopIndex" : 159,
+    "fragment" : "IDENTIFIER('_w0')"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.amount < IDENTIFIER('_w0')) ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`amount`, `region`, `quarter`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 151,
+    "stopIndex" : 167,
+    "fragment" : "IDENTIFIER('_w0')"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING EXISTS (SELECT 1 FROM IDENTIFIER('explode')(array(_w0)) AS t(v) WHERE v > 100)
+ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 140,
+    "stopIndex" : 142,
+    "fragment" : "_w0"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING EXISTS (SELECT 1 FROM IDENTIFIER('explode')(array(region)) AS t(v) WHERE v = 'east')
+ORDER BY region
+-- !query schema
+struct<region:string,total:bigint>
+-- !query output
+east	150
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, SUM(SUM(amount)) OVER () AS total FROM regionSales
+GROUP BY region HAVING IDENTIFIER('revenue') > 100 ORDER BY region
+-- !query schema
+struct<region:string,revenue:bigint,total:bigint>
+-- !query output
+east	150	270
+west	120	270
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY ROLLUP(region)
+HAVING IDENTIFIER('region') IS NOT NULL ORDER BY region
+-- !query schema
+struct<region:string,total:bigint>
+-- !query output
+east	370
+north	370
+south	370
+west	370
+
+
+-- !query
+SELECT region, SUM(amount) AS _w0, SUM(SUM(amount)) OVER () AS total FROM regionSales
+GROUP BY ROLLUP(region) HAVING IDENTIFIER('_w0') > 100 ORDER BY region
+-- !query schema
+struct<region:string,_w0:bigint,total:bigint>
+-- !query output
+NULL	370	640
+east	150	640
+west	120	640
+
+
+-- !query
+SET spark.sql.optionalReferences.enabled=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.optionalReferences.enabled	true
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING IDENTIFIER(coalesce(nosuch?, '_w0')) > 100 ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 90,
+    "stopIndex" : 125,
+    "fragment" : "IDENTIFIER(coalesce(nosuch?, '_w0'))"
+  } ]
+}
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE v STRING DEFAULT '_w0'
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING IDENTIFIER(coalesce(v?, 'x')) > 100 ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 90,
+    "stopIndex" : 118,
+    "fragment" : "IDENTIFIER(coalesce(v?, 'x'))"
+  } ]
+}
+
+
+-- !query
+DROP TEMPORARY VARIABLE v
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+RESET spark.sql.optionalReferences.enabled
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET spark.sql.legacy.parameterSubstitution.constantsOnly=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.legacy.parameterSubstitution.constantsOnly	true
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT (SELECT COUNT(*) FROM (SELECT region, SUM(SUM(amount)) OVER () AS total
+  FROM regionSales GROUP BY region HAVING IDENTIFIER(:c) > 100)) AS n' USING '_w0' AS c
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "EXECUTE IMMEDIATE",
+    "objectName" : "",
+    "startIndex" : 122,
+    "stopIndex" : 135,
+    "fragment" : "IDENTIFIER(:c)"
+  } ]
+}
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT * FROM VALUES (1) AS o(x) WHERE EXISTS (SELECT region,
+  SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region HAVING IDENTIFIER(:c) > 100)'
+  USING '_w0' AS c
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "EXECUTE IMMEDIATE",
+    "objectName" : "",
+    "startIndex" : 139,
+    "stopIndex" : 152,
+    "fragment" : "IDENTIFIER(:c)"
+  } ]
+}
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT * FROM VALUES (1) AS o(x) WHERE x IN (SELECT COUNT(*) - 1 FROM
+  (SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+  HAVING IDENTIFIER(:c) > 100))' USING '_w0' AS c
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "EXECUTE IMMEDIATE",
+    "objectName" : "",
+    "startIndex" : 165,
+    "stopIndex" : 178,
+    "fragment" : "IDENTIFIER(:c)"
+  } ]
+}
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT COUNT(*) AS n FROM (SELECT region, SUM(SUM(amount)) OVER () AS total
+  FROM regionSales GROUP BY region HAVING IDENTIFIER(:c) > 100)' USING '_w0' AS c
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "EXECUTE IMMEDIATE",
+    "objectName" : "",
+    "startIndex" : 119,
+    "stopIndex" : 132,
+    "fragment" : "IDENTIFIER(:c)"
+  } ]
+}
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY region HAVING EXISTS (SELECT 1 FROM (SELECT region, SUM(SUM(amount)) OVER () AS t2
+  FROM regionSales GROUP BY region HAVING IDENTIFIER(:c) > 100)) ORDER BY region'
+  USING '_w0' AS c
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "EXECUTE IMMEDIATE",
+    "objectName" : "",
+    "startIndex" : 203,
+    "stopIndex" : 216,
+    "fragment" : "IDENTIFIER(:c)"
+  } ]
+}
+
+
+-- !query
+EXECUTE IMMEDIATE 'WITH w AS (SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales
+  GROUP BY region HAVING IDENTIFIER(:c) > 100) SELECT COUNT(*) AS n FROM w' USING '_w0' AS c
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "EXECUTE IMMEDIATE",
+    "objectName" : "",
+    "startIndex" : 103,
+    "stopIndex" : 116,
+    "fragment" : "IDENTIFIER(:c)"
+  } ]
+}
+
+
+-- !query
+RESET spark.sql.legacy.parameterSubstitution.constantsOnly
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING exists(array(100), x -> x < _w0) ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 121,
+    "fragment" : "SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region\nHAVING exists(array(100), x -> x < _w0)"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY ROLLUP(region)
+HAVING exists(array(100), x -> x < _w0) ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 129,
+    "fragment" : "SELECT region, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY ROLLUP(region)\nHAVING exists(array(100), x -> x < _w0)"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS _w0, MAX(amount) AS amount,
+  RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales GROUP BY ROLLUP(region)
+HAVING _w0 > 100L AND amount > 50 ORDER BY region
+-- !query schema
+struct<region:string,_w0:bigint,amount:int,rnk:int>
+-- !query output
+NULL	370	100	1
+east	150	100	2
+west	120	80	3
+
+
+-- !query
+SELECT region, SUM(amount) AS _w0, MAX(amount) AS amount,
+  RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales GROUP BY ROLLUP(region)
+HAVING _w0 > 100 AND amount > 50 ORDER BY region
+-- !query schema
+struct<region:string,_w0:bigint,amount:int,rnk:int>
+-- !query output
+NULL	370	100	1
+east	150	100	2
+west	120	80	3
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE _w0 INT DEFAULT 1
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, MAX(amount) AS amount,
+  RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales GROUP BY ROLLUP(region)
+HAVING _w0 = 1 AND amount > 50 ORDER BY region
+-- !query schema
+struct<region:string,revenue:bigint,amount:int,rnk:int>
+-- !query output
+NULL	370	100	1
+east	150	100	2
+north	60	60	4
+west	120	80	3
+
+
+-- !query
+DROP TEMPORARY VARIABLE _w0
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM (SELECT region AS _w0, amount
+  FROM regionSales) GROUP BY _w0 HAVING MAX(amount) > 0 ORDER BY _w0
+-- !query schema
+struct<m:int,total:bigint>
+-- !query output
+100	370
+60	370
+30	370
+80	370
+
+
+-- !query
+SELECT MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM (SELECT region AS _w0, amount
+  FROM regionSales) GROUP BY ROLLUP(_w0) HAVING _w0 IS NOT NULL ORDER BY _w0
+-- !query schema
+struct<m:int,total:bigint>
+-- !query output
+100	370
+60	370
+30	370
+80	370
+
+
+-- !query
+SELECT MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM (SELECT length(region) AS _w0,
+  amount FROM regionSales) GROUP BY _w0 HAVING MAX(amount) > 0 QUALIFY _w0 = 4
+-- !query schema
+struct<m:int,total:bigint>
+-- !query output
+100	370
+
+
+-- !query
+SELECT MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM (SELECT length(region) AS _w0,
+  amount FROM regionSales) GROUP BY ROLLUP(_w0) HAVING _w0 IS NOT NULL QUALIFY _w0 = 4
+-- !query schema
+struct<m:int,total:bigint>
+-- !query output
+100	370
+
+
+-- !query
+SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING MAX(amount) > 0 ORDER BY _w0
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`m`, `total`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 133,
+    "stopIndex" : 135,
+    "fragment" : "_w0"
+  } ]
+}
+
+
+-- !query
+SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM regionSales
+GROUP BY ROLLUP(region) HAVING region IS NOT NULL ORDER BY _w0
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`m`, `total`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 144,
+    "stopIndex" : 146,
+    "fragment" : "_w0"
+  } ]
+}
+
+
+-- !query
+SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING MAX(amount) > 0 QUALIFY _w0 > 100
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`m`, `total`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 132,
+    "stopIndex" : 134,
+    "fragment" : "_w0"
+  } ]
+}
+
+
+-- !query
+SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM regionSales
+GROUP BY ROLLUP(region) HAVING region IS NOT NULL QUALIFY _w0 > 100
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`m`, `total`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 143,
+    "stopIndex" : 145,
+    "fragment" : "_w0"
+  } ]
+}
+
+
+-- !query
+SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING MAX(amount) > 0 SORT BY _w0
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`m`, `total`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 132,
+    "stopIndex" : 134,
+    "fragment" : "_w0"
+  } ]
+}
+
+
+-- !query
+SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING MAX(amount) > 0 DISTRIBUTE BY _w0
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`m`, `total`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 138,
+    "stopIndex" : 140,
+    "fragment" : "_w0"
+  } ]
+}
+
+
+-- !query
+SELECT region, MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total FROM regionSales GROUP BY region
+HAVING MAX(amount) > 0 CLUSTER BY _w0
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_w0`",
+    "proposal" : "`m`, `total`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 135,
+    "stopIndex" : 137,
+    "fragment" : "_w0"
+  } ]
+}
+
+
+-- !query
+SELECT region, MAX(amount) AS m, SUM(amount) AS s, SUM(SUM(amount)) OVER () AS total
+FROM regionSales GROUP BY region HAVING MAX(amount) > 0 ORDER BY s
+-- !query schema
+struct<region:string,m:int,s:bigint,total:bigint>
+-- !query output
+south	30	40	370
+north	60	60	370
+west	80	120	370
+east	100	150	370
+
+
+-- !query
+SELECT region, SUM(amount) AS _w0, SUM(SUM(amount)) OVER () AS total FROM regionSales
+GROUP BY region HAVING MAX(amount) > 0 QUALIFY _w0 > 100
+-- !query schema
+struct<region:string,_w0:bigint,total:bigint>
+-- !query output
+east	150	370
+west	120	370
+
+
+-- !query
+SELECT region, SUM(amount) AS _w0, SUM(SUM(amount)) OVER () AS total FROM regionSales
+GROUP BY ROLLUP(region) HAVING region IS NOT NULL QUALIFY _w0 > 100
+-- !query schema
+struct<region:string,_w0:bigint,total:bigint>
+-- !query output
+east	150	370
+west	120	370
+
+
+-- !query
+SELECT MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
+FROM (SELECT region AS _w0, amount FROM regionSales) GROUP BY _w0 ORDER BY _w0
+-- !query schema
+struct<m:int,total:bigint>
+-- !query output
+30	370
+60	370
+80	370
+100	370
+
+
+-- !query
+SELECT MAX(amount) AS m, SUM(SUM(amount)) OVER () AS total
+FROM (SELECT length(region) AS _w0, amount FROM regionSales) GROUP BY _w0 QUALIFY _w0 = 4
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "_w0",
+    "proposal" : "m, total"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 121,
+    "stopIndex" : 132,
+    "fragment" : "GROUP BY _w0"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS _w0, SUM(SUM(amount)) OVER () AS total FROM regionSales
+GROUP BY region QUALIFY _w0 > 100
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "AMBIGUOUS_REFERENCE",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "name" : "`_w0`",
+    "referenceNames" : "[`_w0`, `_w0`]"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 111,
+    "stopIndex" : 113,
+    "fragment" : "_w0"
+  } ]
+}
+
+
+-- !query
+SET spark.sql.legacy.keepInputColumnCoercionOnReResolution=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.legacy.keepInputColumnCoercionOnReResolution	true
+
+
+-- !query
+SELECT region, MAX(amount) AS amount, COUNT(*) OVER () AS cnt FROM regionSales
+GROUP BY ROLLUP(region) HAVING amount > 50 ORDER BY region
+-- !query schema
+struct<region:string,amount:int,cnt:bigint>
+-- !query output
+NULL	100	4
+east	100	4
+north	60	4
+west	80	4
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS amount FROM regionSales GROUP BY ROLLUP(region)
+HAVING amount > 100 ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`amount`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 99,
+    "stopIndex" : 104,
+    "fragment" : "amount"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS _w0, MAX(amount) AS amount,
+  RANK() OVER (ORDER BY MIN(amount) DESC) AS rnk FROM regionSales GROUP BY ROLLUP(region)
+HAVING _w0 > 100 AND amount > 50 ORDER BY region
+-- !query schema
+struct<region:string,_w0:bigint,amount:int,rnk:int>
+-- !query output
+NULL	370	100	3
+east	150	100	1
+west	120	80	2
+
+
+-- !query
+RESET spark.sql.legacy.keepInputColumnCoercionOnReResolution
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE rnk INT DEFAULT 1
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY ROLLUP(region) HAVING rnk <= 2 ORDER BY region
+-- !query schema
+struct<region:string,revenue:bigint,rnk:int>
+-- !query output
+NULL	370	1
+east	150	2
+north	60	4
+south	40	5
+west	120	3
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY region HAVING rnk <= 2 ORDER BY region
+-- !query schema
+struct<region:string,revenue:bigint,rnk:int>
+-- !query output
+east	150	1
+north	60	3
+south	40	4
+west	120	2
+
+
+-- !query
+DROP TEMPORARY VARIABLE rnk
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+BEGIN
+  DECLARE rnk INT DEFAULT 1;
+  SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+  FROM regionSales GROUP BY ROLLUP(region) HAVING rnk <= 2 ORDER BY region;
+END
+-- !query schema
+struct<region:string,revenue:bigint,rnk:int>
+-- !query output
+NULL	370	1
+east	150	2
+north	60	4
+south	40	5
+west	120	3
+
+
+-- !query
+SELECT * FROM VALUES (3) AS o(rnk)
+WHERE EXISTS (SELECT region, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales
+  GROUP BY ROLLUP(region) HAVING rnk <= 2)
+-- !query schema
+struct<rnk:int>
+-- !query output
+
+
+
+-- !query
+SELECT * FROM VALUES (1) AS o(rnk)
+WHERE EXISTS (SELECT region, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales
+  GROUP BY ROLLUP(region) HAVING rnk <= 2)
+-- !query schema
+struct<rnk:int>
+-- !query output
+1
+
+
+-- !query
+SELECT region, LAG(SUM(amount)) OVER (ORDER BY region) AS current_date FROM regionSales
+GROUP BY ROLLUP(region) HAVING current_date IS NULL ORDER BY region
+-- !query schema
+struct<region:string,current_date:bigint>
+-- !query output
+
+
+
+-- !query
+SELECT region, LAG(SUM(amount)) OVER (ORDER BY region) AS current_date FROM regionSales
+GROUP BY region HAVING current_date IS NULL ORDER BY region
+-- !query schema
+struct<region:string,current_date:bigint>
+-- !query output
+
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS amount FROM regionSales GROUP BY ROLLUP(region)
+HAVING amount > 100 ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`amount`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 99,
+    "stopIndex" : 104,
+    "fragment" : "amount"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS amount FROM regionSales GROUP BY region
+HAVING amount > 100 ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`amount`",
+    "proposal" : "`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 91,
+    "stopIndex" : 96,
+    "fragment" : "amount"
+  } ]
+}
+
+
+-- !query
+SELECT region, SUM(SUM(amount)) OVER () AS amount FROM regionSales GROUP BY CUBE(region)
+HAVING amount > 100 AND COUNT(*) > 1L ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`amount`",
+    "proposal" : "`count(1)`, `regionsales`.`region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 97,
+    "stopIndex" : 102,
+    "fragment" : "amount"
+  } ]
+}
+
+
+-- !query
+SELECT region AS r, SUM(amount) AS s, RANK() OVER (ORDER BY SUM(amount) DESC) AS region
+FROM regionSales GROUP BY ROLLUP(region) HAVING region IS NOT NULL ORDER BY r
+-- !query schema
+struct<r:string,s:bigint,region:int>
+-- !query output
+east	150	1
+north	60	3
+south	40	4
+west	120	2
+
+
+-- !query
+SELECT region AS r, SUM(amount) AS s, RANK() OVER (ORDER BY SUM(amount) DESC) AS region
+FROM regionSales GROUP BY region HAVING region IS NOT NULL ORDER BY r
+-- !query schema
+struct<r:string,s:bigint,region:int>
+-- !query output
+east	150	1
+north	60	3
+south	40	4
+west	120	2
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, revenue * 2 AS doubled,
+  RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales GROUP BY ROLLUP(region)
+HAVING region IS NOT NULL ORDER BY rnk
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_AGGREGATE_WITH_WINDOW_AND_HAVING",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "lca" : "`revenue`"
+  }
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, revenue * 2 AS doubled,
+  RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM regionSales GROUP BY region
+HAVING region IS NOT NULL ORDER BY rnk
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_AGGREGATE_WITH_WINDOW_AND_HAVING",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "lca" : "`revenue`"
+  }
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, revenue * 2 AS doubled,
+  RANK() OVER (PARTITION BY region ORDER BY SUM(amount)) AS r FROM regionSales
+GROUP BY ROLLUP(region) HAVING region IS NOT NULL ORDER BY region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_AGGREGATE_WITH_WINDOW_AND_HAVING",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "lca" : "`revenue`"
+  }
+}
+
+
+-- !query
+SELECT explode(array(region)) AS col, COUNT(*) OVER () AS cnt FROM regionSales
+GROUP BY ROLLUP(region) HAVING col IS NOT NULL
+-- !query schema
+struct<col:string,cnt:bigint>
+-- !query output
+east	5
+north	5
+south	5
+west	5
+
+
+-- !query
+SELECT explode(array(region)) AS col, COUNT(*) OVER () AS cnt FROM regionSales
+GROUP BY ROLLUP(region) HAVING cnt > 3
+-- !query schema
+struct<col:string,cnt:bigint>
+-- !query output
+NULL	5
+east	5
+north	5
+south	5
+west	5
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region) HAVING GROUPING(region) = 0
+ORDER BY rnk
+-- !query schema
+struct<region:string,revenue:bigint,rnk:int,cnt:bigint>
+-- !query output
+east	150	1	4
+west	120	2	4
+north	60	3	4
+south	40	4	4
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region) HAVING GROUPING(region) = 1
+ORDER BY rnk
+-- !query schema
+struct<region:string,revenue:bigint,rnk:int,cnt:bigint>
+-- !query output
+NULL	370	1	1
+
+
+-- !query
+SELECT region, quarter, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY CUBE(region, quarter)
+HAVING GROUPING_ID(region, quarter) = 1 ORDER BY rnk
+-- !query schema
+struct<region:string,quarter:string,revenue:bigint,rnk:int,cnt:bigint>
+-- !query output
+east	NULL	150	1	4
+west	NULL	120	2	4
+north	NULL	60	3	4
+south	NULL	40	4	4
+
+
+-- !query
+SELECT region, quarter, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY CUBE(region, quarter)
+HAVING GROUPING_ID(region, quarter) = 2 ORDER BY rnk
+-- !query schema
+struct<region:string,quarter:string,revenue:bigint,rnk:int,cnt:bigint>
+-- !query output
+NULL	q1	270	1	2
+NULL	q2	100	2	2
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region)
+HAVING GROUPING(region) = 0 AND MAX(amount) > 50 ORDER BY rnk
+-- !query schema
+struct<region:string,revenue:bigint,rnk:int,cnt:bigint>
+-- !query output
+east	150	1	3
+west	120	2	3
+north	60	3	3
+
+
+-- !query
+SELECT region, quarter, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY GROUPING SETS ((region), (quarter))
+HAVING GROUPING(region) = 0 ORDER BY rnk
+-- !query schema
+struct<region:string,quarter:string,revenue:bigint,rnk:int,cnt:bigint>
+-- !query output
+east	NULL	150	1	4
+west	NULL	120	2	4
+north	NULL	60	3	4
+south	NULL	40	4	4
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY ROLLUP(region) HAVING GROUPING(region) = 0 ORDER BY GROUPING(region), rnk
+-- !query schema
+struct<region:string,revenue:bigint,rnk:int>
+-- !query output
+east	150	1
+west	120	2
+north	60	3
+south	40	4
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales
+GROUP BY ROLLUP(region) HAVING GROUPING(quarter) = 0
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "GROUPING_COLUMN_MISMATCH",
+  "sqlState" : "42803",
+  "messageParameters" : {
+    "grouping" : "quarter#x",
+    "groupingColumns" : "region#x"
+  }
+}
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r
+GROUP BY ROLLUP(region) HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND
+  s.amount > 50) ORDER BY region
+-- !query schema
+struct<region:string,revenue:bigint,cnt:bigint>
+-- !query output
+east	150	3
+north	60	3
+west	120	3
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r
+GROUP BY ROLLUP(region) HAVING NOT EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND
+  s.amount > 50) ORDER BY region
+-- !query schema
+struct<region:string,revenue:bigint,cnt:bigint>
+-- !query output
+NULL	370	2
+south	40	2
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r
+GROUP BY ROLLUP(region) HAVING region IN (SELECT s.region FROM regionSales s
+  WHERE s.region = r.region AND s.amount > 50) ORDER BY region
+-- !query schema
+struct<region:string,revenue:bigint,cnt:bigint>
+-- !query output
+east	150	3
+north	60	3
+west	120	3
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
+FROM regionSales GROUP BY CUBE(region)
+HAVING EXISTS (SELECT 1 FROM VALUES ('east'), ('west') AS t(r) WHERE t.r = region) ORDER BY region
+-- !query schema
+struct<region:string,revenue:bigint,cnt:bigint>
+-- !query output
+east	150	2
+west	120	2
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r
+GROUP BY ROLLUP(region) HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = MAX(r.region))
+ORDER BY region
+-- !query schema
+struct<region:string,revenue:bigint,cnt:bigint>
+-- !query output
+NULL	370	5
+east	150	5
+north	60	5
+south	40	5
+west	120	5
+
+
+-- !query
+SELECT region, SUM(amount) AS s, COUNT(*) OVER () AS cnt FROM regionSales r GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE (s.region = r.region OR r.region IS NULL) AND
+  s.region >= MAX(r.region)) ORDER BY region
+-- !query schema
+struct<region:string,s:bigint,cnt:bigint>
+-- !query output
+NULL	370	5
+east	150	5
+north	60	5
+south	40	5
+west	120	5
+
+
+-- !query
+SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
+FROM regionSales r GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50) ORDER BY rg
+-- !query schema
+struct<rg:string,revenue:bigint,cnt:bigint>
+-- !query output
+east	150	3
+north	60	3
+west	120	3
+
+
+-- !query
+SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r
+GROUP BY ROLLUP(region) HAVING NOT EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND
+  s.amount > 50) ORDER BY rg
+-- !query schema
+struct<rg:string,revenue:bigint,cnt:bigint>
+-- !query output
+NULL	370	2
+south	40	2
+
+
+-- !query
+SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r
+GROUP BY ROLLUP(region) HAVING r.region IN (SELECT s.region FROM regionSales s WHERE s.amount > 50)
+ORDER BY rg
+-- !query schema
+struct<rg:string,revenue:bigint,cnt:bigint>
+-- !query output
+east	150	3
+north	60	3
+west	120	3
+
+
+-- !query
+SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r
+GROUP BY ROLLUP(region) HAVING 'q1' IN (SELECT s.quarter FROM regionSales s
+  WHERE s.region = r.region AND s.amount > 50) ORDER BY rg
+-- !query schema
+struct<rg:string,revenue:bigint,cnt:bigint>
+-- !query output
+east	150	3
+north	60	3
+west	120	3
+
+
+-- !query
+SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
+FROM regionSales r GROUP BY CUBE(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50) ORDER BY rg
+-- !query schema
+struct<rg:string,revenue:bigint,cnt:bigint>
+-- !query output
+east	150	3
+north	60	3
+west	120	3
+
+
+-- !query
+SELECT region AS rg, quarter, SUM(amount) AS s, COUNT(*) OVER () AS cnt FROM regionSales r
+GROUP BY CUBE(region, quarter) HAVING quarter = (SELECT MIN(s.quarter) FROM regionSales s
+  WHERE s.region = r.region) ORDER BY rg, quarter
+-- !query schema
+struct<rg:string,quarter:string,s:bigint,cnt:bigint>
+-- !query output
+east	q1	100	4
+north	q1	60	4
+south	q1	30	4
+west	q1	80	4
+
+
+-- !query
+SELECT region AS r, SUM(amount) AS s, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales GROUP BY ROLLUP(region) HAVING EXISTS (SELECT 1 FROM regionSales t
+  WHERE t.region = regionSales.region AND t.amount > 50) ORDER BY r
+-- !query schema
+struct<r:string,s:bigint,rnk:int>
+-- !query output
+east	150	1
+north	60	3
+west	120	2
+
+
+-- !query
+SELECT region AS rg, quarter AS q, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt
+FROM regionSales r GROUP BY CUBE(region, quarter) HAVING EXISTS (SELECT 1 FROM regionSales s
+  WHERE s.region = r.region AND s.quarter = r.quarter AND s.amount >= MAX(r.amount)) ORDER BY rg, q
+-- !query schema
+struct<rg:string,q:string,revenue:bigint,cnt:bigint>
+-- !query output
+east	q1	100	7
+east	q2	50	7
+north	q1	60	7
+south	q1	30	7
+south	q2	10	7
+west	q1	80	7
+west	q2	40	7
+
+
+-- !query
+SELECT region AS rg, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r
+GROUP BY ROLLUP(region) HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region
+  AND s.amount > 50) AND NOT EXISTS (SELECT 1 FROM regionSales t WHERE t.region = r.region AND
+  t.quarter = 'q2') ORDER BY rg
+-- !query schema
+struct<rg:string,revenue:bigint,cnt:bigint>
+-- !query output
+north	60	1
+
+
+-- !query
+CREATE TABLE regionSalesPq USING parquet AS SELECT * FROM regionSales
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSalesPq r
+GROUP BY ROLLUP(region) HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount > 90
+  AND EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
+ORDER BY region
+-- !query schema
+struct<region:string,revenue:bigint,cnt:bigint>
+-- !query output
+NULL	370	5
+east	150	5
+north	60	5
+south	40	5
+west	120	5
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSalesPq r
+GROUP BY ROLLUP(region) HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount >= MAX(r.amount)
+  AND EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
+ORDER BY region
+-- !query schema
+struct<region:string,revenue:bigint,cnt:bigint>
+-- !query output
+NULL	370	5
+east	150	5
+north	60	5
+south	40	5
+west	120	5
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSalesPq r
+GROUP BY ROLLUP(region) HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.region = r.region
+  AND EXISTS (SELECT 1 FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2'))
+ORDER BY region
+-- !query schema
+struct<region:string,revenue:bigint,cnt:bigint>
+-- !query output
+east	150	3
+south	40	3
+west	120	3
+
+
+-- !query
+CREATE TEMPORARY VIEW outerT AS SELECT *
+FROM VALUES ('east', 100L), ('west', 1000L), ('north', 10L) AS outerT(x, y)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET spark.sql.optimizer.decorrelateInnerQuery.enabled=false
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.optimizer.decorrelateInnerQuery.enabled	false
+
+
+-- !query
+SELECT x, y FROM outerT WHERE EXISTS (
+  SELECT region, COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region)
+  HAVING region > outerT.x) ORDER BY x
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.CORRELATED_COLUMN_IS_NOT_ALLOWED_IN_PREDICATE",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "treeNode" : "(region#x > outer(x#x))\nFilter (region#x > outer(x#x))\n+- Aggregate [region#x, spark_grouping_id#xL], [region#x]\n   +- Expand [[region#x, quarter#x, amount#x, region#x, 0], [region#x, quarter#x, amount#x, null, 1]], [region#x, quarter#x, amount#x, region#x, spark_grouping_id#xL]\n      +- Project [region#x, quarter#x, amount#x, region#x AS region#x]\n         +- SubqueryAlias regionsales\n            +- View (`regionSales`, [region#x, quarter#x, amount#x])\n               +- Project [cast(region#x as string) AS region#x, cast(quarter#x as string) AS quarter#x, cast(amount#x as int) AS amount#x]\n                  +- Project [region#x, quarter#x, amount#x]\n                     +- SubqueryAlias regionSales\n                        +- LocalRelation [region#x, quarter#x, amount#x]\n"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 42,
+    "stopIndex" : 147,
+    "fragment" : "SELECT region, COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region)\n  HAVING region > outerT.x"
+  } ]
+}
+
+
+-- !query
+SELECT x, y FROM outerT WHERE EXISTS (
+  SELECT region, COUNT(*) OVER () AS cnt FROM regionSales GROUP BY region HAVING region > outerT.x)
+ORDER BY x
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.CORRELATED_COLUMN_IS_NOT_ALLOWED_IN_PREDICATE",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "treeNode" : "(region#x > outer(x#x))\nFilter (region#x > outer(x#x))\n+- Aggregate [region#x], [region#x]\n   +- SubqueryAlias regionsales\n      +- View (`regionSales`, [region#x, quarter#x, amount#x])\n         +- Project [cast(region#x as string) AS region#x, cast(quarter#x as string) AS quarter#x, cast(amount#x as int) AS amount#x]\n            +- Project [region#x, quarter#x, amount#x]\n               +- SubqueryAlias regionSales\n                  +- LocalRelation [region#x, quarter#x, amount#x]\n"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 42,
+    "stopIndex" : 137,
+    "fragment" : "SELECT region, COUNT(*) OVER () AS cnt FROM regionSales GROUP BY region HAVING region > outerT.x"
+  } ]
+}
+
+
+-- !query
+SELECT x, y FROM outerT WHERE x IN (
+  SELECT IF(COUNT(*) OVER () > 0, region, NULL) AS m FROM regionSales GROUP BY ROLLUP(region)
+  HAVING region >= outerT.x) ORDER BY x
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.CORRELATED_COLUMN_IS_NOT_ALLOWED_IN_PREDICATE",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "treeNode" : "(region#x >= outer(x#x))\nFilter (region#x >= outer(x#x))\n+- Aggregate [region#x, spark_grouping_id#xL], [region#x]\n   +- Expand [[region#x, quarter#x, amount#x, region#x, 0], [region#x, quarter#x, amount#x, null, 1]], [region#x, quarter#x, amount#x, region#x, spark_grouping_id#xL]\n      +- Project [region#x, quarter#x, amount#x, region#x AS region#x]\n         +- SubqueryAlias regionsales\n            +- View (`regionSales`, [region#x, quarter#x, amount#x])\n               +- Project [cast(region#x as string) AS region#x, cast(quarter#x as string) AS quarter#x, cast(amount#x as int) AS amount#x]\n                  +- Project [region#x, quarter#x, amount#x]\n                     +- SubqueryAlias regionSales\n                        +- LocalRelation [region#x, quarter#x, amount#x]\n"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 40,
+    "stopIndex" : 158,
+    "fragment" : "SELECT IF(COUNT(*) OVER () > 0, region, NULL) AS m FROM regionSales GROUP BY ROLLUP(region)\n  HAVING region >= outerT.x"
+  } ]
+}
+
+
+-- !query
+SELECT x, region, cnt FROM outerT, LATERAL (
+  SELECT region, COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region)
+  HAVING region > outerT.x) ORDER BY x, region
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.CORRELATED_COLUMN_IS_NOT_ALLOWED_IN_PREDICATE",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "treeNode" : "(region#x > outer(x#x))\nFilter (region#x > outer(x#x))\n+- Aggregate [region#x, spark_grouping_id#xL], [region#x]\n   +- Expand [[region#x, quarter#x, amount#x, region#x, 0], [region#x, quarter#x, amount#x, null, 1]], [region#x, quarter#x, amount#x, region#x, spark_grouping_id#xL]\n      +- Project [region#x, quarter#x, amount#x, region#x AS region#x]\n         +- SubqueryAlias regionsales\n            +- View (`regionSales`, [region#x, quarter#x, amount#x])\n               +- Project [cast(region#x as string) AS region#x, cast(quarter#x as string) AS quarter#x, cast(amount#x as int) AS amount#x]\n                  +- Project [region#x, quarter#x, amount#x]\n                     +- SubqueryAlias regionSales\n                        +- LocalRelation [region#x, quarter#x, amount#x]\n"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 48,
+    "stopIndex" : 153,
+    "fragment" : "SELECT region, COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region)\n  HAVING region > outerT.x"
+  } ]
+}
+
+
+-- !query
+RESET spark.sql.optimizer.decorrelateInnerQuery.enabled
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET spark.sql.optimizer.decorrelateExistsSubqueryLegacyIncorrectCountHandling.enabled=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.optimizer.decorrelateExistsSubqueryLegacyIncorrectCountHandling.enabled	true
+
+
+-- !query
+SELECT x, y FROM outerT WHERE EXISTS (
+  SELECT region, COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region)
+  HAVING region > outerT.x) ORDER BY x
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.CORRELATED_COLUMN_IS_NOT_ALLOWED_IN_PREDICATE",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "treeNode" : "(region#x > outer(x#x))\nFilter (region#x > outer(x#x))\n+- Aggregate [region#x, spark_grouping_id#xL], [region#x]\n   +- Expand [[region#x, quarter#x, amount#x, region#x, 0], [region#x, quarter#x, amount#x, null, 1]], [region#x, quarter#x, amount#x, region#x, spark_grouping_id#xL]\n      +- Project [region#x, quarter#x, amount#x, region#x AS region#x]\n         +- SubqueryAlias regionsales\n            +- View (`regionSales`, [region#x, quarter#x, amount#x])\n               +- Project [cast(region#x as string) AS region#x, cast(quarter#x as string) AS quarter#x, cast(amount#x as int) AS amount#x]\n                  +- Project [region#x, quarter#x, amount#x]\n                     +- SubqueryAlias regionSales\n                        +- LocalRelation [region#x, quarter#x, amount#x]\n"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 42,
+    "stopIndex" : 147,
+    "fragment" : "SELECT region, COUNT(*) OVER () AS cnt FROM regionSales GROUP BY ROLLUP(region)\n  HAVING region > outerT.x"
+  } ]
+}
+
+
+-- !query
+SELECT x, y FROM outerT WHERE x IN (
+  SELECT IF(COUNT(*) OVER () > 0, region, NULL) AS m FROM regionSales GROUP BY ROLLUP(region)
+  HAVING region >= outerT.x) ORDER BY x
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.CORRELATED_COLUMN_IS_NOT_ALLOWED_IN_PREDICATE",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "treeNode" : "(region#x >= outer(x#x))\nFilter (region#x >= outer(x#x))\n+- Aggregate [region#x, spark_grouping_id#xL], [region#x]\n   +- Expand [[region#x, quarter#x, amount#x, region#x, 0], [region#x, quarter#x, amount#x, null, 1]], [region#x, quarter#x, amount#x, region#x, spark_grouping_id#xL]\n      +- Project [region#x, quarter#x, amount#x, region#x AS region#x]\n         +- SubqueryAlias regionsales\n            +- View (`regionSales`, [region#x, quarter#x, amount#x])\n               +- Project [cast(region#x as string) AS region#x, cast(quarter#x as string) AS quarter#x, cast(amount#x as int) AS amount#x]\n                  +- Project [region#x, quarter#x, amount#x]\n                     +- SubqueryAlias regionSales\n                        +- LocalRelation [region#x, quarter#x, amount#x]\n"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 40,
+    "stopIndex" : 158,
+    "fragment" : "SELECT IF(COUNT(*) OVER () > 0, region, NULL) AS m FROM regionSales GROUP BY ROLLUP(region)\n  HAVING region >= outerT.x"
+  } ]
+}
+
+
+-- !query
+RESET spark.sql.optimizer.decorrelateExistsSubqueryLegacyIncorrectCountHandling.enabled
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount)) AS rnk FROM regionSales
+GROUP BY ROLLUP(region) HAVING GROUPING(region) = 0 ORDER BY rnk
+-- !query schema
+struct<revenue:bigint,rnk:int>
+-- !query output
+40	1
+60	2
+120	3
+150	4
+
+
+-- !query
+SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
+ORDER BY revenue
+-- !query schema
+struct<revenue:bigint,cnt:bigint>
+-- !query output
+60	3
+120	3
+150	3
+
+
+-- !query
+SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r GROUP BY ROLLUP(region)
+HAVING (SELECT MAX(s.amount) FROM regionSales s WHERE s.region = r.region) > 50 ORDER BY revenue
+-- !query schema
+struct<revenue:bigint,cnt:bigint>
+-- !query output
+60	3
+120	3
+150	3
+
+
+-- !query
+SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales r GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50) AND
+  COUNT(*) > 1L ORDER BY revenue
+-- !query schema
+struct<revenue:bigint,cnt:bigint>
+-- !query output
+120	2
+150	2
+
+
+-- !query
+SELECT SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY GROUPING SETS (()) HAVING GROUPING_ID() = 0L
+-- !query schema
+struct<revenue:bigint,rnk:int,cnt:bigint>
+-- !query output
+370	1	1
+
+
+-- !query
+SELECT SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY GROUPING SETS (()) HAVING GROUPING_ID() = 0
+-- !query schema
+struct<revenue:bigint,rnk:int,cnt:bigint>
+-- !query output
+370	1	1
+
+
+-- !query
+SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L AND MAX(amount) > 50
+-- !query schema
+struct<revenue:bigint,cnt:bigint>
+-- !query output
+370	1
+
+
+-- !query
+SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales GROUP BY GROUPING SETS (())
+ORDER BY GROUPING_ID()
+-- !query schema
+struct<revenue:bigint,cnt:bigint>
+-- !query output
+370	1
+
+
+-- !query
+SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales WHERE amount > 1000
+GROUP BY GROUPING SETS (()) HAVING GROUPING_ID() = 0L
+-- !query schema
+struct<revenue:bigint,cnt:bigint>
+-- !query output
+NULL	1
+
+
+-- !query
+SELECT SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+  COUNT(*) OVER () AS cnt FROM regionSales GROUP BY GROUPING SETS (()) HAVING SUM(amount) > 100L
+-- !query schema
+struct<revenue:bigint,rnk:int,cnt:bigint>
+-- !query output
+370	1	1
+
+
+-- !query
+CREATE TEMPORARY FUNCTION plus_one(x BIGINT) RETURNS BIGINT RETURN x + 1
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT plus_one(SUM(amount)) AS revenue, RANK() OVER (ORDER BY SUM(amount)) AS rnk FROM regionSales
+GROUP BY GROUPING SETS (()) HAVING GROUPING_ID() = 0L
+-- !query schema
+struct<revenue:bigint,rnk:int>
+-- !query output
+371	1
+
+
+-- !query
+SELECT SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount)) AS rnk FROM regionSales
+GROUP BY GROUPING SETS (()) QUALIFY GROUPING_ID() = 0
+-- !query schema
+struct<revenue:bigint,rnk:int>
+-- !query output
+370	1
+
+
+-- !query
+SELECT plus_one(SUM(amount)) AS revenue, RANK() OVER (ORDER BY SUM(amount)) AS rnk FROM regionSales
+GROUP BY GROUPING SETS (()) QUALIFY GROUPING_ID() = 0
+-- !query schema
+struct<revenue:bigint,rnk:int>
+-- !query output
+371	1
+
+
+-- !query
+SELECT SUM(amount) AS revenue, revenue * 2 AS doubled, RANK() OVER (ORDER BY SUM(amount)) AS rnk
+FROM regionSales GROUP BY GROUPING SETS (()) QUALIFY GROUPING_ID() = 0
+-- !query schema
+struct<revenue:bigint,doubled:bigint,rnk:int>
+-- !query output
+370	740	1
+
+
+-- !query
+CREATE TEMPORARY FUNCTION one() RETURNS INT RETURN 1
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT one() AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (()) HAVING GROUPING_ID() = 0L
+-- !query schema
+struct<x:int,cnt:bigint>
+-- !query output
+1	1
+
+
+-- !query
+SELECT one() AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (()) QUALIFY GROUPING_ID() = 0L
+-- !query schema
+struct<x:int,cnt:bigint>
+-- !query output
+1	1
+
+
+-- !query
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) GROUP BY GROUPING SETS (())
+ORDER BY GROUPING_ID()
+-- !query schema
+struct<x:int>
+-- !query output
+1
+
+
+-- !query
+SELECT one() AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (()) ORDER BY GROUPING_ID()
+-- !query schema
+struct<x:int,cnt:bigint>
+-- !query output
+1	1
+
+
+-- !query
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L
+-- !query schema
+struct<x:int>
+-- !query output
+1
+
+
+-- !query
+SELECT one() AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+-- !query schema
+struct<x:int,cnt:bigint>
+-- !query output
+1	1
+
+
+-- !query
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) HAVING true
+-- !query schema
+struct<x:int>
+-- !query output
+1
+
+
+-- !query
+SELECT one() AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c) WHERE c > 5
+GROUP BY GROUPING SETS (()) HAVING GROUPING_ID() = 0L
+-- !query schema
+struct<x:int,cnt:bigint>
+-- !query output
+1	1
+
+
+-- !query
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) WHERE c > 5 GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L
+-- !query schema
+struct<x:int>
+-- !query output
+1
+
+
+-- !query
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) WHERE c > 5 HAVING true
+-- !query schema
+struct<x:int>
+-- !query output
+1
+
+
+-- !query
+CREATE TEMPORARY FUNCTION one_or(x INT DEFAULT 1) RETURNS INT RETURN x
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT -one() AS x, upper(plus_one(one())) AS y FROM VALUES (1), (2), (3) AS t(c) HAVING true
+-- !query schema
+struct<x:int,y:string>
+-- !query output
+-1	2
+
+
+-- !query
+SELECT one() AS x, RANK() OVER (ORDER BY one()) AS r FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+-- !query schema
+struct<x:int,r:int>
+-- !query output
+1	1
+
+
+-- !query
+SELECT one_or() AS x FROM VALUES (1), (2), (3) AS t(c) HAVING true
+-- !query schema
+struct<x:int>
+-- !query output
+1
+
+
+-- !query
+SELECT one() AS x, COUNT(*) OVER () + 1 AS cnt FROM VALUES (1), (2), (3) AS t(c) HAVING true
+-- !query schema
+struct<x:int,cnt:bigint>
+-- !query output
+1	2
+
+
+-- !query
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) HAVING one() + 1 > 0
+-- !query schema
+struct<x:int>
+-- !query output
+1
+
+
+-- !query
+DROP TEMPORARY FUNCTION one_or
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT 1 AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c) GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L
+-- !query schema
+struct<x:int,cnt:bigint>
+-- !query output
+1	1
+
+
+-- !query
+SELECT one() AS x, SUM(c) AS s, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (()) HAVING GROUPING_ID() = 0L
+-- !query schema
+struct<x:int,s:bigint,cnt:bigint>
+-- !query output
+1	6	1
+
+
+-- !query
+SELECT one() AS x, GROUPING_ID() AS g, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+-- !query schema
+struct<x:int,g:bigint,cnt:bigint>
+-- !query output
+1	0	1
+
+
+-- !query
+SELECT plus_one(1) AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (()) HAVING GROUPING_ID() = 0L
+-- !query schema
+struct<x:bigint,cnt:bigint>
+-- !query output
+2	1
+
+
+-- !query
+SELECT one() + 1 AS x FROM VALUES (1), (2), (3) AS t(c) HAVING true
+-- !query schema
+struct<x:int>
+-- !query output
+2
+
+
+-- !query
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) HAVING SUM(c) > 0
+-- !query schema
+struct<x:int>
+-- !query output
+1
+
+
+-- !query
+SELECT one() AS x, RANK() OVER (ORDER BY one() + 1) AS r FROM VALUES (1), (2), (3) AS t(c)
+HAVING true
+-- !query schema
+struct<x:int,r:int>
+-- !query output
+1	1
+
+
+-- !query
+SELECT lpad(one(), one()) AS x FROM VALUES (1), (2), (3) AS t(c) HAVING true
+-- !query schema
+struct<x:string>
+-- !query output
+1
+
+
+-- !query
+CREATE TEMPORARY VIEW t2 AS SELECT * FROM VALUES ('east', 1), ('east', 2), ('west', 3) AS t2(k, v)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT x, (SELECT one() FROM t2 WHERE t2.k = outerT.x HAVING true) AS v FROM outerT ORDER BY x
+-- !query schema
+struct<x:string,v:int>
+-- !query output
+east	1
+north	1
+west	1
+
+
+-- !query
+SELECT x, (SELECT 1 FROM t2 WHERE t2.k = outerT.x HAVING true) AS v FROM outerT ORDER BY x
+-- !query schema
+struct<x:string,v:int>
+-- !query output
+east	1
+north	1
+west	1
+
+
+-- !query
+SELECT x FROM outerT WHERE EXISTS (SELECT one() FROM t2 WHERE t2.k = outerT.x HAVING true)
+ORDER BY x
+-- !query schema
+struct<x:string>
+-- !query output
+east
+north
+west
+
+
+-- !query
+SELECT x FROM outerT WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.k = outerT.x HAVING true) ORDER BY x
+-- !query schema
+struct<x:string>
+-- !query output
+east
+north
+west
+
+
+-- !query
+SELECT x FROM outerT WHERE NOT EXISTS (SELECT one() FROM t2 WHERE t2.k = outerT.x HAVING true)
+ORDER BY x
+-- !query schema
+struct<x:string>
+-- !query output
+
+
+
+-- !query
+SELECT x FROM outerT WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.k = outerT.x HAVING true)
+ORDER BY x
+-- !query schema
+struct<x:string>
+-- !query output
+
+
+
+-- !query
+SELECT x FROM outerT WHERE 1 IN (SELECT one() FROM t2 WHERE t2.k = outerT.x HAVING true) ORDER BY x
+-- !query schema
+struct<x:string>
+-- !query output
+east
+north
+west
+
+
+-- !query
+SELECT x FROM outerT WHERE 1 IN (SELECT 1 FROM t2 WHERE t2.k = outerT.x HAVING true) ORDER BY x
+-- !query schema
+struct<x:string>
+-- !query output
+east
+north
+west
+
+
+-- !query
+SELECT x, v FROM outerT, LATERAL (SELECT one() AS v FROM t2 WHERE t2.k = outerT.x HAVING true)
+ORDER BY x
+-- !query schema
+struct<x:string,v:int>
+-- !query output
+east	1
+north	1
+west	1
+
+
+-- !query
+SELECT x, v FROM outerT, LATERAL (SELECT 1 AS v FROM t2 WHERE t2.k = outerT.x HAVING true)
+ORDER BY x
+-- !query schema
+struct<x:string,v:int>
+-- !query output
+east	1
+north	1
+west	1
+
+
+-- !query
+SELECT (SELECT one() FROM t2 HAVING true) AS v
+-- !query schema
+struct<v:int>
+-- !query output
+1
+
+
+-- !query
+SELECT (SELECT 1 FROM t2 HAVING true) AS v
+-- !query schema
+struct<v:int>
+-- !query output
+1
+
+
+-- !query
+SET spark.sql.legacy.sqlFunctions.dropEmptyGlobalAggregate=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.legacy.sqlFunctions.dropEmptyGlobalAggregate	true
+
+
+-- !query
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) HAVING true
+-- !query schema
+struct<x:int>
+-- !query output
+1
+1
+1
+
+
+-- !query
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) WHERE c > 5 HAVING true
+-- !query schema
+struct<x:int>
+-- !query output
+
+
+
+-- !query
+SELECT -one() AS x, upper(plus_one(one())) AS y FROM VALUES (1), (2), (3) AS t(c) HAVING true
+-- !query schema
+struct<x:int,y:string>
+-- !query output
+-1	2
+-1	2
+-1	2
+
+
+-- !query
+SELECT one() AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c) HAVING true
+-- !query schema
+struct<x:int,cnt:bigint>
+-- !query output
+1	3
+1	3
+1	3
+
+
+-- !query
+SELECT x FROM outerT WHERE NOT EXISTS (SELECT one() FROM t2 WHERE t2.k = outerT.x HAVING true)
+ORDER BY x
+-- !query schema
+struct<x:string>
+-- !query output
+north
+
+
+-- !query
+SELECT (SELECT one() FROM t2 HAVING true) AS v
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkException
+{
+  "errorClass" : "SCALAR_SUBQUERY_TOO_MANY_ROWS",
+  "sqlState" : "21000",
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 41,
+    "fragment" : "(SELECT one() FROM t2 HAVING true)"
+  } ]
+}
+
+
+-- !query
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) GROUP BY GROUPING SETS (())
+-- !query schema
+struct<x:int>
+-- !query output
+1
+
+
+-- !query
+SELECT one() AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+-- !query schema
+struct<x:int,cnt:bigint>
+-- !query output
+1	1
+
+
+-- !query
+SELECT one() AS x, RANK() OVER (ORDER BY one()) AS r FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (())
+-- !query schema
+struct<x:int,r:int>
+-- !query output
+1	1
+
+
+-- !query
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L
+-- !query schema
+struct<x:int>
+-- !query output
+1
+
+
+-- !query
+SELECT one() AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (()) HAVING GROUPING_ID() = 0L
+-- !query schema
+struct<x:int,cnt:bigint>
+-- !query output
+1	1
+
+
+-- !query
+SELECT one() AS x FROM VALUES (1), (2), (3) AS t(c) GROUP BY GROUPING SETS (())
+ORDER BY GROUPING_ID()
+-- !query schema
+struct<x:int>
+-- !query output
+1
+
+
+-- !query
+SELECT one() AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (()) ORDER BY GROUPING_ID()
+-- !query schema
+struct<x:int,cnt:bigint>
+-- !query output
+1	1
+
+
+-- !query
+SELECT one() AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c)
+GROUP BY GROUPING SETS (()) QUALIFY GROUPING_ID() = 0L
+-- !query schema
+struct<x:int,cnt:bigint>
+-- !query output
+1	1
+
+
+-- !query
+SELECT plus_one(SUM(amount)) AS revenue, RANK() OVER (ORDER BY SUM(amount)) AS rnk FROM regionSales
+GROUP BY GROUPING SETS (()) HAVING GROUPING_ID() = 0L
+-- !query schema
+struct<revenue:bigint,rnk:int>
+-- !query output
+371	1
+
+
+-- !query
+SELECT plus_one(SUM(amount)) AS revenue, RANK() OVER (ORDER BY SUM(amount)) AS rnk FROM regionSales
+GROUP BY GROUPING SETS (()) QUALIFY GROUPING_ID() = 0
+-- !query schema
+struct<revenue:bigint,rnk:int>
+-- !query output
+371	1
+
+
+-- !query
+SELECT 1 AS x, COUNT(*) OVER () AS cnt FROM VALUES (1), (2), (3) AS t(c) GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L
+-- !query schema
+struct<x:int,cnt:bigint>
+-- !query output
+1	1
+
+
+-- !query
+RESET spark.sql.legacy.sqlFunctions.dropEmptyGlobalAggregate
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT SUM(amount) AS revenue, COUNT(*) OVER () AS cnt FROM regionSales HAVING GROUPING_ID() = 0L
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNSUPPORTED_GROUPING_EXPRESSION",
+  "sqlState" : "42K0E"
+}
+
+
+-- !query
+SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.analyzer.singlePassResolver.enabledTentatively	false
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue FROM regionSales r GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
+ORDER BY region
+-- !query schema
+struct<region:string,revenue:bigint>
+-- !query output
+east	150
+north	60
+west	120
+
+
+-- !query
+SELECT SUM(amount) AS revenue FROM regionSales GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L AND MAX(amount) > 50
+-- !query schema
+struct<revenue:bigint>
+-- !query output
+370
+
+
+-- !query
+SELECT region AS rg, SUM(amount) AS revenue FROM regionSales r GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50) ORDER BY rg
+-- !query schema
+struct<rg:string,revenue:bigint>
+-- !query output
+east	150
+north	60
+west	120
+
+
+-- !query
+SELECT region AS rg, SUM(amount) AS revenue FROM regionSales r GROUP BY ROLLUP(region)
+HAVING NOT EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
+ORDER BY rg
+-- !query schema
+struct<rg:string,revenue:bigint>
+-- !query output
+NULL	370
+south	40
+
+
+-- !query
+SELECT region AS rg, SUM(amount) AS revenue FROM regionSales r GROUP BY ROLLUP(region)
+HAVING r.region IN (SELECT s.region FROM regionSales s WHERE s.amount > 50) ORDER BY rg
+-- !query schema
+struct<rg:string,revenue:bigint>
+-- !query output
+east	150
+north	60
+west	120
+
+
+-- !query
+SELECT region AS rg, SUM(amount) AS revenue FROM regionSales r GROUP BY CUBE(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50) ORDER BY rg
+-- !query schema
+struct<rg:string,revenue:bigint>
+-- !query output
+east	150
+north	60
+west	120
+
+
+-- !query
+SELECT region AS r, SUM(amount) AS s FROM regionSales GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales t WHERE t.region = regionSales.region AND t.amount > 50)
+ORDER BY r
+-- !query schema
+struct<r:string,s:bigint>
+-- !query output
+east	150
+north	60
+west	120
+
+
+-- !query
+SELECT region AS rg, SUM(amount) AS revenue FROM regionSales r GROUP BY ROLLUP(region)
+HAVING 'q1' IN (SELECT s.quarter FROM regionSales s WHERE s.region = r.region AND s.amount > 50)
+ORDER BY rg
+-- !query schema
+struct<rg:string,revenue:bigint>
+-- !query output
+east	150
+north	60
+west	120
+
+
+-- !query
+SELECT region AS rg, quarter AS q, SUM(amount) AS revenue FROM regionSales r
+GROUP BY CUBE(region, quarter) HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region
+  AND s.quarter = r.quarter AND s.amount >= MAX(r.amount)) ORDER BY rg, q
+-- !query schema
+struct<rg:string,q:string,revenue:bigint>
+-- !query output
+east	q1	100
+east	q2	50
+north	q1	60
+south	q1	30
+south	q2	10
+west	q1	80
+west	q2	40
+
+
+-- !query
+SELECT region AS rg, SUM(amount) AS revenue FROM regionSales r GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSales s WHERE s.region = r.region AND s.amount > 50) AND
+  NOT EXISTS (SELECT 1 FROM regionSales t WHERE t.region = r.region AND t.quarter = 'q2')
+ORDER BY rg
+-- !query schema
+struct<rg:string,revenue:bigint>
+-- !query output
+north	60
+
+
+-- !query
+SELECT region, SUM(amount) AS s FROM regionSales r GROUP BY ROLLUP(region)
+HAVING region = (SELECT MAX(s.region) FROM regionSales s WHERE s.region = r.region) ORDER BY region
+-- !query schema
+struct<region:string,s:bigint>
+-- !query output
+east	150
+north	60
+south	40
+west	120
+
+
+-- !query
+SELECT region AS rg, quarter, SUM(amount) AS s FROM regionSales r GROUP BY CUBE(region, quarter)
+HAVING quarter = (SELECT MIN(s.quarter) FROM regionSales s WHERE s.region = r.region)
+ORDER BY rg, quarter
+-- !query schema
+struct<rg:string,quarter:string,s:bigint>
+-- !query output
+east	q1	100
+north	q1	60
+south	q1	30
+west	q1	80
+
+
+-- !query
+SELECT region, SUM(amount) AS s FROM regionSales r GROUP BY ROLLUP(region) HAVING EXISTS (SELECT 1
+  FROM regionSales s WHERE (s.region = r.region OR r.region IS NULL) AND s.region >= MAX(r.region))
+ORDER BY region
+-- !query schema
+struct<region:string,s:bigint>
+-- !query output
+NULL	370
+east	150
+north	60
+south	40
+west	120
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue FROM regionSalesPq r GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount > 90 AND EXISTS (SELECT 1
+  FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2')) ORDER BY region
+-- !query schema
+struct<region:string,revenue:bigint>
+-- !query output
+NULL	370
+east	150
+north	60
+south	40
+west	120
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue FROM regionSalesPq r GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.amount >= MAX(r.amount) AND EXISTS (SELECT 1
+  FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2')) ORDER BY region
+-- !query schema
+struct<region:string,revenue:bigint>
+-- !query output
+NULL	370
+east	150
+north	60
+south	40
+west	120
+
+
+-- !query
+SELECT region, SUM(amount) AS revenue FROM regionSalesPq r GROUP BY ROLLUP(region)
+HAVING EXISTS (SELECT 1 FROM regionSalesPq s WHERE s.region = r.region AND EXISTS (SELECT 1
+  FROM regionSalesPq u WHERE u.region = s.region AND u.quarter = 'q2')) ORDER BY region
+-- !query schema
+struct<region:string,revenue:bigint>
+-- !query output
+east	150
+south	40
+west	120
+
+
+-- !query
+SELECT SUM(amount) AS revenue, revenue * 2 AS doubled FROM regionSales GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L
+-- !query schema
+struct<revenue:bigint,doubled:bigint>
+-- !query output
+370	740
+
+
+-- !query
+SELECT SUM(amount) AS revenue, revenue * 2 AS doubled FROM regionSales GROUP BY GROUPING SETS (())
+ORDER BY GROUPING_ID()
+-- !query schema
+struct<revenue:bigint,doubled:bigint>
+-- !query output
+370	740
+
+
+-- !query
+SELECT plus_one(SUM(amount)) AS revenue FROM regionSales GROUP BY GROUPING SETS (())
+HAVING GROUPING_ID() = 0L
+-- !query schema
+struct<revenue:bigint>
+-- !query output
+371
+
+
+-- !query
+SELECT plus_one(SUM(amount)) AS revenue FROM regionSales GROUP BY GROUPING SETS (())
+ORDER BY GROUPING_ID()
+-- !query schema
+struct<revenue:bigint>
+-- !query output
+371
+
+
+-- !query
+SELECT explode(array(SUM(amount))) AS revenue FROM regionSales GROUP BY GROUPING SETS (())
+ORDER BY GROUPING_ID()
+-- !query schema
+struct<revenue:bigint>
+-- !query output
+370
+
+
+-- !query
+RESET spark.sql.analyzer.singlePassResolver.enabledTentatively
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 DROP VIEW testData
 -- !query schema
 struct<>
@@ -2765,6 +6559,54 @@ struct<>
 
 -- !query
 DROP VIEW distSrc
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP VIEW regionSales
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP VIEW outerT
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP VIEW t2
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TABLE regionSalesPq
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY FUNCTION plus_one
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY FUNCTION one
 -- !query schema
 struct<>
 -- !query output

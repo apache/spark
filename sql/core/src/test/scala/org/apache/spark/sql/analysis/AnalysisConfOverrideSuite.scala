@@ -147,6 +147,66 @@ class AnalysisConfOverrideSuite extends SharedSparkSession {
     }
   }
 
+  // A config that view and SQL function bodies read, its value at the start, the views' name, the
+  // body, the statements before it, the functions to drop (the last one runs an aggregate over the
+  // body), and, by the value of the config, the rows of the views and the function's result.
+  private case class BodyConfig(key: String, start: Boolean, name: String, body: String,
+      setup: Seq[String], functions: Seq[(String, Boolean)], aggregate: String,
+      rows: Boolean => Seq[Row], result: Boolean => Long) {
+    override def toString: String = key
+  }
+
+  private val bodyConfigs = Seq(
+    // On, HAVING removes the grand total of the ROLLUP before RANK() and COUNT(*) OVER () see the
+    // groups; off, they also see it. The function returns what COUNT(*) OVER () counts.
+    BodyConfig(SQLConf.HAVING_BEFORE_WINDOW_FUNCTIONS.key, start = true, name = "ranked_regions",
+      body = "SELECT region, SUM(amount) AS revenue, RANK() OVER (ORDER BY SUM(amount) DESC) AS " +
+        "rnk, COUNT(*) OVER () AS cnt FROM VALUES ('east', 100), ('east', 50), ('west', 80), " +
+        "('north', 60) AS t(region, amount) GROUP BY ROLLUP(region) HAVING region IS NOT NULL",
+      setup = Nil, functions = Seq("ranked_regions_func" -> true), aggregate = "MAX(cnt)",
+      rows = enabled => if (enabled) {
+        Seq(Row("east", 150L, 1, 3L), Row("west", 80L, 2, 3L), Row("north", 60L, 3, 3L))
+      } else {
+        Seq(Row("east", 150L, 2, 4L), Row("west", 80L, 3, 4L), Row("north", 60L, 4, 4L))
+      }, result = enabled => if (enabled) 3L else 4L),
+    // Off, this aggregation without grouping expressions returns one row; on, it is replaced by
+    // its three input rows. A persisted view can call only a persisted function.
+    BodyConfig(SQLConf.LEGACY_SQL_FUNCTIONS_DROP_EMPTY_GLOBAL_AGGREGATE.key, start = false,
+      name = "one_value", body = "SELECT one_value() AS x FROM VALUES (1), (2), (3) AS t(c) " +
+        "HAVING true", setup = Seq("CREATE FUNCTION one_value() RETURNS INT RETURN 1"),
+      functions = Seq("one_value" -> false, "one_value_rows" -> true), aggregate = "COUNT(*)",
+      rows = legacy => if (legacy) Seq(Row(1), Row(1), Row(1)) else Seq(Row(1)),
+      result = legacy => if (legacy) 3L else 1L))
+
+  gridTest("view and SQL function bodies follow the session value of the configs that evaluate " +
+      "HAVING before window functions and drop an empty global aggregate of SQL functions")(
+      for (c <- bodyConfigs; memoize <- Seq(true, false)) yield (c, memoize)) { case (c, memoize) =>
+    val function = c.functions.last._1
+    withSQLConf(
+        c.key -> c.start.toString,
+        SQLConf.ANALYZER_MEMOIZE_RETAINED_RESOLUTION_CONFIGS.key -> memoize.toString) {
+      withTempView(s"${c.name}_temp_view") {
+        withView(s"${c.name}_view") {
+          withUserDefinedFunction(c.functions: _*) {
+            c.setup.foreach(spark.sql)
+            spark.sql(s"CREATE TEMPORARY VIEW ${c.name}_temp_view AS ${c.body}")
+            spark.sql(s"CREATE VIEW ${c.name}_view AS ${c.body}")
+            spark.sql(s"CREATE TEMPORARY FUNCTION $function() RETURNS BIGINT " +
+              s"RETURN (SELECT ${c.aggregate} FROM (${c.body}))")
+            // At the start value, after a SET to the other value, and after a SET back.
+            Seq(None, Some(!c.start), Some(c.start)).foreach { set =>
+              set.foreach(v => spark.sql(s"SET ${c.key}=$v"))
+              val value = set.getOrElse(c.start)
+              checkAnswer(spark.table(s"${c.name}_temp_view"), c.rows(value))
+              checkAnswer(spark.table(s"${c.name}_view"), c.rows(value))
+              checkAnswer(spark.sql(s"SELECT $function()"), Row(c.result(value)))
+            }
+          }
+        }
+      }
+    }
+  }
+
   testOverride("simple plan") { case (key, value) =>
     ValidateConfOverrideRule.withConfValidationEnabled(key, value) {
       spark.sql("SELECT * FROM TaBlE")

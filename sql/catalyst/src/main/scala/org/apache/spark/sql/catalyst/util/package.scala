@@ -232,6 +232,19 @@ package object util extends Logging {
    */
   val AGGREGATED_ACCESS_ONLY = "__aggregated_access_only"
 
+  /**
+   * Set on the columns, such as `_w0`, that `ExtractWindowExpressions` adds to an `Aggregate` with
+   * a HAVING clause for the window functions above it, when
+   * `spark.sql.analyzer.havingBeforeWindowFunctions.enabled` is true. Name lookup in
+   * `AttributeSeq` leaves these columns out, so no column reference resolves to them, and
+   * CheckAnalysis leaves them out of the proposals of an UNRESOLVED_COLUMN error. An alias of such
+   * a column and a struct field built from one do not inherit the entry, so it does not reach the
+   * output columns of a query, nor a file or catalog schema written from them. The other columns
+   * that the analyzer generates for window functions, such as `_we0`, do not get the entry (see
+   * the TODO in the HAVING case of `ExtractWindowExpressions`).
+   */
+  val WINDOW_INPUT_BELOW_HAVING = "__window_input_below_having"
+
   implicit class MetadataColumnHelper(attr: Attribute) {
 
     def isMetadataCol: Boolean = MetadataAttribute.isValid(attr.metadata)
@@ -242,6 +255,9 @@ package object util extends Logging {
 
     def aggregatedAccessOnly: Boolean = attr.metadata.contains(AGGREGATED_ACCESS_ONLY) &&
       attr.metadata.getBoolean(AGGREGATED_ACCESS_ONLY)
+
+    def windowInputBelowHaving: Boolean = attr.metadata.contains(WINDOW_INPUT_BELOW_HAVING) &&
+      attr.metadata.getBoolean(WINDOW_INPUT_BELOW_HAVING)
 
     def markAsQualifiedAccessOnly(): Attribute = attr.withMetadata(
       new MetadataBuilder()

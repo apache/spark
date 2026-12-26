@@ -273,9 +273,13 @@ object ResolveLateralColumnAliasReference extends Rule[LogicalPlan] with AliasHe
           val projectExprs = aggregateExpressionsWithTrimmedAliases.map(
             extractExpressions(_).asInstanceOf[NamedExpression]
           )
+          val newAgg = agg.copy(aggregateExpressions = newAggExprs.asScala.toSeq)
+          // A grouping function in a HAVING, ORDER BY or QUALIFY above needs the marker of a
+          // lowered grand total.
+          GroupingAnalyticsTransformer.copyGrandTotalAggregateTag(agg, newAgg)
           val newProject = Project(
             projectList = projectExprs,
-            child = agg.copy(aggregateExpressions = newAggExprs.asScala.toSeq)
+            child = newAgg
           )
           newProject.copyTagsFrom(agg)
           newProject
