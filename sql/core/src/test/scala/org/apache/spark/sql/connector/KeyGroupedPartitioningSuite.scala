@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.plans.physical
 import org.apache.spark.sql.catalyst.plans.physical.{HASH_ROUTING, KeyedPartitioning, PartitioningCollection, REPLICATED_FOR_JOIN, ROUTING_LOST, SPLIT_FOR_JOIN}
 import org.apache.spark.sql.connector.catalog.{BufferedRows, Column, Identifier, InMemoryBaseTable, InMemoryCatalog, InMemoryCatalystRuntimeFilterCatalog, InMemoryTable, InMemoryTableCatalog, InMemoryWithV2FilterCatalog}
 import org.apache.spark.sql.connector.catalog.constraints.Constraint
+import org.apache.spark.sql.connector.catalog.constraints.Constraint.ValidationStatus
 import org.apache.spark.sql.connector.catalog.functions._
 import org.apache.spark.sql.connector.distributions.{Distribution, Distributions}
 import org.apache.spark.sql.connector.expressions._
@@ -2692,6 +2693,376 @@ class KeyGroupedPartitioningSuite
           Seq(Row(null, 3), Row(41.0, 1), Row(40.0, 1),
             Row(15.5, null), Row(15.5, 3), Row(10.0, 2)), 1);
       }
+    }
+  }
+
+  /**
+   * Creates `items` partitioned by identity(`partitionCol`) with a trusted functional dependency
+   * `source -> target`. Every key gets a single split, so the partitioning is grouped.
+   */
+  private def createItemsWithFD(partitionCol: String, source: String, target: String): Unit = {
+    val fd = Constraint.functionalDependency("fd_items", column(source), column(target))
+      .validationStatus(ValidationStatus.UNVALIDATED)
+      .rely(true)
+      .build()
+    catalog.createTable(Identifier.of(Array("ns"), items), itemsColumns,
+      Array(identity(partitionCol)), emptyProps, Distributions.unspecified(), Array.empty,
+      None, None, constraints = Array(fd))
+    // `id` determines `name`, and `name` is shared by several ids.
+    sql(s"INSERT INTO testcat.ns.$items VALUES " +
+      s"(1, 'aa', 40.0, cast('2020-01-01' as timestamp)), " +
+      s"(1, 'aa', 41.0, cast('2020-01-02' as timestamp)), " +
+      s"(2, 'bb', 10.0, cast('2020-01-01' as timestamp)), " +
+      s"(3, 'cc', 15.5, cast('2020-02-01' as timestamp)), " +
+      s"(4, 'bb', 20.0, cast('2020-02-02' as timestamp))")
+  }
+
+  test("SPARK-62827: functional dependency on a partition key avoids shuffle") {
+    createItemsWithFD(partitionCol = "name", source = "id", target = "name")
+
+    // The queries read `name`, so the scan outputs the partition key.
+    val groupBy = "SELECT id, MAX(name) AS name, MAX(price) AS res " +
+      s"FROM testcat.ns.$items GROUP BY id"
+    val window = "SELECT id, name, SUM(price) OVER (PARTITION BY id) AS total " +
+      s"FROM testcat.ns.$items"
+
+    Seq(
+      groupBy -> Seq(Row(1L, "aa", 41.0f), Row(2L, "bb", 10.0f), Row(3L, "cc", 15.5f),
+        Row(4L, "bb", 20.0f)),
+      window -> Seq(Row(1L, "aa", 81.0), Row(1L, "aa", 81.0), Row(2L, "bb", 10.0),
+        Row(3L, "cc", 15.5), Row(4L, "bb", 20.0))
+    ).foreach { case (query, answer) =>
+      Seq(false, true).foreach { fdEnabled =>
+        withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.FUNCTIONAL_DEPENDENCY_OPTIMIZATION_ENABLED.key -> fdEnabled.toString) {
+          val df = sql(query)
+          val plan = df.queryExecution.executedPlan
+          // `id` is not a superset of the partition key `name`, so only the functional
+          // dependency `id -> name` can make the scan's partitioning satisfy the requirement.
+          assert(collectAllShuffles(plan).size == (if (fdEnabled) 0 else 1), query)
+          assert(satisfiesRequirements(plan), query)
+          checkAnswer(df, answer)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62827: functional dependency in the wrong direction keeps the shuffle") {
+    // `id -> name` does not let a table partitioned by `id` satisfy a requirement on `name`.
+    createItemsWithFD(partitionCol = "id", source = "id", target = "name")
+
+    Seq(false, true).foreach { fdEnabled =>
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.FUNCTIONAL_DEPENDENCY_OPTIMIZATION_ENABLED.key -> fdEnabled.toString) {
+        val df = sql(s"SELECT name, MAX(price) AS res FROM testcat.ns.$items GROUP BY name")
+        val plan = df.queryExecution.executedPlan
+        assert(collectAllShuffles(plan).size == 1)
+        assert(satisfiesRequirements(plan))
+        checkAnswer(df, Seq(Row("aa", 41.0f), Row("bb", 20.0f), Row("cc", 15.5f)))
+      }
+    }
+  }
+
+  /**
+   * Creates `customers(sk, id, name)` with a functional dependency from `sources` to `target`.
+   * Each `id` has one `sk`, buckets hold several customers, and every customer has two rows.
+   */
+  private def createCustomersWithFD(
+      partitions: Array[Transform],
+      sources: Seq[String] = Seq("id"),
+      target: String = "sk",
+      rely: Boolean = true,
+      numRowsPerSplit: Int = Int.MaxValue): Unit = {
+    val fd = Constraint.functionalDependency(
+        "fd_customers", sources.map(column(_): NamedReference).toArray, column(target))
+      .validationStatus(ValidationStatus.UNVALIDATED)
+      .rely(rely)
+      .build()
+    catalog.createTable(Identifier.of(Array("ns"), "customers"),
+      Array(
+        Column.create("sk", LongType),
+        Column.create("id", StringType),
+        Column.create("name", StringType)),
+      partitions, emptyProps, Distributions.unspecified(), Array.empty, None, None,
+      constraints = Array(fd), numRowsPerSplit = numRowsPerSplit)
+    // The customer with sk 6 has a NULL id.
+    val rows = (0 until 12).map { sk =>
+      val id = if (sk == 6) "CAST(NULL AS STRING)" else s"'c$sk'"
+      s"($sk, $id, 'n${sk % 3}')"
+    }
+    sql(s"INSERT INTO testcat.ns.customers VALUES ${(rows ++ rows).mkString(", ")}")
+  }
+
+  /** Creates `sales(customer_sk, amount)`. Some of its customers are not in `customers`. */
+  private def createSales(partitions: Array[Transform], numRowsPerSplit: Int = Int.MaxValue) = {
+    catalog.createTable(Identifier.of(Array("ns"), "sales"),
+      Array(Column.create("customer_sk", LongType), Column.create("amount", LongType)),
+      partitions, emptyProps, Distributions.unspecified(), Array.empty, None, None,
+      numRowsPerSplit = numRowsPerSplit)
+    val rows = (0 until 30).map(i => s"(${i % 15}, $i)")
+    sql(s"INSERT INTO testcat.ns.sales VALUES ${rows.mkString(", ")}")
+  }
+
+  /**
+   * Runs `query` with functional dependencies off and on, with and without AQE, and checks that
+   * the answers agree, that both plans are valid and how many shuffles each plan has.
+   */
+  private def checkFDShuffles(query: String, fdOff: Int, fdOn: Int)(
+      checkPlan: SparkPlan => Unit = _ => ()): Unit = {
+    def run(fdEnabled: Boolean): (Seq[Row], SparkPlan) = {
+      withSQLConf(
+          SQLConf.FUNCTIONAL_DEPENDENCY_OPTIMIZATION_ENABLED.key -> fdEnabled.toString) {
+        val df = sql(query)
+        val rows = df.collect().toSeq
+        val plan = df.queryExecution.executedPlan
+        assert(satisfiesRequirements(plan), plan)
+        (rows, plan)
+      }
+    }
+    Seq("false", "true").foreach { aqe =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+        val (expected, planOff) = run(fdEnabled = false)
+        val (actual, planOn) = run(fdEnabled = true)
+        assert(expected.nonEmpty)
+        QueryTest.sameRows(expected, actual).foreach(diff => fail(s"$query, AQE=$aqe\n$diff"))
+        assert(collectAllShuffles(planOff).size == fdOff, s"AQE=$aqe, FD off:\n$planOff")
+        assert(collectAllShuffles(planOn).size == fdOn, s"AQE=$aqe, FD on:\n$planOn")
+        checkPlan(planOn)
+      }
+    }
+  }
+
+  private val customersByIdQueries = Seq(
+    "SELECT id, MAX(sk), COUNT(*) FROM testcat.ns.customers GROUP BY id",
+    "SELECT id, sk, COUNT(*) OVER (PARTITION BY id) FROM testcat.ns.customers")
+
+  private val salesByCustomerIdQuery =
+    "SELECT c.id, SUM(s.amount) FROM testcat.ns.customers c " +
+      "JOIN testcat.ns.sales s ON c.sk = s.customer_sk GROUP BY c.id"
+
+  Seq(Int.MaxValue -> "one split", 1 -> "several splits").foreach { case (rowsPerSplit, splits) =>
+    test(s"SPARK-62827: functional dependency on a bucketed column avoids shuffle, $splits per " +
+        "bucket") {
+      createCustomersWithFD(Array(bucket(4, "sk")), numRowsPerSplit = rowsPerSplit)
+      customersByIdQueries.foreach { query =>
+        checkFDShuffles(query, fdOff = 1, fdOn = 0) { plan =>
+          // Splits of one bucket have to be brought together before the operator runs.
+          assert(collectAllGroupPartitions(plan).nonEmpty == (rowsPerSplit == 1), plan)
+        }
+      }
+    }
+
+    test("SPARK-62827: functional dependency with several source columns on a bucketed column, " +
+        s"$splits per bucket") {
+      createCustomersWithFD(
+        Array(bucket(4, "sk")), sources = Seq("id", "name"), numRowsPerSplit = rowsPerSplit)
+      checkFDShuffles(
+        "SELECT id, name, MAX(sk), COUNT(*) FROM testcat.ns.customers GROUP BY id, name",
+        fdOff = 1, fdOn = 0)()
+      // `id` alone is not declared to determine `sk`.
+      checkFDShuffles(customersByIdQueries.head, fdOff = 1, fdOn = 1)()
+    }
+
+    test("SPARK-62827: functional dependency applies on top of a storage-partitioned join, " +
+        s"$splits per bucket") {
+      createCustomersWithFD(Array(bucket(4, "sk")), numRowsPerSplit = rowsPerSplit)
+      createSales(Array(bucket(4, "customer_sk")), numRowsPerSplit = rowsPerSplit)
+      checkFDShuffles(salesByCustomerIdQuery, fdOff = 1, fdOn = 0)()
+      // The same with `customers` broadcast, so the layout is the one of `sales`.
+      checkFDShuffles(
+        salesByCustomerIdQuery.replace("SELECT", "SELECT /*+ BROADCAST(c) */"),
+        fdOff = 1, fdOn = 0)()
+    }
+
+    test("SPARK-62827: functional dependency applies above a broadcast join that has lost the " +
+        s"partition column, $splits per bucket") {
+      createCustomersWithFD(Array(bucket(4, "sk")), numRowsPerSplit = rowsPerSplit)
+      createSales(Array(bucket(4, "customer_sk")), numRowsPerSplit = rowsPerSplit)
+      createTable("tiers",
+        Array(Column.create("name", StringType), Column.create("tier", LongType)), Array.empty)
+      sql("INSERT INTO testcat.ns.tiers VALUES ('n0', 1), ('n1', 2)")
+      val joined = "(SELECT c.id, c.name, s.amount FROM testcat.ns.customers c " +
+        "JOIN testcat.ns.sales s ON c.sk = s.customer_sk) j"
+      Seq(
+        s"$joined JOIN testcat.ns.tiers t ON j.name = t.name",
+        s"testcat.ns.tiers t JOIN $joined ON j.name = t.name",
+        s"$joined LEFT JOIN testcat.ns.tiers t ON j.name = t.name").foreach { from =>
+        checkFDShuffles(
+          "SELECT /*+ BROADCAST(t) */ j.id, t.tier, SUM(j.amount) " +
+            s"FROM $from GROUP BY j.id, t.tier",
+          fdOff = 1, fdOn = 0)()
+      }
+
+      // Without a join on `sk` below, nothing has brought the splits of a bucket together yet. The
+      // condition keeps `sk` in the scan.
+      val scanned = "(SELECT id, name FROM testcat.ns.customers WHERE sk % 100 < 50) j"
+      Seq(
+        s"$scanned JOIN testcat.ns.tiers t ON j.name = t.name",
+        s"testcat.ns.tiers t JOIN $scanned ON j.name = t.name").foreach { from =>
+        checkFDShuffles(
+          s"SELECT /*+ BROADCAST(t) */ j.id, t.tier, COUNT(*) FROM $from GROUP BY j.id, t.tier",
+          fdOff = 1, fdOn = 0) { plan =>
+          assert(collectAllGroupPartitions(plan).nonEmpty == (rowsPerSplit == 1), plan)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62827: functional dependency applies on top of a one-side shuffled join") {
+    createCustomersWithFD(Array(bucket(4, "sk")))
+    createSales(Array.empty)
+    withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
+      checkFDShuffles(salesByCustomerIdQuery, fdOff = 2, fdOn = 1) { plan =>
+        assert(collectAllShuffles(plan).forall(
+          _.outputPartitioning.isInstanceOf[KeyedPartitioning]), plan)
+      }
+    }
+  }
+
+  test("SPARK-62827: functional dependency applies on top of a join with reduced buckets") {
+    createSales(Array(bucket(8, "customer_sk")))
+    // 4 reduces one side only, and 12 reduces both sides onto a third number of buckets.
+    Seq(4, 12).foreach { numBuckets =>
+      withTable("testcat.ns.customers") {
+        createCustomersWithFD(Array(bucket(numBuckets, "sk")))
+        withSQLConf(
+            SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true") {
+          checkFDShuffles(salesByCustomerIdQuery, fdOff = 1, fdOn = 0)()
+        }
+      }
+    }
+  }
+
+  test("SPARK-62827: functional dependency does not apply to a bucketed layout") {
+    def checkKept(query: String = customersByIdQueries.head, shuffles: Int = 1): Unit = {
+      checkFDShuffles(query, fdOff = shuffles, fdOn = shuffles)()
+      sql("DROP TABLE testcat.ns.customers")
+    }
+
+    // `sk -> id` says nothing about rows that share an id.
+    createCustomersWithFD(Array(bucket(4, "sk")), sources = Seq("sk"), target = "id")
+    checkKept()
+
+    // Not trusted.
+    createCustomersWithFD(Array(bucket(4, "sk")), rely = false)
+    checkKept()
+
+    // `name` is a partition key that `id` is not declared to determine.
+    createCustomersWithFD(Array(bucket(4, "sk"), identity("name")))
+    checkKept("SELECT id, MAX(sk), MAX(name) FROM testcat.ns.customers GROUP BY id")
+
+    // On the null-extended side the columns are NULL whatever the other columns are.
+    createCustomersWithFD(Array(bucket(4, "sk")))
+    createSales(Array(bucket(4, "customer_sk")))
+    checkKept("SELECT c.id, SUM(s.amount) FROM testcat.ns.sales s " +
+      "LEFT JOIN testcat.ns.customers c ON c.sk = s.customer_sk GROUP BY c.id")
+  }
+
+  test("SPARK-62827: a join does not take a functional dependency as co-partitioning") {
+    // The inner join is laid out on `sk`, which the projection above it drops. `id -> sk` makes
+    // that layout cluster the rows by `id`, but the other side of the outer join cannot be laid
+    // out to match, so both sides are shuffled on `id`.
+    createCustomersWithFD(Array(bucket(4, "sk")))
+    createTable("vips", Array(Column.create("id", StringType), Column.create("tier", LongType)),
+      Array.empty)
+    sql("INSERT INTO testcat.ns.vips VALUES ('c1', 1), ('c5', 2), ('c9', 3), ('x', 4)")
+
+    Seq(Array[Transform](bucket(4, "customer_sk")) -> 2, Array.empty[Transform] -> 4).foreach {
+      case (salesPartitions, shuffles) =>
+        withTable("testcat.ns.sales") {
+          createSales(salesPartitions)
+          Seq("JOIN", "LEFT JOIN", "FULL OUTER JOIN").foreach { join =>
+            checkFDShuffles(
+              "SELECT c.id, c.amount, v.tier FROM " +
+                "(SELECT c.id, s.amount FROM testcat.ns.customers c " +
+                "JOIN testcat.ns.sales s ON c.sk = s.customer_sk) c " +
+                s"$join testcat.ns.vips v ON c.id = v.id",
+              fdOff = shuffles, fdOn = shuffles)()
+          }
+        }
+    }
+  }
+
+  test("SPARK-62827: a join on the source of a functional dependency with different layouts") {
+    // `customers` is clustered by `id` through `id -> sk`, but no layout of `vips` matches it.
+    createCustomersWithFD(Array(bucket(4, "sk")))
+    val query = "SELECT c.id, c.sk, v.tier FROM testcat.ns.customers c " +
+      "JOIN testcat.ns.vips v ON c.id = v.id"
+
+    // `vips` is laid out on the join key, so `customers` can be shuffled to match it, or on a
+    // column that is not a join key, so both sides are shuffled.
+    Seq(identity("id") -> 1, bucket(4, "tier") -> 2).foreach { case (transform, oneSide) =>
+      withTable("testcat.ns.vips") {
+        createTable("vips",
+          Array(Column.create("id", StringType), Column.create("tier", LongType)),
+          Array(transform))
+        sql("INSERT INTO testcat.ns.vips VALUES ('c1', 1), ('c5', 2), ('c9', 3), ('x', 4)")
+        Seq("false" -> 2, "true" -> oneSide).foreach { case (shuffleOneSide, shuffles) =>
+          withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> shuffleOneSide) {
+            checkFDShuffles(query, fdOff = shuffles, fdOn = shuffles)()
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62827: functional dependency keeps a repartition on top of a storage layout") {
+    // Both layouts cluster the rows by `id`, but on a partition count the user did not ask for.
+    Seq(identity("sk"), bucket(4, "sk")).foreach { transform =>
+      withTable("testcat.ns.customers") {
+        createCustomersWithFD(Array(transform))
+        Seq("REPARTITION(id)", "REPARTITION(3, id)").foreach { hint =>
+          checkFDShuffles(
+            s"SELECT /*+ $hint */ id, sk FROM testcat.ns.customers", fdOff = 1, fdOn = 1)()
+        }
+      }
+    }
+  }
+
+  test("SPARK-62827: functional dependency has no layout to use without V2 bucketing") {
+    createCustomersWithFD(Array(bucket(4, "sk")))
+    withSQLConf(SQLConf.V2_BUCKETING_ENABLED.key -> "false") {
+      customersByIdQueries.foreach(checkFDShuffles(_, fdOff = 1, fdOn = 1)())
+    }
+  }
+
+  test("SPARK-62827: null-aware hash partitioning does not satisfy a functional dependency") {
+    // `id -> sk` holds, and `sk` is NULL for the id 'none', which has many rows. Spreading NULL
+    // join keys puts them on several partitions, so grouping by `id` has to shuffle again.
+    createCustomersWithFD(Array.empty)
+    sql("INSERT INTO testcat.ns.customers " +
+      "SELECT CAST(NULL AS BIGINT), 'none', 'n' FROM range(0, 200, 1, 4)")
+    createSales(Array.empty)
+    val query = "SELECT c.id, COUNT(*), SUM(s.amount) FROM testcat.ns.customers c " +
+      "LEFT JOIN testcat.ns.sales s ON c.sk = s.customer_sk GROUP BY c.id"
+
+    Seq(true -> 3, false -> 2).foreach { case (spreadNulls, fdOn) =>
+      withSQLConf(SQLConf.SHUFFLE_SPREAD_NULL_JOIN_KEYS_ENABLED.key -> spreadNulls.toString) {
+        checkFDShuffles(query, fdOff = 3, fdOn = fdOn) { plan =>
+          assert(collectAllShuffles(plan).exists(
+            _.outputPartitioning.isInstanceOf[physical.NullAwareHashPartitioning]) == spreadNulls)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62827: AQE coalesces the shuffle a functional dependency relies on") {
+    createCustomersWithFD(Array.empty)
+    createSales(Array.empty)
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "true",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "10",
+        SQLConf.FUNCTIONAL_DEPENDENCY_OPTIMIZATION_ENABLED.key -> "true") {
+      val df = sql(salesByCustomerIdQuery)
+      df.collect()
+      val plan = df.queryExecution.executedPlan
+      assert(collectAllShuffles(plan).size == 2, plan)
+      val reads = collect(plan) { case r: AQEShuffleReadExec => r }
+      assert(reads.nonEmpty && reads.forall(_.hasCoalescedPartition), plan)
     }
   }
 

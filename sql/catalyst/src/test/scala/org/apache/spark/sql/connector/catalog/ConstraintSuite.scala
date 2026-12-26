@@ -18,7 +18,7 @@
 package org.apache.spark.sql.connector.catalog
 
 import org.apache.spark.{SparkFunSuite, SparkIllegalArgumentException}
-import org.apache.spark.sql.connector.catalog.constraints.Constraint
+import org.apache.spark.sql.connector.catalog.constraints.{Constraint, FunctionalDependency}
 import org.apache.spark.sql.connector.catalog.constraints.Constraint.ValidationStatus
 import org.apache.spark.sql.connector.expressions.{Expression, FieldReference, LiteralValue, NamedReference}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
@@ -172,5 +172,85 @@ class ConstraintSuite extends SparkFunSuite {
     val fk = Constraint.foreignKey(
       "fk.1", columns, Identifier.of(Array("ns"), "t"), columns).build()
     assert(fk.toDDL == "CONSTRAINT `fk.1` FOREIGN KEY (a) REFERENCES ns.t (a) ENFORCED NORELY")
+  }
+
+  test("FUNCTIONAL DEPENDENCY constraint toDDL and validation") {
+    import org.apache.spark.sql.connector.expressions.SortDirection
+
+    val fd1 = Constraint.functionalDependency(
+        "fd_post_author",
+        FieldReference(Seq("post_id")),
+        FieldReference(Seq("user_id")))
+      .validationStatus(ValidationStatus.UNVALIDATED)
+      .rely(true)
+      .build()
+    assert(fd1.sources() === Array(FieldReference(Seq("post_id"))))
+    assert(fd1.target() == FieldReference(Seq("user_id")))
+    assert(fd1.direction() == null)
+    assert(!fd1.enforced())
+    assert(fd1.rely())
+    assert(fd1.validationStatus() == ValidationStatus.UNVALIDATED)
+    assert(fd1.toDDL ==
+      "CONSTRAINT fd_post_author FUNCTIONAL DEPENDENCY (post_id -> user_id) NOT ENFORCED RELY")
+
+    val fd2 = Constraint.functionalDependency(
+        "fd_ts_date",
+        FieldReference(Seq("ts")),
+        FieldReference(Seq("dt")))
+      .direction(SortDirection.ASCENDING)
+      .validationStatus(ValidationStatus.VALID)
+      .rely(false)
+      .build()
+    assert(fd2.direction() == SortDirection.ASCENDING)
+    assert(fd2.toDDL ==
+      "CONSTRAINT fd_ts_date FUNCTIONAL DEPENDENCY (ts -> dt ASC) NOT ENFORCED NORELY")
+
+    val fd3 = Constraint.functionalDependency(
+        "fd_ts_rev",
+        FieldReference(Seq("ts")),
+        FieldReference(Seq("rev_ts")))
+      .direction(SortDirection.DESCENDING)
+      .build()
+    assert(fd3.direction() == SortDirection.DESCENDING)
+    assert(fd3.toDDL ==
+      "CONSTRAINT fd_ts_rev FUNCTIONAL DEPENDENCY (ts -> rev_ts DESC) NOT ENFORCED NORELY")
+
+    checkError(
+      exception = intercept[SparkIllegalArgumentException](
+        Constraint.functionalDependency(
+          "fd_same", FieldReference(Seq("a")), FieldReference(Seq("a"))).build()),
+      condition = "INTERNAL_ERROR",
+      parameters = Map(
+        "message" -> "Source and target columns must not be equal in FUNCTIONAL DEPENDENCY"))
+  }
+
+  test("FUNCTIONAL DEPENDENCY constraint with several source columns") {
+    import org.apache.spark.sql.connector.expressions.SortDirection
+
+    def ref(name: String): NamedReference = FieldReference(Seq(name))
+    def builder(sources: String*): FunctionalDependency.Builder =
+      Constraint.functionalDependency("fd", sources.map(ref).toArray, ref("c"))
+
+    val fd = builder("a", "b d").rely(true).build()
+    assert(fd.sources() === Array(ref("a"), ref("b d")))
+    assert(fd.toDDL == "CONSTRAINT fd FUNCTIONAL DEPENDENCY (a, `b d` -> c) NOT ENFORCED RELY")
+    assert(fd == builder("a", "b d").rely(true).build())
+    assert(fd.hashCode() == builder("a", "b d").rely(true).build().hashCode())
+    assert(fd != builder("a").rely(true).build())
+    assert(builder("a").build() ==
+      Constraint.functionalDependency("fd", ref("a"), ref("c")).build())
+
+    Seq(
+      builder() -> "Source columns can't be null or empty in FUNCTIONAL DEPENDENCY",
+      builder("a", "c") -> "Source and target columns must not be equal in FUNCTIONAL DEPENDENCY",
+      builder("a", "b", "a") -> "Source columns must not repeat in FUNCTIONAL DEPENDENCY",
+      builder("a", "b").direction(SortDirection.ASCENDING) ->
+        "An ordered FUNCTIONAL DEPENDENCY must have a single source column"
+    ).foreach { case (invalid, message) =>
+      checkError(
+        exception = intercept[SparkIllegalArgumentException](invalid.build()),
+        condition = "INTERNAL_ERROR",
+        parameters = Map("message" -> message))
+    }
   }
 }

@@ -31,7 +31,9 @@ import org.apache.spark.sql.execution._
 object ValidateRequirements extends Logging {
 
   def validate(plan: SparkPlan, requiredDistribution: Distribution): Boolean = {
-    validate(plan) && plan.outputPartitioning.satisfies(requiredDistribution)
+    validate(plan) &&
+      (plan.outputPartitioning.satisfies(requiredDistribution) ||
+        FunctionalDependencyHelper.satisfiesDistribution(plan, requiredDistribution))
   }
 
   def validate(plan: SparkPlan): Boolean = {
@@ -60,8 +62,11 @@ object ValidateRequirements extends Logging {
 
     val satisfied = children.zip(requiredChildDistributions.zip(requiredChildOrderings)).forall {
       case (child, (distribution, ordering))
-          if (!clusteredMultiChild && !child.outputPartitioning.satisfies(distribution))
-            || !SortOrder.orderingSatisfies(child.outputOrdering, ordering) =>
+          if (!clusteredMultiChild &&
+              !child.outputPartitioning.satisfies(distribution) &&
+              !FunctionalDependencyHelper.satisfiesDistribution(child, distribution))
+            || (!SortOrder.orderingSatisfies(child.outputOrdering, ordering) &&
+              !FunctionalDependencyHelper.satisfiesOrdering(child, ordering)) =>
         logDebug(s"ValidateRequirements failed: $distribution, $ordering\n$plan")
         false
       case _ => true

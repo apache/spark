@@ -3944,6 +3944,127 @@ class EnsureRequirementsSuite extends SharedSparkSession {
 
   private def groupPartitionsNodes(plan: SparkPlan): Seq[GroupPartitionsExec] =
     plan.collect { case g: GroupPartitionsExec => g }
+
+  test("SPARK-62827: EnsureRequirements eliminates shuffles and sorts using explicit trusted FDs") {
+    import java.util.Collections
+    import org.apache.spark.sql.connector.catalog.{Column, InMemoryTable}
+    import org.apache.spark.sql.connector.catalog.constraints.Constraint
+    import org.apache.spark.sql.connector.catalog.constraints.Constraint.ValidationStatus
+    import org.apache.spark.sql.connector.expressions.{FieldReference, SortDirection => V2SortDir}
+
+    val postId = AttributeReference("post_id", IntegerType)()
+    val userId = AttributeReference("user_id", IntegerType)()
+    val ts = AttributeReference("ts", IntegerType)()
+    val dt = AttributeReference("dt", IntegerType)()
+
+    val fdPostUser = Constraint.functionalDependency(
+        "fd_post_user", FieldReference(Seq("post_id")), FieldReference(Seq("user_id")))
+      .validationStatus(ValidationStatus.UNVALIDATED)
+      .rely(true)
+      .build()
+    val fdTsDtAsc = Constraint.functionalDependency(
+        "fd_ts_dt_asc", FieldReference(Seq("ts")), FieldReference(Seq("dt")))
+      .direction(V2SortDir.ASCENDING)
+      .validationStatus(ValidationStatus.UNVALIDATED)
+      .rely(true)
+      .build()
+
+    val table = new InMemoryTable(
+      name = "fd_unit_test",
+      columns = Array(
+        Column.create("post_id", IntegerType),
+        Column.create("user_id", IntegerType),
+        Column.create("ts", IntegerType),
+        Column.create("dt", IntegerType)),
+      partitioning = Array.empty,
+      properties = Collections.emptyMap(),
+      constraints = Array(fdPostUser, fdTsDtAsc))
+
+    val scan = BatchScanExec(
+      output = Seq(postId, userId, ts, dt),
+      scan = null,
+      runtimeFilters = Seq.empty,
+      table = table)
+
+    // 1. Redundant REPARTITION_BY_COL shuffle is removed before distribution/ordering rules.
+    val hashByUser = ShuffleExchangeExec(HashPartitioning(Seq(userId), 5), scan, REPARTITION_BY_COL)
+    val redundantRepart =
+      ShuffleExchangeExec(HashPartitioning(Seq(postId), 5), hashByUser, REPARTITION_BY_COL)
+    val consumerOnPost = parentRequiring(redundantRepart, ClusteredDistribution(Seq(postId)))
+
+    withSQLConf(SQLConf.FUNCTIONAL_DEPENDENCY_OPTIMIZATION_ENABLED.key -> "true") {
+      val planned = EnsureRequirements.apply(consumerOnPost)
+      assert(planned.collect { case s: ShuffleExchangeExec => s }.size == 1)
+      assert(ValidateRequirements.validate(planned))
+    }
+
+    withSQLConf(SQLConf.FUNCTIONAL_DEPENDENCY_OPTIMIZATION_ENABLED.key -> "false") {
+      val planned = EnsureRequirements.apply(consumerOnPost)
+      assert(planned.collect { case s: ShuffleExchangeExec => s }.size == 2)
+      assert(ValidateRequirements.validate(planned))
+    }
+
+    // 2. Ordered FD eliminates both range shuffle and local SortExec.
+    val rangeByTs = ShuffleExchangeExec(
+      RangePartitioning(Seq(SortOrder(ts, Ascending, NullsFirst, Seq.empty)), 5),
+      scan,
+      REPARTITION_BY_COL)
+    val sortedByTs = SortExec(
+      Seq(SortOrder(ts, Ascending, NullsFirst, Seq.empty)), global = false, child = rangeByTs)
+    val consumerOnDtOrder = DummySparkPlan(
+      children = Seq(sortedByTs),
+      requiredChildDistribution =
+        Seq(OrderedDistribution(Seq(SortOrder(dt, Ascending, NullsFirst, Seq.empty)))),
+      requiredChildOrdering =
+        Seq(Seq(SortOrder(dt, Ascending, NullsFirst, Seq.empty))))
+
+    withSQLConf(SQLConf.FUNCTIONAL_DEPENDENCY_OPTIMIZATION_ENABLED.key -> "true") {
+      val planned = EnsureRequirements.apply(consumerOnDtOrder)
+      assert(planned.collect { case s: ShuffleExchangeExec => s }.size == 1)
+      assert(planned.collect { case s: SortExec => s }.size == 1)
+      assert(ValidateRequirements.validate(planned))
+    }
+  }
+
+  test("SPARK-62827: an ordered FD followed by more sort keys needs the exact reverse FD") {
+    import java.util.Collections
+    import org.apache.spark.sql.connector.catalog.{Column, InMemoryTable}
+    import org.apache.spark.sql.connector.catalog.constraints.Constraint
+    import org.apache.spark.sql.connector.expressions.{FieldReference, NamedReference}
+    import org.apache.spark.sql.connector.expressions.{SortDirection => V2SortDir}
+
+    val Seq(ts, dt, x) = Seq("ts", "dt", "x").map(AttributeReference(_, IntegerType)())
+    def ref(name: String): NamedReference = FieldReference(Seq(name))
+    def asc(attrs: Attribute*): Seq[SortOrder] =
+      attrs.map(SortOrder(_, Ascending, NullsFirst, Seq.empty))
+
+    // Sorted by `ts, x`, the rows are sorted by `dt, x` only if one `dt` has a single `ts`.
+    Seq(Seq("dt") -> 1, Seq("dt", "x") -> 2).foreach { case (reverseSources, numSorts) =>
+      val constraints = Array[Constraint](
+        Constraint.functionalDependency("fd", ref("ts"), ref("dt"))
+          .direction(V2SortDir.ASCENDING).rely(true).build(),
+        Constraint.functionalDependency("reverse", reverseSources.map(ref).toArray, ref("ts"))
+          .rely(true).build())
+      val scan = BatchScanExec(
+        output = Seq(ts, dt, x),
+        scan = null,
+        runtimeFilters = Seq.empty,
+        table = new InMemoryTable(
+          name = "fd_reverse_test",
+          columns = Array("ts", "dt", "x").map(Column.create(_, IntegerType)),
+          partitioning = Array.empty,
+          properties = Collections.emptyMap(),
+          constraints = constraints))
+      val plan = DummySparkPlan(
+        children = Seq(SortExec(asc(ts, x), global = false, child = scan)),
+        requiredChildDistribution = Seq(UnspecifiedDistribution),
+        requiredChildOrdering = Seq(asc(dt, x)))
+      withSQLConf(SQLConf.FUNCTIONAL_DEPENDENCY_OPTIMIZATION_ENABLED.key -> "true") {
+        val planned = EnsureRequirements.apply(plan)
+        assert(planned.collect { case s: SortExec => s }.size == numSorts, planned)
+      }
+    }
+  }
 }
 
 private case class DummyLeafSafeForKWayMerge(
