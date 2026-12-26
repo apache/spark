@@ -918,6 +918,12 @@ private[spark] class SparkSubmit extends Logging {
     for (jar <- childClasspath) {
       addJarToClasspath(jar, loader)
     }
+    // A missing or remote jar above is logged by DependencyUtils, whose first log call
+    // re-initializes logging as a non-interpreter; reset again so the main class (e.g. a shell)
+    // initializes it as itself.
+    if (uninitLog) {
+      Logging.uninitialize()
+    }
 
     var mainClass: Class[_] = null
 
