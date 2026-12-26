@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.execution.joins
 
+import org.apache.spark.TaskContext
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
@@ -108,7 +109,9 @@ case class BroadcastNestedLoopJoinExec(
 
   @transient private lazy val boundCondition = {
     if (condition.isDefined) {
-      Predicate.create(condition.get, streamed.output ++ broadcast.output).eval _
+      val predicate = Predicate.create(condition.get, streamed.output ++ broadcast.output)
+      predicate.initialize(TaskContext.getPartitionId())
+      predicate.eval _
     } else {
       (r: InternalRow) => true
     }
