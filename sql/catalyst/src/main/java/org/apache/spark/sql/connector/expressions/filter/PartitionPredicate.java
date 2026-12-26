@@ -17,6 +17,9 @@
 
 package org.apache.spark.sql.connector.expressions.filter;
 
+import java.util.Arrays;
+import java.util.stream.Collectors;
+
 import org.apache.spark.annotation.Evolving;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.connector.catalog.Table;
@@ -92,4 +95,16 @@ public abstract class PartitionPredicate extends Predicate {
    * @return true if the partition represented by these keys satisfies this predicate.
    */
   public abstract boolean eval(InternalRow partitionKey);
+
+  /**
+   * Returns this predicate's name and the partition fields it references, such as
+   * {@code PARTITION_PREDICATE(years(ts))}. Subclasses can override it to show more.
+   */
+  @Override
+  public String toString() {
+    // The inherited toString renders this predicate with describe(), which defaults to toString.
+    return NAME + "(" + Arrays.stream(references())
+      .map(NamedReference::describe)
+      .collect(Collectors.joining(", ")) + ")";
+  }
 }
