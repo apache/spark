@@ -1680,6 +1680,11 @@
           "<query> is not a valid relation for SQL with references"
         ]
       },
+      "INVALID_UUID_LITERAL_LENGTH" : {
+        "message" : [
+          "A UUID literal must contain exactly 16 bytes, but received <length> bytes."
+        ]
+      },
       "INVALID_WITH_RELATION_REFERENCE" : {
         "message" : [
           "Invalid WithRelation reference"
