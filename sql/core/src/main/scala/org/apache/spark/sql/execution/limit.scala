@@ -322,7 +322,7 @@ case class TakeOrderedAndProjectExec(
   // A sort order that reads a file is compared only in tasks: the merge of `takeOrdered` runs on
   // the scheduler's thread, which neither has the session's SQL configuration nor should read
   // files. A read in a subquery of the sort order runs in the subquery's own plan.
-  private lazy val sortOrderReadsFile =
+  private[execution] lazy val sortOrderReadsFile =
     sortOrder.exists(o => LoadFileContent.readsFileInExpression(o))
 
   override def executeCollect(): Array[InternalRow] = if (sortOrderReadsFile) {
