@@ -381,6 +381,20 @@ class CSVOptions(
     writerSettings.setEmptyValue(emptyValueInWrite)
     writerSettings.setSkipEmptyLines(true)
     writerSettings.setQuoteAllFields(quoteAll)
+    // uniVocity only checks for a complete delimiter within a field. When its first character
+    // repeats, a prefix at the end of the field can consume part of the next delimiter
+    // (e.g. "a|" followed by "||"). Triggers also quote unambiguous values such as "a|b".
+    if (!quoteAll && quote != '\u0000' && delimiter.length > 1 &&
+        delimiter.indexOf(delimiter.head, 1) >= 0) {
+      // uniVocity 2.9.1 stores the largest trigger plus one in a char. Avoid overflow
+      // without turning a bare null into a quoted empty string.
+      if (delimiter.head == Char.MaxValue) {
+        writerSettings.setQuoteAllFields(true)
+        writerSettings.setQuoteNulls(nullValue != null && nullValue.nonEmpty)
+      } else {
+        writerSettings.setQuotationTriggers(delimiter.head)
+      }
+    }
     writerSettings.setQuoteEscapingEnabled(escapeQuotes)
     writerSettings.setErrorContentLength(maxErrorContentLength)
     writerSettings
