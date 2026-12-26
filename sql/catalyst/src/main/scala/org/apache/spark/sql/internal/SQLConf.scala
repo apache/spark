@@ -10510,6 +10510,37 @@ object SQLConf {
     .booleanConf
     .createWithDefault(false)
 
+  object MathImplementation extends Enumeration {
+    val LEGACY, STRICT = Value
+  }
+
+  val MATH_IMPLEMENTATION =
+    buildConf("spark.sql.math.implementation")
+      .internal()
+      .doc("The Java class that computes the math functions that have a java.lang.StrictMath " +
+        "variant. LEGACY keeps the behavior of Spark 4.4: sin, cos, tan, cot, sec, csc, tanh " +
+        "and cbrt call java.lang.Math, and exp, expm1, log, ln, log2, log10, log1p, the " +
+        "two-argument log, power, asinh, acosh and atanh call java.lang.StrictMath. " +
+        "STRICT makes all of them call java.lang.StrictMath, so that their results are the " +
+        "same on every platform for a given JDK. The other functions, such as sinh, cosh, asin, " +
+        "acos, atan, atan2 and hypot, call java.lang.Math in both modes. The JVM can replace " +
+        "java.lang.Math with intrinsics, which are faster where the JVM has them but whose " +
+        "results can differ in the last bits between CPU architectures and JDK versions. " +
+        "STRICT can make a query " +
+        "that spends its time in sin, cos or tan run 1.2 to 3.5 times slower, and on JDK 25 " +
+        "java.lang.StrictMath allocates a small array on each call of these functions. A " +
+        "function reads this config when its expression is created, so the interpreted " +
+        "function and the generated code agree. A generation expression or a CHECK " +
+        "constraint stored with a table uses the default, whatever a writing session sets, " +
+        "unless spark.sql.legacy.useCurrentConfigsForGeneratedColumn or " +
+        "spark.sql.legacy.useCurrentConfigsForCheckConstraint reads it under the session. " +
+        "With STRICT, a data source does not receive sin, cos, tan, cot, tanh and cbrt in a " +
+        "pushed-down expression.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .enumConf(MathImplementation)
+      .createWithDefault(MathImplementation.LEGACY)
+
   val LEGACY_UNIFORM_INTEGRAL_TRUNCATE =
     buildConf("spark.sql.legacy.uniformIntegralTruncate")
       .internal()

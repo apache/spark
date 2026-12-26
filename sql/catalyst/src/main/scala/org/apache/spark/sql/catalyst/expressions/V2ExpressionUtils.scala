@@ -464,7 +464,7 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
       case "FLOOR" => convertUnaryExpr(expr, Floor(_))
       case "CEIL" => convertUnaryExpr(expr, Ceil(_))
       case "ROUND" => convertBinaryExpr(expr, Round(_, _, ansiEnabled = true))
-      case "CBRT" => convertUnaryExpr(expr, Cbrt)
+      case "CBRT" => convertUnaryExpr(expr, Cbrt(_))
       case "DEGREES" => convertUnaryExpr(expr, ToDegrees)
       case "RADIANS" => convertUnaryExpr(expr, ToRadians)
       case "SIGN" => convertUnaryExpr(expr, Signum)
@@ -478,13 +478,13 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
 
   private def convertTrigonometricFunc(expr: GeneralScalarExpression): Option[Expression] = {
     expr.name match {
-      case "SIN" => convertUnaryExpr(expr, Sin)
+      case "SIN" => convertUnaryExpr(expr, Sin(_))
       case "SINH" => convertUnaryExpr(expr, Sinh)
-      case "COS" => convertUnaryExpr(expr, Cos)
+      case "COS" => convertUnaryExpr(expr, Cos(_))
       case "COSH" => convertUnaryExpr(expr, Cosh)
-      case "TAN" => convertUnaryExpr(expr, Tan)
-      case "TANH" => convertUnaryExpr(expr, Tanh)
-      case "COT" => convertUnaryExpr(expr, Cot)
+      case "TAN" => convertUnaryExpr(expr, Tan(_))
+      case "TANH" => convertUnaryExpr(expr, Tanh(_))
+      case "COT" => convertUnaryExpr(expr, Cot(_))
       case "ASIN" => convertUnaryExpr(expr, Asin)
       case "ASINH" => convertUnaryExpr(expr, Asinh)
       case "ACOS" => convertUnaryExpr(expr, Acos)

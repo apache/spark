@@ -56,6 +56,7 @@ object StoredExpressionText {
     val c = new SQLConf
     Analyzer.retainResolutionConfigsForAnalysis(newConf = c, existingConf = session)
     c.setConfString(SQLConf.ANSI_ENABLED.key, "true")
+    pinMathImplementation(c)
     c.setConfString(SQLConf.SESSION_LOCAL_TIMEZONE.key, session.sessionLocalTimeZone)
     c.setConfString(SQLConf.CASE_SENSITIVE.key, session.caseSensitiveAnalysis.toString)
     c.setConf(SQLConf.TIMESTAMP_TYPE, session.getConf(SQLConf.TIMESTAMP_TYPE))
@@ -64,6 +65,23 @@ object StoredExpressionText {
     c.setConf(SQLConf.TIME_TYPE_ENABLED, session.isTimeTypeEnabled)
     c
   }
+
+  /**
+   * Sets `spark.sql.math.implementation` in `c` to its default, so that the math functions of a
+   * stored text give the same results whatever the writing session sets.
+   */
+  private def pinMathImplementation(c: SQLConf): SQLConf = {
+    c.setConf(SQLConf.MATH_IMPLEMENTATION, SQLConf.MATH_IMPLEMENTATION.defaultValue.get)
+    c
+  }
+
+  /**
+   * Runs `body` under the active session's settings, except that
+   * `spark.sql.math.implementation` has its default value. For converting a stored V2 expression
+   * or predicate, which builds the math functions.
+   */
+  private[sql] def withPinnedMathImplementation[T](body: => T): T =
+    SQLConf.withExistingConf(pinMathImplementation(SQLConf.get.clone()))(body)
 
   /**
    * Parses `text` under [[conf]]. A text these settings cannot parse is parsed under the active
