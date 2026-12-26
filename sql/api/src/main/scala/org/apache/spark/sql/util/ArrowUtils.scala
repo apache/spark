@@ -700,7 +700,7 @@ private[sql] object ArrowUtils {
   private[sql] def isUuidStorageField(field: Field): Boolean = field.getType match {
     case b: ArrowType.FixedSizeBinary =>
       b.getByteWidth == 16 &&
-        field.getMetadata.get(ArrowType.ExtensionType.EXTENSION_METADATA_KEY_NAME) == "arrow.uuid"
+      field.getMetadata.get(ArrowType.ExtensionType.EXTENSION_METADATA_KEY_NAME) == "arrow.uuid"
     case _ => false
   }
 

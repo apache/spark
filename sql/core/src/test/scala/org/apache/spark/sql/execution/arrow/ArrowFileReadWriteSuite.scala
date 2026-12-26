@@ -27,7 +27,9 @@ import org.apache.arrow.vector.ipc.ArrowFileWriter
 import org.apache.arrow.vector.types.pojo.{ArrowType, Field, FieldType}
 
 import org.apache.spark.SparkUnsupportedOperationException
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.functions._
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.UuidType
 import org.apache.spark.sql.util.ArrowUtils
@@ -60,6 +62,21 @@ class ArrowFileReadWriteSuite extends SharedSparkSession {
         },
         condition = "UNSUPPORTED_ARROWTYPE",
         parameters = Map("typeName" -> other.getType.toString))
+    }
+  }
+
+  test("SPARK-62609: loading an Arrow file with UUID values requires the preview") {
+    val path = new File(tempDataPath, "uuid.arrowfile").toPath
+    val id = "00112233-4455-6677-8899-aabbccddeeff"
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val df = spark.sql(s"SELECT UUID '$id' AS id")
+      ArrowFileReadWrite.save(df, path)
+      checkAnswer(ArrowFileReadWrite.load(spark, path), df)
+    }
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[AnalysisException](ArrowFileReadWrite.load(spark, path)),
+        condition = "UNSUPPORTED_UUID_TYPE")
     }
   }
 

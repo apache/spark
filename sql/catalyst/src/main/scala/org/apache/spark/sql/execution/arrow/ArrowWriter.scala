@@ -90,8 +90,6 @@ object ArrowWriter {
         new DecimalWriter(vector, precision, scale)
       case (StringType, vector: VarCharVector) => new StringWriter(vector)
       case (StringType, vector: LargeVarCharVector) => new LargeStringWriter(vector)
-      case (UuidType, vector: UuidVector) => new UuidWriter(vector, vector.getUnderlyingVector)
-      case (UuidType, vector: FixedSizeBinaryVector) => new UuidWriter(vector, vector)
       case (BinaryType, vector: VarBinaryVector) => new BinaryWriter(vector)
       case (BinaryType, vector: LargeVarBinaryVector) => new LargeBinaryWriter(vector)
       case (DateType, vector: DateDayVector) => new DateWriter(vector)
@@ -370,7 +368,7 @@ private[arrow] class LargeStringWriter(
   }
 }
 
-private[arrow] class UuidWriter(
+private[sql] class UuidWriter(
     val valueVector: ValueVector,
     storage: FixedSizeBinaryVector) extends ArrowFieldWriter {
 

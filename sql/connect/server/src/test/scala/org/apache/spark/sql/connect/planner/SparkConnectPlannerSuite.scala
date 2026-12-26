@@ -861,6 +861,28 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     assert(e.getCondition === "INVALID_COLUMN_OR_FIELD_DATA_TYPE")
   }
 
+  test("SPARK-62609: UUID uploads require the preview before projection") {
+    val schema = new StructType().add("ids", ArrayType(UuidType))
+    val rows = Seq(InternalRow(new GenericArrayData(Array[scala.Any](new Array[Byte](16), null))))
+    val relations = Seq(
+      createLocalRelationProto(schema, rows),
+      createLocalRelationProto(DataTypeUtils.toAttributes(schema), rows, schema = Some(schema)),
+      proto.Relation
+        .newBuilder()
+        .setLocalRelation(proto.LocalRelation.newBuilder().setSchema(schema.json))
+        .build())
+    relations.foreach { relation =>
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+        checkError(
+          exception = intercept[AnalysisException](transform(relation)),
+          condition = "UNSUPPORTED_UUID_TYPE")
+      }
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+        assert(transform(relation).schema === schema)
+      }
+    }
+  }
+
   test("a LocalRelation with FILE values needs the FILE type flag") {
     // A FILE at the top level and nested in a struct field, an array element and a map value.
     val file = FileType.external
