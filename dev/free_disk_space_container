@@ -23,6 +23,15 @@ echo "=================================="
 echo "Free up disk space on CI system"
 echo "=================================="
 
+min_free_gb=60
+avail_kb=$(df -Pk / | awk 'NR==2 {print $4}')
+avail_gb=$((avail_kb / 1024 / 1024))
+df -h /
+if (( avail_gb >= min_free_gb )); then
+  echo "Free space on / is ${avail_gb} GiB (>= ${min_free_gb} GiB); skipping cleanup."
+  exit 0
+fi
+
 echo "Listing top 100 largest packages (from large to small)"
 printf "Installed-Size\tPackage\n"
 dpkg-query -Wf '${Installed-Size}\t${Package}\n' | sort -n -r | head -n 100
