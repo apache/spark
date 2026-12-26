@@ -863,6 +863,14 @@ object QueryExecution {
     // from the same values however long preparation takes.
     val unionConf = UnionConfSnapshot(sparkSession.sessionState.conf)
     val ensureRequirements = EnsureRequirements()
+    val physicalRules = sparkSession.sessionState.adaptiveRulesHolder.physicalPreparationRules
+    val nonAdaptiveRules = physicalRules.map { rule =>
+      new Rule[SparkPlan] {
+        override val ruleName: String = rule.ruleName
+        override def apply(plan: SparkPlan): SparkPlan =
+          if (plan.isInstanceOf[AdaptiveSparkPlanExec]) plan else rule(plan)
+      }
+    }
     // `AdaptiveSparkPlanExec` is a leaf node. If inserted, all the following rules will be no-op
     // as the original plan is hidden behind `AdaptiveSparkPlanExec`.
     adaptiveExecutionRule.toSeq ++
@@ -922,7 +930,9 @@ object QueryExecution {
       // Must run after `ReplaceHashWithSortAgg` and `RemoveRedundantSorts`, which decide which
       // operators rely on a scan's ordering, and before columnar transitions and codegen. A packed
       // shuffle's input width is unknown, so `EnablePipelinedShuffle` keeps such a plan regular.
-      PackV2ScanPartitions,
+      PackV2ScanPartitions) ++
+    SnapshotUnionPreparationConf.before(unionConf, nonAdaptiveRules) ++
+    Seq(
       ApplyColumnarRulesAndInsertTransitions(
         SnapshotUnionPreparationConf.after(unionConf, sparkSession.sessionState.columnarRules),
         outputsColumnar = false),

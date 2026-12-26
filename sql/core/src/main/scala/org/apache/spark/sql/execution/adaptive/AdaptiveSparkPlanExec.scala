@@ -244,11 +244,14 @@ case class AdaptiveSparkPlanExec(
   )
 
   private def optimizeQueryStage(plan: SparkPlan, isFinalStage: Boolean): SparkPlan = {
+    val candidateRules = queryStageOptimizerRules ++ (if (isFinalStage) {
+      context.session.sessionState.adaptiveRulesHolder.resultStageOptimizerRules
+    } else Nil)
     val rules = if (isFinalStage &&
         !conf.getConf(SQLConf.ADAPTIVE_EXECUTION_APPLY_FINAL_STAGE_SHUFFLE_OPTIMIZATIONS)) {
-      queryStageOptimizerRules.filterNot(_.isInstanceOf[AQEShuffleReadRule])
+      candidateRules.filterNot(_.isInstanceOf[AQEShuffleReadRule])
     } else {
-      queryStageOptimizerRules
+      candidateRules
     }
     val optimized = rules.foldLeft(plan) { case (latestPlan, rule) =>
       val applied = rule.apply(latestPlan)
@@ -1022,7 +1025,17 @@ case class AdaptiveSparkPlanExec(
           // There is already an existing ResultQueryStage created in previous `withFinalPlanUpdate`
           // e.g, when we do `df.collect` multiple times. Here we create a new result stage to
           // execute it again, as the handler function can be different.
-          val newResultStage = ResultQueryStageExec(currentStageId, optimizedPlan, resultHandler)
+          // Only regular jobs can recover a barrier whose files a prior action cleaned up.
+          val missing = optimizedPlan.exists {
+            case q: ShuffleQueryStageExec =>
+              q.shuffle.containsTag(PipelinedExchangePlacementPolicy.barrier) &&
+                !PipelinedExchangePlacementPolicy.hasOutputs(q.shuffle)
+            case _ => false
+          }
+          val nextPlan = if (missing) optimizedPlan.transformDown {
+            case s: ShuffleExchangeExec if s.pipelined => s.copy(pipelined = false)
+          } else optimizedPlan
+          val newResultStage = ResultQueryStageExec(currentStageId, nextPlan, resultHandler)
           currentStageId += 1
           setLogicalLinkForNewQueryStage(newResultStage, optimizedPlan)
           CreateStageResult(newPlan = newResultStage,

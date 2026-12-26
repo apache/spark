@@ -21,7 +21,8 @@ import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{BinaryExecNode, SparkPlan}
-import org.apache.spark.sql.execution.exchange.{CTEReuseExchange, PipelinedShuffleEligibility, ReusedExchangeExec, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.exchange._
+import org.apache.spark.sql.execution.exchange.PipelinedShuffleEligibility.{isPipelined, Shuffle}
 import org.apache.spark.sql.execution.joins.ShuffledJoin
 
 /**
@@ -30,7 +31,7 @@ import org.apache.spark.sql.execution.joins.ShuffledJoin
  * A SinglePartition candidate can extend the candidate chain into its child.
  *
  * Pipelined exchanges remain inline rather than becoming ShuffleQueryStageExec nodes, so they
- * give up AQE coalescing and skew optimization. If any shuffle would remain regular, skip the
+ * give up AQE coalescing and skew optimization. Regular prefixes not cut by a policy block the
  * rewrite: a mixed plan can lose its materialized outputs between actions, and the pipelined
  * group cannot recover those outputs. Reused exchanges and unsupported consumers also retain
  * regular execution. The shared environment gate excludes streaming, RDD and cache boundaries.
@@ -84,15 +85,16 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
     // prefix inside a running pipelined group. Keep the entire plan regular if any
     // exchange stays regular, including sibling branches and materialized query stages.
     def hasRegularPrefix(p: SparkPlan): Boolean = p match {
-      case s: ShuffleExchangeExec =>
-        (!s.pipelined && !toFlip.contains(s.id)) || hasRegularPrefix(s.child)
+      case Shuffle(s) =>
+        (!isPipelined(s) && !toFlip.contains(s.id)) || hasRegularPrefix(s.child)
       case _: CTEReuseQueryStageExec | _: CTEReuseExchange => true
+      case q: ShuffleQueryStageExec if q.isMaterialized &&
+          q.shuffle.containsTag(PipelinedExchangePlacementPolicy.barrier) => false
       case q: QueryStageExec => hasRegularPrefix(q.plan)
       case r: ReusedExchangeExec => hasRegularPrefix(r.child)
       case other => other.children.exists(hasRegularPrefix)
     }
     if (hasRegularPrefix(plan)) return plan
-    if (!PipelinedShuffleEligibility.fitsLocalCapacity(plan, toFlip.toSet)) return plan
 
     // transformDown, NOT transformUp: candidates can be nested (a SinglePartition candidate
     // above a hash candidate). transformUp rebuilds children first, so by the time it
@@ -101,11 +103,11 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
     // dropped -- leaving a regular exchange above a pipelined one, which the scheduler then
     // rejects. transformDown hands each candidate to the pattern before its subtree is
     // rebuilt, so both nested flips apply.
-    PipelinedShuffleEligibility.markExchanges(plan)(s => toFlip.contains(s.id))
+    PipelinedExchangePlacementPolicy.applyLocal(plan, toFlip.toSet, isAdaptive = true)
   }
 
-  private def isCandidate(s: ShuffleExchangeExec, shared: Set[SparkPlan]): Boolean =
-    !s.pipelined && !s.isCreatedForSubplanReuse &&
+  private def isCandidate(s: ShuffleExchangeLike, shared: Set[SparkPlan]): Boolean =
+    !isPipelined(s) && !s.isCreatedForSubplanReuse &&
       (shared.isEmpty || !shared.contains(s.canonicalized))
 
   /**
@@ -117,7 +119,7 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
       blocked: Boolean,
       shared: Set[SparkPlan],
       out: mutable.HashSet[Int]): Unit = plan match {
-    case s: ShuffleExchangeExec =>
+    case Shuffle(s) =>
       val flipped = !blocked && isCandidate(s, shared)
       if (flipped) {
         out += s.id
@@ -156,13 +158,13 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
   }
 
   /**
-   * The single eligible [[ShuffleExchangeExec]] at the top of one join input, looking
+   * The single eligible [[ShuffleExchangeLike]] at the top of one join input, looking
    * through unary non-stats-sensitive forwarders. None if the input is anything else.
    */
   private def immediateShuffleInput(
       plan: SparkPlan,
-      shared: Set[SparkPlan]): Option[ShuffleExchangeExec] = plan match {
-    case s: ShuffleExchangeExec => Some(s).filter(isCandidate(_, shared))
+      shared: Set[SparkPlan]): Option[ShuffleExchangeLike] = plan match {
+    case Shuffle(s) => Some(s).filter(isCandidate(_, shared))
     case _: QueryStageExec => None
     case p if isStatsSensitive(p) => None
     case p if p.children.size == 1 => immediateShuffleInput(p.children.head, shared)
@@ -172,7 +174,7 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
   /** Block candidates below stats consumers and operators unsupported by the channel. */
   private def isStatsSensitive(plan: SparkPlan): Boolean = plan match {
     case _: BinaryExecNode => true
-    case _: ShuffleExchangeExec => true
+    case Shuffle(_) => true
     case p if PipelinedShuffleEligibility.isUnsupportedConsumer(p) => true
     case _ => false
   }

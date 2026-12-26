@@ -19,9 +19,10 @@ package org.apache.spark.sql.execution.exchange
 
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.exchange.PipelinedShuffleEligibility.Shuffle
 
 /**
- * Opt-in (SPARK-57399). Rewrites EVERY [[ShuffleExchangeExec]] in a
+ * Opt-in (SPARK-57399). Rewrites each eligible [[ShuffleExchangeExec]] in a
  * batch physical plan to `pipelined = true`, so each shuffle is served by the in-process
  * pipelined channel manager and the concurrent-stage scheduler runs the map and reduce stages
  * together.
@@ -89,20 +90,20 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     // gate. It also requires AQE off implicitly: under AQE this rule sees no exchanges.
     if (!PipelinedShuffleEligibility.enabled(plan, conf)) return plan
 
-    val shuffles = plan.collect { case s: ShuffleExchangeExec => s }
+    val shuffles = plan.collect { case Shuffle(s) => s }
     if (shuffles.isEmpty) return plan
 
     // A reused exchange has more than one consumer; a pipelined producer cannot fan out, so
-    // leave the whole plan regular rather than produce a rejected job. Check subquery plans
-    // too (plan.exists walks the operator tree only): today no SQL shape can place a reused
-    // PIPELINED exchange there -- same-tree reuse is caught here, main-vs-subquery reuse
+    // leave the whole plan regular rather than produce a rejected job. applyLocal checks the
+    // main tree after evaluating the policy. Check subqueries separately: today no SQL shape
+    // can place a reused PIPELINED exchange there -- main-vs-subquery reuse
     // never fires because the subquery's own preparation pass (PlanSubqueries ->
     // prepareExecutedPlan, which includes this rule) flips its exchanges pipelined BEFORE
     // the outer ReuseExchangeAndSubquery compares canonical forms, and subquery-vs-subquery
     // duplication is collapsed by MergeScalarSubqueries / subquery reuse first -- but the
     // second mechanism is an accident of rule ordering and the third is optimizer behavior,
     // so this gate does not rely on either.
-    if (plan.collectWithSubqueries { case r: ReusedExchangeExec => r }.nonEmpty) {
+    if (plan.subqueriesAll.exists(_.exists(_.isInstanceOf[ReusedExchangeExec]))) {
       // Not a warning: this is a normal, expected fallback (reuse is routine optimizer output,
       // e.g. self-joins), the query still runs correctly as a regular shuffle, and the user has
       // nothing to act on. Log at DEBUG as diagnostic ("why this query did not go pipelined")
@@ -122,15 +123,12 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       return plan
     }
 
-    if (!PipelinedShuffleEligibility.fitsLocalCapacity(plan, shuffles.map(_.id).toSet)) {
-      return plan
-    }
-
-    PipelinedShuffleEligibility.markExchanges(plan)(_ => true)
+    PipelinedExchangePlacementPolicy.applyLocal(
+      plan, shuffles.map(_.id).toSet, isAdaptive = false)
   }
 
   /**
-   * True if any visible [[ShuffleExchangeExec]] in `plan` is read by an operator the channel
+   * True if any visible [[ShuffleExchangeLike]] in `plan` is read by an operator the channel
    * transport cannot serve. The unsupported operators (see class doc for why each is fatal) are
    * `CoalesceExec`, `CartesianProductExec`, and the limit operators `CollectLimitExec` /
    * `CollectTailExec` / `TakeOrderedAndProjectExec`, plus cached `AttachDistributedSequenceExec`.
@@ -138,7 +136,7 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
    */
   private[exchange] def readsShuffleThroughUnsupportedConsumer(plan: SparkPlan): Boolean = {
     def visit(p: SparkPlan, unsupportedAncestor: Boolean): Boolean = {
-      if (unsupportedAncestor && p.isInstanceOf[ShuffleExchangeExec]) {
+      if (unsupportedAncestor && Shuffle.unapply(p).isDefined) {
         true
       } else {
         val unsupported = unsupportedAncestor ||
