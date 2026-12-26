@@ -341,6 +341,11 @@
           "One or more AutoCDC flows writing to the target use a sequencing expression of type <expectedSequencingType>, which is inconsistent with the sequencing type recorded for it (recorded <recordedSequencingType>). The sequencing expression may change across incremental pipeline runs, but its result type must not, so recorded sequencing values remain comparable. Correct the conflicting flow(s) or perform a full refresh of the target table."
         ]
       },
+      "TARGET_HAS_ROWS_WITHOUT_METADATA" : {
+        "message" : [
+          "The target already contains rows but has no `<metadataColumnName>` column, so those rows have no recorded sequencing values to order incoming changes against. Perform a full refresh of the target table, which removes its existing rows."
+        ]
+      },
       "TRACK_HISTORY_DRIFT" : {
         "message" : [
           "One or more AutoCDC flows writing to the target track history on columns [<expectedTrackHistoryColumns>], which are inconsistent with the track-history columns recorded for it (recorded [<recordedTrackHistoryColumns>]). AutoCDC does not support changing the SCD Type 2 track-history columns across incremental pipeline runs. Correct the conflicting flow(s) or perform a full refresh of the target table."
