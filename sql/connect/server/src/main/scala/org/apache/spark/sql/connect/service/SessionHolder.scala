@@ -25,6 +25,7 @@ import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, Future}
 import scala.jdk.CollectionConverters._
 import scala.util.Try
+import scala.util.control.NonFatal
 
 import com.google.common.base.Ticker
 import com.google.common.cache.{Cache, CacheBuilder}
@@ -457,6 +458,23 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
     artifactManager.withResources {
       session.withActive {
         f(session)
+      }
+    }
+  }
+
+  /** Whether the client opted in to reusing this session id after the session is closed. */
+  private[connect] def allowReconnectAfterClose: Boolean = {
+    if (Utils.isTesting && session == null) {
+      // Testing-only: dummy sessions from SparkConnectTestUtils.createDummySessionHolder may
+      // have no underlying SparkSession.
+      false
+    } else {
+      try {
+        session.sessionState.conf.getConf(Connect.CONNECT_SESSION_ALLOW_RECONNECT_AFTER_CLOSE)
+      } catch {
+        // Session state that failed to initialize, e.g. an incompatible extension throwing a
+        // LinkageError, must not block close or expiry. Fall back to the default tombstone.
+        case NonFatal(_) | _: LinkageError => false
       }
     }
   }
