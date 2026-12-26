@@ -22,6 +22,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.AGGREGATE
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Remove redundant aggregates from a query plan. A redundant aggregate is an aggregate whose
@@ -33,10 +34,19 @@ object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
     case upper @ Aggregate(_, _, lower: Aggregate, _) if isLowerRedundant(upper, lower) =>
       val projectList = lower.aggregateExpressions.filter(upper.references.contains(_))
       upper.copy(child = Project(projectList, lower.child))
+    // The distinct keys of a streaming child do not make the Aggregate redundant: it keeps its
+    // groups in the state, and Complete mode outputs all of them in each micro-batch. In the case
+    // above, the upper Aggregate keeps the groups, so the lower one can be removed from a
+    // streaming plan too.
     case agg @ Aggregate(groupingExps, _, child, _)
-        if agg.groupOnly && child.distinctKeys.exists(_.subsetOf(ExpressionSet(groupingExps))) &&
+        if agg.groupOnly && canReplaceWithProject(agg) &&
+          child.distinctKeys.exists(_.subsetOf(ExpressionSet(groupingExps))) &&
           !NormalizeFloatingNumbers.readsNormalizedKeys(agg, agg.aggregateExpressions) =>
       Project(agg.aggregateExpressions, child)
+  }
+
+  private def canReplaceWithProject(agg: Aggregate): Boolean = {
+    !agg.isStreaming || conf.getConf(SQLConf.CAN_REPLACE_STREAMING_AGGREGATE_WITH_PROJECT)
   }
 
   private def isLowerRedundant(upper: Aggregate, lower: Aggregate): Boolean = {
