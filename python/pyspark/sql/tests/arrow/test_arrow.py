@@ -2084,6 +2084,12 @@ class ArrowTests(ArrowTestsMixin, ReusedSQLTestCase):
             self.assertEqual(pdf.s.tolist(), [r[2] for r in rows])
             self.assertEqual(self.spark.createDataFrame(pdf, schema).collect(), rows)
 
+    def test_uuid_empty_preserves_ordinary_arrow_chunks(self):
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            table = self.spark.range(0).toArrow()
+            expected = table.schema.empty_table()
+            self.assertEqual(table.column(0).num_chunks, expected.column(0).num_chunks)
+
     def test_uuid_empty_nested(self):
         schema = StructType().add("ids", ArrayType(UuidType()))
         with self.sql_conf({"spark.sql.uuidType.enabled": True}):
