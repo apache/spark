@@ -441,6 +441,16 @@ def append_customers_us_east() -> DataFrame:
     return spark.readStream.table("customers_us_east")
 ```
 
+A streaming table with more than one flow must be written through a connector that supports
+streaming writes. Streaming writes to a table in a file format such as parquet (the default value
+of `spark.sql.sources.default`) keep a single commit log per table, so flows sharing it would skip
+each other's batches and lose rows. For such a table, the pipeline run fails with
+`FILE_FORMAT_STREAMING_TABLE_WITH_MULTIPLE_FLOWS` before any flow writes to it, so an existing
+table keeps its data and a new table is left empty. Every built-in format that supports streaming
+writes to a table is a file format, so use a table format from an external connector, or combine the
+sources into a single flow with `union`.
+`spark-pipelines dry-run` does not detect this case; only a run does.
+
 ## Programming with SDP in SQL
 
 ### Creating a Materialized View in SQL
@@ -515,6 +525,9 @@ CREATE FLOW append_customers_us_east
 AS INSERT INTO customers_us
 SELECT * FROM STREAM(customers_us_east);
 ```
+
+The same limit on targets stored in a file format applies, as described in
+[Using Multiple Flows to Write to a Single Target in Python](#using-multiple-flows-to-write-to-a-single-target-in-python).
 
 ## Change Data Capture (CDC) with Auto CDC
 
