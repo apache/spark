@@ -151,6 +151,18 @@ object DataTypeUtils {
           keyCompatible && valueCompatible
         }
 
+      // The attribute names of an OBJECT are checked also when the columns are matched by position.
+      case (SqlObjectType(writeFields), SqlObjectType(readFields)) =>
+        writeFields.zip(readFields).zipWithIndex.foreach { case ((wField, rField), i) =>
+          if (!resolver(wField.name, rField.name)) {
+            throw QueryCompilationErrors.incompatibleDataToTableUnexpectedColumnNameError(
+              tableName, context, i, rField.name, wField.name)
+          }
+        }
+        canWrite(
+          tableName, StructType(writeFields), StructType(readFields), byName, resolver, context,
+          storeAssignmentPolicy, addError, ansiStoreAssignmentCastCheck)
+
       case (StructType(writeFields), StructType(readFields)) =>
         var fieldCompatible = true
         readFields.zip(writeFields).zipWithIndex.foreach {
@@ -240,7 +252,7 @@ object DataTypeUtils {
           // - Long/decimal -> timestamp can silently overflow.
           // - Variant -> complex types doesn't enforce nested field non-nullability.
           case (LongType | _: DecimalType, TimestampType) |
-               (VariantType, _: StructType | _: ArrayType | _: MapType) =>
+               (VariantType, StructLike(_) | _: ArrayType | _: MapType) =>
             throw QueryCompilationErrors.incompatibleDataToTableCannotSafelyCastError(
               tableName, context, w.catalogString, r.catalogString)
           // - Building a variant from TIME or nanosecond timestamps isn't supported, whether the

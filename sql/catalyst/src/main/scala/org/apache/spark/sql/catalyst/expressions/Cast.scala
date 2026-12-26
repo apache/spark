@@ -298,7 +298,7 @@ object Cast extends QueryErrorsBase {
     case (ArrayType(fromType, _), ArrayType(toType, _)) => castsToFile(fromType, toType)
     case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
       castsToFile(fromKey, toKey) || castsToFile(fromValue, toValue)
-    case (StructType(fromFields), StructType(toFields)) if fromFields.length == toFields.length =>
+    case (StructLike(fromFields), StructLike(toFields)) if fromFields.length == toFields.length =>
       fromFields.zip(toFields).exists { case (fromField, toField) =>
         castsToFile(fromField.dataType, toField.dataType)
       }
@@ -379,7 +379,7 @@ object Cast extends QueryErrorsBase {
     case (ArrayType(s, _), ArrayType(t, _)) => convertsUuid(s, t)
     case (MapType(sk, sv, _), MapType(tk, tv, _)) =>
       convertsUuid(sk, tk) || convertsUuid(sv, tv)
-    case (StructType(s), StructType(t)) =>
+    case (StructLike(s), StructLike(t)) =>
       s.zip(t).exists { case (sf, tf) => convertsUuid(sf.dataType, tf.dataType) }
     case (s, _) => s.existsRecursively(_ == UuidType)
   }
@@ -401,6 +401,46 @@ object Cast extends QueryErrorsBase {
     canCast(from, to) ||
       (to.existsRecursively(_.isInstanceOf[FileType]) &&
         canCast(from, to.transformRecursively { case _: FileType => FileType() }))
+  }
+
+  /**
+   * Whether a cast that assigns a value of type `from` to a declared type `to` is valid. An
+   * assignment converts an OBJECT to another OBJECT whose attributes have the same names, under
+   * the session resolver, in the same order, if a STRUCT with these fields could be cast. An
+   * explicit cast does not. No assignment converts between OBJECT and STRUCT.
+   */
+  private def canCastForAssignment(
+      from: DataType,
+      to: DataType,
+      canCast: (DataType, DataType) => Boolean): Boolean = {
+    def sameFields(
+        fromFields: Array[StructField],
+        toFields: Array[StructField],
+        sameNames: Boolean): Boolean = {
+      val resolver = SQLConf.get.resolver
+      fromFields.length == toFields.length && fromFields.zip(toFields).forall { case (f, t) =>
+        (!sameNames || resolver(f.name, t.name)) && objectsMatch(f.dataType, t.dataType)
+      }
+    }
+
+    def objectsMatch(from: DataType, to: DataType): Boolean = (from, to) match {
+      case (SqlObjectType(fromFields), SqlObjectType(toFields)) =>
+        sameFields(fromFields, toFields, sameNames = true)
+      case (StructType(fromFields), StructType(toFields)) =>
+        sameFields(fromFields, toFields, sameNames = false)
+      case (ArrayType(fromType, _), ArrayType(toType, _)) => objectsMatch(fromType, toType)
+      case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
+        objectsMatch(fromKey, toKey) && objectsMatch(fromValue, toValue)
+      case _ => canCast(from, to)
+    }
+
+    def objectsToStructs(dt: DataType): DataType = dt.transformRecursively {
+      case SqlObjectType(fields) =>
+        StructType(fields.map(f => f.copy(dataType = objectsToStructs(f.dataType))))
+    }
+
+    canCast(from, to) || (to.existsRecursively(_.isInstanceOf[SqlObjectType]) &&
+      objectsMatch(from, to) && canCast(objectsToStructs(from), objectsToStructs(to)))
   }
 
   /**
@@ -633,7 +673,7 @@ object Cast extends QueryErrorsBase {
     case (ArrayType(fromType, _), ArrayType(toType, _)) => needsTimeZone(fromType, toType)
     case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
       needsTimeZone(fromKey, toKey) || needsTimeZone(fromValue, toValue)
-    case (StructType(fromFields), StructType(toFields)) =>
+    case (StructLike(fromFields), StructLike(toFields)) =>
       fromFields.length == toFields.length &&
         fromFields.zip(toFields).exists {
           case (fromField, toField) =>
@@ -711,6 +751,13 @@ object Cast extends QueryErrorsBase {
       case (s1: StructType, s2: StructType) =>
         s1.length == s2.length && s1.fields.zip(s2.fields).forall {
           case (f1, f2) => resolvableNullability(f1.nullable, f2.nullable) &&
+            canAssignDefaultValue(f1.dataType, f2.dataType)
+        }
+      case (o1: SqlObjectType, o2: SqlObjectType) =>
+        val resolver = SQLConf.get.resolver
+        o1.fields.length == o2.fields.length && o1.fields.zip(o2.fields).forall {
+          case (f1, f2) => resolver(f1.name, f2.name) &&
+            resolvableNullability(f1.nullable, f2.nullable) &&
             canAssignDefaultValue(f1.dataType, f2.dataType)
         }
       case (ArrayType(fromType, fn), ArrayType(toType, tn)) =>
@@ -942,7 +989,7 @@ object Cast extends QueryErrorsBase {
       case (NullType, _) => false
       case (ArrayType(fromElement, _), ArrayType(toElement, _)) =>
         mapKeyCastMayMergeKeys(fromElement, toElement)
-      case (StructType(fromFields), StructType(toFields)) =>
+      case (StructLike(fromFields), StructLike(toFields)) =>
         fromFields.length != toFields.length || fromFields.zip(toFields).exists {
           case (fromField, toField) =>
             mapKeyCastMayMergeKeys(fromField.dataType, toField.dataType)
@@ -1017,7 +1064,7 @@ object Cast extends QueryErrorsBase {
       // A map key cannot hold a map.
       case (MapType(_, fromValue, _), MapType(_, toValue, _)) =>
         containsMapCastThatMayFailOnDuplicateKey(fromValue, toValue)
-      case (StructType(fromFields), StructType(toFields)) if fromFields.length == toFields.length =>
+      case (StructLike(fromFields), StructLike(toFields)) if fromFields.length == toFields.length =>
         fromFields.zip(toFields).exists { case (fromField, toField) =>
           containsMapCastThatMayFailOnDuplicateKey(fromField.dataType, toField.dataType)
         }
@@ -1044,7 +1091,7 @@ object Cast extends QueryErrorsBase {
     // A map key cannot hold a VARIANT.
     case (MapType(_, fromValue, _), MapType(_, toValue, _)) =>
       castsVariantToDedupMap(fromValue, toValue)
-    case (StructType(fromFields), StructType(toFields)) if fromFields.length == toFields.length =>
+    case (StructLike(fromFields), StructLike(toFields)) if fromFields.length == toFields.length =>
       fromFields.zip(toFields).exists { case (fromField, toField) =>
         castsVariantToDedupMap(fromField.dataType, toField.dataType)
       }
@@ -1295,7 +1342,10 @@ case class Cast(
         messageParameters = Map("other" -> other.toString))
     }
     val canCast = if (containsTag(Cast.BY_TABLE_INSERTION)) {
-      Cast.canCastForTableInsertion(child.dataType, dataType, canCastFn)
+      Cast.canCastForAssignment(
+        child.dataType, dataType, Cast.canCastForTableInsertion(_, _, canCastFn))
+    } else if (containsTag(Cast.BY_VARIABLE_ASSIGNMENT)) {
+      Cast.canCastForAssignment(child.dataType, dataType, canCastFn)
     } else {
       canCastFn(child.dataType, dataType)
     }
@@ -2138,6 +2188,10 @@ case class Cast(
             array.containsNull)
         case map: MapType => castMap(from.asInstanceOf[MapType], map)
         case struct: StructType => castStruct(from.asInstanceOf[StructType], struct)
+        // An OBJECT value is a row like that of a STRUCT. Only an assignment casts between OBJECTs,
+        // and `canCastForAssignment` checks that the attributes match by name and order.
+        case SqlObjectType(fields) if from.isInstanceOf[SqlObjectType] =>
+          castStruct(StructType(from.asInstanceOf[SqlObjectType].fields), StructType(fields))
         case udt: UserDefinedType[_] if udt.acceptsType(from) =>
           identity[Any]
         case ft: FileType if ft.acceptsType(from) =>
@@ -2285,6 +2339,10 @@ case class Cast(
         from.asInstanceOf[ArrayType].elementType, array.elementType, array.containsNull, ctx)
     case map: MapType => castMapCode(from.asInstanceOf[MapType], map, ctx)
     case struct: StructType => castStructCode(from.asInstanceOf[StructType], struct, ctx)
+    // See the comment in `castInternal`.
+    case SqlObjectType(fields) if from.isInstanceOf[SqlObjectType] =>
+      castStructCode(
+        StructType(from.asInstanceOf[SqlObjectType].fields), StructType(fields), ctx)
     case udt: UserDefinedType[_] if udt.acceptsType(from) =>
       (c, evPrim, evNull) => code"$evPrim = $c;"
     case ft: FileType if ft.acceptsType(from) =>
