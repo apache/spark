@@ -15,6 +15,19 @@ FROM STREAM(streaming_sql_golden_object_enabled_source);
 
 REFRESH FLOW streaming_sql_golden_object_enabled_flow;
 
+DROP TABLE IF EXISTS streaming_sql_golden_object_append_sink;
+CREATE TABLE streaming_sql_golden_object_append_sink (shape STRING) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_append_flow AS
+INSERT INTO streaming_sql_golden_object_append_sink BY NAME
+SELECT typeof(object_append(object('v', v), 'b', 1)) AS shape
+FROM STREAM(streaming_sql_golden_object_enabled_source);
+
+REFRESH FLOW streaming_sql_golden_object_append_flow;
+
+SELECT shape FROM streaming_sql_golden_object_append_sink ORDER BY shape;
+
+DROP TABLE streaming_sql_golden_object_append_sink;
 DROP TABLE streaming_sql_golden_object_enabled_source;
 DROP TABLE streaming_sql_golden_object_enabled_sink;
 

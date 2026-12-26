@@ -371,29 +371,11 @@ struct<object_append(object(a, 1, b, x), a, CAST(NULL AS INT), true):object<a:in
 
 -- !query
 SELECT typeof(object_append(
-  CAST(object('a', 1, 'b', 'x', 'nested', object('x', 2))
-    AS OBJECT<a INT NOT NULL, b STRING, nested OBJECT<x INT>>),
-  'a', 9, true))
+  CAST(NULL AS OBJECT<a INT NOT NULL, b STRING>), 'a', 9, true))
 -- !query schema
-struct<>
+struct<typeof(object_append(CAST(NULL AS OBJECT<a: INT NOT NULL, b: STRING>), a, 9, true)):string>
 -- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-  "sqlState" : "42K09",
-  "messageParameters" : {
-    "sqlExpr" : "\"CAST(object(a, 1, b, x, nested, object(x, 2)) AS OBJECT<a: INT NOT NULL, b: STRING, nested: OBJECT<x: INT>>)\"",
-    "srcType" : "\"OBJECT<a: INT NOT NULL, b: STRING NOT NULL, nested: OBJECT<x: INT NOT NULL> NOT NULL>\"",
-    "targetType" : "\"OBJECT<a: INT NOT NULL, b: STRING, nested: OBJECT<x: INT>>\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 32,
-    "stopIndex" : 149,
-    "fragment" : "CAST(object('a', 1, 'b', 'x', 'nested', object('x', 2))\n    AS OBJECT<a INT NOT NULL, b STRING, nested OBJECT<x INT>>)"
-  } ]
-}
+object<a:int,b:string>
 
 
 -- !query
@@ -402,6 +384,59 @@ SELECT object_append(object('Camel', 1, 'tail', 2), 'camel', 3, true)
 struct<object_append(object(Camel, 1, tail, 2), camel, 3, true):object<Camel:int,tail:int>>
 -- !query output
 {"Camel":3,"tail":2}
+
+
+-- !query
+SELECT object_append(object('n', object('x', 1)), 'n', object('x', CAST(NULL AS INT)), true)
+-- !query schema
+struct<object_append(object(n, object(x, 1)), n, object(x, CAST(NULL AS INT)), true):object<n:object<x:int>>>
+-- !query output
+{"n":{"x":null}}
+
+
+-- !query
+SELECT object_append(object('n', object('x', CAST(NULL AS INT))), 'n', object('x', 1), true)
+-- !query schema
+struct<object_append(object(n, object(x, CAST(NULL AS INT))), n, object(x, 1), true):object<n:object<x:int>>>
+-- !query output
+{"n":{"x":1}}
+
+
+-- !query
+SELECT object_append(object('n', array(1)), 'n', array(CAST(NULL AS INT)), true)
+-- !query schema
+struct<object_append(object(n, array(1)), n, array(CAST(NULL AS INT)), true):object<n:array<int>>>
+-- !query output
+{"n":[null]}
+
+
+-- !query
+SELECT object_append(object(), 'a', id) FROM range(2) GROUP BY ROLLUP(id) ORDER BY id
+-- !query schema
+struct<object_append(object(), a, id):object<a:bigint>>
+-- !query output
+{"a":null}
+{"a":0}
+{"a":1}
+
+
+-- !query
+SELECT object_append(object('x', id), 'b', 1) FROM range(2) GROUP BY ROLLUP(id) ORDER BY id
+-- !query schema
+struct<object_append(object(x, id), b, 1):object<x:bigint,b:int>>
+-- !query output
+{"x":null,"b":1}
+{"x":0,"b":1}
+{"x":1,"b":1}
+
+
+-- !query
+SELECT object_append(object(), 's', s) FROM VALUES ('q') t(s) GROUP BY ROLLUP(s) ORDER BY s
+-- !query schema
+struct<object_append(object(), s, s):object<s:string>>
+-- !query output
+{"s":null}
+{"s":"q"}
 
 
 -- !query
@@ -604,11 +639,11 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "FIELD_NOT_FOUND",
-  "sqlState" : "42704",
+  "errorClass" : "OBJECT_EMPTY_ATTRIBUTE_NAME",
+  "sqlState" : "42602",
   "messageParameters" : {
-    "fieldName" : "``",
-    "fields" : "`a`"
+    "attributePosition" : "2",
+    "objectType" : "\"OBJECT<a: INT NOT NULL>\""
   },
   "queryContext" : [ {
     "objectType" : "",

@@ -52,10 +52,14 @@ SELECT object_append(object('a', 1, 'b', 'x'), 'A', 9L, true);
 SELECT typeof(object_append(object('a', 1, 'b', 'x'), 'A', 9L, true));
 SELECT object_append(object('a', 1, 'b', 'x'), 'a', CAST(NULL AS INT), true);
 SELECT typeof(object_append(
-  CAST(object('a', 1, 'b', 'x', 'nested', object('x', 2))
-    AS OBJECT<a INT NOT NULL, b STRING, nested OBJECT<x INT>>),
-  'a', 9, true));
+  CAST(NULL AS OBJECT<a INT NOT NULL, b STRING>), 'a', 9, true));
 SELECT object_append(object('Camel', 1, 'tail', 2), 'camel', 3, true);
+SELECT object_append(object('n', object('x', 1)), 'n', object('x', CAST(NULL AS INT)), true);
+SELECT object_append(object('n', object('x', CAST(NULL AS INT))), 'n', object('x', 1), true);
+SELECT object_append(object('n', array(1)), 'n', array(CAST(NULL AS INT)), true);
+SELECT object_append(object(), 'a', id) FROM range(2) GROUP BY ROLLUP(id) ORDER BY id;
+SELECT object_append(object('x', id), 'b', 1) FROM range(2) GROUP BY ROLLUP(id) ORDER BY id;
+SELECT object_append(object(), 's', s) FROM VALUES ('q') t(s) GROUP BY ROLLUP(s) ORDER BY s;
 
 -- ASSERT ERROR: existing attributes require updateFlag=true.
 SELECT object_append(object('a', 1), 'a', 2);

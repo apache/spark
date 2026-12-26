@@ -296,27 +296,10 @@ Project [object_append(object(a, 1, b, x), a, cast(null as int), true) AS object
 
 -- !query
 SELECT typeof(object_append(
-  CAST(object('a', 1, 'b', 'x', 'nested', object('x', 2))
-    AS OBJECT<a INT NOT NULL, b STRING, nested OBJECT<x INT>>),
-  'a', 9, true))
+  CAST(NULL AS OBJECT<a INT NOT NULL, b STRING>), 'a', 9, true))
 -- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-  "sqlState" : "42K09",
-  "messageParameters" : {
-    "sqlExpr" : "\"CAST(object(a, 1, b, x, nested, object(x, 2)) AS OBJECT<a: INT NOT NULL, b: STRING, nested: OBJECT<x: INT>>)\"",
-    "srcType" : "\"OBJECT<a: INT NOT NULL, b: STRING NOT NULL, nested: OBJECT<x: INT NOT NULL> NOT NULL>\"",
-    "targetType" : "\"OBJECT<a: INT NOT NULL, b: STRING, nested: OBJECT<x: INT>>\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 32,
-    "stopIndex" : 149,
-    "fragment" : "CAST(object('a', 1, 'b', 'x', 'nested', object('x', 2))\n    AS OBJECT<a INT NOT NULL, b STRING, nested OBJECT<x INT>>)"
-  } ]
-}
+Project [typeof(object_append(cast(null as object<a:int,b:string>), a, 9, true)) AS typeof(object_append(CAST(NULL AS OBJECT<a: INT NOT NULL, b: STRING>), a, 9, true))#x]
++- OneRowRelation
 
 
 -- !query
@@ -324,6 +307,61 @@ SELECT object_append(object('Camel', 1, 'tail', 2), 'camel', 3, true)
 -- !query analysis
 Project [object_append(object(Camel, 1, tail, 2), camel, 3, true) AS object_append(object(Camel, 1, tail, 2), camel, 3, true)#x]
 +- OneRowRelation
+
+
+-- !query
+SELECT object_append(object('n', object('x', 1)), 'n', object('x', CAST(NULL AS INT)), true)
+-- !query analysis
+Project [object_append(object(n, object(x, 1)), n, object(x, cast(null as int)), true) AS object_append(object(n, object(x, 1)), n, object(x, CAST(NULL AS INT)), true)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object_append(object('n', object('x', CAST(NULL AS INT))), 'n', object('x', 1), true)
+-- !query analysis
+Project [object_append(object(n, object(x, cast(null as int))), n, object(x, 1), true) AS object_append(object(n, object(x, CAST(NULL AS INT))), n, object(x, 1), true)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object_append(object('n', array(1)), 'n', array(CAST(NULL AS INT)), true)
+-- !query analysis
+Project [object_append(object(n, array(1)), n, array(cast(null as int)), true) AS object_append(object(n, array(1)), n, array(CAST(NULL AS INT)), true)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object_append(object(), 'a', id) FROM range(2) GROUP BY ROLLUP(id) ORDER BY id
+-- !query analysis
+Project [object_append(object(), a, id)#x]
++- Sort [id#xL ASC NULLS FIRST], true
+   +- Aggregate [id#xL, spark_grouping_id#xL], [object_append(object(), a, id#xL) AS object_append(object(), a, id)#x, id#xL]
+      +- Expand [[id#xL, id#xL, 0], [id#xL, null, 1]], [id#xL, id#xL, spark_grouping_id#xL]
+         +- Project [id#xL, id#xL AS id#xL]
+            +- Range (0, 2, step=1)
+
+
+-- !query
+SELECT object_append(object('x', id), 'b', 1) FROM range(2) GROUP BY ROLLUP(id) ORDER BY id
+-- !query analysis
+Project [object_append(object(x, id), b, 1)#x]
++- Sort [id#xL ASC NULLS FIRST], true
+   +- Aggregate [id#xL, spark_grouping_id#xL], [object_append(object(x, id#xL), b, 1) AS object_append(object(x, id), b, 1)#x, id#xL]
+      +- Expand [[id#xL, id#xL, 0], [id#xL, null, 1]], [id#xL, id#xL, spark_grouping_id#xL]
+         +- Project [id#xL, id#xL AS id#xL]
+            +- Range (0, 2, step=1)
+
+
+-- !query
+SELECT object_append(object(), 's', s) FROM VALUES ('q') t(s) GROUP BY ROLLUP(s) ORDER BY s
+-- !query analysis
+Project [object_append(object(), s, s)#x]
++- Sort [s#x ASC NULLS FIRST], true
+   +- Aggregate [s#x, spark_grouping_id#xL], [object_append(object(), s, s#x) AS object_append(object(), s, s)#x, s#x]
+      +- Expand [[s#x, s#x, 0], [s#x, null, 1]], [s#x, s#x, spark_grouping_id#xL]
+         +- Project [s#x, s#x AS s#x]
+            +- SubqueryAlias t
+               +- LocalRelation [s#x]
 
 
 -- !query
@@ -508,11 +546,11 @@ SELECT object_append(object('a', 1), '', 2)
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "FIELD_NOT_FOUND",
-  "sqlState" : "42704",
+  "errorClass" : "OBJECT_EMPTY_ATTRIBUTE_NAME",
+  "sqlState" : "42602",
   "messageParameters" : {
-    "fieldName" : "``",
-    "fields" : "`a`"
+    "attributePosition" : "2",
+    "objectType" : "\"OBJECT<a: INT NOT NULL>\""
   },
   "queryContext" : [ {
     "objectType" : "",

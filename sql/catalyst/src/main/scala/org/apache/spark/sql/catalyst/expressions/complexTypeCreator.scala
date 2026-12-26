@@ -695,7 +695,14 @@ object CreateSqlObjectExpressionBuilder extends ExpressionBuilder {
 case class CreateObjectValue(child: Expression, objectType: SqlObjectType)
   extends UnaryExpression with NonSQLExpression {
 
-  override def dataType: DataType = objectType
+  override def dataType: DataType = child.dataType match {
+    case StructType(current) if current.length == objectType.fields.length =>
+      SqlObjectType(objectType.fields.zip(current).map { case (f, c) =>
+        if (f.dataType == c.dataType && (f.nullable || !c.nullable)) f
+        else f.copy(dataType = c.dataType, nullable = f.nullable || c.nullable)
+      })
+    case _ => objectType
+  }
 
   override def eval(input: InternalRow): Any = child.eval(input)
 
@@ -722,6 +729,9 @@ case class CreateObjectValue(child: Expression, objectType: SqlObjectType)
        {"a":1,"b":2}
       > SELECT _FUNC_(object('a', 1), 'a', 2, true);
        {"a":2}
+  """,
+  note = """
+    It requires spark.sql.objectType.enabled=true.
   """,
   since = "4.5.0",
   group = "struct_funcs")
@@ -784,7 +794,7 @@ object ObjectAppendExpressionBuilder extends ExpressionBuilder {
       }
     }
     if (key.isEmpty) {
-      throw QueryCompilationErrors.noSuchStructFieldInGivenFieldsError(key, objectType.fields)
+      throw DataTypeErrors.objectEmptyAttributeNameError(objectType.fields.length + 1, objectType)
     }
 
     val replacementExpr = expressions(2)
@@ -807,16 +817,21 @@ object ObjectAppendExpressionBuilder extends ExpressionBuilder {
         throw DataTypeErrors.objectDuplicateAttributeError(key, objectType)
       }
       val existingField = objectType.fields(existingOrdinal)
-      val castedReplacement = if (replacementExpr.dataType == existingField.dataType) {
+      val sameShape = replacementExpr.dataType.asNullable == existingField.dataType.asNullable
+      val castedReplacement = if (sameShape) {
         replacementExpr
       } else {
         Cast(replacementExpr, existingField.dataType, Some(SQLConf.get.sessionLocalTimeZone))
       }
-      val updatedField = if (existingField.nullable || !castedReplacement.nullable) {
-        existingField
-      } else {
-        existingField.copy(nullable = true)
-      }
+      val updatedField =
+        if (castedReplacement.dataType == existingField.dataType &&
+            (existingField.nullable || !castedReplacement.nullable)) {
+          existingField
+        } else {
+          existingField.copy(
+            dataType = castedReplacement.dataType,
+            nullable = existingField.nullable || castedReplacement.nullable)
+        }
       (objectType.fields.updated(existingOrdinal, updatedField).toIndexedSeq,
         existingOrdinal, castedReplacement)
     }
@@ -828,14 +843,12 @@ object ObjectAppendExpressionBuilder extends ExpressionBuilder {
         val value = if (ordinal == replacementOrdinal) {
           replacementValue
         } else {
-          GetStructField(inputRef, ordinal, Some(field.name))
+          GetStructField(KnownNotNull(inputRef), ordinal, Some(field.name))
         }
         Seq(Literal(field.name), value)
       })
-      If(
-        IsNull(inputRef),
-        Literal.create(null, resultType),
-        CreateObjectValue(result, resultType))
+      val guarded = If(IsNotNull(inputRef), result, Literal.create(null, result.dataType))
+      CreateObjectValue(guarded, resultType)
     }
     ObjectAppend(expressions, replacement)
   }
