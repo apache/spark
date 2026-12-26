@@ -63,7 +63,8 @@ class SetVariableResolver(
    *
    *  1. Resolve the target variables. Targets are resolved before the source so that an unknown
    *     target is reported before source errors.
-   *  2. Resolve [[SetVariable.sourceQuery]].
+   *  2. Resolve [[SetVariable.sourceQuery]], where a `DEFAULT` column takes the default of the
+   *     target it assigns, see [[SetVariableDefaults]].
    *  3. Validate the assignment: no duplicate targets.
    *  4. Cast the source columns to the target types using
    *     [[TableOutputResolver.resolveVariableOutputColumns]] and resolve the new cast aliases.
@@ -84,6 +85,8 @@ class SetVariableResolver(
     val resolvedTargets = resolveTargets(
       targetVariables = unresolvedSetVariable.targetVariables,
       searchPathEntriesForError = variableResolution.searchPathEntriesForError)
+    resolver.getOperatorResolutionContextStack.current.setVariableDefaults =
+      Some(new SetVariableDefaults(unresolvedSetVariable.sourceQuery, resolvedTargets))
     val resolvedSource = resolver.resolve(unresolvedSetVariable.sourceQuery)
     val sourceOutput = scopes.current.output
 

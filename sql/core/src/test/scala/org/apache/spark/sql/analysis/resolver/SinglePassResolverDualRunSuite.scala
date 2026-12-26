@@ -371,6 +371,53 @@ class SinglePassResolverDualRunSuite extends HybridAnalyzerSuiteBase {
     }
   }
 
+  testDualRun("SET VARIABLE assigns the DEFAULT of each target when the statement runs") {
+    withSessionVariable("ts1", "ts2", "label", "folded") {
+      sql("DECLARE VARIABLE ts1 TIMESTAMP DEFAULT current_timestamp()")
+      sql("DECLARE VARIABLE ts2 TIMESTAMP DEFAULT current_timestamp()")
+      sql("DECLARE VARIABLE label STRING DEFAULT 'initial'")
+
+      // Each DEFAULT is the default of the target it assigns, and the statement computes all of
+      // them with one current time.
+      sql("SET VAR label = 'changed'")
+      checkSinglePassAnswer(sql("SET VAR ts1 = DEFAULT, ts2 = DEFAULT, label = DEFAULT"), Nil)
+      checkAnswer(sql("SELECT ts1 = ts2, label"), Row(true, "initial"))
+
+      sql("SET VAR label = 'changed'")
+      checkSinglePassAnswer(
+        sql("SET VAR (ts1, label, ts2) = (VALUES (DEFAULT, DEFAULT, DEFAULT))"),
+        Nil
+      )
+      checkAnswer(sql("SELECT ts1 = ts2, label"), Row(true, "initial"))
+
+      sql("SET VAR label = 'changed'")
+      checkSinglePassAnswer(
+        sql("SET VAR (label) = (SELECT DEFAULT FROM VALUES (1), (2) AS t(c1) ORDER BY c1 LIMIT 1)"),
+        Nil
+      )
+      checkAnswer(sql("SELECT label"), Row("initial"))
+
+      // A constant default is folded, so a VALUES row can hold it.
+      sql("DECLARE VARIABLE folded INT DEFAULT nullif(1, 2)")
+      sql("SET VAR folded = 5")
+      checkSinglePassAnswer(sql("SET VAR (folded) = (VALUES (DEFAULT))"), Nil)
+      checkAnswer(sql("SELECT folded"), Row(1))
+
+      // A column named `default` is not the DEFAULT of the target.
+      checkSinglePassAnswer(
+        sql("SET VAR (label) = (SELECT DEFAULT FROM VALUES ('column') AS t(default))"),
+        Nil
+      )
+      checkAnswer(sql("SELECT label"), Row("column"))
+
+      checkFixedPointError(sql("SET VAR label = 'x' || DEFAULT"), "DEFAULT_PLACEMENT_INVALID")
+      checkFixedPointError(
+        sql("SET VAR (label) = (SELECT (SELECT DEFAULT))"),
+        "UNRESOLVED_COLUMN"
+      )
+    }
+  }
+
   /**
    * Runs `query` and checks that it fails with RECURSION_ROW_LIMIT_EXCEEDED. Subquery execution
    * may wrap the error, so the first cause with an error condition is checked.

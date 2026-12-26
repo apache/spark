@@ -35,7 +35,7 @@ import org.apache.spark.sql.catalyst.expressions.{Literal => ExprLiteral}
 import org.apache.spark.sql.catalyst.optimizer.{ConstantFolding, Optimizer}
 import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMON_EXPR_REF, PLAN_EXPRESSION, WITH_EXPRESSION}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMON_EXPR_REF, CURRENT_LIKE, PLAN_EXPRESSION, WITH_EXPRESSION}
 import org.apache.spark.sql.connector.catalog.{CatalogManager, Column, DefaultCatalogManager, DefaultValue, FunctionCatalog, Identifier, TableCatalog, TableCatalogCapability}
 import org.apache.spark.sql.connector.catalog.functions.UnboundFunction
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
@@ -206,6 +206,19 @@ object ResolveDefaultColumns extends QueryErrorsBase
   }
 
   /**
+   * The DEFAULT of `variable`, for `SET VARIABLE`, aliased with the name of the variable. It is
+   * checked and folded like the DEFAULT of a column, except a default that reads the current time,
+   * catalog, namespace or user: that one is not folded, so that the statement computes it when it
+   * runs, with its own current time and the current catalog and namespace of the session.
+   */
+  def getVariableDefaultValueExpr(variable: VariableReference): Alias = {
+    val name = variable.identifier.name
+    val default = parseAndAnalyze(
+      name, variable.dataType, variable.varDef.defaultValueSQL, "INSERT", foldCurrentLike = false)
+    Alias(default, name)()
+  }
+
+  /**
    * Parses and analyzes the DEFAULT column text in `field`, returning an error upon failure.
    *
    * @param field         represents the DEFAULT column value whose "default" metadata to parse
@@ -221,7 +234,7 @@ object ResolveDefaultColumns extends QueryErrorsBase
       metadataKey: String = CURRENT_DEFAULT_COLUMN_METADATA_KEY): Expression = {
     field.metadata.getExpression[Expression](metadataKey) match {
       case (sql, Some(expr)) =>
-        analyze(field.name, field.dataType, expr, sql, statementType)
+        analyze(field.name, field.dataType, expr, sql, statementType, foldCurrentLike = true)
       case (sql, _) =>
         analyze(field.name, field.dataType, sql, statementType)
     }
@@ -237,7 +250,22 @@ object ResolveDefaultColumns extends QueryErrorsBase
       colName: String,
       dataType: DataType,
       defaultSQL: String,
-      statementType: String): Expression = {
+      statementType: String): Expression =
+    parseAndAnalyze(colName, dataType, defaultSQL, statementType, foldCurrentLike = true)
+
+  /**
+   * Parses and analyzes the DEFAULT column SQL string, see [[analyze]].
+   *
+   * @param foldCurrentLike Whether to fold a default that reads the current time, catalog,
+   *                        namespace or user, or to return the analyzed expression that the folded
+   *                        value is checked on.
+   */
+  private def parseAndAnalyze(
+      colName: String,
+      dataType: DataType,
+      defaultSQL: String,
+      statementType: String,
+      foldCurrentLike: Boolean): Expression = {
     // Parse the expression.
     lazy val parser = new CatalystSqlParser()
     val parsed: Expression = try {
@@ -247,7 +275,7 @@ object ResolveDefaultColumns extends QueryErrorsBase
         throw QueryCompilationErrors.defaultValuesUnresolvedExprError(
           statementType, colName, defaultSQL, ex)
     }
-    analyze(colName, dataType, parsed, defaultSQL, statementType)
+    analyze(colName, dataType, parsed, defaultSQL, statementType, foldCurrentLike)
   }
 
   /**
@@ -268,7 +296,7 @@ object ResolveDefaultColumns extends QueryErrorsBase
       V2ExpressionUtils.toCatalyst(defaultValue.getExpression) match {
         case Some(defaultExpr) =>
           val defaultSQL = Option(defaultValue.getSql).getOrElse(defaultExpr.sql)
-          analyze(colName, dataType, defaultExpr, defaultSQL, statementType)
+          analyze(colName, dataType, defaultExpr, defaultSQL, statementType, foldCurrentLike = true)
 
         case None if defaultValue.getSql != null =>
           analyze(colName, dataType, defaultValue.getSql, statementType)
@@ -286,7 +314,8 @@ object ResolveDefaultColumns extends QueryErrorsBase
       dataType: DataType,
       defaultExpr: Expression,
       defaultSQL: String,
-      statementType: String): Expression = {
+      statementType: String,
+      foldCurrentLike: Boolean): Expression = {
     // Check invariants before moving on to analysis.
     if (defaultExpr.containsPattern(PLAN_EXPRESSION)) {
       throw QueryCompilationErrors.defaultValuesMayNotContainSubQueryExpressions(
@@ -300,21 +329,23 @@ object ResolveDefaultColumns extends QueryErrorsBase
     }
 
     // Analyze the parse result.
-    val plan = try {
+    val (unfoldedPlan, plan) = try {
       val analyzer: Analyzer = DefaultColumnAnalyzer
       val analyzed = analyzer.execute(Project(Seq(Alias(defaultExpr, colName)()), OneRowRelation()))
       analyzer.checkAnalysis(analyzed)
       // Eagerly execute finish-analysis and constant-folding rules before checking whether the
-      // expression is foldable and resolved.
-      finishAnalysisAndFold(analyzed)
+      // expression is foldable and resolved. They run on the plan of the default alone, so they
+      // may run while the analyzer resolves the statement that refers to the default.
+      (analyzed, AnalysisHelper.allowInvokingTransformsInAnalyzer(finishAnalysisAndFold(analyzed)))
     } catch {
       case ex: AnalysisException =>
         throw QueryCompilationErrors.defaultValuesUnresolvedExprError(
           statementType, colName, defaultSQL, ex)
     }
-    val analyzed: Expression = plan.collectFirst {
+    def projected(p: LogicalPlan): Expression = p.collectFirst {
       case Project(Seq(a: Alias), OneRowRelation()) => a.child
     }.get
+    val analyzed: Expression = projected(plan)
 
     if (!analyzed.foldable) {
       throw QueryCompilationErrors.defaultValueNotConstantError(statementType, colName, defaultSQL)
@@ -331,7 +362,33 @@ object ResolveDefaultColumns extends QueryErrorsBase
     }
 
     // Perform implicit coercion from the provided expression type to the required column type.
-    coerceDefaultValue(analyzed, dataType, statementType, colName, defaultSQL)
+    val coerced = coerceDefaultValue(analyzed, dataType, statementType, colName, defaultSQL)
+    val unfolded = projected(unfoldedPlan)
+    if (foldCurrentLike || !unfolded.containsPattern(CURRENT_LIKE)) {
+      coerced
+    } else {
+      coerceUnfoldedDefaultValue(unfolded, dataType)
+    }
+  }
+
+  /**
+   * `unfolded` coerced to `dataType` as [[coerceDefaultValue]] coerces its folded value, which has
+   * already passed that coercion. A value of a wider type is narrowed by an ANSI cast, which fails
+   * if the value that the statement computes does not fit, or, if there is no ANSI cast between
+   * the types, by the TRY cast that the folded value passed.
+   */
+  private def coerceUnfoldedDefaultValue(unfolded: Expression, dataType: DataType): Expression = {
+    val supplanted = CharVarcharUtils.replaceCharVarcharWithString(dataType)
+    val timeZoneId = Some(conf.sessionLocalTimeZone)
+    if (unfolded.dataType == supplanted) {
+      unfolded
+    } else if (Cast.canAssignDefaultValue(unfolded.dataType, supplanted)) {
+      Cast(unfolded, supplanted, timeZoneId)
+    } else if (Cast.canAnsiCast(unfolded.dataType, supplanted)) {
+      Cast(unfolded, supplanted, timeZoneId, evalMode = EvalMode.ANSI)
+    } else {
+      Cast(unfolded, supplanted, timeZoneId, evalMode = EvalMode.TRY)
+    }
   }
 
   /**

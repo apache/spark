@@ -2444,6 +2444,177 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+DECLARE OR REPLACE VARIABLE nullif_default INT DEFAULT nullif(1, 2)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE nullif_default = 5
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE (nullif_default) = (VALUES (DEFAULT))
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT nullif_default AS `1`
+-- !query schema
+struct<1:int>
+-- !query output
+1
+
+
+-- !query
+DROP TEMPORARY VARIABLE nullif_default
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE narrowed INT
+  DEFAULT CASE WHEN current_database() = 'default' THEN 1L ELSE 2147483648L END
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE DATABASE set_variable_default_db
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+USE set_variable_default_db
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE narrowed = DEFAULT
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArithmeticException
+{
+  "errorClass" : "CAST_OVERFLOW",
+  "sqlState" : "22003",
+  "messageParameters" : {
+    "ansiConfig" : "\"spark.sql.ansi.enabled\"",
+    "sourceType" : "\"BIGINT\"",
+    "targetType" : "\"INT\"",
+    "value" : "2147483648L"
+  }
+}
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE current_db STRING DEFAULT current_database()
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE current_db = 'changed'
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE current_db = DEFAULT
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT current_db AS `set_variable_default_db`
+-- !query schema
+struct<set_variable_default_db:string>
+-- !query output
+set_variable_default_db
+
+
+-- !query
+SET VARIABLE current_db = 'changed'
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE (current_db) = (VALUES (DEFAULT))
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT current_db AS `set_variable_default_db`
+-- !query schema
+struct<set_variable_default_db:string>
+-- !query output
+set_variable_default_db
+
+
+-- !query
+USE default
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP DATABASE set_variable_default_db
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY VARIABLE current_db
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY VARIABLE narrowed
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 DROP TEMPORARY VARIABLE var1
 -- !query schema
 struct<>

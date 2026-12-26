@@ -54,8 +54,10 @@ import org.apache.spark.sql.catalyst.plans.logical.{
  *     operator don't change as we put another [[Project]] on top of the original one.
  * @param isResolvingTreeUnderHaving flag indicates that we are currently resolving the operator
  *     tree below [[UnresolvedHaving]] operator. Resets to false when entering new subquery scope.
- * @param isResolvingSetVariableSource Whether this operator is within a [[SetVariable]] assignment,
- *     including nested subqueries.
+ * @param setVariableDefaults The `DEFAULT` references that take the defaults of the target
+ *     variables, when this operator is within the source of a [[SetVariable]], including nested
+ *     subqueries. [[SetVariableResolver]] sets it on the context of the [[SetVariable]] once it
+ *     has resolved the targets, before it resolves the source.
  * @param parameterNamesToValues Optional map of parameter names to values. Used to resolve
  *     [[NamedParameter]]s in the context of [[NameParameterizedQuery]]. Lazily created only when
  *     parameters are present to avoid overhead for non-parameterized queries.
@@ -82,7 +84,7 @@ class OperatorResolutionContext(
     var ordinalReplacementExpressions: Option[OrdinalReplacementExpressions] = None,
     var baseOperator: Option[LogicalPlan] = None,
     val isResolvingTreeUnderHaving: Boolean = false,
-    val isResolvingSetVariableSource: Boolean = false,
+    var setVariableDefaults: Option[SetVariableDefaults] = None,
     var parameterNamesToValues: Option[LinkedHashMap[String, Expression]] = None,
     val resolvingLimitAll: Boolean = false,
     var hasGroupingAnalytics: Boolean = false,
@@ -206,9 +208,12 @@ class OperatorResolutionContextStack {
     stack.peek()
   }
 
-  /** Whether the operator ancestry contains an enclosing SET VARIABLE assignment. */
-  def isResolvingSetVariableSource: Boolean =
-    current.isResolvingSetVariableSource
+  /**
+   * The `DEFAULT` references of the enclosing SET VARIABLE source that take the defaults of its
+   * target variables, if any.
+   */
+  def setVariableDefaults: Option[SetVariableDefaults] =
+    current.setVariableDefaults
 
   /**
    * Pushes a new resolution context onto the stack. The new context shares the
@@ -223,15 +228,15 @@ class OperatorResolutionContextStack {
       case _: UnresolvedHaving => true
       case _ => current.isResolvingTreeUnderHaving
     }
-    val isResolvingSetVariableSource = unresolvedPlan match {
-      case _: SetVariable => true
-      case _ => current.isResolvingSetVariableSource
+    val setVariableDefaults = unresolvedPlan match {
+      case _: SetVariable => None
+      case _ => current.setVariableDefaults
     }
     stack.push(
       new OperatorResolutionContext(
         unresolvedPlan = Some(unresolvedPlan),
         isResolvingTreeUnderHaving = isResolvingTreeUnderHaving,
-        isResolvingSetVariableSource = isResolvingSetVariableSource,
+        setVariableDefaults = setVariableDefaults,
         parameterNamesToValues = current.parameterNamesToValues,
         resolvingLimitAll = currentContextIsResolvingLimitAll(unresolvedPlan, isSubqueryRoot),
         enclosingHintApplicationContexts = enclosingHintApplicationContextsForChild(isSubqueryRoot),
