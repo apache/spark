@@ -6362,8 +6362,6 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
           // the view body, as it is marked analyzed once it is resolved. So the view body must be
           // padded when it is resolved, also when it is read in a subquery.
           sql("CREATE VIEW v AS SELECT c FROM n1 WHERE c = 'a'")
-          // The query reads n2 rather than n1: the dual run reports a plan mismatch when the rest
-          // of the query also reads a relation that the view reads, see `PlanRewriter`.
           Seq(
             "SELECT x FROM n2 WHERE EXISTS (SELECT 1 FROM v)",
             "SELECT (SELECT count(*) FROM v) FROM n2"
