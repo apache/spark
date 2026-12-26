@@ -981,6 +981,54 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     }
   }
 
+  test("SPARK-62609: plan cache checks window inputs without reading the type of a window") {
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val flag = SQLConf.UUID_TYPE_ENABLED.key
+      val rel = readRel.toBuilder
+        .setCommon(proto.RelationCommon.newBuilder().setPlanId(1L))
+        .build()
+      withSQLConf(flag -> "false") {
+        val window = spark.sql("SELECT avg(id) OVER () FROM range(3)").queryExecution.analyzed
+        holder.usePlanCache(rel, cachePlan = true)(_ => window)
+        assert(holder.usePlanCache(rel, cachePlan = true)(_ => fail("expected a hit")) eq window)
+
+        val other = rel.toBuilder
+          .setCommon(proto.RelationCommon.newBuilder().setPlanId(2L))
+          .build()
+        holder.usePlanCache(other, cachePlan = true) { _ =>
+          withSQLConf(flag -> "true") {
+            spark
+              .sql("SELECT count(*) OVER (PARTITION BY uuidv4(7)) FROM range(3)")
+              .queryExecution
+              .analyzed
+          }
+        }
+        assert(holder.usePlanCache(other, cachePlan = true)(_ => window) eq window)
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
+  test("SPARK-62609: struct field operations do not have a value type in the plan cache") {
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val rel = readRel.toBuilder
+        .setCommon(proto.RelationCommon.newBuilder().setPlanId(1L))
+        .build()
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+        val df = spark.sql("SELECT named_struct('x', 1, 'y', 2) AS s")
+        val plan =
+          df.select(col("s").withField("x", col("s.y")).dropFields("y")).queryExecution.analyzed
+        holder.usePlanCache(rel, cachePlan = true)(_ => plan)
+        assert(holder.usePlanCache(rel, cachePlan = true)(_ => fail("expected a hit")) eq plan)
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
   test("SPARK-62609: UUID in the requested schema alone requires the preview") {
     val schema = new StructType().add("id", StringType)
     val rows = Seq(InternalRow(UTF8String.fromString("00112233-4455-6677-8899-aabbccddeeff")))

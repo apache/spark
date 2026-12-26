@@ -34,6 +34,7 @@ import org.apache.spark.api.python.PythonFunction.PythonAccumulator
 import org.apache.spark.connect.proto
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.catalyst.expressions.{Expression, StructFieldsOperation, WindowFrame, WindowSpecDefinition}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.types.ops.UuidTypeOps
 import org.apache.spark.sql.classic.SparkSession
@@ -675,12 +676,18 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
 object SessionHolder {
 
   private def containsUuid(plan: LogicalPlan): Boolean = {
+    def hasUuidValue(expr: Expression): Boolean = expr match {
+      // These nodes describe how to compute a value. Even when resolved, asking for their
+      // own data type throws. Expression.exists still visits the inputs beneath them.
+      case _: WindowSpecDefinition | _: WindowFrame | _: StructFieldsOperation => false
+      case e => e.resolved && UuidTypeOps.containsUuid(e.dataType)
+    }
+
     plan.collectFirstWithSubqueries {
       case node
           if node.resolved &&
-            (node.output.exists(a => UuidTypeOps.containsUuid(a.dataType)) ||
-              node.expressions.exists(
-                _.exists(e => e.resolved && UuidTypeOps.containsUuid(e.dataType)))) =>
+            (node.output.exists(hasUuidValue) || node.expressions.exists(
+              _.exists(hasUuidValue))) =>
         true
     }.isDefined
   }
