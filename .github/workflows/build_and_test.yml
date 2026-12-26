@@ -299,9 +299,10 @@ jobs:
             streaming, sql-kafka-0-10, streaming-kafka-0-10, streaming-kinesis-asl,
             credential-aws, kubernetes, hadoop-cloud, spark-ganglia-lgpl, protobuf, connect, avro
           - yarn
-        # Here, we split Hive and SQL tests into some of slow ones and the rest of them.
+        # Here, we split Hive tests by tag and SQL tests into deterministic SBT shards.
         included-tags: [""]
         excluded-tags: [""]
+        shard: [""]
         comment: [""]
         include:
           # Hive tests
@@ -322,32 +323,32 @@ jobs:
             java: ${{ inputs.java }}
             hadoop: ${{ inputs.hadoop }}
             hive: hive2.3
-            included-tags: org.apache.spark.tags.ExtendedSQLTest
-            comment: "- extended tests"
+            shard: "1/5"
+            comment: "- shard 1 of 5"
           - modules: sql
             java: ${{ inputs.java }}
             hadoop: ${{ inputs.hadoop }}
             hive: hive2.3
-            included-tags: org.apache.spark.tags.SlowSQLTest
-            comment: "- slow tests"
+            shard: "2/5"
+            comment: "- shard 2 of 5"
           - modules: sql
             java: ${{ inputs.java }}
             hadoop: ${{ inputs.hadoop }}
             hive: hive2.3
-            included-tags: org.apache.spark.tags.DataSourceV2Test
-            comment: "- DSv2 tests"
+            shard: "3/5"
+            comment: "- shard 3 of 5"
           - modules: sql
             java: ${{ inputs.java }}
             hadoop: ${{ inputs.hadoop }}
             hive: hive2.3
-            included-tags: org.apache.spark.tags.StreamingSQLTest
-            comment: "- streaming tests"
+            shard: "4/5"
+            comment: "- shard 4 of 5"
           - modules: sql
             java: ${{ inputs.java }}
             hadoop: ${{ inputs.hadoop }}
             hive: hive2.3
-            excluded-tags: org.apache.spark.tags.ExtendedSQLTest,org.apache.spark.tags.SlowSQLTest,org.apache.spark.tags.DataSourceV2Test,org.apache.spark.tags.StreamingSQLTest
-            comment: "- other tests"
+            shard: "5/5"
+            comment: "- shard 5 of 5"
         exclude:
           - modules: ${{ fromJson(needs.precondition.outputs.required).yarn != 'true' && 'yarn' }}
           # Skip the core/utils group when a PR doesn't touch those modules (e.g. SQL-only or
@@ -358,6 +359,7 @@ jobs:
       MODULES_TO_TEST: ${{ matrix.modules }}
       EXCLUDED_TAGS: ${{ matrix.excluded-tags }}
       INCLUDED_TAGS: ${{ matrix.included-tags }}
+      TEST_SHARD: ${{ matrix.shard }}
       HADOOP_PROFILE: ${{ matrix.hadoop }}
       HIVE_PROFILE: ${{ matrix.hive }}
       GITHUB_PREV_SHA: ${{ github.event.before }}
@@ -411,7 +413,9 @@ jobs:
         export SKIP_SCALA_BUILD=true
         echo "Reusing precompiled artifact, skipping local SBT build."
         export SERIAL_SBT_TESTS=1
-        ./dev/run-tests --parallelism 1 --modules "$MODULES_TO_TEST" --included-tags "$INCLUDED_TAGS" --excluded-tags "$EXCLUDED_TAGS"
+        SHARD_ARGS=()
+        if [[ -n "$TEST_SHARD" ]]; then SHARD_ARGS=(--shard "$TEST_SHARD"); fi
+        ./dev/run-tests --parallelism 1 --modules "$MODULES_TO_TEST" --included-tags "$INCLUDED_TAGS" --excluded-tags "$EXCLUDED_TAGS" "${SHARD_ARGS[@]}"
     - name: Upload test results to report
       if: always()
       uses: actions/upload-artifact@v7
