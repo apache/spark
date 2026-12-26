@@ -119,6 +119,16 @@ class IndexingILocMixin:
                     (pdf.A + 1).iloc[rows_sel].sort_index(),
                 )
 
+    def test_iloc_slice_large_stop(self):
+        # SPARK-63116: Spark's limit accepts only a 32-bit integer.
+        pdf = pd.DataFrame({"A": [1, 2]})
+        psdf = ps.from_pandas(pdf)
+
+        for stop in [2**31, 2**63]:
+            with self.subTest(stop=stop):
+                self.assert_eq(psdf.iloc[:stop], pdf.iloc[:stop])
+                self.assert_eq(psdf.A.iloc[:stop], pdf.A.iloc[:stop])
+
     def test_iloc_iterable_rows_sel(self):
         pdf = pd.DataFrame({"A": [1, 2] * 5, "B": [3, 4] * 5, "C": [5, 6] * 5})
         psdf = ps.from_pandas(pdf)
