@@ -19,6 +19,17 @@ package org.apache.spark.network;
 
 import java.net.InetAddress;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.FileRegion;
+import io.netty.channel.embedded.EmbeddedChannel;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+
+import org.apache.spark.network.buffer.NettyManagedBuffer;
+import org.apache.spark.network.protocol.OneWayMessage;
+
 public class TestUtils {
   public static String getLocalHost() {
     try {
@@ -28,5 +39,18 @@ public class TestUtils {
     } catch (Exception e) {
       throw new RuntimeException(e);
     }
+  }
+
+  public static void assertSingleEncryptedOneWayWrite(EmbeddedChannel channel) {
+    ByteBuf payload = Unpooled.compositeBuffer().addComponents(true,
+      Unpooled.copyShort(1), Unpooled.copyShort(2));
+    try {
+      channel.writeOutbound(new OneWayMessage(new NettyManagedBuffer(payload)));
+      assertEquals(1, channel.outboundMessages().size());
+      assertInstanceOf(FileRegion.class, channel.outboundMessages().element());
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+    assertEquals(0, payload.refCnt());
   }
 }

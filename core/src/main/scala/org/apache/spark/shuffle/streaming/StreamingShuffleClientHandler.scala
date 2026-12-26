@@ -25,6 +25,7 @@ import io.netty.channel.{Channel, ChannelOption}
 import io.netty.util.concurrent.{Future, GenericFutureListener}
 
 import org.apache.spark.{SparkException, TaskContext}
+import org.apache.spark.network.buffer.{ManagedBuffer, NettyManagedBuffer}
 import org.apache.spark.network.client.{RpcResponseCallback, TransportClient}
 import org.apache.spark.network.server.{RpcHandler, StreamManager}
 import org.apache.spark.network.shuffle.streaming.{CreditControlMessage, DataMessage, StreamingShuffleMessage, StreamingShuffleMessageType, TerminationAckMessage, TerminationControlMessage}
@@ -165,27 +166,42 @@ class StreamingShuffleClientHandler(
     }
   }
 
+  override def receiveOneWay(client: TransportClient, message: ManagedBuffer): Unit = {
+    message match {
+      // convertToNetty retains a view with independent indices. Compact small frames backed by
+      // oversized receive or cipher buffers; otherwise DataMessage retains the frame storage
+      // directly until the reader drains it.
+      case netty: NettyManagedBuffer =>
+        receiveFrame(
+          client,
+          StreamingShuffleClientHandler.compactIfOversized(
+            netty.convertToNetty().asInstanceOf[ByteBuf]))
+      case _ => super.receiveOneWay(client, message)
+    }
+  }
+
   override def receive(
       client: TransportClient,
       message: ByteBuffer,
       callback: RpcResponseCallback): Unit = {
-    // The underlying message gets freed after the call to receive, so we need to copy
-    // the underlying data.
-    //
-    // TODO: in the future, the TransportRequestHandler can be modified to
-    //  not free the underlying data.
+    // The ByteBuffer callback supplies borrowed bytes with no reference to retain.
+    receiveFrame(client, Unpooled.copiedBuffer(message))
+  }
+
+  private def receiveFrame(client: TransportClient, frame: => ByteBuf): Unit = {
     var buf: ByteBuf = null
+    var shuffleMessage: StreamingShuffleMessage = null
     try {
-      buf = Unpooled.wrappedBuffer(message).copy()
-      val shuffleMessage = StreamingShuffleMessage.decode(buf)
+      buf = frame
+      shuffleMessage = StreamingShuffleMessage.decode(buf)
       updateLastSeqNum(shuffleMessage.getSeqNum, shuffleMessage.messageType())
       // At this point, the message type has been read, so the decoders will read the (optional)
       // length int, followed by the actual content.
       shuffleMessage match {
         case dataMessage: DataMessage =>
-          val messageSize = buf.capacity()
-          updateQuota(messageSize)
-          dataMessage.setReleaseCallback(() => updateQuota(-messageSize))
+          val quotaBytes = StreamingShuffleClientHandler.backingCapacity(dataMessage.data)
+          updateQuota(quotaBytes)
+          dataMessage.setReleaseCallback(() => updateQuota(-quotaBytes))
           // we can only release the buf after we have decoded all the rows in the buffer
           sendCreditControlMessage(client, dataMessage.shuffleWriterId, 1)
         case controlMessage: TerminationControlMessage =>
@@ -199,13 +215,16 @@ class StreamingShuffleClientHandler(
             s"${shuffleMessage.messageType()}");
       }
       queue.put(shuffleMessage)
+      shuffleMessage = null // The queue now owns the decoded message.
     } catch {
       case (ex: Throwable) =>
         logError(log"Streaming shuffle client handler receive failed.", ex)
         errorNotifier.markError(ex)
     } finally {
+      if (shuffleMessage != null) {
+        shuffleMessage.release()
+      }
       if (buf != null) {
-        // If any StreamingShuffleMessage needs buf, then it would have retained it.
         buf.release()
       }
     }
@@ -262,6 +281,68 @@ class StreamingShuffleClientHandler(
       throw new RuntimeException(
         s"${errorMsg}: ${future.cause().getMessage()}"
       )
+    }
+  }
+}
+
+private[streaming] object StreamingShuffleClientHandler {
+  // Compact incoming frames whose backing buffer(s) hold more than 2x the readable bytes and
+  // more than 4 KiB of unused slack (for example, small frames decrypted into 32 KiB AES-GCM
+  // segment arrays or sitting in oversized socket receive buffers).
+  private val MAX_UNCOMPACTED_SLACK_BYTES = 4096L
+
+  def backingCapacity(buf: ByteBuf): Long = {
+    backingCapacity(buf, seen = null)
+  }
+
+  private def backingCapacity(
+      buf: ByteBuf,
+      seen: java.util.IdentityHashMap[ByteBuf, java.lang.Boolean]): Long = {
+    var cur = buf
+    while (cur.unwrap() != null) {
+      cur = cur.unwrap()
+    }
+    cur match {
+      case composite: CompositeByteBuf =>
+        val count = composite.numComponents()
+        if (count == 0) {
+          0L
+        } else if (count == 1) {
+          backingCapacity(composite.internalComponent(0), seen)
+        } else {
+          val dedup = if (seen != null) {
+            seen
+          } else {
+            new java.util.IdentityHashMap[ByteBuf, java.lang.Boolean](count)
+          }
+          var total = 0L
+          var i = 0
+          while (i < count) {
+            total += backingCapacity(composite.internalComponent(i), dedup)
+            i += 1
+          }
+          total
+        }
+      case leaf =>
+        if (seen == null || seen.put(leaf, java.lang.Boolean.TRUE) == null) {
+          leaf.capacity().toLong
+        } else {
+          0L
+        }
+    }
+  }
+
+  def compactIfOversized(buf: ByteBuf): ByteBuf = {
+    val readable = buf.readableBytes()
+    val backing = backingCapacity(buf)
+    if (backing > 2L * readable && backing - readable > MAX_UNCOMPACTED_SLACK_BYTES) {
+      try {
+        Unpooled.copiedBuffer(buf)
+      } finally {
+        buf.release()
+      }
+    } else {
+      buf
     }
   }
 }

@@ -27,11 +27,11 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.FileRegion;
 import io.netty.handler.codec.MessageToMessageDecoder;
 
+import org.apache.spark.network.crypto.TransportEncryptionHandler;
 import org.apache.spark.network.util.AbstractFileRegion;
 import org.apache.spark.network.util.ByteArrayWritableChannel;
 import org.apache.spark.network.util.JavaUtils;
@@ -64,7 +64,7 @@ class SaslEncryption {
       .addFirst("saslFrameDecoder", NettyUtils.createFrameDecoder());
   }
 
-  private static class EncryptionHandler extends ChannelOutboundHandlerAdapter {
+  private static class EncryptionHandler extends TransportEncryptionHandler {
 
     private final int maxOutboundBlockSize;
     private final SaslEncryptionBackend backend;
@@ -136,6 +136,7 @@ class SaslEncryption {
     private final ByteBuf buf;
     private final FileRegion region;
     private final int maxOutboundBlockSize;
+    private final long byteCount;
 
     /**
      * A channel used to buffer input data for encryption. The channel has an upper size bound
@@ -159,6 +160,7 @@ class SaslEncryption {
       this.buf = isByteBuf ? (ByteBuf) msg : null;
       this.region = isByteBuf ? null : (FileRegion) msg;
       this.maxOutboundBlockSize = maxOutboundBlockSize;
+      this.byteCount = isByteBuf ? buf.readableBytes() : region.count();
     }
 
     /**
@@ -172,7 +174,7 @@ class SaslEncryption {
      */
     @Override
     public long count() {
-      return isByteBuf ? buf.readableBytes() : region.count();
+      return byteCount;
     }
 
     @Override
