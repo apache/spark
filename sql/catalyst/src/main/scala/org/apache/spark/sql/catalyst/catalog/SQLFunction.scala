@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, OneRowRelation, Project}
 import org.apache.spark.sql.catalyst.util.StoredSqlText
 import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataType, ExplicitUTF8BinaryStringType, StructType}
 
 /**
@@ -309,7 +310,7 @@ object SQLFunction {
   /** Binding to a parameter or declared result type is an assignment, not a user-written cast. */
   private[sql] def bindingCast(child: Expression, target: DataType): Cast = {
     val cast = Cast(child, target)
-    cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
+    cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, SQLConf.get.caseSensitiveAnalysis)
     cast
   }
 

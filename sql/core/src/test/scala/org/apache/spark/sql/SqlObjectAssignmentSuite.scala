@@ -17,12 +17,14 @@
 
 package org.apache.spark.sql
 
-import org.apache.spark.{SparkConf, SparkRuntimeException}
+import org.apache.spark.{SparkArithmeticException, SparkConf, SparkRuntimeException}
+import org.apache.spark.sql.catalyst.encoders.{ExamplePoint, ExamplePointUDT}
 import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode
 import org.apache.spark.sql.connector.catalog.InMemoryCatalog
 import org.apache.spark.sql.connector.catalog.InMemoryRowLevelOperationTableCatalog
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.{IntegerType, SqlObjectType, StructField, StructType}
 
 class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
 
@@ -35,6 +37,11 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
       SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
       SQLConf.CASE_SENSITIVE.key -> caseSensitive.toString,
       SQLConf.STORE_ASSIGNMENT_POLICY.key -> "ANSI")(f)
+  }
+
+  private def assertCondition(condition: String)(f: => Unit): Unit = {
+    val e = intercept[AnalysisException](f)
+    assert(e.getCondition === condition, e.getMessage)
   }
 
   test("SPARK-62167: INSERT assigns OBJECT attributes positionally by name") {
@@ -58,18 +65,19 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
         sql("CREATE TABLE testcat.structs (s STRUCT<a: BIGINT, b: STRING>)")
 
         Seq(
-          "object('b', 1, 'a', 'x')",
-          "object('renamed', 1, 'b', 'x')",
-          "object('a', 1)",
-          "object('a', array(1), 'b', 'x')",
-          "object('a', CAST(NULL AS BIGINT), 'b', 'x')",
-          "named_struct('a', 1L, 'b', 'x')").foreach { value =>
-          intercept[AnalysisException] {
+          "object('b', 1, 'a', 'x')" -> "UNEXPECTED_COLUMN_NAME",
+          "object('renamed', 1, 'b', 'x')" -> "UNEXPECTED_COLUMN_NAME",
+          "object('a', 1)" -> "STRUCT_MISSING_FIELDS",
+          "object('a', array(1), 'b', 'x')" -> "CANNOT_SAFELY_CAST",
+          "object('a', CAST(NULL AS BIGINT), 'b', 'x')" -> "NULLABLE_COLUMN",
+          "named_struct('a', 1L, 'b', 'x')" -> "CANNOT_SAFELY_CAST"
+        ).foreach { case (value, error) =>
+          assertCondition(s"INCOMPATIBLE_DATA_FOR_TABLE.$error") {
             sql(s"INSERT INTO testcat.objects SELECT $value")
           }
         }
 
-        intercept[AnalysisException] {
+        assertCondition("INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST") {
           sql("INSERT INTO testcat.structs SELECT object('a', 1L, 'b', 'x')")
         }
       }
@@ -86,8 +94,11 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
 
       withObjectAssignmentConf(caseSensitive = true) {
         sql("CREATE TABLE testcat.case_sensitive (o OBJECT<A BIGINT NOT NULL>)")
-        intercept[AnalysisException] {
+        assertCondition("INCOMPATIBLE_DATA_FOR_TABLE.UNEXPECTED_COLUMN_NAME") {
           sql("INSERT INTO testcat.case_sensitive SELECT object('a', 1)")
+        }
+        assertCondition("DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION") {
+          sql("DECLARE OR REPLACE VARIABLE object_var OBJECT<A BIGINT> DEFAULT object('a', 1)")
         }
       }
     }
@@ -131,11 +142,13 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
           "(v STRUCT<o: OBJECT<a BIGINT NOT NULL> NOT NULL>)")
 
         Seq(
-          "INSERT INTO testcat.nested_array SELECT array(object('renamed', 1))",
-          "INSERT INTO testcat.nested_map SELECT map('k', object('a', array(1)))",
-          "INSERT INTO testcat.nested_struct SELECT " +
-            "named_struct('o', object('a', CAST(NULL AS INT)))").foreach { statement =>
-          intercept[AnalysisException](sql(statement))
+          "nested_array SELECT array(object('renamed', 1))" -> "UNEXPECTED_COLUMN_NAME",
+          "nested_map SELECT map('k', object('a', array(1)))" -> "CANNOT_SAFELY_CAST",
+          "nested_struct SELECT named_struct('o', object('a', CAST(NULL AS INT)))" ->
+            "NULLABLE_COLUMN").foreach { case (insert, error) =>
+          assertCondition(s"INCOMPATIBLE_DATA_FOR_TABLE.$error") {
+            sql(s"INSERT INTO testcat.$insert")
+          }
         }
       }
     }
@@ -149,7 +162,7 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
           withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> codegenMode.toString) {
             withClue(s"codegenMode=$codegenMode: ") {
               withTable("testcat.objects", "testcat.structs") {
-                val source = "SELECT %s('n', NULL, 'd', CAST(id + 0.5 AS DOUBLE), " +
+                val source = "SELECT %s('n', NULL, 'd', id + 0.5D, " +
                   "'ts', TIMESTAMP_NTZ'2020-01-01 00:00:00') FROM range(2)"
                 sql("CREATE TABLE testcat.objects (v OBJECT<n INT, d INT NOT NULL, ts TIMESTAMP>)")
                 sql("CREATE TABLE testcat.structs (v STRUCT<n INT, d INT NOT NULL, ts TIMESTAMP>)")
@@ -178,7 +191,7 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
         withTable("testcat.u", "testcat.n") {
           val uuid = "'00000000-0000-0000-0000-000000000001'"
           sql("CREATE TABLE testcat.u (o OBJECT<u UUID, i BIGINT>)")
-          intercept[AnalysisException] {
+          assertCondition("INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST") {
             sql(s"INSERT INTO testcat.u SELECT object('u', $uuid, 'i', 1L)")
           }
           sql(s"INSERT INTO testcat.u SELECT object('u', CAST($uuid AS UUID), 'i', 1)")
@@ -186,7 +199,7 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
 
           // BY NAME does not match a STRUCT in an OBJECT by position.
           sql("CREATE TABLE testcat.n (o OBJECT<s STRUCT<x INT, y INT>>)")
-          intercept[AnalysisException] {
+          assertCondition("INCOMPATIBLE_DATA_FOR_TABLE.UNEXPECTED_COLUMN_NAME") {
             sql("INSERT INTO testcat.n BY NAME " +
               "SELECT object('s', named_struct('y', 1, 'x', 2)) AS o")
           }
@@ -220,10 +233,84 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
           sql("INSERT INTO testcat.p SELECT object('a', 1, 'b', 'x')")
           checkAnswer(spark.table("testcat.p"), Row(Row(1L, "x")))
           Seq(
-            "object('b', 1, 'a', 'x')",
-            "object('a', 1.5D, 'b', 'x')",
-            "named_struct('a', 1, 'b', 'x')").foreach { value =>
-            intercept[AnalysisException](sql(s"INSERT INTO testcat.p SELECT $value"))
+            "object('b', 1, 'a', 'x')" -> "UNEXPECTED_COLUMN_NAME",
+            "object('a', 1.5D, 'b', 'x')" -> "CANNOT_SAFELY_CAST",
+            "named_struct('a', 1, 'b', 'x')" -> "CANNOT_SAFELY_CAST"
+          ).foreach { case (value, error) =>
+            assertCondition(s"INCOMPATIBLE_DATA_FOR_TABLE.$error") {
+              sql(s"INSERT INTO testcat.p SELECT $value")
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62167: schema evolution keeps the attributes of an OBJECT") {
+    withObjectAssignmentConf() {
+      withTable("rowcat.e") {
+        sql("CREATE TABLE rowcat.e (id INT, o OBJECT<a BIGINT>) " +
+          "TBLPROPERTIES ('auto-schema-evolution' = 'true')")
+        sql("INSERT WITH SCHEMA EVOLUTION INTO rowcat.e SELECT 1, object('a', 1L)")
+        sql("INSERT WITH SCHEMA EVOLUTION INTO rowcat.e SELECT 2, object('a', 2)")
+        sql(
+          """MERGE WITH SCHEMA EVOLUTION INTO rowcat.e t
+            |USING (SELECT 1 AS id, object('a', 3) AS o) s ON t.id = s.id
+            |WHEN MATCHED THEN UPDATE SET *
+            |""".stripMargin)
+        checkAnswer(spark.table("rowcat.e"), Seq(Row(1, Row(3L)), Row(2, Row(2L))))
+        assertCondition("INCOMPATIBLE_DATA_FOR_TABLE.EXTRA_STRUCT_FIELDS") {
+          sql("INSERT WITH SCHEMA EVOLUTION INTO rowcat.e SELECT 3, object('a', 1L, 'b', 2)")
+        }
+      }
+    }
+  }
+
+  test("SPARK-62167: an overflow in an OBJECT attribute reports the column") {
+    withObjectAssignmentConf() {
+      withTable("testcat.o") {
+        sql("CREATE TABLE testcat.o (o OBJECT<a INT>, l ARRAY<OBJECT<a INT>>)")
+        Seq("o" -> "object('a', 3000000000L), NULL", "l" -> "NULL, array(object('a', 3000000000L))")
+            .foreach { case (column, values) =>
+          val e = intercept[SparkArithmeticException] {
+            sql(s"INSERT INTO testcat.o SELECT $values").collect()
+          }
+          assert(e.getCondition === "CAST_OVERFLOW_IN_TABLE_INSERT")
+          assert(e.getMessageParameters.get("columnName").contains(s"`$column`"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62167: assignment unwraps a UDT attribute") {
+    withObjectAssignmentConf() {
+      withTable("testcat.p") {
+        val point = new ExamplePointUDT
+        val objectType = SqlObjectType(
+          Array(StructField("p", point), StructField("i", IntegerType)))
+        val source = spark.createDataFrame(
+          java.util.Arrays.asList(Row(Row(new ExamplePoint(1.0, 2.0), 3)), Row(null)),
+          new StructType().add("o", objectType))
+        sql("CREATE TABLE testcat.p (o OBJECT<p ARRAY<DOUBLE>, i BIGINT>)")
+        source.writeTo("testcat.p").append()
+        checkAnswer(spark.table("testcat.p"), Seq(Row(Row(Seq(1.0, 2.0), 3L)), Row(null)))
+      }
+    }
+  }
+
+  test("SPARK-62167: a stored assignment stays valid under another case sensitivity") {
+    withObjectAssignmentConf() {
+      withUserDefinedFunction("object_arg" -> false) {
+        withView("object_view") {
+          sql("CREATE FUNCTION object_arg(o OBJECT<A BIGINT> DEFAULT object('a', 1)) " +
+            "RETURNS OBJECT<a BIGINT> RETURN o")
+          sql("CREATE VIEW object_view AS " +
+            "SELECT CAST(object_arg(object('a', CAST(id AS INT))) AS STRING) AS s FROM range(2)")
+          Seq("true", "false").foreach { caseSensitive =>
+            withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+              checkAnswer(sql("SELECT s FROM object_view"), Seq(Row("{0}"), Row("{1}")))
+              checkAnswer(sql("SELECT CAST(object_arg() AS STRING)"), Row("{1}"))
+            }
           }
         }
       }
@@ -278,11 +365,24 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
           spark.table("rowcat.t"),
           Row(1, Row(6L), Row(Row(6L)), Seq(Row(6L)), Map("k" -> Row(6L))))
 
-        Seq("object('b', 1)", "named_struct('a', 1)", "object('a', CAST(NULL AS INT))")
-            .flatMap(assignments).foreach { assignment =>
-          withClue(s"$assignment: ") {
-            intercept[AnalysisException](sql(s"UPDATE rowcat.t SET $assignment"))
-            intercept[AnalysisException](merge(s"WHEN MATCHED THEN UPDATE SET $assignment"))
+        Seq(
+          "object('b', 1)" -> "UNEXPECTED_COLUMN_NAME",
+          "named_struct('a', 1)" -> "CANNOT_SAFELY_CAST",
+          "object('a', CAST(NULL AS INT))" -> "NULLABLE_COLUMN").foreach { case (value, error) =>
+          assignments(value).foreach { assignment =>
+            withClue(s"$assignment: ") {
+              assertCondition(s"INCOMPATIBLE_DATA_FOR_TABLE.$error") {
+                sql(s"UPDATE rowcat.t SET $assignment")
+              }
+              assertCondition(s"INCOMPATIBLE_DATA_FOR_TABLE.$error") {
+                merge(s"WHEN MATCHED THEN UPDATE SET $assignment")
+              }
+            }
+          }
+        }
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+          assertCondition("INCOMPATIBLE_DATA_FOR_TABLE.UNEXPECTED_COLUMN_NAME") {
+            sql("UPDATE rowcat.t SET o = object('A', 7)")
           }
         }
       }

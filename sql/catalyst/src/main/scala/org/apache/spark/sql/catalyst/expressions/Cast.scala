@@ -23,7 +23,7 @@ import java.util.concurrent.TimeUnit._
 
 import org.apache.spark.{QueryContext, SparkArithmeticException, SparkException, SparkIllegalArgumentException}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
+import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, caseSensitiveResolution, TypeCheckResult}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
@@ -361,8 +361,11 @@ object Cast extends QueryErrorsBase {
    */
   val BY_TABLE_INSERTION = TreeNodeTag[Unit]("by_table_insertion")
 
-  /** Marks DECLARE, SET and SQL function bindings, without table-specific FILE semantics. */
-  private[catalyst] val BY_VARIABLE_ASSIGNMENT = TreeNodeTag[Unit]("by_variable_assignment")
+  /**
+   * Marks DECLARE, SET and SQL function bindings, without table-specific FILE semantics. The value
+   * is whether the assignment was analyzed as case-sensitive.
+   */
+  private[catalyst] val BY_VARIABLE_ASSIGNMENT = TreeNodeTag[Boolean]("by_variable_assignment")
 
   /**
    * Whether casting `from` to `to` converts a UUID: true for a cast from UUID to any other type
@@ -405,19 +408,25 @@ object Cast extends QueryErrorsBase {
 
   /**
    * Whether a cast that assigns a value of type `from` to a declared type `to` is valid. An
-   * assignment converts an OBJECT to another OBJECT whose attributes have the same names, under
-   * the session resolver, in the same order, if a STRUCT with these fields could be cast. An
-   * explicit cast does not. No assignment converts between OBJECT and STRUCT.
+   * assignment converts an OBJECT to another OBJECT whose attributes have the same names in the
+   * same order, if a STRUCT with these fields could be cast. An explicit cast does not. No
+   * assignment converts between OBJECT and STRUCT.
+   *
+   * `caseSensitive` is the setting that the assignment was analyzed under, not the current one: a
+   * plan analyzed under one setting, such as the body of a view, must stay valid when this check
+   * runs again under another.
    */
   private def canCastForAssignment(
       from: DataType,
       to: DataType,
+      caseSensitive: Boolean,
       canCast: (DataType, DataType) => Boolean): Boolean = {
+    val resolver = if (caseSensitive) caseSensitiveResolution else caseInsensitiveResolution
+
     def sameFields(
         fromFields: Array[StructField],
         toFields: Array[StructField],
         sameNames: Boolean): Boolean = {
-      val resolver = SQLConf.get.resolver
       fromFields.length == toFields.length && fromFields.zip(toFields).forall { case (f, t) =>
         (!sameNames || resolver(f.name, t.name)) && objectsMatch(f.dataType, t.dataType)
       }
@@ -1342,10 +1351,13 @@ case class Cast(
         messageParameters = Map("other" -> other.toString))
     }
     val canCast = if (containsTag(Cast.BY_TABLE_INSERTION)) {
+      // Resolving the write has already compared the names under the session's setting.
       Cast.canCastForAssignment(
-        child.dataType, dataType, Cast.canCastForTableInsertion(_, _, canCastFn))
+        child.dataType, dataType, caseSensitive = false,
+        Cast.canCastForTableInsertion(_, _, canCastFn))
     } else if (containsTag(Cast.BY_VARIABLE_ASSIGNMENT)) {
-      Cast.canCastForAssignment(child.dataType, dataType, canCastFn)
+      Cast.canCastForAssignment(
+        child.dataType, dataType, getTagValue(Cast.BY_VARIABLE_ASSIGNMENT).get, canCastFn)
     } else {
       canCastFn(child.dataType, dataType)
     }

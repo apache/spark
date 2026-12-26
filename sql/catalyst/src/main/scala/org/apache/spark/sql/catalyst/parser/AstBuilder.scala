@@ -8454,7 +8454,7 @@ class AstBuilder extends DataTypeAstBuilder
       val default = visitVariableDefaultExpression(ctx.variableDefaultExpression())
       dataTypeOpt.map { dt =>
         val cast = Cast(default.child, dt)
-        cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
+        cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, conf.caseSensitiveAnalysis)
         default.copy(child = cast)
       }.getOrElse(default)
     }
