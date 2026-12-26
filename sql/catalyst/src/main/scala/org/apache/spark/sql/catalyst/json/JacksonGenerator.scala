@@ -31,7 +31,8 @@ import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.VariantVal
 
 /**
- * `JackGenerator` can only be initialized with a `StructType`, a `MapType` or an `ArrayType`.
+ * `JackGenerator` can only be initialized with a `StructType`, a `SqlObjectType`, a `MapType`, an
+ * `ArrayType` or a `VariantType`. A `SqlObjectType` is written as a `StructType`.
  * Once it is initialized with `StructType`, it can be used to write out a struct or an array of
  * struct. Once it is initialized with `MapType`, it can be used to write out a map or an array
  * of map. An exception will be thrown if trying to write out a struct if it is initialized with
@@ -50,13 +51,13 @@ class JacksonGenerator(
   // Like a `ValueWriter`, it is made once for a type, the key type of the map.
   private type MapKeyNamer = (ArrayData, Int) => String
 
-  // `JackGenerator` can only be initialized with a `StructType`, a `MapType`, a `ArrayType` or a
-  // `VariantType`.
+  // `JackGenerator` can only be initialized with a `StructType`, a `SqlObjectType`, a `MapType`,
+  // an `ArrayType` or a `VariantType`.
   require(StructLike.unapply(dataType).isDefined || dataType.isInstanceOf[MapType]
     || dataType.isInstanceOf[ArrayType] || dataType.isInstanceOf[VariantType],
     s"JacksonGenerator only supports to be initialized with a ${StructType.simpleString}, " +
-      s"${MapType.simpleString}, ${ArrayType.simpleString} or ${VariantType.simpleString} but " +
-      s"got ${dataType.catalogString}")
+      s"object, ${MapType.simpleString}, ${ArrayType.simpleString} or " +
+      s"${VariantType.simpleString} but got ${dataType.catalogString}")
 
   private lazy val rootStructWriter: StructWriter = dataType match {
     case StructLike(fields) => new StructWriter(StructType(fields))

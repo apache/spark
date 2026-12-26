@@ -683,6 +683,15 @@ world'))"""))
     assert(ok.checkInputDataTypes().isSuccess)
   }
 
+  test("SPARK-62174: OBJECT values in JSON_OBJECT and JSON_ARRAY") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val df = spark.range(1).selectExpr("object('a', id) AS o")
+      checkAnswer(
+        df.selectExpr("json_object('k': o)", "json_array(o, array(o))"),
+        Row("""{"k":{"a":0}}""", """[{"a":0},[{"a":0}]]"""))
+    }
+  }
+
   test("a raw (FORMAT JSON) value that is not a string is rejected") {
     // A raw-spliced value must carry JSON text (string); a non-string raw value would fail with a
     // ClassCastException at eval, so reject it at analysis with the FORMAT JSON input error.

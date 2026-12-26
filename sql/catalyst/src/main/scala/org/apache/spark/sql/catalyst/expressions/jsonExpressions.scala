@@ -2112,8 +2112,8 @@ object JsonExistsExpressionBuilder extends JsonPathExpressionBuilder {
 }
 
 /**
- * Converts a JSON input string to a [[StructType]], [[ArrayType]], [[MapType]] or [[VariantType]]
- * with the specified schema.
+ * Converts a JSON input string to a [[StructType]], [[SqlObjectType]], [[ArrayType]], [[MapType]]
+ * or [[VariantType]] with the specified schema.
  */
 // scalastyle:off line.size.limit
 @ExpressionDescription(
@@ -2250,7 +2250,8 @@ object JsonToStructs {
 }
 
 /**
- * Converts a [[StructType]], [[ArrayType]] or [[MapType]] to a JSON output string.
+ * Converts a [[StructType]], [[SqlObjectType]], [[ArrayType]], [[MapType]] or [[VariantType]] to a
+ * JSON output string.
  */
 // scalastyle:off line.size.limit
 @ExpressionDescription(
@@ -2258,7 +2259,7 @@ object JsonToStructs {
   arguments = """
     Arguments:
       * expr - The struct value to convert to a JSON string.
-        An expression that evaluates to a struct, array, map, or variant.
+        An expression that evaluates to a struct, object, array, map, or variant.
       * options - Options controlling how the JSON string is produced.
         An expression that evaluates to a map. Must be a constant.
   """,
