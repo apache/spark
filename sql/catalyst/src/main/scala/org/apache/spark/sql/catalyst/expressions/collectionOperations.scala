@@ -1240,8 +1240,10 @@ case class SortArray(base: Expression, ascendingOrder: Expression)
       } else {
         s"int $c = ${ctx.genComp(elementType, s"(($jt) $o1)", s"(($jt) $o2)")};"
       }
+      // java.util.Arrays cannot sort a boolean[]. The check is on the Java type, to cover a UDT
+      // over BOOLEAN too.
       val canPerformFastSort = CodeGenerator.isPrimitiveType(elementType) &&
-        elementType != BooleanType && !resultArrayElementNullable
+        jt != CodeGenerator.JAVA_BOOLEAN && !resultArrayElementNullable
       val nonNullPrimitiveAscendingSort = if (canPerformFastSort) {
         val javaType = CodeGenerator.javaType(elementType)
         val primitiveTypeName = CodeGenerator.primitiveTypeName(elementType)

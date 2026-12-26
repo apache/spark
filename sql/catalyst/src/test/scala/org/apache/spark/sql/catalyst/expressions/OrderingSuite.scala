@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, GenerateOrdering, LazilyGeneratedOrdering}
+import org.apache.spark.sql.catalyst.util.GenericArrayData
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.TimestampNanosVal
@@ -303,6 +304,31 @@ class OrderingSuite extends SparkFunSuite with ExpressionEvalHelper {
       val rowB1 = toCatalyst(Row("B")).asInstanceOf[InternalRow]
       val rowB2 = toCatalyst(Row("A")).asInstanceOf[InternalRow]
       assert(rowOrdering.compare(rowB1, rowB2) > 0)
+    }
+  }
+
+  test("SPARK-63221: generated ordering of a UDT over a primitive type") {
+    Seq[(UserDefinedType[_], Any, Any)](
+      (new WrappedDoubleUDT, 1.0, Double.NaN),
+      (new WrappedFloatUDT, 1.0f, Float.NaN),
+      (new WrappedBooleanUDT, false, true)).foreach { case (udt, low, high) =>
+      // The elements of an array are compared by another piece of generated code.
+      Seq[(DataType, Any, Any)](
+        (udt, low, high),
+        (ArrayType(udt), new GenericArrayData(Array(low)), new GenericArrayData(Array(high)))
+      ).foreach { case (dataType, smaller, larger) =>
+        val column = BoundReference(0, dataType, nullable = true)
+        val ascending = GenerateOrdering.generate(Seq(column.asc))
+        val descending = GenerateOrdering.generate(Seq(column.desc))
+        val first = InternalRow(smaller)
+        val second = InternalRow(larger)
+
+        assert(ascending.compare(first, second) < 0)
+        assert(ascending.compare(second, first) > 0)
+        assert(ascending.compare(second, second) == 0)
+        assert(descending.compare(first, second) > 0)
+        assert(descending.compare(second, first) < 0)
+      }
     }
   }
 }

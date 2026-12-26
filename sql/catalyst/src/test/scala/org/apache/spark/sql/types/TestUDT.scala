@@ -152,3 +152,31 @@ class ExampleIntRowUDT(cols: Int) extends UserDefinedType[Row] {
 
   override def userClass: Class[Row] = classOf[Row]
 }
+
+// UDTs over a primitive SQL type, whose values generated code holds in Java primitives.
+private[sql] case class WrappedDouble(value: Double)
+
+private[sql] class WrappedDoubleUDT extends UserDefinedType[WrappedDouble] {
+  override def sqlType: DataType = DoubleType
+  override def serialize(obj: WrappedDouble): Double = obj.value
+  override def deserialize(datum: Any): WrappedDouble = WrappedDouble(datum.asInstanceOf[Double])
+  override def userClass: Class[WrappedDouble] = classOf[WrappedDouble]
+}
+
+private[sql] case class WrappedFloat(value: Float)
+
+private[sql] class WrappedFloatUDT extends UserDefinedType[WrappedFloat] {
+  override def sqlType: DataType = FloatType
+  override def serialize(obj: WrappedFloat): Float = obj.value
+  override def deserialize(datum: Any): WrappedFloat = WrappedFloat(datum.asInstanceOf[Float])
+  override def userClass: Class[WrappedFloat] = classOf[WrappedFloat]
+}
+
+private[sql] case class WrappedBoolean(value: Boolean)
+
+private[sql] class WrappedBooleanUDT extends UserDefinedType[WrappedBoolean] {
+  override def sqlType: DataType = BooleanType
+  override def serialize(obj: WrappedBoolean): Boolean = obj.value
+  override def deserialize(datum: Any): WrappedBoolean = WrappedBoolean(datum.asInstanceOf[Boolean])
+  override def userClass: Class[WrappedBoolean] = classOf[WrappedBoolean]
+}

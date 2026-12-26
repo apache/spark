@@ -15184,6 +15184,20 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-63221: GROUP BY on a UDT partition column keeps NaN and other values apart") {
+    val udt = new WrappedDoubleUDT
+    createTable(table, Array(Column.create("v", udt)), Array(identity("v")))
+    val rows = Seq(Double.NaN, 1.0, Double.NaN).map(d => Row(WrappedDouble(d)))
+    spark.createDataFrame(spark.sparkContext.parallelize(rows), new StructType().add("v", udt))
+      .writeTo(s"testcat.ns.$table")
+      .append()
+
+    val df = sql(s"SELECT v, count(*) FROM testcat.ns.$table GROUP BY v")
+    assert(collectAllShuffles(df.queryExecution.executedPlan).isEmpty,
+      "should not contain shuffle when grouping by partition values")
+    checkAnswer(df, Seq(Row(WrappedDouble(Double.NaN), 2), Row(WrappedDouble(1.0), 1)))
+  }
+
 }
 
 /**

@@ -1075,6 +1075,8 @@ class CodegenContext extends Logging {
 
   private def genEqualDefault(
       dataType: DataType, c1: String, c2: String): String = dataType match {
+    // Has to come first: a UDT over a primitive type would match the primitive case below.
+    case udt: UserDefinedType[_] => genEqual(udt.sqlType, c1, c2)
     case BinaryType => s"java.util.Arrays.equals($c1, $c2)"
     case FloatType =>
       s"((java.lang.Float.isNaN($c1) && java.lang.Float.isNaN($c2)) || $c1 == $c2)"
@@ -1086,7 +1088,6 @@ class CodegenContext extends Logging {
     case dt: DataType if dt.isInstanceOf[AtomicType] => s"$c1.equals($c2)"
     case array: ArrayType => genComp(array, c1, c2) + " == 0"
     case struct: StructType => genComp(struct, c1, c2) + " == 0"
-    case udt: UserDefinedType[_] => genEqual(udt.sqlType, c1, c2)
     case CalendarIntervalType => s"$c1.equals($c2)"
     case NullType => "false"
     case _ =>
@@ -1107,6 +1108,8 @@ class CodegenContext extends Logging {
 
   private def genCompDefault(
       dataType: DataType, c1: String, c2: String): String = dataType match {
+    // Has to come first: a UDT over a primitive type would match the primitive case below.
+    case udt: UserDefinedType[_] => genComp(udt.sqlType, c1, c2)
     // java boolean doesn't support > or < operator
     case BooleanType => s"($c1 == $c2 ? 0 : ($c1 ? 1 : -1))"
     case DoubleType =>
@@ -1173,7 +1176,6 @@ class CodegenContext extends Logging {
       val funcCode = genCompMapData(map.keyType, map.valueType, compareFunc)
       s"${addNewFunction(compareFunc, funcCode)}($c1, $c2)"
     case other if other.isInstanceOf[AtomicType] => s"$c1.compare($c2)"
-    case udt: UserDefinedType[_] => genComp(udt.sqlType, c1, c2)
     case _ =>
       throw QueryExecutionErrors.cannotGenerateCodeForIncomparableTypeError("compare", dataType)
   }
@@ -1240,10 +1242,12 @@ class CodegenContext extends Logging {
    * @param c1 name of the variable of expression 1's output
    * @param c2 name of the variable of expression 2's output
    */
-  def genGreater(dataType: DataType, c1: String, c2: String): String = javaType(dataType) match {
-    case JAVA_BYTE | JAVA_SHORT | JAVA_INT | JAVA_LONG => s"$c1 > $c2"
-    case _ => s"(${genComp(dataType, c1, c2)}) > 0"
-  }
+  def genGreater(dataType: DataType, c1: String, c2: String): String =
+    if (isIntegralPrimitive(javaType(dataType))) {
+      s"$c1 > $c2"
+    } else {
+      s"(${genComp(dataType, c1, c2)}) > 0"
+    }
 
   /**
    * Generates code for updating `partialResult` if `item` is smaller than it.
@@ -2920,6 +2924,15 @@ object CodeGenerator extends Logging {
   def isPrimitiveType(jt: String): Boolean = primitiveTypes.contains(jt)
 
   def isPrimitiveType(dt: DataType): Boolean = isPrimitiveType(javaType(dt))
+
+  /**
+   * Returns true if two values of this Java type can be compared with `<` and `>`. `float` and
+   * `double` need `genComp` to order NaN, and Java has neither operator for `boolean`.
+   */
+  def isIntegralPrimitive(jt: String): Boolean = jt match {
+    case JAVA_BYTE | JAVA_SHORT | JAVA_INT | JAVA_LONG => true
+    case _ => false
+  }
 
   /**
    * Returns the specialized code to access a value from `inputRow` at `ordinal`.

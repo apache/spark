@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.CatalystTypeConverters
 import org.apache.spark.sql.catalyst.expressions.{Cast, CodegenObjectFactoryMode, ExpressionEvalHelper, Literal, SpecificInternalRow}
 import org.apache.spark.sql.catalyst.expressions.aggregate.CollectList
 import org.apache.spark.sql.execution.datasources.parquet.ParquetTest
+import org.apache.spark.sql.execution.joins.SortMergeJoinExec
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -369,6 +370,55 @@ class UserDefinedTypeSuite extends SharedSparkSession with ParquetTest
           SQLConf.CODEGEN_FACTORY_MODE.key -> cgSetting) {
           val df = sql("select label from v1 order by features")
           checkAnswer(df, Row(1.0) :: Row(0.0) :: Nil)
+        }
+      }
+    }
+  }
+
+  test("SPARK-63221: compare NaN in a UDT over DOUBLE as in a DOUBLE column") {
+    def createView(name: String, columns: Seq[String], rows: Seq[Double]*): Unit = {
+      val data = rows.map(values => Row.fromSeq(values.map(WrappedDouble(_))))
+      val schema = StructType(columns.map(StructField(_, new WrappedDoubleUDT)))
+      spark.createDataFrame(spark.sparkContext.parallelize(data, 1), schema)
+        .createOrReplaceTempView(name)
+    }
+    def wrapped(values: Double*): Seq[Row] = values.map(v => Row(WrappedDouble(v)))
+    val nan = Double.NaN
+
+    withTempView("e", "o", "j", "w") {
+      createView("e", Seq("a", "b"), Seq(nan, nan), Seq(nan, 1.0), Seq(1.0, nan))
+      createView("o", Seq("v"), Seq(nan), Seq(1.0), Seq(2.0), Seq(nan), Seq(0.5))
+      createView("j", Seq("v"), Seq(1.0), Seq(nan), Seq(2.0))
+      createView("w", Seq("v"), Seq(nan), Seq(1.0), Seq(nan))
+
+      Seq("true", "false").foreach { wholeStage =>
+        withSQLConf(
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+            SQLConf.CODEGEN_FACTORY_MODE.key -> CodegenObjectFactoryMode.CODEGEN_ONLY.toString,
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+            SQLConf.SHUFFLE_PARTITIONS.key -> "1") {
+          checkAnswer(
+            sql("SELECT a = b, a <=> b, a IN (b), a < b, a > b, a BETWEEN b AND b FROM e"),
+            Seq(
+              Row(true, true, true, false, false, true),
+              Row(false, false, false, false, true, false),
+              Row(false, false, false, true, false, false)))
+          checkAnswer(sql("SELECT v FROM o ORDER BY v"), wrapped(0.5, 1.0, 2.0, nan, nan))
+          checkAnswer(
+            sql("SELECT max(v), min(v) FROM o"),
+            Row(WrappedDouble(nan), WrappedDouble(0.5)))
+          checkAnswer(
+            sql("SELECT max_by(v, v), min_by(v, v) FROM j"),
+            Row(WrappedDouble(nan), WrappedDouble(1.0)))
+          checkAnswer(
+            sql("SELECT rank() OVER (ORDER BY v), v FROM w"),
+            Seq(Row(1, WrappedDouble(1.0)), Row(2, WrappedDouble(nan)), Row(2, WrappedDouble(nan))))
+
+          val joined = sql("SELECT /*+ MERGE(y) */ count(*) FROM j x JOIN j y ON x.v = y.v")
+          checkAnswer(joined, Row(3))
+          assert(joined.queryExecution.executedPlan.collect {
+            case j: SortMergeJoinExec => j
+          }.size == 1)
         }
       }
     }
