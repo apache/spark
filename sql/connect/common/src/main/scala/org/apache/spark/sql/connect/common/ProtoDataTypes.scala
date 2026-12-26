@@ -32,6 +32,9 @@ private[sql] object ProtoDataTypes {
       .setBoolean(proto.DataType.Boolean.getDefaultInstance)
       .build()
 
+  val UuidType: proto.DataType =
+    proto.DataType.newBuilder().setUuid(proto.DataType.UUID.getDefaultInstance).build()
+
   val BinaryType: proto.DataType =
     proto.DataType
       .newBuilder()
