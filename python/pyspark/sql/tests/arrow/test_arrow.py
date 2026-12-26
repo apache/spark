@@ -1966,6 +1966,34 @@ class ArrowTestsMixin:
         self.assertEqual(len(pdf), 1)
         self.assertEqual(len(pdf["data"][0]), 0)
 
+    def test_arrow_timestamp_list_localization(self):
+        # SPARK-63322: timezone-naive timestamps inside Arrow large_list and fixed_size_list
+        # columns must be localized to the session timezone like ordinary list columns.
+        ts = pa.timestamp("us")
+        rows = [[datetime.datetime(2025, month, 1, 12)] for month in (1, 7)]
+        table = pa.table(
+            {
+                "regular": pa.array(rows, type=pa.list_(ts)),
+                "large": pa.array(rows, type=pa.large_list(ts)),
+                "fixed": pa.array(rows, type=pa.list_(ts, 1)),
+            }
+        )
+        with self.sql_conf(
+            {
+                "spark.sql.session.timeZone": "America/New_York",
+                "spark.sql.timestampType": "TIMESTAMP_LTZ",
+            }
+        ):
+            df = self.spark.createDataFrame(table)
+            values = df.selectExpr(
+                *[f"unix_micros({name}[0])" for name in table.column_names]
+            ).collect()
+        # Noon in New York is 17:00 UTC in January and 16:00 UTC in July.
+        self.assertEqual(
+            sorted(tuple(row) for row in values),
+            [(1735750800000000,) * 3, (1751385600000000,) * 3],
+        )
+
 
 @unittest.skipIf(
     not have_pandas or not have_pyarrow,

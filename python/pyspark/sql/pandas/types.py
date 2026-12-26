@@ -774,16 +774,33 @@ def _check_arrow_array_timestamps_localize(
         # Localize naive Arrow timestamps whose target is a Spark local-time-zone timestamp
         # (TimestampType or the nanosecond LTZ type); leave NTZ / NTZ-nanos targets naive.
         return pc.assume_timezone(a, timezone)
-    if types.is_list(a.type):
-        # Return the ListArray as-is if it contains no nested fields or timestamps
+    if types.is_list(a.type) or types.is_large_list(a.type) or types.is_fixed_size_list(a.type):
         if not types.is_nested(a.type.value_type) and not types.is_timestamp(a.type.value_type):
             return a
 
         at: ArrayType = cast(ArrayType, dt)
-        return pa.ListArray.from_arrays(
-            a.offsets,
-            _check_arrow_array_timestamps_localize(a.values, at.elementType, truncate, timezone),
-            mask=a.is_null() if a.null_count else None,
+        mask = a.is_null() if a.null_count else None
+        # The child array can include values outside the parent slice.
+        if types.is_fixed_size_list(a.type):
+            size = a.type.list_size
+            values = a.values.slice(a.offset * size, len(a) * size)
+            return pa.FixedSizeListArray.from_arrays(
+                _check_arrow_array_timestamps_localize(values, at.elementType, truncate, timezone),
+                list_size=size,
+                mask=mask,
+            )
+
+        offsets = a.offsets
+        values = a.values
+        start, stop = offsets[0].as_py(), offsets[-1].as_py()
+        if a.offset or start or stop != len(values):
+            values = values.slice(start, stop - start)
+            offsets = pc.subtract(offsets, offsets[0])
+        array_class = pa.LargeListArray if types.is_large_list(a.type) else pa.ListArray
+        return array_class.from_arrays(
+            offsets,
+            _check_arrow_array_timestamps_localize(values, at.elementType, truncate, timezone),
+            mask=mask,
         )
     if types.is_map(a.type):
         # Return the MapArray as-is if it contains no nested fields or timestamps
