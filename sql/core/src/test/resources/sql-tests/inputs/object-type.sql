@@ -112,3 +112,45 @@ SELECT o FROM (SELECT object('a', 1) AS o) l JOIN (SELECT object('a', 1L) AS o) 
 
 -- ASSERT ERROR: OBJECT nested inside ARRAY or STRUCT is not yet comparable for equality.
 SELECT array(object('a', 1)) = array(object('a', 1));
+
+-- Field access reads OBJECT attributes as STRUCT fields.
+SET spark.sql.objectType.enabled=true;
+SET spark.sql.caseSensitive=false;
+SELECT object('a', 1, 'b', 'x').a;
+SELECT object('a', 1, 'b', 'x').B;
+SELECT object('a', 1, 'b', 'x').`b`;
+SELECT object('n', object('x', 2)).n.x;
+SELECT typeof(object('n', object('x', 2)).n);
+SELECT o.a, t.o.n.x FROM (SELECT object('a', v, 'n', object('x', v + 1)) AS o
+  FROM VALUES (1) AS s(v)) AS t;
+SELECT CAST(NULL AS OBJECT<a INT>).a;
+SELECT object('a', CAST(NULL AS INT)).a;
+
+-- Field access through generators and lambdas keeps the OBJECT whole.
+SELECT c.o.a, c.t FROM (SELECT array(named_struct('o', object('a', 1, 'b', 'x'), 't', 10)) AS arr)
+  LATERAL VIEW explode(arr) g AS c;
+SELECT e.a FROM (SELECT array(object('a', 1), object('a', 2)) AS objs)
+  LATERAL VIEW explode(objs) g AS e;
+SELECT transform(arr, x -> x.o.a), transform(arr, x -> x.o)
+  FROM (SELECT array(named_struct('o', object('a', 1, 'b', 'x'))) AS arr);
+
+-- ASSERT ERROR: a nested field of an OBJECT cannot be excluded, but the whole column can.
+SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o);
+SELECT * EXCEPT (o) FROM (SELECT 1 AS id, object('a', 1, 'b', 2) AS o);
+
+-- ASSERT ERROR: collection-wide field access is not supported on ARRAY<OBJECT>.
+SELECT array(object('a', 1)).a;
+
+-- ASSERT ERROR: missing fields and non-string extraction keys are rejected.
+SELECT object('a', 1).missing;
+SELECT object('a', 1)[0];
+
+-- Field names are case-sensitive under the case-sensitive resolver.
+SET spark.sql.caseSensitive=true;
+SELECT object('A', 1, 'a', 2).A, object('A', 1, 'a', 2).a;
+-- ASSERT ERROR: differently cased field is not found.
+SELECT object('a', 1).A;
+
+-- ASSERT: STRUCT field access is unchanged.
+SET spark.sql.caseSensitive=false;
+SELECT named_struct('a', 1, 'b', 'x').B;

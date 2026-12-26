@@ -75,12 +75,12 @@ object ExtractValue {
    * Returns the resolved `ExtractValue`. It will return one kind of concrete `ExtractValue`,
    * depend on the type of `child` and `extraction`.
    *
-   *   `child`      |    `extraction`    |    concrete `ExtractValue`
-   * ----------------------------------------------------------------
-   *  Struct/File   |   Literal String   |        GetStructField
-   * Array[Struct]  |   Literal String   |     GetArrayStructFields
-   *    Array       |   Integral type    |         GetArrayItem
-   *     Map        |   map key type     |         GetMapValue
+   *       `child`      |    `extraction`    |    concrete `ExtractValue`
+   * --------------------------------------------------------------------
+   * Struct/Object/File |   Literal String   |        GetStructField
+   *   Array[Struct]    |   Literal String   |     GetArrayStructFields
+   *       Array        |   Integral type    |         GetArrayItem
+   *        Map         |   map key type     |         GetMapValue
    *
    * A FILE shares the GetStructField row because it is physically a struct of
    * `FileType.FIELDS`: `GetStructField.childSchema` unwraps it, so evaluation and code
@@ -103,7 +103,8 @@ object ExtractValue {
     }
 
     (child.dataType, extraction) match {
-      case (StructType(fields), NonNullLiteral(v, _: StringType)) =>
+      // An OBJECT shares the STRUCT row layout, so its fields are read as struct fields.
+      case (StructLike(fields), NonNullLiteral(v, _: StringType)) =>
         extractStructField(fields, v.toString)
 
       // The inline field is internal, so it cannot be accessed by name.
