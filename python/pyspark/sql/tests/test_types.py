@@ -95,6 +95,7 @@ from pyspark.testing.objects import (
 )
 from pyspark.testing.sqlutils import ReusedSQLTestCase
 from pyspark.testing.utils import PySparkErrorTestUtils, have_pandas, have_pyarrow
+from pyspark.util import PythonEvalType
 
 
 class TypesTestsMixin:
@@ -4469,25 +4470,45 @@ class TypesTests(TypesTestsMixin, ReusedSQLTestCase):
 
     def test_uuid_udf_arguments(self):
         value = uuid.UUID(int=7)
-        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": True,
+                "spark.sql.execution.pythonUDF.arrow.enabled": True,
+            }
+        ):
             df = self.spark.createDataFrame([(value,)], "id UUID")
             as_hex = F.udf(lambda u: u.hex, "string")
             is_uuid = F.udf(lambda a: int(isinstance(a[0], uuid.UUID)), "int")
+            if have_pandas and have_pyarrow:
+                self.assertEqual(as_hex.evalType, PythonEvalType.SQL_ARROW_BATCHED_UDF)
+                self.assertEqual(is_uuid.evalType, PythonEvalType.SQL_ARROW_BATCHED_UDF)
             self.assertEqual(df.select(as_hex("id")).first()[0], value.hex)
             self.assertEqual(df.select(is_uuid(F.array("id"))).first()[0], 1)
 
     def test_uuid_udtf_declared_result(self):
-        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": True,
+                "spark.sql.execution.pythonUDTF.arrow.enabled": True,
+            }
+        ):
 
             @F.udtf(returnType="id UUID")
             class MakeId:
                 def eval(self):
                     yield (uuid.UUID(int=7),)
 
+            if have_pandas and have_pyarrow:
+                self.assertEqual(MakeId.evalType, PythonEvalType.SQL_ARROW_TABLE_UDF)
             self.assertEqual(MakeId().collect(), [(uuid.UUID(int=7),)])
 
     def test_uuid_udtf_analyzed_result(self):
-        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": True,
+                "spark.sql.execution.pythonUDTF.arrow.enabled": True,
+            }
+        ):
 
             @F.udtf
             class MakeId:
@@ -4498,10 +4519,17 @@ class TypesTests(TypesTestsMixin, ReusedSQLTestCase):
                 def eval(self):
                     yield (uuid.UUID(int=7),)
 
+            if have_pandas and have_pyarrow:
+                self.assertEqual(MakeId.evalType, PythonEvalType.SQL_ARROW_TABLE_UDF)
             self.assertEqual(MakeId().collect(), [(uuid.UUID(int=7),)])
 
     def test_uuid_udtf_argument(self):
-        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": True,
+                "spark.sql.execution.pythonUDTF.arrow.enabled": True,
+            }
+        ):
 
             @F.udtf(returnType="hex STRING")
             class AsHex:
@@ -4509,6 +4537,8 @@ class TypesTests(TypesTestsMixin, ReusedSQLTestCase):
                     yield (u.hex,)
 
             value = uuid.UUID(int=7)
+            if have_pandas and have_pyarrow:
+                self.assertEqual(AsHex.evalType, PythonEvalType.SQL_ARROW_TABLE_UDF)
             self.assertEqual(AsHex(F.lit(str(value)).cast("uuid")).collect(), [(value.hex,)])
 
     def test_uuid_udf_return_type(self):

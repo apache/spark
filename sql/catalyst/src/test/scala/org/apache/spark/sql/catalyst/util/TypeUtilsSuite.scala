@@ -290,7 +290,7 @@ class TypeUtilsSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
-  test("SPARK-62609: UUID storage in a UDT forces pickle independently of legacy fallback") {
+  test("SPARK-62609: UUID arguments and results force pickle independently of UDT fallback") {
     val storage = new PythonUserDefinedType(ArrayType(UuidType), "test.UUIDs", "")
     val other = new PythonUserDefinedType(StringType, "test.String", "")
     def mode(input: DataType, output: DataType, legacy: Boolean): Int = {
@@ -300,8 +300,13 @@ class TypeUtilsSuite extends SparkFunSuite with SQLHelper {
       PythonUDF.correctEvalType(udf, legacy)
     }
     for (legacy <- Seq(true, false)) {
-      assert(mode(storage, StringType, legacy) == PythonEvalType.SQL_BATCHED_UDF)
-      assert(mode(StringType, storage, legacy) == PythonEvalType.SQL_BATCHED_UDF)
+      for (input <- Seq(UuidType, ArrayType(UuidType), storage)) {
+        assert(mode(input, StringType, legacy) == PythonEvalType.SQL_BATCHED_UDF)
+      }
+      for (output <- Seq(UuidType, new StructType().add("id", UuidType), storage)) {
+        assert(mode(StringType, output, legacy) == PythonEvalType.SQL_BATCHED_UDF)
+      }
+      assert(mode(StringType, StringType, legacy) == PythonEvalType.SQL_ARROW_BATCHED_UDF)
     }
     assert(mode(other, StringType, false) == PythonEvalType.SQL_ARROW_BATCHED_UDF)
     assert(mode(other, StringType, true) == PythonEvalType.SQL_BATCHED_UDF)
