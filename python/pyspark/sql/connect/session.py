@@ -80,6 +80,7 @@ from pyspark.sql.dataframe import DataFrame as ParentDataFrame
 from pyspark.sql.pandas.conversion import create_arrow_table_from_pandas
 from pyspark.sql.pandas.types import (
     _check_arrow_table_timestamps_localize,
+    _check_arrow_uuid_conversion,
     _deduplicate_field_names,
     _file_ref_column_positions,
     _without_file_refs,
@@ -728,16 +729,17 @@ class SparkSession:
             if not isinstance(schema, StructType):
                 schema = from_arrow_schema(data.schema, prefer_timestamp_ntz=prefer_timestamp_ntz)
 
+            arrow_schema = to_arrow_schema(
+                schema,
+                error_on_duplicated_field_names_in_struct=True,
+                timezone="UTC",
+                prefers_large_types=prefers_large_types,
+            )
+            for source, target in zip(data.schema, arrow_schema):
+                _check_arrow_uuid_conversion(source.type, target.type)
             _table = (
                 _check_arrow_table_timestamps_localize(data, schema, True, timezone)
-                .cast(
-                    to_arrow_schema(
-                        schema,
-                        error_on_duplicated_field_names_in_struct=True,
-                        timezone="UTC",
-                        prefers_large_types=prefers_large_types,
-                    )
-                )
+                .cast(arrow_schema)
                 .rename_columns(schema.names)
             )
 

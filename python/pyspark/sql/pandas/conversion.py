@@ -35,6 +35,7 @@ from pyspark.errors import AnalysisException, PySparkTypeError, PySparkValueErro
 from pyspark.errors.exceptions.captured import unwrap_spark_exception
 from pyspark.sql.pandas.serializers import ArrowCollectSerializer
 from pyspark.sql.pandas.types import (
+    _check_arrow_array_timestamps_localize,
     _check_arrow_uuid_conversion,
     _dedup_names,
     _infer_pandas_special_types,
@@ -111,10 +112,21 @@ def create_arrow_array_from_pandas(
 
     if isinstance(series.dtype, pd.ArrowDtype) and arrow_type is not None:
         source_type = series.dtype.pyarrow_dtype
-        _check_arrow_uuid_conversion(source_type, arrow_type)
-        if spark_type is not None and _has_type(spark_type, UuidType):
-            # Avoid materializing the UUID extension through pandas' NumPy conversion.
-            return pa.Array.from_pandas(series, safe=safecheck).cast(arrow_type, safe=safecheck)
+        if pa.types.is_struct(source_type) and pa.types.is_map(arrow_type):
+            # inferPandasDictAsMap treats the struct fields as entries of one map.
+            for field in source_type:
+                _check_arrow_uuid_conversion(field.type, arrow_type.item_type)
+            if spark_type is not None and _has_type(spark_type, UuidType):
+                # Arrow cannot cast a struct to a map. Use the normal dict converter.
+                series = pd.Series(pa.Array.from_pandas(series).to_pylist(), dtype=object)
+        else:
+            _check_arrow_uuid_conversion(source_type, arrow_type)
+            if spark_type is not None and _has_type(spark_type, UuidType):
+                array = pa.Array.from_pandas(series, safe=safecheck)
+                # Apply the same session time zone as direct Arrow input before the cast.
+                return _check_arrow_array_timestamps_localize(
+                    array, spark_type, True, timezone
+                ).cast(arrow_type, safe=safecheck)
 
     if spark_type is not None:
         conv = _create_converter_from_pandas(
@@ -305,9 +317,9 @@ def _convert_arrow_table_to_pandas(
     # Convert arrow columns to pandas Series
     def to_series(column: "pa.ChunkedArray", dt: DataType) -> pd.Series:
         if _has_type(dt, UuidType):
-            # to_pandas can return bytes for UUIDs and rejects lists of extensions.
-            # to_pylist uses the UUID scalar decoder even for nested values.
-            return pd.Series(column.to_pylist(), dtype=object)
+            # Arrow cannot convert lists of extensions to pandas. Expose storage only
+            # for this conversion so sibling fields retain their usual pandas types.
+            column = column.cast(_uuid_storage_type(column.type, for_pandas=True))
         return column.to_pandas(**pandas_options)
 
     # Apply Spark-specific type converters to each column
