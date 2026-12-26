@@ -144,8 +144,9 @@ def _create_py_udf(
             warnings.warn("Cannot infer the eval type from type hints. ", UserWarning)
 
     if eval_type is None:
-        # Until Arrow UDFs support UUID results, use the regular serializer for those
-        # results when Spark chooses the execution mode. Honor explicit Arrow requests.
+        # Choose pickle before Python checks the Arrow result type. Only the JVM planner
+        # knows argument types and dynamically inferred UDTF schemas, so it handles those.
+        # UDFs lifted from higher-order functions still require Arrow, as do explicit Arrow results.
         if is_arrow_enabled and useArrow is None:
             if isinstance(returnType, str):
                 returnType = _parse_datatype_string(returnType)

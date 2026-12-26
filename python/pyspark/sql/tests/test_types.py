@@ -4409,6 +4409,50 @@ class TypesTests(TypesTestsMixin, ReusedSQLTestCase):
                 self.spark.range(1).select(make_id()).collect()
             self.assertEqual(err.exception.getCondition(), "UNSUPPORTED_UUID_TYPE")
 
+    def test_uuid_udf_arguments(self):
+        value = uuid.UUID(int=7)
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            df = self.spark.createDataFrame([(value,)], "id UUID")
+            as_hex = F.udf(lambda u: u.hex, "string")
+            is_uuid = F.udf(lambda a: int(isinstance(a[0], uuid.UUID)), "int")
+            self.assertEqual(df.select(as_hex("id")).first()[0], value.hex)
+            self.assertEqual(df.select(is_uuid(F.array("id"))).first()[0], 1)
+
+    def test_uuid_udtf_declared_result(self):
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+
+            @F.udtf(returnType="id UUID")
+            class MakeId:
+                def eval(self):
+                    yield (uuid.UUID(int=7),)
+
+            self.assertEqual(MakeId().collect(), [(uuid.UUID(int=7),)])
+
+    def test_uuid_udtf_analyzed_result(self):
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+
+            @F.udtf
+            class MakeId:
+                @staticmethod
+                def analyze():
+                    return F.AnalyzeResult(StructType().add("id", UuidType()))
+
+                def eval(self):
+                    yield (uuid.UUID(int=7),)
+
+            self.assertEqual(MakeId().collect(), [(uuid.UUID(int=7),)])
+
+    def test_uuid_udtf_argument(self):
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+
+            @F.udtf(returnType="hex STRING")
+            class AsHex:
+                def eval(self, u):
+                    yield (u.hex,)
+
+            value = uuid.UUID(int=7)
+            self.assertEqual(AsHex(F.lit(str(value)).cast("uuid")).collect(), [(value.hex,)])
+
     def test_uuid_udf_return_type(self):
         with self.sql_conf(
             {

@@ -200,17 +200,18 @@ object TypeUtils extends QueryErrorsBase {
     }
   }
 
+  // Python converts a UDT through its SQL storage type. existsRecursively treats UDTs as
+  // leaves, so follow the storage type explicitly, including any further nested UDTs.
+  private[sql] def containsUuid(t: DataType): Boolean = t.existsRecursively {
+    case _: UuidType => true
+    case udt: UserDefinedType[_] => containsUuid(udt.sqlType)
+    case _ => false
+  }
+
   private def checkPreviewTypes(dataType: DataType, conf: SQLConf): Unit = {
     val fileTypeDisabled = !conf.isFileTypeEnabled
     lazy val vectorTypeDisabled = !conf.isVectorTypeEnabled
     lazy val uuidDisabled = !conf.isUuidTypeEnabled
-    // Python converts a UDT through its SQL storage type. existsRecursively treats UDTs as
-    // leaves, so follow the storage type explicitly, including any further nested UDTs.
-    def containsUuid(t: DataType): Boolean = t.existsRecursively {
-      case _: UuidType => true
-      case udt: UserDefinedType[_] => containsUuid(udt.sqlType)
-      case _ => false
-    }
     // When FILE is disabled, reuse its traversal for VECTOR and UUID so ordinary schemas
     // need neither an extra traversal nor a lookup of the other two settings.
     def isDisabledPreviewType(t: DataType): Boolean = t match {
