@@ -448,9 +448,11 @@ class PandasConversionMixin:
 
                     if len(batches) > 0:
                         table = pa.Table.from_batches(batches)
-                    else:
+                    elif _has_type(self.schema, UuidType):
                         # Schema.empty_table cannot build nested extension arrays.
                         table = pa.Table.from_batches([], schema=arrow_schema)
+                    else:
+                        table = arrow_schema.empty_table()
 
                     # Ensure only the table has a reference to the batches, so that
                     # self_destruct (if enabled) is effective
@@ -546,9 +548,11 @@ class PandasConversionMixin:
         batches = self._collect_as_arrow(split_batches=self_destruct)
         if batches:
             table = pa.Table.from_batches(batches).cast(schema)
-        else:
+        elif _has_type(self.schema, UuidType):
             # Schema.empty_table cannot build nested extension arrays.
             table = pa.Table.from_batches([], schema=schema)
+        else:
+            table = schema.empty_table()
         # Ensure only the table has a reference to the batches, so that
         # self_destruct (if enabled) is effective
         del batches
