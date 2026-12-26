@@ -203,7 +203,8 @@ class SessionCatalog(
    * disabled feature, see `FunctionResolution.checkObjectConstructorEnabled`.
    */
   private[sql] def disabledObjectBuiltin(name: String): Boolean = {
-    name.equalsIgnoreCase("object") && !conf.objectTypeEnabled && isStockBuiltinFunction(name)
+    (name.equalsIgnoreCase("object") || name.equalsIgnoreCase("object_pick")) &&
+      !conf.objectTypeEnabled && isStockBuiltinFunction(name)
   }
 
   /** Like the overload for a name, for an identifier that may be that of another function. */

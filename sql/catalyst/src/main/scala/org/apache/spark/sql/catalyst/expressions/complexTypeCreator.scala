@@ -18,6 +18,7 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import scala.collection.mutable.ArrayBuffer
+import scala.util.control.NonFatal
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
@@ -687,14 +688,23 @@ object CreateSqlObjectExpressionBuilder extends ExpressionBuilder {
 }
 
 /**
- * Gives the struct `child` the type `objectType`, which has the same fields and the same row
- * layout. The encoder of an OBJECT uses it to serialize a Row. It does not check whether the OBJECT
- * type is enabled, so that existing values can be read while it is disabled.
+ * Gives the struct `child` an OBJECT type with the field names and metadata of `objectType`.
+ * Field types follow the child, and a field is nullable if either side is, so that the type stays
+ * correct when the analyzer widens the child's nullability. The encoder of an OBJECT uses it to
+ * serialize a Row. It does not check whether the OBJECT type is enabled, so that existing values
+ * can be read while it is disabled.
  */
 case class CreateObjectValue(child: Expression, objectType: SqlObjectType)
   extends UnaryExpression with NonSQLExpression {
 
-  override def dataType: DataType = objectType
+  override def dataType: DataType = child.dataType match {
+    case StructType(current) if current.length == objectType.fields.length =>
+      SqlObjectType(objectType.fields.zip(current).map { case (f, c) =>
+        if (f.dataType == c.dataType && (f.nullable || !c.nullable)) f
+        else f.copy(dataType = c.dataType, nullable = f.nullable || c.nullable)
+      })
+    case _ => objectType
+  }
 
   override def eval(input: InternalRow): Any = child.eval(input)
 
@@ -703,6 +713,108 @@ case class CreateObjectValue(child: Expression, objectType: SqlObjectType)
 
   override protected def withNewChildInternal(
       newChild: Expression): CreateObjectValue = copy(child = newChild)
+}
+
+@ExpressionDescription(
+  usage = "_FUNC_(object, key1 [, key2, ...]) - Projects attributes from an object.",
+  arguments = """
+    Arguments:
+      * object - An OBJECT expression.
+      * keyN - A non-null, nonempty foldable STRING expression naming an attribute to project.
+  """,
+  examples = """
+    Examples:
+      > SELECT _FUNC_(object('a', 1, 'b', 2), 'b', 'a');
+       {"b":2,"a":1}
+  """,
+  note = """
+    It requires spark.sql.objectType.enabled=true.
+  """,
+  since = "4.5.0",
+  group = "struct_funcs")
+object ObjectPickExpressionBuilder extends ExpressionBuilder {
+  override def build(funcName: String, expressions: Seq[Expression]): Expression = {
+    DataTypeErrors.checkObjectTypeEnabled()
+    if (expressions.length < 2) {
+      throw QueryCompilationErrors.wrongNumArgsError(
+        funcName, Seq("2 or more"), expressions.length)
+    }
+
+    val input = expressions.head
+    val objectType = input.dataType match {
+      case objectType: SqlObjectType => objectType
+      case _ =>
+        throw QueryCompilationErrors.unexpectedInputDataTypeError(
+          funcName, 1, SqlObjectType(Array.empty), input)
+    }
+    val resolver = SQLConf.get.resolver
+    val selected = expressions.tail.zipWithIndex.map { case (keyExpr, keyIndex) =>
+      val key = keyExpr.dataType match {
+        case NullType =>
+          throw QueryCompilationErrors.unexpectedNullError("key", keyExpr)
+        case _: StringType if !keyExpr.foldable =>
+          throw QueryCompilationErrors.nonFoldableArgumentError(
+            funcName, "key", keyExpr.dataType)
+        case _: StringType =>
+          val value = try keyExpr.eval(EmptyRow) catch {
+            case NonFatal(e) =>
+              throw QueryCompilationErrors.cannotEvaluateParameterError(
+                funcName, "key", keyExpr, e)
+          }
+          if (value == null) {
+            throw QueryCompilationErrors.unexpectedNullError("key", keyExpr)
+          }
+          value.toString
+        case _ =>
+          throw QueryCompilationErrors.unexpectedInputDataTypeError(
+            funcName, keyIndex + 2, StringType, keyExpr)
+      }
+      if (key.isEmpty) {
+        throw QueryCompilationErrors.noSuchStructFieldInGivenFieldsError(key, objectType.fields)
+      }
+      val matches = objectType.fields.zipWithIndex.filter { case (f, _) =>
+        resolver(f.name, key)
+      }
+      val ordinal = matches.length match {
+        case 1 => matches.head._2
+        case 0 =>
+          throw QueryCompilationErrors.noSuchStructFieldInGivenFieldsError(key, objectType.fields)
+        case n =>
+          throw QueryCompilationErrors.ambiguousReferenceToFieldsError(
+            matches.head._1.name, n)
+      }
+      (ordinal, objectType.fields(ordinal))
+    }
+    val resultType = SqlObjectType(selected.map(_._2).toArray)
+
+    val replacement = With(input) { case Seq(inputRef) =>
+      val projected = CreateNamedStruct(selected.flatMap { case (ordinal, field) =>
+        Seq(Literal(field.name), GetStructField(KnownNotNull(inputRef), ordinal, Some(field.name)))
+      })
+      // The NULL check is inside `CreateObjectValue`, whose type follows its child: an attribute
+      // that the analyzer makes nullable later, e.g. for ROLLUP, is nullable in the result too.
+      val guarded = If(IsNotNull(inputRef), projected, Literal.create(null, projected.dataType))
+      CreateObjectValue(guarded, resultType)
+    }
+    ObjectPick(input, expressions.tail, replacement)
+  }
+}
+
+/**
+ * Projects selected attributes of an OBJECT in key order.
+ */
+case class ObjectPick(
+    input: Expression,
+    keys: Seq[Expression],
+    replacement: Expression)
+  extends RuntimeReplaceable with InheritAnalysisRules {
+
+  override def prettyName: String = "object_pick"
+
+  override def parameters: Seq[Expression] = input +: keys
+
+  override protected def withNewChildInternal(newChild: Expression): ObjectPick =
+    copy(replacement = newChild)
 }
 
 /**
