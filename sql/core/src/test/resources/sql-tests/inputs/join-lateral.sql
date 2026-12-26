@@ -4,6 +4,14 @@ CREATE VIEW t1(c1, c2) AS VALUES (0, 1), (1, 2);
 CREATE VIEW t2(c1, c2) AS VALUES (0, 2), (0, 3);
 CREATE VIEW t3(c1, c2) AS VALUES (0, ARRAY(0, 1)), (1, ARRAY(2)), (2, ARRAY()), (null, ARRAY(4));
 CREATE VIEW t4(c1, c2) AS VALUES (0, 1), (0, 2), (1, 1), (1, 3);
+CREATE TEMPORARY VIEW tm(id, m) AS VALUES (1, MAP('a', 1)), (2, MAP());
+CREATE TEMPORARY VIEW tq AS SELECT id, IF(id % 3 = 0, array(),
+  array(named_struct('n', named_struct('a', id), 'c', CAST(NULL AS BIGINT)))) AS arr FROM range(0, 6);
+CREATE TEMPORARY VIEW tqa AS SELECT id, IF(id % 3 = 0, array(),
+  array(named_struct('n', array(named_struct('a', id)), 'c', CAST(NULL AS BIGINT)))) AS arr
+  FROM range(0, 6);
+CREATE TEMPORARY VIEW tu AS SELECT id, IF(id % 3 = 0, array(), array(id, id + 1)) AS arr FROM range(0, 6);
+CREATE TEMPORARY VIEW tun AS SELECT id, IF(id % 3 = 0, array(), array(id, NULL)) AS arr FROM range(0, 6);
 
 -- lateral join with single column select
 SELECT * FROM t1, LATERAL (SELECT c1);
@@ -451,6 +459,65 @@ SELECT * FROM t1 JOIN LATERAL EXPLODE(ARRAY(c1, c2)) t(c3) ON t1.c1 = c3;
 SELECT * FROM t3 JOIN LATERAL EXPLODE(c2) t(c3) ON t3.c1 = c3;
 SELECT * FROM t3 LEFT JOIN LATERAL EXPLODE(c2) t(c3) ON t3.c1 = c3;
 
+-- SPARK-60564: left outer lateral join with a generator and no join condition
+SELECT * FROM t3 LEFT JOIN LATERAL EXPLODE(c2);
+SELECT * FROM t3 LEFT JOIN LATERAL EXPLODE(c2) t(c3);
+SELECT * FROM t3 LEFT JOIN LATERAL (SELECT EXPLODE(c2));
+SELECT * FROM t3 LEFT JOIN LATERAL EXPLODE(c2) ON TRUE;
+SELECT * FROM t3 LEFT JOIN LATERAL POSEXPLODE(c2);
+SELECT * FROM t3 LEFT JOIN LATERAL EXPLODE_OUTER(c2);
+SELECT * FROM t3 LEFT JOIN LATERAL (SELECT c3 + 1, 'x', t3.c1 FROM EXPLODE(c2) t(c3));
+SELECT * FROM t3 LEFT JOIN LATERAL (SELECT c3 + 1 FROM EXPLODE_OUTER(c2) t(c3));
+SELECT * FROM VALUES (1, ARRAY(CAST(NULL AS INT))), (2, ARRAY()) AS t(id, arr)
+  LEFT JOIN LATERAL (SELECT COALESCE(v, -1) AS w FROM EXPLODE(arr) t2(v));
+SELECT * FROM VALUES (1, MAP('a', 1)), (2, MAP()) AS t(id, m) LEFT JOIN LATERAL EXPLODE(m);
+SELECT * FROM VALUES (1, CAST(NULL AS ARRAY<STRUCT<x: INT, y: STRING>>)),
+  (2, ARRAY(NAMED_STRUCT('x', 1, 'y', 'a'))) AS t(id, arr) LEFT JOIN LATERAL INLINE(arr);
+SELECT * FROM VALUES (1, ARRAY(-0.0D)), (2, ARRAY(0.0D)) AS t(id, arr)
+  LEFT JOIN LATERAL EXPLODE(arr);
+SELECT * FROM t3 LEFT JOIN LATERAL EXPLODE(c2) t(c3) WHERE c3 IS NULL;
+SELECT * FROM t3 LEFT JOIN LATERAL EXPLODE(c2) t(c3) WHERE c3 IS NOT NULL;
+SELECT c1, COALESCE(c3, -1) FROM t3 LEFT JOIN LATERAL EXPLODE(c2) t(c3);
+SELECT * FROM t3 LEFT JOIN LATERAL POSEXPLODE(c2) t(p, v) WHERE p IS NULL;
+SELECT * FROM t3 LEFT JOIN LATERAL UNNEST(c2) WITH ORDINALITY AS t(x, o) WHERE o IS NULL;
+SELECT * FROM t3 LEFT JOIN LATERAL (SELECT c3 + 1 AS x, c3 FROM EXPLODE(c2) t(c3)) WHERE c3 IS NULL;
+SELECT * FROM t3 LEFT JOIN LATERAL (SELECT coalesce(c3, 0) AS x, c3 FROM EXPLODE(c2) t(c3))
+  WHERE c3 IS NULL;
+SELECT * FROM VALUES (0, ARRAY()), (1, ARRAY(1)) AS t(c1, c2)
+  LEFT JOIN LATERAL (SELECT 10 / c1 + v AS w FROM EXPLODE(c2) t2(v));
+SELECT * FROM t3 LEFT JOIN LATERAL (SELECT coalesce(v, -1) AS w, p FROM POSEXPLODE(c2) t(p, v));
+SELECT * FROM tm LEFT JOIN LATERAL (SELECT coalesce(v, 0) AS w, k FROM EXPLODE(m) t(k, v));
+SELECT * FROM VALUES (1, CAST(NULL AS ARRAY<STRUCT<x: INT, y: STRING>>)),
+  (2, ARRAY(NAMED_STRUCT('x', 1, 'y', 'a'), NULL)), (3, ARRAY()) AS t(id, arr)
+  LEFT JOIN LATERAL (SELECT coalesce(x, -1) AS w, 'k' AS k, t.id AS i, y FROM INLINE(arr));
+SELECT * FROM VALUES (1, ARRAY(NAMED_STRUCT('a', 1, 'b', 'x'))), (2, ARRAY()) AS t(id, arr)
+  LEFT JOIN LATERAL (SELECT 'k' AS k, s.a FROM EXPLODE(arr) u(s));
+SELECT * FROM t3 LEFT JOIN LATERAL (SELECT coalesce(v, -1) AS w, 'k' AS k FROM STACK(2, c1, c1 + 1) t(v));
+SELECT * FROM VALUES (1, '{"a": 1}'), (2, CAST(NULL AS STRING)), (3, '[1]') AS t(id, j)
+  LEFT JOIN LATERAL (SELECT coalesce(a, '0') AS a, 'k' AS k FROM JSON_TUPLE(t.j, 'a') t2(a));
+SELECT * FROM VALUES (1, '{"a": 1}'), (2, '{}'), (3, CAST(NULL AS STRING)) AS t(id, j)
+  LEFT JOIN LATERAL (SELECT 'k' AS k, key FROM VARIANT_EXPLODE(parse_json(t.j)));
+SELECT * FROM tm LEFT JOIN LATERAL EXPLODE(m) t(k, v) WHERE k IS NULL;
+SELECT id, x.* FROM tq LEFT JOIN LATERAL (SELECT 'x' AS k, n FROM INLINE(arr)) x WHERE x.n IS NULL;
+SELECT id, x.n IS NULL AS b FROM tq LEFT JOIN LATERAL (SELECT 'x' AS k, n FROM INLINE(arr)) x;
+SELECT id, x.n.a IS NULL AS b FROM tq LEFT JOIN LATERAL (SELECT 'x' AS k, n FROM INLINE(arr)) x;
+SELECT id, coalesce(x.n.a, -1) AS b FROM tq LEFT JOIN LATERAL (SELECT 'x' AS k, n FROM INLINE(arr)) x;
+SELECT id, x.n IS NULL AS b, coalesce(size(x.n), -1) AS s
+  FROM tqa LEFT JOIN LATERAL (SELECT 'x' AS k, n FROM INLINE(arr)) x;
+SELECT id, x.* FROM tu LEFT JOIN LATERAL (SELECT 'x' AS k, v FROM UNNEST(arr) AS u(v)) x;
+SELECT id, x.* FROM tu LEFT JOIN LATERAL (SELECT coalesce(v, 0) AS w FROM UNNEST(arr) AS u(v)) x;
+SELECT id, x.* FROM tu
+  LEFT JOIN LATERAL (SELECT 'x' AS k, v, o FROM UNNEST(arr) WITH ORDINALITY AS u(v, o)) x;
+SELECT id, x.* FROM tun
+  LEFT JOIN LATERAL (SELECT coalesce(v, -1) AS w, 'x' AS k FROM UNNEST(arr) AS u(v)) x;
+SET spark.sql.optimizer.decorrelateInnerQuery.enabled=false;
+SELECT * FROM t3 LEFT JOIN LATERAL EXPLODE(c2);
+RESET spark.sql.optimizer.decorrelateInnerQuery.enabled;
+SET spark.sql.optimizer.leftLateralJoinGeneratorLegacyDropRows.enabled=true;
+SELECT * FROM t3 LEFT JOIN LATERAL EXPLODE(c2);
+SELECT * FROM t3 LEFT JOIN LATERAL (SELECT c3 + 1 FROM EXPLODE(c2) t(c3));
+RESET spark.sql.optimizer.leftLateralJoinGeneratorLegacyDropRows.enabled;
+
 -- lateral join with table-valued functions in lateral subqueries
 SELECT * FROM t1, LATERAL (SELECT * FROM EXPLODE(ARRAY(c1, c2)));
 SELECT * FROM t1, LATERAL (SELECT t1.c1 + c3 FROM EXPLODE(ARRAY(c1, c2)) t(c3));
@@ -611,3 +678,8 @@ DROP VIEW t1;
 DROP VIEW t2;
 DROP VIEW t3;
 DROP VIEW t4;
+DROP VIEW tm;
+DROP VIEW tq;
+DROP VIEW tqa;
+DROP VIEW tu;
+DROP VIEW tun;
