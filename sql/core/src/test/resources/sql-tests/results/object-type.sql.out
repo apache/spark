@@ -279,3 +279,577 @@ Project [null AS o#x]
 == Physical Plan ==
 *Project [null AS o#x]
 +- *Scan OneRowRelation[]
+
+
+-- !query
+SET spark.sql.caseSensitive=false
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.caseSensitive	false
+
+
+-- !query
+CREATE TEMPORARY FUNCTION object_return_exact()
+  RETURNS OBJECT<a INT> RETURN object('A', 1)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT object_return_exact()
+-- !query schema
+struct<object_return_exact():object<a:int>>
+-- !query output
+{"a":1}
+
+
+-- !query
+DROP TEMPORARY FUNCTION object_return_exact
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TEMPORARY FUNCTION object_return_widen()
+  RETURNS OBJECT<a BIGINT> RETURN object('A', 1)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT object_return_widen()
+-- !query schema
+struct<object_return_widen():object<a:bigint>>
+-- !query output
+{"a":1}
+
+
+-- !query
+DROP TEMPORARY FUNCTION object_return_widen
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TEMPORARY FUNCTION object_return_reordered()
+  RETURNS OBJECT<a INT, b STRING> RETURN object('b', 1, 'a', 'x')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"object(b, 1, a, x)\"",
+    "srcType" : "\"OBJECT<b: INT NOT NULL, a: STRING NOT NULL>\"",
+    "targetType" : "\"OBJECT<a: INT, b: STRING>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 117,
+    "fragment" : "CREATE TEMPORARY FUNCTION object_return_reordered()\n  RETURNS OBJECT<a INT, b STRING> RETURN object('b', 1, 'a', 'x')"
+  } ]
+}
+
+
+-- !query
+CREATE TEMPORARY FUNCTION object_return_renamed()
+  RETURNS OBJECT<a INT, b STRING> RETURN object('renamed', 1, 'b', 'x')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"object(renamed, 1, b, x)\"",
+    "srcType" : "\"OBJECT<renamed: INT NOT NULL, b: STRING NOT NULL>\"",
+    "targetType" : "\"OBJECT<a: INT, b: STRING>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 121,
+    "fragment" : "CREATE TEMPORARY FUNCTION object_return_renamed()\n  RETURNS OBJECT<a INT, b STRING> RETURN object('renamed', 1, 'b', 'x')"
+  } ]
+}
+
+
+-- !query
+CREATE TEMPORARY FUNCTION object_return_degree()
+  RETURNS OBJECT<a INT, b STRING> RETURN object('a', 1)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"object(a, 1)\"",
+    "srcType" : "\"OBJECT<a: INT NOT NULL>\"",
+    "targetType" : "\"OBJECT<a: INT, b: STRING>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 104,
+    "fragment" : "CREATE TEMPORARY FUNCTION object_return_degree()\n  RETURNS OBJECT<a INT, b STRING> RETURN object('a', 1)"
+  } ]
+}
+
+
+-- !query
+CREATE TEMPORARY FUNCTION object_return_incompatible()
+  RETURNS OBJECT<a INT> RETURN object('a', array(1))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"object(a, array(1))\"",
+    "srcType" : "\"OBJECT<a: ARRAY<INT> NOT NULL>\"",
+    "targetType" : "\"OBJECT<a: INT>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 107,
+    "fragment" : "CREATE TEMPORARY FUNCTION object_return_incompatible()\n  RETURNS OBJECT<a INT> RETURN object('a', array(1))"
+  } ]
+}
+
+
+-- !query
+CREATE TEMPORARY FUNCTION object_return_nullable()
+  RETURNS OBJECT<a INT NOT NULL> RETURN object('a', CAST(NULL AS INT))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"object(a, CAST(NULL AS INT))\"",
+    "srcType" : "\"OBJECT<a: INT>\"",
+    "targetType" : "\"OBJECT<a: INT NOT NULL>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 121,
+    "fragment" : "CREATE TEMPORARY FUNCTION object_return_nullable()\n  RETURNS OBJECT<a INT NOT NULL> RETURN object('a', CAST(NULL AS INT))"
+  } ]
+}
+
+
+-- !query
+CREATE TEMPORARY FUNCTION object_return_struct()
+  RETURNS OBJECT<a INT> RETURN named_struct('a', 1)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"named_struct(a, 1)\"",
+    "srcType" : "\"STRUCT<a: INT NOT NULL>\"",
+    "targetType" : "\"OBJECT<a: INT>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 100,
+    "fragment" : "CREATE TEMPORARY FUNCTION object_return_struct()\n  RETURNS OBJECT<a INT> RETURN named_struct('a', 1)"
+  } ]
+}
+
+
+-- !query
+CREATE TEMPORARY FUNCTION struct_return_object()
+  RETURNS STRUCT<a: INT> RETURN object('a', 1)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"object(a, 1)\"",
+    "srcType" : "\"OBJECT<a: INT NOT NULL>\"",
+    "targetType" : "\"STRUCT<a: INT>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 95,
+    "fragment" : "CREATE TEMPORARY FUNCTION struct_return_object()\n  RETURNS STRUCT<a: INT> RETURN object('a', 1)"
+  } ]
+}
+
+
+-- !query
+CREATE TEMPORARY FUNCTION object_param(
+    o OBJECT<a BIGINT, b STRING> DEFAULT object('a', 1, 'b', 'd'))
+  RETURNS STRING RETURN to_json(named_struct('t', typeof(o), 's', CAST(o AS STRING)))
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT object_param(), object_param(object('A', 2, 'b', NULL)), object_param(NULL)
+-- !query schema
+struct<object_param():string,object_param(object(A, 2, b, NULL)):string,object_param(NULL):string>
+-- !query output
+{"t":"object<a:bigint,b:string>","s":"{1, d}"}	{"t":"object<a:bigint,b:string>","s":"{2, null}"}	{"t":"object<a:bigint,b:string>"}
+
+
+-- !query
+SELECT object_param(object('b', 1, 'a', 'x'))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"object(b, 1, a, x)\"",
+    "srcType" : "\"OBJECT<b: INT NOT NULL, a: STRING NOT NULL>\"",
+    "targetType" : "\"OBJECT<a: BIGINT, b: STRING>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 45,
+    "fragment" : "object_param(object('b', 1, 'a', 'x'))"
+  } ]
+}
+
+
+-- !query
+SELECT object_param(named_struct('a', 1, 'b', 'x'))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"named_struct(a, 1, b, x)\"",
+    "srcType" : "\"STRUCT<a: INT NOT NULL, b: STRING NOT NULL>\"",
+    "targetType" : "\"OBJECT<a: BIGINT, b: STRING>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 51,
+    "fragment" : "object_param(named_struct('a', 1, 'b', 'x'))"
+  } ]
+}
+
+
+-- !query
+DROP TEMPORARY FUNCTION object_param
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE testcat.object_default_exact (
+  o OBJECT<a INT> DEFAULT object('A', 1)) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+INSERT INTO testcat.object_default_exact VALUES (DEFAULT)
+-- !query schema
+struct<num_affected_rows:bigint,num_inserted_rows:bigint>
+-- !query output
+1	1
+
+
+-- !query
+SELECT * FROM testcat.object_default_exact
+-- !query schema
+struct<o:object<a:int>>
+-- !query output
+{"a":1}
+
+
+-- !query
+DROP TABLE testcat.object_default_exact
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE testcat.object_default_widen (
+  o OBJECT<a BIGINT> DEFAULT object('A', 1)) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+INSERT INTO testcat.object_default_widen VALUES (DEFAULT)
+-- !query schema
+struct<num_affected_rows:bigint,num_inserted_rows:bigint>
+-- !query output
+1	1
+
+
+-- !query
+SELECT * FROM testcat.object_default_widen
+-- !query schema
+struct<o:object<a:bigint>>
+-- !query output
+{"a":1}
+
+
+-- !query
+DROP TABLE testcat.object_default_widen
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE testcat.object_default_reordered (
+  o OBJECT<a INT, b STRING> DEFAULT object('b', 1, 'a', 'x')) USING parquet
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INVALID_DEFAULT_VALUE.DATA_TYPE",
+  "sqlState" : "42623",
+  "messageParameters" : {
+    "actualType" : "\"OBJECT<b: INT NOT NULL, a: STRING NOT NULL>\"",
+    "colName" : "`o`",
+    "defaultValue" : "object('b', 1, 'a', 'x')",
+    "expectedType" : "\"OBJECT<a: INT, b: STRING>\"",
+    "statement" : "CREATE TABLE"
+  }
+}
+
+
+-- !query
+CREATE TABLE testcat.object_default_renamed (
+  o OBJECT<a INT, b STRING> DEFAULT object('renamed', 1, 'b', 'x')) USING parquet
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INVALID_DEFAULT_VALUE.DATA_TYPE",
+  "sqlState" : "42623",
+  "messageParameters" : {
+    "actualType" : "\"OBJECT<renamed: INT NOT NULL, b: STRING NOT NULL>\"",
+    "colName" : "`o`",
+    "defaultValue" : "object('renamed', 1, 'b', 'x')",
+    "expectedType" : "\"OBJECT<a: INT, b: STRING>\"",
+    "statement" : "CREATE TABLE"
+  }
+}
+
+
+-- !query
+CREATE TABLE testcat.object_default_degree (
+  o OBJECT<a INT, b STRING> DEFAULT object('a', 1)) USING parquet
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INVALID_DEFAULT_VALUE.DATA_TYPE",
+  "sqlState" : "42623",
+  "messageParameters" : {
+    "actualType" : "\"OBJECT<a: INT NOT NULL>\"",
+    "colName" : "`o`",
+    "defaultValue" : "object('a', 1)",
+    "expectedType" : "\"OBJECT<a: INT, b: STRING>\"",
+    "statement" : "CREATE TABLE"
+  }
+}
+
+
+-- !query
+CREATE TABLE testcat.object_default_incompatible (
+  o OBJECT<a INT> DEFAULT object('a', array(1))) USING parquet
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INVALID_DEFAULT_VALUE.DATA_TYPE",
+  "sqlState" : "42623",
+  "messageParameters" : {
+    "actualType" : "\"OBJECT<a: ARRAY<INT> NOT NULL>\"",
+    "colName" : "`o`",
+    "defaultValue" : "object('a', array(1))",
+    "expectedType" : "\"OBJECT<a: INT>\"",
+    "statement" : "CREATE TABLE"
+  }
+}
+
+
+-- !query
+CREATE TABLE testcat.object_default_nullable (
+  o OBJECT<a INT NOT NULL> DEFAULT object('a', CAST(NULL AS INT))) USING parquet
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INVALID_DEFAULT_VALUE.DATA_TYPE",
+  "sqlState" : "42623",
+  "messageParameters" : {
+    "actualType" : "\"OBJECT<a: INT>\"",
+    "colName" : "`o`",
+    "defaultValue" : "object('a', CAST(NULL AS INT))",
+    "expectedType" : "\"OBJECT<a: INT NOT NULL>\"",
+    "statement" : "CREATE TABLE"
+  }
+}
+
+
+-- !query
+CREATE TABLE testcat.object_default_struct (
+  o OBJECT<a INT> DEFAULT named_struct('a', 1)) USING parquet
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INVALID_DEFAULT_VALUE.DATA_TYPE",
+  "sqlState" : "42623",
+  "messageParameters" : {
+    "actualType" : "\"STRUCT<a: INT NOT NULL>\"",
+    "colName" : "`o`",
+    "defaultValue" : "named_struct('a', 1)",
+    "expectedType" : "\"OBJECT<a: INT>\"",
+    "statement" : "CREATE TABLE"
+  }
+}
+
+
+-- !query
+CREATE TABLE testcat.struct_default_object (
+  s STRUCT<a: INT> DEFAULT object('a', 1)) USING parquet
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INVALID_DEFAULT_VALUE.DATA_TYPE",
+  "sqlState" : "42623",
+  "messageParameters" : {
+    "actualType" : "\"OBJECT<a: INT NOT NULL>\"",
+    "colName" : "`s`",
+    "defaultValue" : "object('a', 1)",
+    "expectedType" : "\"STRUCT<a: INT>\"",
+    "statement" : "CREATE TABLE"
+  }
+}
+
+
+-- !query
+SET spark.sql.caseSensitive=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.caseSensitive	true
+
+
+-- !query
+CREATE TEMPORARY FUNCTION object_return_case_sensitive()
+  RETURNS OBJECT<A INT> RETURN object('a', 1)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"object(a, 1)\"",
+    "srcType" : "\"OBJECT<a: INT NOT NULL>\"",
+    "targetType" : "\"OBJECT<A: INT>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 102,
+    "fragment" : "CREATE TEMPORARY FUNCTION object_return_case_sensitive()\n  RETURNS OBJECT<A INT> RETURN object('a', 1)"
+  } ]
+}
+
+
+-- !query
+CREATE TABLE testcat.object_default_case_sensitive (
+  o OBJECT<A INT> DEFAULT object('a', 1)) USING parquet
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INVALID_DEFAULT_VALUE.DATA_TYPE",
+  "sqlState" : "42623",
+  "messageParameters" : {
+    "actualType" : "\"OBJECT<a: INT NOT NULL>\"",
+    "colName" : "`o`",
+    "defaultValue" : "object('a', 1)",
+    "expectedType" : "\"OBJECT<A: INT>\"",
+    "statement" : "CREATE TABLE"
+  }
+}
+
+
+-- !query
+SET spark.sql.caseSensitive=false
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.caseSensitive	false

@@ -37,7 +37,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
 import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig.AnsiStoreAssignmentCastCheck
-import org.apache.spark.sql.types.{ArrayType, DataType, DecimalType, IntegralType, MapType, StructType, UserDefinedType}
+import org.apache.spark.sql.types.{ArrayType, DataType, DecimalType, IntegralType, MapType, SqlObjectType, StructLike, StructType, UserDefinedType}
 
 object TableOutputResolver extends SQLConfHelper with Logging {
 
@@ -96,7 +96,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
             expectedVariable.dataType,
             Option(conf.sessionLocalTimeZone),
             ansiEnabled = true)
-          cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
+          Cast.tagAssignment(cast, Cast.BY_VARIABLE_ASSIGNMENT, conf)
           newAlias(cast, expectedVariable.identifier.name)
         }
       }
@@ -873,8 +873,8 @@ object TableOutputResolver extends SQLConfHelper with Logging {
     case a: ArrayType => containsIntegralOrDecimalType(a.elementType)
     case m: MapType =>
       containsIntegralOrDecimalType(m.keyType) || containsIntegralOrDecimalType(m.valueType)
-    case s: StructType =>
-      s.fields.exists(sf => containsIntegralOrDecimalType(sf.dataType))
+    case StructLike(fields) =>
+      fields.exists(f => containsIntegralOrDecimalType(f.dataType))
     case _ => false
   }
 
@@ -956,6 +956,22 @@ object TableOutputResolver extends SQLConfHelper with Logging {
         struct
       }
 
+    case o: SqlObjectType if o.existsRecursively(_.isInstanceOf[UserDefinedType[_]]) =>
+      val newFields = o.fields.toSeq.zipWithIndex.map { case (field, i) =>
+        field -> unwrapUDT(GetStructField(KnownNotNull(expr), i))
+      }
+      val struct = CreateNamedStruct(newFields.flatMap {
+        case (field, newExpr) => Seq(Literal(field.name), newExpr)
+      })
+      val nullChecked = if (expr.nullable) {
+        If(IsNull(expr), Literal(null, struct.dataType), struct)
+      } else {
+        struct
+      }
+      CreateObjectValue(nullChecked, SqlObjectType(newFields.map { case (field, newExpr) =>
+        field.copy(dataType = newExpr.dataType)
+      }.toArray))
+
     case _: UserDefinedType[_] => UnwrapUDT(expr)
 
     case _ => expr
@@ -970,18 +986,18 @@ object TableOutputResolver extends SQLConfHelper with Logging {
     conf.storeAssignmentPolicy match {
       case StoreAssignmentPolicy.ANSI =>
         val cast = Cast(expr, expectedType, Option(conf.sessionLocalTimeZone), ansiEnabled = true)
-        cast.setTagValue(Cast.BY_TABLE_INSERTION, ())
+        Cast.tagAssignment(cast, Cast.BY_TABLE_INSERTION, conf)
         checkCastOverflowInTableInsert(cast, colName)
 
       case StoreAssignmentPolicy.LEGACY =>
         val cast =
           Cast(expr, expectedType, Option(conf.sessionLocalTimeZone), ansiEnabled = false)
-        cast.setTagValue(Cast.BY_TABLE_INSERTION, ())
+        Cast.tagAssignment(cast, Cast.BY_TABLE_INSERTION, conf)
         cast
 
       case _ =>
         val cast = Cast(expr, expectedType, Option(conf.sessionLocalTimeZone))
-        cast.setTagValue(Cast.BY_TABLE_INSERTION, ())
+        Cast.tagAssignment(cast, Cast.BY_TABLE_INSERTION, conf)
         cast
     }
   }
