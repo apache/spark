@@ -3582,6 +3582,23 @@ class TypesTestsMixin:
             ],
         )
 
+    def test_geospatial_to_pandas(self):
+        point_wkb = "010100000000000000000031400000000000001c40"
+        point_bytes = bytes.fromhex(point_wkb)
+        # One partition keeps the null value in the same Arrow batch as the other values.
+        df = self.spark.sql(f"""
+            SELECT IF(id = 1, NULL, ST_GeomFromWKB(X'{point_wkb}', 4326)) AS geom,
+            IF(id = 1, NULL, ST_GeogFromWKB(X'{point_wkb}')) AS geog
+            FROM range(0, 3, 1, 1)""")
+        geometry = Geometry.fromWKB(point_bytes, 4326)
+        geography = Geography.fromWKB(point_bytes, 4326)
+        for arrow_enabled in [True, False]:
+            with self.subTest(arrow_enabled=arrow_enabled):
+                with self.sql_conf({"spark.sql.execution.arrow.pyspark.enabled": arrow_enabled}):
+                    pdf = df.toPandas()
+                self.assertEqual(list(pdf["geom"]), [geometry, None, geometry])
+                self.assertEqual(list(pdf["geog"]), [geography, None, geography])
+
     def test_to_ddl(self):
         schema = StructType().add("a", NullType()).add("b", BooleanType()).add("c", BinaryType())
         self.assertEqual(schema.toDDL(), "a VOID,b BOOLEAN,c BINARY")
