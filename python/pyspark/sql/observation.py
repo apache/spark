@@ -142,6 +142,9 @@ class Observation:
         Waits until the observed dataset finishes its first action. Only the result of the
         first action is available. Subsequent actions do not modify the result.
 
+        Note that if no metrics were recorded, an empty dict is returned. This can happen
+        when the operators used for observation are optimized away.
+
         Returns
         -------
         dict
@@ -153,6 +156,11 @@ class Observation:
         assert self._jvm is not None
         utils = getattr(self._jvm, "org.apache.spark.sql.api.python.PythonSQLUtils")
         jrow = self._jo.getRow()
+        if jrow is None or jrow.schema() is None:
+            # No metrics were recorded, e.g. the observed operator was optimized away and the
+            # observation was completed with an empty row. Match the Scala Observation.get,
+            # which returns an empty map in this case.
+            return {}
         row: Row = CPickleSerializer().loads(utils.toPyRow(jrow))
         return row.asDict(recursive=False)
 
