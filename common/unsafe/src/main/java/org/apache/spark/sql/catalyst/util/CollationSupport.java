@@ -195,7 +195,13 @@ public final class CollationSupport {
       if (l.numBytes() == 0) return false;
       StringSearch stringSearch = CollationFactory.getStringSearch(l, r, collationId);
       int endIndex = stringSearch.getTarget().getEndIndex();
-      return stringSearch.last() == endIndex - stringSearch.getMatchLength();
+      int index = stringSearch.last();
+      if (index == StringSearch.DONE) return false;
+      if (index + stringSearch.getMatchLength() == endIndex) return true;
+      // ICU's backward search can measure a final contraction (e.g. 'ch' under cs) too short,
+      // so measure the last match again forwards.
+      stringSearch.setIndex(index);
+      return stringSearch.next() == index && index + stringSearch.getMatchLength() == endIndex;
     }
   }
 
