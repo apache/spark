@@ -265,15 +265,22 @@ object PushLeftSemiLeftAntiThroughJoin extends Rule[LogicalPlan] with PredicateH
       val (childJoinType, childLeft, childRight, childCondition, childHint) =
         (left.joinType, left.left, left.right, left.condition, left.hint)
       val action = pushTo(left, right, joinCond)
+      // A stream-stream left semi/anti join keeps state. Moving it onto a side that is not
+      // streaming turns it into a stateless stream-static join: it re-emits the same left row in
+      // every micro-batch in which the right input has a matching key, and the child join above
+      // it then outputs that row again. Keep such a join where it is.
+      val isStatefulJoin = j.left.isStreaming && j.right.isStreaming
 
       action match {
         case PushdownDirection.TO_LEFT_BRANCH
-          if (childJoinType == LeftOuter || childJoinType.isInstanceOf[InnerLike]) =>
+          if (childJoinType == LeftOuter || childJoinType.isInstanceOf[InnerLike]) &&
+            (!isStatefulJoin || childLeft.isStreaming) =>
           // push down leftsemi/anti join to the left table
           val newLeft = Join(childLeft, right, joinType, joinCond, parentHint)
           Join(newLeft, childRight, childJoinType, childCondition, childHint)
         case PushdownDirection.TO_RIGHT_BRANCH
-          if (childJoinType == RightOuter || childJoinType.isInstanceOf[InnerLike]) =>
+          if (childJoinType == RightOuter || childJoinType.isInstanceOf[InnerLike]) &&
+            (!isStatefulJoin || childRight.isStreaming) =>
           // push down leftsemi/anti join to the right table
           val newRight = Join(childRight, right, joinType, joinCond, parentHint)
           Join(childLeft, newRight, childJoinType, childCondition, childHint)
