@@ -101,6 +101,14 @@ case class ObjectHashAggregateExec(
     val numTasksFallBackedOnSize = longMetric("numTasksFallBackedOnSize")
     val peakAccountedHashMapSize = longMetric("peakAccountedHashMapSize")
     val fallbackSizeThreshold = conf.objectAggSortBasedFallbackSizeThreshold
+    // Read the fields here, so that the closure below does not capture this node, and with it
+    // the whole child subtree, into every task.
+    val groupingExpressions = this.groupingExpressions
+    val aggregateExpressions = this.aggregateExpressions
+    val aggregateAttributes = this.aggregateAttributes
+    val initialInputBufferOffset = this.initialInputBufferOffset
+    val resultExpressions = this.resultExpressions
+    val inputAttributes = this.inputAttributes
 
     child.execute().mapPartitionsWithIndexInternal { (partIndex, iter) =>
       val beforeAgg = System.nanoTime()
@@ -113,7 +121,6 @@ case class ObjectHashAggregateExec(
         val aggregationIterator =
           new ObjectAggregationIterator(
             partIndex,
-            child.output,
             groupingExpressions,
             aggregateExpressions,
             aggregateAttributes,
