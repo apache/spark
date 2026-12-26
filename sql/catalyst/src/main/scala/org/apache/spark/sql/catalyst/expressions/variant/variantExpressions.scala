@@ -129,10 +129,10 @@ case class IsVariantNull(child: Expression) extends UnaryExpression
 
 // scalastyle:off line.size.limit
 @ExpressionDescription(
-  usage = "_FUNC_(expr) - Convert a nested input (array/map/struct) into a variant where maps and structs are converted to variant objects which are unordered unlike SQL structs. Input maps can only have string keys.",
+  usage = "_FUNC_(expr) - Convert a nested input (array/map/struct/object) into a variant where maps, structs and objects are converted to variant objects which are unordered unlike SQL structs. Input maps can only have string keys.",
   arguments = """
     Arguments:
-      * expr - A nested value of array, map, or struct type. Maps must have string keys. Nested
+      * expr - A nested value of array, map, struct, or object type. Maps must have string keys. Nested
           values of any type are allowed.
   """,
   examples = """

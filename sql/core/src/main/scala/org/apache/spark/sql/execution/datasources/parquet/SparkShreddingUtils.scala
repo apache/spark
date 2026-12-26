@@ -226,7 +226,7 @@ object ParquetVariantReader {
   def apply(schema: VariantSchema, targetType: DataType, castArgs: VariantCastArgs,
             isTopLevelUnshredded: Boolean = false): ParquetVariantReader = targetType match {
     case _ if schema == null => new ParquetVariantReader(schema, targetType, castArgs)
-    case s: StructType => new StructReader(schema, s, castArgs)
+    case StructLike(fields) => new StructReader(schema, targetType, fields, castArgs)
     case a: ArrayType => new ArrayReader(schema, a, castArgs)
     case m@MapType(_: StringType, _, _) => new MapReader(schema, m, castArgs)
     case v: VariantType => new VariantReader(schema, v, castArgs, isTopLevelUnshredded)
@@ -237,25 +237,28 @@ object ParquetVariantReader {
   }
 }
 
-// Read Parquet variant values into a Spark struct type. It reads unshredded fields (fields that are
-// not in the typed object) from the `value`, and reads the shredded fields from the object
-// `typed_value`.
+// Read Parquet variant values into a Spark struct or object type. It reads unshredded fields
+// (fields that are not in the typed object) from the `value`, and reads the shredded fields from
+// the object `typed_value`.
 // `value` must not contain any shredded field according to the shredding spec, but this requirement
 // is not enforced. If `value` does contain a shredded field, no error will occur, and the field in
 // object `typed_value` will be the final result.
 private[this] final class StructReader(
-  schema: VariantSchema, targetType: StructType, castArgs: VariantCastArgs)
+  schema: VariantSchema,
+  targetType: DataType,
+  targetFields: Array[StructField],
+  castArgs: VariantCastArgs)
   extends ParquetVariantReader(schema, targetType, castArgs) {
-  // For each field in `targetType`, store the index of the field with the same name in object
+  // For each field in `targetFields`, store the index of the field with the same name in object
   // `typed_value`, or -1 if it doesn't exist in object `typed_value`.
-  private[this] val fieldInputIndices: Array[Int] = targetType.fields.map { f =>
+  private[this] val fieldInputIndices: Array[Int] = targetFields.map { f =>
     val inputIdx = if (schema.objectSchemaMap != null) schema.objectSchemaMap.get(f.name) else null
     if (inputIdx != null) inputIdx.intValue() else -1
   }
-  // For each field in `targetType`, store the reader from the corresponding field in object
+  // For each field in `targetFields`, store the reader from the corresponding field in object
   // `typed_value`, or null if it doesn't exist in object `typed_value`.
   private[this] val fieldReaders: Array[ParquetVariantReader] =
-    targetType.fields.zip(fieldInputIndices).map { case (f, inputIdx) =>
+    targetFields.zip(fieldInputIndices).map { case (f, inputIdx) =>
       if (inputIdx >= 0) {
         val fieldSchema = schema.objectSchema(inputIdx).schema
         ParquetVariantReader(fieldSchema, f.dataType, castArgs)
@@ -263,7 +266,7 @@ private[this] final class StructReader(
         null
       }
     }
-  // If all fields in `targetType` can be found in object `typed_value`, then the reader doesn't
+  // If all fields in `targetFields` can be found in object `typed_value`, then the reader doesn't
   // need to read from `value`.
   private[this] val needUnshreddedObject: Boolean = fieldInputIndices.exists(_ < 0)
 
@@ -291,8 +294,8 @@ private[this] final class StructReader(
           result.update(i, fieldReaders(i).read(fieldInput, topLevelMetadata))
         }
       } else if (unshreddedObject != null) {
-        val fieldName = targetType.fields(i).name
-        val fieldType = targetType.fields(i).dataType
+        val fieldName = targetFields(i).name
+        val fieldType = targetFields(i).dataType
         val unshreddedField = unshreddedObject.getFieldByKey(fieldName)
         if (unshreddedField != null) {
           result.update(i, VariantGet.cast(unshreddedField, fieldType, castArgs))

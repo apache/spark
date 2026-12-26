@@ -356,6 +356,28 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+SELECT CAST(parse_json('{"c":"ab"}') AS OBJECT<c CHAR(4)>)
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"CAST(parse_json({\"c\":\"ab\"}) AS OBJECT<c: CHAR(4)>)\"",
+    "srcType" : "\"VARIANT\"",
+    "targetType" : "\"OBJECT<c: CHAR(4)>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 58,
+    "fragment" : "CAST(parse_json('{\"c\":\"ab\"}') AS OBJECT<c CHAR(4)>)"
+  } ]
+}
+
+
+-- !query
 SELECT CAST(object('a', 1) AS VARIANT)
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
