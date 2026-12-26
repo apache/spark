@@ -52,7 +52,7 @@ private[sql] object DescribeCommandHelper {
    * Rewrites a partition description, rejecting a persistent view without a V1 command.
    *
    * For `DESCRIBE TABLE <view> PARTITION (...)`, the V1 rewrite only matches session-catalog
-   * views through `ResolvedV1TableOrViewIdentifier`. Non-session V2 views are rejected with
+   * views through `ResolvedV1TableOrViewIdentifier`. Native V2 views are rejected with
    * the same `FORBIDDEN_OPERATION` error that V1 raises at runtime in
    * `DescribeTableCommand.describeDetailedPartitionInfo`. Otherwise, `UnresolvedPartitionSpec`
    * remains unresolved on the V2 view path, and CheckAnalysis reports a generic
@@ -81,7 +81,7 @@ private[sql] object DescribeCommandHelper {
    * `ResolveReferences` typically resolves the column to an `Attribute`. The legacy
    * `UnresolvedAttribute` form is also accepted (e.g. the parser referenced a non-existent
    * column whose resolution was skipped) to support analyzer ordering changes. The unwrap
-   * logic is shared with the non-session V2 view path in `DataSourceV2Strategy`.
+   * logic is shared with the V2 view path in `DataSourceV2Strategy`.
    */
   def rewriteDescribeColumn(describeColumn: DescribeColumn): LogicalPlan = describeColumn match {
     case DescribeColumn(ResolvedViewIdentifier(ident), column, isExtended, output) =>
