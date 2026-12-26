@@ -886,6 +886,7 @@ object FunctionRegistry {
     expressionBuilder("tuple_union_agg_double", TupleUnionAggDoubleExpressionBuilder),
     expressionBuilder("tuple_union_agg_integer", TupleUnionAggIntegerExpressionBuilder),
     expression[Measure]("measure"),
+    expression[Measure]("agg", setAlias = true, Some("4.5.0")),
     expression[Grouping]("grouping"),
     expression[GroupingID]("grouping_id"),
     expression[BitAndAgg]("bit_and"),
