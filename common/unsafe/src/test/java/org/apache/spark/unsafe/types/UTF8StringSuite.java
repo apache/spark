@@ -161,6 +161,32 @@ public class UTF8StringSuite {
     testUpperandLower("ABCXYZ", "abcxyz");
     testUpperandLower("ЀЁЂѺΏỀ", "ѐёђѻώề");
     testUpperandLower("大千世界 数据砖头", "大千世界 数据砖头");
+    // The first case-changing byte is past index 0, so the unchanged prefix is copied first.
+    assertEquals(fromString("ABCDEF"), fromString("ABCdef").toUpperCase());
+    assertEquals(fromString("abcdef"), fromString("abcDEF").toLowerCase());
+    // Direct calls to *Ascii on non-ASCII strings only fold ASCII bytes and must not tag the
+    // result as FULL_ASCII (whether isFullAscii() was already cached on the receiver or not).
+    String nonAscii = Character.toString(0x00E9);
+    for (boolean precheck : new boolean[] { false, true }) {
+      UTF8String lowerInput = fromString("a" + nonAscii);
+      if (precheck) {
+        assertFalse(lowerInput.isFullAscii());
+      }
+      UTF8String upperResult = lowerInput.toUpperCaseAscii();
+      assertEquals(fromString("A" + nonAscii), upperResult);
+      assertFalse(upperResult.isFullAscii());
+      assertEquals(2, upperResult.numChars());
+
+      UTF8String upperInput = fromString("A" + nonAscii);
+      if (precheck) {
+        assertFalse(upperInput.isFullAscii());
+      }
+      UTF8String lowerResult = upperInput.toLowerCaseAscii();
+      assertEquals(fromString("a" + nonAscii), lowerResult);
+      assertFalse(lowerResult.isFullAscii());
+      assertEquals(2, lowerResult.numChars());
+      assertSame(upperInput, upperInput.toUpperCaseAscii());
+    }
   }
 
   @Test
