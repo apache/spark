@@ -434,6 +434,23 @@ class MsSqlServerIntegrationSuite extends DockerJDBCIntegrationV2Suite with V2JD
     }
   }
 
+  test("SPARK-63226: boolean literals in IN are pushed down as 1 and 0") {
+    val table = s"$catalogName.bit_in"
+    withTable(table) {
+      sql(s"CREATE TABLE $table (id INT, b BOOLEAN)")
+      sql(s"INSERT INTO $table VALUES (1, true), (2, false), (3, NULL)")
+      val df = sql(s"SELECT id FROM $table WHERE b IN (true, false)")
+      checkFilterPushed(df)
+      val query = getExternalEngineQuery(df.queryExecution.executedPlan)
+      assert(query.contains("\"b\" IN (1, 0)"), query)
+      checkAnswer(df, Seq(Row(1), Row(2)))
+      // Pushed, the NULL row would match as IIF("b" IN (1, 0), 1, 0) = 0.
+      val nullSafe = sql(s"SELECT id FROM $table WHERE (b IN (true, false)) <=> false")
+      checkFilterPushed(nullSafe, false)
+      checkAnswer(nullSafe, Seq.empty)
+    }
+  }
+
   test("SPARK-58372: pushed integral casts of MONEY values truncate like Spark") {
     val tableName = "money_cast"
     val table = s"$catalogName.$tableName"

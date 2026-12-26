@@ -1398,6 +1398,38 @@ class JDBCSuite extends SharedSparkSession {
     assert(msSqlServer.compileExpression(bareIsNull).get === "\"a\" IS NULL")
   }
 
+  test("SPARK-63226: MsSqlServer compiles boolean literals in IN as 1 and 0") {
+    val msSqlServer = JdbcDialects.get("jdbc:sqlserver://127.0.0.1/db")
+    def in(operands: V2Expression*): Predicate = new Predicate("IN", operands.toArray)
+    val f = FieldReference("f")
+    val bitIn = in(f, new AlwaysTrue, new AlwaysFalse)
+    assert(msSqlServer.compileExpression(bitIn) === Some("\"f\" IN (1, 0)"))
+    assert(msSqlServer.compileExpression(new Predicate("NOT", Array[V2Expression](in(f,
+      new AlwaysTrue)))) === Some("NOT (\"f\" IN (1))"))
+    val intIn = in(FieldReference("a"), LiteralValue(1, IntegerType), LiteralValue(2, IntegerType))
+    assert(msSqlServer.compileExpression(intIn) === Some("\"a\" IN (1, 2)"))
+
+    // IIF(p, 1, 0) turns an UNKNOWN p into 0, so other operands leave the IN to Spark.
+    val gt =
+      new Predicate(">", Array[V2Expression](FieldReference("a"), LiteralValue(5, IntegerType)))
+    assert(msSqlServer.compileExpression(in(gt, new AlwaysTrue)).isEmpty)
+    val boolCast = new V2Cast(FieldReference("n"), IntegerType, BooleanType)
+    assert(msSqlServer.compileExpression(in(boolCast, new AlwaysTrue)).isEmpty)
+    // So does a value that holds such an IN.
+    Seq(bitIn, new Predicate("AND", Array[V2Expression](gt, bitIn))).foreach { value =>
+      val nullSafeFalse = new Predicate("<=>", Array[V2Expression](value, new AlwaysFalse))
+      assert(msSqlServer.compileExpression(nullSafeFalse).isEmpty, value)
+    }
+    def caseWhen(result: V2Expression): Predicate =
+      new Predicate("CASE_WHEN", Array[V2Expression](bitIn, result, new AlwaysFalse))
+    assert(msSqlServer.compileExpression(caseWhen(gt)).isEmpty)
+    assert(msSqlServer.compileExpression(caseWhen(new AlwaysTrue)) ===
+      Some("CASE WHEN (\"f\" IN (1, 0)) THEN 1 ELSE 0 END = 1"))
+
+    assert(JdbcDialects.get("jdbc:").compileExpression(bitIn) ===
+      Some("\"f\" IN ((1 = 1), (1 = 0))"))
+  }
+
   test("SPARK-62136: MsSqlServer pushes down CAST to STRING only from types it renders as Spark") {
     val msSqlServer = JdbcDialects.get("jdbc:sqlserver://127.0.0.1/db")
     def compileCast(dialect: JdbcDialect, from: DataType, to: DataType): Option[String] =
