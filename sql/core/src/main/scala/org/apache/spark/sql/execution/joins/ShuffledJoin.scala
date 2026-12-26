@@ -21,6 +21,7 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Coale
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, FullOuter, InnerLike, JoinType, LeftAnti, LeftExistence, LeftOuter, LeftSemi, LeftSingle, RightOuter}
 import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, CoalescedHashPartitioning, CoalescedNullAwareHashPartitioning, Distribution, HashPartitioning, HashPartitioningLike, KeyedPartitioning, KeyedShuffleSpec, KeyLayout, NullAwareHashPartitioning, Partitioning, PartitioningCollection, UnknownPartitioning, UnspecifiedDistribution}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.DataType
 import org.apache.spark.util.collection.Utils.sequenceToOption
 
 /**
@@ -291,14 +292,29 @@ trait ShuffledJoin extends JoinCodegenSupport {
    * checkpointed `LogicalRDD`, though `k` is NULL on the rows padding its side.
    */
   protected def coalescedKeys(keyPairs: Seq[(Expression, Expression)]): Seq[Seq[Expression]] = {
+    val coalesced = coalescedKeyPairs(keyPairs)
+    if (coalesced.isEmpty) return Nil
+
+    val (leftFirst, rightFirst) = coalesced.unzip
+    Seq(leftFirst, rightFirst)
+  }
+
+  protected def coalescedKeyPairs(
+      keyPairs: Seq[(Expression, Expression)]): Seq[(Expression, Expression)] = {
+    // Join equality compares fields by position, but a checkpointed LogicalRDD must be able
+    // to resolve every Coalesce, which requires compatible struct field names.
+    val canCoalesce = keyPairs.forall { case (l, r) =>
+      DataType.equalsIgnoreNullability(l.dataType, r.dataType)
+    }
+    if (!canCoalesce) return Nil
+
     def nullable(e: Expression): Expression = e.transform {
       case a: Attribute => a.withNullability(true)
     }
-    val (leftFirst, rightFirst) = keyPairs.map { case (l, r) =>
+    keyPairs.map { case (l, r) =>
       val (nl, nr) = (nullable(l), nullable(r))
       (Coalesce(Seq(nl, nr)), Coalesce(Seq(nr, nl)))
-    }.unzip
-    Seq(leftFirst, rightFirst)
+    }
   }
 
   /**
