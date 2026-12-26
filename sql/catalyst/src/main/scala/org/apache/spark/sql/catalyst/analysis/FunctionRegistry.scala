@@ -30,6 +30,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate._
+import org.apache.spark.sql.catalyst.expressions.fileref.{ToFile, TryToFile}
 import org.apache.spark.sql.catalyst.expressions.ml._
 import org.apache.spark.sql.catalyst.expressions.st._
 import org.apache.spark.sql.catalyst.expressions.variant._
@@ -941,7 +942,10 @@ object FunctionRegistry {
     castAlias("timestamp", TimestampType),
     castAlias("time", TimeType()),
     castAlias("binary", BinaryType),
-    castAlias("string", StringType)
+    castAlias("string", StringType),
+    // FILE values from paths
+    expression[ToFile]("to_file"),
+    expression[TryToFile]("try_to_file")
   )
 
   private def csvExpressions: Seq[FunctionRegistryEntry] = Seq(

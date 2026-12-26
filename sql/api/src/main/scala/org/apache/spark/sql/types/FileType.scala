@@ -55,8 +55,8 @@ import org.apache.spark.annotation.Unstable
  * nullable, or one without the `file` tag, is read as a plain struct.
  *
  * FileType may be EXTERNAL (simple references, lifecycle independent of the table) or UNKNOWN
- * (mode not yet determined, such as the result of a cast or of a UDF). Mode is part of type
- * identity - files with different modes are distinct under `equals`.
+ * (mode not yet determined, such as the result of a cast, of `TO_FILE` or of a UDF). Mode is part
+ * of type identity - files with different modes are distinct under `equals`.
  *
  * FileType is not comparable: it defines neither equality nor an ordering, as it is not clear
  * what equality of two files should mean. These uses of a FILE fail at analysis: a join,
@@ -106,6 +106,12 @@ import org.apache.spark.annotation.Unstable
  * or a streaming write started with DataStreamWriter to such a table against the table's columns,
  * so the write must carry FILE EXTERNAL, and one that carries a FILE of another mode fails with
  * FILE_TYPE_UNKNOWN_WRITE.
+ *
+ * `TO_FILE(path)` makes a FILE from the path of a file: the `uri` is the path as it is given, and
+ * the `size` and the `checksum` (`ETAG`, when the file system reports one) are looked up through
+ * the Hadoop file system of the path when the expression is evaluated. It fails with
+ * `TO_FILE_ERROR` or `TO_FILE_AUTHORIZATION_ERROR`, and `TRY_TO_FILE` returns NULL instead for a
+ * missing file, a refused lookup, a directory or an invalid path.
  *
  * @param mode
  *   the mode for this FileType column

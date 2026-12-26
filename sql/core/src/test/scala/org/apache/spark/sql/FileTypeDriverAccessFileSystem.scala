@@ -32,15 +32,20 @@ import org.apache.spark.TaskContext
  * A local file system for the scheme `drvread` that records each status lookup and open made
  * outside a task, that is where `TaskContext.get()` is null, so a test can tell that the driver
  * read a file that a FILE value refers to, also when a swallowed failure or a result that does not
- * change would hide the read. It counts the opens of each path, in a task or not, so a test can
- * tell that a file is read once. Register it with `fs.drvread.impl` in the session configuration.
+ * change would hide the read. It counts the opens and the status lookups of each path, in a task
+ * or not, so a test can tell that a file is read once, or that its metadata is never looked up.
+ * Register it with `fs.drvread.impl` in the session configuration.
  */
 class FileTypeDriverAccessFileSystem extends RawLocalFileSystem {
 
   override def getUri: URI = FileTypeDriverAccessFileSystem.uri
 
   private def record(operation: String, path: Path): Unit = {
-    if (operation != "status") FileTypeDriverAccessFileSystem.countOpen(path)
+    if (operation == "status") {
+      FileTypeDriverAccessFileSystem.countStatus(path)
+    } else {
+      FileTypeDriverAccessFileSystem.countOpen(path)
+    }
     if (TaskContext.get() == null) {
       FileTypeDriverAccessFileSystem.accesses.add(s"$operation ${path.toUri.getPath}")
     }
@@ -89,9 +94,19 @@ object FileTypeDriverAccessFileSystem {
   def opensOf(file: File): Int =
     Option(opens.get(file.getAbsolutePath)).map(_.get()).getOrElse(0)
 
+  private val statuses = new ConcurrentHashMap[String, AtomicInteger]()
+
+  private def countStatus(path: Path): Unit =
+    statuses.computeIfAbsent(path.toUri.getPath, _ => new AtomicInteger(0)).incrementAndGet()
+
+  /** How many times the status of `file` was looked up since the last clear, in a task or not. */
+  def statusLookupsOf(file: File): Int =
+    Option(statuses.get(file.getAbsolutePath)).map(_.get()).getOrElse(0)
+
   def clear(): Unit = {
     accesses.clear()
     opens.clear()
+    statuses.clear()
   }
 
   /** The accesses of the driver since the last clear. */

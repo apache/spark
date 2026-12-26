@@ -66,6 +66,13 @@ class FileTypeApiOps(val ft: FileType) extends TypeApiOps {
     case f: FileRef => Some(FileTypeApiOps.formatJson(f))
     case _ => None
   }
+
+  // ==================== Thrift Mapping ====================
+
+  // Over the Thrift / JDBC server a FILE value is sent as a string column (RowSetUtils renders
+  // it via HiveResult.toHiveString, which formats it to its canonical JSON), so map the column
+  // to STRING_TYPE, mirroring the reference TimeType ops.
+  override def thriftTypeName: Option[String] = Some("STRING_TYPE")
 }
 
 object FileTypeApiOps {

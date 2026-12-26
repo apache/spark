@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.fileref.{ToFile, TryToFile}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
@@ -2712,5 +2713,85 @@ class FilterPushdownSuite extends PlanTest {
     val renamed = x.withName("X").withQualifier(Seq("t")).withNullability(false)
     assert(normalize(renamed) == NormalizeFloatingNumbers.normalize(renamed))
     unchanged($"x".double)
+  }
+
+  // A relation of paths, and a projection of the FILE values made from them.
+  private val pathRelation = LocalRelation($"id".int, $"path".string)
+
+  private def size(f: Expression): Expression = GetStructField(f, FileType.SIZE_INDEX)
+
+  test("SPARK-63165: a filter that does not use TO_FILE is pushed below it") {
+    Seq[Expression => Expression](ToFile(_), TryToFile(_)).foreach { toFile =>
+      val originalQuery = pathRelation
+        .select($"id", toFile($"path") as "f")
+        .where($"id" > 1)
+        .analyze
+      val correctAnswer = pathRelation
+        .where($"id" > 1)
+        .select($"id", toFile($"path") as "f")
+        .analyze
+      comparePlans(Optimize.execute(originalQuery), correctAnswer)
+    }
+  }
+
+  test("SPARK-63165: a filter on the result of TO_FILE stays above it") {
+    withSQLConf(SQLConf.AVOID_DOUBLE_FILTER_EVAL.key -> "true") {
+      Seq[Expression => Expression](ToFile(_), TryToFile(_)).foreach { toFile =>
+        // The cheap part is pushed, in either order, and the part that uses the FILE stays.
+        Seq(
+          ($"id" > 1) && (size($"f") > 0L),
+          (size($"f") > 0L) && ($"id" > 1)).foreach { condition =>
+          val originalQuery = pathRelation
+            .select($"id", toFile($"path") as "f")
+            .where(condition)
+            .analyze
+          val correctAnswer = pathRelation
+            .where($"id" > 1)
+            .select($"id", toFile($"path") as "f")
+            .where(size($"f") > 0L)
+            .analyze
+          comparePlans(Optimize.execute(originalQuery), correctAnswer)
+        }
+        // Nothing is pushed when every part uses the FILE.
+        val onlyFile = pathRelation
+          .select($"id", toFile($"path") as "f")
+          .where(size($"f") > 0L)
+          .analyze
+        comparePlans(Optimize.execute(onlyFile), onlyFile)
+      }
+    }
+  }
+
+  test("SPARK-63165: a throwable filter after one on TO_FILE is not pushed below it") {
+    withSQLConf(SQLConf.AVOID_DOUBLE_FILTER_EVAL.key -> "true") {
+      // `raise_error` must not see the rows that the filter on the FILE drops.
+      val originalQuery = pathRelation
+        .select($"id", ToFile($"path") as "f")
+        .where((size($"f") > 0L) && RaiseError(Literal("boom")).isNull)
+        .analyze
+      comparePlans(Optimize.execute(originalQuery), originalQuery)
+    }
+  }
+
+  test("SPARK-63165: a filter is not pushed below TO_FILE of a nondeterministic path") {
+    val originalQuery = pathRelation
+      .select($"id", ToFile(Concat(Seq($"path", Uuid(Some(0L)).cast(StringType)))) as "f")
+      .where($"id" > 1)
+      .analyze
+    comparePlans(Optimize.execute(originalQuery), originalQuery)
+  }
+
+  test("SPARK-63165: with double evaluation allowed, TO_FILE is copied into the pushed filter") {
+    withSQLConf(SQLConf.AVOID_DOUBLE_FILTER_EVAL.key -> "false") {
+      val originalQuery = pathRelation
+        .select($"id", ToFile($"path") as "f")
+        .where(($"id" > 1) && (size($"f") > 0L))
+        .analyze
+      val correctAnswer = pathRelation
+        .where(($"id" > 1) && (size(ToFile($"path")) > 0L))
+        .select($"id", ToFile($"path") as "f")
+        .analyze
+      comparePlans(Optimize.execute(originalQuery), correctAnswer)
+    }
   }
 }

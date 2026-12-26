@@ -69,8 +69,10 @@ object StoredExpressionFunctions {
 
   private def isBuiltin(name: String): Boolean =
     FunctionRegistry.builtin.functionExists(FunctionIdentifier(name)) &&
-      // While OBJECT is disabled, the name still refers to a function of the user.
-      (SQLConf.get.objectTypeEnabled || !name.equalsIgnoreCase("object"))
+      // The builtins of a disabled type must not hide a user's function in stored expressions.
+      (SQLConf.get.objectTypeEnabled || !name.equalsIgnoreCase("object")) &&
+      (SQLConf.get.isFileTypeEnabled ||
+        !(name.equalsIgnoreCase("to_file") || name.equalsIgnoreCase("try_to_file")))
 
   private def qualifyBuiltin(f: UnresolvedFunction): UnresolvedFunction = f.copy(nameParts =
     Seq(CatalogManager.SYSTEM_CATALOG_NAME, CatalogManager.BUILTIN_NAMESPACE) ++ f.nameParts)
