@@ -77,7 +77,11 @@ class SparkArrowCStreamer:
 
     def __init__(self, df: pyspark.sql.DataFrame):
         self._df = df
-        self._schema = to_arrow_schema(df.schema)
+        # The batches use large types when this conf is enabled, so the schema has to match.
+        prefers_large_types = (
+            df.sparkSession.conf.get("spark.sql.execution.arrow.useLargeVarTypes") == "true"
+        )
+        self._schema = to_arrow_schema(df.schema, prefers_large_types=prefers_large_types)
 
     def __arrow_c_stream__(self, requested_schema: Optional[object] = None) -> object:
         """
