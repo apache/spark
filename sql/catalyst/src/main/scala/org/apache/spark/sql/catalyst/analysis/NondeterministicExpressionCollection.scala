@@ -46,4 +46,28 @@ object NondeterministicExpressionCollection {
 
     nonDeterministicToAttributes
   }
+
+  /**
+   * Collects the nondeterministic scalar and EXISTS subqueries in `expressions`, and the IN
+   * subqueries whose subquery plan is nondeterministic. [[getNondeterministicToAttributes]] does
+   * not look into a subquery plan, so it cannot pull them out. Call this after replacing what
+   * [[getNondeterministicToAttributes]] collects. Otherwise a subquery inside a collected
+   * expression is collected again.
+   */
+  def getNondeterministicSubqueriesToAttributes(
+      expressions: Seq[Expression]): LinkedHashMap[Expression, NamedExpression] = {
+    def collect(expr: Expression): Seq[Expression] = expr match {
+      case e if e.deterministic => Nil
+      case s @ (_: ScalarSubquery | _: Exists) => Seq(s)
+      // A ListQuery cannot be evaluated on its own, so collect the whole IN.
+      case in @ InSubquery(_, query) if !query.deterministic => Seq(in)
+      case other => other.children.flatMap(collect)
+    }
+
+    val subqueryToAttributes = new LinkedHashMap[Expression, NamedExpression]
+    for (subquery <- expressions.flatMap(collect)) {
+      subqueryToAttributes.put(subquery.canonicalized, Alias(subquery, "_nondeterministic")())
+    }
+    subqueryToAttributes
+  }
 }
