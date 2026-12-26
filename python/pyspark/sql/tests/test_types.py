@@ -4396,6 +4396,37 @@ class TypesTests(TypesTestsMixin, ReusedSQLTestCase):
             self.assertEqual(df.selectExpr("CAST(id AS STRING)").first()[0], str(value))
             self.assertEqual(self.spark.sql(f"SELECT UUID '{value}'").first()[0], value)
 
+    def test_uuid_udf_disabled_with_other_previews_enabled(self):
+        with self.sql_conf(
+            {
+                "spark.sql.fileType.enabled": True,
+                "spark.sql.vectorType.enabled": True,
+                "spark.sql.uuidType.enabled": False,
+            }
+        ):
+            make_id = F.udf(lambda: uuid.UUID(int=0), UuidType(), useArrow=False)
+            with self.assertRaises(AnalysisException) as err:
+                self.spark.range(1).select(make_id()).collect()
+            self.assertEqual(err.exception.getCondition(), "UNSUPPORTED_UUID_TYPE")
+
+    def test_uuid_udf_return_type(self):
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": True,
+                "spark.sql.execution.pythonUDF.arrow.enabled": True,
+            }
+        ):
+            value = uuid.UUID("00112233-4455-6677-8899-aabbccddeeff")
+            df = self.spark.createDataFrame([(value,), (None,)], "id UUID")
+            for result in (UuidType(), "UUID"):
+                identity = F.udf(lambda x: x, result)
+                self.assertEqual(df.select(identity("id")).collect(), [(value,), (None,)])
+            wrap = F.udf(lambda x: [x], ArrayType(UuidType()))
+            self.assertEqual(df.select(wrap("id")).collect(), [([value],), ([None],)])
+            with self.assertRaises(PySparkNotImplementedError) as err:
+                F.udf(lambda x: x, UuidType(), useArrow=True)
+            self.assertEqual(err.exception.getCondition(), "NOT_IMPLEMENTED")
+
     def test_uuid_explicit_schema_disabled(self):
         value = uuid.UUID(int=0)
         with self.sql_conf({"spark.sql.uuidType.enabled": False}):

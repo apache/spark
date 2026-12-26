@@ -1453,7 +1453,7 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
       operator.children.foreach(check)
     }
     if (plan.containsAnyPattern(PYTHON_UDF, GENERATOR) &&
-        (!conf.isFileTypeEnabled || !conf.isVectorTypeEnabled)) {
+        (!conf.isFileTypeEnabled || !conf.isVectorTypeEnabled || !conf.isUuidTypeEnabled)) {
       check(plan)
     }
   }
