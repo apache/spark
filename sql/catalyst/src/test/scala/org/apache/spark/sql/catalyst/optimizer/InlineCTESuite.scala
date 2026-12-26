@@ -21,9 +21,9 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis.TestRelation
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{OuterReference, OuterScopeReference, ScalarSubquery}
+import org.apache.spark.sql.catalyst.expressions.{Exists, IsNotNull, Literal, OuterReference, OuterScopeReference, ScalarSubquery}
 import org.apache.spark.sql.catalyst.plans.PlanTest
-import org.apache.spark.sql.catalyst.plans.logical.{AppendData, CTERelationDef, CTERelationRef, LogicalPlan, OneRowRelation, WithCTE}
+import org.apache.spark.sql.catalyst.plans.logical.{AppendData, CTERelationDef, CTERelationRef, LocalLimit, LogicalPlan, OneRowRelation, Tail, WithCTE}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 
 class InlineCTESuite extends PlanTest {
@@ -144,6 +144,34 @@ class InlineCTESuite extends PlanTest {
     val plan = WithCTE(cteRef.union(cteRef), Seq(cteDef)).analyze
     assert(!Optimize.execute(plan).exists(_.isInstanceOf[WithCTE]),
       "NOT MATERIALIZED CTE should be inlined")
+  }
+
+  Seq[(String, LogicalPlan => LogicalPlan, Boolean)](
+    ("no limit", identity, true),
+    ("LIMIT", _.limit(Literal(10)), false),
+    ("LocalLimit", LocalLimit(Literal(10), _), false),
+    ("OFFSET", _.offset(Literal(10)), false),
+    ("TAIL", Tail(Literal(10), _), false),
+    ("LIMIT in a subquery",
+      _.where($"a" === ScalarSubquery(TestRelation(Seq($"b".int)).select($"b").limit(1))),
+      false),
+    ("LIMIT capping an EXISTS subquery",
+      _.where(Exists(TestRelation(Seq($"b".int)).select($"b").limit(1))), true),
+    ("LIMIT capping a scalar subquery that returns a literal",
+      _.where(IsNotNull(ScalarSubquery(
+        TestRelation(Seq($"b".int)).select(Literal(1).as("c")).limit(1)))),
+      true),
+    ("LIMIT below a filter in an EXISTS subquery",
+      _.where(Exists(TestRelation(Seq($"b".int)).limit(1).where($"b" > 0).select($"b"))),
+      false)
+  ).foreach { case (label, definition, inlined) =>
+    test(s"SPARK-49030: deterministic CTE with $label referenced twice" +
+        (if (inlined) " is inlined" else " is not inlined")) {
+      val cteDef = CTERelationDef(definition(TestRelation(Seq($"a".int)).select($"a")))
+      val cteRef = CTERelationRef(cteDef.id, cteDef.resolved, cteDef.output, cteDef.isStreaming)
+      val plan = WithCTE(cteRef.union(cteRef), Seq(cteDef)).analyze
+      assert(Optimize.execute(plan).exists(_.isInstanceOf[WithCTE]) != inlined)
+    }
   }
 
   test("SPARK-58779: optimizer InlineCTE (isAnalysis = false) fails on a ref with no definition") {
