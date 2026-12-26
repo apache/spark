@@ -1304,4 +1304,63 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(m1 != m3)
     assert(m1.hashCode() != m3.hashCode())
   }
+
+  test("SPARK-62180: OBJECT_APPEND preserves OBJECT fields and evaluates typed updates") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      val metadata = new MetadataBuilder().putString("source", "a").build()
+      val nestedType = SqlObjectType(Array(
+        StructField("x", IntegerType, nullable = false)))
+      val objectType = SqlObjectType(Array(
+        StructField("a", IntegerType, nullable = false, metadata),
+        StructField("B", StringType, nullable = true),
+        StructField("nested", nestedType, nullable = false)))
+      val input = BoundReference(0, objectType, nullable = true)
+      val append = ObjectAppendExpressionBuilder.build(
+        "object_append", Seq(input, Literal("tail"), Literal(3L)))
+      val appendFields = append.dataType.asInstanceOf[SqlObjectType].fields
+
+      assert(appendFields.take(3).sameElements(objectType.fields))
+      assert(appendFields.indices.take(3).forall(i => appendFields(i) eq objectType.fields(i)))
+      assert(appendFields.last == StructField("tail", LongType, nullable = false))
+      assert(append.nullable)
+      assert(GenerateUnsafeProjection.canSupport(append.dataType))
+      checkEvaluation(
+        append,
+        create_row(7, null, create_row(3), 3L),
+        create_row(create_row(7, null, create_row(3))))
+      checkEvaluation(append, null, create_row(null))
+
+      val update = ObjectAppendExpressionBuilder.build(
+        "object_append", Seq(input, Literal("A"), Literal(9L), Literal(true)))
+      val updateFields = update.dataType.asInstanceOf[SqlObjectType].fields
+      assert(updateFields(0) eq objectType.fields(0))
+      assert(updateFields(1) eq objectType.fields(1))
+      assert(updateFields(2) eq objectType.fields(2))
+      assert(updateFields(0).metadata == metadata)
+      checkEvaluation(
+        update,
+        create_row(9, null, create_row(3)),
+        create_row(create_row(7, null, create_row(3))))
+
+      val nullableUpdate = ObjectAppendExpressionBuilder.build(
+        "object_append",
+        Seq(input, Literal("a"),
+          BoundReference(1, IntegerType, nullable = true), Literal(true)))
+      val nullableFields = nullableUpdate.dataType.asInstanceOf[SqlObjectType].fields
+      assert(nullableFields(0) == objectType.fields(0).copy(nullable = true))
+      assert(nullableFields(0).metadata == metadata)
+      assert(nullableFields(1) eq objectType.fields(1))
+      assert(nullableFields(2) eq objectType.fields(2))
+      checkEvaluation(
+        nullableUpdate,
+        create_row(null, null, create_row(3)),
+        create_row(create_row(7, null, create_row(3)), null))
+
+      intercept[AnalysisException] {
+        ObjectAppendExpressionBuilder.build(
+          "object_append", Seq(input, Literal("a"), Literal(9)))
+      }
+    }
+  }
 }
