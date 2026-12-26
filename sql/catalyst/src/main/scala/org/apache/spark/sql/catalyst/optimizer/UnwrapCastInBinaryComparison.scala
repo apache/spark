@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.Literal.FalseLiteral
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.rules.{Rule, RuleId, UnknownRuleId}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, INSET}
 import org.apache.spark.sql.catalyst.types.{DataTypeUtils, PhysicalDataType}
 import org.apache.spark.sql.catalyst.util.{DateFormatter, DateTimeUtils}
@@ -116,14 +116,51 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
 
   override def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
     _.containsAnyPattern(BINARY_COMPARISON, IN, INSET), ruleId) {
-    case l: LogicalPlan =>
-      l.transformExpressionsUpWithPruning(
-        _.containsAnyPattern(BINARY_COMPARISON, IN, INSET), ruleId) {
-        case e @ (BinaryComparison(_, _) | In(_, _) | InSet(_, _)) => unwrapCast(e).getOrElse(e)
-      }
+    case l: LogicalPlan => l.mapExpressions(unwrapCastInExpression(_, ruleId))
   }
 
-  private def unwrapCast(exp: Expression): Option[Expression] = exp match {
+  /**
+   * Unwraps the cast of every binary comparison, `In` and `InSet` of the given expression,
+   * leaving the ones whose cast can't be unwrapped as they are.
+   */
+  private[sql] def unwrapCastInExpression(
+      expr: Expression,
+      ruleId: RuleId = UnknownRuleId): Expression = {
+    expr.transformUpWithPruning(_.containsAnyPattern(BINARY_COMPARISON, IN, INSET), ruleId) {
+      case e @ (BinaryComparison(_, _) | In(_, _) | InSet(_, _)) => unwrapCast(e).getOrElse(e)
+    }
+  }
+
+  /**
+   * Unwraps the casts of the given filter, with the comparisons that the rule reduces to a
+   * constant for a non-null column (for example a value out of the column's range, or one rounded
+   * by the conversion to the column type) returned in a form a data source can express:
+   * `FalseLiteral` when no row can match, and `IsNotNull` when every non-null row matches. The
+   * rule returns them as `and(isnull(col), null)` and `or(isnotnull(col), null)`, which have no
+   * source predicate of their own. The two forms are interchangeable here because a filter only
+   * has to tell the rows it keeps from the ones it drops, and a null result drops the row just
+   * like a false one does.
+   *
+   * That equivalence is the filter's and not the expression's, and a `Not` tells the two forms
+   * apart, so the subtrees below one are unwrapped the way the rule does.
+   *
+   * The rule itself does not use this, and since the substitution only holds in filter position
+   * it must not be used elsewhere. Its only use is at runtime, to unwrap the cast of a scalar
+   * subquery filter, whose value is only known once its subquery has been evaluated.
+   */
+  private[sql] def unwrapCastInFilter(filter: Expression): Expression = filter match {
+    case And(left, right) => And(unwrapCastInFilter(left), unwrapCastInFilter(right))
+    case Or(left, right) => Or(unwrapCastInFilter(left), unwrapCastInFilter(right))
+    case e @ (BinaryComparison(_, _) | In(_, _) | InSet(_, _)) =>
+      // unwrap the children first, the way the rule's bottom-up traversal does
+      val unwrapped = e.mapChildren(unwrapCastInExpression(_))
+      unwrapCast(unwrapped, filterSemantics = true).getOrElse(unwrapped)
+    case other => unwrapCastInExpression(other)
+  }
+
+  private def unwrapCast(
+      exp: Expression,
+      filterSemantics: Boolean = false): Option[Expression] = exp match {
     // Not a canonical form. In this case we first canonicalize the expression by swapping the
     // literal and cast side, then process the result and swap the literal and cast again to
     // restore the original order.
@@ -138,7 +175,7 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
         case _ => e
       }
 
-      unwrapCast(swap(exp)).map(swap)
+      unwrapCast(swap(exp), filterSemantics).map(swap)
 
     // In case both sides have numeric type, optimize the comparison by removing casts or
     // moving cast to the literal side. The same applies to a time cast to a larger precision,
@@ -146,7 +183,7 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
     case be @ BinaryComparison(
       Cast(fromExp, toType @ (_: NumericType | _: TimeType), _, _), Literal(value, literalType))
         if canImplicitlyCast(fromExp, toType, literalType) && value != null =>
-      Some(simplifyNumericComparison(be, fromExp, toType, value))
+      Some(simplifyNumericComparison(be, fromExp, toType, value, filterSemantics))
 
     case be @ BinaryComparison(
       Cast(fromExp, _, timeZoneId, evalMode), date @ Literal(value, DateType))
@@ -157,7 +194,7 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
       Cast(fromExp, _, timeZoneId, evalMode), ts @ Literal(value, _))
         if fromExp.dataType == DateType && AnyTimestampType.acceptsType(ts.dataType) &&
           value != null =>
-      Some(unwrapTimestampToDate(be, fromExp, ts, timeZoneId, evalMode))
+      Some(unwrapTimestampToDate(be, fromExp, ts, timeZoneId, evalMode, filterSemantics))
 
     case exp @ BinaryComparison(
       Cast(fromExp, StringType, _, _), Literal(value: UTF8String, StringType))
@@ -194,7 +231,7 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
       val (nullList, canCastList) = castLiterals(fromExp.dataType, toType, list)
       if (nullList.isEmpty && canCastList.isEmpty) {
         // only have cannot cast to fromExp.dataType literals
-        Some(falseIfNotNull(fromExp))
+        Some(falseIfNotNull(fromExp, filterSemantics))
       } else {
         // cast null value to fromExp.dataType, to make sure the new return list is in the same
         // data type.
@@ -205,7 +242,7 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
     case inSet: InSet =>
       unwrapCastInSet(inSet).map {
         // only have cannot cast to fromExp.dataType literals
-        case (fromExp, values) if values.isEmpty => falseIfNotNull(fromExp)
+        case (fromExp, values) if values.isEmpty => falseIfNotNull(fromExp, filterSemantics)
         case (fromExp, values) => InSet(fromExp, values)
       }
 
@@ -222,7 +259,8 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
       exp: BinaryComparison,
       fromExp: Expression,
       toType: DataType,
-      value: Any): Expression = {
+      value: Any,
+      filterSemantics: Boolean): Expression = {
 
     val fromType = fromExp.dataType
     val ordering = PhysicalDataType.ordering(toType)
@@ -240,9 +278,9 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
         return if (maxCmp > 0) {
           exp match {
             case EqualTo(_, _) | GreaterThan(_, _) | GreaterThanOrEqual(_, _) =>
-              falseIfNotNull(fromExp)
+              falseIfNotNull(fromExp, filterSemantics)
             case LessThan(_, _) | LessThanOrEqual(_, _) =>
-              trueIfNotNull(fromExp)
+              trueIfNotNull(fromExp, filterSemantics)
             // make sure the expression is evaluated if it is non-deterministic
             case EqualNullSafe(_, _) if exp.deterministic =>
               FalseLiteral
@@ -251,9 +289,9 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
         } else if (maxCmp == 0) {
           exp match {
             case GreaterThan(_, _) =>
-              falseIfNotNull(fromExp)
+              falseIfNotNull(fromExp, filterSemantics)
             case LessThanOrEqual(_, _) =>
-              trueIfNotNull(fromExp)
+              trueIfNotNull(fromExp, filterSemantics)
             case LessThan(_, _) =>
               Not(EqualTo(fromExp, Literal(max, fromType)))
             case GreaterThanOrEqual(_, _) | EqualTo(_, _) =>
@@ -265,9 +303,9 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
         } else if (minCmp < 0) {
           exp match {
             case GreaterThan(_, _) | GreaterThanOrEqual(_, _) =>
-              trueIfNotNull(fromExp)
+              trueIfNotNull(fromExp, filterSemantics)
             case LessThan(_, _) | LessThanOrEqual(_, _) | EqualTo(_, _) =>
-              falseIfNotNull(fromExp)
+              falseIfNotNull(fromExp, filterSemantics)
             // make sure the expression is evaluated if it is non-deterministic
             case EqualNullSafe(_, _) if exp.deterministic =>
               FalseLiteral
@@ -276,9 +314,9 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
         } else { // minCmp == 0
           exp match {
             case LessThan(_, _) =>
-              falseIfNotNull(fromExp)
+              falseIfNotNull(fromExp, filterSemantics)
             case GreaterThanOrEqual(_, _) =>
-              trueIfNotNull(fromExp)
+              trueIfNotNull(fromExp, filterSemantics)
             case GreaterThan(_, _) =>
               Not(EqualTo(fromExp, Literal(min, fromType)))
             case LessThanOrEqual(_, _) | EqualTo(_, _) =>
@@ -317,7 +355,7 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
     } else if (cmp < 0) {
       // This means the literal value is rounded up after casting to `fromType`
       exp match {
-        case EqualTo(_, _) => falseIfNotNull(fromExp)
+        case EqualTo(_, _) => falseIfNotNull(fromExp, filterSemantics)
         case EqualNullSafe(_, _) if fromExp.deterministic => FalseLiteral
         case GreaterThan(_, _) | GreaterThanOrEqual(_, _) => GreaterThanOrEqual(fromExp, lit)
         case LessThan(_, _) | LessThanOrEqual(_, _) => LessThan(fromExp, lit)
@@ -326,7 +364,7 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
     } else {
       // This means the literal value is rounded down after casting to `fromType`
       exp match {
-        case EqualTo(_, _) => falseIfNotNull(fromExp)
+        case EqualTo(_, _) => falseIfNotNull(fromExp, filterSemantics)
         case EqualNullSafe(_, _) => FalseLiteral
         case GreaterThan(_, _) | GreaterThanOrEqual(_, _) => GreaterThan(fromExp, lit)
         case LessThan(_, _) | LessThanOrEqual(_, _) => LessThanOrEqual(fromExp, lit)
@@ -371,7 +409,8 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
       fromExp: Expression,
       ts: Literal,
       tz: Option[String],
-      evalMode: EvalMode.Value): Expression = {
+      evalMode: EvalMode.Value,
+      filterSemantics: Boolean): Expression = {
     assert(fromExp.dataType == DateType)
     val floorDate = Literal(Cast(ts, DateType, tz, evalMode).eval(), DateType)
     val timePartsAllZero =
@@ -412,7 +451,7 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
         } else {
           // if the timestamp has non-zero time part, then we always get false unless the date is
           // null, in which case the result is also null.
-          falseIfNotNull(fromExp)
+          falseIfNotNull(fromExp, filterSemantics)
         }
       case _: EqualNullSafe =>
         if (timePartsAllZero) {
@@ -570,10 +609,26 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
   }
 
   /**
+   * The same, with the `false` a filter keeps no row by when `filterSemantics` holds, as a
+   * filter drops the rows `e` is null for just like the ones it returns false for.
+   */
+  private def falseIfNotNull(e: Expression, filterSemantics: Boolean): Expression = {
+    if (filterSemantics) FalseLiteral else falseIfNotNull(e)
+  }
+
+  /**
    * Wraps input expression `e` with `if(isnull(e), null, true)`. The if-clause is represented
    * using `or(isnotnull(e), null)` which is semantically equivalent by applying 3-valued logic.
    */
   private[optimizer] def trueIfNotNull(e: Expression): Expression = {
     Or(IsNotNull(e), Literal(null, BooleanType))
+  }
+
+  /**
+   * The same, with the `isnotnull(e)` a filter keeps the same rows by when `filterSemantics`
+   * holds, as a filter drops the rows `e` is null for instead of returning them as null.
+   */
+  private def trueIfNotNull(e: Expression, filterSemantics: Boolean): Expression = {
+    if (filterSemantics) IsNotNull(e) else trueIfNotNull(e)
   }
 }
