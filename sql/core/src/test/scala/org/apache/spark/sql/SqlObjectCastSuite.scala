@@ -17,7 +17,8 @@
 
 package org.apache.spark.sql
 
-import org.apache.spark.{SparkConf, SparkNumberFormatException}
+import org.apache.spark.{SparkConf, SparkNumberFormatException, SparkRuntimeException}
+import org.apache.spark.sql.connector.catalog.InMemoryCatalog
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -25,8 +26,9 @@ import org.apache.spark.sql.types.{DataType, IntegerType, LongType, SqlObjectTyp
 
 class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
 
-  override protected def sparkConf: SparkConf =
-    super.sparkConf.set(SQLConf.OBJECT_TYPE_ENABLED.key, "true")
+  override protected def sparkConf: SparkConf = super.sparkConf
+    .set(SQLConf.OBJECT_TYPE_ENABLED.key, "true")
+    .set("spark.sql.catalog.testcat", classOf[InMemoryCatalog].getName)
 
   private def assertCastFails(query: String): Unit = {
     val e = intercept[AnalysisException](sql(query).collect())
@@ -129,7 +131,56 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62168: a SQL script compares names by the setting when a statement runs") {
+    val statements = Seq(
+      "SELECT CAST(object('A', 1) AS OBJECT<a INT>).a",
+      "BEGIN DECLARE v OBJECT<a INT> DEFAULT object('A', 1); SELECT v.a; END")
+    for (statement <- statements; start <- Seq(true, false)) {
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> start.toString) {
+        val script =
+          s"""BEGIN
+             |  EXECUTE IMMEDIATE 'SET ${SQLConf.CASE_SENSITIVE.key}=${!start}';
+             |  $statement;
+             |END""".stripMargin
+        if (start) {
+          checkAnswer(sql(script), Row(1))
+        } else {
+          val e = intercept[AnalysisException](sql(script).collect())
+          assert(e.getCondition === "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", script)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62168: constraints, generated columns and defaults cast between OBJECT types") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("testcat.t") {
+        sql(
+          """CREATE TABLE testcat.t (
+            |  id INT,
+            |  o OBJECT<a INT>,
+            |  g OBJECT<a BIGINT> GENERATED ALWAYS AS (CAST(o AS OBJECT<a BIGINT>)),
+            |  d OBJECT<a TIMESTAMP>
+            |    DEFAULT CAST(object('a', '2020-01-01 00:00:00') AS OBJECT<a TIMESTAMP>),
+            |  CONSTRAINT c1 CHECK (CAST(o AS OBJECT<a BIGINT>) IS NOT NULL),
+            |  CONSTRAINT c2 CHECK (o <=> object('a', 1L)))""".stripMargin)
+        sql("INSERT INTO testcat.t (id, o) VALUES (1, object('a', 1))")
+        checkAnswer(
+          sql("SELECT id, o, g, d.a = TIMESTAMP'2020-01-01 00:00:00' FROM testcat.t"),
+          Row(1, Row(1), Row(1L), true))
+        Seq("c1" -> "CAST(NULL AS OBJECT<a INT>)", "c2" -> "object('a', 2)").foreach {
+          case (constraint, value) =>
+            val e = intercept[SparkRuntimeException](
+              sql(s"INSERT INTO testcat.t (id, o) SELECT 2, $value").collect())
+            assert(e.getCondition === "CHECK_CONSTRAINT_VIOLATION")
+            assert(e.getMessage.contains(constraint), e.getMessage)
+        }
+      }
+    }
+  }
+
   test("SPARK-62168: implicit casts do not convert between OBJECT types") {
+    val implicitErrors = Set("DATATYPE_MISMATCH.DATA_DIFF_TYPES", "INCOMPATIBLE_COLUMN_TYPE")
     val objectType: DataType => SqlObjectType = dt => SqlObjectType(Array(StructField("a", dt)))
     val df = sql("SELECT object('a', nullif(id, 0)) AS o FROM range(2)")
     assert(df.schema.head.dataType === objectType(LongType))
@@ -137,7 +188,8 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
       "SELECT coalesce(object('a', 1), object('a', 1L))",
       "SELECT array(object('a', 1), object('a', 1L))",
       "SELECT object('a', 1) UNION ALL SELECT object('a', 1L)").foreach { query =>
-      intercept[AnalysisException](sql(query).collect())
+      val e = intercept[AnalysisException](sql(query).collect())
+      assert(implicitErrors.contains(e.getCondition), query)
     }
   }
 }

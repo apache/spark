@@ -3838,8 +3838,11 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
   test("SPARK-62168: a user CAST converts between OBJECT types with the same names in order") {
     def objectType(fields: (String, DataType)*): SqlObjectType =
       SqlObjectType(fields.map { case (name, dt) => StructField(name, dt) }.toArray)
-    def userCast(value: Any, from: DataType, to: DataType): Cast =
-      Cast.tagUserCast(cast(Literal.create(value, from), to), SQLConf.get)
+    def userCast(value: Any, from: DataType, to: DataType): Cast = {
+      val userCast = cast(Literal.create(value, from), to)
+      userCast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+      userCast
+    }
 
     val from = objectType("a" -> IntegerType, "o" -> objectType("b" -> StringType))
     val to = objectType("a" -> LongType, "o" -> objectType("b" -> IntegerType))

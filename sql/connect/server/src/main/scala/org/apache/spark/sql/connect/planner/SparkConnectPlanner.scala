@@ -2556,7 +2556,8 @@ class SparkConnectPlanner private (
       case _ =>
         Cast(transformExpression(cast.getExpr), dataType)
     }
-    Cast.tagUserCast(castExpr, session.sessionState.conf)
+    castExpr.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+    castExpr
   }
 
   private def transformUnresolvedRegex(regex: proto.Expression.UnresolvedRegex): Expression = {

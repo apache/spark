@@ -4279,11 +4279,14 @@ class AstBuilder extends DataTypeAstBuilder
     val dataType = CharVarcharUtils.replaceCharVarcharWithStringForCast(rawDataType)
     ctx.name.getType match {
       case SqlBaseParser.CAST =>
-        Cast.tagUserCast(Cast(expression(ctx.expression), dataType), conf)
+        val cast = Cast(expression(ctx.expression), dataType)
+        cast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+        cast
 
       case SqlBaseParser.TRY_CAST =>
-        Cast.tagUserCast(
-          Cast(expression(ctx.expression), dataType, evalMode = EvalMode.TRY), conf)
+        val cast = Cast(expression(ctx.expression), dataType, evalMode = EvalMode.TRY)
+        cast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+        cast
     }
   }
 
@@ -4293,7 +4296,9 @@ class AstBuilder extends DataTypeAstBuilder
   override def visitCastByColon(ctx: CastByColonContext): Expression = withOrigin(ctx) {
     val rawDataType = typedVisit[DataType](ctx.dataType())
     val dataType = CharVarcharUtils.replaceCharVarcharWithStringForCast(rawDataType)
-    Cast.tagUserCast(Cast(expression(ctx.primaryExpression), dataType), conf)
+    val cast = Cast(expression(ctx.primaryExpression), dataType)
+    cast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+    cast
   }
 
   /**
@@ -8448,8 +8453,10 @@ class AstBuilder extends DataTypeAstBuilder
     } else {
       val default = visitVariableDefaultExpression(ctx.variableDefaultExpression())
       dataTypeOpt.map { dt =>
-        default.copy(child =
-          Cast.tagAssignment(Cast(default.child, dt), Cast.BY_VARIABLE_ASSIGNMENT, conf))
+        val cast = Cast(default.child, dt)
+        // The analyzer adds the case sensitivity, see `Cast.recordCaseSensitivity`.
+        cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
+        default.copy(child = cast)
       }.getOrElse(default)
     }
     CreateVariable(

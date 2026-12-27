@@ -110,7 +110,8 @@ private[sql] trait ColumnNodeToExpressionConverter extends (ColumnNode => Expres
             CharVarcharUtils.replaceCharVarcharWithStringForCast(dataType),
             None,
             convertedEvalMode)
-          expressions.Cast.tagUserCast(cast, conf)
+          cast.setTagValue(expressions.Cast.USER_SPECIFIED_CAST, ())
+          cast
 
         case SqlExpression(expression, _) =>
           parser.parseExpression(expression)

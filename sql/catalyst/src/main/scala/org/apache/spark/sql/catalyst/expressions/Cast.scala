@@ -369,9 +369,8 @@ object Cast extends QueryErrorsBase {
 
   /**
    * Whether an assignment or a user CAST compares the attribute names of an OBJECT
-   * case-sensitively. It records the setting that the cast was created under: a plan analyzed under
-   * one setting, such as the body of a view, must stay valid when the cast is checked again under
-   * another.
+   * case-sensitively. It records the setting that the cast was analyzed under: such a plan, e.g.
+   * the body of a view, must stay valid when the cast is checked again under another setting.
    */
   private val OBJECT_CASE_SENSITIVE = TreeNodeTag[Boolean]("object_case_sensitive")
 
@@ -382,11 +381,16 @@ object Cast extends QueryErrorsBase {
     cast
   }
 
-  /** Marks `cast` as written by the user, by `USER_SPECIFIED_CAST`. */
-  private[sql] def tagUserCast(cast: Cast, conf: SQLConf): Cast = {
-    cast.setTagValue(USER_SPECIFIED_CAST, ())
-    cast.setTagValue(OBJECT_CASE_SENSITIVE, conf.caseSensitiveAnalysis)
-    cast
+  /**
+   * Records the case sensitivity for a user CAST or a DECLARE default. Both analyzers call this
+   * when they first resolve the cast. The parser is too early: it parses a whole SQL script before
+   * the statements in it can change the setting.
+   */
+  private[sql] def recordCaseSensitivity(expr: Expression, conf: SQLConf): Unit = expr match {
+    case cast: Cast if !cast.containsTag(OBJECT_CASE_SENSITIVE) &&
+        (cast.containsTag(USER_SPECIFIED_CAST) || cast.containsTag(BY_VARIABLE_ASSIGNMENT)) =>
+      cast.setTagValue(OBJECT_CASE_SENSITIVE, conf.caseSensitiveAnalysis)
+    case _ =>
   }
 
   /** Marks `to`, a rebuilt copy of `from`, as written by the user if `from` is. */
@@ -2274,9 +2278,9 @@ case class Cast(
             array.containsNull)
         case map: MapType => castMap(from.asInstanceOf[MapType], map)
         case struct: StructType => castStruct(from.asInstanceOf[StructType], struct)
-        // OBJECT values are struct-shaped rows. Only an assignment (SPARK-62167) or the equality
-        // coercion (SPARK-62160) casts between OBJECTs, and `checkInputDataTypes` checks that the
-        // attributes match by name and order.
+        // OBJECT values are struct-shaped rows. Only a user CAST (SPARK-62168), an assignment
+        // (SPARK-62167) or the equality coercion (SPARK-62160) casts between OBJECTs, and
+        // `checkInputDataTypes` checks that the attributes match by name and order.
         case SqlObjectType(fields) if from.isInstanceOf[SqlObjectType] =>
           castStruct(StructType(from.asInstanceOf[SqlObjectType].fields), StructType(fields))
         case udt: UserDefinedType[_] if udt.acceptsType(from) =>
