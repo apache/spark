@@ -3788,6 +3788,103 @@ class SubquerySuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62279: correlated aggregates on timestamps cast to whole seconds") {
+    withSQLConf(SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "true") {
+      withTempView("o", "s") {
+        sql("CREATE TEMP VIEW o(sec) AS VALUES (100L), (200L), (300L)")
+        sql("CREATE TEMP VIEW s(ts, x) AS VALUES " +
+          "(timestamp_seconds(100), 1), (timestamp_seconds(100.5), 2), " +
+          "(timestamp_seconds(200), 3)")
+        val cond = "CAST(s.ts AS BIGINT) = o.sec"
+        checkAnswer(
+          sql(s"SELECT sec, (SELECT count(*) FROM s WHERE $cond), " +
+            s"(SELECT sum(x) FROM s WHERE $cond) FROM o"),
+          Seq(Row(100L, 2L, 3L), Row(200L, 1L, 3L), Row(300L, 0L, null)))
+        checkAnswer(
+          sql(s"SELECT sec, t.c FROM o, LATERAL (SELECT count(*) c FROM s WHERE $cond) t"),
+          Seq(Row(100L, 2L), Row(200L, 1L), Row(300L, 0L)))
+        checkAnswer(
+          sql(s"SELECT sec, t.x, t.n FROM o, LATERAL " +
+            s"(SELECT x, count(*) OVER () n FROM s WHERE $cond) t"),
+          Seq(Row(100L, 1, 2L), Row(100L, 2, 2L), Row(200L, 3, 1L)))
+      }
+    }
+  }
+
+  test("SPARK-62279: implicit BIGINT to DOUBLE cast in a correlated grouped sum") {
+    withSQLConf(SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "true") {
+      // Both BIGINTs round to the same DOUBLE. Each outer row must get the whole group.
+      checkAnswer(
+        sql(
+          """SELECT t.n FROM VALUES (9007199254740992D), (9007199254740992D), (NULL) o(k),
+            |LATERAL (
+            |  SELECT sum(v) n FROM VALUES
+            |    (9007199254740992L, 1, 7), (9007199254740993L, 2, 7), (NULL, 4, 7) s(k, v, g)
+            |  WHERE o.k <=> s.k GROUP BY g
+            |) t""".stripMargin),
+        Seq(Row(3L), Row(3L), Row(4L)))
+    }
+  }
+
+  test("SPARK-62279: correlated cast in a join condition below an aggregate") {
+    withSQLConf(
+        SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "true",
+        SQLConf.DECORRELATE_JOIN_PREDICATE_ENABLED.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT (SELECT sum(v) FROM VALUES
+            |  (9007199254740992L, 1, 7), (9007199254740993L, 2, 7) s(k, v, g)
+            |  JOIN VALUES (7) r(g) ON s.g = r.g AND s.k = o.k)
+            |FROM VALUES (9007199254740992D) o(k)""".stripMargin),
+        Row(3L))
+    }
+  }
+
+  test("SPARK-62279: correlated count on a truncated interval") {
+    withSQLConf(SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT (SELECT count(*) FROM VALUES
+            |  (INTERVAL '1 00:00:00' DAY TO SECOND), (INTERVAL '1 12:00:00' DAY TO SECOND) s(iv)
+            |  WHERE CAST(iv AS INTERVAL DAY) = o.d)
+            |FROM VALUES (INTERVAL '1' DAY) o(d)""".stripMargin),
+        Row(2L))
+    }
+  }
+
+  test("SPARK-62279: correlated count distinguishes signed zeros cast to strings") {
+    withSQLConf(SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT k, (SELECT count(*) FROM VALUES (0.0D), (-CAST(0 AS DOUBLE)) s(d)
+            |  WHERE CAST(d AS STRING) = o.k)
+            |FROM VALUES ('0.0'), ('-0.0') o(k)""".stripMargin),
+        Seq(Row("0.0", 1L), Row("-0.0", 1L)))
+    }
+  }
+
+  test("SPARK-62279: a correlated date cast across a skipped day") {
+    Seq(true, false).foreach { enabled =>
+      withSQLConf(
+          SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> enabled.toString,
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "Pacific/Apia") {
+        // Both dates start at the same instant, but have distinct local midnights.
+        def check(target: String, count: Long): Unit = {
+          val df = sql(
+            s"""SELECT (SELECT count(*) FROM VALUES
+               |  (DATE '2011-12-30'), (DATE '2011-12-31') s(d)
+               |  WHERE CAST(d AS $target) = o.k)
+               |FROM VALUES (CAST('2011-12-31' AS $target)) o(k)""".stripMargin)
+          checkAnswer(df, Row(count))
+          // The projected key avoids an additional join with the outer domain.
+          checkNumJoins(df.queryExecution.optimizedPlan, 1)
+        }
+        check("TIMESTAMP_NTZ", 1L)
+        check("TIMESTAMP_LTZ", 2L)
+      }
+    }
+  }
+
   test("SPARK-60983: Propagate a constant into a comparison with a correlated scalar subquery") {
     withTempView("t1", "t2") {
       Seq((1, 2), (2, 3)).toDF("a", "b").createOrReplaceTempView("t1")
