@@ -7381,6 +7381,41 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62178: object_pick evaluates a nondeterministic input once per lambda element") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val calls = spark.sparkContext.longAccumulator("object_pick_lambda_calls")
+      val counted = udf(() => { calls.add(1); 1 }).asNondeterministic()
+      spark.udf.register("counted", counted)
+      Seq("CODEGEN_ONLY" -> "true", "NO_CODEGEN" -> "false").foreach { case (mode, wholeStage) =>
+        withSQLConf(
+            SQLConf.CODEGEN_FACTORY_MODE.key -> mode,
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
+          Seq("true", "false").foreach { dualRun =>
+            withSQLConf(
+                SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> dualRun) {
+              val ids = sql("SELECT transform(array(1, 2, 3), x -> " +
+                "object_pick(object('id', uuid(), 'x', x), 'id', 'x')) FROM range(1)")
+                .head().getSeq[Row](0).map(_.getString(0))
+              assert(ids.distinct.length == 3, mode)
+            }
+          }
+
+          calls.reset()
+          val rows = sql("SELECT transform(array(1, 2, 3), x -> " +
+            "object_pick(CASE WHEN counted() > 0 THEN object('a', x, 'b', x) END, 'b', 'a')) " +
+            "FROM range(5)").collect()
+          assert(rows.toSeq == Seq.fill(5)(Row(Seq(1, 2, 3).map(x => Row(x, x)))), mode)
+          assert(calls.value == 15L, mode)
+
+          // An aggregate function can be next to a nondeterministic input.
+          checkAnswer(
+            sql("SELECT object_pick(object('a', counted(), 'm', max(id)), 'm', 'a') FROM range(5)"),
+            Row(Row(4, 1)))
+        }
+      }
+    }
+  }
+
   test("SPARK-62178: object_pick result nullability follows its input") {
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
       def pickedFields(query: String): Array[StructField] =
