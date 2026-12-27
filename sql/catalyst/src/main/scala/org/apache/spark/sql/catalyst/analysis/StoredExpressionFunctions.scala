@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.functions.ScalarFunction
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * The function calls of an expression that a table stores as SQL text, such as the condition of a
@@ -67,7 +68,9 @@ object StoredExpressionFunctions {
   }
 
   private def isBuiltin(name: String): Boolean =
-    FunctionRegistry.builtin.functionExists(FunctionIdentifier(name))
+    FunctionRegistry.builtin.functionExists(FunctionIdentifier(name)) &&
+      // While OBJECT is disabled, the name still refers to a function of the user.
+      (SQLConf.get.objectTypeEnabled || !name.equalsIgnoreCase("object"))
 
   private def qualifyBuiltin(f: UnresolvedFunction): UnresolvedFunction = f.copy(nameParts =
     Seq(CatalogManager.SYSTEM_CATALOG_NAME, CatalogManager.BUILTIN_NAMESPACE) ++ f.nameParts)

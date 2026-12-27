@@ -632,7 +632,7 @@ object PartitioningUtils extends SQLConfHelper {
     case st: StringType => st.supportsBinaryOrdering
     // geospatial values cannot be cast to and from strings, which partition values are stored as
     case _: GeometryType | _: GeographyType => false
-    // data sources cannot persist UUID values yet
+    // Partition paths store strings, and partition discovery cannot parse them as UUIDs yet.
     case _: UuidType => false
     case a: AtomicType => !a.isInstanceOf[VariantType]
     case _ => false

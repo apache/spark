@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern._
+import org.apache.spark.sql.catalyst.util.TypeUtils
 
 
 /**
@@ -375,7 +376,7 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
               if (validUdfs.exists(_.evalType != PythonEvalType.SQL_BATCHED_UDF)) {
                 // Use BatchEvalPython if UDT is detected
                 logWarning(log"Arrow optimization disabled due to " +
-                  log"${MDC(REASON, "UDT input or return type")}. " +
+                  log"${MDC(REASON, "UDT or UUID input or return type")}. " +
                   log"Falling back to non-Arrow-optimized UDF execution.")
               }
               BatchEvalPython(validUdfs, child.output, resultAttrs, child, evalCondition)
@@ -470,6 +471,11 @@ object ExtractPythonUDTFs extends Rule[LogicalPlan] {
       outer: Boolean,
       generatedRowMarker: Option[Attribute]): LogicalPlan = func.evalType match {
     case PythonEvalType.SQL_TABLE_UDF =>
+      BatchEvalPythonUDTF(
+        func, requiredChildOutput, resultAttrs, child, outer, generatedRowMarker)
+    // The element schema can be inferred by analyze(), after the Python UDTF is created.
+    case PythonEvalType.SQL_ARROW_TABLE_UDF if TypeUtils.containsUuid(func.elementSchema) ||
+        func.children.exists(c => TypeUtils.containsUuid(c.dataType)) =>
       BatchEvalPythonUDTF(
         func, requiredChildOutput, resultAttrs, child, outer, generatedRowMarker)
     // The padding of `outer` assumes each output group belongs to one input row, which does not

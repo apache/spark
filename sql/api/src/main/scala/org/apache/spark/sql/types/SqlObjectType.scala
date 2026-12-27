@@ -21,16 +21,58 @@ import org.json4s.JsonDSL._
 
 import org.apache.spark.annotation.Unstable
 import org.apache.spark.sql.catalyst.util.StringConcat
+import org.apache.spark.sql.errors.DataTypeErrors
 import org.apache.spark.sql.internal.SqlApiConf
 import org.apache.spark.util.SparkStringUtils
 
 /**
  * The data type representing an ordered collection of named attributes.
  *
+ * Attribute names must be non-empty and unique: building the type with an empty or repeated
+ * attribute name throws an `AnalysisException` with the OBJECT_EMPTY_ATTRIBUTE_NAME or
+ * OBJECT_DUPLICATE_ATTRIBUTE condition. Names that differ only in case are accepted here and are
+ * checked under the session's case sensitivity where a type is introduced or a data source schema
+ * is validated.
+ *
  * @since 4.5.0
  */
 @Unstable
 case class SqlObjectType(fields: Array[StructField]) extends DataType {
+
+  // Only rules that hold in every session are checked here: catalogs and files rebuild persisted
+  // schemas through this constructor, possibly in a session with another case sensitivity.
+  {
+    val names = new java.util.HashSet[String]()
+    fields.indices.foreach { i =>
+      val name = fields(i).name
+      if (name.isEmpty) {
+        throw DataTypeErrors.objectEmptyAttributeNameError(i + 1, this)
+      }
+      if (!names.add(name)) {
+        throw DataTypeErrors.objectDuplicateAttributeError(name, this)
+      }
+    }
+  }
+
+  /**
+   * Checks that the attribute names are unique under the given case sensitivity. Call this where
+   * a type is introduced or a data source schema is validated, as
+   * SchemaUtils.checkSchemaColumnNameDuplication does, but not from the constructor or
+   * DataType.fromJson, through which catalogs and files rebuild persisted schemas. Nested types
+   * are not checked.
+   */
+  private[sql] def checkAttributeNames(caseSensitive: Boolean): Unit = {
+    // The constructor already rejects exact duplicates.
+    if (!caseSensitive) {
+      // Same semantics as caseInsensitiveResolution, which uses equalsIgnoreCase.
+      val names = new java.util.TreeSet[String](String.CASE_INSENSITIVE_ORDER)
+      fields.foreach { field =>
+        if (!names.add(field.name)) {
+          throw DataTypeErrors.objectDuplicateAttributeError(field.name, this)
+        }
+      }
+    }
+  }
 
   override def equals(that: Any): Boolean = that match {
     case SqlObjectType(otherFields) =>

@@ -228,7 +228,8 @@ object ResolveDefaultColumns extends QueryErrorsBase
   }
 
   /**
-   * Parses and analyzes the DEFAULT column SQL string, returning an error upon failure.
+   * Parses and analyzes the DEFAULT column SQL string, returning an error upon failure. The string
+   * is stored text, read as it is, whether a DEFAULT clause or a catalog or connector supplied it.
    *
    * @return Result of the analysis and constant-folding operation.
    */
@@ -240,7 +241,7 @@ object ResolveDefaultColumns extends QueryErrorsBase
     // Parse the expression.
     lazy val parser = new CatalystSqlParser()
     val parsed: Expression = try {
-      parser.parseExpression(defaultSQL)
+      StoredSqlText.withStoredText(parser.parseExpression(defaultSQL))
     } catch {
       case ex: ParseException =>
         throw QueryCompilationErrors.defaultValuesUnresolvedExprError(
@@ -341,7 +342,8 @@ object ResolveDefaultColumns extends QueryErrorsBase
     val defaultSQL = field.metadata.getString(EXISTS_DEFAULT_COLUMN_METADATA_KEY)
 
     // Parse the expression.
-    val resolvedExpr = Try(Literal.fromSQL(defaultSQL)) match {
+    val resolvedExpr = Try(
+      StoredSqlText.withStoredText(Literal.fromSQL(defaultSQL))) match {
       case Success(literal) =>
         val expr = literal match {
           // EXISTS_DEFAULT will have a cast from analyze() due to coerceDefaultValue
@@ -398,7 +400,7 @@ object ResolveDefaultColumns extends QueryErrorsBase
   /**
    * If the provided default value is a literal of a wider type than the target column,
    * but the literal value fits within the narrower type, just coerce it for convenience.
-   * Exclude boolean/array/struct/map types from consideration for this type coercion to
+   * Exclude boolean/UUID/array/struct/map types from consideration for this type coercion to
    * avoid surprising behavior like interpreting "false" as integer zero.
    */
   private def defaultValueFromWiderTypeLiteral(
@@ -407,7 +409,7 @@ object ResolveDefaultColumns extends QueryErrorsBase
       colName: String): Option[Expression] = {
     expr match {
       case e if e.foldable && !Seq(targetType, e.dataType).exists(_ match {
-        case _: BooleanType | _: ArrayType | _: StructType | _: MapType => true
+        case _: BooleanType | UuidType | _: ArrayType | _: StructType | _: MapType => true
         case _ => false
       }) =>
         val casted = Cast(e, targetType, Some(conf.sessionLocalTimeZone), evalMode = EvalMode.TRY)
@@ -500,9 +502,9 @@ object ResolveDefaultColumns extends QueryErrorsBase
    * value, which is an instant, as its wall clock in the session time zone without an offset: a
    * session in another time zone reads it as another instant, and a wall clock that the end of
    * daylight saving time repeats denotes two instants. So a TIMESTAMP or TIMESTAMP_LTZ(p) value,
-   * also in an array, a struct or a map, is rendered in UTC with the offset `Z`, which the parser
-   * keeps regardless of the session time zone and `spark.sql.timestampType`. Any other value is
-   * rendered by `Literal.sql`.
+   * also in an array, a struct, an object or a map, is rendered in UTC with the offset `Z`, which
+   * the parser keeps regardless of the session time zone and `spark.sql.timestampType`. Any other
+   * value is rendered by `Literal.sql`.
    */
   def existenceDefaultSQL(value: Expression): String = value match {
     case l: ExprLiteral if l.value == null || !containsLocalTimestamp(l.dataType) => l.sql
@@ -528,6 +530,10 @@ object ResolveDefaultColumns extends QueryErrorsBase
         row.values.zip(structType.fields).map { case (v, field) =>
           s"'${field.name}', ${existenceDefaultSQL(v, field.dataType)}"
         }.mkString("NAMED_STRUCT(", ", ", ")")
+      case (row: GenericInternalRow, objectType: SqlObjectType) =>
+        row.values.zip(objectType.fields).map { case (v, field) =>
+          s"${ExprLiteral(field.name).sql}, ${existenceDefaultSQL(v, field.dataType)}"
+        }.mkString("OBJECT(", ", ", ")")
       case (map: ArrayBasedMapData, MapType(keyType, valueType, _)) =>
         (map.keyArray, map.valueArray) match {
           case (keys: GenericArrayData, values: GenericArrayData) =>

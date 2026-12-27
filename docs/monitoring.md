@@ -1504,6 +1504,7 @@ These metrics are exposed by Spark executors.
   - deserializeCpuTime.count
   - deserializeTime.count
   - diskBytesSpilled.count
+  - diskSpillWriteTime.count
   - filesystem.file.largeRead_ops
   - filesystem.file.read_bytes
   - filesystem.file.read_ops
