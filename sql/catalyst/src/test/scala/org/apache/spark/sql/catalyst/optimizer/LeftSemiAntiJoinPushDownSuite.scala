@@ -500,7 +500,8 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     assert(cannotSplit(withInput(left2.select($"x".as("x"), scalar.as("m")).select($"x".as("x")))))
     // A union input of a static relation alone is read in each micro-batch by its own join.
     assert(cannotSplit(withInput(testRelation1.select($"d".as("x")))))
-    // So does a join of two static plans, which reads static relations too.
+    // A union input that joins two static plans keeps one join too, as it reads static
+    // relations.
     assert(cannotSplit(withInput(
       testRelation1.join(testRelation2, Inner, Some($"d" === $"e")).select($"d".as("x")))))
     // A Union input that holds a streaming aggregation, also below a projection: when the query

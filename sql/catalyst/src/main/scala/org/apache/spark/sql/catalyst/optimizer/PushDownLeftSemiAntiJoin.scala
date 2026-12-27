@@ -285,6 +285,17 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
     // union input that reads no streaming relation still needs one join after that fix, as
     // splitting would join it as `static LEFT SEMI streaming`, which repeats its rows.
     case u: Union => u.children.exists(child => readsStaticRelation(child) || child.exists {
+      // TODO(SPARK-63341): Drop this case, so that LeftSemiJoinSplitStartupCheck decides a union
+      // input that holds a stream-stream join: when a new query starts, it runs the output
+      // watermark check of the first micro-batch on the plan that splits the join, and keeps one
+      // join when that check rejects the plan. The case stays until that check has shipped, as
+      // the joins that only this case keeps as one join would then be split wherever the check
+      // accepts the plan or gives no verdict: some of them, which run with one join, could fail
+      // the watermark direction check when the query starts, and where the check gives no
+      // verdict, as the plan cannot be optimized at start,
+      // spark.sql.streaming.join.legacy.allowLateRowDropAfterJoin is true or
+      // spark.sql.streaming.unsupportedOperationCheck is false, they would be split
+      // with no check at start.
       case j: Join => j.isStateful && (j.joinType match {
         case Inner | LeftOuter | RightOuter | FullOuter => true
         case _ => false
