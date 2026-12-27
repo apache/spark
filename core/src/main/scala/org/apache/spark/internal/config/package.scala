@@ -3271,7 +3271,7 @@ package object config {
         "configuration only and is not restored from the checkpoint. Has no effect when the " +
         "file is absent, whether because the directory was written by an older Spark version " +
         "or because the best-effort write failed.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(true)
