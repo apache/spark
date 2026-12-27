@@ -301,6 +301,9 @@ object OffsetSeqMetadata extends Logging {
     STATEFUL_OPERATOR_USE_STRICT_DISTRIBUTION.key -> "false",
     PRUNE_FILTERS_CAN_PRUNE_STREAMING_SUBPLAN.key -> "true",
     CAN_REMOVE_STREAMING_LIMIT.key -> "true",
+    // Spark 4.3 and 4.4 collapsed the aggregations without recording it. For their checkpoints,
+    // MicroBatchExecution adds the value true, which it finds from the state metadata.
+    CAN_COLLAPSE_STREAMING_GROUPED_SUM_OF_COUNT.key -> "false",
     PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN.key -> "true",
     CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE.key -> "true",
     CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key -> "true",
@@ -338,10 +341,6 @@ object OffsetSeqMetadata extends Logging {
    * move a filter under a stateful operator, so that the rows already in the state skip it. Forcing
    * `true` on the former could change the state schema. They are told apart by
    * `ENABLE_STREAMING_SOURCE_EVOLUTION`, which is recorded since Spark 4.2.
-   *
-   * The absence of `CAN_COLLAPSE_STREAMING_GROUPED_SUM_OF_COUNT` has two meanings too. Before
-   * Spark 4.3, the state holds both aggregations, and since then only the collapsed one. See
-   * `startedBySpark43OrLater` for how they are told apart.
    */
   private def defaultValueForMissingConf(
       metadata: OffsetSeqMetadataBase,
@@ -349,24 +348,9 @@ object OffsetSeqMetadata extends Logging {
     if (confKey == AVOID_DOUBLE_FILTER_EVAL.key &&
         !metadata.conf.contains(ENABLE_STREAMING_SOURCE_EVOLUTION.key)) {
       Some("false")
-    } else if (confKey == CAN_COLLAPSE_STREAMING_GROUPED_SUM_OF_COUNT.key) {
-      Some(startedBySpark43OrLater(metadata).toString)
     } else {
       relevantSQLConfDefaultValues.get(confKey)
     }
-  }
-
-  /**
-   * Whether the first micro-batch of the query was run by Spark 4.3 or later. Spark 4.3 added the
-   * two confs below, which are true by default and keep their first value for the whole query. A
-   * query started by an earlier version reads them as false, and a later version then records
-   * that false, even in a restart that fails after it wrote the offset log. So the presence of the
-   * confs does not tell which version wrote the state, but the value true does. Either conf is
-   * enough, in case a session turned the other one off.
-   */
-  private def startedBySpark43OrLater(metadata: OffsetSeqMetadataBase): Boolean = {
-    Seq(DROP_DUPLICATES_DETERMINISTIC_KEY_ORDER, STATEFUL_OPERATOR_ALWAYS_NULLABLE_OUTPUT)
-      .exists(entry => metadata.conf.get(entry.key).contains("true"))
   }
 
   def readValue[T](metadataLog: OffsetSeqMetadataBase, confKey: ConfigEntry[T]): String = {
@@ -403,6 +387,18 @@ object OffsetSeqMetadata extends Logging {
       numPartitions: Int): OffsetSeqMetadataV2 = {
     val conf = metadata.conf.updated(SHUFFLE_PARTITIONS.key, numPartitions.toString)
     metadata.copy(conf = conf)
+  }
+
+  /** Adds whether the streaming sums of grouped counts of the query are collapsed. */
+  private[sql] def withCanCollapseStreamingGroupedSumOfCount(
+      metadata: OffsetSeqMetadataBase,
+      canCollapse: Boolean): OffsetSeqMetadataBase = {
+    val conf = metadata.conf.updated(
+      CAN_COLLAPSE_STREAMING_GROUPED_SUM_OF_COUNT.key, canCollapse.toString)
+    metadata match {
+      case v1: OffsetSeqMetadata => v1.copy(conf = conf)
+      case v2: OffsetSeqMetadataV2 => v2.copy(conf = conf)
+    }
   }
 
   /**

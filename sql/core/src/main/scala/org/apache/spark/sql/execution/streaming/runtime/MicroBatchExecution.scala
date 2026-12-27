@@ -41,13 +41,13 @@ import org.apache.spark.sql.classic.ClassicConversions.castToImpl
 import org.apache.spark.sql.connector.catalog.{SupportsRead, SupportsWrite, TableCapability, TransactionalCatalogPlugin}
 import org.apache.spark.sql.connector.read.streaming.{MicroBatchStream, Offset => OffsetV2, ReadLimit, SparkDataStream, SupportsAdmissionControl, SupportsRealTimeMode, SupportsTriggerAvailableNow}
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.execution.{SparkPlan, SQLExecution}
+import org.apache.spark.sql.execution.{QueryExecution, SparkPlan, SQLExecution}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, RealTimeStreamScanExec, StreamingDataSourceV2Relation, StreamingDataSourceV2ScanRelation, StreamWriterCommitProgress, WriteToDataSourceV2Exec}
 import org.apache.spark.sql.execution.datasources.v2.state.metadata.StateMetadataPartitionReader
 import org.apache.spark.sql.execution.streaming.{AvailableNowTrigger, Offset, OneTimeTrigger, ProcessingTimeTrigger, RealTimeTrigger, Sink, Source, StreamingQueryPlanTraverseHelper}
 import org.apache.spark.sql.execution.streaming.checkpointing.{CheckpointFileManager, CheckpointVersionManager, CommitLog, CommitLogType, CommitMetadataV3, OffsetLogType, OffsetSeqBase, OffsetSeqLog, OffsetSeqMetadata, OffsetSeqMetadataBase, OffsetSeqMetadataV2, SinkMetadataInfo}
-import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorStateInfo, StatefulOpStateStoreCheckpointInfo, StateStoreWriter}
+import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorStateInfo, StatefulOperatorsUtils, StatefulOpStateStoreCheckpointInfo, StateStoreWriter}
 import org.apache.spark.sql.execution.streaming.runtime.StreamingCheckpointConstants.{DIR_NAME_COMMITS, DIR_NAME_OFFSETS, DIR_NAME_STATE}
 import org.apache.spark.sql.execution.streaming.sources.{ForeachBatchSink, WriteToMicroBatchDataSource, WriteToMicroBatchDataSourceV1}
 import org.apache.spark.sql.execution.streaming.state.{OfflineStateRepartitionUtils, RocksDBStateStoreProvider, StateSchemaBroadcast, StateStoreErrors}
@@ -212,6 +212,69 @@ class MicroBatchExecution(
   private lazy val initialLatestOffsetSeq: Option[(Long, OffsetSeqBase)] =
     offsetLog.getLatest()
 
+  /**
+   * Whether the state of a restarted query holds the streaming aggregations that
+   * CollapseGroupedSumOfCount collapses as one, if the offset log does not record it. Spark 4.3 and
+   * 4.4 collapsed them, and earlier versions did not. The confs in the offset log do not tell which
+   * version wrote the state, as each run writes an entry before it can fail on a state that does
+   * not match its plan. The operator metadata of the state does: it is written once, by a run
+   * whose plan matched the state. So the state holds the collapsed aggregations if it has as many
+   * of them as the collapsed plan. Without operator metadata, which Spark 4.0 added, this returns
+   * false.
+   */
+  private lazy val collapsedGroupedSumOfCountInState: Option[Boolean] = {
+    def countStreamingAggregates(plan: LogicalPlan): Int =
+      plan.collect { case a: Aggregate if a.isStreaming => a }.size
+
+    initialLatestOffsetSeq.flatMap(_._2.metadataOpt).filter { metadata =>
+      !metadata.conf.contains(SQLConf.CAN_COLLAPSE_STREAMING_GROUPED_SUM_OF_COUNT.key) &&
+        countStreamingAggregates(analyzedPlan) > 1
+    }.map { metadata =>
+      try {
+        val numAggregationsInState = {
+          val batchId = commitLog.getLatestBatchId().getOrElse(initialLatestOffsetSeq.get._1)
+          new StateMetadataPartitionReader(
+            resolvedCheckpointRoot,
+            new SerializableConfiguration(sparkSessionForStream.sessionState.newHadoopConf()),
+            batchId).allOperatorStateMetadata.count { operator =>
+              StatefulOperatorsUtils.AGGREGATION_EXEC_OP_NAMES.contains(
+                operator.operatorInfo.operatorName)
+            }
+        }
+        numAggregationsInState > 0 && {
+          val conf = ExternalLookupJoinStartupCheck.startupConf(sparkSessionForStream, Some(
+            OffsetSeqMetadata.withCanCollapseStreamingGroupedSumOfCount(metadata, true)))
+          val collapsedPlan = sparkSessionForStream.withActive {
+            SQLConf.withExistingConf(conf) {
+              // A copy, so that no rule is marked as ineffective on the nodes of the query's plan.
+              val normalized = QueryExecution.normalize(sparkSessionForStream,
+                MicroBatchExecution.withBatchTimestamp(
+                  analyzedPlan.clone(), metadata.batchTimestampMs))
+              sparkSessionForStream.sessionState.optimizer.execute(
+                StreamingV2ScanPushDown.forStartup(normalized, withStartupValues = false))
+            }
+          }
+          countStreamingAggregates(collapsedPlan) == numAggregationsInState
+        }
+      } catch {
+        case NonFatal(e) =>
+          logWarning("Could not find whether the state of the streaming query holds collapsed " +
+            "aggregations. The query keeps all of its aggregations.", e)
+          false
+      }
+    }
+  }
+
+  private def recoverCollapsedGroupedSumOfCount(
+      metadata: OffsetSeqMetadataBase): OffsetSeqMetadataBase = {
+    collapsedGroupedSumOfCountInState match {
+      case Some(collapsed) if !metadata.conf.contains(
+          SQLConf.CAN_COLLAPSE_STREAMING_GROUPED_SUM_OF_COUNT.key) =>
+        OffsetSeqMetadata.withCanCollapseStreamingGroupedSumOfCount(metadata, collapsed)
+      case _ => metadata
+    }
+  }
+
   override lazy val logicalPlan: LogicalPlan = {
     assert(queryExecutionThread eq Thread.currentThread,
       "logicalPlan must be initialized in QueryExecutionThread " +
@@ -321,18 +384,20 @@ class MicroBatchExecution(
       withDedupKeys(analyzedPlan)
     }
 
+    val latestOffsetSeqMetadata =
+      initialLatestOffsetSeq.flatMap(_._2.metadataOpt).map(recoverCollapsedGroupedSumOfCount)
     // Before any source is created, so that a lookup join that cannot be planned stops the query
     // with no source to stop.
     ExternalLookupJoinStartupCheck(sparkSessionForStream, planWithDedupKeys,
-      initialLatestOffsetSeq.flatMap(_._2.metadataOpt), triggerClock.getTimeMillis())
+      latestOffsetSeqMetadata, triggerClock.getTimeMillis())
     // Before any source is created, so that a join that the check rejects stops the query at once.
     watermarkDirectionCheckedAtStart = StreamStreamJoinWatermarkDirectionStartupCheck(
-      sparkSessionForStream, planWithDedupKeys, initialLatestOffsetSeq.flatMap(_._2.metadataOpt),
+      sparkSessionForStream, planWithDedupKeys, latestOffsetSeqMetadata,
       triggerClock.getTimeMillis())
 
     import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Implicits._
     lazy val columnsAndFiltersOfSources = StreamingV2ScanPushDown.columnsAndFiltersOfSources(
-      sparkSessionForStream, planWithDedupKeys, initialLatestOffsetSeq.flatMap(_._2.metadataOpt))
+      sparkSessionForStream, planWithDedupKeys, latestOffsetSeqMetadata)
     val _logicalPlan = planWithDedupKeys.transform {
       case streamingRelation @ StreamingRelation(
           dataSourceV1, sourceName, output, sourceIdentifyingName) =>
@@ -937,7 +1002,8 @@ class MicroBatchExecution(
         // update offset metadata
         nextOffsets.metadataOpt.foreach { metadata =>
           val metadataWithRecoveredPartitions = recoverStatefulShufflePartitions(
-            metadata, sparkSessionToRunBatches, latestBatchId, committedBatchId)
+            recoverCollapsedGroupedSumOfCount(metadata), sparkSessionToRunBatches,
+            latestBatchId, committedBatchId)
           OffsetSeqMetadata.setSessionConf(
             metadataWithRecoveredPartitions, sparkSessionToRunBatches.sessionState.conf)
           execCtx.offsetSeqMetadata = OffsetSeqMetadata(

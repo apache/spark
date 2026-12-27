@@ -129,14 +129,15 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   return fewer rows when the query has more than one limit. To get the fix, start the query with a
   new checkpoint location.
 
-- Since Spark 4.5, in a new streaming query, the optimizer no longer collapses two chained streaming
-  aggregations to one when the upper one sums the counts of the lower one, for example
-  `groupBy(window, key).count()` followed by `groupBy(window).agg(sum("count"))`. Spark 4.3 and 4.4
-  collapsed them, so there such a query could not restart from a checkpoint written by an earlier
-  version, and failed with `STREAMING_STATEFUL_OPERATOR_NOT_MATCH_IN_STATE_METADATA`. Queries
-  restarted from existing checkpoints keep the aggregations that their state was written with: both
-  if the query was first started before Spark 4.3, also when a restart with Spark 4.3 or 4.4 failed,
-  and one if it was first started with Spark 4.3 or 4.4.
+- Since Spark 4.5, a streaming query with two chained aggregations, of which the upper one sums the
+  counts of the lower one, for example `groupBy(window, key).count()` followed by
+  `groupBy(window).agg(sum("count"))`, can restart from a checkpoint that Spark 4.0, 4.1 or 4.2
+  wrote, and keeps both aggregations. Spark 4.3 and 4.4 collapse them to one, so on those versions
+  such a query could not restart from a checkpoint written by an earlier version, and failed with
+  `STREAMING_STATEFUL_OPERATOR_NOT_MATCH_IN_STATE_METADATA`. New queries, and queries first started
+  with Spark 4.3 or 4.4, still run one aggregation. A query first started with Spark 3.5 or earlier
+  keeps both aggregations too, unless Spark 4.3 or 4.4 has already run it with one: it then fails to
+  restart, and has to be started with a new checkpoint location.
 
 - Since Spark 4.5, a stream-stream join no longer matches rows whose equality key is NULL, as in
   batch joins: an inner or left semi join drops such a row, and an outer join outputs it at once,

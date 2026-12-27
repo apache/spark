@@ -320,25 +320,34 @@ class MultiStatefulOperatorsSuite
     true
   }
 
-  test("SPARK-63329: sum of grouped counts keeps both aggregations, append mode") {
-    withTempDir { checkpoint =>
-      val input = MemoryStream[(Int, Int)]
-      val stream = windowCounts(input.toDF())
-      val closed = Seq((1, 1), (2, 1), (1, 2), (1, 6), (2, 7), (1, 8))
-      val batchAnswer = windowCounts(closed.toDF()).collect().toSeq
-      testStream(stream)(
-        StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-        AddData(input, closed.take(4): _*),
-        CheckNewAnswer((0, 3)),
-        assertNumAggregations(2),
-        StopStream,
-        StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-        AddData(input, closed.drop(4): _*),
-        CheckNewAnswer(),
-        AddData(input, (1, 21)),
-        ProcessAllAvailable(),
-        assertNumAggregations(2),
-        CheckAnswer(batchAnswer: _*))
+  Seq(true -> 1, false -> 2).foreach { case (canCollapse, numAggregations) =>
+    test("SPARK-63329: sum of grouped counts keeps its aggregations across a restart, append " +
+        s"mode, canCollapse=$canCollapse") {
+      val confKey = SQLConf.CAN_COLLAPSE_STREAMING_GROUPED_SUM_OF_COUNT.key
+      withTempDir { checkpoint =>
+        val input = MemoryStream[(Int, Int)]
+        val stream = windowCounts(input.toDF())
+        val closed = Seq((1, 1), (2, 1), (1, 2), (1, 6), (2, 7), (1, 8))
+        val batchAnswer = windowCounts(closed.toDF()).collect().toSeq
+        testStream(stream)(
+          StartStream(
+            checkpointLocation = checkpoint.getCanonicalPath,
+            additionalConfs = Map(confKey -> canCollapse.toString)),
+          AddData(input, closed.take(4): _*),
+          CheckNewAnswer((0, 3)),
+          assertNumAggregations(numAggregations),
+          StopStream,
+          // The offset log takes precedence over the session.
+          StartStream(
+            checkpointLocation = checkpoint.getCanonicalPath,
+            additionalConfs = Map(confKey -> (!canCollapse).toString)),
+          AddData(input, closed.drop(4): _*),
+          CheckNewAnswer(),
+          AddData(input, (1, 21)),
+          ProcessAllAvailable(),
+          assertNumAggregations(numAggregations),
+          CheckAnswer(batchAnswer: _*))
+      }
     }
   }
 
@@ -346,31 +355,42 @@ class MultiStatefulOperatorsSuite
    * Restarts `windowCounts` from a checkpoint in the resources, which an earlier Spark version
    * wrote with default configs and 1 shuffle partition, in two micro-batches with data:
    * (1, 1), (2, 1), (1, 2), (1, 6), and then (2, 7), (1, 8). It emitted the window [0, 5), and
-   * the window [5, 10) is in the state.
+   * the window [5, 10) is in the state. The value of the conf in the session must not matter.
    */
   private def testRestartOfWindowCounts(
       resource: String,
       numAggregations: Int,
       rewrite: String => String = identity): Unit = {
-    withTempDir { checkpoint =>
-      Utils.copyDirectory(
-        new File(getClass.getResource(s"/structured-streaming/$resource/").toURI), checkpoint)
-      rewriteOffsetLog(checkpoint)(rewrite)
-      val input = MemoryStream[(Int, Int)]
-      input.addData((1, 1), (2, 1), (1, 2), (1, 6))
-      input.addData((2, 7), (1, 8))
-      testStream(windowCounts(input.toDF()))(
-        StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-        AddData(input, (1, 9), (2, 21)),
-        CheckNewAnswer((5, 4)),
-        assertNumAggregations(numAggregations),
-        StopStream,
-        StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-        AddData(input, (1, 22), (1, 31)),
-        CheckNewAnswer((20, 2)),
-        assertNumAggregations(numAggregations))
+    Seq(true, false).foreach { canCollapse =>
+      withSQLConf(
+          SQLConf.CAN_COLLAPSE_STREAMING_GROUPED_SUM_OF_COUNT.key -> canCollapse.toString) {
+        withTempDir { checkpoint =>
+          Utils.copyDirectory(
+            new File(getClass.getResource(s"/structured-streaming/$resource/").toURI), checkpoint)
+          rewriteOffsetLog(checkpoint)(rewrite)
+          val input = MemoryStream[(Int, Int)]
+          input.addData((1, 1), (2, 1), (1, 2), (1, 6))
+          input.addData((2, 7), (1, 8))
+          testStream(windowCounts(input.toDF()))(
+            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+            AddData(input, (1, 9), (2, 21)),
+            CheckNewAnswer((5, 4)),
+            assertNumAggregations(numAggregations),
+            StopStream,
+            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+            AddData(input, (1, 22), (1, 31)),
+            CheckNewAnswer((20, 2)),
+            assertNumAggregations(numAggregations))
+        }
+      }
     }
   }
+
+  // The confs that Spark 4.3 added to the offset log. It records them as false for a query started
+  // by an earlier version, and an earlier version does not record them.
+  private val confsSince43 = Seq(
+    SQLConf.DROP_DUPLICATES_DETERMINISTIC_KEY_ORDER.key,
+    SQLConf.STATEFUL_OPERATOR_ALWAYS_NULLABLE_OUTPUT.key)
 
   test("SPARK-63329: sum of grouped counts restarts from a Spark 4.2.0 checkpoint with two " +
       "aggregations") {
@@ -379,17 +399,32 @@ class MultiStatefulOperatorsSuite
 
   test("SPARK-63329: sum of grouped counts restarts from a Spark 4.2.0 checkpoint with two " +
       "aggregations after a failed restart with Spark 4.3") {
-    // The failed restart wrote the confs that Spark 4.3 added to the offset log, with the values
-    // for a query started by an earlier version.
     testRestartOfWindowCounts("checkpoint-version-4.2.0-sum-of-grouped-counts", 2,
-      _.replace(""""conf":{""", s""""conf":{"${
-        SQLConf.DROP_DUPLICATES_DETERMINISTIC_KEY_ORDER.key}":"false","${
-        SQLConf.STATEFUL_OPERATOR_ALWAYS_NULLABLE_OUTPUT.key}":"false","""))
+      _.replace(""""conf":{""",
+        confsSince43.map(key => s""""$key":"false",""").mkString(""""conf":{""", "", "")))
   }
 
   test("SPARK-63329: sum of grouped counts restarts from a Spark 4.3.0 checkpoint with one " +
       "aggregation") {
     testRestartOfWindowCounts("checkpoint-version-4.3.0-sum-of-grouped-counts", 1)
+  }
+
+  test("SPARK-63329: sum of grouped counts restarts from a Spark 4.3.0 checkpoint with one " +
+      "aggregation whatever confs the last run recorded") {
+    def rewriteConfs(f: String => String)(json: String): String = {
+      confsSince43.foldLeft(json) { (result, key) =>
+        val recorded = s""""$key":"true","""
+        // The first line of an entry is its version.
+        assert(!json.contains(""""conf":{""") || json.contains(recorded), json)
+        result.replace(recorded, f(key))
+      }
+    }
+    // A session turned them off.
+    testRestartOfWindowCounts("checkpoint-version-4.3.0-sum-of-grouped-counts", 1,
+      rewriteConfs(key => s""""$key":"false","""))
+    // A failed restart with Spark 4.2 wrote the last entry.
+    testRestartOfWindowCounts("checkpoint-version-4.3.0-sum-of-grouped-counts", 1,
+      rewriteConfs(_ => ""))
   }
 
   test("stream deduplication -> aggregation, append mode") {

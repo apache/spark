@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.util.stringToFile
 import org.apache.spark.sql.execution.datasources.v2.state.metadata.StateMetadataPartitionReader
 import org.apache.spark.sql.execution.streaming.checkpointing.{
   CommitLog, OffsetMap, OffsetSeq, OffsetSeqBase, OffsetSeqLog, OffsetSeqMetadata,
-  OffsetSeqMetadataBase, OffsetSeqMetadataV2}
+  OffsetSeqMetadataV2}
 import org.apache.spark.sql.execution.streaming.runtime.{
   LongOffset, MemoryStream, SerializedOffset, StreamingQueryWrapper}
 import org.apache.spark.sql.internal.SQLConf
@@ -259,35 +259,31 @@ class OffsetSeqLogSuite extends SharedSparkSession {
       SQLConf.CAN_REMOVE_STREAMING_LIMIT.key).contains("false"))
   }
 
-  test("SPARK-63329: old checkpoints keep the number of aggregations of a sum of grouped counts") {
+  test("SPARK-63329: old checkpoints keep both aggregations of a sum of grouped counts") {
+    // MicroBatchExecution adds the value for the checkpoints whose state has one aggregation.
     val entry = SQLConf.CAN_COLLAPSE_STREAMING_GROUPED_SUM_OF_COUNT
-    def readFrom(metadata: OffsetSeqMetadataBase): Boolean = {
+    Seq(
+      "offset-log-version-2.1.0",
+      "checkpoint-version-4.2.0-sum-of-grouped-counts/offsets").foreach { resource =>
+      val metadata = readFromResource(resource)._2.metadataOpt.get
       assert(!metadata.conf.contains(entry.key))
-      OffsetSeqMetadata.readValue(metadata, entry).toBoolean
-    }
-    def metadataOf(resource: String): OffsetSeqMetadataBase =
-      readFromResource(resource)._2.metadataOpt.get
+      val restored = new SQLConf
+      val startup = new SQLConf
+      Seq(restored, startup).foreach(_.setConf(entry, true))
 
-    assert(!readFrom(metadataOf("offset-log-version-2.1.0")))
-    assert(!readFrom(metadataOf("checkpoint-version-4.2.0-sum-of-grouped-counts/offsets")))
-    assert(readFrom(metadataOf("checkpoint-version-4.3.0-sum-of-grouped-counts/offsets")))
+      OffsetSeqMetadata.setSessionConf(metadata, restored)
+      OffsetSeqMetadata.setConfWithoutLogging(metadata, startup)
 
-    // Spark 4.3 records both confs as false for a query started by an earlier version. A query
-    // that it started has at least one of them as true, unless a session turned off both.
-    val keyOrder = SQLConf.DROP_DUPLICATES_DETERMINISTIC_KEY_ORDER.key
-    val nullable = SQLConf.STATEFUL_OPERATOR_ALWAYS_NULLABLE_OUTPUT.key
-    for (keyOrderValue <- Seq(true, false); nullableValue <- Seq(true, false)) {
-      val metadata = OffsetSeqMetadata(conf =
-        Map(keyOrder -> keyOrderValue.toString, nullable -> nullableValue.toString))
-      assert(readFrom(metadata) === (keyOrderValue || nullableValue), metadata)
+      assert(!restored.getConf(entry))
+      assert(!startup.getConf(entry))
     }
   }
 
-  test("SPARK-63329: new checkpoints keep both aggregations of a sum of grouped counts") {
+  test("SPARK-63329: new checkpoints record that a sum of grouped counts is collapsed") {
     val metadata = OffsetSeqMetadata(
       batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
     assert(metadata.conf.get(
-      SQLConf.CAN_COLLAPSE_STREAMING_GROUPED_SUM_OF_COUNT.key).contains("false"))
+      SQLConf.CAN_COLLAPSE_STREAMING_GROUPED_SUM_OF_COUNT.key).contains("true"))
   }
 
   test("SPARK-62246: old checkpoints keep both key columns of a DataFrame ASOF join") {
