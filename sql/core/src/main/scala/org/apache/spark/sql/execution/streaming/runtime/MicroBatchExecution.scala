@@ -608,12 +608,25 @@ class MicroBatchExecution(
    * the join below an aggregation, so a decision made in each micro-batch could change the number
    * of joins or the order of the stateful operators. A query with such a join keeps every
    * stream-stream left semi join above a streaming Union, which plans one join where Spark 4.4
-   * and 4.3 split it. On restart the checkpoint's value applies.
+   * and 4.3 split it. A query with a real-time trigger keeps one join too. On restart the
+   * checkpoint's value applies.
    */
   private def applyLeftSemiJoinSplitGuardrail(streamConf: SQLConf): Unit = {
     val split = SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION
     val aggregate = SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE
     val prune = SQLConf.PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN
+    // Real-time mode runs one join over the union, as before: it does not allow a stream-stream
+    // left semi join, and when its allowlist check is off, its scheduler cannot run the stages
+    // of the split joins, which mix a pipelined shuffle with a regular one.
+    if (initialLatestOffsetSeq.isEmpty && streamConf.getConf(split) &&
+        !streamConf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION) &&
+        trigger.isInstanceOf[RealTimeTrigger] &&
+        PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinOverStreamingUnion(
+          InlineCTE(alwaysInline = true).apply(analyzedPlan))) {
+      logInfo(log"Setting ${MDC(CONFIG, split.key)} to false: a real-time mode query keeps " +
+        log"one join over a streaming union.")
+      streamConf.setConf(split, false)
+    }
     if (initialLatestOffsetSeq.isEmpty && streamConf.getConf(split) &&
         !streamConf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION) &&
         PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(
