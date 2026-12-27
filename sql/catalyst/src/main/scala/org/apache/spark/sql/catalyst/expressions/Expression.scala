@@ -19,6 +19,8 @@ package org.apache.spark.sql.catalyst.expressions
 
 import java.util.Locale
 
+import scala.collection.mutable
+
 import org.apache.spark.{QueryContext, SparkException}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{FunctionRegistry, TypeCheckResult, TypeCoercion}
@@ -1489,11 +1491,12 @@ trait CommutativeExpression extends Expression {
 
   /**
    * Reorders adjacent commutative operators such as [[And]] in the expression tree, according to
-   * the `hashCode` of non-commutative nodes, to remove cosmetic variations.
+   * the `hashCode` of non-commutative nodes, to remove cosmetic variations. See
+   * [[CanonicalOrdering]] for the operands of equal hashes.
    */
   protected def orderCommutative(
       f: PartialFunction[CommutativeExpression, Seq[Expression]]): Seq[Expression] =
-    gatherCommutative(this, f).sortBy(_.hashCode())
+    CanonicalOrdering.sort(gatherCommutative(this, f))
 
   /**
    * Helper method to generated a canonicalized plan. If the number of operands are
@@ -1520,6 +1523,119 @@ trait CommutativeExpression extends Expression {
 }
 
 /**
+ * Orders canonical expressions by their hashes, to remove cosmetic variations.
+ *
+ * Expressions that only differ in how inexact chains in them associate their operands (see
+ * [[MultiCommutativeOp]]) have equal hashes but are not equal, so they are ordered by that
+ * association. Other expressions of equal hashes keep the order they have, as they did before the
+ * association was compared: which expressions are equal decides the grouping IDs in the state of
+ * existing streaming queries.
+ */
+private[expressions] object CanonicalOrdering {
+  private class Difference {
+    var sign: Int = 0
+  }
+
+  private class EqualUpToAssociation(val positions: mutable.ArrayBuffer[Int]) {
+    var differs: Boolean = false
+  }
+
+  // Set while `compareAssociations` compares two expressions.
+  private val firstDifference = new ThreadLocal[Difference]
+
+  def sort(expressions: Seq[Expression]): Seq[Expression] = {
+    val sorted = expressions.sortBy(_.hashCode())
+    val hasTie = sorted.iterator.zip(sorted.iterator.drop(1)).exists { case (x, y) =>
+      (x ne y) && x.hashCode() == y.hashCode() && canContainChain(x)
+    }
+    if (!hasTie) {
+      sorted
+    } else {
+      val result = sorted.toArray
+      var start = 0
+      while (start < result.length) {
+        val end = result.indexWhere(_.hashCode() != result(start).hashCode(), start) match {
+          case -1 => result.length
+          case i => i
+        }
+        if (end - start > 1) sortEqualHashes(result, start, end)
+        start = end
+      }
+      result.toSeq
+    }
+  }
+
+  /** Whether `sort` puts `y` before `x`. */
+  def isReversed(x: Expression, y: Expression): Boolean = {
+    val (xHash, yHash) = (x.hashCode(), y.hashCode())
+    xHash > yHash || (xHash == yHash && compareAssociations(x, y).exists(_ > 0))
+  }
+
+  // Sorts the expressions that only differ in association among the positions they have.
+  private def sortEqualHashes(expressions: Array[Expression], start: Int, end: Int): Unit = {
+    val groups = mutable.ArrayBuffer[EqualUpToAssociation]()
+    (start until end).filter(i => canContainChain(expressions(i))).foreach { i =>
+      val matching = groups.iterator.flatMap { group =>
+        compareAssociations(expressions(group.positions.head), expressions(i)).map(group -> _)
+      }.nextOption()
+      matching match {
+        case Some((group, sign)) =>
+          group.positions += i
+          group.differs ||= sign != 0
+        case None => groups += new EqualUpToAssociation(mutable.ArrayBuffer(i))
+      }
+    }
+    groups.filter(_.differs).foreach { group =>
+      val ordered = group.positions.map(expressions(_))
+        .sortWith(compareAssociations(_, _).exists(_ < 0))
+      group.positions.zip(ordered).foreach { case (i, e) => expressions(i) = e }
+    }
+  }
+
+  private def canContainChain(e: Expression): Boolean = !e.isInstanceOf[LeafExpression]
+
+  /**
+   * Compares `x` and `y` by the first chain in them that associates its operands differently, or
+   * returns None if they differ in anything else. This runs their `equals`, in which
+   * [[MultiCommutativeOp]] calls `sameAssociation`, so it also finds the chains in subquery plans.
+   */
+  private def compareAssociations(x: Expression, y: Expression): Option[Int] = {
+    if (x eq y) {
+      Some(0)
+    } else {
+      val difference = new Difference
+      withDifference(difference) {
+        if (x == y) Some(difference.sign) else None
+      }
+    }
+  }
+
+  /** Whether two chains of equal operands are equal, given how they associate the operands. */
+  def sameAssociation(
+      x: Option[BinaryArithmetic.Association],
+      y: Option[BinaryArithmetic.Association]): Boolean = {
+    val difference = firstDifference.get()
+    if (difference == null) {
+      x == y
+    } else {
+      if (difference.sign == 0) difference.sign = BinaryArithmetic.compareAssociations(x, y)
+      true
+    }
+  }
+
+  /** Runs `f`, in which expressions that associate their operands differently are not equal. */
+  def withStrictEquality[T](f: => T): T = withDifference(null)(f)
+
+  private def withDifference[T](difference: Difference)(f: => T): T = {
+    val previous = firstDifference.get()
+    firstDifference.set(difference)
+    try f finally {
+      if (previous == null) firstDifference.remove() else firstDifference.set(previous)
+    }
+  }
+}
+
+/**
  * A helper class used by the Commutative expressions during canonicalization. During
  * canonicalization, when we have a long tree of commutative operations, we use the MultiCommutative
  * expression to represent that tree instead of creating new commutative objects.
@@ -1530,7 +1646,7 @@ trait CommutativeExpression extends Expression {
  *      Add, Multiply, And, Or, BitwiseAnd, BitwiseOr, BitwiseXor.
  * Two instances for chains of Add or Multiply that are not associative are equal only if the chains
  * also associate the operands in the same way (see `BinaryArithmetic.association`). The hash does
- * not depend on that, so the order of operands that contain such chains does not either.
+ * not depend on that, so [[CanonicalOrdering]] orders operands that only differ in it.
  * @param operands A sequence of operands that produces a commutative expression tree.
  * @param opCls The class of the root operator of the expression tree.
  * @param evalContext The optional expression evaluation context.
@@ -1578,17 +1694,24 @@ case class MultiCommutativeOp(
 
   override protected final def otherCopyArgs: Seq[AnyRef] = originalRoot :: Nil
 
+  // Finding the equal operands compares them, which finds the equal operands of the chains in them,
+  // and so on, so it is done once.
+  @transient private lazy val operandPositions: Array[Int] = CanonicalOrdering.withStrictEquality {
+    BinaryArithmetic.operandPositions(originalRoot.asInstanceOf[BinaryArithmetic])
+  }
+
   // Not cached, as the canonical forms of all the operators of a long chain can be kept.
   private def association: Option[BinaryArithmetic.Association] = originalRoot match {
     case root @ (_: Add | _: Multiply) =>
-      BinaryArithmetic.association(root.asInstanceOf[BinaryArithmetic])
+      BinaryArithmetic.association(root.asInstanceOf[BinaryArithmetic], operandPositions)
     case _ => None
   }
 
   override def equals(other: Any): Boolean = other match {
     case that: MultiCommutativeOp =>
       (this eq that) || (opCls == that.opCls && evalContext == that.evalContext &&
-        operands == that.operands && association == that.association)
+        operands == that.operands &&
+        CanonicalOrdering.sameAssociation(association, that.association))
     case _ => false
   }
 

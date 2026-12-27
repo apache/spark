@@ -20,6 +20,7 @@ package org.apache.spark.sql.execution
 import java.util.{Collections, IdentityHashMap}
 
 import scala.annotation.tailrec
+import scala.collection.mutable
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.fs.{FileSystem, Path}
@@ -29,7 +30,7 @@ import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.analysis.{ExternalLookupJoinEligibility,
   RelationCacheIneligible, Resolver}
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
-import org.apache.spark.sql.catalyst.expressions.{Attribute, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Add, Attribute, BinaryArithmetic, Multiply, SubqueryExpression}
 import org.apache.spark.sql.catalyst.optimizer.EliminateResolvedHint
 import org.apache.spark.sql.catalyst.plans.logical.{Command, DeleteFromTable, LogicalPlan, MergeIntoTable, ResolvedHint, SubqueryAlias, UpdateTable, View}
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
@@ -52,6 +53,7 @@ import org.apache.spark.sql.execution.datasources.{
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, ChangelogTable, DataSourceV2Relation, ExtractV2CatalogAndIdentifier, ExtractV2Table, FileTable, V2TableRefreshUtil}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.BaseRelation
+import org.apache.spark.sql.types.{DecimalType, DoubleType, FloatType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.storage.StorageLevel
 import org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK
@@ -243,7 +245,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
         if (cascade) {
           existsWithSubqueries(entryPlan)(_.sameResult(target))
         } else {
-          entryPlan.sameResult(target)
+          isSameQuery(entryPlan, target)
         }
       },
       refersToRemoved = matches((entryPlan, target) => entryPlan.exists(_.sameResult(target))),
@@ -699,11 +701,38 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
     lookupCachedDataInternal(normalized)
   }
 
+  /**
+   * Whether the cached data of one of the plans can be used for the other. `sameResult` does not
+   * compare the re-association setting of `Add` and `Multiply` with two operands, but the optimizer
+   * can build chains out of them, for example by collapsing projections, and their results depend
+   * on the setting.
+   */
+  private def isSameQuery(x: LogicalPlan, y: LogicalPlan): Boolean =
+    x.sameResult(y) && reassociationSettings(x) == reassociationSettings(y)
+
+  /** The re-association settings of the operators of `plan` that inexact chains can consist of. */
+  private def reassociationSettings(plan: LogicalPlan): Set[(Class[_], Boolean)] = {
+    val operators = mutable.ArrayBuffer[BinaryArithmetic]()
+    plan.foreachWithSubqueries(_.expressions.foreach(_.foreach {
+      case add: Add => operators += add
+      case multiply: Multiply => operators += multiply
+      case _ =>
+    }))
+    // Exact decimal operators count as well, as they can be a part of a capped chain.
+    operators.filter(_.dataType match {
+      case FloatType | DoubleType | _: DecimalType => true
+      case _ => false
+    }).groupBy[Class[_]](_.getClass).iterator
+      .filter { case (_, ops) => ops.size > 1 && ops.exists(BinaryArithmetic.isNonAssociative) }
+      .flatMap { case (cls, ops) => ops.map(cls -> _.evalContext.reassociateInexactArithmetic) }
+      .toSet
+  }
+
   private def lookupCachedDataInternal(
       plan: LogicalPlan,
       canUse: CachedData => Boolean = _ => true,
       entries: IndexedSeq[CachedData] = cachedData): Option[CachedData] = {
-    val result = entries.find(cd => plan.sameResult(cd.plan) && canUse(cd))
+    val result = entries.find(cd => isSameQuery(plan, cd.plan) && canUse(cd))
     if (result.isDefined) {
       CacheManager.logCacheOperation(log"Dataframe cache hit for input plan:" +
         log"\n${MDC(QUERY_PLAN, plan)} matched with cache entry:" +

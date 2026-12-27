@@ -22,6 +22,7 @@ import scala.collection.mutable
 import org.apache.spark.sql.catalyst.expressions.{Add, BinaryArithmetic, Expression, Multiply}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.errors.QueryExecutionErrors
+import org.apache.spark.sql.types.{DataType, DecimalType}
 
 /**
  * Rejects a streaming query whose analysis may have matched other chains of inexact `Add` or
@@ -36,31 +37,49 @@ import org.apache.spark.sql.errors.QueryExecutionErrors
  *  - An analysis that did not leaves both in the plan, so a chain that is the only inexact
  *    expression of its operator is accepted. The other one can have fewer than three operands,
  *    as a part of it can be replaced on its own.
+ *
+ * A capped decimal sum and an exact one can also be differently associated forms of one sum. They
+ * then have the same type, so the exact one has the maximum precision too. An exact product has no
+ * capped form, as the uncapped precision of a product does not depend on how it is associated.
  */
 private[runtime] object InexactArithmeticStartupCheck {
 
   def apply(plan: LogicalPlan, reassociate: Boolean): Unit = {
     val roots = mutable.ArrayBuffer[BinaryArithmetic]()
+    val exactSums = mutable.ArrayBuffer[BinaryArithmetic]()
 
     def visit(e: Expression): Unit = e match {
       case op @ (_: Add | _: Multiply)
           if BinaryArithmetic.isNonAssociative(op.asInstanceOf[BinaryArithmetic]) =>
         roots += op.asInstanceOf[BinaryArithmetic]
         operands(op).foreach(visit)
+      case add: Add if isMaxPrecisionDecimal(add.dataType) =>
+        exactSums += add
+        operands(add).foreach(visit)
       case _ => e.children.foreach(visit)
     }
 
     plan.foreachWithSubqueries(_.expressions.foreach(visit))
+    // If the analysis did not re-associate chains, the capped form is still in the plan.
+    val cappedTypes = roots.collect { case add: Add => add.dataType }.toSet
+    roots ++= exactSums.filter(add => !reassociate || cappedTypes.contains(add.dataType))
     roots.groupBy(_.getClass).values.foreach { sameOp =>
       val distinctRoots = sameOp.distinctBy(_.canonicalized).toSeq
       val mismatched = distinctRoots.filter { root =>
-        root.evalContext.reassociateInexactArithmetic != reassociate && operands(root).size > 2
+        val chain = operands(root)
+        root.evalContext.reassociateInexactArithmetic != reassociate && chain.size > 2 &&
+          (BinaryArithmetic.isNonAssociative(root) || BinaryArithmetic.canCapDecimalSum(chain))
       }
       if (mismatched.nonEmpty && (!reassociate || distinctRoots.size > 1)) {
         throw QueryExecutionErrors.streamingInexactArithmeticReassociationMismatchError(
           mismatched, reassociate)
       }
     }
+  }
+
+  private def isMaxPrecisionDecimal(dataType: DataType): Boolean = dataType match {
+    case d: DecimalType => d.precision == DecimalType.MAX_PRECISION
+    case _ => false
   }
 
   /** The operands of the chain of operators of the class of `root` that starts at `root`. */

@@ -32,14 +32,14 @@ import scala.collection.mutable
 import org.apache.spark.{AccumulatorSuite, SPARK_DOC_ROOT, SparkArithmeticException, SparkDateTimeException, SparkException, SparkNumberFormatException, SparkRuntimeException}
 import org.apache.spark.internal.config.LEGACY_RANGE_PARTITIONER_RDD_ID_SEED
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
-import org.apache.spark.sql.catalyst.ExtendedAnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayFilter, ArrayTransform, Attribute, Cast, CodegenObjectFactoryMode, EqualNullSafe, ExactDecimalBound, ExactDecimalComparison, Expression, GenericRow, GreaterThan, Hex, IsNotNull, Rand, ScalaUDF, With}
+import org.apache.spark.sql.catalyst.{ExtendedAnalysisException, InternalRow}
+import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayFilter, ArrayTransform, Attribute, AttributeReference, Cast, CodegenObjectFactoryMode, EqualNullSafe, ExactDecimalBound, ExactDecimalComparison, Expression, ExprId, GenericRow, GreaterThan, Hex, IsNotNull, Rand, ScalaUDF, With}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Partial}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, EliminateOffsets, NestedColumnAliasingSuite, RewriteWithExpression}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, ExtractRangeJoinKeys}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalLimit, LogicalPlan, Project, RepartitionByExpression, Sort, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalLimit, LocalRelation, LogicalPlan, Project, RepartitionByExpression, Sort, Union}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -4100,21 +4100,58 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     }
   }
 
+  // Runs `f` with a view `t` of the columns `b` and `c`. The hash of `b` is greater than the one of
+  // `first`, whatever expression IDs are in use, so that `first` is not the last operand of a
+  // canonical sum with `b` and `c`. If it were, the sum could have another type.
+  private def withOperandsAfter(first: String, b: DecimalType, c: DecimalType)(f: => Unit): Unit = {
+    val firstHash = sql(s"SELECT $first").queryExecution.analyzed.expressions.head
+      .children.head.canonicalized.hashCode()
+    val attributes = Iterator.from(1).map(id => AttributeReference("b", b)(ExprId(id)))
+    val bAttribute = attributes.find(_.canonicalized.hashCode() > firstHash).get
+    val cAttribute = AttributeReference("c", c)(ExprId(0))
+    val rows = Seq(0, 1).map { i =>
+      InternalRow(Decimal(i, b.precision, 0), Decimal(i, c.precision, 0))
+    }
+    withTempView("t") {
+      classic.Dataset.ofRows(spark, LocalRelation(Seq(bAttribute, cAttribute), rows))
+        .createOrReplaceTempView("t")
+      f
+    }
+  }
+
   test("SPARK-60178: GROUP BY matches a re-associated exact decimal sum of mixed precisions") {
+    val first = "(1000000052BD - 1000000001BD)"
     for (ansi <- Seq("true", "false"); reassociate <- Seq("true", "false")) {
       withSQLConf(
         SQLConf.ANSI_ENABLED.key -> ansi,
         SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true",
         SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key -> reassociate) {
+        withOperandsAfter(first, DecimalType(10, 0), DecimalType(9, 0)) {
+          checkAnswer(
+            sql(s"SELECT ($first + b) + c FROM t GROUP BY ($first + c) + b"),
+            Seq(Row(BigDecimal(51)), Row(BigDecimal(53))))
+        }
+      }
+    }
+  }
+
+  test("SPARK-60178: GROUP BY matches commuted operands that only differ in association") {
+    val sum1 = "((a + b) + c)"
+    val sum2 = "(a + (b + c))"
+    val subquery1 = "(SELECT max((x + y) + z) FROM VALUES (1.0D, 2.0D, 3.0D) AS q(x, y, z))"
+    val subquery2 = "(SELECT max(x + (y + z)) FROM VALUES (1.0D, 2.0D, 3.0D) AS q(x, y, z))"
+    for {
+      (selected, grouping, expected) <- Seq(
+        (s"$sum1 * $sum2", s"$sum2 * $sum1", 0.0),
+        (s"$sum1 = $sum2", s"$sum2 = $sum1", false),
+        (s"0.0D IN ($sum1, $sum2)", s"0.0D IN ($sum2, $sum1)", true),
+        (s"a * ($subquery1 * $subquery2)", s"($subquery2 * $subquery1) * a", 3.6E17))
+    } {
+      withSQLConf(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key -> "false") {
         checkAnswer(
-          sql(
-            """
-              |SELECT ((1000000052BD - 1000000001BD) + b) + c
-              |FROM (SELECT CAST(id AS DECIMAL(10, 0)) AS b, CAST(id AS DECIMAL(9, 0)) AS c
-              |      FROM range(2))
-              |GROUP BY ((1000000052BD - 1000000001BD) + c) + b
-            """.stripMargin),
-          Seq(Row(BigDecimal(51)), Row(BigDecimal(53))))
+          sql(s"SELECT $selected FROM VALUES (1.0E16D, -1.0E16D, 1.0D) AS t(a, b, c) " +
+            s"GROUP BY $grouping"),
+          Row(expected))
       }
     }
   }
@@ -4166,20 +4203,21 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     val q = "CAST(1 AS DECIMAL(10, 0))"
     val r = "CAST(2 AS DECIMAL(18, 0))"
     val e = s"CAST((($p + ($q + $r)) - 6) AS DECIMAL(11, 0))"
-    for (ansi <- Seq("true", "false"); reassociate <- Seq("true", "false")) {
+    // Outside ANSI mode, the hash of the inner sum depends on the identity hash of a class, so
+    // `c` has a type with which every order of the operands has the same type.
+    for {
+      (ansi, cPrecision) <- Seq("true" -> 9, "false" -> 11)
+      reassociate <- Seq("true", "false")
+    } {
       withSQLConf(
         SQLConf.ANSI_ENABLED.key -> ansi,
         SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true",
         SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key -> reassociate) {
-        checkAnswer(
-          sql(
-            s"""
-               |SELECT ($e + b) + c
-               |FROM (SELECT CAST(id AS DECIMAL(10, 0)) AS b, CAST(id AS DECIMAL(9, 0)) AS c
-               |      FROM range(2))
-               |GROUP BY ($e + c) + b
-             """.stripMargin),
-          Seq(Row(BigDecimal(-1)), Row(BigDecimal(1))))
+        withOperandsAfter(e, DecimalType(10, 0), DecimalType(cPrecision, 0)) {
+          checkAnswer(
+            sql(s"SELECT ($e + b) + c FROM t GROUP BY ($e + c) + b"),
+            Seq(Row(BigDecimal(-1)), Row(BigDecimal(1))))
+        }
       }
     }
   }

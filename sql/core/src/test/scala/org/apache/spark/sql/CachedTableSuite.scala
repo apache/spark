@@ -3647,6 +3647,56 @@ class CachedTableSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-60178: a cache in which the optimizer builds inexact chains is not shared by " +
+    "sessions with another legacy setting") {
+    // The analyzed operators have two operands. Collapsing the projections builds the chains, and
+    // the legacy setting then re-associates the second one to the first one. In the decimal query
+    // only the second sum of `x` is capped.
+    val doubleQuery =
+      """
+        |SELECT ab + c AS x, a + bc AS y
+        |FROM (SELECT a, c, a + b AS ab, b + c AS bc
+        |      FROM (SELECT CAST(id AS DOUBLE) + 1.0E16D AS a, CAST(id AS DOUBLE) - 1.0E16D AS b,
+        |                   CAST(id AS DOUBLE) + 1.0D AS c FROM range(0, 1, 1, 1)))
+      """.stripMargin
+    val decimalQuery =
+      """
+        |SELECT pq + r AS x, p + qr AS y
+        |FROM (SELECT p, r, p + q AS pq, q + r AS qr
+        |      FROM (SELECT CAST(id AS DECIMAL(37, 0)) AS p, CAST(id AS DECIMAL(10, 0)) AS q,
+        |                   CAST(id AS DECIMAL(10, 0)) AS r FROM range(0, 1, 1, 1)))
+      """.stripMargin
+    val legacy = spark.newSession()
+    val default = spark.newSession()
+    legacy.conf.set(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key, true)
+    default.conf.set(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key, false)
+    def isCached(session: SparkSession, query: String): Boolean =
+      cacheManager.lookupCachedData(session.sql(query)).isDefined
+
+    Seq(doubleQuery, decimalQuery).foreach { query =>
+      val legacyCache = legacy.sql(query).cache()
+      try {
+        assert(isCached(legacy, query))
+        assert(!isCached(default, query))
+        if (query == doubleQuery) {
+          checkAnswer(legacyCache, Row(1.0, 1.0))
+          checkAnswer(default.sql(query), Row(1.0, 0.0))
+        }
+        // Each session has its own entry.
+        val defaultCache = default.sql(query).cache()
+        assert(isCached(default, query))
+        if (query == doubleQuery) {
+          checkAnswer(defaultCache, Row(1.0, 0.0))
+        }
+        defaultCache.unpersist()
+        assert(!isCached(default, query))
+        assert(isCached(legacy, query))
+      } finally {
+        spark.catalog.clearCache()
+      }
+    }
+  }
+
   private def cacheManager = spark.sharedState.cacheManager
 
   private def pinTable(

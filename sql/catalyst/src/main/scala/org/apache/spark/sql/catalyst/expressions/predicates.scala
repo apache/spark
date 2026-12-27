@@ -624,7 +624,7 @@ case class In(value: Expression, list: Seq[Expression]) extends Predicate with N
   override lazy val canonicalized: Expression = {
     val basic = withNewChildren(children.map(_.canonicalized)).asInstanceOf[In]
     if (list.size > 1) {
-      basic.copy(list = basic.list.sortBy(_.hashCode()))
+      basic.copy(list = CanonicalOrdering.sort(basic.list))
     } else {
       basic
     }
@@ -1178,8 +1178,8 @@ abstract class BinaryComparison extends BinaryOperator with Predicate {
 
   override lazy val canonicalized: Expression = {
     withNewChildren(children.map(_.canonicalized)) match {
-      case EqualTo(l, r) if l.hashCode() > r.hashCode() => EqualTo(r, l)
-      case EqualNullSafe(l, r) if l.hashCode() > r.hashCode() => EqualNullSafe(r, l)
+      case EqualTo(l, r) if CanonicalOrdering.isReversed(l, r) => EqualTo(r, l)
+      case EqualNullSafe(l, r) if CanonicalOrdering.isReversed(l, r) => EqualNullSafe(r, l)
 
       case GreaterThan(l, r) if l.hashCode() > r.hashCode() => LessThan(r, l)
       case LessThan(l, r) if l.hashCode() > r.hashCode() => GreaterThan(r, l)

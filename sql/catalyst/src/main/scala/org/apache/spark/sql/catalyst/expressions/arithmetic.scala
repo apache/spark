@@ -625,16 +625,56 @@ object BinaryArithmetic {
     }
   }
 
+  /** Orders two chains of equal operands by how they associate them. None is the lowest. */
+  private[expressions] def compareAssociations(
+      x: Option[Association], y: Option[Association]): Int = (x, y) match {
+    case (Some(xa), Some(ya)) => Association.compare(List((xa, ya)))
+    case _ => java.lang.Boolean.compare(x.isDefined, y.isDefined)
+  }
+
+  private def isStepOf(root: BinaryArithmetic)(e: Expression): Boolean =
+    e.getClass == root.getClass && e.asInstanceOf[BinaryArithmetic].evalContext == root.evalContext
+
+  /** The operators and the operands of the chain that `root.canonicalized` gathers. */
+  private def gatherChain(root: BinaryArithmetic): (Seq[BinaryArithmetic], Seq[Expression]) = {
+    val steps = mutable.ArrayBuffer[BinaryArithmetic]()
+    val operands = mutable.ArrayBuffer[Expression]()
+    // In the order of `gatherCommutative`, which decides the order of operands of equal hashes.
+    val queue = mutable.Queue[Expression](root)
+    while (queue.nonEmpty) {
+      val e = queue.dequeue()
+      if (isStepOf(root)(e)) {
+        steps += e.asInstanceOf[BinaryArithmetic]
+        queue ++= e.children
+      } else {
+        operands += e
+      }
+    }
+    (steps.toSeq, operands.toSeq)
+  }
+
+  /**
+   * The position among the sorted canonical operands of the chain of `root` for each operand that
+   * `gatherChain` returns. Equal operands have the same position.
+   */
+  private[expressions] def operandPositions(root: BinaryArithmetic): Array[Int] = {
+    val operands = gatherChain(root)._2.map(_.canonicalized)
+    val positions = mutable.HashMap[Expression, Int]()
+    CanonicalOrdering.sort(operands).zipWithIndex.foreach { case (operand, i) =>
+      positions.getOrElseUpdate(operand, i)
+    }
+    operands.map(positions).toArray
+  }
+
   /**
    * The [[Association]] of the chain of operators that `root.canonicalized` gathers, or None if
-   * the chain can be re-associated.
+   * the chain can be re-associated. `positions` are the `operandPositions` of the chain.
    */
-  private[expressions] def association(root: BinaryArithmetic): Option[Association] = {
-    def isStep(e: Expression): Boolean = e.getClass == root.getClass &&
-      e.asInstanceOf[BinaryArithmetic].evalContext == root.evalContext
-
+  private[expressions] def association(
+      root: BinaryArithmetic,
+      positions: => Array[Int]): Option[Association] = {
     var first: Expression = root
-    while (isStep(first)) first = first.asInstanceOf[BinaryArithmetic].left
+    while (isStepOf(root)(first)) first = first.asInstanceOf[BinaryArithmetic].left
     val canBeInexact = first.resolved && (first.dataType match {
       case FloatType | DoubleType | _: DecimalType => true
       case _ => false
@@ -642,30 +682,14 @@ object BinaryArithmetic {
     if (root.evalContext.reassociateInexactArithmetic || !canBeInexact) {
       None
     } else {
-      val steps = mutable.ArrayBuffer[BinaryArithmetic]()
-      val operands = mutable.ArrayBuffer[Expression]()
-      // In the order of `gatherCommutative`, which decides the order of operands of equal hashes.
-      val queue = mutable.Queue[Expression](root)
-      while (queue.nonEmpty) {
-        val e = queue.dequeue()
-        if (isStep(e)) {
-          steps += e.asInstanceOf[BinaryArithmetic]
-          queue ++= e.children
-        } else {
-          operands += e
-        }
-      }
+      val (steps, operands) = gatherChain(root)
       // Bottom-up, so that neither this nor `keepsAssociation` recurses through a deep chain.
       if (!steps.reverseIterator.forall(_.resolved) || !keepsAssociation(root)) {
         None
       } else {
-        val positions = mutable.HashMap[Expression, Int]()
-        operands.map(_.canonicalized).sortBy(_.hashCode()).zipWithIndex.foreach {
-          case (operand, i) => positions.getOrElseUpdate(operand, i)
-        }
         val associations = new java.util.IdentityHashMap[Expression, Association]()
-        operands.foreach { e =>
-          associations.put(e, Association.operand(positions(e.canonicalized)))
+        operands.zip(positions).foreach { case (operand, position) =>
+          associations.put(operand, Association.operand(position))
         }
         steps.reverseIterator.foreach { step =>
           val (l, r) = (associations.get(step.left), associations.get(step.right))
@@ -678,6 +702,17 @@ object BinaryArithmetic {
         Some(associations.get(root))
       }
     }
+  }
+
+  /**
+   * Whether some association of `operands`, the decimal operands of a chain of `Add`, has a step
+   * that is capped, even if the steps of the chain itself are exact.
+   */
+  private[sql] def canCapDecimalSum(operands: Seq[Expression]): Boolean = {
+    val types = operands.map(_.dataType).collect { case d: DecimalType => d }
+    // Adding the other operands one by one to the one with the most integral digits.
+    types.nonEmpty && types.map(_.scale).max + types.map(t => t.precision - t.scale).max +
+      types.size - 1 > DecimalType.MAX_PRECISION
   }
 }
 

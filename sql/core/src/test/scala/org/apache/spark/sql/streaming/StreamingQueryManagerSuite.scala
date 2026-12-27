@@ -524,6 +524,64 @@ class StreamingQueryManagerSuite extends StreamTest {
     }
   }
 
+  test("SPARK-60178: reject a restart whose analysis can match an exact and a capped sum") {
+    // The first sum of `keys` is exact and the second one is capped. Both have the type
+    // DECIMAL(38, 0). Re-associating them, the analyzer only keeps the first grouping expression.
+    val p = "CAST(1 AS DECIMAL(37, 0))"
+    val q = "CAST(2 AS DECIMAL(10, 0))"
+    val r = "CAST(3 AS DECIMAL(10, 0))"
+    val exact = s"$p + ($q + $r)"
+    val capped = s"($p + $q) + $r"
+    Seq(s"$exact, $capped", s"$capped, $exact").foreach { keys =>
+      def build(df: DataFrame): DataFrame = {
+        df.select("a").crossJoin(spark.sql(
+          s"SELECT grouping_id() AS k FROM VALUES (1) AS t(a) GROUP BY ROLLUP($keys)"))
+          .groupBy("k").count()
+      }
+      Seq(true -> Seq(0L -> 2L, 1L -> 1L), false -> Seq(0L -> 1L, 1L -> 1L, 3L -> 1L)).foreach {
+        case (reassociate, counts) =>
+          withTempDir { checkpointDir =>
+            val input = MemoryStream[(Double, Double, Double)]
+            def expected(rows: Long): Set[Row] =
+              counts.map { case (id, count) => Row(id, rows * count) }.toSet
+            assert(runInexactArithmeticQuery(input, checkpointDir, reassociate)(build).toSet ===
+              expected(1))
+            if (reassociate) removeReassociationFromOffsetLog(checkpointDir)
+            checkReassociationMismatch(analyzed = !reassociate) {
+              runInexactArithmeticQuery(input, checkpointDir, !reassociate)(build)
+            }
+            // The rejected run did not process its row.
+            assert(runInexactArithmeticQuery(input, checkpointDir, reassociate)(build).toSet ===
+              expected(3))
+          }
+      }
+    }
+  }
+
+  test("SPARK-60178: a query whose exact decimal sums have no capped form restarts") {
+    // Neither the sums of three DECIMAL(36, 0) values, which have 38 digits however they are
+    // associated, nor a short sum next to a capped chain can match a differently associated one.
+    val Seq(x, y, z) = Seq("a", "b", "c").map(c => s"CAST($c AS DECIMAL(36, 0))")
+    val Seq(d, e, f) = Seq("a", "b", "c").map(c => s"CAST($c AS DECIMAL(38, 0))")
+    val Seq(s, t) = Seq("b", "c").map(c => s"CAST($c AS DECIMAL(20, 0))")
+    Seq(
+      Seq(s"($x + $y) + $z AS k1", s"$x + ($y + $z) AS k2") -> Seq(true, false),
+      Seq(s"($d + $e) + $f AS k1", s"$s + $t AS k2") -> Seq(true)).foreach {
+      case (keys, startSettings) =>
+        def build(df: DataFrame): DataFrame =
+          df.selectExpr(keys: _*).groupBy("k1", "k2").count().select("count")
+        startSettings.foreach { reassociate =>
+          withTempDir { checkpointDir =>
+            val input = MemoryStream[(Double, Double, Double)]
+            assert(
+              runInexactArithmeticQuery(input, checkpointDir, reassociate)(build) === Seq(Row(1L)))
+            assert(
+              runInexactArithmeticQuery(input, checkpointDir, !reassociate)(build) === Seq(Row(2L)))
+          }
+        }
+    }
+  }
+
   test("SPARK-60178: reject a new query analyzed with another re-association than it records") {
     withTempDir { checkpointDir =>
       val input = MemoryStream[(Double, Double, Double)]

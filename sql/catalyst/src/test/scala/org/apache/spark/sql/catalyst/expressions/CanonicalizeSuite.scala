@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
 import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, Project, Range}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.MULTI_COMMUTATIVE_OP_OPT_THRESHOLD
-import org.apache.spark.sql.types.{BooleanType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, StringType, StructField, StructType, TimestampNTZType, TimestampType}
+import org.apache.spark.sql.types.{BooleanType, DataType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, StringType, StructField, StructType, TimestampNTZType, TimestampType}
 
 class CanonicalizeSuite extends SparkFunSuite {
 
@@ -704,6 +704,58 @@ class CanonicalizeSuite extends SparkFunSuite {
     assert(Add(x, commutedX, ctx).semanticEquals(Add(commutedX, x, ctx)))
   }
 
+  test("SPARK-60178: commuted operands that only differ in association") {
+    val p = AttributeReference("p", DecimalType(37, 0))()
+    val Seq(q, r) = Seq("q", "r").map(AttributeReference(_, DecimalType(10, 0))())
+    val Seq(a, b, c) = Seq("a", "b", "c").map(AttributeReference(_, DoubleType)())
+    def nested(e: Expression): Expression = Add(Multiply(Multiply(a, e), b), c)
+    val pairs = Seq[(Expression, Expression)](
+      Add(Add(a, b), c) -> Add(a, Add(b, c)),
+      Multiply(Multiply(a, b), c) -> Multiply(a, Multiply(b, c)),
+      Cast(Add(Add(a, b), c), LongType) -> Cast(Add(a, Add(b, c)), LongType),
+      nested(Add(Add(a, b), c)) -> nested(Add(a, Add(b, c))),
+      // The first sum is exact and the second one is capped.
+      Add(p, Add(q, r)) -> Add(Add(p, q), r))
+    pairs.foreach { case (x, y) =>
+      assert(x.semanticHash() == y.semanticHash())
+      assert(!x.semanticEquals(y))
+      val zero = Literal.default(x.dataType)
+      Seq[(Expression, Expression) => Expression](
+        Add(_, _), Multiply(_, _), EqualTo(_, _), EqualNullSafe(_, _),
+        (l, r) => Greatest(Seq(l, r)), (l, r) => Least(Seq(l, r)), (l, r) => In(zero, Seq(l, r)),
+        (l, r) => And(EqualTo(l, zero), EqualTo(r, zero)),
+        (l, r) => Or(EqualTo(l, zero), EqualTo(r, zero))).foreach { op =>
+        assert(op(x, y).semanticEquals(op(y, x)), op(x, y))
+        assert(!op(x, x).semanticEquals(op(x, y)), op(x, y))
+        assert(!op(x, y).semanticEquals(op(y, y)), op(x, y))
+      }
+      val in = Seq(x, y, x, zero, y).permutations.map(In(zero, _).canonicalized).toSeq
+      assert(in.distinct.size == 1)
+    }
+  }
+
+  test("SPARK-60178: comparing equal nested inexact chains does not repeat the comparison") {
+    var comparisons = 0L
+    def build(depth: Int): Expression = {
+      def leaf: Expression = ComparisonCountingValue(() => comparisons += 1)
+      if (depth == 0) {
+        leaf
+      } else if (depth % 2 == 0) {
+        Add(Add(build(depth - 1), build(depth - 1)), leaf)
+      } else {
+        Multiply(Multiply(build(depth - 1), build(depth - 1)), leaf)
+      }
+    }
+    val depth = 8
+    val equivalence = new EquivalentExpressions
+    equivalence.addExprTree(build(depth))
+    equivalence.addExprTree(build(depth))
+    assert(equivalence.getAllExprStates(1).nonEmpty)
+    // A tree has 2 ^ (depth + 1) leaves. Each is compared a few times for every level above it.
+    val leaves = 1L << (depth + 1)
+    assert(comparisons > 0 && comparisons < 20 * leaves * depth)
+  }
+
   test("SPARK-60178: the re-association setting is not a part of the context equality") {
     // Hashes order the operands of every commutative operator, including the operators that the
     // setting does not affect, so they are the ones from before the setting existed.
@@ -762,6 +814,20 @@ class CanonicalizeSuite extends SparkFunSuite {
       { case Add(l, r, _) => Seq(l, r)})
     assert(commutativeExpressions == Seq(Literal(1), Literal(2), Literal(3)))
   }
+}
+
+/** A value that calls `onComparison` when it is compared with another instance. */
+private case class ComparisonCountingValue(onComparison: () => Unit) extends LeafExpression
+  with Unevaluable {
+  override def dataType: DataType = DoubleType
+  override def nullable: Boolean = false
+  override def equals(other: Any): Boolean = other match {
+    case that: ComparisonCountingValue =>
+      onComparison()
+      true
+    case _ => false
+  }
+  override def hashCode(): Int = 1
 }
 
 private object BeforeReassociationSetting {
