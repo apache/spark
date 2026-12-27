@@ -282,7 +282,13 @@ object TableOutputResolver extends SQLConfHelper with Logging {
 
     if (canWriteValue) {
       val nullCheckedValue = checkNullability(value, attr, conf, colPath)
-      val casted = cast(nullCheckedValue, attrTypeWithoutCharVarchar, conf, colPath.quoted)
+      // The other nested types are resolved field by field in `checkField`, which unwraps UDTs. An
+      // OBJECT is converted as one value, so its UDTs are unwrapped here.
+      val unwrapped = value.dataType match {
+        case _: SqlObjectType => unwrapUDT(nullCheckedValue, attrTypeWithoutCharVarchar)
+        case _ => nullCheckedValue
+      }
+      val casted = cast(unwrapped, attrTypeWithoutCharVarchar, conf, colPath.quoted)
       val exprWithStrLenCheck = if (!attrTypeHasCharVarchar ||
           !CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf)) {
         casted

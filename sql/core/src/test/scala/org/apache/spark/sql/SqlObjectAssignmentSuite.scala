@@ -24,7 +24,7 @@ import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, InMemo
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.{BaseRelation, InsertableRelation, SchemaRelationProvider, SimpleInsertSource}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, LongType, MapType, SqlObjectType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, DoubleType, IntegerType, LongType, MapType, SqlObjectType, StringType, StructField, StructType}
 
 class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
 
@@ -595,6 +595,73 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
             Row(Row(Seq(Seq(1.0, 2.0), null), Map("x" -> Seq(3.0, 4.0)),
               Map(Seq(5.0, 6.0) -> "y"), 7L)),
             Row(null)))
+      }
+    }
+  }
+
+  test("SPARK-62167: UPDATE and MERGE assign OBJECT values with a UDT attribute") {
+    withObjectAssignmentConf() {
+      val udt = new ExamplePointUDT
+      def objectType(i: DataType): SqlObjectType = SqlObjectType(Array(
+        StructField("p", udt), StructField("l", ArrayType(udt)), StructField("i", i)))
+      def point(x: Double): ExamplePoint = new ExamplePoint(x, x + 1)
+      def points(x: Double, i: Any): Row = Row(point(x), Seq(point(x + 2), null), i)
+      def arrays(x: Double, i: Long): Row = Row(Seq(x, x + 1), Seq(Seq(x + 2, x + 3), null), i)
+      def withSource(rows: Row*)(f: => Unit): Unit = withTempView("source") {
+        spark.createDataFrame(java.util.Arrays.asList(rows: _*),
+          new StructType().add("id", IntegerType).add("o", objectType(IntegerType)))
+          .createOrReplaceTempView("source")
+        f
+      }
+      def merge(table: String): Unit = sql(
+        s"""MERGE INTO rowcat.$table t USING source s ON t.id = s.id
+           |WHEN MATCHED THEN UPDATE SET o = s.o
+           |WHEN NOT MATCHED THEN INSERT (id, o) VALUES (s.id, s.o)
+           |""".stripMargin)
+
+      withTable("rowcat.arrays", "rowcat.points") {
+        // SQL has no syntax for a UDT column.
+        def createTable(name: String, schema: StructType): Unit =
+          spark.sessionState.catalogManager.catalog("rowcat").asInstanceOf[TableCatalog]
+            .createTable(
+              Identifier.of(Array.empty, name),
+              new TableInfo.Builder()
+                .withColumns(CatalogV2Util.structTypeToV2Columns(schema)).build())
+        val arrayType = SqlObjectType(Array(
+          StructField("p", ArrayType(DoubleType)),
+          StructField("l", ArrayType(ArrayType(DoubleType))),
+          StructField("i", LongType)))
+        createTable("arrays", new StructType()
+          .add("id", IntegerType).add("o", arrayType).add("u", objectType(IntegerType)))
+        createTable("points", new StructType()
+          .add("id", IntegerType).add("o", objectType(LongType)))
+
+        withSource(Row(1, points(1.0, 3)), Row(2, null), Row(3, points(5.0, 4))) {
+          Seq("arrays", "points").foreach(merge)
+          checkAnswer(
+            sql("SELECT id, o FROM rowcat.arrays"),
+            Seq(Row(1, arrays(1.0, 3L)), Row(2, null), Row(3, arrays(5.0, 4L))))
+          checkAnswer(
+            spark.table("rowcat.points"),
+            Seq(Row(1, points(1.0, 3L)), Row(2, null), Row(3, points(5.0, 4L))))
+        }
+        withSource(Row(1, points(11.0, 13)), Row(2, points(21.0, 23)), Row(3, null)) {
+          Seq("arrays", "points").foreach(merge)
+          checkAnswer(
+            sql("SELECT id, o FROM rowcat.arrays"),
+            Seq(Row(1, arrays(11.0, 13L)), Row(2, arrays(21.0, 23L)), Row(3, null)))
+          checkAnswer(
+            spark.table("rowcat.points"),
+            Seq(Row(1, points(11.0, 13L)), Row(2, points(21.0, 23L)), Row(3, null)))
+        }
+
+        spark.createDataFrame(
+          java.util.Arrays.asList(Row(4, null, points(31.0, 33)), Row(5, null, null)),
+          spark.table("rowcat.arrays").schema).writeTo("rowcat.arrays").append()
+        sql("UPDATE rowcat.arrays SET o = u WHERE id >= 4")
+        checkAnswer(
+          sql("SELECT id, o FROM rowcat.arrays WHERE id >= 4"),
+          Seq(Row(4, arrays(31.0, 33L)), Row(5, null)))
       }
     }
   }
