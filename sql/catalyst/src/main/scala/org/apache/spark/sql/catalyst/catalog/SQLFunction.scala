@@ -307,9 +307,15 @@ object SQLFunction {
     parser.parseExpression(text)
   }
 
-  /** Binding to a parameter or declared result type is an assignment, not a user-written cast. */
-  private[sql] def bindingCast(child: Expression, target: DataType): Cast = {
-    Cast.tagAssignment(Cast(child, target), Cast.BY_VARIABLE_ASSIGNMENT, SQLConf.get)
+  /**
+   * Binding to a parameter or declared result type is an assignment, not a user-written cast.
+   * The case sensitivity of `conf` decides whether the attribute names of an OBJECT match.
+   */
+  private[sql] def bindingCast(
+      child: Expression,
+      target: DataType,
+      conf: SQLConf = SQLConf.get): Cast = {
+    Cast.tagAssignment(Cast(child, target), Cast.BY_VARIABLE_ASSIGNMENT, conf)
   }
 
   /**

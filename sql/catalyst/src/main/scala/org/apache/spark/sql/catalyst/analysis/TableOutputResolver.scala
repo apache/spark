@@ -37,7 +37,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
 import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig.AnsiStoreAssignmentCastCheck
-import org.apache.spark.sql.types.{ArrayType, DataType, DecimalType, IntegralType, MapType, SqlObjectType, StructLike, StructType, UserDefinedType}
+import org.apache.spark.sql.types.{ArrayType, DataType, DecimalType, IntegralType, MapType, NullType, SqlObjectType, StructLike, StructType, UserDefinedType}
 
 object TableOutputResolver extends SQLConfHelper with Logging {
 
@@ -410,6 +410,10 @@ object TableOutputResolver extends SQLConfHelper with Logging {
           tableName, valueType, expectedType, byName, conf.resolver, colPath.quoted,
           conf.storeAssignmentPolicy, addError, ansiStoreAssignmentCastCheck)
       case _ =>
+        if (byName) {
+          DataTypeUtils.checkStructNamesInObjects(
+            tableName, valueType, expectedType, conf.resolver, colPath.quoted)
+        }
         true
     }
   }
@@ -912,7 +916,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
           // table char/varchar types must be met.
           queryExpr
         } else {
-          val udtUnwrapped = unwrapUDT(queryExpr)
+          val udtUnwrapped = unwrapUDT(queryExpr, attrTypeWithoutCharVarchar)
           val casted = cast(udtUnwrapped, attrTypeWithoutCharVarchar, conf, colPath.quoted)
           if (!attrTypeHasCharVarchar ||
               !CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf)) {
@@ -928,24 +932,42 @@ object TableOutputResolver extends SQLConfHelper with Logging {
     }
   }
 
-  private def unwrapUDT(expr: Expression): Expression = expr.dataType match {
+  /**
+   * Replaces the UDT values in `expr` with their SQL values. Inside an OBJECT, which is converted
+   * as one value, a UDT is kept where `expected`, the type of the column, also has a UDT.
+   */
+  private def unwrapUDT(
+      expr: Expression,
+      expected: DataType,
+      inObject: Boolean = false): Expression = expr.dataType match {
     case ArrayType(et, containsNull) =>
       val param = NamedLambdaVariable("element", et, containsNull)
-      val func = LambdaFunction(unwrapUDT(param), Seq(param))
+      val expectedElement = expected match {
+        case ArrayType(elementType, _) => elementType
+        case _ => NullType
+      }
+      val func = LambdaFunction(unwrapUDT(param, expectedElement, inObject), Seq(param))
       ArrayTransform(expr, func)
 
     case MapType(kt, vt, valueContainsNull) =>
       val keyParam = NamedLambdaVariable("key", kt, nullable = false)
       val valueParam = NamedLambdaVariable("value", vt, valueContainsNull)
-      val keyFunc = LambdaFunction(unwrapUDT(keyParam), Seq(keyParam))
-      val valueFunc = LambdaFunction(unwrapUDT(valueParam), Seq(valueParam))
+      val (expectedKey, expectedValue) = expected match {
+        case MapType(keyType, valueType, _) => (keyType, valueType)
+        case _ => (NullType, NullType)
+      }
+      val keyFunc = LambdaFunction(unwrapUDT(keyParam, expectedKey, inObject), Seq(keyParam))
+      val valueFunc =
+        LambdaFunction(unwrapUDT(valueParam, expectedValue, inObject), Seq(valueParam))
       val newKeys = ArrayTransform(MapKeys(expr), keyFunc)
       val newValues = ArrayTransform(MapValues(expr), valueFunc)
       MapFromArrays(newKeys, newValues)
 
     case st: StructType =>
+      // Inside an OBJECT, the cast checks the nullability of the fields, so keep it here.
+      val nonNull = if (inObject) KnownNotNull(expr) else expr
       val newFieldExprs = st.indices.map { i =>
-        unwrapUDT(GetStructField(expr, i))
+        unwrapUDT(GetStructField(nonNull, i), fieldType(expected, i), inObject)
       }
       val struct = CreateNamedStruct(st.zip(newFieldExprs).flatMap {
         case (field, newExpr) => Seq(Literal(field.name), newExpr)
@@ -958,7 +980,8 @@ object TableOutputResolver extends SQLConfHelper with Logging {
 
     case o: SqlObjectType if o.existsRecursively(_.isInstanceOf[UserDefinedType[_]]) =>
       val newFields = o.fields.toSeq.zipWithIndex.map { case (field, i) =>
-        field -> unwrapUDT(GetStructField(KnownNotNull(expr), i))
+        field -> unwrapUDT(
+          GetStructField(KnownNotNull(expr), i), fieldType(expected, i), inObject = true)
       }
       val struct = CreateNamedStruct(newFields.flatMap {
         case (field, newExpr) => Seq(Literal(field.name), newExpr)
@@ -972,9 +995,16 @@ object TableOutputResolver extends SQLConfHelper with Logging {
         field.copy(dataType = newExpr.dataType)
       }.toArray))
 
+    case _: UserDefinedType[_] if inObject && expected.isInstanceOf[UserDefinedType[_]] => expr
+
     case _: UserDefinedType[_] => UnwrapUDT(expr)
 
     case _ => expr
+  }
+
+  private def fieldType(dataType: DataType, ordinal: Int): DataType = dataType match {
+    case StructLike(fields) if ordinal < fields.length => fields(ordinal).dataType
+    case _ => NullType
   }
 
   private def cast(

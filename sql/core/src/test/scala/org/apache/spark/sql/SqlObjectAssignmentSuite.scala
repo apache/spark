@@ -20,12 +20,11 @@ package org.apache.spark.sql
 import org.apache.spark.{SparkArithmeticException, SparkConf, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.encoders.{ExamplePoint, ExamplePointUDT}
 import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode
-import org.apache.spark.sql.connector.catalog.InMemoryCatalog
-import org.apache.spark.sql.connector.catalog.InMemoryRowLevelOperationTableCatalog
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, InMemoryCatalog, InMemoryRowLevelOperationTableCatalog, TableCatalog, TableInfo}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.sources.SimpleInsertSource
+import org.apache.spark.sql.sources.{BaseRelation, InsertableRelation, SchemaRelationProvider, SimpleInsertSource}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{IntegerType, SqlObjectType, StructField, StructType}
+import org.apache.spark.sql.types.{DataType, IntegerType, LongType, SqlObjectType, StructField, StructType}
 
 class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
 
@@ -357,7 +356,7 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
 
   test("SPARK-62167: LEGACY store assignment compares the attribute names") {
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
-        SQLConf.STORE_ASSIGNMENT_POLICY.key -> "LEGACY") {
+        SQLConf.STORE_ASSIGNMENT_POLICY.key -> "LEGACY", SQLConf.CASE_SENSITIVE.key -> "false") {
       withTable("legacy_objects") {
         sql("CREATE TABLE legacy_objects (o OBJECT<a BIGINT>) " +
           s"USING ${classOf[SimpleInsertSource].getName}")
@@ -368,6 +367,179 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
           }
         assertRejected("object('b', 1)")
         withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true")(assertRejected("object('A', 1)"))
+      }
+    }
+  }
+
+  test("SPARK-62167: LEGACY store assignment by name matches a STRUCT in an OBJECT by name") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.STORE_ASSIGNMENT_POLICY.key -> "LEGACY", SQLConf.CASE_SENSITIVE.key -> "false") {
+      withTable("legacy_t") {
+        sql("CREATE TABLE legacy_t (o OBJECT<s STRUCT<x INT, y INT>>, " +
+          "l ARRAY<OBJECT<m MAP<STRING, STRUCT<x INT, y INT>>>>) " +
+          s"USING ${classOf[RecordingInsertSource].getName}")
+        val nullArray = "CAST(NULL AS ARRAY<OBJECT<m MAP<STRING, STRUCT<x INT, y INT>>>>) AS l"
+        def byName(o: String, l: String = nullArray): Seq[String] = Seq(
+          s"INSERT INTO legacy_t BY NAME SELECT $l, $o AS o",
+          s"INSERT INTO legacy_t (o, l) SELECT $o AS o, $l")
+        def assertInserted(insert: String, expected: Row): Unit = withClue(s"$insert: ") {
+          RecordingInsertSource.rows = Nil
+          sql(insert)
+          assert(RecordingInsertSource.rows === Seq(expected))
+        }
+
+        val swapped = "named_struct('y', 1, 'x', 2)"
+        (byName(s"object('s', $swapped)") ++
+          byName("CAST(NULL AS OBJECT<s STRUCT<x INT, y INT>>)",
+            s"array(object('m', map('k', $swapped))) AS l")).foreach { insert =>
+          withClue(s"$insert: ") {
+            assertCondition("INCOMPATIBLE_DATA_FOR_TABLE.UNEXPECTED_COLUMN_NAME")(sql(insert))
+          }
+        }
+        // Generated names match by position, and types convert as LEGACY allows.
+        Seq("named_struct('X', 1, 'y', 2)", "struct(1, 2)", "named_struct('x', '1', 'y', 2L)")
+            .foreach { struct =>
+          byName(s"object('s', $struct)").foreach(assertInserted(_, Row(Row(Row(1, 2)), null)))
+        }
+        // An insert by position does not compare the names.
+        assertInserted(
+          s"INSERT INTO legacy_t SELECT object('s', $swapped), $nullArray",
+          Row(Row(Row(1, 2)), null))
+        byName("object('renamed', named_struct('x', 1, 'y', 2))").foreach { insert =>
+          assertCondition("DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")(sql(insert))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62167: assignment compares the attribute names of a nested OBJECT") {
+    val nested = Seq(
+      "ARRAY<OBJECT<a BIGINT>>" -> "array(object('%s', 1))",
+      "MAP<STRING, OBJECT<a BIGINT>>" -> "map('k', object('%s', 1))",
+      "STRUCT<o: OBJECT<a BIGINT>>" -> "named_struct('o', object('%s', 1))")
+    // None of these paths uses `DataTypeUtils.canWrite`, which rejects the names on its own.
+    def functionArgument(dataType: String, value: String): Unit =
+      withUserDefinedFunction("nested_arg" -> true) {
+        sql(s"CREATE TEMPORARY FUNCTION nested_arg(v $dataType) RETURNS STRING " +
+          "RETURN CAST(v AS STRING)")
+        sql(s"SELECT nested_arg($value)").collect()
+      }
+    def fetch(dataType: String, value: String): Unit =
+      withSQLConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED.key -> "true") {
+        sql(
+          s"""BEGIN
+             |  DECLARE v $dataType;
+             |  DECLARE c CURSOR FOR SELECT $value AS o;
+             |  OPEN c;
+             |  FETCH c INTO v;
+             |  SELECT CAST(v AS STRING);
+             |END
+             |""".stripMargin).collect()
+      }
+    def legacyInsert(dataType: String, value: String): Unit =
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> "LEGACY") {
+        withTable("legacy_nested") {
+          sql(s"CREATE TABLE legacy_nested (v $dataType) " +
+            s"USING ${classOf[SimpleInsertSource].getName}")
+          sql(s"INSERT INTO legacy_nested SELECT $value")
+        }
+      }
+    withObjectAssignmentConf() {
+      for {
+        (path, assign) <- Seq[(String, (String, String) => Unit)](
+          "function argument" -> functionArgument,
+          "FETCH" -> fetch,
+          "LEGACY insert" -> legacyInsert)
+        (dataType, value) <- nested
+      } withClue(s"$path of $dataType: ") {
+        assign(dataType, value.format("A"))
+        assertCondition("DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION") {
+          assign(dataType, value.format("renamed"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62167: SET VARIABLE assigns OBJECT values") {
+    Seq("false", "true").foreach { singlePass =>
+      def withVariable(dataType: String)(f: => Unit): Unit = {
+        sql(s"DECLARE OR REPLACE VARIABLE object_var $dataType")
+        try f finally sql("DROP TEMPORARY VARIABLE object_var")
+      }
+      // The single-pass analyzer resolves SET VARIABLE, but not DECLARE.
+      def set(value: String): Unit =
+        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+          sql(s"SET VARIABLE object_var = $value")
+        }
+      def assertRejected(value: String): Unit = withClue(s"$value: ") {
+        assertCondition("DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")(set(value))
+      }
+      withClue(s"singlePass=$singlePass: ") {
+        withObjectAssignmentConf(caseSensitive = false) {
+          withVariable("OBJECT<a BIGINT>") {
+            set("object('A', 1)")
+            val df = sql("SELECT object_var")
+            checkAnswer(df, Row(Row(1L)))
+            assert(df.schema.head.dataType === SqlObjectType(Array(StructField("a", LongType))))
+          }
+          withVariable("OBJECT<a BIGINT, b BIGINT>")(assertRejected("object('b', 1, 'a', 2)"))
+        }
+        withObjectAssignmentConf(caseSensitive = true) {
+          withVariable("OBJECT<a BIGINT>") {
+            assertRejected("object('A', 1)")
+            set("object('a', 1)")
+            checkAnswer(sql("SELECT object_var"), Row(Row(1L)))
+          }
+          withVariable("OBJECT<a INT, A INT>")(assertRejected("object('A', 1, 'a', 2)"))
+          withVariable("OBJECT<a BIGINT, b BIGINT>")(assertRejected("object('b', 1, 'a', 2)"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62167: named and positional calls bind an OBJECT default alike") {
+    withObjectAssignmentConf() {
+      withUserDefinedFunction("object_scalar" -> false, "object_table" -> false) {
+        val params = "x INT, o OBJECT<A BIGINT> DEFAULT object('a', 1)"
+        sql(s"CREATE FUNCTION object_scalar($params) RETURNS STRING RETURN CAST(o AS STRING)")
+        sql(s"CREATE FUNCTION object_table($params) RETURNS TABLE (s STRING) " +
+          "RETURN SELECT CAST(o AS STRING)")
+        for {
+          caseSensitive <- Seq("true", "false")
+          args <- Seq("1", "x => 1", "x => 1, o => object('a', 1)")
+        } withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+          withClue(s"caseSensitive=$caseSensitive, args=$args: ") {
+            checkAnswer(sql(s"SELECT object_scalar($args)"), Row("{1}"))
+            checkAnswer(sql(s"SELECT * FROM object_table($args)"), Row("{1}"))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62167: assignment keeps a UDT attribute of a UDT column") {
+    withObjectAssignmentConf() {
+      withTable("testcat.p") {
+        val point = new ExamplePointUDT
+        def objectType(i: DataType): SqlObjectType = SqlObjectType(Array(
+          StructField("p", point),
+          StructField("s", new StructType().add("q", point).add("x", IntegerType, false)),
+          StructField("i", i)))
+        def points(i: Any): Row =
+          Row(Row(new ExamplePoint(1.0, 2.0), Row(new ExamplePoint(3.0, 4.0), 5), i))
+        def nullStruct(i: Any): Row = Row(Row(new ExamplePoint(1.0, 2.0), null, i))
+        val source = spark.createDataFrame(
+          java.util.Arrays.asList(points(3), nullStruct(4), Row(null)),
+          new StructType().add("o", objectType(IntegerType)))
+        // SQL has no syntax for a UDT column, and `writeTo(...).create()` drops NOT NULL.
+        val columns =
+          CatalogV2Util.structTypeToV2Columns(new StructType().add("o", objectType(LongType)))
+        spark.sessionState.catalogManager.catalog("testcat").asInstanceOf[TableCatalog]
+          .createTable(
+            Identifier.of(Array.empty, "p"),
+            new TableInfo.Builder().withColumns(columns).build())
+        source.writeTo("testcat.p").append()
+        checkAnswer(spark.table("testcat.p"), Seq(points(3L), nullStruct(4L), Row(null)))
       }
     }
   }
@@ -454,4 +626,21 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
       }
     }
   }
+}
+
+/** A v1 source that keeps the rows of the last insert, so that a test can check them. */
+class RecordingInsertSource extends SchemaRelationProvider {
+  override def createRelation(
+      context: SQLContext,
+      parameters: Map[String, String],
+      userSchema: StructType): BaseRelation = new BaseRelation with InsertableRelation {
+    override def sqlContext: SQLContext = context
+    override def schema: StructType = userSchema
+    override def insert(data: DataFrame, overwrite: Boolean): Unit =
+      RecordingInsertSource.rows = data.collect().toSeq
+  }
+}
+
+object RecordingInsertSource {
+  @volatile var rows: Seq[Row] = Nil
 }
