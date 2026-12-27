@@ -8215,13 +8215,11 @@ object SQLConf {
       .doc("Allow PushLeftSemiLeftAntiThroughJoin to push a stream-stream left semi join onto " +
         "a side of the join below it that is not streaming, where the join keeps no state and " +
         "outputs a left row again in every micro-batch in which its right input has a match. " +
-        "When false, the rule still does so when no equality between the inputs of the semi " +
-        "join is on a column of its left input that no expression computes, for example when " +
-        "its condition has no such equality or only ones with a literal column that the query " +
-        "selects from a table; the Structured Streaming migration guide lists the columns " +
-        "that count. " +
-        "This flag restores the prior behavior: a streaming query restarted from a checkpoint " +
-        "written before this flag existed reads it as true.")
+        "When a new query starts, it records true when the plan that keeps the join above " +
+        "cannot be planned, as a stream-stream join needs an equality between its inputs, " +
+        "which the optimizer can fold into a constant and move into a filter; false " +
+        "otherwise. This flag restores the prior behavior: a streaming query restarted from " +
+        "a checkpoint written before this flag existed reads it as true.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

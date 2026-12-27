@@ -321,6 +321,15 @@ class MicroBatchExecution(
       withDedupKeys(analyzedPlan)
     }
 
+    // A new query decides once, before the offset log records it, whether it keeps a stream-stream
+    // left semi join above a stream-static join (SPARK-63326). A restarted query keeps the value
+    // that its checkpoint records, and one written before the setting existed reads true.
+    if (initialLatestOffsetSeq.isEmpty &&
+        !streamConf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE) &&
+        StaticSidePushdownStartupCheck.keepsEarlierPlan(
+          sparkSessionForStream, planWithDedupKeys, triggerClock.getTimeMillis())) {
+      streamConf.setConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE, true)
+    }
     // Before any source is created, so that a lookup join that cannot be planned stops the query
     // with no source to stop.
     ExternalLookupJoinStartupCheck(sparkSessionForStream, planWithDedupKeys,

@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.catalyst.statsEstimation.StatsTestPlan
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{IntegerType, LongType}
+import org.apache.spark.sql.types.IntegerType
 
 class LeftSemiAntiJoinPushDownSuite extends PlanTest {
 
@@ -672,29 +672,8 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     }
   }
 
-  test("SPARK-63326: a stream-stream LeftSemi join without an equality between its inputs " +
-    "is still pushed to a static side") {
-    // A stream-stream join without an equality predicate can't be planned, so it keeps the
-    // earlier plan, where the join above it is the only stream-stream join.
-    def query(condition: Expression): LogicalPlan = staticRelation($"d".int)
-      .join(streamingRelation($"e".int), joinType = Inner, Some($"d" === $"e"))
-      .join(streamingRelation($"a".int), joinType = LeftSemi, condition = Some(condition))
-      .analyze
-    def pushedDown(condition: Expression): LogicalPlan = staticRelation($"d".int)
-      .join(streamingRelation($"a".int), joinType = LeftSemi, condition = Some(condition))
-      .join(streamingRelation($"e".int), joinType = Inner, Some($"d" === $"e")).analyze
-
-    val range = $"a" > $"d" && $"a" < $"d" + 20
-    comparePlans(Optimize.execute(query(range)), pushedDown(range))
-    // With an equality next to the range, the join stays where it is.
-    val withEquality = $"a" === $"d" && range
-    comparePlans(Optimize.execute(query(withEquality)), query(withEquality))
-  }
-
-  test("SPARK-63326: a stream-stream LeftSemi join whose equalities are with constants is " +
-      "still pushed to a static side") {
-    // The columns k and t of the static side are defined as literals, so the optimizer moves
-    // the equalities with them into filters: a join above would have no equality.
+  test("SPARK-63326: the rule follows only the setting: a stateful LeftSemi join stays above " +
+      "whatever its condition is") {
     def constants: LogicalPlan = staticRelation($"d".int)
       .select($"d", Literal(1).as("k"), Alias(Literal(2) + Literal(3), "t")())
     def query(condition: Expression): LogicalPlan = constants
@@ -704,57 +683,15 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     def pushedDown(condition: Expression): LogicalPlan = constants
       .join(streamingRelation($"a".int), joinType = LeftSemi, condition = Some(condition))
       .join(streamingRelation($"e".int), joinType = Inner, Some($"d" === $"e")).analyze
-
-    val allConstants = $"a" === $"k" && $"a" === $"t"
-    comparePlans(Optimize.execute(query(allConstants)), pushedDown(allConstants))
-    // An equality with a column that is not a constant keeps the join above.
-    val oneKey = $"a" === $"k" && $"a" === $"d"
-    comparePlans(Optimize.execute(query(oneKey)), query(oneKey))
-  }
-
-  test("SPARK-63326: only a column that no expression computes is a join key") {
-    def literal: LogicalPlan = staticRelation($"d".int).select($"d", Literal(1).as("k"))
-    def semiOver(staticSide: LogicalPlan, condition: Expression,
-        right: LogicalPlan = streamingRelation($"a".int)): LogicalPlan = staticSide
-      .join(streamingRelation($"e".int), joinType = Inner, Some($"d" === $"e"))
-      .join(right, joinType = LeftSemi, condition = Some(condition)).analyze
-    // Whether the stateful semi join stays above the stream-static join, or is pushed onto its
-    // static side as before.
-    def staysAbove(query: LogicalPlan): Boolean = Optimize.execute(query)
-      .collectFirst { case j @ Join(_, _, LeftSemi, _, _) => j.isStateful }.get
-
-    // A column that the static side reads unchanged, renames or casts counts as a key.
-    Seq(
-      staticRelation($"d".int).select($"d", $"d".as("k")),
-      staticRelation($"d".int).select($"d", $"d".cast(LongType).as("k"))).foreach { side =>
-      assert(staysAbove(semiOver(side, $"a" === $"k")), side)
-    }
-    // A Union takes its columns from its first child, and no rule folds them, so it counts as
-    // a key although the first child defines it as a literal.
-    def union: LogicalPlan = Union(Seq(literal,
-      staticRelation($"f".int).select($"f".as("d"), $"f".as("k"))))
-    assert(staysAbove(semiOver(union, $"a" === $"k")))
-    // A value that the static side computes might fold into a constant in a later rule, such as
-    // the null check of a column that is not nullable, so it is not a key: the join is pushed
-    // onto the static side as before.
-    Seq(
-      literal,
-      staticRelation($"d".int).select($"d", ($"d" + 1).as("k")),
-      staticRelation($"d".int).select($"d", Coalesce(Seq(Literal(1), $"d")).as("k")),
-      staticRelation($"d".int).select($"d", $"d".isNotNull.cast(IntegerType).as("k")))
-      .foreach { side =>
-        assert(!staysAbove(semiOver(side, $"a" === $"k")), side)
+    // A condition without an equality, and one with constants only: the start of a streaming
+    // query decides whether the join can stay above, and records true if it cannot.
+    Seq($"a" > $"d" && $"a" < $"d" + 20, $"a" === $"k" && $"a" === $"t",
+      $"a" === $"k" && $"a" === $"d").foreach { condition =>
+      comparePlans(Optimize.execute(query(condition)), query(condition))
+      withSQLConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key -> "true") {
+        comparePlans(Optimize.execute(query(condition)), pushedDown(condition))
       }
-    // So is a literal of the null-supplying side of an outer join.
-    def outer: LogicalPlan = staticRelation($"g".int)
-      .join(literal, joinType = LeftOuter, condition = Some($"g" === $"d"))
-      .select($"g".as("d"), $"k")
-    assert(!staysAbove(semiOver(outer, $"a" === $"k")))
-    // A literal column of the right input stays a key: the plan of that input differs between
-    // micro-batches, so the decision does not read it.
-    def literalRight: LogicalPlan = streamingRelation($"b".int).select(Literal(1).as("a"))
-    assert(staysAbove(semiOver(staticRelation($"d".int).select($"d".as("d"), $"d".as("k")),
-      $"a" === $"k", literalRight)))
+    }
   }
 
   test("SPARK-40628: Do not push complex left semi/anti join condition through project") {

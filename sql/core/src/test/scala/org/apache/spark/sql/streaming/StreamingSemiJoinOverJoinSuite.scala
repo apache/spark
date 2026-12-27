@@ -21,7 +21,7 @@ import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan}
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinExec
-import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
+import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StaticSidePushdownStartupCheck}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 
@@ -215,21 +215,171 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
     }
   }
 
-  test("SPARK-63326: a join whose only equality is with a computed value keeps the earlier " +
-      "plan") {
+  // The start of the query checks the plan that keeps the join above, so a key that the query
+  // computes gets the fix when the optimizer leaves it as a key, with `abs(sk)`, or reduces it to
+  // the column, with `sk + 0`.
+  Seq[(String, () => org.apache.spark.sql.Column)](
+    "sk + 0" -> (() => $"sk" + 0),
+    "abs(sk)" -> (() => abs($"sk"))).foreach { case (name, key) =>
+    test(s"SPARK-63326: a join whose key is $name gets the fix") {
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+        withTable("static_t") {
+          Seq((1, 100L)).toDF("sk", "sv").write.saveAsTable("static_t")
+          val static = spark.table("static_t")
+            .select(key().as("sk"), timestamp_seconds($"sv").as("st"))
+          val a = MemoryStream[(Int, Long)]
+          val r = MemoryStream[(Int, Long)]
+          testStream(semiJoinOverStaticJoin(a, r, withEquality, static))(
+            AddData(a, (1, 50L)),
+            AddData(r, (1, 100L)),
+            CheckNewAnswer((1, 100L)),
+            AddData(r, (1, 101L)),
+            CheckNewAnswer(),
+            semiJoinKeepsNoState(expected = false))
+        }
+      }
+    }
+  }
+
+  test("SPARK-63326: a key of a collated string, which the optimizer wraps, gets the fix") {
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      val a = MemoryStream[(String, Long)]
+      val r = MemoryStream[(String, Long)]
+      val static = Seq(("a", 100L)).toDF("sk", "sv")
+        .select(collate($"sk", "UTF8_LCASE").as("sk"), timestamp_seconds($"sv").as("st"))
+      val left = a.toDF().toDF("k", "ts")
+        .select(collate($"k", "UTF8_LCASE").as("k"), $"ts")
+        .join(static, $"k" === $"sk").select($"sk".as("k"), $"st".as("t"))
+      val right = r.toDF().toDF("rk", "rts")
+        .select(collate($"rk", "UTF8_LCASE").as("rk"), timestamp_seconds($"rts").as("rt"))
+        .withWatermark("rt", "10 seconds")
+      val query = left.join(right, expr(withEquality), "left_semi")
+        .select($"k".cast("string"), $"t".cast("long"))
+      testStream(query)(
+        AddData(a, ("A", 50L)),
+        AddData(r, ("a", 105L)),
+        CheckNewAnswer(("a", 100L)),
+        AddData(r, ("A", 106L)),
+        CheckNewAnswer(),
+        AddData(r, ("a", 107L)),
+        CheckNewAnswer(),
+        semiJoinKeepsNoState(expected = false))
+    }
+  }
+
+  test("SPARK-63326: a null-safe key of columns of different types gets the fix") {
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      val a = MemoryStream[(Int, Long)]
+      val r = MemoryStream[(Long, Long)]
+      val static = Seq((1, 100L)).toDF("sk", "sv")
+        .select($"sk", timestamp_seconds($"sv").as("st"))
+      val left = a.toDF().toDF("k", "ts")
+        .join(static, $"k" === $"sk").select($"sk".as("k"), $"st".as("t"))
+      val right = r.toDF().toDF("rk", "rts")
+        .select($"rk", timestamp_seconds($"rts").as("rt")).withWatermark("rt", "10 seconds")
+      val query = left.join(right,
+        expr("k <=> rk AND rt >= t AND rt <= t + interval 20 seconds"), "left_semi")
+        .select($"k", $"t".cast("long"))
+      testStream(query)(
+        AddData(a, (1, 50L)),
+        AddData(r, (1L, 105L)),
+        CheckNewAnswer((1, 100L)),
+        AddData(r, (1L, 106L)),
+        CheckNewAnswer(),
+        AddData(r, (1L, 107L)),
+        CheckNewAnswer(),
+        semiJoinKeepsNoState(expected = false))
+    }
+  }
+
+  test("SPARK-63326: caching and uncaching the static side does not change the stateful join") {
     withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
       withTable("static_t") {
         Seq((1, 100L)).toDF("sk", "sv").write.saveAsTable("static_t")
-        // A computed key might fold into a constant in a later rule, so it does not count.
+        // A computed key: the cached relation hides its expression, and the optimizer sees the
+        // key as a column of it, while the plan without the cache sees the expression.
         val static = spark.table("static_t")
-          .select(($"sk" + 0).as("sk"), timestamp_seconds($"sv").as("st"))
-        val a = MemoryStream[(Int, Long)]
-        val r = MemoryStream[(Int, Long)]
-        testStream(semiJoinOverStaticJoin(a, r, withEquality, static))(
-          AddData(a, (1, 50L)),
-          AddData(r, (1, 100L)),
-          CheckNewAnswer((1, 100L)),
-          semiJoinKeepsNoState(expected = true))
+          .select(abs($"sk").as("sk"), timestamp_seconds($"sv").as("st"))
+        static.cache()
+        try {
+          val a = MemoryStream[(Int, Long)]
+          val r = MemoryStream[(Int, Long)]
+          testStream(semiJoinOverStaticJoin(a, r, withEquality, static))(
+            AddData(a, (1, 50L)),
+            AddData(r, (1, 100L)),
+            CheckNewAnswer((1, 100L)),
+            pinnedStatefulJoin,
+            Execute { _ => static.unpersist(blocking = true) },
+            AddData(r, (1, 101L)),
+            CheckNewAnswer(),
+            pinnedStatefulJoin,
+            // The left row finds the right rows that the join stored before.
+            AddData(a, (1, 60L)),
+            CheckNewAnswer((1, 100L)),
+            pinnedStatefulJoin,
+            Execute { _ => static.cache() },
+            AddData(r, (1, 102L)),
+            CheckNewAnswer(),
+            pinnedStatefulJoin)
+        } finally {
+          static.unpersist(blocking = true)
+        }
+      }
+    }
+  }
+
+  test("SPARK-63326: the start-time decision equals what the plan that keeps the join above " +
+      "does in the first micro-batch") {
+    val noEquality = "rt >= t AND rt <= t + interval 20 seconds"
+    val local = Seq((1, 100L)).toDF("sk", "sv")
+    // The static side, the condition and whether the query keeps the earlier plan.
+    val shapes = Seq[(String, () => DataFrame, String, Boolean)](
+      ("a plain key", () => local.select($"sk", timestamp_seconds($"sv").as("st")),
+        withEquality, false),
+      ("an abs key", () => local.select(abs($"sk").as("sk"), timestamp_seconds($"sv").as("st")),
+        withEquality, false),
+      ("literal keys", () => spark.range(3).select(lit(1).as("sk"),
+        timestamp_seconds(lit(100L)).as("st")), withEquality, true),
+      ("a null check key", () => spark.range(3).select($"id".isNotNull.cast("int").as("sk"),
+        timestamp_seconds(lit(100L)).as("st")), withEquality, true),
+      ("a coalesce key", () => spark.range(3).select(coalesce(lit(1), $"id".cast("int")).as("sk"),
+        timestamp_seconds(lit(100L)).as("st")), withEquality, true),
+      ("no equality", () => local.select($"sk", timestamp_seconds($"sv").as("st")),
+        noEquality, true))
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      shapes.foreach { case (name, static, condition, expected) =>
+        withTempDir { dir =>
+          val a = MemoryStream[(Int, Long)]
+          val r = MemoryStream[(Int, Long)]
+          val query = semiJoinOverStaticJoin(a, r, condition, static())
+          val verdict = StaticSidePushdownStartupCheck.keepsEarlierPlan(
+            spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession],
+            query.queryExecution.analyzed, System.currentTimeMillis())
+          assert(verdict === expected, name)
+          def run(): Boolean = {
+            val q = query.writeStream.option("checkpointLocation", dir.getCanonicalPath)
+              .foreachBatch { (d: DataFrame, _: Long) => d.collect(); () }.start()
+            try {
+              a.addData((1, 50L))
+              r.addData((1, 100L))
+              q.processAllAvailable()
+              true
+            } catch {
+              case _: StreamingQueryException => false
+            } finally {
+              q.stop()
+            }
+          }
+          assert(run(), name)
+          // The query recorded the decision. Record false, so that a restart plans the join above
+          // in its first micro-batch, as the plan that the decision is about, and see whether
+          // the plan runs.
+          val recorded = if (expected) "true" else "false"
+          rewriteOffsetLog(dir) { content =>
+            content.replace(s""""$key":"$recorded"""", s""""$key":"false"""")
+          }
+          assert(run() === !expected, name)
+        }
       }
     }
   }

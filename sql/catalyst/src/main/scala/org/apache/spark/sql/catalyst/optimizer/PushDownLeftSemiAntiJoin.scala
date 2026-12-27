@@ -18,7 +18,6 @@
 package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -215,71 +214,6 @@ object PushLeftSemiLeftAntiThroughJoin extends Rule[LogicalPlan] with PredicateH
   }
 
   /**
-   * Whether `join` has an equality between a column of each input that `StreamingJoinStrategy`
-   * can plan a stream-stream join with, in the plan as it stands at the end of the optimizer's
-   * rewrites. Only an equality whose left side is a column that no later rule can turn into a
-   * constant counts, for the optimizer moves an equality with a constant into a filter, which
-   * leaves a join above without a key, so the query would stop at its first micro-batch. The
-   * rule decides before later rules fold expressions in the same iteration, so it counts a column
-   * only when no expression computes it: see [[isPlainColumn]]. Every other equality, which
-   * might fold, is not counted, and the join keeps the earlier plan. The right input is not
-   * read: its plan differs between micro-batches, for example when its source has no data, so a
-   * decision that depended on it could change the stateful operators from one micro-batch to the
-   * next.
-   */
-  private def hasPlainEquiJoinKey(join: Join): Boolean = {
-    ExtractEquiJoinKeys.unapply(join).exists {
-      case (_, leftKeys, _, _, _, left, _, _) =>
-        leftKeys.exists(key => withoutCasts(key) match {
-          // The key of a null-safe equality, which `ExtractEquiJoinKeys` writes as `coalesce`.
-          case Coalesce(Seq(a: Attribute, _: Literal)) => isPlainColumn(a, left)
-          case a: Attribute => isPlainColumn(a, left)
-          case _ => false
-        })
-    }
-  }
-
-  private def withoutCasts(e: Expression): Expression = e match {
-    case c: Cast => withoutCasts(c.child)
-    case other => other
-  }
-
-  /**
-   * Whether `attribute` of the output of `plan` is a column that the operators of `plan` pass on
-   * unchanged, renamed or only cast, from a relation or a local collection, or that a Union, a
-   * streaming aggregation or a stream-stream join outputs: `FoldablePropagation` passes no
-   * foldable column through them, and no rule turns such a column into a literal. A column that
-   * a projection, an aggregation, a window, a generator or another operator computes in any
-   * other way, or that is a literal, is not plain: it might become a constant through a later
-   * rule, such as the null check of a column that is not nullable, which `NullPropagation`
-   * folds.
-   */
-  private def isPlainColumn(attribute: Attribute, plan: LogicalPlan): Boolean = plan match {
-    case _: Union => plan.outputSet.contains(attribute)
-    case a: Aggregate if a.isStreaming => plan.outputSet.contains(attribute)
-    case j: Join if j.isStateful => plan.outputSet.contains(attribute)
-    case p: Project =>
-      p.projectList.collectFirst {
-        case e: NamedExpression if e.exprId == attribute.exprId => e
-      }.exists {
-        case a: Alias => withoutCasts(a.child) match {
-          case input: Attribute => isPlainColumn(input, p.child)
-          case _ => false
-        }
-        case input: Attribute => isPlainColumn(input, p.child)
-        case _ => false
-      }
-    case j: Join =>
-      // The join passes on the columns of its inputs.
-      j.children.find(_.outputSet.contains(attribute)).exists(isPlainColumn(attribute, _))
-    case u: UnaryNode if !u.isInstanceOf[Aggregate] && !u.isInstanceOf[Window] &&
-        !u.isInstanceOf[Expand] && !u.isInstanceOf[Generate] =>
-      u.child.outputSet.contains(attribute) && isPlainColumn(attribute, u.child)
-    case l: LeafNode => l.outputSet.contains(attribute)
-    case _ => false
-  }
-
-  /**
    * Determine which side of the join a LeftSemi/LeftAnti join can be pushed to.
    */
   private def pushTo(leftChild: Join, rightChild: LogicalPlan, joinCond: Option[Expression]) = {
@@ -338,18 +272,16 @@ object PushLeftSemiLeftAntiThroughJoin extends Rule[LogicalPlan] with PredicateH
       // Keep such a join where it is. The streaming checks reject a left anti join whose right
       // input is streaming, so for a left anti join this condition covers only plans those
       // checks reject.
-      // A query restarted from a checkpoint written before
-      // `spark.sql.optimizer.canPushStatefulJoinToStaticSide` existed reads it as true and so
-      // still moves the join, keeping the plan its state was written for. A join without an
-      // equality between its inputs also keeps the earlier plan, as a stream-stream join needs
-      // one to be planned (see `StreamingJoinStrategy`) and the query would otherwise stop at
-      // its first micro-batch. An equality with a value that the query computes, which a later rule
-      // might fold into a constant, such as a literal column of the static side or the null
-      // check of a column that is not nullable, is not one: the optimizer moves it into a
-      // filter, so only an equality with a column that no expression computes counts.
+      // The rule follows the setting `spark.sql.optimizer.canPushStatefulJoinToStaticSide`, which
+      // the streaming query decides once, when a new query starts, and records in its offset log:
+      // a query restarted from a checkpoint written before the setting existed reads it as true
+      // and so still moves the join, keeping the plan its state was written for. A new query
+      // records true, and keeps the earlier plan too, when the plan that keeps the join above
+      // cannot run, because a stream-stream join without an equality can't be planned (see
+      // `StaticSidePushdownStartupCheck`). The plan of a micro-batch, which can differ, for
+      // example when a cache entry replaces a static subtree, plays no part here.
       val isStatefulJoin = j.isStateful &&
-        !conf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE) &&
-        hasPlainEquiJoinKey(j)
+        !conf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE)
 
       action match {
         case PushdownDirection.TO_LEFT_BRANCH
