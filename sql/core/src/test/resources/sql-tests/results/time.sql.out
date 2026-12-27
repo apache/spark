@@ -74,7 +74,7 @@ struct<to_time(00:00:00.1234567):time(6),to_time(00:00:00.123456789, HH:mm:ss.SS
 -- !query
 select try_to_time('00:00:00.123456789')
 -- !query schema
-struct<try_to_time(to_time(00:00:00.123456789)):time(6)>
+struct<try_to_time(00:00:00.123456789):time(6)>
 -- !query output
 00:00:00.123456
 
