@@ -1053,6 +1053,9 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
         val inputs = Seq(
           sqlRelation(s"SELECT $literal IS NULL"),
           sqlRelation(s"WITH c AS (SELECT $literal AS u) SELECT u IS NULL FROM c"),
+          sqlRelation(s"SELECT count(*) OVER w FROM range(3) WINDOW w AS (PARTITION BY $literal)"),
+          sqlRelation(
+            s"SELECT count(*) OVER w FROM range(3) WINDOW w AS (ORDER BY (SELECT $literal))"),
           sqlRelation(
             s"SELECT (WITH c AS (WITH d AS (SELECT $literal AS u) SELECT * FROM d) " +
               "SELECT u IS NULL FROM c)"),
@@ -1063,13 +1066,26 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
           holder.usePlanCache(rel, cachePlan = true) { r =>
             withSQLConf(flag -> "true") { planner.transformRelation(r) }
           }
-          val err = intercept[AnalysisException](planner.transformRelation(rel, cachePlan = true))
-          assert(err.getCondition === "UNSUPPORTED_TYPED_LITERAL")
+          withClue(s"Input $index: ") {
+            val err = intercept[AnalysisException](planner.transformRelation(rel, cachePlan = true))
+            assert(err.getCondition === "UNSUPPORTED_TYPED_LITERAL")
+          }
         }
 
         val ordinary = withId(project("n IS NULL"), inputs.length)
         val plan = planner.transformRelation(ordinary, cachePlan = true)
         assert(planner.transformRelation(ordinary, cachePlan = true) eq plan)
+
+        val window = withId(
+          sqlRelation("SELECT count(*) OVER w FROM range(3) WINDOW w AS (PARTITION BY id)"),
+          inputs.length + 1)
+        val disabled = planner.transformRelation(window, cachePlan = true)
+        assert(planner.transformRelation(window, cachePlan = true) eq disabled)
+        withSQLConf(flag -> "true") {
+          val enabled = planner.transformRelation(window, cachePlan = true)
+          assert(!(enabled eq disabled))
+          assert(planner.transformRelation(window, cachePlan = true) eq enabled)
+        }
       }
     } finally {
       holder.close()

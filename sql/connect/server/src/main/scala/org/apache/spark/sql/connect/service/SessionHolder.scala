@@ -34,8 +34,8 @@ import org.apache.spark.api.python.PythonFunction.PythonAccumulator
 import org.apache.spark.connect.proto
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.DataFrame
-import org.apache.spark.sql.catalyst.expressions.{Expression, StructFieldsOperation, WindowFrame, WindowSpecDefinition}
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnresolvedWith}
+import org.apache.spark.sql.catalyst.expressions.{Expression, StructFieldsOperation, SubqueryExpression, WindowFrame, WindowSpecDefinition}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnresolvedWith, WithWindowDefinition}
 import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connect.IllegalStateErrors
@@ -632,7 +632,7 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
     lazy val isDataSourceRead = rel.hasRead && rel.getRead.hasDataSource
 
     // Skip insertion if the preview changed during resolution. If it changed and changed
-    // back, even an unresolved plan or a parsed WITH definition can hold a resolved UUID
+    // back, even an unresolved plan or a parsed WITH or WINDOW clause can hold a UUID
     // literal. Check resolved expressions on every node and outputs on resolved nodes only.
     // If resolution or type inspection throws, require the preview for reuse as for a UUID.
     // Other plans retain the preview setting recorded at lookup.
@@ -693,9 +693,14 @@ object SessionHolder {
     def hasUuid(node: LogicalPlan): Boolean =
       node.expressions.exists(_.exists(hasUuidValue)) ||
         (node.resolved && node.output.exists(hasUuidValue)) || (node match {
-          // Parsed WITH definitions are outside children and subqueries. Other inner
-          // children, such as the display plan of a CommandResult, are not query inputs.
+          // WITH definitions are outside children and subqueries. The map of WINDOW
+          // definitions is absent from both QueryPlan.expressions and its subqueries.
           case w: UnresolvedWith => w.cteRelations.exists(cte => containsUuid(cte.plan))
+          case w: WithWindowDefinition =>
+            w.windowDefinitions.values.exists(_.exists {
+              case s: SubqueryExpression => containsUuid(s.plan)
+              case e => hasUuidValue(e)
+            })
           case _ => false
         })
 
