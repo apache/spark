@@ -60,7 +60,7 @@ import org.apache.spark.sql.execution.streaming.sources.{RateStreamProvider, Tex
 import org.apache.spark.sql.internal.{SessionStateHelper, SQLConf}
 import org.apache.spark.sql.sources._
 import org.apache.spark.sql.streaming.OutputMode
-import org.apache.spark.sql.types.{DataType, StructField, StructType}
+import org.apache.spark.sql.types.{DataType, StructField, StructType, UuidType}
 import org.apache.spark.sql.util.SchemaUtils
 import org.apache.spark.util.{HadoopFSUtils, ThreadUtils, Utils}
 import org.apache.spark.util.ArrayImplicits._
@@ -353,7 +353,7 @@ case class DataSource(
         disallowWritingIntervals(schema, fileFormat.toString, forbidAnsiIntervals = false)
         // Like batch writes, check empty schemas only when writing to a path, not to a table.
         if (catalogTable.isEmpty) {
-          DataSource.validateSchema(fileFormat.toString, schema, conf)
+          validateFileSchema(fileFormat, schema)
         }
         val path = makeQualified(new Path(caseInsensitiveOptions.getOrElse("path", {
           throw QueryExecutionErrors.dataPathNotSpecifiedError()
@@ -593,6 +593,19 @@ case class DataSource(
     }
   }
 
+  private def validateFileSchema(format: FileFormat, schema: StructType): Unit = {
+    // A UUID directory value is written as text independently of the file format. Only exclude
+    // declared UUID partitions, so a disabled preview still fails before an overwrite.
+    val fileSchema = if (partitionColumns.nonEmpty && conf.isUuidTypeEnabled) {
+      StructType(schema.filterNot { f =>
+        f.dataType == UuidType && partitionColumns.exists(equality(_, f.name))
+      })
+    } else {
+      schema
+    }
+    DataSource.validateSchema(format.toString, fileSchema, conf)
+  }
+
   /**
    * Returns a logical plan to write the given [[LogicalPlan]] out to this [[DataSource]].
    */
@@ -608,7 +621,7 @@ case class DataSource(
         SaveIntoDataSourceCommand(data, dataSource, caseInsensitiveOptions, mode)
       case format: FileFormat =>
         disallowWritingIntervals(data.schema, format.toString, forbidAnsiIntervals = false)
-        DataSource.validateSchema(format.toString, data.schema, conf)
+        validateFileSchema(format, data.schema)
         planForWritingFileFormat(format, mode, data)
       case _ => throw SparkException.internalError(
         s"${providingClass.getCanonicalName} does not allow create table as select.")

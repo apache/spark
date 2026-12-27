@@ -26,12 +26,17 @@ import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
-import org.apache.spark.sql.types.{CharType, DataType, StringType, StructField, StructType, VarcharType}
+import org.apache.spark.sql.types.{CharType, DataType, StringType, StructField, StructType, UuidType, VarcharType}
 import org.apache.spark.unsafe.types.UTF8String
 
 private[sql] object PartitioningUtils {
 
   def castPartitionSpec(value: String, dt: DataType, conf: SQLConf): Expression = {
+    // A static partition spec carries the directory value as text, even for a typed column.
+    // Decode UUIDs explicitly, without permitting implicit STRING assignments in the query.
+    if (dt == UuidType) {
+      return Cast(Literal(value), UuidType, ansiEnabled = true)
+    }
     conf.storeAssignmentPolicy match {
       // SPARK-30844: try our best to follow StoreAssignmentPolicy for static partition
       // values but not completely follow because we can't do static type checking due to

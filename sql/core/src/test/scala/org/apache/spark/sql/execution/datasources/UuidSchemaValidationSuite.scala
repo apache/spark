@@ -17,10 +17,8 @@
 
 package org.apache.spark.sql.execution.datasources
 
-import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
-import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType,
-  CatalogUtils}
+import org.apache.spark.SparkRuntimeException
+import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions.{ExprUtils, Literal, UuidAsStringTestUDT}
 import org.apache.spark.sql.connector.write.LogicalWriteInfoImpl
 import org.apache.spark.sql.execution.datasources.json.JsonFileFormat
@@ -154,54 +152,152 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("SPARK-62609: UUID columns cannot be used as partition columns") {
+  private val partitionId = "00112233-4455-6677-8899-aabbccddeeff"
+
+  test("SPARK-62609: file partitions preserve UUIDs only with a declared schema") {
+    val id = java.util.UUID.fromString(partitionId)
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
-      withTable("t") {
-        Seq(
-          "CREATE TABLE t (id BIGINT, p UUID) USING parquet PARTITIONED BY (p)",
-          "CREATE TABLE t USING parquet PARTITIONED BY (p) AS " +
-            "SELECT 1L AS id, CAST(NULL AS UUID) AS p").foreach { statement =>
-          checkError(
-            exception = intercept[AnalysisException](sql(statement)),
-            condition = "INVALID_PARTITION_COLUMN_DATA_TYPE",
-            parameters = Map("type" -> "\"UUID\""))
-          assert(!spark.catalog.tableExists("t"))
+      for (format <- Seq("parquet", "json", "csv")) {
+        withTempPath { dir =>
+          val path = dir.getCanonicalPath
+          val df = sql(s"SELECT 1L AS i, UUID '$id' AS p UNION ALL SELECT 2L, NULL")
+          df.write.format(format).partitionBy("p").save(path)
+          val names = dir.listFiles().filter(_.isDirectory).map(_.getName).toSet
+          assert(names == Set(s"p=$id", "p=__HIVE_DEFAULT_PARTITION__"))
+          val read = spark.read.format(format).schema(df.schema).load(path)
+          checkAnswer(read, Seq(Row(1L, id), Row(2L, null)))
+          checkAnswer(read.where(s"p = UUID '$id'"), Row(1L, id))
+          checkAnswer(read.where("p IS NULL"), Row(2L, null))
+          val inferred = spark.read.format(format).load(path)
+          assert(inferred.schema("p").dataType == StringType)
+          checkAnswer(inferred.select("p"), Seq(Row(id.toString), Row(null)))
         }
       }
     }
   }
 
-  test("SPARK-62609: file writes check UUID partition columns before deleting existing data") {
-    withSQLConf(
-        SQLConf.UUID_TYPE_ENABLED.key -> "true",
-        SQLConf.PARTITION_OVERWRITE_MODE.key -> "static") {
+  test("SPARK-62609: ORC readers obtain UUID partitions from the directory") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       withTempPath { dir =>
-        withTable("t") {
-          spark.range(3).write.parquet(dir.getCanonicalPath)
-          // DDL rejects a UUID partition column, so register the table directly to reach the
-          // write path.
-          spark.sessionState.catalog.createTable(
-            CatalogTable(
-              identifier = TableIdentifier("t"),
-              tableType = CatalogTableType.EXTERNAL,
-              storage = CatalogStorageFormat.empty.copy(
-                locationUri = Some(CatalogUtils.stringToURI(dir.getCanonicalPath))),
-              schema = new StructType().add("id", LongType).add("p", UuidType),
-              provider = Some("parquet"),
-              partitionColumnNames = Seq("p"),
-              tracksPartitionsInCatalog = true),
-            ignoreIfExists = false)
-          checkError(
-            exception = intercept[AnalysisException] {
-              sql("INSERT OVERWRITE TABLE t SELECT 3L, CAST(NULL AS UUID)")
-            },
-            condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
-            parameters = Map(
-              "columnName" -> "`p`",
-              "columnType" -> "\"UUID\"",
-              "format" -> "Parquet"))
-          checkAnswer(spark.read.parquet(dir.getCanonicalPath), spark.range(3).toDF())
+        val id = java.util.UUID.fromString(partitionId)
+        val input = sql(s"SELECT 1L AS i, 2L AS j, UUID '$id' AS p UNION ALL SELECT 3L, 4L, NULL")
+        input.write.partitionBy("p").orc(dir.getCanonicalPath)
+        for (v1 <- Seq("orc", ""); vectorized <- Seq("true", "false")) {
+          withSQLConf(
+              SQLConf.USE_V1_SOURCE_LIST.key -> v1,
+              SQLConf.ORC_VECTORIZED_READER_ENABLED.key -> vectorized) {
+            val df = spark.read.schema(input.schema).orc(dir.getCanonicalPath)
+            checkAnswer(df.select("j", "p"), Seq(Row(2L, id), Row(4L, null)))
+            checkAnswer(df.where(s"p = UUID '$id'").select("i"), Row(1L))
+          }
         }
+      }
+    }
+  }
+
+  test("SPARK-62609: UUID partitions in CREATE TABLE, inserts and CTAS") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTable("t", "ct") {
+        val id = java.util.UUID.fromString(partitionId)
+        sql("CREATE TABLE t (i BIGINT, p UUID) USING parquet PARTITIONED BY (p)")
+        sql(s"INSERT INTO t SELECT 1L, UUID '$id'")
+        sql("INSERT INTO t SELECT 2L, CAST(NULL AS UUID)")
+        checkAnswer(sql("SELECT * FROM t"), Seq(Row(1L, id), Row(2L, null)))
+        checkAnswer(sql(s"SELECT i FROM t WHERE p = UUID '$id'"), Row(1L))
+        sql("CREATE TABLE ct USING parquet PARTITIONED BY (p) AS SELECT * FROM t")
+        checkAnswer(sql("SELECT * FROM ct"), Seq(Row(1L, id), Row(2L, null)))
+        checkAnswer(sql("SHOW PARTITIONS ct"),
+          Seq(Row(s"p=$id"), Row("p=__HIVE_DEFAULT_PARTITION__")))
+      }
+    }
+  }
+
+  test("SPARK-62609: static UUID partition specs use canonical paths") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val compact = "00112233445566778899AABBCCDDEEFF"
+      withTable("t", "copy") {
+        sql("CREATE TABLE t (i BIGINT, p UUID) USING csv PARTITIONED BY (p)")
+        sql(s"INSERT INTO t PARTITION (p='$compact') SELECT 1L")
+        checkAnswer(sql("SHOW PARTITIONS t"), Row(s"p=$partitionId"))
+        sql(s"INSERT OVERWRITE t PARTITION (p='$compact') SELECT 2L")
+        checkAnswer(sql("SELECT * FROM t"), Row(2L, java.util.UUID.fromString(partitionId)))
+        sql("INSERT INTO t PARTITION (p=NULL) SELECT 3L")
+        checkAnswer(sql("SELECT i FROM t WHERE p IS NULL"), Row(3L))
+        for (policy <- Seq("ANSI", "STRICT", "LEGACY")) {
+          withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> policy) {
+            intercept[AnalysisException] {
+              sql(s"INSERT INTO t SELECT 4L, '$compact'")
+            }
+          }
+        }
+        sql("CREATE TABLE copy LIKE t USING csv")
+        assert(spark.table("copy").schema("p").dataType == UuidType)
+      }
+    }
+  }
+
+  test("SPARK-62609: UUID partition parsing follows partition validation in both ANSI modes") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTempDir { dir =>
+        val path = dir.getCanonicalPath
+        val compact = "00112233445566778899AABBCCDDEEFF"
+        spark.range(1).write.parquet(s"$path/p=$compact")
+        val schema = new StructType().add("id", LongType).add("p", UuidType)
+        def read: DataFrame = spark.read.schema(schema).parquet(path)
+        checkAnswer(read, Row(0L, java.util.UUID.fromString(partitionId)))
+        withSQLConf(
+            SQLConf.UUID_TYPE_ENABLED.key -> "false",
+            SQLConf.VALIDATE_PARTITION_COLUMNS.key -> "false") {
+          checkError(
+            exception = intercept[AnalysisException](read.collect()),
+            condition = "UNSUPPORTED_UUID_TYPE")
+        }
+        spark.range(1, 2).write.parquet(s"$path/p=bad")
+        for (ansi <- Seq("true", "false")) {
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+            withSQLConf(SQLConf.VALIDATE_PARTITION_COLUMNS.key -> "true") {
+              checkError(
+                exception = intercept[SparkRuntimeException](read.collect()),
+                condition = "INVALID_PARTITION_VALUE",
+                parameters = Map("value" -> "'bad'", "columnName" -> "`p`",
+                  "dataType" -> "\"UUID\""))
+            }
+            withSQLConf(SQLConf.VALIDATE_PARTITION_COLUMNS.key -> "false") {
+              checkAnswer(read, Seq(Row(0L, java.util.UUID.fromString(partitionId)), Row(1L, null)))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: disabled UUID partitions fail before overwrite") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      spark.range(3).write.parquet(path)
+      val df = withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+        sql(s"SELECT 3L AS id, UUID '$partitionId' AS p")
+      }
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+        intercept[AnalysisException] {
+          df.write.mode("overwrite").partitionBy("p").parquet(path)
+        }
+        checkAnswer(spark.read.parquet(path), spark.range(3).toDF())
+      }
+    }
+  }
+
+  test("SPARK-62609: a UUID partition does not enable UUID data in unsupported formats") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        spark.range(2).write.csv(path)
+        val input = sql(s"SELECT UUID '$partitionId' AS p, CAST(NULL AS UUID) AS value")
+        val error = intercept[AnalysisException] {
+          input.write.mode("overwrite").partitionBy("p").csv(path)
+        }
+        assert(error.getCondition == "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE")
+        checkAnswer(spark.read.csv(path), Seq(Row("0"), Row("1")))
       }
     }
   }
