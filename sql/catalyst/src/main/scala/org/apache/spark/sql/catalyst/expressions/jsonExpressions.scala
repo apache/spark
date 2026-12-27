@@ -45,6 +45,36 @@ import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
 
+private object JsonSchemaChecks {
+  /**
+   * `JSON_ARRAY` / `JSON_OBJECT` / `JSON_QUERY` return a JSON fragment as text, so RETURNING is
+   * restricted to a plain STRING: `CharType` / `VarcharType` extend `StringType` but carry a
+   * length that these functions do not enforce. The parser normalizes a SQL `CHAR`/`VARCHAR`
+   * RETURNING to STRING before construction; this guards raw types from direct Catalyst
+   * construction.
+   */
+  def isPlainStringReturningType(dt: DataType): Boolean = dt match {
+    case _: CharType | _: VarcharType => false
+    case _: StringType => true
+    case _ => false
+  }
+
+  /**
+   * Whether `dt` contains a spatial atomic (`GEOMETRY` / `GEOGRAPHY`) in a position that
+   * `JacksonGenerator` would have to serialize. The traversal mirrors `verifyType`: it descends
+   * into struct fields, array elements, and map *values* (map keys are written as JSON field
+   * names, so a spatial key is fine) and unwraps UDTs.
+   */
+  def containsUnsupportedJsonType(dt: DataType): Boolean = dt match {
+    case _: GeometryType | _: GeographyType => true
+    case st: StructType => st.exists(f => containsUnsupportedJsonType(f.dataType))
+    case at: ArrayType => containsUnsupportedJsonType(at.elementType)
+    case mt: MapType => containsUnsupportedJsonType(mt.valueType)
+    case udt: UserDefinedType[_] => containsUnsupportedJsonType(udt.sqlType)
+    case _ => false
+  }
+}
+
 /**
  * Extracts json object from a json string based on json path specified, and returns json string
  * of the extracted json object. It will return null if the input json string is invalid.
@@ -1268,11 +1298,8 @@ object JsonQuery {
    * rejected: the parser normalizes a SQL `CHAR`/`VARCHAR` RETURNING to STRING before construction,
    * and this guards a raw `CharType`/`VarcharType` supplied by direct Catalyst construction.
    */
-  def isValidReturningType(dt: DataType): Boolean = dt match {
-    case _: CharType | _: VarcharType => false
-    case _: StringType => true
-    case _ => false
-  }
+  def isValidReturningType(dt: DataType): Boolean =
+    JsonSchemaChecks.isPlainStringReturningType(dt)
 }
 
 /**
@@ -1740,36 +1767,11 @@ case class JsonArray(
 }
 
 object JsonArray {
-  /**
-   * `JSON_ARRAY` returns JSON text, so RETURNING is restricted to a plain STRING (VARIANT is
-   * deferred). `CharType` / `VarcharType` extend `StringType` but carry a length that `JSON_ARRAY`
-   * does not enforce -- it serializes the fragment itself without a length-checking cast -- so they
-   * are rejected: the parser normalizes a SQL `CHAR`/`VARCHAR` RETURNING to STRING before
-   * construction, and this guards a raw `CharType`/`VarcharType` supplied by direct Catalyst
-   * construction.
-   */
-  def isValidReturningType(dt: DataType): Boolean = dt match {
-    case _: CharType | _: VarcharType => false
-    case _: StringType => true
-    case _ => false
-  }
+  def isValidReturningType(dt: DataType): Boolean =
+    JsonSchemaChecks.isPlainStringReturningType(dt)
 
-  /**
-   * Whether `dt` contains a spatial atomic (`GEOMETRY` / `GEOGRAPHY`) in a position that
-   * `JacksonGenerator` would have to serialize. These are `AtomicType`s that
-   * `JacksonUtils.verifyType` accepts but the JSON writer has no serializer for, so they must be
-   * rejected at analysis. The traversal mirrors `verifyType`: it descends into struct fields, array
-   * elements, and map *values* (map keys are written as JSON field names, so a spatial key is fine)
-   * and unwraps UDTs.
-   */
-  def containsUnsupportedJsonType(dt: DataType): Boolean = dt match {
-    case _: GeometryType | _: GeographyType => true
-    case st: StructType => st.exists(f => containsUnsupportedJsonType(f.dataType))
-    case at: ArrayType => containsUnsupportedJsonType(at.elementType)
-    case mt: MapType => containsUnsupportedJsonType(mt.valueType)
-    case udt: UserDefinedType[_] => containsUnsupportedJsonType(udt.sqlType)
-    case _ => false
-  }
+  def containsUnsupportedJsonType(dt: DataType): Boolean =
+    JsonSchemaChecks.containsUnsupportedJsonType(dt)
 }
 
 /**
@@ -2850,19 +2852,8 @@ case class JsonObjectExpr(
 }
 
 object JsonObjectExpr {
-  /**
-   * `JSON_OBJECT` returns JSON text, so RETURNING is restricted to a plain STRING (VARIANT is
-   * deferred). `CharType` / `VarcharType` extend `StringType` but carry a length that `JSON_OBJECT`
-   * does not enforce -- it serializes the fragment itself without a length-checking cast -- so they
-   * are rejected: the parser normalizes a SQL `CHAR`/`VARCHAR` RETURNING to STRING before
-   * construction, and this guards a raw `CharType`/`VarcharType` supplied by direct Catalyst
-   * construction.
-   */
-  def isValidReturningType(dataType: DataType): Boolean = dataType match {
-    case _: CharType | _: VarcharType => false
-    case _: StringType => true
-    case _ => false
-  }
+  def isValidReturningType(dataType: DataType): Boolean =
+    JsonSchemaChecks.isPlainStringReturningType(dataType)
 
   /**
    * The nested JSON constructor a value would be spliced raw from, seen through a pass-through
@@ -2879,20 +2870,6 @@ object JsonObjectExpr {
     case _ => None
   }
 
-  /**
-   * Whether `dt` contains a spatial atomic (`GEOMETRY` / `GEOGRAPHY`) in a position that
-   * `JacksonGenerator` would have to serialize. These are `AtomicType`s that
-   * `JacksonUtils.verifyType` accepts but the JSON writer has no serializer for, so they must be
-   * rejected at analysis. The traversal mirrors `verifyType`: it descends into struct fields, array
-   * elements, and map *values* (map keys are written as JSON field names, so a spatial key is fine)
-   * and unwraps UDTs.
-   */
-  def containsUnsupportedJsonType(dt: DataType): Boolean = dt match {
-    case _: GeometryType | _: GeographyType => true
-    case st: StructType => st.exists(f => containsUnsupportedJsonType(f.dataType))
-    case at: ArrayType => containsUnsupportedJsonType(at.elementType)
-    case mt: MapType => containsUnsupportedJsonType(mt.valueType)
-    case udt: UserDefinedType[_] => containsUnsupportedJsonType(udt.sqlType)
-    case _ => false
-  }
+  def containsUnsupportedJsonType(dt: DataType): Boolean =
+    JsonSchemaChecks.containsUnsupportedJsonType(dt)
 }

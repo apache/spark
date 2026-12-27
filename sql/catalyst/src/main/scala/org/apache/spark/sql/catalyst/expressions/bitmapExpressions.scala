@@ -25,8 +25,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCo
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.trees.UnaryLike
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.TypeUtils._
-import org.apache.spark.sql.errors.QueryExecutionErrors
+import org.apache.spark.sql.errors.{QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.types.{AbstractDataType, BinaryType, DataType, LongType, StructType}
 
 @ExpressionDescription(
@@ -127,21 +126,8 @@ case class BitmapBitPosition(child: Expression)
 case class BitmapCount(child: Expression)
   extends UnaryExpression with RuntimeReplaceable {
 
-  override def checkInputDataTypes(): TypeCheckResult = {
-    if (child.dataType != BinaryType) {
-      DataTypeMismatch(
-        errorSubClass = "UNEXPECTED_INPUT_TYPE",
-        messageParameters = Map(
-          "paramIndex" -> ordinalNumber(0),
-          "requiredType" -> toSQLType(BinaryType),
-          "inputSql" -> toSQLExpr(child),
-          "inputType" -> toSQLType(child.dataType)
-        )
-      )
-    } else {
-      TypeCheckSuccess
-    }
-  }
+  override def checkInputDataTypes(): TypeCheckResult =
+    BitmapExpressionsSupport.checkBinaryInput(child)
 
   override def dataType: DataType = LongType
 
@@ -498,21 +484,8 @@ case class BitmapOrAgg(child: Expression,
     this(child = child, mutableAggBufferOffset = 0, inputAggBufferOffset = 0)
   }
 
-  override def checkInputDataTypes(): TypeCheckResult = {
-    if (child.dataType != BinaryType) {
-      DataTypeMismatch(
-        errorSubClass = "UNEXPECTED_INPUT_TYPE",
-        messageParameters = Map(
-          "paramIndex" -> ordinalNumber(0),
-          "requiredType" -> toSQLType(BinaryType),
-          "inputSql" -> toSQLExpr(child),
-          "inputType" -> toSQLType(child.dataType)
-        )
-      )
-    } else {
-      TypeCheckSuccess
-    }
-  }
+  override def checkInputDataTypes(): TypeCheckResult =
+    BitmapExpressionsSupport.checkBinaryInput(child)
 
   override def dataType: DataType = BinaryType
 
@@ -597,19 +570,8 @@ case class BitmapAndAgg(
     this(child = child, mutableAggBufferOffset = 0, inputAggBufferOffset = 0)
   }
 
-  override def checkInputDataTypes(): TypeCheckResult = {
-    if (child.dataType != BinaryType) {
-      DataTypeMismatch(
-        errorSubClass = "UNEXPECTED_INPUT_TYPE",
-        messageParameters = Map(
-          "paramIndex" -> ordinalNumber(0),
-          "requiredType" -> toSQLType(BinaryType),
-          "inputSql" -> toSQLExpr(child),
-          "inputType" -> toSQLType(child.dataType)))
-    } else {
-      TypeCheckSuccess
-    }
-  }
+  override def checkInputDataTypes(): TypeCheckResult =
+    BitmapExpressionsSupport.checkBinaryInput(child)
 
   override def dataType: DataType = BinaryType
 
@@ -695,19 +657,8 @@ case class BitmapXorAgg(
     this(child = child, mutableAggBufferOffset = 0, inputAggBufferOffset = 0)
   }
 
-  override def checkInputDataTypes(): TypeCheckResult = {
-    if (child.dataType != BinaryType) {
-      DataTypeMismatch(
-        errorSubClass = "UNEXPECTED_INPUT_TYPE",
-        messageParameters = Map(
-          "paramIndex" -> ordinalNumber(0),
-          "requiredType" -> toSQLType(BinaryType),
-          "inputSql" -> toSQLExpr(child),
-          "inputType" -> toSQLType(child.dataType)))
-    } else {
-      TypeCheckSuccess
-    }
-  }
+  override def checkInputDataTypes(): TypeCheckResult =
+    BitmapExpressionsSupport.checkBinaryInput(child)
 
   override def dataType: DataType = BinaryType
 
@@ -758,5 +709,24 @@ case class BitmapXorAgg(
 
   override def eval(buffer: InternalRow): Any = {
     buffer.getBinary(mutableAggBufferOffset)
+  }
+}
+
+
+private object BitmapExpressionsSupport extends QueryErrorsBase {
+  def checkBinaryInput(child: Expression): TypeCheckResult = {
+    if (child.dataType != BinaryType) {
+      DataTypeMismatch(
+        errorSubClass = "UNEXPECTED_INPUT_TYPE",
+        messageParameters = Map(
+          "paramIndex" -> ordinalNumber(0),
+          "requiredType" -> toSQLType(BinaryType),
+          "inputSql" -> toSQLExpr(child),
+          "inputType" -> toSQLType(child.dataType)
+        )
+      )
+    } else {
+      TypeCheckSuccess
+    }
   }
 }
