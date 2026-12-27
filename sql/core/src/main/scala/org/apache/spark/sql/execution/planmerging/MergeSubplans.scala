@@ -340,10 +340,11 @@ object MergeSubplans extends Rule[LogicalPlan] {
         case ssr: ScalarSubqueryReference =>
           subplansByLevel(ssr.level)(ssr.mergedPlanIndex) match {
             case cte: CTERelationDef =>
+              // Copies of the same subquery can end up in different merged plans. Give the
+              // new scalar subquery a fresh exprId since AQE looks up its plan by exprId.
               GetStructField(
                 ScalarSubquery(
-                  CTERelationRef(cte.id, _resolved = true, cte.output, cte.isStreaming),
-                  exprId = ssr.exprId),
+                  CTERelationRef(cte.id, _resolved = true, cte.output, cte.isStreaming)),
                 ssr.outputIndex)
             case o => ScalarSubquery(o, exprId = ssr.exprId)
           }
