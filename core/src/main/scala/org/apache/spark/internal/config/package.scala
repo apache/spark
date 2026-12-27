@@ -2075,6 +2075,7 @@ package object config {
       .doc("Use Kubernetes node names for host-local shuffle reads. Requires executors on a " +
         "node to share readable local shuffle directories mounted at identical paths.")
       .version("5.0.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
 
