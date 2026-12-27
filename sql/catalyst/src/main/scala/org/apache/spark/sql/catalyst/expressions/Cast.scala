@@ -1471,9 +1471,9 @@ case class Cast(
     None
   }
 
-  // When this cast involves TimeZone, it's only resolved if the timeZoneId is set, and when it
-  // compares the attribute names of an OBJECT, only if the case sensitivity is recorded.
-  // Otherwise behave like Expression.resolved.
+  // When this cast involves TimeZone, it's only resolved if the timeZoneId is set, and when it is
+  // a user CAST or a variable assignment, such as a DECLARE default, between types that contain an
+  // OBJECT, only once its case sensitivity is recorded. Otherwise behave like Expression.resolved.
   override lazy val resolved: Boolean =
     childrenResolved && checkInputDataTypes().isSuccess &&
       (!needsTimeZone || timeZoneId.isDefined) &&

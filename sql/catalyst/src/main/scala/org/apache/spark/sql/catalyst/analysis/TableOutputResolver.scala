@@ -940,12 +940,15 @@ object TableOutputResolver extends SQLConfHelper with Logging {
 
   /**
    * Replaces the UDT values in `expr` with their SQL values. Inside an OBJECT, which is converted
-   * as one value, a UDT is kept where `expected`, the type of the column, also has a UDT.
+   * as one value, a UDT is kept where `expected`, the type of the column, also has a UDT, and a
+   * value without a UDT to replace is used as it is.
    */
   private def unwrapUDT(
       expr: Expression,
       expected: DataType,
       inObject: Boolean = false): Expression = expr.dataType match {
+    case dt if inObject && !hasUDTToUnwrap(dt, expected) => expr
+
     case ArrayType(et, containsNull) =>
       val param = NamedLambdaVariable("element", et, containsNull)
       val expectedElement = expected match {
@@ -984,7 +987,11 @@ object TableOutputResolver extends SQLConfHelper with Logging {
         struct
       }
 
-    case o: SqlObjectType if o.existsRecursively(_.isInstanceOf[UserDefinedType[_]]) =>
+    case o: SqlObjectType if !expr.deterministic && hasUDTToUnwrap(o, expected) =>
+      // The null check and each attribute below read the value, so evaluate it only once.
+      With(expr) { case Seq(value) => unwrapUDT(value, expected, inObject) }
+
+    case o: SqlObjectType if hasUDTToUnwrap(o, expected) =>
       val newFields = o.fields.toSeq.zipWithIndex.map { case (field, i) =>
         field -> unwrapUDT(
           GetStructField(KnownNotNull(expr), i), fieldType(expected, i), inObject = true)
@@ -1001,12 +1008,25 @@ object TableOutputResolver extends SQLConfHelper with Logging {
         field.copy(dataType = newExpr.dataType)
       }.toArray))
 
-    case _: UserDefinedType[_] if inObject && expected.isInstanceOf[UserDefinedType[_]] => expr
-
     case _: UserDefinedType[_] => UnwrapUDT(expr)
 
     case _ => expr
   }
+
+  /** Whether `dataType`, inside an OBJECT, has a UDT where `expected` does not. */
+  private def hasUDTToUnwrap(dataType: DataType, expected: DataType): Boolean =
+    (dataType, expected) match {
+      case (_: UserDefinedType[_], _) => !expected.isInstanceOf[UserDefinedType[_]]
+      case (ArrayType(et, _), ArrayType(expectedElement, _)) =>
+        hasUDTToUnwrap(et, expectedElement)
+      case (MapType(kt, vt, _), MapType(expectedKey, expectedValue, _)) =>
+        hasUDTToUnwrap(kt, expectedKey) || hasUDTToUnwrap(vt, expectedValue)
+      case (StructLike(fields), _) =>
+        fields.zipWithIndex.exists { case (field, i) =>
+          hasUDTToUnwrap(field.dataType, fieldType(expected, i))
+        }
+      case _ => dataType.existsRecursively(_.isInstanceOf[UserDefinedType[_]])
+    }
 
   private def fieldType(dataType: DataType, ordinal: Int): DataType = dataType match {
     case StructLike(fields) if ordinal < fields.length => fields(ordinal).dataType

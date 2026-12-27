@@ -164,16 +164,13 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("SPARK-62168: a SQL script compares names by the setting when a statement runs") {
-    val statements = Seq(
-      "SELECT CAST(object('A', 1) AS OBJECT<a INT>).a",
-      "BEGIN DECLARE v OBJECT<a INT> DEFAULT object('A', 1); SELECT v.a; END")
-    for (statement <- statements; start <- Seq(true, false)) {
+  test("SPARK-62168: a CAST in a SQL script compares names by the setting when it runs") {
+    Seq(true, false).foreach { start =>
       withSQLConf(SQLConf.CASE_SENSITIVE.key -> start.toString) {
         val script =
           s"""BEGIN
              |  EXECUTE IMMEDIATE 'SET ${SQLConf.CASE_SENSITIVE.key}=${!start}';
-             |  $statement;
+             |  SELECT CAST(object('A', 1) AS OBJECT<a INT>).a;
              |END""".stripMargin
         if (start) {
           checkAnswer(sql(script), Row(1))
@@ -208,6 +205,27 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
             assert(e.getCondition === "CHECK_CONSTRAINT_VIOLATION")
             assert(e.getMessage.contains(constraint), e.getMessage)
         }
+      }
+    }
+  }
+
+  test("SPARK-62168: a column default that casts an OBJECT to STRING works like for a STRUCT") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("testcat.t") {
+        // The conversion to STRING depends on the time zone, so it does not fold.
+        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+          sql(
+            """CREATE TABLE testcat.t (
+              |  id INT,
+              |  o STRING DEFAULT CAST(object('a', TIMESTAMP'2020-01-01 00:00:00') AS STRING),
+              |  s STRING DEFAULT CAST(named_struct('a', TIMESTAMP'2020-01-01 00:00:00') AS STRING))
+              |""".stripMargin)
+        }
+        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+          sql("INSERT INTO testcat.t (id) VALUES (1)")
+        }
+        val expected = "{2020-01-01 08:00:00}"
+        checkAnswer(spark.table("testcat.t"), Row(1, expected, expected))
       }
     }
   }
