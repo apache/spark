@@ -1489,6 +1489,30 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("SPARK-62180: an OBJECT_APPEND update keeps the ANSI mode it is resolved with") {
+    val input = BoundReference(0,
+      SqlObjectType(Array(StructField("a", IntegerType))), nullable = true)
+    val s = AttributeReference("s", StringType)()
+    def update(ansi: Boolean): Expression =
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.ANSI_ENABLED.key -> ansi.toString) {
+        val e = ObjectAppendExpressionBuilder.build(
+          "object_append", Seq(input, Literal("a"), s, Literal(true)))
+        assert(e.resolved)
+        e
+      }
+    val legacy = update(ansi = false)
+    val ansi = update(ansi = true)
+    Seq("true", "false").foreach { active =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> active) {
+        def modes(e: Expression): Seq[EvalMode.Value] = e.collect { case c: Cast => c.evalMode }
+        assert(modes(legacy.canonicalized) === Seq(EvalMode.LEGACY))
+        assert(modes(ansi.canonicalized) === Seq(EvalMode.ANSI))
+        assert(!legacy.semanticEquals(ansi))
+      }
+    }
+  }
+
   test("SPARK-62180: the type of StructToObject follows its child") {
     val metadata = new MetadataBuilder().putString("source", "s").build()
     val collated = StringType(CollationFactory.UTF8_LCASE_COLLATION_ID)

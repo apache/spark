@@ -440,6 +440,59 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+SET spark.sql.ansi.enabled=true
+-- !query analysis
+SetCommand (spark.sql.ansi.enabled,Some(true))
+
+
+-- !query
+SELECT object_append(object('a', 1), 'a', 'x', true)
+-- !query analysis
+Project [object_append(object(a, 1), a, x, true) AS object_append(object(a, 1), a, x, true)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object_append(object('a', 1), 'a', 3000000000L, true)
+-- !query analysis
+Project [object_append(object(a, 1), a, 3000000000, true) AS object_append(object(a, 1), a, 3000000000, true)#x]
++- OneRowRelation
+
+
+-- !query
+SET spark.sql.ansi.enabled=false
+-- !query analysis
+SetCommand (spark.sql.ansi.enabled,Some(false))
+
+
+-- !query
+SELECT object_append(object('a', 1), 'a', 'x', true)
+-- !query analysis
+Project [object_append(object(a, 1), a, x, true) AS object_append(object(a, 1), a, x, true)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object_append(object('a', 1), 'a', 3000000000L, true)
+-- !query analysis
+Project [object_append(object(a, 1), a, 3000000000, true) AS object_append(object(a, 1), a, 3000000000, true)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT typeof(object_append(object('n', array(1)), 'n', array('2'), true))
+-- !query analysis
+Project [typeof(object_append(object(n, array(1)), n, array(2), true)) AS typeof(object_append(object(n, array(1)), n, array(2), true))#x]
++- OneRowRelation
+
+
+-- !query
+SET spark.sql.ansi.enabled=true
+-- !query analysis
+SetCommand (spark.sql.ansi.enabled,Some(true))
+
+
+-- !query
 SELECT object_append(object('a', 1), 'a', 2)
 -- !query analysis
 org.apache.spark.sql.AnalysisException

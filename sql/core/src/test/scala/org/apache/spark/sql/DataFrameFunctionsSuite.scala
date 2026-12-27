@@ -23,7 +23,7 @@ import java.sql.{Date, Timestamp}
 import scala.reflect.runtime.universe.runtimeMirror
 import scala.util.Random
 
-import org.apache.spark.{QueryContextType, SparkArithmeticException, SparkArrayIndexOutOfBoundsException, SparkException, SparkRuntimeException}
+import org.apache.spark.{QueryContextType, SparkArithmeticException, SparkArrayIndexOutOfBoundsException, SparkException, SparkNumberFormatException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.{ExtendedAnalysisException, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
 import org.apache.spark.sql.catalyst.expressions.{ArrayExists, AttributeReference, Expression, Literal, UnaryExpression, UniformIntegralDraw}
@@ -7359,6 +7359,46 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
       .select(arrays_overlap($"a", $"b")).head().getBoolean(0)
 
     assert(r)
+  }
+
+  test("SPARK-62180: object_append evaluates its input once per row") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val calls = spark.sparkContext.longAccumulator("object_append_calls")
+      // Nondeterministic, so the optimizer keeps a single call per row.
+      val counted = udf(() => { calls.add(1); 1 }).asNondeterministic()
+      spark.udf.register("counted", counted)
+      // The input is nullable, so both the NULL check and the attributes read it.
+      val rows = sql("SELECT object_append(CASE WHEN counted() > 0 " +
+        "THEN object('a', 1, 'b', 2) END, 'c', 3) FROM range(5)").collect()
+      assert(rows.toSeq == Seq.fill(5)(Row(Row(1, 2, 3))))
+      assert(calls.value == 5L)
+    }
+  }
+
+  test("SPARK-62180: an object_append update keeps the ANSI mode it is resolved with") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withTable("t") {
+        sql("CREATE TABLE t(s STRING) USING parquet")
+        sql("INSERT INTO t VALUES ('abc')")
+        val query = "SELECT object_append(object('a', 1), 'a', s, true) AS o FROM t"
+        val legacy = withSQLConf(SQLConf.ANSI_ENABLED.key -> "false")(sql(query))
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+          checkAnswer(legacy, Row(Row(null)))
+          // The self-join copies the resolved call.
+          checkAnswer(legacy.crossJoin(legacy), Row(Row(null), Row(null)))
+        }
+        // An entry cached in one mode does not answer the query in the other one.
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "false")(sql(query).cache())
+        try {
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+            val e = intercept[SparkNumberFormatException](sql(query).collect())
+            assert(e.getCondition == "CAST_INVALID_INPUT")
+          }
+        } finally {
+          spark.catalog.clearCache()
+        }
+      }
+    }
   }
 }
 

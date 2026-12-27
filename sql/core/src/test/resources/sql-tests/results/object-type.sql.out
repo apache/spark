@@ -514,6 +514,97 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+SET spark.sql.ansi.enabled=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.ansi.enabled	true
+
+
+-- !query
+SELECT object_append(object('a', 1), 'a', 'x', true)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkNumberFormatException
+{
+  "errorClass" : "CAST_INVALID_INPUT",
+  "sqlState" : "22018",
+  "messageParameters" : {
+    "ansiConfig" : "\"spark.sql.ansi.enabled\"",
+    "expression" : "'x'",
+    "sourceType" : "\"STRING\"",
+    "targetType" : "\"INT\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 52,
+    "fragment" : "object_append(object('a', 1), 'a', 'x', true)"
+  } ]
+}
+
+
+-- !query
+SELECT object_append(object('a', 1), 'a', 3000000000L, true)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArithmeticException
+{
+  "errorClass" : "CAST_OVERFLOW",
+  "sqlState" : "22003",
+  "messageParameters" : {
+    "ansiConfig" : "\"spark.sql.ansi.enabled\"",
+    "sourceType" : "\"BIGINT\"",
+    "targetType" : "\"INT\"",
+    "value" : "3000000000L"
+  }
+}
+
+
+-- !query
+SET spark.sql.ansi.enabled=false
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.ansi.enabled	false
+
+
+-- !query
+SELECT object_append(object('a', 1), 'a', 'x', true)
+-- !query schema
+struct<object_append(object(a, 1), a, x, true):object<a:int>>
+-- !query output
+{"a":null}
+
+
+-- !query
+SELECT object_append(object('a', 1), 'a', 3000000000L, true)
+-- !query schema
+struct<object_append(object(a, 1), a, 3000000000, true):object<a:int>>
+-- !query output
+{"a":-1294967296}
+
+
+-- !query
+SELECT typeof(object_append(object('n', array(1)), 'n', array('2'), true))
+-- !query schema
+struct<typeof(object_append(object(n, array(1)), n, array(2), true)):string>
+-- !query output
+object<n:array<int>>
+
+
+-- !query
+SET spark.sql.ansi.enabled=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.ansi.enabled	true
+
+
+-- !query
 SELECT object_append(object('a', 1), 'a', 2)
 -- !query schema
 struct<>

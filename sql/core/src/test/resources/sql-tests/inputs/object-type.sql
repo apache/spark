@@ -72,6 +72,17 @@ SELECT object('n', array(1)) UNION ALL
 -- ASSERT ERROR: the value cannot be cast to the attribute type.
 SELECT object_append(object('s', named_struct('x', 1)), 's', named_struct('x', array(1)), true);
 
+-- ASSERT ERROR: an update cast follows ANSI mode.
+SET spark.sql.ansi.enabled=true;
+SELECT object_append(object('a', 1), 'a', 'x', true);
+SELECT object_append(object('a', 1), 'a', 3000000000L, true);
+-- In LEGACY mode, the same casts return NULL and wrap around.
+SET spark.sql.ansi.enabled=false;
+SELECT object_append(object('a', 1), 'a', 'x', true);
+SELECT object_append(object('a', 1), 'a', 3000000000L, true);
+SELECT typeof(object_append(object('n', array(1)), 'n', array('2'), true));
+SET spark.sql.ansi.enabled=true;
+
 -- ASSERT ERROR: existing attributes require updateFlag=true.
 SELECT object_append(object('a', 1), 'a', 2);
 SELECT object_append(object('a', 1), 'a', 2, false);

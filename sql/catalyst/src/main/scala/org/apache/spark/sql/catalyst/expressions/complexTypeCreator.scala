@@ -845,7 +845,8 @@ object ObjectAppendExpressionBuilder extends ExpressionBuilder {
       val existing = objectType.fields.toIndexedSeq.zipWithIndex.map { case (field, ordinal) =>
         val current = GetStructField(KnownNotNull(inputRef), ordinal, Some(field.name))
         if (ordinal == existingOrdinal) {
-          ObjectAttributeCast(value, current, Some(SQLConf.get.sessionLocalTimeZone))
+          ObjectAttributeCast(value, current, Some(SQLConf.get.sessionLocalTimeZone),
+            EvalMode.fromSQLConf(SQLConf.get))
         } else {
           current
         }
@@ -864,29 +865,34 @@ object ObjectAppendExpressionBuilder extends ExpressionBuilder {
 /**
  * Casts `value`, the new value of an attribute that `object_append` updates, to the type of
  * `attribute`, its current value. A value that differs from it only in nested nullability is not
- * cast. Any other value is cast to the exact type, or, if it can hold nested NULLs that this type
- * cannot, to the type with nullable nested fields.
+ * cast. Any other value is cast to the exact type, or to the type with nullable nested fields
+ * when the cast to the exact type fails its type check and that one passes. That happens when the
+ * value can hold a nested NULL where the type cannot, or when a nested field cast can produce
+ * NULL, as a STRING element cast to INT does in LEGACY mode.
  *
  * `attribute` is only read for its type. The type is decided again whenever a child changes, as the
  * analyzer can change both types after `object_append` is resolved: a default collation changes a
- * string, and ROLLUP, CUBE and GROUPING SETS make nested fields nullable.
+ * string, and ROLLUP, CUBE and GROUPING SETS make nested fields nullable. The time zone and
+ * `evalMode` stay those of the session that resolved the call, like the ones of a [[Cast]].
  */
 case class ObjectAttributeCast(
     value: Expression,
     attribute: Expression,
-    timeZoneId: Option[String] = None)
+    timeZoneId: Option[String],
+    evalMode: EvalMode.Value)
   extends BinaryExpression with RuntimeReplaceable {
 
   override def left: Expression = value
   override def right: Expression = attribute
 
-  override lazy val replacement: Expression = {
+  // An error of the cast at runtime points to the call of `object_append`.
+  override lazy val replacement: Expression = CurrentOrigin.withOrigin(origin) {
     val attributeType = attribute.dataType
     if (value.dataType.asNullable == attributeType.asNullable) {
       value
     } else {
-      val strict = Cast(value, attributeType, timeZoneId)
-      val relaxed = Cast(value, attributeType.asNullable, timeZoneId)
+      val strict = Cast(value, attributeType, timeZoneId, evalMode)
+      val relaxed = Cast(value, attributeType.asNullable, timeZoneId, evalMode)
       // If neither is valid, the strict cast reports the error.
       if (strict.checkInputDataTypes().isFailure && relaxed.checkInputDataTypes().isSuccess) {
         relaxed
