@@ -281,7 +281,12 @@ not ordered; sort on `partNumber` to reassemble an object.
 1. A part is one binary value, so parts must be smaller than 2 GiB.
 
 1. Every upload in progress under the prefix is read from its first part, including uploads that
-were abandoned without being aborted.
+were abandoned without being aborted. Uploads initiated before November 29, 2026 (UTC) are ignored,
+because `GetPart` does not support them.
+
+1. `GetPart` works on general purpose buckets only, and does not support access points, parts
+encrypted with customer-provided keys (SSE-C), completed objects in an archive storage class, or
+uploads completed with non-consecutive part numbers.
 
 1. Only uploads that are in progress when the source polls are found. An upload that starts and
 completes between two polls is not read.
@@ -290,9 +295,9 @@ completes between two polls is not read.
 read again.
 
 1. The source uses the default credential and region providers of the AWS SDK, not the `fs.s3a`
-options, and needs the
-`s3:ListBucketMultipartUploads`, `s3:ListMultipartUploadParts`, `s3:GetObject` and
-`s3:GetIncompleteUpload` permissions.
+options, and needs the `s3:ListBucketMultipartUploads`, `s3:ListMultipartUploadParts`,
+`s3:GetObject` (`s3:GetObjectVersion` in a versioned bucket) and `s3:GetIncompleteUpload`
+permissions.
 
 ## Committing work into cloud storage safely and fast.
 

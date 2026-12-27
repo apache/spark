@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.s3
 
+import java.util.Collections
+
 import scala.collection.concurrent.TrieMap
 import scala.jdk.CollectionConverters._
 
@@ -24,12 +26,17 @@ import software.amazon.awssdk.core.ResponseBytes
 import software.amazon.awssdk.services.s3.S3Client
 import software.amazon.awssdk.services.s3.model._
 
+import org.apache.spark.sql.connector.catalog.SupportsRead
 import org.apache.spark.sql.streaming.StreamTest
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 class S3MultipartSourceSuite extends StreamTest {
   import testImplicits._
 
-  /** Tests cannot reach S3, so this stands in for it: one upload, as S3 serves it. */
+  /**
+   * Tests cannot reach S3, so this stands in for it: one upload, as S3 serves it, and one that is
+   * too old for GetPart.
+   */
   private object FakeS3 extends S3Client {
     val parts = TrieMap.empty[Int, String]
     @volatile var open = true
@@ -39,8 +46,12 @@ class S3MultipartSourceSuite extends StreamTest {
 
     override def listMultipartUploads(
         request: ListMultipartUploadsRequest): ListMultipartUploadsResponse = {
-      val upload = MultipartUpload.builder().key("key").uploadId("id").build()
-      ListMultipartUploadsResponse.builder().uploads(Option.when(open)(upload).toSeq.asJava).build()
+      val upload = MultipartUpload.builder().key("key").uploadId("id")
+        .initiated(S3MultipartSource.GetPartEpoch).build()
+      val old = upload.toBuilder.uploadId("old")
+        .initiated(S3MultipartSource.GetPartEpoch.minusSeconds(1)).build()
+      ListMultipartUploadsResponse.builder()
+        .uploads((old +: Option.when(open)(upload).toSeq).asJava).build()
     }
 
     override def listParts(request: ListPartsRequest): ListPartsResponse = {
@@ -79,5 +90,19 @@ class S3MultipartSourceSuite extends StreamTest {
         query.processAllAvailable()
       },
       CheckAnswer((1, "a"), (2, "b"), (3, "c"), (4, "d")))
+  }
+
+  test("the path is split into a bucket and a key prefix") {
+    def split(path: String): Option[List[String]] = S3MultipartSource.Location.unapplySeq(path)
+
+    assert(split("s3://my_bucket/a b/%20/") === Some(List("my_bucket", "a b/%20/")))
+    assert(split("s3://bucket") === Some(List("bucket", "")))
+    assert(split("/local/path") === None)
+
+    val scan = new S3MultipartSourceProvider()
+      .getTable(S3MultipartSource.schema, Array.empty, Collections.emptyMap())
+      .asInstanceOf[SupportsRead].newScanBuilder(CaseInsensitiveStringMap.empty()).build()
+    val error = intercept[IllegalArgumentException](scan.toMicroBatchStream("checkpoint"))
+    assert(error.getMessage.contains("s3://bucket/prefix"))
   }
 }

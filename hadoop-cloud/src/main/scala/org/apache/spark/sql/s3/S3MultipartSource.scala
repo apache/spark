@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.s3
 
-import java.net.URI
+import java.time.Instant
 import java.util
 
 import scala.collection.immutable.SortedMap
@@ -62,8 +62,11 @@ class S3MultipartSourceProvider extends TableProvider with DataSourceRegister {
     override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = () => new Scan {
       override def readSchema(): StructType = tableSchema
       override def toMicroBatchStream(checkpointLocation: String): MicroBatchStream = {
-        val path = new URI(options.get("path"))
-        new S3MultipartStream(path.getHost, path.getPath.stripPrefix("/"))
+        options.getOrDefault("path", "") match {
+          case S3MultipartSource.Location(bucket, prefix) => new S3MultipartStream(bucket, prefix)
+          case path => throw new IllegalArgumentException(
+            s"The s3-multipart source needs a path like s3://bucket/prefix, but got: '$path'")
+        }
       }
     }
   }
@@ -72,6 +75,12 @@ class S3MultipartSourceProvider extends TableProvider with DataSourceRegister {
 private[s3] object S3MultipartSource {
   val schema: StructType =
     StructType.fromDDL("key STRING, uploadId STRING, partNumber INT, content BINARY")
+
+  /** Bucket and key prefix. Not parsed as a URI, because a key can hold any character. */
+  val Location = "(?s)s3a?://([^/]+)/?(.*)".r
+
+  /** GetPart does not serve uploads initiated before this time, but S3 still lists them. */
+  val GetPartEpoch: Instant = Instant.parse("2026-11-29T00:00:00Z")
 
   /** Replaced in tests. */
   @volatile var newClient: () => S3Client = () => S3Client.create()
@@ -94,7 +103,7 @@ private[s3] case class S3Part(bucket: String, key: String, uploadId: String, par
 
 private[s3] class S3MultipartStream(bucket: String, prefix: String)
   extends MicroBatchStream with SupportsAdmissionControl {
-  import S3MultipartSource.client
+  import S3MultipartSource.{client, GetPartEpoch}
 
   override def initialOffset(): Offset = S3MultipartOffset(SortedMap.empty)
 
@@ -109,7 +118,8 @@ private[s3] class S3MultipartStream(bucket: String, prefix: String)
     val open = client
       .listMultipartUploadsPaginator(
         ListMultipartUploadsRequest.builder().bucket(bucket).prefix(prefix).build())
-      .uploads().asScala.map(u => u.uploadId -> Upload(u.key, 0)).toMap
+      .uploads().asScala.filterNot(_.initiated.isBefore(GetPartEpoch))
+      .map(u => u.uploadId -> Upload(u.key, 0)).toMap
     val followed = open ++ start.asInstanceOf[S3MultipartOffset].uploads
     S3MultipartOffset(followed.to(SortedMap).flatMap { case (id, upload) =>
       // Only the contiguous run of parts is readable in order.
