@@ -64,9 +64,13 @@ SELECT object_append(object(), 's', s) FROM VALUES ('q') t(s) GROUP BY ROLLUP(s)
 SELECT object_append(object(), 'n', array(id)) FROM range(2) GROUP BY ROLLUP(id) ORDER BY id;
 SELECT object_append(object('n', array(1)), 'n', array(id), true) FROM range(2)
   GROUP BY ROLLUP(id) ORDER BY id;
+SELECT object_append(object('s', named_struct('x', 1)), 's', named_struct('x', id), true)
+  FROM range(2) GROUP BY ROLLUP(id) ORDER BY id;
+-- Without grouping sets, an update keeps the declared element nullability.
 SELECT object('n', array(1)) UNION ALL
-  SELECT object_append(object('n', array(1)), 'n', array(id), true) FROM range(2)
-    GROUP BY ROLLUP(id);
+  SELECT object_append(object('n', array(1)), 'n', array(2L), true);
+-- ASSERT ERROR: the value cannot be cast to the attribute type.
+SELECT object_append(object('s', named_struct('x', 1)), 's', named_struct('x', array(1)), true);
 
 -- ASSERT ERROR: existing attributes require updateFlag=true.
 SELECT object_append(object('a', 1), 'a', 2);

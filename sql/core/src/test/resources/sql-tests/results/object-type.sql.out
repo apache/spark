@@ -469,30 +469,46 @@ struct<object_append(object(n, array(1)), n, array(id), true):object<n:array<int
 
 
 -- !query
+SELECT object_append(object('s', named_struct('x', 1)), 's', named_struct('x', id), true)
+  FROM range(2) GROUP BY ROLLUP(id) ORDER BY id
+-- !query schema
+struct<object_append(object(s, named_struct(x, 1)), s, named_struct(x, id), true):object<s:struct<x:int>>>
+-- !query output
+{"s":{"x":null}}
+{"s":{"x":0}}
+{"s":{"x":1}}
+
+
+-- !query
 SELECT object('n', array(1)) UNION ALL
-  SELECT object_append(object('n', array(1)), 'n', array(id), true) FROM range(2)
-    GROUP BY ROLLUP(id)
+  SELECT object_append(object('n', array(1)), 'n', array(2L), true)
+-- !query schema
+struct<object(n, array(1)):object<n:array<int>>>
+-- !query output
+{"n":[1]}
+{"n":[2]}
+
+
+-- !query
+SELECT object_append(object('s', named_struct('x', 1)), 's', named_struct('x', array(1)), true)
 -- !query schema
 struct<>
 -- !query output
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "INCOMPATIBLE_COLUMN_TYPE",
-  "sqlState" : "42825",
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
   "messageParameters" : {
-    "columnOrdinalNumber" : "first",
-    "dataType1" : "\"OBJECT<n: ARRAY<INT> NOT NULL>\"",
-    "dataType2" : "\"OBJECT<n: ARRAY<INT> NOT NULL>\"",
-    "hint" : "",
-    "operator" : "UNION",
-    "tableOrdinalNumber" : "second"
+    "sqlExpr" : "\"named_struct(x, array(1))\"",
+    "srcType" : "\"STRUCT<x: ARRAY<INT> NOT NULL>\"",
+    "targetType" : "\"STRUCT<x: INT NOT NULL>\""
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 1,
-    "stopIndex" : 144,
-    "fragment" : "SELECT object('n', array(1)) UNION ALL\n  SELECT object_append(object('n', array(1)), 'n', array(id), true) FROM range(2)\n    GROUP BY ROLLUP(id)"
+    "startIndex" : 8,
+    "stopIndex" : 95,
+    "fragment" : "object_append(object('s', named_struct('x', 1)), 's', named_struct('x', array(1)), true)"
   } ]
 }
 
