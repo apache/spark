@@ -1508,4 +1508,70 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
       assert(!Cast.canAnsiCast(StringType, objectSchema))
     }
   }
+
+  test("SPARK-62178: OBJECT_PICK preserves selected OBJECT fields and NULL input") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      val metadata = new MetadataBuilder().putString("source", "a").build()
+      val nestedType = SqlObjectType(Array(
+        StructField("x", IntegerType, nullable = false)))
+      val objectType = SqlObjectType(Array(
+        StructField("a", IntegerType, nullable = false, metadata),
+        StructField("B", StringType, nullable = true),
+        StructField("nested", nestedType, nullable = false)))
+      val input = BoundReference(0, objectType, nullable = true)
+      val pick = ObjectPickExpressionBuilder.build(
+        "object_pick", Seq(input, Literal("b"), Literal("a"), Literal("nested")))
+      val expectedType = SqlObjectType(Array(
+        objectType.fields(1), objectType.fields(0), objectType.fields(2)))
+
+      assert(pick.dataType == expectedType)
+      assert(pick.nullable)
+      assert(pick.dataType.asInstanceOf[SqlObjectType].fields(1).metadata == metadata)
+      assert(GenerateUnsafeProjection.canSupport(pick.dataType))
+      checkEvaluation(
+        pick,
+        create_row(null, 7, create_row(3)),
+        create_row(create_row(7, null, create_row(3))))
+      checkEvaluation(pick, null, create_row(null))
+    }
+  }
+
+  test("SPARK-62178: the type of StructToObject follows its child") {
+    val metadata = new MetadataBuilder().putString("source", "s").build()
+    val collated = StringType(CollationFactory.UTF8_LCASE_COLLATION_ID)
+    val s = AttributeReference("s", StringType, nullable = false)()
+    val n = AttributeReference("n", ArrayType(LongType, containsNull = false), nullable = false)()
+    def fields(string: DataType, containsNull: Boolean, nullable: Boolean): SqlObjectType =
+      SqlObjectType(Array(
+        StructField("a", string, nullable = false, metadata),
+        StructField("b", ArrayType(LongType, containsNull), nullable)))
+    val value = StructToObject(
+      CreateNamedStruct(Seq(Literal("a"), s, Literal("b"), n)), Seq(metadata, Metadata.empty))
+    assert(value.dataType == fields(StringType, containsNull = false, nullable = false))
+    val changed = value.transform {
+      case `s` => s.withDataType(collated)
+      case `n` => n.withDataType(ArrayType(LongType, containsNull = true)).withNullability(true)
+    }
+    assert(changed.dataType == fields(collated, containsNull = true, nullable = true))
+  }
+
+  test("SPARK-62178: OBJECT_PICK reports the requested key when it matches two attributes") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      // Attribute names that differ only in case, which a case-sensitive session allows, both
+      // match a key when matching is case-insensitive.
+      val objectType = SqlObjectType(Array(
+        StructField("A", IntegerType, nullable = true),
+        StructField("a", IntegerType, nullable = true)))
+      val input = BoundReference(0, objectType, nullable = true)
+      val e = intercept[AnalysisException] {
+        ObjectPickExpressionBuilder.build("object_pick", Seq(input, Literal("a")))
+      }
+      checkError(
+        exception = e,
+        condition = "AMBIGUOUS_REFERENCE_TO_FIELDS",
+        parameters = Map("field" -> "`a`", "count" -> "2"))
+    }
+  }
 }
