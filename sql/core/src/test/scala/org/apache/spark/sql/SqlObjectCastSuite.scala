@@ -96,17 +96,50 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
   }
 
   test("SPARK-62168: CAST between OBJECT types compares names by the case sensitivity setting") {
-    val upper = "SELECT CAST(object('A', id) AS OBJECT<a INT>) AS o FROM range(1)"
-    val lower = "SELECT CAST(object('a', id) AS OBJECT<a INT>) AS o FROM range(1)"
-    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
-      checkAnswer(sql(upper), Row(Row(0)))
+    def cast(name: String): String = s"CAST(object('$name', 1) AS OBJECT<a INT>)"
+    val queries = Seq("SELECT %s AS o", "SELECT * FROM VALUES (%s) AS t(o)")
+    for (query <- queries; caseSensitive <- Seq(true, false); singlePass <- Seq(true, false)) {
+      // The single-pass analyzer does not support collecting rows, so it only analyzes the query.
+      def analyze(name: String): DataFrame =
+        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+          sql(query.format(cast(name)))
+        }
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive.toString) {
+        checkAnswer(analyze("a"), Row(Row(1)))
+        if (caseSensitive) {
+          val e = intercept[AnalysisException](analyze("A"))
+          assert(e.getCondition === "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", query)
+        } else {
+          checkAnswer(analyze("A"), Row(Row(1)))
+        }
+      }
     }
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
-      checkAnswer(sql(lower), Row(Row(0)))
-      assertCastFails(upper)
       val e = intercept[AnalysisException](
         sql("SELECT object('A', id) AS o FROM range(1)").select(col("o").cast("OBJECT<a INT>")))
       assert(e.getCondition === "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
+    }
+  }
+
+  test("SPARK-62168: a CAST in a SQL function call uses the setting of the code it is in") {
+    val cast = "CAST(object('A', 1) AS OBJECT<a INT>)"
+    Seq(true, false).foreach { functionSetting =>
+      withUserDefinedFunction("f" -> false, "g" -> false) {
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> functionSetting.toString) {
+          sql("CREATE FUNCTION f(o OBJECT<a INT>) RETURNS INT RETURN o.a")
+          if (!functionSetting) {
+            sql(s"CREATE FUNCTION g(i INT, o OBJECT<a INT> DEFAULT $cast) RETURNS INT RETURN o.a")
+          }
+        }
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> (!functionSetting).toString) {
+          Seq(s"SELECT f($cast)", s"SELECT f($cast) AS r").foreach { query =>
+            if (functionSetting) checkAnswer(sql(query), Row(1)) else assertCastFails(query)
+          }
+          if (!functionSetting) {
+            Seq("g(1)", "g(i => 1)").foreach(call => checkAnswer(sql(s"SELECT $call"), Row(1)))
+          }
+        }
+      }
     }
   }
 

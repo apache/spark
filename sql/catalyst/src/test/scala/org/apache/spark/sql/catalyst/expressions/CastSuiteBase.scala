@@ -3841,6 +3841,8 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     def userCast(value: Any, from: DataType, to: DataType): Cast = {
       val userCast = cast(Literal.create(value, from), to)
       userCast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+      assert(!userCast.resolved)
+      Cast.recordCaseSensitivity(userCast, SQLConf.get)
       userCast
     }
 

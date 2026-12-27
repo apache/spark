@@ -383,15 +383,20 @@ object Cast extends QueryErrorsBase {
 
   /**
    * Records the case sensitivity for a user CAST or a DECLARE default. Both analyzers call this
-   * when they first resolve the cast. The parser is too early: it parses a whole SQL script before
-   * the statements in it can change the setting.
+   * when they give the cast its time zone, and a cast between types with an OBJECT is not resolved
+   * before. The parser is too early: it parses a whole SQL script before the statements in it can
+   * change the setting.
    */
   private[sql] def recordCaseSensitivity(expr: Expression, conf: SQLConf): Unit = expr match {
-    case cast: Cast if !cast.containsTag(OBJECT_CASE_SENSITIVE) &&
-        (cast.containsTag(USER_SPECIFIED_CAST) || cast.containsTag(BY_VARIABLE_ASSIGNMENT)) =>
+    case cast: Cast if lacksCaseSensitivity(cast) =>
       cast.setTagValue(OBJECT_CASE_SENSITIVE, conf.caseSensitiveAnalysis)
     case _ =>
   }
+
+  private def lacksCaseSensitivity(cast: Cast): Boolean =
+    !cast.containsTag(OBJECT_CASE_SENSITIVE) &&
+      (cast.containsTag(USER_SPECIFIED_CAST) || cast.containsTag(BY_VARIABLE_ASSIGNMENT)) &&
+      cast.dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
 
   /** Marks `to`, a rebuilt copy of `from`, as written by the user if `from` is. */
   private[sql] def copyUserCastTags(from: Cast, to: Cast): Cast = {
@@ -1465,10 +1470,14 @@ case class Cast(
     None
   }
 
-  // When this cast involves TimeZone, it's only resolved if the timeZoneId is set;
+  // When this cast involves TimeZone, it's only resolved if the timeZoneId is set, and when it
+  // compares the attribute names of an OBJECT, only if the case sensitivity is recorded.
   // Otherwise behave like Expression.resolved.
   override lazy val resolved: Boolean =
-    childrenResolved && checkInputDataTypes().isSuccess && (!needsTimeZone || timeZoneId.isDefined)
+    childrenResolved && checkInputDataTypes().isSuccess &&
+      (!needsTimeZone || timeZoneId.isDefined) &&
+      !(Cast.lacksCaseSensitivity(this) &&
+        child.dataType.existsRecursively(_.isInstanceOf[SqlObjectType]))
 
   override lazy val canonicalized: Expression = {
     val basic = withNewChildren(Seq(child.canonicalized)).asInstanceOf[Cast]
