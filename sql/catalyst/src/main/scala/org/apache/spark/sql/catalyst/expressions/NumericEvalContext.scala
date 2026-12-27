@@ -16,6 +16,8 @@
  */
 package org.apache.spark.sql.catalyst.expressions
 
+import scala.util.hashing.MurmurHash3
+
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -34,24 +36,56 @@ import org.apache.spark.sql.internal.SQLConf
  *                                  when the result type cannot represent the full precision.
  *                                  Corresponds to
  *                                  spark.sql.decimalOperations.allowPrecisionLoss.
+ * @param reassociateInexactArithmetic Whether canonicalization re-associates chains of FLOAT,
+ *                                  DOUBLE and capped DECIMAL addition or multiplication.
+ *                                  Corresponds to
+ *                                  spark.sql.legacy.canonicalization.reassociateInexactArithmetic.
+ *                                  It does not affect the evaluation and is not a part of the
+ *                                  equality: only `Add` and `Multiply` compare it.
  */
 case class NumericEvalContext private(
     evalMode: EvalMode.Value,
-    allowDecimalPrecisionLoss: Boolean
-)
+    allowDecimalPrecisionLoss: Boolean,
+    reassociateInexactArithmetic: Boolean
+) {
+  def withReassociateInexactArithmetic(reassociate: Boolean): NumericEvalContext =
+    if (reassociate == reassociateInexactArithmetic) {
+      this
+    } else {
+      new NumericEvalContext(evalMode, allowDecimalPrecisionLoss, reassociate)
+    }
+
+  override def equals(other: Any): Boolean = other match {
+    case that: NumericEvalContext =>
+      evalMode == that.evalMode && allowDecimalPrecisionLoss == that.allowDecimalPrecisionLoss
+    case _ => false
+  }
+
+  // The same hash as before `reassociateInexactArithmetic` was added. The hashes of the operands
+  // order them in the canonical form of every commutative operator, and the order can decide the
+  // result type of an exact decimal chain, and so whether it re-associates.
+  override def hashCode(): Int = {
+    val prefixHash = MurmurHash3.mix(MurmurHash3.productSeed, productPrefix.hashCode)
+    val evalModeHash = MurmurHash3.mix(prefixHash, evalMode.##)
+    MurmurHash3.finalizeHash(MurmurHash3.mix(evalModeHash, allowDecimalPrecisionLoss.##), 2)
+  }
+}
 
 case object NumericEvalContext {
 
   def apply(
       evalMode: EvalMode.Value,
-      allowDecimalPrecisionLoss: Boolean = SQLConf.get.decimalOperationsAllowPrecisionLoss
+      allowDecimalPrecisionLoss: Boolean = SQLConf.get.decimalOperationsAllowPrecisionLoss,
+      reassociateInexactArithmetic: Boolean =
+        SQLConf.get.getConf(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC)
   ): NumericEvalContext = {
-    new NumericEvalContext(evalMode, allowDecimalPrecisionLoss)
+    new NumericEvalContext(evalMode, allowDecimalPrecisionLoss, reassociateInexactArithmetic)
   }
 
   def fromSQLConf(conf: SQLConf): NumericEvalContext = {
     NumericEvalContext(
       EvalMode.fromSQLConf(conf),
-      conf.decimalOperationsAllowPrecisionLoss)
+      conf.decimalOperationsAllowPrecisionLoss,
+      conf.getConf(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC))
   }
 }

@@ -2683,6 +2683,19 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       cause = null)
   }
 
+  def streamingInexactArithmeticReassociationMismatchError(
+      chains: Seq[Expression],
+      requiredValue: Boolean): Throwable = {
+    new SparkException(
+      errorClass = "STREAMING_INEXACT_ARITHMETIC_REASSOCIATION_MISMATCH",
+      messageParameters = Map(
+        "expressions" -> chains.map(toSQLExpr).mkString(", "),
+        "config" -> toSQLConf(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key),
+        "analyzedValue" -> (!requiredValue).toString,
+        "requiredValue" -> requiredValue.toString),
+      cause = null)
+  }
+
   def streamingScanFiltersChangedError(
       source: Seq[String],
       filters: Seq[Expression],

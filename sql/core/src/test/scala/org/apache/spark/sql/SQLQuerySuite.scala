@@ -32,14 +32,14 @@ import scala.collection.mutable
 import org.apache.spark.{AccumulatorSuite, SPARK_DOC_ROOT, SparkArithmeticException, SparkDateTimeException, SparkException, SparkNumberFormatException, SparkRuntimeException}
 import org.apache.spark.internal.config.LEGACY_RANGE_PARTITIONER_RDD_ID_SEED
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
-import org.apache.spark.sql.catalyst.ExtendedAnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayFilter, ArrayTransform, Attribute, Cast, CodegenObjectFactoryMode, EqualNullSafe, ExactDecimalBound, ExactDecimalComparison, Expression, GenericRow, GreaterThan, Hex, IsNotNull, Rand, ScalaUDF, With}
+import org.apache.spark.sql.catalyst.{ExtendedAnalysisException, InternalRow}
+import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayFilter, ArrayTransform, Attribute, AttributeReference, Cast, CodegenObjectFactoryMode, EqualNullSafe, ExactDecimalBound, ExactDecimalComparison, Expression, ExprId, GenericRow, GreaterThan, Hex, IsNotNull, Rand, ScalaUDF, With}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Partial}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, EliminateOffsets, NestedColumnAliasingSuite, RewriteWithExpression}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, ExtractRangeJoinKeys}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalLimit, LogicalPlan, Project, RepartitionByExpression, Sort, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalLimit, LocalRelation, LogicalPlan, Project, RepartitionByExpression, Sort, Union}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -3979,6 +3979,268 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
       val sharedQuery = "select id in (id, 1 / id), id in (id, 1 / id, 7) " +
         "from range(0, 1, 1, 1)"
       checkAnswer(sql(sharedQuery), Row(true, true))
+    }
+  }
+
+  test("SPARK-60178: subexpression elimination does not re-associate floating-point and " +
+    "maximum-precision decimal arithmetic") {
+    // Floating-point + and * are not associative: with a = 1.0E16, b = -1.0E16, c = 1.0,
+    // (a + b) + c = 1.0 but a + (b + c) = 0.0; with x = y = 1.0E200, z = 1.0E-200, (x * y) * z
+    // overflows to Infinity but x * (y * z) does not. Sums and products of DECIMAL(38, 7) and
+    // DECIMAL(38, 10) values have the maximum precision and round to 6 digits after the point:
+    // (d1 + d2) + d3 = 3.000000 but d1 + (d2 + d3) = 2.999999, and (e1 * e2) * e3 = 0.000000 but
+    // e1 * (e2 * e3) = 0.000001. Products of DECIMAL(30, 10) values are capped the same way.
+    val query =
+      """
+        |SELECT (a + b) + c, a + (b + c), (x * y) * z, x * (y * z),
+        |       (d1 + d2) + d3, d1 + (d2 + d3), (e1 * e2) * e3, e1 * (e2 * e3),
+        |       (f1 * f2) * f3, f1 * (f2 * f3)
+        |FROM (
+        |  SELECT CAST(id AS DOUBLE) + 1.0E16 AS a,
+        |         CAST(id AS DOUBLE) - 1.0E16 AS b,
+        |         CAST(id AS DOUBLE) + 1.0 AS c,
+        |         CAST(id AS DOUBLE) + 1.0E200 AS x,
+        |         CAST(id AS DOUBLE) + 1.0E200 AS y,
+        |         CAST(id AS DOUBLE) + 1.0E-200 AS z,
+        |         CAST(id + 1.9999994 AS DECIMAL(38, 7)) AS d1,
+        |         CAST(id + 0.0000001 AS DECIMAL(38, 7)) AS d2,
+        |         CAST(id + 1.0000000 AS DECIMAL(38, 7)) AS d3,
+        |         CAST(id + 0.0000005 AS DECIMAL(38, 10)) AS e1,
+        |         CAST(id + 0.5 AS DECIMAL(38, 10)) AS e2,
+        |         CAST(id + 2 AS DECIMAL(38, 10)) AS e3,
+        |         CAST(id + 0.0000005 AS DECIMAL(30, 10)) AS f1,
+        |         CAST(id + 0.5 AS DECIMAL(30, 10)) AS f2,
+        |         CAST(id + 2 AS DECIMAL(30, 10)) AS f3
+        |  FROM range(0, 1, 1, 1))
+      """.stripMargin
+    val expected = Row(1.0, 0.0, (1.0E200 * 1.0E200) * 1.0E-200, 1.0E200 * (1.0E200 * 1.0E-200),
+      BigDecimal("3.000000"), BigDecimal("2.999999"),
+      BigDecimal("0.000000"), BigDecimal("0.000001"),
+      BigDecimal("0.000000"), BigDecimal("0.000001"))
+    Seq("true", "false").foreach { cse =>
+      Seq("true", "false").foreach { wholeStage =>
+        withSQLConf(
+          SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> cse,
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
+          checkAnswer(sql(query), expected)
+        }
+      }
+    }
+  }
+
+  test("SPARK-60178: GROUP BY does not match re-associated floating-point and " +
+    "maximum-precision decimal arithmetic") {
+    withTempView("t") {
+      sql("SELECT CAST(id AS DOUBLE) AS a, CAST(id AS DOUBLE) AS b, CAST(id AS DOUBLE) AS c, " +
+        "id AS i, id AS j, id AS k, CAST(id AS DECIMAL(38, 18)) AS d, " +
+        "CAST(id AS DECIMAL(38, 18)) AS e, CAST(id AS DECIMAL(38, 18)) AS f, " +
+        "CAST(id AS DECIMAL(10, 2)) AS s, CAST(id AS DECIMAL(10, 2)) AS u, " +
+        "CAST(id AS DECIMAL(10, 2)) AS v, CAST(id AS DECIMAL(36, 0)) AS g, " +
+        "CAST(id AS DECIMAL(36, 0)) AS h, CAST(id AS DECIMAL(36, 0)) AS l, " +
+        "CAST(id AS DECIMAL(12, 2)) AS m, CAST(id AS DECIMAL(12, 2)) AS n, " +
+        "CAST(id AS DECIMAL(12, 2)) AS o FROM range(0, 2)").createOrReplaceTempView("t")
+
+      val reassociated = Seq(
+        "SELECT a + b + c FROM t GROUP BY c + b + a" -> Seq(Row(0.0), Row(3.0)),
+        "SELECT d + e + f FROM t GROUP BY d + (e + f)" ->
+          Seq(Row(BigDecimal("0")), Row(BigDecimal("3"))))
+      reassociated.foreach { case (query, _) =>
+        val ex = intercept[AnalysisException] {
+          sql(query).collect()
+        }
+        assert(ex.getCondition === "MISSING_AGGREGATION")
+      }
+      withSQLConf(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key -> "true") {
+        reassociated.foreach { case (query, expected) => checkAnswer(sql(query), expected) }
+      }
+
+      // Commuting the operands of a single operator is still semantically equal.
+      checkAnswer(sql("SELECT a + b FROM t GROUP BY b + a"), Seq(Row(0.0), Row(2.0)))
+      // Integral arithmetic and decimal arithmetic below the maximum precision keep re-associating.
+      checkAnswer(sql("SELECT i + j + k FROM t GROUP BY k + j + i"), Seq(Row(0L), Row(3L)))
+      checkAnswer(sql("SELECT s + u + v FROM t GROUP BY s + (u + v)"),
+        Seq(Row(BigDecimal("0.00")), Row(BigDecimal("3.00"))))
+      // Exact decimal steps whose result has 38 digits keep re-associating too.
+      checkAnswer(sql("SELECT g + h + l FROM t GROUP BY l + h + g"),
+        Seq(Row(BigDecimal("0")), Row(BigDecimal("3"))))
+      checkAnswer(sql("SELECT m * n * o FROM t GROUP BY o * n * m"),
+        Seq(Row(BigDecimal("0.000000")), Row(BigDecimal("1.000000"))))
+    }
+  }
+
+  test("SPARK-60178: GROUP BY matches commuted floating-point operands with equal hashes") {
+    // With these settings the canonical forms of the two inner sums have equal hashes.
+    withSQLConf(
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true") {
+      val sum = (0.06D + 0.73D) + (1.17D + 5.67D)
+      checkAnswer(
+        sql("SELECT CAST(id AS DOUBLE) + ((0.06D + 0.73D) + (1.17D + 5.67D)) FROM range(2) " +
+          "GROUP BY CAST(id AS DOUBLE) + ((1.17D + 5.67D) + (0.06D + 0.73D))"),
+        Seq(Row(sum), Row(1.0 + sum)))
+    }
+  }
+
+  test("SPARK-60178: operands with equal hashes keep the order of an integral chain") {
+    // The operands with 1 and -2 have equal hashes. Long.MaxValue + 1 overflows, but
+    // Long.MaxValue - 2 + 1 does not.
+    val query =
+      """
+        |SELECT
+        |  try_add(try_add(id ^ 9223372036854775807L, id ^ 1L), id ^ -2L),
+        |  try_add(try_add(id ^ 9223372036854775807L, id ^ -2L), id ^ 1L)
+        |FROM range(0, 1, 1, 1)
+      """.stripMargin
+    for (cse <- Seq("true", "false"); wholeStage <- Seq("true", "false")) {
+      withSQLConf(
+        SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> cse,
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
+        checkAnswer(sql(query), Row(null, 9223372036854775806L))
+      }
+    }
+  }
+
+  // Runs `f` with a view `t` of the columns `b` and `c`. The hash of `b` is greater than the one of
+  // `first`, whatever expression IDs are in use, so that `first` is not the last operand of a
+  // canonical sum with `b` and `c`. If it were, the sum could have another type.
+  private def withOperandsAfter(first: String, b: DecimalType, c: DecimalType)(f: => Unit): Unit = {
+    val firstHash = sql(s"SELECT $first").queryExecution.analyzed.expressions.head
+      .children.head.canonicalized.hashCode()
+    val attributes = Iterator.from(1).map(id => AttributeReference("b", b)(ExprId(id)))
+    val bAttribute = attributes.find(_.canonicalized.hashCode() > firstHash).get
+    val cAttribute = AttributeReference("c", c)(ExprId(0))
+    val rows = Seq(0, 1).map { i =>
+      InternalRow(Decimal(i, b.precision, 0), Decimal(i, c.precision, 0))
+    }
+    withTempView("t") {
+      classic.Dataset.ofRows(spark, LocalRelation(Seq(bAttribute, cAttribute), rows))
+        .createOrReplaceTempView("t")
+      f
+    }
+  }
+
+  test("SPARK-60178: GROUP BY matches a re-associated exact decimal sum of mixed precisions") {
+    val first = "(1000000052BD - 1000000001BD)"
+    for (ansi <- Seq("true", "false"); reassociate <- Seq("true", "false")) {
+      withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> ansi,
+        SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true",
+        SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key -> reassociate) {
+        withOperandsAfter(first, DecimalType(10, 0), DecimalType(9, 0)) {
+          checkAnswer(
+            sql(s"SELECT ($first + b) + c FROM t GROUP BY ($first + c) + b"),
+            Seq(Row(BigDecimal(51)), Row(BigDecimal(53))))
+        }
+      }
+    }
+  }
+
+  test("SPARK-60178: GROUP BY matches commuted operands that only differ in association") {
+    val sum1 = "((a + b) + c)"
+    val sum2 = "(a + (b + c))"
+    val subquery1 = "(SELECT max((x + y) + z) FROM VALUES (1.0D, 2.0D, 3.0D) AS q(x, y, z))"
+    val subquery2 = "(SELECT max(x + (y + z)) FROM VALUES (1.0D, 2.0D, 3.0D) AS q(x, y, z))"
+    for {
+      (selected, grouping, expected) <- Seq(
+        (s"$sum1 * $sum2", s"$sum2 * $sum1", 0.0),
+        (s"$sum1 = $sum2", s"$sum2 = $sum1", false),
+        (s"0.0D IN ($sum1, $sum2)", s"0.0D IN ($sum2, $sum1)", true),
+        (s"a * ($subquery1 * $subquery2)", s"($subquery2 * $subquery1) * a", 3.6E17))
+    } {
+      withSQLConf(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key -> "false") {
+        checkAnswer(
+          sql(s"SELECT $selected FROM VALUES (1.0E16D, -1.0E16D, 1.0D) AS t(a, b, c) " +
+            s"GROUP BY $grouping"),
+          Row(expected))
+      }
+    }
+  }
+
+  test("SPARK-60178: a nested floating-point sum keeps the order of an integral chain") {
+    // The canonical casts of the two nested sums, which are 1 and -2, have equal hashes.
+    // Long.MaxValue + 1 overflows, but Long.MaxValue - 2 + 1 does not.
+    val z = "(id ^ 9223372036854775807L)"
+    val x = "CAST((id ^ 1L) + (-2D) + (id ^ 2L) AS BIGINT)"
+    val y = "CAST(((id ^ 2L) + (-2D)) + (id ^ -2L) AS BIGINT)"
+    val query = s"SELECT try_add(try_add($z, $x), $y), try_add(try_add($z, $y), $x) " +
+      "FROM range(0, 1, 1, 1)"
+    for (cse <- Seq("true", "false"); wholeStage <- Seq("true", "false")) {
+      withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true",
+        SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> cse,
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
+        checkAnswer(sql(query), Row(null, 9223372036854775806L))
+      }
+    }
+  }
+
+  test("SPARK-60178: ROLLUP keeps the grouping expressions that it kept before") {
+    // Grouping expressions that are semantically equal are dropped, which changes the IDs.
+    // The two products have equal hashes. The two decimal sums are exact, but re-associating them
+    // changes their type.
+    val x = "(0.06D + 0.73D)"
+    val y = "(1.17D + 5.67D)"
+    val p = "CAST(2 AS DECIMAL(20, 18))"
+    val qr = "(CAST(1 AS DECIMAL(10, 0)) + CAST(2 AS DECIMAL(18, 0)))"
+    for {
+      (first, second) <- Seq((s"$x * $y", s"$y * $x"), (s"$p + $qr", s"$qr + $p"))
+      reassociate <- Seq("true", "false")
+    } {
+      withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true",
+        SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key -> reassociate) {
+        checkAnswer(
+          sql(s"SELECT grouping_id() FROM VALUES (1) AS t(a) GROUP BY ROLLUP($first, $second)"),
+          Seq(Row(0L), Row(1L), Row(3L)))
+      }
+    }
+  }
+
+  test("SPARK-60178: GROUP BY matches an exact decimal sum above a sum that keeps its order") {
+    val p = "CAST(2 AS DECIMAL(20, 18))"
+    val q = "CAST(1 AS DECIMAL(10, 0))"
+    val r = "CAST(2 AS DECIMAL(18, 0))"
+    val e = s"CAST((($p + ($q + $r)) - 6) AS DECIMAL(11, 0))"
+    // Outside ANSI mode, the hash of the inner sum depends on the identity hash of a class, so
+    // `c` has a type with which every order of the operands has the same type.
+    for {
+      (ansi, cPrecision) <- Seq("true" -> 9, "false" -> 11)
+      reassociate <- Seq("true", "false")
+    } {
+      withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> ansi,
+        SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true",
+        SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key -> reassociate) {
+        withOperandsAfter(e, DecimalType(10, 0), DecimalType(cPrecision, 0)) {
+          checkAnswer(
+            sql(s"SELECT ($e + b) + c FROM t GROUP BY ($e + c) + b"),
+            Seq(Row(BigDecimal(-1)), Row(BigDecimal(1))))
+        }
+      }
+    }
+  }
+
+  test("SPARK-60178: the legacy setting of the reading session applies to a persisted view") {
+    withTable("t") {
+      withView("v") {
+        sql("CREATE TABLE t USING parquet AS SELECT CAST(id AS DOUBLE) AS a, " +
+          "CAST(id AS DOUBLE) AS b, CAST(id AS DOUBLE) AS c FROM range(0, 2)")
+        // A view created before the change, which the new matching rejects.
+        withSQLConf(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key -> "true") {
+          sql("CREATE VIEW v AS SELECT a + b + c AS s FROM t GROUP BY c + b + a")
+        }
+        withSQLConf(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key -> "false") {
+          val ex = intercept[AnalysisException] {
+            sql("SELECT * FROM v").collect()
+          }
+          assert(ex.getCondition === "MISSING_AGGREGATION")
+        }
+        withSQLConf(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key -> "true") {
+          checkAnswer(sql("SELECT * FROM v"), Seq(Row(0.0), Row(3.0)))
+        }
+      }
     }
   }
 
