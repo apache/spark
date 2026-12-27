@@ -911,6 +911,45 @@ class SubquerySuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62276: correlated FULL OUTER JOIN preserves unmatched rows for COUNT") {
+    withSQLConf(
+        SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "true",
+        SQLConf.DECORRELATE_JOIN_PREDICATE_ENABLED.key -> "true") {
+      checkAnswer(sql(
+        """SELECT k, (SELECT count(*) FROM VALUES (1), (2) x(a)
+          |           FULL JOIN VALUES (1) y(b) ON a = b AND b = o.k)
+          |FROM VALUES (1), (2), (2), (NULL) o(k)""".stripMargin),
+        Seq(Row(1, 2L), Row(2, 3L), Row(2, 3L), Row(null, 3L)))
+    }
+  }
+
+  test("SPARK-62276: correlated FULL OUTER JOIN in EXISTS") {
+    withSQLConf(
+        SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "true",
+        SQLConf.DECORRELATE_JOIN_PREDICATE_ENABLED.key -> "true") {
+      checkAnswer(sql(
+        """SELECT k FROM VALUES (1), (2) o(k)
+          |WHERE EXISTS (SELECT 1 FROM VALUES (1), (2) x(a)
+          |              FULL JOIN VALUES (1) y(b) ON a = b AND b = o.k
+          |              WHERE a = 2)""".stripMargin),
+        Seq(Row(1), Row(2)))
+    }
+  }
+
+  test("SPARK-62276: correlated FULL OUTER JOIN with multiple nullable domain keys") {
+    withSQLConf(
+        SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "true",
+        SQLConf.DECORRELATE_JOIN_PREDICATE_ENABLED.key -> "true") {
+      checkAnswer(sql(
+        """SELECT k, v, a, b FROM VALUES (1, 2), (1, NULL), (NULL, 2) o(k, v),
+          |LATERAL (SELECT a, b FROM VALUES (1) x(a)
+          |         FULL JOIN VALUES (2) y(b) ON a = o.k AND b = o.v)""".stripMargin),
+        Seq(Row(1, 2, 1, 2),
+          Row(1, null, 1, null), Row(1, null, null, 2),
+          Row(null, 2, 1, null), Row(null, 2, null, 2)))
+    }
+  }
+
   test("SPARK-36124: Correlated subqueries with union") {
     withTempView("t0", "t1", "t2") {
       Seq((1, 1), (2, 0)).toDF("t0a", "t0b").createOrReplaceTempView("t0")

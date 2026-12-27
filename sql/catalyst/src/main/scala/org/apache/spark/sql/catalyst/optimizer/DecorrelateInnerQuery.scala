@@ -260,9 +260,10 @@ object DecorrelateInnerQuery extends PredicateHelper {
    */
   private def buildDomainAttrMap(
       conditions: Seq[Expression],
-      domainAttrs: Seq[Attribute]): Map[Attribute, Expression] = {
+      domainAttrs: Seq[Attribute]): AttributeMap[Expression] = {
     val domainAttrSet = AttributeSet(domainAttrs)
-    conditions.collect {
+    // A full outer join changes nullability, so match domain attributes by expression ID.
+    AttributeMap(conditions.collect {
       // When we build the join conditions between the domain attributes and outer references,
       // the left hand side is always the domain attribute used in the inner query and the right
       // hand side is the attribute from the outer query. Note here the right hand side of a
@@ -274,7 +275,7 @@ object DecorrelateInnerQuery extends PredicateHelper {
       // x <=> Null.
       case IsNull(child: Attribute) if domainAttrSet.contains(child) =>
         child -> Literal.create(null, child.dataType)
-    }.toMap
+    })
   }
 
   /**
@@ -405,12 +406,42 @@ object DecorrelateInnerQuery extends PredicateHelper {
   }
 
   /**
+   * Keep the mapping from each merged key to both domain attributes until we rewrite the
+   * domain joins. An ordinary Project could be simplified during subquery optimization, e.g.
+   * when a filter above the join turns a full outer join into a left outer join.
+   */
+  private case class MergeDomainKeys(
+      keys: Seq[Attribute],
+      values: Seq[Expression],
+      child: LogicalPlan) extends UnaryNode {
+    override def output: Seq[Attribute] =
+      child.output.filterNot(references.contains) ++ keys
+
+    override def producedAttributes: AttributeSet = AttributeSet(keys)
+
+    override protected def withNewChildInternal(newChild: LogicalPlan): MergeDomainKeys =
+      copy(child = newChild)
+  }
+
+  /**
    * Rewrite all [[DomainJoin]]s in the inner query to actual joins with the outer query.
    */
   def rewriteDomainJoins(
       outerPlan: LogicalPlan,
       innerPlan: LogicalPlan,
       conditions: Seq[Expression]): LogicalPlan = innerPlan match {
+    case m @ MergeDomainKeys(keys, values, child) =>
+      // Each child needs its own copy of the outer expression, even though the parent
+      // only sees the merged key.
+      val mapping = buildDomainAttrMap(conditions, keys)
+      val pairs = keys.zip(values)
+      val childConditions = pairs.flatMap { case (key, value) =>
+        value.references.toSeq.map(EqualNullSafe(_, mapping(key)))
+      }
+      val newChild = rewriteDomainJoins(outerPlan, child, childConditions)
+      val aliases = pairs.map { case (key, value) => Alias(value, key.name)(key.exprId) }
+      Project(newChild.output.filterNot(m.references.contains) ++ aliases, newChild)
+
     case d @ DomainJoin(domainAttrs, child, joinType, outerJoinCondition) =>
       val domainAttrMap = buildDomainAttrMap(conditions, domainAttrs)
 
@@ -1093,7 +1124,25 @@ object DecorrelateInnerQuery extends PredicateHelper {
             val newCondition = (newCorrelated ++ uncorrelated
               ++ augmentedConditions).reduceOption(And)
             val newJoin = j.copy(left = newLeft, right = newRight, condition = newCondition)
-            (newJoin, newJoinCond, newOuterReferenceMap)
+            if (joinType == FullOuter && newOuterReferences.nonEmpty) {
+              // Both children carry the same domain, but either side can be null-extended.
+              // Group and join back on one key per outer reference, taking its value from
+              // the preserved side. Keep the null-safe domain comparisons inside the join.
+              val attributes = newOuterReferences.toSeq
+              val keys = attributes.map(_.newInstance().withNullability(true))
+              val values = attributes.map { outer =>
+                val l = leftOuterReferenceMap(outer).withNullability(true)
+                val r = rightOuterReferenceMap(outer).withNullability(true)
+                Coalesce(Seq(l, r))
+              }
+              val mapping = AttributeMap(attributes.zip(keys))
+              val conditions = attributes.map { outer =>
+                EqualNullSafe(mapping(outer), OuterReference(outer))
+              }
+              (MergeDomainKeys(keys, values, newJoin), conditions, mapping)
+            } else {
+              (newJoin, newJoinCond, newOuterReferenceMap)
+            }
 
           case s @ (_ : Union | _: SetOperation) =>
             // Set ops are decorrelated by pushing the domain join into each child. For details see
