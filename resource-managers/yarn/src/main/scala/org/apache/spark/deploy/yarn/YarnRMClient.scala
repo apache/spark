@@ -135,31 +135,32 @@ private[spark] class YarnRMClient extends Logging {
   }
 
   /**
-   * Returns a list of previous attempts and their AM container exit status. This should only
-   * be called once, so we create a new YarnClient and stop it when finished.
+   * Returns finish times and AM container exit statuses for previous attempts within the lookup
+   * window. Container reports are only requested for attempts that could still count.
    */
   def getPreviousAttempts(
       yarnConf: YarnConfiguration,
-      appAttemptId: ApplicationAttemptId): Seq[(ApplicationAttemptReport, Option[Int])] = {
+      appAttemptId: ApplicationAttemptId,
+      lookupCutoff: Long): Seq[(Long, Option[Int])] = {
     val yarnClient = YarnClient.createYarnClient()
-    yarnClient.init(yarnConf)
-    yarnClient.start()
     try {
-      val attempts = yarnClient
-        .getApplicationAttempts(appAttemptId.getApplicationId)
-        .asScala
-        .filter(_.getApplicationAttemptId != appAttemptId)
-        .toSeq
-      attempts.map { attempt =>
-        try {
-          val report = yarnClient.getContainerReport(attempt.getAMContainerId)
-          (attempt, Some(report.getContainerExitStatus))
-        } catch {
-          case NonFatal(e) =>
-            logWarning("Failed to get previous attempt AM container exit status", e)
-            (attempt, None)
+      yarnClient.init(yarnConf)
+      yarnClient.start()
+      yarnClient.getApplicationAttempts(appAttemptId.getApplicationId).asScala.iterator
+        .filter { attempt =>
+          attempt.getApplicationAttemptId != appAttemptId && attempt.getFinishTime >= lookupCutoff
         }
-      }
+        .map { attempt =>
+          val exitStatus = try {
+            Some(yarnClient.getContainerReport(attempt.getAMContainerId).getContainerExitStatus)
+          } catch {
+            case NonFatal(e) =>
+              logWarning("Failed to get previous attempt AM container exit status", e)
+              None
+          }
+          (attempt.getFinishTime, exitStatus)
+        }
+        .toList
     } finally {
       yarnClient.stop()
     }

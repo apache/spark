@@ -27,7 +27,7 @@ import scala.collection.mutable
 import scala.concurrent.duration._
 import scala.io.Source
 
-import org.apache.hadoop.yarn.api.records._
+import org.apache.hadoop.yarn.api.records.{ApplicationAttemptId, FinalApplicationStatus, YarnApplicationState}
 import org.apache.hadoop.yarn.conf.YarnConfiguration
 import org.scalatest.concurrent.Eventually._
 import org.scalatest.exceptions.TestFailedException
@@ -398,17 +398,39 @@ class YarnClusterSuite extends BaseYarnClusterSuite {
     testExecutorEnv(false)
   }
 
-  test("SPARK-22876: Respect Yarn AM failure validity interval") {
-    val result = File.createTempFile("result", null, tempDir)
-    val output = File.createTempFile("output", null, tempDir)
-    val finalState = runSpark(false, mainClassName(YarnAMFailureValidityIntervalApp.getClass),
-      appArgs = Seq(result.getAbsolutePath()),
-      extraConf = Map(AM_ATTEMPT_FAILURE_VALIDITY_INTERVAL_MS.key -> "20s"))
-    assert(finalState === SparkAppHandle.State.FAILED)
+  for (validityInterval <- Seq("1h", "0", "-1s")) {
+    test(s"SPARK-22876: unregister the last failed AM with interval $validityInterval") {
+      testAMFailureValidityInterval(validityInterval, 0, 2, FinalApplicationStatus.FAILED)
+    }
+  }
 
-    val resultString = Files.readString(result.toPath)
-    val finalAttemptId = ApplicationAttemptId.fromString(resultString)
-    assert(finalAttemptId.getAttemptId() === 3)
+  test("SPARK-22876: unregister a successful AM after earlier failures expire") {
+    testAMFailureValidityInterval("5s", 3, 3, FinalApplicationStatus.SUCCEEDED)
+  }
+
+  private def testAMFailureValidityInterval(
+      validityInterval: String,
+      successfulAttempt: Int,
+      expectedAttempt: Int,
+      expectedStatus: FinalApplicationStatus): Unit = {
+    val result = File.createTempFile("result", null, tempDir)
+    val finalState = runSpark(false, mainClassName(YarnAMFailureValidityIntervalApp.getClass),
+      appArgs = Seq(result.getAbsolutePath, successfulAttempt.toString),
+      extraConf = Map(
+        AM_ATTEMPT_FAILURE_VALIDITY_INTERVAL_MS.key -> validityInterval,
+        MAX_APP_ATTEMPTS.key -> "2"))
+    val expectedLauncherState = if (expectedStatus == FinalApplicationStatus.SUCCEEDED) {
+      SparkAppHandle.State.FINISHED
+    } else {
+      SparkAppHandle.State.FAILED
+    }
+    assert(finalState === expectedLauncherState)
+
+    val attemptId = ApplicationAttemptId.fromString(Files.readString(result.toPath))
+    assert(attemptId.getAttemptId === expectedAttempt)
+    val report = getApplicationReport(attemptId.getApplicationId)
+    assert(report.getYarnApplicationState === YarnApplicationState.FINISHED)
+    assert(report.getFinalApplicationStatus === expectedStatus)
   }
 
   private def testBasicYarnApp(clientMode: Boolean, conf: Map[String, String] = Map()): Unit = {
@@ -922,15 +944,18 @@ private object YarnAMFailureValidityIntervalApp {
 
   def main(args: Array[String]): Unit = {
     val result = new File(args(0))
+    val successfulAttempt = args(1).toInt
 
     val sc = new SparkContext(new SparkConf())
     val attemptId = YarnSparkHadoopUtil.getContainerId.getApplicationAttemptId()
-    Files.writeString(result.toPath(), attemptId.toString)
-    if (attemptId.getAttemptId() == 2) {
-      // Sleep on the second attempt to age out the first failure
-      Thread.sleep(30000)
+    Files.writeString(result.toPath, attemptId.toString)
+    if (successfulAttempt == 3 && attemptId.getAttemptId == 2) {
+      // Keep the second attempt alive long enough for the first failure to expire.
+      Thread.sleep(15000)
     }
     sc.stop()
-    System.exit(-1)
+    if (attemptId.getAttemptId != successfulAttempt) {
+      System.exit(-1)
+    }
   }
 }

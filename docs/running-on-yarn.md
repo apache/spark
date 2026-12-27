@@ -467,9 +467,14 @@ To use a custom metrics.properties for the application master and executors, upd
   <td><code>spark.yarn.am.attemptFailuresValidityInterval</code></td>
   <td>(none)</td>
   <td>
-  Defines the validity interval for AM failure tracking.
-  If the AM has been running for at least the defined interval, the AM failure count will be reset.
-  This feature is not enabled if not configured.
+  Defines how long an AM failure counts toward the retry limit. A positive interval can allow
+  more attempts over the application's lifetime than <code>spark.yarn.maxAppAttempts</code>,
+  because older failures no longer count toward the limit.
+  During shutdown, Spark uses the ResourceManager's attempt history to apply the interval. On
+  Kerberos-secured clusters, this lookup requires credentials for the ResourceManager's client
+  protocol, such as a cluster-mode AM logged in with a keytab or an RM delegation token. If the
+  lookup fails, Spark logs a warning and uses the total attempt number to decide whether to
+  unregister. An unset or non-positive interval also uses the total attempt number.
   </td>
   <td>1.6.0</td>
 </tr>

@@ -17,10 +17,14 @@
 
 package org.apache.spark.deploy.yarn
 
+import java.io.IOException
+
+import org.apache.hadoop.yarn.api.records.{ContainerExitStatus, FinalApplicationStatus}
 import org.apache.hadoop.yarn.conf.YarnConfiguration
 
 import org.apache.spark.{SparkConf, SparkFunSuite}
 import org.apache.spark.deploy.yarn.config._
+import org.apache.spark.util.ManualClock
 
 class ApplicationMasterSuite extends SparkFunSuite {
 
@@ -40,5 +44,77 @@ class ApplicationMasterSuite extends SparkFunSuite {
       .getHistoryServerAddress(sparkConf, yarnConf, appId, attemptId)
 
     assert(shsAddr === s"http://${host}:${port}/history/${appId}/${attemptId}")
+  }
+
+  test("SPARK-22876: skip the attempt history lookup when the attempt number decides") {
+    val clock = new ManualClock(100000L)
+    var lookupCalled = false
+    def unexpectedLookup(cutoff: Long): Seq[(Long, Option[Int])] = {
+      lookupCalled = true
+      throw new IOException("Unexpected attempt history lookup")
+    }
+
+    for (attempt <- Seq(1, 2, 3)) {
+      assert(ApplicationMaster.isLastAttempt(
+        attempt, 2, FinalApplicationStatus.SUCCEEDED, Some(60000L), clock)(
+        unexpectedLookup) == (attempt >= 2))
+      for (interval <- Seq(None, Some(0L), Some(-1000L))) {
+        assert(ApplicationMaster.isLastAttempt(
+          attempt, 2, FinalApplicationStatus.FAILED, interval, clock)(
+          unexpectedLookup) == (attempt >= 2))
+      }
+    }
+
+    assert(!ApplicationMaster.isLastAttempt(
+      1, 2, FinalApplicationStatus.FAILED, Some(60000L), clock)(unexpectedLookup))
+    assert(!lookupCalled)
+  }
+
+  test("SPARK-22876: fall back to the attempt number when history cannot be loaded") {
+    val clock = new ManualClock(100000L)
+    var lookupCalled = false
+    assert(ApplicationMaster.isLastAttempt(
+      2, 2, FinalApplicationStatus.FAILED, Some(60000L), clock) { _ =>
+      lookupCalled = true
+      throw new IOException("ResourceManager unavailable")
+    })
+    assert(lookupCalled)
+  }
+
+  test("SPARK-22876: count recent failures and include the current attempt") {
+    val clock = new ManualClock(100000L)
+    def isLast(limit: Int, attempts: (Long, Option[Int])*): Boolean = {
+      ApplicationMaster.isLastAttempt(
+        3, limit, FinalApplicationStatus.FAILED, Some(60000L), clock)(_ => attempts.toList)
+    }
+
+    assert(!isLast(2))
+    assert(!isLast(2, (39999L, Some(1))))
+    assert(isLast(2, (40000L, Some(1))))
+    assert(isLast(2, (50000L, None)))
+
+    val ignoredStatuses = Seq(
+      ContainerExitStatus.PREEMPTED,
+      ContainerExitStatus.ABORTED,
+      ContainerExitStatus.DISKS_FAILED,
+      ContainerExitStatus.KILLED_BY_RESOURCEMANAGER)
+    ignoredStatuses.foreach { status =>
+      assert(!isLast(2, (50000L, Some(status))))
+    }
+
+    assert(!isLast(3, (50000L, Some(1))))
+    assert(isLast(3, (50000L, Some(1)), (60000L, None)))
+  }
+
+  test("SPARK-22876: recheck the window after loading attempt history") {
+    val clock = new ManualClock(100000L)
+    var lookupCutoff = 0L
+    assert(!ApplicationMaster.isLastAttempt(
+      2, 2, FinalApplicationStatus.FAILED, Some(60000L), clock) { cutoff =>
+      lookupCutoff = cutoff
+      clock.advance(1L)
+      Seq((cutoff, Some(1)))
+    })
+    assert(lookupCutoff == 40000L)
   }
 }
