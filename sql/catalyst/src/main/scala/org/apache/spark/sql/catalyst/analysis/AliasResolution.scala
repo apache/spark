@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   NamedExpression,
   OuterReference
 }
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.trees.TreePattern.UNRESOLVED_ALIAS
 import org.apache.spark.sql.catalyst.util.{toPrettySQL, AUTO_GENERATED_ALIAS}
 import org.apache.spark.sql.types.MetadataBuilder
@@ -61,6 +62,8 @@ object AliasResolution {
       case e if !e.resolved => u
       case g: Generator => MultiAlias(g, Nil)
       case c @ Cast(ne: NamedExpression, _, _, _) => Alias(c, ne.name)()
+      // A cast of a FILE to BINARY or STRING reads the file, and is named like any other cast.
+      case c @ Cast(LoadFileContent(ne: NamedExpression, _, _), _, _, _) => Alias(c, ne.name)()
       case e: ExtractValue if extractOnly(e) => Alias(e, toPrettySQL(e))()
       case e if optGenAliasFunc.isDefined =>
         Alias(child, optGenAliasFunc.get.apply(e))()

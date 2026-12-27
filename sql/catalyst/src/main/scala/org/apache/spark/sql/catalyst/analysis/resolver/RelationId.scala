@@ -29,5 +29,15 @@ case class RelationId(
     multipartIdentifier: Seq[String],
     options: CaseInsensitiveStringMap = CaseInsensitiveStringMap.empty,
     isStreaming: Boolean = false,
-    timeTravelSpec: Option[TimeTravelSpec] = None
+    timeTravelSpec: Option[TimeTravelSpec] = None,
+    // The reference's identifier as written, set only where caller-supplied relations apply. A
+    // view body is resolved with them cleared, so it does not share the entry of a statement
+    // reference to the same identity, which reads the supplied relation. Two spellings of one
+    // object, such as `t` and `default.t`, also keep separate entries, so each reads the object
+    // its own name resolves to.
+    suppliedRelationIdentifier: Seq[String] = Nil,
+    // Active CHAR/VARCHAR typing mode for v2 views so references in an outer query and nested
+    // view bodies with different captured CHAR/VARCHAR settings keep distinct cached view plans.
+    charVarcharFirstClassTypes: Boolean = false,
+    keepCharVarcharTypesInV2Views: Boolean = false
 )

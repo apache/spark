@@ -26,6 +26,7 @@ import scala.jdk.CollectionConverters._
 import org.apache.hadoop.conf.Configuration
 import org.apache.parquet.hadoop.api.{InitContext, ReadSupport}
 import org.apache.parquet.hadoop.api.ReadSupport.ReadContext
+import org.apache.parquet.hadoop.util.ConfigurationUtil
 import org.apache.parquet.io.api.RecordMaterializer
 import org.apache.parquet.schema._
 import org.apache.parquet.schema.LogicalTypeAnnotation.{ListLogicalTypeAnnotation, MapKeyValueTypeAnnotation, MapLogicalTypeAnnotation, UnknownLogicalTypeAnnotation}
@@ -63,6 +64,8 @@ class ParquetReadSupport(
     int96RebaseSpec: RebaseSpec)
   extends ReadSupport[InternalRow] with Logging {
   private var catalystRequestedSchema: StructType = _
+  // For each field of `catalystRequestedSchema`, whether the file has it, as clipping decided.
+  private var catalystFieldsInFile: Array[Boolean] = _
 
   def this() = {
     // We need a zero-arg constructor for SpecificParquetRecordReaderBase.  But that is only
@@ -80,15 +83,18 @@ class ParquetReadSupport(
    * readers.  Responsible for figuring out Parquet requested schema used for column pruning.
    */
   override def init(context: InitContext): ReadContext = {
-    val conf = context.getConfiguration
+    val conf = ConfigurationUtil.createHadoopConfiguration(context.getParquetConfiguration)
     catalystRequestedSchema = {
       val schemaString = conf.get(ParquetReadSupport.SPARK_ROW_REQUESTED_SCHEMA)
       assert(schemaString != null, "Parquet requested schema not set.")
       StructType.fromString(schemaString)
     }
 
-    val parquetRequestedSchema = ParquetReadSupport.getRequestedSchema(
-      context.getFileSchema, catalystRequestedSchema, conf, enableVectorizedReader)
+    val (parquetClippedSchema, parquetRequestedSchema) =
+      ParquetReadSupport.getClippedAndRequestedSchemas(
+        context.getFileSchema, catalystRequestedSchema, conf, enableVectorizedReader)
+    catalystFieldsInFile = ParquetReadSupport.catalystFieldsInFile(
+      parquetClippedSchema, context.getFileSchema)
     new ReadContext(parquetRequestedSchema, new util.HashMap[String, String]())
   }
 
@@ -109,7 +115,8 @@ class ParquetReadSupport(
       new ParquetToSparkSchemaConverter(conf),
       convertTz,
       datetimeRebaseSpec,
-      int96RebaseSpec)
+      int96RebaseSpec,
+      Option(catalystFieldsInFile))
   }
 }
 
@@ -125,6 +132,36 @@ object ParquetReadSupport extends Logging {
       catalystRequestedSchema: StructType,
       conf: Configuration,
       enableVectorizedReader: Boolean): MessageType = {
+    getClippedAndRequestedSchemas(
+      parquetFileSchema, catalystRequestedSchema, conf, enableVectorizedReader)._2
+  }
+
+  /**
+   * For each field of `catalystSchema`, whether the file has it. `parquetClippedSchema` is the
+   * result of clipping the file schema to `catalystSchema`, so its top-level fields line up with
+   * those of `catalystSchema`. A clipped field that matched a field of the file keeps that field's
+   * name. One that matched nothing keeps the Catalyst name, or gets a fake name when matching by
+   * field ID.
+   * This is the rule the vectorized reader applies when it collects missing columns.
+   */
+  private[parquet] def catalystFieldsInFile(
+      parquetClippedSchema: MessageType,
+      parquetFileSchema: MessageType): Array[Boolean] = {
+    parquetClippedSchema.getFields.asScala.map { clippedField =>
+      parquetFileSchema.containsField(clippedField.getName)
+    }.toArray
+  }
+
+  /**
+   * Returns the Parquet schema clipped to `catalystRequestedSchema`, and the requested Parquet
+   * schema to read, which is the clipped schema intersected with the file schema for the
+   * Parquet-MR reader with schema pruning enabled.
+   */
+  private def getClippedAndRequestedSchemas(
+      parquetFileSchema: MessageType,
+      catalystRequestedSchema: StructType,
+      conf: Configuration,
+      enableVectorizedReader: Boolean): (MessageType, MessageType) = {
     val caseSensitive = conf.getBoolean(SQLConf.CASE_SENSITIVE.key,
       SQLConf.CASE_SENSITIVE.defaultValue.get)
     val schemaPruningEnabled = conf.getBoolean(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key,
@@ -185,7 +222,7 @@ object ParquetReadSupport extends Logging {
          |${catalystRequestedSchema.treeString}
        """.stripMargin)
 
-    parquetRequestedSchema
+    (parquetClippedSchema, parquetRequestedSchema)
   }
 
   /**
@@ -262,8 +299,8 @@ object ParquetReadSupport extends Logging {
     case t: StructType if VariantMetadata.isVariantStruct(t) =>
       clipVariantSchema(parquetType.asGroupType(), t, returnNullStructIfAllFieldsMissing)
 
-    case t: StructType =>
-      clipParquetGroup(parquetType.asGroupType(), t, caseSensitive, useFieldId,
+    case StructLike(fields) =>
+      clipParquetGroup(parquetType.asGroupType(), StructType(fields), caseSensitive, useFieldId,
         returnNullStructIfAllFieldsMissing)
 
     case _ =>
@@ -299,11 +336,9 @@ object ParquetReadSupport extends Logging {
           "Logical type annotation of annotated Parquet lists must be ListLogicalTypeAnnotation: " +
           parquetList.toString)
 
-      assert(
+      ParquetSchemaConverter.checkConversionRequirement(
         parquetList.getFieldCount == 1 && parquetList.getType(0).isRepetition(Repetition.REPEATED),
-        "Invalid Parquet schema. " +
-          "LIST-annotated group should only have exactly one repeated field: " +
-          parquetList)
+        s"Invalid list type $parquetList")
 
       // Precondition of this method, should only be called for lists with nested element types.
       assert(!parquetList.getType(0).isPrimitive)
@@ -369,6 +404,12 @@ object ParquetReadSupport extends Logging {
     // Precondition of this method, only handles maps with nested key types or value types.
     assert(isClippedAsGroup(keyType) || isClippedAsGroup(valueType))
 
+    // Clipping only needs the key and value, and can discard extra fields. Keep the failure
+    // a runtime exception so ignoreCorruptFiles still skips maps we cannot clip.
+    if (parquetMap.getFieldCount == 0 || parquetMap.getType(0).isPrimitive ||
+        parquetMap.getType(0).asGroupType().getFieldCount < 2) {
+      throw new RuntimeException(s"Invalid map type: $parquetMap")
+    }
     val repeatedGroup = parquetMap.getType(0).asGroupType()
     val parquetKeyType = repeatedGroup.getType(0)
     val parquetValueType = repeatedGroup.getType(1)
@@ -430,6 +471,46 @@ object ParquetReadSupport extends Logging {
     parquetType
   }
 
+  // Footer reconciliation and clipping must select the same physical field. In particular,
+  // a missing field ID must not fall back to a field with the same name.
+  private[parquet] class FieldLookup(
+      parquetRecord: GroupType,
+      caseSensitive: Boolean,
+      useFieldId: Boolean) {
+    private lazy val byName =
+      parquetRecord.getFields.asScala.groupBy(_.getName.toLowerCase(Locale.ROOT))
+    private lazy val byId =
+      parquetRecord.getFields.asScala.filter(_.getId != null).groupBy(_.getId.intValue())
+
+    def matchById(f: StructField): Boolean = useFieldId && ParquetUtils.hasFieldId(f)
+
+    def get(f: StructField, ignoreAmbiguity: Boolean = false): Option[Type] = {
+      val fieldId = Option.when(matchById(f))(ParquetUtils.getFieldId(f))
+      val matches = fieldId match {
+        case Some(id) => byId.get(id)
+        case None if caseSensitive =>
+          return Option.when(parquetRecord.containsField(f.name))(parquetRecord.getType(f.name))
+        case None => byName.get(f.name.toLowerCase(Locale.ROOT))
+      }
+      matches.flatMap { fields =>
+        if (fields.size == 1) {
+          Some(fields.head)
+        } else if (ignoreAmbiguity) {
+          None
+        } else {
+          val names = fields.map(_.getName).mkString("[", ", ", "]")
+          fieldId match {
+            case Some(id) =>
+              throw QueryExecutionErrors.foundDuplicateFieldInFieldIdLookupModeError(id, names)
+            case None =>
+              throw QueryExecutionErrors.foundDuplicateFieldInCaseInsensitiveModeError(
+                f.name, names)
+          }
+        }
+      }
+    }
+  }
+
   /**
    * Clips a Parquet [[GroupType]] which corresponds to a Catalyst [[StructType]].
    *
@@ -444,73 +525,18 @@ object ParquetReadSupport extends Logging {
     val toParquet = new SparkToParquetSchemaConverter(
       writeLegacyParquetFormat = false,
       useFieldId = useFieldId)
-    lazy val caseSensitiveParquetFieldMap =
-        parquetRecord.getFields.asScala.map(f => f.getName -> f).toMap
-    lazy val caseInsensitiveParquetFieldMap =
-        parquetRecord.getFields.asScala.groupBy(_.getName.toLowerCase(Locale.ROOT))
-    lazy val idToParquetFieldMap =
-        parquetRecord.getFields.asScala.filter(_.getId != null).groupBy(f => f.getId.intValue())
+    val lookup = new FieldLookup(parquetRecord, caseSensitive, useFieldId)
     var isStructWithMissingAllFields = true
-
-    def matchCaseSensitiveField(f: StructField): Type = {
-      caseSensitiveParquetFieldMap
-          .get(f.name)
-          .map { parquetType =>
-            isStructWithMissingAllFields = false
-            clipParquetType(parquetType, f.dataType, caseSensitive, useFieldId,
-              returnNullStructIfAllFieldsMissing)
-          }
-          .getOrElse(toParquet.convertField(f, inShredded = false))
-    }
-
-    def matchCaseInsensitiveField(f: StructField): Type = {
-      // Do case-insensitive resolution only if in case-insensitive mode
-      caseInsensitiveParquetFieldMap
-          .get(f.name.toLowerCase(Locale.ROOT))
-          .map { parquetTypes =>
-            if (parquetTypes.size > 1) {
-              // Need to fail if there is ambiguity, i.e. more than one field is matched
-              val parquetTypesString = parquetTypes.map(_.getName).mkString("[", ", ", "]")
-              throw QueryExecutionErrors.foundDuplicateFieldInCaseInsensitiveModeError(
-                f.name, parquetTypesString)
-            } else {
-              isStructWithMissingAllFields = false
-              clipParquetType(parquetTypes.head, f.dataType, caseSensitive, useFieldId,
-                returnNullStructIfAllFieldsMissing)
-            }
-          }.getOrElse(toParquet.convertField(f, inShredded = false))
-    }
-
-    def matchIdField(f: StructField): Type = {
-      val fieldId = ParquetUtils.getFieldId(f)
-      idToParquetFieldMap
-        .get(fieldId)
-        .map { parquetTypes =>
-          if (parquetTypes.size > 1) {
-            // Need to fail if there is ambiguity, i.e. more than one field is matched
-            val parquetTypesString = parquetTypes.map(_.getName).mkString("[", ", ", "]")
-            throw QueryExecutionErrors.foundDuplicateFieldInFieldIdLookupModeError(
-              fieldId, parquetTypesString)
-          } else {
-            isStructWithMissingAllFields = false
-            clipParquetType(parquetTypes.head, f.dataType, caseSensitive, useFieldId,
-              returnNullStructIfAllFieldsMissing)
-          }
-        }.getOrElse {
-          // When there is no ID match, we use a fake name to avoid a name match by accident
-          // We need this name to be unique as well, otherwise there will be type conflicts
-          toParquet.convertField(f.copy(name = generateFakeColumnName), inShredded = false)
-        }
-    }
-
-    val shouldMatchById = useFieldId && ParquetUtils.hasFieldIds(structType)
     val clippedType = structType.map { f =>
-      if (shouldMatchById && ParquetUtils.hasFieldId(f)) {
-        matchIdField(f)
-      } else if (caseSensitive) {
-        matchCaseSensitiveField(f)
-      } else {
-        matchCaseInsensitiveField(f)
+      lookup.get(f) match {
+        case Some(parquetType) =>
+          isStructWithMissingAllFields = false
+          clipParquetType(parquetType, f.dataType, caseSensitive, useFieldId,
+            returnNullStructIfAllFieldsMissing)
+        case None =>
+          // Give missing IDs unique fake names to prevent accidental name matches.
+          val missing = if (lookup.matchById(f)) f.copy(name = generateFakeColumnName) else f
+          toParquet.convertField(missing, inShredded = false)
       }
     }
     checkNoFieldRequestedMoreThanOnce(structType, clippedType)
@@ -671,9 +697,12 @@ object ParquetReadSupport extends Logging {
             keyType = expand(t.keyType),
             valueType = expand(t.valueType))
 
-        case t: StructType =>
-          val expandedFields = t.fields.map(f => f.copy(dataType = expand(f.dataType)))
-          t.copy(fields = expandedFields)
+        case t @ StructLike(fields) =>
+          val expandedFields = fields.map(f => f.copy(dataType = expand(f.dataType)))
+          t match {
+            case _: StructType => StructType(expandedFields)
+            case _: SqlObjectType => SqlObjectType(expandedFields)
+          }
 
         case t: UserDefinedType[_] =>
           t.sqlType

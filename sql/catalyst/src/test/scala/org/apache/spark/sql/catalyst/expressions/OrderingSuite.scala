@@ -274,6 +274,18 @@ class OrderingSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(ctx.INPUT_ROW == null)
   }
 
+  test("SPARK-62697: generated ordering isolates stateful expressions on each side") {
+    // The CSV parser reuses its output row. Compare the whole struct to expose aliasing.
+    val key = CsvToStructs(new StructType().add("k", IntegerType), Map.empty,
+      BoundReference(0, StringType, nullable = false), Some("UTC"))
+    val ordering = GenerateOrdering.generate(Seq(key.asc))
+    val a = create_row("1")
+    val b = create_row("2")
+    assert(ordering.compare(a, b) < 0)
+    assert(ordering.compare(b, a) > 0)
+    assert(ordering.compare(a, a) == 0)
+  }
+
   test("SPARK-53275: ordering by stateful expressions in interpreted mode") {
     // even though we explicitly create an InterpretedOrdering below, we still need
     // to set CODEGEN_FACTORY_MODE to NO_CODEGEN because the ScalaUDF expression will

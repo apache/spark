@@ -62,7 +62,7 @@ public interface PartitionReaderFactory extends Serializable {
    * {@link #createReader(InputPartition)} for a {@link SupportsStorageFilters} scan it offered a
    * filter, so the factory of such a scan must implement it for row-based reads.
    *
-   * @since 5.0.0
+   * @since 4.5.0
    */
   default PartitionReader<InternalRow> createReader(
       InputPartition partition, StorageFilterRequest request) {
@@ -76,7 +76,7 @@ public interface PartitionReaderFactory extends Serializable {
    * {@link #createColumnarReader(InputPartition)} for a {@link SupportsStorageFilters} scan it
    * offered a filter, so the factory of such a scan must implement it for columnar reads.
    *
-   * @since 5.0.0
+   * @since 4.5.0
    */
   default PartitionReader<ColumnarBatch> createColumnarReader(
       InputPartition partition, StorageFilterRequest request) {

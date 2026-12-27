@@ -49,7 +49,7 @@ import org.apache.spark.sql.connector.expressions.NamedReference;
  * Spark does not see what a filter saves, or where a reader read without it. A scan reports that
  * through its own metrics, see {@link Scan#supportedCustomMetrics()}.
  *
- * @since 5.0.0
+ * @since 4.5.0
  */
 @Evolving
 public interface SupportsStorageFilters extends Scan {

@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Isotonic regression - RDD-based API
-displayTitle: Regression - RDD-based API
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with

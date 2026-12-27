@@ -25,6 +25,8 @@ import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{NoSuchTableException, PersistedView, Resolver}
+import org.apache.spark.sql.catalyst.catalog.ClusterBySpec
+import org.apache.spark.sql.catalyst.util.{FileTypeColumnUsage, TypeUtils}
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.{
   CatalogV2Util,
@@ -45,7 +47,7 @@ import org.apache.spark.sql.pipelines.util.{
   SchemaMergingUtils
 }
 import org.apache.spark.sql.pipelines.util.SchemaInferenceUtils.diffSchemas
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{FileType, StructField, StructType}
 
 /**
  * `DatasetManager` is responsible for materializing tables in the catalog based on the given
@@ -287,6 +289,82 @@ object DatasetManager extends Logging {
       catalogManager.setCurrentCatalog(currentCatalogName)
       catalogManager.setCurrentNamespace(currentNamespace)
     }
+  }
+
+  /**
+   * Checks the FILE columns of every table that [[materializeDatasets]] materializes in the
+   * update, and fails with a [[TableMaterializationException]] for the first table that violates
+   * them. Pipelines create and evolve tables without a V2CreateTablePlan, so the FILE checks that
+   * CREATE TABLE makes on the columns a table stores and on its partition and clustering columns
+   * run here. A declared schema is checked as a table definition, a schema inferred from the
+   * query as the columns of a write.
+   *
+   * The checks need only the graph, so the caller runs them before it changes any state of the
+   * update, such as the streaming checkpoints that a full refresh rolls, and a rejected update
+   * leaves every table and checkpoint as it was.
+   */
+  def validateFileTypeUsage(
+      resolvedDataflowGraph: DataflowGraph,
+      context: PipelineUpdateContext): Unit = {
+    val (_, refreshTableIdentsSet, fullRefreshTableIdentsSet) =
+      constructFullRefreshSet(resolvedDataflowGraph.tables, context)
+    val tables = resolvedDataflowGraph.tables.filter(
+      t => fullRefreshTableIdentsSet.contains(t.identifier)) ++
+      resolvedDataflowGraph.tables.filter(t => refreshTableIdentsSet.contains(t.identifier))
+    val conf = context.spark.sessionState.conf
+    lazy val inferredSchemas = resolvedDataflowGraph.inferSchemas(conf.caseSensitiveAnalysis)
+    tables.foreach { table =>
+      try {
+        val outputSchema = table.specifiedSchema.getOrElse(
+          inferredSchemas(table.identifier).asNullable)
+        if (outputSchema.existsRecursively(_.isInstanceOf[FileType])) {
+          if (table.specifiedSchema.isDefined) {
+            TypeUtils.checkFileTypeHasQualifier(outputSchema)
+          } else {
+            TypeUtils.checkNoUnknownFileTypeWrite(outputSchema)
+          }
+          checkNoFileTypeInPartitionAndClusteringColumns(
+            outputSchema,
+            table.partitionCols.toSeq.flatten.map(Expressions.identity),
+            table.clusterCols.map(cols =>
+              ClusterByTransform(cols.map(col => Expressions.column(col)))).toSeq,
+            conf.resolver)
+        }
+      } catch {
+        case NonFatal(e) =>
+          throw TableMaterializationException(table.displayName, cause = e.addOrigin(table.origin))
+      }
+    }
+  }
+
+  /**
+   * Fails if a partition or clustering column of a table with `schema` holds a FILE, as FILE is
+   * not comparable. Columns are found as CREATE TABLE finds them in the session catalog: with
+   * `resolver`, a partition column through structs and a clustering column through structs and
+   * the struct elements of arrays. A column that is not found is left to the catalog, which
+   * reports it. Callers run it only for a schema that holds a FILE.
+   */
+  private def checkNoFileTypeInPartitionAndClusteringColumns(
+      schema: StructType,
+      partitioning: Seq[Transform],
+      clustering: Seq[ClusterByTransform],
+      resolver: Resolver): Unit = {
+    def find(struct: StructType, path: Seq[String]): Option[(Seq[String], StructField)] =
+      struct.fields.find(f => resolver(f.name, path.head)).flatMap { field =>
+        (path.tail, field.dataType) match {
+          case (Seq(), _) => Some(Seq(field.name) -> field)
+          case (tail, s: StructType) => find(s, tail).map { case (p, f) => (field.name +: p, f) }
+          case _ => None
+        }
+      }
+    partitioning.flatMap(_.references.toSeq).map(_.fieldNames.toSeq).filter(_.nonEmpty)
+      .flatMap(find(schema, _))
+      .foreach { case (path, field) =>
+        TypeUtils.checkNoFileTypeInColumnUsage(
+          path, field.dataType, FileTypeColumnUsage.PartitionColumn)
+      }
+    TypeUtils.checkNoFileTypeClusteringColumn(
+      schema, ClusterBySpec(clustering.flatMap(_.references.toSeq)), resolver)
   }
 
   /**

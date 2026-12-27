@@ -158,12 +158,18 @@ trait AlterTableTests extends SharedSparkSession with QueryErrorsBase {
     val t = fullTableName("table_name")
     withTable(t) {
       sql(s"CREATE TABLE $t (id int, point struct<x: double, y: double>) USING $v2Format")
-      val e1 =
-        intercept[ParseException](sql(s"ALTER TABLE $t ADD COLUMN data interval"))
-      assert(e1.getMessage.contains("Cannot use \"INTERVAL\" type in the table schema."))
-      val e2 =
-        intercept[ParseException](sql(s"ALTER TABLE $t ADD COLUMN point.z interval"))
-      assert(e2.getMessage.contains("Cannot use \"INTERVAL\" type in the table schema."))
+      checkError(
+        exception =
+          intercept[ParseException](sql(s"ALTER TABLE $t ADD COLUMN data interval")),
+        condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+        sqlState = "0A000",
+        parameters = Map("columnName" -> "`data`", "columnType" -> "\"INTERVAL\""))
+      checkError(
+        exception =
+          intercept[ParseException](sql(s"ALTER TABLE $t ADD COLUMN point.z interval")),
+        condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+        sqlState = "0A000",
+        parameters = Map("columnName" -> "`point`.`z`", "columnType" -> "\"INTERVAL\""))
     }
   }
 

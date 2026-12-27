@@ -1,6 +1,5 @@
 ---
 layout: global
-displayTitle: Structured Streaming Programming Guide
 title: Structured Streaming Programming Guide
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more

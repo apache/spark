@@ -173,17 +173,18 @@ class InMemoryCatalogedDDLSuite extends DDLSuite with SharedSparkSession {
 
       Seq(4 -> "d").toDF("i", "j").write.saveAsTable("t1")
 
-      val e = intercept[AnalysisException] {
-        val format = if (spark.sessionState.conf.defaultDataSourceName.equalsIgnoreCase("json")) {
-          "orc"
-        } else {
-          "json"
-        }
-        Seq(5 -> "e").toDF("i", "j").write.mode("append").format(format).saveAsTable("t1")
-      }
-      assert(e.message.contains(
-        s"The format of the existing table $SESSION_CATALOG_NAME.default.t1 is "))
-      assert(e.message.contains("It doesn't match the specified format"))
+      val defaultFormat = spark.sessionState.conf.defaultDataSourceName
+      val format = if (defaultFormat.equalsIgnoreCase("json")) "orc" else "json"
+      checkError(
+        exception = intercept[AnalysisException] {
+          Seq(5 -> "e").toDF("i", "j").write.mode("append").format(format).saveAsTable("t1")
+        },
+        condition = "TABLE_FORMAT_MISMATCH",
+        sqlState = "42KD7",
+        parameters = Map(
+          "tableName" -> s"`$SESSION_CATALOG_NAME`.`default`.`t1`",
+          "specifiedFormat" -> s"'$format'",
+          "existingFormat" -> s"'$defaultFormat'"))
     }
   }
 
@@ -611,7 +612,7 @@ abstract class DDLSuite extends QueryTest with DDLSuiteBase {
             .option("path", dir1.getCanonicalPath)
             .saveAsTable("path_test")
 
-          checkErrorMatchPVals(
+          checkError(
             exception = intercept[AnalysisException] {
               Seq((3L, "c")).toDF("v1", "v2")
                 .write
@@ -620,12 +621,13 @@ abstract class DDLSuite extends QueryTest with DDLSuiteBase {
                 .option("path", dir2.getCanonicalPath)
                 .saveAsTable("path_test")
             },
-            condition = "_LEGACY_ERROR_TEMP_1160",
+            condition = "TABLE_LOCATION_MISMATCH",
+            sqlState = Some("42KD7"),
             parameters = Map(
-              "identifier" -> s"`$SESSION_CATALOG_NAME`.`default`.`path_test`",
-              "existingTableLoc" -> ".*",
-              "tableDescLoc" -> ".*")
-          )
+              "tableName" -> s"`$SESSION_CATALOG_NAME`.`default`.`path_test`",
+              "specifiedLocation" -> s"'.*${dir2.getName}/?'",
+              "existingLocation" -> s"'.*${dir1.getName}/?'"),
+            matchPVals = true)
           checkAnswer(
             spark.table("path_test"), Row(1L, "a") :: Nil)
         }
@@ -1341,33 +1343,34 @@ abstract class DDLSuite extends QueryTest with DDLSuiteBase {
         exception = intercept[AnalysisException] {
           df.write.mode("append").partitionBy("a").saveAsTable("partitionedTable")
         },
-        condition = "_LEGACY_ERROR_TEMP_1163",
+        condition = "PARTITION_COLUMNS_MISMATCH",
+        sqlState = "42P10",
         parameters = Map(
-          "tableName" -> "spark_catalog.default.partitionedtable",
-          "specifiedPartCols" -> "a",
-          "existingPartCols" -> "a, b")
-      )
+          "tableName" -> "`spark_catalog`.`default`.`partitionedtable`",
+          "specifiedPartitionColumns" -> "`a`",
+          "existingPartitionColumns" -> "`a`, `b`"))
       // Wrong order
       checkError(
         exception = intercept[AnalysisException] {
           df.write.mode("append").partitionBy("b", "a").saveAsTable("partitionedTable")
         },
-        condition = "_LEGACY_ERROR_TEMP_1163",
+        condition = "PARTITION_COLUMNS_MISMATCH",
+        sqlState = "42P10",
         parameters = Map(
-          "tableName" -> "spark_catalog.default.partitionedtable",
-          "specifiedPartCols" -> "b, a",
-          "existingPartCols" -> "a, b")
-      )
+          "tableName" -> "`spark_catalog`.`default`.`partitionedtable`",
+          "specifiedPartitionColumns" -> "`b`, `a`",
+          "existingPartitionColumns" -> "`a`, `b`"))
       // Partition columns not specified
       checkError(
         exception = intercept[AnalysisException] {
           df.write.mode("append").saveAsTable("partitionedTable")
         },
-        condition = "_LEGACY_ERROR_TEMP_1163",
+        condition = "PARTITION_COLUMNS_MISMATCH",
+        sqlState = "42P10",
         parameters = Map(
-          "tableName" -> "spark_catalog.default.partitionedtable",
-          "specifiedPartCols" -> "", "existingPartCols" -> "a, b")
-      )
+          "tableName" -> "`spark_catalog`.`default`.`partitionedtable`",
+          "specifiedPartitionColumns" -> "",
+          "existingPartitionColumns" -> "`a`, `b`"))
       assert(sql("select * from partitionedTable").collect().length == 1)
       // Inserts new data successfully when partition columns are correctly specified in
       // partitionBy(...).
@@ -1399,7 +1402,7 @@ abstract class DDLSuite extends QueryTest with DDLSuiteBase {
     def getCachedTableOptions(
         qualifiedTableName: QualifiedTableName): Map[String, String] = {
       catalog.getCachedTable(qualifiedTableName) match {
-        case LogicalRelation(fsRelation: HadoopFsRelation, _, _, _, _) => fsRelation.options
+        case LogicalRelation(fsRelation: HadoopFsRelation, _, _, _, _, _) => fsRelation.options
       }
     }
 
@@ -1501,7 +1504,7 @@ abstract class DDLSuite extends QueryTest with DDLSuiteBase {
         case cmd: InsertIntoHadoopFsRelationCommand => cmd.options
       }.getOrElse(fail("target InsertIntoHadoopFsRelationCommand not found"))
       val sourceOptions = qe.analyzed.collect {
-        case LogicalRelation(fsRelation: HadoopFsRelation, _, _, _, _) => fsRelation.options
+        case LogicalRelation(fsRelation: HadoopFsRelation, _, _, _, _, _) => fsRelation.options
       }.find(_.get("sep").contains(";")).getOrElse(fail("source relation with sep=; not found"))
       assert(targetOptions.get("sep").contains("|"), "target write option")
       assert(sourceOptions("sep") === ";", "source read option")

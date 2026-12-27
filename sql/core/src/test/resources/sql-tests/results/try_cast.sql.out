@@ -261,3 +261,20 @@ SELECT TRY_CAST("12:34:56 abc" AS time)
 struct<TRY_CAST(12:34:56 abc AS TIME(6)):time(6)>
 -- !query output
 NULL
+
+
+-- !query
+SELECT try_cast(date_from_unix_date(2147483647) AS TIMESTAMP)
+-- !query schema
+struct<TRY_CAST(date_from_unix_date(2147483647) AS TIMESTAMP):timestamp>
+-- !query output
+NULL
+
+
+-- !query
+SELECT try_cast(date_from_unix_date(2147483647 - id) AS TIMESTAMP),
+  try_cast(date_from_unix_date(2147483647 - id) AS TIMESTAMP_NTZ) FROM range(1)
+-- !query schema
+struct<TRY_CAST(date_from_unix_date((2147483647 - id)) AS TIMESTAMP):timestamp,TRY_CAST(date_from_unix_date((2147483647 - id)) AS TIMESTAMP_NTZ):timestamp_ntz>
+-- !query output
+NULL	NULL

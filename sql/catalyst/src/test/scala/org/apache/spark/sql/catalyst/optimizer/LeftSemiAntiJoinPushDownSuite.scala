@@ -110,6 +110,27 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     comparePlans(optimized, correctAnswer)
   }
 
+  test("SPARK-63142: Aggregate: stream-stream LeftSemi join stays above a streaming Aggregate") {
+    val streamingLeft = LocalRelation(Seq($"a".int, $"b".int, $"c".int), isStreaming = true)
+    // The plan of a streaming source without data in a micro-batch, which can be broadcast.
+    val streamingRight = LocalRelation(Seq($"d".int), isStreaming = true)
+    // A new plan for each run, as the optimizer skips a rule on a plan it did not change before.
+    def query(right: LogicalPlan): LogicalPlan = streamingLeft
+      .groupBy($"b")($"b", sum($"c"))
+      .join(right, joinType = LeftSemi, condition = Some($"b" === right.output.head)).analyze
+    def pushedDown(right: LogicalPlan): LogicalPlan = streamingLeft
+      .join(right, joinType = LeftSemi, condition = Some($"b" === right.output.head))
+      .groupBy($"b")($"b", sum($"c")).analyze
+
+    comparePlans(Optimize.execute(query(streamingRight)), query(streamingRight))
+    // A stream-static join is stateless, so it is still pushed down.
+    comparePlans(Optimize.execute(query(testRelation1)), pushedDown(testRelation1))
+
+    withSQLConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE.key -> "true") {
+      comparePlans(Optimize.execute(query(streamingRight)), pushedDown(streamingRight))
+    }
+  }
+
   test("Aggregate: LeftSemi join no pushdown - non-deterministic aggr expressions") {
     val originalQuery = testRelation
       .groupBy($"b")($"b", Rand(10).as("c"))

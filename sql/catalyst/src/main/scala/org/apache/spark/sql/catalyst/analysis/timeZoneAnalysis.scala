@@ -30,7 +30,10 @@ import org.apache.spark.sql.types.DataType
 object ResolveTimeZone extends Rule[LogicalPlan] {
   private val transformTimeZoneExprs: PartialFunction[Expression, Expression] = {
     case e: TimeZoneAwareExpression if e.timeZoneId.isEmpty =>
-      e.withTimeZone(conf.sessionLocalTimeZone)
+      val resolved = e.withTimeZone(conf.sessionLocalTimeZone)
+      resolved.copyTagsFrom(e)
+      Cast.recordCaseSensitivity(resolved, conf)
+      resolved
     // Casts could be added in the subquery plan through the rule TypeCoercion while coercing
     // the types between the value expression and list query expression of IN expression.
     // We need to subject the subquery plan through ResolveTimeZone again to setup timezone

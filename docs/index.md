@@ -1,6 +1,5 @@
 ---
 layout: global
-displayTitle: Apache Spark Overview
 title: Overview
 description: Apache Spark SPARK_VERSION_SHORT documentation homepage
 license: |

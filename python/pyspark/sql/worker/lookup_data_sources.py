@@ -22,7 +22,7 @@ from pyspark.serializers import (
     write_int,
     write_with_length,
 )
-from pyspark.sql.datasource import DataSource
+from pyspark.sql.datasource import DataSource, _lookup_support
 from pyspark.sql.worker.utils import worker_run
 from pyspark.worker_util import get_sock_file_to_executor, pickleSer
 
@@ -45,12 +45,15 @@ def _main(infile: IO, outfile: IO) -> None:
             if hasattr(mod, "DefaultSource") and issubclass(mod.DefaultSource, DataSource):
                 infos[mod.DefaultSource.name()] = mod.DefaultSource
 
-    # Writes name -> pickled data source to JVM side to be registered
+    # Writes name -> pickled data source, with its lookup support, to JVM side to be registered
     # as a Data Source.
     write_int(len(infos), outfile)
     for name, dataSource in infos.items():
         write_with_length(name.encode("utf-8"), outfile)
         pickleSer._write_with_length(dataSource, outfile)
+        implements_lookup_reader, implements_reader = _lookup_support(dataSource)
+        write_int(int(implements_lookup_reader), outfile)
+        write_int(int(implements_reader), outfile)
 
 
 def main(infile: IO, outfile: IO) -> None:

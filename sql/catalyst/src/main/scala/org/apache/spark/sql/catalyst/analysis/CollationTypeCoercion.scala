@@ -28,8 +28,8 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLExpr
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.types.{
-  ArrayType, DataType, IndeterminateStringType, MapType, NullType, StringHelper,
-  StringType, StructType
+  ArrayType, DataType, IndeterminateStringType, MapType, NullType, SqlObjectType, StringHelper,
+  StringType, StructField, StructLike, StructType
 }
 import org.apache.spark.sql.util.SchemaUtils
 
@@ -42,6 +42,14 @@ object CollationTypeCoercion extends SQLConfHelper {
 
   private def hasCollationContextTag(expr: Expression): Boolean = {
     expr.containsTag(COLLATION_CONTEXT_TAG)
+  }
+
+  /**
+   * Removes the collation context cached on each node of `expr`, so that the next collation type
+   * coercion finds the context of each node again.
+   */
+  private[analysis] def removeCollationContexts(expr: Expression): Unit = {
+    expr.foreach(_.unsetTagValue(COLLATION_CONTEXT_TAG))
   }
 
   def apply(expression: Expression): Expression = expression match {
@@ -76,6 +84,10 @@ object CollationTypeCoercion extends SQLConfHelper {
     case namedStruct: CreateNamedStruct =>
       // since each child is separate we should not coerce them at all
       namedStruct
+
+    case sqlObj: CreateSqlObject =>
+      // since each child is separate we should not coerce them at all
+      sqlObj
 
     case getMap @ GetMapValue(child, key) if getMap.keyType != key.dataType =>
       key match {
@@ -125,6 +137,14 @@ object CollationTypeCoercion extends SQLConfHelper {
       case Some(newDataType) if newDataType != expr.dataType =>
         assert(!newDataType.existsRecursively(_.isInstanceOf[StringTypeWithContext]))
 
+        if (objectTypeChanged(expr.dataType, newDataType)) {
+          expr match {
+            case _: Literal =>
+            case cast: Cast if cast.child.dataType == NullType =>
+            case _ => return expr
+          }
+        }
+
         expr match {
           case lit: Literal if stringConstraintChanged(lit.dataType, newDataType) =>
             Cast(lit, newDataType, timeZoneId = Some(conf.sessionLocalTimeZone))
@@ -146,6 +166,21 @@ object CollationTypeCoercion extends SQLConfHelper {
       case _ =>
         expr
     }
+  }
+
+  /**
+   * True when `from` and `to` differ inside an OBJECT type at any depth of nesting.
+   * Cast does not yet convert between distinct OBJECT types, so collation coercion leaves
+   * non-literal / non-null-cast OBJECT operands unchanged.
+   */
+  private def objectTypeChanged(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (f: SqlObjectType, t: SqlObjectType) => f != t
+    case (ArrayType(fe, _), ArrayType(te, _)) => objectTypeChanged(fe, te)
+    case (MapType(fk, fv, _), MapType(tk, tv, _)) =>
+      objectTypeChanged(fk, tk) || objectTypeChanged(fv, tv)
+    case (StructType(ff), StructType(tf)) if ff.length == tf.length =>
+      ff.zip(tf).exists { case (l, r) => objectTypeChanged(l.dataType, r.dataType) }
+    case _ => false
   }
 
   /**
@@ -241,21 +276,31 @@ object CollationTypeCoercion extends SQLConfHelper {
         mergeStructurally(left, elementType)(baseCase)
 
       case (StructType(leftFields), StructType(rightFields)) =>
-        if (leftFields.length != rightFields.length) {
-          return None
-        }
-        val newFields = leftFields.zip(rightFields).map {
-          case (leftField, rightField) =>
-            val newType = mergeStructurally(leftField.dataType, rightField.dataType)(baseCase)
-            if (newType.isEmpty) {
-              return None
-            }
-            leftField.copy(dataType = newType.get)
-        }
-        Some(StructType(newFields))
+        mergeStructFields(leftFields, rightFields)(baseCase).map(StructType(_))
+
+      case (SqlObjectType(leftFields), SqlObjectType(rightFields)) =>
+        mergeStructFields(leftFields, rightFields)(baseCase).map(SqlObjectType(_))
 
       case _ => None
     }
+  }
+
+  private def mergeStructFields(
+      leftFields: Array[StructField],
+      rightFields: Array[StructField])(
+      baseCase: PartialFunction[(DataType, DataType), DataType]): Option[Array[StructField]] = {
+    if (leftFields.length != rightFields.length) {
+      return None
+    }
+    val newFields = leftFields.zip(rightFields).map {
+      case (leftField, rightField) =>
+        val newType = mergeStructurally(leftField.dataType, rightField.dataType)(baseCase)
+        if (newType.isEmpty) {
+          return None
+        }
+        leftField.copy(dataType = newType.get)
+    }
+    Some(newFields)
   }
 
   /**
@@ -313,9 +358,8 @@ object CollationTypeCoercion extends SQLConfHelper {
       case getStruct: GetStructField =>
         val childContext = findCollationContext(getStruct.child)
         childContext match {
-          case Some(struct: StructType) =>
-            val field = struct.fields(getStruct.ordinal)
-            Some(field.dataType)
+          case Some(StructLike(fields)) =>
+            Some(fields(getStruct.ordinal).dataType)
           case _ => None
         }
 
@@ -348,6 +392,19 @@ object CollationTypeCoercion extends SQLConfHelper {
           case (field, None) => field
         }
         Some(StructType(newFields))
+
+      case sqlObj: CreateSqlObject =>
+        val valExprs = sqlObj.children.grouped(2).collect { case Seq(_, v) => v }.toSeq
+        val childrenContexts = valExprs.map(findCollationContext)
+        if (childrenContexts.isEmpty) {
+          return None
+        }
+        val newFields = sqlObj.dataType.fields.zip(childrenContexts).map {
+          case (field, Some(context)) =>
+            field.copy(dataType = context)
+          case (field, None) => field
+        }
+        Some(SqlObjectType(newFields))
 
       case map: CreateMap =>
         val keyContexts = map.keys.flatMap(findCollationContext)
@@ -566,17 +623,27 @@ object CollationTypeCoercion extends SQLConfHelper {
   private[analysis] def preTagCommonExpressionRefs(plan: LogicalPlan): LogicalPlan = {
     plan.resolveExpressionsDown {
       case withExpression: With =>
-        withExpression.child.foreach {
-          case ref: CommonExpressionRef =>
-            withExpression.defs.find(d => d.id == ref.id && d.child.resolved)
-              .foreach { definition =>
-                findCollationContext(definition.child).foreach { context =>
-                  ref.setTagValue(COLLATION_CONTEXT_TAG, context)
-                }
-              }
-          case _ =>
-        }
+        preTagCommonExpressionRefs(withExpression)
         withExpression
+    }
+  }
+
+  /**
+   * Pre-tags the [[CommonExpressionRef]]s of a single [[With]] expression with the collation
+   * context of their definitions. The single-pass resolver calls this before resolving the
+   * [[With]] child, for the same reason [[preTagCommonExpressionRefs]] runs before the bottom-up
+   * transformation in the fixed-point Analyzer.
+   */
+  private[analysis] def preTagCommonExpressionRefs(withExpression: With): Unit = {
+    withExpression.child.foreach {
+      case ref: CommonExpressionRef =>
+        withExpression.defs.find(d => d.id == ref.id && d.child.resolved)
+          .foreach { definition =>
+            findCollationContext(definition.child).foreach { context =>
+              ref.setTagValue(COLLATION_CONTEXT_TAG, context)
+            }
+          }
+      case _ =>
     }
   }
 }

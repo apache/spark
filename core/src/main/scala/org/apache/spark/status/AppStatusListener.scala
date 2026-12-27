@@ -938,11 +938,13 @@ private[spark] class AppStatusListener(
     exec.hostPort = event.blockManagerId.hostPort
     event.maxOnHeapMem.foreach { _ =>
       exec.totalOnHeap = event.maxOnHeapMem.get
-      if (event.blockManagerId.executorId == SparkContext.DRIVER_IDENTIFIER) {
-        exec.totalOffHeap = 0
-      } else {
-        exec.totalOffHeap = event.maxOffHeapMem.get
-      }
+      // A driver runs tasks only in local mode, where LocalSchedulerBackend posts its
+      // SparkListenerExecutorAdded (which sets totalCores) before this event. Otherwise the
+      // driver has no off-heap memory to use, even if an event log written before SPARK-57867
+      // recorded the configured off-heap size for it.
+      val runsTasks = event.blockManagerId.executorId != SparkContext.DRIVER_IDENTIFIER ||
+        exec.totalCores > 0
+      exec.totalOffHeap = if (runsTasks) event.maxOffHeapMem.get else 0
       // SPARK-30594: whenever(first time or re-register) a BlockManager added, all blocks
       // from this BlockManager will be reported to driver later. So, we should clean up
       // used memory to avoid overlapped count.
@@ -1116,10 +1118,14 @@ private[spark] class AppStatusListener(
     val now = System.nanoTime()
     val executorId = event.blockUpdatedInfo.blockManagerId.executorId
 
-    // Whether values are being added to or removed from the existing accounting.
+    // Whether values are being added to or removed from the existing accounting. A removed
+    // block is reported with replication 0, which makes its storage level invalid but keeps
+    // its memory and disk flags.
     val storageLevel = event.blockUpdatedInfo.storageLevel
-    val diskDelta = event.blockUpdatedInfo.diskSize * (if (storageLevel.useDisk) 1 else -1)
-    val memoryDelta = event.blockUpdatedInfo.memSize * (if (storageLevel.useMemory) 1 else -1)
+    val diskDelta = event.blockUpdatedInfo.diskSize *
+      (if (storageLevel.isValid && storageLevel.useDisk) 1 else -1)
+    val memoryDelta = event.blockUpdatedInfo.memSize *
+      (if (storageLevel.isValid && storageLevel.useMemory) 1 else -1)
 
     // We need information about the executor to update some memory accounting values in the
     // RDD info, so read that beforehand.
@@ -1134,7 +1140,12 @@ private[spark] class AppStatusListener(
 
     // Update the block entry in the RDD info, keeping track of the deltas above so that we
     // can update the executor information too.
-    liveRDDs.get(block.rddId).foreach { rdd =>
+    liveRDDs.get(block.rddId).filter { rdd =>
+      // BlockManager also reports a block as removed when storing it fails, even if the
+      // executor does not have the block.
+      storageLevel.isValid ||
+        rdd.getPartitions().get(block.name).exists(_.executors.contains(executorId))
+    }.foreach { rdd =>
       val partition = rdd.partition(block.name)
 
       val executors = if (storageLevel.isValid) {
@@ -1242,9 +1253,13 @@ private[spark] class AppStatusListener(
       val now = System.nanoTime()
       val storageLevel = event.blockUpdatedInfo.storageLevel
 
-      // Whether values are being added to or removed from the existing accounting.
-      val diskDelta = event.blockUpdatedInfo.diskSize * (if (storageLevel.useDisk) 1 else -1)
-      val memoryDelta = event.blockUpdatedInfo.memSize * (if (storageLevel.useMemory) 1 else -1)
+      // Whether values are being added to or removed from the existing accounting. A removed
+      // block is reported with replication 0, which makes its storage level invalid but keeps
+      // its memory and disk flags.
+      val diskDelta = event.blockUpdatedInfo.diskSize *
+        (if (storageLevel.isValid && storageLevel.useDisk) 1 else -1)
+      val memoryDelta = event.blockUpdatedInfo.memSize *
+        (if (storageLevel.isValid && storageLevel.useMemory) 1 else -1)
 
       updateExecutorMemoryDiskInfo(exec, storageLevel, memoryDelta, diskDelta)
       maybeUpdate(exec, now)

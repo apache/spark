@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Aggregate Functions
-displayTitle: Aggregate Functions
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -134,6 +133,40 @@ ORDER BY department;
 |     Sales|8550.75|    NULL| 9721.5|    NULL| 6660| NULL|10563| NULL|
 |       SCM|10449.0|10786.25|11303.0|11460.75|10449|10449|11303|11798|
 +----------+-------+--------+-------+--------+-----+-----+-----+-----+
+```
+
+### Ordering the Collected Values
+
+`ARRAY_AGG`, `COLLECT_LIST`, `LISTAGG` and `STRING_AGG` return their values in the order the rows arrive, which may change after a shuffle. To get a specific order, add `WITHIN GROUP (ORDER BY ...)`, or write the `ORDER BY` at the end of the argument list.
+
+#### Syntax
+
+```sql
+{ ARRAY_AGG | COLLECT_LIST }( [ DISTINCT ] expr ) WITHIN GROUP (ORDER BY { order_by_expression [ ASC | DESC ] [ NULLS { FIRST | LAST } ] [ , ... ] })
+{ ARRAY_AGG | COLLECT_LIST }( [ DISTINCT ] expr ORDER BY { order_by_expression [ ASC | DESC ] [ NULLS { FIRST | LAST } ] [ , ... ] })
+{ LISTAGG | STRING_AGG }( [ DISTINCT ] expr [ , delimiter ] ) WITHIN GROUP (ORDER BY { order_by_expression [ ASC | DESC ] [ NULLS { FIRST | LAST } ] [ , ... ] })
+{ LISTAGG | STRING_AGG }( [ DISTINCT ] expr [ , delimiter ] ORDER BY { order_by_expression [ ASC | DESC ] [ NULLS { FIRST | LAST } ] [ , ... ] })
+```
+
+With `DISTINCT`, the only `order_by_expression` must be `expr`. These functions do not support a window `ORDER BY` or window frame when the values are ordered.
+
+#### Examples
+
+```sql
+SELECT
+    department,
+    array_agg(employee_name) WITHIN GROUP (ORDER BY salary DESC) AS by_salary,
+    string_agg(employee_name, ', ' ORDER BY employee_name) AS by_name
+FROM basic_pays
+WHERE department IN ('IT', 'Sales')
+GROUP BY department
+ORDER BY department;
++----------+----------------------------------------------------------------+--------------------------------------------------------------+
+|department|by_salary                                                       |by_name                                                       |
++----------+----------------------------------------------------------------+--------------------------------------------------------------+
+|IT        |[Leslie Jennings, Leslie Thompson]                              |Leslie Jennings, Leslie Thompson                              |
+|Sales     |[George Vanauf, Steve Patterson, Julie Firrelli, Foon Yue Tseng]|Foon Yue Tseng, George Vanauf, Julie Firrelli, Steve Patterson|
++----------+----------------------------------------------------------------+--------------------------------------------------------------+
 ```
 
 ### Related Statements

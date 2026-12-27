@@ -28,6 +28,7 @@ import org.apache.spark.{SparkContext, SparkException, TaskContext}
 import org.apache.spark.sql.{DataFrame, ForeachWriter}
 import org.apache.spark.sql.catalyst.expressions.UnsafeRow
 import org.apache.spark.sql.execution.streaming.checkpointing.CommitLog
+import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorStateInfo, StateStoreWriter}
 import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StreamExecution}
 import org.apache.spark.sql.execution.streaming.state.StateStoreCoordinatorSuite.withCoordinatorRef
 import org.apache.spark.sql.execution.streaming.state.StateStoreTestsHelper
@@ -37,6 +38,7 @@ import org.apache.spark.sql.streaming._
 import org.apache.spark.sql.streaming.OutputMode.{Append, Update}
 import org.apache.spark.sql.test.TestSparkSession
 import org.apache.spark.sql.types.StructType
+import org.apache.spark.tags.SlowSQLTest
 
 object CkptIdCollectingStateStoreWrapper {
   // Internal list to hold checkpoint IDs (strings)
@@ -275,6 +277,7 @@ class CkptIdCollectingStateStoreProviderWrapper extends StateStoreProvider {
     innerProvider.supportedInstanceMetrics
 }
 
+@SlowSQLTest
 class RocksDBStateStoreCheckpointFormatV2Suite extends StreamTest
   with AlsoTestWithRocksDBFeatures {
   import testImplicits._
@@ -1000,6 +1003,80 @@ class RocksDBStateStoreCheckpointFormatV2Suite extends StreamTest
     }
   }
 
+  testWithChangelogCheckpointingEnabled("checkpointFormatVersion2 restart writes the changelog " +
+      "lineage starting at the snapshot uploaded before the restart") {
+    withSQLConf(
+      SQLConf.STATE_STORE_CHECKPOINT_FORMAT_VERSION.key -> "2",
+      SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+      SQLConf.STATE_STORE_MIN_DELTAS_FOR_SNAPSHOT.key -> "2",
+      // No background maintenance, so only the explicit call below uploads a snapshot. An
+      // earlier upload would truncate the lineage before changelog 3 is written.
+      SQLConf.STREAMING_MAINTENANCE_INTERVAL.key -> (60 * 60 * 1000).toString) {
+      withTempDir { checkpointDir =>
+        val inputData = MemoryStream[Int]
+        val aggregated = inputData.toDF().groupBy($"value").agg(count("*")).as[(Int, Long)]
+        var firstRunStateInfo: StatefulOperatorStateInfo = null
+        def providerId(partition: Int): StateStoreProviderId =
+          StateStoreProviderId(firstRunStateInfo, partition, StateStoreId.DEFAULT_STORE_NAME)
+        testStream(aggregated, Update)(
+          StartStream(checkpointLocation = checkpointDir.getAbsolutePath),
+          AddData(inputData, 1),
+          CheckLastBatch((1, 1)),
+          AddData(inputData, 2),
+          CheckLastBatch((2, 1)),
+          AddData(inputData, 3),
+          CheckLastBatch((3, 1)),
+          // Upload the snapshot at version 2 only now, after changelog 3 was written with the
+          // lineage [1, 2], like an upload that finishes after the last batch before a restart.
+          // It has to happen before this run ends, because the end of testStream closes the
+          // stores and drops snapshots that are still queued.
+          Execute { q =>
+            firstRunStateInfo = q.lastExecution.executedPlan.collectFirst {
+              case s: StateStoreWriter => s.getStateInfo
+            }.get
+            (0 until 2).foreach { partition =>
+              StateStore.doMaintenanceAndUnload(providerId(partition))
+            }
+          },
+          StopStream
+        )
+
+        val commitLog = new CommitLog(spark, new File(checkpointDir, "commits").getAbsolutePath)
+        // Version v is committed by batch v - 1.
+        def uniqueId(version: Long, partition: Int): Option[String] = Some(commitLog
+          .get(version - 1).get.stateUniqueIds.get(firstRunStateInfo.operatorId)(partition).head)
+        def fileManager(partition: Int, localDir: File): RocksDBFileManager =
+          new RocksDBFileManager(providerId(partition).storeId.storeCheckpointLocation().toString,
+            localDir, new Configuration, SQLConf.get.stateStoreCompressionCodec)
+
+        (0 until 2).foreach { partition =>
+          withTempDir { localDir =>
+            assert(fileManager(partition, localDir).existsSnapshotFile(2, uniqueId(2, partition)))
+          }
+        }
+
+        testStream(aggregated, Update)(
+          StartStream(checkpointLocation = checkpointDir.getAbsolutePath),
+          AddData(inputData, 4),
+          CheckLastBatch((4, 1)),
+          StopStream
+        )
+
+        (0 until 2).foreach { partition =>
+          withTempDir { localDir =>
+            val reader =
+              fileManager(partition, localDir).getChangelogReader(4, uniqueId(4, partition))
+            try {
+              assertResult(Seq(2, 3))(reader.lineage.map(_.version.toInt).toSeq)
+            } finally {
+              reader.closeIfNeeded()
+            }
+          }
+        }
+      }
+    }
+  }
+
   testWithCheckpointInfoTracked(s"checkpointFormatVersion2 validate ID") {
     withTempDir { checkpointDir =>
       val inputData = MemoryStream[Int]
@@ -1503,5 +1580,6 @@ class RocksDBStateStoreCheckpointFormatV2Suite extends StreamTest
  * Test suite that runs all RocksDBStateStoreCheckpointFormatV2Suite tests
  * with row checksum enabled.
  */
+@SlowSQLTest
 class RocksDBStateStoreCheckpointFormatV2SuiteWithRowChecksum
   extends RocksDBStateStoreCheckpointFormatV2Suite with EnableStateStoreRowChecksum

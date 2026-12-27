@@ -1,7 +1,6 @@
 ---
 layout: global
 title: "Migration Guide: Structured Streaming"
-displayTitle: "Migration Guide: Structured Streaming"
 redirect: ./streaming/ss-migration-guide.html
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
