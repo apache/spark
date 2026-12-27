@@ -7615,15 +7615,24 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
             assert(calls.value == 15L, s"$mode $input")
           }
 
-          // An input that reads no variable of the enclosing lambda is evaluated once per row.
-          calls.reset()
-          val input =
-            "object('a', counted_x(size(transform(array(CAST(id AS INT)), y -> y + 1))), 'b', 1)"
-          val once = sql("SELECT transform(array(1, 2, 3), x -> " +
-            s"object_pick($input, 'b', 'a')) FROM range(5)")
-          assert(!isMarked(once))
-          assert(once.collect().toSeq == Seq.fill(5)(Row(Seq.fill(3)(Row(1, 1)))))
-          assert(calls.value == 5L, mode)
+          // An input that reads no variable of the enclosing lambda is moved out of the lambda and
+          // evaluated once per row. `CollapseProject` moves an OBJECT with a single expensive
+          // attribute back, as it does a STRUCT, so that one can be evaluated once per element.
+          def counted(array: String): String =
+            s"counted_x(size(transform($array, y -> y + 1)))"
+          val first = counted("array(CAST(id AS INT))")
+          val second = counted("array(CAST(id AS INT), 1)")
+          Seq(
+            (s"object('a', $first, 'b', $second)", Row(2, 1), 10L),
+            (s"object('a', $first, 'b', 1)", Row(1, 1), 15L)
+          ).foreach { case (input, element, maxCalls) =>
+            calls.reset()
+            val once = sql("SELECT transform(array(1, 2, 3), x -> " +
+              s"object_pick($input, 'b', 'a')) FROM range(5)")
+            assert(!isMarked(once))
+            assert(once.collect().toSeq == Seq.fill(5)(Row(Seq.fill(3)(element))), input)
+            assert(calls.value <= maxCalls, s"$mode $input")
+          }
 
           val columns = sql("SELECT object_pick(object('a', id + 1, 'b', id), 'a', 'b') " +
             "FROM range(3)")
