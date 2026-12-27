@@ -1086,6 +1086,9 @@ class CodegenContext extends Logging {
     case dt: DataType if dt.isInstanceOf[AtomicType] => s"$c1.equals($c2)"
     case array: ArrayType => genComp(array, c1, c2) + " == 0"
     case struct: StructType => genComp(struct, c1, c2) + " == 0"
+    // OBJECT values are struct-shaped rows; only equality is reachable for them (SPARK-62160),
+    // so reuse the struct comparison.
+    case o: SqlObjectType => genComp(StructType(o.fields), c1, c2) + " == 0"
     case udt: UserDefinedType[_] => genEqual(udt.sqlType, c1, c2)
     case CalendarIntervalType => s"$c1.equals($c2)"
     case NullType => "false"
@@ -1168,6 +1171,9 @@ class CodegenContext extends Logging {
           }
         """
       s"${addNewFunction(compareFunc, funcCode)}($c1, $c2)"
+    // OBJECT values are struct-shaped rows; only the equality path reaches them here
+    // (SPARK-62160), so reuse the struct comparison.
+    case o: SqlObjectType => genComp(StructType(o.fields), c1, c2)
     case map: MapType =>
       val compareFunc = freshName("compareMapData")
       val funcCode = genCompMapData(map.keyType, map.valueType, compareFunc)

@@ -129,7 +129,7 @@ case class CreateTableLikeCommand(
       sourceTableDesc.schema, sparkSession.sessionState.conf)
     // LIKE copies the catalog schema without DataSource.resolveRelation, so it skips the UUID
     // checks that DataSourceUtils.verifySchema makes for CREATE TABLE.
-    if (newTableSchema.existsRecursively(_ == UuidType)) {
+    if (TypeUtils.containsUuid(newTableSchema)) {
       val conf = sparkSession.sessionState.conf
       TypeUtils.failUnsupportedDataType(newTableSchema, conf)
       val isParquet = !DDLUtils.isHiveTable(newProvider) && newProvider.exists { p =>

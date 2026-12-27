@@ -279,3 +279,934 @@ Project [null AS o#x]
 == Physical Plan ==
 *Project [null AS o#x]
 +- *Scan OneRowRelation[]
+
+
+-- !query
+SET spark.sql.objectType.enabled=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.objectType.enabled	true
+
+
+-- !query
+SET spark.sql.caseSensitive=false
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.caseSensitive	false
+
+
+-- !query
+SET spark.sql.ansi.enabled=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.ansi.enabled	true
+
+
+-- !query
+SELECT object('a', 1, 'b', 2) = object('a', 1, 'b', 2)
+-- !query schema
+struct<(object(a, 1, b, 2) = object(a, 1, b, 2)):boolean>
+-- !query output
+true
+
+
+-- !query
+SELECT object('a', 1, 'b', 2) = object('a', 1, 'b', 3)
+-- !query schema
+struct<(object(a, 1, b, 2) = object(a, 1, b, 3)):boolean>
+-- !query output
+false
+
+
+-- !query
+SELECT object('a', 1, 'b', 2) <> object('a', 1, 'b', 3)
+-- !query schema
+struct<(NOT (object(a, 1, b, 2) = object(a, 1, b, 3))):boolean>
+-- !query output
+true
+
+
+-- !query
+SELECT object('a', 1, 'b', 2) <=> object('a', 1, 'b', 2)
+-- !query schema
+struct<(object(a, 1, b, 2) <=> object(a, 1, b, 2)):boolean>
+-- !query output
+true
+
+
+-- !query
+SELECT object('a', 1) <=> NULL
+-- !query schema
+struct<(object(a, 1) <=> NULL):boolean>
+-- !query output
+false
+
+
+-- !query
+SELECT object('a', 1) IS DISTINCT FROM object('a', 2)
+-- !query schema
+struct<(NOT (object(a, 1) <=> object(a, 2))):boolean>
+-- !query output
+true
+
+
+-- !query
+SELECT object('a', 1) IS DISTINCT FROM object('a', 1)
+-- !query schema
+struct<(NOT (object(a, 1) <=> object(a, 1))):boolean>
+-- !query output
+false
+
+
+-- !query
+SELECT object('a', 1) IS NOT DISTINCT FROM object('a', 1)
+-- !query schema
+struct<(object(a, 1) <=> object(a, 1)):boolean>
+-- !query output
+true
+
+
+-- !query
+SELECT object('a', 1) IS NOT DISTINCT FROM object('a', 2)
+-- !query schema
+struct<(object(a, 1) <=> object(a, 2)):boolean>
+-- !query output
+false
+
+
+-- !query
+SELECT object('a', 1) = object('A', 1)
+-- !query schema
+struct<(object(a, 1) = object(A, 1)):boolean>
+-- !query output
+true
+
+
+-- !query
+SET spark.sql.caseSensitive=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.caseSensitive	true
+
+
+-- !query
+SELECT object('a', 1) = object('A', 1)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "left" : "\"OBJECT<a: INT NOT NULL>\"",
+    "right" : "\"OBJECT<A: INT NOT NULL>\"",
+    "sqlExpr" : "\"(object(a, 1) = object(A, 1))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 38,
+    "fragment" : "object('a', 1) = object('A', 1)"
+  } ]
+}
+
+
+-- !query
+SET spark.sql.caseSensitive=false
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.caseSensitive	false
+
+
+-- !query
+SELECT object('a', 1) = object('a', 1L)
+-- !query schema
+struct<(object(a, 1) = object(a, 1)):boolean>
+-- !query output
+true
+
+
+-- !query
+SELECT object('a', 1) = object('a', CAST(NULL AS BIGINT))
+-- !query schema
+struct<(object(a, 1) = object(a, CAST(NULL AS BIGINT))):boolean>
+-- !query output
+false
+
+
+-- !query
+SELECT object('a', CAST(NULL AS INT)) = object('a', CAST(NULL AS INT))
+-- !query schema
+struct<(object(a, CAST(NULL AS INT)) = object(a, CAST(NULL AS INT))):boolean>
+-- !query output
+true
+
+
+-- !query
+SELECT object('n', object('x', 1)) = object('n', object('x', 1))
+-- !query schema
+struct<(object(n, object(x, 1)) = object(n, object(x, 1))):boolean>
+-- !query output
+true
+
+
+-- !query
+SELECT object('n', object('x', 1)) = object('n', object('x', 2))
+-- !query schema
+struct<(object(n, object(x, 1)) = object(n, object(x, 2))):boolean>
+-- !query output
+false
+
+
+-- !query
+SELECT object() = object()
+-- !query schema
+struct<(object() = object()):boolean>
+-- !query output
+true
+
+
+-- !query
+SELECT object() <=> CAST(NULL AS OBJECT<>)
+-- !query schema
+struct<(object() <=> CAST(NULL AS OBJECT<>)):boolean>
+-- !query output
+false
+
+
+-- !query
+SELECT object() = object('a', 1)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "left" : "\"OBJECT<>\"",
+    "right" : "\"OBJECT<a: INT NOT NULL>\"",
+    "sqlExpr" : "\"(object() = object(a, 1))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 32,
+    "fragment" : "object() = object('a', 1)"
+  } ]
+}
+
+
+-- !query
+SELECT object('a', 1, 'b', 2) = object('a', 1, 'c', 2)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "left" : "\"OBJECT<a: INT NOT NULL, b: INT NOT NULL>\"",
+    "right" : "\"OBJECT<a: INT NOT NULL, c: INT NOT NULL>\"",
+    "sqlExpr" : "\"(object(a, 1, b, 2) = object(a, 1, c, 2))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 54,
+    "fragment" : "object('a', 1, 'b', 2) = object('a', 1, 'c', 2)"
+  } ]
+}
+
+
+-- !query
+SELECT object('a', 1, 'b', 2) = object('b', 2, 'a', 1)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "left" : "\"OBJECT<a: INT NOT NULL, b: INT NOT NULL>\"",
+    "right" : "\"OBJECT<b: INT NOT NULL, a: INT NOT NULL>\"",
+    "sqlExpr" : "\"(object(a, 1, b, 2) = object(b, 2, a, 1))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 54,
+    "fragment" : "object('a', 1, 'b', 2) = object('b', 2, 'a', 1)"
+  } ]
+}
+
+
+-- !query
+SELECT object('a', 1) = object('a', 'x')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "left" : "\"OBJECT<a: INT NOT NULL>\"",
+    "right" : "\"OBJECT<a: STRING NOT NULL>\"",
+    "sqlExpr" : "\"(object(a, 1) = object(a, x))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 40,
+    "fragment" : "object('a', 1) = object('a', 'x')"
+  } ]
+}
+
+
+-- !query
+SELECT object('a', 1) = named_struct('a', 1)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "left" : "\"OBJECT<a: INT NOT NULL>\"",
+    "right" : "\"STRUCT<a: INT NOT NULL>\"",
+    "sqlExpr" : "\"(object(a, 1) = named_struct(a, 1))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 44,
+    "fragment" : "object('a', 1) = named_struct('a', 1)"
+  } ]
+}
+
+
+-- !query
+SELECT named_struct('a', 1) = named_struct('b', 1)
+-- !query schema
+struct<(named_struct(a, 1) = named_struct(b, 1)):boolean>
+-- !query output
+true
+
+
+-- !query
+SELECT named_struct('a', 1, 'b', 2) = named_struct('b', 2, 'a', 1)
+-- !query schema
+struct<(named_struct(a, 1, b, 2) = named_struct(b, 2, a, 1)):boolean>
+-- !query output
+false
+
+
+-- !query
+SELECT named_struct('a', CAST(NULL AS INT)) = named_struct('a', CAST(NULL AS INT))
+-- !query schema
+struct<(named_struct(a, CAST(NULL AS INT)) = named_struct(a, CAST(NULL AS INT))):boolean>
+-- !query output
+true
+
+
+-- !query
+SELECT object('a', 1) < object('a', 2)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "dataType" : "\"OBJECT<a: INT NOT NULL>\"",
+    "functionName" : "`<`",
+    "sqlExpr" : "\"(object(a, 1) < object(a, 2))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 38,
+    "fragment" : "object('a', 1) < object('a', 2)"
+  } ]
+}
+
+
+-- !query
+SELECT object('a', 1) <= object('a', 2)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "dataType" : "\"OBJECT<a: INT NOT NULL>\"",
+    "functionName" : "`<=`",
+    "sqlExpr" : "\"(object(a, 1) <= object(a, 2))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 39,
+    "fragment" : "object('a', 1) <= object('a', 2)"
+  } ]
+}
+
+
+-- !query
+SELECT object('a', 1) > object('a', 2)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "dataType" : "\"OBJECT<a: INT NOT NULL>\"",
+    "functionName" : "`>`",
+    "sqlExpr" : "\"(object(a, 1) > object(a, 2))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 38,
+    "fragment" : "object('a', 1) > object('a', 2)"
+  } ]
+}
+
+
+-- !query
+SELECT object('a', 1) >= object('a', 2)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "dataType" : "\"OBJECT<a: INT NOT NULL>\"",
+    "functionName" : "`>=`",
+    "sqlExpr" : "\"(object(a, 1) >= object(a, 2))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 39,
+    "fragment" : "object('a', 1) >= object('a', 2)"
+  } ]
+}
+
+
+-- !query
+SELECT o FROM (SELECT object('a', 1) AS o) ORDER BY o
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "dataType" : "\"OBJECT<a: INT NOT NULL>\"",
+    "functionName" : "`sortorder`",
+    "sqlExpr" : "\"o ASC NULLS FIRST\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 53,
+    "stopIndex" : 53,
+    "fragment" : "o"
+  } ]
+}
+
+
+-- !query
+SELECT CAST(object('a', 1) AS OBJECT<a BIGINT>)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"CAST(object(a, 1) AS OBJECT<a: BIGINT>)\"",
+    "srcType" : "\"OBJECT<a: INT NOT NULL>\"",
+    "targetType" : "\"OBJECT<a: BIGINT>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 47,
+    "fragment" : "CAST(object('a', 1) AS OBJECT<a BIGINT>)"
+  } ]
+}
+
+
+-- !query
+SELECT CAST(CAST(NULL AS OBJECT<a INT>) AS OBJECT<a BIGINT>)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"CAST(CAST(NULL AS OBJECT<a: INT>) AS OBJECT<a: BIGINT>)\"",
+    "srcType" : "\"OBJECT<a: INT>\"",
+    "targetType" : "\"OBJECT<a: BIGINT>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 60,
+    "fragment" : "CAST(CAST(NULL AS OBJECT<a INT>) AS OBJECT<a BIGINT>)"
+  } ]
+}
+
+
+-- !query
+SELECT object('a', r.id) = object('a', IF(l.id = 1, NULL, l.id))
+  FROM range(3) l LEFT JOIN range(3) r ON l.id = r.id WHERE r.id >= 0
+  ORDER BY l.id
+-- !query schema
+struct<(object(a, id) = object(a, (IF((id = 1), NULL, id)))):boolean>
+-- !query output
+true
+false
+true
+
+
+-- !query
+SELECT object('a', IF(1 = 1, id, NULL)) = object('a', IF(id = 1, NULL, id))
+  FROM range(3) ORDER BY id
+-- !query schema
+struct<(object(a, (IF((1 = 1), id, NULL))) = object(a, (IF((id = 1), NULL, id)))):boolean>
+-- !query output
+true
+false
+true
+
+
+-- !query
+SELECT l.id
+  FROM range(3) l JOIN range(3) r
+    ON object('a', IF(1 = 1, l.id, NULL)) = object('a', IF(r.id = 1, NULL, r.id))
+  ORDER BY l.id
+-- !query schema
+struct<id:bigint>
+-- !query output
+0
+2
+
+
+-- !query
+SELECT NULLIF(object('a', 1), object('a', 1)), NULLIF(object('a', 1), object('a', 2))
+-- !query schema
+struct<nullif(object(a, 1), object(a, 1)):object<a:int>,nullif(object(a, 1), object(a, 2)):object<a:int>>
+-- !query output
+NULL	{"a":1}
+
+
+-- !query
+SELECT o FROM (SELECT object('a', 1) AS o) l JOIN (SELECT object('a', 1L) AS o) r USING (o)
+-- !query schema
+struct<o:object<a:int>>
+-- !query output
+{"a":1}
+
+
+-- !query
+SELECT array(object('a', 1)) = array(object('a', 1))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "dataType" : "\"ARRAY<OBJECT<a: INT NOT NULL>>\"",
+    "functionName" : "`=`",
+    "sqlExpr" : "\"(array(object(a, 1)) = array(object(a, 1)))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 52,
+    "fragment" : "array(object('a', 1)) = array(object('a', 1))"
+  } ]
+}
+
+
+-- !query
+SET spark.sql.objectType.enabled=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.objectType.enabled	true
+
+
+-- !query
+SET spark.sql.caseSensitive=false
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.caseSensitive	false
+
+
+-- !query
+SELECT object('a', 1, 'b', 'x').a
+-- !query schema
+struct<object(a, 1, b, x).a:int>
+-- !query output
+1
+
+
+-- !query
+SELECT object('a', 1, 'b', 'x').B
+-- !query schema
+struct<object(a, 1, b, x).B:string>
+-- !query output
+x
+
+
+-- !query
+SELECT object('a', 1, 'b', 'x').`b`
+-- !query schema
+struct<object(a, 1, b, x).b:string>
+-- !query output
+x
+
+
+-- !query
+SELECT object('n', object('x', 2)).n.x
+-- !query schema
+struct<object(n, object(x, 2)).n.x:int>
+-- !query output
+2
+
+
+-- !query
+SELECT typeof(object('n', object('x', 2)).n)
+-- !query schema
+struct<typeof(object(n, object(x, 2)).n):string>
+-- !query output
+object<x:int>
+
+
+-- !query
+SELECT o.a, t.o.n.x FROM (SELECT object('a', v, 'n', object('x', v + 1)) AS o
+  FROM VALUES (1) AS s(v)) AS t
+-- !query schema
+struct<a:int,x:int>
+-- !query output
+1	2
+
+
+-- !query
+SELECT CAST(NULL AS OBJECT<a INT>).a
+-- !query schema
+struct<CAST(NULL AS OBJECT<a: INT>).a:int>
+-- !query output
+NULL
+
+
+-- !query
+SELECT object('a', CAST(NULL AS INT)).a
+-- !query schema
+struct<object(a, CAST(NULL AS INT)).a:int>
+-- !query output
+NULL
+
+
+-- !query
+SELECT c.o.a, c.t FROM (SELECT array(named_struct('o', object('a', 1, 'b', 'x'), 't', 10)) AS arr)
+  LATERAL VIEW explode(arr) g AS c
+-- !query schema
+struct<a:int,t:int>
+-- !query output
+1	10
+
+
+-- !query
+SELECT e.a FROM (SELECT array(object('a', 1), object('a', 2)) AS objs)
+  LATERAL VIEW explode(objs) g AS e
+-- !query schema
+struct<a:int>
+-- !query output
+1
+2
+
+
+-- !query
+SELECT transform(arr, x -> x.o.a), transform(arr, x -> x.o)
+  FROM (SELECT array(named_struct('o', object('a', 1, 'b', 'x'))) AS arr)
+-- !query schema
+struct<transform(arr, lambdafunction(namedlambdavariable().o.a, namedlambdavariable())):array<int>,transform(arr, lambdafunction(namedlambdavariable().o, namedlambdavariable())):array<object<a:int,b:string>>>
+-- !query output
+[1]	[{"a":1,"b":"x"}]
+
+
+-- !query
+SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "EXCEPT_NESTED_COLUMN_INVALID_TYPE",
+  "sqlState" : "428H2",
+  "messageParameters" : {
+    "columnName" : "__auto_generated_subquery_name.o",
+    "dataType" : "\"OBJECT<a: INT NOT NULL, b: INT NOT NULL>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 21,
+    "fragment" : "* EXCEPT (o.a)"
+  } ]
+}
+
+
+-- !query
+SELECT * EXCEPT (o) FROM (SELECT 1 AS id, object('a', 1, 'b', 2) AS o)
+-- !query schema
+struct<id:int>
+-- !query output
+1
+
+
+-- !query
+SELECT array(object('a', 1)).a
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "inputSql" : "\"a\"",
+    "inputType" : "\"STRING\"",
+    "paramIndex" : "second",
+    "requiredType" : "\"INTEGRAL\"",
+    "sqlExpr" : "\"array(object(a, 1))[a]\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 30,
+    "fragment" : "array(object('a', 1)).a"
+  } ]
+}
+
+
+-- !query
+SELECT object('a', 1).missing
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "fieldName" : "`missing`",
+    "fields" : "`a`"
+  }
+}
+
+
+-- !query
+SELECT object('a', 1)[0]
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INVALID_EXTRACT_FIELD_TYPE",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "extraction" : "\"0\""
+  }
+}
+
+
+-- !query
+SET spark.sql.caseSensitive=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.caseSensitive	true
+
+
+-- !query
+SELECT object('A', 1, 'a', 2).A, object('A', 1, 'a', 2).a
+-- !query schema
+struct<object(A, 1, a, 2).A:int,object(A, 1, a, 2).a:int>
+-- !query output
+1	2
+
+
+-- !query
+SELECT object('a', 1).A
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "fieldName" : "`A`",
+    "fields" : "`a`"
+  }
+}
+
+
+-- !query
+SET spark.sql.caseSensitive=false
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.caseSensitive	false
+
+
+-- !query
+SELECT named_struct('a', 1, 'b', 'x').B
+-- !query schema
+struct<named_struct(a, 1, b, x).B:string>
+-- !query output
+x
+
+
+-- !query
+SELECT object('s', 'A' COLLATE UTF8_LCASE).s = 'a'
+-- !query schema
+struct<(object(s, collate(A, UTF8_LCASE)).s = 'a' collate UTF8_LCASE):boolean>
+-- !query output
+true
+
+
+-- !query
+SELECT object('n', 1, 's', 'A' COLLATE UTF8_LCASE).s = 'a'
+-- !query schema
+struct<(object(n, 1, s, collate(A, UTF8_LCASE)).s = 'a' collate UTF8_LCASE):boolean>
+-- !query output
+true
+
+
+-- !query
+SELECT object('n', 1, 's', CAST('A' AS STRING COLLATE UTF8_LCASE)).s = ('a' COLLATE UNICODE)
+-- !query schema
+struct<(object(n, 1, s, CAST(A AS STRING COLLATE UTF8_LCASE)).s = collate(a, UNICODE)):boolean>
+-- !query output
+false
+
+
+-- !query
+SELECT o.s = 'a', o.s IN ('a', 'b'), concat(o.s, 'x')
+  FROM (SELECT object('s', CAST('A' AS STRING COLLATE UTF8_LCASE)) AS o)
+-- !query schema
+struct<(o.s = 'a' collate UTF8_LCASE):boolean,(o.s IN ('a' collate UTF8_LCASE, 'b' collate UTF8_LCASE)):boolean,concat(o.s, 'x' collate UTF8_LCASE):string collate UTF8_LCASE>
+-- !query output
+true	true	Ax
+
+
+-- !query
+SELECT o.s = ('a' COLLATE UNICODE)
+  FROM (SELECT object('s', CAST('A' AS STRING COLLATE UTF8_LCASE)) AS o)
+-- !query schema
+struct<(o.s = collate(a, UNICODE)):boolean>
+-- !query output
+false
+
+
+-- !query
+SELECT o.s = c
+  FROM (SELECT object('s', CAST('A' AS STRING COLLATE UTF8_LCASE)) AS o,
+               CAST('a' AS STRING COLLATE UNICODE) AS c)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INDETERMINATE_COLLATION_IN_EXPRESSION",
+  "sqlState" : "42P22",
+  "messageParameters" : {
+    "expr" : "\"(o.s = c)\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 14,
+    "fragment" : "o.s = c"
+  } ]
+}
+
+
+-- !query
+SELECT arr[0].s = 'a', element_at(arr, 1).s = 'a', coalesce(arr[0], arr[0]).s = 'a'
+  FROM (SELECT array(object('s', CAST('A' AS STRING COLLATE UTF8_LCASE))) AS arr)
+-- !query schema
+struct<(arr[0].s = 'a' collate UTF8_LCASE):boolean,(element_at(arr, 1).s = 'a' collate UTF8_LCASE):boolean,(coalesce(arr[0], arr[0]).s = 'a' collate UTF8_LCASE):boolean>
+-- !query output
+true	true	true
+
+
+-- !query
+SELECT coalesce(object('s', CAST('A' AS STRING COLLATE UTF8_LCASE)), object('s', 'x'))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.DATA_DIFF_TYPES",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "dataType" : "(\"OBJECT<s: STRING COLLATE UTF8_LCASE NOT NULL>\" or \"OBJECT<s: STRING NOT NULL>\")",
+    "functionName" : "`coalesce`",
+    "sqlExpr" : "\"coalesce(object(s, CAST(A AS STRING COLLATE UTF8_LCASE)), object(s, x))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 86,
+    "fragment" : "coalesce(object('s', CAST('A' AS STRING COLLATE UTF8_LCASE)), object('s', 'x'))"
+  } ]
+}
