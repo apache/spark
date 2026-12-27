@@ -1886,7 +1886,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   def dataTypeUnsupportedByExtractValueError(
       dataType: DataType, extraction: Expression, child: Expression): Throwable = {
     dataType match {
-      case StructType(_) =>
+      case StructLike(_) =>
         new AnalysisException(
           errorClass = "INVALID_EXTRACT_FIELD_TYPE",
           messageParameters = Map("extraction" -> toSQLExpr(extraction)))

@@ -75,19 +75,19 @@ object ExtractValue {
    * Returns the resolved `ExtractValue`. It will return one kind of concrete `ExtractValue`,
    * depend on the type of `child` and `extraction`.
    *
-   *   `child`      |    `extraction`    |    concrete `ExtractValue`
-   * ----------------------------------------------------------------
-   *  Struct/File   |   Literal String   |        GetStructField
-   * Array[Struct]  |   Literal String   |     GetArrayStructFields
-   *    Array       |   Integral type    |         GetArrayItem
-   *     Map        |   map key type     |         GetMapValue
+   *       `child`      |    `extraction`    |    concrete `ExtractValue`
+   * --------------------------------------------------------------------
+   * Struct/Object/File |   Literal String   |        GetStructField
+   *   Array[Struct]    |   Literal String   |     GetArrayStructFields
+   *       Array        |   Integral type    |         GetArrayItem
+   *        Map         |   map key type     |         GetMapValue
    *
-   * A FILE shares the GetStructField row because it is physically a struct of
-   * `FileType.FIELDS`: `GetStructField.childSchema` unwraps it, so evaluation and code
-   * generation handle it as a struct. A FILE is not pruned to the fields that are read, so code
-   * that walks GetStructField chains and assumes or builds a struct child, such as schema
-   * pruning, nested column aliasing and star EXCEPT, needs a FileType case that keeps the FILE
-   * whole.
+   * A FILE or OBJECT shares the GetStructField row because it is physically a struct, of
+   * `FileType.FIELDS` or of the OBJECT's attributes: `GetStructField.childSchema` unwraps it, so
+   * evaluation and code generation handle it as a struct. Neither is pruned to the fields that are
+   * read, so code that walks GetStructField chains and assumes or builds a struct child, such as
+   * schema pruning, nested column aliasing and star EXCEPT, needs a FileType case and a
+   * SqlObjectType case that keep the FILE or OBJECT whole.
    */
   def extractValue(
       child: Expression,
@@ -103,7 +103,8 @@ object ExtractValue {
     }
 
     (child.dataType, extraction) match {
-      case (StructType(fields), NonNullLiteral(v, _: StringType)) =>
+      // An OBJECT shares the STRUCT row layout, so its fields are read as struct fields.
+      case (StructLike(fields), NonNullLiteral(v, _: StringType)) =>
         extractStructField(fields, v.toString)
 
       // The inline field is internal, so it cannot be accessed by name.
