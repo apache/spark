@@ -1459,27 +1459,23 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
-  test("SPARK-62178: CreateObjectValue keeps declared types and widens nullability") {
+  test("SPARK-62178: the type of StructToObject follows its child") {
+    val metadata = new MetadataBuilder().putString("source", "s").build()
     val collated = StringType(CollationFactory.UTF8_LCASE_COLLATION_ID)
-    val hour = DayTimeIntervalType(DayTimeIntervalType.HOUR)
-    val nested = SqlObjectType(Array(StructField("x", LongType, nullable = false)))
-    val objectType = SqlObjectType(Array(
-      StructField("s", collated, nullable = false),
-      StructField("d", hour, nullable = false),
-      StructField("n", nested, nullable = false)))
-    // The child has the plain string, a day-time interval range and a nullable nested attribute.
-    val childNested = SqlObjectType(Array(StructField("x", LongType, nullable = true)))
-    val child = CreateNamedStruct(Seq(
-      Literal("s"), Literal.create("A", StringType),
-      Literal("d"), Literal.create(0L, DayTimeIntervalType(DayTimeIntervalType.DAY,
-        DayTimeIntervalType.SECOND)),
-      Literal("n"), Literal.create(null, childNested)))
-    val value = CreateObjectValue(child, objectType)
-    assert(value.dataType == SqlObjectType(Array(
-      StructField("s", collated, nullable = false),
-      StructField("d", hour, nullable = false),
-      StructField("n", SqlObjectType(Array(
-        StructField("x", LongType, nullable = true))), nullable = true))))
+    val s = AttributeReference("s", StringType, nullable = false)()
+    val n = AttributeReference("n", ArrayType(LongType, containsNull = false), nullable = false)()
+    def fields(string: DataType, containsNull: Boolean, nullable: Boolean): SqlObjectType =
+      SqlObjectType(Array(
+        StructField("a", string, nullable = false, metadata),
+        StructField("b", ArrayType(LongType, containsNull), nullable)))
+    val value = StructToObject(
+      CreateNamedStruct(Seq(Literal("a"), s, Literal("b"), n)), Seq(metadata, Metadata.empty))
+    assert(value.dataType == fields(StringType, containsNull = false, nullable = false))
+    val changed = value.transform {
+      case `s` => s.withDataType(collated)
+      case `n` => n.withDataType(ArrayType(LongType, containsNull = true)).withNullability(true)
+    }
+    assert(changed.dataType == fields(collated, containsNull = true, nullable = true))
   }
 
   test("SPARK-62178: OBJECT_PICK reports the requested key when it matches two attributes") {

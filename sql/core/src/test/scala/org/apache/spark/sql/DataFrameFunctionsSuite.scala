@@ -7389,6 +7389,20 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
           "GROUP BY ROLLUP(id)")
       assert(nested.head.dataType.asInstanceOf[SqlObjectType].fields.head.nullable)
 
+      // Nullability inside STRUCT, ARRAY and MAP attributes follows the input too.
+      Seq(
+        ("named_struct('x', id)", new StructType().add("x", LongType, nullable = true),
+          (id: Any) => Row(id)),
+        ("array(id)", ArrayType(LongType, containsNull = true), (id: Any) => Seq(id)),
+        ("map('k', id)", MapType(StringType, LongType, valueContainsNull = true),
+          (id: Any) => Map("k" -> id))
+      ).foreach { case (value, expected, result) =>
+        val query = s"SELECT object_pick(object('v', $value), 'v') AS p FROM range(1, 2) " +
+          "GROUP BY ROLLUP(id)"
+        assert(pickedFields(query).head.dataType == expected, value)
+        checkAnswer(sql(query), Seq(Row(Row(result(1L))), Row(Row(result(null)))))
+      }
+
       // The NULL guard is optimized away for an input that cannot be NULL.
       val plan = sql("SELECT object_pick(object('a', id, 'b', 2), 'a') FROM range(3)")
         .queryExecution.optimizedPlan

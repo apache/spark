@@ -688,19 +688,14 @@ object CreateSqlObjectExpressionBuilder extends ExpressionBuilder {
 }
 
 /**
- * Gives the struct `child` the OBJECT type `objectType`. Only nullability follows the child: an
- * attribute, element, value or nested OBJECT attribute is nullable if either side is, so that the
- * type stays correct when the analyzer widens the child's nullability, e.g. for ROLLUP. Wherever
- * the child differs from the declared type in anything else, such as a collated string or an
- * interval range, the declared type is kept. The encoder of an OBJECT uses it to serialize a Row.
- * It does not check whether the OBJECT type is enabled, so that existing values can be read while
- * it is disabled.
+ * Gives the struct `child` the type `objectType`, which has the same fields and the same row
+ * layout. The encoder of an OBJECT uses it to serialize a Row. It does not check whether the OBJECT
+ * type is enabled, so that existing values can be read while it is disabled.
  */
 case class CreateObjectValue(child: Expression, objectType: SqlObjectType)
   extends UnaryExpression with NonSQLExpression {
 
-  override lazy val dataType: DataType =
-    CreateObjectValue.withChildNullability(objectType, child.dataType)
+  override def dataType: DataType = objectType
 
   override def eval(input: InternalRow): Any = child.eval(input)
 
@@ -711,39 +706,29 @@ case class CreateObjectValue(child: Expression, objectType: SqlObjectType)
       newChild: Expression): CreateObjectValue = copy(child = newChild)
 }
 
-object CreateObjectValue {
-  /**
-   * Returns `declared` with the nullability of `child` merged into it, recursively. Shapes that
-   * do not match on both sides are returned as declared.
-   */
-  private def withChildNullability(declared: DataType, child: DataType): DataType =
-    (declared, child) match {
-      case (d: SqlObjectType, c) if fieldsOf(c).exists(_.length == d.fields.length) =>
-        SqlObjectType(mergeFields(d.fields, fieldsOf(c).get))
-      case (d: StructType, c) if fieldsOf(c).exists(_.length == d.fields.length) =>
-        StructType(mergeFields(d.fields, fieldsOf(c).get))
-      case (ArrayType(de, dn), ArrayType(ce, cn)) =>
-        ArrayType(withChildNullability(de, ce), dn || cn)
-      case (MapType(dk, dv, dvn), MapType(ck, cv, cvn)) =>
-        MapType(withChildNullability(dk, ck), withChildNullability(dv, cv), dvn || cvn)
-      case _ => declared
-    }
+/**
+ * Gives the struct `child` the OBJECT type with the names, types and nullability of its fields.
+ * The type follows `child`, unlike that of [[CreateObjectValue]], so it stays correct when the
+ * analyzer changes the input of a function such as `object_pick` after the call is built. For
+ * example, a default collation changes the type of a string, and ROLLUP makes a field nullable.
+ *
+ * @param metadata the metadata of each attribute, as a struct does not keep that of every value.
+ */
+case class StructToObject(child: Expression, metadata: Seq[Metadata])
+  extends UnaryExpression with NonSQLExpression {
 
-  private def fieldsOf(dataType: DataType): Option[Array[StructField]] = dataType match {
-    case s: StructType => Some(s.fields)
-    case s: SqlObjectType => Some(s.fields)
-    case _ => None
+  override lazy val dataType: DataType = {
+    val fields = child.dataType.asInstanceOf[StructType].fields
+    SqlObjectType(fields.zip(metadata).map { case (field, m) => field.copy(metadata = m) })
   }
 
-  private def mergeFields(
-      declared: Array[StructField],
-      child: Array[StructField]): Array[StructField] =
-    declared.zip(child).map { case (f, c) =>
-      val dataType = withChildNullability(f.dataType, c.dataType)
-      val nullable = f.nullable || c.nullable
-      if (dataType == f.dataType && nullable == f.nullable) f
-      else f.copy(dataType = dataType, nullable = nullable)
-    }
+  override def eval(input: InternalRow): Any = child.eval(input)
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
+    defineCodeGen(ctx, ev, c => c)
+
+  override protected def withNewChildInternal(newChild: Expression): StructToObject =
+    copy(child = newChild)
 }
 
 @ExpressionDescription(
@@ -813,18 +798,17 @@ object ObjectPickExpressionBuilder extends ExpressionBuilder {
         .fold[Int](identity, error => throw error)
       (ordinal, objectType.fields(ordinal))
     }
-    val resultType = SqlObjectType(selected.map(_._2).toArray)
+    // Rejects keys that name the same attribute twice.
+    SqlObjectType(selected.map(_._2).toArray)
 
     val replacement = With(input) { case Seq(inputRef) =>
       val projected = CreateNamedStruct(selected.flatMap { case (ordinal, field) =>
         Seq(Literal(field.name), GetStructField(KnownNotNull(inputRef), ordinal, Some(field.name)))
       })
       // A single-branch CASE WHEN has no ELSE, so it is NULL for a NULL input, and its type is
-      // recomputed when a rewrite such as ROLLUP rebuilds `projected`. The nullability of
-      // `CreateObjectValue`'s type follows its child, so an attribute that the analyzer makes
-      // nullable later is nullable in the result too.
+      // recomputed when the analyzer rebuilds `projected`.
       val guarded = CaseWhen(Seq(IsNotNull(inputRef) -> projected))
-      CreateObjectValue(guarded, resultType)
+      StructToObject(guarded, selected.map(_._2.metadata))
     }
     ObjectPick(input, expressions.tail, replacement)
   }
