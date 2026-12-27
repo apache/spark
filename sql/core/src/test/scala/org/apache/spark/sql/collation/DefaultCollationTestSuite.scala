@@ -1954,8 +1954,9 @@ class DefaultCollationStringTestSuiteV1 extends DefaultCollationTestSuiteV1 {
       SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
       SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0")
     withSQLConf(fixedPoint :+ (SQLConf.OBJECT_TYPE_ENABLED.key -> "true"): _*) {
-      // The default collation reaches the result of md5 after object_pick is resolved. With the
-      // second configuration that is the case for a literal too.
+      // The default collation reaches the result of md5 after object_pick is resolved. With
+      // spark.sql.runCollationTypeCastsBeforeAliasAssignment.enabled=false, the last case, that
+      // is the case for a literal too.
       val md5 = "0cc175b9c0f1b6a831c399e269772661"
       Seq(("md5(X'61')", md5, "true"), ("'x'", "x", "true"), ("'x'", "x", "false")).foreach {
         case (value, result, castsBeforeAlias) =>

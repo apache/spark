@@ -1481,7 +1481,8 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
   test("SPARK-62178: OBJECT_PICK reports the requested key when it matches two attributes") {
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
         SQLConf.CASE_SENSITIVE.key -> "false") {
-      // Case-sensitive names that differ only in case can both match a key when it is not.
+      // Attribute names that differ only in case, which a case-sensitive session allows, both
+      // match a key when matching is case-insensitive.
       val objectType = SqlObjectType(Array(
         StructField("A", IntegerType, nullable = true),
         StructField("a", IntegerType, nullable = true)))

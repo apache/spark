@@ -7371,6 +7371,13 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
         "SELECT object_pick(object('a', counted(), 'b', 2), 'a', 'b') FROM range(5)").collect()
       assert(rows.length == 5)
       assert(calls.value == 5L)
+
+      // The NULL check stays in the plan for a nullable input and must read the same evaluation.
+      calls.reset()
+      val nullable = sql("SELECT object_pick(CASE WHEN counted() > 0 " +
+        "THEN object('a', 1, 'b', 2) END, 'a', 'b') FROM range(5)").collect()
+      assert(nullable.toSeq == Seq.fill(5)(Row(Row(1, 2))))
+      assert(calls.value == 5L)
     }
   }
 
