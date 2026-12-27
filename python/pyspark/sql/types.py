@@ -29,7 +29,8 @@ import sys
 import time
 import uuid
 from array import array
-from collections.abc import Iterable
+from collections import deque
+from collections.abc import ItemsView, Iterable, KeysView, ValuesView
 from enum import Enum
 from functools import reduce
 from typing import (
@@ -3282,6 +3283,7 @@ _type_mappings = {
     datetime.time: TimeType,
     datetime.timedelta: DayTimeIntervalType,
     bytes: BinaryType,
+    uuid.UUID: UuidType,
 }
 
 # Mapping Python array types to Spark SQL DataType
@@ -3725,9 +3727,9 @@ def _merge_type(
         return GeometryType("ANY")
     elif isinstance(a, GeographyType) and isinstance(b, GeographyType) and a.srid != b.srid:
         return GeographyType("ANY")
-    elif isinstance(a, AtomicType) and isinstance(b, StringType):
+    elif isinstance(a, AtomicType) and isinstance(b, StringType) and type(a) is not UuidType:
         return b
-    elif isinstance(a, StringType) and isinstance(b, AtomicType):
+    elif isinstance(a, StringType) and isinstance(b, AtomicType) and type(b) is not UuidType:
         return a
     elif type(a) is not type(b):
         # TODO: type cast (such as int -> long)
@@ -3785,58 +3787,163 @@ def _need_converter(dataType: DataType) -> bool:
         return False
 
 
-def _create_converter(dataType: DataType) -> Callable:
+# Skip the UUID scan for exact scalar types. Inference handles VariantVal and FileRef
+# separately from _type_mappings, so include both here.
+_non_uuid_scalar_types = (frozenset(_type_mappings) - {uuid.UUID}) | {VariantVal, FileRef}
+
+
+def _contains_uuid(value: Any, seen: Optional[Set[int]] = None) -> bool:
+    """Find UUIDs before a collection reaches a scalar or STRING column.
+
+    Check lists, tuples, sets, frozensets, deques, dict keys and values, and dict views.
+    """
+    if isinstance(value, uuid.UUID):
+        return True
+    if not isinstance(
+        value, (list, tuple, dict, set, frozenset, deque, KeysView, ValuesView, ItemsView)
+    ):
+        return False
+
+    # A collection can refer to itself. Only skip ancestors of the current value.
+    if seen is None:
+        seen = set()
+    if id(value) in seen:
+        return False
+    seen.add(id(value))
+    try:
+        if isinstance(value, dict):
+            return any(_contains_uuid(k, seen) or _contains_uuid(v, seen) for k, v in value.items())
+        return any(_contains_uuid(item, seen) for item in value)
+    finally:
+        seen.remove(id(value))
+
+
+def _create_converter(dataType: DataType, *, check_uuid: bool = False) -> Callable:
     """Create a converter to drop the names of fields in obj"""
-    if not _need_converter(dataType):
-        return lambda x: x
+    needs_conversion = _need_converter(dataType)
+    if not check_uuid:
+        if not needs_conversion:
+            return lambda x: x
+        if isinstance(dataType, NullType):
+            return lambda x: None
 
-    if isinstance(dataType, ArrayType):
-        conv = _create_converter(dataType.elementType)
-        return lambda row: [conv(v) for v in row] if row is not None else None
-
-    elif isinstance(dataType, MapType):
-        kconv = _create_converter(dataType.keyType)
-        vconv = _create_converter(dataType.valueType)
-        return lambda row: (
-            dict((kconv(k), vconv(v)) for k, v in row.items()) if row is not None else None
+    def unacceptable_value(value: Any) -> PySparkTypeError:
+        return PySparkTypeError(
+            errorClass="FIELD_DATA_TYPE_UNACCEPTABLE",
+            messageParameters={
+                "data_type": str(dataType),
+                "obj": repr(value),
+                "obj_type": str(type(value)),
+            },
         )
 
-    elif isinstance(dataType, NullType):
-        return lambda x: None
+    if isinstance(dataType, ArrayType):
+        conv = _create_converter(dataType.elementType, check_uuid=check_uuid)
+        # A typed array holds only numbers or characters. Only a UUID or nested
+        # element type can reject those values when no conversion is needed.
+        scan_typed = isinstance(dataType.elementType, (UuidType, ArrayType, MapType, StructType))
+
+        def convert_array(row: Any) -> Any:
+            if row is None:
+                return None
+            if check_uuid and not isinstance(row, (list, tuple, array)):
+                raise unacceptable_value(row)
+            if needs_conversion:
+                return [conv(v) for v in row]
+            # Validation alone should not allocate a second collection.
+            if not scan_typed and isinstance(row, array):
+                return row
+            for item in row:
+                conv(item)
+            return row
+
+        return convert_array
+
+    elif isinstance(dataType, MapType):
+        kconv = _create_converter(dataType.keyType, check_uuid=check_uuid)
+        vconv = _create_converter(dataType.valueType, check_uuid=check_uuid)
+        check_keys = check_uuid and _has_type(dataType, UuidType)
+
+        def convert_map(row: Any) -> Any:
+            if row is None:
+                return None
+            if check_uuid and not isinstance(row, dict):
+                raise unacceptable_value(row)
+            if check_keys and None in row:
+                raise PySparkValueError(errorClass="FIELD_NOT_NULLABLE", messageParameters={})
+            if needs_conversion:
+                return {kconv(k): vconv(v) for k, v in row.items()}
+            for key, item in row.items():
+                kconv(key)
+                vconv(item)
+            return row
+
+        return convert_map
 
     elif isinstance(dataType, StringType):
 
         def convert_string(value: Any) -> Any:
-            if value is None:
-                return None
-            else:
-                if isinstance(value, bool):
-                    # To match the Classic behavior
-                    return str(value).lower()
-                else:
-                    # Coercion to StringType is allowed, e.g. dict -> str
-                    return str(value)
+            if value is None or type(value) is str:
+                return value
+            if check_uuid and _contains_uuid(value):
+                raise unacceptable_value(value)
+            if isinstance(value, bool):
+                # To match the Classic behavior
+                return str(value).lower()
+            # Coercion to StringType is allowed, e.g. dict -> str
+            return str(value)
 
         return convert_string
 
     elif not isinstance(dataType, StructType):
-        return lambda x: x
+        # A UUID in a list, tuple, dict, set, frozenset, deque or dict view must not
+        # become null or text in a scalar or STRING position, including array elements,
+        # map keys and values, and struct fields that inference skipped or misplaced.
+        # UUID columns require exact UUIDs, but a UDT may use a UUID subclass.
+        is_uuid = isinstance(dataType, UuidType)
+        is_udt = isinstance(dataType, UserDefinedType)
+        is_null = isinstance(dataType, NullType)
+
+        def convert_value(value: Any) -> Any:
+            if value is None:
+                return None
+            if is_uuid:
+                if type(value) is not uuid.UUID:
+                    raise unacceptable_value(value)
+            elif is_udt:
+                if type(value) is uuid.UUID:
+                    raise unacceptable_value(value)
+            elif type(value) not in _non_uuid_scalar_types and _contains_uuid(value):
+                raise unacceptable_value(value)
+            return None if is_null else value
+
+        return convert_value
 
     # dataType must be StructType
     names = [f.name for f in dataType.fields]
-    converters = [_create_converter(f.dataType) for f in dataType.fields]
-    convert_fields = any(_need_converter(f.dataType) for f in dataType.fields)
+    converters = [_create_converter(f.dataType, check_uuid=check_uuid) for f in dataType.fields]
+    convert_fields = check_uuid or any(_need_converter(f.dataType) for f in dataType.fields)
 
     def convert_struct(obj: Any) -> Optional[Tuple]:
         if obj is None:
             return None
 
         if isinstance(obj, (tuple, list)):
+            if check_uuid and len(obj) != len(converters):
+                raise PySparkValueError(
+                    errorClass="FIELD_STRUCT_LENGTH_MISMATCH",
+                    messageParameters={
+                        "object_length": str(len(obj)),
+                        "field_length": str(len(converters)),
+                    },
+                )
             if convert_fields:
                 return tuple(conv(v) for v, conv in zip(obj, converters))
             else:
                 return tuple(obj)
 
+        if check_uuid and isinstance(obj, uuid.UUID):
+            raise unacceptable_value(obj)
         if isinstance(obj, dict):
             d = obj
         elif hasattr(obj, "__dict__"):  # object

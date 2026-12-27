@@ -60,9 +60,11 @@ from pyspark.sql.types import (
     FileRef,
     StringType,
     StructType,
+    UuidType,
     VariantVal,
     _create_converter,
     _has_nulltype,
+    _has_type,
     _infer_schema,
     _make_type_verifier,
     _merge_type,
@@ -1253,6 +1255,12 @@ class SparkSession(SparkConversionMixin):
             ).reduce(_merge_type)
         return schema
 
+    def _create_inferred_converter(self, schema: StructType) -> Callable:
+        # Sampling can miss a UUID even when the inferred schema has no UUID fields.
+        # With the preview off, check UUID fields before toInternal reads a value's bytes.
+        check_uuid = self._jconf.isUuidTypeEnabled() or _has_type(schema, UuidType)
+        return _create_converter(schema, check_uuid=check_uuid)
+
     def _createFromRDD(
         self,
         rdd: "RDD[Any]",
@@ -1264,7 +1272,7 @@ class SparkSession(SparkConversionMixin):
         """
         if schema is None or isinstance(schema, (list, tuple)):
             struct = self._inferSchema(rdd, samplingRatio, names=schema)
-            converter = _create_converter(struct)
+            converter = self._create_inferred_converter(struct)
             tupled_rdd = rdd.map(converter)
             if isinstance(schema, (list, tuple)):
                 for i, name in enumerate(schema):
@@ -1309,7 +1317,15 @@ class SparkSession(SparkConversionMixin):
         tupled_data: Iterable[Tuple]
         if schema is None or isinstance(schema, (list, tuple)):
             struct = self._inferSchemaFromList(data, names=schema)
-            converter = _create_converter(struct)
+            # Inference merges Rows and namedtuples by name, but conversion pairs values
+            # by position. When the preview is on or the schema contains UUIDs, reject
+            # non-null values of the wrong type in UUID fields, a UUID in place of a
+            # struct, and UUIDs (alone or in collections scanned by _contains_uuid) in
+            # other built-in scalar fields, including STRING. Also reject wrong array or
+            # map containers, struct tuples or lists of the wrong width, and null keys
+            # in maps containing UUIDs.
+            # Other misplaced values still convert by position.
+            converter = self._create_inferred_converter(struct)
             tupled_data = map(converter, data)
             if isinstance(schema, (list, tuple)):
                 for i, name in enumerate(schema):
