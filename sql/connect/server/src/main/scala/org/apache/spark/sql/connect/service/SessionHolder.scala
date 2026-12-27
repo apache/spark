@@ -34,7 +34,9 @@ import org.apache.spark.api.python.PythonFunction.PythonAccumulator
 import org.apache.spark.connect.proto
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.catalyst.expressions.{Expression, StructFieldsOperation, WindowFrame, WindowSpecDefinition}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.types.ops.UuidTypeOps
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connect.IllegalStateErrors
 import org.apache.spark.sql.connect.common.InvalidPlanInput
@@ -62,7 +64,7 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
   // Analyzing a large plan may be expensive, and it is not uncommon to build the plan step-by-step
   // with several analysis during the process. This cache aids the recursive analysis process by
   // memorizing `LogicalPlan`s which may be a sub-tree in a subsequent plan.
-  private lazy val planCache: Option[Cache[proto.Relation, LogicalPlan]] = {
+  private lazy val planCache: Option[Cache[proto.Relation, (Boolean, LogicalPlan)]] = {
     if (SparkEnv.get.conf.get(Connect.CONNECT_SESSION_PLAN_CACHE_SIZE) <= 0) {
       logWarning(
         log"Session plan cache is disabled due to non-positive cache size." +
@@ -76,7 +78,7 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
         CacheBuilder
           .newBuilder()
           .maximumSize(SparkEnv.get.conf.get(Connect.CONNECT_SESSION_PLAN_CACHE_SIZE))
-          .build[proto.Relation, LogicalPlan]())
+          .build[proto.Relation, (Boolean, LogicalPlan)]())
     }
   }
 
@@ -629,10 +631,19 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
       .forall(_.conf.get(Connect.CONNECT_ALWAYS_CACHE_DATA_SOURCE_READS_ENABLED, true))
     lazy val isDataSourceRead = rel.hasRead && rel.getRead.hasDataSource
 
+    // Skip insertion if the preview changed during resolution. If it changed and changed
+    // back, a projection or subquery may still hold UUID values. Only reuse such plans with
+    // the preview on. Other plans can be reused under the setting recorded at lookup.
+    def uuidEnabled: Boolean = Option(session).exists(_.sessionState.conf.isUuidTypeEnabled)
+    lazy val enabledAtLookup = uuidEnabled
+
     def getPlanCache(rel: proto.Relation): Option[LogicalPlan] =
       planCache match {
         case Some(cache) if planCacheEnabled && hasPlanId =>
-          Option(cache.getIfPresent(rel)) match {
+          val enabled = enabledAtLookup
+          Option(cache.getIfPresent(rel)).collect { case (`enabled`, plan) =>
+            plan
+          } match {
             case Some(plan) =>
               logDebug(s"Using cached plan for relation '$rel': $plan")
               Some(plan)
@@ -642,8 +653,8 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
       }
     def putPlanCache(rel: proto.Relation, plan: LogicalPlan): Unit =
       planCache match {
-        case Some(cache) if planCacheEnabled && hasPlanId =>
-          cache.put(rel, plan)
+        case Some(cache) if planCacheEnabled && hasPlanId && enabledAtLookup == uuidEnabled =>
+          cache.put(rel, (enabledAtLookup || SessionHolder.containsUuid(plan), plan))
         case _ =>
       }
 
@@ -658,10 +669,28 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
   }
 
   // For testing. Expose the plan cache for testing purposes.
-  private[service] def getPlanCache: Option[Cache[proto.Relation, LogicalPlan]] = planCache
+  private[service] def getPlanCache: Option[Cache[proto.Relation, (Boolean, LogicalPlan)]] =
+    planCache
 }
 
 object SessionHolder {
+
+  private def containsUuid(plan: LogicalPlan): Boolean = {
+    def hasUuidValue(expr: Expression): Boolean = expr match {
+      // These nodes describe how to compute a value. Even when resolved, asking for their
+      // own data type throws. Expression.exists still visits the inputs beneath them.
+      case _: WindowSpecDefinition | _: WindowFrame | _: StructFieldsOperation => false
+      case e => e.resolved && UuidTypeOps.containsUuid(e.dataType)
+    }
+
+    plan.collectFirstWithSubqueries {
+      case node
+          if node.resolved &&
+            (node.output.exists(hasUuidValue) || node.expressions.exists(
+              _.exists(hasUuidValue))) =>
+        true
+    }.isDefined
+  }
 
   // The maximum number of distinct errors in the cache.
   private val ERROR_CACHE_SIZE = 20

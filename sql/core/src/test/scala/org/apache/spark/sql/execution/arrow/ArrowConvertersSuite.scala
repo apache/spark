@@ -23,12 +23,16 @@ import java.text.SimpleDateFormat
 import java.time.LocalTime
 import java.util.Locale
 
+import scala.jdk.CollectionConverters._
+
 import org.apache.arrow.memory.RootAllocator
 import org.apache.arrow.vector.{VectorLoader, VectorSchemaRoot}
 import org.apache.arrow.vector.ipc.JsonFileReader
+import org.apache.arrow.vector.ipc.message.ArrowMessage
+import org.apache.arrow.vector.types.pojo.{ArrowType, Field, FieldType, Schema}
 import org.apache.arrow.vector.util.{ByteArrayReadableSeekableByteChannel, Validator}
 
-import org.apache.spark.TaskContext
+import org.apache.spark.{SparkException, TaskContext}
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.UnsafeProjection
@@ -37,13 +41,60 @@ import org.apache.spark.sql.classic.DataFrame
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, Decimal, FileType, IntegerType, NullType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType}
-import org.apache.spark.sql.util.ArrowUtils
+import org.apache.spark.sql.util.{AbstractMessageIterator, ArrowUtils, ConcatenatingArrowStreamReader}
 import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String}
 import org.apache.spark.util.Utils
 
 
 class ArrowConvertersSuite extends SharedSparkSession {
   import testImplicits._
+
+  test("SPARK-62609: UUID registration between IPC chunks preserves schema equality") {
+    // Model a registry change without modifying the global registry used by concurrent tests.
+    val tag = Map("ARROW:extension:name" -> "arrow.uuid")
+    def storage(
+        name: String = "id",
+        metadata: Map[String, String] = tag,
+        width: Int = 16,
+        nullable: Boolean = true): Field = {
+      val t = new FieldType(nullable, new ArrowType.FixedSizeBinary(width), null, metadata.asJava)
+      new Field(name, t, null)
+    }
+    def nested(child: Field): Field = new Field(
+      "s", FieldType.nullable(ArrowType.Struct.INSTANCE), Seq(child).asJava)
+
+    def chunk(field: Field): AbstractMessageIterator = new AbstractMessageIterator {
+      override val schema: Schema = new Schema(Seq(field).asJava)
+      override def bytesRead: Long = 0L
+      override def hasNext: Boolean = false
+      override def next(): ArrowMessage = throw new NoSuchElementException()
+    }
+    def read(first: Field, second: Field): Unit = {
+      val reader = new ConcatenatingArrowStreamReader(
+        ArrowUtils.rootAllocator, Iterator(chunk(first), chunk(second)), destructive = true)
+      try {
+        reader.getVectorSchemaRoot
+        assert(!reader.loadNextBatch())
+      } finally {
+        reader.close()
+      }
+    }
+
+    val native = ArrowUtils.toArrowField("id", org.apache.spark.sql.types.UuidType, true, "UTC")
+    read(storage(), native)
+    read(native, storage())
+    read(nested(storage()), nested(native))
+    for (other <- Seq(
+        storage(name = "other"),
+        storage(metadata = Map.empty),
+        storage(metadata = Map("ARROW:extension:name" -> "example.other")),
+        storage(metadata = tag + ("user" -> "value")),
+        storage(width = 15),
+        storage(nullable = false))) {
+      val ex = intercept[SparkException](read(nested(native), nested(other)))
+      assert(ex.getMessage.contains("IPC Streams have different schemas."))
+    }
+  }
 
   private var tempDataPath: String = _
 

@@ -56,6 +56,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{AppendColumns, Assignment, B
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.types.ops.UuidTypeOps
 import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, CharVarcharUtils, TypeUtils}
 import org.apache.spark.sql.classic.{Catalog, DataFrameWriter, Dataset, MergeIntoWriter, RelationalGroupedDataset, SparkSession, TypedAggUtils, UserDefinedFunctionUtils}
 import org.apache.spark.sql.classic.ClassicConversions._
@@ -1786,9 +1787,12 @@ class SparkConnectPlanner private (
       throw InvalidInputErrors.inputDataForLocalRelationNoSchema()
     }
 
-    // A FILE in uploaded data or in the requested schema needs the same flag as in a query.
-    (structType +: schemaOpt.toSeq).foreach(
-      TypeUtils.failIfFileTypeDisabled(_, session.sessionState.conf))
+    // Check both uploaded data and the requested schema before applying any projection.
+    val conf = session.sessionState.conf
+    (structType +: schemaOpt.toSeq).foreach { schema =>
+      TypeUtils.failIfFileTypeDisabled(schema, conf)
+      UuidTypeOps.checkArrowInput(schema, conf)
+    }
 
     val attributes = DataTypeUtils.toAttributes(structType)
     val initialProjection = UnsafeProjection.create(attributes, attributes)
