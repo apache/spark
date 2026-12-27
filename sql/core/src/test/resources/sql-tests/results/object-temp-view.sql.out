@@ -209,6 +209,104 @@ struct<>
 
 
 -- !query
+CREATE OR REPLACE TEMPORARY VIEW w AS
+  SELECT object('a', nullif(id, NULL)) AS o, array(object('b', if(1 = 1, id, NULL))) AS l
+  FROM range(3)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT o, o.a, l FROM w
+-- !query schema
+struct<o:object<a:bigint>,a:bigint,l:array<object<b:bigint>>>
+-- !query output
+{"a":0}	0	[{"b":0}]
+{"a":1}	1	[{"b":1}]
+{"a":2}	2	[{"b":2}]
+
+
+-- !query
+CREATE TEMPORARY VIEW u AS SELECT object('a', nullif(id, 1)) AS o FROM range(3)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE OR REPLACE TEMPORARY VIEW w AS SELECT o FROM u
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT o FROM w
+-- !query schema
+struct<o:object<a:bigint>>
+-- !query output
+{"a":0}
+{"a":2}
+{"a":null}
+
+
+-- !query
+CREATE OR REPLACE TEMPORARY VIEW u AS SELECT object('a', id) AS o FROM range(3)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT o, o.a FROM w
+-- !query schema
+struct<o:object<a:bigint>,a:bigint>
+-- !query output
+{"a":0}	0
+{"a":1}	1
+{"a":2}	2
+
+
+-- !query
+CREATE OR REPLACE TEMPORARY VIEW u AS SELECT object('a', string(id)) AS o FROM range(3)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT o FROM w
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "CANNOT_UP_CAST_DATATYPE",
+  "sqlState" : "42846",
+  "messageParameters" : {
+    "details" : "The type path of the target object is:\n\nYou can either add an explicit cast to the input data or choose a higher precision type of the field in the target object",
+    "expression" : "u.o",
+    "sourceType" : "\"OBJECT<a: STRING NOT NULL>\"",
+    "targetType" : "\"OBJECT<a: BIGINT>\""
+  }
+}
+
+
+-- !query
+DROP VIEW u
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 SET spark.sql.objectType.enabled=false
 -- !query schema
 struct<key:string,value:string>

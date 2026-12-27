@@ -31,6 +31,22 @@ SELECT b, o.B FROM w;
 SELECT o.b FROM w;
 RESET spark.sql.caseSensitive;
 
+-- The optimizer proves that an attribute of the view is NOT NULL.
+CREATE OR REPLACE TEMPORARY VIEW w AS
+  SELECT object('a', nullif(id, NULL)) AS o, array(object('b', if(1 = 1, id, NULL))) AS l
+  FROM range(3);
+SELECT o, o.a, l FROM w;
+-- A view stays valid when an attribute of the view under it becomes NOT NULL.
+CREATE TEMPORARY VIEW u AS SELECT object('a', nullif(id, 1)) AS o FROM range(3);
+CREATE OR REPLACE TEMPORARY VIEW w AS SELECT o FROM u;
+SELECT o FROM w;
+CREATE OR REPLACE TEMPORARY VIEW u AS SELECT object('a', id) AS o FROM range(3);
+SELECT o, o.a FROM w;
+-- ASSERT ERROR: the attribute has another type now.
+CREATE OR REPLACE TEMPORARY VIEW u AS SELECT object('a', string(id)) AS o FROM range(3);
+SELECT o FROM w;
+DROP VIEW u;
+
 -- ASSERT ERROR: the view needs the type to be enabled.
 SET spark.sql.objectType.enabled=false;
 SELECT o FROM v;

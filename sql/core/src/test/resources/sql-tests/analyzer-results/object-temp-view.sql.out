@@ -280,6 +280,116 @@ ResetCommand spark.sql.caseSensitive
 
 
 -- !query
+CREATE OR REPLACE TEMPORARY VIEW w AS
+  SELECT object('a', nullif(id, NULL)) AS o, array(object('b', if(1 = 1, id, NULL))) AS l
+  FROM range(3)
+-- !query analysis
+CreateViewCommand `w`, SELECT object('a', nullif(id, NULL)) AS o, array(object('b', if(1 = 1, id, NULL))) AS l
+  FROM range(3), false, true, LocalTempView, UNSUPPORTED, true
+   +- Project [object(a, nullif(id#xL, null)) AS o#x, array(object(b, if ((1 = 1)) id#xL else cast(null as bigint))) AS l#x]
+      +- Range (0, 3, step=1)
+
+
+-- !query
+SELECT o, o.a, l FROM w
+-- !query analysis
+Project [o#x, o#x.a AS a#xL, l#x]
++- SubqueryAlias w
+   +- View (`w`, [o#x, l#x])
+      +- Project [cast(o#x as object<a:bigint>) AS o#x, cast(l#x as array<object<b:bigint>>) AS l#x]
+         +- Project [object(a, nullif(id#xL, null)) AS o#x, array(object(b, if ((1 = 1)) id#xL else cast(null as bigint))) AS l#x]
+            +- Range (0, 3, step=1)
+
+
+-- !query
+CREATE TEMPORARY VIEW u AS SELECT object('a', nullif(id, 1)) AS o FROM range(3)
+-- !query analysis
+CreateViewCommand `u`, SELECT object('a', nullif(id, 1)) AS o FROM range(3), false, false, LocalTempView, UNSUPPORTED, true
+   +- Project [object(a, nullif(id#xL, 1)) AS o#x]
+      +- Range (0, 3, step=1)
+
+
+-- !query
+CREATE OR REPLACE TEMPORARY VIEW w AS SELECT o FROM u
+-- !query analysis
+CreateViewCommand `w`, SELECT o FROM u, false, true, LocalTempView, UNSUPPORTED, true
+   +- Project [o#x]
+      +- SubqueryAlias u
+         +- View (`u`, [o#x])
+            +- Project [cast(o#x as object<a:bigint>) AS o#x]
+               +- Project [object(a, nullif(id#xL, 1)) AS o#x]
+                  +- Range (0, 3, step=1)
+
+
+-- !query
+SELECT o FROM w
+-- !query analysis
+Project [o#x]
++- SubqueryAlias w
+   +- View (`w`, [o#x])
+      +- Project [cast(o#x as object<a:bigint>) AS o#x]
+         +- Project [o#x]
+            +- SubqueryAlias u
+               +- View (`u`, [o#x])
+                  +- Project [cast(o#x as object<a:bigint>) AS o#x]
+                     +- Project [object(a, nullif(id#xL, 1)) AS o#x]
+                        +- Range (0, 3, step=1)
+
+
+-- !query
+CREATE OR REPLACE TEMPORARY VIEW u AS SELECT object('a', id) AS o FROM range(3)
+-- !query analysis
+CreateViewCommand `u`, SELECT object('a', id) AS o FROM range(3), false, true, LocalTempView, UNSUPPORTED, true
+   +- Project [object(a, id#xL) AS o#x]
+      +- Range (0, 3, step=1)
+
+
+-- !query
+SELECT o, o.a FROM w
+-- !query analysis
+Project [o#x, o#x.a AS a#xL]
++- SubqueryAlias w
+   +- View (`w`, [o#x])
+      +- Project [cast(o#x as object<a:bigint>) AS o#x]
+         +- Project [o#x]
+            +- SubqueryAlias u
+               +- View (`u`, [o#x])
+                  +- Project [cast(o#x as object<a:bigint>) AS o#x]
+                     +- Project [object(a, id#xL) AS o#x]
+                        +- Range (0, 3, step=1)
+
+
+-- !query
+CREATE OR REPLACE TEMPORARY VIEW u AS SELECT object('a', string(id)) AS o FROM range(3)
+-- !query analysis
+CreateViewCommand `u`, SELECT object('a', string(id)) AS o FROM range(3), false, true, LocalTempView, UNSUPPORTED, true
+   +- Project [object(a, cast(id#xL as string)) AS o#x]
+      +- Range (0, 3, step=1)
+
+
+-- !query
+SELECT o FROM w
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "CANNOT_UP_CAST_DATATYPE",
+  "sqlState" : "42846",
+  "messageParameters" : {
+    "details" : "The type path of the target object is:\n\nYou can either add an explicit cast to the input data or choose a higher precision type of the field in the target object",
+    "expression" : "u.o",
+    "sourceType" : "\"OBJECT<a: STRING NOT NULL>\"",
+    "targetType" : "\"OBJECT<a: BIGINT>\""
+  }
+}
+
+
+-- !query
+DROP VIEW u
+-- !query analysis
+DropTempViewCommand u, false
+
+
+-- !query
 SET spark.sql.objectType.enabled=false
 -- !query analysis
 SetCommand (spark.sql.objectType.enabled,Some(false))

@@ -200,6 +200,9 @@ object Cast extends QueryErrorsBase {
                 toField.nullable)
         }
 
+    // Other casts between OBJECT types are not supported yet (SPARK-62168).
+    case (from: SqlObjectType, to: SqlObjectType) => UpCastRule.onlyWidensNullability(from, to)
+
     case (udt1: UserDefinedType[_], udt2: UserDefinedType[_]) if udt2.acceptsType(udt1) => true
     // A FILE casts to a FILE of unknown mode: the value does not change.
     case (_: FileType, FileType(FileTypeMode.UNKNOWN)) => true
@@ -388,7 +391,8 @@ object Cast extends QueryErrorsBase {
    * A tag to identify an internal OBJECT equality coercion (SPARK-62160): a cast the analyzer
    * adds between OBJECTs with matching attribute names, in order, for `=`, `<=>`, and their
    * negations only. Unlike [[BY_TABLE_INSERTION]] it validates through
-   * `canCastForObjectEquality`, so user-facing CAST between OBJECT types stays rejected.
+   * `canCastForObjectEquality`, so a user-facing CAST that
+   * changes the attribute types of an OBJECT stays rejected.
    */
   val OBJECT_EQUALITY = TreeNodeTag[Unit]("object_equality")
 
@@ -398,8 +402,8 @@ object Cast extends QueryErrorsBase {
    * types. Names are compared case-insensitively whatever `spark.sql.caseSensitive` is set to:
    * the coercion already matched them under the session's setting, and a plan analyzed under one
    * setting, such as a view body, must stay valid when this check runs again under the other.
-   * User-facing CAST between OBJECT types remains unsupported (SPARK-62168), so this is not part
-   * of `canCast`.
+   * A user-facing CAST that changes the attribute types remains unsupported (SPARK-62168), so this
+   * is not part of `canCast`, which only accepts attributes that become nullable.
    */
   private def canCastForObjectEquality(from: DataType, to: DataType): Boolean =
     (from, to) match {
@@ -585,6 +589,9 @@ object Cast extends QueryErrorsBase {
                 fromField.nullable || forceNullable(fromField.dataType, toField.dataType),
                 toField.nullable)
         }
+
+    // Other casts between OBJECT types are not supported yet (SPARK-62168).
+    case (from: SqlObjectType, to: SqlObjectType) => UpCastRule.onlyWidensNullability(from, to)
 
     case (udt1: UserDefinedType[_], udt2: UserDefinedType[_]) if udt2.acceptsType(udt1) => true
     // A FILE casts to a FILE of unknown mode: the value does not change.
@@ -2188,8 +2195,8 @@ case class Cast(
             array.containsNull)
         case map: MapType => castMap(from.asInstanceOf[MapType], map)
         case struct: StructType => castStruct(from.asInstanceOf[StructType], struct)
-        // OBJECT values are struct-shaped rows; the equality coercion (SPARK-62160) is the only
-        // source of these casts, so the attributes already match by name and order.
+        // OBJECT values are struct-shaped rows. Only the equality coercion (SPARK-62160) and a
+        // change of nullability give these casts, so the attributes match by name and order.
         case o: SqlObjectType if from.isInstanceOf[SqlObjectType] =>
           castStruct(
             StructType(from.asInstanceOf[SqlObjectType].fields),
@@ -2343,8 +2350,8 @@ case class Cast(
     case struct: StructType => castStructCode(from.asInstanceOf[StructType], struct, ctx)
     case _: SqlObjectType if Cast.returnsInput(from, to) =>
       (c, evPrim, evNull) => code"$evPrim = $c;"
-    // OBJECT values are struct-shaped rows; the equality coercion (SPARK-62160) is the only
-    // source of these casts, so the attributes already match by name and order.
+    // OBJECT values are struct-shaped rows. Only the equality coercion (SPARK-62160) and a change
+    // of nullability give these casts, so the attributes match by name and order.
     case o: SqlObjectType if from.isInstanceOf[SqlObjectType] =>
       castStructCode(
         StructType(from.asInstanceOf[SqlObjectType].fields),

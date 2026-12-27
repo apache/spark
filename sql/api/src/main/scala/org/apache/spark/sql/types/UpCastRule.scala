@@ -79,6 +79,8 @@ private[sql] object UpCastRule {
         resolvableNullability(f1.nullable, f2.nullable) && canUpCast(f1.dataType, f2.dataType)
       }
 
+    case (_: SqlObjectType, _: SqlObjectType) => onlyWidensNullability(from, to)
+
     case (_: DayTimeIntervalType, _: DayTimeIntervalType) => true
     case (_: YearMonthIntervalType, _: YearMonthIntervalType) => true
 
@@ -89,6 +91,31 @@ private[sql] object UpCastRule {
     case (_: FileType, FileType(FileTypeMode.UNKNOWN)) => true
 
     case _ => false
+  }
+
+  /**
+   * Whether `to` is `from` with at most some nested values made nullable and other field metadata,
+   * so that a cast does not change the value. This is the only up-cast of an OBJECT. A view needs
+   * it: its text can give an attribute that is NOT NULL where the type of the view is nullable.
+   */
+  def onlyWidensNullability(from: DataType, to: DataType): Boolean = {
+    def fieldsMatch(fromFields: Array[StructField], toFields: Array[StructField]): Boolean =
+      fromFields.length == toFields.length &&
+      fromFields.zip(toFields).forall { case (f1, f2) =>
+        f1.name == f2.name && resolvableNullability(f1.nullable, f2.nullable) &&
+          onlyWidensNullability(f1.dataType, f2.dataType)
+      }
+    (from, to) match {
+      case (ArrayType(fromType, fn), ArrayType(toType, tn)) =>
+        resolvableNullability(fn, tn) && onlyWidensNullability(fromType, toType)
+      case (MapType(fromKey, fromValue, fn), MapType(toKey, toValue, tn)) =>
+        resolvableNullability(fn, tn) && onlyWidensNullability(fromKey, toKey) &&
+          onlyWidensNullability(fromValue, toValue)
+      case (StructType(fromFields), StructType(toFields)) => fieldsMatch(fromFields, toFields)
+      case (SqlObjectType(fromFields), SqlObjectType(toFields)) =>
+        fieldsMatch(fromFields, toFields)
+      case _ => from == to
+    }
   }
 
   def legalNumericPrecedence(from: DataType, to: DataType): Boolean = {
