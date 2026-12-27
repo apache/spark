@@ -219,8 +219,14 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
         sql("CREATE TABLE t (i BIGINT, p UUID) USING csv PARTITIONED BY (p)")
         sql(s"INSERT INTO t PARTITION (p='$compact') SELECT 1L")
         checkAnswer(sql("SHOW PARTITIONS t"), Row(s"p=$partitionId"))
-        sql(s"INSERT OVERWRITE t PARTITION (p='$compact') SELECT 2L")
-        checkAnswer(sql("SELECT * FROM t"), Row(2L, java.util.UUID.fromString(partitionId)))
+        for ((legacy, skip) <- Seq(("false", "false"), ("true", "false"), ("false", "true"))) {
+          withSQLConf(
+              SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> legacy,
+              SQLConf.SKIP_TYPE_VALIDATION_ON_ALTER_PARTITION.key -> skip) {
+            sql(s"INSERT OVERWRITE t PARTITION (p='$compact') SELECT 2L")
+            checkAnswer(sql("SELECT * FROM t"), Row(2L, java.util.UUID.fromString(partitionId)))
+          }
+        }
         sql("INSERT INTO t PARTITION (p=NULL) SELECT 3L")
         checkAnswer(sql("SELECT i FROM t WHERE p IS NULL"), Row(3L))
         for (policy <- Seq("ANSI", "STRICT", "LEGACY")) {
@@ -264,6 +270,75 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
             }
             withSQLConf(SQLConf.VALIDATE_PARTITION_COLUMNS.key -> "false") {
               checkAnswer(read, Seq(Row(0L, java.util.UUID.fromString(partitionId)), Row(1L, null)))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: dynamic overwrite by path replaces only matching directory names") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTempDir { dir =>
+        val path = dir.getCanonicalPath
+        val compact = "00112233445566778899AABBCCDDEEFF"
+        spark.range(1).write.parquet(s"$path/p=$compact")
+        spark.range(1, 2).write.parquet(s"$path/p=$partitionId")
+        sql(s"SELECT 2L AS id, UUID '$partitionId' AS p").write.mode("overwrite")
+          .option("partitionOverwriteMode", "dynamic").partitionBy("p").parquet(path)
+        checkAnswer(spark.read.parquet(path), Seq(Row(0L, compact), Row(2L, partitionId)))
+      }
+    }
+  }
+
+  test("SPARK-62609: recovered UUID partitions keep their location under a canonical key") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.HIVE_MANAGE_FILESOURCE_PARTITIONS.key -> "true") {
+      withTempDir { dir =>
+        withTable("recovered") {
+          val compact = "00112233445566778899AABBCCDDEEFF"
+          spark.range(1).write.parquet(s"${dir.getCanonicalPath}/p=$compact")
+          sql(s"""CREATE TABLE recovered (id BIGINT, p UUID) USING parquet PARTITIONED BY (p)
+                 |LOCATION '${dir.toURI}'""".stripMargin)
+          sql("MSCK REPAIR TABLE recovered")
+          checkAnswer(sql("SHOW PARTITIONS recovered"), Row(s"p=$partitionId"))
+          checkAnswer(sql(s"SELECT id FROM recovered WHERE p = UUID '$partitionId'"), Row(0L))
+          sql(s"INSERT OVERWRITE recovered PARTITION (p='$compact') SELECT 42L")
+          checkAnswer(sql("SELECT id FROM recovered"), Row(42L))
+          checkAnswer(spark.read.parquet(dir.getCanonicalPath).select("id"), Row(42L))
+          spark.range(1).write.parquet(s"${dir.getCanonicalPath}/p=$partitionId")
+          val error = intercept[AnalysisException](sql("MSCK REPAIR TABLE recovered"))
+          assert(error.getCondition == "PARTITIONS_ALREADY_EXIST")
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: recovered UUID partitions follow the directory validation policy") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.HIVE_MANAGE_FILESOURCE_PARTITIONS.key -> "true") {
+      withTempDir { dir =>
+        withTable("recovered") {
+          spark.range(1).write.parquet(s"${dir.getCanonicalPath}/p=bad")
+          sql(s"""CREATE TABLE recovered (id BIGINT, p UUID) USING parquet PARTITIONED BY (p)
+                 |LOCATION '${dir.toURI}'""".stripMargin)
+          sql("MSCK REPAIR TABLE recovered")
+          for (ansi <- Seq("true", "false")) {
+            withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+              withSQLConf(SQLConf.VALIDATE_PARTITION_COLUMNS.key -> "true") {
+                checkError(
+                  exception = intercept[SparkRuntimeException] {
+                    sql("SELECT * FROM recovered").collect()
+                  },
+                  condition = "INVALID_PARTITION_VALUE",
+                  parameters = Map("value" -> "'bad'", "columnName" -> "`p`",
+                    "dataType" -> "\"UUID\""))
+              }
+              withSQLConf(SQLConf.VALIDATE_PARTITION_COLUMNS.key -> "false") {
+                checkAnswer(sql("SELECT * FROM recovered"), Row(0L, null))
+              }
             }
           }
         }

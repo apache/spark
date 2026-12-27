@@ -323,6 +323,19 @@ AS SELECT * FROM parquet.`examples/src/main/resources/users.parquet`;
 
 </div>
 
+With `spark.sql.uuidType.enabled=true`, Spark file tables can use `UUID` directory partitions.
+Spark writes lowercase, hyphenated directory values such as
+`p=00112233-4455-6677-8899-aabbccddeeff`. A declared UUID partition or a static
+`PARTITION (p='...')` clause also accepts compact or uppercase UUID text.
+Reading a path without a schema infers a string for the canonical directory name.
+The file format controls which types can be stored in the file itself.
+
+Dynamic overwrite by path replaces matching directory names. If an external writer used
+compact or uppercase names, writing the same UUID to a path creates a separate canonical
+directory. For those directories, register a partitioned table and run `MSCK REPAIR TABLE`
+before overwriting through the table. Repair retains the physical locations and rejects
+multiple directories for the same UUID partition.
+
 It is possible to use both partitioning and bucketing for a single table:
 
 <div class="codetabs">

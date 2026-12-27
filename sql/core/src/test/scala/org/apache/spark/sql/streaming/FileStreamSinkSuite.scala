@@ -33,7 +33,7 @@ import org.apache.spark.deploy.SparkHadoopUtil
 import org.apache.spark.internal.io.FileCommitProtocol
 import org.apache.spark.paths.SparkPath
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
-import org.apache.spark.sql.{AnalysisException, DataFrame}
+import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.catalyst.util.stringToFile
 import org.apache.spark.sql.execution.DataSourceScanExec
 import org.apache.spark.sql.execution.datasources._
@@ -125,6 +125,31 @@ abstract class FileStreamSinkSuite extends StreamTest {
       checkDatasetUnorderly(outputDf.as[(Int, String)], ("hello world".length, "hello world"))
     } finally {
       query.stop()
+    }
+  }
+
+  test("SPARK-62609: batch reads of an ORC file sink exclude UUIDs from the file schema") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTempDir { output =>
+        withTempDir { checkpoint =>
+          val id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+          val input = MemoryStream[Long]
+          // _col0 selects positional ORC schema evolution.
+          val df = input.toDF().selectExpr("value AS _col0", s"UUID '$id' AS p")
+          val query = df.writeStream.format("orc").partitionBy("p")
+            .option("checkpointLocation", checkpoint.getCanonicalPath)
+            .start(output.getCanonicalPath)
+          try {
+            input.addData(1L)
+            failAfter(streamingTimeout) {
+              query.processAllAvailable()
+            }
+            checkAnswer(spark.read.schema(df.schema).orc(output.getCanonicalPath), Row(1L, id))
+          } finally {
+            query.stop()
+          }
+        }
+      }
     }
   }
 

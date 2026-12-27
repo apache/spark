@@ -32,7 +32,7 @@ import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.internal.config.RDD_PARALLEL_LISTING_THRESHOLD
 import org.apache.spark.sql.{Row, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, Resolver}
+import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, PartitionsAlreadyExistException, Resolver}
 import org.apache.spark.sql.catalyst.catalog._
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
@@ -810,13 +810,30 @@ case class RepairTableCommand(
         val pathFilter = getPathFilter(hadoopConf)
 
         val evalPool = ThreadUtils.newForkJoinPool("RepairTableCommand", 8)
-        val partitionSpecsAndLocs: Seq[(TablePartitionSpec, Path)] =
+        val discovered: Seq[(TablePartitionSpec, Path)] =
           try {
             scanPartitions(spark, fs, pathFilter, root, Map(), table.partitionColumnNames,
               threshold, spark.sessionState.conf.resolver, new ForkJoinTaskSupport(evalPool))
           } finally {
             evalPool.shutdown()
           }
+        val uuidKeys = table.partitionSchema.filter(_.dataType == UuidType).map(_.name)
+        val partitionSpecsAndLocs = if (uuidKeys.isEmpty) {
+          discovered
+        } else {
+          val seen = scala.collection.mutable.HashSet.empty[TablePartitionSpec]
+          discovered.map { case (spec, path) =>
+            val normalized = uuidKeys.foldLeft(spec) { (result, key) =>
+              result.updated(key, PartitioningUtils.canonicalUuidPartition(spec(key)))
+            }
+            // Do not let ignoreIfExists silently hide rows from a second spelling of the key.
+            if (!seen.add(normalized)) {
+              throw new PartitionsAlreadyExistException(
+                table.database, table.identifier.table, normalized)
+            }
+            normalized -> path
+          }
+        }
         val notNullColumns = table.partitionSchema.filterNot(_.nullable).map(_.name).toSet
         val nullValueColumns = partitionSpecsAndLocs.flatMap { case (spec, _) =>
           val columns = spec.collect {

@@ -418,7 +418,13 @@ case class DataSource(
         val basePath = new Path((caseInsensitiveOptions.get("path").toSeq ++ paths).head)
         val fileCatalog = new MetadataLogFileIndex(sparkSession, basePath,
           caseInsensitiveOptions, userSpecifiedSchema)
-        val dataSchema = userSpecifiedSchema.orElse {
+        val partitionSchema = fileCatalog.partitionSchema
+        val dataSchema = userSpecifiedSchema.map { schema =>
+          // A file sink stores the UUID in the directory. Passing it to the file reader as
+          // well would put a second UUID slot in a positional ORC read schema.
+          StructType(schema.filterNot(f => f.dataType == UuidType &&
+            partitionSchema.exists(p => equality(p.name, f.name))))
+        }.orElse {
           // Remove "path" option so that it is not added to the paths returned by
           // `fileCatalog.allFiles()`.
           format.inferSchema(
@@ -431,7 +437,7 @@ case class DataSource(
 
         HadoopFsRelation(
           fileCatalog,
-          partitionSchema = fileCatalog.partitionSchema,
+          partitionSchema = partitionSchema,
           dataSchema = dataSchema,
           bucketSpec = None,
           format,

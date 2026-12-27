@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils._
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SortOrder}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, TypeUtils}
+import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.SparkPlan
@@ -88,12 +88,6 @@ case class InsertIntoHadoopFsRelationCommand(
     }
     if (!conf.allowCollationsInMapKeys) {
       SchemaUtils.checkNoCollationsInMapKeys(query.schema)
-    }
-
-    // An overwrite may delete existing partitions before FileFormatWriter prepares its output.
-    if (!conf.isUuidTypeEnabled &&
-        partitionColumns.exists(c => TypeUtils.containsUuid(c.dataType))) {
-      throw QueryCompilationErrors.unsupportedUuidTypeError()
     }
 
     val hadoopConf = sparkSession.sessionState.newHadoopConfWithOptions(options)

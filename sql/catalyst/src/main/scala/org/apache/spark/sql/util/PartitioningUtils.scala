@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils.DEFAULT_PARTIT
 import org.apache.spark.sql.catalyst.expressions.{Cast, Expression, Literal}
 import org.apache.spark.sql.catalyst.util.CharVarcharCodegenUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.util.UuidUtils
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
@@ -30,6 +31,13 @@ import org.apache.spark.sql.types.{CharType, DataType, StringType, StructField, 
 import org.apache.spark.unsafe.types.UTF8String
 
 private[sql] object PartitioningUtils {
+
+  // Repair must retain the actual directory path but address the partition by the same
+  // canonical key as INSERT and SHOW PARTITIONS. Invalid values are handled on read.
+  def canonicalUuidPartition(value: String): String = {
+    val bytes = UuidUtils.parse(UTF8String.fromString(value))
+    if (bytes == null) value else UuidUtils.fromBytes(bytes).toString
+  }
 
   def castPartitionSpec(value: String, dt: DataType, conf: SQLConf): Expression = {
     // A static partition spec carries the directory value as text, even for a typed column.
@@ -84,7 +92,19 @@ private[sql] object PartitioningUtils {
       }
 
       val normalizedVal =
-        if (SQLConf.get.charVarcharAsString) value else normalizedFiled.dataType match {
+        if (normalizedFiled.dataType == UuidType &&
+            SQLConf.get.getConf(SQLConf.SKIP_TYPE_VALIDATION_ON_ALTER_PARTITION)) {
+          // Even when validation is skipped, a static overwrite must delete the same directory
+          // that the writer will use. The INSERT projection still validates the typed value.
+          val v = value match {
+            case Some(str: String) => Some(canonicalUuidPartition(str))
+            case str: String => canonicalUuidPartition(str)
+            case other => other
+          }
+          v.asInstanceOf[T]
+        } else if (SQLConf.get.charVarcharAsString && normalizedFiled.dataType != UuidType) {
+          value
+        } else normalizedFiled.dataType match {
           case c: CharType if value != null && value != DEFAULT_PARTITION_NAME =>
             val v = value match {
               case Some(str: String) => Some(charTypeWriteSideCheck(str, c.length))
