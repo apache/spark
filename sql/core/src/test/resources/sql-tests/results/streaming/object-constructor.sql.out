@@ -68,6 +68,79 @@ struct<id:int,shape:string>
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_object_assignment_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_object_assignment_sink (id INT, shape STRING, value STRING)
+USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TEMPORARY FUNCTION streaming_sql_object_assign(o OBJECT<id BIGINT>)
+  RETURNS OBJECT<id DOUBLE> RETURN o
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_object_assignment_flow AS
+INSERT INTO streaming_sql_object_assignment_sink BY NAME
+SELECT
+  id,
+  typeof(streaming_sql_object_assign(object('id', id))) AS shape,
+  CAST(streaming_sql_object_assign(object('id', id)) AS STRING) AS value
+FROM STREAM(streaming_sql_object_constructor_source)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_object_assignment_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT * FROM streaming_sql_object_assignment_sink ORDER BY id
+-- !query schema
+struct<id:int,shape:string,value:string>
+-- !query output
+1	object<id:double>	{1.0}
+2	object<id:double>	{2.0}
+
+
+-- !query
+DROP TEMPORARY FUNCTION streaming_sql_object_assign
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TABLE streaming_sql_object_assignment_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 DROP TABLE streaming_sql_object_constructor_source
 -- !query schema
 struct<>
