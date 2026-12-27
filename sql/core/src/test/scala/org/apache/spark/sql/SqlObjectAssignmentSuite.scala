@@ -24,7 +24,7 @@ import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, InMemo
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.{BaseRelation, InsertableRelation, SchemaRelationProvider, SimpleInsertSource}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{DataType, IntegerType, LongType, SqlObjectType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, LongType, MapType, SqlObjectType, StringType, StructField, StructType}
 
 class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
 
@@ -460,6 +460,19 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62167: a DECLARE default assigns OBJECT values") {
+    withObjectAssignmentConf() {
+      sql("DECLARE OR REPLACE VARIABLE object_var OBJECT<a BIGINT> DEFAULT object('A', 1)")
+      try {
+        val df = sql("SELECT object_var")
+        checkAnswer(df, Row(Row(1L)))
+        assert(df.schema.head.dataType === SqlObjectType(Array(StructField("a", LongType))))
+      } finally {
+        sql("DROP TEMPORARY VARIABLE object_var")
+      }
+    }
+  }
+
   test("SPARK-62167: SET VARIABLE assigns OBJECT values") {
     Seq("false", "true").foreach { singlePass =>
       def withVariable(dataType: String)(f: => Unit): Unit = {
@@ -540,6 +553,48 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
             new TableInfo.Builder().withColumns(columns).build())
         source.writeTo("testcat.p").append()
         checkAnswer(spark.table("testcat.p"), Seq(points(3L), nullStruct(4L), Row(null)))
+      }
+    }
+  }
+
+  test("SPARK-62167: assignment of UDT values in an ARRAY or MAP attribute") {
+    withObjectAssignmentConf() {
+      withTable("testcat.points", "testcat.arrays") {
+        val udt = new ExamplePointUDT
+        def objectType(i: DataType): SqlObjectType = SqlObjectType(Array(
+          StructField("l", ArrayType(udt)),
+          StructField("v", MapType(StringType, udt)),
+          StructField("k", MapType(udt, StringType)),
+          StructField("i", i)))
+        val (p, q, r) =
+          (new ExamplePoint(1.0, 2.0), new ExamplePoint(3.0, 4.0), new ExamplePoint(5.0, 6.0))
+        val source = spark.createDataFrame(
+          java.util.Arrays.asList(
+            Row(Row(Seq(p, null), Map("x" -> q), Map(r -> "y"), 7)), Row(null)),
+          new StructType().add("o", objectType(IntegerType)))
+
+        // The column declares the UDT at the same places, so the points are kept.
+        spark.sessionState.catalogManager.catalog("testcat").asInstanceOf[TableCatalog]
+          .createTable(
+            Identifier.of(Array.empty, "points"),
+            new TableInfo.Builder().withColumns(CatalogV2Util.structTypeToV2Columns(
+              new StructType().add("o", objectType(LongType)))).build())
+        source.writeTo("testcat.points").append()
+        assert(spark.table("testcat.points").schema.head.dataType === objectType(LongType))
+        checkAnswer(
+          spark.table("testcat.points"),
+          Seq(Row(Row(Seq(p, null), Map("x" -> q), Map(r -> "y"), 7L)), Row(null)))
+
+        // The column declares arrays there, so the points are unwrapped.
+        sql("CREATE TABLE testcat.arrays (o OBJECT<l ARRAY<ARRAY<DOUBLE>>, " +
+          "v MAP<STRING, ARRAY<DOUBLE>>, k MAP<ARRAY<DOUBLE>, STRING>, i BIGINT>)")
+        source.writeTo("testcat.arrays").append()
+        checkAnswer(
+          spark.table("testcat.arrays"),
+          Seq(
+            Row(Row(Seq(Seq(1.0, 2.0), null), Map("x" -> Seq(3.0, 4.0)),
+              Map(Seq(5.0, 6.0) -> "y"), 7L)),
+            Row(null)))
       }
     }
   }
