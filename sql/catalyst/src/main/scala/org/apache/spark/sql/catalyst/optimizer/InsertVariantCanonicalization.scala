@@ -20,13 +20,13 @@ package org.apache.spark.sql.catalyst.optimizer
 import scala.collection.immutable.VectorMap
 import scala.collection.mutable
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayTransform, Attribute, AttributeSet, BoundReference, CommonExpressionRef, CreateNamedStruct, Expression, GetStructField, If, IsNull, KnownNotNull, KnownVariantCanonicalized, LambdaFunction, Literal, NamedExpression, NamedLambdaVariable, TransformValues, With}
+import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayTransform, Attribute, AttributeSet, BoundReference, CommonExpressionRef, CreateNamedStruct, CreateObjectValue, Expression, GetStructField, If, IsNull, KnownNotNull, KnownVariantCanonicalized, LambdaFunction, Literal, NamedExpression, NamedLambdaVariable, TransformValues, With}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, CollectSet, CollectUnion, HyperLogLogPlusPlus, Mode, PandasMode}
 import org.apache.spark.sql.catalyst.expressions.variant.CanonicalizeVariant
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, LogicalPlan, Project, UnionBase}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE, AGGREGATE_EXPRESSION}
-import org.apache.spark.sql.types.{ArrayType, MapType, Metadata, StructType, VariantType}
+import org.apache.spark.sql.types.{ArrayType, MapType, Metadata, SqlObjectType, StructLike, VariantType}
 import org.apache.spark.util.ArrayImplicits.SparkArrayOps
 
 /**
@@ -327,7 +327,7 @@ private[optimizer] object InsertVariantCanonicalization {
     expr.dataType match {
       case VariantType => CanonicalizeVariant(expr)
 
-      case StructType(fields) =>
+      case StructLike(fields) =>
         def rebuild(input: Expression): Expression = {
           val struct = CreateNamedStruct(fields.zipWithIndex.flatMap { case (field, i) =>
             val extracted = GetStructField(input, i, Some(field.name))
@@ -345,7 +345,11 @@ private[optimizer] object InsertVariantCanonicalization {
             }
             Seq(Literal(field.name), value)
           }.toImmutableArraySeq)
-          if (input.nullable) If(IsNull(input), Literal(null, expr.dataType), struct) else struct
+          val value = expr.dataType match {
+            case o: SqlObjectType => CreateObjectValue(struct, o)
+            case _ => struct
+          }
+          if (input.nullable) If(IsNull(input), Literal(null, expr.dataType), value) else value
         }
         val canonical = if (canRepeat(expr)) {
           rebuild(expr)

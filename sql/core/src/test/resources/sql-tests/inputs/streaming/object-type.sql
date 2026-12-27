@@ -54,6 +54,37 @@ REFRESH FLOW streaming_sql_golden_object_field_flow;
 SELECT a FROM streaming_sql_golden_object_field_sink ORDER BY a;
 
 DROP TABLE streaming_sql_golden_object_field_sink;
+
+-- GROUP BY an OBJECT (SPARK-62162). The second refresh reads the groups back from the state store.
+DROP TABLE IF EXISTS streaming_sql_golden_object_group_source;
+DROP TABLE IF EXISTS streaming_sql_golden_object_group_sink;
+CREATE TABLE streaming_sql_golden_object_group_source (
+  event_time TIMESTAMP, a INT, d DOUBLE) USING parquet;
+INSERT INTO streaming_sql_golden_object_group_source VALUES
+  (TIMESTAMP '2024-01-01 00:00:01', 1, 0.0D),
+  (TIMESTAMP '2024-01-01 00:00:02', 1, -0.0D),
+  (TIMESTAMP '2024-01-01 00:00:03', NULL, 0.0D);
+CREATE TABLE streaming_sql_golden_object_group_sink (
+  a INT, d DOUBLE, event_count BIGINT) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_group_flow AS
+INSERT INTO streaming_sql_golden_object_group_sink BY NAME
+SELECT object('a', a, 'd', d).a AS a, object('a', a, 'd', d).d AS d, count(*) AS event_count
+FROM STREAM(streaming_sql_golden_object_group_source)
+  WATERMARK event_time DELAY OF INTERVAL 10 SECONDS
+GROUP BY window(event_time, '1 minute'), object('a', a, 'd', d);
+
+REFRESH FLOW streaming_sql_golden_object_group_flow;
+SELECT * FROM streaming_sql_golden_object_group_sink ORDER BY a;
+
+INSERT INTO streaming_sql_golden_object_group_source VALUES
+  (TIMESTAMP '2024-01-01 00:00:04', 1, 0.0D),
+  (TIMESTAMP '2024-01-01 00:10:00', 0, 0.0D);
+REFRESH FLOW streaming_sql_golden_object_group_flow;
+SELECT * FROM streaming_sql_golden_object_group_sink ORDER BY a;
+
+DROP TABLE streaming_sql_golden_object_group_source;
+DROP TABLE streaming_sql_golden_object_group_sink;
 DROP TABLE streaming_sql_golden_object_enabled_source;
 DROP TABLE streaming_sql_golden_object_enabled_sink;
 
