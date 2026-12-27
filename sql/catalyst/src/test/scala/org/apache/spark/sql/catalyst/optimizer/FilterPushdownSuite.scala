@@ -260,6 +260,27 @@ class FilterPushdownSuite extends PlanTest {
     comparePlans(optimized, correctAnswer)
   }
 
+  test("SPARK-62283: only keep the conjunct that would nest correlated scalar subqueries") {
+    val first = ScalarSubquery(testRelation1, Seq(attrA), joinCond = Seq(attrD === attrA))
+    val projected = Alias(first, "s")()
+    val project = Project(Seq(attrB, projected), testRelation)
+    val key = projected.toAttribute
+    val inner = $"i".int
+    val second = ScalarSubquery(LocalRelation(inner), Seq(key), joinCond = Seq(inner === key))
+    val dependent = second > 0
+    val independent = ScalarSubquery(LocalRelation(inner), Seq(attrB),
+      joinCond = Seq(inner === attrB)) > 0
+    val safe = attrB > 1 && independent
+    val original = Filter(dependent && safe, project)
+    val expected = Filter(dependent, project.copy(child = Filter(safe, testRelation)))
+
+    Seq(true, false).foreach { avoidDoubleEval =>
+      withSQLConf(SQLConf.AVOID_DOUBLE_FILTER_EVAL.key -> avoidDoubleEval.toString) {
+        comparePlans(PushPredicateThroughNonJoin(original), expected)
+      }
+    }
+  }
+
   test("SPARK-59693: Do double evaluation when configured") {
     withSQLConf(SQLConf.AVOID_DOUBLE_FILTER_EVAL.key -> "false") {
       val originalQuery = testStringRelation
