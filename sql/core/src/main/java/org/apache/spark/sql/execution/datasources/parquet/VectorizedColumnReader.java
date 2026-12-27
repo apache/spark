@@ -229,9 +229,11 @@ public class VectorizedColumnReader {
         isSupported = true;
         break;
       case BINARY:
-        isSupported = !needsDecimalScaleRebase(sparkType);
+        // An int- or long-backed decimal needs the updater to decode the binary dictionary.
+        boolean needsConversion = sparkType instanceof DecimalType &&
+          !DecimalType.isByteArrayDecimalType(sparkType);
         boolean isGeoType = sparkType instanceof GeometryType || sparkType instanceof GeographyType;
-        isSupported = isSupported && !isGeoType;
+        isSupported = !needsConversion && !needsDecimalScaleRebase(sparkType) && !isGeoType;
         break;
     }
     return isSupported;

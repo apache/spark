@@ -2267,6 +2267,73 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
     }
   }
 
+  private def writeBinaryDecimals(
+      path: Path,
+      precision: Int,
+      dictionary: Boolean,
+      values: Seq[JBigDecimal]): Unit = {
+    val schema = MessageTypeParser.parseMessageType(
+      s"message root { optional binary d (DECIMAL($precision, 2)); }")
+    val writer = createParquetWriter(schema, path, dictionaryEnabled = dictionary)
+    try {
+      values.foreach { value =>
+        val group = new SimpleGroup(schema)
+        if (value != null) {
+          group.add(0, Binary.fromConstantByteArray(value.unscaledValue().toByteArray))
+        }
+        writer.write(group)
+      }
+    } finally {
+      writer.close()
+    }
+
+    val footer = readAllFootersWithoutSummaryFiles(path, spark.sessionState.newHadoopConf())
+      .head.getParquetMetadata
+    val stats = footer.getBlocks.get(0).getColumns.get(0).getEncodingStats
+    assert(stats.hasDictionaryEncodedPages == dictionary)
+    assert(stats.hasNonDictionaryEncodedPages == !dictionary)
+  }
+
+  for {
+    precision <- Seq(7, 18)
+    dictionary <- Seq(false, true)
+  } {
+    val description = s"BYTE_ARRAY DECIMAL($precision, 2), dictionary=$dictionary"
+    test(s"SPARK-63161: read $description") {
+      withTempPath { file =>
+        val max = JBigDecimal.valueOf("9".repeat(precision).toLong, 2)
+        val values = Seq(max.negate(), new JBigDecimal("-0.01"), null,
+          new JBigDecimal("0.00"), new JBigDecimal("0.01"), max)
+        // Repeat the values so the dictionary writer does not fall back to PLAIN.
+        val expected = Seq.fill(5)(values).flatten
+        writeBinaryDecimals(new Path(file.toURI), precision, dictionary, expected)
+        withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key -> "7") {
+          withAllParquetReaders {
+            checkAnswer(spark.read.parquet(file.getCanonicalPath), expected.map(Row(_)))
+          }
+        }
+      }
+    }
+
+    test(s"SPARK-63161: reject values exceeding the precision of $description") {
+      withTempPath { file =>
+        // Truncating the unscaled value to an int or a long would return 0.01.
+        val bits = if (precision == 7) 32 else 64
+        val overflow = new JBigDecimal(((BigInt(1) << bits) + 1).bigInteger, 2)
+        writeBinaryDecimals(new Path(file.toURI), precision, dictionary, Seq.fill(10)(overflow))
+        withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
+            SQLConf.IGNORE_CORRUPT_FILES.key -> "false") {
+          val e = intercept[SparkException](spark.read.parquet(file.getCanonicalPath).collect())
+          assert(causes(e).exists {
+            case c: ParquetDecodingException =>
+              c.getMessage.contains("exceeds the declared precision")
+            case _ => false
+          }, e)
+        }
+      }
+    }
+  }
+
   test("read dictionary and plain encoded timestamp_millis written as INT64") {
     withAllParquetReaders {
       checkAnswer(
