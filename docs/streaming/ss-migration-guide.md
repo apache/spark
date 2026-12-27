@@ -184,17 +184,20 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     non-deterministic expression, such as `rand()`, to the right input of a join that was split, the
     copies can give different rows, as in Spark 4.3. After such a change, start the query from a new
     checkpoint location.
-  - Each join judges its union input by that input's own watermark, and Spark 4.4 runs such a query
-    without the checks below, so some new queries that ran on Spark 4.4 now fail. A join condition
-    that bounds a union column by a column of the right input without a watermark fails when the
-    query starts, with `STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE`. A stateful operator
-    after the join that reads a column that only some union inputs watermark fails when the first
-    micro-batch is planned, with `STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF`. A query that fails
-    this way has already written its first offset-log entry, which records that its join is split,
-    so a restart from the same checkpoint location splits it again: change the query as the error
-    message says. A query that keeps
-    one join judges every union input by the first input's watermark, so it can drop rows of another
-    input that are on time by their own watermark, without an error.
+  - Each join judges its union input by that input's own watermark, and Spark 4.4 runs such a
+    query without the checks below, so some new queries that ran on Spark 4.4 now fail. A join
+    condition that bounds a union column by a column of the right input without a watermark fails
+    when the query starts, with `STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE`. A new query
+    whose split plan would fail with `STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF` when the first
+    micro-batch is planned, such as one with a deduplication or a stream-stream join after the semi
+    join on a column that only some union inputs watermark, keeps one join instead, as described
+    above, so it fails with that error only when the single join fails too. Its first offset-log
+    entry records one join, so a restart from the same checkpoint location keeps one join, also
+    after the query is changed as the error message says, and only a new checkpoint location lets
+    Spark decide again whether to split it. Only a query whose plan Spark cannot optimize when it
+    starts keeps its split recorded after such a failure. A query that keeps one join judges every
+    union input by the first input's watermark, so it can drop rows of another input that are on
+    time by their own watermark, without an error.
   - Queries restarted from existing checkpoints keep the plan rules of the Spark version that
     wrote them, including the cases in which that version fails.
 

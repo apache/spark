@@ -129,8 +129,8 @@ class StreamingLeftSemiJoinSplitCheckSuite extends StreamTest {
     }
   }
 
-  test("a join after the semi join that drops late rows by the first input's column splits " +
-      "when every input watermarks that column") {
+  test("a deduplication after the semi join that drops late rows by the first input's " +
+      "column splits when every input watermarks that column") {
     val query = (in: Inputs) => in.semi().dropDuplicates("k", "t1")
     val result = run(query, sameColumn = true)
     assert(result.recorded === Some("true"))
