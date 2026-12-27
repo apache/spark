@@ -96,6 +96,8 @@ object Cast extends QueryErrorsBase {
     case (NullType, _) => true
 
     case (UuidType, _: StringType) | (_: StringType, UuidType) => true
+    case (UuidType, VariantType) | (VariantType, UuidType) =>
+      variant.VariantGet.checkDataType(UuidType)
     case (UuidType, _) | (_, UuidType) => false
 
     // Geospatial types cannot be cast to/from other data types.
@@ -365,17 +367,15 @@ object Cast extends QueryErrorsBase {
   private[catalyst] val BY_VARIABLE_ASSIGNMENT = TreeNodeTag[Unit]("by_variable_assignment")
 
   /**
-   * Whether casting `from` to `to` converts a UUID: true for a cast from UUID to any other type
-   * or from a character type (STRING, CHAR or VARCHAR) to UUID, at any nesting level inside
-   * arrays, maps and structs, and for a cast from a type containing UUID to a type of another
-   * shape. It reports no other conversion to UUID: the cast predicates allow NULL to UUID and
-   * reject the rest, such as INT or BINARY to UUID. Every implicit conversion to a declared type
-   * (table insertion, DECLARE, SET, FETCH INTO and SQL function binding) must reject the casts
-   * this method reports.
+   * Whether a cast converts a UUID to another type, parses character data as a UUID, or
+   * extracts a UUID from a VARIANT, including inside arrays, maps and structs. NULL to UUID
+   * is allowed. Every implicit conversion to a declared type (table insertion, DECLARE, SET,
+   * FETCH INTO and SQL function binding) must reject the casts this method reports.
    */
   private[sql] def convertsUuid(from: DataType, to: DataType): Boolean = (from, to) match {
     case (UuidType, t) => t != UuidType
     case (_: StringType, UuidType) => true
+    case (VariantType, t) => t.existsRecursively(_ == UuidType)
     case (ArrayType(s, _), ArrayType(t, _)) => convertsUuid(s, t)
     case (MapType(sk, sv, _), MapType(tk, tv, _)) =>
       convertsUuid(sk, tk) || convertsUuid(sv, tv)
@@ -474,6 +474,8 @@ object Cast extends QueryErrorsBase {
     case (NullType, _) => true
 
     case (UuidType, _: StringType) | (_: StringType, UuidType) => true
+    case (UuidType, VariantType) | (VariantType, UuidType) =>
+      variant.VariantGet.checkDataType(UuidType)
     case (UuidType, _) | (_, UuidType) => false
 
     // Geospatial types cannot be cast to/from other data types.

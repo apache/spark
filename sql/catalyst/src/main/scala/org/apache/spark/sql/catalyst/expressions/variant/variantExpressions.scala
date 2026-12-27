@@ -38,7 +38,7 @@ import org.apache.spark.sql.catalyst.json.JsonInferSchema
 import org.apache.spark.sql.catalyst.plans.logical.{FunctionSignature, InputParameter}
 import org.apache.spark.sql.catalyst.trees.{BinaryLike, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{TreePattern, VARIANT_GET}
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapBuilder, ArrayBasedMapData, ArrayData, GenericArrayData, QuotingUtils}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapBuilder, ArrayBasedMapData, ArrayData, GenericArrayData, QuotingUtils, UuidUtils}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
@@ -741,6 +741,7 @@ case object VariantGet {
       allowFileType: Boolean = false): Boolean =
     dataType match {
     case _: CharType | _: VarcharType => false
+    case UuidType => SQLConf.get.isUuidTypeEnabled
     case _: NumericType | BooleanType | _: StringType | BinaryType | _: DatetimeType |
         VariantType =>
       true
@@ -886,11 +887,10 @@ case object VariantGet {
     val variantType = v.getType
     if (variantType == Type.NULL) return null
     if (variantType == Type.UUID) {
-      // A VARIANT UUID can only be cast to the default STRING type.
-      if (dataType == StringType) {
-        return UTF8String.fromString(v.getUuid.toString)
-      } else {
-        return invalidCast()
+      return dataType match {
+        case UuidType => UuidUtils.toBytes(v.getUuid)
+        case StringType => UTF8String.fromString(v.getUuid.toString)
+        case _ => invalidCast()
       }
     }
     dataType match {

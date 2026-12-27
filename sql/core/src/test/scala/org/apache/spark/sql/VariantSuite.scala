@@ -43,6 +43,82 @@ import org.apache.spark.util.ArrayImplicits._
 class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
   import testImplicits._
 
+  test("SPARK-62609: UUID casts preserve the native VARIANT tag and all 128 bits") {
+    val values = Seq(
+      "00000000-0000-0000-0000-000000000000",
+      "00112233-4455-6677-8899-aabbccddeeff",
+      "ffffffff-ffff-ffff-ffff-ffffffffffff")
+    for (ansi <- Seq("true", "false")) {
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true", SQLConf.ANSI_ENABLED.key -> ansi) {
+        val ids = values.toDS().repartition(2).toDF("s")
+        val variants = ids.selectExpr("CAST(CAST(s AS UUID) AS VARIANT) AS v")
+        checkAnswer(
+          variants.selectExpr("schema_of_variant(v)", "CAST(v AS UUID)", "CAST(v AS STRING)"),
+          values.map(s => Row("UUID", java.util.UUID.fromString(s), s)))
+        checkAnswer(
+          sql("SELECT CAST(parse_json('\"00112233445566778899AABBCCDDEEFF\"') AS UUID)"),
+          Row(java.util.UUID.fromString(values(1))))
+        checkAnswer(sql("SELECT CAST(CAST(NULL AS UUID) AS VARIANT), " +
+          "CAST(CAST(NULL AS VARIANT) AS UUID), CAST(parse_json('null') AS UUID)"),
+          Row(null, null, null))
+      }
+    }
+  }
+
+  test("SPARK-62609: UUIDs in VARIANT arrays and objects") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+      val df = sql(s"SELECT to_variant_object(named_struct('a', array(UUID '$id', NULL))) AS v")
+      checkAnswer(df.selectExpr(
+        "variant_get(v, '$.a[0]', 'UUID')",
+        "schema_of_variant(variant_get(v, '$.a[0]'))",
+        "CAST(variant_get(v, '$.a') AS ARRAY<UUID>)",
+        "try_variant_get(v, '$.a[1]', 'UUID')"), Row(id, "UUID", Seq(id, null), null))
+    }
+  }
+
+  test("SPARK-62609: invalid VARIANT to UUID conversions follow VARIANT error handling") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      for (value <- Seq("'\"bad\"'", "'1'", "'true'", "'[]'", "'{}'")) {
+        val v = s"parse_json($value)"
+        for (ansi <- Seq("true", "false")) {
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+            val err = intercept[SparkRuntimeException](sql(s"SELECT CAST($v AS UUID)").collect())
+            assert(err.getCondition == "INVALID_VARIANT_CAST")
+            checkAnswer(sql(s"SELECT TRY_CAST($v AS UUID), try_variant_get($v, '$$', 'UUID')"),
+              Row(null, null))
+          }
+        }
+      }
+      checkAnswer(sql("SELECT TRY_CAST(CAST(X'00112233445566778899aabbccddeeff' " +
+        "AS VARIANT) AS UUID)"), Row(null))
+    }
+  }
+
+  test("SPARK-62609: extracting UUIDs from VARIANT with and without Parquet pushdown") {
+    val id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.VARIANT_WRITE_SHREDDING_ENABLED.key -> "true",
+        SQLConf.VARIANT_ALLOW_READING_SHREDDED.key -> "true",
+        SQLConf.VARIANT_FORCE_SHREDDING_SCHEMA_FOR_TEST.key -> "u string") {
+      withTempPath { path =>
+        // The native UUID stays in the residual, while the string uses the shredded field.
+        sql(s"""SELECT to_variant_object(named_struct('u', UUID '$id')) AS v
+               |UNION ALL SELECT parse_json('{"u":"$id"}')
+               |UNION ALL SELECT parse_json('{"u":"bad"}')""".stripMargin)
+          .write.parquet(path.getCanonicalPath)
+        for (pushDown <- Seq("true", "false")) {
+          withSQLConf(SQLConf.PUSH_VARIANT_INTO_SCAN.key -> pushDown) {
+            val df = spark.read.parquet(path.getCanonicalPath)
+            checkAnswer(df.selectExpr("try_variant_get(v, '$.u', 'UUID')"),
+              Seq(Row(id), Row(id), Row(null)))
+          }
+        }
+      }
+    }
+  }
+
   test("basic tests") {
     def verifyResult(df: DataFrame): Unit = {
       val result = df.collect()

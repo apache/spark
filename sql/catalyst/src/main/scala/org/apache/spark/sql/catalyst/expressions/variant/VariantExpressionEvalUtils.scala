@@ -21,7 +21,7 @@ import scala.util.control.NonFatal
 
 import org.apache.spark.{SparkException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.util.{ArrayData, MapData}
+import org.apache.spark.sql.catalyst.util.{ArrayData, MapData, UuidUtils}
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.types._
 import org.apache.spark.types.variant.{Variant, VariantBuilder, VariantPathTypeMismatchException, VariantSizeLimitException, VariantUtil}
@@ -445,6 +445,7 @@ object VariantExpressionEvalUtils {
       case _: DecimalType => builder.appendDecimal(input.asInstanceOf[Decimal].toJavaBigDecimal)
       case _: StringType => builder.appendString(input.asInstanceOf[UTF8String].toString)
       case BinaryType => builder.appendBinary(input.asInstanceOf[Array[Byte]])
+      case UuidType => builder.appendUuid(UuidUtils.fromBytes(input.asInstanceOf[Array[Byte]]))
       case DateType => builder.appendDate(input.asInstanceOf[Int])
       case TimestampType => builder.appendTimestamp(input.asInstanceOf[Long])
       case TimestampNTZType => builder.appendTimestampNtz(input.asInstanceOf[Long])
