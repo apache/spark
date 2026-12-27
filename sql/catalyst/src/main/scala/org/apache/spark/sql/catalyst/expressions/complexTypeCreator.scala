@@ -712,7 +712,7 @@ case class CreateObjectValue(child: Expression, objectType: SqlObjectType)
 /**
  * Gives the struct `child` the OBJECT type with the names, types and nullability of its fields.
  * The type follows `child`, unlike that of [[CreateObjectValue]], so it stays correct when the
- * analyzer changes the input of a function such as `object_append` after the call is built. For
+ * analyzer changes the input of a function such as `object_pick` after the call is built. For
  * example, a default collation changes the type of a string, and ROLLUP makes a field nullable.
  *
  * @param metadata the metadata of each attribute, as a struct does not keep that of every value.
@@ -947,6 +947,106 @@ case class ObjectAppend(
   override def parameters: Seq[Expression] = arguments
 
   override protected def withNewChildInternal(newChild: Expression): ObjectAppend =
+    copy(replacement = newChild)
+}
+
+@ExpressionDescription(
+  usage = """
+    _FUNC_(object, key1 [, key2, ...]) - Returns an object with the attributes of `object` that
+      the keys name, in key order, each keeping its name, type and metadata. Returns NULL if
+      `object` is NULL.
+  """,
+  arguments = """
+    Arguments:
+      * object - An OBJECT expression.
+      * keyN - A non-null, nonempty foldable STRING expression naming an attribute to project.
+          Each key must match exactly one attribute, and the keys must name distinct attributes.
+          A key matches an attribute name regardless of case unless spark.sql.caseSensitive is
+          true.
+  """,
+  examples = """
+    Examples:
+      > SELECT _FUNC_(object('a', 1, 'b', 2), 'b', 'a');
+       {"b":2,"a":1}
+  """,
+  note = """
+    It requires spark.sql.objectType.enabled=true.
+  """,
+  since = "4.5.0",
+  group = "struct_funcs")
+object ObjectPickExpressionBuilder extends ExpressionBuilder {
+  override def build(funcName: String, expressions: Seq[Expression]): Expression = {
+    DataTypeErrors.checkObjectTypeEnabled()
+    if (expressions.length < 2) {
+      throw QueryCompilationErrors.wrongNumArgsError(
+        funcName, Seq("2 or more"), expressions.length)
+    }
+
+    val input = expressions.head
+    val objectType = input.dataType match {
+      case objectType: SqlObjectType => objectType
+      case _ =>
+        // Any OBJECT is accepted, so the message names the type without its attributes.
+        throw QueryCompilationErrors.unexpectedInputTypeNameError(
+          funcName, 1, "\"OBJECT\"", input)
+    }
+    val resolver = SQLConf.get.resolver
+    val selected = expressions.tail.zipWithIndex.map { case (keyExpr, keyIndex) =>
+      val key = keyExpr.dataType match {
+        case NullType =>
+          throw QueryCompilationErrors.unexpectedNullError("key", keyExpr)
+        case _: StringType if !keyExpr.foldable =>
+          throw QueryCompilationErrors.nonFoldableArgumentError(
+            funcName, "key", keyExpr.dataType)
+        case _: StringType =>
+          val value = try keyExpr.eval(EmptyRow) catch {
+            case NonFatal(e) =>
+              throw QueryCompilationErrors.cannotEvaluateParameterError(
+                funcName, "key", keyExpr, e)
+          }
+          if (value == null) {
+            throw QueryCompilationErrors.unexpectedNullError("key", keyExpr)
+          }
+          value.toString
+        case _ =>
+          throw QueryCompilationErrors.unexpectedInputDataTypeError(
+            funcName, keyIndex + 2, StringType, keyExpr)
+      }
+      // Resolves the key the same way as a field access by name, with the same errors.
+      val ordinal = ExtractValue.findField(objectType.fields, key, resolver)
+        .fold[Int](identity, error => throw error)
+      (ordinal, objectType.fields(ordinal))
+    }
+    // Rejects keys that name the same attribute twice.
+    SqlObjectType(selected.map(_._2).toArray)
+
+    val replacement = With(input) { case Seq(inputRef) =>
+      val projected = CreateNamedStruct(selected.flatMap { case (ordinal, field) =>
+        Seq(Literal(field.name), GetStructField(KnownNotNull(inputRef), ordinal, Some(field.name)))
+      })
+      // A single-branch CASE WHEN has no ELSE, so it is NULL for a NULL input, and its type is
+      // recomputed when the analyzer rebuilds `projected`.
+      val guarded = CaseWhen(Seq(IsNotNull(inputRef) -> projected))
+      StructToObject(guarded, selected.map(_._2.metadata))
+    }
+    ObjectPick(input, expressions.tail, RowValueReadInPlace.forInput(input, replacement))
+  }
+}
+
+/**
+ * Projects selected attributes of an OBJECT in key order.
+ */
+case class ObjectPick(
+    input: Expression,
+    keys: Seq[Expression],
+    replacement: Expression)
+  extends RuntimeReplaceable with InheritAnalysisRules {
+
+  override def prettyName: String = "object_pick"
+
+  override def parameters: Seq[Expression] = input +: keys
+
+  override protected def withNewChildInternal(newChild: Expression): ObjectPick =
     copy(replacement = newChild)
 }
 

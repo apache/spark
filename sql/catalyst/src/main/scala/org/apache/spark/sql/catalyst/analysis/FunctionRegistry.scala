@@ -790,6 +790,7 @@ object FunctionRegistry {
     expression[CreateNamedStruct]("named_struct"),
     expressionBuilder("object", CreateSqlObjectExpressionBuilder),
     expressionBuilder("object_append", ObjectAppendExpressionBuilder),
+    expressionBuilder("object_pick", ObjectPickExpressionBuilder),
     CreateStruct.registryEntry
   )
 

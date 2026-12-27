@@ -392,8 +392,8 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
       // consumer may be a filtered aggregate or a lambda that evaluates it only for some rows.
       case canonicalized: KnownVariantCanonicalized => inlineWithsThatGainNothing(canonicalized)
       // A row value comparison reads its nondeterministic fields in place, where the comparison
-      // reaches them (see `RowValueComparison`), and `object_append` reads its input where the call
-      // is evaluated (see `RowValueReadInPlace.forInput`).
+      // reaches them (see `RowValueComparison`), and `object_append` and `object_pick` read their
+      // input where the call is evaluated (see `RowValueReadInPlace.forInput`).
       case inPlace: RowValueReadInPlace => inlineWithsThatGainNothing(inPlace)
 
       case w: With if w.getTagValue(MemoizeSimpleCaseOperand.READ_IN_PLACE).isDefined =>

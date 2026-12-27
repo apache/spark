@@ -54,6 +54,19 @@ WHERE object('a', v) <=> object('a', 2);
 REFRESH FLOW streaming_sql_golden_object_eqns_flow;
 SELECT v FROM streaming_sql_golden_object_eqns_sink ORDER BY v;
 
+DROP TABLE IF EXISTS streaming_sql_golden_object_pick_sink;
+CREATE TABLE streaming_sql_golden_object_pick_sink (v INT, b BOOLEAN) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_pick_flow AS
+INSERT INTO streaming_sql_golden_object_pick_sink BY NAME
+SELECT v, object_pick(object('a', v, 'b', v * 10), 'b') = object('b', 10) AS b
+FROM STREAM(streaming_sql_golden_object_enabled_source);
+
+REFRESH FLOW streaming_sql_golden_object_pick_flow;
+SELECT v, b FROM streaming_sql_golden_object_pick_sink ORDER BY v;
+
+DROP TABLE streaming_sql_golden_object_pick_sink;
+
 DROP TABLE streaming_sql_golden_object_eq_sink;
 DROP TABLE streaming_sql_golden_object_eqns_sink;
 
