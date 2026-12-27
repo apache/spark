@@ -758,6 +758,27 @@ org.apache.spark.sql.AnalysisException
 
 
 -- !query
+SELECT object_append(object('a', 1), 'b', 2, CAST(NULL AS BOOLEAN))
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.UNEXPECTED_NULL",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "exprName" : "`updateFlag`",
+    "sqlExpr" : "\"CAST(NULL AS BOOLEAN)\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 67,
+    "fragment" : "object_append(object('a', 1), 'b', 2, CAST(NULL AS BOOLEAN))"
+  } ]
+}
+
+
+-- !query
 SELECT object_append(object('a', 1), 'a', 2, 1)
 -- !query analysis
 org.apache.spark.sql.AnalysisException

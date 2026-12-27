@@ -106,6 +106,7 @@ SELECT object_append(object('a', 1), 1, 2);
 -- ASSERT ERROR: updateFlag must be a non-null foldable BOOLEAN.
 SELECT object_append(object('a', 1), 'a', 2, f) FROM VALUES (true) AS t(f);
 SELECT object_append(object('a', 1), 'a', 2, NULL);
+SELECT object_append(object('a', 1), 'b', 2, CAST(NULL AS BOOLEAN));
 SELECT object_append(object('a', 1), 'a', 2, 1);
 SELECT object_append(object('a', 1), 'a', 2, rand() > 0.5);
 

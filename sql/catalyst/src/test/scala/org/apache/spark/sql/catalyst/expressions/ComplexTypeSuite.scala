@@ -1513,6 +1513,26 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("SPARK-62180: an OBJECT_APPEND update keeps the VARIANT cast setting it is resolved with") {
+    val setting = SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key
+    val input = BoundReference(0, SqlObjectType(Array(
+      StructField("n", ArrayType(IntegerType, containsNull = false)))), nullable = true)
+    val v = AttributeReference("v", VariantType)()
+    Seq(true, false).foreach { allowed =>
+      val update = withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          setting -> allowed.toString) {
+        val e = ObjectAppendExpressionBuilder.build(
+          "object_append", Seq(input, Literal("n"), v, Literal(true)))
+        assert(e.resolved)
+        e
+      }
+      withSQLConf(setting -> (!allowed).toString) {
+        val targets = update.canonicalized.collect { case c: Cast => c.dataType }
+        assert(targets === Seq(ArrayType(IntegerType, containsNull = !allowed)))
+      }
+    }
+  }
+
   test("SPARK-62180: the type of StructToObject follows its child") {
     val metadata = new MetadataBuilder().putString("source", "s").build()
     val collated = StringType(CollationFactory.UTF8_LCASE_COLLATION_ID)

@@ -846,7 +846,8 @@ object ObjectAppendExpressionBuilder extends ExpressionBuilder {
         val current = GetStructField(KnownNotNull(inputRef), ordinal, Some(field.name))
         if (ordinal == existingOrdinal) {
           ObjectAttributeCast(value, current, Some(SQLConf.get.sessionLocalTimeZone),
-            EvalMode.fromSQLConf(SQLConf.get))
+            EvalMode.fromSQLConf(SQLConf.get),
+            SQLConf.get.getConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET))
         } else {
           current
         }
@@ -858,7 +859,10 @@ object ObjectAppendExpressionBuilder extends ExpressionBuilder {
       val guarded = CaseWhen(Seq(IsNotNull(inputRef) -> result))
       StructToObject(guarded, resultFields.map(_.metadata))
     }
-    ObjectAppend(expressions, replacement)
+    // `RewriteWithExpression` moves the definition of a `With` out of a lambda, or copies it into
+    // each reference. Neither is right for a nondeterministic input, so its `With` stays in place.
+    ObjectAppend(expressions,
+      if (input.deterministic) replacement else RowValueReadInPlace(replacement))
   }
 }
 
@@ -873,13 +877,16 @@ object ObjectAppendExpressionBuilder extends ExpressionBuilder {
  * `attribute` is only read for its type. The type is decided again whenever a child changes, as the
  * analyzer can change both types after `object_append` is resolved: a default collation changes a
  * string, and ROLLUP, CUBE and GROUPING SETS make nested fields nullable. The time zone and
- * `evalMode` stay those of the session that resolved the call, like the ones of a [[Cast]].
+ * `evalMode` stay those of the session that resolved the call, like the ones of a [[Cast]]. So does
+ * `variantToNonNullable`, the value of `spark.sql.legacy.variant.allowCastToNonNullableTarget`,
+ * which decides whether the cast of a VARIANT to the exact type passes its type check.
  */
 case class ObjectAttributeCast(
     value: Expression,
     attribute: Expression,
     timeZoneId: Option[String],
-    evalMode: EvalMode.Value)
+    evalMode: EvalMode.Value,
+    variantToNonNullable: Boolean)
   extends BinaryExpression with RuntimeReplaceable {
 
   override def left: Expression = value
@@ -894,7 +901,7 @@ case class ObjectAttributeCast(
       val strict = Cast(value, attributeType, timeZoneId, evalMode)
       val relaxed = Cast(value, attributeType.asNullable, timeZoneId, evalMode)
       // If neither is valid, the strict cast reports the error.
-      if (strict.checkInputDataTypes().isFailure && relaxed.checkInputDataTypes().isSuccess) {
+      if (check(strict).isFailure && check(relaxed).isSuccess) {
         relaxed
       } else {
         strict
@@ -902,7 +909,18 @@ case class ObjectAttributeCast(
     }
   }
 
-  override def checkInputDataTypes(): TypeCheckResult = replacement.checkInputDataTypes()
+  override def checkInputDataTypes(): TypeCheckResult = check(replacement)
+
+  /** The type check of `e` in the session that resolved the call. */
+  private def check(e: Expression): TypeCheckResult = {
+    val key = SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET
+    val conf = SQLConf.get
+    if (conf.getConf(key) == variantToNonNullable) {
+      e.checkInputDataTypes()
+    } else {
+      SQLConf.withExistingConf(conf.copy(key -> variantToNonNullable))(e.checkInputDataTypes())
+    }
+  }
 
   // An error names the value as it is written in the query, like that of an implicit cast.
   override def sql: String = value.sql
