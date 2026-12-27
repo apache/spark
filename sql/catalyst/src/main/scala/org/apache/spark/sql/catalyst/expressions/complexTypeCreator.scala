@@ -597,6 +597,9 @@ case class CreateSqlObject(
 
   @transient private lazy val struct: CreateNamedStruct = CreateNamedStruct(children)
 
+  /** The value of each attribute, in order. */
+  def valExprs: Seq[Expression] = struct.valExprs
+
   override def nullable: Boolean = false
   override def foldable: Boolean = children.size % 2 == 0 && struct.foldable
   override def contextIndependentFoldable: Boolean = children.forall(_.contextIndependentFoldable)

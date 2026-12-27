@@ -385,6 +385,51 @@ object Cast extends QueryErrorsBase {
   }
 
   /**
+   * A tag to identify an internal OBJECT equality coercion (SPARK-62160): a cast the analyzer
+   * adds between OBJECTs with matching attribute names, in order, for `=`, `<=>`, and their
+   * negations only. Unlike [[BY_TABLE_INSERTION]] it validates through
+   * `canCastForObjectEquality`, so user-facing CAST between OBJECT types stays rejected.
+   */
+  val OBJECT_EQUALITY = TreeNodeTag[Unit]("object_equality")
+
+  /**
+   * Validation for the internal OBJECT equality coercion (SPARK-62160). Accepts only a cast
+   * between OBJECTs whose attribute names match in order, with castable corresponding attribute
+   * types. Names are compared case-insensitively whatever `spark.sql.caseSensitive` is set to:
+   * the coercion already matched them under the session's setting, and a plan analyzed under one
+   * setting, such as a view body, must stay valid when this check runs again under the other.
+   * User-facing CAST between OBJECT types remains unsupported (SPARK-62168), so this is not part
+   * of `canCast`.
+   */
+  private def canCastForObjectEquality(from: DataType, to: DataType): Boolean =
+    (from, to) match {
+      case (f: SqlObjectType, t: SqlObjectType) =>
+        val resolver = org.apache.spark.sql.catalyst.analysis.caseInsensitiveResolution
+        f.fields.length == t.fields.length &&
+          f.fields.zip(t.fields).forall { case (fromField, toField) =>
+            resolver(fromField.name, toField.name) &&
+              canCastForObjectEquality(fromField.dataType, toField.dataType) &&
+              resolvableNullability(
+                fromField.nullable || forceNullable(fromField.dataType, toField.dataType),
+                toField.nullable)
+          }
+      case _ => canCast(from, to)
+    }
+
+  /**
+   * Whether a valid cast of `from` to `to` returns its input: the types have the same structure,
+   * or are OBJECTs that differ only in attribute names, in metadata, or in attributes that become
+   * nullable.
+   */
+  private def returnsInput(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (SqlObjectType(fromFields), SqlObjectType(toFields)) =>
+      fromFields.length == toFields.length && fromFields.zip(toFields).forall { case (f, t) =>
+        resolvableNullability(f.nullable, t.nullable) && returnsInput(f.dataType, t.dataType)
+      }
+    case _ => DataType.equalsStructurally(from, to)
+  }
+
+  /**
    * Whether a cast that stores a value of type `from` in a table column of type `to` is valid.
    * Such a cast also turns a FILE of any mode into the FILE EXTERNAL of the column, which an
    * explicit cast does not: the value does not change, and the file becomes external to the
@@ -639,6 +684,9 @@ object Cast extends QueryErrorsBase {
           case (fromField, toField) =>
             needsTimeZone(fromField.dataType, toField.dataType)
         }
+    case (from: SqlObjectType, to: SqlObjectType) =>
+      from.fields.length == to.fields.length &&
+        from.fields.zip(to.fields).exists { case (f, t) => needsTimeZone(f.dataType, t.dataType) }
     // A struct casts to a FILE field by field, as to a struct of the public FILE fields.
     case (s: StructType, _: FileType) => needsTimeZone(s, StructType(FileType.PUBLIC_FIELDS))
     // `castToString` recurses into ARRAY/MAP/STRUCT and formats each LTZ or VARIANT leaf with
@@ -1296,6 +1344,8 @@ case class Cast(
     }
     val canCast = if (containsTag(Cast.BY_TABLE_INSERTION)) {
       Cast.canCastForTableInsertion(child.dataType, dataType, canCastFn)
+    } else if (containsTag(Cast.OBJECT_EQUALITY)) {
+      Cast.canCastForObjectEquality(child.dataType, dataType)
     } else {
       canCastFn(child.dataType, dataType)
     }
@@ -2092,7 +2142,7 @@ case class Cast(
   private def castInternal(from: DataType, to: DataType): Any => Any = {
     // If the cast does not change the structure, then we don't really need to cast anything.
     // We can return what the children return. Same thing should happen in the codegen path.
-    if (DataType.equalsStructurally(from, to)) {
+    if (Cast.returnsInput(from, to)) {
       identity
     } else if (from == NullType) {
       // According to `canCast`, NullType can be casted to any type.
@@ -2138,6 +2188,12 @@ case class Cast(
             array.containsNull)
         case map: MapType => castMap(from.asInstanceOf[MapType], map)
         case struct: StructType => castStruct(from.asInstanceOf[StructType], struct)
+        // OBJECT values are struct-shaped rows; the equality coercion (SPARK-62160) is the only
+        // source of these casts, so the attributes already match by name and order.
+        case o: SqlObjectType if from.isInstanceOf[SqlObjectType] =>
+          castStruct(
+            StructType(from.asInstanceOf[SqlObjectType].fields),
+            StructType(o.fields))
         case udt: UserDefinedType[_] if udt.acceptsType(from) =>
           identity[Any]
         case ft: FileType if ft.acceptsType(from) =>
@@ -2210,7 +2266,7 @@ case class Cast(
 
   /** Whether `genCode` generates the child's code as this cast's, the cast changing nothing. */
   private[catalyst] def generatesChildCode: Boolean =
-    DataType.equalsStructurally(child.dataType, dataType)
+    Cast.returnsInput(child.dataType, dataType)
 
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     val eval = child.genCode(ctx)
@@ -2285,6 +2341,15 @@ case class Cast(
         from.asInstanceOf[ArrayType].elementType, array.elementType, array.containsNull, ctx)
     case map: MapType => castMapCode(from.asInstanceOf[MapType], map, ctx)
     case struct: StructType => castStructCode(from.asInstanceOf[StructType], struct, ctx)
+    case _: SqlObjectType if Cast.returnsInput(from, to) =>
+      (c, evPrim, evNull) => code"$evPrim = $c;"
+    // OBJECT values are struct-shaped rows; the equality coercion (SPARK-62160) is the only
+    // source of these casts, so the attributes already match by name and order.
+    case o: SqlObjectType if from.isInstanceOf[SqlObjectType] =>
+      castStructCode(
+        StructType(from.asInstanceOf[SqlObjectType].fields),
+        StructType(o.fields),
+        ctx)
     case udt: UserDefinedType[_] if udt.acceptsType(from) =>
       (c, evPrim, evNull) => code"$evPrim = $c;"
     case ft: FileType if ft.acceptsType(from) =>
