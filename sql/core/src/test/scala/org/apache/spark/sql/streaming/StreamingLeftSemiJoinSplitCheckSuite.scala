@@ -32,7 +32,8 @@ import org.apache.spark.sql.internal.SQLConf
 /**
  * SPARK-62903: a new query that splits a stream-stream left semi join over a union checks the
  * plan that splits it when it starts, and keeps one join if the output watermark check of
- * stream-stream joins would reject that plan, where one join runs.
+ * stream-stream joins would reject that plan; a query that one join rejects too still fails at
+ * its first micro-batch.
  */
 class StreamingLeftSemiJoinSplitCheckSuite extends StreamTest {
   import testImplicits._

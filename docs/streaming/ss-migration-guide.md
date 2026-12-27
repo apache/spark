@@ -190,7 +190,7 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     query starts, with `STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE`. To run such a query,
     declare a watermark on that column in that input, or set the internal
     `spark.sql.optimizer.canPushStatefulLeftSemiJoinThroughStreamingUnion` to `false` before the
-    first start, which plans one join as before, or set the internal
+    first start, which plans one join over the union, or set the internal
     `spark.sql.streaming.join.legacy.acceptUnsafeWatermarkDirection` to `true`, which logs a warning
     instead. A new query whose split plan would fail with
     `STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF` when the first micro-batch is planned, such as

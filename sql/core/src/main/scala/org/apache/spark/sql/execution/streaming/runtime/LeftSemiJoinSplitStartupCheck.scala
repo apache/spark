@@ -33,7 +33,8 @@ import org.apache.spark.sql.internal.SQLConf
  * by the column that its condition bounds, which is not the event time of a Union input that
  * watermarks another column, and a stateful operator after the split join, or a join between it
  * and the Union, drops late rows by the Union's column that carries the first input's watermark.
- * One join over the Union runs such a query, so the query keeps one join instead.
+ * The query then keeps one join over the Union instead, a plan that this check does not test:
+ * when one join is rejected too, the first micro-batch fails, with one join recorded.
  *
  * As [[StreamStreamJoinWatermarkDirectionStartupCheck]] does, it optimizes the analyzed plan of
  * the query with the optimizer of its micro-batches and with their configuration, and the check

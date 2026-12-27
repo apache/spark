@@ -642,8 +642,9 @@ class MicroBatchExecution(
    * that its condition bounds, which is not the event time of a Union input that watermarks
    * another column, so a join between the semi join and the Union, or a stateful operator after
    * it, that drops late rows by the Union's column would stop the query at its first
-   * micro-batch, where one join runs. A restarted query keeps the value that its checkpoint
-   * records.
+   * micro-batch. The check does not test the plan with one join, so a query that one join
+   * rejects too still fails at its first micro-batch, with one join recorded. A restarted query
+   * keeps the value that its checkpoint records.
    */
   private def applyLeftSemiJoinSplitStartupCheck(plan: LogicalPlan): Unit = {
     val split = SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION
