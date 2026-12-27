@@ -53,6 +53,7 @@ from pyspark.sql.types import (
     DayTimeIntervalType,
     DecimalType,
     DoubleType,
+    FileRef,
     FileType,
     FileTypeMode,
     FloatType,
@@ -4700,6 +4701,16 @@ class TypesTests(TypesTestsMixin, ReusedSQLTestCase):
                 convert(value)
             self.assertEqual(err.exception.getCondition(), "FIELD_DATA_TYPE_UNACCEPTABLE")
         self.assertIsNone(_create_converter(NullType(), check_uuid=True)(1))
+
+    def test_uuid_inference_preserves_variant_and_file_values(self):
+        value = uuid.UUID(int=1)
+        for obj in (VariantVal.parseJson('{"a": 1}'), FileRef("/a.pdf")):
+            convert = _create_converter(_infer_type(obj), check_uuid=True)
+            self.assertIs(convert(obj), obj)
+            for invalid in (value, [value]):
+                with self.assertRaises(PySparkTypeError) as err:
+                    convert(invalid)
+                self.assertEqual(err.exception.getCondition(), "FIELD_DATA_TYPE_UNACCEPTABLE")
 
     def test_uuid_inference_rejects_null_map_keys(self):
         value = uuid.UUID(int=0)

@@ -3727,11 +3727,7 @@ def _merge_type(
         return GeometryType("ANY")
     elif isinstance(a, GeographyType) and isinstance(b, GeographyType) and a.srid != b.srid:
         return GeographyType("ANY")
-    elif (
-        isinstance(a, AtomicType)
-        and isinstance(b, StringType)
-        and (isinstance(a, StringType) or type(a) is not UuidType)
-    ):
+    elif isinstance(a, AtomicType) and isinstance(b, StringType) and type(a) is not UuidType:
         return b
     elif isinstance(a, StringType) and isinstance(b, AtomicType) and type(b) is not UuidType:
         return a
@@ -3791,8 +3787,9 @@ def _need_converter(dataType: DataType) -> bool:
         return False
 
 
-# Exact scalar types that cannot contain a UUID. Avoid scanning them on every row.
-_non_uuid_scalar_types = frozenset(_type_mappings) - {uuid.UUID}
+# Skip the UUID scan for exact scalar types. Inference handles VariantVal and FileRef
+# separately from _type_mappings, so include both here.
+_non_uuid_scalar_types = (frozenset(_type_mappings) - {uuid.UUID}) | {VariantVal, FileRef}
 
 
 def _contains_uuid(value: Any, seen: Optional[Set[int]] = None) -> bool:

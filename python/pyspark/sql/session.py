@@ -1318,8 +1318,13 @@ class SparkSession(SparkConversionMixin):
         if schema is None or isinstance(schema, (list, tuple)):
             struct = self._inferSchemaFromList(data, names=schema)
             # Inference merges Rows and namedtuples by name, but conversion pairs values
-            # by position. Check for misplaced values when the preview is on or the schema
-            # contains UUIDs. This also rejects null keys in maps containing UUIDs.
+            # by position. When the preview is on or the schema contains UUIDs, reject
+            # non-null values of the wrong type in UUID fields, a UUID in place of a
+            # struct, and UUIDs (alone or in collections scanned by _contains_uuid) in
+            # other built-in scalar fields, including STRING. Also reject wrong array or
+            # map containers, struct tuples or lists of the wrong width, and null keys
+            # in maps containing UUIDs.
+            # Other misplaced values still convert by position.
             converter = self._create_inferred_converter(struct)
             tupled_data = map(converter, data)
             if isinstance(schema, (list, tuple)):
