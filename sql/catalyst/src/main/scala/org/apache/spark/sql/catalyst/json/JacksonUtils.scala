@@ -21,6 +21,7 @@ import com.fasterxml.jackson.core.{JsonParser, JsonToken}
 
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.errors.QueryErrorsBase
 import org.apache.spark.sql.types._
 
@@ -52,7 +53,7 @@ object JacksonUtils extends QueryErrorsBase {
       // Map keys become JSON field names, so only the values need to be valid for JSON. Keys must
       // not contain UUID, though: a key is written by its `toString`, which for a UUID's 16-byte
       // array is the array's JVM identity.
-      case mt: MapType if mt.keyType.existsRecursively(_.isInstanceOf[UuidType]) =>
+      case mt: MapType if TypeUtils.containsUuid(mt.keyType) =>
         cannotConvertToJson(name, dataType)
       case mt: MapType => verifyType(name, mt.valueType)
 
