@@ -33,6 +33,7 @@ import org.apache.spark.sql.{sources, SPARK_LEGACY_DATETIME_METADATA_KEY, SPARK_
 import org.apache.spark.sql.catalyst.FileSourceOptions
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogUtils}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSet, Expression, ExpressionSet, PredicateHelper}
+import org.apache.spark.sql.catalyst.json.JacksonUtils
 import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, RebaseDateTime, TypeUtils}
 import org.apache.spark.sql.catalyst.util.RebaseDateTime.RebaseSpec
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
@@ -134,7 +135,7 @@ object DataSourceUtils extends PredicateHelper {
   def verifySchema(format: FileFormat, schema: StructType, readOnly: Boolean = false): Unit = {
     TypeUtils.failUnsupportedDataType(schema, SQLConf.get)
     if (!readOnly && !format.isInstanceOf[ParquetFileFormat]) {
-      checkNoUuidWrite(format.toString, schema)
+      checkUuidWrite(format.toString, schema, allowJsonValues = format.isInstanceOf[JsonFileFormat])
     }
     schema.foreach { field =>
       val supported = if (readOnly) {
@@ -148,11 +149,19 @@ object DataSourceUtils extends PredicateHelper {
     }
   }
 
-  // Only Parquet data columns have a UUID encoding. Partition paths are still text, and
-  // formats accepting arbitrary AtomicTypes must not silently write an all-null UUID column.
   private[sql] def checkNoUuidWrite(format: String, schema: StructType): Unit = {
+    checkUuidWrite(format, schema, allowJsonValues = false)
+  }
+
+  // Formats accepting arbitrary AtomicTypes must not silently write all-null UUID columns.
+  // JSON supports UUID values, but object names cannot be UUID-backed map keys.
+  private[sql] def checkUuidWrite(
+      format: String,
+      schema: StructType,
+      allowJsonValues: Boolean): Unit = {
     schema.foreach { field =>
-      if (TypeUtils.containsUuid(field.dataType)) {
+      if (TypeUtils.containsUuid(field.dataType) &&
+          (!allowJsonValues || JacksonUtils.verifyType(field.name, field.dataType).isFailure)) {
         throw QueryCompilationErrors.dataTypeUnsupportedByDataSourceError(format, field)
       }
     }

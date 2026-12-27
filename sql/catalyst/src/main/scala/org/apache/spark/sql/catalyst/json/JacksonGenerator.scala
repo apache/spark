@@ -217,8 +217,8 @@ class JacksonGenerator(
         gen.writeBinary(row.getBinary(ordinal))
 
     case UuidType =>
-      (_: SpecializedGetters, _: Int) =>
-        throw QueryExecutionErrors.unsupportedJsonValueTypeError(dataType)
+      (row: SpecializedGetters, ordinal: Int) =>
+        gen.writeString(UuidUtils.fromBytes(row.getBinary(ordinal)).toString)
 
     case dt: DecimalType =>
       (row: SpecializedGetters, ordinal: Int) =>

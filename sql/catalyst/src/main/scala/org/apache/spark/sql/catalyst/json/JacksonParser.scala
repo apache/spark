@@ -451,6 +451,16 @@ class JacksonParser(
           }
       }
 
+    case UuidType =>
+      (parser: JsonParser) => parseJsonToken[Array[Byte]](parser, dataType) {
+        case VALUE_STRING if parser.getTextLength >= 1 =>
+          val bytes = UuidUtils.parse(UTF8String.fromString(parser.getText))
+          if (bytes == null) {
+            throw StringAsDataTypeException(parser.currentName, parser.getText, UuidType)
+          }
+          bytes
+      }
+
     case BinaryType =>
       (parser: JsonParser) => parseJsonToken[Array[Byte]](parser, dataType) {
         case VALUE_STRING => parser.getBinaryValue

@@ -38,9 +38,6 @@ object JacksonUtils extends QueryErrorsBase {
 
   def verifyType(name: String, dataType: DataType): TypeCheckResult = {
     dataType match {
-      // The JSON writer cannot render a UUID value yet, so reject it before the other atomics.
-      case _: UuidType => cannotConvertToJson(name, dataType)
-
       case NullType | _: AtomicType | CalendarIntervalType => TypeCheckSuccess
 
       case st: StructType =>

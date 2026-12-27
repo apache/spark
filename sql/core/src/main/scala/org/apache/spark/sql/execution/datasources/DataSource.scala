@@ -943,7 +943,8 @@ object DataSource extends Logging {
    */
   def validateSchema(formatName: String, schema: StructType, conf: SQLConf): Unit = {
     if (!conf.isUuidTypeEnabled || !formatName.equalsIgnoreCase("parquet")) {
-      DataSourceUtils.checkNoUuidWrite(formatName, schema)
+      DataSourceUtils.checkUuidWrite(formatName, schema,
+        allowJsonValues = conf.isUuidTypeEnabled && formatName.equalsIgnoreCase("json"))
     }
     val shouldAllowEmptySchema = conf.getConf(SQLConf.ALLOW_EMPTY_SCHEMAS_FOR_WRITES)
     def hasEmptySchema(schema: StructType): Boolean = {

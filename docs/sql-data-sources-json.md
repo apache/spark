@@ -79,6 +79,17 @@ SELECT * FROM jsonTable
 
 </div>
 
+## UUID values
+
+With `spark.sql.uuidType.enabled=true`, declare a field as `UUID` in the reader schema
+or in the schema passed to `from_json`. Spark accepts the same UUID strings as
+[UUID literals](sql-ref-literals.html#uuid-literal) and applies the JSON parse mode to
+malformed values. Schema inference keeps UUID strings as `STRING`.
+
+JSON files, `to_json` and `Dataset.toJSON` write UUID values as lowercase strings with
+hyphens, for example `"00112233-4455-6677-8899-aabbccddeeff"`. Cast a UUID map key to
+`STRING` before using it as a JSON object name.
+
 ## Data Source Option
 
 Data source options of JSON can be set via:
