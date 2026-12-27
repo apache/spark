@@ -22,7 +22,7 @@ import scala.collection.mutable
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.plans.physical.{SinglePartition, UnknownPartitioning}
 import org.apache.spark.sql.execution.{ShufflePartitionSpec, SparkPlan, UnaryExecNode, UnionExec}
-import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, REBALANCE_PARTITIONS_BY_COL, REBALANCE_PARTITIONS_BY_NONE, REPARTITION_BY_COL, ShuffleExchangeLike, ShuffleOrigin}
+import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, PartitioningOrigin, REBALANCE_PARTITIONS_BY_COL, REBALANCE_PARTITIONS_BY_NONE, REPARTITION_BY_COL, ShuffleExchangeLike, ShuffleOrigin}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, BroadcastRangeJoinExec, CartesianProductExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.Utils
@@ -218,7 +218,9 @@ case class CoalesceShufflePartitions(session: SparkSession) extends AQEShuffleRe
       specsMap.get(stage.id).map { specs =>
         AQEShuffleReadExec(stage, specs)
       }.getOrElse(plan)
-    case other => other.mapChildren(updateShuffleReads(_, specsMap))
+    case other =>
+      val updated = other.mapChildren(updateShuffleReads(_, specsMap))
+      PartitioningOrigin.preserveForShuffleReads(other, updated)
   }
 }
 
